@@ -41,9 +41,11 @@ pub type ArtifactUrlSink = Arc<dyn Fn(Vec<u8>) -> String + Send + Sync>;
 /// and bounded `ResultSetStore`.
 pub struct McpServer<S: VaultStorage> {
     pub reader: Arc<VaultReader<S>>,
+    pub(crate) default_vault_name: String,
     pub(crate) p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     pub(crate) p3d_join_cache: Arc<std::sync::OnceLock<(RoaringBitmap, RoaringBitmap)>>,
     pub(crate) named_vaults: HashMap<String, VaultService<S>>,
+    pub(crate) vault_groups: HashMap<String, Vec<String>>,
     pub(crate) artifact_sink: Option<ArtifactUrlSink>,
     pub(crate) handles: ResultSetStore,
 }
@@ -60,12 +62,25 @@ impl<S: VaultStorage> McpServer<S> {
     pub fn with_shared(reader: Arc<VaultReader<S>>) -> Self {
         Self {
             reader,
+            default_vault_name: "default".to_owned(),
             p3d_reader: None,
             p3d_join_cache: Arc::new(std::sync::OnceLock::new()),
             named_vaults: HashMap::new(),
+            vault_groups: HashMap::new(),
             artifact_sink: None,
             handles: ResultSetStore::new(),
         }
+    }
+
+    /// Sets the active default vault or group identifier (`None` or `"default"` routes to this identifier).
+    #[must_use]
+    pub fn with_default_vault_name(mut self, name: impl Into<String>) -> Self {
+        let raw = name.into();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            trimmed.clone_into(&mut self.default_vault_name);
+        }
+        self
     }
 
     /// Attaches an optional companion `.p3d` `StructureVaultReader`.
@@ -83,6 +98,15 @@ impl<S: VaultStorage> McpServer<S> {
     #[must_use]
     pub fn with_named_vault(mut self, name: impl Into<String>, svc: VaultService<S>) -> Self {
         self.named_vaults.insert(name.into(), svc);
+        self
+    }
+
+    /// Registers a named vault grouping (`<group_name> -> Vec<member_vault_name>`).
+    #[must_use]
+    pub fn with_vault_group(mut self, group_name: impl Into<String>, members: Vec<String>) -> Self {
+        if !members.is_empty() {
+            self.vault_groups.insert(group_name.into(), members);
+        }
         self
     }
 
@@ -105,16 +129,123 @@ impl<S: VaultStorage> McpServer<S> {
         svc
     }
 
+    fn resolve_single_named_vault(&self, raw_name: &str) -> Option<(String, VaultService<S>)> {
+        let name = raw_name.trim();
+        if let Some(svc) = self.named_vaults.get(name) {
+            return Some((name.to_owned(), svc.clone()));
+        }
+        if !name.ends_with(".pvault") {
+            let with_ext = format!("{name}.pvault");
+            if let Some(svc) = self.named_vaults.get(&with_ext) {
+                return Some((with_ext, svc.clone()));
+            }
+        }
+        None
+    }
+
+    /// Resolves `vault_name` (`None`, `"default"`, concrete vault, group name, `"all"`, or `"v1,v2"`)
+    /// into `(canonical_target_label, Vec<(concrete_vault_name, VaultService<S>)>)`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "Returns target label paired with ordered concrete (vault_name, VaultService) pairs"
+    )]
+    pub fn resolve_vault_targets(
+        &self,
+        vault_name: Option<&str>,
+    ) -> anyhow::Result<(String, Vec<(String, VaultService<S>)>)> {
+        let effective = match vault_name.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("default") => self.default_vault_name.as_str(),
+            Some(explicit) => explicit,
+        };
+
+        if effective == "default" && !self.named_vaults.contains_key("default") {
+            return Ok((
+                "default".to_owned(),
+                vec![("default".to_owned(), self.service())],
+            ));
+        }
+
+        // 1. Concrete single vault match
+        if let Some((canonical, svc)) = self.resolve_single_named_vault(effective) {
+            return Ok((canonical.clone(), vec![(canonical, svc)]));
+        }
+
+        // 2. Configured group name match
+        if let Some(members) = self.vault_groups.get(effective) {
+            let mut out = Vec::with_capacity(members.len());
+            for m in members {
+                if let Some(pair) = self.resolve_single_named_vault(m) {
+                    out.push(pair);
+                }
+            }
+            if !out.is_empty() {
+                return Ok((effective.to_owned(), out));
+            }
+        }
+
+        // 3. Built-in `"all"` / `"*"` wildcard across all registered named vaults
+        if (effective.eq_ignore_ascii_case("all") || effective == "*")
+            && !self.named_vaults.is_empty()
+        {
+            let mut keys: Vec<&String> = self.named_vaults.keys().collect();
+            keys.sort();
+            let out: Vec<(String, VaultService<S>)> = keys
+                .into_iter()
+                .filter_map(|k| self.named_vaults.get(k).cloned().map(|s| (k.clone(), s)))
+                .collect();
+            return Ok(("all".to_owned(), out));
+        }
+
+        // 4. Comma-separated ad-hoc list `"v1,v2"`
+        if effective.contains(',') {
+            let mut out = Vec::new();
+            for token in effective.split(',') {
+                let t = token.trim();
+                if t.is_empty() {
+                    anyhow::bail!(
+                        "Unknown vault '{effective}' (empty token in comma-separated list)"
+                    );
+                }
+                let Some((canonical, svc)) = self.resolve_single_named_vault(t) else {
+                    anyhow::bail!("Unknown vault '{t}'");
+                };
+                if !out.iter().any(|(existing, _)| existing == &canonical) {
+                    out.push((canonical, svc));
+                }
+            }
+            if !out.is_empty() {
+                return Ok((effective.to_owned(), out));
+            }
+        }
+
+        anyhow::bail!("Unknown vault '{effective}'")
+    }
+
+    /// Resolves a single concrete `(concrete_vault_name, VaultService<S>)` for stateful single-vault
+    /// MCP tools (`INV-SINGLE-VAULT-BITMAP`). When `vault_name` refers to a group, selects the group's
+    /// primary (first) member `.pvault` and attaches the remaining members as `env_vaults`.
+    pub fn resolve_primary_vault(
+        &self,
+        vault_name: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>)> {
+        let (_label, mut targets) = self.resolve_vault_targets(vault_name)?;
+        if targets.is_empty() {
+            anyhow::bail!("No target vault resolved");
+        }
+        let (primary_name, mut primary_svc) = targets.remove(0);
+        if !targets.is_empty() {
+            let env_readers: Vec<Arc<VaultReader<S>>> = targets
+                .into_iter()
+                .map(|(_, s)| Arc::clone(s.reader()))
+                .collect();
+            primary_svc = primary_svc.with_env_vaults(env_readers);
+        }
+        Ok((primary_name, primary_svc))
+    }
+
     /// Resolves a [`VaultService`] by optional vault name (`None` or `"default"` returns `self.service()`).
     pub fn service_for_vault(&self, vault_name: Option<&str>) -> anyhow::Result<VaultService<S>> {
-        match vault_name.map(str::trim).filter(|s| !s.is_empty()) {
-            None | Some("default") => Ok(self.service()),
-            Some(name) => self
-                .named_vaults
-                .get(name)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Unknown vault '{name}'")),
-        }
+        Ok(self.resolve_primary_vault(vault_name)?.1)
     }
 
     /// Allocates and stores a bounded `ResultSetEntry` tagged with `vault_name`.

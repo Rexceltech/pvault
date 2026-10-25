@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use pvault_core::types::{
     ByteBudget, ConfigSource, DualBatchTrigger, ItemCountCeiling, SourcedValue, ThreadCount,
+    VaultGroupSpec, VaultIdentifier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -254,8 +255,8 @@ impl QueryResourceConfig {
     }
 }
 
-/// Server & MCP in-memory cache ceilings (`[server]` section in `pvault.toml`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Server & MCP in-memory cache ceilings and dataset routing (`[server]` section in `pvault.toml`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerResourceConfig {
     /// `ColabFold` ticket cache byte ceiling (`ticket_cache_max_bytes`, `PVAULT_TICKET_CACHE_MAX_BYTES`).
     pub ticket_cache_max_bytes: SourcedValue<ByteBudget>,
@@ -265,6 +266,12 @@ pub struct ServerResourceConfig {
     pub mcp_result_cache_max_bytes: SourcedValue<ByteBudget>,
     /// MCP `RoaringBitmap` handle cache item count ceiling (`mcp_result_cache_max_entries`, `PVAULT_MCP_RESULT_CACHE_MAX_ENTRIES`).
     pub mcp_result_cache_max_entries: SourcedValue<ItemCountCeiling>,
+    /// Optional default vault or group identifier (`default_vault`, `PVAULT_DEFAULT_VAULT`).
+    /// When `None` (`HardwareDefault`), `VaultRegistry` deterministically selects the smallest
+    /// loaded `.pvault` by `(total_residues, lexicographical_name)` with zero hardcoded dataset filenames.
+    pub default_vault: SourcedValue<Option<VaultIdentifier>>,
+    /// Configured named vault groupings (`vault_groups`, `PVAULT_VAULT_GROUPS`), defaulting to `["all=*"]`.
+    pub vault_groups: SourcedValue<Vec<VaultGroupSpec>>,
 }
 
 /// Explicit CLI overrides (`Layer 4: CliFlag`).
@@ -371,6 +378,8 @@ impl PvaultResourceConfig {
                 mcp_result_cache_max_entries: SourcedValue::hardware_default(
                     ItemCountCeiling::new_const(256),
                 ),
+                default_vault: SourcedValue::hardware_default(None),
+                vault_groups: SourcedValue::hardware_default(vec![VaultGroupSpec::default_all()]),
             },
         }
     }
@@ -672,6 +681,28 @@ impl PvaultResourceConfig {
                     .mcp_result_cache_max_entries
                     .apply_override(parse_items(raw_val)?, source);
             }
+            "default_vault" | "server.default_vault" => {
+                let parsed = VaultIdentifier::new(raw_val).map_err(|e| {
+                    ResourceConfigError::InvalidValue {
+                        origin: origin.to_owned(),
+                        key: key.to_owned(),
+                        reason: e.reason.to_owned(),
+                    }
+                })?;
+                self.server
+                    .default_vault
+                    .apply_override(Some(parsed), source);
+            }
+            "vault_groups" | "server.vault_groups" => {
+                let parsed = VaultGroupSpec::parse_list(raw_val).map_err(|e| {
+                    ResourceConfigError::InvalidValue {
+                        origin: origin.to_owned(),
+                        key: key.to_owned(),
+                        reason: e.reason.to_owned(),
+                    }
+                })?;
+                self.server.vault_groups.apply_override(parsed, source);
+            }
             _ => {
                 return Err(ResourceConfigError::UnknownKey {
                     origin: origin.to_owned(),
@@ -891,6 +922,8 @@ const ENV_KEY_MAPPINGS: &[(&str, &str)] = &[
         "PVAULT_MCP_RESULT_CACHE_MAX_ENTRIES",
         "server.mcp_result_cache_max_entries",
     ),
+    ("PVAULT_DEFAULT_VAULT", "server.default_vault"),
+    ("PVAULT_VAULT_GROUPS", "server.vault_groups"),
 ];
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -1093,5 +1126,43 @@ mod tests {
             cfg.ingest.writer_encode_batch_bytes.source,
             ConfigSource::CliFlag
         );
+    }
+
+    #[test]
+    fn default_vault_and_vault_groups_parsing() {
+        let mut cfg = PvaultResourceConfig::default();
+        assert_eq!(cfg.server.default_vault.as_ref(), &None);
+        assert_eq!(
+            cfg.server.default_vault.source,
+            ConfigSource::HardwareDefault
+        );
+        assert_eq!(
+            cfg.server.vault_groups.as_ref(),
+            &vec![VaultGroupSpec::default_all()]
+        );
+
+        let toml_doc = r#"
+            [server]
+            default_vault = "colabfold"
+            vault_groups = "all=*;colabfold=uniref30_2302.pvault,colabfold_envdb_202108.pvault;curated=pfam_a_seed.pvault"
+        "#;
+        cfg.apply_toml_str(toml_doc, Path::new("pvault.toml"))
+            .unwrap();
+        assert_eq!(
+            cfg.server
+                .default_vault
+                .as_ref()
+                .as_ref()
+                .map(VaultIdentifier::as_str),
+            Some("colabfold")
+        );
+        assert_eq!(cfg.server.default_vault.source, ConfigSource::ConfigFile);
+        assert_eq!(cfg.server.vault_groups.as_ref().len(), 3);
+        assert_eq!(cfg.server.vault_groups.as_ref()[0].name.as_str(), "all");
+        assert_eq!(
+            cfg.server.vault_groups.as_ref()[1].name.as_str(),
+            "colabfold"
+        );
+        assert_eq!(cfg.server.vault_groups.as_ref()[2].name.as_str(), "curated");
     }
 }

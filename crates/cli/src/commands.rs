@@ -15,7 +15,10 @@ use pvault_query::reader::{
     MsaExportQuery, MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit,
     TreeNodeId, VaultConservationExt, VaultEpistasisExt, VaultExportExt,
 };
-use pvault_query::service::{ConformationFilter, LengthWindow, MetadataFilterSpec, VaultService};
+use pvault_query::service::{
+    ConformationFilter, FederatedDedupMode, LengthWindow, MetadataFilterSpec, VaultService,
+    federated_lookup, federated_resolve_domain_architecture,
+};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     LocalP3dMmapStorage, P3D_FLAG_HAS_PACKED_RESIDUES, P3dIngestErrorPolicy, P3dIngestOptions,
@@ -101,6 +104,26 @@ pub(crate) fn open_vault_service(
         service = service.with_structure_vault(p3d);
     }
     Ok(service)
+}
+
+pub(crate) fn open_vault_services(
+    vault_paths: &[std::path::PathBuf],
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<Vec<(String, VaultService<LocalMmapStorage>)>> {
+    if vault_paths.is_empty() {
+        anyhow::bail!("At least one --vault path is required");
+    }
+    let mut services = Vec::with_capacity(vault_paths.len());
+    for p in vault_paths {
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vault.pvault")
+            .to_owned();
+        let svc = open_vault_service(p, explicit_p3d)?;
+        services.push((name, svc));
+    }
+    Ok(services)
 }
 
 pub(crate) fn build_provenance_from_cli(
@@ -550,11 +573,23 @@ pub(crate) fn cmd_lookup(
     args: &LookupArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let services = open_vault_services(&args.vault, explicit_p3d)?;
     let mut out = std::io::stdout().lock();
 
     if let Some(ref dom_stem) = args.target.domains {
-        let arch = service.resolve_domain_architecture(dom_stem)?;
+        let arch = if services.len() == 1 {
+            services[0].1.resolve_domain_architecture(dom_stem)?
+        } else {
+            let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.clone()))
+                .collect();
+            federated_resolve_domain_architecture(
+                &refs,
+                dom_stem,
+                FederatedDedupMode::DeduplicateByAccessionAndLength,
+            )?
+        };
         match args.format {
             CliLookupFormat::Json => {
                 writeln!(out, "{}", serde_json::to_string_pretty(&arch)?)?;
@@ -569,9 +604,13 @@ pub(crate) fn cmd_lookup(
                         .map_or_else(|| "-".to_string(), |t| t.get().to_string())
                 )?;
                 for b in &arch.bricks {
+                    let vault_suffix = b
+                        .vault
+                        .as_deref()
+                        .map_or_else(String::new, |v| format!("\tvault={v}"));
                     writeln!(
                         out,
-                        "{}\t{}-{}\t{}\t{}\tcluster_id={}\tseq_id={}",
+                        "{}\t{}-{}\t{}\t{}\tcluster_id={}\tseq_id={}{vault_suffix}",
                         b.accession,
                         b.residue_span.map_or(1, |s| s.start.0 + 1),
                         b.residue_span
@@ -601,6 +640,9 @@ pub(crate) fn cmd_lookup(
             limit: args.limit,
         }
     } else if let Some(raw_id) = args.target.seq_id {
+        if services.len() > 1 {
+            anyhow::bail!("--seq-id lookup requires a single concrete --vault path");
+        }
         let seq_id = SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
         LookupQuery::BySeqId(seq_id)
     } else if let Some(ref exact_seq) = args.target.seq_exact {
@@ -615,7 +657,19 @@ pub(crate) fn cmd_lookup(
         );
     };
 
-    let records = service.lookup(query)?;
+    let records = if services.len() == 1 {
+        services[0].1.lookup(query)?
+    } else {
+        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.clone()))
+            .collect();
+        federated_lookup(
+            &refs,
+            query,
+            FederatedDedupMode::DeduplicateByAccessionAndLength,
+        )?
+    };
 
     match args.format {
         CliLookupFormat::Fasta => {

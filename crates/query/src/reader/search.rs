@@ -8,9 +8,11 @@ pub use crate::reader::lookup::{
 use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_with_lut_into};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
 use pvault_core::search::{
-    AlignerScratch, CompositionBiasMode, EValueThreshold, MotifSpan, PrefilterScore,
-    PrositePattern, QueryKmerScorer, ScoringMode, align_query_to_scratch_target_with_options,
-    compute_karlin_altschul_stats, homolog_centroid_len_bounds,
+    AlignerScratch, CompositionBiasMode, EValueThreshold, HomologSearchPassMode, MotifSpan,
+    PrefilterScore, PrositePattern, QueryKmerScorer, QueryPssmProfile, ScoringMode,
+    align_pssm_to_scratch_target_with_options, align_query_to_centroid_with_options,
+    align_query_to_scratch_target_with_options, compute_karlin_altschul_stats,
+    homolog_centroid_len_bounds,
 };
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, LengthBucket, MemberPos, PercentageRange, RawClusterMeta,
@@ -54,6 +56,7 @@ pub struct HomologSearchParams<'a> {
     pub max_e_value: Option<EValueThreshold>,
     pub comp_bias: CompositionBiasMode,
     pub scoring_mode: ScoringMode,
+    pub pass_mode: HomologSearchPassMode,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
 }
 
@@ -65,6 +68,7 @@ impl Default for HomologSearchParams<'_> {
             max_e_value: None,
             comp_bias: CompositionBiasMode::Disabled,
             scoring_mode: ScoringMode::StandardBlosum62,
+            pass_mode: HomologSearchPassMode::SinglePassFast,
             candidate_seqs: None,
         }
     }
@@ -354,6 +358,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 max_e_value: None,
                 comp_bias: CompositionBiasMode::Disabled,
                 scoring_mode: ScoringMode::StandardBlosum62,
+                pass_mode: HomologSearchPassMode::SinglePassFast,
                 candidate_seqs,
             },
         )
@@ -529,7 +534,207 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                     .collect()
             };
 
-        hits.sort_unstable_by_key(|b| std::cmp::Reverse(b.alignment_score));
+        hits.sort_unstable_by(|a, b| {
+            b.alignment_score
+                .cmp(&a.alignment_score)
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+        });
+
+        let should_run_pass2 = match params.pass_mode {
+            HomologSearchPassMode::SinglePassFast => false,
+            HomologSearchPassMode::TwoPassAdaptive => hits.len() < 8,
+            HomologSearchPassMode::TwoPassForced => true,
+        };
+
+        if should_run_pass2 && !hits.is_empty() && query.len() >= 5 {
+            const MAX_PASS1_PROFILE_SEEDS: usize = 16;
+            const MAX_PASS2_SYNCMER_SEEDS: usize = 4;
+
+            let mut profile_scratch = AlignerScratch::new();
+            let mut seed_centroids: Vec<(Vec<Residue>, pvault_core::types::SequenceDelta, u8)> =
+                Vec::with_capacity(hits.len().min(MAX_PASS1_PROFILE_SEEDS));
+
+            for hit in hits.iter().take(MAX_PASS1_PROFILE_SEEDS) {
+                let c_idx = hit.cluster_id.get() as usize;
+                let Some(meta) = clusters.get(c_idx) else {
+                    continue;
+                };
+                let len = meta.centroid_len as usize;
+                let off = meta.centroid_data_offset as usize;
+                let aa_bytes = packed_5bit_byte_len(len);
+                let Some(slice) = arena.get(off..off + aa_bytes) else {
+                    continue;
+                };
+                let mut centroid_aa = Vec::with_capacity(len);
+                if !unpack_residues_5bit_into(slice, len, &mut centroid_aa) {
+                    continue;
+                }
+                if let Some(aln) = align_query_to_centroid_with_options(
+                    query,
+                    &centroid_aa,
+                    0,
+                    params.comp_bias,
+                    params.scoring_mode,
+                    None,
+                    &mut profile_scratch,
+                ) {
+                    seed_centroids.push((centroid_aa, aln.query_to_centroid, hit.pct_id_aligned));
+                }
+            }
+
+            if !seed_centroids.is_empty() {
+                let seed_refs: Vec<(&[Residue], &pvault_core::types::SequenceDelta, u8)> =
+                    seed_centroids
+                        .iter()
+                        .map(|(res, delta, pct)| (res.as_slice(), delta, *pct))
+                        .collect();
+                let pssm = QueryPssmProfile::from_pass1_centroids(query, &seed_refs);
+
+                let mut seen_clusters = RoaringBitmap::new();
+                for hit in &hits {
+                    seen_clusters.insert(hit.cluster_id.get());
+                }
+
+                let mut pass2_shortlist: Vec<usize> = Vec::new();
+                if clusters.len() <= SHORTLIST_CAP {
+                    for (c_idx, meta) in clusters.iter().enumerate() {
+                        if seen_clusters.contains(c_idx as u32) {
+                            continue;
+                        }
+                        if let Some(filter_bm) = candidate_seqs
+                            && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+                        {
+                            continue;
+                        }
+                        pass2_shortlist.push(c_idx);
+                    }
+                } else if let Some(syncmer_view) = view.syncmer_index() {
+                    let mut union_bm = RoaringBitmap::new();
+                    for (seed_res, _, _) in seed_centroids.iter().take(MAX_PASS2_SYNCMER_SEEDS) {
+                        if let Some(cands) = query_syncmer_shortlist(
+                            syncmer_view,
+                            seed_res,
+                            clusters,
+                            candidate_seqs,
+                        ) {
+                            for c_idx in cands {
+                                if !seen_clusters.contains(c_idx as u32) {
+                                    union_bm.insert(c_idx as u32);
+                                }
+                            }
+                        }
+                    }
+                    pass2_shortlist.extend(
+                        union_bm
+                            .into_iter()
+                            .take(SHORTLIST_CAP)
+                            .map(|id| id as usize),
+                    );
+                }
+
+                if !pass2_shortlist.is_empty() {
+                    let pass2_min_pct_id = min_pct_id.saturating_sub(5);
+                    let pass2_hits: Vec<TransitiveClusterHit> = pass2_shortlist
+                        .into_par_iter()
+                        .map_init(AlignerScratch::new, |scratch, c_idx| {
+                            let meta = clusters.get(c_idx)?;
+                            let len = meta.centroid_len as usize;
+                            if len < usize::from(min_centroid_len)
+                                || len > usize::from(max_centroid_len)
+                            {
+                                return None;
+                            }
+                            let off = meta.centroid_data_offset as usize;
+                            let aa_bytes = packed_5bit_byte_len(len);
+                            let slice = arena.get(off..off + aa_bytes)?;
+                            if !unpack_residues_5bit_into(slice, len, &mut scratch.target_aa) {
+                                return None;
+                            }
+                            let ent_bins = if matches!(
+                                params.scoring_mode,
+                                ScoringMode::EntropyWeightedCore
+                            ) {
+                                let cid = ClusterId::new(c_idx as u32)?;
+                                view.centroid_entropy_slice(cid)
+                                    .map(|es| unpack_entropy_2bit(es, len))
+                            } else {
+                                None
+                            };
+                            let aln = align_pssm_to_scratch_target_with_options(
+                                query,
+                                &pssm,
+                                pass2_min_pct_id,
+                                params.comp_bias,
+                                params.scoring_mode,
+                                ent_bins.as_deref(),
+                                scratch,
+                            )?;
+                            if min_pct_id > 0 && aln.score <= 0 {
+                                return None;
+                            }
+                            if aln.cov_query < params.min_cov && aln.cov_target < params.min_cov {
+                                return None;
+                            }
+                            let ka = compute_karlin_altschul_stats(
+                                aln.score,
+                                query_len_u16,
+                                meta.centroid_len,
+                                db_total_residues,
+                            );
+                            if let Some(max_ev) = params.max_e_value
+                                && ka.e_value > max_ev.get()
+                            {
+                                return None;
+                            }
+                            let (query_start, query_end, centroid_start, centroid_end) =
+                                aln.alignment_span_1based();
+                            let cigar = aln.to_cigar_string();
+                            let pct_id_to_query = if query.len() > len.saturating_mul(2) {
+                                u8::try_from(
+                                    ((usize::from(aln.pct_id_aligned)
+                                        * usize::from(aln.cov_query))
+                                        / 100)
+                                        .min(100),
+                                )
+                                .unwrap_or(aln.pct_id)
+                            } else {
+                                aln.pct_id
+                            };
+                            Some(TransitiveClusterHit {
+                                cluster_id: ClusterId::new(c_idx as u32)?,
+                                centroid_seq_id: SeqId::new(meta.first_seq_id)?,
+                                alignment_score: aln.score,
+                                bit_score: ka.bit_score,
+                                e_value: ka.e_value,
+                                pct_id_to_query,
+                                pct_id_aligned: aln.pct_id_aligned,
+                                core_pct_id: aln.core_pct_id,
+                                cov_query: aln.cov_query,
+                                cov_target: aln.cov_target,
+                                query_start,
+                                query_end,
+                                centroid_start,
+                                centroid_end,
+                                centroid_len: meta.centroid_len,
+                                member_count: meta.member_count,
+                                cigar,
+                            })
+                        })
+                        .flatten()
+                        .collect();
+
+                    if !pass2_hits.is_empty() {
+                        hits.extend(pass2_hits);
+                        hits.sort_unstable_by(|a, b| {
+                            b.alignment_score
+                                .cmp(&a.alignment_score)
+                                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+                        });
+                    }
+                }
+            }
+        }
+
         hits
     }
 

@@ -16,13 +16,15 @@ mod multimer;
 
 use crate::backend::VaultStorage;
 use crate::reader::export::{VaultExportExt, subsample_exported_a3m_rows};
-use crate::reader::search::VaultSearchExt;
+use crate::reader::search::{HomologSearchParams, VaultSearchExt};
 use crate::reader::{
     ClusterFacetFilter, ExportedA3mRow, MsaHeaderFormat, MsaSubsamplingMode, TransitiveClusterHit,
     VaultReader,
 };
 use bytes::Bytes;
-use pvault_core::search::align_query_to_centroid;
+use pvault_core::search::{
+    CompositionBiasMode, HomologSearchPassMode, ScoringMode, align_query_to_centroid,
+};
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, Residue, SeqId, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -91,6 +93,42 @@ impl ColabFoldSearchMode {
     }
 }
 
+/// Closed sum type governing whether environmental metagenomic databases (`bfd.mgnify30.metaeuk30.smag30.a3m`)
+/// are synthesized in parallel alongside `uniref.a3m` (`size_of::<Option<ColabFoldEnvMode>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabFoldEnvMode {
+    /// Synthesizes primary `uniref.a3m` (and optional `pair.a3m`) only.
+    #[default]
+    PrimaryOnly = 1,
+    /// Synthesizes environmental metagenomic `bfd.mgnify30.metaeuk30.smag30.a3m` in parallel with `uniref.a3m`.
+    IncludeEnvDb = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ColabFoldEnvMode>>() == 1);
+
+impl ColabFoldEnvMode {
+    /// Resolves whether environmental MSA synthesis should run for a wire `mode` string when `has_env_vault` is true.
+    #[must_use]
+    pub fn from_wire_mode(raw: &str, has_env_vault: bool) -> Self {
+        if !has_env_vault {
+            return Self::PrimaryOnly;
+        }
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty()
+            || lower.contains("env")
+            || lower.contains("all")
+            || lower == "unpaired"
+            || lower == "unpaired+paired"
+        {
+            Self::IncludeEnvDb
+        } else {
+            Self::PrimaryOnly
+        }
+    }
+}
+
 /// Closed sum type governing intra-species paralog resolution during multimer pairing.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,6 +186,7 @@ pub struct MultiClusterMsaQuery<'a> {
     pub filter: ClusterFacetFilter<'a>,
     pub header_format: MsaHeaderFormat,
     pub subsampling: MsaSubsamplingMode,
+    pub pass_mode: HomologSearchPassMode,
 }
 
 impl<'a> MultiClusterMsaQuery<'a> {
@@ -164,6 +203,7 @@ impl<'a> MultiClusterMsaQuery<'a> {
             filter: ClusterFacetFilter::default(),
             header_format: MsaHeaderFormat::Accession,
             subsampling: MsaSubsamplingMode::default(),
+            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
         }
     }
 }
@@ -429,6 +469,10 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
     /// Synthesizes a multi-cluster transitive MSA projected onto `query.query_residues` (`[0..|Q|)`),
     /// deduplicating `SeqId`s via a `RoaringBitmap` and applying `ClusterFacetFilter` and row caps
     /// *before* fetching Section 5 extents or decoding rANS streams.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Sequential multi-cluster MSA synthesis pipeline with adaptive two-pass PSSM expansion"
+    )]
     fn synthesize_query_msa(
         &self,
         query: &MultiClusterMsaQuery<'_>,
@@ -452,9 +496,46 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             query.query_header.to_owned()
         };
 
-        let mut matched_clusters =
-            self.search_homologous_clusters(q_res, query.min_centroid_pct_id.get(), None);
-        matched_clusters.truncate(usize::from(query.max_clusters.get()));
+        let max_clusters_usize = usize::from(query.max_clusters.get());
+        let mut matched_clusters = self.search_homologous_clusters_with_params(
+            q_res,
+            &HomologSearchParams {
+                min_pct_id: query.min_centroid_pct_id.get(),
+                min_cov: 0,
+                max_e_value: None,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                pass_mode: match query.pass_mode {
+                    HomologSearchPassMode::TwoPassForced => HomologSearchPassMode::TwoPassForced,
+                    _ => HomologSearchPassMode::SinglePassFast,
+                },
+                candidate_seqs: None,
+            },
+        );
+        if query.pass_mode == HomologSearchPassMode::TwoPassAdaptive && !matched_clusters.is_empty()
+        {
+            let pass1_candidate_seqs: u32 = matched_clusters
+                .iter()
+                .take(max_clusters_usize)
+                .fold(0u32, |acc, h| acc.saturating_add(h.member_count));
+            if matched_clusters.len() < max_clusters_usize
+                || pass1_candidate_seqs < query.max_total_seqs.get()
+            {
+                matched_clusters = self.search_homologous_clusters_with_params(
+                    q_res,
+                    &HomologSearchParams {
+                        min_pct_id: query.min_centroid_pct_id.get(),
+                        min_cov: 0,
+                        max_e_value: None,
+                        comp_bias: CompositionBiasMode::Disabled,
+                        scoring_mode: ScoringMode::StandardBlosum62,
+                        pass_mode: HomologSearchPassMode::TwoPassForced,
+                        candidate_seqs: None,
+                    },
+                );
+            }
+        }
+        matched_clusters.truncate(max_clusters_usize);
 
         if matched_clusters.is_empty() {
             return Ok(SynthesizedMsaBundle {

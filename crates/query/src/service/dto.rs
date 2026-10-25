@@ -272,9 +272,37 @@ impl Geometry3dQuery {
     }
 }
 
+/// Closed 2-variant deduplication mode for federated multi-vault queries (`Option<FederatedDedupMode>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FederatedDedupMode {
+    /// Retains every matched hit across all queried vaults (`dedup=false`).
+    RetainAll = 1,
+    /// Deduplicates hits across vaults by biological identity (`(accession, seq_len)` or `(family_name, residue_span)`).
+    #[default]
+    DeduplicateByAccessionAndLength = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FederatedDedupMode>>() == 1);
+
+impl FederatedDedupMode {
+    #[inline]
+    #[must_use]
+    pub const fn from_bool(dedup: bool) -> Self {
+        if dedup {
+            Self::DeduplicateByAccessionAndLength
+        } else {
+            Self::RetainAll
+        }
+    }
+}
+
 /// Serializable DTO for a looked-up sequence record (`GET /api/v1/lookup`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequenceLookupRecordDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
     pub seq_id: u32,
     pub cluster_id: u32,
     pub is_centroid: bool,
@@ -303,6 +331,8 @@ pub struct MotifSpanDto {
 /// Sample hit summary inside a PROSITE motif search response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrositeSampleHitDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
     pub seq_id: u32,
     pub cluster_id: Option<u32>,
     pub accession: String,
@@ -327,6 +357,8 @@ pub struct PrositeSearchDto {
 /// Serializable DTO for a homologous cluster hit (`GET|POST /api/v1/search`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HomologClusterHitDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
     pub cluster_id: u32,
     pub family_name: Option<String>,
     pub centroid_seq_id: u32,

@@ -435,9 +435,9 @@ impl InspectArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct LookupArgs {
-    /// Path to the `.pvault` file
-    #[arg(short, long)]
-    pub(crate) vault: PathBuf,
+    /// Path(s) to `.pvault` file(s) (accepts comma-separated paths or repeated `--vault`)
+    #[arg(short, long, value_delimiter = ',', required = true)]
+    pub(crate) vault: Vec<PathBuf>,
     #[command(flatten)]
     pub(crate) target: CliLookupTarget,
     /// Maximum number of sequences returned for `--prefix` / `--stem` scans
@@ -566,9 +566,9 @@ pub(crate) struct MsaArgs {
     reason = "Clap CLI argument struct maps ergonomic boolean flags (--no-comp-bias, --entropy-weighted, --deep-members, --json) into domain enums before calling VaultService"
 )]
 pub(crate) struct SearchArgs {
-    /// Path to the `.pvault` file
-    #[arg(short, long)]
-    pub(crate) vault: PathBuf,
+    /// Path(s) to `.pvault` or `.p3d` file(s) (accepts comma-separated paths or repeated `--vault`)
+    #[arg(short, long, value_delimiter = ',', required = true)]
+    pub(crate) vault: Vec<PathBuf>,
     #[command(flatten)]
     pub(crate) target: CliSearchTarget,
     /// Minimum % identity to query for `--seq` homolog alignment (`0..=100`)
@@ -586,6 +586,9 @@ pub(crate) struct SearchArgs {
     /// Use entropy-weighted structural core scoring from 2-bit `EntropyBin` profiles
     #[arg(long)]
     pub(crate) entropy_weighted: bool,
+    /// Enable two-pass profile-guided (PSSM) remote homolog expansion
+    #[arg(long)]
+    pub(crate) two_pass: bool,
     /// Deep member-verified PROSITE motif scan across cluster members
     #[arg(long)]
     pub(crate) deep_members: bool,
@@ -632,9 +635,12 @@ pub(crate) struct Measure3dArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct ColabfoldArgs {
-    /// Path to the `.pvault` file
-    #[arg(short, long)]
-    pub(crate) vault: PathBuf,
+    /// Path(s) to `.pvault` file(s) (accepts comma-separated paths or primary + `--env-vault`)
+    #[arg(short, long, value_delimiter = ',', required = true)]
+    pub(crate) vault: Vec<PathBuf>,
+    /// Optional auxiliary environmental `.pvault` database (e.g. `colabfold_envdb_202108.pvault`)
+    #[arg(long)]
+    pub(crate) env_vault: Option<PathBuf>,
     /// Input FASTA file path or inline FASTA string (`>chainA\nACDEF...`)
     #[arg(short, long)]
     pub(crate) fasta: String,
@@ -653,6 +659,9 @@ pub(crate) struct ColabfoldArgs {
     /// Optional MSA subsampling mode (`top`, `hhfilter:90:128`, `afcluster:4:0`)
     #[arg(long)]
     pub(crate) subsample: Option<String>,
+    /// Force unconditional two-pass profile-guided (PSSM) homolog expansion
+    #[arg(long)]
+    pub(crate) two_pass: bool,
 }
 
 #[derive(Args, Debug)]

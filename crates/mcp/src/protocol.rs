@@ -188,6 +188,8 @@ pub struct SearchMotifOrHomologsParams {
     pub scoring_mode: Option<String>,
     #[serde(default)]
     pub prosite_scan_mode: Option<String>,
+    #[serde(default)]
+    pub two_pass: Option<bool>,
 }
 
 const fn default_min_pct_id() -> u8 {
@@ -437,7 +439,8 @@ pub fn list_tools_payload() -> Value {
                         "max_e_value": {},
                         "comp_bias": { "type": "string", "enum": ["local_sliding_window", "none"] },
                         "scoring_mode": { "type": "string", "enum": ["blosum62", "entropy_weighted"] },
-                        "prosite_scan_mode": { "type": "string", "enum": ["centroid_fast", "deep"] }
+                        "prosite_scan_mode": { "type": "string", "enum": ["centroid_fast", "deep"] },
+                        "two_pass": { "type": "boolean" }
                     }
                 }
             },

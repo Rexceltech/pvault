@@ -159,6 +159,8 @@ impl ColumnConstraint {
 /// Single domain brick within a stitched multi-domain protein architecture.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DomainBrick {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
     pub seq_id: SeqId,
     pub cluster_id: ClusterId,
     pub family_id: FamilyId,
@@ -532,6 +534,7 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
                 })
             });
             bricks.push(DomainBrick {
+                vault: None,
                 seq_id,
                 cluster_id,
                 family_id,

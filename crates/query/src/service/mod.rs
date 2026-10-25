@@ -11,14 +11,18 @@ pub mod structure3d;
 pub use crate::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 pub use crate::reader::PrositeScanMode;
 pub use colabfold::ColabFoldArchiveBundle;
+pub use discovery::{
+    federated_lookup, federated_resolve_domain_architecture, federated_search_3di_by_query_str,
+    federated_search_homologs, federated_search_prosite,
+};
 pub use dto::{
     ClusterInspectionDto, ConformationComparisonDto, ConformationFilter, ConservedColumnDto,
-    DEFAULT_HINGE_AMPLITUDE_RAD, Geometry3dQuery, Geometry3dReportDto, HomologClusterHitDto,
-    HomologSearchDto, InspectSelector, LengthWindow, MAX_CONTACT_PAIRS, Measure3dTarget,
-    MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, MotifSpanDto,
-    PrositeSampleHitDto, PrositeSearchDto, ResidueContactMeasurementDto, ResidueContactQuery,
-    SearchResultWithBitmap, SequenceLookupRecordDto, StoredEnsemble3D, TaxonCountDto,
-    VaultOverviewDto, VaultSectionDto,
+    DEFAULT_HINGE_AMPLITUDE_RAD, FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto,
+    HomologClusterHitDto, HomologSearchDto, InspectSelector, LengthWindow, MAX_CONTACT_PAIRS,
+    Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
+    MotifSpanDto, PrositeSampleHitDto, PrositeSearchDto, ResidueContactMeasurementDto,
+    ResidueContactQuery, SearchResultWithBitmap, SequenceLookupRecordDto, StoredEnsemble3D,
+    TaxonCountDto, VaultOverviewDto, VaultSectionDto,
 };
 
 use crate::backend::VaultStorage;
@@ -39,6 +43,8 @@ use std::sync::{Arc, OnceLock};
 pub struct VaultService<S: VaultStorage> {
     reader: Arc<VaultReader<S>>,
     structure_vault: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
+    /// Optional auxiliary environmental `.pvault` readers (`colabfold_envdb_202108.pvault`) for parallel `ColabFold` synthesis.
+    env_vaults: Vec<Arc<VaultReader<S>>>,
     /// Lazily populated `(p3d_acc_matches, p3d_chain_lengths)` bitmaps for `.p3d <-> .pvault` joins.
     p3d_join_cache: Arc<OnceLock<(RoaringBitmap, RoaringBitmap)>>,
 }
@@ -48,6 +54,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
         Self {
             reader: Arc::clone(&self.reader),
             structure_vault: self.structure_vault.as_ref().map(Arc::clone),
+            env_vaults: self.env_vaults.clone(),
             p3d_join_cache: Arc::clone(&self.p3d_join_cache),
         }
     }
@@ -60,6 +67,7 @@ impl<S: VaultStorage> VaultService<S> {
         Self {
             reader,
             structure_vault: None,
+            env_vaults: Vec::new(),
             p3d_join_cache: Arc::new(OnceLock::new()),
         }
     }
@@ -79,6 +87,40 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Self {
         self.structure_vault = Some(structure_vault);
         self
+    }
+
+    /// Attaches an auxiliary environmental `.pvault` reader for parallel `ColabFold` synthesis (`bfd.mgnify30.metaeuk30.smag30.a3m`).
+    #[must_use]
+    pub fn with_env_vault(mut self, env_reader: Arc<VaultReader<S>>) -> Self {
+        if !self
+            .env_vaults
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &env_reader))
+        {
+            self.env_vaults.push(env_reader);
+        }
+        self
+    }
+
+    /// Attaches zero or more auxiliary environmental `.pvault` readers for parallel `ColabFold` synthesis.
+    #[must_use]
+    pub fn with_env_vaults(mut self, env_readers: Vec<Arc<VaultReader<S>>>) -> Self {
+        for r in env_readers {
+            if !self
+                .env_vaults
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &r))
+            {
+                self.env_vaults.push(r);
+            }
+        }
+        self
+    }
+
+    /// Returns the attached auxiliary environmental `.pvault` readers.
+    #[must_use]
+    pub fn env_vaults(&self) -> &[Arc<VaultReader<S>>] {
+        &self.env_vaults
     }
 
     /// Attaches a shared `(p3d_acc_matches, p3d_chain_lengths)` join bitmap cache (`OnceLock`) across requests.

@@ -434,12 +434,12 @@ impl fmt::Display for ConfigSource {
 
 /// Pairs a strongly-typed configuration value `T` with its resolution provenance [`ConfigSource`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourcedValue<T: Copy> {
+pub struct SourcedValue<T> {
     pub value: T,
     pub source: ConfigSource,
 }
 
-impl<T: Copy> SourcedValue<T> {
+impl<T> SourcedValue<T> {
     /// Constructs a new `SourcedValue` at `HardwareDefault` provenance.
     #[inline]
     #[must_use]
@@ -457,11 +457,11 @@ impl<T: Copy> SourcedValue<T> {
         Self { value, source }
     }
 
-    /// Returns the active value.
+    /// Returns a reference to the active value.
     #[inline]
     #[must_use]
-    pub const fn get(self) -> T {
-        self.value
+    pub const fn as_ref(&self) -> &T {
+        &self.value
     }
 
     /// Applies an override if `new_source >= self.source`.
@@ -471,6 +471,210 @@ impl<T: Copy> SourcedValue<T> {
             self.value = new_value;
             self.source = new_source;
         }
+    }
+}
+
+impl<T: Copy> SourcedValue<T> {
+    /// Returns the active value by copy.
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> T {
+        self.value
+    }
+}
+
+/// Hard architectural ceiling on the number of `.pvault` datasets in a federated group (`1..=16`).
+pub const MAX_FEDERATED_VAULTS: usize = 16;
+
+/// Validated non-empty `.pvault` dataset filename or group identifier (`1..=128` ASCII bytes, no path separators).
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VaultIdentifier(String);
+
+impl VaultIdentifier {
+    /// Validates and constructs a [`VaultIdentifier`] from a raw string slice.
+    ///
+    /// # Errors
+    /// Returns [`ResourceParseError`] if `raw` is empty, exceeds 128 bytes, contains non-ASCII or
+    /// control characters, path separators (`/`, `\`), or `..`.
+    pub fn new(raw: &str) -> Result<Self, ResourceParseError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault identifier must not be empty",
+            });
+        }
+        if trimmed.len() > 128 {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault identifier exceeds 128 bytes",
+            });
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault identifier must not contain path separators or '..'",
+            });
+        }
+        if !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b';' | b'=' | b'+' | b'"' | b'\''))
+        {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault identifier must contain only printable ASCII characters without delimiters (',', ';', '=', '+')",
+            });
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Returns the identifier as a `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for VaultIdentifier {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VaultIdentifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for VaultIdentifier {
+    type Err = ResourceParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+/// Target specification for a configured vault group (`*` / `all` wildcard vs explicit `.pvault` member list).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VaultGroupTarget {
+    /// Expands dynamically at server startup to all loaded `.pvault` datasets (`1..=16`).
+    AllLoaded,
+    /// Expands to an ordered, deduplicated list of explicit `.pvault` member filenames (`1..=16`).
+    ExplicitMembers(Vec<VaultIdentifier>),
+}
+
+/// Named vault grouping parsed from `[server] vault_groups` or `PVAULT_VAULT_GROUPS`
+/// (e.g. `"colabfold=uniref30_2302.pvault+colabfold_envdb_202108.pvault,all=*"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultGroupSpec {
+    pub name: VaultIdentifier,
+    pub target: VaultGroupTarget,
+}
+
+impl VaultGroupSpec {
+    /// Returns the built-in `"all=*"` group specification (`VaultGroupTarget::AllLoaded`).
+    #[must_use]
+    pub fn default_all() -> Self {
+        Self {
+            name: VaultIdentifier("all".to_owned()),
+            target: VaultGroupTarget::AllLoaded,
+        }
+    }
+
+    /// Parses a single `<group_name>=<member1>+<member2>` or `<group_name>=*` specification.
+    ///
+    /// # Errors
+    /// Returns [`ResourceParseError`] if syntax is malformed or member count exceeds [`MAX_FEDERATED_VAULTS`].
+    pub fn parse_one(raw: &str) -> Result<Self, ResourceParseError> {
+        let trimmed = raw.trim();
+        let Some((raw_name, raw_rhs)) = trimmed.split_once('=') else {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault group specification must have format `<group_name>=<member1>+<member2>` or `<group_name>=*`",
+            });
+        };
+        let name = VaultIdentifier::new(raw_name)?;
+        let rhs = raw_rhs.trim();
+        if rhs.is_empty() {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault group target after '=' must not be empty",
+            });
+        }
+        if rhs == "*" || rhs.eq_ignore_ascii_case("all") {
+            return Ok(Self {
+                name,
+                target: VaultGroupTarget::AllLoaded,
+            });
+        }
+        let mut members = Vec::new();
+        for token in rhs.split(['+', ',']) {
+            let member = VaultIdentifier::new(token)?;
+            if !members.contains(&member) {
+                members.push(member);
+            }
+        }
+        if members.is_empty() {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault group must specify at least one member `.pvault`",
+            });
+        }
+        if members.len() > MAX_FEDERATED_VAULTS {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault group exceeds maximum of 16 member vaults",
+            });
+        }
+        Ok(Self {
+            name,
+            target: VaultGroupTarget::ExplicitMembers(members),
+        })
+    }
+
+    /// Parses a comma-separated list of vault group specifications:
+    /// `"colabfold=uniref30_2302.pvault+colabfold_envdb_202108.pvault,all=*"`.
+    ///
+    /// # Errors
+    /// Returns [`ResourceParseError`] if the list is empty, exceeds [`MAX_FEDERATED_VAULTS`] groups,
+    /// or any entry is malformed.
+    pub fn parse_list(raw: &str) -> Result<Vec<Self>, ResourceParseError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault_groups specification must not be empty",
+            });
+        }
+        let mut specs: Vec<Self> = Vec::new();
+        let group_delim = if trimmed.contains(';') { ';' } else { ',' };
+        for entry in trimmed.split(group_delim) {
+            let entry_trimmed = entry.trim();
+            if entry_trimmed.is_empty() {
+                return Err(ResourceParseError {
+                    input: raw.to_owned(),
+                    reason: "vault_groups contains an empty comma-separated entry",
+                });
+            }
+            let spec = Self::parse_one(entry_trimmed)?;
+            if let Some(existing) = specs.iter_mut().find(|s| s.name == spec.name) {
+                *existing = spec;
+            } else {
+                specs.push(spec);
+            }
+        }
+        if specs.len() > MAX_FEDERATED_VAULTS {
+            return Err(ResourceParseError {
+                input: raw.to_owned(),
+                reason: "vault_groups exceeds maximum of 16 configured groups",
+            });
+        }
+        Ok(specs)
     }
 }
 

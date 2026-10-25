@@ -1,19 +1,25 @@
 //! Search, 3D Geometry, `ColabFold`, and MCP Server Subcommand Handlers (`crates/cli/src/commands_search.rs`).
 
-use crate::commands::{open_companion_p3d, open_vault_service};
+use crate::commands::{open_companion_p3d, open_vault_service, open_vault_services};
 use crate::{
     CliColabFoldMode, CliOutputFormat, CliSearchMode, ColabfoldArgs, Measure3dArgs, SearchArgs,
     ServeMcpArgs,
 };
-use pvault_core::search::{CompositionBiasMode, EValueThreshold, ScoringMode};
+use pvault_core::search::{
+    CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
+};
 use pvault_core::types::TaxId;
 use pvault_mcp::McpServer;
-use pvault_query::colabfold::{ColabFoldSearchMode, parse_colabfold_fasta};
+use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
 use pvault_query::reader::{HomologSearchParams, MsaSubsamplingMode, PrositeScanMode};
-use pvault_query::service::{Geometry3dQuery, MetadataFilterSpec, VaultService};
+use pvault_query::service::{
+    FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec, VaultService,
+    federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
+};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
 use std::io::Write;
+use std::sync::Arc;
 
 #[expect(
     clippy::too_many_lines,
@@ -25,11 +31,11 @@ pub(crate) fn cmd_search(
 ) -> anyhow::Result<()> {
     let mut out = std::io::stdout().lock();
     let want_json = args.json || matches!(args.format, Some(CliOutputFormat::Json));
-    let is_standalone_p3d = args
-        .vault
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"));
+    let is_standalone_p3d = args.vault.len() == 1
+        && args.vault[0]
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"));
 
     let resolved_mode = args.target.resolve(args.min_id)?;
     if let CliSearchMode::Structural3Di {
@@ -38,7 +44,7 @@ pub(crate) fn cmd_search(
     } = resolved_mode
     {
         let hits = if is_standalone_p3d {
-            let p3d = pvault_storage::p3d::StructureVaultReader::open_path(&args.vault)?;
+            let p3d = pvault_storage::p3d::StructureVaultReader::open_path(&args.vault[0])?;
             let trimmed = query.trim();
             if let Some(sel) = pvault_storage::p3d::P3dChainSelector::parse(trimmed)
                 && p3d.resolve_and_load_chain_by_p3d_selector(sel).is_ok()
@@ -67,8 +73,18 @@ pub(crate) fn cmd_search(
                 )?
             }
         } else {
-            let service = open_vault_service(&args.vault, explicit_p3d)?;
-            service.search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?
+            let services = open_vault_services(&args.vault, explicit_p3d)?;
+            if services.len() == 1 {
+                services[0]
+                    .1
+                    .search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?
+            } else {
+                let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+                    .iter()
+                    .map(|(n, s)| (n.as_str(), s.clone()))
+                    .collect();
+                federated_search_3di_by_query_str(&refs, query, min_pct_id_3di.get(), args.limit)?
+            }
         };
 
         if want_json {
@@ -122,7 +138,7 @@ pub(crate) fn cmd_search(
         return Ok(());
     }
 
-    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let services = open_vault_services(&args.vault, explicit_p3d)?;
 
     let tax_id = args
         .tax_id
@@ -150,9 +166,25 @@ pub(crate) fn cmd_search(
             } else {
                 PrositeScanMode::CentroidFast
             };
-            let dto = service
-                .search_prosite_with_mode(pattern, &filter, args.limit, scan_mode)?
-                .dto;
+            let dto = if services.len() == 1 {
+                services[0]
+                    .1
+                    .search_prosite_with_mode(pattern, &filter, args.limit, scan_mode)?
+                    .dto
+            } else {
+                let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+                    .iter()
+                    .map(|(n, s)| (n.as_str(), s.clone()))
+                    .collect();
+                federated_search_prosite(
+                    &refs,
+                    pattern,
+                    &filter,
+                    args.limit,
+                    scan_mode,
+                    FederatedDedupMode::DeduplicateByAccessionAndLength,
+                )?
+            };
             if want_json {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(&dto)?);
                 return Ok(());
@@ -214,11 +246,32 @@ pub(crate) fn cmd_search(
                 } else {
                     ScoringMode::StandardBlosum62
                 },
+                pass_mode: if args.two_pass {
+                    HomologSearchPassMode::TwoPassForced
+                } else {
+                    HomologSearchPassMode::SinglePassFast
+                },
                 candidate_seqs: None,
             };
-            let dto = service
-                .search_homologs_with_params(query_seq, &search_params, &filter, args.limit)?
-                .dto;
+            let dto = if services.len() == 1 {
+                services[0]
+                    .1
+                    .search_homologs_with_params(query_seq, &search_params, &filter, args.limit)?
+                    .dto
+            } else {
+                let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+                    .iter()
+                    .map(|(n, s)| (n.as_str(), s.clone()))
+                    .collect();
+                federated_search_homologs(
+                    &refs,
+                    query_seq,
+                    &search_params,
+                    &filter,
+                    args.limit,
+                    FederatedDedupMode::DeduplicateByAccessionAndLength,
+                )?
+            };
             if want_json {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(&dto)?);
                 return Ok(());
@@ -381,7 +434,20 @@ pub(crate) fn cmd_colabfold(
     args: &ColabfoldArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    if args.vault.is_empty() {
+        anyhow::bail!("At least one --vault path is required");
+    }
+    let mut service = open_vault_service(&args.vault[0], explicit_p3d)?;
+    for env_path in &args.vault[1..] {
+        let env_storage = LocalMmapStorage::open(env_path)?;
+        let env_reader = Arc::new(VaultReader::open(env_storage)?);
+        service = service.with_env_vault(env_reader);
+    }
+    if let Some(ref env_path) = args.env_vault {
+        let env_storage = LocalMmapStorage::open(env_path)?;
+        let env_reader = Arc::new(VaultReader::open(env_storage)?);
+        service = service.with_env_vault(env_reader);
+    }
 
     let fasta_q = if std::path::Path::new(&args.fasta).exists() {
         std::fs::read_to_string(&args.fasta)?
@@ -395,18 +461,26 @@ pub(crate) fn cmd_colabfold(
         CliColabFoldMode::Paired => "paired",
     };
     let cf_mode = ColabFoldSearchMode::from_wire_mode(wire_mode, chains.len());
+    let env_mode = ColabFoldEnvMode::from_wire_mode(wire_mode, !service.env_vaults().is_empty());
+    let pass_mode = if args.two_pass {
+        HomologSearchPassMode::TwoPassForced
+    } else {
+        HomologSearchPassMode::TwoPassAdaptive
+    };
     let subsampling = args
         .subsample
         .as_deref()
         .map_or(Ok(MsaSubsamplingMode::TopIdentity), |s| {
             MsaSubsamplingMode::parse_spec(s, 128)
         })?;
-    let bundle = service.synthesize_colabfold_with_subsampling(
+    let bundle = service.synthesize_colabfold_with_options(
         &fasta_q,
         cf_mode,
+        env_mode,
         args.max_seqs,
         args.pairing.into(),
         subsampling,
+        pass_mode,
     )?;
 
     if args

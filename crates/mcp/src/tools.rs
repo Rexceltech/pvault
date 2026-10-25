@@ -12,7 +12,9 @@ use crate::protocol::{
     McpLookupMode, Measure3dGeometryParams, SearchMode, SearchMotifOrHomologsParams,
     SlicePhylogeneticSubcladeParams, SynthesizeMultimerMsaParams, VaultOverviewParams,
 };
-use pvault_core::search::{CompositionBiasMode, EValueThreshold, ScoringMode};
+use pvault_core::search::{
+    CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
+};
 use pvault_core::types::{
     CentroidPos, ClusterId, ColumnWindow, ConstructDefect, ExperimentalResolution, FamilyId,
     MemberPos, Percentage, PercentageRange, Residue, RowWindow, SeqId, StructureSource, TaxId,
@@ -28,8 +30,9 @@ use pvault_query::reader::{
     ViewportQuery,
 };
 use pvault_query::service::{
-    ConformationFilter, DEFAULT_HINGE_AMPLITUDE_RAD, Geometry3dQuery, LengthWindow,
-    MetadataFilterSpec, ResidueContactQuery,
+    ConformationFilter, DEFAULT_HINGE_AMPLITUDE_RAD, FederatedDedupMode, Geometry3dQuery,
+    LengthWindow, MetadataFilterSpec, ResidueContactQuery, federated_lookup,
+    federated_resolve_domain_architecture,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -73,7 +76,8 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 1: `pvault_filter_metadata`
     pub(crate) fn tool_filter_metadata(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: FilterMetadataParams = serde_json::from_value(args.clone())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let concrete_vault_opt = Some(concrete_vname.as_str());
         let tax_id = match params.tax_id {
             Some(raw) => Some(TaxId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid tax_id"))?),
             None => None,
@@ -113,7 +117,7 @@ impl<S: VaultStorage> McpServer<S> {
         let base_bm: Option<RoaringBitmap> = if let Some(h_id) = params.intersect_handle {
             Some(
                 self.handles
-                    .get_for_vault(h_id, svc.reader(), params.vault.as_deref())?
+                    .get_for_vault(h_id, svc.reader(), concrete_vault_opt)?
                     .seq_bitmap
                     .clone(),
             )
@@ -138,8 +142,7 @@ impl<S: VaultStorage> McpServer<S> {
         };
 
         let report = svc.filter_metadata_with_summary(&spec)?;
-        let entry =
-            self.store_handle_for_vault(svc.reader(), params.vault.as_deref(), report.bitmap);
+        let entry = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, report.bitmap);
 
         Ok(json!({
             "handle_id": entry.handle_id,
@@ -158,12 +161,13 @@ impl<S: VaultStorage> McpServer<S> {
     )]
     pub(crate) fn tool_search_motif_or_homologs(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: SearchMotifOrHomologsParams = serde_json::from_value(args.clone())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let concrete_vault_opt = Some(concrete_vname.as_str());
 
         let scope_seqs: Option<RoaringBitmap> = if let Some(h_id) = params.scope_handle {
             Some(
                 self.handles
-                    .get_for_vault(h_id, svc.reader(), params.vault.as_deref())?
+                    .get_for_vault(h_id, svc.reader(), concrete_vault_opt)?
                     .seq_bitmap
                     .clone(),
             )
@@ -217,12 +221,18 @@ impl<S: VaultStorage> McpServer<S> {
                     Some("entropy_weighted" | "catalytic_core") => ScoringMode::EntropyWeightedCore,
                     _ => ScoringMode::StandardBlosum62,
                 };
+                let pass_mode = HomologSearchPassMode::from_wire_param(
+                    params.two_pass,
+                    None,
+                    HomologSearchPassMode::SinglePassFast,
+                );
                 let search_params = HomologSearchParams {
                     min_pct_id,
                     min_cov,
                     max_e_value,
                     comp_bias,
                     scoring_mode,
+                    pass_mode,
                     candidate_seqs: None,
                 };
                 let res = svc.search_homologs_with_params(
@@ -287,8 +297,7 @@ impl<S: VaultStorage> McpServer<S> {
             }
         };
 
-        let entry =
-            self.store_handle_for_vault(svc.reader(), params.vault.as_deref(), matched_seqs);
+        let entry = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, matched_seqs);
         Ok(json!({
             "handle_id": entry.handle_id,
             "vault": entry.vault_name,
@@ -440,11 +449,11 @@ impl<S: VaultStorage> McpServer<S> {
     pub(crate) fn tool_materialize_msa(&self, args: &Value) -> anyhow::Result<Value> {
         let start = Instant::now();
         let params: MaterializeMsaParams = serde_json::from_value(args.clone())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
         let reader = svc.reader();
         let cluster_ids = self.resolve_mcp_cluster_ids(
             &svc,
-            params.vault.as_deref(),
+            Some(concrete_vname.as_str()),
             &params.handle_id_or_cluster_id,
         )?;
         let subsampling = parse_subsampling_mode(params.subsampling.as_deref());
@@ -602,10 +611,117 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     /// Tool 6: `pvault_lookup_accession`
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Supports both single-vault stateful handle registration and federated multi-vault lookup"
+    )]
     pub(crate) fn tool_lookup_accession(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: LookupAccessionParams = serde_json::from_value(args.clone())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
-        let capped_limit = NonZeroU32::new(params.limit.get().min(25)).unwrap_or(NonZeroU32::MIN);
+        let (target_label, targets) = self.resolve_vault_targets(params.vault.as_deref())?;
+        let is_federated = targets.len() > 1;
+        let capped_limit =
+            NonZeroU32::new(params.limit.get().min(if is_federated { 8 } else { 25 }))
+                .unwrap_or(NonZeroU32::MIN);
+
+        if is_federated {
+            let borrowed: Vec<(&str, pvault_query::service::VaultService<S>)> = targets
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.clone()))
+                .collect();
+            if matches!(params.mode, McpLookupMode::DomainArchitecture) {
+                let mut arch = federated_resolve_domain_architecture(
+                    &borrowed,
+                    &params.query,
+                    FederatedDedupMode::DeduplicateByAccessionAndLength,
+                )?;
+                let domain_count = arch.bricks.len();
+                arch.bricks.truncate(12);
+                return Ok(json!({
+                    "handle_id": Value::Null,
+                    "vault": target_label,
+                    "mode": "domain_architecture",
+                    "uniprot_stem": arch.uniprot_stem,
+                    "organism": arch.organism,
+                    "tax_id": arch.tax_id,
+                    "domain_count": domain_count,
+                    "domains": arch.bricks,
+                }));
+            }
+
+            let residues_buf: Vec<Residue>;
+            let lookup_query = match params.mode {
+                McpLookupMode::Exact => LookupQuery::ExactAccession(&params.query),
+                McpLookupMode::Prefix => LookupQuery::AccessionPrefix {
+                    prefix: &params.query,
+                    limit: capped_limit,
+                },
+                McpLookupMode::Stem => LookupQuery::AccessionStem {
+                    stem: &params.query,
+                    limit: capped_limit,
+                },
+                McpLookupMode::SeqId => {
+                    anyhow::bail!(
+                        "Vault-local `seq_id` lookup requires a single concrete `.pvault` target (cannot fan out across {} vaults)",
+                        targets.len()
+                    );
+                }
+                McpLookupMode::SeqHash => {
+                    residues_buf = params
+                        .query
+                        .bytes()
+                        .filter_map(Residue::from_ascii)
+                        .collect();
+                    LookupQuery::BySequenceHash {
+                        residues: &residues_buf,
+                        limit: capped_limit,
+                    }
+                }
+                McpLookupMode::DomainArchitecture => unreachable!(),
+            };
+
+            let records = federated_lookup(
+                &borrowed,
+                lookup_query,
+                FederatedDedupMode::DeduplicateByAccessionAndLength,
+            )?;
+            let matched_count = records.len();
+            let previews: Vec<Value> = records
+                .into_iter()
+                .take(5)
+                .map(|rec| {
+                    let seq_preview = if rec.sequence.len() > 160 {
+                        format!("{}...", &rec.sequence[..160])
+                    } else {
+                        rec.sequence
+                    };
+                    json!({
+                        "vault": rec.vault,
+                        "seq_id": rec.seq_id,
+                        "cluster_id": rec.cluster_id,
+                        "is_centroid": rec.is_centroid,
+                        "accession": rec.accession,
+                        "description": rec.description,
+                        "tax_id": rec.tax_id,
+                        "family_id": rec.family_id,
+                        "family_name": rec.family_name,
+                        "pct_id_to_centroid": rec.pct_id_to_centroid,
+                        "cov_to_centroid": rec.cov_to_centroid,
+                        "seq_len": rec.seq_len,
+                        "sequence_preview": seq_preview,
+                    })
+                })
+                .collect();
+
+            return Ok(json!({
+                "handle_id": Value::Null,
+                "vault": target_label,
+                "matched_count": matched_count,
+                "matches": previews,
+            }));
+        }
+
+        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let concrete_vault_opt = Some(concrete_vname.as_str());
 
         if matches!(params.mode, McpLookupMode::DomainArchitecture) {
             let arch = svc.resolve_domain_architecture(&params.query)?;
@@ -613,7 +729,7 @@ impl<S: VaultStorage> McpServer<S> {
             for b in &arch.bricks {
                 bm.insert(b.seq_id.get());
             }
-            let handle = self.store_handle_for_vault(svc.reader(), params.vault.as_deref(), bm);
+            let handle = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, bm);
             return Ok(json!({
                 "handle_id": handle.handle_id,
                 "vault": handle.vault_name,
@@ -669,7 +785,7 @@ impl<S: VaultStorage> McpServer<S> {
                 bm.insert(rec.seq_id);
             }
         }
-        let handle = self.store_handle_for_vault(svc.reader(), params.vault.as_deref(), bm);
+        let handle = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, bm);
 
         let previews: Vec<Value> = records
             .into_iter()
@@ -770,7 +886,7 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 8: `pvault_evaluate_construct_violations`
     pub(crate) fn tool_evaluate_construct_violations(&self, args: &Value) -> anyhow::Result<Value> {
         let params: EvaluateConstructViolationsParams = serde_json::from_value(args.clone())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
         let reader = svc.reader();
         let selector =
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
@@ -778,7 +894,7 @@ impl<S: VaultStorage> McpServer<S> {
         let scope_bm: Option<RoaringBitmap> = if let Some(h_id) = params.scope_handle {
             Some(
                 self.handles
-                    .get_for_vault(h_id, reader, params.vault.as_deref())?
+                    .get_for_vault(h_id, reader, Some(concrete_vname.as_str()))?
                     .seq_bitmap
                     .clone(),
             )
@@ -851,7 +967,7 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 9: `pvault_compute_epistatic_rescue`
     pub(crate) fn tool_compute_epistatic_rescue(&self, args: &Value) -> anyhow::Result<Value> {
         let params: ComputeEpistaticRescueParams = serde_json::from_value(args.clone())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
         let reader = svc.reader();
         let selector =
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
@@ -859,7 +975,7 @@ impl<S: VaultStorage> McpServer<S> {
         let scope_bm: Option<RoaringBitmap> = if let Some(h_id) = params.scope_handle {
             Some(
                 self.handles
-                    .get_for_vault(h_id, reader, params.vault.as_deref())?
+                    .get_for_vault(h_id, reader, Some(concrete_vname.as_str()))?
                     .seq_bitmap
                     .clone(),
             )
@@ -907,7 +1023,8 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<Value> {
         let params: SlicePhylogeneticSubcladeParams = serde_json::from_value(args.clone())?;
         let asr_model = AsrSubstitutionModel::try_parse_opt(params.asr_model.as_deref())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let concrete_vault_opt = Some(concrete_vname.as_str());
         let reader = svc.reader();
         let selector =
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
@@ -916,7 +1033,7 @@ impl<S: VaultStorage> McpServer<S> {
         let mut base_bm: Option<RoaringBitmap> = if let Some(h_id) = params.scope_handle {
             Some(
                 self.handles
-                    .get_for_vault(h_id, reader, params.vault.as_deref())?
+                    .get_for_vault(h_id, reader, concrete_vault_opt)?
                     .seq_bitmap
                     .clone(),
             )
@@ -965,7 +1082,7 @@ impl<S: VaultStorage> McpServer<S> {
             tree.newick.clone()
         };
 
-        let entry = self.store_handle_for_vault(reader, params.vault.as_deref(), clade_bm);
+        let entry = self.store_handle_for_vault(reader, concrete_vault_opt, clade_bm);
 
         Ok(json!({
             "handle_id": entry.handle_id,
@@ -1031,6 +1148,7 @@ mod tests {
                 "comp_bias",
                 "scoring_mode",
                 "prosite_scan_mode",
+                "two_pass",
             ],
         ),
         (

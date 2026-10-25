@@ -35,6 +35,58 @@ pub enum ScoringMode {
 
 const _: () = assert!(core::mem::size_of::<Option<ScoringMode>>() == 1);
 
+/// Homology search pass strategy (`1 byte`, non-zero niche: `size_of::<Option<HomologSearchPassMode>>() == 1`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HomologSearchPassMode {
+    /// Single-pass syncmer shortlist + BLOSUM62 affine-gap DP (interactive default).
+    #[default]
+    SinglePassFast = 1,
+    /// Two-pass profile-guided (PSSM) expansion triggered adaptively when Pass 1 yields sparse hits.
+    TwoPassAdaptive = 2,
+    /// Unconditional two-pass profile-guided (PSSM) expansion using Pass-1 aligned centroids.
+    TwoPassForced = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<HomologSearchPassMode>>() == 1);
+
+impl HomologSearchPassMode {
+    /// Resolves a pass mode from optional wire parameters (`two_pass: Option<bool>`, `passes: Option<&str>`),
+    /// falling back to `default_mode` when neither is specified.
+    #[must_use]
+    pub fn from_wire_param(
+        two_pass: Option<bool>,
+        passes: Option<&str>,
+        default_mode: Self,
+    ) -> Self {
+        if let Some(flag) = two_pass {
+            return if flag {
+                Self::TwoPassForced
+            } else {
+                Self::SinglePassFast
+            };
+        }
+        if let Some(raw) = passes {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "0" | "1" | "false" | "single" | "single_pass" | "single_pass_fast" | "fast" => {
+                    return Self::SinglePassFast;
+                }
+                "2" | "true" | "two" | "two_pass" | "two_pass_forced" | "forced" | "pssm" => {
+                    return Self::TwoPassForced;
+                }
+                "auto" | "adaptive" | "two_pass_adaptive" => {
+                    return Self::TwoPassAdaptive;
+                }
+                _ => {}
+            }
+        }
+        default_mode
+    }
+}
+
 /// Validated finite non-negative E-value cutoff (`8 bytes`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
