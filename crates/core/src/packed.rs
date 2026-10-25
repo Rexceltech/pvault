@@ -268,22 +268,34 @@ pub fn unpack_entropy_2bit(packed: &[u8], len: usize) -> Vec<EntropyBin> {
         .collect()
 }
 
-/// Computes the 2-bit quantized Shannon `EntropyBin` for each centroid column across a cluster.
+/// Computes the 2-bit quantized Shannon `EntropyBin` for each centroid column across a cluster,
+/// reusing the caller-supplied `out_bins` buffer (`0` per-cluster heap allocations after warmup)
+/// and short-circuiting 100%-conserved columns (`total <= 1` or `max_count == total` $\implies H \equiv 0.0\text{ bits}$)
+/// without invoking floating-point division or `f64::log2`.
+///
 /// - `EntropyBin::Conserved`: Conserved (`H < 0.25` bits)
 /// - `EntropyBin::Low`: Low diversity (`0.25 <= H < 1.0` bits)
 /// - `EntropyBin::Medium`: Medium diversity (`1.0 <= H < 2.2` bits)
 /// - `EntropyBin::High`: High diversity / hypervariable (`H >= 2.2` bits)
-#[must_use]
-pub fn compute_column_entropy_bins(
+pub fn compute_column_entropy_bins_into(
     centroid_len: usize,
     col_counts: &[[u32; 26]],
-) -> Vec<EntropyBin> {
+    out_bins: &mut Vec<EntropyBin>,
+) {
     assert_eq!(centroid_len, col_counts.len());
-    let mut bins = Vec::with_capacity(centroid_len);
+    out_bins.clear();
+    out_bins.reserve(centroid_len);
     for counts in col_counts {
-        let total: u32 = counts.iter().sum();
-        if total <= 1 {
-            bins.push(EntropyBin::Conserved);
+        let mut total = 0u32;
+        let mut max_count = 0u32;
+        for &c in counts {
+            total += c;
+            if c > max_count {
+                max_count = c;
+            }
+        }
+        if total <= 1 || max_count == total {
+            out_bins.push(EntropyBin::Conserved);
             continue;
         }
         let inv_total = 1.0 / f64::from(total);
@@ -303,14 +315,70 @@ pub fn compute_column_entropy_bins(
         } else {
             EntropyBin::High
         };
-        bins.push(bin);
+        out_bins.push(bin);
     }
+}
+
+/// Computes the 2-bit quantized Shannon `EntropyBin` for each centroid column across a cluster.
+/// - `EntropyBin::Conserved`: Conserved (`H < 0.25` bits)
+/// - `EntropyBin::Low`: Low diversity (`0.25 <= H < 1.0` bits)
+/// - `EntropyBin::Medium`: Medium diversity (`1.0 <= H < 2.2` bits)
+/// - `EntropyBin::High`: High diversity / hypervariable (`H >= 2.2` bits)
+#[must_use]
+pub fn compute_column_entropy_bins(
+    centroid_len: usize,
+    col_counts: &[[u32; 26]],
+) -> Vec<EntropyBin> {
+    let mut bins = Vec::with_capacity(centroid_len);
+    compute_column_entropy_bins_into(centroid_len, col_counts, &mut bins);
     bins
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compute_column_entropy_bins_into_short_circuit_and_reuse() {
+        let mut col_counts = vec![[0u32; 26]; 5];
+        // Col 0: Singleton (total = 1) -> Conserved
+        col_counts[0][0] = 1;
+        // Col 1: 100% conserved across 500 members (max_count == total) -> Conserved
+        col_counts[1][3] = 500;
+        // Col 2: Low entropy (90% A, 10% C -> H ≈ 0.469 bits) -> Low
+        col_counts[2][0] = 9;
+        col_counts[2][1] = 1;
+        // Col 3: Medium entropy (50% A, 50% C -> H = 1.0 bits) -> Medium
+        col_counts[3][0] = 10;
+        col_counts[3][1] = 10;
+        // Col 4: High entropy (8 equiprobable residues -> H = 3.0 bits) -> High
+        col_counts[4][..8].fill(5);
+
+        let mut scratch = Vec::new();
+        compute_column_entropy_bins_into(5, &col_counts, &mut scratch);
+        assert_eq!(
+            scratch,
+            vec![
+                EntropyBin::Conserved,
+                EntropyBin::Conserved,
+                EntropyBin::Low,
+                EntropyBin::Medium,
+                EntropyBin::High,
+            ]
+        );
+        assert_eq!(compute_column_entropy_bins(5, &col_counts), scratch);
+
+        // Verify singleton cluster all-Conserved packing equals zeroed byte buffer
+        let singleton_counts = vec![
+            [
+                1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ];
+            37
+        ];
+        compute_column_entropy_bins_into(37, &singleton_counts, &mut scratch);
+        let packed = pack_entropy_2bit(&scratch);
+        assert_eq!(packed, vec![0u8; packed_2bit_byte_len(37)]);
+    }
 
     #[test]
     fn test_pack_unpack_residues_5bit_word_and_tail_roundtrip() {

@@ -296,6 +296,15 @@ impl StreamingMetadataBuilder {
         Ok(())
     }
 
+    /// Pre-reserves accession arena and offset vector capacity for an upcoming batch of
+    /// `batch_seqs` sequences so `stage_sequence_for_page_batch` avoids repeated reallocations
+    /// on the background commit thread.
+    #[inline]
+    pub fn reserve_for_page_batch(&mut self, batch_seqs: usize) {
+        self.accession_offsets.reserve(batch_seqs);
+        self.accession_arena.reserve(batch_seqs.saturating_mul(16));
+    }
+
     /// Phase A of two-phase deterministic `HeaderPageSpooler` encoding:
     /// registers the sequence's accession, facets, length bucket, species ID, and canonical
     /// taxonomy organism match in strict `SeqId` order, returning a `ResolvedPageSlotInput`

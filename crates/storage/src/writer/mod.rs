@@ -158,6 +158,9 @@ impl CommitSinkState {
 
     fn commit_batch(&mut self, job: &CommitBatchJob) -> anyhow::Result<()> {
         let mut resolved_page_inputs = Vec::with_capacity(job.batch_seqs);
+        self.assembled
+            .meta_builder
+            .reserve_for_page_batch(job.batch_seqs);
 
         for encoded in &job.encoded_batch {
             let cluster_idx = u32::try_from(self.assembled.raw_clusters.len())?;
@@ -242,7 +245,7 @@ struct BackgroundCommitPipe {
 
 impl BackgroundCommitPipe {
     fn spawn(mut state: CommitSinkState) -> std::io::Result<Self> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<CommitBatchJob>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CommitBatchJob>(4);
         let handle = std::thread::Builder::new()
             .name("pvault-commit".into())
             .spawn(move || {
@@ -349,22 +352,25 @@ pub struct VaultWriter {
     ingested_residues: u64,
 }
 
-/// Partitions `(orig_idx, work_weight)` items into deterministic work-balanced stripes
-/// for `par_iter().with_max_len(1)` execution.
+/// Maximum number of light clusters (`weight < heavy_singleton_threshold`) grouped into a single
+/// stealable LPT micro-batch.
+const LIGHT_MICRO_BATCH_CLUSTERS: usize = 16;
+
+/// Partitions `(orig_idx, work_weight)` items into deterministic Longest-Processing-Time-First (LPT)
+/// stripes for dynamic work-stealing execution.
 ///
-/// - Any item with `weight >= heavy_singleton_threshold` is placed in its own 1-item stripe
-///   so a heavy cluster never blocks other clusters behind it in the same leaf folder.
-/// - All remaining items (`weight < heavy_singleton_threshold`) are distributed across up to
-///   `64` serpentine (`0..S, S-1..=0`) stripes so each stripe has balanced aggregate work
-///   weight and reuses a single worker scratch buffer across its items.
-/// - The resulting stripes are arranged in 8-way bit-reversed octant order (`[0, 4, 2, 6, 1, 5, 3, 7]`)
-///   so Rayon's binary-tree midpoint splits distribute heavy singletons and balanced stripes evenly
-///   across all worker threads from the very first split.
+/// - Items are sorted in strict descending `work_weight` order (with `orig_idx` tie-breaking).
+/// - All heavy items (`weight >= heavy_singleton_threshold`) are placed at the very front of the
+///   returned slice (`0..H`) as 1-item singleton stripes so all Rayon worker threads immediately
+///   pull the heaviest clusters at $t = 0$.
+/// - All remaining light items (`weight < heavy_singleton_threshold`) are grouped in descending
+///   LPT order into fine-grained stealable micro-batches of at most `16` clusters (`H..M`),
+///   preventing tail stragglers while amortizing atomic work-queue pulls.
+#[must_use]
 pub fn partition_work_balanced_stripes(
     mut order: Vec<(usize, u64)>,
     heavy_singleton_threshold: u64,
 ) -> Vec<Vec<usize>> {
-    const BIT_REV_8: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
     if order.is_empty() {
         return Vec::new();
     }
@@ -372,43 +378,13 @@ pub fn partition_work_balanced_stripes(
     let split_idx = order.partition_point(|&(_, weight)| weight >= heavy_singleton_threshold);
     let (heavy_slice, light_slice) = order.split_at(split_idx);
 
-    let num_light_stripes = light_slice.len().min(64);
-    let mut raw_stripes: Vec<Vec<usize>> =
-        Vec::with_capacity(heavy_slice.len() + num_light_stripes);
+    let num_light_batches = light_slice.len().div_ceil(LIGHT_MICRO_BATCH_CLUSTERS);
+    let mut out: Vec<Vec<usize>> = Vec::with_capacity(heavy_slice.len() + num_light_batches);
     for &(orig_idx, _) in heavy_slice {
-        raw_stripes.push(vec![orig_idx]);
+        out.push(vec![orig_idx]);
     }
-
-    if num_light_stripes > 0 {
-        let base_idx = raw_stripes.len();
-        let per_stripe_cap = light_slice.len().div_ceil(num_light_stripes);
-        for _ in 0..num_light_stripes {
-            raw_stripes.push(Vec::with_capacity(per_stripe_cap));
-        }
-        let cycle = num_light_stripes * 2;
-        for (rank, &(orig_idx, _)) in light_slice.iter().enumerate() {
-            let pos = rank % cycle;
-            let s_idx = if pos < num_light_stripes {
-                pos
-            } else {
-                cycle - 1 - pos
-            };
-            raw_stripes[base_idx + s_idx].push(orig_idx);
-        }
-    }
-
-    if raw_stripes.len() <= 8 {
-        return raw_stripes;
-    }
-
-    let mut octants: [Vec<Vec<usize>>; 8] =
-        std::array::from_fn(|_| Vec::with_capacity(raw_stripes.len().div_ceil(8)));
-    for (rank, stripe) in raw_stripes.into_iter().enumerate() {
-        octants[BIT_REV_8[rank % 8]].push(stripe);
-    }
-    let mut out = Vec::with_capacity(octants.iter().map(Vec::len).sum());
-    for mut octant in octants {
-        out.append(&mut octant);
+    for chunk in light_slice.chunks(LIGHT_MICRO_BATCH_CLUSTERS) {
+        out.push(chunk.iter().map(|&(orig_idx, _)| orig_idx).collect());
     }
     out
 }
@@ -761,13 +737,22 @@ impl VaultWriter {
             ))
         };
 
-        let stripe_results = stripes
-            .par_iter()
+        let next_stripe = std::sync::atomic::AtomicUsize::new(0);
+        let worker_count = rayon::current_num_threads().max(1).min(stripes.len());
+        let stripe_results = (0..worker_count)
+            .into_par_iter()
             .with_max_len(1)
-            .map_init(DeltaEncodeScratch::default, |rans_scratch, stripe| {
-                let mut out = Vec::with_capacity(stripe.len());
-                for &orig_idx in stripe {
-                    out.push(encode_one(rans_scratch, orig_idx)?);
+            .map(|_| -> anyhow::Result<Vec<(usize, EncodedCluster)>> {
+                let mut rans_scratch = DeltaEncodeScratch::default();
+                let mut out = Vec::new();
+                loop {
+                    let s_idx = next_stripe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(stripe) = stripes.get(s_idx) else {
+                        break;
+                    };
+                    for &orig_idx in stripe {
+                        out.push(encode_one(&mut rans_scratch, orig_idx)?);
+                    }
                 }
                 Ok(out)
             })
@@ -1157,7 +1142,7 @@ impl VaultWriter {
 
 #[cfg(test)]
 mod tests {
-    use super::partition_work_balanced_stripes;
+    use super::{LIGHT_MICRO_BATCH_CLUSTERS, partition_work_balanced_stripes};
 
     #[test]
     fn test_partition_work_balanced_stripes_bijective_and_isolates_heavy_singletons() {
@@ -1167,7 +1152,7 @@ mod tests {
         let order: Vec<(usize, u64)> = (0..n)
             .map(|i| {
                 let w = if i < 10 {
-                    10_000 - (i as u64) * 500
+                    5_500 + (i as u64) * 500
                 } else {
                     (250 - ((i - 10) % 250)) as u64
                 };
@@ -1176,7 +1161,18 @@ mod tests {
             .collect();
 
         let stripes = partition_work_balanced_stripes(order, 256);
-        assert_eq!(stripes.len(), 10 + 64);
+        let expected_light_batches = (n - 10).div_ceil(LIGHT_MICRO_BATCH_CLUSTERS);
+        assert_eq!(stripes.len(), 10 + expected_light_batches);
+
+        // Verify strict front-loaded descending LPT order for heavy singletons (0..10)
+        for (rank, stripe) in stripes[..10].iter().enumerate() {
+            assert_eq!(stripe, &[9 - rank]);
+        }
+        // Verify light micro-batches are bounded by LIGHT_MICRO_BATCH_CLUSTERS (16)
+        for stripe in &stripes[10..] {
+            assert!(!stripe.is_empty());
+            assert!(stripe.len() <= LIGHT_MICRO_BATCH_CLUSTERS);
+        }
 
         let mut seen = vec![false; n];
         let mut singleton_heavy_count = 0usize;

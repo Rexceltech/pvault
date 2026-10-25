@@ -12,9 +12,12 @@ use super::orphan_headers::{
 };
 use super::quartet_types::{
     ColabFoldTsvQuartet, MemberSeqId, PackedRecordSpan, QuartetCorpusLimits,
-    encode_unified_spool_payload, resolve_writable_spool_dir,
+    UNIFIED_SPOOL_RECORD_PREFIX_BYTES, encode_unified_spool_payload, resolve_writable_spool_dir,
 };
-use super::{MAX_DENSE_ROUTER_MID, open_buffered_stream, parse_ascii_u32, trim_ascii_slice};
+use super::{
+    MAX_DENSE_ROUTER_MID, open_buffered_stream, packed_5bit_byte_len, parse_ascii_u32,
+    trim_ascii_slice,
+};
 use pvault_core::types::Residue;
 use pvault_storage::stockholm::IngestCluster;
 use pvault_storage::writer::VaultWriter;
@@ -234,24 +237,24 @@ impl BucketAlnSpool {
     }
 }
 
-/// Target uncompressed block size (`1 MiB`) per bucket before parallel `LZ4` block compression
-/// ($64 \times 1\text{ MiB} = 64\text{ MiB}$ max total uncompressed staging across all 64 buckets).
+/// Target uncompressed block size (`1 MiB`) per bucket before parallel `zstd -1` 3-way columnar
+/// block compression ($64 \times 1\text{ MiB} = 64\text{ MiB}$ max total uncompressed staging
+/// across all 64 buckets).
 const BUCKET_BLOCK_TARGET_BYTES: usize = 1024 * 1024;
 
-/// Phase-stagger step (`16 KiB = 1 MiB / 64`) separating initial bucket flush thresholds so the
-/// 64 buckets never flush simultaneously on the same Pass 2 batch.
-const BUCKET_FLUSH_STAGGER_STEP_BYTES: usize = BUCKET_BLOCK_TARGET_BYTES / ClusterBucketId::COUNT;
+/// Fixed `20-byte` little-endian frame header
+/// (`[uncomp_len: u32][comp_len: u32][rec_count: u32][meta_len: u32][ascii_len: u32]`)
+/// for each 3-way columnar `zstd -1` block frame in [`BucketSeqSpool`].
+const SPOOL_FRAME_HEADER_BYTES: usize = 20;
 
-/// Fixed `12-byte` little-endian frame header (`[uncomp_len: u32][comp_len: u32][rec_count: u32]`)
-/// for each contiguous `LZ4` block frame in [`BucketSeqSpool`].
-const SPOOL_FRAME_HEADER_BYTES: usize = 12;
-
-/// Validated `12-byte` frame header for a contiguous `LZ4` block in [`BucketSeqSpool`].
+/// Validated `20-byte` frame header for a 3-way columnar `zstd -1` block in [`BucketSeqSpool`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct SpoolFrameHeader {
     uncomp_len: u32,
     comp_len: u32,
     rec_count: u32,
+    meta_len: u32,
+    ascii_len: u32,
 }
 
 impl SpoolFrameHeader {
@@ -260,8 +263,11 @@ impl SpoolFrameHeader {
         let h0 = self.uncomp_len.to_le_bytes();
         let h1 = self.comp_len.to_le_bytes();
         let h2 = self.rec_count.to_le_bytes();
+        let h3 = self.meta_len.to_le_bytes();
+        let h4 = self.ascii_len.to_le_bytes();
         [
             h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], h1[2], h1[3], h2[0], h2[1], h2[2], h2[3],
+            h3[0], h3[1], h3[2], h3[3], h4[0], h4[1], h4[2], h4[3],
         ]
     }
 
@@ -271,6 +277,8 @@ impl SpoolFrameHeader {
             uncomp_len: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             comp_len: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
             rec_count: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            meta_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            ascii_len: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
         }
     }
 }
@@ -461,11 +469,17 @@ impl Drop for Pass2SpoolWriter {
     }
 }
 
-/// Self-indexing, contiguous `1 MiB` `LZ4`-compressed payload spool for one of the 64 cluster
-/// buckets.
+/// Self-indexing, 3-way columnar `1 MiB` `zstd -1`-compressed payload spool for one of the 64
+/// cluster buckets.
+///
+/// Stages `[14B/42B Binary Meta]`, `[Pure Contiguous ASCII]`, and `[5-Bit Packed Seqs]` in three
+/// separate `Vec<u8>` buffers per bucket and streams all three sections directly into a single
+/// `zstd -1` frame upon reaching `BUCKET_BLOCK_TARGET_BYTES` (`1 MiB`).
 struct BucketSeqSpool {
     payload_spool: Option<pvault_storage::spool::BufTempFile>,
-    staging_payload: Vec<u8>,
+    staging_meta: Vec<u8>,
+    staging_ascii: Vec<u8>,
+    staging_seqs: Vec<u8>,
     staging_rec_count: usize,
     next_flush_target_bytes: usize,
     record_count: usize,
@@ -475,19 +489,14 @@ struct BucketSeqSpool {
 }
 
 impl BucketSeqSpool {
-    const fn new(bucket_idx: usize) -> Self {
-        let initial_target = (bucket_idx + 1) * BUCKET_FLUSH_STAGGER_STEP_BYTES;
+    const fn new(_bucket_idx: usize) -> Self {
         Self {
             payload_spool: None,
-            staging_payload: Vec::new(),
+            staging_meta: Vec::new(),
+            staging_ascii: Vec::new(),
+            staging_seqs: Vec::new(),
             staging_rec_count: 0,
-            next_flush_target_bytes: if initial_target > 0
-                && initial_target <= BUCKET_BLOCK_TARGET_BYTES
-            {
-                initial_target
-            } else {
-                BUCKET_BLOCK_TARGET_BYTES
-            },
+            next_flush_target_bytes: BUCKET_BLOCK_TARGET_BYTES,
             record_count: 0,
             payload_bytes: 0,
             comp_payload_bytes: 0,
@@ -495,52 +504,84 @@ impl BucketSeqSpool {
         }
     }
 
-    /// Compresses `self.staging_payload` into a `12-byte`-framed `LZ4` block appended directly to
-    /// `out_bucket.comp_payload` (`0` Rayon I/O syscalls, `0` columnar transposition).
+    #[inline]
+    const fn staged_uncomp_bytes(&self) -> usize {
+        self.staging_meta.len() + self.staging_ascii.len() + self.staging_seqs.len()
+    }
+
+    #[inline]
+    const fn should_flush_frame(&self) -> bool {
+        self.staged_uncomp_bytes() >= self.next_flush_target_bytes
+    }
+
+    /// Compresses the 3-way columnar staging buffers (`[staging_meta][staging_ascii][staging_seqs]`)
+    /// into a `20-byte`-framed `zstd -1` block appended directly to `out_bucket.comp_payload`
+    /// (`0` Rayon I/O syscalls, `0` intermediate concatenation copy).
     fn compress_staging_into_io_bucket(
         &mut self,
         out_bucket: &mut Pass2IoBucketBuf,
     ) -> anyhow::Result<()> {
-        if self.staging_payload.is_empty() {
+        let meta_len = self.staging_meta.len();
+        let ascii_len = self.staging_ascii.len();
+        let seqs_len = self.staging_seqs.len();
+        let uncomp_len = meta_len
+            .checked_add(ascii_len)
+            .and_then(|v| v.checked_add(seqs_len))
+            .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool uncompressed block length overflow"))?;
+        if uncomp_len == 0 {
             anyhow::ensure!(
                 self.staging_rec_count == 0,
-                "BucketSeqSpool non-zero staging_rec_count ({}) with empty staging_payload",
+                "BucketSeqSpool non-zero staging_rec_count ({}) with empty staging buffers",
                 self.staging_rec_count
             );
             return Ok(());
         }
         anyhow::ensure!(
             self.staging_rec_count > 0,
-            "BucketSeqSpool non-empty staging_payload ({} B) with zero staging_rec_count",
-            self.staging_payload.len()
+            "BucketSeqSpool non-empty staging buffers ({uncomp_len} B) with zero staging_rec_count",
         );
-        let uncomp_len = self.staging_payload.len();
         let uncomp_u32 = u32::try_from(uncomp_len).map_err(|_| {
-            anyhow::anyhow!("BucketSeqSpool LZ4 uncompressed block exceeds u32::MAX")
+            anyhow::anyhow!("BucketSeqSpool zstd uncompressed block exceeds u32::MAX")
         })?;
         let rec_count_u32 = u32::try_from(self.staging_rec_count)
             .map_err(|_| anyhow::anyhow!("BucketSeqSpool block record count exceeds u32::MAX"))?;
-        let max_comp = lz4_flex::block::get_maximum_output_size(uncomp_len);
+        let meta_u32 = u32::try_from(meta_len)
+            .map_err(|_| anyhow::anyhow!("BucketSeqSpool block meta_len exceeds u32::MAX"))?;
+        let ascii_u32 = u32::try_from(ascii_len)
+            .map_err(|_| anyhow::anyhow!("BucketSeqSpool block ascii_len exceeds u32::MAX"))?;
+
         let start = out_bucket.comp_payload.len();
         out_bucket
             .comp_payload
-            .resize(start + SPOOL_FRAME_HEADER_BYTES + max_comp, 0);
-        let comp_len = lz4_flex::block::compress_into(
-            &self.staging_payload,
-            &mut out_bucket.comp_payload[start + SPOOL_FRAME_HEADER_BYTES..],
-        )
-        .map_err(|e| anyhow::anyhow!("BucketSeqSpool LZ4 compress failed: {e}"))?;
-        let comp_u32 = u32::try_from(comp_len)
-            .map_err(|_| anyhow::anyhow!("BucketSeqSpool LZ4 compressed block exceeds u32::MAX"))?;
+            .resize(start + SPOOL_FRAME_HEADER_BYTES, 0);
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut out_bucket.comp_payload, 1)
+                .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd encoder init failed: {e}"))?;
+            let _ = enc.set_pledged_src_size(Some(uncomp_len as u64));
+            enc.write_all(&self.staging_meta)
+                .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd write meta failed: {e}"))?;
+            enc.write_all(&self.staging_ascii)
+                .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd write ascii failed: {e}"))?;
+            enc.write_all(&self.staging_seqs)
+                .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd write seqs failed: {e}"))?;
+            let _ = enc
+                .finish()
+                .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd finish failed: {e}"))?;
+        }
+        let comp_len = out_bucket.comp_payload.len() - (start + SPOOL_FRAME_HEADER_BYTES);
+        let comp_u32 = u32::try_from(comp_len).map_err(|_| {
+            anyhow::anyhow!("BucketSeqSpool zstd compressed block exceeds u32::MAX")
+        })?;
         let frame_hdr = SpoolFrameHeader {
             uncomp_len: uncomp_u32,
             comp_len: comp_u32,
             rec_count: rec_count_u32,
+            meta_len: meta_u32,
+            ascii_len: ascii_u32,
         };
         out_bucket.comp_payload[start..start + SPOOL_FRAME_HEADER_BYTES]
             .copy_from_slice(&frame_hdr.to_le_bytes());
         let framed_len = SPOOL_FRAME_HEADER_BYTES + comp_len;
-        out_bucket.comp_payload.truncate(start + framed_len);
         self.comp_payload_bytes = self
             .comp_payload_bytes
             .checked_add(framed_len)
@@ -548,27 +589,76 @@ impl BucketSeqSpool {
         self.frame_count = self
             .frame_count
             .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool LZ4 frame count overflow"))?;
-        self.staging_payload.clear();
+            .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool zstd frame count overflow"))?;
+        self.staging_meta.clear();
+        self.staging_ascii.clear();
+        self.staging_seqs.clear();
         self.staging_rec_count = 0;
         self.next_flush_target_bytes = BUCKET_BLOCK_TARGET_BYTES;
         Ok(())
     }
 
-    fn write_batch(
-        &mut self,
-        batch_payload: &[u8],
-        batch_rec_count: usize,
-        out_bucket: &mut Pass2IoBucketBuf,
-    ) -> anyhow::Result<()> {
+    /// Demultiplexes `batch_payload` (`UnifiedSpoolRecord` slices) into the bucket's 3 columnar
+    /// staging streams (`staging_meta`, `staging_ascii`, `staging_seqs`) in RAM without touching
+    /// `Pass2SpoolWriter`.
+    fn stage_batch(&mut self, batch_payload: &[u8], batch_rec_count: usize) -> anyhow::Result<()> {
         if batch_rec_count == 0 {
             anyhow::ensure!(
                 batch_payload.is_empty(),
-                "BucketSeqSpool::write_batch called with 0 records but {} payload bytes",
+                "BucketSeqSpool::stage_batch called with 0 records but {} payload bytes",
                 batch_payload.len()
             );
             return Ok(());
         }
+        if self.staging_meta.capacity() < 256 * 1024 {
+            self.staging_meta
+                .reserve(256 * 1024 - self.staging_meta.len());
+        }
+        if self.staging_ascii.capacity() < BUCKET_BLOCK_TARGET_BYTES {
+            self.staging_ascii
+                .reserve(BUCKET_BLOCK_TARGET_BYTES - self.staging_ascii.len());
+        }
+        if self.staging_seqs.capacity() < BUCKET_BLOCK_TARGET_BYTES {
+            self.staging_seqs
+                .reserve(BUCKET_BLOCK_TARGET_BYTES - self.staging_seqs.len());
+        }
+
+        let mut cur = 0usize;
+        for _ in 0..batch_rec_count {
+            let Some(rem) = batch_payload.get(cur..) else {
+                anyhow::bail!("BucketSeqSpool::stage_batch cursor out of bounds");
+            };
+            let hdr = super::quartet_types::inspect_unified_spool_record_header(rem)?;
+            let acc_len = usize::from(u16::from_le_bytes([rem[8], rem[9]]));
+            let desc_len = usize::from(u16::from_le_bytes([rem[10], rem[11]]));
+            let meta_wire_len = if acc_len > 0 {
+                pvault_storage::metadata::PreDecomposedMemberMeta::WIRE_BYTES
+            } else {
+                0
+            };
+            let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES + meta_wire_len;
+            let rec_ascii_len = acc_len + desc_len;
+            let rec_total_len = hdr.total_byte_len;
+            let Some(rec_slice) = rem.get(..rec_total_len) else {
+                anyhow::bail!(
+                    "Truncated UnifiedSpoolRecord in stage_batch: needed {rec_total_len} B, got {} B",
+                    rem.len()
+                );
+            };
+            self.staging_meta
+                .extend_from_slice(&rec_slice[..rec_meta_len]);
+            self.staging_ascii
+                .extend_from_slice(&rec_slice[rec_meta_len..rec_meta_len + rec_ascii_len]);
+            self.staging_seqs
+                .extend_from_slice(&rec_slice[rec_meta_len + rec_ascii_len..]);
+            cur += rec_total_len;
+        }
+        anyhow::ensure!(
+            cur == batch_payload.len(),
+            "BucketSeqSpool::stage_batch consumed {cur} B, expected {} B",
+            batch_payload.len()
+        );
+
         self.record_count = self
             .record_count
             .checked_add(batch_rec_count)
@@ -577,18 +667,22 @@ impl BucketSeqSpool {
             .payload_bytes
             .checked_add(batch_payload.len())
             .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool payload byte count overflow"))?;
-
-        let target_cap = BUCKET_BLOCK_TARGET_BYTES.saturating_mul(2);
-        if self.staging_payload.capacity() < target_cap {
-            self.staging_payload
-                .reserve(target_cap - self.staging_payload.len());
-        }
-        self.staging_payload.extend_from_slice(batch_payload);
         self.staging_rec_count = self
             .staging_rec_count
             .checked_add(batch_rec_count)
             .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool staging record count overflow"))?;
-        if self.staging_payload.len() >= self.next_flush_target_bytes {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn write_batch(
+        &mut self,
+        batch_payload: &[u8],
+        batch_rec_count: usize,
+        out_bucket: &mut Pass2IoBucketBuf,
+    ) -> anyhow::Result<()> {
+        self.stage_batch(batch_payload, batch_rec_count)?;
+        if self.should_flush_frame() {
             self.compress_staging_into_io_bucket(out_bucket)?;
         }
         Ok(())
@@ -599,12 +693,14 @@ impl BucketSeqSpool {
         out_bucket: &mut Pass2IoBucketBuf,
     ) -> anyhow::Result<()> {
         self.compress_staging_into_io_bucket(out_bucket)?;
-        self.staging_payload = Vec::new();
+        self.staging_meta = Vec::new();
+        self.staging_ascii = Vec::new();
+        self.staging_seqs = Vec::new();
         Ok(())
     }
 
-    /// Reads the raw `LZ4`-framed payload spool into `comp_slab` on `"pvault-bkt-pre"` and indexes
-    /// all `12-byte` [`SpoolFrameHeader`]s without decompressing on the prefetcher thread.
+    /// Reads the raw `zstd -1`-framed payload spool into `comp_slab` on `"pvault-bkt-pre"` and
+    /// indexes all `20-byte` [`SpoolFrameHeader`]s without decompressing on the prefetcher thread.
     fn read_into_compressed_slab(
         self,
         comp_slab: &mut CompressedBucketSlab,
@@ -621,7 +717,8 @@ impl BucketSeqSpool {
     }
 }
 
-/// Validated byte and record span for a single `LZ4` block frame inside [`CompressedBucketSlab`].
+/// Validated byte and record span for a single 3-way columnar `zstd -1` block frame inside
+/// [`CompressedBucketSlab`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct SpoolFrameSpan {
     comp_offset: usize,
@@ -630,6 +727,8 @@ struct SpoolFrameSpan {
     uncomp_len: usize,
     rec_offset: usize,
     rec_count: usize,
+    meta_len: usize,
+    ascii_len: usize,
 }
 
 /// Reusable compressed `LZ4` bucket slab and validated frame offset directory populated by
@@ -738,33 +837,43 @@ impl CompressedBucketSlab {
             let uncomp_len = hdr.uncomp_len as usize;
             let comp_len = hdr.comp_len as usize;
             let rec_count = hdr.rec_count as usize;
-            if uncomp_len == 0 || comp_len == 0 || rec_count == 0 {
+            let meta_len = hdr.meta_len as usize;
+            let ascii_len = hdr.ascii_len as usize;
+            let Some(meta_plus_ascii) = meta_len.checked_add(ascii_len) else {
+                anyhow::bail!("BucketSeqSpool frame meta_len + ascii_len overflow");
+            };
+            if uncomp_len == 0
+                || comp_len == 0
+                || rec_count == 0
+                || meta_len < rec_count.saturating_mul(UNIFIED_SPOOL_RECORD_PREFIX_BYTES)
+                || meta_plus_ascii >= uncomp_len
+            {
                 anyhow::bail!(
-                    "BucketSeqSpool invalid LZ4 frame at offset {comp_cursor} (uncomp={uncomp_len}, comp={comp_len}, recs={rec_count})"
+                    "BucketSeqSpool invalid columnar zstd frame at offset {comp_cursor} (uncomp={uncomp_len}, comp={comp_len}, recs={rec_count}, meta={meta_len}, ascii={ascii_len})"
                 );
             }
             let comp_end = hdr_end
                 .checked_add(comp_len)
-                .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool LZ4 compressed frame overflow"))?;
+                .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool zstd compressed frame overflow"))?;
             if comp_end > total_comp {
                 anyhow::bail!(
-                    "BucketSeqSpool LZ4 frame compressed payload overruns slab ({comp_end} > {total_comp})"
+                    "BucketSeqSpool zstd frame compressed payload overruns slab ({comp_end} > {total_comp})"
                 );
             }
-            let uncomp_end = uncomp_cursor
-                .checked_add(uncomp_len)
-                .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool LZ4 uncompressed frame overflow"))?;
+            let uncomp_end = uncomp_cursor.checked_add(uncomp_len).ok_or_else(|| {
+                anyhow::anyhow!("BucketSeqSpool zstd uncompressed frame overflow")
+            })?;
             if uncomp_end > expected_uncomp_bytes {
                 anyhow::bail!(
-                    "BucketSeqSpool LZ4 frame overruns uncompressed arena ({uncomp_end} > {expected_uncomp_bytes})"
+                    "BucketSeqSpool zstd frame overruns uncompressed arena ({uncomp_end} > {expected_uncomp_bytes})"
                 );
             }
-            let rec_end = rec_cursor
-                .checked_add(rec_count)
-                .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool LZ4 frame record count overflow"))?;
+            let rec_end = rec_cursor.checked_add(rec_count).ok_or_else(|| {
+                anyhow::anyhow!("BucketSeqSpool zstd frame record count overflow")
+            })?;
             if rec_end > expected_records {
                 anyhow::bail!(
-                    "BucketSeqSpool LZ4 frame overruns bucket record count ({rec_end} > {expected_records})"
+                    "BucketSeqSpool zstd frame overruns bucket record count ({rec_end} > {expected_records})"
                 );
             }
             self.frames.push(SpoolFrameSpan {
@@ -774,6 +883,8 @@ impl CompressedBucketSlab {
                 uncomp_len,
                 rec_offset: rec_cursor,
                 rec_count,
+                meta_len,
+                ascii_len,
             });
             comp_cursor = comp_end;
             uncomp_cursor = uncomp_end;
@@ -797,8 +908,8 @@ impl CompressedBucketSlab {
     }
 }
 
-/// Safe divide-and-conquer parallel `LZ4` frame decompression and in-cache `14-byte`
-/// `UnifiedSpoolRecord` prefix hop (`0` `unsafe`, `0` intermediate buffer, `0` `memcpy` re-interleave).
+/// Safe divide-and-conquer parallel `zstd -1` 3-way columnar frame decompression and in-cache
+/// `UnifiedSpoolRecord` reassembly + slot indexing (`0` `unsafe`).
 fn decompress_and_index_lz4_frames_dc(
     raw_bytes: &[u8],
     frames: &[SpoolFrameSpan],
@@ -808,44 +919,58 @@ fn decompress_and_index_lz4_frames_dc(
     out_slots: &mut [BucketArenaSlot],
 ) -> anyhow::Result<()> {
     if frames.len() <= 2 {
+        let mut frame_scratch = Vec::new();
         for frame in frames {
             let local_uncomp_start = frame
                 .uncomp_offset
                 .checked_sub(base_uncomp_offset)
-                .ok_or_else(|| anyhow::anyhow!("LZ4 frame uncompressed offset underflow"))?;
+                .ok_or_else(|| anyhow::anyhow!("zstd frame uncompressed offset underflow"))?;
             let local_uncomp_end = local_uncomp_start
                 .checked_add(frame.uncomp_len)
-                .ok_or_else(|| anyhow::anyhow!("LZ4 frame uncompressed end overflow"))?;
+                .ok_or_else(|| anyhow::anyhow!("zstd frame uncompressed end overflow"))?;
             let local_rec_start = frame
                 .rec_offset
                 .checked_sub(base_rec_offset)
-                .ok_or_else(|| anyhow::anyhow!("LZ4 frame record offset underflow"))?;
+                .ok_or_else(|| anyhow::anyhow!("zstd frame record offset underflow"))?;
             let local_rec_end = local_rec_start
                 .checked_add(frame.rec_count)
-                .ok_or_else(|| anyhow::anyhow!("LZ4 frame record end overflow"))?;
+                .ok_or_else(|| anyhow::anyhow!("zstd frame record end overflow"))?;
             let comp_end = frame
                 .comp_offset
                 .checked_add(frame.comp_len)
-                .ok_or_else(|| anyhow::anyhow!("LZ4 frame compressed end overflow"))?;
+                .ok_or_else(|| anyhow::anyhow!("zstd frame compressed end overflow"))?;
             let Some(comp_slice) = raw_bytes.get(frame.comp_offset..comp_end) else {
-                anyhow::bail!("LZ4 frame compressed slice out of bounds");
+                anyhow::bail!("zstd frame compressed slice out of bounds");
             };
             let Some(dst_payload) = out_payload.get_mut(local_uncomp_start..local_uncomp_end)
             else {
-                anyhow::bail!("LZ4 frame destination payload slice out of bounds");
+                anyhow::bail!("zstd frame destination payload slice out of bounds");
             };
             let Some(dst_slots) = out_slots.get_mut(local_rec_start..local_rec_end) else {
-                anyhow::bail!("LZ4 frame destination slot slice out of bounds");
+                anyhow::bail!("zstd frame destination slot slice out of bounds");
             };
-            let written = lz4_flex::block::decompress_into(comp_slice, dst_payload)
-                .map_err(|e| anyhow::anyhow!("BucketSeqSpool LZ4 decompress failed: {e}"))?;
+            frame_scratch.clear();
+            frame_scratch.resize(frame.uncomp_len, 0);
+            let written = zstd::bulk::decompress_to_buffer(comp_slice, &mut frame_scratch)
+                .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd decompress failed: {e}"))?;
             if written != frame.uncomp_len {
                 anyhow::bail!(
-                    "BucketSeqSpool LZ4 decompressed length mismatch: expected {}, got {written}",
+                    "BucketSeqSpool zstd decompressed length mismatch: expected {}, got {written}",
                     frame.uncomp_len
                 );
             }
-            index_decompressed_frame_records_in_cache(dst_payload, frame.uncomp_offset, dst_slots)?;
+            let ascii_end = frame.meta_len + frame.ascii_len;
+            let meta_slice = &frame_scratch[..frame.meta_len];
+            let ascii_slice = &frame_scratch[frame.meta_len..ascii_end];
+            let seqs_slice = &frame_scratch[ascii_end..frame.uncomp_len];
+            reassemble_and_index_columnar_frame_in_cache(
+                meta_slice,
+                ascii_slice,
+                seqs_slice,
+                frame.uncomp_offset,
+                dst_payload,
+                dst_slots,
+            )?;
         }
         return Ok(());
     }
@@ -856,13 +981,13 @@ fn decompress_and_index_lz4_frames_dc(
     let split_uncomp_pos = right_first
         .uncomp_offset
         .checked_sub(base_uncomp_offset)
-        .ok_or_else(|| anyhow::anyhow!("LZ4 frame split uncompressed offset underflow"))?;
+        .ok_or_else(|| anyhow::anyhow!("zstd frame split uncompressed offset underflow"))?;
     let split_rec_pos = right_first
         .rec_offset
         .checked_sub(base_rec_offset)
-        .ok_or_else(|| anyhow::anyhow!("LZ4 frame split record offset underflow"))?;
+        .ok_or_else(|| anyhow::anyhow!("zstd frame split record offset underflow"))?;
     if split_uncomp_pos > out_payload.len() || split_rec_pos > out_slots.len() {
-        anyhow::bail!("LZ4 frame split offset exceeds output slice bounds");
+        anyhow::bail!("zstd frame split offset exceeds output slice bounds");
     }
     let (left_payload, right_payload) = out_payload.split_at_mut(split_uncomp_pos);
     let (left_slots, right_slots) = out_slots.split_at_mut(split_rec_pos);
@@ -892,37 +1017,72 @@ fn decompress_and_index_lz4_frames_dc(
     res_r
 }
 
-/// Walks a newly decompressed `~1 MiB` frame slice warm in L1/L2 cache using 14-byte header hops
-/// (`0` `memcpy`) to populate `dst_slots`.
+/// Reassembles a newly decompressed `~1 MiB` 3-way columnar frame (`[meta_slice][ascii_slice][seqs_slice]`)
+/// warm in L2 cache directly into `dst_payload` while populating `dst_slots`.
 #[inline]
-fn index_decompressed_frame_records_in_cache(
-    dst_payload: &[u8],
+fn reassemble_and_index_columnar_frame_in_cache(
+    meta_slice: &[u8],
+    ascii_slice: &[u8],
+    seqs_slice: &[u8],
     frame_uncomp_offset: usize,
+    dst_payload: &mut [u8],
     dst_slots: &mut [BucketArenaSlot],
 ) -> anyhow::Result<()> {
-    let mut cur = 0usize;
+    let (mut meta_cur, mut ascii_cur, mut seq_cur, mut dst_cur) = (0usize, 0usize, 0usize, 0usize);
     for slot_out in dst_slots.iter_mut() {
-        let Some(rem) = dst_payload.get(cur..) else {
-            anyhow::bail!("BucketSeqSpool record cursor out of bounds in frame");
+        let Some(m_rem) = meta_slice.get(meta_cur..) else {
+            anyhow::bail!("BucketSeqSpool columnar meta cursor out of bounds");
         };
-        let hdr = super::quartet_types::inspect_unified_spool_record_header(rem)?;
-        let next_cur = cur
-            .checked_add(hdr.total_byte_len)
-            .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool frame record cursor overflow"))?;
-        if next_cur > dst_payload.len() {
-            anyhow::bail!(
-                "Truncated UnifiedSpoolRecord in frame ({next_cur} > {})",
-                dst_payload.len()
-            );
-        }
-        let abs_off = (frame_uncomp_offset + cur) as u64;
-        let span = PackedRecordSpan::new(abs_off, hdr.total_byte_len)?;
-        *slot_out = BucketArenaSlot::new(MemberSeqId(hdr.mid), span);
-        cur = next_cur;
+        let hdr = super::quartet_types::inspect_unified_spool_record_header(m_rem)?;
+        let mid = hdr.mid;
+        let acc_len = usize::from(u16::from_le_bytes([m_rem[8], m_rem[9]]));
+        let desc_len = usize::from(u16::from_le_bytes([m_rem[10], m_rem[11]]));
+        let seq_residues = usize::from(u16::from_le_bytes([m_rem[12], m_rem[13]]));
+        let meta_wire_len = if acc_len > 0 {
+            pvault_storage::metadata::PreDecomposedMemberMeta::WIRE_BYTES
+        } else {
+            0
+        };
+        let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES + meta_wire_len;
+        let rec_ascii_len = acc_len + desc_len;
+        let rec_seq_len = packed_5bit_byte_len(seq_residues);
+        let rec_total_len = hdr.total_byte_len;
+
+        let Some(rec_meta) = meta_slice.get(meta_cur..meta_cur + rec_meta_len) else {
+            anyhow::bail!("Truncated record meta in columnar zstd frame");
+        };
+        let Some(rec_ascii) = ascii_slice.get(ascii_cur..ascii_cur + rec_ascii_len) else {
+            anyhow::bail!("Truncated record ascii in columnar zstd frame");
+        };
+        let Some(rec_seq) = seqs_slice.get(seq_cur..seq_cur + rec_seq_len) else {
+            anyhow::bail!("Truncated record seq in columnar zstd frame");
+        };
+        let Some(dst_rec) = dst_payload.get_mut(dst_cur..dst_cur + rec_total_len) else {
+            anyhow::bail!("Destination payload overrun in columnar zstd frame");
+        };
+
+        dst_rec[..rec_meta_len].copy_from_slice(rec_meta);
+        dst_rec[rec_meta_len..rec_meta_len + rec_ascii_len].copy_from_slice(rec_ascii);
+        dst_rec[rec_meta_len + rec_ascii_len..].copy_from_slice(rec_seq);
+
+        let abs_off = (frame_uncomp_offset + dst_cur) as u64;
+        let span = PackedRecordSpan::new(abs_off, rec_total_len)?;
+        *slot_out = BucketArenaSlot::new(MemberSeqId(mid), span);
+
+        meta_cur += rec_meta_len;
+        ascii_cur += rec_ascii_len;
+        seq_cur += rec_seq_len;
+        dst_cur += rec_total_len;
     }
     anyhow::ensure!(
-        cur == dst_payload.len(),
-        "Frame record scan consumed {cur} bytes, expected {}",
+        meta_cur == meta_slice.len()
+            && ascii_cur == ascii_slice.len()
+            && seq_cur == seqs_slice.len()
+            && dst_cur == dst_payload.len(),
+        "Columnar frame cursor mismatch (meta={meta_cur}/{}, ascii={ascii_cur}/{}, seq={seq_cur}/{}, dst={dst_cur}/{})",
+        meta_slice.len(),
+        ascii_slice.len(),
+        seqs_slice.len(),
         dst_payload.len()
     );
     Ok(())
@@ -1106,6 +1266,39 @@ impl BucketRecordArena {
         };
         let shift = compute_arena_prefix_shift(last_slot.mid.0);
         self.prefix_shift = shift;
+        if self.slots.len() >= ARENA_PREFIX_BUCKETS && self.slots.is_sorted_by_key(|s| s.mid) {
+            let slots = &self.slots[..];
+            self.prefix_offsets[1..=ARENA_PREFIX_BUCKETS]
+                .par_chunks_mut(4096)
+                .enumerate()
+                .for_each(|(chunk_idx, out_chunk)| {
+                    let p_start = chunk_idx * 4096;
+                    let p_end = p_start + out_chunk.len();
+                    let mut cur_slot =
+                        slots.partition_point(|s| arena_prefix_idx(s.mid, shift) < p_start);
+                    let slot_end = if p_end >= ARENA_PREFIX_BUCKETS {
+                        slots.len()
+                    } else {
+                        slots.partition_point(|s| arena_prefix_idx(s.mid, shift) < p_end)
+                    };
+                    for (local_i, out_val) in out_chunk.iter_mut().enumerate() {
+                        let p = p_start + local_i;
+                        while cur_slot < slot_end
+                            && arena_prefix_idx(slots[cur_slot].mid, shift) <= p
+                        {
+                            cur_slot += 1;
+                        }
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "Bucket slot count is bounded well below u32::MAX"
+                        )]
+                        {
+                            *out_val = cur_slot as u32;
+                        }
+                    }
+                });
+            return;
+        }
         for slot in &self.slots {
             let p = arena_prefix_idx(slot.mid, shift);
             self.prefix_offsets[p + 1] += 1;
@@ -1273,18 +1466,30 @@ fn flush_pass2_batch(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let mut io_batch = spool_writer.checkout_batch()?;
     seq_spools
         .par_iter_mut()
-        .zip(io_batch.buckets.par_iter_mut())
         .enumerate()
-        .try_for_each(|(b_idx, (spool, out_bucket))| -> anyhow::Result<()> {
+        .try_for_each(|(b_idx, spool)| -> anyhow::Result<()> {
             for chunk in &chunk_outputs {
-                spool.write_batch(&chunk.payloads[b_idx], chunk.rec_counts[b_idx], out_bucket)?;
+                spool.stage_batch(&chunk.payloads[b_idx], chunk.rec_counts[b_idx])?;
             }
             Ok(())
         })?;
-    spool_writer.submit_batch(io_batch)
+
+    if seq_spools.iter().any(BucketSeqSpool::should_flush_frame) {
+        let mut io_batch = spool_writer.checkout_batch()?;
+        seq_spools
+            .par_iter_mut()
+            .zip(io_batch.buckets.par_iter_mut())
+            .try_for_each(|(spool, out_bucket)| -> anyhow::Result<()> {
+                if spool.should_flush_frame() {
+                    spool.compress_staging_into_io_bucket(out_bucket)?;
+                }
+                Ok(())
+            })?;
+        spool_writer.submit_batch(io_batch)?;
+    }
+    Ok(())
 }
 
 #[expect(
@@ -1872,14 +2077,12 @@ mod tests {
     #[test]
     fn test_staggered_contiguous_lz4_async_spool_and_parallel_decode_bijection() {
         let dir = tempfile::tempdir().unwrap();
-        // Verify phase-staggered initial thresholds across bucket 0..64
+        // Verify uniform 1 MiB unstaggered initial thresholds across bucket 0..64
         let spool0 = BucketSeqSpool::new(0);
         let spool63 = BucketSeqSpool::new(63);
-        assert_eq!(
-            spool0.next_flush_target_bytes,
-            BUCKET_FLUSH_STAGGER_STEP_BYTES
-        );
+        assert_eq!(spool0.next_flush_target_bytes, BUCKET_BLOCK_TARGET_BYTES);
         assert_eq!(spool63.next_flush_target_bytes, BUCKET_BLOCK_TARGET_BYTES);
+        assert!(!spool0.should_flush_frame());
 
         let mut spool = BucketSeqSpool::new(0);
         let mut spool_writer = Pass2SpoolWriter::spawn(dir.path()).unwrap();
@@ -1890,8 +2093,8 @@ mod tests {
             .filter_map(|&b| Residue::from_ascii(b))
             .collect();
 
-        // Write 16,000 records across 4 batches (~2.2 MiB uncompressed) exceeding both the
-        // initial staggered threshold (16 KiB) and subsequent BUCKET_BLOCK_TARGET_BYTES (1 MiB).
+        // Write 16,000 records across 4 batches (~2.2 MiB uncompressed) exceeding
+        // BUCKET_BLOCK_TARGET_BYTES (1 MiB) to produce multiple 3-way columnar zstd -1 frames.
         for batch_idx in 0u32..4 {
             let mut batch_payload = Vec::new();
             let base_i = batch_idx * 4_000;
@@ -1929,7 +2132,7 @@ mod tests {
 
         assert!(
             spool.frame_count >= 2,
-            "Expected multiple contiguous LZ4 frames, got {}",
+            "Expected multiple 3-way columnar zstd frames, got {}",
             spool.frame_count
         );
         assert_eq!(spool.record_count, 16_000);
@@ -1974,11 +2177,13 @@ mod tests {
 
     #[test]
     fn test_corrupt_lz4_frame_header_and_decompress_fail_closed() {
-        // Header claims comp_len = 100 inside a 12-byte buffer -> must fail closed
+        // Header claims comp_len = 100 inside a 20-byte buffer -> must fail closed
         let hdr = SpoolFrameHeader {
             uncomp_len: 64,
             comp_len: 100,
             rec_count: 1,
+            meta_len: 42,
+            ascii_len: 10,
         };
         let mut slab = CompressedBucketSlab {
             raw_bytes: hdr.to_le_bytes().to_vec(),
@@ -1988,13 +2193,15 @@ mod tests {
         };
         assert!(slab.parse_frame_index(64, 1, 1).is_err());
 
-        // Valid 12-byte header bounds but invalid LZ4 payload -> must fail closed during parallel decode
+        // Valid 20-byte header bounds but invalid zstd payload -> must fail closed during parallel decode
         let bad_hdr = SpoolFrameHeader {
             uncomp_len: 64,
             comp_len: 4,
             rec_count: 1,
+            meta_len: 42,
+            ascii_len: 10,
         };
-        let mut raw_bytes = Vec::with_capacity(16);
+        let mut raw_bytes = Vec::with_capacity(24);
         raw_bytes.extend_from_slice(&bad_hdr.to_le_bytes());
         raw_bytes.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
         let mut bad_slab = CompressedBucketSlab {
