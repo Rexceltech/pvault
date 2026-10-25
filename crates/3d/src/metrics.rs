@@ -125,6 +125,120 @@ impl UnitQuaternion {
             [2.0 * (xz - wy), 2.0 * (yz + wx), ww - xx - yy + zz],
         ]
     }
+
+    /// Normalizes a 4-component `[w, x, y, z]` array into a canonical `UnitQuaternion` (`w >= 0`).
+    #[inline]
+    #[must_use]
+    pub fn from_unnormalized(raw: [f32; 4]) -> Self {
+        let norm_sq = raw[0].mul_add(
+            raw[0],
+            raw[1].mul_add(raw[1], raw[2].mul_add(raw[2], raw[3] * raw[3])),
+        );
+        if !norm_sq.is_finite() || norm_sq < 1e-24 {
+            return Self::IDENTITY;
+        }
+        let inv_norm = 1.0 / norm_sq.sqrt();
+        let sign = if raw[0] < 0.0 { -inv_norm } else { inv_norm };
+        Self([raw[0] * sign, raw[1] * sign, raw[2] * sign, raw[3] * sign])
+    }
+
+    /// Extracts a `UnitQuaternion` from a $3 \times 3$ proper rotation matrix $R \in SO(3)$
+    /// via Shepperd's branch-stable trace/diagonal method (`Shepperd, 1978`).
+    #[inline]
+    #[must_use]
+    pub fn from_rotation_matrix(r: [[f32; 3]; 3]) -> Self {
+        let trace = r[0][0] + r[1][1] + r[2][2];
+        let raw = if trace > 0.0 {
+            let s = (trace + 1.0).sqrt() * 2.0;
+            [
+                0.25 * s,
+                (r[2][1] - r[1][2]) / s,
+                (r[0][2] - r[2][0]) / s,
+                (r[1][0] - r[0][1]) / s,
+            ]
+        } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+            let s = (1.0 + r[0][0] - r[1][1] - r[2][2])
+                .max(0.0)
+                .sqrt()
+                .max(1e-12)
+                * 2.0;
+            [
+                (r[2][1] - r[1][2]) / s,
+                0.25 * s,
+                (r[0][1] + r[1][0]) / s,
+                (r[0][2] + r[2][0]) / s,
+            ]
+        } else if r[1][1] > r[2][2] {
+            let s = (1.0 + r[1][1] - r[0][0] - r[2][2])
+                .max(0.0)
+                .sqrt()
+                .max(1e-12)
+                * 2.0;
+            [
+                (r[0][2] - r[2][0]) / s,
+                (r[0][1] + r[1][0]) / s,
+                0.25 * s,
+                (r[1][2] + r[2][1]) / s,
+            ]
+        } else {
+            let s = (1.0 + r[2][2] - r[0][0] - r[1][1])
+                .max(0.0)
+                .sqrt()
+                .max(1e-12)
+                * 2.0;
+            [
+                (r[1][0] - r[0][1]) / s,
+                (r[0][2] + r[2][0]) / s,
+                (r[1][2] + r[2][1]) / s,
+                0.25 * s,
+            ]
+        };
+        Self::from_unnormalized(raw)
+    }
+
+    /// Spherical linear interpolation (`slerp`) along the shortest geodesic arc on $SO(3)$
+    /// (`qa . qb >= 0`), with normalized linear (`nlerp`) small-angle guard when `qa . qb > 0.9995`.
+    #[inline]
+    #[must_use]
+    pub fn slerp(self, other: Self, alpha: f32) -> Self {
+        let t = if alpha.is_nan() {
+            0.0
+        } else {
+            alpha.clamp(0.0, 1.0)
+        };
+        if t <= 0.0 {
+            return self;
+        }
+        if t >= 1.0 {
+            return other;
+        }
+        let qa = self.0;
+        let mut qb = other.0;
+        let mut cos_omega = qa[0].mul_add(
+            qb[0],
+            qa[1].mul_add(qb[1], qa[2].mul_add(qb[2], qa[3] * qb[3])),
+        );
+        if cos_omega < 0.0 {
+            qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+            cos_omega = -cos_omega;
+        }
+        let (wa, wb) = if cos_omega > 0.9995 {
+            (1.0 - t, t)
+        } else {
+            let omega = cos_omega.clamp(-1.0, 1.0).acos();
+            let sin_omega = omega.sin().max(1e-12);
+            (
+                ((1.0 - t) * omega).sin() / sin_omega,
+                (t * omega).sin() / sin_omega,
+            )
+        };
+        Self::from_unnormalized([
+            wa.mul_add(qa[0], wb * qb[0]),
+            wa.mul_add(qa[1], wb * qb[1]),
+            wa.mul_add(qa[2], wb * qb[2]),
+            wa.mul_add(qa[3], wb * qb[3]),
+        ])
+    }
 }
 
 /// Superposition-free $C_\alpha$ Local Distance Difference Test (lDDT) report.
@@ -153,7 +267,9 @@ struct ResidueLddtAccumulator {
 }
 
 /// Computes the superposition-free $C_\alpha$ Local Distance Difference Test (lDDT, Mariani et al. 2013)
-/// across thresholds $\{0.5, 1.0, 2.0, 4.0\}$ Å within inclusion radius `radius`.
+/// across thresholds $\{0.5, 1.0, 2.0, 4.0\}$ Å within inclusion radius `radius`, normalized across
+/// the full reference chain `a` (`l_ref = a.len()`). Any trailing unaligned reference residues
+/// (`b.len()..a.len()`) are treated as non-conserved (`0.0` preserved checks).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -165,12 +281,21 @@ pub fn compute_ca_lddt(
     b: &[BackboneResidueAtoms],
     radius: LddtInclusionRadius,
 ) -> LddtReport {
-    let n = a.len().min(b.len());
-    if n <= 1 {
+    let l_ref = a.len();
+    let n_ali = l_ref.min(b.len());
+    if l_ref == 0 {
         return LddtReport {
             global_lddt: 1.0,
             min_residue_lddt: 1.0,
-            per_residue_lddt: vec![1.0; n],
+            per_residue_lddt: Vec::new(),
+        };
+    }
+    if l_ref == 1 {
+        let score = if n_ali == 1 { 1.0 } else { 0.0 };
+        return LddtReport {
+            global_lddt: score,
+            min_residue_lddt: score,
+            per_residue_lddt: vec![score],
         };
     }
 
@@ -178,13 +303,13 @@ pub fn compute_ca_lddt(
     let r0_sq = r0 * r0;
     let max_d_b = r0 + 4.0;
     let max_d_b_sq = max_d_b * max_d_b;
-    let mut accumulators = vec![ResidueLddtAccumulator::default(); n];
+    let mut accumulators = vec![ResidueLddtAccumulator::default(); n_ali];
 
-    for i in 0..n {
+    for i in 0..n_ali {
         let ca_a_i = a[i].ca;
         let ca_b_i = b[i].ca;
 
-        for j in (i + 1)..n {
+        for j in (i + 1)..n_ali {
             let d_a_sq = dist_sq(ca_a_i, a[j].ca);
             if d_a_sq <= r0_sq {
                 accumulators[i].total_checks += 4;
@@ -208,9 +333,17 @@ pub fn compute_ca_lddt(
                 accumulators[j].preserved += inc;
             }
         }
+
+        // Unaligned reference partners j in n_ali..l_ref within r0 contribute to the
+        // reference denominator (total_checks += 4) with 0 preserved thresholds.
+        for unaligned_ref in &a[n_ali..l_ref] {
+            if dist_sq(ca_a_i, unaligned_ref.ca) <= r0_sq {
+                accumulators[i].total_checks += 4;
+            }
+        }
     }
 
-    let mut per_residue_lddt = Vec::with_capacity(n);
+    let mut per_residue_lddt = Vec::with_capacity(l_ref);
     let mut sum_lddt = 0.0f64;
     let mut min_res = 1.0f32;
 
@@ -227,13 +360,153 @@ pub fn compute_ca_lddt(
         per_residue_lddt.push(res_score);
     }
 
-    let global_lddt = (sum_lddt / (n as f64)).clamp(0.0, 1.0) as f32;
+    if n_ali < l_ref {
+        min_res = 0.0;
+        per_residue_lddt.resize(l_ref, 0.0);
+    }
+
+    let global_lddt = (sum_lddt / (l_ref as f64)).clamp(0.0, 1.0) as f32;
     LddtReport {
         global_lddt,
         min_residue_lddt: min_res,
         per_residue_lddt,
     }
 }
+
+/// Computes the full-chain reference normalized $C_\alpha$ lDDT (`Mariani et al., 2013`) over an
+/// arbitrary gapped sequence/structural alignment `aligned_pairs: &[(u16, u16)]` (`(query_idx, target_idx)`).
+///
+/// Every intra-molecular reference pair $(i, j)$ in `full_query` within `radius` (`15.0 Å` default)
+/// is counted in the denominator (`total_checks += 4`), while unaligned query residues and unaligned
+/// spatial partner residues contribute `0` preserved thresholds (`INV-LDDT-FULL-QUERY-DENOMINATOR`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "lDDT ratios are in [0.0, 1.0] and residue counts fit in f32/f64"
+)]
+pub fn compute_ca_lddt_normalized(
+    full_query: &[BackboneResidueAtoms],
+    full_target: &[BackboneResidueAtoms],
+    aligned_pairs: &[(u16, u16)],
+    radius: LddtInclusionRadius,
+) -> LddtReport {
+    let l_ref = full_query.len();
+    let l_tgt = full_target.len();
+    if l_ref == 0 {
+        return LddtReport {
+            global_lddt: 1.0,
+            min_residue_lddt: 1.0,
+            per_residue_lddt: Vec::new(),
+        };
+    }
+
+    let mut query_to_target = vec![u32::MAX; l_ref];
+    for &(qp, tp) in aligned_pairs {
+        let q_idx = usize::from(qp);
+        let t_idx = usize::from(tp);
+        if q_idx < l_ref && t_idx < l_tgt {
+            query_to_target[q_idx] = u32::from(tp);
+        }
+    }
+
+    if l_ref == 1 {
+        let score = if query_to_target[0] == u32::MAX {
+            0.0
+        } else {
+            1.0
+        };
+        return LddtReport {
+            global_lddt: score,
+            min_residue_lddt: score,
+            per_residue_lddt: vec![score],
+        };
+    }
+
+    let mut aligned = Vec::with_capacity(aligned_pairs.len().min(l_ref));
+    let mut unaligned = Vec::new();
+    for (q_idx, &t_mapped) in query_to_target.iter().enumerate() {
+        if t_mapped == u32::MAX {
+            unaligned.push(q_idx);
+        } else {
+            aligned.push((q_idx, t_mapped as usize));
+        }
+    }
+
+    let r0 = radius.get();
+    let r0_sq = r0 * r0;
+    let max_d_b = r0 + 4.0;
+    let max_d_b_sq = max_d_b * max_d_b;
+    let mut accumulators = vec![ResidueLddtAccumulator::default(); l_ref];
+
+    // 1. Symmetric upper-triangle evaluation over aligned query residue pairs (a < b)
+    for a_idx in 0..aligned.len() {
+        let (qi, ti) = aligned[a_idx];
+        let ca_q_i = full_query[qi].ca;
+        let ca_t_i = full_target[ti].ca;
+
+        for &(qj, tj) in &aligned[(a_idx + 1)..] {
+            let d_q_sq = dist_sq(ca_q_i, full_query[qj].ca);
+            if d_q_sq <= r0_sq {
+                accumulators[qi].total_checks += 4;
+                accumulators[qj].total_checks += 4;
+
+                let d_t_sq = dist_sq(ca_t_i, full_target[tj].ca);
+                if d_t_sq >= max_d_b_sq {
+                    continue;
+                }
+                let diff = (d_q_sq.sqrt() - d_t_sq.sqrt()).abs();
+                let inc = if diff < 0.5 {
+                    4
+                } else if diff < 1.0 {
+                    3
+                } else if diff < 2.0 {
+                    2
+                } else {
+                    u32::from(diff < 4.0)
+                };
+                accumulators[qi].preserved += inc;
+                accumulators[qj].preserved += inc;
+            }
+        }
+
+        // 2. Unaligned spatial partners within r0 contribute to the reference denominator
+        // (total_checks += 4) with 0 preserved thresholds and zero sqrt() calls.
+        for &qu in &unaligned {
+            if dist_sq(ca_q_i, full_query[qu].ca) <= r0_sq {
+                accumulators[qi].total_checks += 4;
+            }
+        }
+    }
+
+    let mut per_residue_lddt = Vec::with_capacity(l_ref);
+    let mut sum_lddt = 0.0f64;
+    let mut min_res = 1.0f32;
+
+    for (q_idx, acc) in accumulators.into_iter().enumerate() {
+        let res_score = if query_to_target[q_idx] == u32::MAX {
+            0.0f32
+        } else if acc.total_checks == 0 {
+            1.0f32
+        } else {
+            (f64::from(acc.preserved) / f64::from(acc.total_checks)).clamp(0.0, 1.0) as f32
+        };
+        if res_score < min_res {
+            min_res = res_score;
+        }
+        sum_lddt += f64::from(res_score);
+        per_residue_lddt.push(res_score);
+    }
+
+    let global_lddt = (sum_lddt / (l_ref as f64)).clamp(0.0, 1.0) as f32;
+    LddtReport {
+        global_lddt,
+        min_residue_lddt: min_res,
+        per_residue_lddt,
+    }
+}
+
+pub use compute_ca_lddt_normalized as compute_lddt_ca_normalized;
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -335,23 +608,38 @@ fn solve_horn_unit_quaternion(cov: &[[f64; 3]; 3]) -> (UnitQuaternion, [[f64; 3]
 
 /// Computes optimal proper rigid-body $C_\alpha$ superposition (`target_b` rotated/translated onto `ref_a`)
 /// via Horn's $4 \times 4$ symmetric quaternion eigensystem (`10` fixed Jacobi sweeps on the stack,
-/// zero heap allocations) alongside the length-normalized Zhang-Skolnick TM-score.
+/// zero heap allocations) alongside the Zhang-Skolnick TM-score normalized by `target_b.len().max(ref_a.len())`.
+#[inline]
+#[must_use]
+pub fn compute_kabsch_tm_score(
+    ref_a: &[BackboneResidueAtoms],
+    target_b: &[BackboneResidueAtoms],
+) -> KabschTmReport {
+    compute_kabsch_tm_score_normalized(ref_a, target_b, target_b.len().max(ref_a.len()))
+}
+
+/// Computes optimal proper rigid-body $C_\alpha$ superposition over the $L_{\text{ali}}$ aligned pairs
+/// (`aligned_q`, `aligned_t`), while normalizing the Zhang-Skolnick length scale
+/// `d_0(L_target) = max(0.5, 1.24 * cbrt(max(L_target, 15) - 15) - 1.8)`
+/// and outer `1 / L_target` sum by `target_norm_len.max(L_ali)` (`Zhang & Skolnick, 2004`, `INV-TMSCORE-TARGET-NORM`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     reason = "Coordinates and TM-score/RMSD outputs are converted from f64 accumulator precision to f32"
 )]
-pub fn compute_kabsch_tm_score(
-    ref_a: &[BackboneResidueAtoms],
-    target_b: &[BackboneResidueAtoms],
+pub fn compute_kabsch_tm_score_normalized(
+    aligned_q: &[BackboneResidueAtoms],
+    aligned_t: &[BackboneResidueAtoms],
+    target_norm_len: usize,
 ) -> KabschTmReport {
-    let num_res = ref_a.len().min(target_b.len());
+    let num_res = aligned_q.len().min(aligned_t.len());
     if num_res == 0 {
+        let tm_score = if target_norm_len == 0 { 1.0 } else { 0.0 };
         return KabschTmReport {
             superposed_rmsd: 0.0,
-            tm_score: 1.0,
-            fold_class: FoldSimilarityClass::SameGlobalFold,
+            tm_score,
+            fold_class: FoldSimilarityClass::from_tm_score(tm_score),
             rotation: UnitQuaternion::IDENTITY,
             translation: [0.0; 3],
         };
@@ -362,8 +650,8 @@ pub fn compute_kabsch_tm_score(
     let mut mean_b = [0.0f64; 3];
     for idx in 0..num_res {
         for axis in 0..3 {
-            mean_a[axis] += f64::from(ref_a[idx].ca[axis]);
-            mean_b[axis] += f64::from(target_b[idx].ca[axis]);
+            mean_a[axis] += f64::from(aligned_q[idx].ca[axis]);
+            mean_b[axis] += f64::from(aligned_t[idx].ca[axis]);
         }
     }
     for axis in 0..3 {
@@ -374,14 +662,14 @@ pub fn compute_kabsch_tm_score(
     let mut cov = [[0.0f64; 3]; 3];
     for idx in 0..num_res {
         let xa = [
-            f64::from(ref_a[idx].ca[0]) - mean_a[0],
-            f64::from(ref_a[idx].ca[1]) - mean_a[1],
-            f64::from(ref_a[idx].ca[2]) - mean_a[2],
+            f64::from(aligned_q[idx].ca[0]) - mean_a[0],
+            f64::from(aligned_q[idx].ca[1]) - mean_a[1],
+            f64::from(aligned_q[idx].ca[2]) - mean_a[2],
         ];
         let yb = [
-            f64::from(target_b[idx].ca[0]) - mean_b[0],
-            f64::from(target_b[idx].ca[1]) - mean_b[1],
-            f64::from(target_b[idx].ca[2]) - mean_b[2],
+            f64::from(aligned_t[idx].ca[0]) - mean_b[0],
+            f64::from(aligned_t[idx].ca[1]) - mean_b[1],
+            f64::from(aligned_t[idx].ca[2]) - mean_b[2],
         ];
         for row_p in 0..3 {
             for col_q in 0..3 {
@@ -399,32 +687,34 @@ pub fn compute_kabsch_tm_score(
             - (rot[row][0] * mean_b[0] + rot[row][1] * mean_b[1] + rot[row][2] * mean_b[2]);
     }
 
-    // Zhang-Skolnick length scale d_0(L)
-    let l_eff = (num_res.max(15) as f64) - 15.0;
+    // Zhang-Skolnick length scale d_0(L_target) and outer 1 / L_target normalization
+    let norm_len = target_norm_len.max(num_res);
+    let inv_norm_len = 1.0 / (norm_len as f64);
+    let l_eff = (norm_len.max(15) as f64) - 15.0;
     let d0 = (1.24 * l_eff.cbrt() - 1.8).max(0.5);
     let d0_sq = d0 * d0;
 
     let mut sum_sq_err = 0.0f64;
     let mut sum_tm = 0.0f64;
     for idx in 0..num_res {
-        let bx = f64::from(target_b[idx].ca[0]);
-        let by = f64::from(target_b[idx].ca[1]);
-        let bz = f64::from(target_b[idx].ca[2]);
+        let bx = f64::from(aligned_t[idx].ca[0]);
+        let by = f64::from(aligned_t[idx].ca[1]);
+        let bz = f64::from(aligned_t[idx].ca[2]);
         let b_rot = [
             rot[0][0] * bx + rot[0][1] * by + rot[0][2] * bz + trans_f64[0],
             rot[1][0] * bx + rot[1][1] * by + rot[1][2] * bz + trans_f64[1],
             rot[2][0] * bx + rot[2][1] * by + rot[2][2] * bz + trans_f64[2],
         ];
-        let dx = f64::from(ref_a[idx].ca[0]) - b_rot[0];
-        let dy = f64::from(ref_a[idx].ca[1]) - b_rot[1];
-        let dz = f64::from(ref_a[idx].ca[2]) - b_rot[2];
+        let dx = f64::from(aligned_q[idx].ca[0]) - b_rot[0];
+        let dy = f64::from(aligned_q[idx].ca[1]) - b_rot[1];
+        let dz = f64::from(aligned_q[idx].ca[2]) - b_rot[2];
         let d_sq = dx * dx + dy * dy + dz * dz;
         sum_sq_err += d_sq;
         sum_tm += 1.0 / (1.0 + d_sq / d0_sq);
     }
 
     let superposed_rmsd = (sum_sq_err * inv_n).max(0.0).sqrt() as f32;
-    let tm_score = (sum_tm * inv_n).clamp(0.0, 1.0) as f32;
+    let tm_score = (sum_tm * inv_norm_len).clamp(0.0, 1.0) as f32;
     let fold_class = FoldSimilarityClass::from_tm_score(tm_score);
 
     KabschTmReport {
@@ -437,5 +727,135 @@ pub fn compute_kabsch_tm_score(
             trans_f64[1] as f32,
             trans_f64[2] as f32,
         ],
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Test harness synthetic residue indices and angles"
+)]
+mod tests {
+    use super::*;
+    use crate::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::Residue;
+    use std::f32::consts::PI;
+
+    fn build_synthetic_chain(len: usize, seed_offset: usize) -> Vec<BackboneResidueAtoms> {
+        let seq: Vec<Residue> = (0..len)
+            .map(|i| Residue::ALL[(i + seed_offset) % 20])
+            .collect();
+        let angles: Vec<(f32, f32, f32)> = (0..len)
+            .map(|i| {
+                let k = (i + seed_offset) % 40;
+                let (phi_d, psi_d) = if k < 18 {
+                    (-57.0, -47.0)
+                } else if k < 30 {
+                    (-128.0, 124.0)
+                } else {
+                    (-75.0 + (k as f32 * 4.0), 20.0)
+                };
+                (phi_d * PI / 180.0, psi_d * PI / 180.0, PI)
+            })
+            .collect();
+        synthesize_ideal_backbone(&seq, &angles)
+    }
+
+    #[test]
+    fn test_rm53_full_chain_self_alignment_vs_local_motif_normalization() {
+        let len_full = 400usize;
+        let query_400 = build_synthetic_chain(len_full, 0);
+        let target_400 = build_synthetic_chain(len_full, 17);
+
+        // (a) Full-chain self-alignment achieves TM-score == 1.0 and lDDT == 1.0
+        let full_pairs: Vec<(u16, u16)> = (0..len_full as u16).map(|i| (i, i)).collect();
+        let tm_self = compute_kabsch_tm_score_normalized(&query_400, &query_400, len_full);
+        let lddt_self = compute_ca_lddt_normalized(
+            &query_400,
+            &query_400,
+            &full_pairs,
+            LddtInclusionRadius::default(),
+        );
+        assert!(
+            (tm_self.tm_score - 1.0).abs() < 1e-6,
+            "Expected full self TM-score == 1.0, got {}",
+            tm_self.tm_score
+        );
+        assert_eq!(tm_self.fold_class, FoldSimilarityClass::SameGlobalFold);
+        assert!(
+            (lddt_self.global_lddt - 1.0).abs() < 1e-6,
+            "Expected full self lDDT == 1.0, got {}",
+            lddt_self.global_lddt
+        );
+
+        // (b) 12-residue local helix match embedded in a 400-residue chain yields TM-score < 0.05 and lDDT < 0.15
+        let local_len = 12usize;
+        let q_start = 120usize;
+        let t_start = 240usize;
+        let paired_q = &query_400[q_start..q_start + local_len];
+        // Even when the 12-residue segment is an exact rigid copy of query_400[q_start..q_start+12]:
+        let paired_t = &query_400[q_start..q_start + local_len];
+        let local_pairs: Vec<(u16, u16)> = (0..local_len)
+            .map(|k| ((q_start + k) as u16, (t_start + k) as u16))
+            .collect();
+
+        let tm_local = compute_kabsch_tm_score_normalized(paired_q, paired_t, target_400.len());
+        assert!(
+            tm_local.tm_score < 0.05,
+            "Expected 12-residue local match in 400-aa target to have TM-score < 0.05, got {}",
+            tm_local.tm_score
+        );
+        assert_eq!(tm_local.fold_class, FoldSimilarityClass::RandomTopology);
+
+        let lddt_local = compute_lddt_ca_normalized(
+            &query_400,
+            &target_400,
+            &local_pairs,
+            LddtInclusionRadius::default(),
+        );
+        assert!(
+            lddt_local.global_lddt < 0.15,
+            "Expected 12-residue local match in 400-aa query to have lDDT < 0.15, got {}",
+            lddt_local.global_lddt
+        );
+
+        // Also verify direct unequal-slice call compute_ca_lddt(&query_400, paired_t, ...)
+        let lddt_slice = compute_ca_lddt(&query_400, paired_t, LddtInclusionRadius::default());
+        assert!(
+            lddt_slice.global_lddt < 0.15,
+            "Expected unequal-slice compute_ca_lddt(400, 12) to have lDDT < 0.15, got {}",
+            lddt_slice.global_lddt
+        );
+    }
+
+    #[test]
+    fn test_unit_quaternion_from_rotation_matrix_and_slerp() {
+        let q_orig = UnitQuaternion::from_unnormalized([0.45, -0.62, 0.31, 0.56]);
+        let r_mat = q_orig.to_rotation_matrix();
+        let q_roundtrip = UnitQuaternion::from_rotation_matrix(r_mat);
+        let r_roundtrip = q_roundtrip.to_rotation_matrix();
+        for row in 0..3 {
+            for col in 0..3 {
+                assert!(
+                    (r_mat[row][col] - r_roundtrip[row][col]).abs() < 1e-5,
+                    "Matrix mismatch at ({row}, {col}): {} vs {}",
+                    r_mat[row][col],
+                    r_roundtrip[row][col]
+                );
+            }
+        }
+
+        // Shortest-arc slerp invariance under antipodal sign flip (-q represents same SO(3) rotation)
+        let q_a = UnitQuaternion::from_unnormalized([0.8, 0.3, -0.4, 0.2]);
+        let q_b = UnitQuaternion::from_unnormalized([0.2, -0.7, 0.5, 0.4]);
+        let q_b_neg = UnitQuaternion([-q_b.0[0], -q_b.0[1], -q_b.0[2], -q_b.0[3]]);
+        let mid_pos = q_a.slerp(q_b, 0.5).to_rotation_matrix();
+        let mid_neg = q_a.slerp(q_b_neg, 0.5).to_rotation_matrix();
+        for row in 0..3 {
+            for col in 0..3 {
+                assert!((mid_pos[row][col] - mid_neg[row][col]).abs() < 1e-5);
+            }
+        }
     }
 }
