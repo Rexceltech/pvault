@@ -314,7 +314,8 @@ impl<S: VaultStorage> McpServer<S> {
             anyhow::bail!("Either cluster_id or family_name must be provided");
         };
 
-        let dto = svc.inspect_cluster(selector, 8)?;
+        let mut dto = svc.inspect_cluster(selector, 5)?;
+        dto.top_tax_ids.truncate(5);
         Ok(serde_json::to_value(dto)?)
     }
 
