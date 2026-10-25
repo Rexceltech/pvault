@@ -542,7 +542,14 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
 
         let should_run_pass2 = match params.pass_mode {
             HomologSearchPassMode::SinglePassFast => false,
-            HomologSearchPassMode::TwoPassAdaptive => hits.len() < 8,
+            HomologSearchPassMode::TwoPassAdaptive => {
+                hits.len() < 8
+                    || hits
+                        .iter()
+                        .take(8)
+                        .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
+                        < 512
+            }
             HomologSearchPassMode::TwoPassForced => true,
         };
 
@@ -633,7 +640,6 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 }
 
                 if !pass2_shortlist.is_empty() {
-                    let pass2_min_pct_id = min_pct_id.saturating_sub(5);
                     let pass2_hits: Vec<TransitiveClusterHit> = pass2_shortlist
                         .into_par_iter()
                         .map_init(AlignerScratch::new, |scratch, c_idx| {
@@ -663,7 +669,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                             let aln = align_pssm_to_scratch_target_with_options(
                                 query,
                                 &pssm,
-                                pass2_min_pct_id,
+                                min_pct_id,
                                 params.comp_bias,
                                 params.scoring_mode,
                                 ent_bins.as_deref(),

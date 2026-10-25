@@ -469,10 +469,6 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
     /// Synthesizes a multi-cluster transitive MSA projected onto `query.query_residues` (`[0..|Q|)`),
     /// deduplicating `SeqId`s via a `RoaringBitmap` and applying `ClusterFacetFilter` and row caps
     /// *before* fetching Section 5 extents or decoding rANS streams.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Sequential multi-cluster MSA synthesis pipeline with adaptive two-pass PSSM expansion"
-    )]
     fn synthesize_query_msa(
         &self,
         query: &MultiClusterMsaQuery<'_>,
@@ -505,36 +501,10 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                 max_e_value: None,
                 comp_bias: CompositionBiasMode::Disabled,
                 scoring_mode: ScoringMode::StandardBlosum62,
-                pass_mode: match query.pass_mode {
-                    HomologSearchPassMode::TwoPassForced => HomologSearchPassMode::TwoPassForced,
-                    _ => HomologSearchPassMode::SinglePassFast,
-                },
+                pass_mode: query.pass_mode,
                 candidate_seqs: None,
             },
         );
-        if query.pass_mode == HomologSearchPassMode::TwoPassAdaptive && !matched_clusters.is_empty()
-        {
-            let pass1_candidate_seqs: u32 = matched_clusters
-                .iter()
-                .take(max_clusters_usize)
-                .fold(0u32, |acc, h| acc.saturating_add(h.member_count));
-            if matched_clusters.len() < max_clusters_usize
-                || pass1_candidate_seqs < query.max_total_seqs.get()
-            {
-                matched_clusters = self.search_homologous_clusters_with_params(
-                    q_res,
-                    &HomologSearchParams {
-                        min_pct_id: query.min_centroid_pct_id.get(),
-                        min_cov: 0,
-                        max_e_value: None,
-                        comp_bias: CompositionBiasMode::Disabled,
-                        scoring_mode: ScoringMode::StandardBlosum62,
-                        pass_mode: HomologSearchPassMode::TwoPassForced,
-                        candidate_seqs: None,
-                    },
-                );
-            }
-        }
         matched_clusters.truncate(max_clusters_usize);
 
         if matched_clusters.is_empty() {
