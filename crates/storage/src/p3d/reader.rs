@@ -14,7 +14,8 @@ use core::num::NonZeroU32;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{
     ANCHOR_STRIDE, AnchoredTorsionFrame, BackboneResidueAtoms, FoldSimilarityClass,
-    LddtInclusionRadius, compute_backbone_rmsd, compute_ca_lddt, compute_kabsch_tm_score, dist_sq,
+    LddtInclusionRadius, compute_backbone_rmsd, compute_ca_lddt, compute_ca_lddt_normalized,
+    compute_kabsch_tm_score, compute_kabsch_tm_score_normalized, dist_sq,
 };
 use pvault_3d::pdb_ingest::{PdbExportSpec, format_pdb_with_provenance};
 use pvault_3d::state3di::extract_3di_sequence;
@@ -1176,6 +1177,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
         let weight_denom = (w_1d + w_3di).max(1);
         let mut results = Vec::with_capacity(stage2_hits.len());
+        let mut paired_q = Vec::new();
+        let mut paired_t = Vec::new();
 
         for (c_idx, aln) in stage2_hits {
             let chain_ord = c_idx as u32;
@@ -1210,8 +1213,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 && t_res.len() == t_frame.len()
             {
                 let t_atoms = t_frame.reconstruct_full(&t_res)?;
-                let mut paired_q = Vec::with_capacity(aln.aligned_pairs.len());
-                let mut paired_t = Vec::with_capacity(aln.aligned_pairs.len());
+                paired_q.clear();
+                paired_t.clear();
+                paired_q.reserve(aln.aligned_pairs.len());
+                paired_t.reserve(aln.aligned_pairs.len());
                 for &(qp, tp) in &aln.aligned_pairs {
                     if let (Some(&qa), Some(&ta)) =
                         (q_atoms.get(usize::from(qp)), t_atoms.get(usize::from(tp)))
@@ -1221,9 +1226,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     }
                 }
                 if paired_q.len() >= 3 {
-                    let tm_res = compute_kabsch_tm_score(&paired_q, &paired_t);
-                    let lddt_res =
-                        compute_ca_lddt(&paired_q, &paired_t, LddtInclusionRadius::default());
+                    let tm_res =
+                        compute_kabsch_tm_score_normalized(&paired_q, &paired_t, t_atoms.len());
+                    let lddt_res = compute_ca_lddt_normalized(
+                        q_atoms,
+                        &t_atoms,
+                        &aln.aligned_pairs,
+                        LddtInclusionRadius::default(),
+                    );
                     (
                         tm_res.tm_score,
                         Some(tm_res.superposed_rmsd),
