@@ -1,0 +1,1141 @@
+//! Shared Disk-Spooling, Incremental CRC32C, and Atomic Staging Primitives (`pvault_storage::spool`).
+//!
+//! Provides:
+//! - Anonymous, unlinked temporary files (`O_TMPFILE` via `tempfile::tempfile_in`) in `CrcSpool` and
+//!   `BufTempFile` that transition from writing to reading via `Seek::rewind()`, guaranteeing zero orphan `.tmp` files even under `SIGKILL` (`kill -9`).
+//! - In-kernel zero-copy section splicing (`copy_file_range(2)`) via direct `File`-to-`File`
+//!   `std::io::copy` in `SectionPayload::write_to` and `splice_file_to_writer`.
+//! - Advisory contiguous physical extent pre-allocation (`preallocate_file` via `fallocate` with
+//!   `FallocateFlags::KEEP_SIZE`).
+//! - Deterministic RAII cleanup (`StagingTargetGuard`) for atomic `.pvault.tmp` output staging.
+
+use crate::format::{
+    PAGE_ALIGN, PVPACK_MAGIC, RawPvpackFooter, RawPvpackHeader, align_up,
+    compute_pvpack_footer_crc32c, compute_pvpack_header_crc32c,
+};
+use flate2::read::MultiGzDecoder;
+use pvault_core::sha256::Sha256Hasher;
+use pvault_core::types::OwnedInputArtifact;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, IntoInnerError, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+pub const STREAM_BUF_CAPACITY: usize = 1024 * 1024;
+
+/// Default rolling page-cache eviction window (`64 MiB`) for write-once disk spools.
+pub const DEFAULT_SPOOL_EVICT_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Niche-optimized OS page-cache eviction policy for disk-backed spools (`size_of::<SpoolCachePolicy>() == 8`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SpoolCachePolicy {
+    /// Retains written pages in the OS page cache for immediate re-read.
+    RetainInPageCache,
+    /// Evicts written pages every `window_bytes` via `POSIX_FADV_DONTNEED`.
+    RollingEvict { window_bytes: NonZeroU64 },
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SpoolCachePolicy>() == 8);
+};
+
+impl SpoolCachePolicy {
+    /// Default rolling `64 MiB` `POSIX_FADV_DONTNEED` eviction policy.
+    pub const DEFAULT_ROLLING: Self = match NonZeroU64::new(DEFAULT_SPOOL_EVICT_WINDOW_BYTES) {
+        Some(w) => Self::RollingEvict { window_bytes: w },
+        None => unreachable!(),
+    };
+}
+
+impl Default for SpoolCachePolicy {
+    fn default() -> Self {
+        Self::DEFAULT_ROLLING
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn advise_dontneed_range(file: &File, offset: u64, len: u64) {
+    if len > 0 {
+        let _ = rustix::fs::fadvise(
+            file,
+            offset,
+            NonZeroU64::new(len),
+            rustix::fs::Advice::DontNeed,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub fn advise_dontneed_range(_file: &File, _offset: u64, _len: u64) {}
+
+/// Shared rolling `POSIX_FADV_DONTNEED` page-cache eviction tracker used by both
+/// [`CrcFileWriter`] and [`EvictingFileWriter`].
+#[derive(Copy, Clone, Debug)]
+struct RollingPageCacheEvictor {
+    policy: SpoolCachePolicy,
+    last_evicted_offset: u64,
+}
+
+impl RollingPageCacheEvictor {
+    #[inline]
+    const fn new(policy: SpoolCachePolicy) -> Self {
+        Self {
+            policy,
+            last_evicted_offset: 0,
+        }
+    }
+
+    #[inline]
+    fn on_write(&mut self, file: &File, byte_len: u64) {
+        if let SpoolCachePolicy::RollingEvict { window_bytes } = self.policy {
+            let win = window_bytes.get();
+            if byte_len.saturating_sub(self.last_evicted_offset) >= win {
+                let evict_end = (byte_len / win) * win;
+                if evict_end > self.last_evicted_offset {
+                    advise_dontneed_range(
+                        file,
+                        self.last_evicted_offset,
+                        evict_end - self.last_evicted_offset,
+                    );
+                    self.last_evicted_offset = evict_end;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn evict_remaining(&mut self, file: &File, byte_len: u64) {
+        if let SpoolCachePolicy::RollingEvict { .. } = self.policy
+            && byte_len > self.last_evicted_offset
+        {
+            advise_dontneed_range(
+                file,
+                self.last_evicted_offset,
+                byte_len - self.last_evicted_offset,
+            );
+            self.last_evicted_offset = byte_len;
+        }
+    }
+}
+
+/// RAII guard for atomic `.tmp` output staging files.
+/// Removes the staging file on drop unless explicitly disarmed after `sync_all()` + rename.
+#[derive(Debug)]
+pub struct StagingTargetGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingTargetGuard {
+    #[must_use]
+    pub const fn new_file(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingTargetGuard {
+    fn drop(&mut self) {
+        if self.armed && self.path.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Advises the OS filesystem allocator to reserve a single contiguous physical extent of `byte_len`
+/// bytes for `file` without advancing its logical `i_size` (`FALLOC_FL_KEEP_SIZE`).
+///
+/// Silently ignores `ENOSYS` / `EOPNOTSUPP` / `EINVAL` on filesystems that do not support `fallocate`.
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn preallocate_file(file: &File, byte_len: u64) {
+    if byte_len > 0 {
+        let _ = rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, 0, byte_len);
+    }
+}
+
+/// Non-Linux no-op fallback for advisory physical extent reservation.
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub fn preallocate_file(_file: &File, _byte_len: u64) {}
+
+/// `Write` adapter that computes an incremental hardware CRC32C checksum, tracks total byte count,
+/// and enforces rolling `POSIX_FADV_DONTNEED` page-cache eviction.
+#[derive(Debug)]
+pub struct CrcFileWriter {
+    pub file: File,
+    pub crc32c: u32,
+    pub byte_len: u64,
+    evictor: RollingPageCacheEvictor,
+}
+
+impl CrcFileWriter {
+    #[must_use]
+    pub const fn new(file: File) -> Self {
+        Self::with_cache_policy(file, SpoolCachePolicy::DEFAULT_ROLLING)
+    }
+
+    #[must_use]
+    pub const fn with_cache_policy(file: File, cache_policy: SpoolCachePolicy) -> Self {
+        Self {
+            file,
+            crc32c: 0,
+            byte_len: 0,
+            evictor: RollingPageCacheEvictor::new(cache_policy),
+        }
+    }
+
+    #[inline]
+    fn evict_remaining(&mut self) {
+        self.evictor.evict_remaining(&self.file, self.byte_len);
+    }
+}
+
+impl Write for CrcFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.crc32c = crc32c::crc32c_append(self.crc32c, &buf[..n]);
+        self.byte_len += n as u64;
+        self.evictor.on_write(&self.file, self.byte_len);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Buffered anonymous (`O_TMPFILE`) section spool with incremental CRC32C calculation.
+///
+/// Backed by an unlinked read+write `File` created via `tempfile::tempfile_in(base_dir)` so zero
+/// directory entries exist on disk and zero orphan `.tmp` files can remain on `SIGKILL`.
+#[derive(Debug)]
+pub struct CrcSpool {
+    writer: BufWriter<CrcFileWriter>,
+}
+
+impl CrcSpool {
+    pub fn create(base_dir: &Path) -> std::io::Result<Self> {
+        let file = tempfile::tempfile_in(base_dir)?;
+        Ok(Self {
+            writer: BufWriter::with_capacity(512 * 1024, CrcFileWriter::new(file)),
+        })
+    }
+
+    #[inline]
+    pub fn writer_mut(&mut self) -> &mut BufWriter<CrcFileWriter> {
+        &mut self.writer
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn writer_ref(&self) -> &CrcFileWriter {
+        self.writer.get_ref()
+    }
+
+    /// Flushes the userspace buffer to the underlying anonymous file, evicts written pages if configured,
+    /// and returns `(byte_len, crc32c)`.
+    pub fn flush_stats(&mut self) -> std::io::Result<(u64, u32)> {
+        self.writer.flush()?;
+        let inner = self.writer.get_mut();
+        inner.evict_remaining();
+        Ok((inner.byte_len, inner.crc32c))
+    }
+
+    /// Flushes pending writes, evicts written pages, rewinds the underlying `File` cursor to `0`, and returns a mutable
+    /// reference to the raw `File` alongside `(byte_len, crc32c)`.
+    pub fn rewind_file_mut(&mut self) -> std::io::Result<(&mut File, u64, u32)> {
+        self.writer.flush()?;
+        let inner = self.writer.get_mut();
+        inner.evict_remaining();
+        let byte_len = inner.byte_len;
+        let crc32c = inner.crc32c;
+        inner.file.rewind()?;
+        Ok((&mut inner.file, byte_len, crc32c))
+    }
+
+    /// Consumes the spool, flushes pending writes, evicts written pages, rewinds the `File` cursor to `0`, and returns
+    /// the owned `(File, byte_len, crc32c)`.
+    pub fn into_rewound_file(mut self) -> std::io::Result<(File, u64, u32)> {
+        self.writer.flush()?;
+        let mut inner = self
+            .writer
+            .into_inner()
+            .map_err(IntoInnerError::into_error)?;
+        inner.evict_remaining();
+        inner.file.rewind()?;
+        Ok((inner.file, inner.byte_len, inner.crc32c))
+    }
+}
+
+/// `Write` adapter that tracks total written bytes and applies [`SpoolCachePolicy`] rolling page-cache eviction.
+#[derive(Debug)]
+pub struct EvictingFileWriter {
+    file: File,
+    byte_len: u64,
+    evictor: RollingPageCacheEvictor,
+}
+
+impl EvictingFileWriter {
+    #[must_use]
+    pub const fn new(file: File, cache_policy: SpoolCachePolicy) -> Self {
+        Self {
+            file,
+            byte_len: 0,
+            evictor: RollingPageCacheEvictor::new(cache_policy),
+        }
+    }
+
+    #[inline]
+    pub const fn get_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get_ref(&self) -> &File {
+        &self.file
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
+    #[inline]
+    fn into_file_evicted(mut self) -> File {
+        self.evictor.evict_remaining(&self.file, self.byte_len);
+        self.file
+    }
+}
+
+impl Write for EvictingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.byte_len += n as u64;
+        self.evictor.on_write(&self.file, self.byte_len);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Buffered anonymous (`O_TMPFILE`) run file used by external $k$-way merge sort and sub-section spooling.
+pub struct BufTempFile {
+    pub writer: BufWriter<EvictingFileWriter>,
+}
+
+impl BufTempFile {
+    pub fn create(base_dir: &Path) -> std::io::Result<Self> {
+        Self::create_with_policy(base_dir, SpoolCachePolicy::DEFAULT_ROLLING)
+    }
+
+    pub fn create_with_policy(
+        base_dir: &Path,
+        cache_policy: SpoolCachePolicy,
+    ) -> std::io::Result<Self> {
+        let file = tempfile::tempfile_in(base_dir)?;
+        Ok(Self {
+            writer: BufWriter::with_capacity(
+                256 * 1024,
+                EvictingFileWriter::new(file, cache_policy),
+            ),
+        })
+    }
+
+    /// Flushes the `BufWriter`, evicts written pages if configured, rewinds the underlying `File` cursor to `0`, and returns the raw `File`.
+    pub fn into_file(mut self) -> std::io::Result<File> {
+        self.writer.flush()?;
+        let inner = self
+            .writer
+            .into_inner()
+            .map_err(IntoInnerError::into_error)?;
+        let mut file = inner.into_file_evicted();
+        file.rewind()?;
+        Ok(file)
+    }
+
+    /// Flushes the `BufWriter`, rewinds the underlying `File` cursor to `0`, and wraps it in a `BufReader`.
+    pub fn into_reader(self) -> std::io::Result<BufReader<File>> {
+        let file = self.into_file()?;
+        Ok(BufReader::with_capacity(128 * 1024, file))
+    }
+}
+
+/// Flushes `writer`, rewinds `spool_file` to offset `0`, and executes a direct `File`-to-`File`
+/// `std::io::copy` (`copy_file_range(2)` on Linux) into `writer.get_mut()`, verifying that
+/// exactly `expected_len` bytes were spliced.
+pub fn splice_file_to_writer(
+    mut spool_file: &File,
+    expected_len: u64,
+    writer: &mut BufWriter<File>,
+) -> std::io::Result<()> {
+    writer.flush()?;
+    spool_file.rewind()?;
+    let copied = std::io::copy(&mut spool_file, writer.get_mut())?;
+    if copied != expected_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("short spool splice: expected {expected_len} bytes, copied {copied}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Represents a `.pvault` section payload either as a borrowed in-memory byte slice or a disk-spooled file.
+#[derive(Copy, Clone, Debug)]
+pub enum SectionPayload<'a> {
+    Slice(&'a [u8]),
+    Spool {
+        file: &'a File,
+        byte_len: u64,
+        crc32c: u32,
+    },
+}
+
+impl SectionPayload<'_> {
+    #[inline]
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        match self {
+            Self::Slice(b) => b.len(),
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "SectionPayload spooled byte length fits in 64-bit usize"
+            )]
+            Self::Spool { byte_len, .. } => *byte_len as usize,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn crc32c(&self) -> u32 {
+        match self {
+            Self::Slice(b) => crc32c::crc32c(b),
+            Self::Spool { crc32c, .. } => *crc32c,
+        }
+    }
+
+    /// Writes the section payload into `writer`, using buffered userspace writes for small in-memory
+    /// slices and direct `File`-to-`File` `copy_file_range(2)` splicing for disk-spooled sections.
+    pub fn write_to(&self, writer: &mut BufWriter<File>) -> std::io::Result<()> {
+        match self {
+            Self::Slice(b) => writer.write_all(b),
+            Self::Spool { file, byte_len, .. } => splice_file_to_writer(file, *byte_len, writer),
+        }
+    }
+}
+
+/// Writes `count` zero padding bytes to `writer` using a static 4096-byte page buffer.
+pub fn write_zero_padding<W: Write>(writer: &mut W, mut count: usize) -> std::io::Result<()> {
+    const ZEROS: [u8; PAGE_ALIGN] = [0u8; PAGE_ALIGN];
+    while count > 0 {
+        let chunk = count.min(PAGE_ALIGN);
+        writer.write_all(&ZEROS[..chunk])?;
+        count -= chunk;
+    }
+    Ok(())
+}
+
+/// Appends `.tmp` to `target` for atomic output staging.
+#[must_use]
+pub fn staging_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+/// Creates `path`, pre-allocates `bytes.len()` physical blocks, writes `bytes`, and invokes `sync_all()`.
+pub fn write_and_sync(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut f = File::create(path)?;
+    preallocate_file(&f, bytes.len() as u64);
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Threshold (`8 MiB`) at which [`ColdPackSink`] spills from in-memory `Vec<u8>` to an anonymous
+/// `O_TMPFILE` spool when `spool_dir` is configured.
+const COLD_PACK_SPOOL_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+enum ColdPackBackend {
+    InMemory { buf: Vec<u8>, crc32c: u32 },
+    Spooled { spool: CrcSpool, logical_len: u64 },
+}
+
+/// Zero-copy companion cold payload sink (`*.pvpack` and `*.p3d.pack`).
+///
+/// Reserves offset `0..64` for [`RawPvpackHeader`], appends aligned payload blocks with rolling
+/// `64 MiB` `POSIX_FADV_DONTNEED` eviction when spooled to an anonymous `O_TMPFILE`, and materializes
+/// the final `.pvpack` / `.p3d.pack` file via `linkat(AT_SYMLINK_FOLLOW)` + `rename` with zero
+/// payload bytes copied at `.finish()`.
+#[derive(Debug)]
+pub struct ColdPackSink {
+    backend: ColdPackBackend,
+}
+
+impl Default for ColdPackSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ColdPackSink {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            backend: ColdPackBackend::InMemory {
+                buf: vec![0u8; core::mem::size_of::<RawPvpackHeader>()],
+                crc32c: 0,
+            },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn current_offset(&self) -> u64 {
+        match &self.backend {
+            ColdPackBackend::InMemory { buf, .. } => buf.len() as u64,
+            ColdPackBackend::Spooled { logical_len, .. } => *logical_len,
+        }
+    }
+
+    /// Appends `bytes` at the next `align`-byte boundary inside the cold pack sink, returning
+    /// `(pack_offset, byte_len)`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Individual cluster delta or compressed header page block fits in u32"
+    )]
+    pub fn append_aligned(
+        &mut self,
+        bytes: &[u8],
+        align: usize,
+        spool_dir: Option<&Path>,
+    ) -> anyhow::Result<(u64, u32)> {
+        let cur = self.current_offset() as usize;
+        let aligned = align_up(cur, align);
+        let pad = aligned - cur;
+        let next_end = aligned
+            .checked_add(bytes.len())
+            .ok_or_else(|| anyhow::anyhow!("ColdPackSink byte offset overflow"))?;
+
+        if let ColdPackBackend::InMemory { buf, .. } = &mut self.backend
+            && let Some(dir) = spool_dir
+            && next_end >= COLD_PACK_SPOOL_THRESHOLD_BYTES
+        {
+            let existing = std::mem::take(buf);
+            let mut spool = CrcSpool::create(dir)?;
+            spool.writer_mut().write_all(&existing[..64])?;
+            spool.writer_mut().flush()?;
+            spool.writer_mut().get_mut().crc32c = 0;
+            if existing.len() > 64 {
+                spool.writer_mut().write_all(&existing[64..])?;
+            }
+            self.backend = ColdPackBackend::Spooled {
+                spool,
+                logical_len: existing.len() as u64,
+            };
+        }
+
+        match &mut self.backend {
+            ColdPackBackend::InMemory { buf, crc32c } => {
+                if pad > 0 {
+                    buf.resize(aligned, 0);
+                    *crc32c = crc32c::crc32c_append(*crc32c, &buf[cur..aligned]);
+                }
+                buf.extend_from_slice(bytes);
+                *crc32c = crc32c::crc32c_append(*crc32c, bytes);
+            }
+            ColdPackBackend::Spooled { spool, logical_len } => {
+                write_zero_padding(spool.writer_mut(), pad)?;
+                spool.writer_mut().write_all(bytes)?;
+                *logical_len = next_end as u64;
+            }
+        }
+
+        Ok((aligned as u64, bytes.len() as u32))
+    }
+
+    /// Flushes pending writes and returns `(payload_byte_len_excluding_header, payload_crc32c)`.
+    pub fn flush_payload_stats(&mut self) -> anyhow::Result<(u64, u32)> {
+        match &mut self.backend {
+            ColdPackBackend::InMemory { buf, crc32c } => {
+                Ok(((buf.len().saturating_sub(64)) as u64, *crc32c))
+            }
+            ColdPackBackend::Spooled { spool, .. } => {
+                let (total_len, crc) = spool.flush_stats()?;
+                Ok((total_len.saturating_sub(64), crc))
+            }
+        }
+    }
+
+    /// Stamps [`RawPvpackHeader`] at offset `0` and [`RawPvpackFooter`] at `payload_total_bytes`,
+    /// synchronizes the file, and materializes `pack_path` atomically.
+    pub fn finalize_to_path(
+        &mut self,
+        pack_path: &Path,
+        num_seqs: u64,
+        num_clusters: u64,
+        total_residues: u64,
+        header_crc32c: u32,
+        biological_digest: [u8; 32],
+    ) -> anyhow::Result<(u64, u32)> {
+        let (payload_bytes, payload_crc32c) = self.flush_payload_stats()?;
+        let payload_total_bytes = payload_bytes + 64;
+
+        let mut hdr = RawPvpackHeader {
+            magic: PVPACK_MAGIC,
+            num_seqs,
+            num_clusters,
+            total_residues,
+            header_crc32c,
+            payload_crc32c,
+            pack_header_crc32c: 0,
+            reserved: [0u8; 20],
+        };
+        hdr.pack_header_crc32c = compute_pvpack_header_crc32c(&hdr);
+
+        let mut ftr = RawPvpackFooter {
+            magic: PVPACK_MAGIC,
+            payload_total_bytes,
+            header_crc32c,
+            payload_crc32c,
+            biological_digest,
+            footer_crc32c: 0,
+            reserved: [0u8; 4],
+        };
+        ftr.footer_crc32c = compute_pvpack_footer_crc32c(&ftr);
+
+        let tmp_pack_path = staging_path(pack_path);
+        let _ = fs::remove_file(&tmp_pack_path);
+        let guard = StagingTargetGuard::new_file(tmp_pack_path.clone());
+
+        match &mut self.backend {
+            ColdPackBackend::InMemory { buf, .. } => {
+                buf[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+                buf.extend_from_slice(bytemuck::bytes_of(&ftr));
+                write_and_sync(&tmp_pack_path, buf)?;
+            }
+            ColdPackBackend::Spooled { spool, .. } => {
+                spool.writer_mut().flush()?;
+                let file = &spool.writer_ref().file;
+                file.write_all_at(bytemuck::bytes_of(&hdr), 0)?;
+                file.write_all_at(bytemuck::bytes_of(&ftr), payload_total_bytes)?;
+                file.sync_all()?;
+
+                #[cfg(target_os = "linux")]
+                let linked = {
+                    use std::os::fd::AsRawFd;
+                    let proc_fd = format!("/proc/self/fd/{}", file.as_raw_fd());
+                    rustix::fs::linkat(
+                        rustix::fs::CWD,
+                        &proc_fd,
+                        rustix::fs::CWD,
+                        &tmp_pack_path,
+                        rustix::fs::AtFlags::SYMLINK_FOLLOW,
+                    )
+                    .is_ok()
+                };
+                #[cfg(not(target_os = "linux"))]
+                let linked = false;
+
+                if !linked {
+                    let out_file = File::create(&tmp_pack_path)?;
+                    let total_file_bytes = payload_total_bytes + 64;
+                    preallocate_file(&out_file, total_file_bytes);
+                    let mut out_writer = BufWriter::with_capacity(256 * 1024, out_file);
+                    splice_file_to_writer(file, total_file_bytes, &mut out_writer)?;
+                    out_writer.flush()?;
+                    out_writer.get_ref().sync_all()?;
+                }
+            }
+        }
+
+        fs::rename(&tmp_pack_path, pack_path)?;
+        guard.disarm();
+        Ok((payload_bytes, payload_crc32c))
+    }
+}
+
+const MAX_RECORDED_ARTIFACTS: usize = 64;
+
+#[derive(Clone)]
+struct CachedInputArtifactEntry {
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    artifact: OwnedInputArtifact,
+}
+
+fn recorded_input_artifacts() -> &'static Mutex<HashMap<PathBuf, CachedInputArtifactEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, CachedInputArtifactEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_completed_artifact(
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    artifact: OwnedInputArtifact,
+) {
+    if let Ok(mut map) = recorded_input_artifacts().lock() {
+        if map.len() >= MAX_RECORDED_ARTIFACTS && !map.contains_key(&path) {
+            map.clear();
+        }
+        map.insert(
+            path,
+            CachedInputArtifactEntry {
+                file_len,
+                modified,
+                artifact,
+            },
+        );
+    }
+}
+
+/// Looks up a previously streamed [`OwnedInputArtifact`] for `path` (validating on-disk size and mtime),
+/// or computes it on demand (e.g., for positional `pread64` `.ffdata` or small companion `.index` files).
+#[must_use]
+pub fn lookup_or_hash_input_artifact(path: &Path) -> OwnedInputArtifact {
+    let meta = std::fs::metadata(path).ok();
+    let expected_len = meta.as_ref().map(std::fs::Metadata::len);
+    let expected_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+
+    if let Some(len) = expected_len
+        && let Ok(map) = recorded_input_artifacts().lock()
+        && let Some(found) = map.get(path)
+        && found.file_len == len
+        && found.modified == expected_mtime
+    {
+        return found.artifact.clone();
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let Ok(mut file) = File::open(path) else {
+        return OwnedInputArtifact::new(file_name, 1, None);
+    };
+    let mut hasher = Sha256Hasher::new();
+    let mut byte_len = 0u64;
+    let mut buf = vec![0u8; STREAM_BUF_CAPACITY];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                byte_len += n as u64;
+            }
+            Err(_) => {
+                return OwnedInputArtifact::new(file_name, byte_len, None);
+            }
+        }
+    }
+    let artifact = OwnedInputArtifact::new(file_name, byte_len, Some(hasher.finalize()));
+    record_completed_artifact(
+        path.to_path_buf(),
+        byte_len,
+        expected_mtime,
+        artifact.clone(),
+    );
+    artifact
+}
+
+struct HashingFileReader {
+    file: File,
+    hasher: Sha256Hasher,
+    byte_len: u64,
+}
+
+impl HashingFileReader {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            hasher: Sha256Hasher::new(),
+            byte_len: 0,
+        }
+    }
+
+    fn drain_remaining_and_finalize(mut self, path: &Path) -> (u64, OwnedInputArtifact) {
+        let mut drain_buf = [0u8; 16 * 1024];
+        while let Ok(n) = self.read(&mut drain_buf) {
+            if n == 0 {
+                break;
+            }
+        }
+        let len = self.byte_len;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        (
+            len,
+            OwnedInputArtifact::new(file_name, len, Some(self.hasher.finalize())),
+        )
+    }
+}
+
+impl Read for HashingFileReader {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.byte_len += n as u64;
+        }
+        Ok(n)
+    }
+}
+
+/// Pipelined background file stream
+/// that offloads `MultiGzDecoder` decompression and FIPS 180-4 SHA-256 input hashing onto a
+/// dedicated producer thread with a byte-budgeted (`stream_lookahead_bytes`) recycling channel.
+pub struct BufferedFileStream {
+    data_rx: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    free_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    producer_handle: Option<std::thread::JoinHandle<()>>,
+    cur_chunk: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl BufferedFileStream {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        let mut file = File::open(path)?;
+        let modified = file.metadata().ok().and_then(|m| m.modified().ok());
+        let mut magic = [0u8; 2];
+        let n = file.read(&mut magic)?;
+        file.seek(SeekFrom::Start(0))?;
+        let is_gz_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz"));
+        let is_gz_magic = n == 2 && magic == [0x1f, 0x8b];
+        let is_gzip = is_gz_ext || is_gz_magic;
+
+        let lookahead_bytes = crate::config::PvaultResourceConfig::global()
+            .ingest
+            .stream_lookahead_bytes
+            .get()
+            .as_usize();
+        let channel_depth = (lookahead_bytes / STREAM_BUF_CAPACITY).clamp(8, 256);
+
+        let (data_tx, data_rx) =
+            std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(channel_depth);
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(channel_depth);
+        let path_owned = path.to_path_buf();
+
+        let producer_handle = std::thread::spawn(move || {
+            let hashing = HashingFileReader::new(file);
+            if is_gzip {
+                let mut decoder =
+                    MultiGzDecoder::new(BufReader::with_capacity(STREAM_BUF_CAPACITY, hashing));
+                let ok = pump_reader_to_channel(&mut decoder, &data_tx, &free_rx);
+                drop(data_tx);
+                if ok {
+                    let hashing_inner = decoder.into_inner().into_inner();
+                    let (len, artifact) = hashing_inner.drain_remaining_and_finalize(&path_owned);
+                    record_completed_artifact(path_owned, len, modified, artifact);
+                }
+            } else {
+                let mut plain = hashing;
+                let ok = pump_reader_to_channel(&mut plain, &data_tx, &free_rx);
+                drop(data_tx);
+                if ok {
+                    let (len, artifact) = plain.drain_remaining_and_finalize(&path_owned);
+                    record_completed_artifact(path_owned, len, modified, artifact);
+                }
+            }
+        });
+
+        Ok(Self {
+            data_rx: Some(data_rx),
+            free_tx: Some(free_tx),
+            producer_handle: Some(producer_handle),
+            cur_chunk: Vec::new(),
+            pos: 0,
+            eof: false,
+        })
+    }
+}
+
+impl Drop for BufferedFileStream {
+    fn drop(&mut self) {
+        let _ = self.data_rx.take();
+        let _ = self.free_tx.take();
+        if let Some(handle) = self.producer_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn pump_reader_to_channel<R: Read>(
+    reader: &mut R,
+    data_tx: &std::sync::mpsc::SyncSender<std::io::Result<Vec<u8>>>,
+    free_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+) -> bool {
+    loop {
+        let mut buf = free_rx
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(STREAM_BUF_CAPACITY));
+        buf.resize(STREAM_BUF_CAPACITY, 0);
+        let mut filled = 0usize;
+        while filled < STREAM_BUF_CAPACITY {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    let _ = data_tx.send(Err(e));
+                    return false;
+                }
+            }
+        }
+        if filled == 0 {
+            return true;
+        }
+        buf.truncate(filled);
+        if data_tx.send(Ok(buf)).is_err() {
+            return false;
+        }
+    }
+}
+
+impl Read for BufferedFileStream {
+    #[inline]
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let avail = self.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(0);
+        }
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for BufferedFileStream {
+    #[inline]
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.pos >= self.cur_chunk.len() && !self.eof {
+            if self.cur_chunk.capacity() >= STREAM_BUF_CAPACITY {
+                let mut recycled = std::mem::take(&mut self.cur_chunk);
+                recycled.clear();
+                if let Some(ref tx) = self.free_tx {
+                    let _ = tx.try_send(recycled);
+                }
+            } else {
+                self.cur_chunk.clear();
+            }
+            self.pos = 0;
+            let Some(ref rx) = self.data_rx else {
+                self.eof = true;
+                break;
+            };
+            match rx.recv() {
+                Ok(Ok(chunk)) => {
+                    self.cur_chunk = chunk;
+                }
+                Ok(Err(err)) => {
+                    self.eof = true;
+                    return Err(err);
+                }
+                Err(_) => {
+                    self.eof = true;
+                    break;
+                }
+            }
+        }
+        Ok(&self.cur_chunk[self.pos..])
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.cur_chunk.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn test_anonymous_spools_leave_zero_directory_entries_and_splice_cleanly() -> anyhow::Result<()>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let spool_dir = temp_dir.path();
+
+        // 1. Create active CrcSpool and BufTempFile inside spool_dir
+        let mut crc_spool = CrcSpool::create(spool_dir)?;
+        let payload_a = vec![0xA5u8; 65_536];
+        crc_spool.writer_mut().write_all(&payload_a)?;
+        let (byte_len, crc) = crc_spool.flush_stats()?;
+        assert_eq!(byte_len, payload_a.len() as u64);
+        assert_eq!(crc, crc32c::crc32c(&payload_a));
+
+        let mut buf_temp = BufTempFile::create(spool_dir)?;
+        let payload_b = vec![0x5Au8; 32_768];
+        buf_temp.writer.write_all(&payload_b)?;
+
+        // Verify anonymous spool fd invariant: zero directory entries exist in spool_dir while files are open!
+        let visible_entries: Vec<_> = fs::read_dir(spool_dir)?.collect();
+        assert!(
+            visible_entries.is_empty(),
+            "Expected 0 visible directory entries for O_TMPFILE spools, found {}",
+            visible_entries.len()
+        );
+
+        // Verify rewind invariant on BufTempFile
+        let mut reader = buf_temp.into_reader()?;
+        let mut read_back_b = Vec::new();
+        reader.read_to_end(&mut read_back_b)?;
+        assert_eq!(read_back_b, payload_b);
+
+        // Verify splice cursor sync and length verification via SectionPayload::Spool
+        let target_path = spool_dir.join("spliced_output.bin");
+        let target_file = File::create(&target_path)?;
+        let header_slice = b"PVAULT_HEADER_PREFIX";
+        let footer_slice = b"PVAULT_FOOTER_SUFFIX";
+        let total_expected = header_slice.len() + payload_a.len() + footer_slice.len();
+        preallocate_file(&target_file, total_expected as u64);
+
+        let mut writer = BufWriter::with_capacity(64 * 1024, target_file);
+        SectionPayload::Slice(header_slice).write_to(&mut writer)?;
+        SectionPayload::Spool {
+            file: &crc_spool.writer_ref().file,
+            byte_len,
+            crc32c: crc,
+        }
+        .write_to(&mut writer)?;
+        SectionPayload::Slice(footer_slice).write_to(&mut writer)?;
+        writer.flush()?;
+
+        let final_bytes = fs::read(&target_path)?;
+        assert_eq!(final_bytes.len(), total_expected);
+        assert_eq!(&final_bytes[..header_slice.len()], header_slice);
+        assert_eq!(
+            &final_bytes[header_slice.len()..header_slice.len() + payload_a.len()],
+            payload_a.as_slice()
+        );
+        assert_eq!(
+            &final_bytes[header_slice.len() + payload_a.len()..],
+            footer_slice
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cold_pack_sink_zero_copy_otmpfile_linkat_and_envelope_validation() -> anyhow::Result<()>
+    {
+        use crate::format::validate_pvpack_envelope;
+
+        let temp_dir = tempfile::tempdir()?;
+        let spool_dir = temp_dir.path();
+        let mut sink = ColdPackSink::new();
+
+        // Force spill over 8 MiB threshold into anonymous O_TMPFILE, with unaligned tail length
+        let block_a = vec![0x3Cu8; 5 * 1024 * 1024];
+        let block_b = vec![0x9Au8; 4 * 1024 * 1024 + 3];
+        let (off_a, len_a) = sink.append_aligned(&block_a, 64, Some(spool_dir))?;
+        let (off_b, len_b) = sink.append_aligned(&block_b, 1, Some(spool_dir))?;
+        let off_a_usize = usize::try_from(off_a)?;
+        let off_b_usize = usize::try_from(off_b)?;
+        assert_eq!(off_a_usize, 64);
+        assert_eq!(len_a as usize, block_a.len());
+        assert_eq!(off_b_usize, 64 + block_a.len());
+        assert_eq!(len_b as usize, block_b.len());
+
+        // Verify anonymous spool fd while ColdPackSink is spooled
+        let visible_entries: Vec<_> = fs::read_dir(spool_dir)?.collect();
+        assert!(visible_entries.is_empty());
+
+        let pack_path = spool_dir.join("test_vault.pvpack");
+        let bio_digest = [0x42u8; 32];
+        let (payload_bytes, payload_crc) =
+            sink.finalize_to_path(&pack_path, 1_000, 100, 250_000, 0xCAFE_BABE, bio_digest)?;
+        assert_eq!(
+            usize::try_from(payload_bytes)?,
+            block_a.len() + block_b.len()
+        );
+
+        let disk_bytes = fs::read(&pack_path)?;
+        let validated_total = validate_pvpack_envelope(
+            &disk_bytes,
+            0xCAFE_BABE,
+            payload_crc,
+            1_000,
+            100,
+            Some(bio_digest),
+        )?;
+        assert_eq!(validated_total, payload_bytes + 64);
+        // Mismatched header_crc32c, payload_crc32c, cardinality, or biological_digest must fail fast
+        assert!(
+            validate_pvpack_envelope(
+                &disk_bytes,
+                0xDEAD_BEEF,
+                payload_crc,
+                1_000,
+                100,
+                Some(bio_digest)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pvpack_envelope(
+                &disk_bytes,
+                0xCAFE_BABE,
+                payload_crc ^ 1,
+                1_000,
+                100,
+                Some(bio_digest)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pvpack_envelope(
+                &disk_bytes,
+                0xCAFE_BABE,
+                payload_crc,
+                1_001,
+                100,
+                Some(bio_digest)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pvpack_envelope(
+                &disk_bytes,
+                0xCAFE_BABE,
+                payload_crc,
+                1_000,
+                100,
+                Some([0x99u8; 32])
+            )
+            .is_err()
+        );
+        assert_eq!(
+            &disk_bytes[off_a_usize..off_a_usize + len_a as usize],
+            block_a.as_slice()
+        );
+        assert_eq!(
+            &disk_bytes[off_b_usize..off_b_usize + len_b as usize],
+            block_b.as_slice()
+        );
+        Ok(())
+    }
+}

@@ -1,0 +1,994 @@
+//! Section 5: Context-Free Open Syncmer CSR Index (`SectionKind::SyncmerIndex`).
+//!
+//! Partitions `0..num_clusters` into `65,536`-cluster (`u16`) logical shards and indexes each
+//! centroid's context-free Open Syncmers across `262,144` buckets (`SyncmerBucketId::SPACE`).
+//!
+//! - **Ingest (`SyncmerIndexSink`):** Accumulates one `65,536`-cluster shard in memory (`< 24 MiB`)
+//!   and spills completed shards across `64` bucket-range `BufTempFile` partition spools (`4,096` buckets
+//!   per partition). During `finalize_section`, each partition spool is read via a single sequential
+//!   `read_to_end`, transposed in memory in one linear CSR pass, and written sequentially to the
+//!   section output (`1x` sequential read + `1x` sequential write, zero random seeks, `< 128 MiB` RAM).
+//! - **Query Stage 0 (`query_syncmer_shortlist`):** Pre-slices the $M$ query syncmer buckets by
+//!   `shard_id` in $O(M \times \text{num\_shards})$ (`< 30 µs`), then accumulates per-cluster hit counts
+//!   in parallel across Rayon workers using a thread-local `64 KB` (`[u8; 65_536]`) L1/L2-cache-resident
+//!   buffer to select the top `SYNCMER_SHORTLIST_GATE = 8,192` candidate clusters for Stage 1 (`QueryKmerScorer`).
+
+use crate::format::{CACHE_LINE_ALIGN, align_up};
+use crate::spool::{BufTempFile, CrcSpool, SectionPayload, write_zero_padding};
+use pvault_core::search::{
+    SYNCMER_BYPASS_QUERY_LEN, SyncmerBucketId, extract_open_syncmers_residues,
+    homolog_centroid_len_bounds,
+};
+use pvault_core::types::{
+    PVSYNC_MAGIC, RawClusterMeta, RawSyncmerIndexHeader, RawSyncmerShardMeta,
+    SYNCMER_SHARD_CLUSTERS,
+};
+use rayon::prelude::*;
+use std::io::{Read, Write};
+use std::path::Path;
+
+/// Maximum number of candidate clusters forwarded from Stage 0 (`SyncmerIndex`) to Stage 1 (`QueryKmerScorer`).
+pub const SYNCMER_SHORTLIST_GATE: usize = 8_192;
+
+const NUM_BUCKET_PARTITIONS: usize = 64;
+const BUCKETS_PER_PARTITION: usize = SyncmerBucketId::SPACE / NUM_BUCKET_PARTITIONS; // 4,096
+
+/// Zero-copy, bounds-verified view over `SectionKind::SyncmerIndex`.
+#[derive(Copy, Clone, Debug)]
+pub struct SyncmerIndexView<'a> {
+    header: &'a RawSyncmerIndexHeader,
+    shards: &'a [RawSyncmerShardMeta],
+    bucket_offsets: &'a [u64],
+    postings_words: &'a [u16],
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "64-bit SyncmerIndex section offsets map directly into 64-bit host slice indices and num_shards fits in u32"
+)]
+impl<'a> SyncmerIndexView<'a> {
+    /// Parses and validates `SectionKind::SyncmerIndex` bytes (`None` if the section is empty).
+    pub fn parse_and_validate(
+        raw: &'a [u8],
+        expected_clusters: u64,
+    ) -> anyhow::Result<Option<Self>> {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let hdr_size = core::mem::size_of::<RawSyncmerIndexHeader>();
+        if raw.len() < hdr_size {
+            anyhow::bail!(
+                "SyncmerIndex section too small ({}B < {hdr_size}B)",
+                raw.len()
+            );
+        }
+        let header: &'a RawSyncmerIndexHeader = bytemuck::try_from_bytes(&raw[..hdr_size])
+            .map_err(|e| anyhow::anyhow!("Unaligned RawSyncmerIndexHeader: {e}"))?;
+        if header.magic != PVSYNC_MAGIC {
+            anyhow::bail!("Invalid SyncmerIndex magic: {:?}", header.magic);
+        }
+        if header.num_clusters != expected_clusters {
+            anyhow::bail!(
+                "SyncmerIndex num_clusters {} != expected {expected_clusters}",
+                header.num_clusters
+            );
+        }
+        let expected_shards = expected_clusters.div_ceil(SYNCMER_SHARD_CLUSTERS as u64) as u32;
+        if header.num_shards != expected_shards {
+            anyhow::bail!(
+                "SyncmerIndex num_shards {} != expected {expected_shards}",
+                header.num_shards
+            );
+        }
+        if header.num_buckets as usize != SyncmerBucketId::SPACE {
+            anyhow::bail!(
+                "SyncmerIndex num_buckets {} != {}",
+                header.num_buckets,
+                SyncmerBucketId::SPACE
+            );
+        }
+
+        let shard_start = header.shard_meta_offset as usize;
+        let shard_end = shard_start
+            .checked_add((header.num_shards as usize) * core::mem::size_of::<RawSyncmerShardMeta>())
+            .ok_or_else(|| anyhow::anyhow!("SyncmerIndex shard_meta overflow"))?;
+        let shard_bytes = raw
+            .get(shard_start..shard_end)
+            .ok_or_else(|| anyhow::anyhow!("SyncmerIndex shard_meta out of bounds"))?;
+        let shards: &'a [RawSyncmerShardMeta] = if shard_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(shard_bytes)
+                .map_err(|e| anyhow::anyhow!("SyncmerIndex shard_meta cast error: {e}"))?
+        };
+
+        let boff_start = header.bucket_offsets_offset as usize;
+        let boff_end = boff_start
+            .checked_add((SyncmerBucketId::SPACE + 1) * core::mem::size_of::<u64>())
+            .ok_or_else(|| anyhow::anyhow!("SyncmerIndex bucket_offsets overflow"))?;
+        let boff_bytes = raw
+            .get(boff_start..boff_end)
+            .ok_or_else(|| anyhow::anyhow!("SyncmerIndex bucket_offsets out of bounds"))?;
+        let bucket_offsets: &'a [u64] = bytemuck::try_cast_slice(boff_bytes)
+            .map_err(|e| anyhow::anyhow!("SyncmerIndex bucket_offsets cast error: {e}"))?;
+
+        let (post_start, post_len) = (
+            header.postings_offset as usize,
+            header.postings_byte_len as usize,
+        );
+        if !post_len.is_multiple_of(2) {
+            anyhow::bail!("SyncmerIndex postings_byte_len {post_len} is not 2-byte aligned");
+        }
+        let post_end = post_start
+            .checked_add(post_len)
+            .ok_or_else(|| anyhow::anyhow!("SyncmerIndex postings overflow"))?;
+        let post_bytes = raw
+            .get(post_start..post_end)
+            .ok_or_else(|| anyhow::anyhow!("SyncmerIndex postings out of bounds"))?;
+        let postings_words: &'a [u16] = if post_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(post_bytes)
+                .map_err(|e| anyhow::anyhow!("SyncmerIndex postings cast error: {e}"))?
+        };
+
+        if bucket_offsets.last().copied() != Some(header.postings_byte_len) {
+            anyhow::bail!(
+                "SyncmerIndex sentinel bucket offset {:?} != postings_byte_len {}",
+                bucket_offsets.last(),
+                header.postings_byte_len
+            );
+        }
+
+        Ok(Some(Self {
+            header,
+            shards,
+            bucket_offsets,
+            postings_words,
+        }))
+    }
+
+    /// Reconstructs `SyncmerIndexView` in $O(1)$ from already-validated section bytes.
+    #[inline]
+    #[must_use]
+    pub fn from_validated(raw: &'a [u8]) -> Option<Self> {
+        let hdr_size = core::mem::size_of::<RawSyncmerIndexHeader>();
+        let header: &'a RawSyncmerIndexHeader = bytemuck::from_bytes(raw.get(..hdr_size)?);
+        let shard_start = header.shard_meta_offset as usize;
+        let shard_len = (header.num_shards as usize) * core::mem::size_of::<RawSyncmerShardMeta>();
+        let shard_bytes = &raw[shard_start..shard_start + shard_len];
+        let shards: &'a [RawSyncmerShardMeta] = if shard_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::cast_slice(shard_bytes)
+        };
+        let boff_start = header.bucket_offsets_offset as usize;
+        let boff_len = (SyncmerBucketId::SPACE + 1) * core::mem::size_of::<u64>();
+        let bucket_offsets: &'a [u64] =
+            bytemuck::cast_slice(&raw[boff_start..boff_start + boff_len]);
+        let (post_start, post_len) = (
+            header.postings_offset as usize,
+            header.postings_byte_len as usize,
+        );
+        let post_bytes = &raw[post_start..post_start + post_len];
+        let postings_words: &'a [u16] = if post_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::cast_slice(post_bytes)
+        };
+        Some(Self {
+            header,
+            shards,
+            bucket_offsets,
+            postings_words,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> &'a RawSyncmerIndexHeader {
+        self.header
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn shards(&self) -> &'a [RawSyncmerShardMeta] {
+        self.shards
+    }
+
+    /// Returns the `u16` postings stream `[shard_id: u16, count: u16, local_ids: [u16; count]]*`
+    /// for `bucket` in $O(1)$ time.
+    #[inline]
+    #[must_use]
+    pub fn bucket_words(&self, bucket: SyncmerBucketId) -> &'a [u16] {
+        let idx = bucket.as_usize();
+        let start_word = (self.bucket_offsets[idx] as usize) >> 1;
+        let end_word = (self.bucket_offsets[idx + 1] as usize) >> 1;
+        self.postings_words.get(start_word..end_word).unwrap_or(&[])
+    }
+}
+
+enum FinalizedSyncmerSection {
+    Unbuilt,
+    InMemory(Vec<u8>),
+    Spooled {
+        file: std::fs::File,
+        byte_len: u64,
+        crc32c: u32,
+    },
+}
+
+/// Bounded-memory streaming builder for `SectionKind::SyncmerIndex`.
+pub struct SyncmerIndexSink {
+    num_clusters: u64,
+    shards_meta: Vec<RawSyncmerShardMeta>,
+    cur_shard_count: u32,
+    cur_min_len: u16,
+    cur_max_len: u16,
+    cur_first_seq_hi16: u16,
+    /// Active `65,536`-cluster shard postings `(bucket_id, local_cluster_id)`.
+    cur_shard_postings: Vec<(u32, u16)>,
+    /// Exact byte length accumulated for each of the `262,144` buckets across all flushed shards.
+    bucket_byte_lens: Vec<u32>,
+    /// `64` bucket-range `BufTempFile` partition spools (`4,096` buckets per partition).
+    partition_spools: Vec<Option<BufTempFile>>,
+    finalized: FinalizedSyncmerSection,
+}
+
+impl Default for SyncmerIndexSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyncmerIndexSink {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            num_clusters: 0,
+            shards_meta: Vec::new(),
+            cur_shard_count: 0,
+            cur_min_len: u16::MAX,
+            cur_max_len: 0,
+            cur_first_seq_hi16: 0,
+            cur_shard_postings: Vec::new(),
+            bucket_byte_lens: Vec::new(),
+            partition_spools: (0..NUM_BUCKET_PARTITIONS).map(|_| None).collect(),
+            finalized: FinalizedSyncmerSection::Unbuilt,
+        }
+    }
+
+    /// Appends a cluster's pre-extracted Open Syncmer buckets to the active `65,536`-cluster logical shard,
+    /// spilling the completed shard across the 64 bucket-range partition spools when full.
+    pub fn append_cluster(
+        &mut self,
+        first_seq_id: u32,
+        centroid_len: u16,
+        syncmer_buckets: &[SyncmerBucketId],
+        spool_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        if self.cur_shard_count == 0 {
+            self.cur_min_len = centroid_len;
+            self.cur_max_len = centroid_len;
+            self.cur_first_seq_hi16 = (first_seq_id >> 16) as u16;
+        } else {
+            self.cur_min_len = self.cur_min_len.min(centroid_len);
+            self.cur_max_len = self.cur_max_len.max(centroid_len);
+        }
+
+        let local_cid = u16::try_from(self.cur_shard_count)?;
+        for &b in syncmer_buckets {
+            self.cur_shard_postings.push((b.get(), local_cid));
+        }
+
+        self.num_clusters += 1;
+        self.cur_shard_count += 1;
+
+        if (self.cur_shard_count as usize) == SYNCMER_SHARD_CLUSTERS {
+            self.flush_active_shard(spool_dir)?;
+        }
+        Ok(())
+    }
+
+    fn push_active_shard_meta(&mut self) -> anyhow::Result<u16> {
+        let shard_id = u16::try_from(self.shards_meta.len())?;
+        let cluster_count_minus_1 = u16::try_from(self.cur_shard_count - 1)?;
+        self.shards_meta.push(RawSyncmerShardMeta {
+            min_centroid_len: if self.cur_min_len == u16::MAX {
+                0
+            } else {
+                self.cur_min_len
+            },
+            max_centroid_len: self.cur_max_len,
+            cluster_count_minus_1,
+            first_seq_id_hi16: self.cur_first_seq_hi16,
+        });
+        self.cur_shard_count = 0;
+        self.cur_min_len = u16::MAX;
+        self.cur_max_len = 0;
+        Ok(shard_id)
+    }
+
+    fn flush_active_shard(&mut self, spool_dir: Option<&Path>) -> anyhow::Result<()> {
+        if self.cur_shard_count == 0 {
+            return Ok(());
+        }
+        let shard_id = self.push_active_shard_meta()?;
+        if self.bucket_byte_lens.is_empty() {
+            self.bucket_byte_lens = vec![0u32; SyncmerBucketId::SPACE];
+        }
+        self.cur_shard_postings.par_sort_unstable();
+
+        let base_dir = spool_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let postings = &self.cur_shard_postings[..];
+
+        // Locate the 64 partition boundaries in O(64 log N) time
+        let mut part_bounds = [0usize; NUM_BUCKET_PARTITIONS + 1];
+        for (p, slot) in part_bounds
+            .iter_mut()
+            .enumerate()
+            .take(NUM_BUCKET_PARTITIONS)
+            .skip(1)
+        {
+            let target_bucket = p * BUCKETS_PER_PARTITION;
+            *slot = postings.partition_point(|&(b, _)| (b as usize) < target_bucket);
+        }
+        part_bounds[NUM_BUCKET_PARTITIONS] = postings.len();
+
+        // Frame all 64 partitions and accumulate disjoint 4,096-bucket byte lengths in parallel
+        let part_frames: anyhow::Result<Vec<Vec<u16>>> = self
+            .bucket_byte_lens
+            .par_chunks_mut(BUCKETS_PER_PARTITION)
+            .enumerate()
+            .map(|(part_idx, part_byte_lens)| -> anyhow::Result<Vec<u16>> {
+                let slice = &postings[part_bounds[part_idx]..part_bounds[part_idx + 1]];
+                if slice.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let bucket_base = part_idx * BUCKETS_PER_PARTITION;
+                let mut frame_words = Vec::with_capacity(slice.len() + 256);
+                let mut i = 0usize;
+                while i < slice.len() {
+                    let bucket_id = slice[i].0 as usize;
+                    let mut j = i + 1;
+                    while j < slice.len() && slice[j].0 as usize == bucket_id {
+                        j += 1;
+                    }
+                    let count = j - i;
+                    let count_minus_1 = u16::try_from(count - 1)?;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "BUCKETS_PER_PARTITION is 4096 (< u16::MAX)"
+                    )]
+                    let local_bucket = (bucket_id - bucket_base) as u16;
+                    frame_words.extend_from_slice(&[local_bucket, shard_id, count_minus_1]);
+                    frame_words.extend(slice[i..j].iter().map(|&(_, local_cid)| local_cid));
+
+                    let run_bytes = u32::try_from((2 + count) * 2)?;
+                    let local_idx = usize::from(local_bucket);
+                    part_byte_lens[local_idx] = part_byte_lens[local_idx]
+                        .checked_add(run_bytes)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("SyncmerIndex bucket byte length overflow")
+                        })?;
+                    i = j;
+                }
+                Ok(frame_words)
+            })
+            .collect();
+
+        for (part_idx, frame_words) in part_frames?.into_iter().enumerate() {
+            if frame_words.is_empty() {
+                continue;
+            }
+            let spool = match &mut self.partition_spools[part_idx] {
+                Some(s) => s,
+                slot @ None => slot.insert(BufTempFile::create(&base_dir)?),
+            };
+            spool.writer.write_all(bytemuck::cast_slice(&frame_words))?;
+        }
+        self.cur_shard_postings.clear();
+        Ok(())
+    }
+
+    /// Finalizes `SectionKind::SyncmerIndex` into either an in-memory byte slice (when `<= 1` shard
+    /// and no partition spools were written) or a sequential `CrcSpool` on disk.
+    pub fn finalize_section(&mut self, spool_dir: Option<&Path>) -> anyhow::Result<()> {
+        if !matches!(self.finalized, FinalizedSyncmerSection::Unbuilt) {
+            return Ok(());
+        }
+
+        let has_spools = self.partition_spools.iter().any(Option::is_some);
+        if !has_spools && spool_dir.is_none() {
+            let bytes = self.build_single_shard_in_memory()?;
+            self.finalized = FinalizedSyncmerSection::InMemory(bytes);
+            return Ok(());
+        }
+
+        if self.cur_shard_count > 0 {
+            self.flush_active_shard(spool_dir)?;
+        }
+        if self.bucket_byte_lens.is_empty() {
+            self.bucket_byte_lens = vec![0u32; SyncmerBucketId::SPACE];
+        }
+
+        let (header, shards_padded_len, boff_padded_len, bucket_offsets, total_section_len) =
+            self.compute_layout_and_header();
+
+        let base_dir = spool_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let mut out_spool = CrcSpool::create(&base_dir)?;
+
+        out_spool
+            .writer_mut()
+            .write_all(bytemuck::bytes_of(&header))?;
+
+        let shards_bytes: &[u8] = bytemuck::cast_slice(&self.shards_meta);
+        out_spool.writer_mut().write_all(shards_bytes)?;
+        write_zero_padding(
+            out_spool.writer_mut(),
+            shards_padded_len - shards_bytes.len(),
+        )?;
+
+        let boff_bytes: &[u8] = bytemuck::cast_slice(&bucket_offsets);
+        out_spool.writer_mut().write_all(boff_bytes)?;
+        write_zero_padding(out_spool.writer_mut(), boff_padded_len - boff_bytes.len())?;
+
+        self.transpose_partitions_into_spool(&mut out_spool)?;
+
+        let written_before_tail =
+            usize::try_from(header.postings_offset + header.postings_byte_len)?;
+        write_zero_padding(
+            out_spool.writer_mut(),
+            total_section_len - written_before_tail,
+        )?;
+
+        self.bucket_byte_lens = Vec::new();
+        let (file, byte_len, crc32c) = out_spool.into_rewound_file()?;
+        self.finalized = FinalizedSyncmerSection::Spooled {
+            file,
+            byte_len,
+            crc32c,
+        };
+        Ok(())
+    }
+
+    fn transpose_partitions_into_spool(&mut self, out_spool: &mut CrcSpool) -> anyhow::Result<()> {
+        let cfg = crate::config::PvaultResourceConfig::global();
+        let max_wave_bytes = cfg.ingest.syncmer_transpose_bytes.get().as_u64();
+        let max_wave_parts =
+            (cfg.ingest.compute_threads.get().get() * 2).clamp(1, NUM_BUCKET_PARTITIONS);
+
+        let mut group_start = 0usize;
+        while group_start < NUM_BUCKET_PARTITIONS {
+            let mut group_inputs: Vec<(usize, usize, Vec<usize>, std::fs::File)> =
+                Vec::with_capacity(max_wave_parts);
+            let mut wave_bytes = 0u64;
+            let mut group_end = group_start;
+
+            while group_end < NUM_BUCKET_PARTITIONS && group_inputs.len() < max_wave_parts {
+                let part_idx = group_end;
+                let bucket_base = part_idx * BUCKETS_PER_PARTITION;
+                let mut running_words = 0usize;
+                for b_local in 0..BUCKETS_PER_PARTITION {
+                    running_words += (self.bucket_byte_lens[bucket_base + b_local] as usize) >> 1;
+                }
+                if running_words == 0 {
+                    group_end += 1;
+                    continue;
+                }
+                // Each partition requires ~2 bytes raw spool + 2 bytes transposed output per word.
+                let est_part_bytes = (running_words as u64).saturating_mul(4);
+                if !group_inputs.is_empty()
+                    && wave_bytes.saturating_add(est_part_bytes) > max_wave_bytes
+                {
+                    break;
+                }
+
+                let mut part_bucket_heads = vec![0usize; BUCKETS_PER_PARTITION + 1];
+                let mut head_acc = 0usize;
+                for b_local in 0..BUCKETS_PER_PARTITION {
+                    head_acc += (self.bucket_byte_lens[bucket_base + b_local] as usize) >> 1;
+                    part_bucket_heads[b_local + 1] = head_acc;
+                }
+                let Some(spool) = self.partition_spools[part_idx].take() else {
+                    anyhow::bail!("Missing partition spool {part_idx} with {running_words} words");
+                };
+                let file = spool.into_file()?;
+                group_inputs.push((part_idx, running_words, part_bucket_heads, file));
+                wave_bytes = wave_bytes.saturating_add(est_part_bytes);
+                group_end += 1;
+            }
+            group_start = group_end;
+
+            if group_inputs.is_empty() {
+                continue;
+            }
+
+            let transposed_group: anyhow::Result<Vec<Vec<u16>>> = group_inputs
+                .into_par_iter()
+                .map(
+                    |(part_idx, running_words, mut part_bucket_heads, mut file)| -> anyhow::Result<Vec<u16>> {
+                        let mut part_raw_bytes = Vec::with_capacity(running_words * 2);
+                        file.read_to_end(&mut part_raw_bytes)?;
+                        drop(file);
+
+                        if !part_raw_bytes.len().is_multiple_of(2) {
+                            anyhow::bail!("Unaligned partition spool {part_idx} byte length");
+                        }
+                        let in_words: &[u16] = bytemuck::cast_slice(&part_raw_bytes);
+                        let mut part_out_words = vec![0u16; running_words];
+
+                        let mut cur = 0usize;
+                        while cur < in_words.len() {
+                            let hdr = in_words
+                                .get(cur..cur + 3)
+                                .ok_or_else(|| anyhow::anyhow!("Truncated partition frame header"))?;
+                            let (local_bucket, shard_id, count_minus_1) =
+                                (hdr[0] as usize, hdr[1], hdr[2]);
+                            let count = (count_minus_1 as usize) + 1;
+                            cur += 3;
+                            let end = cur
+                                .checked_add(count)
+                                .ok_or_else(|| anyhow::anyhow!("Partition frame count overflow"))?;
+                            let local_ids = in_words.get(cur..end).ok_or_else(|| {
+                                anyhow::anyhow!("Truncated partition frame local_ids")
+                            })?;
+                            cur = end;
+
+                            let dst = part_bucket_heads[local_bucket];
+                            part_out_words[dst] = shard_id;
+                            part_out_words[dst + 1] = count_minus_1;
+                            part_out_words[dst + 2..dst + 2 + count].copy_from_slice(local_ids);
+                            part_bucket_heads[local_bucket] = dst + 2 + count;
+                        }
+                        Ok(part_out_words)
+                    },
+                )
+                .collect();
+
+            for part_out_words in transposed_group? {
+                out_spool
+                    .writer_mut()
+                    .write_all(bytemuck::cast_slice(&part_out_words))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn build_single_shard_in_memory(&mut self) -> anyhow::Result<Vec<u8>> {
+        if self.cur_shard_count > 0 {
+            let _ = self.push_active_shard_meta()?;
+        }
+        self.cur_shard_postings.par_sort_unstable();
+        self.bucket_byte_lens = vec![0u32; SyncmerBucketId::SPACE];
+
+        let postings = &self.cur_shard_postings[..];
+        let mut i = 0usize;
+        while i < postings.len() {
+            let bucket_id = postings[i].0 as usize;
+            let mut j = i + 1;
+            while j < postings.len() && postings[j].0 as usize == bucket_id {
+                j += 1;
+            }
+            self.bucket_byte_lens[bucket_id] = u32::try_from((2 + (j - i)) * 2)?;
+            i = j;
+        }
+
+        let (header, shards_padded_len, boff_padded_len, bucket_offsets, total_section_len) =
+            self.compute_layout_and_header();
+        let mut out = Vec::with_capacity(total_section_len);
+        out.extend_from_slice(bytemuck::bytes_of(&header));
+        let shards_bytes: &[u8] = bytemuck::cast_slice(&self.shards_meta);
+        out.extend_from_slice(shards_bytes);
+        out.resize(out.len() + (shards_padded_len - shards_bytes.len()), 0);
+        let boff_bytes: &[u8] = bytemuck::cast_slice(&bucket_offsets);
+        out.extend_from_slice(boff_bytes);
+        out.resize(out.len() + (boff_padded_len - boff_bytes.len()), 0);
+
+        let mut i = 0usize;
+        while i < postings.len() {
+            let bucket_id = postings[i].0 as usize;
+            let mut j = i + 1;
+            while j < postings.len() && postings[j].0 as usize == bucket_id {
+                j += 1;
+            }
+            let count_minus_1 = u16::try_from((j - i) - 1)?;
+            out.extend_from_slice(&0u16.to_le_bytes()); // shard_id = 0
+            out.extend_from_slice(&count_minus_1.to_le_bytes());
+            for &(_, local_cid) in &postings[i..j] {
+                out.extend_from_slice(&local_cid.to_le_bytes());
+            }
+            i = j;
+        }
+        out.resize(total_section_len, 0);
+        self.cur_shard_postings = Vec::new();
+        self.bucket_byte_lens = Vec::new();
+        Ok(out)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "SyncmerIndex section byte length fits in 64-bit usize and shard/bucket counts fit in u32"
+    )]
+    fn compute_layout_and_header(&self) -> (RawSyncmerIndexHeader, usize, usize, Vec<u64>, usize) {
+        let hdr_size = core::mem::size_of::<RawSyncmerIndexHeader>(); // 64B
+        let shards_padded_len = align_up(
+            self.shards_meta.len() * core::mem::size_of::<RawSyncmerShardMeta>(),
+            CACHE_LINE_ALIGN,
+        );
+        let boff_padded_len = align_up(
+            (SyncmerBucketId::SPACE + 1) * core::mem::size_of::<u64>(),
+            CACHE_LINE_ALIGN,
+        );
+        let shard_meta_offset = hdr_size as u64;
+        let bucket_offsets_offset = shard_meta_offset + (shards_padded_len as u64);
+        let postings_offset = bucket_offsets_offset + (boff_padded_len as u64);
+
+        let mut bucket_offsets = Vec::with_capacity(SyncmerBucketId::SPACE + 1);
+        let mut running_bytes = 0u64;
+        bucket_offsets.push(0u64);
+        for &b_len in &self.bucket_byte_lens {
+            running_bytes += u64::from(b_len);
+            bucket_offsets.push(running_bytes);
+        }
+        let total_section_len =
+            align_up((postings_offset + running_bytes) as usize, CACHE_LINE_ALIGN);
+        let header = RawSyncmerIndexHeader {
+            magic: PVSYNC_MAGIC,
+            num_clusters: self.num_clusters,
+            num_shards: self.shards_meta.len() as u32,
+            num_buckets: SyncmerBucketId::SPACE as u32,
+            shard_meta_offset,
+            bucket_offsets_offset,
+            postings_offset,
+            postings_byte_len: running_bytes,
+            reserved: [0; 8],
+        };
+        (
+            header,
+            shards_padded_len,
+            boff_padded_len,
+            bucket_offsets,
+            total_section_len,
+        )
+    }
+
+    #[must_use]
+    pub fn byte_len(&self) -> u64 {
+        match &self.finalized {
+            FinalizedSyncmerSection::Unbuilt => 0,
+            FinalizedSyncmerSection::InMemory(bytes) => bytes.len() as u64,
+            FinalizedSyncmerSection::Spooled { byte_len, .. } => *byte_len,
+        }
+    }
+
+    #[must_use]
+    pub fn as_payload(&self) -> SectionPayload<'_> {
+        match &self.finalized {
+            FinalizedSyncmerSection::Unbuilt => SectionPayload::Slice(&[]),
+            FinalizedSyncmerSection::InMemory(bytes) => SectionPayload::Slice(bytes),
+            FinalizedSyncmerSection::Spooled {
+                file,
+                byte_len,
+                crc32c,
+            } => SectionPayload::Spool {
+                file,
+                byte_len: *byte_len,
+                crc32c: *crc32c,
+            },
+        }
+    }
+}
+
+/// Pre-slices the $M$ query syncmer buckets by `shard_id` in $O(M \times \text{num\_shards})$ time
+/// into a flat CSR table `(shard_run_offsets, shard_runs)`.
+fn preslice_bucket_runs_by_shard<'a>(
+    view: SyncmerIndexView<'a>,
+    query_buckets: &[SyncmerBucketId],
+    num_shards: usize,
+) -> (Vec<u32>, Vec<&'a [u16]>) {
+    let bucket_slices: Vec<&'a [u16]> = query_buckets
+        .iter()
+        .map(|&b| view.bucket_words(b))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if bucket_slices.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut shard_run_counts = vec![0u32; num_shards + 1];
+    for &words in &bucket_slices {
+        let mut pos = 0usize;
+        while pos + 2 <= words.len() {
+            let (shard_id, count) = (words[pos] as usize, (words[pos + 1] as usize) + 1);
+            pos += 2;
+            let next_pos = pos.saturating_add(count);
+            if next_pos > words.len() {
+                break;
+            }
+            if shard_id < num_shards {
+                shard_run_counts[shard_id + 1] += 1;
+            }
+            pos = next_pos;
+        }
+    }
+
+    let mut total_runs = 0u32;
+    for slot in &mut shard_run_counts {
+        total_runs += *slot;
+        *slot = total_runs;
+    }
+    if total_runs == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut shard_runs: Vec<&'a [u16]> = vec![&[]; total_runs as usize];
+    for &words in &bucket_slices {
+        let mut pos = 0usize;
+        while pos + 2 <= words.len() {
+            let shard_id = words[pos] as usize;
+            let count = (words[pos + 1] as usize) + 1;
+            pos += 2;
+            let next_pos = pos.saturating_add(count);
+            if next_pos > words.len() {
+                break;
+            }
+            if shard_id < num_shards {
+                let dst = shard_run_counts[shard_id] as usize;
+                shard_runs[dst] = &words[pos..next_pos];
+                shard_run_counts[shard_id] += 1;
+            }
+            pos = next_pos;
+        }
+    }
+    shard_run_counts.copy_within(0..num_shards, 1);
+    shard_run_counts[0] = 0;
+    (shard_run_counts, shard_runs)
+}
+
+/// Executes Stage 0 (`SectionKind::SyncmerIndex`) candidate filtering, narrowing `0..clusters.len()`
+/// down to at most `SYNCMER_SHORTLIST_GATE` (`8,192`) candidate cluster indices using $O(M \times \text{num\_shards})$
+/// run pre-slicing and thread-local `64 KB` L1/L2 hit accumulation. Returns `None` if bypassed.
+#[must_use]
+pub fn query_syncmer_shortlist(
+    view: SyncmerIndexView<'_>,
+    query: &[pvault_core::types::Residue],
+    clusters: &[RawClusterMeta],
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    query_syncmer_shortlist_with_gate(
+        view,
+        query,
+        clusters,
+        candidate_seqs,
+        SYNCMER_SHORTLIST_GATE,
+    )
+}
+
+#[must_use]
+pub fn query_syncmer_shortlist_with_gate(
+    view: SyncmerIndexView<'_>,
+    query: &[pvault_core::types::Residue],
+    clusters: &[RawClusterMeta],
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+    shortlist_gate: usize,
+) -> Option<Vec<usize>> {
+    if query.len() < SYNCMER_BYPASS_QUERY_LEN || clusters.len() <= shortlist_gate {
+        return None;
+    }
+    let mut query_buckets = Vec::with_capacity(query.len());
+    extract_open_syncmers_residues(query, &mut query_buckets);
+    let num_shards = view.shards().len();
+    if query_buckets.is_empty() || num_shards == 0 {
+        return None;
+    }
+    let (shard_run_counts, shard_runs) =
+        preslice_bucket_runs_by_shard(view, &query_buckets, num_shards);
+    if shard_runs.is_empty() {
+        return Some(Vec::new());
+    }
+    let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query.len());
+    let min_syncmer_hits: u8 =
+        if query_buckets.len() >= 12 && clusters.len() > SYNCMER_SHARD_CLUSTERS {
+            2
+        } else {
+            1
+        };
+    let shards_meta = view.shards();
+
+    // Step 2: Data-parallel per-shard hit accumulation in thread-local 64 KB L1/L2 buffers
+    let mut scored_candidates: Vec<(u8, usize)> = (0..num_shards)
+        .into_par_iter()
+        .map_init(
+            || (vec![0u8; SYNCMER_SHARD_CLUSTERS], Vec::with_capacity(1024)),
+            |(counts, touched), shard_id| {
+                let shard_info = &shards_meta[shard_id];
+                if shard_info.max_centroid_len < min_centroid_len
+                    || shard_info.min_centroid_len > max_centroid_len
+                {
+                    return Vec::new();
+                }
+
+                let run_start = shard_run_counts[shard_id] as usize;
+                let run_end = shard_run_counts[shard_id + 1] as usize;
+                if run_start == run_end {
+                    return Vec::new();
+                }
+
+                let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
+                for &local_ids in &shard_runs[run_start..run_end] {
+                    for &local_cid in local_ids {
+                        let idx = local_cid as usize;
+                        let prev = counts[idx];
+                        if prev == 0 {
+                            touched.push(local_cid);
+                        }
+                        counts[idx] = prev.saturating_add(1);
+                    }
+                }
+
+                let mut shard_hits = Vec::with_capacity(touched.len().min(256));
+                for &local_cid in touched.iter() {
+                    let idx = local_cid as usize;
+                    let hit_count = counts[idx];
+                    counts[idx] = 0;
+                    if hit_count < min_syncmer_hits {
+                        continue;
+                    }
+                    let c_idx = shard_base + idx;
+                    let Some(meta) = clusters.get(c_idx) else {
+                        continue;
+                    };
+                    if meta.centroid_len < min_centroid_len || meta.centroid_len > max_centroid_len
+                    {
+                        continue;
+                    }
+                    if let Some(filter_bm) = candidate_seqs
+                        && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+                    {
+                        continue;
+                    }
+                    shard_hits.push((hit_count, c_idx));
+                }
+                touched.clear();
+                shard_hits
+            },
+        )
+        .flatten()
+        .collect();
+
+    if scored_candidates.is_empty() {
+        return Some(Vec::new());
+    }
+
+    if scored_candidates.len() > shortlist_gate {
+        scored_candidates.select_nth_unstable_by(shortlist_gate, |a, b| {
+            b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        });
+        scored_candidates.truncate(shortlist_gate);
+    }
+
+    let mut out: Vec<usize> = scored_candidates.into_iter().map(|(_, cid)| cid).collect();
+    // Sort candidate cluster IDs in ascending order so Stage 1 (`Section 3: CentroidArena`)
+    // accesses disk/mmap sequentially!
+    out.sort_unstable();
+    Some(out)
+}
+
+/// Exact context-free `SyncmerIndex` intersection prefilter for PROSITE patterns that contain
+/// `>= 1` strictly context-free (`t = 2`) Open Syncmer anchors.
+///
+/// Scans only shards with `max_centroid_len >= pattern_min_len` that contain **all** `strict_anchors`
+/// (with zero upper centroid length bound and zero `SYNCMER_SHORTLIST_GATE` truncation), returning
+/// candidate cluster indices in strictly ascending order.
+#[must_use]
+pub fn query_prosite_strict_anchor_clusters(
+    view: SyncmerIndexView<'_>,
+    strict_anchors: &[SyncmerBucketId],
+    pattern_min_len: usize,
+    clusters: &[RawClusterMeta],
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    let num_shards = view.shards().len();
+    if strict_anchors.is_empty() || num_shards == 0 {
+        return None;
+    }
+    // Check if any required anchor bucket is completely empty across the entire vault
+    for &b in strict_anchors {
+        if view.bucket_words(b).is_empty() {
+            return Some(Vec::new());
+        }
+    }
+    let (shard_run_counts, shard_runs) =
+        preslice_bucket_runs_by_shard(view, strict_anchors, num_shards);
+    if shard_runs.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let req_runs = strict_anchors.len();
+    let req_hits = u8::try_from(req_runs.min(usize::from(u8::MAX))).unwrap_or(u8::MAX);
+    let min_len_u16 = u16::try_from(pattern_min_len).unwrap_or(u16::MAX);
+    let shards_meta = view.shards();
+
+    let candidates: Vec<usize> = (0..num_shards)
+        .into_par_iter()
+        .map_init(
+            || (vec![0u8; SYNCMER_SHARD_CLUSTERS], Vec::with_capacity(1024)),
+            |(counts, touched), shard_id| {
+                let shard_info = &shards_meta[shard_id];
+                if shard_info.max_centroid_len < min_len_u16 {
+                    return Vec::new();
+                }
+                let run_start = shard_run_counts[shard_id] as usize;
+                let run_end = shard_run_counts[shard_id + 1] as usize;
+                // Because `strict_anchors` is deduplicated and each bucket has at most 1 run per shard,
+                // a shard can contain a matching centroid if and only if all `req_runs` buckets appear!
+                if run_end - run_start < req_runs {
+                    return Vec::new();
+                }
+
+                let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
+                if req_runs == 1 {
+                    let local_ids = shard_runs[run_start];
+                    let mut shard_hits = Vec::with_capacity(local_ids.len());
+                    for &local_cid in local_ids {
+                        let c_idx = shard_base + (local_cid as usize);
+                        let Some(meta) = clusters.get(c_idx) else {
+                            continue;
+                        };
+                        if meta.centroid_len < min_len_u16 {
+                            continue;
+                        }
+                        if let Some(filter_bm) = candidate_seqs
+                            && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+                        {
+                            continue;
+                        }
+                        shard_hits.push(c_idx);
+                    }
+                    return shard_hits;
+                }
+
+                for &local_ids in &shard_runs[run_start..run_end] {
+                    for &local_cid in local_ids {
+                        let idx = local_cid as usize;
+                        let prev = counts[idx];
+                        if prev == 0 {
+                            touched.push(local_cid);
+                        }
+                        counts[idx] = prev.saturating_add(1);
+                    }
+                }
+
+                touched.sort_unstable();
+                let mut shard_hits = Vec::with_capacity(touched.len().min(256));
+                for &local_cid in touched.iter() {
+                    let idx = local_cid as usize;
+                    let hit_count = counts[idx];
+                    counts[idx] = 0;
+                    if hit_count < req_hits {
+                        continue;
+                    }
+                    let c_idx = shard_base + idx;
+                    let Some(meta) = clusters.get(c_idx) else {
+                        continue;
+                    };
+                    if meta.centroid_len < min_len_u16 {
+                        continue;
+                    }
+                    if let Some(filter_bm) = candidate_seqs
+                        && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+                    {
+                        continue;
+                    }
+                    shard_hits.push(c_idx);
+                }
+                touched.clear();
+                shard_hits
+            },
+        )
+        .flatten()
+        .collect();
+
+    Some(candidates)
+}

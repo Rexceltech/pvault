@@ -1,0 +1,568 @@
+//! Lockstep Header Channel Streaming & Out-of-Order Orphan Header Spool (`pvault_ingest::a3m_ingest::orphan_headers`).
+
+use super::fasta_tsv::FlatHeaderSpan;
+use super::quartet_types::{
+    CompactIdIndex, IndexSpoolWriter8B, MemberSeqId, MmapCompactIndex, PackedHeaderSpan,
+    RollingFadviseArenaWriter, SpanSlot,
+};
+use super::{
+    BorrowedHeaderView, ORPHAN_HEADER_IN_MEM_LIMIT, open_buffered_stream, parse_ascii_u32,
+    parse_fasta_header_view, resolve_header_tax_id, split_fasta_header_tokens, trim_ascii_slice,
+};
+use pvault_core::types::TaxId;
+use std::fs::File;
+use std::io::BufRead;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+/// 16-byte parsed header entry inside a streamed [`HeaderStreamBatch`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct HeaderBatchEntry {
+    pub(crate) mid: u32,
+    pub(crate) byte_start: u32,
+    pub(crate) acc_len: u16,
+    pub(crate) desc_len: u16,
+    pub(crate) tax_id: Option<TaxId>,
+}
+
+/// Chunk of parsed headers streamed from the `_h.tsv` producer thread to the `_seq.tsv` unified merger thread.
+pub(crate) struct HeaderStreamBatch {
+    pub(crate) entries: Vec<HeaderBatchEntry>,
+    pub(crate) arena: Vec<u8>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl HeaderStreamBatch {
+    fn new() -> Self {
+        let trigger = pvault_storage::config::PvaultResourceConfig::global()
+            .ingest
+            .orphan_header_trigger();
+        let max_entries = trigger.max_items.get();
+        let max_bytes = trigger.max_bytes.as_usize();
+        Self {
+            entries: Vec::with_capacity(max_entries.min(65_536)),
+            arena: Vec::with_capacity(max_bytes.min(16 * 1024 * 1024)),
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn should_flush(&self) -> bool {
+        self.entries.len() >= self.max_entries || self.arena.len() >= self.max_bytes
+    }
+
+    #[inline]
+    pub(crate) fn view(&self, idx: usize) -> BorrowedHeaderView<'_> {
+        let e = self.entries[idx];
+        let s = e.byte_start as usize;
+        let ae = s + usize::from(e.acc_len);
+        let de = ae + usize::from(e.desc_len);
+        let acc = std::str::from_utf8(self.arena.get(s..ae).unwrap_or(&[])).unwrap_or("");
+        let desc = std::str::from_utf8(self.arena.get(ae..de).unwrap_or(&[])).unwrap_or("");
+        BorrowedHeaderView {
+            accession: acc,
+            description: desc,
+            tax_id: e.tax_id,
+            pre_meta: None,
+        }
+    }
+}
+
+pub(crate) fn stream_headers_to_channel(
+    header_path: &Path,
+    tx: &std::sync::mpsc::SyncSender<anyhow::Result<HeaderStreamBatch>>,
+) {
+    stream_headers_to_channel_with_mode(header_path, tx, false);
+}
+
+/// Streams `_h.tsv` headers while deferring `TaxId` extraction and `PreDecomposedMemberMeta`
+/// decomposition to the 8 Rayon workers in `flush_pass2_batch`.
+pub(crate) fn stream_headers_to_channel_deferred(
+    header_path: &Path,
+    tx: &std::sync::mpsc::SyncSender<anyhow::Result<HeaderStreamBatch>>,
+) {
+    stream_headers_to_channel_with_mode(header_path, tx, true);
+}
+
+fn stream_headers_to_channel_with_mode(
+    header_path: &Path,
+    tx: &std::sync::mpsc::SyncSender<anyhow::Result<HeaderStreamBatch>>,
+    defer_tax_id: bool,
+) {
+    let run = || -> anyhow::Result<()> {
+        let mut reader = open_buffered_stream(header_path)?;
+        let mut raw_line = Vec::with_capacity(512);
+        let mut batch = HeaderStreamBatch::new();
+        loop {
+            raw_line.clear();
+            if reader.read_until(b'\n', &mut raw_line)? == 0 {
+                break;
+            }
+            let trimmed = trim_ascii_slice(&raw_line);
+            let Some(tab_pos) = trimmed.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let Some(mid) = parse_ascii_u32(&trimmed[..tab_pos]) else {
+                continue;
+            };
+            let Ok(hdr_str) = std::str::from_utf8(&trimmed[tab_pos + 1..]) else {
+                continue;
+            };
+            let (accession, description, tax_id) = if defer_tax_id {
+                let (acc, desc) = split_fasta_header_tokens(hdr_str);
+                (acc, desc, None)
+            } else {
+                let view = parse_fasta_header_view(hdr_str);
+                (view.accession, view.description, view.tax_id)
+            };
+            let acc_bytes = accession.as_bytes();
+            let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
+            let desc_bytes =
+                &description.as_bytes()[..description.len().min(usize::from(u16::MAX))];
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "desc_bytes slice length is explicitly clamped to <= u16::MAX"
+            )]
+            let desc_len = desc_bytes.len() as u16;
+            let row_bytes = usize::from(acc_len) + usize::from(desc_len);
+            if !batch.is_empty()
+                && (batch.should_flush()
+                    || u32::try_from(batch.arena.len().saturating_add(row_bytes)).is_err())
+            {
+                let finished = std::mem::replace(&mut batch, HeaderStreamBatch::new());
+                if tx.send(Ok(finished)).is_err() {
+                    return Ok(());
+                }
+            }
+            let byte_start = u32::try_from(batch.arena.len()).unwrap_or(0);
+            batch
+                .arena
+                .extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
+            batch.arena.extend_from_slice(desc_bytes);
+            batch.entries.push(HeaderBatchEntry {
+                mid,
+                byte_start,
+                acc_len,
+                desc_len,
+                tax_id,
+            });
+        }
+        if !batch.is_empty() {
+            let _ = tx.send(Ok(batch));
+        }
+        Ok(())
+    };
+    if let Err(e) = run() {
+        let _ = tx.send(Err(e));
+    }
+}
+
+/// Auxiliary store for headers that did not arrive in lockstep order with `_seq.tsv`.
+pub(crate) enum OrphanHeaderBuilder {
+    InMemory {
+        arena: Vec<u8>,
+        spans: Vec<FlatHeaderSpan>,
+        id_index: CompactIdIndex,
+    },
+    DiskSpool {
+        arena_writer: RollingFadviseArenaWriter,
+        index_writer: IndexSpoolWriter8B,
+        row_scratch: Vec<u8>,
+    },
+}
+
+pub(crate) enum OrphanHeaderStore {
+    Empty,
+    InMemory {
+        arena: Vec<u8>,
+        spans: Vec<FlatHeaderSpan>,
+        id_index: CompactIdIndex,
+    },
+    DiskSpool {
+        arena_file: File,
+        arena_len: u64,
+        index: MmapCompactIndex,
+    },
+}
+
+impl OrphanHeaderBuilder {
+    pub(crate) fn new() -> Self {
+        Self::InMemory {
+            arena: Vec::new(),
+            spans: Vec::new(),
+            id_index: CompactIdIndex::with_capacity(0),
+        }
+    }
+
+    fn write_disk_record(
+        arena_writer: &mut RollingFadviseArenaWriter,
+        index_writer: &mut IndexSpoolWriter8B,
+        row_scratch: &mut Vec<u8>,
+        mid: u32,
+        acc_bytes: &[u8],
+        desc_bytes: &[u8],
+        tax_id: Option<TaxId>,
+    ) -> anyhow::Result<()> {
+        let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
+        let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
+        let offset = arena_writer.arena_len();
+        let total_len = 8 + usize::from(acc_len) + usize::from(desc_len);
+        row_scratch.clear();
+        row_scratch.reserve(total_len);
+        row_scratch.extend_from_slice(&tax_id.map_or(0u32, TaxId::get).to_le_bytes());
+        row_scratch.extend_from_slice(&acc_len.to_le_bytes());
+        row_scratch.extend_from_slice(&desc_len.to_le_bytes());
+        row_scratch.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
+        row_scratch.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
+        arena_writer.write_all(row_scratch)?;
+        let span = PackedHeaderSpan::new(offset, total_len)?;
+        index_writer.write_entry(mid, span.to_le_bytes())
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        mid: u32,
+        view: BorrowedHeaderView<'_>,
+        spool_dir: &Path,
+    ) -> anyhow::Result<()> {
+        let resolved_tax_id = view
+            .tax_id
+            .or_else(|| resolve_header_tax_id(view.accession, view.description));
+        let acc_bytes = view.accession.as_bytes();
+        let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
+        let desc_bytes =
+            &view.description.as_bytes()[..view.description.len().min(usize::from(u16::MAX))];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "desc_bytes slice length is explicitly clamped to <= u16::MAX"
+        )]
+        let desc_len = desc_bytes.len() as u16;
+        let row_bytes = usize::from(acc_len) + usize::from(desc_len);
+
+        if let Self::InMemory {
+            arena,
+            spans,
+            id_index,
+        } = self
+        {
+            let projected = arena
+                .len()
+                .saturating_add(row_bytes)
+                .saturating_add((spans.len() + 1).saturating_mul(16))
+                .saturating_add(id_index.byte_footprint());
+            if projected > ORPHAN_HEADER_IN_MEM_LIMIT {
+                let mut arena_writer = RollingFadviseArenaWriter::create(spool_dir)?;
+                let mut index_writer = IndexSpoolWriter8B::create(spool_dir)?;
+                let mut row_scratch = Vec::with_capacity(512);
+                for (id, span_idx) in id_index.sorted_entries() {
+                    let sp = spans[span_idx];
+                    if sp.acc_len > 0 {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "in-memory arena offset came from Vec<u8>::len() (usize)"
+                        )]
+                        let as_ = sp.acc_start as usize;
+                        let ae = as_ + usize::from(sp.acc_len);
+                        let de = ae + usize::from(sp.desc_len);
+                        Self::write_disk_record(
+                            &mut arena_writer,
+                            &mut index_writer,
+                            &mut row_scratch,
+                            id,
+                            &arena[as_..ae],
+                            &arena[ae..de],
+                            sp.tax_id,
+                        )?;
+                    }
+                }
+                *self = Self::DiskSpool {
+                    arena_writer,
+                    index_writer,
+                    row_scratch,
+                };
+            }
+        }
+
+        match self {
+            Self::InMemory {
+                arena,
+                spans,
+                id_index,
+            } => {
+                let acc_start = arena.len() as u64;
+                arena.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
+                arena.extend_from_slice(desc_bytes);
+                let slot = SpanSlot::from_index(spans.len())?;
+                spans.push(FlatHeaderSpan {
+                    acc_start,
+                    acc_len,
+                    desc_len,
+                    tax_id: resolved_tax_id,
+                });
+                id_index.insert(MemberSeqId(mid), slot);
+                Ok(())
+            }
+            Self::DiskSpool {
+                arena_writer,
+                index_writer,
+                row_scratch,
+            } => Self::write_disk_record(
+                arena_writer,
+                index_writer,
+                row_scratch,
+                mid,
+                &acc_bytes[..usize::from(acc_len)],
+                desc_bytes,
+                resolved_tax_id,
+            ),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_in_memory(&self, mid: MemberSeqId) -> Option<BorrowedHeaderView<'_>> {
+        if let Self::InMemory {
+            arena,
+            spans,
+            id_index,
+        } = self
+        {
+            let span_idx = id_index.get(mid)?;
+            let h = spans.get(span_idx)?;
+            if h.acc_len == 0 {
+                return None;
+            }
+            let as_ = usize::try_from(h.acc_start).ok()?;
+            let ae = as_ + usize::from(h.acc_len);
+            let de = ae + usize::from(h.desc_len);
+            let acc = std::str::from_utf8(arena.get(as_..ae)?).ok()?;
+            let desc = std::str::from_utf8(arena.get(ae..de)?).ok()?;
+            Some(BorrowedHeaderView {
+                accession: acc,
+                description: desc,
+                tax_id: h.tax_id,
+                pre_meta: None,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn finish(self) -> anyhow::Result<OrphanHeaderStore> {
+        match self {
+            Self::InMemory {
+                arena,
+                spans,
+                id_index,
+            } => {
+                if spans.is_empty() {
+                    Ok(OrphanHeaderStore::Empty)
+                } else {
+                    Ok(OrphanHeaderStore::InMemory {
+                        arena,
+                        spans,
+                        id_index,
+                    })
+                }
+            }
+            Self::DiskSpool {
+                arena_writer,
+                index_writer,
+                ..
+            } => {
+                let (arena_file, arena_len) = arena_writer.finish()?;
+                let index = index_writer.finish_mmap()?;
+                Ok(OrphanHeaderStore::DiskSpool {
+                    arena_file,
+                    arena_len,
+                    index,
+                })
+            }
+        }
+    }
+}
+
+impl OrphanHeaderStore {
+    pub(crate) fn resolve_borrowed<'a>(
+        &'a self,
+        mid: MemberSeqId,
+        scratch: &'a mut Vec<u8>,
+    ) -> anyhow::Result<Option<BorrowedHeaderView<'a>>> {
+        match self {
+            Self::Empty => Ok(None),
+            Self::InMemory {
+                arena,
+                spans,
+                id_index,
+            } => {
+                let Some(span_idx) = id_index.get(mid) else {
+                    return Ok(None);
+                };
+                let Some(h) = spans.get(span_idx) else {
+                    return Ok(None);
+                };
+                if h.acc_len == 0 {
+                    return Ok(None);
+                }
+                let as_ = usize::try_from(h.acc_start).unwrap_or(0);
+                let ae = as_ + usize::from(h.acc_len);
+                let de = ae + usize::from(h.desc_len);
+                let acc = std::str::from_utf8(arena.get(as_..ae).unwrap_or(&[])).unwrap_or("");
+                let desc = std::str::from_utf8(arena.get(ae..de).unwrap_or(&[])).unwrap_or("");
+                Ok(Some(BorrowedHeaderView {
+                    accession: acc,
+                    description: desc,
+                    tax_id: h.tax_id,
+                    pre_meta: None,
+                }))
+            }
+            Self::DiskSpool {
+                arena_file,
+                arena_len,
+                index,
+            } => {
+                let Some(span) = index.get_header_span(mid) else {
+                    return Ok(None);
+                };
+                let offset = span.offset();
+                let byte_len = span.byte_len();
+                if byte_len < 8
+                    || offset
+                        .checked_add(byte_len as u64)
+                        .is_none_or(|e| e > *arena_len)
+                {
+                    return Ok(None);
+                }
+                scratch.resize(byte_len, 0);
+                arena_file.read_exact_at(scratch, offset)?;
+                let tax_raw = u32::from_le_bytes([scratch[0], scratch[1], scratch[2], scratch[3]]);
+                let acc_len = usize::from(u16::from_le_bytes([scratch[4], scratch[5]]));
+                let desc_len = usize::from(u16::from_le_bytes([scratch[6], scratch[7]]));
+                if acc_len == 0 || 8 + acc_len + desc_len > byte_len {
+                    return Ok(None);
+                }
+                let acc = std::str::from_utf8(&scratch[8..8 + acc_len]).unwrap_or("");
+                let desc = std::str::from_utf8(&scratch[8 + acc_len..8 + acc_len + desc_len])
+                    .unwrap_or("");
+                Ok(Some(BorrowedHeaderView {
+                    accession: acc,
+                    description: desc,
+                    tax_id: TaxId::new(tax_raw),
+                    pre_meta: None,
+                }))
+            }
+        }
+    }
+}
+
+/// Cursor over the `_h.tsv` batch channel that pairs lockstep headers in $O(1)$ and stashes any out-of-order headers.
+pub(crate) struct HeaderStreamCursor {
+    rx: std::sync::mpsc::Receiver<anyhow::Result<HeaderStreamBatch>>,
+    cur_batch: Option<HeaderStreamBatch>,
+    cur_idx: usize,
+    eof: bool,
+}
+
+impl HeaderStreamCursor {
+    pub(crate) fn new(rx: std::sync::mpsc::Receiver<anyhow::Result<HeaderStreamBatch>>) -> Self {
+        Self {
+            rx,
+            cur_batch: None,
+            cur_idx: 0,
+            eof: false,
+        }
+    }
+
+    fn ensure_front(&mut self) -> anyhow::Result<Option<u32>> {
+        loop {
+            if let Some(batch) = &self.cur_batch {
+                if self.cur_idx < batch.entries.len() {
+                    return Ok(Some(batch.entries[self.cur_idx].mid));
+                }
+                self.cur_batch = None;
+                self.cur_idx = 0;
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.rx.recv() {
+                Ok(Ok(next_batch)) => {
+                    self.cur_batch = Some(next_batch);
+                    self.cur_idx = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    self.eof = true;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation header cursor match: appends matched
+    /// `accession` and `description` bytes directly into `staged_bytes` and returns `(acc_len, desc_len, tax_id)`.
+    pub(crate) fn append_matching_or_stash_into<F>(
+        &mut self,
+        seq_mid: u32,
+        staged_bytes: &mut Vec<u8>,
+        mut on_stash: F,
+    ) -> anyhow::Result<Option<(u16, u16, Option<TaxId>)>>
+    where
+        F: FnMut(u32, BorrowedHeaderView<'_>) -> anyhow::Result<()>,
+    {
+        while let Some(front_mid) = self.ensure_front()? {
+            match front_mid.cmp(&seq_mid) {
+                std::cmp::Ordering::Equal => {
+                    let batch = self
+                        .cur_batch
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("Missing current header batch"))?;
+                    let view = batch.view(self.cur_idx);
+                    let acc_bytes = view.accession.as_bytes();
+                    let desc_bytes = view.description.as_bytes();
+                    let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
+                    let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
+                    staged_bytes.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
+                    staged_bytes.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
+                    let tax_id = view.tax_id;
+                    self.cur_idx += 1;
+                    return Ok(Some((acc_len, desc_len, tax_id)));
+                }
+                std::cmp::Ordering::Less => {
+                    let batch = self
+                        .cur_batch
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("Missing current header batch"))?;
+                    let view = batch.view(self.cur_idx);
+                    on_stash(front_mid, view)?;
+                    self.cur_idx += 1;
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn drain_remaining<F>(&mut self, mut on_header: F) -> anyhow::Result<()>
+    where
+        F: FnMut(u32, BorrowedHeaderView<'_>) -> anyhow::Result<()>,
+    {
+        while let Some(front_mid) = self.ensure_front()? {
+            let batch = self
+                .cur_batch
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Missing current header batch"))?;
+            let view = batch.view(self.cur_idx);
+            on_header(front_mid, view)?;
+            self.cur_idx += 1;
+        }
+        Ok(())
+    }
+}

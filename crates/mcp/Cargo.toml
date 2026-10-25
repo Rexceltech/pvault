@@ -1,0 +1,33 @@
+[package]
+name = "pvault-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[[bin]]
+name = "pvault-mcp"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+pvault-core.workspace = true
+pvault-storage.workspace = true
+pvault-query.workspace = true
+roaring.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pvault-3d.workspace = true
+pvault-test-utils.workspace = true
+tempfile.workspace = true

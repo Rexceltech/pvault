@@ -1,0 +1,386 @@
+//! Bit-Parallel PROSITE Motif Scanner (`pvault_core::search::prosite`).
+
+use crate::packed::unpack_residue_at;
+use crate::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
+use crate::simd::decode_8_residues_swar;
+use crate::types::{CentroidPos, Residue};
+use core::num::NonZeroU16;
+
+/// 1-based inclusive motif match coordinate span (`4 bytes`, `size_of::<Option<MotifSpan>>() == 4`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct MotifSpan {
+    pub start_pos: NonZeroU16,
+    pub end_pos: NonZeroU16,
+}
+
+const _: () = assert!(core::mem::size_of::<MotifSpan>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<MotifSpan>>() == 4);
+
+/// Compiled bit-parallel Shift-Or (Baeza-Yates) pattern matcher for PROSITE motifs up to 64 positions.
+#[derive(Clone, Debug)]
+pub struct PrositePattern {
+    /// For each residue `0..26`, bit `j` is `0` if position `j` matches that residue, else `1`.
+    char_masks: [u64; Residue::COUNT],
+    /// Bit `j` is `1` if after matching position `j`, the next state can also epsilon-advance
+    /// across optional positions (for variable-length wildcards like `x(2,4)`).
+    optional_pos_mask: u64,
+    /// Minimum possible match length in residues (`1..=len`).
+    min_len: usize,
+    /// Pattern length in state bits (`1..=64`).
+    len: usize,
+    /// Match acceptance bitmask `1u64 << (len - 1)`.
+    accept_bit: u64,
+    /// Strictly context-free (`t = 2`) 7-mer Open Syncmer buckets extracted from contiguous
+    /// fixed literal sub-blocks of length `>= 7`.
+    strict_syncmer_anchors: Vec<SyncmerBucketId>,
+}
+
+impl PrositePattern {
+    /// Compiles a PROSITE motif string (e.g., `"[LIVM]-x(2)-G-{P}-[ST]"` or `"C-x(2,4)-C"`)
+    /// into a `PrositePattern`.
+    pub fn compile(pattern: &str) -> anyhow::Result<Self> {
+        let mut char_masks = [!0u64; Residue::COUNT];
+        let mut optional_pos_mask = 0u64;
+        let mut pos = 0usize;
+        let mut min_len = 0usize;
+        let mut cur_literal_run: Vec<Residue> = Vec::new();
+        let mut strict_syncmer_anchors: Vec<SyncmerBucketId> = Vec::new();
+        let mut run_syncmers: Vec<SyncmerBucketId> = Vec::new();
+
+        let trimmed = pattern.trim().trim_matches('-');
+        if trimmed.is_empty() {
+            anyhow::bail!("Empty PROSITE pattern");
+        }
+
+        for token in trimmed.split('-') {
+            if token.is_empty() {
+                continue;
+            }
+            let (base, min_rep, max_rep) = parse_token_repetition(token)?;
+            if min_rep == 0 || max_rep < min_rep {
+                anyhow::bail!("Invalid repetition range ({min_rep}, {max_rep}) in token '{token}'");
+            }
+            if pos + max_rep > 64 {
+                anyhow::bail!("PROSITE pattern exceeds 64-bit Shift-Or state capacity");
+            }
+
+            let allowed = parse_residue_class(base)?;
+            let mut single_res: Option<Residue> = None;
+            let mut allowed_count = 0usize;
+            for (aa_idx, &is_ok) in allowed.iter().enumerate() {
+                if is_ok {
+                    allowed_count += 1;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "aa_idx is in 0..Residue::COUNT (26), which fits in u8"
+                    )]
+                    if let Some(r) = Residue::from_u8(aa_idx as u8) {
+                        single_res = Some(r);
+                    }
+                }
+            }
+
+            if allowed_count == 1
+                && min_rep == max_rep
+                && let Some(fixed_r) = single_res
+            {
+                cur_literal_run.extend(core::iter::repeat_n(fixed_r, max_rep));
+            } else {
+                if cur_literal_run.len() >= 7 {
+                    extract_strict_open_syncmers_residues(&cur_literal_run, &mut run_syncmers);
+                    strict_syncmer_anchors.extend_from_slice(&run_syncmers);
+                }
+                cur_literal_run.clear();
+            }
+
+            for r in 0..max_rep {
+                let bit = 1u64 << (pos + r);
+                for (aa_idx, &is_ok) in allowed.iter().enumerate() {
+                    if is_ok {
+                        char_masks[aa_idx] &= !bit;
+                    }
+                }
+                if r >= min_rep {
+                    optional_pos_mask |= bit;
+                }
+            }
+            pos += max_rep;
+            min_len += min_rep;
+        }
+
+        if cur_literal_run.len() >= 7 {
+            extract_strict_open_syncmers_residues(&cur_literal_run, &mut run_syncmers);
+            strict_syncmer_anchors.extend_from_slice(&run_syncmers);
+        }
+        strict_syncmer_anchors.sort_unstable();
+        strict_syncmer_anchors.dedup();
+
+        if pos == 0 {
+            anyhow::bail!("PROSITE pattern compiled to 0 positions");
+        }
+
+        Ok(Self {
+            char_masks,
+            optional_pos_mask,
+            min_len: min_len.max(1),
+            len: pos,
+            accept_bit: 1u64 << (pos - 1),
+            strict_syncmer_anchors,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn min_len(&self) -> usize {
+        self.min_len
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the sorted, deduplicated strictly context-free (`t = 2`) Open Syncmer buckets
+    /// extracted from fixed literal runs of length `>= 7` in this pattern.
+    #[inline]
+    #[must_use]
+    pub fn strict_syncmer_anchors(&self) -> &[SyncmerBucketId] {
+        &self.strict_syncmer_anchors
+    }
+
+    #[inline]
+    fn step_state_with_entry(&self, mut state: u64, res: Residue, allow_new_start: bool) -> u64 {
+        let shifted = if allow_new_start {
+            state << 1
+        } else {
+            (state << 1) | 1
+        };
+        state = shifted | self.char_masks[res.as_usize()];
+        let opt = self.optional_pos_mask;
+        if opt != 0 {
+            let can_skip = ((!state) << 1) & opt;
+            state &= !can_skip;
+            let can_skip2 = ((!state) << 1) & opt;
+            state &= !can_skip2;
+        }
+        state
+    }
+
+    #[inline]
+    fn step_state(&self, state: u64, res: Residue) -> u64 {
+        self.step_state_with_entry(state, res, true)
+    }
+
+    /// Scans an unpacked `&[Residue]` slice in $O(L)$ branchless bitwise operations, returning
+    /// the 0-based ending position of the first match (or `None`).
+    #[inline]
+    #[must_use]
+    pub fn find_first(&self, seq: &[Residue]) -> Option<usize> {
+        let mut state = !0u64;
+        for (i, &res) in seq.iter().enumerate() {
+            state = self.step_state(state, res);
+            if (state & self.accept_bit) == 0 {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Scans an unpacked `&[Residue]` slice in $O(L)$ bitwise operations and returns all
+    /// 1-based inclusive [`MotifSpan`] intervals matching the compiled PROSITE pattern.
+    #[must_use]
+    pub fn find_all_spans(&self, seq: &[Residue]) -> Vec<MotifSpan> {
+        let mut spans = Vec::new();
+        let mut state = !0u64;
+        for (end_idx, &res) in seq.iter().enumerate() {
+            state = self.step_state(state, res);
+            if (state & self.accept_bit) == 0 {
+                let start_idx = if self.min_len == self.len {
+                    end_idx.saturating_add(1).saturating_sub(self.len)
+                } else {
+                    let max_cand = self.len.min(end_idx + 1);
+                    let mut resolved_start = end_idx.saturating_add(1).saturating_sub(self.min_len);
+                    for cand_len in (self.min_len..=max_cand).rev() {
+                        let cand_start = end_idx + 1 - cand_len;
+                        let mut sub_state = !0u64;
+                        for (offset, &r) in seq[cand_start..=end_idx].iter().enumerate() {
+                            sub_state = self.step_state_with_entry(sub_state, r, offset == 0);
+                        }
+                        if (sub_state & self.accept_bit) == 0 {
+                            resolved_start = cand_start;
+                            break;
+                        }
+                    }
+                    resolved_start
+                };
+                if let (Some(start_pos), Some(end_pos)) = (
+                    u16::try_from(start_idx.saturating_add(1))
+                        .ok()
+                        .and_then(NonZeroU16::new),
+                    u16::try_from(end_idx.saturating_add(1))
+                        .ok()
+                        .and_then(NonZeroU16::new),
+                ) {
+                    spans.push(MotifSpan { start_pos, end_pos });
+                }
+            }
+        }
+        spans
+    }
+
+    /// Returns `true` if `seq` matches the compiled PROSITE motif anywhere.
+    #[inline]
+    #[must_use]
+    pub fn is_match(&self, seq: &[Residue]) -> bool {
+        self.find_first(seq).is_some()
+    }
+
+    /// Scans a 5-bit packed centroid buffer directly without allocating a `Vec<Residue>`.
+    ///
+    /// Uses an unrolled 8-residue (`40-bit` = `5-byte` stride) SWAR Shift-Or inner loop that
+    /// accumulates active match states in `hit_acc` and branches only once per 8 residues.
+    #[inline]
+    #[must_use]
+    pub fn is_match_packed(&self, packed: &[u8], len: u16) -> bool {
+        let len_usize = usize::from(len);
+        if len_usize < self.min_len {
+            return false;
+        }
+        let mut state = !0u64;
+        let accept = self.accept_bit;
+        let mut idx = 0usize;
+        let mut byte_idx = 0usize;
+
+        if self.optional_pos_mask == 0 {
+            while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
+                let b = &packed[byte_idx..byte_idx + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if let Some(block) = decode_8_residues_swar(w) {
+                    let mut hit_acc = !0u64;
+                    for res in block {
+                        state = (state << 1) | self.char_masks[res.as_usize()];
+                        hit_acc &= state;
+                    }
+                    if (hit_acc & accept) == 0 {
+                        return true;
+                    }
+                    idx += 8;
+                    byte_idx += 5;
+                } else {
+                    break;
+                }
+            }
+            while idx < len_usize {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "idx < usize::from(len: u16) guarantees idx fits in u16"
+                )]
+                let pos = idx as u16;
+                let Some(res) = unpack_residue_at(packed, CentroidPos(pos)) else {
+                    return false;
+                };
+                state = (state << 1) | self.char_masks[res.as_usize()];
+                if (state & accept) == 0 {
+                    return true;
+                }
+                idx += 1;
+            }
+        } else {
+            while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
+                let b = &packed[byte_idx..byte_idx + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if let Some(block) = decode_8_residues_swar(w) {
+                    let mut hit_acc = !0u64;
+                    for res in block {
+                        state = self.step_state(state, res);
+                        hit_acc &= state;
+                    }
+                    if (hit_acc & accept) == 0 {
+                        return true;
+                    }
+                    idx += 8;
+                    byte_idx += 5;
+                } else {
+                    break;
+                }
+            }
+            while idx < len_usize {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "idx < usize::from(len: u16) guarantees idx fits in u16"
+                )]
+                let pos = idx as u16;
+                let Some(res) = unpack_residue_at(packed, CentroidPos(pos)) else {
+                    return false;
+                };
+                state = self.step_state(state, res);
+                if (state & accept) == 0 {
+                    return true;
+                }
+                idx += 1;
+            }
+        }
+        false
+    }
+}
+
+fn parse_token_repetition(token: &str) -> anyhow::Result<(&str, usize, usize)> {
+    if let Some(open) = token.find('(') {
+        if !token.ends_with(')') {
+            anyhow::bail!("Malformed repetition in token '{token}'");
+        }
+        let base = &token[..open];
+        let inner = &token[open + 1..token.len() - 1];
+        if let Some((a, b)) = inner.split_once(',') {
+            let min_rep: usize = a.trim().parse()?;
+            let max_rep: usize = b.trim().parse()?;
+            Ok((base, min_rep, max_rep))
+        } else {
+            let rep: usize = inner.trim().parse()?;
+            Ok((base, rep, rep))
+        }
+    } else {
+        Ok((token, 1, 1))
+    }
+}
+
+fn parse_residue_class(base: &str) -> anyhow::Result<[bool; Residue::COUNT]> {
+    if base.eq_ignore_ascii_case("x") {
+        return Ok([true; Residue::COUNT]);
+    }
+    if base.starts_with('[') && base.ends_with(']') {
+        let mut mask = [false; Residue::COUNT];
+        for b in base[1..base.len() - 1].bytes() {
+            let r = Residue::from_ascii(b).ok_or_else(|| {
+                anyhow::anyhow!("Invalid residue '{}' in PROSITE bracket", b as char)
+            })?;
+            mask[r.as_usize()] = true;
+        }
+        return Ok(mask);
+    }
+    if base.starts_with('{') && base.ends_with('}') {
+        let mut mask = [true; Residue::COUNT];
+        for b in base[1..base.len() - 1].bytes() {
+            let r = Residue::from_ascii(b).ok_or_else(|| {
+                anyhow::anyhow!("Invalid residue '{}' in PROSITE negation", b as char)
+            })?;
+            mask[r.as_usize()] = false;
+        }
+        return Ok(mask);
+    }
+    if base.len() == 1 {
+        let r = Residue::from_ascii(base.as_bytes()[0])
+            .ok_or_else(|| anyhow::anyhow!("Invalid single residue '{base}' in PROSITE pattern"))?;
+        let mut mask = [false; Residue::COUNT];
+        mask[r.as_usize()] = true;
+        return Ok(mask);
+    }
+    anyhow::bail!("Unrecognized PROSITE token '{base}'");
+}

@@ -1,0 +1,58 @@
+//! Sans-I/O Three-Stage Query, Conservation, Phylogenetics, Epistasis, Viewport & MSA Export Engine (`pvault_query::reader`).
+
+pub mod conservation;
+pub mod epistasis;
+pub mod export;
+pub mod lookup;
+pub mod search;
+pub mod tree;
+pub mod viewport;
+
+pub use conservation::{
+    CladeConservationProfile, ColumnConservationStats, ColumnEpistasisCoupling,
+    ColumnEpistasisReport, ConstructFitnessSummary, FoldabilityTier, MIN_VIOLATION_NON_GAP_COUNT,
+    MutationalEffectClass, VaultConservationExt,
+};
+pub use epistasis::VaultEpistasisExt;
+pub use export::{
+    ClusterBlockContext, ExportedA3mRow, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,
+    MsaSubsamplingMode, VaultExportExt, subsample_exported_a3m_rows,
+};
+pub use lookup::{
+    ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,
+    VaultLookupExt, evaluate_column_constraint, project_delta_columns,
+};
+pub use pvault_storage::reader::{AlignedA3mRow, CentroidProfile, ClusterSelector, VaultReader};
+pub use search::{
+    ClusterFacetFilter, HomologSearchParams, PrositeMemberHit, PrositeScanMode,
+    TransitiveClusterHit, VaultSearchExt,
+};
+pub use tree::{
+    AncestralAmbiguity, AncestralColumnCall, AncestralNodeReconstruction, AsrSubstitutionModel,
+    ColumnOccupancyThreshold, DEFAULT_TREE_LEAVES, EvolutionaryDistanceMetric,
+    MAX_EVOLUTIONARY_DISTANCE, MAX_TREE_LEAVES, MIN_TREE_LEAVES, PhylogeneticTree, TreeAlgorithm,
+    TreeBuildQuery, TreeLeafLimit, TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind, VaultTreeExt,
+    sanitize_newick_label,
+};
+pub use viewport::{
+    ConstructViolation, PinnedQuerySpanMeta, VaultViewportExt, ViewportMsaRow, ViewportMsaTile,
+    ViewportQuery,
+};
+
+use crate::colabfold::VaultColabFoldExt;
+use pvault_storage::backend::VaultStorage;
+
+/// Blanket extension trait combining all `pvault-query` read-side operations on [`VaultReader<S>`].
+pub trait VaultQueryExt<S: VaultStorage>:
+    VaultColabFoldExt<S>
+    + VaultConservationExt<S>
+    + VaultEpistasisExt<S>
+    + VaultExportExt<S>
+    + VaultLookupExt<S>
+    + VaultSearchExt<S>
+    + VaultTreeExt<S>
+    + VaultViewportExt<S>
+{
+}
+
+impl<S: VaultStorage> VaultQueryExt<S> for VaultReader<S> {}

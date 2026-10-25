@@ -1,0 +1,358 @@
+//! Solid Bit-Packed Centroid & Entropy Profile Encoding (`pvault_core::packed`).
+//!
+//! Invariant: Centroid sequences MUST be stored in solid bit-packed form
+//! (5 bits/residue)—never 8-bit ASCII FASTA with headers interspersed.
+//! Also provides 5-bit `State3Di` packing and 2-bit per-column Shannon entropy packing.
+
+use crate::types::{CentroidPos, EntropyBin, Residue, State3Di};
+
+/// Returns the byte length required to store `len` 5-bit symbols: `ceil(len * 5 / 8)`.
+#[inline]
+#[must_use]
+pub const fn packed_5bit_byte_len(len: usize) -> usize {
+    (len * 5).div_ceil(8)
+}
+
+/// Returns the byte length required to store `len` 2-bit symbols: `ceil(len * 2 / 8)`.
+#[inline]
+#[must_use]
+pub const fn packed_2bit_byte_len(len: usize) -> usize {
+    (len * 2).div_ceil(8)
+}
+
+/// Trait unifying 5-bit alphabet symbols (`Residue` and `State3Di`) for zero-cost generic
+/// 8-symbol (`40-bit` inside a `u64` register -> 5 bytes) branchless word packing/unpacking.
+trait PackedSymbol5Bit: Copy {
+    fn to_u5(self) -> u8;
+    fn from_u5(code: u8) -> Option<Self>;
+}
+
+impl PackedSymbol5Bit for Residue {
+    #[inline]
+    fn to_u5(self) -> u8 {
+        self.as_u8()
+    }
+
+    #[inline]
+    fn from_u5(code: u8) -> Option<Self> {
+        Self::from_u8(code)
+    }
+}
+
+impl PackedSymbol5Bit for State3Di {
+    #[inline]
+    fn to_u5(self) -> u8 {
+        self.as_u8()
+    }
+
+    #[inline]
+    fn from_u5(code: u8) -> Option<Self> {
+        Self::from_u8(code)
+    }
+}
+
+#[inline]
+fn pack_5bit_symbols_into<T: PackedSymbol5Bit>(seq: &[T], out: &mut [u8]) {
+    let needed = packed_5bit_byte_len(seq.len());
+    assert!(out.len() >= needed);
+    let (chunks, rem) = seq.as_chunks::<8>();
+    let mut dst_off = 0usize;
+    for chunk in chunks {
+        let w: u64 = u64::from(chunk[0].to_u5() & 0x1F)
+            | (u64::from(chunk[1].to_u5() & 0x1F) << 5)
+            | (u64::from(chunk[2].to_u5() & 0x1F) << 10)
+            | (u64::from(chunk[3].to_u5() & 0x1F) << 15)
+            | (u64::from(chunk[4].to_u5() & 0x1F) << 20)
+            | (u64::from(chunk[5].to_u5() & 0x1F) << 25)
+            | (u64::from(chunk[6].to_u5() & 0x1F) << 30)
+            | (u64::from(chunk[7].to_u5() & 0x1F) << 35);
+        let le = w.to_le_bytes();
+        out[dst_off..dst_off + 5].copy_from_slice(&le[..5]);
+        dst_off += 5;
+    }
+    if !rem.is_empty() {
+        pack_5bit_symbols_tail(rem, &mut out[dst_off..needed]);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn pack_5bit_symbols_tail<T: PackedSymbol5Bit>(rem: &[T], tail_out: &mut [u8]) {
+    let mut w: u64 = 0;
+    for (i, &sym) in rem.iter().enumerate() {
+        w |= u64::from(sym.to_u5() & 0x1F) << (i * 5);
+    }
+    let le = w.to_le_bytes();
+    let tail_bytes = packed_5bit_byte_len(rem.len());
+    tail_out[..tail_bytes].copy_from_slice(&le[..tail_bytes]);
+}
+
+#[inline]
+fn unpack_5bit_symbol_at<T: PackedSymbol5Bit>(packed: &[u8], pos: CentroidPos) -> Option<T> {
+    let bit_offset = (pos.0 as usize) * 5;
+    let byte_idx = bit_offset >> 3;
+    let bit_shift = bit_offset & 7;
+    if byte_idx >= packed.len() {
+        return None;
+    }
+    let mut val = packed[byte_idx] >> bit_shift;
+    if bit_shift > 3 {
+        if byte_idx + 1 >= packed.len() {
+            return None;
+        }
+        val |= packed[byte_idx + 1] << (8 - bit_shift);
+    }
+    T::from_u5(val & 0x1F)
+}
+
+#[inline]
+fn unpack_5bit_symbols_into<T: PackedSymbol5Bit>(
+    packed: &[u8],
+    len: usize,
+    out: &mut Vec<T>,
+) -> bool {
+    let needed = packed_5bit_byte_len(len);
+    if packed.len() < needed {
+        return false;
+    }
+    out.clear();
+    out.reserve(len);
+
+    let full_groups = len / 8;
+    let mut src_off = 0usize;
+    for _ in 0..full_groups {
+        let b = &packed[src_off..src_off + 5];
+        let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+        for shift in [0u32, 5, 10, 15, 20, 25, 30, 35] {
+            let code = ((w >> shift) & 0x1F) as u8;
+            let Some(sym) = T::from_u5(code) else {
+                out.clear();
+                return false;
+            };
+            out.push(sym);
+        }
+        src_off += 5;
+    }
+    let rem = len % 8;
+    if rem > 0 && !unpack_5bit_symbols_tail(&packed[src_off..needed], rem, out) {
+        out.clear();
+        return false;
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_5bit_symbols_tail<T: PackedSymbol5Bit>(
+    tail_packed: &[u8],
+    rem: usize,
+    out: &mut Vec<T>,
+) -> bool {
+    let mut buf = [0u8; 8];
+    buf[..tail_packed.len()].copy_from_slice(tail_packed);
+    let w = u64::from_le_bytes(buf);
+    for i in 0..rem {
+        let code = ((w >> (i * 5)) & 0x1F) as u8;
+        let Some(sym) = T::from_u5(code) else {
+            return false;
+        };
+        out.push(sym);
+    }
+    true
+}
+
+/// Packs a slice of `Residue` into a solid 5-bit/residue byte buffer.
+#[must_use]
+pub fn pack_residues_5bit(seq: &[Residue]) -> Vec<u8> {
+    let mut out = vec![0u8; packed_5bit_byte_len(seq.len())];
+    pack_residues_5bit_into(seq, &mut out);
+    out
+}
+
+/// Packs a slice of `Residue` into a pre-allocated byte buffer of length `>= packed_5bit_byte_len(seq.len())`.
+///
+/// Uses an 8-symbol (`40-bit` inside a `u64` register -> 5 bytes) branchless word loop
+/// with a `#[cold]` scalar tail for the final `< 8` residues.
+pub fn pack_residues_5bit_into(seq: &[Residue], out: &mut [u8]) {
+    pack_5bit_symbols_into(seq, out);
+}
+
+/// Unpacks a single `Residue` at `pos` in O(1) time with zero allocation from a 5-bit packed buffer.
+#[inline]
+#[must_use]
+pub fn unpack_residue_at(packed: &[u8], pos: CentroidPos) -> Option<Residue> {
+    unpack_5bit_symbol_at(packed, pos)
+}
+
+/// Unpacks `len` residues from a 5-bit packed byte slice into `out` using an 8-symbol (`5-byte -> 40-bit`)
+/// branchless word loop. Returns `false` if `packed` is shorter than `packed_5bit_byte_len(len)`
+/// or contains an invalid 5-bit code (`26..=31`).
+pub fn unpack_residues_5bit_into(packed: &[u8], len: usize, out: &mut Vec<Residue>) -> bool {
+    unpack_5bit_symbols_into(packed, len, out)
+}
+
+/// Unpacks `len` residues from a 5-bit packed byte slice into `Vec<Residue>`.
+#[must_use]
+pub fn unpack_residues_5bit(packed: &[u8], len: usize) -> Option<Vec<Residue>> {
+    let mut out = Vec::with_capacity(len);
+    unpack_residues_5bit_into(packed, len, &mut out).then_some(out)
+}
+
+/// Packs a slice of `State3Di` into a solid 5-bit/residue byte buffer.
+#[must_use]
+pub fn pack_3di_5bit(states: &[State3Di]) -> Vec<u8> {
+    let mut out = vec![0u8; packed_5bit_byte_len(states.len())];
+    pack_3di_5bit_into(states, &mut out);
+    out
+}
+
+/// Packs a slice of `State3Di` into a pre-allocated byte buffer of length `>= packed_5bit_byte_len(states.len())`
+/// using an 8-symbol (`40-bit` inside a `u64` register -> 5 bytes) branchless word loop.
+pub fn pack_3di_5bit_into(states: &[State3Di], out: &mut [u8]) {
+    pack_5bit_symbols_into(states, out);
+}
+
+/// Unpacks a single `State3Di` at `pos` in O(1) time from a 5-bit packed buffer.
+#[inline]
+#[must_use]
+pub fn unpack_3di_at(packed: &[u8], pos: CentroidPos) -> Option<State3Di> {
+    unpack_5bit_symbol_at(packed, pos)
+}
+
+/// Unpacks `len` `State3Di` states from a 5-bit packed byte slice into `out` using an 8-symbol (`5-byte -> 40-bit`)
+/// branchless word loop.
+pub fn unpack_3di_5bit_into(packed: &[u8], len: usize, out: &mut Vec<State3Di>) -> bool {
+    unpack_5bit_symbols_into(packed, len, out)
+}
+
+/// Unpacks `len` `State3Di` states from a 5-bit packed byte slice.
+#[must_use]
+pub fn unpack_3di_5bit(packed: &[u8], len: usize) -> Option<Vec<State3Di>> {
+    let mut out = Vec::with_capacity(len);
+    unpack_3di_5bit_into(packed, len, &mut out).then_some(out)
+}
+
+/// Packs 2-bit quantized column `EntropyBin`s (`0..=3` per column) into a byte buffer.
+#[must_use]
+pub fn pack_entropy_2bit(bins: &[EntropyBin]) -> Vec<u8> {
+    let mut out = vec![0u8; packed_2bit_byte_len(bins.len())];
+    for (i, &b) in bins.iter().enumerate() {
+        let byte_idx = i >> 2;
+        let shift = (i & 3) * 2;
+        out[byte_idx] |= (b.as_u8() & 0x03) << shift;
+    }
+    out
+}
+
+/// Unpacks the 2-bit quantized column `EntropyBin` at `pos` in O(1) time.
+#[inline]
+#[must_use]
+pub fn unpack_entropy_at(packed: &[u8], pos: CentroidPos) -> EntropyBin {
+    let idx = pos.0 as usize;
+    let byte_idx = idx >> 2;
+    if byte_idx >= packed.len() {
+        return EntropyBin::Conserved;
+    }
+    let shift = (idx & 3) * 2;
+    EntropyBin::from_u2((packed[byte_idx] >> shift) & 0x03)
+}
+
+/// Unpacks `len` 2-bit column `EntropyBin`s.
+#[must_use]
+pub fn unpack_entropy_2bit(packed: &[u8], len: usize) -> Vec<EntropyBin> {
+    (0..len)
+        .map(|i| {
+            let pos = u16::try_from(i).unwrap_or(u16::MAX);
+            unpack_entropy_at(packed, CentroidPos(pos))
+        })
+        .collect()
+}
+
+/// Computes the 2-bit quantized Shannon `EntropyBin` for each centroid column across a cluster.
+/// - `EntropyBin::Conserved`: Conserved (`H < 0.25` bits)
+/// - `EntropyBin::Low`: Low diversity (`0.25 <= H < 1.0` bits)
+/// - `EntropyBin::Medium`: Medium diversity (`1.0 <= H < 2.2` bits)
+/// - `EntropyBin::High`: High diversity / hypervariable (`H >= 2.2` bits)
+#[must_use]
+pub fn compute_column_entropy_bins(
+    centroid_len: usize,
+    col_counts: &[[u32; 26]],
+) -> Vec<EntropyBin> {
+    assert_eq!(centroid_len, col_counts.len());
+    let mut bins = Vec::with_capacity(centroid_len);
+    for counts in col_counts {
+        let total: u32 = counts.iter().sum();
+        if total <= 1 {
+            bins.push(EntropyBin::Conserved);
+            continue;
+        }
+        let inv_total = 1.0 / f64::from(total);
+        let mut h = 0.0f64;
+        for &c in counts {
+            if c > 0 {
+                let p = f64::from(c) * inv_total;
+                h -= p * p.log2();
+            }
+        }
+        let bin = if h < 0.25 {
+            EntropyBin::Conserved
+        } else if h < 1.0 {
+            EntropyBin::Low
+        } else if h < 2.2 {
+            EntropyBin::Medium
+        } else {
+            EntropyBin::High
+        };
+        bins.push(bin);
+    }
+    bins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pack_unpack_residues_5bit_word_and_tail_roundtrip() {
+        for len in 0..=135usize {
+            let seq: Vec<Residue> = (0..len)
+                .map(|i| {
+                    let code = u8::try_from(i % Residue::COUNT).unwrap();
+                    Residue::from_u8(code).unwrap()
+                })
+                .collect();
+            let packed = pack_residues_5bit(&seq);
+            assert_eq!(packed.len(), packed_5bit_byte_len(len));
+            for (pos, &expected) in seq.iter().enumerate() {
+                assert_eq!(
+                    unpack_residue_at(&packed, CentroidPos(u16::try_from(pos).unwrap())),
+                    Some(expected)
+                );
+            }
+            let unpacked = unpack_residues_5bit(&packed, len).expect("valid 5-bit residue buffer");
+            assert_eq!(unpacked, seq);
+        }
+    }
+
+    #[test]
+    fn test_pack_unpack_3di_5bit_word_and_tail_roundtrip() {
+        for len in 0..=135usize {
+            let states: Vec<State3Di> = (0..len)
+                .map(|i| {
+                    let code = u8::try_from(i % State3Di::COUNT).unwrap();
+                    State3Di::from_u8(code).unwrap()
+                })
+                .collect();
+            let packed = pack_3di_5bit(&states);
+            assert_eq!(packed.len(), packed_5bit_byte_len(len));
+            for (pos, &expected) in states.iter().enumerate() {
+                assert_eq!(
+                    unpack_3di_at(&packed, CentroidPos(u16::try_from(pos).unwrap())),
+                    Some(expected)
+                );
+            }
+            let unpacked = unpack_3di_5bit(&packed, len).expect("valid 5-bit 3Di buffer");
+            assert_eq!(unpacked, states);
+        }
+    }
+}

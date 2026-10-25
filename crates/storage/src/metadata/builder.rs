@@ -1,0 +1,1018 @@
+//! Bounded-Memory Streaming Metadata Builder (`pvault_storage::metadata::builder`).
+
+use crate::metadata::accession::{MAX_INTERNED_SPECIES, SpeciesMnemonic, encode_accession_entry};
+pub use crate::metadata::csr::CsrStringSpool;
+use crate::metadata::facet_builder::FacetSpooler;
+use crate::metadata::io::{
+    write_bitmap_io, write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
+};
+use crate::metadata::merge::{
+    AccRunRecord, ExternalKWayMerger, acc_slice_at, sort_accessions_radix_multikey,
+};
+use crate::metadata::page_builder::{
+    HeaderPageSpooler, PreDecomposedMemberMeta, ResolvedPageSlotInput, resolve_tax_canonical_match,
+};
+use crate::metadata::{ACC_BUCKET_SIZE, FamilyMappingMode, HeaderPageCodec, MetadataSectionOutput};
+use crate::spool::{BufTempFile, ColdPackSink, CrcSpool};
+use pvault_core::types::{FamilyId, LengthBucket, TaxId};
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::path::PathBuf;
+
+const DEFAULT_ACC_RUN_CAP: u32 = 4_194_304;
+const DEFAULT_TAX_RUN_CAP: u32 = 8_388_608;
+const DEFAULT_MAX_OPEN_RUNS_PER_KIND: u16 = 128;
+const MERGE_BATCH_SEQS: usize = ACC_BUCKET_SIZE * 1024; // 131,072 sequences (1,024 buckets) per Rayon batch
+const ACC_RUN_WRITE_CHUNK: usize = 65_536;
+
+/// Cohesive domain configuration for external sort run capacities and open file descriptor ceilings.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExternalRunBudget {
+    /// Maximum sequences buffered per sorted accession run before spilling (`4,194,304` = `4M` default).
+    pub acc_run_seqs: NonZeroU32,
+    /// Maximum `(tax_id, seq_id)` or `FamilySeqInterval` entries per sorted run (`8,388,608` = `8M` default).
+    pub tax_run_pairs: NonZeroU32,
+    /// Hard ceiling on simultaneously open run file descriptors per run vector (`128` default).
+    /// Reaching this limit triggers an eager intermediate $k$-way compaction pass (`compact_runs_in_place`).
+    pub max_open_runs_per_kind: NonZeroU16,
+}
+
+impl ExternalRunBudget {
+    pub const DEFAULT: Self = match (
+        NonZeroU32::new(DEFAULT_ACC_RUN_CAP),
+        NonZeroU32::new(DEFAULT_TAX_RUN_CAP),
+        NonZeroU16::new(DEFAULT_MAX_OPEN_RUNS_PER_KIND),
+    ) {
+        (Some(acc_run_seqs), Some(tax_run_pairs), Some(max_open_runs_per_kind)) => Self {
+            acc_run_seqs,
+            tax_run_pairs,
+            max_open_runs_per_kind,
+        },
+        _ => unreachable!(),
+    };
+}
+
+impl Default for ExternalRunBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Bounded-memory ($O(1)$ sequence & cluster RAM when `spool_dir` is set), zero-per-sequence-allocation
+/// builder for Section 4 (`MetadataIndex`).
+pub struct StreamingMetadataBuilder {
+    num_seqs: u32,
+    page_codec: HeaderPageCodec,
+    family_mapping_mode: FamilyMappingMode,
+    spool_dir: Option<PathBuf>,
+    run_budget: ExternalRunBudget,
+    acc_run_base_seq_id: u32,
+    accession_arena: Vec<u8>,
+    accession_offsets: Vec<u32>,
+    pub(crate) acc_runs: Vec<File>,
+    species_vec: Vec<SpeciesMnemonic>,
+    species_map: HashMap<SpeciesMnemonic, NonZeroU16>,
+    pub(crate) facets: FacetSpooler,
+    length_bitmaps: [RoaringBitmap; LengthBucket::COUNT],
+    pages: HeaderPageSpooler,
+}
+
+impl StreamingMetadataBuilder {
+    #[must_use]
+    pub fn new(page_codec: HeaderPageCodec) -> Self {
+        Self {
+            num_seqs: 0,
+            page_codec,
+            family_mapping_mode: FamilyMappingMode::GeneralDisjointBitmaps,
+            spool_dir: None,
+            run_budget: ExternalRunBudget::DEFAULT,
+            acc_run_base_seq_id: 0,
+            accession_arena: Vec::new(),
+            accession_offsets: vec![0],
+            acc_runs: Vec::new(),
+            species_vec: Vec::new(),
+            species_map: HashMap::new(),
+            facets: FacetSpooler::new(),
+            length_bitmaps: core::array::from_fn(|_| RoaringBitmap::new()),
+            pages: HeaderPageSpooler::new(page_codec),
+        }
+    }
+
+    pub const fn set_page_codec(&mut self, codec: HeaderPageCodec) {
+        self.page_codec = codec;
+        self.pages.set_page_codec(codec);
+    }
+
+    pub const fn set_family_mapping_mode(&mut self, mode: FamilyMappingMode) {
+        self.family_mapping_mode = mode;
+    }
+
+    pub fn set_spool_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.spool_dir = Some(dir.into());
+    }
+
+    #[must_use]
+    pub fn with_run_budget(mut self, dir: impl Into<PathBuf>, budget: ExternalRunBudget) -> Self {
+        self.spool_dir = Some(dir.into());
+        self.run_budget = budget;
+        self
+    }
+
+    #[must_use]
+    pub fn with_spool_capacities(
+        mut self,
+        dir: impl Into<PathBuf>,
+        acc_run_cap: usize,
+        tax_run_cap: usize,
+    ) -> Self {
+        self.spool_dir = Some(dir.into());
+        let acc_u32 = u32::try_from(acc_run_cap.max(1)).unwrap_or(u32::MAX);
+        let tax_u32 = u32::try_from(tax_run_cap.max(1)).unwrap_or(u32::MAX);
+        self.run_budget = ExternalRunBudget {
+            acc_run_seqs: NonZeroU32::new(acc_u32)
+                .unwrap_or(ExternalRunBudget::DEFAULT.acc_run_seqs),
+            tax_run_pairs: NonZeroU32::new(tax_u32)
+                .unwrap_or(ExternalRunBudget::DEFAULT.tax_run_pairs),
+            max_open_runs_per_kind: ExternalRunBudget::DEFAULT.max_open_runs_per_kind,
+        };
+        self
+    }
+
+    #[inline]
+    fn acc_run_len(&self) -> usize {
+        self.accession_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn should_flush_accession_run(&self) -> bool {
+        if self.spool_dir.is_none() {
+            return false;
+        }
+        let entries = self.acc_run_len();
+        if entries >= self.run_budget.acc_run_seqs.get() as usize {
+            return true;
+        }
+        let max_bytes = crate::config::PvaultResourceConfig::global()
+            .ingest
+            .accession_run_sort_bytes
+            .get()
+            .as_u64();
+        // Each buffered accession consumes its string bytes + 4B offset + 4B sort index.
+        let buffered_bytes = (self.accession_arena.len() as u64)
+            .saturating_add((self.accession_offsets.len() as u64) * 8);
+        entries > 0 && buffered_bytes >= max_bytes
+    }
+
+    #[inline]
+    fn intern_species(&mut self, mnemonic: SpeciesMnemonic) -> Option<NonZeroU16> {
+        if let Some(&id) = self.species_map.get(&mnemonic) {
+            return Some(id);
+        }
+        if self.species_vec.len() >= MAX_INTERNED_SPECIES {
+            return None;
+        }
+        self.species_vec.push(mnemonic);
+        let id = u16::try_from(self.species_vec.len())
+            .ok()
+            .and_then(NonZeroU16::new)?;
+        self.species_map.insert(mnemonic, id);
+        Some(id)
+    }
+
+    /// Appends a single sequence's metadata with $O(1)$ bounded RAM when `spool_dir` is configured.
+    pub fn push_sequence(
+        &mut self,
+        accession: &str,
+        description: &str,
+        tax_id: Option<TaxId>,
+        family_id: Option<FamilyId>,
+        seq_len: u16,
+    ) -> anyhow::Result<()> {
+        self.push_sequence_with_pack(accession, description, tax_id, family_id, seq_len, None)
+    }
+
+    /// Appends a single sequence's metadata with $O(1)$ bounded RAM, flushing full header page batches
+    /// directly into `cold_pack` when `Some`.
+    pub fn push_sequence_with_pack(
+        &mut self,
+        accession: &str,
+        description: &str,
+        tax_id: Option<TaxId>,
+        family_id: Option<FamilyId>,
+        seq_len: u16,
+        cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<()> {
+        let meta = PreDecomposedMemberMeta::from_accession(accession);
+        self.push_sequence_pre_decomposed_with_pack(
+            accession,
+            &meta,
+            description,
+            tax_id,
+            family_id,
+            seq_len,
+            cold_pack,
+        )
+    }
+
+    /// Appends a pre-decomposed sequence's metadata with $O(1)$ bounded RAM.
+    pub fn push_sequence_pre_decomposed(
+        &mut self,
+        accession: &str,
+        meta: &PreDecomposedMemberMeta,
+        description: &str,
+        tax_id: Option<TaxId>,
+        family_id: Option<FamilyId>,
+        seq_len: u16,
+    ) -> anyhow::Result<()> {
+        self.push_sequence_pre_decomposed_with_pack(
+            accession,
+            meta,
+            description,
+            tax_id,
+            family_id,
+            seq_len,
+            None,
+        )
+    }
+
+    /// Appends a pre-decomposed sequence's metadata with $O(1)$ bounded RAM,
+    /// flushing full header page batches directly into `cold_pack` when `Some`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Threads optional ColdPackSink without allocating intermediate wrapper"
+    )]
+    pub fn push_sequence_pre_decomposed_with_pack(
+        &mut self,
+        accession: &str,
+        meta: &PreDecomposedMemberMeta,
+        description: &str,
+        tax_id: Option<TaxId>,
+        family_id: Option<FamilyId>,
+        seq_len: u16,
+        cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<()> {
+        let seq_id_u32 = self.num_seqs;
+        self.num_seqs = self
+            .num_seqs
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("SeqId overflow in StreamingMetadataBuilder"))?;
+
+        self.accession_arena.extend_from_slice(accession.as_bytes());
+        self.accession_offsets
+            .push(u32::try_from(self.accession_arena.len())?);
+
+        let species_id = meta.species_mnemonic.and_then(|m| self.intern_species(m));
+
+        if self.should_flush_accession_run() {
+            self.flush_accession_run()?;
+        }
+
+        let spool_dir = self.spool_dir.as_deref();
+        self.facets.push_sequence_facets(
+            seq_id_u32,
+            tax_id,
+            family_id,
+            spool_dir,
+            self.run_budget,
+        )?;
+
+        let len_bucket = LengthBucket::from_len(seq_len);
+        let _ = self.length_bitmaps[len_bucket.as_usize()].try_push(seq_id_u32);
+
+        self.pages.push_pre_decomposed_header_with_pack(
+            accession,
+            meta,
+            description,
+            tax_id,
+            species_id,
+            &mut self.facets.tax_organisms,
+            spool_dir,
+            cold_pack,
+        )?;
+        Ok(())
+    }
+
+    /// Phase A of two-phase deterministic `HeaderPageSpooler` encoding:
+    /// registers the sequence's accession, facets, length bucket, species ID, and canonical
+    /// taxonomy organism match in strict `SeqId` order, returning a `ResolvedPageSlotInput`
+    /// ready for Phase B parallel 128-sequence `PageSlot` formatting.
+    pub fn stage_sequence_for_page_batch<'a>(
+        &mut self,
+        accession: &'a str,
+        meta: &PreDecomposedMemberMeta,
+        description: &'a str,
+        tax_id: Option<TaxId>,
+        family_id: Option<FamilyId>,
+        seq_len: u16,
+    ) -> anyhow::Result<ResolvedPageSlotInput<'a>> {
+        let seq_id_u32 = self.num_seqs;
+        self.num_seqs = self
+            .num_seqs
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("SeqId overflow in StreamingMetadataBuilder"))?;
+
+        self.accession_arena.extend_from_slice(accession.as_bytes());
+        self.accession_offsets
+            .push(u32::try_from(self.accession_arena.len())?);
+
+        let species_id = meta.species_mnemonic.and_then(|m| self.intern_species(m));
+
+        if self.should_flush_accession_run() {
+            self.flush_accession_run()?;
+        }
+
+        let spool_dir = self.spool_dir.as_deref();
+        self.facets.push_sequence_facets(
+            seq_id_u32,
+            tax_id,
+            family_id,
+            spool_dir,
+            self.run_budget,
+        )?;
+
+        let len_bucket = LengthBucket::from_len(seq_len);
+        let _ = self.length_bitmaps[len_bucket.as_usize()].try_push(seq_id_u32);
+
+        let tax_canonical_match = resolve_tax_canonical_match(
+            description,
+            tax_id,
+            meta.desc,
+            &mut self.facets.tax_organisms,
+        );
+
+        Ok(ResolvedPageSlotInput {
+            accession,
+            description,
+            species_id,
+            tax_canonical_match,
+            meta: *meta,
+        })
+    }
+
+    /// Phase B of two-phase deterministic `HeaderPageSpooler` encoding:
+    /// formats and compresses all complete 128-sequence pages in `inputs` in parallel across Rayon workers.
+    pub fn flush_resolved_page_batch(
+        &mut self,
+        inputs: &[ResolvedPageSlotInput<'_>],
+    ) -> anyhow::Result<()> {
+        self.flush_resolved_page_batch_with_pack(inputs, None)
+    }
+
+    /// Phase B of two-phase deterministic `HeaderPageSpooler` encoding,
+    /// streaming compressed pages directly into `cold_pack` when `Some`.
+    pub fn flush_resolved_page_batch_with_pack(
+        &mut self,
+        inputs: &[ResolvedPageSlotInput<'_>],
+        cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<()> {
+        let spool_dir = self.spool_dir.as_deref();
+        self.pages
+            .push_resolved_batch_with_pack(inputs, spool_dir, cold_pack)
+    }
+
+    fn flush_accession_run(&mut self) -> anyhow::Result<()> {
+        let run_len = self.acc_run_len();
+        if run_len == 0 {
+            return Ok(());
+        }
+        let dir = self
+            .spool_dir
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Missing spool_dir for accession run"))?;
+        let mut run_file = BufTempFile::create(dir)?;
+
+        let arena = &self.accession_arena;
+        let offsets = &self.accession_offsets;
+        let base_seq_id = self.acc_run_base_seq_id;
+        let run_len_u32 = u32::try_from(run_len)?;
+        let order = sort_accessions_radix_multikey(arena, offsets, run_len_u32);
+
+        let chunk_bufs: Vec<Vec<u8>> = order
+            .par_chunks(ACC_RUN_WRITE_CHUNK)
+            .map(|chunk| -> anyhow::Result<Vec<u8>> {
+                let mut buf = Vec::with_capacity(chunk.len() * 24);
+                for &local_idx in chunk {
+                    let bytes = acc_slice_at(arena, offsets, local_idx);
+                    let len_u16 = u16::try_from(bytes.len())?;
+                    let seq_id = base_seq_id + local_idx;
+                    buf.extend_from_slice(&len_u16.to_le_bytes());
+                    buf.extend_from_slice(&seq_id.to_le_bytes());
+                    buf.extend_from_slice(bytes);
+                }
+                Ok(buf)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        for chunk_buf in chunk_bufs {
+            run_file.writer.write_all(&chunk_buf)?;
+        }
+        self.acc_runs.push(run_file.into_file()?);
+
+        self.accession_arena.clear();
+        self.accession_offsets.clear();
+        self.accession_offsets.push(0);
+        self.acc_run_base_seq_id = self.num_seqs;
+
+        let cap = usize::from(self.run_budget.max_open_runs_per_kind.get()).max(2);
+        if self.acc_runs.len() >= cap {
+            ExternalKWayMerger::<AccRunRecord>::compact_runs_in_place(
+                &mut self.acc_runs,
+                dir,
+                |_, _| false,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn encode_bucket_batch(
+        arena: &[u8],
+        offsets: &[u32],
+        sorted_indices: &[u32],
+        seq_ids: Option<&[u32]>,
+        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        use_u24_seq_id: bool,
+        page_codec: HeaderPageCodec,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        sorted_indices
+            .par_chunks(ACC_BUCKET_SIZE)
+            .map(|bucket_slots| {
+                let mut first_entry_buf = Vec::with_capacity(32);
+                let mut tail_buf = Vec::with_capacity(bucket_slots.len() * 14);
+                let mut prev_stem: &[u8] = &[];
+
+                for (slot_idx, &idx_u32) in bucket_slots.iter().enumerate() {
+                    let buf = if slot_idx == 0 {
+                        &mut first_entry_buf
+                    } else {
+                        &mut tail_buf
+                    };
+                    let idx = idx_u32 as usize;
+                    let acc_slice = &arena[offsets[idx] as usize..offsets[idx + 1] as usize];
+                    let acc = std::str::from_utf8(acc_slice).unwrap_or("");
+                    let seq_id_u32 = seq_ids.map_or(idx_u32, |ids| ids[idx]);
+                    prev_stem = encode_accession_entry(
+                        acc,
+                        seq_id_u32,
+                        prev_stem,
+                        species_map,
+                        use_u24_seq_id,
+                        buf,
+                    );
+                }
+
+                if !tail_buf.is_empty() {
+                    let comp = page_codec.compress(&tail_buf)?;
+                    first_entry_buf.extend_from_slice(&comp);
+                }
+                Ok(first_entry_buf)
+            })
+            .collect()
+    }
+
+    fn write_accession_section<W: Write>(&mut self, out: &mut W) -> anyhow::Result<()> {
+        let species_dict = std::mem::take(&mut self.species_vec);
+        let species_map = std::mem::take(&mut self.species_map);
+        let use_u24_seq_id = (self.num_seqs as usize) <= 0x00FF_FFFF;
+
+        if self.acc_runs.is_empty() {
+            self.write_accession_in_memory(&species_map, use_u24_seq_id, out)?;
+        } else {
+            self.write_accession_external_merge(&species_map, use_u24_seq_id, out)?;
+        }
+        drop(species_map);
+
+        let mut sp_offsets = Vec::with_capacity(species_dict.len() + 1);
+        let mut sp_bytes = Vec::with_capacity(species_dict.len() * 6);
+        sp_offsets.push(0u64);
+        for sp in &species_dict {
+            sp_bytes.extend_from_slice(sp.as_bytes());
+            sp_offsets.push(sp_bytes.len() as u64);
+        }
+        write_pod_slice_io(out, &sp_offsets)?;
+        write_byte_slice_u64_io(out, &sp_bytes)?;
+        Ok(())
+    }
+
+    fn write_accession_in_memory<W: Write>(
+        &mut self,
+        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        use_u24_seq_id: bool,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        let arena = std::mem::take(&mut self.accession_arena);
+        let offsets = std::mem::take(&mut self.accession_offsets);
+        let sorted_indices = sort_accessions_radix_multikey(&arena, &offsets, self.num_seqs);
+
+        let encoded_buckets = Self::encode_bucket_batch(
+            &arena,
+            &offsets,
+            &sorted_indices,
+            None,
+            species_map,
+            use_u24_seq_id,
+            self.page_codec,
+        )?;
+        drop(sorted_indices);
+        drop(arena);
+        drop(offsets);
+
+        let total_bucket_bytes: u64 = encoded_buckets.iter().map(|b| b.len() as u64).sum();
+        let mut acc_bucket_offsets = Vec::with_capacity(encoded_buckets.len() + 1);
+        let mut cur_off = 0u64;
+        for b in &encoded_buckets {
+            acc_bucket_offsets.push(cur_off);
+            cur_off = cur_off
+                .checked_add(b.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("acc_bucket_arena overflow"))?;
+        }
+        acc_bucket_offsets.push(cur_off);
+
+        write_pod_slice_io(out, &acc_bucket_offsets)?;
+        drop(acc_bucket_offsets);
+        write_u64_io(out, total_bucket_bytes)?;
+        for b in encoded_buckets {
+            out.write_all(&b)?;
+        }
+        Ok(())
+    }
+
+    fn write_accession_external_merge<W: Write>(
+        &mut self,
+        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        use_u24_seq_id: bool,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        if self.acc_run_len() > 0 {
+            self.flush_accession_run()?;
+        }
+        self.accession_arena = Vec::new();
+        self.accession_offsets = Vec::new();
+
+        let dir = self
+            .spool_dir
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Missing spool_dir during accession merge"))?;
+        let mut acc_arena_spool = BufTempFile::create(dir)?;
+        let num_buckets = (self.num_seqs as usize).div_ceil(ACC_BUCKET_SIZE);
+        let mut acc_bucket_offsets = Vec::with_capacity(num_buckets + 1);
+        let mut acc_arena_bytes = 0u64;
+
+        let run_files = std::mem::take(&mut self.acc_runs);
+        let page_codec = self.page_codec;
+
+        let mut batch_arena = Vec::with_capacity(MERGE_BATCH_SEQS * 20);
+        let mut batch_offsets = Vec::with_capacity(MERGE_BATCH_SEQS + 1);
+        batch_offsets.push(0u32);
+        let mut batch_seq_ids = Vec::with_capacity(MERGE_BATCH_SEQS);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "MERGE_BATCH_SEQS is 262,144 (< u32::MAX)"
+        )]
+        let batch_indices: Vec<u32> = (0..(MERGE_BATCH_SEQS as u32)).collect();
+
+        let flush_batch = |batch_arena: &mut Vec<u8>,
+                           batch_offsets: &mut Vec<u32>,
+                           batch_seq_ids: &mut Vec<u32>,
+                           acc_bucket_offsets: &mut Vec<u64>,
+                           acc_arena_bytes: &mut u64,
+                           acc_arena_spool: &mut BufTempFile|
+         -> anyhow::Result<()> {
+            let count = batch_seq_ids.len();
+            if count == 0 {
+                return Ok(());
+            }
+            let encoded = Self::encode_bucket_batch(
+                batch_arena,
+                batch_offsets,
+                &batch_indices[..count],
+                Some(batch_seq_ids),
+                species_map,
+                use_u24_seq_id,
+                page_codec,
+            )?;
+            for b in encoded {
+                acc_bucket_offsets.push(*acc_arena_bytes);
+                *acc_arena_bytes = acc_arena_bytes
+                    .checked_add(b.len() as u64)
+                    .ok_or_else(|| anyhow::anyhow!("acc_bucket_arena overflow"))?;
+                acc_arena_spool.writer.write_all(&b)?;
+            }
+            batch_arena.clear();
+            batch_offsets.clear();
+            batch_offsets.push(0);
+            batch_seq_ids.clear();
+            Ok(())
+        };
+
+        ExternalKWayMerger::<AccRunRecord>::merge_runs(run_files, 128 * 1024, |rec| {
+            batch_arena.extend_from_slice(&rec.acc);
+            batch_offsets.push(u32::try_from(batch_arena.len())?);
+            batch_seq_ids.push(rec.seq_id);
+            if batch_seq_ids.len() == MERGE_BATCH_SEQS {
+                flush_batch(
+                    &mut batch_arena,
+                    &mut batch_offsets,
+                    &mut batch_seq_ids,
+                    &mut acc_bucket_offsets,
+                    &mut acc_arena_bytes,
+                    &mut acc_arena_spool,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        if !batch_seq_ids.is_empty() {
+            flush_batch(
+                &mut batch_arena,
+                &mut batch_offsets,
+                &mut batch_seq_ids,
+                &mut acc_bucket_offsets,
+                &mut acc_arena_bytes,
+                &mut acc_arena_spool,
+            )?;
+        }
+        acc_bucket_offsets.push(acc_arena_bytes);
+
+        write_pod_slice_io(out, &acc_bucket_offsets)?;
+        drop(acc_bucket_offsets);
+
+        let mut arena_reader = acc_arena_spool.into_reader()?;
+        write_u64_io(out, acc_arena_bytes)?;
+        std::io::copy(&mut arena_reader, out)?;
+        Ok(())
+    }
+
+    /// Streams the complete serialized Section 4 (`MetadataIndex` `V2Csr64`) binary representation directly into `out`.
+    pub fn write_into<W: Write>(
+        self,
+        family_names: CsrStringSpool,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        self.write_into_with_pack(family_names, None, out)
+    }
+
+    /// Streams the complete serialized Section 4 (`MetadataIndex` `V2Csr64`) binary representation into `out`,
+    /// directing any remaining header pages into `cold_pack` when `Some`.
+    pub fn write_into_with_pack<W: Write>(
+        mut self,
+        family_names: CsrStringSpool,
+        cold_pack: Option<&mut ColdPackSink>,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        // 0. Header: num_seqs (u32) + versioned page_codec (u8) + family_mapping_mode (u8)
+        write_u32_io(out, self.num_seqs)?;
+        out.write_all(&[
+            self.page_codec.as_v2_tag_u8(),
+            self.family_mapping_mode.as_u8(),
+        ])?;
+
+        // 1. Front-coded accession bucket directory (u64 offsets), arena (u64 len), and CSR species dictionary
+        self.write_accession_section(out)?;
+
+        // 2. Dense seq_tax_u16 (or fallback seq_tax_u32)
+        let tax_keys = self.facets.write_seq_tax_section(self.num_seqs, out)?;
+
+        // 3. Tax & Family bitmap directories (BitmapIndexEntryV2), shared bitmap arena (u64 len), and `tax_organism_names` CSR
+        let spool_dir = self.spool_dir.as_deref();
+        self.facets.write_bitmap_and_tax_org_sections(
+            &tax_keys,
+            self.family_mapping_mode,
+            spool_dir,
+            self.run_budget,
+            out,
+        )?;
+
+        // 4. Length bitmaps (5 buckets)
+        for bm in &self.length_bitmaps {
+            write_bitmap_io(out, bm)?;
+        }
+
+        // 5. Family names CSR string table + sorted `family_name_order` (`[u32]`)
+        //    In `IdentityClusterCentroid` mode, elide `family_names` completely (`0` strings, `-2.60 GiB` on UniRef30).
+        if self.family_mapping_mode == FamilyMappingMode::IdentityClusterCentroid {
+            drop(family_names);
+            CsrStringSpool::new().write_v2_csr_with_sorted_order_into(out)?;
+        } else {
+            family_names.write_v2_csr_with_sorted_order_into(out)?;
+        }
+
+        // 6. Co-located header page directory + page arena (or external ColdPackSink)
+        self.pages
+            .finish_into_with_pack(spool_dir, cold_pack, out)?;
+
+        Ok(())
+    }
+
+    /// Finalizes the metadata index into an in-memory `Vec<u8>`.
+    pub fn finish(self, family_names: CsrStringSpool) -> anyhow::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.write_into(family_names, &mut out)?;
+        Ok(out)
+    }
+
+    /// Finalizes the metadata index with an optional external [`ColdPackSink`] for `page_arena`.
+    pub fn finish_spooled_with_pack(
+        self,
+        family_names: CsrStringSpool,
+        cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<MetadataSectionOutput> {
+        if let Some(dir) = self.spool_dir.clone() {
+            let mut spool = CrcSpool::create(&dir)?;
+            self.write_into_with_pack(family_names, cold_pack, spool.writer_mut())?;
+            let (file, byte_len, crc32c) = spool.into_rewound_file()?;
+            Ok(MetadataSectionOutput::Spooled {
+                file,
+                byte_len,
+                crc32c,
+            })
+        } else {
+            let mut out = Vec::new();
+            self.write_into_with_pack(family_names, cold_pack, &mut out)?;
+            Ok(MetadataSectionOutput::Bytes(out))
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Test harness synthetic sequence counts and lengths"
+)]
+mod tests {
+    use super::*;
+    use crate::metadata::MetadataIndex;
+    use pvault_core::types::SeqId;
+
+    #[test]
+    fn test_radix_multikey_sort_matches_lexicographic_order() {
+        let mut accessions = vec![
+            "UniRef100_A0A009IHW8".to_string(),
+            "UniRef100_A0A009IHW8".to_string(),
+            "UniRef100_A0A009IHW7".to_string(),
+            "UniRef100_P12345".to_string(),
+            "UniRef100_Q9Y6K9/1-120".to_string(),
+            "UniRef100_Q9Y6K9/1-99".to_string(),
+            "A".to_string(),
+            "AB".to_string(),
+            "ABC".to_string(),
+            String::new(),
+            "Z".to_string(),
+        ];
+        for i in 0..12_000u32 {
+            accessions.push(format!(
+                "UniRef100_A0A{:07X}_ECOLI",
+                (i.wrapping_mul(2_654_435_761)) & 0xFF_FFFF
+            ));
+        }
+        for _ in 0..4_200u32 {
+            accessions.push("UniRef100_A0A009IHW8".to_string());
+        }
+
+        let mut arena = Vec::new();
+        let mut offsets = vec![0u32];
+        for acc in &accessions {
+            arena.extend_from_slice(acc.as_bytes());
+            offsets.push(u32::try_from(arena.len()).expect("arena fits in u32"));
+        }
+
+        let actual = sort_accessions_radix_multikey(&arena, &offsets, accessions.len() as u32);
+        let mut expected: Vec<u32> = (0..(accessions.len() as u32)).collect();
+        expected.sort_by(|&a, &b| {
+            accessions[a as usize]
+                .as_bytes()
+                .cmp(accessions[b as usize].as_bytes())
+                .then_with(|| a.cmp(&b))
+        });
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_external_run_budget_compacts_runs_when_ceiling_reached() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let budget = ExternalRunBudget {
+            acc_run_seqs: NonZeroU32::new(4).expect("non-zero"),
+            tax_run_pairs: NonZeroU32::new(4).expect("non-zero"),
+            max_open_runs_per_kind: NonZeroU16::new(2).expect("non-zero"),
+        };
+        let mut builder =
+            StreamingMetadataBuilder::new(HeaderPageCodec::Lz4).with_run_budget(tmp.path(), budget);
+
+        let mut fams = CsrStringSpool::new();
+        let _ = fams.push("Fam0", Some(tmp.path()))?;
+        let _ = fams.push("Fam1", Some(tmp.path()))?;
+        let fam0 = FamilyId::new(0).expect("valid FamilyId");
+        let fam1 = FamilyId::new(1).expect("valid FamilyId");
+
+        for i in 0..25u32 {
+            let acc = format!("UniRef100_P{:05}_HUMAN", 25 - i);
+            let tid_val = 9606 + (i % 3);
+            let desc = format!(
+                "Protein description {i} n=1 Tax=Organism_{} TaxID={tid_val} RepID={acc}",
+                i % 3
+            );
+            let tax = TaxId::new(tid_val);
+            let fam = if i % 2 == 0 { fam0 } else { fam1 };
+            builder.push_sequence(&acc, &desc, tax, Some(fam), 100 + (i as u16))?;
+            assert!(
+                builder.acc_runs.len() < 2,
+                "acc_runs should compact at ceiling=2, got {}",
+                builder.acc_runs.len()
+            );
+            assert!(
+                builder.facets.tax_runs.len() < 2,
+                "tax_runs should compact at ceiling=2, got {}",
+                builder.facets.tax_runs.len()
+            );
+            assert!(
+                builder.facets.family_runs.len() < 2,
+                "family_runs should compact at ceiling=2, got {}",
+                builder.facets.family_runs.len()
+            );
+        }
+
+        let bytes = builder.finish(fams)?;
+        let idx = MetadataIndex::from_bytes(&bytes)?;
+        for i in 0..25u32 {
+            let acc = format!("UniRef100_P{:05}_HUMAN", 25 - i);
+            let tid_val = 9606 + (i % 3);
+            let expected_desc = format!(
+                "Protein description {i} n=1 Tax=Organism_{} TaxID={tid_val} RepID={acc}",
+                i % 3
+            );
+            let seq_id = SeqId::new(i).expect("valid SeqId");
+            assert_eq!(idx.lookup_accession(&acc), Some(seq_id));
+            assert_eq!(idx.get_accession(seq_id)?.as_str(), acc);
+            assert_eq!(idx.get_description(seq_id)?.as_str(), expected_desc);
+            assert_eq!(
+                idx.tax_organism_name(TaxId::new(tid_val).expect("valid TaxId")),
+                Some(format!("Organism_{}", i % 3).as_str())
+            );
+        }
+        assert_eq!(idx.bitmap_for_family(fam0).expect("fam0 bitmap").len(), 13);
+        assert_eq!(idx.bitmap_for_family(fam1).expect("fam1 bitmap").len(), 12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_species_interning_page_slots_and_pre_decomposed_equivalence() -> anyhow::Result<()> {
+        let mut b1 = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        let mut b2 = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+
+        // Generate > 200 distinct species mnemonics so we exercise both 1-byte (1..=127)
+        // and 2-byte (128..=32,767) species_id varints in both PageSlot and accession_index!
+        for i in 0..300u32 {
+            let sp = format!("SP{i:03}");
+            let acc = format!("UniRef100_A0A{i:04}_{sp}/1-150");
+            let desc = match i % 4 {
+                0 => format!(
+                    "Member {i} n=1 Tax=Taxon_{i} TaxID={} RepID={acc}",
+                    1000 + i
+                ),
+                1 => format!(
+                    "Member {i} Tax=Taxon_{i} TaxID={} RepID=A0A{i:04}_{sp}/1-150",
+                    1000 + i
+                ),
+                2 => format!("SwissProt {i} OS=Org_{i} OX={} GN=gene{i}", 1000 + i),
+                _ => format!("Plain description {i}"),
+            };
+            let tax = TaxId::new(1000 + i);
+            let pre = PreDecomposedMemberMeta::from_member(&acc, &desc, tax);
+            b1.push_sequence(&acc, &desc, tax, None, 150)?;
+            b2.push_sequence_pre_decomposed(&acc, &pre, &desc, tax, None, 150)?;
+        }
+
+        let bytes1 = b1.finish(CsrStringSpool::new())?;
+        let bytes2 = b2.finish(CsrStringSpool::new())?;
+        assert_eq!(
+            bytes1, bytes2,
+            "push_sequence_pre_decomposed must produce bit-identical Section 4 bytes to push_sequence"
+        );
+
+        let idx = MetadataIndex::from_bytes(&bytes1)?;
+        for i in 0..300u32 {
+            let sp = format!("SP{i:03}");
+            let acc = format!("UniRef100_A0A{i:04}_{sp}/1-150");
+            let expected_desc = match i % 4 {
+                0 => format!(
+                    "Member {i} n=1 Tax=Taxon_{i} TaxID={} RepID={acc}",
+                    1000 + i
+                ),
+                1 => format!(
+                    "Member {i} Tax=Taxon_{i} TaxID={} RepID=A0A{i:04}_{sp}/1-150",
+                    1000 + i
+                ),
+                2 => format!("SwissProt {i} OS=Org_{i} OX={} GN=gene{i}", 1000 + i),
+                _ => format!("Plain description {i}"),
+            };
+            let seq_id = SeqId::new(i).expect("valid SeqId");
+            assert_eq!(idx.lookup_accession(&acc), Some(seq_id));
+            assert_eq!(idx.get_accession(seq_id)?, acc);
+            assert_eq!(idx.get_description(seq_id)?, expected_desc);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sorted_stem_join_cursor_boundary_and_gap_invariants() -> anyhow::Result<()> {
+        use crate::metadata::{SortedStemJoinCursor, SpeciesNamespacePresence};
+
+        // 1. Bare versioned accessions -> SpeciesNamespacePresence::Absent
+        let mut bare_builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        bare_builder.push_sequence("A0A001.1/1-80", "desc", None, None, 80)?;
+        bare_builder.push_sequence("P04637.1/95-288", "desc", None, None, 194)?;
+        let bare_idx = MetadataIndex::from_bytes(&bare_builder.finish(CsrStringSpool::new())?)?;
+        assert_eq!(
+            bare_idx.species_namespace_presence(),
+            SpeciesNamespacePresence::Absent
+        );
+
+        // 2. Multi-bucket index (> 400 sequences across > 3 buckets of 128) with:
+        //    - Boundary-straddling stem ("P04637_HUMAN" with 160 domain slices spanning bucket b and b+1)
+        //    - Prefix-overlapping stems ("P04637", "P046370_MOUSE", "P04637_HUMAN")
+        //    - Inter-bucket gaps
+        let mut b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        let mut all_accs = Vec::new();
+        for i in 0..90u32 {
+            all_accs.push(format!("A{:05}_ECOLI/{}-{}", i * 2, 1, 50));
+        }
+        all_accs.push("P04637/1-393".to_string());
+        for d in 0..160u32 {
+            let start = 1 + d;
+            let end = start + 40;
+            all_accs.push(format!("P04637_HUMAN/{start}-{end}"));
+        }
+        all_accs.push("P046370_MOUSE/10-110".to_string());
+        for i in 0..150u32 {
+            all_accs.push(format!("Q{:05}_RAT/5-95", i * 3));
+        }
+
+        for acc in &all_accs {
+            b.push_sequence(acc, "d", TaxId::new(9606), None, 50)?;
+        }
+        let idx = MetadataIndex::from_bytes(&b.finish(CsrStringSpool::new())?)?;
+        assert_eq!(
+            idx.species_namespace_presence(),
+            SpeciesNamespacePresence::Present
+        );
+        assert!(idx.bucket_count() >= 3);
+
+        for (seq_idx, acc) in all_accs.iter().enumerate() {
+            let expected_sid = SeqId::new(seq_idx as u32).expect("valid SeqId");
+            assert_eq!(idx.lookup_accession(acc), Some(expected_sid));
+        }
+
+        let probes = [
+            "A00000_ECOLI",
+            "A00001_MISSING", // intra-bucket miss
+            "A00040_ECOLI",
+            "A00178_ECOLI",
+            "B99999_GAP",    // inter-bucket gap miss
+            "M00000_GAP",    // consecutive gap miss in same gap
+            "P04637", // prefix matching P04637, P046370_MOUSE, and 160x P04637_HUMAN across buckets
+            "P04637", // duplicate probe (tests lower-bound slot_cursor retention)
+            "P046370", // prefix-extension probe after P04637
+            "P046370_MOUSE", // exact stem+species after prefix probe
+            "P04637_HUMAN", // straddling stem across bucket boundary
+            "P99999_GAP", // gap miss after multi-bucket overflow
+            "Q00000_RAT",
+            "Q00120_RAT",
+            "Z99999_PAST_END", // past-end miss
+            "A00002_ECOLI",    // non-monotonic reset fallback
+            "P04637_HUMAN",    // re-query after non-monotonic reset
+        ];
+
+        let limit = NonZeroU32::new(512).expect("non-zero");
+        let mut cursor = SortedStemJoinCursor::new(&idx);
+
+        for probe in probes {
+            let mut expected = Vec::new();
+            idx.scan_accession_stem_matches(probe, limit, |e| {
+                expected.push((
+                    e.seq_id,
+                    e.stem_with_species.to_owned(),
+                    e.domain_range.map(|r| (r.start, r.span)),
+                ));
+            });
+
+            let mut actual = Vec::new();
+            cursor.scan_stem_matches(probe, limit, |e| {
+                actual.push((
+                    e.seq_id,
+                    e.stem_with_species.to_owned(),
+                    e.domain_range.map(|r| (r.start, r.span)),
+                ));
+            });
+
+            assert_eq!(
+                actual, expected,
+                "SortedStemJoinCursor mismatch on probe '{probe}'"
+            );
+        }
+        Ok(())
+    }
+}

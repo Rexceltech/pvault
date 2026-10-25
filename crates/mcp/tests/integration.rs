@@ -1,0 +1,408 @@
+//! Single-binary integration tests for `pvault_mcp`.
+#![allow(
+    clippy::allow_attributes,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Integration test assertions"
+)]
+
+use pvault_core::types::TopologyMode;
+use pvault_mcp::{JsonRpcRequest, MAX_MCP_RESPONSE_BYTES, McpDispatchOutcome, McpServer};
+use pvault_query::service::VaultService;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::reader::VaultReader;
+use pvault_storage::stockholm::parse_stockholm_stream;
+use pvault_storage::writer::VaultWriter;
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+use std::io::Cursor;
+
+fn build_sample_stockholm() -> String {
+    let mut out = String::new();
+    for fam_idx in 0..3 {
+        out.push_str("# STOCKHOLM 1.0\n");
+        let _ = writeln!(out, "#=GF ID Family_{fam_idx}");
+        let _ = writeln!(out, "#=GF AC PF{:05}.1", fam_idx + 1);
+        for seq_idx in 0..16 {
+            let name = format!("SEQ_{fam_idx}_{seq_idx}/1-40");
+            let tax_id = if seq_idx % 2 == 0 { 9606 } else { 562 };
+            let _ = writeln!(
+                out,
+                "#=GS {name} DE TaxID={tax_id} Sample protein {seq_idx}"
+            );
+            let seq = if seq_idx == 0 {
+                "ACDEFGHIKLMNPQRSTVWY..ACDEFGHIKLMNPQRSTVWY".to_string()
+            } else if seq_idx % 3 == 0 {
+                "ACDEFGHIKLMNPQRSTVWY..---EFGHIKLMNPQRSTVWY".to_string()
+            } else {
+                "ACDEFGHIKLMNPQRSTVWYacACDEFGHIKLMNPQRSTVWY".to_string()
+            };
+            let _ = writeln!(out, "{name} {seq}");
+        }
+        out.push_str("//\n");
+    }
+    out
+}
+
+fn verify_handshake_and_scoped_search(
+    server: &mut McpServer<LocalMmapStorage>,
+) -> anyhow::Result<String> {
+    let init_resp = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(1),
+        method: "initialize".to_string(),
+        params: json!({}),
+    })?;
+    assert!(init_resp.len() < MAX_MCP_RESPONSE_BYTES);
+
+    let list_resp = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(2),
+        method: "tools/list".to_string(),
+        params: json!({}),
+    })?;
+    assert!(list_resp.len() < MAX_MCP_RESPONSE_BYTES);
+    let list_val: Value = serde_json::from_str(&list_resp)?;
+    assert_eq!(
+        list_val["result"]["tools"].as_array().map(Vec::len),
+        Some(11)
+    );
+
+    let turn1_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(3),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_filter_metadata",
+            "arguments": {
+                "tax_id": 9606,
+                "min_len": 30
+            }
+        }),
+    })?;
+    assert!(turn1_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let turn1_val: Value = serde_json::from_str(&turn1_str)?;
+    let handle_1 = turn1_val["result"]["structuredContent"]["handle_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        turn1_val["result"]["structuredContent"]["matched_seq_count"].as_u64(),
+        Some(24)
+    );
+
+    let turn2_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(4),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_search_motif_or_homologs",
+            "arguments": {
+                "pattern_or_query_seq": "[AC]-C-D-x(2)-G-H",
+                "mode": "prosite_motif",
+                "scope_handle": handle_1
+            }
+        }),
+    })?;
+    assert!(turn2_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let turn2_val: Value = serde_json::from_str(&turn2_str)?;
+    let handle_2 = turn2_val["result"]["structuredContent"]["handle_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        turn2_val["result"]["structuredContent"]["matched_seq_count"].as_u64(),
+        Some(24)
+    );
+    Ok(handle_2)
+}
+
+fn verify_inspect_and_geometry_turns(
+    server: &mut McpServer<LocalMmapStorage>,
+) -> anyhow::Result<()> {
+    let turn3_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(5),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_inspect_cluster",
+            "arguments": {
+                "cluster_id": 0
+            }
+        }),
+    })?;
+    assert!(turn3_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let turn3_val: Value = serde_json::from_str(&turn3_str)?;
+    assert_eq!(
+        turn3_val["result"]["structuredContent"]["member_count"].as_u64(),
+        Some(16)
+    );
+
+    let turn4_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(6),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_measure_3d_geometry",
+            "arguments": {
+                "seq_id": 0,
+                "residue_pairs": [[2, 10], [5, 32]]
+            }
+        }),
+    })?;
+    assert!(turn4_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let turn4_val: Value = serde_json::from_str(&turn4_str)?;
+    assert_eq!(
+        turn4_val["result"]["structuredContent"]["pair_distances"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        turn4_val["result"]["structuredContent"]["conformation_comparison"]
+            ["backbone_rmsd_angstroms"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    Ok(())
+}
+
+fn verify_materialization_and_lookup_turns(
+    server: &mut McpServer<LocalMmapStorage>,
+    tmp_dir: &std::path::Path,
+    handle_2: &str,
+) -> anyhow::Result<()> {
+    let a3m_out = tmp_dir.join("materialized.a3m");
+    let turn5_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(7),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_materialize_msa",
+            "arguments": {
+                "handle_id_or_cluster_id": handle_2,
+                "output_path": a3m_out.to_str().unwrap()
+            }
+        }),
+    })?;
+    assert!(turn5_str.len() < MAX_MCP_RESPONSE_BYTES);
+    assert!(a3m_out.exists());
+    let a3m_contents = std::fs::read_to_string(&a3m_out)?;
+    assert_eq!(a3m_contents.lines().count(), 32);
+
+    let turn6_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(8),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_lookup_accession",
+            "arguments": {
+                "query": "SEQ_1_",
+                "mode": "prefix",
+                "limit": 4
+            }
+        }),
+    })?;
+    assert!(turn6_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let turn6_val: Value = serde_json::from_str(&turn6_str)?;
+    assert_eq!(
+        turn6_val["result"]["structuredContent"]["matched_count"].as_u64(),
+        Some(4)
+    );
+
+    let sliced_a3m = tmp_dir.join("sliced_pf00002.a3m");
+    let turn7_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(9),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_materialize_msa",
+            "arguments": {
+                "handle_id_or_cluster_id": "PF00002",
+                "output_path": sliced_a3m.to_str().unwrap(),
+                "tax_id": 9606,
+                "col_start": 0,
+                "col_len": 10,
+                "header_format": "accession"
+            }
+        }),
+    })?;
+    assert!(turn7_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let sliced_contents = std::fs::read_to_string(&sliced_a3m)?;
+    let lines: Vec<&str> = sliced_contents.lines().collect();
+    assert_eq!(lines.len(), 16);
+    assert!(lines[0].starts_with(">SEQ_1_0/1-40"));
+    assert_eq!(lines[1], "ACDEFGHIKL");
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end multi-turn agentic workflow and response size gate verification"
+)]
+fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<()> {
+    let raw_sto = build_sample_stockholm();
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(raw_sto.as_bytes()), |cluster| {
+        writer.add_cluster(cluster)
+    })?;
+
+    let tmp_dir = std::env::temp_dir().join(format!("pvault_mcp_test_{}", std::process::id()));
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir)?;
+    }
+    std::fs::create_dir_all(&tmp_dir)?;
+    let vault_path = tmp_dir.join("agent_test.pvault");
+    writer.finish(&vault_path)?;
+
+    let storage = LocalMmapStorage::open(&vault_path)?;
+    let reader = VaultReader::open(storage)?;
+    let mut server = McpServer::new(reader);
+
+    let handle_2 = verify_handshake_and_scoped_search(&mut server)?;
+    verify_inspect_and_geometry_turns(&mut server)?;
+    verify_materialization_and_lookup_turns(&mut server, &tmp_dir, &handle_2)?;
+
+    // Verify pvault_vault_overview, pvault_synthesize_multimer_msa, and dedicated ASR/epistasis/construct tools
+    let notif_outcome = server.dispatch_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Value::Null,
+        method: "notifications/initialized".to_string(),
+        params: json!({}),
+    })?;
+    assert_eq!(notif_outcome, McpDispatchOutcome::NotificationAccepted);
+
+    let ov_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(20),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_vault_overview",
+            "arguments": {}
+        }),
+    })?;
+    assert!(ov_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let ov_val: Value = serde_json::from_str(&ov_str)?;
+    assert_eq!(
+        ov_val["result"]["structuredContent"]["total_clusters"].as_u64(),
+        Some(3)
+    );
+
+    let violations_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(21),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_evaluate_construct_violations",
+            "arguments": {
+                "cluster_id": 0,
+                "construct_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+            }
+        }),
+    })?;
+    assert!(violations_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let violations_val: Value = serde_json::from_str(&violations_str)?;
+    assert!(violations_val["result"]["structuredContent"]["construct_fitness"].is_object());
+    assert!(violations_val["result"]["structuredContent"]["violations"].is_array());
+
+    let epistasis_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(210),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_compute_epistatic_rescue",
+            "arguments": {
+                "cluster_id": 0,
+                "construct_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+            }
+        }),
+    })?;
+    assert!(epistasis_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let epistasis_val: Value = serde_json::from_str(&epistasis_str)?;
+    assert!(epistasis_val["result"]["structuredContent"]["top_couplings"].is_array());
+    assert!(epistasis_val["result"]["structuredContent"]["construct_fitness"].is_object());
+
+    let subclade_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(211),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_slice_phylogenetic_subclade",
+            "arguments": {
+                "cluster_id": 0,
+                "node_id": 0
+            }
+        }),
+    })?;
+    assert!(subclade_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let subclade_val: Value = serde_json::from_str(&subclade_str)?;
+    assert!(subclade_val["result"]["structuredContent"]["ancestral_reconstruction"].is_object());
+    assert!(subclade_val["result"]["structuredContent"]["handle_id"].is_string());
+
+    let multimer_path = tmp_dir.join("multimer.tar.gz");
+    let multimer_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(22),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_synthesize_multimer_msa",
+            "arguments": {
+                "fasta_query": ">A\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n>B\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
+                "output_path": multimer_path.to_str().unwrap(),
+                "subsampling": "hhfilter:90:16"
+            }
+        }),
+    })?;
+    assert!(multimer_str.len() < MAX_MCP_RESPONSE_BYTES);
+    assert!(multimer_path.exists());
+
+    // Verify cross-vault handle isolation rejects applying a handle from vault A onto vault B
+    let second_path = tmp_dir.join("second.pvault");
+    std::fs::copy(&vault_path, &second_path)?;
+    std::fs::copy(
+        pvault_storage::format::pvpack_companion_path(&vault_path),
+        pvault_storage::format::pvpack_companion_path(&second_path),
+    )?;
+    let second_reader =
+        std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&second_path)?)?);
+    let mut server = server.with_named_vault("other_vault", VaultService::new(second_reader));
+    let cross_err_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(23),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_filter_metadata",
+            "arguments": {
+                "vault": "other_vault",
+                "intersect_handle": handle_2
+            }
+        }),
+    })?;
+    let cross_err_val: Value = serde_json::from_str(&cross_err_str)?;
+    assert_eq!(cross_err_val["error"]["code"].as_i64(), Some(-32000));
+    assert!(
+        cross_err_val["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Cross-vault handle mismatch"))
+    );
+
+    let oversized_method = "x".repeat(MAX_MCP_RESPONSE_BYTES + 256);
+    let trunc_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(99),
+        method: oversized_method,
+        params: json!({}),
+    })?;
+    assert!(trunc_str.len() < MAX_MCP_RESPONSE_BYTES);
+    let trunc_val: Value = serde_json::from_str(&trunc_str)?;
+    assert_eq!(
+        trunc_val["result"]["structuredContent"]["truncated"].as_bool(),
+        Some(true)
+    );
+
+    std::fs::remove_dir_all(&tmp_dir)?;
+    Ok(())
+}

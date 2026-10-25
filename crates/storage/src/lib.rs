@@ -1,0 +1,14 @@
+//! `pvault-storage`: Dual-Mode Storage Engine (`.pvault` / `.p3d`), Stockholm Ingestion Types,
+//! `RoaringBitmap` Metadata Index, and Zero-Copy Reader Accessors.
+
+pub mod backend;
+pub mod config;
+pub mod format;
+pub mod metadata;
+pub mod p3d;
+pub mod reader;
+pub mod runtime;
+pub mod spool;
+pub mod stockholm;
+pub mod syncmer_index;
+pub mod writer;

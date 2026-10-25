@@ -1,0 +1,680 @@
+//! Monomorphized [`DeltaOpVisitor`] implementations for the 6 sequence delta decode projections.
+
+use super::{DeltaDecodeContext, DeltaOpVisitor, drive_rans_delta_visitor, resolve_decode_luts};
+use crate::tables::FrozenStaticCdfTables;
+use core::num::NonZeroU16;
+use core::ops::ControlFlow;
+use pvault_core::blosum::decode_sub_rank;
+use pvault_core::types::{
+    CentroidPos, ColumnWindow, DeltaOp, EntropyBin, Residue, SequenceDelta, SubRank,
+};
+
+// ============================================================================
+// Visitor 1: SequenceDelta AST Decoder (`VecDeltaVisitor`)
+// ============================================================================
+
+struct VecDeltaVisitor {
+    start_pos: CentroidPos,
+    ops: Vec<DeltaOp>,
+    cur_ranks: Vec<SubRank>,
+    cur_ins: Vec<Residue>,
+}
+
+impl VecDeltaVisitor {
+    #[inline]
+    fn checked_nonzero_len(run_len: usize) -> anyhow::Result<NonZeroU16> {
+        let len_u16 = u16::try_from(run_len).map_err(|_| anyhow::anyhow!("run_len overflow"))?;
+        NonZeroU16::new(len_u16)
+            .ok_or_else(|| anyhow::anyhow!("Invalid zero run_len in delta record"))
+    }
+}
+
+impl DeltaOpVisitor for VecDeltaVisitor {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        _c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        self.start_pos = CentroidPos(u16::try_from(start_pos).unwrap_or(u16::MAX));
+        if op_count == 0 {
+            return Ok(ControlFlow::Break(()));
+        }
+        self.ops.reserve(op_count);
+        Ok(ControlFlow::Continue(()))
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        _c_pos: usize,
+        run_len: usize,
+        _centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let len = Self::checked_nonzero_len(run_len)?;
+        self.ops.push(DeltaOp::Match { len });
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_start(&mut self, _c_pos: usize, run_len: usize) -> anyhow::Result<()> {
+        let _ = Self::checked_nonzero_len(run_len)?;
+        self.cur_ranks = Vec::with_capacity(run_len);
+        Ok(())
+    }
+
+    #[inline]
+    fn resolve_sub_ref(&self, col: usize, centroid: &[Residue]) -> anyhow::Result<Residue> {
+        Ok(centroid.get(col).copied().unwrap_or(Residue::A))
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, _col: usize, _ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        self.cur_ranks.push(rank);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_end(&mut self) {
+        let ranks = core::mem::take(&mut self.cur_ranks);
+        self.ops.push(DeltaOp::Substitute { ranks });
+    }
+
+    #[inline]
+    fn on_ins_start(&mut self, _c_pos: usize, run_len: usize) -> anyhow::Result<()> {
+        let _ = Self::checked_nonzero_len(run_len)?;
+        self.cur_ins = Vec::with_capacity(run_len);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
+        self.cur_ins.push(ins_aa);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_end(&mut self) {
+        let residues = core::mem::take(&mut self.cur_ins);
+        self.ops.push(DeltaOp::Insert { residues });
+    }
+
+    #[inline]
+    fn on_del(&mut self, _c_pos: usize, run_len: usize, _c_len: usize) -> anyhow::Result<()> {
+        let len = Self::checked_nonzero_len(run_len)?;
+        self.ops.push(DeltaOp::Delete { len });
+        Ok(())
+    }
+}
+
+/// Decodes a `SequenceDelta` from a headerless rANS record in a single forward pass (`0 -> L-1`).
+pub fn decode_delta_record(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    record: &[u8],
+) -> anyhow::Result<SequenceDelta> {
+    let luts = resolve_decode_luts(tables);
+    let ctx = DeltaDecodeContext::new(
+        tables,
+        &luts,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+    );
+    decode_delta_record_with_lut(&ctx, record)
+}
+
+/// Decodes a `SequenceDelta` from a headerless rANS record using precomputed $O(1)$ 12-bit LUTs.
+pub fn decode_delta_record_with_lut(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+) -> anyhow::Result<SequenceDelta> {
+    let mut visitor = VecDeltaVisitor {
+        start_pos: CentroidPos(0),
+        ops: Vec::new(),
+        cur_ranks: Vec::new(),
+        cur_ins: Vec::new(),
+    };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)?;
+    Ok(SequenceDelta {
+        start_pos: visitor.start_pos,
+        ops: visitor.ops,
+    })
+}
+
+// ============================================================================
+// Visitor 2: Streaming Unaligned Sequence Decoder (`SequenceVisitor`)
+// ============================================================================
+
+struct SequenceVisitor<'a> {
+    out: &'a mut Vec<Residue>,
+}
+
+impl DeltaOpVisitor for SequenceVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        _start_pos: usize,
+        op_count: usize,
+        _c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        self.out.clear();
+        if op_count == 0 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let slice = centroid
+            .get(c_pos..c_pos + run_len)
+            .ok_or_else(|| anyhow::anyhow!("Match out of bounds in streaming decode"))?;
+        self.out.extend_from_slice(slice);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, _col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        self.out.push(decode_sub_rank(ref_aa, rank));
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
+        self.out.push(ins_aa);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, _c_pos: usize, _run_len: usize, _c_len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Zero-intermediate-allocation streaming sequence decoder: decodes a member sequence `S_i`
+/// directly from its rANS bitstream `record` into `out` without allocating `Vec<DeltaOp>`.
+pub fn decode_record_to_sequence_into(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    record: &[u8],
+    out: &mut Vec<Residue>,
+) -> anyhow::Result<()> {
+    let luts = resolve_decode_luts(tables);
+    let ctx = DeltaDecodeContext::new(
+        tables,
+        &luts,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+    );
+    decode_record_to_sequence_with_lut_into(&ctx, record, out)
+}
+
+/// Zero-intermediate-allocation streaming sequence decoder using precomputed $O(1)$ 12-bit LUTs.
+pub fn decode_record_to_sequence_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    out: &mut Vec<Residue>,
+) -> anyhow::Result<()> {
+    out.clear();
+    let mut visitor = SequenceVisitor { out };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)
+}
+
+// ============================================================================
+// Visitor 3: Streaming Full `.a3m` Transcoder (`A3mVisitor`)
+// ============================================================================
+
+struct A3mVisitor<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+impl DeltaOpVisitor for A3mVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        if start_pos > c_len {
+            anyhow::bail!("start_pos exceeds centroid len");
+        }
+        if start_pos > 0 {
+            self.out.resize(self.out.len() + start_pos, b'-');
+        }
+        if op_count == 0 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let slice = centroid
+            .get(c_pos..c_pos + run_len)
+            .ok_or_else(|| anyhow::anyhow!("Match out of bounds"))?;
+        for &aa in slice {
+            self.out.push(aa.to_ascii_upper());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, _col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        self.out
+            .push(decode_sub_rank(ref_aa, rank).to_ascii_upper());
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
+        self.out.push(ins_aa.to_ascii_lower());
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, _c_pos: usize, run_len: usize, _c_len: usize) -> anyhow::Result<()> {
+        self.out.resize(self.out.len() + run_len, b'-');
+        Ok(())
+    }
+
+    #[inline]
+    fn on_finish(&mut self, final_c_pos: usize, c_len: usize) -> anyhow::Result<()> {
+        if final_c_pos < c_len {
+            self.out
+                .resize(self.out.len() + (c_len - final_c_pos), b'-');
+        }
+        Ok(())
+    }
+}
+
+/// Zero-intermediate-allocation streaming `.a3m` transcoder: decodes a member `.a3m` row
+/// directly from its rANS bitstream `record` into `out` without allocating `Vec<DeltaOp>`.
+pub fn decode_record_to_a3m_into(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    record: &[u8],
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let luts = resolve_decode_luts(tables);
+    let ctx = DeltaDecodeContext::new(
+        tables,
+        &luts,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+    );
+    decode_record_to_a3m_with_lut_into(&ctx, record, out)
+}
+
+/// Zero-intermediate-allocation streaming `.a3m` transcoder using precomputed $O(1)$ 12-bit LUTs.
+pub fn decode_record_to_a3m_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let mut visitor = A3mVisitor { out };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)
+}
+
+// ============================================================================
+// Visitor 4: Differential Column-Frequency Accumulator (`ColumnCountVisitor`)
+// ============================================================================
+
+struct ColumnCountVisitor<'a> {
+    centroid_match_diff: &'a mut [i32],
+    sub_counts: &'a mut [[u32; Residue::COUNT]],
+}
+
+impl DeltaOpVisitor for ColumnCountVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        if self.centroid_match_diff.len() <= c_len || self.sub_counts.len() < c_len {
+            anyhow::bail!("Accumulator buffers smaller than centroid length {c_len}");
+        }
+        if start_pos > c_len {
+            anyhow::bail!("start_pos {start_pos} exceeds centroid len {c_len}");
+        }
+        if op_count == 0 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let end = c_pos + run_len;
+        if end > centroid.len() {
+            anyhow::bail!("Match out of bounds in column count accumulator");
+        }
+        self.centroid_match_diff[c_pos] += 1;
+        self.centroid_match_diff[end] -= 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        let mut_aa = decode_sub_rank(ref_aa, rank);
+        self.sub_counts[col][mut_aa.as_usize()] += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, _ins_aa: Residue) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, c_pos: usize, run_len: usize, c_len: usize) -> anyhow::Result<()> {
+        if c_pos + run_len > c_len {
+            anyhow::bail!("Delete out of bounds in column count accumulator");
+        }
+        Ok(())
+    }
+}
+
+/// Zero-allocation differential column-frequency accumulator for The Construct & Homolog Workbench.
+pub fn accumulate_record_column_counts(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    record: &[u8],
+    centroid_match_diff: &mut [i32],
+    sub_counts: &mut [[u32; Residue::COUNT]],
+) -> anyhow::Result<()> {
+    let luts = resolve_decode_luts(tables);
+    let ctx = DeltaDecodeContext::new(
+        tables,
+        &luts,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+    );
+    accumulate_record_column_counts_with_lut(&ctx, record, centroid_match_diff, sub_counts)
+}
+
+/// Zero-allocation differential column-frequency accumulator using precomputed $O(1)$ 12-bit LUTs.
+pub fn accumulate_record_column_counts_with_lut(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    centroid_match_diff: &mut [i32],
+    sub_counts: &mut [[u32; Residue::COUNT]],
+) -> anyhow::Result<()> {
+    let mut visitor = ColumnCountVisitor {
+        centroid_match_diff,
+        sub_counts,
+    };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)
+}
+
+// ============================================================================
+// Visitor 5: Column-Sliced Streaming `.a3m` Transcoder (`SlicedA3mVisitor`)
+// ============================================================================
+
+struct SlicedA3mVisitor<'a> {
+    win: core::ops::Range<usize>,
+    out: &'a mut Vec<u8>,
+}
+
+impl DeltaOpVisitor for SlicedA3mVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        if start_pos > c_len {
+            anyhow::bail!("start_pos exceeds centroid len");
+        }
+        if start_pos > self.win.start {
+            let gap_end = start_pos.min(self.win.end);
+            self.out
+                .resize(self.out.len() + (gap_end - self.win.start), b'-');
+        }
+        if op_count == 0 || start_pos > self.win.end {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn should_continue(&self, c_pos: usize) -> ControlFlow<()> {
+        if c_pos > self.win.end {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let end = c_pos + run_len;
+        if end > centroid.len() {
+            anyhow::bail!("Match out of bounds");
+        }
+        let ov_start = c_pos.max(self.win.start);
+        let ov_end = end.min(self.win.end);
+        if ov_start < ov_end {
+            for &aa in &centroid[ov_start..ov_end] {
+                self.out.push(aa.to_ascii_upper());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        if self.win.contains(&col) {
+            self.out
+                .push(decode_sub_rank(ref_aa, rank).to_ascii_upper());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
+        if (c_pos == 0 && self.win.start == 0) || (c_pos > self.win.start && c_pos <= self.win.end)
+        {
+            self.out.push(ins_aa.to_ascii_lower());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, c_pos: usize, run_len: usize, _c_len: usize) -> anyhow::Result<()> {
+        let end = c_pos + run_len;
+        let ov_start = c_pos.max(self.win.start);
+        let ov_end = end.min(self.win.end);
+        if ov_start < ov_end {
+            self.out.resize(self.out.len() + (ov_end - ov_start), b'-');
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_finish(&mut self, final_c_pos: usize, _c_len: usize) -> anyhow::Result<()> {
+        if final_c_pos < self.win.end {
+            let gap_start = final_c_pos.max(self.win.start);
+            self.out
+                .resize(self.out.len() + (self.win.end - gap_start), b'-');
+        }
+        Ok(())
+    }
+}
+
+/// Column-sliced streaming `.a3m` decoder (`window: ColumnWindow` on `[0..centroid.len())`).
+pub fn decode_record_to_a3m_sliced_into(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    record: &[u8],
+    window: ColumnWindow,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let luts = resolve_decode_luts(tables);
+    let ctx = DeltaDecodeContext::new(
+        tables,
+        &luts,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+    );
+    decode_record_to_a3m_sliced_with_lut_into(&ctx, record, window, out)
+}
+
+/// Column-sliced streaming `.a3m` decoder using precomputed $O(1)$ 12-bit LUTs.
+pub fn decode_record_to_a3m_sliced_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    window: ColumnWindow,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let c_len = ctx.centroid.len();
+    let win = window.clamp_to_centroid(c_len);
+    if win.start == 0 && win.end >= c_len {
+        return decode_record_to_a3m_with_lut_into(ctx, record, out);
+    }
+    if record.len() < 4 {
+        anyhow::bail!("Delta record too short (< 4 bytes)");
+    }
+    if win.is_empty() {
+        return Ok(());
+    }
+    let mut visitor = SlicedA3mVisitor { win, out };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)
+}
+
+// ============================================================================
+// Visitor 6: Centroid-Column Projection Decoder (`CentroidColVisitor`)
+// ============================================================================
+
+/// Sentinel byte representing a deletion/gap (`'-'`) on the centroid coordinate axis (`0..L_C`).
+pub const CENTROID_GAP_BYTE: u8 = 0xFF;
+
+struct CentroidColVisitor<'a> {
+    out_cols: &'a mut [u8],
+}
+
+impl DeltaOpVisitor for CentroidColVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        if start_pos > c_len {
+            anyhow::bail!("start_pos {start_pos} exceeds centroid len {c_len}");
+        }
+        self.out_cols[..start_pos].fill(CENTROID_GAP_BYTE);
+        if op_count == 0 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let end = c_pos + run_len;
+        let slice = centroid
+            .get(c_pos..end)
+            .ok_or_else(|| anyhow::anyhow!("Match out of bounds"))?;
+        for (dst, &aa) in self.out_cols[c_pos..end].iter_mut().zip(slice) {
+            *dst = aa.as_u8();
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        self.out_cols[col] = decode_sub_rank(ref_aa, rank).as_u8();
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, _ins_aa: Residue) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, c_pos: usize, run_len: usize, c_len: usize) -> anyhow::Result<()> {
+        let end = c_pos + run_len;
+        if end > c_len {
+            anyhow::bail!("Delete out of bounds");
+        }
+        self.out_cols[c_pos..end].fill(CENTROID_GAP_BYTE);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_finish(&mut self, final_c_pos: usize, c_len: usize) -> anyhow::Result<()> {
+        if final_c_pos < c_len {
+            self.out_cols[final_c_pos..c_len].fill(CENTROID_GAP_BYTE);
+        }
+        Ok(())
+    }
+}
+
+/// Zero-allocation streaming centroid-column projection decoder.
+pub fn decode_record_to_centroid_columns_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    out_cols: &mut [u8],
+) -> anyhow::Result<()> {
+    let c_len = ctx.centroid.len();
+    if out_cols.len() < c_len {
+        anyhow::bail!(
+            "out_cols buffer length {} < centroid length {c_len}",
+            out_cols.len()
+        );
+    }
+    let mut visitor = CentroidColVisitor { out_cols };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)
+}

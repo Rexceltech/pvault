@@ -1,0 +1,889 @@
+//! Front-Coded Accession Decomposition & Bucket Entry Codec (`pvault_storage::metadata::accession`).
+//!
+//! Decomposes `<STEM>[_<SPECIES>][/<START>-<END>]` identifiers losslessly into front-coded stems,
+//! a compact `u16` species mnemonic dictionary, binary `AccessionRange { start, span }` coordinates,
+//! and `u24`/`u32` `SeqId`s (with 100% lossless fallback for arbitrary string IDs).
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::num::NonZeroU16;
+
+/// Maximum number of distinct species mnemonics interned into `species_dict` (`1..=32,767`,
+/// fitting in both a 1-or-2-byte `PageSlot` varint and a `u16` accession bucket slot).
+pub const MAX_INTERNED_SPECIES: usize = 32_767;
+
+/// Stack-inline (`9-byte` `Copy`) representation of a `1..=8` byte uppercase ASCII species mnemonic
+/// (e.g. `"HUMAN"`, `"ECOLI"`, `"9BACT"`), eliminating heap `String` allocations in `species_set`
+/// and `species_dict`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SpeciesMnemonic {
+    bytes: [u8; 8],
+    len: u8,
+}
+
+impl SpeciesMnemonic {
+    #[inline]
+    #[must_use]
+    pub fn from_ascii_str(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        if b.is_empty() || b.len() > 8 {
+            return None;
+        }
+        let mut bytes = [0u8; 8];
+        bytes[..b.len()].copy_from_slice(b);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "b.len() is explicitly verified to be in 1..=8"
+        )]
+        let len = b.len() as u8;
+        Some(Self { bytes, len })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
+impl Ord for SpeciesMnemonic {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl PartialOrd for SpeciesMnemonic {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Residue coordinate range `/<START>-<END>` decomposed from a canonical Pfam/UniProt accession.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AccessionRange {
+    pub start: u16,
+    pub span: u16,
+}
+
+impl AccessionRange {
+    #[inline]
+    #[must_use]
+    pub const fn end(self) -> u16 {
+        self.start + self.span
+    }
+}
+
+/// Lossless structural decomposition of an accession identifier.
+#[derive(Copy, Clone, Debug)]
+pub struct DecomposedAccession<'a> {
+    pub stem: &'a [u8],
+    pub species: Option<&'a str>,
+    pub range: Option<AccessionRange>,
+}
+
+/// Losslessly decomposes an accession of the form `<STEM>[_<SPECIES>][/<START>-<END>]`.
+/// Any string that does not strictly match canonical formatting rules falls back to storing
+/// the literal bytes in `stem` so reconstruction is a 100% byte-for-byte bijection.
+#[must_use]
+pub fn decompose_accession(acc: &str) -> DecomposedAccession<'_> {
+    let bytes = acc.as_bytes();
+    let (base, range) = if let Some(slash_pos) = acc.rfind('/') {
+        let rng_str = &acc[slash_pos + 1..];
+        let parsed_range = if slash_pos > 0
+            && let Some((s_str, e_str)) = rng_str.split_once('-')
+            && !s_str.is_empty()
+            && !e_str.is_empty()
+            && !s_str.starts_with('0')
+            && !e_str.starts_with('0')
+            && s_str.bytes().all(|b| b.is_ascii_digit())
+            && e_str.bytes().all(|b| b.is_ascii_digit())
+            && let (Ok(start), Ok(end)) = (s_str.parse::<u16>(), e_str.parse::<u16>())
+            && start >= 1
+            && end >= start
+        {
+            Some(AccessionRange {
+                start,
+                span: end - start,
+            })
+        } else {
+            None
+        };
+        if parsed_range.is_some() {
+            (&acc[..slash_pos], parsed_range)
+        } else {
+            (acc, None)
+        }
+    } else {
+        (acc, None)
+    };
+
+    if let Some(us_pos) = base.rfind('_') {
+        let sp = &base[us_pos + 1..];
+        if us_pos > 0
+            && !sp.is_empty()
+            && sp.len() <= 8
+            && sp
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return DecomposedAccession {
+                stem: &bytes[..us_pos],
+                species: Some(sp),
+                range,
+            };
+        }
+    }
+
+    DecomposedAccession {
+        stem: base.as_bytes(),
+        species: None,
+        range,
+    }
+}
+
+/// Encodes a single sorted accession entry into `buf` using front-coding against `prev_stem`,
+/// $O(1)$ species dictionary lookup, compact `AccessionRange` coordinate packing,
+/// and 24-bit/32-bit `SeqId`, returning the new stem slice for the next entry's LCP.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "LCP is clamped to <= 255, short suffix_len is < 16, and compact range span is <= 255"
+)]
+pub fn encode_accession_entry<'a, S: std::hash::BuildHasher>(
+    acc: &'a str,
+    seq_id_u32: u32,
+    prev_stem: &[u8],
+    species_map: &HashMap<SpeciesMnemonic, NonZeroU16, S>,
+    use_u24_seq_id: bool,
+    buf: &mut Vec<u8>,
+) -> &'a [u8] {
+    let mut dec = decompose_accession(acc);
+
+    let sp_id: u16 = if let Some(sp) = dec.species {
+        if let Some(mnemonic) = SpeciesMnemonic::from_ascii_str(sp)
+            && let Some(&id) = species_map.get(&mnemonic)
+        {
+            id.get()
+        } else {
+            // Species overflowed 32,767 dict: keep species attached to stem
+            let stem_with_sp_len = dec.stem.len() + 1 + sp.len();
+            dec.stem = &acc.as_bytes()[..stem_with_sp_len];
+            0
+        }
+    } else {
+        0
+    };
+
+    let lcp = prev_stem
+        .iter()
+        .zip(dec.stem.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(255) as u8;
+    let suffix = &dec.stem[lcp as usize..];
+    let suffix_len = suffix.len();
+
+    let range_mode: u8 = match dec.range {
+        None => 0,
+        Some(r) if r.span <= 255 => 1,
+        Some(_) => 2,
+    };
+    let has_species = u8::from(sp_id != 0);
+    let long_stem = u8::from(lcp >= 16 || suffix_len >= 16);
+
+    let flags = range_mode | (has_species << 2) | (long_stem << 3);
+    buf.push(flags);
+
+    if long_stem == 0 {
+        buf.push((lcp << 4) | (suffix_len as u8));
+    } else {
+        buf.push(lcp);
+        let slen_u16 = u16::try_from(suffix_len).unwrap_or(u16::MAX);
+        buf.extend_from_slice(&slen_u16.to_le_bytes());
+    }
+    buf.extend_from_slice(suffix);
+
+    if sp_id != 0 {
+        buf.extend_from_slice(&sp_id.to_le_bytes());
+    }
+
+    if let Some(r) = dec.range {
+        buf.extend_from_slice(&r.start.to_le_bytes());
+        if r.span <= 255 {
+            buf.push(r.span as u8);
+        } else {
+            buf.extend_from_slice(&r.span.to_le_bytes());
+        }
+    }
+
+    if use_u24_seq_id {
+        let b = seq_id_u32.to_le_bytes();
+        buf.extend_from_slice(&[b[0], b[1], b[2]]);
+    } else {
+        buf.extend_from_slice(&seq_id_u32.to_le_bytes());
+    }
+
+    dec.stem
+}
+
+/// Domain state indicating whether a `.pvault` [`crate::metadata::MetadataIndex`] contains any
+/// accession beginning with `"UniRef100_"`.
+///
+/// Hoisting this single $O(\log B)$ probe outside the cross-vault `.p3d` join loop avoids
+/// $550,122$ speculative `"UniRef100_{acc}"` string allocations and bucket binary searches
+/// on Pfam or Swiss-Prot vaults where zero accessions carry the `UniRef100_` prefix.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UniRef100PrefixPresence {
+    Present,
+    Absent,
+}
+
+/// Closed domain state indicating whether a `.pvault` [`crate::metadata::MetadataIndex`]
+/// interns any `<STEM>_<SPECIES>` identifiers in `species_dict`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SpeciesNamespacePresence {
+    Present,
+    Absent,
+}
+
+/// Decoded binary fields for a single front-coded accession bucket slot before species string
+/// lookup or UTF-8 validation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RawDecodedSlot {
+    pub seq_id_raw: u32,
+    pub sp_id: u16,
+    pub range: Option<AccessionRange>,
+}
+
+/// Zero-allocation borrowed view of a bucket's uncompressed slot-0 entry (`lcp == 0`,
+/// zero-allocation bucket search).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RawAccessionSlotRef<'a> {
+    pub stem_bytes: &'a [u8],
+    pub sp_id: u16,
+    pub range: Option<AccessionRange>,
+    pub seq_id_raw: u32,
+    pub next_cursor: usize,
+}
+
+#[inline]
+fn write_u16_decimal_ascii(mut val: u16, out: &mut [u8]) -> usize {
+    if val == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 5];
+    let mut idx = 5usize;
+    while val > 0 {
+        idx -= 1;
+        tmp[idx] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    let len = 5 - idx;
+    out[..len].copy_from_slice(&tmp[idx..]);
+    len
+}
+
+#[inline]
+fn format_range_ascii_stack(range: AccessionRange, buf: &mut [u8; 16]) -> &[u8] {
+    buf[0] = b'/';
+    let mut pos = 1 + write_u16_decimal_ascii(range.start, &mut buf[1..]);
+    buf[pos] = b'-';
+    pos += 1;
+    pos += write_u16_decimal_ascii(range.end(), &mut buf[pos..]);
+    &buf[..pos]
+}
+
+/// Lazily compares `<stem_bytes>[_<species>]` against `target` in lexicographical ASCII byte order,
+/// returning `(ord_vs_target, starts_with_target, resolved_species_opt)`.
+///
+/// Only invokes `species_lookup` when `sp_id != 0` AND `stem_bytes` is a prefix of `target`.
+#[inline]
+pub fn cmp_stem_and_species_bytes<'a, F>(
+    stem_bytes: &[u8],
+    sp_id: u16,
+    species_lookup: F,
+    target: &[u8],
+) -> (std::cmp::Ordering, bool, Option<&'a str>)
+where
+    F: Fn(usize) -> Option<&'a str>,
+{
+    if sp_id == 0 {
+        let ord = stem_bytes.cmp(target);
+        let starts = stem_bytes.starts_with(target);
+        return (ord, starts, None);
+    }
+
+    let common = stem_bytes.len().min(target.len());
+    match stem_bytes[..common].cmp(&target[..common]) {
+        std::cmp::Ordering::Less => return (std::cmp::Ordering::Less, false, None),
+        std::cmp::Ordering::Greater => return (std::cmp::Ordering::Greater, false, None),
+        std::cmp::Ordering::Equal => {}
+    }
+
+    if target.len() < stem_bytes.len() {
+        let sp = species_lookup((sp_id - 1) as usize);
+        return (std::cmp::Ordering::Greater, true, sp);
+    }
+
+    let Some(sp) = species_lookup((sp_id - 1) as usize) else {
+        let ord = stem_bytes.cmp(target);
+        return (ord, stem_bytes.starts_with(target), None);
+    };
+
+    if target.len() == stem_bytes.len() {
+        return (std::cmp::Ordering::Greater, true, Some(sp));
+    }
+
+    match b'_'.cmp(&target[stem_bytes.len()]) {
+        std::cmp::Ordering::Less => (std::cmp::Ordering::Less, false, None),
+        std::cmp::Ordering::Greater => (std::cmp::Ordering::Greater, false, None),
+        std::cmp::Ordering::Equal => {
+            let target_after_us = &target[stem_bytes.len() + 1..];
+            let sp_bytes = sp.as_bytes();
+            let ord = sp_bytes.cmp(target_after_us);
+            let starts = sp_bytes.starts_with(target_after_us);
+            (ord, starts, Some(sp))
+        }
+    }
+}
+
+impl<'a> RawAccessionSlotRef<'a> {
+    /// Decodes the uncompressed slot-0 header (`lcp == 0`) directly from `raw_bucket` with zero heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn decode_slot0(raw_bucket: &'a [u8], use_u24_seq_id: bool) -> Option<Self> {
+        let mut cur = 0usize;
+        let flags = *raw_bucket.get(cur)?;
+        cur += 1;
+        let range_mode = flags & 0x03;
+        let has_species = (flags & 0x04) != 0;
+        let long_stem = (flags & 0x08) != 0;
+
+        let (lcp, suffix_len) = if long_stem {
+            let hdr = raw_bucket.get(cur..cur.checked_add(3)?)?;
+            let l = hdr[0] as usize;
+            let s = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
+            cur += 3;
+            (l, s)
+        } else {
+            let b = *raw_bucket.get(cur)?;
+            cur += 1;
+            ((b >> 4) as usize, (b & 0x0F) as usize)
+        };
+        if lcp != 0 {
+            return None;
+        }
+        let suffix_end = cur.checked_add(suffix_len)?;
+        let stem_bytes = raw_bucket.get(cur..suffix_end)?;
+        cur = suffix_end;
+
+        let sp_id = if has_species {
+            let sp_bytes = raw_bucket.get(cur..cur.checked_add(2)?)?;
+            let id = u16::from_le_bytes([sp_bytes[0], sp_bytes[1]]);
+            cur += 2;
+            id
+        } else {
+            0
+        };
+
+        let range = match range_mode {
+            0 => None,
+            1 => {
+                let r_bytes = raw_bucket.get(cur..cur.checked_add(3)?)?;
+                let start = u16::from_le_bytes([r_bytes[0], r_bytes[1]]);
+                let span = u16::from(r_bytes[2]);
+                cur += 3;
+                Some(AccessionRange { start, span })
+            }
+            _ => {
+                let r_bytes = raw_bucket.get(cur..cur.checked_add(4)?)?;
+                let start = u16::from_le_bytes([r_bytes[0], r_bytes[1]]);
+                let span = u16::from_le_bytes([r_bytes[2], r_bytes[3]]);
+                cur += 4;
+                Some(AccessionRange { start, span })
+            }
+        };
+
+        let seq_id_raw = if use_u24_seq_id {
+            let id_bytes = raw_bucket.get(cur..cur.checked_add(3)?)?;
+            let v = u32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], 0]);
+            cur += 3;
+            v
+        } else {
+            let id_bytes = raw_bucket.get(cur..cur.checked_add(4)?)?;
+            let v = u32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]);
+            cur += 4;
+            v
+        };
+
+        Some(Self {
+            stem_bytes,
+            sp_id,
+            range,
+            seq_id_raw,
+            next_cursor: cur,
+        })
+    }
+
+    /// Compares `<stem_bytes>[_<species>]` against `target_stem` with zero heap allocation,
+    /// returning `(ord_vs_target, starts_with_target)`.
+    #[inline]
+    pub fn cmp_stem_with_species<'s, F>(
+        &self,
+        species_lookup: F,
+        target_stem: &str,
+    ) -> (std::cmp::Ordering, bool)
+    where
+        F: Fn(usize) -> Option<&'s str>,
+    {
+        let (ord, starts, _) = cmp_stem_and_species_bytes(
+            self.stem_bytes,
+            self.sp_id,
+            species_lookup,
+            target_stem.as_bytes(),
+        );
+        (ord, starts)
+    }
+
+    /// Compares the full reconstructed accession `<stem_bytes>[_<species>][/<start>-<end>]` against
+    /// `target` in exact lexicographical ASCII byte order with zero heap allocation.
+    #[inline]
+    pub fn cmp_full_accession<'s, F>(&self, species_lookup: F, target: &str) -> std::cmp::Ordering
+    where
+        F: Fn(usize) -> Option<&'s str>,
+    {
+        let target_bytes = target.as_bytes();
+        if self.range.is_none() {
+            return cmp_stem_and_species_bytes(
+                self.stem_bytes,
+                self.sp_id,
+                species_lookup,
+                target_bytes,
+            )
+            .0;
+        }
+
+        let sp_opt = if self.sp_id != 0 {
+            species_lookup((self.sp_id - 1) as usize)
+        } else {
+            None
+        };
+        let mut range_buf = [0u8; 16];
+        let range_bytes: &[u8] = match self.range {
+            Some(r) => format_range_ascii_stack(r, &mut range_buf),
+            None => &[],
+        };
+        let us_slice: &[u8] = if sp_opt.is_some() { b"_" } else { &[] };
+        let sp_bytes: &[u8] = sp_opt.map_or(&[], str::as_bytes);
+
+        let full_iter = self
+            .stem_bytes
+            .iter()
+            .chain(us_slice.iter())
+            .chain(sp_bytes.iter())
+            .chain(range_bytes.iter())
+            .copied();
+        full_iter.cmp(target_bytes.iter().copied())
+    }
+}
+
+/// Borrowed front-coded accession bucket entry decoded without formatting or re-parsing
+/// `/{start}-{end}` domain coordinate suffixes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DecodedAccessionStemEntry<'a> {
+    pub seq_id: pvault_core::types::SeqId,
+    pub stem_with_species: &'a str,
+    pub domain_range: Option<AccessionRange>,
+}
+
+impl<'a> DecodedAccessionStemEntry<'a> {
+    /// Converts this pre-decomposed bucket entry into an [`crate::p3d::AccessionDomainQuery`]
+    /// in $O(1)$ without formatting `/{start}-{end}` or re-parsing integers via `str::parse`.
+    #[inline]
+    #[must_use]
+    pub fn to_domain_query(self) -> crate::p3d::AccessionDomainQuery<'a> {
+        if let Some(r) = self.domain_range {
+            let trimmed = self.stem_with_species.trim();
+            let uniref_stripped = trimmed
+                .strip_prefix("UniRef100_")
+                .or_else(|| trimmed.strip_prefix("UniRef90_"))
+                .or_else(|| trimmed.strip_prefix("UniRef50_"))
+                .unwrap_or(trimmed);
+            let no_version = uniref_stripped
+                .split_once('.')
+                .map_or(uniref_stripped, |(stem, _ver)| stem);
+            let bare_accession = no_version
+                .split_once('_')
+                .map_or(no_version, |(bare, _species)| bare);
+            let domain_range_1based = NonZeroU16::new(r.start)
+                .zip(NonZeroU16::new(r.end()))
+                .filter(|(s, e)| s <= e);
+            crate::p3d::AccessionDomainQuery {
+                raw_query: trimmed,
+                stem_without_range: no_version,
+                bare_accession,
+                domain_range_1based,
+            }
+        } else {
+            crate::p3d::AccessionDomainQuery::parse(self.stem_with_species)
+        }
+    }
+}
+
+/// Decodes a single front-coded accession slot from `slice[*cur..]`, updating `stem_buf` in place
+/// and returning [`RawDecodedSlot`] without looking up `species_dict` or validating UTF-8.
+#[inline]
+pub fn decode_raw_accession_slot(
+    slice: &[u8],
+    cur: &mut usize,
+    use_u24_seq_id: bool,
+    stem_buf: &mut Vec<u8>,
+) -> Option<RawDecodedSlot> {
+    let flags = *slice.get(*cur)?;
+    *cur = cur.checked_add(1)?;
+    let range_mode = flags & 0x03;
+    let has_species = (flags & 0x04) != 0;
+    let long_stem = (flags & 0x08) != 0;
+
+    let (lcp, suffix_len) = if long_stem {
+        let hdr = slice.get(*cur..cur.checked_add(3)?)?;
+        let l = hdr[0] as usize;
+        let s = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
+        *cur += 3;
+        (l, s)
+    } else {
+        let b = *slice.get(*cur)?;
+        *cur += 1;
+        ((b >> 4) as usize, (b & 0x0F) as usize)
+    };
+
+    if lcp > stem_buf.len() {
+        return None;
+    }
+    let suffix_end = cur.checked_add(suffix_len)?;
+    let suffix_bytes = slice.get(*cur..suffix_end)?;
+    stem_buf.truncate(lcp);
+    stem_buf.extend_from_slice(suffix_bytes);
+    *cur = suffix_end;
+
+    let sp_id = if has_species {
+        let sp_bytes = slice.get(*cur..cur.checked_add(2)?)?;
+        let id = u16::from_le_bytes([sp_bytes[0], sp_bytes[1]]);
+        *cur += 2;
+        id
+    } else {
+        0
+    };
+
+    let range = match range_mode {
+        0 => None,
+        1 => {
+            let r_bytes = slice.get(*cur..cur.checked_add(3)?)?;
+            let start = u16::from_le_bytes([r_bytes[0], r_bytes[1]]);
+            let span = u16::from(r_bytes[2]);
+            *cur += 3;
+            Some(AccessionRange { start, span })
+        }
+        _ => {
+            let r_bytes = slice.get(*cur..cur.checked_add(4)?)?;
+            let start = u16::from_le_bytes([r_bytes[0], r_bytes[1]]);
+            let span = u16::from_le_bytes([r_bytes[2], r_bytes[3]]);
+            *cur += 4;
+            Some(AccessionRange { start, span })
+        }
+    };
+
+    let seq_id_raw = if use_u24_seq_id {
+        let id_bytes = slice.get(*cur..cur.checked_add(3)?)?;
+        let v = u32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], 0]);
+        *cur += 3;
+        v
+    } else {
+        let id_bytes = slice.get(*cur..cur.checked_add(4)?)?;
+        let v = u32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]);
+        *cur += 4;
+        v
+    };
+
+    Some(RawDecodedSlot {
+        seq_id_raw,
+        sp_id,
+        range,
+    })
+}
+
+/// Decodes a single front-coded accession entry from `slice[*cur..]`, updating `stem_buf` and `full_str`
+/// in place and returning its raw `u32` `SeqId` (or `None` if `slice` is truncated/corrupted).
+pub fn decode_accession_entry<'a, F>(
+    slice: &[u8],
+    cur: &mut usize,
+    species_lookup: F,
+    use_u24_seq_id: bool,
+    stem_buf: &mut Vec<u8>,
+    full_str: &mut String,
+) -> Option<u32>
+where
+    F: Fn(usize) -> Option<&'a str>,
+{
+    let (seq_id_raw, range) = decode_accession_stem_entry(
+        slice,
+        cur,
+        species_lookup,
+        use_u24_seq_id,
+        stem_buf,
+        full_str,
+    )?;
+    if let Some(r) = range {
+        let _ = write!(full_str, "/{}-{}", r.start, r.end());
+    }
+    Some(seq_id_raw)
+}
+
+/// Decodes a single front-coded accession entry from `slice[*cur..]`, populating `stem_with_species_buf`
+/// with `<STEM>[_<SPECIES>]` (eliding `/{start}-{end}` string formatting) and returning
+/// `(seq_id_raw, Option<AccessionRange>)`.
+pub fn decode_accession_stem_entry<'a, F>(
+    slice: &[u8],
+    cur: &mut usize,
+    species_lookup: F,
+    use_u24_seq_id: bool,
+    stem_buf: &mut Vec<u8>,
+    stem_with_species_buf: &mut String,
+) -> Option<(u32, Option<AccessionRange>)>
+where
+    F: Fn(usize) -> Option<&'a str>,
+{
+    let slot = decode_raw_accession_slot(slice, cur, use_u24_seq_id, stem_buf)?;
+    stem_with_species_buf.clear();
+    stem_with_species_buf.push_str(std::str::from_utf8(stem_buf).unwrap_or(""));
+    if slot.sp_id != 0
+        && let Some(sp) = species_lookup((slot.sp_id - 1) as usize)
+    {
+        stem_with_species_buf.push('_');
+        stem_with_species_buf.push_str(sp);
+    }
+    Some((slot.seq_id_raw, slot.range))
+}
+
+impl crate::metadata::MetadataIndex {
+    /// Scans the CSR `tax_organism_names` dictionary (and standard model organism names / mnemonics)
+    /// for case-insensitive substring matches to `query` and returns the union `RoaringBitmap` of
+    /// matching `SeqId`s.
+    #[must_use]
+    pub fn filter_by_species(&self, query: &str) -> roaring::RoaringBitmap {
+        let mut union_bm = roaring::RoaringBitmap::new();
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return union_bm;
+        }
+        let q_lower = trimmed.to_ascii_lowercase();
+        let mnemonic_tax: Option<u32> = match q_lower.as_str() {
+            "human" | "hsa" => Some(9606),
+            "mouse" | "mmu" => Some(10090),
+            "rat" | "rno" => Some(10116),
+            "danre" | "zebrafish" => Some(7955),
+            "drome" | "fruitfly" => Some(7227),
+            "caeel" | "worm" => Some(6239),
+            "arath" => Some(3702),
+            "yeast" | "sce" => Some(4932),
+            "ecoli" => Some(562),
+            "bacsu" => Some(224_308),
+            _ => trimmed.parse::<u32>().ok(),
+        };
+
+        for rank_idx in 0..self.tax_dir_count() {
+            let Some(entry) = self.tax_dir_entry(rank_idx) else {
+                continue;
+            };
+            let Some(tax_id) = pvault_core::types::TaxId::new(entry.key_id) else {
+                continue;
+            };
+            let matches_mnemonic = mnemonic_tax == Some(entry.key_id)
+                || (mnemonic_tax == Some(562) && entry.key_id == 83333);
+            let label = self.taxon_display_label(tax_id);
+            if (matches_mnemonic || label.to_ascii_lowercase().contains(&q_lower))
+                && let Some(bm) = self.bitmap_for_tax(tax_id)
+            {
+                union_bm |= bm;
+            }
+        }
+        union_bm
+    }
+
+    /// Returns the top `limit` taxonomic groups in the vault sorted descending by sequence count.
+    #[must_use]
+    pub fn list_species_counts(
+        &self,
+        limit: usize,
+    ) -> Vec<(pvault_core::types::TaxId, String, u64)> {
+        let mut out = Vec::with_capacity(self.tax_dir_count());
+        for rank_idx in 0..self.tax_dir_count() {
+            let Some(entry) = self.tax_dir_entry(rank_idx) else {
+                continue;
+            };
+            let Some(tax_id) = pvault_core::types::TaxId::new(entry.key_id) else {
+                continue;
+            };
+            let count = self.bitmap_for_tax(tax_id).map_or(0, |bm| bm.len());
+            if count > 0 {
+                out.push((tax_id, self.taxon_display_label(tax_id), count));
+            }
+        }
+        out.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.get().cmp(&b.0.get())));
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+        }
+        out
+    }
+
+    /// Computes taxonomic distribution `(TaxId, display_label, member_count)` for an arbitrary
+    /// `RoaringBitmap` of cluster/filtered members in $O(\min(|C|, K_{\text{taxa}}))$ time.
+    #[must_use]
+    pub fn list_tax_counts_for_bitmap(
+        &self,
+        members: &roaring::RoaringBitmap,
+        limit: usize,
+    ) -> Vec<(pvault_core::types::TaxId, String, u32)> {
+        if members.is_empty() {
+            return Vec::new();
+        }
+        let tax_dir_count = self.tax_dir_count();
+        let mut out: Vec<(pvault_core::types::TaxId, String, u32)> = if tax_dir_count > 0
+            && usize::try_from(members.len()).unwrap_or(usize::MAX) > tax_dir_count
+        {
+            let mut acc = Vec::with_capacity(tax_dir_count);
+            for rank_idx in 0..tax_dir_count {
+                let Some(entry) = self.tax_dir_entry(rank_idx) else {
+                    continue;
+                };
+                let Some(tid) = pvault_core::types::TaxId::new(entry.key_id) else {
+                    continue;
+                };
+                if let Some(bm) = self.bitmap_for_tax(tid) {
+                    let cnt = u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX);
+                    if cnt > 0 {
+                        acc.push((tid, self.taxon_display_label(tid), cnt));
+                    }
+                }
+            }
+            acc
+        } else {
+            let mut counts: std::collections::HashMap<pvault_core::types::TaxId, u32> =
+                std::collections::HashMap::new();
+            for seq_raw in members {
+                if let Some(seq_id) = pvault_core::types::SeqId::new(seq_raw)
+                    && let Some(tid) = self.seq_tax_id(seq_id)
+                {
+                    *counts.entry(tid).or_insert(0) += 1;
+                }
+            }
+            counts
+                .into_iter()
+                .map(|(tid, cnt)| (tid, self.taxon_display_label(tid), cnt))
+                .collect()
+        };
+        out.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.get().cmp(&b.0.get())));
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+        }
+        out
+    }
+
+    /// Resolves an unversioned/un-ranged accession stem (e.g. `"P00533"`, `"P00533_HUMAN"`, or
+    /// `"P00533.2/712-979"`) across the front-coded accession index.
+    #[must_use]
+    pub fn lookup_accession_stem(
+        &self,
+        query_stem: &str,
+        limit: std::num::NonZeroU32,
+    ) -> Vec<(pvault_core::types::SeqId, String)> {
+        let base = extract_uniprot_protein_stem(query_stem);
+        if base.is_empty() {
+            return Vec::new();
+        }
+        let scan_limit = std::num::NonZeroU32::new(limit.get().saturating_mul(4).clamp(64, 4096))
+            .unwrap_or(limit);
+        let raw_hits = self.scan_accession_prefix(base, scan_limit);
+        let mut filtered = Vec::with_capacity(raw_hits.len().min(limit.get() as usize));
+        for (seq_id, acc) in raw_hits {
+            let cand_stem = extract_uniprot_protein_stem(&acc);
+            if cand_stem.eq_ignore_ascii_case(base) || acc.starts_with(base) {
+                filtered.push((seq_id, acc));
+                if filtered.len() >= limit.get() as usize {
+                    break;
+                }
+            }
+        }
+        filtered
+    }
+
+    /// Computes the lexicographical accession rank (`0..num_seqs`) for `seq_id` in $O(\log(N/128))$
+    /// time with `0 B` of persistent RAM.
+    #[must_use]
+    pub fn accession_rank(&self, seq_id: pvault_core::types::SeqId) -> Option<u32> {
+        let n_buckets = self.bucket_count();
+        if n_buckets == 0 {
+            return None;
+        }
+        let (acc, target_raw) = (self.get_accession(seq_id).ok()?, seq_id.get());
+        for b_idx in self.find_candidate_bucket(&acc)..n_buckets {
+            let (mut found_rank, mut past_acc) = (None, false);
+            self.scan_bucket(
+                b_idx,
+                crate::metadata::ACC_BUCKET_SIZE,
+                |slot, acc_str, seq_id_raw| match acc_str.cmp(acc.as_str()) {
+                    std::cmp::Ordering::Equal if seq_id_raw == target_raw => {
+                        found_rank =
+                            u32::try_from(b_idx * crate::metadata::ACC_BUCKET_SIZE + slot).ok();
+                        false
+                    }
+                    std::cmp::Ordering::Less | std::cmp::Ordering::Equal => true,
+                    std::cmp::Ordering::Greater => {
+                        past_acc = true;
+                        false
+                    }
+                },
+            );
+            if found_rank.is_some() || past_acc {
+                return found_rank;
+            }
+        }
+        None
+    }
+}
+
+/// Extracts the base protein identifier stem before version `.v` or domain range `/start-end`
+/// (e.g. `"P00533_HUMAN/712-979"` -> `"P00533_HUMAN"`, `"Q9Y6K9.1"` -> `"Q9Y6K9"`).
+#[inline]
+#[must_use]
+pub fn extract_uniprot_protein_stem(accession: &str) -> &str {
+    let trimmed = accession.trim();
+    let without_range = trimmed.split('/').next().unwrap_or(trimmed);
+    without_range.split('.').next().unwrap_or(without_range)
+}
+
+/// Parses an optional 1-based `/start-end` Pfam/UniProt domain coordinate suffix from an accession
+/// header (e.g. `"P00533_HUMAN/712-979"` -> `Some(ResidueSpan { start: MemberPos(711), len: 268 })`).
+#[inline]
+#[must_use]
+pub fn parse_accession_residue_span(accession: &str) -> Option<pvault_core::types::ResidueSpan> {
+    let (_, range_part) = accession.trim().split_once('/')?;
+    let clean_range = range_part.split_whitespace().next().unwrap_or(range_part);
+    let (s_str, e_str) = clean_range.split_once('-')?;
+    let start_1based = s_str.parse::<u16>().ok()?;
+    let end_1based = e_str.parse::<u16>().ok()?;
+    if start_1based == 0 || end_1based < start_1based {
+        return None;
+    }
+    let start0 = start_1based - 1;
+    let len = end_1based.saturating_sub(start_1based).saturating_add(1);
+    pvault_core::types::ResidueSpan::from_raw(start0, len)
+}

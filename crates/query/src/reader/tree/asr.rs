@@ -1,0 +1,652 @@
+//! 2-Pass Felsenstein Marginal Empirical Bayesian Ancestral Sequence Reconstruction (`ASR`)
+//! and Fitch Indel Parsimony (`pvault_query::reader::tree::asr`).
+
+use crate::reader::tree::{PhylogeneticTree, TreeNode, TreeNodeId, TreeNodeKind};
+use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
+use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
+use pvault_core::types::{CentroidPos, Residue};
+use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
+
+/// Closed substitution rate model for Ancestral Sequence Reconstruction (`Option<AsrSubstitutionModel>` is 1 byte).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AsrSubstitutionModel {
+    /// Empirical BLOSUM62 log-odds scaled transition probabilities along branch lengths.
+    #[default]
+    #[serde(rename = "blosum62", alias = "blosum62_empirical")]
+    Blosum62Empirical = 1,
+    /// Uniform Jukes-Cantor 20-state transition model.
+    #[serde(rename = "jukes_cantor", alias = "uniform")]
+    UniformJukesCantor = 2,
+}
+
+impl AsrSubstitutionModel {
+    #[inline]
+    #[must_use]
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s)
+                if s.eq_ignore_ascii_case("jukes_cantor")
+                    || s.eq_ignore_ascii_case("jc")
+                    || s.eq_ignore_ascii_case("uniform") =>
+            {
+                Self::UniformJukesCantor
+            }
+            _ => Self::Blosum62Empirical,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blosum62Empirical => "blosum62",
+            Self::UniformJukesCantor => "jukes_cantor",
+        }
+    }
+}
+
+/// Closed posterior confidence classification for an ancestral column call (`Option<AncestralAmbiguity>` is 1 byte).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AncestralAmbiguity {
+    /// Posterior probability $P \ge 0.80$.
+    #[default]
+    #[serde(rename = "confident")]
+    Confident = 1,
+    /// Posterior probability $P < 0.80$.
+    #[serde(rename = "ambiguous")]
+    Ambiguous = 2,
+}
+
+impl AncestralAmbiguity {
+    #[inline]
+    #[must_use]
+    pub fn from_posterior(prob: f32) -> Self {
+        if prob >= 0.80 {
+            Self::Confident
+        } else {
+            Self::Ambiguous
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confident => "confident",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Option<AsrSubstitutionModel>>() == 1);
+    assert!(core::mem::size_of::<Option<AncestralAmbiguity>>() == 1);
+};
+
+/// Marginal empirical Bayesian reconstruction at a single centroid column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AncestralColumnCall {
+    pub col: CentroidPos,
+    /// `None` when Fitch indel parsimony determines the ancestor is deleted at this centroid column.
+    pub residue: Option<Residue>,
+    pub posterior_prob: f32,
+    pub alt_residue: Option<Residue>,
+    pub alt_posterior_prob: f32,
+    pub ambiguity: AncestralAmbiguity,
+}
+
+/// Complete Ancestral Sequence Reconstruction (`ASR`) at an internal or leaf `TreeNodeId`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AncestralNodeReconstruction {
+    pub node_id: TreeNodeId,
+    pub model: AsrSubstitutionModel,
+    pub ancestral_fasta_sequence: String,
+    pub mean_posterior_prob: f32,
+    pub ambiguous_column_count: u16,
+    pub columns: Vec<AncestralColumnCall>,
+}
+
+/// Closed leaf observation state at a single centroid column.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AsrLeafColumnState {
+    /// Deleted/gap column (`0b01`): uniform likelihood `1.0` across all 20 states; row-stochastic sum is `1.0`.
+    Gap,
+    /// Observed residue (`0b10`): likelihood `1.0` at `idx20` and `1e-6` elsewhere; row-stochastic sum is `(1.0 - 1e-6) * P[a][idx20] + 1e-6`.
+    Observed { idx20: u8 },
+    /// Unrecognized non-gap byte (`0b10`): uniform likelihood `0.05` across all 20 states; row-stochastic sum is `0.05`.
+    Uniform,
+}
+
+impl AsrLeafColumnState {
+    #[inline]
+    const fn indel_bits(self) -> u8 {
+        match self {
+            Self::Gap => 0b01,
+            Self::Observed { .. } | Self::Uniform => 0b10,
+        }
+    }
+
+    #[inline]
+    fn leaf_likelihood(self, state_idx: usize) -> f32 {
+        match self {
+            Self::Gap => 1.0,
+            Self::Observed { idx20 } => {
+                if state_idx == usize::from(idx20) {
+                    1.0
+                } else {
+                    1e-6
+                }
+            }
+            Self::Uniform => 0.05,
+        }
+    }
+
+    #[inline]
+    fn upward_transition_contrib(self, trans_row: &[f32; 20]) -> f32 {
+        match self {
+            Self::Gap => 1.0,
+            Self::Observed { idx20 } => {
+                let p = trans_row[usize::from(idx20)];
+                p + 1e-6 * (1.0 - p)
+            }
+            Self::Uniform => 0.05,
+        }
+    }
+}
+
+/// Single directed parent-to-child step along the root-to-target ancestor chain.
+struct AsrDownwardStep {
+    child_idx: usize,
+    sibling_idx: Option<usize>,
+    trans_child: [[f32; 20]; 20],
+    trans_sib: [[f32; 20]; 20],
+}
+
+/// Directed ancestor path from `root_id` to `target_idx` exploiting tree $d$-separation.
+enum AsrAncestorPath {
+    /// Target is the tree root itself; downward messages are identically `1.0` (`O(1)` resolution).
+    RootTarget,
+    /// Ordered top-down steps from `root_id` down to `target_idx`.
+    DescendantPath(Vec<AsrDownwardStep>),
+}
+
+impl AsrAncestorPath {
+    fn build(
+        nodes: &[TreeNode],
+        root_idx: usize,
+        target_idx: usize,
+        model: AsrSubstitutionModel,
+    ) -> Self {
+        if target_idx == root_idx {
+            return Self::RootTarget;
+        }
+        let mut chain = Vec::new();
+        let mut cur = target_idx;
+        let mut guard = 0usize;
+        while cur != root_idx && guard < nodes.len() {
+            let Some(parent_id) = nodes.get(cur).and_then(|n| n.parent) else {
+                break;
+            };
+            let parent_idx = parent_id.as_usize();
+            let Some(parent_node) = nodes.get(parent_idx) else {
+                break;
+            };
+            let lc = parent_node.left_child.map(TreeNodeId::as_usize);
+            let rc = parent_node.right_child.map(TreeNodeId::as_usize);
+            let sibling_idx = if lc == Some(cur) {
+                rc
+            } else if rc == Some(cur) {
+                lc
+            } else {
+                None
+            };
+            let t_child = nodes
+                .get(cur)
+                .map_or(0.05, |n| n.branch_length.clamp(1e-4, 5.0));
+            let t_sib = sibling_idx
+                .and_then(|s| nodes.get(s))
+                .map_or(0.05, |n| n.branch_length.clamp(1e-4, 5.0));
+            chain.push(AsrDownwardStep {
+                child_idx: cur,
+                sibling_idx,
+                trans_child: build_asr_transition_matrix(model, t_child),
+                trans_sib: build_asr_transition_matrix(model, t_sib),
+            });
+            cur = parent_idx;
+            guard += 1;
+        }
+        chain.reverse();
+        if chain.is_empty() {
+            Self::RootTarget
+        } else {
+            Self::DescendantPath(chain)
+        }
+    }
+
+    #[inline]
+    fn resolve_column(
+        &self,
+        tree: &PhylogeneticTree,
+        col: usize,
+        root_idx: usize,
+        up_slab: &[f32],
+        indel_slab: &[u8],
+    ) -> (bool, [f32; 20]) {
+        let c_len = tree.centroid_len as usize;
+        let root_bits = indel_slab[root_idx * c_len + col];
+        let mut cur_indel = if (root_bits & 0b10) != 0 { 0b10 } else { 0b01 };
+        let mut cur_down = [1.0_f32; 20];
+
+        if let Self::DescendantPath(steps) = self {
+            for step in steps {
+                let child_bits = indel_slab[step.child_idx * c_len + col];
+                cur_indel = if (child_bits & cur_indel) != 0 {
+                    cur_indel
+                } else if (child_bits & 0b10) != 0 {
+                    0b10
+                } else {
+                    0b01
+                };
+
+                // Stage 1: Factor sibling upward contribution + parent downward weight in O(20^2)
+                let sib_contrib = match step.sibling_idx {
+                    Some(sib) => tree.child_upward_vector(sib, col, &step.trans_sib, up_slab),
+                    None => [1.0_f32; 20],
+                };
+                let mut parent_weight = [0.0_f32; 20];
+                for p_state in 0..20 {
+                    parent_weight[p_state] = cur_down[p_state] * sib_contrib[p_state];
+                }
+
+                // Stage 2: Contract parent_weight with trans_child in O(20^2)
+                let mut next_down = [0.0_f32; 20];
+                let mut max_d = 0.0_f32;
+                for (a_child, slot) in next_down.iter_mut().enumerate() {
+                    let mut sum_p = 0.0_f32;
+                    for (p_state, &pw) in parent_weight.iter().enumerate() {
+                        sum_p += pw * step.trans_child[p_state][a_child];
+                    }
+                    let val = sum_p.max(1e-30);
+                    *slot = val;
+                    if val > max_d {
+                        max_d = val;
+                    }
+                }
+                if max_d > 0.0 {
+                    for val in &mut next_down {
+                        *val /= max_d;
+                    }
+                }
+                cur_down = next_down;
+            }
+        }
+
+        ((cur_indel & 0b10) != 0, cur_down)
+    }
+}
+
+impl PhylogeneticTree {
+    #[inline]
+    fn leaf_column_state(&self, leaf_idx: usize, col: usize) -> AsrLeafColumnState {
+        let c_len = self.centroid_len as usize;
+        let leaf_count = self.sampled_leaf_count as usize;
+        let byte = if leaf_idx < leaf_count {
+            self.leaf_projection_slab
+                .get(leaf_idx * c_len + col)
+                .copied()
+                .unwrap_or(CENTROID_GAP_BYTE)
+        } else {
+            CENTROID_GAP_BYTE
+        };
+        if byte == CENTROID_GAP_BYTE {
+            AsrLeafColumnState::Gap
+        } else if let Some(res) = Residue::from_u8(byte) {
+            AsrLeafColumnState::Observed {
+                idx20: res.as_u8().min(19),
+            }
+        } else {
+            AsrLeafColumnState::Uniform
+        }
+    }
+
+    #[inline]
+    fn child_upward_vector(
+        &self,
+        child_idx: usize,
+        col: usize,
+        trans_child: &[[f32; 20]; 20],
+        up_slab: &[f32],
+    ) -> [f32; 20] {
+        if matches!(self.nodes[child_idx].kind, TreeNodeKind::Leaf(_)) {
+            let state = self.leaf_column_state(child_idx, col);
+            let mut out = [0.0_f32; 20];
+            for (a, row) in trans_child.iter().enumerate() {
+                out[a] = state.upward_transition_contrib(row);
+            }
+            out
+        } else {
+            let c_len = self.centroid_len as usize;
+            let base_child = (child_idx * c_len + col) * 20;
+            let child_up = &up_slab[base_child..base_child + 20];
+            let mut out = [0.0_f32; 20];
+            for (a, row) in trans_child.iter().enumerate() {
+                let mut sum = 0.0_f32;
+                for b in 0..20 {
+                    sum += row[b] * child_up[b];
+                }
+                out[a] = sum;
+            }
+            out
+        }
+    }
+
+    fn compute_upward_felsenstein_slabs(
+        &self,
+        postorder: &[usize],
+        target_idx: usize,
+        model: AsrSubstitutionModel,
+    ) -> (Vec<f32>, Vec<u8>) {
+        let num_nodes = self.nodes.len();
+        let c_len = self.centroid_len as usize;
+        let mut up_slab = vec![0.0_f32; num_nodes * c_len * 20];
+        let mut indel_slab = vec![0_u8; num_nodes * c_len];
+
+        for &u in postorder {
+            let node = &self.nodes[u];
+            match node.kind {
+                TreeNodeKind::Leaf(_) => {
+                    for c in 0..c_len {
+                        let state = self.leaf_column_state(u, c);
+                        indel_slab[u * c_len + c] = state.indel_bits();
+                        if u == target_idx {
+                            let base = (u * c_len + c) * 20;
+                            for a in 0..20 {
+                                up_slab[base + a] = state.leaf_likelihood(a);
+                            }
+                        }
+                    }
+                }
+                TreeNodeKind::Internal { .. } => {
+                    let lc = node.left_child.map(TreeNodeId::as_usize);
+                    let rc = node.right_child.map(TreeNodeId::as_usize);
+                    let t_l = lc
+                        .and_then(|i| self.nodes.get(i))
+                        .map_or(0.05, |n| n.branch_length.clamp(1e-4, 5.0));
+                    let t_r = rc
+                        .and_then(|i| self.nodes.get(i))
+                        .map_or(0.05, |n| n.branch_length.clamp(1e-4, 5.0));
+                    let trans_l = build_asr_transition_matrix(model, t_l);
+                    let trans_r = build_asr_transition_matrix(model, t_r);
+
+                    for c in 0..c_len {
+                        let s_l = lc.map_or(0b10, |l| indel_slab[l * c_len + c]);
+                        let s_r = rc.map_or(0b10, |r| indel_slab[r * c_len + c]);
+                        let inter = s_l & s_r;
+                        indel_slab[u * c_len + c] = if inter != 0 { inter } else { s_l | s_r };
+
+                        let l_vec = match lc {
+                            Some(l) => self.child_upward_vector(l, c, &trans_l, &up_slab),
+                            None => [1.0_f32; 20],
+                        };
+                        let r_vec = match rc {
+                            Some(r) => self.child_upward_vector(r, c, &trans_r, &up_slab),
+                            None => [1.0_f32; 20],
+                        };
+
+                        let base_u = (u * c_len + c) * 20;
+                        let mut max_val = 0.0_f32;
+                        for a in 0..20 {
+                            let prod = (l_vec[a] * r_vec[a]).max(1e-30);
+                            up_slab[base_u + a] = prod;
+                            if prod > max_val {
+                                max_val = prod;
+                            }
+                        }
+                        if max_val > 0.0 {
+                            for a in 0..20 {
+                                up_slab[base_u + a] /= max_val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (up_slab, indel_slab)
+    }
+
+    fn collect_postorder_indices(&self, root_idx: usize) -> Vec<usize> {
+        let mut postorder = Vec::with_capacity(self.nodes.len());
+        let mut stack = vec![(root_idx, false)];
+        while let Some((u, visited)) = stack.pop() {
+            let Some(node) = self.nodes.get(u) else {
+                continue;
+            };
+            if visited {
+                postorder.push(u);
+            } else {
+                stack.push((u, true));
+                if let Some(rc) = node.right_child {
+                    stack.push((rc.as_usize(), false));
+                }
+                if let Some(lc) = node.left_child {
+                    stack.push((lc.as_usize(), false));
+                }
+            }
+        }
+        postorder
+    }
+
+    /// Reconstructs the ancestral sequence at `node_id` using 2-pass Felsenstein marginal empirical
+    /// Bayesian pruning + Fitch indel state parsimony over `self.leaf_projection_slab`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_len is self.centroid_len (u16), so column indices c < c_len fit in u16"
+    )]
+    pub fn reconstruct_ancestral_node(
+        &self,
+        node_id: TreeNodeId,
+        model: AsrSubstitutionModel,
+    ) -> anyhow::Result<AncestralNodeReconstruction> {
+        let target_idx = node_id.as_usize();
+        if target_idx >= self.nodes.len() {
+            anyhow::bail!(
+                "TreeNodeId {} out of bounds (tree has {} nodes)",
+                node_id.get(),
+                self.nodes.len()
+            );
+        }
+        let c_len = self.centroid_len as usize;
+        let leaf_count = self.sampled_leaf_count as usize;
+        if c_len == 0 || leaf_count == 0 || self.nodes.is_empty() {
+            return Ok(AncestralNodeReconstruction {
+                node_id,
+                model,
+                ancestral_fasta_sequence: String::new(),
+                mean_posterior_prob: 1.0,
+                ambiguous_column_count: 0,
+                columns: Vec::new(),
+            });
+        }
+
+        let root_idx = self.root.unwrap_or(node_id).as_usize();
+        let postorder = self.collect_postorder_indices(root_idx);
+        let (up_slab, indel_slab) =
+            self.compute_upward_felsenstein_slabs(&postorder, target_idx, model);
+        let ancestor_path = AsrAncestorPath::build(&self.nodes, root_idx, target_idx, model);
+
+        let mut columns = Vec::with_capacity(c_len);
+        let mut fasta = String::with_capacity(c_len);
+        let mut prob_sum = 0.0_f32;
+        let mut active_cols = 0_u32;
+        let mut ambiguous_count = 0_u16;
+
+        for c in 0..c_len {
+            let (is_present, target_down) =
+                ancestor_path.resolve_column(self, c, root_idx, &up_slab, &indel_slab);
+            if !is_present {
+                columns.push(AncestralColumnCall {
+                    col: CentroidPos(c as u16),
+                    residue: None,
+                    posterior_prob: 1.0,
+                    alt_residue: None,
+                    alt_posterior_prob: 0.0,
+                    ambiguity: AncestralAmbiguity::Confident,
+                });
+                continue;
+            }
+
+            let base = (target_idx * c_len + c) * 20;
+            let call = classify_posterior_column(
+                CentroidPos(c as u16),
+                model,
+                &up_slab[base..base + 20],
+                &target_down,
+            );
+            if call.ambiguity == AncestralAmbiguity::Ambiguous {
+                ambiguous_count = ambiguous_count.saturating_add(1);
+            }
+            if let Some(res) = call.residue {
+                fasta.push(res.to_char());
+            }
+            prob_sum += call.posterior_prob;
+            active_cols += 1;
+            columns.push(call);
+        }
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "active_cols <= centroid_len <= 65535 fits exactly in f32 mantissa"
+        )]
+        let mean_posterior_prob = if active_cols > 0 {
+            (prob_sum / (active_cols as f32)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        Ok(AncestralNodeReconstruction {
+            node_id,
+            model,
+            ancestral_fasta_sequence: fasta,
+            mean_posterior_prob,
+            ambiguous_column_count: ambiguous_count,
+            columns,
+        })
+    }
+}
+
+#[inline]
+fn classify_posterior_column(
+    col: CentroidPos,
+    model: AsrSubstitutionModel,
+    up_col: &[f32],
+    down_col: &[f32; 20],
+) -> AncestralColumnCall {
+    let mut post = [0.0_f32; 20];
+    let mut sum = 0.0_f32;
+    for a in 0..20 {
+        let prior = match model {
+            AsrSubstitutionModel::Blosum62Empirical => BLOSUM62_BG_PROBS[a].max(1e-4),
+            AsrSubstitutionModel::UniformJukesCantor => 0.05,
+        };
+        let p = prior * up_col[a] * down_col[a];
+        post[a] = p;
+        sum += p;
+    }
+    if sum > 0.0 {
+        for p in &mut post {
+            *p /= sum;
+        }
+    } else {
+        post.fill(0.05);
+    }
+
+    let mut best_a = 0_usize;
+    let mut best_p = -1.0_f32;
+    let mut second_a = 1_usize;
+    let mut second_p = -1.0_f32;
+    for (a, &p) in post.iter().enumerate() {
+        if p > best_p {
+            second_a = best_a;
+            second_p = best_p;
+            best_a = a;
+            best_p = p;
+        } else if p > second_p {
+            second_a = a;
+            second_p = p;
+        }
+    }
+
+    let best_res = Residue::ALL[best_a];
+    let alt_res = Residue::ALL[second_a];
+    let best_prob = best_p.clamp(0.0, 1.0);
+    let alt_prob = second_p.clamp(0.0, 1.0);
+    AncestralColumnCall {
+        col,
+        residue: Some(best_res),
+        posterior_prob: best_prob,
+        alt_residue: Some(alt_res),
+        alt_posterior_prob: alt_prob,
+        ambiguity: AncestralAmbiguity::from_posterior(best_prob),
+    }
+}
+
+/// Process-wide precomputed normalized off-diagonal conditional probabilities for `Blosum62Empirical`.
+static BLOSUM62_EMPIRICAL_OFF_DIAG: LazyLock<[[f32; 20]; 20]> = LazyLock::new(|| {
+    let mut q = [[0.0_f32; 20]; 20];
+    for a in 0..20 {
+        let mut off_sum = 0.0_f32;
+        let mut weights = [0.0_f32; 20];
+        for b in 0..20 {
+            if a != b {
+                let s = f32::from(BLOSUM62_SCORES[a][b]);
+                let w = BLOSUM62_BG_PROBS[b].max(1e-4) * (0.3176 * s).exp();
+                weights[b] = w;
+                off_sum += w;
+            }
+        }
+        for b in 0..20 {
+            if a != b {
+                q[a][b] = if off_sum > 0.0 {
+                    weights[b] / off_sum
+                } else {
+                    1.0 / 19.0
+                };
+            }
+        }
+    }
+    q
+});
+
+fn build_asr_transition_matrix(model: AsrSubstitutionModel, branch_len: f32) -> [[f32; 20]; 20] {
+    let t = branch_len.clamp(1e-4, 5.0);
+    let stay_prob = (-t).exp().clamp(0.05, 0.9999);
+    let change_mass = 1.0 - stay_prob;
+    let mut mat = [[0.0_f32; 20]; 20];
+    match model {
+        AsrSubstitutionModel::UniformJukesCantor => {
+            let off = change_mass / 19.0;
+            for (a, row) in mat.iter_mut().enumerate() {
+                for (b, slot) in row.iter_mut().enumerate() {
+                    *slot = if a == b { stay_prob } else { off };
+                }
+            }
+        }
+        AsrSubstitutionModel::Blosum62Empirical => {
+            let off_diag = &*BLOSUM62_EMPIRICAL_OFF_DIAG;
+            for a in 0..20 {
+                for b in 0..20 {
+                    mat[a][b] = if a == b {
+                        stay_prob
+                    } else {
+                        change_mass * off_diag[a][b]
+                    };
+                }
+            }
+        }
+    }
+    mat
+}

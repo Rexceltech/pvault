@@ -1,0 +1,868 @@
+//! Sequence Lookup, Multi-Domain Architecture Resolution, & Delta-Space Column Constraints
+//! (`pvault_query::reader::lookup`).
+
+use crate::reader::search::VaultSearchExt;
+use core::ops::ControlFlow;
+use pvault_codec::delta_codec::{
+    DeltaDecodeContext, DeltaOpVisitor, decode_record_to_sequence_with_lut_into,
+    drive_rans_delta_visitor,
+};
+use pvault_core::blosum::decode_sub_rank;
+use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len};
+use pvault_core::types::{
+    CentroidPos, ClusterId, ClusterMemberRole, DeltaOp, FamilyId, MemberPos, Percentage, Residue,
+    ResidueSpan, SeqId, SequenceDelta, SubRank, TaxId,
+};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::metadata::index::{extract_uniprot_protein_stem, parse_accession_residue_span};
+use pvault_storage::reader::{CentroidProfile, VaultReader};
+use roaring::RoaringBitmap;
+use std::num::{NonZeroU16, NonZeroU32};
+
+/// Specificity-Determining Position (SDP) / active-site column predicate evaluated directly on
+/// `SequenceDelta` operations without dynamic programming.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ColumnConstraint {
+    /// Centroid column `col` (0-based) must carry one of the residues in the 26-bit `allowed_mask`.
+    ResidueIn { col: CentroidPos, allowed_mask: u32 },
+    /// Centroid column `col` (0-based) must not carry any residue in the 26-bit `forbidden_mask`.
+    ResidueNotIn {
+        col: CentroidPos,
+        forbidden_mask: u32,
+    },
+    /// Centroid column `col` (0-based) must have an insertion of length `>= min_len`.
+    HasInsertionAt {
+        col: CentroidPos,
+        min_len: NonZeroU16,
+    },
+    /// Centroid column `col` (0-based) must be deleted (gap `-`) in the member sequence.
+    HasDeletionAt { col: CentroidPos },
+}
+
+impl ColumnConstraint {
+    /// Parses a comma- or whitespace-separated SDP rule expression (e.g. `"189D, 216G, 226[GA], !74A, +120, -45"`)
+    /// using 1-based centroid column coordinates into a list of [`ColumnConstraint`]s.
+    pub fn parse_rule_list(spec: &str) -> anyhow::Result<Vec<Self>> {
+        let mut rules = Vec::new();
+        for raw_token in spec.split([',', ';']) {
+            let token = raw_token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            rules.push(Self::parse_single_rule(token)?);
+        }
+        Ok(rules)
+    }
+
+    pub fn parse_single_rule(token: &str) -> anyhow::Result<Self> {
+        let t = token.trim();
+        if t.is_empty() {
+            anyhow::bail!("Empty SDP column constraint");
+        }
+        if let Some(rest) = t.strip_prefix('+') {
+            let (col_str, min_str) = rest.split_once(':').unwrap_or((rest, "1"));
+            let col_1based: u16 = col_str
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid 1-based column in '{token}'"))?;
+            if col_1based == 0 {
+                anyhow::bail!("SDP column coordinates are 1-based (got 0 in '{token}')");
+            }
+            let min_val: u16 = min_str
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid insertion min_len in '{token}'"))?;
+            let min_len = NonZeroU16::new(min_val.max(1)).unwrap_or(NonZeroU16::MIN);
+            return Ok(Self::HasInsertionAt {
+                col: CentroidPos(col_1based - 1),
+                min_len,
+            });
+        }
+        if let Some(rest) = t.strip_prefix('-') {
+            let col_1based: u16 = rest
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid 1-based column in '{token}'"))?;
+            if col_1based == 0 {
+                anyhow::bail!("SDP column coordinates are 1-based (got 0 in '{token}')");
+            }
+            return Ok(Self::HasDeletionAt {
+                col: CentroidPos(col_1based - 1),
+            });
+        }
+
+        let (negated, body) = if let Some(stripped) = t.strip_prefix('!') {
+            (true, stripped.trim())
+        } else {
+            (false, t)
+        };
+
+        let num_end = body.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| {
+            anyhow::anyhow!("Missing residue specification in SDP rule '{token}'")
+        })?;
+        let col_1based: u16 = body[..num_end]
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid 1-based column in '{token}'"))?;
+        if col_1based == 0 {
+            anyhow::bail!("SDP column coordinates are 1-based (got 0 in '{token}')");
+        }
+        let col = CentroidPos(col_1based - 1);
+        let spec_part = body[num_end..].trim();
+
+        if spec_part == "-" {
+            return Ok(Self::HasDeletionAt { col });
+        }
+        if let Some(ins_part) = spec_part.strip_prefix('+') {
+            let min_val = if ins_part.is_empty() {
+                1u16
+            } else {
+                ins_part.parse::<u16>().unwrap_or(1).max(1)
+            };
+            return Ok(Self::HasInsertionAt {
+                col,
+                min_len: NonZeroU16::new(min_val).unwrap_or(NonZeroU16::MIN),
+            });
+        }
+
+        let letters = if spec_part.starts_with('[') && spec_part.ends_with(']') {
+            &spec_part[1..spec_part.len() - 1]
+        } else {
+            spec_part
+        };
+        if letters.is_empty() {
+            anyhow::bail!("Empty residue set in SDP rule '{token}'");
+        }
+        let mut mask = 0u32;
+        for b in letters.bytes() {
+            let res = Residue::from_ascii(b).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid IUPAC residue '{}' in SDP rule '{token}'",
+                    b as char
+                )
+            })?;
+            mask |= 1u32 << res.as_u8();
+        }
+        if negated {
+            Ok(Self::ResidueNotIn {
+                col,
+                forbidden_mask: mask,
+            })
+        } else {
+            Ok(Self::ResidueIn {
+                col,
+                allowed_mask: mask,
+            })
+        }
+    }
+}
+
+/// Single domain brick within a stitched multi-domain protein architecture.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DomainBrick {
+    pub seq_id: SeqId,
+    pub cluster_id: ClusterId,
+    pub family_id: FamilyId,
+    pub family_name: String,
+    pub accession: String,
+    pub residue_span: Option<ResidueSpan>,
+    pub seq_len: u16,
+}
+
+/// Ordered N-to-C domain architecture for a protein stem across the vault.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProteinDomainArchitecture {
+    pub uniprot_stem: String,
+    pub organism: Option<String>,
+    pub tax_id: Option<TaxId>,
+    pub bricks: Vec<DomainBrick>,
+}
+
+/// Closed domain query selector for sub-millisecond sequence & header retrieval.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LookupQuery<'a> {
+    ExactAccession(&'a str),
+    AccessionPrefix {
+        prefix: &'a str,
+        limit: NonZeroU32,
+    },
+    AccessionStem {
+        stem: &'a str,
+        limit: NonZeroU32,
+    },
+    BySeqId(SeqId),
+    BySequenceHash {
+        residues: &'a [Residue],
+        limit: NonZeroU32,
+    },
+}
+
+/// Cohesive domain record returned by [`VaultReader::lookup_sequences`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceLookupRecord {
+    pub seq_id: SeqId,
+    pub cluster_id: ClusterId,
+    pub member_role: ClusterMemberRole,
+    pub accession: String,
+    pub description: String,
+    pub tax_id: Option<TaxId>,
+    pub family_id: Option<FamilyId>,
+    pub family_name: Option<String>,
+    pub pct_id_to_centroid: Percentage,
+    pub cov_to_centroid: Percentage,
+    pub seq_len: MemberPos,
+    pub residues: Vec<Residue>,
+}
+
+impl SequenceLookupRecord {
+    #[must_use]
+    pub fn residues_ascii(&self) -> String {
+        self.residues
+            .iter()
+            .map(|r| char::from(r.to_ascii_upper()))
+            .collect()
+    }
+}
+
+/// Pre-analyzed column constraint horizon and 4-byte header rejection bounds.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CompiledColumnConstraints {
+    /// At least one rule targets a column `>= c_len`, which evaluates to `false` for all members.
+    OutOfBoundsRule,
+    /// Active rule set bounded to `0..=max_constrained_col`.
+    Active {
+        min_required_residue_col: Option<usize>,
+        min_required_insertion_col: Option<usize>,
+        max_constrained_col: usize,
+    },
+}
+
+impl CompiledColumnConstraints {
+    fn compile(rules: &[ColumnConstraint], c_len: usize) -> Self {
+        let mut min_required_residue_col: Option<usize> = None;
+        let mut min_required_insertion_col: Option<usize> = None;
+        let mut max_constrained_col = 0usize;
+
+        for &rule in rules {
+            let col = match rule {
+                ColumnConstraint::ResidueIn { col, .. }
+                | ColumnConstraint::ResidueNotIn { col, .. } => {
+                    let c = usize::from(col.0);
+                    min_required_residue_col =
+                        Some(min_required_residue_col.map_or(c, |prev| prev.min(c)));
+                    c
+                }
+                ColumnConstraint::HasInsertionAt { col, .. } => {
+                    let c = usize::from(col.0);
+                    min_required_insertion_col =
+                        Some(min_required_insertion_col.map_or(c, |prev| prev.min(c)));
+                    c
+                }
+                ColumnConstraint::HasDeletionAt { col } => usize::from(col.0),
+            };
+            if col >= c_len {
+                return Self::OutOfBoundsRule;
+            }
+            if col > max_constrained_col {
+                max_constrained_col = col;
+            }
+        }
+
+        Self::Active {
+            min_required_residue_col,
+            min_required_insertion_col,
+            max_constrained_col,
+        }
+    }
+}
+
+/// Zero-allocation streaming rANS visitor that projects only `0..=max_constrained_col` and short-circuits
+/// on the 4-byte record header or once `c_pos > max_constrained_col + 1`.
+struct ColumnConstraintVisitor<'a> {
+    c_len: usize,
+    min_required_residue_col: Option<usize>,
+    min_required_insertion_col: Option<usize>,
+    max_constrained_col: usize,
+    rejected_by_header: bool,
+    col_residues: &'a mut [Option<Residue>],
+    col_ins_len: &'a mut [u16],
+}
+
+impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        _c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        if self
+            .min_required_residue_col
+            .is_some_and(|min_c| op_count == 0 || start_pos > min_c)
+            || self
+                .min_required_insertion_col
+                .is_some_and(|min_c| op_count == 0 || start_pos.saturating_sub(1) > min_c)
+        {
+            self.rejected_by_header = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        self.rejected_by_header = false;
+        self.col_residues.fill(None);
+        self.col_ins_len.fill(0);
+        if op_count == 0 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn should_continue(&self, c_pos: usize) -> ControlFlow<()> {
+        if c_pos > self.max_constrained_col + 1 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let end = (c_pos + run_len)
+            .min(centroid.len())
+            .min(self.col_residues.len());
+        if c_pos < end {
+            for (slot, &aa) in self.col_residues[c_pos..end]
+                .iter_mut()
+                .zip(&centroid[c_pos..end])
+            {
+                *slot = Some(aa);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn resolve_sub_ref(&self, col: usize, centroid: &[Residue]) -> anyhow::Result<Residue> {
+        Ok(centroid.get(col).copied().unwrap_or(Residue::A))
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        if let Some(slot) = self.col_residues.get_mut(col) {
+            *slot = Some(decode_sub_rank(ref_aa, rank));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_start(&mut self, c_pos: usize, run_len: usize) -> anyhow::Result<()> {
+        if self.c_len > 0 {
+            let target_col = c_pos.saturating_sub(1).min(self.c_len - 1);
+            if let Some(slot) = self.col_ins_len.get_mut(target_col) {
+                let ins_n = u16::try_from(run_len).unwrap_or(u16::MAX);
+                *slot = slot.saturating_add(ins_n);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, _ins_aa: Residue) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, _c_pos: usize, _run_len: usize, _c_len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+pub trait VaultLookupExt<S: VaultStorage> {
+    fn filter_cluster_by_column_constraints(
+        &self,
+        cluster_id: ClusterId,
+        candidates: &RoaringBitmap,
+        rules: &[ColumnConstraint],
+    ) -> anyhow::Result<RoaringBitmap>;
+
+    fn resolve_domain_architecture(
+        &self,
+        uniprot_stem: &str,
+    ) -> anyhow::Result<ProteinDomainArchitecture>;
+
+    fn lookup_sequences(&self, query: LookupQuery<'_>)
+    -> anyhow::Result<Vec<SequenceLookupRecord>>;
+}
+
+impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
+    /// Filters `candidates` inside `cluster_id` by evaluating [`ColumnConstraint`] rules
+    /// directly on `SequenceDelta` operations without dynamic programming.
+    fn filter_cluster_by_column_constraints(
+        &self,
+        cluster_id: ClusterId,
+        candidates: &RoaringBitmap,
+        rules: &[ColumnConstraint],
+    ) -> anyhow::Result<RoaringBitmap> {
+        if rules.is_empty() || candidates.is_empty() {
+            return Ok(candidates.clone());
+        }
+        let view = self.index_view();
+        let meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
+        let profile = self.unpack_centroid_profile(cluster_id)?;
+        let c_len = profile.residues.len();
+
+        let CompiledColumnConstraints::Active {
+            min_required_residue_col,
+            min_required_insertion_col,
+            max_constrained_col,
+        } = CompiledColumnConstraints::compile(rules, c_len)
+        else {
+            return Ok(RoaringBitmap::new());
+        };
+
+        let block_bytes = if meta.member_count > 1 {
+            let extent = meta
+                .delta_extent()
+                .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+            self.storage().fetch_extent(extent)?
+        } else {
+            bytes::Bytes::new()
+        };
+
+        let active_len = max_constrained_col + 1;
+        let mut col_residues: Vec<Option<Residue>> = vec![None; active_len];
+        let mut col_ins_len: Vec<u16> = vec![0u16; active_len];
+        let mut matched = RoaringBitmap::new();
+
+        for raw_id in candidates {
+            let Some(seq_id) = SeqId::new(raw_id) else {
+                continue;
+            };
+            let Some((entry, role)) = view.resolve_cluster_member(meta, seq_id) else {
+                continue;
+            };
+
+            match role {
+                ClusterMemberRole::Centroid => {
+                    for (c, &r) in profile.residues[..active_len].iter().enumerate() {
+                        col_residues[c] = Some(r);
+                        col_ins_len[c] = 0;
+                    }
+                }
+                ClusterMemberRole::DeltaRecord { .. } => {
+                    let Some(rec) = role.slice_from_block(&block_bytes) else {
+                        continue;
+                    };
+                    let ctx = DeltaDecodeContext {
+                        tables: &view.header().global_rans_cdfs,
+                        luts: self.decode_luts(),
+                        centroid: &profile.residues,
+                        col_entropy_bins: &profile.entropy_bins,
+                        pct_id_to_centroid: entry.pct_id_to_centroid,
+                    };
+                    let mut visitor = ColumnConstraintVisitor {
+                        c_len,
+                        min_required_residue_col,
+                        min_required_insertion_col,
+                        max_constrained_col,
+                        rejected_by_header: false,
+                        col_residues: &mut col_residues,
+                        col_ins_len: &mut col_ins_len,
+                    };
+                    if drive_rans_delta_visitor(&ctx, rec, &mut visitor).is_err()
+                        || visitor.rejected_by_header
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            if rules
+                .iter()
+                .all(|rule| evaluate_column_constraint(*rule, &col_residues, &col_ins_len))
+            {
+                matched.insert(raw_id);
+            }
+        }
+
+        Ok(matched)
+    }
+
+    /// Stitches all domain bricks sharing a `UniProt` accession stem across the vault.
+    fn resolve_domain_architecture(
+        &self,
+        uniprot_stem: &str,
+    ) -> anyhow::Result<ProteinDomainArchitecture> {
+        let base_stem = extract_uniprot_protein_stem(uniprot_stem).to_owned();
+        let limit = NonZeroU32::new(128).unwrap_or(NonZeroU32::MIN);
+        let hits = self.metadata().lookup_accession_stem(&base_stem, limit);
+        let view = self.index_view();
+
+        let mut bricks = Vec::with_capacity(hits.len());
+        let mut first_tax: Option<TaxId> = None;
+
+        for (seq_id, accession) in hits {
+            let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
+                continue;
+            };
+            let Some(entry) = self.seq_entry(seq_id) else {
+                continue;
+            };
+            if first_tax.is_none() {
+                first_tax = self.metadata().seq_tax_id(seq_id);
+            }
+            let (family_id, family_name) = match self.family_for_cluster(cluster_id) {
+                Some((fid, fname)) => (fid, fname.into_owned()),
+                None => (
+                    FamilyId::new(cluster_id.get().saturating_add(1)).unwrap_or(FamilyId::MIN),
+                    format!("Cluster {}", cluster_id.get()),
+                ),
+            };
+            let residue_span = parse_accession_residue_span(&accession).or_else(|| {
+                let len = NonZeroU16::new(entry.seq_len.max(1))?;
+                Some(ResidueSpan {
+                    start: MemberPos(0),
+                    len,
+                })
+            });
+            bricks.push(DomainBrick {
+                seq_id,
+                cluster_id,
+                family_id,
+                family_name,
+                accession,
+                residue_span,
+                seq_len: entry.seq_len,
+            });
+        }
+
+        bricks.sort_unstable_by_key(|b| {
+            let (s, e) = b
+                .residue_span
+                .map_or((0, b.seq_len), |sp| (sp.start.0, sp.end_exclusive()));
+            (s, e, b.seq_id.get())
+        });
+
+        let organism = first_tax.map(|tid| self.metadata().taxon_display_label(tid));
+        Ok(ProteinDomainArchitecture {
+            uniprot_stem: base_stem,
+            organism,
+            tax_id: first_tax,
+            bricks,
+        })
+    }
+
+    /// Executes a sub-millisecond [`LookupQuery`] (`ExactAccession`, `AccessionPrefix`, `AccessionStem`,
+    /// `BySeqId`, or `BySequenceHash`), coalescing Section 5 reads by cluster.
+    fn lookup_sequences(
+        &self,
+        query: LookupQuery<'_>,
+    ) -> anyhow::Result<Vec<SequenceLookupRecord>> {
+        let matched: Vec<(SeqId, String)> = match query {
+            LookupQuery::ExactAccession(acc) => match self.metadata().lookup_accession(acc) {
+                Some(seq_id) => vec![(seq_id, acc.to_string())],
+                None => self
+                    .metadata()
+                    .lookup_accession_stem(acc, NonZeroU32::MIN)
+                    .into_iter()
+                    .take(1)
+                    .collect(),
+            },
+            LookupQuery::AccessionPrefix { prefix, limit } => {
+                self.metadata().scan_accession_prefix(prefix, limit)
+            }
+            LookupQuery::AccessionStem { stem, limit } => {
+                self.metadata().lookup_accession_stem(stem, limit)
+            }
+            LookupQuery::BySeqId(seq_id) => {
+                if self.seq_entry(seq_id).is_none() {
+                    return Ok(Vec::new());
+                }
+                let acc = self
+                    .metadata()
+                    .get_accession(seq_id)
+                    .unwrap_or_else(|_| format!("seq_{}", seq_id.get()));
+                vec![(seq_id, acc)]
+            }
+            LookupQuery::BySequenceHash { residues, limit } => {
+                return lookup_by_exact_residues(self, residues, limit);
+            }
+        };
+
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut cluster_cache: std::collections::HashMap<
+            ClusterId,
+            (CentroidProfile, bytes::Bytes),
+        > = std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(matched.len());
+        for (seq_id, accession) in matched {
+            out.push(decode_lookup_record(
+                self,
+                seq_id,
+                accession,
+                &mut cluster_cache,
+            )?);
+        }
+        Ok(out)
+    }
+}
+
+fn lookup_by_exact_residues<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    residues: &[Residue],
+    limit: NonZeroU32,
+) -> anyhow::Result<Vec<SequenceLookupRecord>> {
+    let Ok(target_len) = u16::try_from(residues.len()) else {
+        return Ok(Vec::new());
+    };
+    if target_len == 0 {
+        return Ok(Vec::new());
+    }
+    let max_hits = limit.get() as usize;
+    let view = reader.index_view();
+    let clusters = view.clusters();
+    let arena = view.centroid_arena();
+    let seqs_dir = view.seqs();
+    let packed_target = pack_residues_5bit(residues);
+    let mut matched_ids: Vec<SeqId> = Vec::new();
+
+    // Fast Pass 1: check exact centroid matches in pinned Section 3 CentroidArena (0 I/O)
+    for meta in clusters {
+        if meta.centroid_len == target_len {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "centroid_data_offset fits in 64-bit usize"
+            )]
+            let off = meta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(target_len as usize);
+            if arena.get(off..off + aa_bytes) == Some(packed_target.as_slice())
+                && let Some(sid) = SeqId::new(meta.first_seq_id)
+            {
+                matched_ids.push(sid);
+                if matched_ids.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pass 2: check homologous clusters (or length-compatible clusters) for member matches
+    if matched_ids.len() < max_hits {
+        let cand_clusters = reader.search_homologous_clusters(residues, 50, None);
+        let mut visited_clusters = RoaringBitmap::new();
+        for hit in cand_clusters {
+            visited_clusters.insert(hit.cluster_id.get());
+            let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+                continue;
+            };
+            for raw_id in meta.seq_id_range() {
+                let Some(entry) = seqs_dir.get(raw_id as usize) else {
+                    continue;
+                };
+                if entry.seq_len != target_len {
+                    continue;
+                }
+                let Some(sid) = SeqId::new(raw_id) else {
+                    continue;
+                };
+                if matched_ids.contains(&sid) {
+                    continue;
+                }
+                if let Ok(decoded) = reader.decode_sequence(sid)
+                    && decoded == residues
+                {
+                    matched_ids.push(sid);
+                    if matched_ids.len() >= max_hits {
+                        break;
+                    }
+                }
+            }
+            if matched_ids.len() >= max_hits {
+                break;
+            }
+        }
+    }
+
+    let mut cluster_cache = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(matched_ids.len());
+    for sid in matched_ids {
+        let acc = reader
+            .metadata()
+            .get_accession(sid)
+            .unwrap_or_else(|_| format!("seq_{}", sid.get()));
+        out.push(decode_lookup_record(reader, sid, acc, &mut cluster_cache)?);
+    }
+    Ok(out)
+}
+
+fn decode_lookup_record<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    seq_id: SeqId,
+    accession: String,
+    cluster_cache: &mut std::collections::HashMap<ClusterId, (CentroidProfile, bytes::Bytes)>,
+) -> anyhow::Result<SequenceLookupRecord> {
+    let view = reader.index_view();
+    let cluster_id = view
+        .cluster_id_for_seq(seq_id)
+        .ok_or_else(|| anyhow::anyhow!("SeqId {} has no owning cluster", seq_id.get()))?;
+    let meta = view
+        .cluster_meta(cluster_id)
+        .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
+    let (entry, role) = view
+        .resolve_cluster_member(meta, seq_id)
+        .ok_or_else(|| anyhow::anyhow!("SeqId {} out of cluster bounds", seq_id.get()))?;
+
+    let (profile, block_bytes) = match cluster_cache.entry(cluster_id) {
+        std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+        std::collections::hash_map::Entry::Vacant(vac) => {
+            let profile = reader.unpack_centroid_profile(cluster_id)?;
+            let initial_block = match role {
+                ClusterMemberRole::Centroid => bytes::Bytes::new(),
+                ClusterMemberRole::DeltaRecord { .. } => {
+                    let extent = meta
+                        .delta_extent()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                    reader.storage().fetch_extent(extent)?
+                }
+            };
+            vac.insert((profile, initial_block))
+        }
+    };
+
+    let residues = match role {
+        ClusterMemberRole::Centroid => profile.residues.clone(),
+        ClusterMemberRole::DeltaRecord { .. } => {
+            if block_bytes.is_empty() {
+                let extent = meta
+                    .delta_extent()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                *block_bytes = reader.storage().fetch_extent(extent)?;
+            }
+            let rec = role
+                .slice_from_block(block_bytes)
+                .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+            let ctx = DeltaDecodeContext {
+                tables: &view.header().global_rans_cdfs,
+                luts: reader.decode_luts(),
+                centroid: &profile.residues,
+                col_entropy_bins: &profile.entropy_bins,
+                pct_id_to_centroid: entry.pct_id_to_centroid,
+            };
+            let mut seq = Vec::with_capacity(entry.seq_len as usize);
+            decode_record_to_sequence_with_lut_into(&ctx, rec, &mut seq)?;
+            seq
+        }
+    };
+
+    let description = reader
+        .metadata()
+        .get_description(seq_id)
+        .unwrap_or_default();
+    let tax_id = reader.metadata().seq_tax_id(seq_id);
+    let (family_id, family_name) = match reader.family_for_cluster(cluster_id) {
+        Some((fid, fname)) => (Some(fid), Some(fname.into_owned())),
+        None => (None, None),
+    };
+
+    Ok(SequenceLookupRecord {
+        seq_id,
+        cluster_id,
+        member_role: role,
+        accession,
+        description,
+        tax_id,
+        family_id,
+        family_name,
+        pct_id_to_centroid: Percentage::new(entry.pct_id_to_centroid).unwrap_or(Percentage::FULL),
+        cov_to_centroid: Percentage::new(entry.cov_to_centroid).unwrap_or(Percentage::FULL),
+        seq_len: MemberPos(entry.seq_len),
+        residues,
+    })
+}
+
+/// Projects a member `SequenceDelta` onto `0..centroid.len()` column states (`Option<Residue>`)
+/// and per-column insertion lengths (`u16`) in $O(|\text{ops}|)$ time.
+pub fn project_delta_columns(
+    centroid: &[Residue],
+    delta: &SequenceDelta,
+    col_residues: &mut [Option<Residue>],
+    col_ins_len: &mut [u16],
+) {
+    col_residues.fill(None);
+    col_ins_len.fill(0);
+    let c_len = centroid.len();
+    let mut c_pos = usize::from(delta.start_pos.0);
+
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = usize::from(len.get());
+                let end = (c_pos + n).min(c_len);
+                for col in c_pos..end {
+                    col_residues[col] = Some(centroid[col]);
+                }
+                c_pos = c_pos.saturating_add(n);
+            }
+            DeltaOp::Substitute { ranks } => {
+                for &rank in ranks {
+                    if c_pos < c_len {
+                        col_residues[c_pos] = Some(decode_sub_rank(centroid[c_pos], rank));
+                    }
+                    c_pos = c_pos.saturating_add(1);
+                }
+            }
+            DeltaOp::Delete { len } => {
+                let n = usize::from(len.get());
+                c_pos = c_pos.saturating_add(n);
+            }
+            DeltaOp::Insert { residues } => {
+                if c_len > 0 {
+                    let target_col = c_pos.saturating_sub(1).min(c_len - 1);
+                    let ins_n = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+                    col_ins_len[target_col] = col_ins_len[target_col].saturating_add(ins_n);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+#[must_use]
+pub fn evaluate_column_constraint(
+    rule: ColumnConstraint,
+    col_residues: &[Option<Residue>],
+    col_ins_len: &[u16],
+) -> bool {
+    match rule {
+        ColumnConstraint::ResidueIn { col, allowed_mask } => col_residues
+            .get(usize::from(col.0))
+            .copied()
+            .flatten()
+            .is_some_and(|r| (allowed_mask & (1u32 << r.as_u8())) != 0),
+        ColumnConstraint::ResidueNotIn {
+            col,
+            forbidden_mask,
+        } => col_residues
+            .get(usize::from(col.0))
+            .copied()
+            .flatten()
+            .is_some_and(|r| (forbidden_mask & (1u32 << r.as_u8())) == 0),
+        ColumnConstraint::HasInsertionAt { col, min_len } => col_ins_len
+            .get(usize::from(col.0))
+            .copied()
+            .is_some_and(|len| len >= min_len.get()),
+        ColumnConstraint::HasDeletionAt { col } => col_residues
+            .get(usize::from(col.0))
+            .copied()
+            .is_some_and(|opt| opt.is_none()),
+    }
+}

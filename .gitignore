@@ -1,0 +1,12 @@
+/target/
+/data/
+*.pvault
+*.pvault/
+*.seed
+*.seed.gz
+*.fasta
+*.fasta.gz
+.DS_Store
+/target-host
+/web/node_modules/
+/web/dist/

@@ -1,0 +1,590 @@
+//! Headerless Per-Record Context-Conditioned rANS Sequence Delta Codec (`pvault_codec::delta_codec`).
+//!
+//! Architecture & Invariants://! - Every sequence delta record `Delta(C_k -> S_i)` is independently decodable from its exact byte
+//!   offset (O(1) random access, zero cross-record state dependency) with zero per-record frequency-table headers.
+//! - Uses Reverse-Encode / Forward-Decode stack discipline (`L-1 -> 0` during ingestion so query-time
+//!   decoding streams forward `0 -> L-1` in a single linear pass).
+//! - Unifies all 6 forward rANS delta decode projections through a single monomorphized
+//!   `#[inline(always)]` [`drive_rans_delta_visitor`] driver over [`DeltaOpVisitor`].
+
+mod visitors;
+
+pub use visitors::{
+    CENTROID_GAP_BYTE, accumulate_record_column_counts, accumulate_record_column_counts_with_lut,
+    decode_delta_record, decode_delta_record_with_lut, decode_record_to_a3m_into,
+    decode_record_to_a3m_sliced_into, decode_record_to_a3m_sliced_with_lut_into,
+    decode_record_to_a3m_with_lut_into, decode_record_to_centroid_columns_with_lut_into,
+    decode_record_to_sequence_into, decode_record_to_sequence_with_lut_into,
+};
+
+use crate::rans::{RANS_L, RansDecoder, RansEncoder};
+use crate::tables::{
+    FrozenStaticCdfTables, OP_DEL, OP_INS, OP_MATCH, OP_SUB, StaticDecodeLutTables,
+};
+use core::ops::ControlFlow;
+use pvault_core::types::{
+    CentroidPos, DeltaOp, EntropyBin, RawSeqEntry, Residue, SequenceDelta, SubRank,
+};
+use std::borrow::Cow;
+
+/// Resolves the 12-bit rANS decode slot lookup tables for `tables`, borrowing the process-wide
+/// static singleton when `tables` matches [`FrozenStaticCdfTables::default_biological_ref`].
+#[inline]
+#[must_use]
+pub fn resolve_decode_luts(tables: &FrozenStaticCdfTables) -> Cow<'static, StaticDecodeLutTables> {
+    let default_tables = FrozenStaticCdfTables::default_biological_ref();
+    if std::ptr::eq(tables, default_tables) || tables == default_tables {
+        Cow::Borrowed(FrozenStaticCdfTables::default_decode_luts())
+    } else {
+        Cow::Owned(*tables.build_decode_luts())
+    }
+}
+
+/// Shared biological context and precomputed 12-bit rANS decode LUTs for zero-allocation record decoding.
+#[derive(Copy, Clone, Debug)]
+pub struct DeltaDecodeContext<'a> {
+    pub tables: &'a FrozenStaticCdfTables,
+    pub luts: &'a StaticDecodeLutTables,
+    pub centroid: &'a [Residue],
+    pub col_entropy_bins: &'a [EntropyBin],
+    pub pct_id_to_centroid: u8,
+}
+
+impl<'a> DeltaDecodeContext<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        tables: &'a FrozenStaticCdfTables,
+        luts: &'a StaticDecodeLutTables,
+        centroid: &'a [Residue],
+        col_entropy_bins: &'a [EntropyBin],
+        pct_id_to_centroid: u8,
+    ) -> Self {
+        Self {
+            tables,
+            luts,
+            centroid,
+            col_entropy_bins,
+            pct_id_to_centroid,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct OpMeta {
+    prev_op: usize,
+    op_tag: usize,
+    c_pos: u16,
+    run_len: u16,
+}
+
+#[inline]
+fn sub_rank_from_sym(sym: usize) -> anyhow::Result<SubRank> {
+    u8::try_from(sym)
+        .ok()
+        .and_then(SubRank::from_u8)
+        .ok_or_else(|| anyhow::anyhow!("Invalid SubRank symbol {sym}"))
+}
+
+#[inline]
+fn residue_from_sym(sym: usize) -> anyhow::Result<Residue> {
+    u8::try_from(sym)
+        .ok()
+        .and_then(Residue::from_u8)
+        .ok_or_else(|| anyhow::anyhow!("Invalid Residue symbol {sym}"))
+}
+
+/// Zero-cost monomorphized visitor trait for single-pass forward rANS delta decoding.
+pub trait DeltaOpVisitor {
+    /// Invoked once after parsing `(start_pos, op_count)` from the 4-byte record header and before
+    /// initializing the rANS decoder. Returns `ControlFlow::Break(())` if no rANS operations need to be decoded.
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>>;
+
+    /// Invoked before decoding the next operation at `c_pos`. Returning `ControlFlow::Break(())`
+    /// terminates the rANS decode loop early (used by `SlicedA3mVisitor` once `c_pos >= win.end`).
+    #[inline]
+    fn should_continue(&self, _c_pos: usize) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    /// Invoked on `OP_MATCH` spanning centroid columns `[c_pos..c_pos + run_len)`.
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()>;
+
+    /// Invoked at the start of an `OP_SUB` run of length `run_len` starting at `c_pos`.
+    #[inline]
+    fn on_sub_start(&mut self, _c_pos: usize, _run_len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Resolves the reference centroid residue at `col` for `OP_SUB` rANS context lookup.
+    #[inline]
+    fn resolve_sub_ref(&self, col: usize, centroid: &[Residue]) -> anyhow::Result<Residue> {
+        centroid
+            .get(col)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("Sub out of bounds"))
+    }
+
+    /// Invoked for each substituted column `col` in an `OP_SUB` run.
+    fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()>;
+
+    /// Invoked at the end of an `OP_SUB` run.
+    #[inline]
+    fn on_sub_end(&mut self) {}
+
+    /// Invoked at the start of an `OP_INS` run of length `run_len` anchored at `c_pos`.
+    #[inline]
+    fn on_ins_start(&mut self, _c_pos: usize, _run_len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Invoked for each inserted residue `ins_aa` in an `OP_INS` run anchored at `c_pos`.
+    fn on_ins_step(&mut self, c_pos: usize, ins_aa: Residue) -> anyhow::Result<()>;
+
+    /// Invoked at the end of an `OP_INS` run.
+    #[inline]
+    fn on_ins_end(&mut self) {}
+
+    /// Invoked on `OP_DEL` spanning centroid columns `[c_pos..c_pos + run_len)`.
+    fn on_del(&mut self, c_pos: usize, run_len: usize, c_len: usize) -> anyhow::Result<()>;
+
+    /// Invoked once after the rANS operation loop finishes at `final_c_pos`.
+    #[inline]
+    fn on_finish(&mut self, _final_c_pos: usize, _c_len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Drives any [`DeltaOpVisitor`] over a headerless rANS delta record in a single monomorphized forward pass (`0 -> L-1`).
+#[expect(
+    clippy::inline_always,
+    reason = "monomorphize hot rANS visitor state machine into each specialized decoder"
+)]
+#[inline(always)]
+pub fn drive_rans_delta_visitor<V: DeltaOpVisitor>(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    visitor: &mut V,
+) -> anyhow::Result<()> {
+    if record.len() < 4 {
+        anyhow::bail!("Delta record too short (< 4 bytes)");
+    }
+    let start_pos = u16::from_le_bytes([record[0], record[1]]) as usize;
+    let op_count = u16::from_le_bytes([record[2], record[3]]) as usize;
+    let centroid = ctx.centroid;
+    let c_len = centroid.len();
+
+    if visitor.on_header(start_pos, op_count, c_len)?.is_break() {
+        return visitor.on_finish(start_pos, c_len);
+    }
+
+    let mut c_pos = start_pos;
+    if op_count > 0 && visitor.should_continue(c_pos).is_continue() {
+        let tables = ctx.tables;
+        let luts = ctx.luts;
+        let col_entropy_bins = ctx.col_entropy_bins;
+        let id_bucket = RawSeqEntry::pct_id_to_bucket(ctx.pct_id_to_centroid);
+        let mut dec = RansDecoder::new(&record[4..])?;
+        let mut varint_tail = record.len();
+        let mut prev_op = OP_MATCH;
+
+        for _ in 0..op_count {
+            if visitor.should_continue(c_pos).is_break() {
+                break;
+            }
+            let (op_tag, run_len) = decode_next_op_header(
+                &mut dec,
+                tables,
+                luts,
+                prev_op,
+                id_bucket,
+                record,
+                &mut varint_tail,
+            )?;
+
+            match op_tag {
+                OP_MATCH => {
+                    visitor.on_match(c_pos, run_len, centroid)?;
+                    c_pos += run_len;
+                }
+                OP_SUB => {
+                    visitor.on_sub_start(c_pos, run_len)?;
+                    for _ in 0..run_len {
+                        let ref_aa = visitor.resolve_sub_ref(c_pos, centroid)?;
+                        let ent_bin = col_entropy_bins
+                            .get(c_pos)
+                            .copied()
+                            .unwrap_or(EntropyBin::Conserved)
+                            .as_u8() as usize;
+                        let aa_idx = ref_aa.as_usize();
+                        let rank_sym = dec.get_with_lut(
+                            &tables.cdf_sub_rank[aa_idx][ent_bin],
+                            &luts.lut_sub_rank[aa_idx][ent_bin],
+                        )?;
+                        let rank = sub_rank_from_sym(rank_sym)?;
+                        visitor.on_sub_step(c_pos, ref_aa, rank)?;
+                        c_pos += 1;
+                    }
+                    visitor.on_sub_end();
+                }
+                OP_INS => {
+                    visitor.on_ins_start(c_pos, run_len)?;
+                    let mut prev_aa = if c_pos > 0 {
+                        centroid.get(c_pos - 1).copied().unwrap_or(Residue::A)
+                    } else {
+                        centroid.first().copied().unwrap_or(Residue::A)
+                    };
+                    for _ in 0..run_len {
+                        let prev_idx = prev_aa.as_usize();
+                        let aa_sym = dec.get_with_lut(
+                            &tables.cdf_ins_aa[prev_idx],
+                            &luts.lut_ins_aa[prev_idx],
+                        )?;
+                        let res = residue_from_sym(aa_sym)?;
+                        visitor.on_ins_step(c_pos, res)?;
+                        prev_aa = res;
+                    }
+                    visitor.on_ins_end();
+                }
+                OP_DEL => {
+                    visitor.on_del(c_pos, run_len, c_len)?;
+                    c_pos += run_len;
+                }
+                _ => anyhow::bail!("Invalid op_tag {op_tag}"),
+            }
+
+            prev_op = op_tag;
+        }
+    }
+
+    visitor.on_finish(c_pos, c_len)
+}
+
+#[inline]
+fn decode_next_op_header(
+    dec: &mut RansDecoder<'_>,
+    tables: &FrozenStaticCdfTables,
+    luts: &StaticDecodeLutTables,
+    prev_op: usize,
+    id_bucket: usize,
+    record: &[u8],
+    varint_tail: &mut usize,
+) -> anyhow::Result<(usize, usize)> {
+    let op_tag = dec.get_with_lut(
+        &tables.cdf_op_transition[prev_op][id_bucket],
+        &luts.lut_op_transition[prev_op][id_bucket],
+    )?;
+    let len_sym = dec.get_with_lut(
+        &tables.cdf_run_len[op_tag][id_bucket],
+        &luts.lut_run_len[op_tag][id_bucket],
+    )?;
+    let run_len = if len_sym == 63 {
+        let excess = read_varint_u16_from_tail(record, varint_tail)?;
+        63usize + (excess as usize)
+    } else {
+        len_sym + 1
+    };
+    Ok((op_tag, run_len))
+}
+
+/// Encodes a single `SequenceDelta` (`(CentroidPos, &[DeltaOp])`) into a self-contained, headerless
+/// rANS record:
+/// `[start_pos_on_centroid: u16 LE][op_count: u16 LE][rANS bitstream][reversed overflow varints]`
+#[must_use]
+pub fn encode_delta_record(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    delta: &SequenceDelta,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + delta.ops.len() * 2);
+    encode_delta_record_into(
+        tables,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+        delta,
+        &mut out,
+    );
+    out
+}
+
+/// Reusable per-worker scratch buffers for zero-allocation rANS delta encoding.
+#[derive(Clone, Debug, Default)]
+pub struct DeltaEncodeScratch {
+    metas: Vec<OpMeta>,
+    overflow_rev: Vec<u8>,
+    words_rev: Vec<u16>,
+}
+
+impl DeltaEncodeScratch {
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(op_cap: usize) -> Self {
+        Self {
+            metas: Vec::with_capacity(op_cap),
+            overflow_rev: Vec::with_capacity(16),
+            words_rev: Vec::with_capacity(op_cap * 2),
+        }
+    }
+}
+
+/// Encodes a slice of `DeltaOp`s starting at `start_pos` into `out` using reusable `scratch` buffers
+/// (`0` heap allocations once `scratch` is warmed up).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path rANS encoder takes explicit biological context slices plus reusable scratch and output buffer"
+)]
+pub fn encode_delta_ops_with_scratch(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    start_pos: CentroidPos,
+    ops: &[DeltaOp],
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) {
+    let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&start_pos.0.to_le_bytes());
+    out.extend_from_slice(&op_count.to_le_bytes());
+
+    if op_count == 0 {
+        return;
+    }
+
+    let id_bucket = RawSeqEntry::pct_id_to_bucket(pct_id_to_centroid);
+
+    scratch.metas.clear();
+    scratch.overflow_rev.clear();
+    scratch.words_rev.clear();
+    let mut prev_op = OP_MATCH;
+    let mut c_pos = start_pos.0;
+
+    for op in ops {
+        let (op_tag, run_len) = match op {
+            DeltaOp::Match { len } => (OP_MATCH, len.get()),
+            DeltaOp::Substitute { ranks } => {
+                (OP_SUB, u16::try_from(ranks.len()).unwrap_or(u16::MAX))
+            }
+            DeltaOp::Insert { residues } => {
+                (OP_INS, u16::try_from(residues.len()).unwrap_or(u16::MAX))
+            }
+            DeltaOp::Delete { len } => (OP_DEL, len.get()),
+        };
+
+        if run_len >= 63 {
+            write_varint_u16_rev(&mut scratch.overflow_rev, run_len - 63);
+        }
+
+        scratch.metas.push(OpMeta {
+            prev_op,
+            op_tag,
+            c_pos,
+            run_len,
+        });
+
+        match op {
+            DeltaOp::Match { len } | DeltaOp::Delete { len } => {
+                c_pos = c_pos.saturating_add(len.get());
+            }
+            DeltaOp::Substitute { ranks } => {
+                c_pos = c_pos.saturating_add(u16::try_from(ranks.len()).unwrap_or(u16::MAX));
+            }
+            DeltaOp::Insert { .. } => {}
+        }
+        prev_op = op_tag;
+    }
+
+    let mut state = RANS_L;
+    let words_rev = &mut scratch.words_rev;
+
+    for (op, meta) in ops.iter().zip(scratch.metas.iter()).rev() {
+        let op_tag = meta.op_tag;
+        let base_c_pos = meta.c_pos as usize;
+
+        match op {
+            DeltaOp::Match { .. } | DeltaOp::Delete { .. } => {}
+            DeltaOp::Substitute { ranks } => {
+                for (k, &rank) in ranks.iter().enumerate().rev() {
+                    let pos = base_c_pos + k;
+                    let ref_aa = centroid.get(pos).copied().unwrap_or(Residue::A);
+                    let ent_bin = col_entropy_bins
+                        .get(pos)
+                        .copied()
+                        .unwrap_or(EntropyBin::Conserved)
+                        .as_u8() as usize;
+                    let model = &tables.cdf_sub_rank[ref_aa.as_usize()][ent_bin];
+                    RansEncoder::put_with_scratch(&mut state, words_rev, model, rank.as_usize());
+                }
+            }
+            DeltaOp::Insert { residues } => {
+                let anchor_aa = if base_c_pos > 0 {
+                    centroid.get(base_c_pos - 1).copied().unwrap_or(Residue::A)
+                } else {
+                    centroid.first().copied().unwrap_or(Residue::A)
+                };
+                for (k, &res) in residues.iter().enumerate().rev() {
+                    let prev_aa = if k == 0 { anchor_aa } else { residues[k - 1] };
+                    let model = &tables.cdf_ins_aa[prev_aa.as_usize()];
+                    RansEncoder::put_with_scratch(&mut state, words_rev, model, res.as_usize());
+                }
+            }
+        }
+
+        let len_sym = if meta.run_len >= 63 {
+            63
+        } else {
+            (meta.run_len - 1) as usize
+        };
+        RansEncoder::put_with_scratch(
+            &mut state,
+            words_rev,
+            &tables.cdf_run_len[op_tag][id_bucket],
+            len_sym,
+        );
+        RansEncoder::put_with_scratch(
+            &mut state,
+            words_rev,
+            &tables.cdf_op_transition[meta.prev_op][id_bucket],
+            op_tag,
+        );
+    }
+
+    RansEncoder::finish_scratch_into(state, words_rev, out);
+    if !scratch.overflow_rev.is_empty() {
+        for &b in scratch.overflow_rev.iter().rev() {
+            out.push(b);
+        }
+    }
+}
+
+/// Appends the encoded rANS record for `delta` into `out` using reusable `scratch` buffers.
+#[inline]
+pub fn encode_delta_record_with_scratch(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    delta: &SequenceDelta,
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) {
+    encode_delta_ops_with_scratch(
+        tables,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+        delta.start_pos,
+        &delta.ops,
+        scratch,
+        out,
+    );
+}
+
+/// Appends the encoded rANS record for `delta` into `out`.
+pub fn encode_delta_record_into(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    delta: &SequenceDelta,
+    out: &mut Vec<u8>,
+) {
+    let mut scratch = DeltaEncodeScratch::with_capacity(delta.ops.len());
+    encode_delta_record_with_scratch(
+        tables,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+        delta,
+        &mut scratch,
+        out,
+    );
+}
+
+/// Baseline byte-aligned delta opcode encoding (used by benchmarks and compression ratio verification
+/// to prove `pvault-codec` achieves `>= 2.0x` higher compression than raw byte-aligned opcodes).
+#[must_use]
+pub fn encode_byte_aligned_opcodes(delta: &SequenceDelta) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + delta.ops.len() * 4);
+    out.extend_from_slice(&delta.start_pos.0.to_le_bytes());
+    let op_count = u16::try_from(delta.ops.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&op_count.to_le_bytes());
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                out.push(0);
+                out.extend_from_slice(&len.get().to_le_bytes());
+            }
+            DeltaOp::Substitute { ranks } => {
+                out.push(1);
+                let r_len = u16::try_from(ranks.len()).unwrap_or(u16::MAX);
+                out.extend_from_slice(&r_len.to_le_bytes());
+                for &r in ranks {
+                    out.push(r.as_u8());
+                }
+            }
+            DeltaOp::Insert { residues } => {
+                out.push(2);
+                let i_len = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+                out.extend_from_slice(&i_len.to_le_bytes());
+                for &res in residues {
+                    out.push(res.as_u8());
+                }
+            }
+            DeltaOp::Delete { len } => {
+                out.push(3);
+                out.extend_from_slice(&len.get().to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Appends a backwards-readable LEB128 varint into `out_rev`.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "LEB128 varint encodes 7 bits per byte ((val & 0x7F) in 0..=127, and final val < 0x80)"
+)]
+pub fn write_varint_u16_rev(out_rev: &mut Vec<u8>, mut val: u16) {
+    while val >= 0x80 {
+        out_rev.push(((val as u8) & 0x7F) | 0x80);
+        val >>= 7;
+    }
+    out_rev.push(val as u8);
+}
+
+/// Reads a backwards-encoded LEB128 `u16` varint from the tail of `record` (`*tail_cursor > 4`).
+#[inline]
+pub fn read_varint_u16_from_tail(record: &[u8], tail_cursor: &mut usize) -> anyhow::Result<u16> {
+    let mut result: u16 = 0;
+    let mut shift = 0u32;
+    loop {
+        if *tail_cursor <= 4 {
+            anyhow::bail!("Overflow varint underrun in delta record");
+        }
+        *tail_cursor -= 1;
+        let b = record[*tail_cursor];
+        result |= u16::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+        if shift > 16 {
+            anyhow::bail!("Overflow varint exceeds u16");
+        }
+    }
+}

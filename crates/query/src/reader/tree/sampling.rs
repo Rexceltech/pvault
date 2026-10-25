@@ -1,0 +1,555 @@
+//! Stratified Phylogenetic Leaf Sampling & Centroid-Column Matrix Projection (`pvault_query::reader::tree::sampling`).
+
+use super::{TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind};
+use crate::backend::VaultStorage;
+use crate::metadata::MetadataIndex;
+use crate::reader::{CentroidProfile, VaultReader};
+use pvault_codec::delta_codec::{
+    CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
+};
+use pvault_core::search::align_query_to_centroid;
+use pvault_core::types::{
+    CentroidPos, ClusterMemberRole, DeltaOp, IdentityBucket, MemberPos, Percentage, RawClusterMeta,
+    Residue, SeqId, SequenceDelta, TaxId,
+};
+use roaring::RoaringBitmap;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StratifiedMemberSlot {
+    pub group_key: u64,
+    pub tax_id_raw: u32,
+    pub pct_id: u8,
+    pub raw_seq_id: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SampledBioRep {
+    pub raw_seq_id: u32,
+    pub tax_id_raw: u32,
+    pub pct_id: u8,
+}
+
+pub(super) struct SamplingPartition {
+    pub reps: Vec<SampledBioRep>,
+    pub init_offsets: Vec<u32>,
+    pub init_seq_ids: Vec<u32>,
+}
+
+pub(super) fn collect_active_cluster_seq_ids(
+    meta: &RawClusterMeta,
+    filtered_seqs: Option<&RoaringBitmap>,
+) -> Vec<u32> {
+    let seq_range = meta.seq_id_range();
+    match filtered_seqs {
+        Some(bm) => seq_range.filter(|&id| bm.contains(id)).collect(),
+        None => seq_range.collect(),
+    }
+}
+
+pub(super) fn stratify_and_partition_members<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    meta: &RawClusterMeta,
+    active_ids: &[u32],
+    max_bio_leaves: usize,
+) -> SamplingPartition {
+    if active_ids.is_empty() {
+        return SamplingPartition {
+            reps: Vec::new(),
+            init_offsets: vec![0],
+            init_seq_ids: Vec::new(),
+        };
+    }
+
+    let seq_dir = reader.index_view().seqs();
+    let meta_idx = reader.metadata();
+
+    if active_ids.len() <= max_bio_leaves {
+        let mut reps = Vec::with_capacity(active_ids.len());
+        let mut init_offsets = Vec::with_capacity(active_ids.len() + 1);
+        init_offsets.push(0);
+        for (i, &raw_id) in active_ids.iter().enumerate() {
+            let pct_id = seq_dir
+                .get(raw_id as usize)
+                .map_or(100, |e| e.pct_id_to_centroid);
+            let tax_id_raw = SeqId::new(raw_id)
+                .and_then(|sid| meta_idx.seq_tax_id(sid))
+                .map_or(0, TaxId::get);
+            reps.push(SampledBioRep {
+                raw_seq_id: raw_id,
+                tax_id_raw,
+                pct_id,
+            });
+            init_offsets.push(u32::try_from(i + 1).unwrap_or(u32::MAX));
+        }
+        return SamplingPartition {
+            reps,
+            init_offsets,
+            init_seq_ids: active_ids.to_vec(),
+        };
+    }
+
+    let mut slots = Vec::with_capacity(active_ids.len());
+    for &raw_id in active_ids {
+        let pct_id = seq_dir
+            .get(raw_id as usize)
+            .map_or(100, |e| e.pct_id_to_centroid);
+        let tax_id_raw = SeqId::new(raw_id)
+            .and_then(|sid| meta_idx.seq_tax_id(sid))
+            .map_or(0, TaxId::get);
+        let id_bucket = IdentityBucket::from_pct_id(pct_id) as u8;
+        let group_key = (u64::from(tax_id_raw) << 8) | u64::from(id_bucket);
+        slots.push(StratifiedMemberSlot {
+            group_key,
+            tax_id_raw,
+            pct_id,
+            raw_seq_id: raw_id,
+        });
+    }
+
+    slots.sort_unstable_by_key(|s| (s.group_key, s.pct_id, s.raw_seq_id));
+
+    let reps = select_stratified_representatives(meta.first_seq_id, &slots, max_bio_leaves);
+    let (init_offsets, init_seq_ids) = assign_slots_to_representatives(&slots, &reps);
+    SamplingPartition {
+        reps,
+        init_offsets,
+        init_seq_ids,
+    }
+}
+
+pub(super) fn decode_sampled_centroid_matrix<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    meta: &RawClusterMeta,
+    profile: &CentroidProfile,
+    reps: &[SampledBioRep],
+    pinned_query: Option<&[Residue]>,
+    total_leaves: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let c_len = profile.residues.len();
+    let mut aligned_matrix = vec![CENTROID_GAP_BYTE; total_leaves * c_len];
+    let view = reader.index_view();
+
+    let needs_delta_block = reps.iter().any(|r| r.raw_seq_id != meta.first_seq_id);
+    let block_bytes = if needs_delta_block {
+        let extent = meta
+            .delta_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+        reader.storage().fetch_extent(extent)?
+    } else {
+        bytes::Bytes::new()
+    };
+
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+
+    for (leaf_idx, rep) in reps.iter().enumerate() {
+        let row_slice = &mut aligned_matrix[leaf_idx * c_len..(leaf_idx + 1) * c_len];
+        let seq_id = SeqId::new(rep.raw_seq_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {}", rep.raw_seq_id))?;
+        let (entry, role) = view
+            .resolve_cluster_member(meta, seq_id)
+            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of cluster bounds", rep.raw_seq_id))?;
+
+        match role {
+            ClusterMemberRole::Centroid => {
+                for (dst, &aa) in row_slice.iter_mut().zip(&profile.residues) {
+                    *dst = aa.as_u8();
+                }
+            }
+            ClusterMemberRole::DeltaRecord { .. } => {
+                let rec = role
+                    .slice_from_block(&block_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+                let ctx = DeltaDecodeContext {
+                    tables,
+                    luts,
+                    centroid: &profile.residues,
+                    col_entropy_bins: &profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                decode_record_to_centroid_columns_with_lut_into(&ctx, rec, row_slice)?;
+            }
+        }
+    }
+
+    if let Some(q_res) = pinned_query {
+        let aln = align_query_to_centroid(q_res, &profile.residues);
+        let pinned_row = &mut aligned_matrix[(total_leaves - 1) * c_len..total_leaves * c_len];
+        project_query_delta_into_row(q_res, &aln.query_to_centroid, pinned_row);
+    }
+
+    Ok(aligned_matrix)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "total_leaves <= MaxTreeLeaves::MAX (512), pct_id/cov <= 100, and seq_len <= u16::MAX"
+)]
+pub(super) fn build_initial_leaf_nodes<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    meta: &RawClusterMeta,
+    centroid_residues: &[Residue],
+    partition: &SamplingPartition,
+    pinned_query: Option<&[Residue]>,
+    aligned_matrix: &[u8],
+    selected_col: Option<CentroidPos>,
+) -> Vec<TreeNode> {
+    let c_len = centroid_residues.len();
+    let total_leaves = partition.reps.len() + usize::from(pinned_query.is_some());
+    let max_nodes = (2 * total_leaves).saturating_sub(1).max(1);
+    let mut nodes = Vec::with_capacity(max_nodes);
+    let view = reader.index_view();
+    let seq_dir = view.seqs();
+    let meta_idx = reader.metadata();
+
+    for (i, rep) in partition.reps.iter().enumerate() {
+        let sid = SeqId::new(rep.raw_seq_id);
+        let entry = seq_dir.get(rep.raw_seq_id as usize);
+        let (accession, description) = sid.and_then(|s| meta_idx.get_header(s).ok()).map_or_else(
+            || (format!("seq_{}", rep.raw_seq_id), None),
+            |(acc, desc)| (acc, (!desc.is_empty()).then_some(desc)),
+        );
+        let tax_id = TaxId::new(rep.tax_id_raw).filter(|t| t.get() > 0);
+        let taxon_label = format_taxon_label(meta_idx, tax_id);
+        let pct_id = entry.map_or(rep.pct_id, |e| e.pct_id_to_centroid);
+        let cov = entry.map_or(100, |e| e.cov_to_centroid);
+        let seq_len = entry.map_or(meta.centroid_len, |e| e.seq_len);
+        let rep_count = partition.init_offsets[i + 1] - partition.init_offsets[i];
+        let selected_col_residue =
+            extract_selected_col_residue(aligned_matrix, i, c_len, selected_col);
+        let node_id = TreeNodeId::new(i as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+
+        nodes.push(TreeNode {
+            node_id,
+            parent: None,
+            left_child: None,
+            right_child: None,
+            branch_length: 0.0,
+            distance_from_root: 0.0,
+            leaf_span_start: i as u16,
+            leaf_span_len: 1,
+            represented_seq_count: rep_count,
+            kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                seq_id: sid,
+                accession,
+                description,
+                tax_id,
+                taxon_label,
+                pct_id_to_centroid: Percentage::clamped(pct_id),
+                cov_to_centroid: Percentage::clamped(cov),
+                seq_len: MemberPos(seq_len),
+                is_centroid: rep.raw_seq_id == meta.first_seq_id,
+                is_pinned_construct: false,
+                selected_col_residue,
+            }),
+        });
+    }
+
+    if let Some(q_res) = pinned_query {
+        let idx = partition.reps.len();
+        let row = &aligned_matrix[idx * c_len..(idx + 1) * c_len];
+        let (matches, aligned) = count_row_matches_to_centroid(row, centroid_residues);
+        let pct_id = (matches * 100)
+            .checked_div(aligned)
+            .map_or(0, |v| v.min(100) as u8);
+        let cov = (aligned * 100)
+            .checked_div(c_len)
+            .map_or(100, |v| v.min(100) as u8);
+        let selected_col_residue =
+            extract_selected_col_residue(aligned_matrix, idx, c_len, selected_col);
+        let node_id = TreeNodeId::new(idx as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+
+        nodes.push(TreeNode {
+            node_id,
+            parent: None,
+            left_child: None,
+            right_child: None,
+            branch_length: 0.0,
+            distance_from_root: 0.0,
+            leaf_span_start: idx as u16,
+            leaf_span_len: 1,
+            represented_seq_count: 0,
+            kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                seq_id: None,
+                accession: "Construct_Q".to_owned(),
+                description: Some("Pinned user construct sequence".to_owned()),
+                tax_id: None,
+                taxon_label: "Engineered Construct".to_owned(),
+                pct_id_to_centroid: Percentage::clamped(pct_id),
+                cov_to_centroid: Percentage::clamped(cov),
+                seq_len: MemberPos(q_res.len().min(usize::from(u16::MAX)) as u16),
+                is_centroid: false,
+                is_pinned_construct: true,
+                selected_col_residue,
+            }),
+        });
+    }
+
+    nodes
+}
+
+fn select_stratified_representatives(
+    centroid_raw_id: u32,
+    slots: &[StratifiedMemberSlot],
+    max_bio_leaves: usize,
+) -> Vec<SampledBioRep> {
+    let mut group_bounds: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < slots.len() {
+        let key = slots[start].group_key;
+        let mut end = start + 1;
+        while end < slots.len() && slots[end].group_key == key {
+            end += 1;
+        }
+        group_bounds.push((start, end));
+        start = end;
+    }
+
+    let mut picked_flags = vec![false; slots.len()];
+    let mut reps = Vec::with_capacity(max_bio_leaves);
+
+    if let Some(c_pos) = slots.iter().position(|s| s.raw_seq_id == centroid_raw_id) {
+        picked_flags[c_pos] = true;
+        reps.push(SampledBioRep {
+            raw_seq_id: slots[c_pos].raw_seq_id,
+            tax_id_raw: slots[c_pos].tax_id_raw,
+            pct_id: slots[c_pos].pct_id,
+        });
+    }
+
+    let num_groups = group_bounds.len();
+    let mut pass = 0usize;
+    while reps.len() < max_bio_leaves {
+        let mut added_in_pass = false;
+        for &(g_start, g_end) in &group_bounds {
+            if reps.len() >= max_bio_leaves {
+                break;
+            }
+            let g_len = g_end - g_start;
+            if pass >= g_len {
+                continue;
+            }
+            let offset = ((pass * 2 + 1) * g_len) / (2 * (pass + 1)).max(2);
+            let cand_idx = g_start + (offset + pass) % g_len;
+            let target_idx = if picked_flags[cand_idx] {
+                (g_start..g_end).find(|&idx| !picked_flags[idx])
+            } else {
+                Some(cand_idx)
+            };
+            if let Some(idx) = target_idx {
+                picked_flags[idx] = true;
+                reps.push(SampledBioRep {
+                    raw_seq_id: slots[idx].raw_seq_id,
+                    tax_id_raw: slots[idx].tax_id_raw,
+                    pct_id: slots[idx].pct_id,
+                });
+                added_in_pass = true;
+            }
+        }
+        if !added_in_pass || num_groups == 0 {
+            break;
+        }
+        pass += 1;
+    }
+
+    reps
+}
+
+/// Precomputed representative lookup index for $O(1)$ percentage-identity & taxon slot assignment.
+struct RepresentativeAssignmentIndex {
+    /// For each `pct_id` in `0..=100`, stores the `r_idx` minimizing `rep.pct_id.abs_diff(pct_id)` (tie-broken by lowest `r_idx`).
+    nearest_by_pct_id: [u16; 101],
+    /// Sorted by `(tax_id_raw, r_idx)`: stores `(tax_id_raw, r_idx, pct_id, raw_seq_id)`.
+    reps_by_tax: Vec<(u32, u16, u8, u32)>,
+}
+
+impl RepresentativeAssignmentIndex {
+    fn build(reps: &[SampledBioRep]) -> Self {
+        let mut nearest_by_pct_id = [0u16; 101];
+        for (p, slot_out) in nearest_by_pct_id.iter_mut().enumerate() {
+            let pct = u8::try_from(p).unwrap_or(100);
+            let mut best_rep = 0u16;
+            let mut best_diff = u8::MAX;
+            for (r_idx, rep) in reps.iter().enumerate() {
+                let diff = rep.pct_id.abs_diff(pct);
+                if diff < best_diff {
+                    best_diff = diff;
+                    best_rep = u16::try_from(r_idx).unwrap_or(0);
+                    if diff == 0 {
+                        break;
+                    }
+                }
+            }
+            *slot_out = best_rep;
+        }
+
+        let mut reps_by_tax: Vec<(u32, u16, u8, u32)> = reps
+            .iter()
+            .enumerate()
+            .map(|(r_idx, rep)| {
+                (
+                    rep.tax_id_raw,
+                    u16::try_from(r_idx).unwrap_or(0),
+                    rep.pct_id,
+                    rep.raw_seq_id,
+                )
+            })
+            .collect();
+        reps_by_tax.sort_unstable_by_key(|&(tax, r_idx, _, _)| (tax, r_idx));
+
+        Self {
+            nearest_by_pct_id,
+            reps_by_tax,
+        }
+    }
+
+    #[inline]
+    fn tax_slice(&self, tax_id_raw: u32) -> &[(u32, u16, u8, u32)] {
+        let start = self
+            .reps_by_tax
+            .partition_point(|&(tax, _, _, _)| tax < tax_id_raw);
+        let mut end = start;
+        while end < self.reps_by_tax.len() && self.reps_by_tax[end].0 == tax_id_raw {
+            end += 1;
+        }
+        &self.reps_by_tax[start..end]
+    }
+}
+
+fn assign_slots_to_representatives(
+    slots: &[StratifiedMemberSlot],
+    reps: &[SampledBioRep],
+) -> (Vec<u32>, Vec<u32>) {
+    let k = reps.len();
+    let mut assigned = vec![0u16; slots.len()];
+    let mut counts = vec![0u32; k];
+
+    if k > 0 {
+        let index = RepresentativeAssignmentIndex::build(reps);
+        let mut cached_tax_id = u32::MAX;
+        let mut cached_slice: &[(u32, u16, u8, u32)] = &[];
+
+        for (s_idx, slot) in slots.iter().enumerate() {
+            if slot.tax_id_raw != cached_tax_id || s_idx == 0 {
+                cached_tax_id = slot.tax_id_raw;
+                cached_slice = index.tax_slice(cached_tax_id);
+            }
+
+            let best_rep = if cached_slice.is_empty() {
+                index.nearest_by_pct_id[usize::from(slot.pct_id.min(100))]
+            } else {
+                let mut best_r = cached_slice[0].1;
+                let mut best_diff = u8::MAX;
+                for &(_, r_idx, rep_pct, rep_seq_id) in cached_slice {
+                    if rep_seq_id == slot.raw_seq_id {
+                        best_r = r_idx;
+                        break;
+                    }
+                    let diff = rep_pct.abs_diff(slot.pct_id);
+                    if diff < best_diff {
+                        best_diff = diff;
+                        best_r = r_idx;
+                    }
+                }
+                best_r
+            };
+
+            assigned[s_idx] = best_rep;
+            counts[usize::from(best_rep)] += 1;
+        }
+    }
+
+    let mut offsets = Vec::with_capacity(k + 1);
+    offsets.push(0);
+    for &c in &counts {
+        let next = offsets.last().copied().unwrap_or(0) + c;
+        offsets.push(next);
+    }
+
+    let mut write_cursors = offsets[..k].to_vec();
+    let mut seq_ids = vec![0u32; slots.len()];
+    for (slot, &rep_idx) in slots.iter().zip(&assigned) {
+        let pos = write_cursors[rep_idx as usize] as usize;
+        seq_ids[pos] = slot.raw_seq_id;
+        write_cursors[rep_idx as usize] += 1;
+    }
+
+    for r_idx in 0..k {
+        let start = offsets[r_idx] as usize;
+        let end = offsets[r_idx + 1] as usize;
+        seq_ids[start..end].sort_unstable();
+    }
+
+    (offsets, seq_ids)
+}
+
+fn project_query_delta_into_row(query: &[Residue], q_to_c: &SequenceDelta, out_row: &mut [u8]) {
+    out_row.fill(CENTROID_GAP_BYTE);
+    let c_len = out_row.len();
+    let mut q_pos = (q_to_c.start_pos.0 as usize).min(query.len());
+    let mut c_pos = 0usize;
+
+    for op in &q_to_c.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                for _ in 0..len.get() {
+                    if c_pos < c_len && q_pos < query.len() {
+                        out_row[c_pos] = query[q_pos].as_u8();
+                    }
+                    q_pos += 1;
+                    c_pos += 1;
+                }
+            }
+            DeltaOp::Substitute { ranks } => {
+                for _ in 0..ranks.len() {
+                    if c_pos < c_len && q_pos < query.len() {
+                        out_row[c_pos] = query[q_pos].as_u8();
+                    }
+                    q_pos += 1;
+                    c_pos += 1;
+                }
+            }
+            DeltaOp::Insert { residues } => {
+                c_pos += residues.len();
+            }
+            DeltaOp::Delete { len } => {
+                q_pos += len.get() as usize;
+            }
+        }
+    }
+}
+
+fn count_row_matches_to_centroid(row: &[u8], centroid: &[Residue]) -> (usize, usize) {
+    let mut matches = 0usize;
+    let mut aligned = 0usize;
+    for (&b, &c_aa) in row.iter().zip(centroid) {
+        if b != CENTROID_GAP_BYTE {
+            aligned += 1;
+            if b == c_aa.as_u8() {
+                matches += 1;
+            }
+        }
+    }
+    (matches, aligned)
+}
+
+fn extract_selected_col_residue(
+    aligned_matrix: &[u8],
+    row_idx: usize,
+    c_len: usize,
+    selected_col: Option<CentroidPos>,
+) -> Option<Residue> {
+    let col = selected_col?.0 as usize;
+    if col >= c_len {
+        return None;
+    }
+    let byte = *aligned_matrix.get(row_idx * c_len + col)?;
+    Residue::from_u8(byte)
+}
+
+fn format_taxon_label(meta_idx: &MetadataIndex, tax_id: Option<TaxId>) -> String {
+    tax_id.map_or_else(
+        || "Unclassified".to_owned(),
+        |tid| meta_idx.taxon_display_label(tid),
+    )
+}

@@ -1,0 +1,399 @@
+//! Biological Alphabet & Substitution Rank ADTs (`pvault_core::types::alphabet`).
+
+use serde::{Deserialize, Serialize};
+
+/// Closed 26-symbol biological alphabet (20 canonical + 6 extended IUPAC ambiguity codes).
+/// Values `26..=255` are exploited by `rustc` as memory niches (`size_of::<Option<Residue>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Residue {
+    // 20 Canonical (0..=19)
+    A = 0,
+    C = 1,
+    D = 2,
+    E = 3,
+    F = 4,
+    G = 5,
+    H = 6,
+    I = 7,
+    K = 8,
+    L = 9,
+    M = 10,
+    N = 11,
+    P = 12,
+    Q = 13,
+    R = 14,
+    S = 15,
+    T = 16,
+    V = 17,
+    W = 18,
+    Y = 19,
+    // 6 Extended / Ambiguous (20..=25)
+    B = 20,
+    Z = 21,
+    J = 22,
+    U = 23,
+    O = 24,
+    X = 25,
+}
+
+impl Residue {
+    pub const COUNT: usize = 26;
+
+    pub const ALL: [Residue; 26] = [
+        Residue::A,
+        Residue::C,
+        Residue::D,
+        Residue::E,
+        Residue::F,
+        Residue::G,
+        Residue::H,
+        Residue::I,
+        Residue::K,
+        Residue::L,
+        Residue::M,
+        Residue::N,
+        Residue::P,
+        Residue::Q,
+        Residue::R,
+        Residue::S,
+        Residue::T,
+        Residue::V,
+        Residue::W,
+        Residue::Y,
+        Residue::B,
+        Residue::Z,
+        Residue::J,
+        Residue::U,
+        Residue::O,
+        Residue::X,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        if val < 26 {
+            Some(Self::ALL[val as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    /// 256-entry branchless lookup table mapping any ASCII byte (`'A'..='Z'` or `'a'..='z'`) to `Option<Residue>`.
+    /// Exploits `Residue`'s niche (`size_of::<Option<Residue>>() == 1`) so the entire table occupies 256 bytes (4 cache lines).
+    pub const ASCII_LUT: [Option<Self>; 256] = {
+        let mut lut = [None; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Loop invariant i < 256 guarantees i fits in u8"
+            )]
+            let byte = i as u8;
+            lut[i] = Self::from_ascii_slow(byte);
+            i += 1;
+        }
+        lut
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn from_ascii(byte: u8) -> Option<Self> {
+        Self::ASCII_LUT[byte as usize]
+    }
+
+    #[inline]
+    const fn from_ascii_slow(byte: u8) -> Option<Self> {
+        match byte.to_ascii_uppercase() {
+            b'A' => Some(Self::A),
+            b'C' => Some(Self::C),
+            b'D' => Some(Self::D),
+            b'E' => Some(Self::E),
+            b'F' => Some(Self::F),
+            b'G' => Some(Self::G),
+            b'H' => Some(Self::H),
+            b'I' => Some(Self::I),
+            b'K' => Some(Self::K),
+            b'L' => Some(Self::L),
+            b'M' => Some(Self::M),
+            b'N' => Some(Self::N),
+            b'P' => Some(Self::P),
+            b'Q' => Some(Self::Q),
+            b'R' => Some(Self::R),
+            b'S' => Some(Self::S),
+            b'T' => Some(Self::T),
+            b'V' => Some(Self::V),
+            b'W' => Some(Self::W),
+            b'Y' => Some(Self::Y),
+            b'B' => Some(Self::B),
+            b'Z' => Some(Self::Z),
+            b'J' => Some(Self::J),
+            b'U' => Some(Self::U),
+            b'O' => Some(Self::O),
+            b'X' => Some(Self::X),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_ascii_upper(self) -> u8 {
+        match self {
+            Self::A => b'A',
+            Self::C => b'C',
+            Self::D => b'D',
+            Self::E => b'E',
+            Self::F => b'F',
+            Self::G => b'G',
+            Self::H => b'H',
+            Self::I => b'I',
+            Self::K => b'K',
+            Self::L => b'L',
+            Self::M => b'M',
+            Self::N => b'N',
+            Self::P => b'P',
+            Self::Q => b'Q',
+            Self::R => b'R',
+            Self::S => b'S',
+            Self::T => b'T',
+            Self::V => b'V',
+            Self::W => b'W',
+            Self::Y => b'Y',
+            Self::B => b'B',
+            Self::Z => b'Z',
+            Self::J => b'J',
+            Self::U => b'U',
+            Self::O => b'O',
+            Self::X => b'X',
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_ascii_lower(self) -> u8 {
+        self.to_ascii_upper() + 32
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_char(self) -> char {
+        self.to_ascii_upper() as char
+    }
+}
+
+/// 20 Foldseek local 3D structural states (0..=19) + Unmodeled (20).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum State3Di {
+    S0 = 0,
+    S1 = 1,
+    S2 = 2,
+    S3 = 3,
+    S4 = 4,
+    S5 = 5,
+    S6 = 6,
+    S7 = 7,
+    S8 = 8,
+    S9 = 9,
+    S10 = 10,
+    S11 = 11,
+    S12 = 12,
+    S13 = 13,
+    S14 = 14,
+    S15 = 15,
+    S16 = 16,
+    S17 = 17,
+    S18 = 18,
+    S19 = 19,
+    Unknown = 20,
+}
+
+impl State3Di {
+    pub const COUNT: usize = 21;
+
+    pub const ALL: [State3Di; 21] = [
+        State3Di::S0,
+        State3Di::S1,
+        State3Di::S2,
+        State3Di::S3,
+        State3Di::S4,
+        State3Di::S5,
+        State3Di::S6,
+        State3Di::S7,
+        State3Di::S8,
+        State3Di::S9,
+        State3Di::S10,
+        State3Di::S11,
+        State3Di::S12,
+        State3Di::S13,
+        State3Di::S14,
+        State3Di::S15,
+        State3Di::S16,
+        State3Di::S17,
+        State3Di::S18,
+        State3Di::S19,
+        State3Di::Unknown,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        if val < 21 {
+            Some(Self::ALL[val as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_ascii_char(self) -> char {
+        const LUT: [char; 21] = [
+            'A', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'K', 'L', 'M', 'N', 'P', 'Q', 'R', 'S', 'T',
+            'V', 'W', 'Y', 'X',
+        ];
+        LUT[self as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_ascii(byte: u8) -> Option<Self> {
+        match byte.to_ascii_uppercase() {
+            b'A' => Some(Self::S0),
+            b'C' => Some(Self::S1),
+            b'D' => Some(Self::S2),
+            b'E' => Some(Self::S3),
+            b'F' => Some(Self::S4),
+            b'G' => Some(Self::S5),
+            b'H' => Some(Self::S6),
+            b'I' => Some(Self::S7),
+            b'K' => Some(Self::S8),
+            b'L' => Some(Self::S9),
+            b'M' => Some(Self::S10),
+            b'N' => Some(Self::S11),
+            b'P' => Some(Self::S12),
+            b'Q' => Some(Self::S13),
+            b'R' => Some(Self::S14),
+            b'S' => Some(Self::S15),
+            b'T' => Some(Self::S16),
+            b'V' => Some(Self::S17),
+            b'W' => Some(Self::S18),
+            b'Y' => Some(Self::S19),
+            b'X' => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// Strictly bounded 0..=24 BLOSUM62 transition rank (0 = most likely conservative substitution).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubRank {
+    R0 = 0,
+    R1 = 1,
+    R2 = 2,
+    R3 = 3,
+    R4 = 4,
+    R5 = 5,
+    R6 = 6,
+    R7 = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
+    R16 = 16,
+    R17 = 17,
+    R18 = 18,
+    R19 = 19,
+    R20 = 20,
+    R21 = 21,
+    R22 = 22,
+    R23 = 23,
+    R24 = 24,
+}
+
+impl SubRank {
+    pub const COUNT: usize = 25;
+
+    pub const ALL: [SubRank; 25] = [
+        SubRank::R0,
+        SubRank::R1,
+        SubRank::R2,
+        SubRank::R3,
+        SubRank::R4,
+        SubRank::R5,
+        SubRank::R6,
+        SubRank::R7,
+        SubRank::R8,
+        SubRank::R9,
+        SubRank::R10,
+        SubRank::R11,
+        SubRank::R12,
+        SubRank::R13,
+        SubRank::R14,
+        SubRank::R15,
+        SubRank::R16,
+        SubRank::R17,
+        SubRank::R18,
+        SubRank::R19,
+        SubRank::R20,
+        SubRank::R21,
+        SubRank::R22,
+        SubRank::R23,
+        SubRank::R24,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        if val < 25 {
+            Some(Self::ALL[val as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Option<Residue>>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<State3Di>>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SubRank>>() == 1);

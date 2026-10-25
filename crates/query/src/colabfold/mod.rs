@@ -1,0 +1,555 @@
+//! Drop-In `api.colabfold.com` Multi-Cluster MSA Synthesis, Taxonomic/Operon Multimer Pairing,
+//! and In-Memory POSIX USTAR `.tar.gz` Archive Builder (`pvault_query::colabfold`).
+//!
+//! Core Invariants:
+//! - Closed sum types (`ColabFoldSearchMode`, `ParalogPairingStrategy`) and
+//!   niche-optimized parameter structs (`MultiClusterMsaQuery`, `PairedMsaQuery` using `NonZeroU16`,
+//!   `NonZeroU32`, `Percentage`, and borrowed slices).
+//! - Pre-decode `RoaringBitmap` member deduplication and row caps
+//!   across top-$K$ homologous clusters before fetching Section 5 extents or running rANS decode.
+//! - $O(1)$ `seq_tax_id` species intersection and paralog selection
+//!   (`BestIdentity` or `OperonProximity`) across chains *before* Section 5 rANS decoding.
+//! - Zero-disk, zero-external-tar-dependency in-memory POSIX USTAR `.tar.gz`
+//!   archive generation via `flate2::write::GzEncoder`.
+
+mod multimer;
+
+use crate::backend::VaultStorage;
+use crate::reader::export::{VaultExportExt, subsample_exported_a3m_rows};
+use crate::reader::search::VaultSearchExt;
+use crate::reader::{
+    ClusterFacetFilter, ExportedA3mRow, MsaHeaderFormat, MsaSubsamplingMode, TransitiveClusterHit,
+    VaultReader,
+};
+use bytes::Bytes;
+use pvault_core::search::align_query_to_centroid;
+use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, Residue, SeqId, TaxId};
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+use std::num::{NonZeroU16, NonZeroU32};
+
+pub use multimer::{TarArchiveEntry, build_colabfold_tar_gz};
+
+/// Maximum total residues allowed across all chains in a single `ColabFold` request (`4,096`).
+pub const MAX_COLABFOLD_QUERY_RESIDUES: usize = 4_096;
+
+/// Maximum number of polypeptide chains in a multimer request (`8`).
+pub const MAX_COLABFOLD_CHAINS: usize = 8;
+
+/// Hard ceiling on decoded MSA rows returned by a single `ColabFold` synthesis call (`4,096`).
+pub const MAX_COLABFOLD_MSA_ROWS: u32 = 4_096;
+
+/// Default top-$K$ homologous clusters merged per chain (`8`).
+pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(8) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
+/// Default per-cluster row cap (`512`).
+pub const DEFAULT_MAX_SEQS_PER_CLUSTER: NonZeroU32 = match NonZeroU32::new(512) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
+/// Default total row cap across merged clusters (`1,024`).
+pub const DEFAULT_MAX_TOTAL_SEQS: NonZeroU32 = match NonZeroU32::new(1_024) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
+/// Closed sum type governing `api.colabfold.com` execution mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabFoldSearchMode {
+    /// Synthesizes unpaired per-chain MSA (`uniref.a3m`) only.
+    #[default]
+    UnpairedOnly,
+    /// Synthesizes taxonomic/operon species-paired multimer MSA (`pair.a3m`) only.
+    PairedOnly,
+    /// Synthesizes both unpaired (`uniref.a3m`) and species-paired (`pair.a3m`) MSAs.
+    UnpairedAndPaired,
+}
+
+impl ColabFoldSearchMode {
+    /// Parses a `colabfold_batch` / `MMseqs2` wire `mode` parameter (`"all"`, `"env"`, `"unpaired"`,
+    /// `"paired"`, `"unpaired+paired"`, etc.) into a strongly-typed [`ColabFoldSearchMode`].
+    #[must_use]
+    pub fn from_wire_mode(raw: &str, num_chains: usize) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.contains("unpaired") && lower.contains("paired") {
+            Self::UnpairedAndPaired
+        } else if lower.contains("paired") && !lower.contains("unpaired") {
+            Self::PairedOnly
+        } else if lower.contains("unpaired") {
+            Self::UnpairedOnly
+        } else if num_chains >= 2 && (lower.contains("all") || lower.contains("env")) {
+            Self::UnpairedAndPaired
+        } else {
+            Self::UnpairedOnly
+        }
+    }
+}
+
+/// Closed sum type governing intra-species paralog resolution during multimer pairing.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParalogPairingStrategy {
+    /// Pairs each chain's highest-identity homolog (`pct_id_to_centroid`) within the shared `TaxId`.
+    #[default]
+    BestIdentity,
+    /// Pairs paralogs from the same `TaxId` whose Section 4 sorted accession ranks (or `SeqId`s)
+    /// differ by at most `max_rank_delta`, capturing prokaryotic operon co-localization.
+    OperonProximity { max_rank_delta: NonZeroU32 },
+}
+
+/// Declarative specification for multi-cluster transitive MSA synthesis.
+#[derive(Clone, Debug)]
+pub struct MultiClusterMsaQuery<'a> {
+    pub query_header: &'a str,
+    pub query_residues: &'a [Residue],
+    pub min_centroid_pct_id: Percentage,
+    pub max_clusters: NonZeroU16,
+    pub max_seqs_per_cluster: NonZeroU32,
+    pub max_total_seqs: NonZeroU32,
+    pub filter: ClusterFacetFilter<'a>,
+    pub header_format: MsaHeaderFormat,
+    pub subsampling: MsaSubsamplingMode,
+}
+
+impl<'a> MultiClusterMsaQuery<'a> {
+    /// Constructs a [`MultiClusterMsaQuery`] with standard `ColabFold` defaults.
+    #[must_use]
+    pub fn new(query_header: &'a str, query_residues: &'a [Residue]) -> Self {
+        Self {
+            query_header,
+            query_residues,
+            min_centroid_pct_id: Percentage::new(20).unwrap_or(Percentage::ZERO),
+            max_clusters: DEFAULT_MAX_CLUSTERS,
+            max_seqs_per_cluster: DEFAULT_MAX_SEQS_PER_CLUSTER,
+            max_total_seqs: DEFAULT_MAX_TOTAL_SEQS,
+            filter: ClusterFacetFilter::default(),
+            header_format: MsaHeaderFormat::Accession,
+            subsampling: MsaSubsamplingMode::default(),
+        }
+    }
+}
+
+/// Cohesive output bundle from [`VaultReader::synthesize_query_msa`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SynthesizedMsaBundle {
+    /// `ColabFold` cardinality header line (`#<L_Q>\t1`).
+    pub cardinality_header: String,
+    /// Query sequence header (`101` by `ColabFold` convention).
+    pub query_header: String,
+    /// Uppercase ASCII residues of the query (`[0..|Q|)`).
+    pub query_ascii: Vec<u8>,
+    /// Deduplicated projected homolog rows across all matched clusters.
+    pub member_rows: Vec<ExportedA3mRow>,
+    /// Matched cluster provenance ordered by descending alignment score.
+    pub matched_clusters: Vec<TransitiveClusterHit>,
+    /// Total candidate sequences across matched clusters prior to row caps.
+    pub total_candidate_seqs: u32,
+}
+
+impl SynthesizedMsaBundle {
+    /// Serializes the synthesized MSA into standard `ColabFold` `.a3m` format (`#<L_Q>\t1\n>101\n...`).
+    #[must_use]
+    pub fn to_a3m_bytes(&self) -> Vec<u8> {
+        let approx_row_len = self.query_ascii.len() + 32;
+        let mut out = Vec::with_capacity((1 + self.member_rows.len()) * approx_row_len + 32);
+        out.extend_from_slice(self.cardinality_header.as_bytes());
+        out.push(b'\n');
+        out.push(b'>');
+        out.extend_from_slice(self.query_header.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(&self.query_ascii);
+        out.push(b'\n');
+
+        for row in &self.member_rows {
+            out.push(b'>');
+            out.extend_from_slice(row.header.as_bytes());
+            out.push(b'\n');
+            out.extend_from_slice(&row.a3m_ascii);
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// Formats a 12-column BLAST-tab (`pdb70.m8`) template summary table from the matched cluster hits,
+    /// emitting Karlin-Altschul `e_value` and `bit_score`.
+    #[must_use]
+    pub fn to_pdb70_m8_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.matched_clusters.len() * 88);
+        let q_len = self.query_ascii.len();
+        for hit in &self.matched_clusters {
+            let fident = f32::from(hit.pct_id_to_query) / 100.0;
+            let aln_len = ((q_len * usize::from(hit.cov_query)) / 100).max(1);
+            let q_start = hit.query_start.max(1);
+            let q_end = hit.query_end.max(q_start);
+            let t_start = hit.centroid_start.max(1);
+            let t_end = hit.centroid_end.max(t_start);
+            let line = format!(
+                "{}\tcluster_{}_seq_{}\t{:.3}\t{}\t0\t0\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}\n",
+                self.query_header,
+                hit.cluster_id.get(),
+                hit.centroid_seq_id.get(),
+                fident,
+                aln_len,
+                q_start,
+                q_end,
+                t_start,
+                t_end,
+                hit.e_value,
+                hit.bit_score.max(1.0)
+            );
+            out.extend_from_slice(line.as_bytes());
+        }
+        out
+    }
+}
+
+/// Borrowed chain specification for multimer pairing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChainQuery<'a> {
+    pub chain_id: u16,
+    pub header: &'a str,
+    pub residues: &'a [Residue],
+}
+
+/// Owned parsed FASTA chain produced by [`parse_colabfold_fasta`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedFastaChain {
+    pub chain_id: u16,
+    pub header: String,
+    pub residues: Vec<Residue>,
+}
+
+/// Declarative specification for multimer taxonomic/operon pairing.
+#[derive(Clone, Debug)]
+pub struct PairedMsaQuery<'a> {
+    pub chains: &'a [ChainQuery<'a>],
+    pub min_centroid_pct_id: Percentage,
+    pub max_clusters_per_chain: NonZeroU16,
+    pub max_paired_rows: NonZeroU32,
+    pub strategy: ParalogPairingStrategy,
+    pub header_format: MsaHeaderFormat,
+}
+
+/// Single species-paired ortholog row across all $M$ query chains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedOrthologRow {
+    pub tax_id: TaxId,
+    pub member_seq_ids: Box<[SeqId]>,
+    pub mean_pct_id: Percentage,
+    pub header: String,
+    pub concatenated_a3m_ascii: Vec<u8>,
+}
+
+/// Cohesive output bundle from [`VaultReader::synthesize_paired_msa`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SynthesizedPairedMsa {
+    /// `ColabFold` multimer cardinality header (`#<L_1>,<L_2>\t1,1`).
+    pub cardinality_header: String,
+    /// Per-chain padded query header rows (`(>101, AA...---)`, `(>102, ---...BB)`).
+    pub chain_query_rows: Vec<(String, Vec<u8>)>,
+    /// Species/operon-paired ortholog rows ordered by descending `mean_pct_id`.
+    pub rows: Vec<PairedOrthologRow>,
+}
+
+impl SynthesizedPairedMsa {
+    /// Serializes the paired multimer alignment into `ColabFold` `pair.a3m` format.
+    #[must_use]
+    pub fn to_a3m_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity((self.chain_query_rows.len() + self.rows.len()) * 128);
+        out.extend_from_slice(self.cardinality_header.as_bytes());
+        out.push(b'\n');
+        for (hdr, seq) in &self.chain_query_rows {
+            out.push(b'>');
+            out.extend_from_slice(hdr.as_bytes());
+            out.push(b'\n');
+            out.extend_from_slice(seq);
+            out.push(b'\n');
+        }
+        for row in &self.rows {
+            out.push(b'>');
+            out.extend_from_slice(row.header.as_bytes());
+            out.push(b'\n');
+            out.extend_from_slice(&row.concatenated_a3m_ascii);
+            out.push(b'\n');
+        }
+        out
+    }
+}
+
+/// Parses a single- or multi-chain FASTA string (or raw amino acid sequence, including `:` chain
+/// separators used by `ColabFold`) into validated [`ParsedFastaChain`] records.
+pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain>> {
+    let trimmed = raw_q.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Empty ColabFold query sequence");
+    }
+
+    let mut chains: Vec<ParsedFastaChain> = Vec::new();
+    let mut total_residues = 0usize;
+
+    if trimmed.starts_with('>') {
+        let mut current_header: Option<String> = None;
+        let mut current_seq = String::new();
+
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(hdr) = line.strip_prefix('>') {
+                if let Some(prev_hdr) = current_header.take() {
+                    push_parsed_chain(&mut chains, &prev_hdr, &current_seq, &mut total_residues)?;
+                    current_seq.clear();
+                }
+                let clean_hdr = hdr.split_whitespace().next().unwrap_or("101").to_owned();
+                current_header = Some(clean_hdr);
+            } else {
+                current_seq.push_str(line);
+            }
+        }
+        if let Some(last_hdr) = current_header.take() {
+            push_parsed_chain(&mut chains, &last_hdr, &current_seq, &mut total_residues)?;
+        }
+    } else {
+        // Raw sequence or colon-delimited multimer (`SEQ_A:SEQ_B`)
+        for (idx, part) in trimmed.split(':').enumerate() {
+            let hdr = format!("{}", 101 + idx);
+            push_parsed_chain(&mut chains, &hdr, part, &mut total_residues)?;
+        }
+    }
+
+    if chains.is_empty() {
+        anyhow::bail!("No valid protein chains found in query");
+    }
+    if chains.len() > MAX_COLABFOLD_CHAINS {
+        anyhow::bail!(
+            "Query chain count ({}) exceeds maximum ({MAX_COLABFOLD_CHAINS})",
+            chains.len()
+        );
+    }
+    Ok(chains)
+}
+
+fn push_parsed_chain(
+    chains: &mut Vec<ParsedFastaChain>,
+    header: &str,
+    raw_seq: &str,
+    total_residues: &mut usize,
+) -> anyhow::Result<()> {
+    let mut residues = Vec::with_capacity(raw_seq.len());
+    for b in raw_seq.bytes() {
+        if b.is_ascii_whitespace() || b == b'-' || b == b'.' {
+            continue;
+        }
+        let res = Residue::from_ascii(b)
+            .ok_or_else(|| anyhow::anyhow!("Invalid amino acid character '{}'", b as char))?;
+        residues.push(res);
+    }
+    if residues.is_empty() {
+        anyhow::bail!("Chain '{header}' contains zero canonical amino acid residues");
+    }
+    *total_residues = total_residues.saturating_add(residues.len());
+    if *total_residues > MAX_COLABFOLD_QUERY_RESIDUES {
+        anyhow::bail!(
+            "Total query length ({total_residues}) exceeds maximum ({MAX_COLABFOLD_QUERY_RESIDUES})"
+        );
+    }
+    let chain_id = u16::try_from(chains.len()).unwrap_or(0);
+    let clean_header = if header.is_empty() {
+        format!("{}", 101 + usize::from(chain_id))
+    } else {
+        header.to_owned()
+    };
+    chains.push(ParsedFastaChain {
+        chain_id,
+        header: clean_header,
+        residues,
+    });
+    Ok(())
+}
+
+pub trait VaultColabFoldExt<S: VaultStorage> {
+    fn synthesize_query_msa(
+        &self,
+        query: &MultiClusterMsaQuery<'_>,
+    ) -> anyhow::Result<SynthesizedMsaBundle>;
+
+    fn synthesize_paired_msa(
+        &self,
+        query: &PairedMsaQuery<'_>,
+    ) -> anyhow::Result<SynthesizedPairedMsa>;
+}
+
+impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
+    /// Synthesizes a multi-cluster transitive MSA projected onto `query.query_residues` (`[0..|Q|)`),
+    /// deduplicating `SeqId`s via a `RoaringBitmap` and applying `ClusterFacetFilter` and row caps
+    /// *before* fetching Section 5 extents or decoding rANS streams.
+    fn synthesize_query_msa(
+        &self,
+        query: &MultiClusterMsaQuery<'_>,
+    ) -> anyhow::Result<SynthesizedMsaBundle> {
+        let q_res = query.query_residues;
+        if q_res.is_empty() {
+            anyhow::bail!("Query sequence cannot be empty");
+        }
+        if q_res.len() > MAX_COLABFOLD_QUERY_RESIDUES {
+            anyhow::bail!(
+                "Query length ({}) exceeds maximum ({MAX_COLABFOLD_QUERY_RESIDUES})",
+                q_res.len()
+            );
+        }
+
+        let query_ascii: Vec<u8> = q_res.iter().map(|r| r.to_ascii_upper()).collect();
+        let cardinality_header = format!("#{}\t1", q_res.len());
+        let query_header = if query.query_header.is_empty() {
+            "101".to_owned()
+        } else {
+            query.query_header.to_owned()
+        };
+
+        let mut matched_clusters =
+            self.search_homologous_clusters(q_res, query.min_centroid_pct_id.get(), None);
+        matched_clusters.truncate(usize::from(query.max_clusters.get()));
+
+        if matched_clusters.is_empty() {
+            return Ok(SynthesizedMsaBundle {
+                cardinality_header,
+                query_header,
+                query_ascii,
+                member_rows: Vec::new(),
+                matched_clusters,
+                total_candidate_seqs: 0,
+            });
+        }
+
+        let max_total = query.max_total_seqs.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
+        let max_per_cluster = query.max_seqs_per_cluster.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
+        let mut emitted_seq_ids = RoaringBitmap::new();
+        let mut member_rows = Vec::with_capacity(max_total.min(256));
+        let mut total_candidate_seqs = 0u32;
+
+        let view = self.index_view();
+        let is_unconstrained = query.filter.tax_ids.is_empty()
+            && query.filter.exclude_tax_ids.is_empty()
+            && query.filter.length_buckets.is_empty()
+            && query.filter.pct_id.is_unconstrained()
+            && query.filter.coverage.is_unconstrained()
+            && query.filter.seq_len_range.is_none();
+
+        for hit in &matched_clusters {
+            if member_rows.len() >= max_total {
+                break;
+            }
+            let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+                continue;
+            };
+            total_candidate_seqs = total_candidate_seqs.saturating_add(meta.member_count);
+
+            let remaining_budget = max_total.saturating_sub(member_rows.len());
+            let cluster_budget = remaining_budget.min(max_per_cluster);
+
+            let selected_raw_ids: Vec<u32> = if is_unconstrained {
+                (meta.first_seq_id..meta.first_seq_id + meta.member_count)
+                    .filter(|&raw_id| !emitted_seq_ids.contains(raw_id))
+                    .take(cluster_budget)
+                    .collect()
+            } else {
+                let bm = self.filter_cluster_members(hit.cluster_id, &query.filter)?;
+                bm.iter()
+                    .filter(|&raw_id| !emitted_seq_ids.contains(raw_id))
+                    .take(cluster_budget)
+                    .collect()
+            };
+
+            if selected_raw_ids.is_empty() {
+                continue;
+            }
+            for &raw_id in &selected_raw_ids {
+                emitted_seq_ids.insert(raw_id);
+            }
+
+            let decoded_cluster_rows = decode_projected_cluster_members(
+                self,
+                hit.cluster_id,
+                meta,
+                q_res,
+                &selected_raw_ids,
+                query.header_format,
+            )?;
+            member_rows.extend(decoded_cluster_rows);
+        }
+
+        member_rows = subsample_exported_a3m_rows(member_rows, query.subsampling);
+
+        Ok(SynthesizedMsaBundle {
+            cardinality_header,
+            query_header,
+            query_ascii,
+            member_rows,
+            matched_clusters,
+            total_candidate_seqs,
+        })
+    }
+
+    fn synthesize_paired_msa(
+        &self,
+        query: &PairedMsaQuery<'_>,
+    ) -> anyhow::Result<SynthesizedPairedMsa> {
+        multimer::synthesize_paired_msa_impl(self, query)
+    }
+}
+
+fn decode_projected_cluster_members<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    meta: &RawClusterMeta,
+    q_res: &[Residue],
+    selected_raw_ids: &[u32],
+    header_format: MsaHeaderFormat,
+) -> anyhow::Result<Vec<ExportedA3mRow>> {
+    let profile = reader.unpack_centroid_profile(cluster_id)?;
+    let aln = align_query_to_centroid(q_res, &profile.residues);
+    let q_to_c = &aln.query_to_centroid;
+
+    let block_bytes = if selected_raw_ids.len() == 1 && selected_raw_ids[0] == meta.first_seq_id {
+        Bytes::new()
+    } else {
+        let extent = meta
+            .delta_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+        reader.storage().fetch_extent(extent)?
+    };
+
+    let min_grain = crate::config::PvaultResourceConfig::global()
+        .query
+        .rayon_grain_for_centroid_len(profile.residues.len());
+
+    selected_raw_ids
+        .par_iter()
+        .with_min_len(min_grain)
+        .map(|&raw_id| {
+            let seq_id =
+                SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+            let a3m_ascii = reader.project_member_to_query_a3m(
+                meta,
+                seq_id,
+                &profile,
+                q_res,
+                q_to_c,
+                &block_bytes,
+            )?;
+            let header = reader.format_member_a3m_header(seq_id, header_format);
+            Ok(ExportedA3mRow {
+                seq_id: Some(seq_id),
+                header,
+                a3m_ascii,
+            })
+        })
+        .collect()
+}

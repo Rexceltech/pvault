@@ -1,0 +1,667 @@
+//! Zero-Copy Storage Reader & Cluster Delta Reconstruction Engine (`pvault_storage::reader`).
+
+use crate::backend::VaultStorage;
+use crate::format::{IntegrityPolicy, PinnedIndexView};
+use crate::metadata::{FamilyMappingMode, MetadataIndex};
+use pvault_codec::delta_codec::{
+    DeltaDecodeContext, decode_delta_record_with_lut, decode_record_to_a3m_with_lut_into,
+    decode_record_to_sequence_with_lut_into,
+};
+use pvault_codec::tables::StaticDecodeLutTables;
+use pvault_core::delta::{compose_delta, transcode_to_a3m};
+use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit};
+use pvault_core::search::align_query_to_centroid;
+use pvault_core::types::{
+    ByteExtent, ClusterId, ClusterMemberRole, DatasetProvenance, EntropyBin, FamilyId,
+    LengthBucket, ProvenanceView, RawClusterMeta, RawSeqEntry, Residue, SeqId, SequenceDelta,
+    TaxId,
+};
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+use std::borrow::Cow;
+use std::num::NonZeroU32;
+use std::sync::OnceLock;
+
+/// Closed selector addressing a cluster either by its 0-based `ClusterId` or its family accession.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ClusterSelector<'a> {
+    ById(ClusterId),
+    ByFamily(&'a str),
+}
+
+/// Unpacked 1D centroid profile from Section 3 (`CentroidArena`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CentroidProfile {
+    pub residues: Vec<Residue>,
+    pub entropy_bins: Vec<EntropyBin>,
+}
+
+/// Reconstructed `.a3m` Multiple Sequence Alignment row for a cluster member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlignedA3mRow {
+    pub seq_id: SeqId,
+    pub a3m_ascii: Vec<u8>,
+}
+
+impl AlignedA3mRow {
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.a3m_ascii).unwrap_or("")
+    }
+}
+
+/// High-density query & decode engine generic over any `VaultStorage` (`LocalMmapStorage` or `ObjectStoreCachedStorage`).
+pub struct VaultReader<S: VaultStorage> {
+    storage: S,
+    metadata: MetadataIndex,
+    decode_luts: Box<StaticDecodeLutTables>,
+    cluster_to_family: OnceLock<Box<[Option<FamilyId>]>>,
+}
+
+impl<S: VaultStorage> VaultReader<S> {
+    /// Initializes a `VaultReader` over `storage`, validating the pinned index header and Section 4
+    /// `MetadataIndex` header spans in $O(1)$ time and building the L2-resident
+    /// 12-bit rANS decode LUTs.
+    pub fn open(storage: S) -> anyhow::Result<Self> {
+        let view = PinnedIndexView::parse_and_validate(
+            storage.index_bytes(),
+            IntegrityPolicy::HeaderOnlyFastOpen,
+        )?;
+        let expected_seqs = view.header().num_seqs;
+        let decode_luts = view.header().global_rans_cdfs.build_decode_luts();
+        let meta_bytes = storage.metadata_arena_bytes();
+        if meta_bytes.is_empty() && expected_seqs > 0 {
+            anyhow::bail!(
+                "Corrupt .pvault container: MetadataArena (Section 4) is empty for non-empty vault with {expected_seqs} sequences"
+            );
+        }
+        let metadata = MetadataIndex::from_owned_bytes(meta_bytes)?
+            .with_cold_payload_source(storage.cold_payload_source());
+        if u64::from(metadata.num_seqs()) != expected_seqs {
+            anyhow::bail!(
+                "Corrupt .pvault container: MetadataIndex num_seqs ({}) does not match header.num_seqs ({expected_seqs})",
+                metadata.num_seqs()
+            );
+        }
+        Ok(Self {
+            storage,
+            metadata,
+            decode_luts,
+            cluster_to_family: OnceLock::new(),
+        })
+    }
+
+    /// Explicitly verifies all section CRC32C checksums across the pinned index.
+    pub fn verify_checksums(&self) -> anyhow::Result<()> {
+        let _view = PinnedIndexView::parse_and_validate(
+            self.storage.index_bytes(),
+            IntegrityPolicy::VerifyAllCrc32c,
+        )?;
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    #[inline]
+    pub const fn metadata(&self) -> &MetadataIndex {
+        &self.metadata
+    }
+
+    #[inline]
+    pub const fn decode_luts(&self) -> &StaticDecodeLutTables {
+        &self.decode_luts
+    }
+
+    /// Returns a zero-copy `PinnedIndexView` over the pinned index bytes (`O(1)`, zero allocation).
+    #[inline]
+    pub fn index_view(&self) -> PinnedIndexView<'_> {
+        PinnedIndexView::from_validated(self.storage.index_bytes())
+    }
+
+    /// Returns the zero-copy [`ProvenanceView`] decoded from Section 0 (`31,744..32,768`),
+    /// or `None` if the vault is unstamped (`magic == [0u8; 8]`).
+    #[inline]
+    #[must_use]
+    pub fn provenance_view(&self) -> Option<ProvenanceView<'_>> {
+        self.index_view().provenance_view()
+    }
+
+    /// Returns the embedded [`DatasetProvenance`] from Section 0 if present, or [`DatasetProvenance::default`].
+    #[must_use]
+    pub fn provenance(&self) -> DatasetProvenance {
+        self.provenance_view().map_or_else(
+            DatasetProvenance::default,
+            ProvenanceView::to_owned_provenance,
+        )
+    }
+
+    /// O(1) zero-allocation lookup `SeqId -> &RawSeqEntry`.
+    #[inline]
+    pub fn seq_entry(&self, seq_id: SeqId) -> Option<&RawSeqEntry> {
+        self.index_view().seq_entry(seq_id)
+    }
+
+    /// O(1) zero-allocation lookup `ClusterId -> &RawClusterMeta`.
+    #[inline]
+    pub fn cluster_meta(&self, cluster_id: ClusterId) -> Option<&RawClusterMeta> {
+        self.index_view().cluster_meta(cluster_id)
+    }
+
+    /// Resolves a family name or stem (e.g. `"PF00001"`, `"PF00001.25"`, or a centroid accession in
+    /// `IdentityClusterCentroid` mode) to its `FamilyId` in $O(\log N)$ time.
+    #[must_use]
+    pub fn resolve_family_name(&self, name: &str) -> Option<FamilyId> {
+        match self.metadata.family_mapping_mode() {
+            FamilyMappingMode::IdentityClusterCentroid => {
+                let seq_id = self.metadata.lookup_accession(name).or_else(|| {
+                    let prefix = format!("{name}.");
+                    self.metadata
+                        .scan_accession_prefix(&prefix, NonZeroU32::MIN)
+                        .first()
+                        .map(|(sid, _)| *sid)
+                })?;
+                let cid = self.index_view().cluster_id_for_seq(seq_id)?;
+                FamilyId::new(cid.get())
+            }
+            FamilyMappingMode::ExplicitFamilyNames | FamilyMappingMode::GeneralDisjointBitmaps => {
+                self.metadata.resolve_family_name(name)
+            }
+        }
+    }
+
+    /// Returns the `RoaringBitmap` of `SeqId`s belonging to `family_id`, synthesizing the contiguous
+    /// cluster member range `[first_seq_id..first_seq_id + member_count)` in $O(1)$ time when
+    /// `family_dir` is elided (`IdentityClusterCentroid` and `ExplicitFamilyNames` modes).
+    #[must_use]
+    pub fn bitmap_for_family(&self, family_id: FamilyId) -> Option<RoaringBitmap> {
+        match self.metadata.family_mapping_mode() {
+            FamilyMappingMode::IdentityClusterCentroid | FamilyMappingMode::ExplicitFamilyNames => {
+                let cid = ClusterId::new(family_id.get())?;
+                let meta = self.cluster_meta(cid)?;
+                let mut bm = RoaringBitmap::new();
+                bm.insert_range(meta.seq_id_range());
+                Some(bm)
+            }
+            FamilyMappingMode::GeneralDisjointBitmaps => self.metadata.bitmap_for_family(family_id),
+        }
+    }
+
+    /// Resolves `(FamilyId, family_name)` for `cluster_id` in $O(1)$ time.
+    #[must_use]
+    pub fn family_for_cluster(&self, cluster_id: ClusterId) -> Option<(FamilyId, Cow<'_, str>)> {
+        let meta = self.cluster_meta(cluster_id)?;
+        match self.metadata.family_mapping_mode() {
+            FamilyMappingMode::IdentityClusterCentroid => {
+                let fid = FamilyId::new(cluster_id.get())?;
+                let centroid_seq_id = SeqId::new(meta.first_seq_id)?;
+                let acc = self.metadata.get_accession(centroid_seq_id).ok()?;
+                (!acc.is_empty()).then_some((fid, Cow::Owned(acc)))
+            }
+            FamilyMappingMode::ExplicitFamilyNames => {
+                let fid = FamilyId::new(cluster_id.get())?;
+                let name = self.metadata.family_name(fid)?;
+                (!name.is_empty()).then_some((fid, Cow::Borrowed(name)))
+            }
+            FamilyMappingMode::GeneralDisjointBitmaps => {
+                if self.metadata.family_count() == 0 {
+                    return None;
+                }
+                if let Some(cand) = FamilyId::new(cluster_id.get())
+                    && self
+                        .metadata
+                        .bitmap_for_family(cand)
+                        .is_some_and(|bm| bm.contains(meta.first_seq_id))
+                    && let Some(name) = self.metadata.family_name(cand)
+                {
+                    return Some((cand, Cow::Borrowed(name)));
+                }
+
+                let table = self.cluster_to_family.get_or_init(|| {
+                    let view = self.index_view();
+                    let num_clusters = view.clusters().len();
+                    let mut map = vec![None; num_clusters].into_boxed_slice();
+                    for f_idx in 0..self.metadata.family_count() {
+                        if let Some(fid) = u32::try_from(f_idx).ok().and_then(FamilyId::new)
+                            && let Some(bm) = self.metadata.bitmap_for_family(fid)
+                            && let Some(first_raw) = bm.min()
+                            && let Some(seq_id) = SeqId::new(first_raw)
+                            && let Some(cid) = view.cluster_id_for_seq(seq_id)
+                            && let Some(slot) = map.get_mut(cid.get() as usize)
+                        {
+                            *slot = Some(fid);
+                        }
+                    }
+                    map
+                });
+
+                let fid = (*table.get(cluster_id.get() as usize)?)?;
+                let name = self.metadata.family_name(fid)?;
+                Some((fid, Cow::Borrowed(name)))
+            }
+        }
+    }
+
+    /// Resolves a [`ClusterSelector`] (`ById` or `ByFamily`) to a validated `ClusterId`.
+    pub fn resolve_cluster(&self, selector: ClusterSelector<'_>) -> anyhow::Result<ClusterId> {
+        match selector {
+            ClusterSelector::ById(cid) => {
+                if self.cluster_meta(cid).is_none() {
+                    anyhow::bail!("ClusterId {} out of bounds", cid.get());
+                }
+                Ok(cid)
+            }
+            ClusterSelector::ByFamily(family_name) => {
+                let fam_id = self
+                    .resolve_family_name(family_name)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown family accession '{family_name}'"))?;
+                match self.metadata.family_mapping_mode() {
+                    FamilyMappingMode::IdentityClusterCentroid
+                    | FamilyMappingMode::ExplicitFamilyNames => {
+                        let cid = ClusterId::new(fam_id.get()).ok_or_else(|| {
+                            anyhow::anyhow!("Invalid ClusterId for family '{family_name}'")
+                        })?;
+                        if self.cluster_meta(cid).is_none() {
+                            anyhow::bail!("ClusterId {} out of bounds", cid.get());
+                        }
+                        Ok(cid)
+                    }
+                    FamilyMappingMode::GeneralDisjointBitmaps => {
+                        let bm = self.bitmap_for_family(fam_id).ok_or_else(|| {
+                            anyhow::anyhow!("Empty family bitmap for '{family_name}'")
+                        })?;
+                        let first_raw = bm.min().ok_or_else(|| {
+                            anyhow::anyhow!("No sequences in family '{family_name}'")
+                        })?;
+                        let first_seq_id = SeqId::new(first_raw)
+                            .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {first_raw}"))?;
+                        self.index_view()
+                            .cluster_id_for_seq(first_seq_id)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Failed to resolve cluster for family '{family_name}'"
+                                )
+                            })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hybrid Metadata Filter:
+    /// Evaluates a combination of optional `TaxId`, `FamilyId`, and `LengthBucket` filters using
+    /// `RoaringBitmap` intersections in $O(1)$ index memory.
+    pub fn filter_metadata(
+        &self,
+        tax_id: Option<TaxId>,
+        family_id: Option<FamilyId>,
+        length_bucket: Option<LengthBucket>,
+    ) -> RoaringBitmap {
+        let view = self.index_view();
+        let total_seqs = u32::try_from(view.header().num_seqs).unwrap_or(u32::MAX);
+        let mut current: Option<RoaringBitmap> = None;
+
+        let mut intersect = |bm: &RoaringBitmap| {
+            if let Some(ref mut acc) = current {
+                *acc &= bm;
+            } else {
+                current = Some(bm.clone());
+            }
+        };
+
+        if let Some(t) = tax_id {
+            if let Some(bm) = self.metadata.bitmap_for_tax(t) {
+                intersect(&bm);
+            } else {
+                return RoaringBitmap::new();
+            }
+        }
+
+        if let Some(f) = family_id {
+            if let Some(bm) = self.bitmap_for_family(f) {
+                intersect(&bm);
+            } else {
+                return RoaringBitmap::new();
+            }
+        }
+
+        if let Some(lb) = length_bucket {
+            intersect(self.metadata.bitmap_for_length_bucket(lb));
+        }
+
+        current.unwrap_or_else(|| {
+            let mut all = RoaringBitmap::new();
+            all.insert_range(0..total_seqs);
+            all
+        })
+    }
+
+    /// Unpacks the 5-bit packed Centroid sequence `C_k` and 2-bit column entropy profile for
+    /// `cluster_id` directly from the pinned Section 3 `CentroidArena` (zero I/O).
+    pub fn unpack_centroid_profile(
+        &self,
+        cluster_id: ClusterId,
+    ) -> anyhow::Result<CentroidProfile> {
+        let view = self.index_view();
+        let meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid ClusterId {}", cluster_id.get()))?;
+        let len = meta.centroid_len as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+        )]
+        let offset = meta.centroid_data_offset as usize;
+        let aa_bytes = packed_5bit_byte_len(len);
+
+        let arena = view.centroid_aa_arena();
+        let aa_slice = arena
+            .get(offset..offset + aa_bytes)
+            .ok_or_else(|| anyhow::anyhow!("Centroid AA slice out of bounds"))?;
+        let residues = unpack_residues_5bit(aa_slice, len)
+            .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit AA in CentroidArena"))?;
+
+        let entropy_bins = view
+            .unpack_centroid_entropy(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("Centroid entropy slice out of bounds"))?;
+
+        Ok(CentroidProfile {
+            residues,
+            entropy_bins,
+        })
+    }
+
+    /// Decodes a single sequence `SeqId` using the 3-stage `Plan -> Fetch -> Decode` pipeline.
+    pub fn decode_sequence(&self, seq_id: SeqId) -> anyhow::Result<Vec<Residue>> {
+        let view = self.index_view();
+        let cluster_id = view
+            .cluster_id_for_seq(seq_id)
+            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
+        let cluster_meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterMeta missing"))?;
+        let (entry, role) = view
+            .resolve_cluster_member(cluster_meta, seq_id)
+            .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
+        let profile = self.unpack_centroid_profile(cluster_id)?;
+
+        let ClusterMemberRole::DeltaRecord { offset, byte_len } = role else {
+            return Ok(profile.residues);
+        };
+
+        let shard = cluster_meta
+            .delta_shard_id()
+            .ok_or_else(|| anyhow::anyhow!("Invalid ShardId"))?;
+        let extent = ByteExtent::new(
+            shard,
+            cluster_meta.delta_block_offset + offset.as_u64(),
+            u32::from(byte_len),
+        );
+
+        let record_bytes = self.storage.fetch_extent(extent)?;
+        let ctx = DeltaDecodeContext {
+            tables: &view.header().global_rans_cdfs,
+            luts: &self.decode_luts,
+            centroid: &profile.residues,
+            col_entropy_bins: &profile.entropy_bins,
+            pct_id_to_centroid: entry.pct_id_to_centroid,
+        };
+        let mut out = Vec::with_capacity(entry.seq_len as usize);
+        decode_record_to_sequence_with_lut_into(&ctx, &record_bytes, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes a sequence `SeqId` into reusable `out_residues` while caching the active cluster's
+    /// [`CentroidProfile`] and coalesced Section 5 delta block across contiguous ascending `SeqId`s.
+    pub fn decode_sequence_with_cluster_cache(
+        &self,
+        seq_id: SeqId,
+        current_cluster: &mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
+        out_residues: &mut Vec<Residue>,
+    ) -> anyhow::Result<()> {
+        let view = self.index_view();
+        let cluster_id = view
+            .cluster_id_for_seq(seq_id)
+            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
+        let cluster_meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterMeta missing"))?;
+        let (entry, role) = view
+            .resolve_cluster_member(cluster_meta, seq_id)
+            .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
+
+        if current_cluster
+            .as_ref()
+            .is_none_or(|(cid, _, _)| *cid != cluster_id)
+        {
+            let profile = self.unpack_centroid_profile(cluster_id)?;
+            *current_cluster = Some((cluster_id, profile, bytes::Bytes::new()));
+        }
+        let (_, profile, block_bytes) = current_cluster
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Cluster cache unexpectedly empty"))?;
+
+        out_residues.clear();
+        match role {
+            ClusterMemberRole::Centroid => {
+                out_residues.extend_from_slice(&profile.residues);
+            }
+            ClusterMemberRole::DeltaRecord { .. } => {
+                if block_bytes.is_empty() {
+                    let extent = cluster_meta
+                        .delta_extent()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                    *block_bytes = self.storage.fetch_extent(extent)?;
+                }
+                let rec = role
+                    .slice_from_block(block_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+                out_residues.reserve(entry.seq_len as usize);
+                let ctx = DeltaDecodeContext {
+                    tables: &view.header().global_rans_cdfs,
+                    luts: &self.decode_luts,
+                    centroid: &profile.residues,
+                    col_entropy_bins: &profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                decode_record_to_sequence_with_lut_into(&ctx, rec, out_residues)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconstructs all member sequences in `cluster_id` in **at most 1 contiguous byte-range read**,
+    /// decoding members in parallel via `rayon`.
+    pub fn reconstruct_cluster_sequences(
+        &self,
+        cluster_id: ClusterId,
+    ) -> anyhow::Result<Vec<(SeqId, Vec<Residue>)>> {
+        let view = self.index_view();
+        let meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
+        let profile = self.unpack_centroid_profile(cluster_id)?;
+        let extent = meta
+            .delta_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+        let block_bytes = self.storage.fetch_extent(extent)?;
+
+        let first_id = meta.first_seq_id;
+        let count = meta.member_count;
+        let tables = &view.header().global_rans_cdfs;
+        let luts = &*self.decode_luts;
+
+        (0..count)
+            .into_par_iter()
+            .with_min_len(64)
+            .map(|m_idx| {
+                let raw_id = first_id + m_idx;
+                let seq_id =
+                    SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+                let (entry, role) = view
+                    .resolve_cluster_member(meta, seq_id)
+                    .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
+                let Some(rec) = role.slice_from_block(&block_bytes) else {
+                    return Ok((seq_id, profile.residues.clone()));
+                };
+                let ctx = DeltaDecodeContext {
+                    tables,
+                    luts,
+                    centroid: &profile.residues,
+                    col_entropy_bins: &profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                let mut seq = Vec::with_capacity(entry.seq_len as usize);
+                decode_record_to_sequence_with_lut_into(&ctx, rec, &mut seq)?;
+                Ok((seq_id, seq))
+            })
+            .collect()
+    }
+
+    /// Reconstructs the complete intra-cluster `.a3m` MSA for `cluster_id` in **1 contiguous byte-range read**
+    /// and zero dynamic programming, with optional zero-I/O `min_pct_id` and `min_cov`
+    /// diversity filtering via `RawSeqEntry`.
+    pub fn reconstruct_cluster_a3m(
+        &self,
+        cluster_id: ClusterId,
+        min_pct_id: u8,
+        min_cov: u8,
+    ) -> anyhow::Result<Vec<AlignedA3mRow>> {
+        let view = self.index_view();
+        let meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
+        let profile = self.unpack_centroid_profile(cluster_id)?;
+        let extent = meta
+            .delta_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+        let block_bytes = self.storage.fetch_extent(extent)?;
+
+        let first_id = meta.first_seq_id;
+        let count = meta.member_count;
+        let tables = &view.header().global_rans_cdfs;
+        let luts = &*self.decode_luts;
+        let seq_dir = view.seqs();
+
+        (0..count)
+            .into_par_iter()
+            .with_min_len(64)
+            .filter_map(|m_idx| {
+                let raw_id = first_id + m_idx;
+                let entry = &seq_dir[raw_id as usize];
+                if m_idx > 0
+                    && (entry.pct_id_to_centroid < min_pct_id || entry.cov_to_centroid < min_cov)
+                {
+                    return None;
+                }
+                Some(raw_id)
+            })
+            .map(|raw_id| {
+                let seq_id =
+                    SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+                let (entry, role) = view
+                    .resolve_cluster_member(meta, seq_id)
+                    .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
+                let Some(rec) = role.slice_from_block(&block_bytes) else {
+                    let a3m_ascii: Vec<u8> = profile
+                        .residues
+                        .iter()
+                        .map(|r| r.to_ascii_upper())
+                        .collect();
+                    return Ok(AlignedA3mRow { seq_id, a3m_ascii });
+                };
+                let ctx = DeltaDecodeContext {
+                    tables,
+                    luts,
+                    centroid: &profile.residues,
+                    col_entropy_bins: &profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                let mut a3m_ascii = Vec::with_capacity(profile.residues.len() + 8);
+                decode_record_to_a3m_with_lut_into(&ctx, rec, &mut a3m_ascii)?;
+                Ok(AlignedA3mRow { seq_id, a3m_ascii })
+            })
+            .collect()
+    }
+
+    /// Single-member transitive MSA projection:
+    /// Resolves `seq_id` inside `meta`, decodes `Delta(C_k -> S_i)` from `block_bytes` (or reuses
+    /// `q_to_c` when `seq_id` is the centroid), composes `Delta(Q -> C_k) o Delta(C_k -> S_i)`,
+    /// and transcodes the resulting `Delta(Q -> S_i)` into `.a3m` ASCII bytes.
+    pub fn project_member_to_query_a3m(
+        &self,
+        meta: &RawClusterMeta,
+        seq_id: SeqId,
+        profile: &CentroidProfile,
+        query: &[Residue],
+        q_to_c: &SequenceDelta,
+        block_bytes: &[u8],
+    ) -> anyhow::Result<Vec<u8>> {
+        let view = self.index_view();
+        let (entry, role) = view
+            .resolve_cluster_member(meta, seq_id)
+            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
+        let Some(rec) = role.slice_from_block(block_bytes) else {
+            return transcode_to_a3m(query, q_to_c);
+        };
+        let ctx = DeltaDecodeContext::new(
+            &view.header().global_rans_cdfs,
+            &self.decode_luts,
+            &profile.residues,
+            &profile.entropy_bins,
+            entry.pct_id_to_centroid,
+        );
+        let c_to_m = decode_delta_record_with_lut(&ctx, rec)?;
+        let q_to_m = compose_delta(query, &profile.residues, q_to_c, &c_to_m)?;
+        transcode_to_a3m(query, &q_to_m)
+    }
+
+    /// Transitive MSA Projection:
+    /// Aligns `query` (`Q`) once against `cluster_id`'s Centroid (`C_k`) to obtain `Delta(Q -> C_k)`,
+    /// fetches the cluster delta block in 1 I/O operation, and composes `Delta(Q -> C_k) o Delta(C_k -> S_i)`
+    /// across all members in parallel in `O(L_Q + L_C + |Delta|)` time without running DP on members!
+    pub fn project_transitive_cluster_a3m(
+        &self,
+        query: &[Residue],
+        cluster_id: ClusterId,
+    ) -> anyhow::Result<Vec<AlignedA3mRow>> {
+        let view = self.index_view();
+        let meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
+        let profile = self.unpack_centroid_profile(cluster_id)?;
+
+        let aln = align_query_to_centroid(query, &profile.residues);
+        let q_to_c = &aln.query_to_centroid;
+
+        let extent = meta
+            .delta_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+        let block_bytes = self.storage.fetch_extent(extent)?;
+
+        let first_id = meta.first_seq_id;
+        let count = meta.member_count;
+
+        (0..count)
+            .into_par_iter()
+            .with_min_len(64)
+            .map(|m_idx| {
+                let raw_id = first_id + m_idx;
+                let seq_id =
+                    SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+                let a3m_ascii = self.project_member_to_query_a3m(
+                    meta,
+                    seq_id,
+                    &profile,
+                    query,
+                    q_to_c,
+                    &block_bytes,
+                )?;
+                Ok(AlignedA3mRow { seq_id, a3m_ascii })
+            })
+            .collect()
+    }
+}

@@ -1,0 +1,20 @@
+//! `pvault_core` (`pvault-core`): Zero-Copy Domain Types, BLOSUM62 Rank Bijection,
+//! Bit-Packed Centroids, and Isomorphic `.a3m` Delta Algebra.
+
+pub mod blosum;
+pub mod delta;
+pub mod packed;
+pub mod search;
+pub mod sha256;
+pub mod simd;
+pub mod types;
+
+pub use search::{
+    AlignerScratch, CentroidAlignment, CompositionBiasMode, DpPathStats, EValueThreshold,
+    KarlinAltschulStats, MotifSpan, MurphyGroup, PrefilterOutcome, PrefilterScore, PrositePattern,
+    QueryKmerScorer, SYNCMER_BYPASS_QUERY_LEN, ScoringMode, SyncmerBucketId,
+    align_query_to_centroid, align_query_to_centroid_with_options,
+    align_query_to_centroid_with_threshold, compute_karlin_altschul_stats,
+    compute_local_composition_bias, extract_open_syncmers_packed_5bit,
+    extract_open_syncmers_residues, homolog_centroid_len_bounds,
+};

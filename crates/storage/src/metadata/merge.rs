@@ -1,0 +1,520 @@
+//! Generic External $k$-Way Min-Heap Merger & 16-Bit Radix + 64-Bit Multi-Key Quicksort (`pvault_storage::metadata::merge`).
+
+use crate::spool::BufTempFile;
+use rayon::prelude::*;
+use std::collections::BinaryHeap;
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
+use std::marker::PhantomData;
+use std::path::Path;
+
+const MULTIKEY_INSERTION_THRESHOLD: usize = 24;
+const PAR_MULTIKEY_THRESHOLD: usize = 4_096;
+
+/// Trait implemented by external sort run items (`AccRunRecord`, `TaxSeqPair`, `FamilySeqInterval`)
+/// so a single generic `ExternalKWayMerger<T>` consolidates all min-heap streaming merge and
+/// intermediate compaction loops.
+pub trait ExternalRunItem: Sized {
+    /// Reads the next item from `reader`, returning `Ok(None)` on `UnexpectedEof`.
+    fn read_from<R: Read>(reader: &mut R) -> std::io::Result<Option<Self>>;
+    /// Writes `self` into `writer`.
+    fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()>;
+    /// Total ordering key used for ascending min-heap merge.
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering;
+}
+
+struct HeapNode<T> {
+    item: T,
+    run_idx: usize,
+}
+
+impl<T: ExternalRunItem> PartialEq for HeapNode<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl<T: ExternalRunItem> Eq for HeapNode<T> {}
+
+impl<T: ExternalRunItem> Ord for HeapNode<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse order for min-heap behavior on `BinaryHeap`
+        other
+            .item
+            .cmp_key(&self.item)
+            .then_with(|| other.run_idx.cmp(&self.run_idx))
+    }
+}
+
+impl<T: ExternalRunItem> PartialOrd for HeapNode<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Canonical $k$-way min-heap external merge engine.
+pub struct ExternalKWayMerger<T>(PhantomData<T>);
+
+impl<T: ExternalRunItem> ExternalKWayMerger<T> {
+    /// Streams all sorted `run_files` in ascending `cmp_key` order, invoking `visit(item)` for each record.
+    pub fn merge_runs<F>(run_files: Vec<File>, buf_cap: usize, mut visit: F) -> anyhow::Result<()>
+    where
+        F: FnMut(T) -> anyhow::Result<()>,
+    {
+        let mut readers: Vec<BufReader<File>> = Vec::with_capacity(run_files.len());
+        let mut heap: BinaryHeap<HeapNode<T>> = BinaryHeap::with_capacity(run_files.len());
+
+        for (run_idx, file) in run_files.into_iter().enumerate() {
+            let mut reader = BufReader::with_capacity(buf_cap, file);
+            if let Some(item) = T::read_from(&mut reader)? {
+                heap.push(HeapNode { item, run_idx });
+            }
+            readers.push(reader);
+        }
+
+        while let Some(node) = heap.pop() {
+            let r_idx = node.run_idx;
+            visit(node.item)?;
+            if let Some(next_item) = T::read_from(&mut readers[r_idx])? {
+                heap.push(HeapNode {
+                    item: next_item,
+                    run_idx: r_idx,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Compacts `runs` in-place into a single merged run file in `dir`, optionally coalescing
+    /// adjacent items via `coalesce(&mut pending, next)` (returning `true` when `next` was absorbed
+    /// into `pending`).
+    pub fn compact_runs_in_place<C>(
+        runs: &mut Vec<File>,
+        dir: &Path,
+        mut coalesce: C,
+    ) -> anyhow::Result<()>
+    where
+        C: FnMut(&mut T, &T) -> bool,
+    {
+        if runs.len() <= 1 {
+            return Ok(());
+        }
+        let mut merged_file = BufTempFile::create(dir)?;
+        let run_files = std::mem::take(runs);
+        let mut pending: Option<T> = None;
+
+        Self::merge_runs(run_files, 64 * 1024, |item| {
+            if let Some(cur) = &mut pending {
+                if !coalesce(cur, &item) {
+                    cur.write_to(&mut merged_file.writer)?;
+                    *cur = item;
+                }
+            } else {
+                pending = Some(item);
+            }
+            Ok(())
+        })?;
+
+        if let Some(last) = pending {
+            last.write_to(&mut merged_file.writer)?;
+        }
+        runs.push(merged_file.into_file()?);
+        Ok(())
+    }
+}
+
+/// External sort run record for `(accession_bytes, seq_id)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccRunRecord {
+    pub acc: Vec<u8>,
+    pub seq_id: u32,
+}
+
+impl ExternalRunItem for AccRunRecord {
+    fn read_from<R: Read>(reader: &mut R) -> std::io::Result<Option<Self>> {
+        let mut header = [0u8; 6];
+        match reader.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let acc_len = u16::from_le_bytes([header[0], header[1]]) as usize;
+        let seq_id = u32::from_le_bytes([header[2], header[3], header[4], header[5]]);
+        let mut acc = vec![0u8; acc_len];
+        reader.read_exact(&mut acc)?;
+        Ok(Some(Self { acc, seq_id }))
+    }
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        let len_u16 = u16::try_from(self.acc.len()).map_err(std::io::Error::other)?;
+        let mut header = [0u8; 6];
+        header[0..2].copy_from_slice(&len_u16.to_le_bytes());
+        header[2..6].copy_from_slice(&self.seq_id.to_le_bytes());
+        writer.write_all(&header)?;
+        writer.write_all(&self.acc)
+    }
+
+    #[inline]
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.acc
+            .cmp(&other.acc)
+            .then_with(|| self.seq_id.cmp(&other.seq_id))
+    }
+}
+
+/// 8-byte `#[repr(C)]` `bytemuck::Pod` `(tax_id, seq_id)` pair for external sort runs.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TaxSeqPair {
+    pub tax_id: u32,
+    pub seq_id: u32,
+}
+
+impl ExternalRunItem for TaxSeqPair {
+    fn read_from<R: Read>(reader: &mut R) -> std::io::Result<Option<Self>> {
+        let mut pair = Self {
+            tax_id: 0,
+            seq_id: 0,
+        };
+        match reader.read_exact(bytemuck::bytes_of_mut(&mut pair)) {
+            Ok(()) => Ok(Some(pair)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(bytemuck::bytes_of(self))
+    }
+
+    #[inline]
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp(other)
+    }
+}
+
+/// 12-byte `#[repr(C)]` `bytemuck::Pod` half-open `SeqId` interval `[start..end)` tagged with `family_id`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FamilySeqInterval {
+    pub family_id: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl ExternalRunItem for FamilySeqInterval {
+    fn read_from<R: Read>(reader: &mut R) -> std::io::Result<Option<Self>> {
+        let mut item = Self {
+            family_id: 0,
+            start: 0,
+            end: 0,
+        };
+        match reader.read_exact(bytemuck::bytes_of_mut(&mut item)) {
+            Ok(()) => Ok(Some(item)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(bytemuck::bytes_of(self))
+    }
+
+    #[inline]
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp(other)
+    }
+}
+
+/// 16-bit 2-byte big-endian radix prefix bucket key (`(b0 << 8) | b1`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RadixBucket16(pub u16);
+
+impl RadixBucket16 {
+    #[inline]
+    #[must_use]
+    pub const fn from_slice(bytes: &[u8]) -> Self {
+        let b0 = if bytes.is_empty() { 0 } else { bytes[0] as u16 };
+        let b1 = if bytes.len() > 1 { bytes[1] as u16 } else { 0 };
+        Self((b0 << 8) | b1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[inline]
+fn load_be_u64_at(bytes: &[u8], depth: usize) -> u64 {
+    if depth >= bytes.len() {
+        return 0;
+    }
+    let rem = &bytes[depth..];
+    if rem.len() >= 8 {
+        u64::from_be_bytes([
+            rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7],
+        ])
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..rem.len()].copy_from_slice(rem);
+        u64::from_be_bytes(buf)
+    }
+}
+
+#[inline]
+pub(crate) fn acc_slice_at<'a>(arena: &'a [u8], offsets: &[u32], idx: u32) -> &'a [u8] {
+    let i = idx as usize;
+    &arena[offsets[i] as usize..offsets[i + 1] as usize]
+}
+
+fn insertion_sort_accession_bucket(
+    bucket: &mut [u32],
+    arena: &[u8],
+    offsets: &[u32],
+    depth: usize,
+) {
+    for i in 1..bucket.len() {
+        let cur = bucket[i];
+        let cur_b = acc_slice_at(arena, offsets, cur);
+        let cur_tail = if depth < cur_b.len() {
+            &cur_b[depth..]
+        } else {
+            &[]
+        };
+        let mut j = i;
+        while j > 0 {
+            let prev = bucket[j - 1];
+            let prev_b = acc_slice_at(arena, offsets, prev);
+            let prev_tail = if depth < prev_b.len() {
+                &prev_b[depth..]
+            } else {
+                &[]
+            };
+            let cmp = prev_tail
+                .cmp(cur_tail)
+                .then_with(|| prev_b.len().cmp(&cur_b.len()))
+                .then_with(|| prev.cmp(&cur));
+            if cmp != std::cmp::Ordering::Greater {
+                break;
+            }
+            bucket[j] = prev;
+            j -= 1;
+        }
+        bucket[j] = cur;
+    }
+}
+
+#[inline]
+fn sort_terminal_equal_prefix_slice(eq_part: &mut [u32], arena: &[u8], offsets: &[u32]) {
+    if eq_part.len() >= PAR_MULTIKEY_THRESHOLD {
+        eq_part.par_sort_unstable_by(|&a, &b| {
+            let sa = acc_slice_at(arena, offsets, a);
+            let sb = acc_slice_at(arena, offsets, b);
+            sa.cmp(sb).then_with(|| a.cmp(&b))
+        });
+    } else {
+        eq_part.sort_unstable_by(|&a, &b| {
+            let sa = acc_slice_at(arena, offsets, a);
+            let sb = acc_slice_at(arena, offsets, b);
+            sa.cmp(sb).then_with(|| a.cmp(&b))
+        });
+    }
+}
+
+fn sort_accession_bucket_multikey(
+    mut bucket: &mut [u32],
+    arena: &[u8],
+    offsets: &[u32],
+    mut depth: usize,
+) {
+    while bucket.len() > MULTIKEY_INSERTION_THRESHOLD {
+        let n = bucket.len();
+        let mid = n >> 1;
+        let k0 = load_be_u64_at(acc_slice_at(arena, offsets, bucket[0]), depth);
+        let km = load_be_u64_at(acc_slice_at(arena, offsets, bucket[mid]), depth);
+        let kn = load_be_u64_at(acc_slice_at(arena, offsets, bucket[n - 1]), depth);
+        let pivot_idx = if (k0 <= km && km <= kn) || (kn <= km && km <= k0) {
+            mid
+        } else if (km <= k0 && k0 <= kn) || (kn <= k0 && k0 <= km) {
+            0
+        } else {
+            n - 1
+        };
+        bucket.swap(0, pivot_idx);
+        let pivot_word = load_be_u64_at(acc_slice_at(arena, offsets, bucket[0]), depth);
+
+        let mut lt = 0usize;
+        let mut i = 1usize;
+        let mut gt = n;
+        while i < gt {
+            let w = load_be_u64_at(acc_slice_at(arena, offsets, bucket[i]), depth);
+            match w.cmp(&pivot_word) {
+                std::cmp::Ordering::Less => {
+                    bucket.swap(lt, i);
+                    lt += 1;
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    gt -= 1;
+                    bucket.swap(i, gt);
+                }
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                }
+            }
+        }
+
+        let (left, rest) = bucket.split_at_mut(lt);
+        let (eq_part, right) = rest.split_at_mut(gt - lt);
+
+        if n >= PAR_MULTIKEY_THRESHOLD && (!left.is_empty() || !right.is_empty()) {
+            rayon::join(
+                || {
+                    if left.len() > 1 {
+                        sort_accession_bucket_multikey(left, arena, offsets, depth);
+                    }
+                },
+                || {
+                    rayon::join(
+                        || {
+                            if eq_part.len() > 1 {
+                                if pivot_word.trailing_zeros() >= 8 {
+                                    sort_terminal_equal_prefix_slice(eq_part, arena, offsets);
+                                } else {
+                                    sort_accession_bucket_multikey(
+                                        eq_part,
+                                        arena,
+                                        offsets,
+                                        depth + 8,
+                                    );
+                                }
+                            }
+                        },
+                        || {
+                            if right.len() > 1 {
+                                sort_accession_bucket_multikey(right, arena, offsets, depth);
+                            }
+                        },
+                    );
+                },
+            );
+            return;
+        }
+
+        if left.len() > 1 {
+            sort_accession_bucket_multikey(left, arena, offsets, depth);
+        }
+        if right.len() > 1 {
+            sort_accession_bucket_multikey(right, arena, offsets, depth);
+        }
+
+        if eq_part.len() <= 1 {
+            return;
+        }
+        if pivot_word.trailing_zeros() >= 8 {
+            sort_terminal_equal_prefix_slice(eq_part, arena, offsets);
+            return;
+        }
+        bucket = eq_part;
+        depth += 8;
+    }
+
+    if bucket.len() > 1 {
+        insertion_sort_accession_bucket(bucket, arena, offsets, depth);
+    }
+}
+
+/// Partitions `num_seqs` accession strings into 65,536 2-byte radix buckets in a single $O(N)$ pass,
+/// then sorts all non-empty buckets in parallel via 64-bit word multi-key ternary quicksort.
+#[must_use]
+pub fn sort_accessions_radix_multikey(arena: &[u8], offsets: &[u32], num_seqs: u32) -> Vec<u32> {
+    let n = num_seqs as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![0];
+    }
+
+    let mut counts = vec![0u32; 65_536];
+    for idx in 0..num_seqs {
+        let b = RadixBucket16::from_slice(acc_slice_at(arena, offsets, idx));
+        counts[b.as_usize()] += 1;
+    }
+
+    let mut bucket_starts = vec![0u32; 65_537];
+    let mut sum = 0u32;
+    for i in 0..65_536 {
+        bucket_starts[i] = sum;
+        sum += counts[i];
+    }
+    bucket_starts[65_536] = sum;
+
+    let mut write_cursors = bucket_starts[..65_536].to_vec();
+    let mut order = vec![0u32; n];
+    for idx in 0..num_seqs {
+        let b = RadixBucket16::from_slice(acc_slice_at(arena, offsets, idx)).as_usize();
+        let pos = write_cursors[b] as usize;
+        order[pos] = idx;
+        write_cursors[b] += 1;
+    }
+    drop(write_cursors);
+    drop(counts);
+
+    let mut non_empty_slices: Vec<(u16, &mut [u32])> = Vec::with_capacity(4096);
+    let mut rem_slice: &mut [u32] = &mut order[..];
+    let mut consumed = 0usize;
+    for b_idx in 0..65_536 {
+        let start = bucket_starts[b_idx] as usize;
+        let end = bucket_starts[b_idx + 1] as usize;
+        let len = end - start;
+        if len == 0 {
+            continue;
+        }
+        let skip = start - consumed;
+        if skip > 0 {
+            let (_, after_skip) = rem_slice.split_at_mut(skip);
+            rem_slice = after_skip;
+        }
+        let (b_slice, after_b) = rem_slice.split_at_mut(len);
+        rem_slice = after_b;
+        consumed = end;
+        if len > 1 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "radix bucket index b_idx is in 0..65536 (16-bit prefix)"
+            )]
+            let b_u16 = b_idx as u16;
+            non_empty_slices.push((b_u16, b_slice));
+        }
+    }
+
+    non_empty_slices
+        .into_par_iter()
+        .for_each(|(b_u16, b_slice)| {
+            if b_u16.trailing_zeros() >= 8 {
+                if b_slice.len() >= PAR_MULTIKEY_THRESHOLD {
+                    b_slice.par_sort_unstable_by(|&a, &b| {
+                        let sa = acc_slice_at(arena, offsets, a);
+                        let sb = acc_slice_at(arena, offsets, b);
+                        sa.cmp(sb).then_with(|| a.cmp(&b))
+                    });
+                } else {
+                    b_slice.sort_unstable_by(|&a, &b| {
+                        let sa = acc_slice_at(arena, offsets, a);
+                        let sb = acc_slice_at(arena, offsets, b);
+                        sa.cmp(sb).then_with(|| a.cmp(&b))
+                    });
+                }
+            } else {
+                sort_accession_bucket_multikey(b_slice, arena, offsets, 2);
+            }
+        });
+
+    order
+}

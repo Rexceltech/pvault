@@ -1,0 +1,159 @@
+//! Karlin-Altschul Statistical Significance & Compositional Bias (`pvault_core::search::stats`).
+
+use crate::blosum::BLOSUM62_BG_PROBS;
+use crate::types::Residue;
+
+/// Compositional bias correction mode (`1 byte`, non-zero niche: `size_of::<Option<CompositionBiasMode>>() == 1`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositionBiasMode {
+    /// Raw BLOSUM62 substitution scores with zero positional adjustment.
+    Disabled = 1,
+    /// MMseqs2-style local sliding-window (`W = 20`) log-odds background correction.
+    #[default]
+    LocalSlidingWindow20 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CompositionBiasMode>>() == 1);
+
+/// Alignment substitution & gap weighting mode (`1 byte`, non-zero niche: `size_of::<Option<ScoringMode>>() == 1`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoringMode {
+    /// Uniform position-independent BLOSUM62 (`-11/-1` affine gaps).
+    #[default]
+    StandardBlosum62 = 1,
+    /// Entropy-weighted structural core alignment using 2-bit packed `EntropyBin` profiles.
+    EntropyWeightedCore = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ScoringMode>>() == 1);
+
+/// Validated finite non-negative E-value cutoff (`8 bytes`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EValueThreshold(f64);
+
+impl Default for EValueThreshold {
+    #[inline]
+    fn default() -> Self {
+        Self(10.0)
+    }
+}
+
+impl EValueThreshold {
+    /// Constructs a validated `EValueThreshold` if `val.is_finite() && val >= 0.0`.
+    #[inline]
+    #[must_use]
+    pub fn new(val: f64) -> Option<Self> {
+        (val.is_finite() && val >= 0.0).then_some(Self(val))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// Cohesive Karlin-Altschul statistical summary (`16 bytes`) for an alignment.
+#[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KarlinAltschulStats {
+    pub raw_score: i32,
+    pub bit_score: f32,
+    pub e_value: f64,
+}
+
+/// Computes Karlin-Altschul `bit_score` and length-corrected `e_value` using gapped BLOSUM62 (`-11/-1`)
+/// parameters ($\lambda = 0.267, K = 0.041, H = 0.140$).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bit_score is a non-negative log2 score bounded well within f32 finite range"
+)]
+pub fn compute_karlin_altschul_stats(
+    raw_score: i32,
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+) -> KarlinAltschulStats {
+    const LAMBDA: f64 = 0.267;
+    const K: f64 = 0.041;
+    const H: f64 = 0.140;
+
+    let m = f64::from(query_len.max(1));
+    let n = f64::from(target_len.max(1));
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "db_total_residues is used as a continuous statistical search space size in Karlin-Altschul E-value calculation"
+    )]
+    let n_db = (db_total_residues as f64).max(n);
+
+    let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
+    let edge_l = ((K * m * n_db).max(1.0).ln() / H).clamp(0.0, max_edge);
+    let m_eff = (m - edge_l).max(1.0);
+    let n_db_eff = (n_db - edge_l * (n_db / n)).max(1.0);
+
+    let clamped_raw = f64::from(raw_score.max(0));
+    let bit_score_f64 = ((LAMBDA * clamped_raw - K.ln()) / core::f64::consts::LN_2).max(0.0);
+    let bit_score = bit_score_f64 as f32;
+    let e_value = (m_eff * n_db_eff * (-bit_score_f64).exp2()).clamp(0.0, 1.0e300);
+
+    KarlinAltschulStats {
+        raw_score,
+        bit_score,
+        e_value,
+    }
+}
+
+/// Computes MMseqs2-style local sliding-window (`W = 20`) positional log-odds bias corrections
+/// `[-4, 0]` into `out_delta` with zero heap allocations when capacity suffices.
+pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) {
+    const RADIUS: usize = 20;
+    out_delta.clear();
+    out_delta.resize(seq.len(), 0i8);
+    if seq.is_empty() {
+        return;
+    }
+
+    let mut counts = [0u16; Residue::COUNT];
+    let mut win_start = 0usize;
+    let mut win_end = 0usize; // exclusive
+
+    for (i, slot) in out_delta.iter_mut().enumerate() {
+        let target_start = i.saturating_sub(RADIUS);
+        let target_end = (i + RADIUS + 1).min(seq.len());
+        while win_end < target_end {
+            counts[seq[win_end].as_usize()] += 1;
+            win_end += 1;
+        }
+        while win_start < target_start {
+            counts[seq[win_start].as_usize()] -= 1;
+            win_start += 1;
+        }
+
+        let aa = seq[i].as_usize();
+        let local_count = counts[aa];
+        // Only suppress locally enriched low-complexity / homopolymer tracts (at least 6 occurrences in the <=41-aa window)
+        if local_count >= 6 {
+            let win_len = f32::from(u16::try_from(win_end - win_start).unwrap_or(1));
+            let f_local = (f32::from(local_count) + 1.0) / (win_len + 20.0);
+            let p_bg = BLOSUM62_BG_PROBS[aa].max(0.005);
+            if f_local > p_bg * 2.2 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Clamped to [-4.0, 0.0] before casting to i8"
+                )]
+                let delta = (-2.0 * (f_local / p_bg).log2()).round().clamp(-4.0, 0.0) as i8;
+                *slot = delta;
+            }
+        }
+    }
+}

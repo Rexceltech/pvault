@@ -1,0 +1,293 @@
+//! Section 4: Zero-Copy Flat Metadata, Front-Coded Accession Index & `RoaringBitmap` Engine (`pvault_storage::metadata`).
+//!
+//! Decomposed into focused domain submodules:
+//! - [`accession`]: Lossless `<STEM>[_<SPECIES>][/<START>-<END>]` decomposition and 128-entry front-coding.
+//! - [`io`]: Unified 64-bit (`V2Csr64`) binary `std::io::Write` and byte-slice reader primitives.
+//! - [`merge`]: Generic `ExternalKWayMerger<T>` and 16-bit radix + 64-bit word multi-key quicksort.
+//! - [`page_builder`]: Co-located `"{accession}\t{normalized_description}\n"` 128-sequence page spooler with parallel compression.
+//! - [`facet_builder`]: External-merge `TaxId` and `FamilyId` bitmap & `TaxId -> OrganismName` CSR builders.
+//! - [`builder`]: Bounded-memory ($O(1)$ per-sequence and per-cluster RAM) `StreamingMetadataBuilder`.
+//! - [`index`]: Read-only `MetadataIndex` query engine with $O(\log(N/128))$ bucket search, $O(1)$ page-co-located header lookup, and zero-allocation CSR string views.
+
+pub mod accession;
+pub mod builder;
+pub mod csr;
+pub mod facet_builder;
+pub mod index;
+pub mod io;
+pub mod merge;
+pub mod page_builder;
+pub mod page_slot_codec;
+
+pub use crate::spool::CrcFileWriter;
+pub use builder::{ExternalRunBudget, StreamingMetadataBuilder};
+pub use csr::{CsrStringSpool, ZeroCopyStringTable};
+pub use index::{
+    DecodedAccessionStemEntry, MetadataIndex, SortedStemJoinCursor, SpeciesNamespacePresence,
+    UniRef100PrefixPresence,
+};
+pub use merge::{
+    ExternalKWayMerger, ExternalRunItem, RadixBucket16, sort_accessions_radix_multikey,
+};
+pub use page_builder::PreDecomposedMemberMeta;
+use pvault_core::types::TaxId;
+
+use std::fs::File;
+
+/// Number of sorted accessions packed into each front-coded bucket.
+pub const ACC_BUCKET_SIZE: usize = 128;
+
+/// High-bit tag flag on the Section 4 `HeaderPageCodec` header byte indicating `V2Csr64`
+/// (64-bit internal arena offsets + zero-copy CSR string tables).
+pub const SECTION4_V2_CSR64_FLAG: u8 = 0x80;
+
+/// Closed domain discriminator for cluster-to-family mapping and Section 4 storage elision.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FamilyMappingMode {
+    /// Every cluster $k$ maps 1:1 to `FamilyId(k + 1)` and its family name is identical to the
+    /// cluster's centroid accession (`uniref30_2302`, `colabfold_envdb`). Both `family_dir`
+    /// bitmaps and `family_names` CSR are elided (`0 B`).
+    IdentityClusterCentroid = 0,
+    /// Every cluster $k$ maps 1:1 to `FamilyId(k + 1)` with an explicit family name in
+    /// `family_names` CSR (`Pfam` Stockholm). `family_dir` bitmaps are elided (`0 B`), while
+    /// `family_names` CSR + $O(\log N)$ `family_name_order` are retained.
+    ExplicitFamilyNames = 1,
+    /// General many-to-many or partial family mapping: full `family_dir` bitmaps + `family_names` CSR
+    /// + $O(\log N)$ `family_name_order` are serialized.
+    #[default]
+    GeneralDisjointBitmaps = 2,
+}
+
+impl FamilyMappingMode {
+    #[must_use]
+    #[inline]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::IdentityClusterCentroid),
+            1 => Some(Self::ExplicitFamilyNames),
+            2 => Some(Self::GeneralDisjointBitmaps),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Output of `StreamingMetadataBuilder::finish_spooled`, representing Section 4 either in RAM
+/// or as a pre-checksummed anonymous (`O_TMPFILE`) temporary spool file on disk.
+pub enum MetadataSectionOutput {
+    Bytes(Vec<u8>),
+    Spooled {
+        file: File,
+        byte_len: u64,
+        crc32c: u32,
+    },
+}
+
+impl MetadataSectionOutput {
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Bytes(b) => b.len(),
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Section 4 spooled byte length fits in 64-bit usize"
+            )]
+            Self::Spooled { byte_len, .. } => *byte_len as usize,
+        }
+    }
+}
+
+/// Compression codec for Section 4's 128-sequence header pages and front-coded accession bucket tails.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HeaderPageCodec {
+    /// Uncompressed UTF-8 pages (zero CPU overhead, fastest ingest & lookup).
+    None = 0,
+    /// Pure-Rust `lz4_flex` LZ77 block compression (~5 GB/s decode, sub-microsecond page lookup).
+    #[default]
+    Lz4 = 1,
+    /// `zstd` level-3 compression (highest compression ratio on verbose prose descriptions).
+    Zstd = 2,
+}
+
+impl HeaderPageCodec {
+    #[must_use]
+    #[inline]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::None),
+            1 => Some(Self::Lz4),
+            2 => Some(Self::Zstd),
+            _ => None,
+        }
+    }
+
+    /// Decodes `HeaderPageCodec` from the 1-byte Section 4 versioned header tag (`SECTION4_V2_CSR64_FLAG`).
+    #[must_use]
+    #[inline]
+    pub const fn decode_versioned_tag(tag: u8) -> Option<Self> {
+        if (tag & SECTION4_V2_CSR64_FLAG) == 0 {
+            return None;
+        }
+        Self::from_u8(tag & !SECTION4_V2_CSR64_FLAG)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_v2_tag_u8(self) -> u8 {
+        (self as u8) | SECTION4_V2_CSR64_FLAG
+    }
+
+    /// Compresses `raw` using `self`.
+    pub fn compress(self, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::None => Ok(raw.to_vec()),
+            Self::Lz4 => Ok(lz4_flex::block::compress_prepend_size(raw)),
+            Self::Zstd => Ok(zstd::bulk::compress(raw, 3)?),
+        }
+    }
+
+    /// Decompresses `payload` using `self`, borrowing directly when `Self::None`.
+    pub fn decompress(
+        self,
+        payload: &[u8],
+        zstd_capacity: usize,
+    ) -> anyhow::Result<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Self::None => Ok(std::borrow::Cow::Borrowed(payload)),
+            Self::Lz4 => Ok(std::borrow::Cow::Owned(
+                lz4_flex::block::decompress_size_prepended(payload)?,
+            )),
+            Self::Zstd => Ok(std::borrow::Cow::Owned(zstd::bulk::decompress(
+                payload,
+                zstd_capacity,
+            )?)),
+        }
+    }
+}
+
+/// `V2Csr64` 16-byte `#[repr(C)]` sorted inverted-bitmap directory entry with 64-bit `offset`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BitmapIndexEntryV2 {
+    pub offset: u64,
+    pub key_id: u32,
+    pub byte_len: u32,
+}
+
+/// Base offset (`100_000_000`) added to base-36 encoded 1..=5 char `UniProt` species mnemonics
+/// when synthesizing deterministic fallback `TaxId`s.
+pub const SYNTHETIC_MNEMONIC_TAX_ID_BASE: u32 = 100_000_000;
+
+/// Single canonical table of 17 model-organism (`UniProt` mnemonic, NCBI `TaxId`, scientific name)
+/// entries, shared by both Stockholm ingestion and display resolution.
+pub const CANONICAL_UNIPROT_ORGANISMS: [(&str, u32, &str); 17] = [
+    ("HUMAN", 9606, "Homo sapiens"),
+    ("MOUSE", 10090, "Mus musculus"),
+    ("RAT", 10116, "Rattus norvegicus"),
+    ("YEAST", 559_292, "Saccharomyces cerevisiae"),
+    ("ECOLI", 83333, "Escherichia coli"),
+    ("BACSU", 224_308, "Bacillus subtilis"),
+    ("DROME", 7227, "Drosophila melanogaster"),
+    ("CAEEL", 6239, "Caenorhabditis elegans"),
+    ("ARATH", 3702, "Arabidopsis thaliana"),
+    ("DANRE", 7955, "Danio rerio"),
+    ("SCHPO", 284_812, "Schizosaccharomyces pombe"),
+    ("MYCTU", 83332, "Mycobacterium tuberculosis"),
+    ("PSEAE", 208_964, "Pseudomonas aeruginosa"),
+    ("BOVIN", 9913, "Bos taurus"),
+    ("CHICK", 9031, "Gallus gallus"),
+    ("XENLA", 8355, "Xenopus laevis"),
+    ("PIG", 9823, "Sus scrofa"),
+];
+
+/// Resolves a `UniProt` entry name's species mnemonic (`<ACC>_<SPECIES>/<START>-<END>`) into an
+/// NCBI `TaxId` for model organisms or a deterministic base-36 mnemonic ID (`100_000_000 + code`).
+#[must_use]
+pub fn extract_uniprot_mnemonic_tax_id(seq_name: &str) -> Option<TaxId> {
+    let base = seq_name.split('/').next().unwrap_or(seq_name);
+    let (_, mnemonic) = base.rsplit_once('_')?;
+    if mnemonic.is_empty()
+        || mnemonic.len() > 5
+        || !mnemonic.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    for &(canon_mnemonic, tax_id_raw, _) in &CANONICAL_UNIPROT_ORGANISMS {
+        if mnemonic.eq_ignore_ascii_case(canon_mnemonic) {
+            return TaxId::new(tax_id_raw);
+        }
+    }
+    let mut acc = 0u32;
+    for b in mnemonic.bytes() {
+        let d = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'A'..=b'Z' => u32::from(b - b'A' + 10),
+            b'a'..=b'z' => u32::from(b - b'a' + 10),
+            _ => 0,
+        };
+        acc = acc.saturating_mul(36).saturating_add(d);
+    }
+    TaxId::new(SYNTHETIC_MNEMONIC_TAX_ID_BASE.saturating_add(acc))
+}
+
+/// Resolves a canonical scientific organism name for `tax_id` from [`CANONICAL_UNIPROT_ORGANISMS`]
+/// (including species-level synonyms `4932` for `Saccharomyces cerevisiae` and `562` for `Escherichia coli`).
+#[must_use]
+pub const fn canonical_organism_name_for_tax_id(tax_id: TaxId) -> Option<&'static str> {
+    let raw = tax_id.get();
+    if raw == 4932 {
+        return Some("Saccharomyces cerevisiae");
+    }
+    if raw == 562 {
+        return Some("Escherichia coli");
+    }
+    let mut i = 0;
+    while i < CANONICAL_UNIPROT_ORGANISMS.len() {
+        if CANONICAL_UNIPROT_ORGANISMS[i].1 == raw {
+            return Some(CANONICAL_UNIPROT_ORGANISMS[i].2);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Decodes a synthetic base-36 `UniProt` mnemonic `TaxId` (`>= 100_000_000`) back into its 1..=5 character
+/// uppercase ASCII mnemonic.
+#[must_use]
+pub fn decode_synthetic_mnemonic_tax_id(tax_id: TaxId) -> Option<String> {
+    let raw = tax_id.get();
+    let mut code = raw.checked_sub(SYNTHETIC_MNEMONIC_TAX_ID_BASE)?;
+    if code == 0 || code >= 36u32.pow(5) {
+        return None;
+    }
+    let mut chars = [0u8; 5];
+    let mut len = 0usize;
+    while code > 0 && len < 5 {
+        let rem = (code % 36) as u8;
+        chars[len] = if rem < 10 {
+            b'0' + rem
+        } else {
+            b'A' + (rem - 10)
+        };
+        len += 1;
+        code /= 36;
+    }
+    if code != 0 {
+        return None;
+    }
+    chars[..len].reverse();
+    String::from_utf8(chars[..len].to_vec()).ok()
+}

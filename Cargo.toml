@@ -1,0 +1,124 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/codec",
+    "crates/3d",
+    "crates/storage",
+    "crates/ingest",
+    "crates/query",
+    "crates/mcp",
+    "crates/cli",
+    "crates/test-utils",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+authors = ["Graham Heffern <gheffern@gmail.com>"]
+license = "AGPL-3.0-or-later"
+description = "Zero-copy referential compression, indexing, and 3D structural homology engine for protein sequence clusters (.pvault) and conformational ensembles (.p3d)."
+keywords = ["bioinformatics", "proteomics", "structural-biology", "compression", "mcp"]
+categories = ["science", "compression", "command-line-utilities"]
+publish = false
+
+[workspace.dependencies]
+pvault-core = { path = "crates/core" }
+pvault-codec = { path = "crates/codec" }
+pvault-3d = { path = "crates/3d" }
+pvault-storage = { path = "crates/storage" }
+pvault-ingest = { path = "crates/ingest" }
+pvault-query = { path = "crates/query" }
+pvault-mcp = { path = "crates/mcp" }
+pvault-test-utils = { path = "crates/test-utils" }
+
+bytemuck = { version = "1.20", features = ["derive", "min_const_generics"] }
+memmap2 = "0.9"
+bytes = "1.8"
+object_store = "0.14"
+nonmax = "0.5"
+roaring = "0.11"
+lz4_flex = "0.14"
+zstd = "0.14"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+crc32c = "0.6"
+tempfile = "3.27"
+rustix = { version = "1.1", default-features = false, features = ["fs", "mm", "process"] }
+proptest = "1.5"
+criterion = { version = "0.8", features = ["html_reports"] }
+anyhow = "1.0"
+rayon = "1.10"
+tokio = { version = "1.40", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+tikv-jemallocator = { version = "0.7", features = ["background_threads_runtime_support", "unprefixed_malloc_on_supported_platforms"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+
+unwrap_used = "warn"
+expect_used = "warn"
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+checked_conversions = "warn"
+implicit_saturating_sub = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+manual_string_new = "warn"
+explicit_iter_loop = "warn"
+derive_partial_eq_without_eq = "warn"
+implicit_clone = "warn"
+enum_glob_use = "warn"
+undocumented_unsafe_blocks = "warn"
+
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_precision_loss = "allow"
+similar_names = "allow"
+assert_is_empty = "allow"
+
+[profile.release]
+lto = "thin"
+strip = false
+debug = "line-tables-only"
+
+[profile.release.package.pvault-core]
+codegen-units = 1
+
+[profile.release.package.pvault-codec]
+codegen-units = 1
+
+[profile.release.package.pvault-3d]
+codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.pvault-core]
+opt-level = 2
+
+[profile.dev.package.pvault-codec]
+opt-level = 2
+
+[profile.dev.package.pvault-3d]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3

@@ -1,0 +1,748 @@
+//! Streaming `.a3m`, `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`,
+//! Unaligned `FASTA + cluster.tsv`, and 4-File `ColabFold` Quartet Ingestion Engine
+//! (`pvault_ingest::a3m_ingest`).
+//!
+//! Enforces:
+//! - Every cluster places its representative/centroid sequence
+//!   at `members[0]` (`delta_from_centroid = None`, `pct_id = 100`, `cov = 100`), with all homologous
+//!   members `1..member_count` encoded as `SequenceDelta` (`Delta(C_k -> S_i)`).
+//! - Pre-aligned `.a3m`, `.a3m.tar.gz`, and `MMseqs2`
+//!   `.ffdata`/`.ffindex` inputs are converted directly into `SequenceDelta` and column entropy bins
+//!   in a single $O(L)$ linear pass per sequence with **zero dynamic programming**.
+//! - `MMseqs2` `.ffdata` containers are read via lock-free positional
+//!   `pread64(2)` with checked arithmetic from `.ffindex` `<name>\t<offset>\t<length>` records.
+//! - Streaming batch ingestion caps pending in-flight raw clusters at
+//!   `256` clusters, `16,384` sequences, or `64 MiB` before parallel `rayon` draining into `VaultWriter`.
+
+pub mod a3m;
+pub mod cigar_batch;
+pub mod colabfold_tsv;
+pub mod fasta_tsv;
+pub mod orphan_headers;
+pub mod quartet_spool;
+pub mod quartet_types;
+pub mod tar;
+
+pub(crate) use a3m::{PendingRawA3mBlock, count_fasta_headers, flush_a3m_batch};
+pub use a3m::{build_cluster_from_a3m_bytes, parse_a3m_stream};
+pub use colabfold_tsv::parse_colabfold_tsv_stream;
+pub use fasta_tsv::parse_fasta_cluster_tsv;
+pub use pvault_core::packed::packed_5bit_byte_len;
+pub use quartet_spool::{
+    ClusterBucketId, MidBucketRouter, MidBucketSlot, parse_colabfold_tsv_quartet,
+    parse_colabfold_tsv_quartet_into_writer, parse_colabfold_tsv_quartet_into_writer_with_limits,
+    parse_colabfold_tsv_quartet_with_limits,
+};
+pub use quartet_types::{
+    ColabFoldTsvQuartet, CorpusSeqSpan, MemberSeqId, PackedHeaderSpan, PackedRecordSpan,
+    QuartetCorpusLimits,
+};
+pub use tar::{parse_a3m_tar_stream, parse_mmseqs_ffindex};
+
+use flate2::read::MultiGzDecoder;
+use pvault_core::blosum::decode_sub_rank;
+use pvault_core::delta::EncodedMemberDelta;
+use pvault_core::packed::compute_column_entropy_bins;
+use pvault_core::types::{
+    DeltaOp, OwnedInputLineageTopology, PairedInputKind, Residue, SequenceDelta, TaxId,
+};
+pub use pvault_storage::spool::{
+    BufferedFileStream, STREAM_BUF_CAPACITY, lookup_or_hash_input_artifact,
+};
+use pvault_storage::stockholm::{
+    IngestCluster, IngestMember, extract_tax_id, extract_uniprot_mnemonic_tax_id,
+    parse_stockholm_stream,
+};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+pub(crate) const PARALLEL_BLOCK_BATCH: usize = 256;
+pub(crate) const PARALLEL_CIGAR_CLUSTER_BATCH: usize = 8_192;
+pub(crate) const PARALLEL_CIGAR_ROW_BATCH: usize = 131_072;
+pub(crate) const PARALLEL_SEQ_BATCH: usize = 16_384;
+pub(crate) const PARALLEL_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_DENSE_ROUTER_MID: usize = 2_500_000_000;
+pub(crate) const ORPHAN_HEADER_IN_MEM_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const TAR_BLOCK_BYTES: usize = 512;
+pub(crate) const MAX_TAR_METADATA_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TAR_ENTRY_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_IN_MEMORY_ARENA_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_DENSE_MEM_ID: u32 = 16_777_216;
+
+/// Explicit ingestion format selector (`auto` or forced format).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum IngestFormat {
+    /// Automatically detect format from companion flags, file extensions, or leading magic bytes.
+    #[default]
+    Auto,
+    /// Stockholm 1.0 (`Pfam-A.seed`, `.sto`, `.sto.gz`).
+    Stockholm,
+    /// Direct `.a3m` or `.a3m.gz` (single MSA or NUL-concatenated `\0` multi-MSA stream).
+    A3m,
+    /// Streaming `.tar`, `.tar.gz`, `.tgz`, or `.a3m.tar.gz` archive of `.a3m` / `.a3m.gz` files.
+    A3mTar,
+    /// `MMseqs2` / `HH-suite` `.ffdata` + `.ffindex` flat-file alignment database.
+    Ffindex,
+    /// Unaligned `.fasta` / `.fa` / `.fasta.gz` paired with a 2-column `--clusters-tsv` file.
+    FastaTsv,
+    /// Streaming `ColabFold` / `MMseqs2` flat TSV export (`*_db.tsv`, `.tsv`, `.tsv.gz`).
+    ColabFoldTsv,
+}
+
+/// Validated, closed sum type describing the resolved ingestion source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestSource<'a> {
+    /// Stockholm (`# STOCKHOLM 1.0`) file or `.gz` stream.
+    StockholmFile { path: &'a Path },
+    /// Direct `.a3m` or `.a3m.gz` (single or NUL-delimited multi-MSA) file.
+    A3mFile { path: &'a Path },
+    /// POSIX `.tar` / `.tar.gz` / `.tgz` archive containing `.a3m` or `.a3m.gz` cluster files.
+    A3mTarballFile { path: &'a Path },
+    /// `MMseqs2` `.ffdata` + `.ffindex` pair.
+    MmseqsFfindexPair {
+        ffdata_path: PathBuf,
+        ffindex_path: PathBuf,
+    },
+    /// Unaligned FASTA sequences paired with a `<rep_acc>\t<member_acc>` TSV file.
+    FastaWithClusterTsv {
+        fasta_path: &'a Path,
+        clusters_tsv_path: &'a Path,
+    },
+    /// Streaming single-pass `ColabFold` / `MMseqs2` flat TSV file (`*_db.tsv` or `.tsv.gz`).
+    ColabFoldTsv { path: &'a Path },
+}
+
+impl<'a> IngestSource<'a> {
+    /// Resolves and validates the ingestion source from CLI/API arguments and file suffixes.
+    pub fn resolve(
+        input: &'a Path,
+        format: IngestFormat,
+        clusters_tsv: Option<&'a Path>,
+        ffindex: Option<&'a Path>,
+    ) -> anyhow::Result<Self> {
+        if clusters_tsv.is_some() && ffindex.is_some() {
+            anyhow::bail!("Cannot specify both --clusters-tsv and --ffindex simultaneously");
+        }
+
+        match format {
+            IngestFormat::Stockholm => {
+                if clusters_tsv.is_some() || ffindex.is_some() {
+                    anyhow::bail!("Stockholm format does not accept --clusters-tsv or --ffindex");
+                }
+                Ok(Self::StockholmFile { path: input })
+            }
+            IngestFormat::A3m => {
+                if clusters_tsv.is_some() || ffindex.is_some() {
+                    anyhow::bail!("A3M format does not accept --clusters-tsv or --ffindex");
+                }
+                Ok(Self::A3mFile { path: input })
+            }
+            IngestFormat::A3mTar => {
+                if clusters_tsv.is_some() || ffindex.is_some() {
+                    anyhow::bail!("A3M tarball format does not accept --clusters-tsv or --ffindex");
+                }
+                Ok(Self::A3mTarballFile { path: input })
+            }
+            IngestFormat::Ffindex => {
+                if clusters_tsv.is_some() {
+                    anyhow::bail!("FFindex format does not accept --clusters-tsv");
+                }
+                let (ffdata_path, ffindex_path) = resolve_ffindex_pair(input, ffindex);
+                Ok(Self::MmseqsFfindexPair {
+                    ffdata_path,
+                    ffindex_path,
+                })
+            }
+            IngestFormat::FastaTsv => {
+                if ffindex.is_some() {
+                    anyhow::bail!("FASTA+TSV format does not accept --ffindex");
+                }
+                let tsv = clusters_tsv.ok_or_else(|| {
+                    anyhow::anyhow!("--clusters-tsv <PATH> is required when format is fasta-tsv")
+                })?;
+                Ok(Self::FastaWithClusterTsv {
+                    fasta_path: input,
+                    clusters_tsv_path: tsv,
+                })
+            }
+            IngestFormat::ColabFoldTsv => {
+                if clusters_tsv.is_some() || ffindex.is_some() {
+                    anyhow::bail!(
+                        "ColabFold TSV format does not accept --clusters-tsv or --ffindex"
+                    );
+                }
+                Ok(Self::ColabFoldTsv { path: input })
+            }
+            IngestFormat::Auto => Self::resolve_auto(input, clusters_tsv, ffindex),
+        }
+    }
+
+    fn resolve_auto(
+        input: &'a Path,
+        clusters_tsv: Option<&'a Path>,
+        ffindex: Option<&'a Path>,
+    ) -> anyhow::Result<Self> {
+        if let Some(tsv) = clusters_tsv {
+            return Ok(Self::FastaWithClusterTsv {
+                fasta_path: input,
+                clusters_tsv_path: tsv,
+            });
+        }
+        if ffindex.is_some() {
+            let (ffdata_path, ffindex_path) = resolve_ffindex_pair(input, ffindex);
+            return Ok(Self::MmseqsFfindexPair {
+                ffdata_path,
+                ffindex_path,
+            });
+        }
+
+        let name_lower = input
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if name_lower.ends_with(".tar.gz") || has_ext_ci(input, "tgz") || has_ext_ci(input, "tar") {
+            return Ok(Self::A3mTarballFile { path: input });
+        }
+        if has_ext_ci(input, "ffdata") || has_ext_ci(input, "ffindex") {
+            let (ffdata_path, ffindex_path) = resolve_ffindex_pair(input, None);
+            return Ok(Self::MmseqsFfindexPair {
+                ffdata_path,
+                ffindex_path,
+            });
+        }
+        if has_ext_ci(input, "tsv") || name_lower.ends_with(".tsv.gz") {
+            return Ok(Self::ColabFoldTsv { path: input });
+        }
+        if has_ext_ci(input, "a3m") || name_lower.ends_with(".a3m.gz") {
+            return Ok(Self::A3mFile { path: input });
+        }
+        if has_ext_ci(input, "sto")
+            || name_lower.ends_with(".sto.gz")
+            || has_ext_ci(input, "stockholm")
+            || name_lower.ends_with(".stockholm.gz")
+            || has_ext_ci(input, "seed")
+            || name_lower.ends_with(".seed.gz")
+        {
+            return Ok(Self::StockholmFile { path: input });
+        }
+
+        if sniff_is_a3m(input)? {
+            Ok(Self::A3mFile { path: input })
+        } else {
+            Ok(Self::StockholmFile { path: input })
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn has_ext_ci(path: &Path, expected: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(expected))
+}
+
+#[inline]
+pub(crate) fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn resolve_ffindex_pair(input: &Path, explicit_ffindex: Option<&Path>) -> (PathBuf, PathBuf) {
+    if let Some(idx) = explicit_ffindex {
+        return (input.to_path_buf(), idx.to_path_buf());
+    }
+    if has_ext_ci(input, "ffindex") {
+        let ffdata = input.with_extension("ffdata");
+        (ffdata, input.to_path_buf())
+    } else if has_ext_ci(input, "ffdata") {
+        let ffindex = input.with_extension("ffindex");
+        (input.to_path_buf(), ffindex)
+    } else {
+        let mut data_os = input.as_os_str().to_os_string();
+        data_os.push(".ffdata");
+        let mut idx_os = input.as_os_str().to_os_string();
+        idx_os.push(".ffindex");
+        (PathBuf::from(data_os), PathBuf::from(idx_os))
+    }
+}
+
+#[inline]
+pub(crate) fn open_buffered_stream(path: &Path) -> anyhow::Result<BufferedFileStream> {
+    BufferedFileStream::open(path)
+}
+
+fn sniff_is_a3m(path: &Path) -> anyhow::Result<bool> {
+    let Ok(mut file) = File::open(path) else {
+        return Ok(false);
+    };
+    let mut magic = [0u8; 2];
+    let n = file.read(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
+    let is_gz = (n == 2 && magic == [0x1f, 0x8b])
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz"));
+    let mut reader: Box<dyn BufRead> = if is_gz {
+        Box::new(BufReader::with_capacity(
+            8 * 1024,
+            MultiGzDecoder::new(file),
+        ))
+    } else {
+        Box::new(BufReader::with_capacity(8 * 1024, file))
+    };
+    let mut line = String::new();
+    for _ in 0..16 {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("# STOCKHOLM") {
+            return Ok(false);
+        }
+        if trimmed.starts_with('>') {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolves the [`OwnedInputLineageTopology`] (`SingleStream`, `PairedFiles`, or `ColabFoldQuartet`)
+/// populated with streaming SHA-256 digests and byte lengths for `source`.
+#[must_use]
+pub fn resolve_source_input_lineage(source: &IngestSource<'_>) -> OwnedInputLineageTopology {
+    match source {
+        IngestSource::StockholmFile { path }
+        | IngestSource::A3mFile { path }
+        | IngestSource::A3mTarballFile { path } => {
+            OwnedInputLineageTopology::SingleStream(lookup_or_hash_input_artifact(path))
+        }
+        IngestSource::MmseqsFfindexPair {
+            ffdata_path,
+            ffindex_path,
+        } => OwnedInputLineageTopology::PairedFiles {
+            kind: PairedInputKind::FfdataAndFfindex,
+            primary: lookup_or_hash_input_artifact(ffdata_path),
+            companion: lookup_or_hash_input_artifact(ffindex_path),
+        },
+        IngestSource::FastaWithClusterTsv {
+            fasta_path,
+            clusters_tsv_path,
+        } => OwnedInputLineageTopology::PairedFiles {
+            kind: PairedInputKind::FastaAndClusterTsv,
+            primary: lookup_or_hash_input_artifact(fasta_path),
+            companion: lookup_or_hash_input_artifact(clusters_tsv_path),
+        },
+        IngestSource::ColabFoldTsv { path } => {
+            if let Some(quartet) = quartet_types::resolve_colabfold_tsv_quartet(path) {
+                OwnedInputLineageTopology::ColabFoldQuartet {
+                    seq_tsv: lookup_or_hash_input_artifact(&quartet.seq),
+                    header_tsv: lookup_or_hash_input_artifact(&quartet.header),
+                    aln_tsv: lookup_or_hash_input_artifact(&quartet.aln),
+                    cluster_tsv: None,
+                    parent_tarball: None,
+                }
+            } else {
+                OwnedInputLineageTopology::SingleStream(lookup_or_hash_input_artifact(path))
+            }
+        }
+    }
+}
+
+/// Dispatches ingestion from a resolved `IngestSource` directly into a [`pvault_storage::writer::VaultWriter`]
+/// and returns `(cluster_count, OwnedInputLineageTopology)` with streaming SHA-256 input artifact digests.
+pub fn ingest_from_source_into_writer_with_lineage(
+    source: &IngestSource<'_>,
+    writer: &mut pvault_storage::writer::VaultWriter,
+) -> anyhow::Result<(usize, OwnedInputLineageTopology)> {
+    let count = ingest_from_source_into_writer(source, writer)?;
+    let lineage = resolve_source_input_lineage(source);
+    Ok((count, lineage))
+}
+
+/// Dispatches ingestion from a resolved `IngestSource` directly into a [`pvault_storage::writer::VaultWriter`],
+/// using fused single-pass Pass 3 encoding for 4-file `ColabFold` quartets.
+pub fn ingest_from_source_into_writer(
+    source: &IngestSource<'_>,
+    writer: &mut pvault_storage::writer::VaultWriter,
+) -> anyhow::Result<usize> {
+    if let IngestSource::ColabFoldTsv { path } = source
+        && let Some(quartet) = quartet_types::resolve_colabfold_tsv_quartet(path)
+    {
+        return parse_colabfold_tsv_quartet_into_writer(&quartet, writer);
+    }
+    ingest_from_source(source, |cluster| writer.add_cluster(cluster))
+}
+
+/// Dispatches ingestion from a resolved `IngestSource` into `on_cluster` and returns
+/// `(cluster_count, OwnedInputLineageTopology)` with streaming SHA-256 input artifact digests.
+pub fn ingest_from_source_with_lineage<F>(
+    source: &IngestSource<'_>,
+    on_cluster: F,
+) -> anyhow::Result<(usize, OwnedInputLineageTopology)>
+where
+    F: FnMut(IngestCluster) -> anyhow::Result<()>,
+{
+    let count = ingest_from_source(source, on_cluster)?;
+    let lineage = resolve_source_input_lineage(source);
+    Ok((count, lineage))
+}
+
+/// Dispatches ingestion from a resolved `IngestSource` into `on_cluster`.
+pub fn ingest_from_source<F>(source: &IngestSource<'_>, on_cluster: F) -> anyhow::Result<usize>
+where
+    F: FnMut(IngestCluster) -> anyhow::Result<()>,
+{
+    match source {
+        IngestSource::StockholmFile { path } => {
+            let reader = open_buffered_stream(path)?;
+            parse_stockholm_stream(reader, on_cluster)
+        }
+        IngestSource::A3mFile { path } => {
+            let reader = open_buffered_stream(path)?;
+            let stem = extract_clean_file_stem(path);
+            parse_a3m_stream(reader, &stem, on_cluster)
+        }
+        IngestSource::A3mTarballFile { path } => {
+            let reader = open_buffered_stream(path)?;
+            parse_a3m_tar_stream(reader, on_cluster)
+        }
+        IngestSource::MmseqsFfindexPair {
+            ffdata_path,
+            ffindex_path,
+        } => parse_mmseqs_ffindex(ffdata_path, ffindex_path, on_cluster),
+        IngestSource::FastaWithClusterTsv {
+            fasta_path,
+            clusters_tsv_path,
+        } => {
+            let fasta_reader = open_buffered_stream(fasta_path)?;
+            let tsv_reader = open_buffered_stream(clusters_tsv_path)?;
+            parse_fasta_cluster_tsv(fasta_reader, tsv_reader, on_cluster)
+        }
+        IngestSource::ColabFoldTsv { path } => {
+            if let Some(quartet) = quartet_types::resolve_colabfold_tsv_quartet(path) {
+                return parse_colabfold_tsv_quartet(&quartet, on_cluster);
+            }
+            let reader = open_buffered_stream(path)?;
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if ends_with_ci(name, ".tar.gz")
+                || ends_with_ci(name, ".tgz")
+                || ends_with_ci(name, ".tar")
+            {
+                parse_a3m_tar_stream(reader, on_cluster)
+            } else {
+                parse_colabfold_tsv_stream(reader, on_cluster)
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_clean_file_stem(path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CLUSTER");
+    let without_gz = raw
+        .strip_suffix(".gz")
+        .or_else(|| raw.strip_suffix(".GZ"))
+        .unwrap_or(raw);
+    let without_tar = without_gz
+        .strip_suffix(".tar")
+        .or_else(|| without_gz.strip_suffix(".TAR"))
+        .unwrap_or(without_gz);
+    let stem = without_tar
+        .strip_suffix(".a3m")
+        .or_else(|| without_tar.strip_suffix(".A3M"))
+        .or_else(|| without_tar.strip_suffix(".fasta"))
+        .or_else(|| without_tar.strip_suffix(".fa"))
+        .unwrap_or(without_tar);
+    if stem.is_empty() {
+        "CLUSTER".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+/// Zero-allocation borrowed FASTA/A3M sequence header view (`><accession> <description>`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BorrowedHeaderView<'a> {
+    pub accession: &'a str,
+    pub description: &'a str,
+    pub tax_id: Option<TaxId>,
+    pub pre_meta: Option<pvault_storage::metadata::PreDecomposedMemberMeta>,
+}
+
+/// Splits a FASTA/A3M header line (with or without leading `'>'`) into `(accession, description)`
+/// without running `TaxId` extraction.
+#[inline]
+#[must_use]
+pub(crate) fn split_fasta_header_tokens(raw_header_line: &str) -> (&str, &str) {
+    let body = raw_header_line
+        .trim()
+        .strip_prefix('>')
+        .unwrap_or(raw_header_line.trim())
+        .trim_start();
+
+    let mut split_iter = body.splitn(2, char::is_whitespace);
+    let first_token = split_iter.next().unwrap_or("UNKNOWN");
+    let description = split_iter.next().map_or("", str::trim);
+    let accession = if first_token.is_empty() {
+        "UNKNOWN"
+    } else {
+        first_token
+    };
+    (accession, description)
+}
+
+/// Resolves `TaxId` from a split `(accession, description)` pair.
+#[inline]
+#[must_use]
+pub(crate) fn resolve_header_tax_id(accession: &str, description: &str) -> Option<TaxId> {
+    extract_tax_id(description)
+        .or_else(|| extract_tax_id(accession))
+        .or_else(|| extract_repid_mnemonic_tax_id(description))
+        .or_else(|| extract_pipe_or_direct_mnemonic_tax_id(accession))
+}
+
+/// Parses a FASTA/A3M header line (with or without leading `'>'`) into a zero-allocation [`BorrowedHeaderView`].
+#[inline]
+#[must_use]
+pub fn parse_fasta_header_view(raw_header_line: &str) -> BorrowedHeaderView<'_> {
+    let (accession, description) = split_fasta_header_tokens(raw_header_line);
+    let tax_id = resolve_header_tax_id(accession, description);
+
+    BorrowedHeaderView {
+        accession,
+        description,
+        tax_id,
+        pre_meta: None,
+    }
+}
+
+/// Decomposed FASTA/A3M sequence header (`><accession> <description>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedFastaHeader {
+    pub accession: String,
+    pub description: String,
+    pub tax_id: Option<TaxId>,
+}
+
+/// Parses a FASTA/A3M header line (with or without leading `'>'`) into `(accession, description, tax_id)`.
+#[must_use]
+pub fn parse_fasta_header(raw_header_line: &str) -> ParsedFastaHeader {
+    let view = parse_fasta_header_view(raw_header_line);
+    ParsedFastaHeader {
+        accession: view.accession.to_string(),
+        description: view.description.to_string(),
+        tax_id: view.tax_id,
+    }
+}
+
+fn extract_repid_mnemonic_tax_id(description: &str) -> Option<TaxId> {
+    let bytes = description.as_bytes();
+    if bytes.len() < 7 {
+        return None;
+    }
+    let mut i = 5usize;
+    while i < bytes.len() {
+        if bytes[i] == b'=' && &bytes[i - 5..i] == b"RepID" {
+            let after = &description[i + 1..];
+            let token = after.split_whitespace().next()?;
+            return extract_uniprot_mnemonic_tax_id(token);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_pipe_or_direct_mnemonic_tax_id(accession: &str) -> Option<TaxId> {
+    if let Some((_, last_seg)) = accession.rsplit_once('|')
+        && let Some(tax) = extract_uniprot_mnemonic_tax_id(last_seg)
+    {
+        return Some(tax);
+    }
+    extract_uniprot_mnemonic_tax_id(accession)
+}
+
+/// Canonical accumulator for cluster centroid initialization, column residue frequency tracking,
+/// and `IngestCluster` assembly.
+pub(crate) struct ClusterProfileAccumulator {
+    pub(crate) centroid: Vec<Residue>,
+    pub(crate) col_counts: Vec<[u32; Residue::COUNT]>,
+    pub(crate) members: Vec<IngestMember>,
+}
+
+impl ClusterProfileAccumulator {
+    pub(crate) fn new(
+        centroid: Vec<Residue>,
+        c_acc: String,
+        c_desc: String,
+        c_tax: Option<TaxId>,
+        member_cap: usize,
+    ) -> anyhow::Result<Self> {
+        let centroid_len = centroid.len();
+        let centroid_len_u16 = u16::try_from(centroid_len)?;
+        let mut col_counts = vec![[0u32; Residue::COUNT]; centroid_len];
+        for (c_idx, &res) in centroid.iter().enumerate() {
+            col_counts[c_idx][res.as_usize()] += 1;
+        }
+        let mut members = Vec::with_capacity(member_cap.max(1));
+        members.push(IngestMember {
+            accession: c_acc,
+            description: c_desc,
+            tax_id: c_tax,
+            seq_len: centroid_len_u16,
+            pct_id_to_centroid: 100,
+            cov_to_centroid: 100,
+            delta_from_centroid: None,
+        });
+        Ok(Self {
+            centroid,
+            col_counts,
+            members,
+        })
+    }
+
+    pub(crate) fn push_encoded_member(
+        &mut self,
+        accession: String,
+        description: String,
+        tax_id: Option<TaxId>,
+        encoded: EncodedMemberDelta,
+    ) {
+        self.members.push(IngestMember {
+            accession,
+            description,
+            tax_id,
+            seq_len: encoded.seq_len,
+            pct_id_to_centroid: encoded.pct_id,
+            cov_to_centroid: encoded.cov,
+            delta_from_centroid: Some(encoded.delta),
+        });
+    }
+
+    pub(crate) fn into_cluster(
+        self,
+        family_accession: String,
+        family_id_name: String,
+    ) -> IngestCluster {
+        let col_entropy_bins = compute_column_entropy_bins(self.centroid.len(), &self.col_counts);
+        IngestCluster {
+            family_accession,
+            family_id_name,
+            centroid: self.centroid,
+            col_entropy_bins,
+            members: self.members,
+        }
+    }
+}
+
+pub(crate) fn accumulate_col_counts_from_delta(
+    centroid: &[Residue],
+    delta: &SequenceDelta,
+    col_counts: &mut [[u32; Residue::COUNT]],
+) {
+    let mut c_pos = delta.start_pos.0 as usize;
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = len.get() as usize;
+                let end = (c_pos + n).min(centroid.len());
+                for (c, &aa) in centroid[c_pos..end].iter().enumerate() {
+                    col_counts[c_pos + c][aa.as_usize()] += 1;
+                }
+                c_pos += n;
+            }
+            DeltaOp::Substitute { ranks } => {
+                let end = (c_pos + ranks.len()).min(centroid.len());
+                for (offset, (&ref_aa, &rank)) in
+                    centroid[c_pos..end].iter().zip(ranks.iter()).enumerate()
+                {
+                    let mut_aa = decode_sub_rank(ref_aa, rank);
+                    col_counts[c_pos + offset][mut_aa.as_usize()] += 1;
+                }
+                c_pos += ranks.len();
+            }
+            DeltaOp::Delete { len } => {
+                c_pos += len.get() as usize;
+            }
+            DeltaOp::Insert { .. } => {}
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn trim_ascii_slice(slice: &[u8]) -> &[u8] {
+    let start = slice
+        .iter()
+        .position(|b| !b.is_ascii_whitespace() && *b != 0)
+        .unwrap_or(slice.len());
+    let end = slice
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace() && *b != 0)
+        .map_or(start, |p| p + 1);
+    &slice[start..end]
+}
+
+#[inline]
+pub(crate) fn strip_nul_and_outer_whitespace(slice: &[u8]) -> &[u8] {
+    trim_ascii_slice(slice)
+}
+
+#[inline]
+pub(crate) fn parse_ascii_u32(slice: &[u8]) -> Option<u32> {
+    let trimmed = trim_ascii_slice(slice);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in trimmed {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+#[inline]
+pub(crate) fn parse_ascii_u16(slice: &[u8]) -> Option<u16> {
+    u16::try_from(parse_ascii_u32(slice)?).ok()
+}
+
+/// Losslessly packs a slice of 26-state [`Residue`]s (`0..=25`) at 5 bits per residue (`8 residues per 5 bytes`),
+/// delegating to the canonical 8-symbol word-packed kernel.
+#[inline]
+pub fn pack_residues_5bit(residues: &[Residue], out: &mut Vec<u8>) {
+    let needed = packed_5bit_byte_len(residues.len());
+    out.resize(needed, 0);
+    pvault_core::packed::pack_residues_5bit_into(residues, out);
+}
+
+/// Losslessly unpacks `seq_len` 26-state [`Residue`]s (`0..=25`) from a 5-bit packed byte slice,
+/// delegating to the canonical 8-symbol word-packed kernel.
+#[inline]
+pub fn unpack_residues_5bit(
+    packed: &[u8],
+    seq_len: usize,
+    out: &mut Vec<Residue>,
+) -> anyhow::Result<()> {
+    let expected_bytes = packed_5bit_byte_len(seq_len);
+    if packed.len() < expected_bytes {
+        anyhow::bail!(
+            "Truncated 5-bit sequence slice: expected {expected_bytes} bytes for {seq_len} residues, got {}",
+            packed.len()
+        );
+    }
+    if !pvault_core::packed::unpack_residues_5bit_into(packed, seq_len, out) {
+        anyhow::bail!("Invalid 5-bit residue discriminant in packed sequence slice");
+    }
+    Ok(())
+}

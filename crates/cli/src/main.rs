@@ -1,0 +1,819 @@
+//! CLI entry point for `pvault` (Zero-Copy Referential Proteome & 3D Structure Engine).
+
+mod commands;
+mod commands_search;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use commands::{
+    cmd_asr, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_inspect, cmd_lookup,
+    cmd_msa,
+};
+use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
+use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
+use pvault_ingest::a3m_ingest::IngestFormat;
+use pvault_query::colabfold::ParalogPairingStrategy;
+use pvault_query::reader::{ClusterSelector, MsaHeaderFormat};
+use pvault_query::service::DEFAULT_HINGE_AMPLITUDE_RAD;
+use pvault_storage::config::{CliResourceOverrides, PvaultResourceConfig};
+use pvault_storage::metadata::HeaderPageCodec;
+use pvault_storage::runtime::init_rayon_pool;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Closed output serialization format (`Option<CliOutputFormat>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CliOutputFormat {
+    #[default]
+    Json = 1,
+    Tsv = 2,
+    #[value(name = "m8", alias = "blast-m8")]
+    BlastM8 = 3,
+    Fasta = 4,
+    A3m = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CliOutputFormat>>() == 1);
+
+#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+pub(crate) enum CliHeaderCodec {
+    None,
+    #[default]
+    Lz4,
+    Zstd,
+}
+
+impl From<CliHeaderCodec> for HeaderPageCodec {
+    fn from(c: CliHeaderCodec) -> Self {
+        match c {
+            CliHeaderCodec::None => Self::None,
+            CliHeaderCodec::Lz4 => Self::Lz4,
+            CliHeaderCodec::Zstd => Self::Zstd,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+pub(crate) enum CliIngestFormat {
+    #[default]
+    Auto,
+    Stockholm,
+    A3m,
+    A3mTar,
+    Ffindex,
+    FastaTsv,
+    ColabfoldTsv,
+}
+
+impl From<CliIngestFormat> for IngestFormat {
+    fn from(f: CliIngestFormat) -> Self {
+        match f {
+            CliIngestFormat::Auto => Self::Auto,
+            CliIngestFormat::Stockholm => Self::Stockholm,
+            CliIngestFormat::A3m => Self::A3m,
+            CliIngestFormat::A3mTar => Self::A3mTar,
+            CliIngestFormat::Ffindex => Self::Ffindex,
+            CliIngestFormat::FastaTsv => Self::FastaTsv,
+            CliIngestFormat::ColabfoldTsv => Self::ColabFoldTsv,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+pub(crate) enum CliLookupFormat {
+    #[default]
+    Fasta,
+    Json,
+    Tsv,
+}
+
+#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+pub(crate) enum CliMsaHeaderFormat {
+    #[default]
+    SeqId,
+    Accession,
+}
+
+impl From<CliMsaHeaderFormat> for MsaHeaderFormat {
+    fn from(f: CliMsaHeaderFormat) -> Self {
+        match f {
+            CliMsaHeaderFormat::SeqId => Self::OrdinalSeqId,
+            CliMsaHeaderFormat::Accession => Self::Accession,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub(crate) struct CliLookupTarget {
+    /// Exact accession string (e.g. `A0A075B6P5_HUMAN/12-145`)
+    #[arg(short, long)]
+    pub(crate) accession: Option<String>,
+    /// Accession prefix to scan (e.g. `A0A075B6P5`)
+    #[arg(short, long)]
+    pub(crate) prefix: Option<String>,
+    /// Unsliced `UniProt` accession stem (`A0A075B6P5_HUMAN` or `A0A075B6P5`) matching all domain slices
+    #[arg(long)]
+    pub(crate) stem: Option<String>,
+    /// Ordinal 0-based `SeqId`
+    #[arg(short, long)]
+    pub(crate) seq_id: Option<u32>,
+    /// Exact ungapped amino acid sequence lookup via 64-bit `SeqHash64`
+    #[arg(long)]
+    pub(crate) seq_exact: Option<String>,
+    /// Reconstruct N-to-C 1D multi-domain architecture for a `UniProt` stem
+    #[arg(long)]
+    pub(crate) domains: Option<String>,
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub(crate) struct CliClusterTarget {
+    /// 0-based Cluster ID (`0..total_clusters`)
+    #[arg(short, long)]
+    pub(crate) cluster_id: Option<u32>,
+    /// Pfam family accession (`PF00001` or versioned `PF00001.25`)
+    #[arg(short, long)]
+    pub(crate) family: Option<String>,
+}
+
+impl CliClusterTarget {
+    pub(crate) fn to_selector(&self) -> anyhow::Result<ClusterSelector<'_>> {
+        if let Some(raw_cid) = self.cluster_id {
+            let cid = ClusterId::new(raw_cid)
+                .ok_or_else(|| anyhow::anyhow!("Invalid cluster_id {raw_cid}"))?;
+            Ok(ClusterSelector::ById(cid))
+        } else if let Some(ref fam) = self.family {
+            Ok(ClusterSelector::ByFamily(fam))
+        } else {
+            anyhow::bail!("One of --cluster-id or --family is required")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CliSearchMode<'a> {
+    PrositeMotif(&'a str),
+    HomologQuery {
+        query_seq: &'a str,
+        min_pct_id: Percentage,
+    },
+    Structural3Di {
+        query: &'a str,
+        min_pct_id_3di: Percentage,
+    },
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub(crate) struct CliSearchTarget {
+    /// PROSITE motif pattern (e.g. `[AC]-x-V-x(4)-{ED}`)
+    #[arg(short, long)]
+    pub(crate) pattern: Option<String>,
+    /// Query amino acid sequence for two-stage `QueryKmerScorer` + 64-bit SWAR DP homolog search
+    #[arg(short, long)]
+    pub(crate) seq: Option<String>,
+    /// Query `.p3d` chain selector, `.pvault` accession, or sequence for `State3Di` 3D structural search
+    #[arg(long = "chain-3d", visible_alias = "3di")]
+    pub(crate) chain_3d: Option<String>,
+}
+
+impl CliSearchTarget {
+    pub(crate) fn resolve(&self, min_id: u8) -> anyhow::Result<CliSearchMode<'_>> {
+        if let Some(ref pattern) = self.pattern {
+            Ok(CliSearchMode::PrositeMotif(pattern))
+        } else if let Some(ref query_seq) = self.seq {
+            let min_pct_id = Percentage::new(min_id)
+                .ok_or_else(|| anyhow::anyhow!("--min-id must be in 0..=100"))?;
+            Ok(CliSearchMode::HomologQuery {
+                query_seq,
+                min_pct_id,
+            })
+        } else if let Some(ref query_3di) = self.chain_3d {
+            let min_pct_id_3di = Percentage::new(min_id)
+                .ok_or_else(|| anyhow::anyhow!("--min-id must be in 0..=100"))?;
+            Ok(CliSearchMode::Structural3Di {
+                query: query_3di,
+                min_pct_id_3di,
+            })
+        } else {
+            anyhow::bail!("Specify --pattern, --seq, or --chain-3d")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum InspectScope<'a> {
+    VaultOverview,
+    SingleCluster(ClusterSelector<'a>),
+}
+
+#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+pub(crate) enum CliColabFoldMode {
+    #[default]
+    All,
+    Unpaired,
+    Paired,
+}
+
+#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+pub(crate) enum CliPairingStrategy {
+    #[default]
+    Greedy,
+    Operon,
+}
+
+impl From<CliPairingStrategy> for ParalogPairingStrategy {
+    fn from(s: CliPairingStrategy) -> Self {
+        match s {
+            CliPairingStrategy::Greedy => Self::BestIdentity,
+            CliPairingStrategy::Operon => Self::OperonProximity {
+                max_rank_delta: NonZeroU32::new(50).unwrap_or(NonZeroU32::MIN),
+            },
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "pvault",
+    version,
+    about = "Zero-Copy Referential Proteome & 3D Structure Engine (v1.1 Dual-Storage Edition)"
+)]
+struct Cli {
+    /// Override number of Rayon compute threads (defaults to physical core count capped by cgroup/affinity)
+    #[arg(long, global = true)]
+    threads: Option<usize>,
+    /// Optional path to `pvault.toml` resource configuration file (`CLI > ENV > pvault.toml > Cgroup/Hardware Default`)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Override `VaultWriter` + format parser cluster encode batch byte budget (e.g. `64MiB`, `128MiB`)
+    #[arg(long, global = true)]
+    encode_batch_bytes: Option<String>,
+    /// Optional companion `.p3d` 3D Structure & Conformation Vault path (auto-discovered at `<stem>.p3d` when omitted)
+    #[arg(long, global = true)]
+    p3d: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+/// Reusable CLI provenance options shared between `ingest` and `stamp-provenance`.
+#[derive(Args, Debug, Default, Clone)]
+pub(crate) struct ProvenanceCliOpts {
+    /// Upstream dataset preset (`pfam-a`, `uniref30`, `uniprot-swissprot`, `colabfold-envdb`, `wwpdb`, `afdb-v4`, or `custom`)
+    #[arg(long)]
+    pub(crate) source_preset: Option<String>,
+    /// Upstream dataset release version (e.g. `37.0`, `2023_02`, `2021_08`, `v4`)
+    #[arg(long)]
+    pub(crate) release: Option<String>,
+    /// Upstream dataset source URL override
+    #[arg(long)]
+    pub(crate) source_url: Option<String>,
+    /// License policy override (`cc0-1.0`, `cc-by-4.0`, `apache-2.0`, `mit`, `proprietary`, or `non-commercial`)
+    #[arg(long)]
+    pub(crate) license: Option<String>,
+    /// Academic citation string override for `CC-BY-4.0` datasets
+    #[arg(long)]
+    pub(crate) citation: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct IngestArgs {
+    /// Input file path (`.sto`/`.seed.gz`, `.a3m`/`.a3m.gz`, `.a3m.tar.gz`/`.tgz`, `.ffdata`/`.ffindex`, `.fasta`/`.fa`, or `*_db.tsv`)
+    #[arg(short, long)]
+    pub(crate) input: PathBuf,
+    /// Output `.pvault` file path
+    #[arg(short, long)]
+    pub(crate) output: PathBuf,
+    /// Input format (`auto`, `stockholm`, `a3m`, `a3m-tar`, `ffindex`, `fasta-tsv`, or `colabfold-tsv`)
+    #[arg(long, value_enum, default_value_t = CliIngestFormat::Auto)]
+    pub(crate) format: CliIngestFormat,
+    /// Optional 2-column `<rep_acc>\t<member_acc>` TSV file for unaligned `FASTA + cluster.tsv` ingestion
+    #[arg(long)]
+    pub(crate) clusters_tsv: Option<PathBuf>,
+    /// Optional explicit `.ffindex` path when `--input` is an `MMseqs2` `.ffdata` file
+    #[arg(long)]
+    pub(crate) ffindex: Option<PathBuf>,
+    /// Compression codec for Section 4 description pages (`none`, `lz4`, or `zstd`)
+    #[arg(long, value_enum, default_value_t = CliHeaderCodec::Lz4)]
+    pub(crate) header_codec: CliHeaderCodec,
+    #[command(flatten)]
+    pub(crate) provenance: ProvenanceCliOpts,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliStructureSource {
+    #[default]
+    Auto,
+    #[value(name = "pdb", alias = "experimental")]
+    Pdb,
+    #[value(name = "afdb", alias = "alphafold", alias = "af3")]
+    Afdb,
+    #[value(name = "esmatlas", alias = "esmfold")]
+    Esmatlas,
+}
+
+impl CliStructureSource {
+    pub(crate) const fn to_source_override(self) -> Option<StructureSource> {
+        match self {
+            Self::Auto => None,
+            Self::Pdb => Some(StructureSource::Experimental),
+            Self::Afdb => Some(StructureSource::Af3OrBoltz2),
+            Self::Esmatlas => Some(StructureSource::EsmFold),
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct Ingest3dArgs {
+    /// Input structure path (`.cif`/`.mmcif`/`.pdb`/`.gz`, directory of structures, or `.tar`/`.tar.gz` proteome archive)
+    #[arg(short, long)]
+    pub(crate) input: PathBuf,
+    /// Output `.p3d` 3D Structure & Conformation Vault file path
+    #[arg(short, long)]
+    pub(crate) output: PathBuf,
+    /// Structure source override (`auto`, `pdb`, `afdb`, or `esmatlas`)
+    #[arg(long, value_enum, default_value_t = CliStructureSource::Auto)]
+    pub(crate) source: CliStructureSource,
+    /// Optional single-character chain ID filter (e.g. `A`)
+    #[arg(long)]
+    pub(crate) chain: Option<char>,
+    #[command(flatten)]
+    pub(crate) provenance: ProvenanceCliOpts,
+    /// Emit structured JSON summary
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub(crate) struct CliExportPdbTarget {
+    /// Ordinal 0-based `SeqId`
+    #[arg(short, long)]
+    pub(crate) seq_id: Option<u32>,
+    /// Accession or domain slice (e.g. `P0A6F5`, `CH60_ECOLI`, or `CH60_ECOLI/19-524`)
+    #[arg(short, long)]
+    pub(crate) accession: Option<String>,
+}
+
+impl CliExportPdbTarget {
+    pub(crate) fn to_measure_3d_target(
+        &self,
+    ) -> anyhow::Result<pvault_query::service::Measure3dTarget> {
+        use pvault_query::service::Measure3dTarget;
+        if let Some(raw_id) = self.seq_id {
+            let sid = pvault_core::types::SeqId::new(raw_id)
+                .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+            Ok(Measure3dTarget::BySeqId(sid))
+        } else if let Some(ref acc) = self.accession {
+            Ok(Measure3dTarget::ByAccession(acc.clone()))
+        } else {
+            anyhow::bail!("Provide --seq-id or --accession")
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ExportPdbArgs {
+    /// Path to the `.p3d` or `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    #[command(flatten)]
+    pub(crate) target: CliExportPdbTarget,
+    /// 0-based conformational state index (`0..conformation_count`)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) state: u16,
+    /// Output `.pdb` file path (or `-` for stdout)
+    #[arg(short, long)]
+    pub(crate) output: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct InspectArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    /// Optional cluster ID (`0..total_clusters`)
+    #[arg(short, long, conflicts_with = "family")]
+    pub(crate) cluster_id: Option<u32>,
+    /// Optional Pfam family accession (`PF00001` or `PF00001.25`)
+    #[arg(short, long, conflicts_with = "cluster_id")]
+    pub(crate) family: Option<String>,
+    /// Include 1D co-evolutionary epistasis (`MI` & `MI_APC`) top couplings
+    #[arg(long)]
+    pub(crate) epistasis: bool,
+    /// Evaluate zero-shot epistatic mutational fitness (`Delta E`) for a candidate construct sequence
+    #[arg(long)]
+    pub(crate) construct_seq: Option<String>,
+    /// Emit structured JSON instead of formatted text for vault overview
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+impl InspectArgs {
+    pub(crate) fn resolve_scope(&self) -> anyhow::Result<InspectScope<'_>> {
+        match (self.cluster_id, self.family.as_deref()) {
+            (Some(raw), None) => {
+                let cid =
+                    ClusterId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
+                Ok(InspectScope::SingleCluster(ClusterSelector::ById(cid)))
+            }
+            (None, Some(fam)) => Ok(InspectScope::SingleCluster(ClusterSelector::ByFamily(fam))),
+            (None, None) => Ok(InspectScope::VaultOverview),
+            (Some(_), Some(_)) => {
+                anyhow::bail!("Specify either --cluster-id or --family, not both")
+            }
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct LookupArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    #[command(flatten)]
+    pub(crate) target: CliLookupTarget,
+    /// Maximum number of sequences returned for `--prefix` / `--stem` scans
+    #[arg(short, long, default_value = "25")]
+    pub(crate) limit: NonZeroU32,
+    /// Output format (`fasta`, `json`, or `tsv`)
+    #[arg(long, value_enum, default_value_t = CliLookupFormat::Fasta)]
+    pub(crate) format: CliLookupFormat,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct FilterArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    /// Include NCBI Taxonomy ID (e.g. `9606`)
+    #[arg(long)]
+    pub(crate) tax_id: Option<u32>,
+    /// Exclude one or more NCBI Taxonomy IDs
+    #[arg(long)]
+    pub(crate) exclude_tax_id: Vec<u32>,
+    /// Filter by `UniProt` species mnemonic (`HUMAN`, `ECOLI`, `YEAST`)
+    #[arg(long)]
+    pub(crate) species: Option<String>,
+    /// Optional Pfam family accession (`PF00001`)
+    #[arg(long)]
+    pub(crate) family: Option<String>,
+    /// Minimum sequence length in residues
+    #[arg(long)]
+    pub(crate) min_len: Option<u16>,
+    /// Maximum sequence length in residues
+    #[arg(long)]
+    pub(crate) max_len: Option<u16>,
+    /// Require or exclude 3D structural conformations
+    #[arg(long)]
+    pub(crate) has_3d: Option<bool>,
+    /// Minimum mean pLDDT confidence (`0..=100`)
+    #[arg(long)]
+    pub(crate) min_plddt: Option<u8>,
+    /// Maximum experimental crystallographic/cryo-EM resolution in Angstroms
+    #[arg(long)]
+    pub(crate) max_res: Option<f32>,
+    /// Structure source filter (`experimental`, `af3`, `esmfold`)
+    #[arg(long)]
+    pub(crate) source: Option<String>,
+    /// Minimum conformational state count (`>= 2` for multi-state ensembles)
+    #[arg(long)]
+    pub(crate) min_conformations: Option<u16>,
+    /// Maximum sample records emitted when `--format fasta` or `--format tsv` is selected
+    #[arg(short, long, default_value = "50")]
+    pub(crate) limit: NonZeroU32,
+    /// Output format (`json`, `tsv`, `m8`, `fasta`, `a3m`)
+    #[arg(long, value_enum, default_value_t = CliOutputFormat::Json)]
+    pub(crate) format: CliOutputFormat,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct AsrArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    #[command(flatten)]
+    pub(crate) target: CliClusterTarget,
+    /// Optional internal or leaf `TreeNodeId` (defaults to the root node)
+    #[arg(long)]
+    pub(crate) node: Option<u16>,
+    /// Substitution rate model (`blosum62` or `jukes-cantor`)
+    #[arg(long, default_value = "blosum62")]
+    pub(crate) model: String,
+    /// Phylogenetic tree algorithm (`nj` or `upgma`)
+    #[arg(long, default_value = "nj")]
+    pub(crate) algorithm: String,
+    /// Maximum leaves sampled for phylogeny (`2..=256`)
+    #[arg(long, default_value_t = 64)]
+    pub(crate) max_leaves: u16,
+    /// Emit structured JSON output instead of FASTA + summary
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct MsaArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    #[command(flatten)]
+    pub(crate) target: CliClusterTarget,
+    /// Output `.a3m` file path
+    #[arg(short, long)]
+    pub(crate) output: PathBuf,
+    /// Optional query sequence to project transitively onto the cluster (`Delta(Q -> C_k) o Delta(C_k -> S_i)`)
+    #[arg(short, long)]
+    pub(crate) query: Option<String>,
+    /// Minimum % identity to cluster centroid (`0..=100`)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) min_pct_id: u8,
+    /// Minimum % coverage of cluster centroid (`0..=100`)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) min_cov: u8,
+    /// Filter to one or more NCBI Taxonomy IDs (e.g. `--tax-id 9606`)
+    #[arg(long)]
+    pub(crate) tax_id: Vec<u32>,
+    /// Exclude one or more NCBI Taxonomy IDs
+    #[arg(long)]
+    pub(crate) exclude_tax_id: Vec<u32>,
+    /// Optional reference column window `START..END` (0-based, end-exclusive) or `START:LEN`
+    #[arg(long)]
+    pub(crate) cols: Option<String>,
+    /// Maximum number of member sequences to export
+    #[arg(long)]
+    pub(crate) max_seqs: Option<NonZeroU32>,
+    /// Sequence header format (`seq-id` or `accession`)
+    #[arg(long, value_enum, default_value_t = CliMsaHeaderFormat::SeqId)]
+    pub(crate) headers: CliMsaHeaderFormat,
+    /// Diversity-maximizing (`hhfilter:90:128`) or sub-clade (`afcluster:4:0`) MSA subsampling
+    #[arg(long)]
+    pub(crate) subsample: Option<String>,
+    /// Specificity-Determining Position (SDP) active-site column rules (e.g. `"189D, 216G, !226A"`)
+    #[arg(long)]
+    pub(crate) sdp: Option<String>,
+}
+
+#[derive(Args, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap CLI argument struct maps ergonomic boolean flags (--no-comp-bias, --entropy-weighted, --deep-members, --json) into domain enums before calling VaultService"
+)]
+pub(crate) struct SearchArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    #[command(flatten)]
+    pub(crate) target: CliSearchTarget,
+    /// Minimum % identity to query for `--seq` homolog alignment (`0..=100`)
+    #[arg(long, default_value_t = 25)]
+    pub(crate) min_id: u8,
+    /// Minimum % query coverage for `--seq` homolog alignment (`0..=100`)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) min_cov: u8,
+    /// Maximum Karlin-Altschul E-value cutoff
+    #[arg(long)]
+    pub(crate) max_eval: Option<f64>,
+    /// Disable local sliding-window (`W=20`) amino acid compositional bias correction
+    #[arg(long)]
+    pub(crate) no_comp_bias: bool,
+    /// Use entropy-weighted structural core scoring from 2-bit `EntropyBin` profiles
+    #[arg(long)]
+    pub(crate) entropy_weighted: bool,
+    /// Deep member-verified PROSITE motif scan across cluster members
+    #[arg(long)]
+    pub(crate) deep_members: bool,
+    /// Optional Pfam family filter (e.g. `PF00001`)
+    #[arg(long)]
+    pub(crate) family: Option<String>,
+    /// Optional NCBI Taxonomy ID filter (e.g. `9606`)
+    #[arg(long)]
+    pub(crate) tax_id: Option<u32>,
+    /// Exclude one or more NCBI Taxonomy IDs
+    #[arg(long)]
+    pub(crate) exclude_tax_id: Vec<u32>,
+    /// Optional `UniProt` species mnemonic filter (`HUMAN`, `ECOLI`)
+    #[arg(long)]
+    pub(crate) species: Option<String>,
+    /// Maximum sample sequences or homologous clusters returned (`1..=256`)
+    #[arg(short, long, default_value = "25")]
+    pub(crate) limit: NonZeroU32,
+    /// Output format (`json`, `tsv`, `m8`, `fasta`, `a3m`)
+    #[arg(long, value_enum)]
+    pub(crate) format: Option<CliOutputFormat>,
+    /// Emit structured JSON output
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct Measure3dArgs {
+    /// Path to the `.pvault` or standalone `.p3d` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    #[command(flatten)]
+    pub(crate) target: CliExportPdbTarget,
+    /// Comma-separated 0-based residue contact pairs `r1:r2` (e.g. `2:10,5:32`)
+    #[arg(short, long, default_value = "")]
+    pub(crate) pairs: String,
+    /// Hinge perturbation amplitude in radians (`0.0..=1.5`)
+    #[arg(long, default_value_t = DEFAULT_HINGE_AMPLITUDE_RAD)]
+    pub(crate) hinge_rad: f32,
+    /// Emit structured JSON output
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ColabfoldArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    /// Input FASTA file path or inline FASTA string (`>chainA\nACDEF...`)
+    #[arg(short, long)]
+    pub(crate) fasta: String,
+    /// Output `.tar.gz` archive path (or `.a3m` file path)
+    #[arg(short, long)]
+    pub(crate) output: PathBuf,
+    /// Search & pairing mode (`all`, `unpaired`, or `paired`)
+    #[arg(long, value_enum, default_value_t = CliColabFoldMode::All)]
+    pub(crate) mode: CliColabFoldMode,
+    /// Maximum sequences per synthesized MSA
+    #[arg(long, default_value = "512")]
+    pub(crate) max_seqs: NonZeroU32,
+    /// Taxonomic paralog pairing strategy (`greedy` or `operon`)
+    #[arg(long, value_enum, default_value_t = CliPairingStrategy::Greedy)]
+    pub(crate) pairing: CliPairingStrategy,
+    /// Optional MSA subsampling mode (`top`, `hhfilter:90:128`, `afcluster:4:0`)
+    #[arg(long)]
+    pub(crate) subsample: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ServeMcpArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
+    Ingest(IngestArgs),
+    /// Ingest PDB (`.pdb`/`.gz`), `ModelCIF`/`mmCIF` (`.cif`/`.gz`), directories, or `AlphaFold` `.tar` archives into a `.p3d` 3D Structure Vault
+    #[command(name = "ingest-3d", visible_alias = "ingest3d")]
+    Ingest3d(Ingest3dArgs),
+    /// Reconstruct and export an explicit atomistic `PDB` file (`N, CA, C, O, CB` + `REMARK 800` provenance) from a `.p3d` or `.pvault`
+    #[command(name = "export-pdb", visible_alias = "export_pdb")]
+    ExportPdb(ExportPdbArgs),
+    /// Inspect a `.pvault` database or a specific cluster / Pfam family (with optional epistasis & construct fitness)
+    #[command(visible_alias = "info")]
+    Inspect(InspectArgs),
+    /// Sub-millisecond sequence, stem, exact sequence hash, or 1D domain architecture retrieval
+    Lookup(LookupArgs),
+    /// Filter sequences by taxonomy, species mnemonic, family, length, or `.p3d` 3D structural quality
+    Filter(FilterArgs),
+    /// Reconstruct ancestral sequences (`ASR`) at any phylogenetic node via Felsenstein pruning + Fitch indel parsimony
+    Asr(AsrArgs),
+    /// Materialize a cluster's `.a3m` Multiple Sequence Alignment (with optional subsampling, SDP rules, or query projection)
+    #[command(visible_alias = "export-a3m")]
+    Msa(MsaArgs),
+    /// Scan the `.pvault` database with a bit-parallel PROSITE motif (`--pattern`) or statistical SWAR DP homolog search (`--seq`)
+    Search(SearchArgs),
+    /// Evaluate local anchored `NeRF` 3D residue pair distances ($C_\alpha / C_\beta$), `3Di` states, Kabsch TM-score, and Cα lDDT
+    #[command(name = "measure-3d", visible_alias = "measure3d")]
+    Measure3d(Measure3dArgs),
+    /// Synthesize a `ColabFold`-compatible `.tar.gz` archive (`uniref.a3m`, `pair.a3m`, `pdb70.m8`) for monomer or multimer FASTA queries
+    Colabfold(ColabfoldArgs),
+    /// Start the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio
+    ServeMcp(ServeMcpArgs),
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let cli_threads = match cli.threads {
+        Some(n) => Some(
+            ThreadCount::new(n)
+                .ok_or_else(|| anyhow::anyhow!("--threads must be greater than zero"))?,
+        ),
+        None => None,
+    };
+    let cli_encode_bytes = match cli.encode_batch_bytes.as_deref() {
+        Some(raw) => Some(raw.parse::<ByteBudget>()?),
+        None => None,
+    };
+    let overrides = CliResourceOverrides {
+        config_path: cli.config.clone(),
+        compute_threads: cli_threads,
+        writer_encode_batch_bytes: cli_encode_bytes,
+    };
+    let resource_cfg = PvaultResourceConfig::init_global(&overrides)?;
+    let compute_threads = init_rayon_pool(Some(resource_cfg.ingest.compute_threads.get().get()));
+    let explicit_p3d = cli.p3d.as_deref();
+
+    match cli.command {
+        Commands::Ingest(ref args) => cmd_ingest(args, compute_threads),
+        Commands::Ingest3d(ref args) => cmd_ingest_3d(args, compute_threads),
+        Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),
+        Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d),
+        Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
+        Commands::Filter(ref args) => cmd_filter(args, explicit_p3d),
+        Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
+        Commands::Msa(ref args) => cmd_msa(args),
+        Commands::Search(ref args) => cmd_search(args, explicit_p3d),
+        Commands::Measure3d(ref args) => cmd_measure_3d(args, explicit_p3d),
+        Commands::Colabfold(ref args) => cmd_colabfold(args, explicit_p3d),
+        Commands::ServeMcp(ref args) => cmd_serve_mcp(args, explicit_p3d),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_subcommands_and_output_format_niche() {
+        assert_eq!(core::mem::size_of::<Option<CliOutputFormat>>(), 1);
+        let cli = Cli::try_parse_from([
+            "pvault",
+            "search",
+            "--vault",
+            "test.pvault",
+            "--seq",
+            "ACDEFGHIKLMNPQRSTVWY",
+            "--min-id",
+            "30",
+            "--min-cov",
+            "50",
+            "--max-eval",
+            "1e-5",
+            "--entropy-weighted",
+            "--format",
+            "m8",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Commands::Search(_)));
+
+        let cli_asr = Cli::try_parse_from([
+            "pvault",
+            "asr",
+            "--vault",
+            "test.pvault",
+            "--cluster-id",
+            "0",
+            "--model",
+            "blosum62",
+        ])
+        .unwrap();
+        assert!(matches!(cli_asr.command, Commands::Asr(_)));
+
+        let cli_filter = Cli::try_parse_from([
+            "pvault",
+            "filter",
+            "--vault",
+            "test.pvault",
+            "--species",
+            "HUMAN",
+            "--exclude-tax-id",
+            "562",
+            "--min-plddt",
+            "80",
+            "--format",
+            "tsv",
+        ])
+        .unwrap();
+        assert!(matches!(cli_filter.command, Commands::Filter(_)));
+
+        let cli_ingest_3d = Cli::try_parse_from([
+            "pvault",
+            "ingest-3d",
+            "--input",
+            "UP000000625_83333_ECOLI_v4.tar",
+            "--output",
+            "afdb_ecoli.p3d",
+            "--source",
+            "afdb",
+        ])
+        .unwrap();
+        assert!(matches!(cli_ingest_3d.command, Commands::Ingest3d(_)));
+
+        let cli_export_pdb = Cli::try_parse_from([
+            "pvault",
+            "export-pdb",
+            "--vault",
+            "afdb_ecoli.p3d",
+            "--accession",
+            "CH60_ECOLI/19-524",
+            "--state",
+            "0",
+            "--output",
+            "/tmp/out.pdb",
+        ])
+        .unwrap();
+        assert!(matches!(cli_export_pdb.command, Commands::ExportPdb(_)));
+    }
+}

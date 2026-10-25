@@ -1,0 +1,950 @@
+//! Reduced-Alphabet 5-mer & Exact 3-mer Diagonal Prefilter (`pvault_core::search::kmer_prefilter`).
+
+use crate::simd::{max_u16_64, visit_packed_3di_5bit, visit_packed_residues_5bit};
+use crate::types::{CentroidPos, QueryPos, Residue, State3Di};
+use core::num::NonZeroU16;
+use core::ops::ControlFlow;
+
+// ============================================================================
+// Reduced-Alphabet 5-mer & Exact 3-mer Diagonal Prefilter
+// ============================================================================
+
+/// 8-class physicochemical amino acid grouping (Murphy-8 equivalence classes).
+///
+/// Uses `#[repr(u8)]` with discriminants `0..=7`, providing 248 compiler niches
+/// (`size_of::<Option<MurphyGroup>>() == 1`) and 3-bit packing (`5 * 3 = 15 bits` per 5-mer).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MurphyGroup {
+    /// Hydrophobic aliphatic (`L`, `V`, `I`, `M`, plus `J`).
+    Aliphatic = 0,
+    /// Small nonpolar (`A`, `G`).
+    Small = 1,
+    /// Polar uncharged hydroxyl/selenocysteine (`S`, `T`, plus `U`).
+    Polar = 2,
+    /// Aromatic (`F`, `Y`, `W`).
+    Aromatic = 3,
+    /// Acidic & amide (`E`, `D`, `N`, `Q`, plus `B`, `Z`, `X`).
+    AcidicAmide = 4,
+    /// Basic positive (`K`, `R`, `H`, plus `O`).
+    Basic = 5,
+    /// Disulfide-forming cysteine (`C`).
+    Cysteine = 6,
+    /// Cyclic imino proline (`P`).
+    Proline = 7,
+}
+
+impl MurphyGroup {
+    pub const COUNT: usize = 8;
+
+    /// Maps any of the 26 `Residue` tokens to its 3-bit `MurphyGroup` via an exhaustive match.
+    #[inline]
+    #[must_use]
+    pub const fn from_residue(res: Residue) -> Self {
+        match res {
+            Residue::I | Residue::L | Residue::M | Residue::V | Residue::J => Self::Aliphatic,
+            Residue::A | Residue::G => Self::Small,
+            Residue::S | Residue::T | Residue::U => Self::Polar,
+            Residue::F | Residue::W | Residue::Y => Self::Aromatic,
+            Residue::D
+            | Residue::E
+            | Residue::N
+            | Residue::Q
+            | Residue::B
+            | Residue::Z
+            | Residue::X => Self::AcidicAmide,
+            Residue::H | Residue::K | Residue::R | Residue::O => Self::Basic,
+            Residue::C => Self::Cysteine,
+            Residue::P => Self::Proline,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+/// 15-bit reduced-alphabet 5-mer key (`0..32,768`).
+///
+/// Distinct newtype from `Exact3Mer` so the compiler prevents indexing the 5-mer CSR table
+/// with an `Exact3Mer` key or vice versa.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Murphy5Mer(u16);
+
+impl Murphy5Mer {
+    pub const SPACE: usize = 1 << 15; // 32,768
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Murphy5Mer::SPACE is 32,768 (1 << 15), so SPACE - 1 is 0x7FFF which fits in u16"
+    )]
+    const MASK: u16 = (Self::SPACE - 1) as u16;
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// 15-bit exact 3-mer key (`3 x 5-bit` `Residue` codes in `0..32,768`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Exact3Mer(u16);
+
+impl Exact3Mer {
+    pub const SPACE: usize = 1 << 15; // 32,768
+    pub const BITSET_WORDS: usize = Self::SPACE / 64; // 512 u64 words (4 KiB)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Exact3Mer::SPACE is 32,768 (1 << 15), so SPACE - 1 is 0x7FFF which fits in u16"
+    )]
+    const MASK: u16 = (Self::SPACE - 1) as u16;
+
+    #[inline]
+    #[must_use]
+    pub const fn word_and_mask(self) -> (usize, u64) {
+        let idx = self.0 as usize;
+        (idx >> 6, 1u64 << (idx & 63))
+    }
+}
+
+/// Stateful rolling 5-residue window over `MurphyGroup` codes.
+///
+/// Makes unprimed window reads (`< 5` residues seen) unrepresentable by returning `Option<Murphy5Mer>`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RollingMurphy5Mer {
+    bits: u16,
+    primed: u8,
+}
+
+impl RollingMurphy5Mer {
+    pub const WINDOW: usize = 5;
+
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { bits: 0, primed: 0 }
+    }
+
+    /// Shifts a new `Residue` into the rolling 15-bit register, returning `Some(Murphy5Mer)`
+    /// once at least 5 residues have been shifted in.
+    #[inline]
+    pub fn push(&mut self, res: Residue) -> Option<Murphy5Mer> {
+        let grp = MurphyGroup::from_residue(res).as_u16();
+        self.bits = ((self.bits << 3) | grp) & Murphy5Mer::MASK;
+        if (self.primed as usize) < Self::WINDOW {
+            self.primed += 1;
+        }
+        if (self.primed as usize) == Self::WINDOW {
+            Some(Murphy5Mer(self.bits))
+        } else {
+            None
+        }
+    }
+}
+
+/// Stateful rolling 3-residue window over exact 5-bit `Residue` codes.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RollingExact3Mer {
+    bits: u16,
+    primed: u8,
+}
+
+impl RollingExact3Mer {
+    pub const WINDOW: usize = 3;
+
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { bits: 0, primed: 0 }
+    }
+
+    /// Shifts a new `Residue` into the rolling 15-bit register, returning `Some(Exact3Mer)`
+    /// once at least 3 residues have been shifted in.
+    #[inline]
+    pub fn push(&mut self, res: Residue) -> Option<Exact3Mer> {
+        self.bits = ((self.bits << 5) | u16::from(res.as_u8())) & Exact3Mer::MASK;
+        if (self.primed as usize) < Self::WINDOW {
+            self.primed += 1;
+        }
+        if (self.primed as usize) == Self::WINDOW {
+            Some(Exact3Mer(self.bits))
+        } else {
+            None
+        }
+    }
+}
+
+/// Quantized 6-bit diagonal band index (`0..64`) for `(CentroidPos, QueryPos)` offset accumulation.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DiagonalBin(u8);
+
+impl DiagonalBin {
+    pub const COUNT: usize = 64;
+    const MASK: i32 = 63;
+
+    /// Computes the quantized diagonal band `((c_pos - q_pos) >> 3) & 63` from typed coordinates,
+    /// preventing accidental transposition of query and centroid positions.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "Bitwise AND with Self::MASK (63) restricts bin to 0..=63 before casting to u8"
+    )]
+    pub const fn from_positions(centroid_pos: CentroidPos, query_pos: QueryPos) -> Self {
+        let diff = (centroid_pos.0 as i32).wrapping_sub(query_pos.0 as i32);
+        let bin = (diff >> 3) & Self::MASK;
+        Self(bin as u8)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Stack-allocated 64-bin diagonal hit accumulator (`128 bytes`, 2 CPU cache lines, 64-byte aligned).
+#[repr(C, align(64))]
+#[derive(Clone, Debug)]
+pub struct DiagonalHistogram {
+    bins: [u16; DiagonalBin::COUNT],
+}
+
+const _: () = assert!(core::mem::size_of::<DiagonalHistogram>() == 128);
+const _: () = assert!(core::mem::align_of::<DiagonalHistogram>() == 64);
+
+impl Default for DiagonalHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiagonalHistogram {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bins: [0u16; DiagonalBin::COUNT],
+        }
+    }
+
+    #[inline]
+    pub fn record_hit(&mut self, bin: DiagonalBin) {
+        let slot = &mut self.bins[bin.as_usize()];
+        *slot = slot.saturating_add(1);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn max_hits(&self) -> u16 {
+        max_u16_64(&self.bins)
+    }
+}
+
+/// Domain state tracking whether at least one 5-mer diagonal hit was recorded in a [`DiagonalHistogram`],
+/// avoiding the 64-bin SIMD reduction (`max_u16_64`) on zero-hit targets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DiagonalHitPresence {
+    Empty,
+    NonEmpty,
+}
+
+impl DiagonalHitPresence {
+    #[inline]
+    #[must_use]
+    fn resolve_max_hits(self, hist: &DiagonalHistogram) -> u16 {
+        match self {
+            Self::Empty => 0,
+            Self::NonEmpty => hist.max_hits(),
+        }
+    }
+}
+
+/// Cohesive per-candidate diagonal and trimer hit accumulator, bundling the
+/// 64-byte-aligned [`DiagonalHistogram`], [`DiagonalHitPresence`] fast-path state, and `exact_3mer_hits`.
+#[derive(Clone, Debug)]
+struct PrefilterHitAccumulator {
+    diag_hist: DiagonalHistogram,
+    diag_presence: DiagonalHitPresence,
+    exact_3mer_hits: u16,
+}
+
+impl PrefilterHitAccumulator {
+    #[inline]
+    #[must_use]
+    const fn new() -> Self {
+        Self {
+            diag_hist: DiagonalHistogram::new(),
+            diag_presence: DiagonalHitPresence::Empty,
+            exact_3mer_hits: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn into_score(self) -> PrefilterScore {
+        PrefilterScore {
+            best_diagonal_hits: self.diag_presence.resolve_max_hits(&self.diag_hist),
+            exact_3mer_hits: self.exact_3mer_hits,
+        }
+    }
+}
+
+/// Cohesive domain score produced by `QueryKmerScorer` for a candidate centroid.
+///
+/// Ordered lexicographically by `best_diagonal_hits` (primary) then `exact_3mer_hits` (secondary).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrefilterScore {
+    pub best_diagonal_hits: u16,
+    pub exact_3mer_hits: u16,
+}
+
+/// Domain outcome of evaluating a centroid against `QueryKmerScorer` (eliminating boolean blindness).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PrefilterOutcome {
+    /// Either the query or the centroid has length `< 5`, so $k$-mer filtering is bypassed to
+    /// guarantee zero false negatives on short peptides.
+    ShortSequenceBypass,
+    /// Centroid met the diagonal / trimer similarity threshold and should proceed to affine DP.
+    Accepted(PrefilterScore),
+    /// Centroid fell below the prefilter threshold and can be pruned without affine DP.
+    Rejected(PrefilterScore),
+}
+
+impl PrefilterOutcome {
+    /// Returns `true` if the centroid should proceed to affine-gap dynamic programming (`ShortSequenceBypass` or `Accepted`).
+    #[inline]
+    #[must_use]
+    pub const fn is_candidate(self) -> bool {
+        matches!(self, Self::ShortSequenceBypass | Self::Accepted(_))
+    }
+
+    /// Returns the underlying `PrefilterScore` (`PrefilterScore::default()` for `ShortSequenceBypass`).
+    #[inline]
+    #[must_use]
+    pub const fn score(self) -> PrefilterScore {
+        match self {
+            Self::ShortSequenceBypass => PrefilterScore {
+                best_diagonal_hits: 0,
+                exact_3mer_hits: 0,
+            },
+            Self::Accepted(s) | Self::Rejected(s) => s,
+        }
+    }
+}
+
+/// Flat CSR query $k$-mer index for queries with `L_Q >= 5`.
+#[derive(Clone, Debug)]
+pub struct IndexedQueryKmers {
+    query_len: NonZeroU16,
+    /// CSR bucket offsets (`32,769` entries = `64 KiB` contiguous allocation).
+    head_offsets: Box<[u16]>,
+    /// Contiguous query start positions (`L_Q - 4` entries).
+    positions: Vec<QueryPos>,
+    /// Exact 3-mer presence bitset (`512` `u64` words = `4 KiB`).
+    exact_3mer_bits: Box<[u64]>,
+}
+
+/// Maximum CSR posting list entries visited per centroid position to guarantee strict `O(L_C)`
+/// worst-case runtime even on pathological homopolymer queries.
+const MAX_POSTINGS_PER_KMER: usize = 16;
+
+/// Reduced-alphabet 5-mer diagonal & exact 3-mer prefilter index over a query sequence `Q`.
+///
+/// Modeled as an Algebraic Data Type (`enum`) so queries shorter than 5 residues (`ShortBypass`)
+/// perform **zero heap allocations** and automatically bypass $k$-mer pruning.
+#[derive(Clone, Debug)]
+pub enum QueryKmerScorer {
+    /// Query has length `< 5`; $k$-mer prefiltering is bypassed (`0` heap bytes allocated).
+    ShortBypass { query_len: u8 },
+    /// Query has length `>= 5` (capped at `u16::MAX`), indexed in a flat 2-pass CSR table.
+    Indexed(IndexedQueryKmers),
+}
+
+impl QueryKmerScorer {
+    /// Builds a `QueryKmerScorer` in 2 linear `O(L_Q)` passes with zero jagged allocations.
+    #[must_use]
+    pub fn new(query: &[Residue]) -> Self {
+        let capped_len = query.len().min(usize::from(u16::MAX));
+        if capped_len < RollingMurphy5Mer::WINDOW {
+            return Self::ShortBypass {
+                query_len: u8::try_from(capped_len).unwrap_or(0),
+            };
+        }
+        let query_slice = &query[..capped_len];
+        let Some(query_len) = u16::try_from(capped_len).ok().and_then(NonZeroU16::new) else {
+            return Self::ShortBypass { query_len: 0 };
+        };
+
+        let mut head_offsets = vec![0u16; Murphy5Mer::SPACE + 1].into_boxed_slice();
+        let mut exact_3mer_bits = vec![0u64; Exact3Mer::BITSET_WORDS].into_boxed_slice();
+
+        // Pass 1: count Murphy5Mer frequencies and populate the exact 3-mer bitset
+        let mut m5_roller = RollingMurphy5Mer::new();
+        let mut e3_roller = RollingExact3Mer::new();
+        for &res in query_slice {
+            if let Some(e3) = e3_roller.push(res) {
+                let (w, mask) = e3.word_and_mask();
+                exact_3mer_bits[w] |= mask;
+            }
+            if let Some(m5) = m5_roller.push(res) {
+                let slot = &mut head_offsets[m5.as_usize() + 1];
+                *slot = slot.saturating_add(1);
+            }
+        }
+
+        // Prefix sum to convert counts into CSR bucket start offsets
+        let mut running = 0u16;
+        for slot in &mut *head_offsets {
+            running = running.saturating_add(*slot);
+            *slot = running;
+        }
+
+        // Pass 2: scatter query start positions into `positions` using `head_offsets` in-place
+        let num_kmers = capped_len - (RollingMurphy5Mer::WINDOW - 1);
+        let mut positions = vec![QueryPos(0); num_kmers];
+        let mut m5_roller2 = RollingMurphy5Mer::new();
+        for (idx, &res) in query_slice.iter().enumerate() {
+            if let Some(m5) = m5_roller2.push(res) {
+                let start_pos = QueryPos(
+                    u16::try_from(idx + 1 - RollingMurphy5Mer::WINDOW).unwrap_or(u16::MAX),
+                );
+                let bucket = m5.as_usize();
+                let dst = head_offsets[bucket] as usize;
+                if let Some(cell) = positions.get_mut(dst) {
+                    *cell = start_pos;
+                }
+                head_offsets[bucket] = head_offsets[bucket].saturating_add(1);
+            }
+        }
+        // Restore CSR bucket start offsets after in-place write cursor advancement
+        head_offsets.copy_within(0..Murphy5Mer::SPACE, 1);
+        head_offsets[0] = 0;
+
+        Self::Indexed(IndexedQueryKmers {
+            query_len,
+            head_offsets,
+            positions,
+            exact_3mer_bits,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn query_len(&self) -> usize {
+        match self {
+            Self::ShortBypass { query_len } => *query_len as usize,
+            Self::Indexed(ix) => ix.query_len.get() as usize,
+        }
+    }
+
+    /// Scores an unpacked centroid slice `&[Residue]` in `O(L_C)` time with zero heap allocations.
+    #[must_use]
+    pub fn score_centroid(&self, centroid: &[Residue]) -> PrefilterScore {
+        let Self::Indexed(ix) = self else {
+            return PrefilterScore::default();
+        };
+        let capped_c_len = centroid.len().min(usize::from(u16::MAX));
+        if capped_c_len < RollingExact3Mer::WINDOW {
+            return PrefilterScore::default();
+        }
+
+        let mut acc = PrefilterHitAccumulator::new();
+        let mut m5_roller = RollingMurphy5Mer::new();
+        let mut e3_roller = RollingExact3Mer::new();
+
+        for (c_idx, &res) in centroid[..capped_c_len].iter().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "capped_c_len <= usize::from(u16::MAX) guarantees c_idx fits in u16"
+            )]
+            let c_idx_u16 = c_idx as u16;
+            Self::step_residue(ix, res, c_idx_u16, &mut m5_roller, &mut e3_roller, &mut acc);
+        }
+
+        acc.into_score()
+    }
+
+    /// Scores a 5-bit packed centroid slice directly in `O(L_C)` time with **zero heap allocations**.
+    ///
+    /// Safely terminates if `packed_aa` is truncated or encounters an out-of-range 5-bit code.
+    #[must_use]
+    pub fn score_packed_centroid(&self, packed_aa: &[u8], centroid_len: u16) -> PrefilterScore {
+        let Self::Indexed(ix) = self else {
+            return PrefilterScore::default();
+        };
+        if usize::from(centroid_len) < RollingExact3Mer::WINDOW {
+            return PrefilterScore::default();
+        }
+
+        let mut acc = PrefilterHitAccumulator::new();
+        let mut m5_roller = RollingMurphy5Mer::new();
+        let mut e3_roller = RollingExact3Mer::new();
+
+        let _ = visit_packed_residues_5bit(packed_aa, centroid_len, |c_idx, res| {
+            Self::step_residue(ix, res, c_idx, &mut m5_roller, &mut e3_roller, &mut acc);
+            ControlFlow::Continue(())
+        });
+
+        acc.into_score()
+    }
+
+    /// Evaluates an unpacked centroid against the prefilter threshold for `min_pct_id`.
+    #[must_use]
+    pub fn evaluate_centroid(&self, centroid: &[Residue], min_pct_id: u8) -> PrefilterOutcome {
+        if self.query_len() < RollingMurphy5Mer::WINDOW
+            || centroid.len() < RollingMurphy5Mer::WINDOW
+        {
+            return PrefilterOutcome::ShortSequenceBypass;
+        }
+        let score = self.score_centroid(centroid);
+        self.classify_score(score, centroid.len(), min_pct_id)
+    }
+
+    /// Evaluates a 5-bit packed centroid slice directly against the prefilter threshold for `min_pct_id`.
+    #[must_use]
+    pub fn evaluate_packed_centroid(
+        &self,
+        packed_aa: &[u8],
+        centroid_len: u16,
+        min_pct_id: u8,
+    ) -> PrefilterOutcome {
+        if self.query_len() < RollingMurphy5Mer::WINDOW
+            || usize::from(centroid_len) < RollingMurphy5Mer::WINDOW
+        {
+            return PrefilterOutcome::ShortSequenceBypass;
+        }
+        let score = self.score_packed_centroid(packed_aa, centroid_len);
+        self.classify_score(score, usize::from(centroid_len), min_pct_id)
+    }
+
+    #[inline]
+    fn classify_score(
+        &self,
+        score: PrefilterScore,
+        centroid_len: usize,
+        min_pct_id: u8,
+    ) -> PrefilterOutcome {
+        let shorter = self.query_len().min(centroid_len);
+        if shorter < RollingMurphy5Mer::WINDOW {
+            return PrefilterOutcome::ShortSequenceBypass;
+        }
+
+        // Conservative threshold scaling with min_pct_id to preserve sensitivity while pruning unrelated families:
+        // At >= 50% identity, require stronger diagonal coherence; at lower identity, accept >= 1 diagonal 5-mer or >= 2 exact 3-mers.
+        let min_diag: u16 = if min_pct_id >= 70 {
+            u16::try_from(((shorter * 15) / 100).clamp(2, 64)).unwrap_or(64)
+        } else if min_pct_id >= 40 {
+            u16::try_from(((shorter * 5) / 100).clamp(1, 32)).unwrap_or(32)
+        } else {
+            1
+        };
+
+        if score.best_diagonal_hits >= min_diag
+            || score.exact_3mer_hits >= min_diag.saturating_add(1)
+        {
+            PrefilterOutcome::Accepted(score)
+        } else {
+            PrefilterOutcome::Rejected(score)
+        }
+    }
+
+    #[inline]
+    fn step_residue(
+        ix: &IndexedQueryKmers,
+        res: Residue,
+        c_idx: u16,
+        m5_roller: &mut RollingMurphy5Mer,
+        e3_roller: &mut RollingExact3Mer,
+        acc: &mut PrefilterHitAccumulator,
+    ) {
+        if let Some(e3) = e3_roller.push(res) {
+            let (w, mask) = e3.word_and_mask();
+            if (ix.exact_3mer_bits[w] & mask) != 0 {
+                acc.exact_3mer_hits = acc.exact_3mer_hits.saturating_add(1);
+            }
+        }
+        if let Some(m5) = m5_roller.push(res) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "RollingMurphy5Mer::WINDOW is the constant 5, which fits in u16"
+            )]
+            let window_u16 = RollingMurphy5Mer::WINDOW as u16;
+            let c_start = CentroidPos(c_idx + 1 - window_u16);
+            let bucket = m5.as_usize();
+            let start = ix.head_offsets[bucket] as usize;
+            let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
+            if start < end {
+                acc.diag_presence = DiagonalHitPresence::NonEmpty;
+                for &q_pos in &ix.positions[start..end] {
+                    let bin = DiagonalBin::from_positions(c_start, q_pos);
+                    acc.diag_hist.record_hit(bin);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// State3Di Structural 5-mer & Exact 3-mer Diagonal Prefilter
+// ============================================================================
+
+/// 8-class topological `State3Di` grouping (`0..=7`, 3 bits per token -> 15-bit 5-mer key).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Structural3DiGroup {
+    /// Extended/sheet curvature with backward tertiary partner (`S0`, `S1`, `S2`).
+    ExtBackward = 0,
+    /// Extended/sheet curvature with mid-backward tertiary partner (`S3`, `S4`).
+    ExtMidBack = 1,
+    /// Extended/sheet curvature with mid-forward tertiary partner (`S5`, `S6`).
+    ExtMidFwd = 2,
+    /// Extended/sheet curvature with forward tertiary partner (`S7`, `S8`, `S9`).
+    ExtForward = 3,
+    /// Helical/turn curvature with backward tertiary partner (`S10`, `S11`, `S12`).
+    HelixBackward = 4,
+    /// Helical/turn curvature with mid-backward tertiary partner (`S13`, `S14`).
+    HelixMidBack = 5,
+    /// Helical/turn curvature with mid-forward tertiary partner (`S15`, `S16`).
+    HelixMidFwd = 6,
+    /// Helical/turn curvature with forward tertiary partner (`S17`, `S18`, `S19`, `Unknown`).
+    HelixForward = 7,
+}
+
+impl Structural3DiGroup {
+    pub const COUNT: usize = 8;
+
+    #[inline]
+    #[must_use]
+    pub const fn from_state3di(st: State3Di) -> Self {
+        match st {
+            State3Di::S0 | State3Di::S1 | State3Di::S2 => Self::ExtBackward,
+            State3Di::S3 | State3Di::S4 => Self::ExtMidBack,
+            State3Di::S5 | State3Di::S6 => Self::ExtMidFwd,
+            State3Di::S7 | State3Di::S8 | State3Di::S9 => Self::ExtForward,
+            State3Di::S10 | State3Di::S11 | State3Di::S12 => Self::HelixBackward,
+            State3Di::S13 | State3Di::S14 => Self::HelixMidBack,
+            State3Di::S15 | State3Di::S16 => Self::HelixMidFwd,
+            State3Di::S17 | State3Di::S18 | State3Di::S19 | State3Di::Unknown => Self::HelixForward,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+/// 15-bit reduced-alphabet `State3Di` 5-mer key (`0..32,768`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct State3Di5Mer(u16);
+
+impl State3Di5Mer {
+    pub const SPACE: usize = 1 << 15;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "State3Di5Mer::SPACE is 32,768 (1 << 15), so SPACE - 1 is 0x7FFF which fits in u16"
+    )]
+    const MASK: u16 = (Self::SPACE - 1) as u16;
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// 15-bit exact `State3Di` 3-mer key (`3 x 5-bit` `State3Di` codes in `0..32,768`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Exact3Di3Mer(u16);
+
+impl Exact3Di3Mer {
+    pub const SPACE: usize = 1 << 15;
+    pub const BITSET_WORDS: usize = Self::SPACE / 64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Exact3Di3Mer::SPACE is 32,768 (1 << 15), so SPACE - 1 is 0x7FFF which fits in u16"
+    )]
+    const MASK: u16 = (Self::SPACE - 1) as u16;
+
+    #[inline]
+    #[must_use]
+    pub const fn word_and_mask(self) -> (usize, u64) {
+        let idx = self.0 as usize;
+        (idx >> 6, 1u64 << (idx & 63))
+    }
+}
+
+/// Stateful rolling 5-token window over `Structural3DiGroup` codes.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Rolling3Di5Mer {
+    bits: u16,
+    primed: u8,
+}
+
+impl Rolling3Di5Mer {
+    pub const WINDOW: usize = 5;
+
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { bits: 0, primed: 0 }
+    }
+
+    #[inline]
+    pub fn push(&mut self, st: State3Di) -> Option<State3Di5Mer> {
+        let grp = Structural3DiGroup::from_state3di(st).as_u16();
+        self.bits = ((self.bits << 3) | grp) & State3Di5Mer::MASK;
+        if (self.primed as usize) < Self::WINDOW {
+            self.primed += 1;
+        }
+        if (self.primed as usize) == Self::WINDOW {
+            Some(State3Di5Mer(self.bits))
+        } else {
+            None
+        }
+    }
+}
+
+/// Stateful rolling 3-token window over exact 5-bit `State3Di` codes.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RollingExact3Di3Mer {
+    bits: u16,
+    primed: u8,
+}
+
+impl RollingExact3Di3Mer {
+    pub const WINDOW: usize = 3;
+
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { bits: 0, primed: 0 }
+    }
+
+    #[inline]
+    pub fn push(&mut self, st: State3Di) -> Option<Exact3Di3Mer> {
+        self.bits = ((self.bits << 5) | u16::from(st.as_u8())) & Exact3Di3Mer::MASK;
+        if (self.primed as usize) < Self::WINDOW {
+            self.primed += 1;
+        }
+        if (self.primed as usize) == Self::WINDOW {
+            Some(Exact3Di3Mer(self.bits))
+        } else {
+            None
+        }
+    }
+}
+
+/// Flat CSR query `State3Di` $k$-mer index for queries with `L_Q >= 5`.
+#[derive(Clone, Debug)]
+pub struct IndexedQuery3DiKmers {
+    query_len: NonZeroU16,
+    head_offsets: Box<[u16]>,
+    positions: Vec<QueryPos>,
+    exact_3mer_bits: Box<[u64]>,
+}
+
+/// Zero-allocation `State3Di` 5-mer diagonal & exact 3-mer prefilter over a query's 3Di profile.
+#[derive(Clone, Debug)]
+pub enum Query3DiScorer {
+    ShortBypass { query_len: u8 },
+    Indexed(IndexedQuery3DiKmers),
+}
+
+impl Query3DiScorer {
+    /// Builds a `Query3DiScorer` in 2 linear `O(L_Q)` passes with zero jagged allocations.
+    #[must_use]
+    pub fn new(query_3di: &[State3Di]) -> Self {
+        let capped_len = query_3di.len().min(usize::from(u16::MAX));
+        if capped_len < Rolling3Di5Mer::WINDOW {
+            return Self::ShortBypass {
+                query_len: u8::try_from(capped_len).unwrap_or(0),
+            };
+        }
+        let query_slice = &query_3di[..capped_len];
+        let Some(query_len) = u16::try_from(capped_len).ok().and_then(NonZeroU16::new) else {
+            return Self::ShortBypass { query_len: 0 };
+        };
+
+        let mut head_offsets = vec![0u16; State3Di5Mer::SPACE + 1].into_boxed_slice();
+        let mut exact_3mer_bits = vec![0u64; Exact3Di3Mer::BITSET_WORDS].into_boxed_slice();
+
+        let mut s5_roller = Rolling3Di5Mer::new();
+        let mut e3_roller = RollingExact3Di3Mer::new();
+        for &st in query_slice {
+            if let Some(e3) = e3_roller.push(st) {
+                let (w, mask) = e3.word_and_mask();
+                exact_3mer_bits[w] |= mask;
+            }
+            if let Some(s5) = s5_roller.push(st) {
+                let slot = &mut head_offsets[s5.as_usize() + 1];
+                *slot = slot.saturating_add(1);
+            }
+        }
+
+        let mut running = 0u16;
+        for slot in &mut *head_offsets {
+            running = running.saturating_add(*slot);
+            *slot = running;
+        }
+
+        let num_kmers = capped_len - (Rolling3Di5Mer::WINDOW - 1);
+        let mut positions = vec![QueryPos(0); num_kmers];
+        let mut s5_roller2 = Rolling3Di5Mer::new();
+        for (idx, &st) in query_slice.iter().enumerate() {
+            if let Some(s5) = s5_roller2.push(st) {
+                let start_pos =
+                    QueryPos(u16::try_from(idx + 1 - Rolling3Di5Mer::WINDOW).unwrap_or(u16::MAX));
+                let bucket = s5.as_usize();
+                let dst = head_offsets[bucket] as usize;
+                if let Some(cell) = positions.get_mut(dst) {
+                    *cell = start_pos;
+                }
+                head_offsets[bucket] = head_offsets[bucket].saturating_add(1);
+            }
+        }
+        head_offsets.copy_within(0..State3Di5Mer::SPACE, 1);
+        head_offsets[0] = 0;
+
+        Self::Indexed(IndexedQuery3DiKmers {
+            query_len,
+            head_offsets,
+            positions,
+            exact_3mer_bits,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn query_len(&self) -> usize {
+        match self {
+            Self::ShortBypass { query_len } => *query_len as usize,
+            Self::Indexed(ix) => ix.query_len.get() as usize,
+        }
+    }
+
+    /// Scores an unpacked target `&[State3Di]` slice in `O(L_T)` time with zero heap allocations.
+    #[must_use]
+    pub fn score_3di(&self, target_3di: &[State3Di]) -> PrefilterScore {
+        let Self::Indexed(ix) = self else {
+            return PrefilterScore::default();
+        };
+        let capped_t_len = target_3di.len().min(usize::from(u16::MAX));
+        if capped_t_len < RollingExact3Di3Mer::WINDOW {
+            return PrefilterScore::default();
+        }
+
+        let mut acc = PrefilterHitAccumulator::new();
+        let mut s5_roller = Rolling3Di5Mer::new();
+        let mut e3_roller = RollingExact3Di3Mer::new();
+
+        for (t_idx, &st) in target_3di[..capped_t_len].iter().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "capped_t_len <= usize::from(u16::MAX) guarantees t_idx fits in u16"
+            )]
+            let t_idx_u16 = t_idx as u16;
+            Self::step_state3di(ix, st, t_idx_u16, &mut s5_roller, &mut e3_roller, &mut acc);
+        }
+
+        acc.into_score()
+    }
+
+    /// Scores a 5-bit packed `State3Di` slice directly in `O(L_T)` time with **zero heap allocations**.
+    #[must_use]
+    pub fn score_packed_3di(&self, packed_3di: &[u8], target_len: u16) -> PrefilterScore {
+        let Self::Indexed(ix) = self else {
+            return PrefilterScore::default();
+        };
+        if usize::from(target_len) < RollingExact3Di3Mer::WINDOW {
+            return PrefilterScore::default();
+        }
+
+        let mut acc = PrefilterHitAccumulator::new();
+        let mut s5_roller = Rolling3Di5Mer::new();
+        let mut e3_roller = RollingExact3Di3Mer::new();
+
+        let _ = visit_packed_3di_5bit(packed_3di, target_len, |t_idx, st| {
+            Self::step_state3di(ix, st, t_idx, &mut s5_roller, &mut e3_roller, &mut acc);
+            ControlFlow::Continue(())
+        });
+
+        acc.into_score()
+    }
+
+    /// Evaluates a 5-bit packed `State3Di` slice against the structural prefilter threshold.
+    #[must_use]
+    pub fn evaluate_packed_3di(
+        &self,
+        packed_3di: &[u8],
+        target_len: u16,
+        min_pct_id_3di: u8,
+    ) -> PrefilterOutcome {
+        if self.query_len() < Rolling3Di5Mer::WINDOW
+            || usize::from(target_len) < Rolling3Di5Mer::WINDOW
+        {
+            return PrefilterOutcome::ShortSequenceBypass;
+        }
+        let score = self.score_packed_3di(packed_3di, target_len);
+        let shorter = self.query_len().min(usize::from(target_len));
+        let min_diag: u16 = if min_pct_id_3di >= 60 {
+            u16::try_from(((shorter * 10) / 100).clamp(2, 48)).unwrap_or(48)
+        } else if min_pct_id_3di >= 30 {
+            u16::try_from(((shorter * 4) / 100).clamp(1, 24)).unwrap_or(24)
+        } else {
+            1
+        };
+
+        if score.best_diagonal_hits >= min_diag
+            || score.exact_3mer_hits >= min_diag.saturating_add(1)
+        {
+            PrefilterOutcome::Accepted(score)
+        } else {
+            PrefilterOutcome::Rejected(score)
+        }
+    }
+
+    #[inline]
+    fn step_state3di(
+        ix: &IndexedQuery3DiKmers,
+        st: State3Di,
+        t_idx: u16,
+        s5_roller: &mut Rolling3Di5Mer,
+        e3_roller: &mut RollingExact3Di3Mer,
+        acc: &mut PrefilterHitAccumulator,
+    ) {
+        if let Some(e3) = e3_roller.push(st) {
+            let (w, mask) = e3.word_and_mask();
+            if (ix.exact_3mer_bits[w] & mask) != 0 {
+                acc.exact_3mer_hits = acc.exact_3mer_hits.saturating_add(1);
+            }
+        }
+        if let Some(s5) = s5_roller.push(st) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Rolling3Di5Mer::WINDOW is the constant 5, which fits in u16"
+            )]
+            let window_u16 = Rolling3Di5Mer::WINDOW as u16;
+            let t_start = CentroidPos(t_idx + 1 - window_u16);
+            let bucket = s5.as_usize();
+            let start = ix.head_offsets[bucket] as usize;
+            let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
+            if start < end {
+                acc.diag_presence = DiagonalHitPresence::NonEmpty;
+                for &q_pos in &ix.positions[start..end] {
+                    let bin = DiagonalBin::from_positions(t_start, q_pos);
+                    acc.diag_hist.record_hit(bin);
+                }
+            }
+        }
+    }
+}

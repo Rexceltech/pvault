@@ -1,0 +1,836 @@
+//! Co-Located 128-Sequence Binary Header Page Spooler & Parallel Page Compression (`pvault_storage::metadata::page_builder`).
+//!
+//! Encodes each 128-sequence `page_arena` block as compact binary `PageSlot` records:
+//! - Elides `"UniRef100_"` / `"UniRef90_"` / `"UniRef50_"` prefixes via a 2-bit `PagePrefixKind` tag.
+//! - Decomposes `<STEM>[_<SPECIES>][/<START>-<END>]` via [`decompose_accession`] so coordinate spans
+//!   use 3–4 binary bytes instead of 7–11 ASCII bytes and stems front-code (`lcp`) against the previous
+//!   sequence in the same 128-sequence page.
+//! - Elides description length and delimiter bytes when a sequence's description is empty (`HasDescription == 0`).
+//! - Normalizes repeated `" n=1 Tax=<Organism> TaxID=<id>"` (`0x04`), `"Tax=<Organism> TaxID=<id>"` (`0x01`),
+//!   and `"RepID=<rep>"` (`0x02` exact / `0x03` stripped) substrings.
+//! - Stores `page_offsets: [u64; page_count + 1]` (`8 B/page` instead of `16 B/page` `HeaderPageEntryV2`).
+
+use crate::metadata::accession::{AccessionRange, SpeciesMnemonic, decompose_accession};
+use crate::metadata::io::{
+    write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
+};
+use crate::metadata::{HeaderPageCodec, MetadataIndex};
+use crate::spool::{BufTempFile, ColdPackSink};
+use pvault_core::types::TaxId;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::io::Write;
+use std::num::NonZeroU16;
+use std::path::Path;
+
+pub(crate) use crate::metadata::page_slot_codec::resolve_tax_canonical_match;
+pub use crate::metadata::page_slot_codec::{
+    REP_ID_EXACT_SENTINEL_BYTE, REP_ID_EXACT_SENTINEL_STR, REP_ID_STRIPPED_SENTINEL_BYTE,
+    REP_ID_STRIPPED_SENTINEL_STR, TAX_N1_ORGANISM_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_STR,
+    TAX_ORGANISM_SENTINEL_BYTE, TAX_ORGANISM_SENTINEL_STR, decode_page_slot_with,
+    decode_page_slots_accessions, expand_normalized_description,
+};
+use crate::metadata::page_slot_codec::{
+    append_pre_decomposed_description, append_resolved_description, encode_page_slot_parts,
+    parse_pre_decomposed_desc,
+};
+/// Number of 128-sequence header pages queued before parallel compression and sink flush (`64` pages = `8,192` sequences).
+const PARALLEL_PAGE_BATCH_LIMIT: usize = 64;
+
+/// Pre-resolved sequence header input for Phase B parallel 128-sequence `PageSlot` formatting.
+#[derive(Copy, Clone, Debug)]
+pub struct ResolvedPageSlotInput<'a> {
+    pub accession: &'a str,
+    pub description: &'a str,
+    pub species_id: Option<NonZeroU16>,
+    pub tax_canonical_match: bool,
+    pub meta: PreDecomposedMemberMeta,
+}
+
+/// Closed 2-bit domain enum for common `UniRef` accession prefixes.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PagePrefixKind {
+    None = 0,
+    UniRef100 = 1,
+    UniRef90 = 2,
+    UniRef50 = 3,
+}
+
+impl PagePrefixKind {
+    #[inline]
+    #[must_use]
+    pub fn split_prefix(acc: &str) -> (Self, &str) {
+        if let Some(rest) = acc.strip_prefix("UniRef100_") {
+            (Self::UniRef100, rest)
+        } else if let Some(rest) = acc.strip_prefix("UniRef90_") {
+            (Self::UniRef90, rest)
+        } else if let Some(rest) = acc.strip_prefix("UniRef50_") {
+            (Self::UniRef50, rest)
+        } else {
+            (Self::None, acc)
+        }
+    }
+
+    #[inline]
+    pub(super) const fn from_u8(bits: u8) -> Self {
+        match bits & 0x03 {
+            1 => Self::UniRef100,
+            2 => Self::UniRef90,
+            3 => Self::UniRef50,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::UniRef100 => "UniRef100_",
+            Self::UniRef90 => "UniRef90_",
+            Self::UniRef50 => "UniRef50_",
+        }
+    }
+}
+
+/// Pre-parsed taxonomy organism span inside a member description.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PreDecomposedTaxSpan {
+    None,
+    TaxIdMatch {
+        prefix_end: u16,
+        org_start: u16,
+        org_end: u16,
+        id_end: u16,
+        tax_sentinel: u8,
+    },
+    SwissProtOs {
+        org_start: u16,
+        org_end: u16,
+    },
+}
+
+/// Pre-parsed `RepID=` sentinel match inside a member description.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PreDecomposedRepId {
+    pub copy_end: u16,
+    pub after_rep_end: u16,
+    pub rep_sentinel: u8,
+}
+
+/// Pre-decomposed description normalization state computed on Rayon worker threads.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PreDecomposedDescMeta {
+    Empty,
+    Verbatim,
+    Fallback,
+    Parsed {
+        tax_span: PreDecomposedTaxSpan,
+        rep_match: Option<PreDecomposedRepId>,
+    },
+}
+
+/// Pre-decomposed member accession and description metadata computed in parallel on Rayon workers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PreDecomposedMemberMeta {
+    pub prefix_kind: PagePrefixKind,
+    pub stem_start: u16,
+    pub stem_end: u16,
+    pub species_start: u16,
+    pub species_end: u16,
+    pub species_mnemonic: Option<SpeciesMnemonic>,
+    pub range: Option<AccessionRange>,
+    pub desc: PreDecomposedDescMeta,
+}
+
+impl PreDecomposedMemberMeta {
+    /// Fixed binary wire size (`28` bytes) inside a Pass 2 `UnifiedSpoolRecord`.
+    pub const WIRE_BYTES: usize = 28;
+
+    /// Pre-parses `accession` (without description context; falls back to on-demand description parsing).
+    #[must_use]
+    pub fn from_accession(accession: &str) -> Self {
+        Self::from_member_inner(accession, PreDecomposedDescMeta::Fallback)
+    }
+
+    /// Pre-parses both `accession` and `description` on a Rayon worker thread so the main-thread
+    /// `flush_pending_clusters` loop performs zero substring searches or integer parses.
+    #[must_use]
+    pub fn from_member(accession: &str, description: &str, tax_id: Option<TaxId>) -> Self {
+        let desc = parse_pre_decomposed_desc(accession, description, tax_id);
+        Self::from_member_inner(accession, desc)
+    }
+
+    fn from_member_inner(accession: &str, desc: PreDecomposedDescMeta) -> Self {
+        let (prefix_kind, rest) = PagePrefixKind::split_prefix(accession);
+        let prefix_len = accession.len() - rest.len();
+        let dec = decompose_accession(rest);
+        let stem_start = u16::try_from(prefix_len).unwrap_or(0);
+        let stem_end = u16::try_from(prefix_len + dec.stem.len()).unwrap_or(0);
+        let (species_start, species_end, species_mnemonic) = if let Some(sp) = dec.species {
+            let sp_off = prefix_len + dec.stem.len() + 1;
+            (
+                u16::try_from(sp_off).unwrap_or(0),
+                u16::try_from(sp_off + sp.len()).unwrap_or(0),
+                SpeciesMnemonic::from_ascii_str(sp),
+            )
+        } else {
+            (0, 0, None)
+        };
+        Self {
+            prefix_kind,
+            stem_start,
+            stem_end,
+            species_start,
+            species_end,
+            species_mnemonic,
+            range: dec.range,
+            desc,
+        }
+    }
+
+    /// Serializes `self` into a 28-byte fixed-stride binary wire record.
+    #[inline]
+    #[must_use]
+    pub fn to_wire_bytes(&self) -> [u8; Self::WIRE_BYTES] {
+        let mut out = [0u8; Self::WIRE_BYTES];
+        let mut flags = (self.prefix_kind as u8) & 0x03;
+        if let Some(rng) = self.range {
+            flags |= 0x04;
+            out[12..14].copy_from_slice(&rng.start.to_le_bytes());
+            out[14..16].copy_from_slice(&rng.span.to_le_bytes());
+        }
+        let desc_tag: u8 = match self.desc {
+            PreDecomposedDescMeta::Empty => 0,
+            PreDecomposedDescMeta::Verbatim => 1,
+            PreDecomposedDescMeta::Fallback => 2,
+            PreDecomposedDescMeta::Parsed {
+                tax_span,
+                rep_match,
+            } => {
+                match tax_span {
+                    PreDecomposedTaxSpan::None => {}
+                    PreDecomposedTaxSpan::TaxIdMatch {
+                        prefix_end,
+                        org_start,
+                        org_end,
+                        id_end,
+                        tax_sentinel,
+                    } => {
+                        flags |= 1 << 5;
+                        out[1] = tax_sentinel;
+                        out[16..18].copy_from_slice(&prefix_end.to_le_bytes());
+                        out[18..20].copy_from_slice(&org_start.to_le_bytes());
+                        out[20..22].copy_from_slice(&org_end.to_le_bytes());
+                        out[22..24].copy_from_slice(&id_end.to_le_bytes());
+                    }
+                    PreDecomposedTaxSpan::SwissProtOs { org_start, org_end } => {
+                        flags |= 2 << 5;
+                        out[18..20].copy_from_slice(&org_start.to_le_bytes());
+                        out[20..22].copy_from_slice(&org_end.to_le_bytes());
+                    }
+                }
+                if let Some(rep) = rep_match {
+                    flags |= 0x80;
+                    out[2] = rep.rep_sentinel;
+                    out[24..26].copy_from_slice(&rep.copy_end.to_le_bytes());
+                    out[26..28].copy_from_slice(&rep.after_rep_end.to_le_bytes());
+                }
+                3
+            }
+        };
+        flags |= (desc_tag & 0x03) << 3;
+        out[0] = flags;
+        out[4..6].copy_from_slice(&self.stem_start.to_le_bytes());
+        out[6..8].copy_from_slice(&self.stem_end.to_le_bytes());
+        out[8..10].copy_from_slice(&self.species_start.to_le_bytes());
+        out[10..12].copy_from_slice(&self.species_end.to_le_bytes());
+        out
+    }
+
+    /// Reconstructs `Self` from a 28-byte binary wire record and the borrowed `accession` slice
+    /// with zero substring scanning.
+    #[inline]
+    #[must_use]
+    pub fn from_wire_bytes(accession: &str, wire: &[u8; Self::WIRE_BYTES]) -> Self {
+        let flags = wire[0];
+        let prefix_kind = PagePrefixKind::from_u8(flags & 0x03);
+        let has_range = (flags & 0x04) != 0;
+        let desc_tag = (flags >> 3) & 0x03;
+        let tax_span_tag = (flags >> 5) & 0x03;
+        let has_rep_match = (flags & 0x80) != 0;
+
+        let stem_start = u16::from_le_bytes([wire[4], wire[5]]);
+        let stem_end = u16::from_le_bytes([wire[6], wire[7]]);
+        let species_start = u16::from_le_bytes([wire[8], wire[9]]);
+        let species_end = u16::from_le_bytes([wire[10], wire[11]]);
+        let species_mnemonic = if species_end > species_start {
+            accession
+                .get(species_start as usize..species_end as usize)
+                .and_then(SpeciesMnemonic::from_ascii_str)
+        } else {
+            None
+        };
+        let range = if has_range {
+            Some(AccessionRange {
+                start: u16::from_le_bytes([wire[12], wire[13]]),
+                span: u16::from_le_bytes([wire[14], wire[15]]),
+            })
+        } else {
+            None
+        };
+        let desc = match desc_tag {
+            0 => PreDecomposedDescMeta::Empty,
+            1 => PreDecomposedDescMeta::Verbatim,
+            2 => PreDecomposedDescMeta::Fallback,
+            _ => {
+                let tax_span = match tax_span_tag {
+                    1 => PreDecomposedTaxSpan::TaxIdMatch {
+                        prefix_end: u16::from_le_bytes([wire[16], wire[17]]),
+                        org_start: u16::from_le_bytes([wire[18], wire[19]]),
+                        org_end: u16::from_le_bytes([wire[20], wire[21]]),
+                        id_end: u16::from_le_bytes([wire[22], wire[23]]),
+                        tax_sentinel: wire[1],
+                    },
+                    2 => PreDecomposedTaxSpan::SwissProtOs {
+                        org_start: u16::from_le_bytes([wire[18], wire[19]]),
+                        org_end: u16::from_le_bytes([wire[20], wire[21]]),
+                    },
+                    _ => PreDecomposedTaxSpan::None,
+                };
+                let rep_match = if has_rep_match {
+                    Some(PreDecomposedRepId {
+                        copy_end: u16::from_le_bytes([wire[24], wire[25]]),
+                        after_rep_end: u16::from_le_bytes([wire[26], wire[27]]),
+                        rep_sentinel: wire[2],
+                    })
+                } else {
+                    None
+                };
+                PreDecomposedDescMeta::Parsed {
+                    tax_span,
+                    rep_match,
+                }
+            }
+        };
+        Self {
+            prefix_kind,
+            stem_start,
+            stem_end,
+            species_start,
+            species_end,
+            species_mnemonic,
+            range,
+            desc,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn stem_bytes<'a>(&self, accession: &'a str) -> &'a [u8] {
+        &accession.as_bytes()[self.stem_start as usize..self.stem_end as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn species_str<'a>(&self, accession: &'a str) -> Option<&'a str> {
+        if self.species_end > self.species_start {
+            accession.get(self.species_start as usize..self.species_end as usize)
+        } else {
+            None
+        }
+    }
+}
+
+struct RawHeaderPage {
+    bytes: Vec<u8>,
+    non_empty: bool,
+}
+
+/// Bounded-memory spooler for 128-sequence binary-encoded header pages (`page_offsets` + `page_arena`).
+pub struct HeaderPageSpooler {
+    page_codec: HeaderPageCodec,
+    page_count: u32,
+    page_arena_byte_len: u64,
+    page_offsets_mem: Vec<u64>,
+    page_arena_mem: Vec<u8>,
+    page_offsets_spool: Option<BufTempFile>,
+    page_arena_spool: Option<BufTempFile>,
+    pending_page_buf: Vec<u8>,
+    pending_page_count: usize,
+    pending_page_non_empty: bool,
+    prev_stem_buf: Vec<u8>,
+    desc_scratch: Vec<u8>,
+    queued_pages: Vec<RawHeaderPage>,
+}
+
+impl HeaderPageSpooler {
+    #[must_use]
+    pub fn new(page_codec: HeaderPageCodec) -> Self {
+        Self {
+            page_codec,
+            page_count: 0,
+            page_arena_byte_len: 0,
+            page_offsets_mem: Vec::new(),
+            page_arena_mem: Vec::new(),
+            page_offsets_spool: None,
+            page_arena_spool: None,
+            pending_page_buf: Vec::with_capacity(4096),
+            pending_page_count: 0,
+            pending_page_non_empty: false,
+            prev_stem_buf: Vec::with_capacity(64),
+            desc_scratch: Vec::with_capacity(256),
+            queued_pages: Vec::with_capacity(PARALLEL_PAGE_BATCH_LIMIT),
+        }
+    }
+
+    pub const fn set_page_codec(&mut self, codec: HeaderPageCodec) {
+        self.page_codec = codec;
+    }
+
+    /// Appends a sequence's `(accession, description)` into the active 128-sequence binary page buffer.
+    pub fn push_sequence_header(
+        &mut self,
+        accession: &str,
+        description: &str,
+        tax_id: Option<TaxId>,
+        species_id: Option<NonZeroU16>,
+        tax_organisms: &mut HashMap<u32, String>,
+        spool_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let meta = PreDecomposedMemberMeta::from_member(accession, description, tax_id);
+        self.push_pre_decomposed_header(
+            accession,
+            &meta,
+            description,
+            tax_id,
+            species_id,
+            tax_organisms,
+            spool_dir,
+        )
+    }
+
+    /// Appends a pre-decomposed sequence's header into the active 128-sequence binary page buffer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pre-decomposed header push avoids intermediate struct allocation on hot ingest path"
+    )]
+    pub fn push_pre_decomposed_header(
+        &mut self,
+        accession: &str,
+        meta: &PreDecomposedMemberMeta,
+        description: &str,
+        tax_id: Option<TaxId>,
+        species_id: Option<NonZeroU16>,
+        tax_organisms: &mut HashMap<u32, String>,
+        spool_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        self.push_pre_decomposed_header_with_pack(
+            accession,
+            meta,
+            description,
+            tax_id,
+            species_id,
+            tax_organisms,
+            spool_dir,
+            None,
+        )
+    }
+
+    /// Appends a pre-decomposed sequence's header into the active 128-sequence binary page buffer,
+    /// flushing full page batches into `cold_pack` when `Some`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pre-decomposed header push avoids intermediate struct allocation on hot ingest path"
+    )]
+    pub fn push_pre_decomposed_header_with_pack(
+        &mut self,
+        accession: &str,
+        meta: &PreDecomposedMemberMeta,
+        description: &str,
+        tax_id: Option<TaxId>,
+        species_id: Option<NonZeroU16>,
+        tax_organisms: &mut HashMap<u32, String>,
+        spool_dir: Option<&Path>,
+        cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<()> {
+        if !accession.is_empty() || !description.is_empty() {
+            self.pending_page_non_empty = true;
+        }
+        self.desc_scratch.clear();
+        if !description.is_empty() {
+            append_pre_decomposed_description(
+                accession,
+                description,
+                tax_id,
+                meta.desc,
+                tax_organisms,
+                &mut self.desc_scratch,
+            );
+        }
+        encode_page_slot_parts(
+            meta.prefix_kind,
+            meta.stem_bytes(accession),
+            meta.species_str(accession),
+            species_id,
+            meta.range,
+            &self.desc_scratch,
+            &mut self.prev_stem_buf,
+            &mut self.pending_page_buf,
+        );
+        self.pending_page_count += 1;
+
+        if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
+            self.seal_current_page_with_pack(spool_dir, cold_pack)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn append_resolved_slot(&mut self, slot: &ResolvedPageSlotInput<'_>) {
+        if !slot.accession.is_empty() || !slot.description.is_empty() {
+            self.pending_page_non_empty = true;
+        }
+        self.desc_scratch.clear();
+        if !slot.description.is_empty() {
+            append_resolved_description(
+                slot.accession,
+                slot.description,
+                slot.meta.desc,
+                slot.tax_canonical_match,
+                &mut self.desc_scratch,
+            );
+        }
+        encode_page_slot_parts(
+            slot.meta.prefix_kind,
+            slot.meta.stem_bytes(slot.accession),
+            slot.meta.species_str(slot.accession),
+            slot.species_id,
+            slot.meta.range,
+            &self.desc_scratch,
+            &mut self.prev_stem_buf,
+            &mut self.pending_page_buf,
+        );
+        self.pending_page_count += 1;
+    }
+
+    /// Encodes a batch of Phase-A-resolved sequence headers, formatting all
+    /// complete 128-sequence pages in parallel across Rayon worker threads while preserving
+    /// exact `SeqId` page boundary alignment.
+    pub fn push_resolved_batch(
+        &mut self,
+        inputs: &[ResolvedPageSlotInput<'_>],
+        spool_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        self.push_resolved_batch_with_pack(inputs, spool_dir, None)
+    }
+
+    /// Encodes a batch of Phase-A-resolved sequence headers, writing
+    /// compressed 128-sequence header pages directly into `cold_pack` when `Some`.
+    pub fn push_resolved_batch_with_pack(
+        &mut self,
+        inputs: &[ResolvedPageSlotInput<'_>],
+        spool_dir: Option<&Path>,
+        mut cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let mut cursor = 0usize;
+        if self.pending_page_count > 0 {
+            let needed = MetadataIndex::SEQS_PER_HEADER_PAGE - self.pending_page_count;
+            let take = needed.min(inputs.len());
+            for slot in &inputs[..take] {
+                self.append_resolved_slot(slot);
+            }
+            if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
+                self.seal_current_page_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+            }
+            cursor += take;
+        }
+
+        let rem = &inputs[cursor..];
+        let full_pages_count = rem.len() / MetadataIndex::SEQS_PER_HEADER_PAGE;
+        let full_seqs_len = full_pages_count * MetadataIndex::SEQS_PER_HEADER_PAGE;
+        if full_pages_count > 0 {
+            if !self.queued_pages.is_empty() {
+                self.flush_queued_pages_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+            }
+            let codec = self.page_codec;
+            let wave_limit = crate::config::PvaultResourceConfig::global()
+                .ingest
+                .header_page_wave_limit();
+            let wave_seqs = wave_limit * MetadataIndex::SEQS_PER_HEADER_PAGE;
+            let full_slice = &rem[..full_seqs_len];
+            for wave_slice in full_slice.chunks(wave_seqs) {
+                let wave_pages = wave_slice.len() / MetadataIndex::SEQS_PER_HEADER_PAGE;
+                let compressed_batch: Vec<Option<Vec<u8>>> = if wave_pages == 1 {
+                    vec![Self::format_and_compress_full_page(wave_slice, codec)?]
+                } else {
+                    wave_slice
+                        .par_chunks_exact(MetadataIndex::SEQS_PER_HEADER_PAGE)
+                        .map(|page_slots| Self::format_and_compress_full_page(page_slots, codec))
+                        .collect::<anyhow::Result<Vec<Option<Vec<u8>>>>>()?
+                };
+                self.write_compressed_page_batch_with_pack(
+                    compressed_batch,
+                    spool_dir,
+                    cold_pack.as_deref_mut(),
+                )?;
+            }
+        }
+
+        for slot in &rem[full_seqs_len..] {
+            self.append_resolved_slot(slot);
+            if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
+                self.seal_current_page_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn format_and_compress_full_page(
+        page_slots: &[ResolvedPageSlotInput<'_>],
+        codec: HeaderPageCodec,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut page_buf = Vec::with_capacity(4096);
+        let mut prev_stem_buf = Vec::with_capacity(64);
+        let mut desc_scratch = Vec::with_capacity(256);
+        let mut non_empty = false;
+        for slot in page_slots {
+            if !slot.accession.is_empty() || !slot.description.is_empty() {
+                non_empty = true;
+            }
+            desc_scratch.clear();
+            if !slot.description.is_empty() {
+                append_resolved_description(
+                    slot.accession,
+                    slot.description,
+                    slot.meta.desc,
+                    slot.tax_canonical_match,
+                    &mut desc_scratch,
+                );
+            }
+            encode_page_slot_parts(
+                slot.meta.prefix_kind,
+                slot.meta.stem_bytes(slot.accession),
+                slot.meta.species_str(slot.accession),
+                slot.species_id,
+                slot.meta.range,
+                &desc_scratch,
+                &mut prev_stem_buf,
+                &mut page_buf,
+            );
+        }
+        if non_empty {
+            Ok(Some(codec.compress(&page_buf)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn seal_current_page_with_pack(
+        &mut self,
+        spool_dir: Option<&Path>,
+        cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<()> {
+        if self.pending_page_count == 0 {
+            return Ok(());
+        }
+        let bytes = std::mem::replace(&mut self.pending_page_buf, Vec::with_capacity(4096));
+        let non_empty = self.pending_page_non_empty;
+        self.pending_page_count = 0;
+        self.pending_page_non_empty = false;
+        self.prev_stem_buf.clear();
+
+        self.queued_pages.push(RawHeaderPage { bytes, non_empty });
+        if self.queued_pages.len() >= PARALLEL_PAGE_BATCH_LIMIT {
+            self.flush_queued_pages_with_pack(spool_dir, cold_pack)?;
+        }
+        Ok(())
+    }
+
+    /// Compresses all queued 128-sequence pages in parallel across Rayon worker threads
+    /// and writes their `u64` `page_offsets` and compressed payloads in order.
+    pub fn flush_queued_pages(&mut self, spool_dir: Option<&Path>) -> anyhow::Result<()> {
+        self.flush_queued_pages_with_pack(spool_dir, None)
+    }
+
+    /// Compresses all queued 128-sequence pages in parallel across Rayon worker threads,
+    /// writing compressed pages directly to `cold_pack` when `Some`.
+    pub fn flush_queued_pages_with_pack(
+        &mut self,
+        spool_dir: Option<&Path>,
+        cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<()> {
+        if self.queued_pages.is_empty() {
+            return Ok(());
+        }
+        let codec = self.page_codec;
+        let pages = std::mem::take(&mut self.queued_pages);
+        let compressed_batch: Vec<Option<Vec<u8>>> = if pages.len() == 1 {
+            let page = &pages[0];
+            vec![if page.non_empty {
+                Some(codec.compress(&page.bytes)?)
+            } else {
+                None
+            }]
+        } else {
+            pages
+                .par_iter()
+                .map(|page| {
+                    if page.non_empty {
+                        Ok(Some(codec.compress(&page.bytes)?))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect::<anyhow::Result<Vec<Option<Vec<u8>>>>>()?
+        };
+        self.write_compressed_page_batch_with_pack(compressed_batch, spool_dir, cold_pack)
+    }
+
+    fn write_compressed_page_batch_with_pack(
+        &mut self,
+        compressed_batch: Vec<Option<Vec<u8>>>,
+        spool_dir: Option<&Path>,
+        cold_pack: Option<&mut ColdPackSink>,
+    ) -> anyhow::Result<()> {
+        if let Some(dir) = spool_dir
+            && self.page_offsets_spool.is_none()
+        {
+            let mut d_spool = BufTempFile::create(dir)?;
+            if !self.page_offsets_mem.is_empty() {
+                d_spool
+                    .writer
+                    .write_all(bytemuck::cast_slice(&self.page_offsets_mem))?;
+                self.page_offsets_mem = Vec::new();
+            }
+            self.page_offsets_spool = Some(d_spool);
+            if cold_pack.is_none() {
+                let mut a_spool = BufTempFile::create(dir)?;
+                if !self.page_arena_mem.is_empty() {
+                    a_spool.writer.write_all(&self.page_arena_mem)?;
+                    self.page_arena_mem = Vec::new();
+                }
+                self.page_arena_spool = Some(a_spool);
+            }
+        }
+
+        if let Some(pack) = cold_pack {
+            for comp_opt in compressed_batch {
+                let entry: u64 = if let Some(ref comp) = comp_opt {
+                    let (pack_off, byte_len) = pack.append_aligned(comp, 1, spool_dir)?;
+                    if pack_off >= (1u64 << 44) || byte_len >= (1u32 << 20) {
+                        anyhow::bail!(
+                            "Header page external pack bounds overflow (off={pack_off}, len={byte_len})"
+                        );
+                    }
+                    (pack_off & 0x0000_0FFF_FFFF_FFFF) | (u64::from(byte_len) << 44)
+                } else {
+                    0
+                };
+                self.page_count += 1;
+                if let Some(d_spool) = &mut self.page_offsets_spool {
+                    d_spool.writer.write_all(&entry.to_le_bytes())?;
+                } else {
+                    self.page_offsets_mem.push(entry);
+                }
+            }
+            return Ok(());
+        }
+
+        for comp_opt in compressed_batch {
+            let offset = self.page_arena_byte_len;
+            if let Some(ref comp) = comp_opt {
+                let byte_len = u64::try_from(comp.len())?;
+                self.page_arena_byte_len = self
+                    .page_arena_byte_len
+                    .checked_add(byte_len)
+                    .ok_or_else(|| anyhow::anyhow!("Header page_arena overflow"))?;
+            }
+            self.page_count += 1;
+
+            if let Some(d_spool) = &mut self.page_offsets_spool {
+                d_spool.writer.write_all(&offset.to_le_bytes())?;
+                if let (Some(a_spool), Some(comp)) = (&mut self.page_arena_spool, comp_opt) {
+                    a_spool.writer.write_all(&comp)?;
+                }
+            } else {
+                self.page_offsets_mem.push(offset);
+                if let Some(comp) = comp_opt {
+                    self.page_arena_mem.extend_from_slice(&comp);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalizes any partial trailing page, compresses all remaining queued pages, and writes
+    /// `page_offsets: [u64; page_count + 1]` + `page_arena` into `out`.
+    pub fn finish_into<W: Write>(
+        self,
+        spool_dir: Option<&Path>,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        self.finish_into_with_pack(spool_dir, None, out)
+    }
+
+    /// Finalizes any partial trailing page and writes `page_dir` + `page_arena` into `out`.
+    /// When `cold_pack` is `Some`, writes self-describing `[u64; page_count]` entries and
+    /// `page_arena_byte_len = 0`.
+    pub fn finish_into_with_pack<W: Write>(
+        mut self,
+        spool_dir: Option<&Path>,
+        mut cold_pack: Option<&mut ColdPackSink>,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        self.seal_current_page_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+        self.flush_queued_pages_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+
+        if cold_pack.is_some() {
+            anyhow::ensure!(
+                self.page_arena_byte_len == 0
+                    && self.page_arena_mem.is_empty()
+                    && self.page_arena_spool.is_none(),
+                "HeaderPageSpooler invariant violation (no mixed page sink): mixed non-pack (page_arena_byte_len={}) and cold_pack page flushes",
+                self.page_arena_byte_len
+            );
+            if let Some(d_spool) = self.page_offsets_spool.take() {
+                let mut reader = d_spool.into_reader()?;
+                write_u32_io(out, self.page_count)?;
+                std::io::copy(&mut reader, out)?;
+            } else {
+                write_pod_slice_io(out, &self.page_offsets_mem)?;
+            }
+            write_u64_io(out, 0u64)?;
+            return Ok(());
+        }
+
+        let offsets_count = self
+            .page_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Header page_offsets count overflow"))?;
+
+        if let Some(mut d_spool) = self.page_offsets_spool.take() {
+            d_spool
+                .writer
+                .write_all(&self.page_arena_byte_len.to_le_bytes())?;
+            let mut reader = d_spool.into_reader()?;
+            write_u32_io(out, offsets_count)?;
+            std::io::copy(&mut reader, out)?;
+        } else {
+            self.page_offsets_mem.push(self.page_arena_byte_len);
+            write_pod_slice_io(out, &self.page_offsets_mem)?;
+        }
+
+        if let Some(a_spool) = self.page_arena_spool.take() {
+            let mut reader = a_spool.into_reader()?;
+            write_u64_io(out, self.page_arena_byte_len)?;
+            std::io::copy(&mut reader, out)?;
+        } else {
+            write_byte_slice_u64_io(out, &self.page_arena_mem)?;
+        }
+        Ok(())
+    }
+}
