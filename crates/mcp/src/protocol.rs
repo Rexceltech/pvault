@@ -381,7 +381,7 @@ pub fn list_tools_payload() -> Value {
                 "description": "Vault layout and record counts.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "vault": { "type": "string" } }
+                    "properties": { "vault": {} }
                 }
             },
             {
@@ -390,14 +390,20 @@ pub fn list_tools_payload() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "tax_id": { "type": "integer" },
-                        "species": { "type": "string" },
-                        "family_name": { "type": "string" },
-                        "min_len": { "type": "integer" },
-                        "max_len": { "type": "integer" },
+                        "vault": {},
+                        "tax_id": {},
+                        "exclude_tax_ids": { "type": "array" },
+                        "species": {},
+                        "family_id": {},
+                        "family_name": {},
+                        "min_len": {},
+                        "max_len": {},
                         "has_3d": { "type": "boolean" },
-                        "min_plddt": { "type": "integer" },
-                        "intersect_handle": { "type": "string" }
+                        "min_plddt": {},
+                        "max_resolution": {},
+                        "structure_source": { "type": "string", "enum": ["pdb", "afdb", "af3", "boltz2", "esmatlas"] },
+                        "min_conformations": {},
+                        "intersect_handle": {}
                     }
                 }
             },
@@ -408,9 +414,10 @@ pub fn list_tools_payload() -> Value {
                     "type": "object",
                     "required": ["query"],
                     "properties": {
+                        "vault": {},
                         "query": { "type": "string" },
                         "mode": { "type": "string", "enum": ["exact", "prefix", "stem", "seq_id", "seq_hash", "domain_architecture"] },
-                        "limit": { "type": "integer" }
+                        "limit": {}
                     }
                 }
             },
@@ -421,11 +428,16 @@ pub fn list_tools_payload() -> Value {
                     "type": "object",
                     "required": ["pattern_or_query_seq"],
                     "properties": {
+                        "vault": {},
                         "pattern_or_query_seq": { "type": "string" },
                         "mode": { "type": "string", "enum": ["prosite_motif", "homolog_align", "structural_3di"] },
-                        "scope_handle": { "type": "string" },
-                        "min_pct_id": { "type": "integer" },
-                        "max_e_value": { "type": "number" }
+                        "scope_handle": {},
+                        "min_pct_id": {},
+                        "min_cov": {},
+                        "max_e_value": {},
+                        "comp_bias": { "type": "string", "enum": ["local_sliding_window", "none"] },
+                        "scoring_mode": { "type": "string", "enum": ["blosum62", "entropy_weighted"] },
+                        "prosite_scan_mode": { "type": "string", "enum": ["centroid_fast", "deep"] }
                     }
                 }
             },
@@ -435,8 +447,9 @@ pub fn list_tools_payload() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "cluster_id": { "type": "integer" },
-                        "family_name": { "type": "string" }
+                        "vault": {},
+                        "cluster_id": {},
+                        "family_name": {}
                     }
                 }
             },
@@ -446,10 +459,12 @@ pub fn list_tools_payload() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "seq_id": { "type": "integer" },
-                        "accession": { "type": "string" },
+                        "vault": {},
+                        "seq_id": {},
+                        "accession": {},
                         "residue_pairs": { "type": "array" },
-                        "output_pdb_path": { "type": "string" }
+                        "export_pdb": { "type": "boolean" },
+                        "output_pdb_path": {}
                     }
                 }
             },
@@ -460,11 +475,20 @@ pub fn list_tools_payload() -> Value {
                     "type": "object",
                     "required": ["handle_id_or_cluster_id"],
                     "properties": {
+                        "vault": {},
                         "handle_id_or_cluster_id": { "type": "string" },
-                        "output_path": { "type": "string" },
-                        "max_sequences": { "type": "integer" },
-                        "subsampling": { "type": "string" },
-                        "sdp_rules": { "type": "string" }
+                        "output_path": {},
+                        "max_sequences": {},
+                        "min_pct_id": {},
+                        "min_cov": {},
+                        "tax_id": {},
+                        "exclude_tax_ids": { "type": "array" },
+                        "col_start": {},
+                        "col_len": {},
+                        "query_seq": {},
+                        "header_format": { "type": "string", "enum": ["seq_id", "accession"] },
+                        "subsampling": {},
+                        "sdp_rules": {}
                     }
                 }
             },
@@ -475,10 +499,13 @@ pub fn list_tools_payload() -> Value {
                     "type": "object",
                     "required": ["fasta_query"],
                     "properties": {
+                        "vault": {},
                         "fasta_query": { "type": "string" },
-                        "output_path": { "type": "string" },
-                        "pairing_strategy": { "type": "string" },
-                        "subsampling": { "type": "string" }
+                        "output_path": {},
+                        "mode": { "type": "string", "enum": ["all", "unpaired", "paired"] },
+                        "pairing_strategy": { "type": "string", "enum": ["greedy", "best", "operon"] },
+                        "max_sequences": {},
+                        "subsampling": {}
                     }
                 }
             },
@@ -489,10 +516,11 @@ pub fn list_tools_payload() -> Value {
                     "type": "object",
                     "required": ["construct_seq"],
                     "properties": {
-                        "cluster_id": { "type": "integer" },
-                        "family_name": { "type": "string" },
+                        "vault": {},
+                        "cluster_id": {},
+                        "family_name": {},
                         "construct_seq": { "type": "string" },
-                        "scope_handle": { "type": "string" }
+                        "scope_handle": {}
                     }
                 }
             },
@@ -502,11 +530,13 @@ pub fn list_tools_payload() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "cluster_id": { "type": "integer" },
-                        "family_name": { "type": "string" },
-                        "construct_seq": { "type": "string" },
-                        "scope_handle": { "type": "string" },
-                        "top_k": { "type": "integer" }
+                        "vault": {},
+                        "cluster_id": {},
+                        "family_name": {},
+                        "construct_seq": {},
+                        "scope_handle": {},
+                        "max_active_cols": {},
+                        "top_k": {}
                     }
                 }
             },
@@ -516,11 +546,15 @@ pub fn list_tools_payload() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "cluster_id": { "type": "integer" },
-                        "family_name": { "type": "string" },
-                        "node_id": { "type": "integer" },
+                        "vault": {},
+                        "cluster_id": {},
+                        "family_name": {},
+                        "node_id": {},
                         "algorithm": { "type": "string", "enum": ["nj", "upgma"] },
-                        "asr_model": { "type": "string" }
+                        "asr_model": { "type": "string", "enum": ["blosum62", "jukes-cantor"] },
+                        "sdp_rules": {},
+                        "scope_handle": {},
+                        "max_leaves": {}
                     }
                 }
             }

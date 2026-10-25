@@ -14,10 +14,20 @@ use std::sync::LazyLock;
 pub enum AsrSubstitutionModel {
     /// Empirical BLOSUM62 log-odds scaled transition probabilities along branch lengths.
     #[default]
-    #[serde(rename = "blosum62", alias = "blosum62_empirical")]
+    #[serde(
+        rename = "blosum62",
+        alias = "blosum62_empirical",
+        alias = "blosum-62",
+        alias = "blosum_62"
+    )]
     Blosum62Empirical = 1,
     /// Uniform Jukes-Cantor 20-state transition model.
-    #[serde(rename = "jukes_cantor", alias = "uniform")]
+    #[serde(
+        rename = "jukes_cantor",
+        alias = "jukes-cantor",
+        alias = "jc",
+        alias = "uniform"
+    )]
     UniformJukesCantor = 2,
 }
 
@@ -27,13 +37,47 @@ impl AsrSubstitutionModel {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
             Some(s)
-                if s.eq_ignore_ascii_case("jukes_cantor")
+                if s.eq_ignore_ascii_case("jukes-cantor")
+                    || s.eq_ignore_ascii_case("jukes_cantor")
                     || s.eq_ignore_ascii_case("jc")
                     || s.eq_ignore_ascii_case("uniform") =>
             {
                 Self::UniformJukesCantor
             }
             _ => Self::Blosum62Empirical,
+        }
+    }
+
+    /// Fallibly parses a substitution model string, rejecting unknown models (such as `"wag"` or `"lg"`)
+    /// with an explicit error listing the supported models (`"blosum62"` and `"jukes-cantor"`).
+    pub fn try_parse(raw: &str) -> anyhow::Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("blosum62")
+            || trimmed.eq_ignore_ascii_case("blosum-62")
+            || trimmed.eq_ignore_ascii_case("blosum_62")
+            || trimmed.eq_ignore_ascii_case("blosum62_empirical")
+        {
+            Ok(Self::Blosum62Empirical)
+        } else if trimmed.eq_ignore_ascii_case("jukes-cantor")
+            || trimmed.eq_ignore_ascii_case("jukes_cantor")
+            || trimmed.eq_ignore_ascii_case("jc")
+            || trimmed.eq_ignore_ascii_case("uniform")
+        {
+            Ok(Self::UniformJukesCantor)
+        } else {
+            anyhow::bail!(
+                "Invalid ASR substitution model '{trimmed}': supported models are 'blosum62' and 'jukes-cantor'"
+            )
+        }
+    }
+
+    /// Fallibly parses an optional substitution model string, defaulting `None` or empty strings
+    /// to [`Self::Blosum62Empirical`].
+    pub fn try_parse_opt(raw: Option<&str>) -> anyhow::Result<Self> {
+        match raw {
+            Some(s) => Self::try_parse(s),
+            None => Ok(Self::Blosum62Empirical),
         }
     }
 
@@ -44,6 +88,15 @@ impl AsrSubstitutionModel {
             Self::Blosum62Empirical => "blosum62",
             Self::UniformJukesCantor => "jukes_cantor",
         }
+    }
+}
+
+impl core::str::FromStr for AsrSubstitutionModel {
+    type Err = anyhow::Error;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_parse(s)
     }
 }
 
@@ -649,4 +702,61 @@ fn build_asr_transition_matrix(model: AsrSubstitutionModel, branch_len: f32) -> 
         }
     }
     mat
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AsrSubstitutionModel;
+
+    #[test]
+    fn test_asr_substitution_model_parse_and_try_parse_unification() {
+        for valid_jc in [
+            "jukes-cantor",
+            "JUKES-CANTOR",
+            "jukes_cantor",
+            "jc",
+            "uniform",
+            " jukes-cantor ",
+        ] {
+            assert_eq!(
+                AsrSubstitutionModel::parse(Some(valid_jc)),
+                AsrSubstitutionModel::UniformJukesCantor
+            );
+            assert_eq!(
+                AsrSubstitutionModel::try_parse(valid_jc).unwrap(),
+                AsrSubstitutionModel::UniformJukesCantor
+            );
+        }
+
+        for valid_b62 in [
+            "",
+            "blosum62",
+            "BLOSUM62",
+            "blosum-62",
+            "blosum_62",
+            "blosum62_empirical",
+        ] {
+            assert_eq!(
+                AsrSubstitutionModel::parse(Some(valid_b62)),
+                AsrSubstitutionModel::Blosum62Empirical
+            );
+            assert_eq!(
+                AsrSubstitutionModel::try_parse(valid_b62).unwrap(),
+                AsrSubstitutionModel::Blosum62Empirical
+            );
+        }
+
+        assert_eq!(
+            AsrSubstitutionModel::try_parse_opt(None).unwrap(),
+            AsrSubstitutionModel::Blosum62Empirical
+        );
+
+        for invalid in ["wag", "WAG", "lg", "LG", "dayhoff", "jtt"] {
+            let err = AsrSubstitutionModel::try_parse(invalid)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blosum62"), "unexpected error: {err}");
+            assert!(err.contains("jukes-cantor"), "unexpected error: {err}");
+        }
+    }
 }

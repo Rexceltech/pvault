@@ -219,10 +219,12 @@ pub(crate) enum CliColabFoldMode {
     Paired,
 }
 
-#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliPairingStrategy {
     #[default]
+    #[value(name = "greedy", alias = "best", alias = "best-identity")]
     Greedy,
+    #[value(name = "operon", alias = "operon-proximity")]
     Operon,
 }
 
@@ -553,7 +555,7 @@ pub(crate) struct MsaArgs {
     /// Diversity-maximizing (`hhfilter:90:128`) or sub-clade (`afcluster:4:0`) MSA subsampling
     #[arg(long)]
     pub(crate) subsample: Option<String>,
-    /// Specificity-Determining Position (SDP) active-site column rules (e.g. `"189D, 216G, !226A"`)
+    /// Specificity-Determining Position (SDP) active-site column rules (e.g. `"189D, 216G, !226A"` or `"5=D, 8=[KR], 12=!P"`)
     #[arg(long)]
     pub(crate) sdp: Option<String>,
 }
@@ -645,8 +647,8 @@ pub(crate) struct ColabfoldArgs {
     /// Maximum sequences per synthesized MSA
     #[arg(long, default_value = "512")]
     pub(crate) max_seqs: NonZeroU32,
-    /// Taxonomic paralog pairing strategy (`greedy` or `operon`)
-    #[arg(long, value_enum, default_value_t = CliPairingStrategy::Greedy)]
+    /// Taxonomic paralog pairing strategy (`greedy` [alias: `best`] or `operon`)
+    #[arg(long, value_enum, ignore_case = true, default_value_t = CliPairingStrategy::Greedy)]
     pub(crate) pairing: CliPairingStrategy,
     /// Optional MSA subsampling mode (`top`, `hhfilter:90:128`, `afcluster:4:0`)
     #[arg(long)]
@@ -815,5 +817,46 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli_export_pdb.command, Commands::ExportPdb(_)));
+    }
+
+    #[test]
+    fn test_cli_measure_3d_and_pairing_aliases() {
+        for subcmd in ["measure-3d", "measure3d"] {
+            let cli_m3d = Cli::try_parse_from([
+                "pvault",
+                subcmd,
+                "--vault",
+                "afdb_ecoli.p3d",
+                "--seq-id",
+                "0",
+                "--pairs",
+                "2:10,5:32",
+            ]);
+            assert!(matches!(
+                cli_m3d.map(|c| c.command),
+                Ok(Commands::Measure3d(_))
+            ));
+        }
+
+        for pairing in ["greedy", "best", "GREEDY", "BEST"] {
+            let cli_cf = Cli::try_parse_from([
+                "pvault",
+                "colabfold",
+                "--vault",
+                "test.pvault",
+                "--fasta",
+                r">101\nACDEFGHIKLMNPQRSTVWY",
+                "--output",
+                "/tmp/out.a3m",
+                "--pairing",
+                pairing,
+            ]);
+            match cli_cf.map(|c| c.command) {
+                Ok(Commands::Colabfold(args)) => {
+                    assert_eq!(args.pairing, CliPairingStrategy::Greedy);
+                }
+                other => panic!("expected Colabfold subcommand, got {other:?}"),
+            }
+        }
     }
 }

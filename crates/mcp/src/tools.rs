@@ -709,31 +709,14 @@ impl<S: VaultStorage> McpServer<S> {
         let start = Instant::now();
         let params: SynthesizeMultimerMsaParams = serde_json::from_value(args.clone())?;
         let svc = self.service_for_vault(params.vault.as_deref())?;
-        let num_chains = params
-            .fasta_query
-            .lines()
-            .filter(|l| l.trim_start().starts_with('>'))
-            .count()
-            .max(1);
+        let parsed_chains = pvault_query::colabfold::parse_colabfold_fasta(&params.fasta_query)?;
+        let num_chains = parsed_chains.len().max(1);
         let mode = ColabFoldSearchMode::from_wire_mode(
             params.mode.as_deref().unwrap_or("unpaired+paired"),
             num_chains,
         );
-        let pairing = match params.pairing_strategy.as_deref() {
-            Some(s) if s.starts_with("operon") => {
-                let delta = s
-                    .split(':')
-                    .nth(1)
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .or(Some(20))
-                    .and_then(NonZeroU32::new)
-                    .unwrap_or(NonZeroU32::MIN);
-                ParalogPairingStrategy::OperonProximity {
-                    max_rank_delta: delta,
-                }
-            }
-            _ => ParalogPairingStrategy::BestIdentity,
-        };
+        let pairing =
+            ParalogPairingStrategy::from_wire_strategy(params.pairing_strategy.as_deref(), 20);
         let subsampling = parse_subsampling_mode(params.subsampling.as_deref());
         let max_seqs = NonZeroU32::new(u32::try_from(params.max_sequences).unwrap_or(1000))
             .unwrap_or(NonZeroU32::MIN);
@@ -922,6 +905,7 @@ impl<S: VaultStorage> McpServer<S> {
         args: &Value,
     ) -> anyhow::Result<Value> {
         let params: SlicePhylogeneticSubcladeParams = serde_json::from_value(args.clone())?;
+        let asr_model = AsrSubstitutionModel::try_parse_opt(params.asr_model.as_deref())?;
         let svc = self.service_for_vault(params.vault.as_deref())?;
         let reader = svc.reader();
         let selector =
@@ -968,7 +952,6 @@ impl<S: VaultStorage> McpServer<S> {
             .clade_bitmap(target_node)
             .ok_or_else(|| anyhow::anyhow!("Invalid phylogenetic TreeNodeId"))?;
 
-        let asr_model = AsrSubstitutionModel::parse(params.asr_model.as_deref());
         let asr = tree.reconstruct_ancestral_node(target_node, asr_model)?;
         let seq_preview = if asr.ancestral_fasta_sequence.len() > 160 {
             format!("{}...", &asr.ancestral_fasta_sequence[..160])
@@ -1000,5 +983,173 @@ impl<S: VaultStorage> McpServer<S> {
                 "ancestral_sequence_preview": seq_preview,
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::MAX_MCP_RESPONSE_BYTES;
+    use crate::protocol::list_tools_payload;
+    use std::collections::BTreeSet;
+
+    const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
+        ("pvault_vault_overview", &["vault"]),
+        (
+            "pvault_filter_metadata",
+            &[
+                "vault",
+                "tax_id",
+                "exclude_tax_ids",
+                "species",
+                "family_id",
+                "family_name",
+                "min_len",
+                "max_len",
+                "has_3d",
+                "min_plddt",
+                "max_resolution",
+                "structure_source",
+                "min_conformations",
+                "intersect_handle",
+            ],
+        ),
+        (
+            "pvault_lookup_accession",
+            &["vault", "query", "mode", "limit"],
+        ),
+        (
+            "pvault_search_motif_or_homologs",
+            &[
+                "vault",
+                "pattern_or_query_seq",
+                "mode",
+                "scope_handle",
+                "min_pct_id",
+                "min_cov",
+                "max_e_value",
+                "comp_bias",
+                "scoring_mode",
+                "prosite_scan_mode",
+            ],
+        ),
+        (
+            "pvault_inspect_cluster",
+            &["vault", "cluster_id", "family_name"],
+        ),
+        (
+            "pvault_measure_3d_geometry",
+            &[
+                "vault",
+                "seq_id",
+                "accession",
+                "residue_pairs",
+                "export_pdb",
+                "output_pdb_path",
+            ],
+        ),
+        (
+            "pvault_materialize_msa",
+            &[
+                "vault",
+                "handle_id_or_cluster_id",
+                "output_path",
+                "max_sequences",
+                "min_pct_id",
+                "min_cov",
+                "tax_id",
+                "exclude_tax_ids",
+                "col_start",
+                "col_len",
+                "query_seq",
+                "header_format",
+                "subsampling",
+                "sdp_rules",
+            ],
+        ),
+        (
+            "pvault_synthesize_multimer_msa",
+            &[
+                "vault",
+                "fasta_query",
+                "output_path",
+                "mode",
+                "pairing_strategy",
+                "max_sequences",
+                "subsampling",
+            ],
+        ),
+        (
+            "pvault_evaluate_construct_violations",
+            &[
+                "vault",
+                "cluster_id",
+                "family_name",
+                "construct_seq",
+                "scope_handle",
+            ],
+        ),
+        (
+            "pvault_compute_epistatic_rescue",
+            &[
+                "vault",
+                "cluster_id",
+                "family_name",
+                "construct_seq",
+                "scope_handle",
+                "max_active_cols",
+                "top_k",
+            ],
+        ),
+        (
+            "pvault_slice_phylogenetic_subclade",
+            &[
+                "vault",
+                "cluster_id",
+                "family_name",
+                "node_id",
+                "algorithm",
+                "asr_model",
+                "sdp_rules",
+                "scope_handle",
+                "max_leaves",
+            ],
+        ),
+    ];
+
+    #[test]
+    fn test_tools_list_schema_completeness_and_frame_budget() {
+        let payload = list_tools_payload();
+        let serialized_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
+        assert!(
+            serialized_len > 0 && serialized_len + 64 < MAX_MCP_RESPONSE_BYTES,
+            "tools/list serialized length ({serialized_len}) must fit comfortably inside MAX_MCP_RESPONSE_BYTES ({MAX_MCP_RESPONSE_BYTES})"
+        );
+
+        let Some(tools) = payload["tools"].as_array() else {
+            panic!("tools array missing");
+        };
+        assert_eq!(tools.len(), 11);
+
+        for (tool_name, expected_keys) in EXPECTED_TOOL_SCHEMAS {
+            let Some(tool) = tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(*tool_name))
+            else {
+                panic!("Missing tool {tool_name}");
+            };
+            let Some(props) = tool["inputSchema"]["properties"].as_object() else {
+                panic!("Missing inputSchema.properties on {tool_name}");
+            };
+            assert!(
+                props.contains_key("vault"),
+                "Tool {tool_name} must expose 'vault' in inputSchema.properties"
+            );
+            let actual_set: BTreeSet<&str> = props.keys().map(String::as_str).collect();
+            let expected_set: BTreeSet<&str> = expected_keys.iter().copied().collect();
+            assert_eq!(
+                actual_set, expected_set,
+                "Schema key mismatch on tool {tool_name}"
+            );
+        }
     }
 }

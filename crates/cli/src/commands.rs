@@ -763,9 +763,9 @@ pub(crate) fn cmd_asr(
     args: &AsrArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    let model = AsrSubstitutionModel::try_parse(&args.model)?;
     let service = open_vault_service(&args.vault, explicit_p3d)?;
     let selector = args.target.to_selector()?;
-    let model = AsrSubstitutionModel::parse(Some(&args.model));
     let algorithm = TreeAlgorithm::parse(Some(&args.algorithm));
     let node_id = args.node.and_then(TreeNodeId::new);
     let max_leaves = TreeLeafLimit::new_clamped(args.max_leaves);

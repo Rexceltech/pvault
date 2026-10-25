@@ -97,10 +97,43 @@ impl ColabFoldSearchMode {
 pub enum ParalogPairingStrategy {
     /// Pairs each chain's highest-identity homolog (`pct_id_to_centroid`) within the shared `TaxId`.
     #[default]
+    #[serde(alias = "greedy", alias = "best")]
     BestIdentity,
     /// Pairs paralogs from the same `TaxId` whose Section 4 sorted accession ranks (or `SeqId`s)
     /// differ by at most `max_rank_delta`, capturing prokaryotic operon co-localization.
+    #[serde(alias = "operon")]
     OperonProximity { max_rank_delta: NonZeroU32 },
+}
+
+impl ParalogPairingStrategy {
+    /// Parses a wire `pairing_strategy` / `--pairing` string (`"greedy"`, `"best"`, `"operon"`, or
+    /// `"operon:<max_rank_delta>"`, case-insensitively) into a [`ParalogPairingStrategy`].
+    #[must_use]
+    pub fn from_wire_strategy(raw: Option<&str>, default_operon_delta: u32) -> Self {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::BestIdentity;
+        };
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "operon"
+            || lower == "operon_proximity"
+            || lower == "operon-proximity"
+            || lower.starts_with("operon:")
+        {
+            let delta = trimmed
+                .split(':')
+                .nth(1)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .or(Some(default_operon_delta.max(1)))
+                .and_then(NonZeroU32::new)
+                .unwrap_or(NonZeroU32::MIN);
+            Self::OperonProximity {
+                max_rank_delta: delta,
+            }
+        } else {
+            // Both "greedy" and "best" (and any default fallback) map to BestIdentity
+            Self::BestIdentity
+        }
+    }
 }
 
 /// Declarative specification for multi-cluster transitive MSA synthesis.
@@ -294,10 +327,16 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
     let mut total_residues = 0usize;
 
     if trimmed.starts_with('>') {
+        let normalized: std::borrow::Cow<'_, str> =
+            if trimmed.contains("\\n") || trimmed.contains("\\r") {
+                std::borrow::Cow::Owned(trimmed.replace("\\r\\n", "\n").replace("\\n", "\n"))
+            } else {
+                std::borrow::Cow::Borrowed(trimmed)
+            };
         let mut current_header: Option<String> = None;
         let mut current_seq = String::new();
 
-        for line in trimmed.lines() {
+        for line in normalized.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -552,4 +591,55 @@ fn decode_projected_cluster_members<S: VaultStorage>(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ParalogPairingStrategy, parse_colabfold_fasta};
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn test_parse_colabfold_fasta_inline_escaped_newlines() {
+        let single = parse_colabfold_fasta(r">101\nACDEFGHIKLMNPQRSTVWY").unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].header, "101");
+        assert_eq!(single[0].residues.len(), 20);
+
+        let multimer =
+            parse_colabfold_fasta(r">chainA desc\r\nACDEF\nGHIKL\n>chainB\nMNPQRSTVWY").unwrap();
+        assert_eq!(multimer.len(), 2);
+        assert_eq!(multimer[0].header, "chainA");
+        assert_eq!(multimer[0].residues.len(), 10);
+        assert_eq!(multimer[1].header, "chainB");
+        assert_eq!(multimer[1].residues.len(), 10);
+    }
+
+    #[test]
+    fn test_paralog_pairing_strategy_wire_aliases() {
+        for greedy_alias in [
+            None,
+            Some(""),
+            Some("greedy"),
+            Some("GREEDY"),
+            Some("best"),
+            Some("BEST"),
+        ] {
+            assert_eq!(
+                ParalogPairingStrategy::from_wire_strategy(greedy_alias, 20),
+                ParalogPairingStrategy::BestIdentity
+            );
+        }
+        assert_eq!(
+            ParalogPairingStrategy::from_wire_strategy(Some("operon"), 20),
+            ParalogPairingStrategy::OperonProximity {
+                max_rank_delta: NonZeroU32::new(20).unwrap(),
+            }
+        );
+        assert_eq!(
+            ParalogPairingStrategy::from_wire_strategy(Some("OPERON:35"), 20),
+            ParalogPairingStrategy::OperonProximity {
+                max_rank_delta: NonZeroU32::new(35).unwrap(),
+            }
+        );
+    }
 }
