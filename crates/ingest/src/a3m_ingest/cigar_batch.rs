@@ -19,11 +19,13 @@ use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{DeltaEncodeScratch, encode_delta_ops_with_scratch};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::delta::{decode_cigar_to_delta, decode_cigar_to_delta_into};
-use pvault_core::packed::{compute_column_entropy_bins, pack_entropy_2bit, pack_residues_5bit};
+use pvault_core::packed::{
+    compute_column_entropy_bins_into, pack_entropy_2bit, pack_residues_5bit, packed_2bit_byte_len,
+};
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, DeltaOp, RawSeqEntry, Residue,
-    SeqHash64, TaxId,
+    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, DeltaOp, EntropyBin,
+    RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::stockholm::IngestCluster;
@@ -237,6 +239,28 @@ pub(crate) enum BatchRecordSource<'a> {
 
 impl BatchRecordSource<'_> {
     #[inline]
+    fn peek_seq_len(&self, mid: MemberSeqId) -> Option<u16> {
+        match self {
+            Self::InMemory {
+                seq_spans,
+                seq_index,
+                ..
+            } => {
+                let seq_slot = seq_index.get(mid)?;
+                let sp = seq_spans.get(seq_slot)?;
+                Some(sp.len.get())
+            }
+            Self::BucketArena { arena, .. } => {
+                let raw = arena.get_raw_record(mid)?;
+                if raw.len() < 14 {
+                    return None;
+                }
+                Some(u16::from_le_bytes([raw[12], raw[13]]))
+            }
+        }
+    }
+
+    #[inline]
     fn resolve_seq_and_header_borrowed<'b>(
         &'b self,
         mid: MemberSeqId,
@@ -434,7 +458,12 @@ fn slice_cigar_member<'a>(
     Some((&member_seq[t_s..=t_e], &cigar_arena[c_off..c_end]))
 }
 
+/// Threshold (`row_count * centroid_len >= 65,536`, equivalent to 256 members x 256 residues)
+/// above which a cluster is scheduled as an isolated front-loaded LPT heavy singleton.
+const HEAVY_CIGAR_CLUSTER_WEIGHT_THRESHOLD: u64 = 65_536;
+
 fn map_cigar_batch_parallel<S, T, F>(
+    source: &BatchRecordSource<'_>,
     batch: &CigarClusterBatch,
     map_cluster: F,
 ) -> anyhow::Result<Vec<Option<T>>>
@@ -450,22 +479,42 @@ where
     let order: Vec<(usize, u64)> = (0..num_clusters)
         .map(|c_idx| {
             let row_count = batch.cluster_offsets[c_idx + 1] - batch.cluster_offsets[c_idx];
-            (c_idx, u64::from(row_count))
+            let weight = if row_count == 0 {
+                0
+            } else {
+                let centroid_len =
+                    u64::from(source.peek_seq_len(batch.cluster_cids[c_idx]).unwrap_or(1)).max(1);
+                u64::from(row_count).saturating_mul(centroid_len)
+            };
+            (c_idx, weight)
         })
         .collect();
-    let stripes = pvault_storage::writer::partition_work_balanced_stripes(order, 256);
+    let stripes = pvault_storage::writer::partition_work_balanced_stripes(
+        order,
+        HEAVY_CIGAR_CLUSTER_WEIGHT_THRESHOLD,
+    );
 
-    let stripe_res = stripes
-        .par_iter()
+    let next_stripe = std::sync::atomic::AtomicUsize::new(0);
+    let worker_count = rayon::current_num_threads().max(1).min(stripes.len());
+    let stripe_res = (0..worker_count)
+        .into_par_iter()
         .with_max_len(1)
-        .map_init(S::default, |scratch, stripe| {
-            let mut out = Vec::with_capacity(stripe.len());
-            for &c_idx in stripe {
-                let cid = batch.cluster_cids[c_idx];
-                let s = batch.cluster_offsets[c_idx] as usize;
-                let e = batch.cluster_offsets[c_idx + 1] as usize;
-                let res = map_cluster(scratch, cid, &batch.rows[s..e], &batch.cigar_arena)?;
-                out.push((c_idx, res));
+        .map(|_| -> anyhow::Result<Vec<(usize, Option<T>)>> {
+            let mut scratch = S::default();
+            let mut out = Vec::new();
+            loop {
+                let s_idx = next_stripe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(stripe) = stripes.get(s_idx) else {
+                    break;
+                };
+                for &c_idx in stripe {
+                    let cid = batch.cluster_cids[c_idx];
+                    let s = batch.cluster_offsets[c_idx] as usize;
+                    let e = batch.cluster_offsets[c_idx + 1] as usize;
+                    let res =
+                        map_cluster(&mut scratch, cid, &batch.rows[s..e], &batch.cigar_arena)?;
+                    out.push((c_idx, res));
+                }
             }
             Ok(out)
         })
@@ -541,7 +590,7 @@ pub(crate) fn build_cigar_batch_clusters_from_source(
     source: &BatchRecordSource<'_>,
     batch: &CigarClusterBatch,
 ) -> anyhow::Result<Vec<Option<IngestCluster>>> {
-    map_cigar_batch_parallel(batch, |scratch, cid, rows, cigar_arena| {
+    map_cigar_batch_parallel(source, batch, |scratch, cid, rows, cigar_arena| {
         build_cluster_from_cigar_slice(source, cid, rows, cigar_arena, scratch)
     })
 }
@@ -563,6 +612,7 @@ struct FusedCigarWorkerScratch {
     header_bytes: Vec<u8>,
     fallback_acc: String,
     col_counts: Vec<[u32; Residue::COUNT]>,
+    col_entropy_bins: Vec<EntropyBin>,
     member_ops: Vec<DeltaOp>,
     cluster_ops_arena: Vec<DeltaOp>,
     member_deltas: Vec<StagedMemberDelta>,
@@ -592,12 +642,15 @@ fn encode_cluster_from_cigar_slice_directly(
     };
     let centroid_len = u16::try_from(scratch.centroid_seq.len())?;
 
-    scratch.col_counts.clear();
-    scratch
-        .col_counts
-        .resize(scratch.centroid_seq.len(), [0u32; Residue::COUNT]);
-    for (c_idx, &res) in scratch.centroid_seq.iter().enumerate() {
-        scratch.col_counts[c_idx][res.as_usize()] += 1;
+    let has_non_centroid = rows.iter().any(|r| r.mid != cid);
+    if has_non_centroid {
+        scratch.col_counts.clear();
+        scratch
+            .col_counts
+            .resize(scratch.centroid_seq.len(), [0u32; Residue::COUNT]);
+        for (c_idx, &res) in scratch.centroid_seq.iter().enumerate() {
+            scratch.col_counts[c_idx][res.as_usize()] += 1;
+        }
     }
 
     let family_hash = if c_view.accession.is_empty() {
@@ -712,10 +765,17 @@ fn encode_cluster_from_cigar_slice_directly(
         );
     }
 
-    let col_entropy_bins =
-        compute_column_entropy_bins(scratch.centroid_seq.len(), &scratch.col_counts);
     let packed_centroid_aa = pack_residues_5bit(&scratch.centroid_seq);
-    let packed_centroid_ent = pack_entropy_2bit(&col_entropy_bins);
+    let packed_centroid_ent = if scratch.member_deltas.is_empty() {
+        vec![0u8; packed_2bit_byte_len(scratch.centroid_seq.len())]
+    } else {
+        compute_column_entropy_bins_into(
+            scratch.centroid_seq.len(),
+            &scratch.col_counts,
+            &mut scratch.col_entropy_bins,
+        );
+        pack_entropy_2bit(&scratch.col_entropy_bins)
+    };
 
     let mut syncmer_buckets = Vec::with_capacity(scratch.centroid_seq.len() / 2);
     extract_open_syncmers_residues(&scratch.centroid_seq, &mut syncmer_buckets);
@@ -739,7 +799,7 @@ fn encode_cluster_from_cigar_slice_directly(
         encode_delta_ops_with_scratch(
             tables,
             &scratch.centroid_seq,
-            &col_entropy_bins,
+            &scratch.col_entropy_bins,
             md.pct_id,
             md.start_pos,
             ops_slice,
@@ -783,7 +843,7 @@ pub(crate) fn encode_cigar_batch_directly_parallel(
     batch: &CigarClusterBatch,
     tables: &FrozenStaticCdfTables,
 ) -> anyhow::Result<Vec<EncodedCluster>> {
-    let slots = map_cigar_batch_parallel(batch, |scratch, cid, rows, cigar_arena| {
+    let slots = map_cigar_batch_parallel(source, batch, |scratch, cid, rows, cigar_arena| {
         encode_cluster_from_cigar_slice_directly(source, cid, rows, cigar_arena, tables, scratch)
     })?;
     Ok(slots.into_iter().flatten().collect())
@@ -956,5 +1016,99 @@ pub(crate) fn read_next_bucket_aln_batch_with_scratch<R: Read>(
         if batch.should_flush() {
             return Ok(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_singleton_and_multimember_cigar_batch_entropy_and_lpt_equivalence() -> anyhow::Result<()>
+    {
+        let mut corpus = InMemoryQuartetCorpus::new_empty(1024, QuartetCorpusLimits::default());
+        let seq0_bytes = b"ACDEFGHIKLMNPQRSTVWY";
+        let seq1_bytes = b"ACDEFGHIKLMNPQRSTVWF";
+        let seq2_bytes = b"MNPQRSTVWYACDEFGHIKL";
+
+        for (mid, (acc, seq_b)) in [
+            (
+                10u32,
+                (b"UniRef100_P00001_ECOLI".as_slice(), seq0_bytes.as_slice()),
+            ),
+            (
+                11u32,
+                (b"UniRef100_P00002_ECOLI".as_slice(), seq1_bytes.as_slice()),
+            ),
+            (
+                20u32,
+                (b"UniRef100_P00003_HUMAN".as_slice(), seq2_bytes.as_slice()),
+            ),
+        ] {
+            corpus.push_header(mid, acc, b"Rep", TaxId::new(562))?;
+            let offset = corpus.seq_arena.len() as u64;
+            corpus
+                .seq_arena
+                .extend(seq_b.iter().filter_map(|&b| Residue::from_ascii(b)));
+            let len = NonZeroU16::new(u16::try_from(seq_b.len())?).unwrap();
+            let slot = SpanSlot::from_index(corpus.seq_spans.len())?;
+            corpus.seq_spans.push(CorpusSeqSpan { offset, len });
+            corpus.seq_index.insert(MemberSeqId(mid), slot);
+        }
+
+        let source = BatchRecordSource::InMemory {
+            hdr_arena: &corpus.hdr_arena,
+            hdr_spans: &corpus.hdr_spans,
+            hdr_index: &corpus.hdr_index,
+            seq_arena: &corpus.seq_arena,
+            seq_spans: &corpus.seq_spans,
+            seq_index: &corpus.seq_index,
+        };
+        assert_eq!(source.peek_seq_len(MemberSeqId(10)), Some(20));
+        assert_eq!(source.peek_seq_len(MemberSeqId(20)), Some(20));
+
+        // Build batch with Cluster 0 = singleton (mid 20) and Cluster 1 = 2-member (mid 10 + mid 11)
+        let mut batch = CigarClusterBatch::new();
+        // Cluster 0: singleton cid=20 (0 non-centroid rows)
+        batch.finish_cluster(MemberSeqId(20));
+        // Cluster 1: cid=10 with member mid=11 ("20M")
+        let cigar = b"20M";
+        let cigar_off = u32::try_from(batch.cigar_arena.len())?;
+        batch.cigar_arena.extend_from_slice(cigar);
+        batch.rows.push(CompactCigarRow {
+            mid: MemberSeqId(11),
+            cigar_offset: cigar_off,
+            q_start: CentroidPos(0),
+            t_start: 0,
+            t_end: 19,
+            cigar_len: NonZeroU16::new(3).unwrap(),
+            _pad: 0,
+        });
+        batch.finish_cluster(MemberSeqId(10));
+
+        let tables = FrozenStaticCdfTables::default_biological();
+        let encoded = encode_cigar_batch_directly_parallel(&source, &batch, &tables)?;
+        let built = build_cigar_batch_clusters_from_source(&source, &batch)?;
+        assert_eq!(encoded.len(), 2);
+        assert_eq!(built.len(), 2);
+
+        // Singleton cluster (index 0): packed_centroid_ent must be all-zero and match built cluster
+        let singleton_built = built[0].as_ref().unwrap();
+        assert_eq!(
+            encoded[0].packed_centroid_ent,
+            vec![0u8; packed_2bit_byte_len(20)]
+        );
+        assert_eq!(
+            encoded[0].packed_centroid_ent,
+            pack_entropy_2bit(&singleton_built.col_entropy_bins)
+        );
+
+        // Multi-member cluster (index 1): 19 conserved columns + 1 substituted column
+        let multi_built = built[1].as_ref().unwrap();
+        assert_eq!(
+            encoded[1].packed_centroid_ent,
+            pack_entropy_2bit(&multi_built.col_entropy_bins)
+        );
+        Ok(())
     }
 }
