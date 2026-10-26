@@ -735,6 +735,58 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_dotdot_range<T, F>(
+        &mut self,
+        field_name: &str,
+        lo_sp: SpannedToken<'a>,
+        polarity: PredicatePolarity,
+        parse_val: &F,
+    ) -> anyhow::Result<NumericPredicate<T>>
+    where
+        T: PartialOrd + Copy,
+        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+    {
+        let lo_str = match lo_sp.tok {
+            Token::Number(s) | Token::Ident(s) | Token::Quoted(s) => s,
+            _ => anyhow::bail!(
+                "Expected numeric range start for '{field_name}' at byte offset {}",
+                lo_sp.offset
+            ),
+        };
+        let min = parse_val(field_name, lo_str, lo_sp.offset)?;
+        match self.next() {
+            Some(SpannedToken {
+                tok: Token::DotDot | Token::DotDotEq,
+                ..
+            }) => {}
+            _ => anyhow::bail!(
+                "Expected '..' or '..=' in range predicate for '{field_name}' after byte offset {}",
+                lo_sp.offset
+            ),
+        }
+        let hi_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected range end after '..' for '{field_name}' at byte offset {}",
+                lo_sp.offset
+            )
+        })?;
+        let hi_str = match hi_sp.tok {
+            Token::Number(s) | Token::Ident(s) | Token::Quoted(s) => s,
+            _ => anyhow::bail!(
+                "Expected numeric range end for '{field_name}' at byte offset {}",
+                hi_sp.offset
+            ),
+        };
+        let max = parse_val(field_name, hi_str, hi_sp.offset)?;
+        if min > max {
+            anyhow::bail!(
+                "Invalid range for '{field_name}' at byte offset {}: min > max",
+                lo_sp.offset
+            );
+        }
+        Ok(NumericPredicate::Between { min, max, polarity })
+    }
+
     fn parse_numeric_predicate<T, F>(
         &mut self,
         field_name: &str,
@@ -799,51 +851,12 @@ impl<'a> Parser<'a> {
                 return Ok(NumericPredicate::InSet { values, polarity });
             }
 
-            // `field [NOT] IN min..max` or `min..=max`
             let lo_sp = self.next().ok_or_else(|| {
                 anyhow::anyhow!(
                     "Expected range start after 'IN' for '{field_name}' at byte offset {in_off}"
                 )
             })?;
-            let lo_str = match lo_sp.tok {
-                Token::Number(s) | Token::Ident(s) => s,
-                _ => anyhow::bail!(
-                    "Expected numeric range start for '{field_name}' at byte offset {}",
-                    lo_sp.offset
-                ),
-            };
-            let min = parse_val(field_name, lo_str, lo_sp.offset)?;
-            match self.next() {
-                Some(SpannedToken {
-                    tok: Token::DotDot | Token::DotDotEq,
-                    ..
-                }) => {}
-                _ => anyhow::bail!(
-                    "Expected '..' or '..=' in range predicate for '{field_name}' after byte offset {}",
-                    lo_sp.offset
-                ),
-            }
-            let hi_sp = self.next().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Expected range end after '..' for '{field_name}' at byte offset {}",
-                    lo_sp.offset
-                )
-            })?;
-            let hi_str = match hi_sp.tok {
-                Token::Number(s) | Token::Ident(s) => s,
-                _ => anyhow::bail!(
-                    "Expected numeric range end for '{field_name}' at byte offset {}",
-                    hi_sp.offset
-                ),
-            };
-            let max = parse_val(field_name, hi_str, hi_sp.offset)?;
-            if min > max {
-                anyhow::bail!(
-                    "Invalid range for '{field_name}' at byte offset {}: min > max",
-                    lo_sp.offset
-                );
-            }
-            return Ok(NumericPredicate::Between { min, max, polarity });
+            return self.parse_dotdot_range(field_name, lo_sp, polarity, &parse_val);
         }
 
         if let Some(bet_off) = self.consume_ident_eq("BETWEEN") {
@@ -895,9 +908,17 @@ impl<'a> Parser<'a> {
 
         let op_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "Expected comparison operator (=, !=, <, <=, >, >=, IN, BETWEEN) after field '{field_name}'"
+                "Expected comparison operator (=, !=, <, <=, >, >=, .., IN, BETWEEN) after field '{field_name}'"
             )
         })?;
+        if matches!(op_sp.tok, Token::Number(_) | Token::Ident(_))
+            && matches!(
+                self.peek().map(|t| t.tok),
+                Some(Token::DotDot | Token::DotDotEq)
+            )
+        {
+            return self.parse_dotdot_range(field_name, op_sp, polarity, &parse_val);
+        }
         let Token::Op(op) = op_sp.tok else {
             anyhow::bail!(
                 "Expected comparison operator (=, !=, <, <=, >, >=, IN, BETWEEN) for numeric field '{field_name}' at byte offset {}, found {:?}",
@@ -912,6 +933,19 @@ impl<'a> Parser<'a> {
                 op_sp.offset
             )
         })?;
+        if matches!(op, CompOp::Eq | CompOp::Ne)
+            && matches!(
+                self.peek().map(|t| t.tok),
+                Some(Token::DotDot | Token::DotDotEq)
+            )
+        {
+            let range_pol = if op == CompOp::Eq {
+                PredicatePolarity::Positive
+            } else {
+                PredicatePolarity::Negated
+            };
+            return self.parse_dotdot_range(field_name, val_sp, range_pol, &parse_val);
+        }
         let val_str = match val_sp.tok {
             Token::Number(s) | Token::Ident(s) | Token::Quoted(s) => s,
             _ => anyhow::bail!(
