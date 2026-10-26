@@ -791,6 +791,8 @@ impl crate::metadata::MetadataIndex {
                     }
                 }
                 map.into_iter().collect()
+            } else if members.len() >= 262_144 {
+                self.accumulate_seq_tax_counts_parallel(members, tax_dir_count)
             } else {
                 thread_local! {
                     static TLS_TAX_ACCUM: std::cell::RefCell<(Vec<u32>, Vec<u32>)> =

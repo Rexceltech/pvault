@@ -660,6 +660,13 @@ impl<'a> PinnedIndexView<'a> {
         validate_section0_provenance_block(self.raw).ok().flatten()
     }
 
+    /// Zero-copy slice view of all `RawSeqEntry` records in Section 2 (`SeqDir`).
+    #[inline]
+    #[must_use]
+    pub const fn seq_entries(&self) -> &'a [RawSeqEntry] {
+        self.seq_dir.entries()
+    }
+
     /// O(1) zero-allocation point lookup `SeqId -> &RawSeqEntry`.
     #[inline]
     #[must_use]

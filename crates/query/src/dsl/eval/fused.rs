@@ -5,6 +5,7 @@ use pvault_core::biophysics::{AaComposition, BiophysicsMetric, LinearPiPredicate
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::PrositePattern;
 use pvault_core::types::{ClusterId, ClusterMemberRole, LengthBucket, Percentage, Residue, SeqId};
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
@@ -392,16 +393,13 @@ impl<S: VaultStorage> VaultService<S> {
         biophysics_mode: BiophysicsEvalMode,
     ) -> anyhow::Result<bool> {
         if plan.has_cluster_pass1() {
-            let base = running
-                .take()
-                .unwrap_or_else(|| self.full_universe_bitmap());
-            if base.is_empty() {
+            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
             }
             let reader = self.reader();
             let view = reader.index_view();
             let arena = view.centroid_aa_arena();
-            let next = reader.filter_by_cluster_predicate(&base, |cid, cmeta| {
+            let next = reader.filter_by_cluster_predicate_opt(running.as_ref(), |cid, cmeta| {
                 if !plan
                     .cluster_size_preds
                     .iter()
@@ -472,53 +470,44 @@ impl<S: VaultStorage> VaultService<S> {
         biophysics_mode: BiophysicsEvalMode,
     ) -> anyhow::Result<bool> {
         if plan.has_seq_dir_pass2() {
-            let base = running
-                .take()
-                .unwrap_or_else(|| self.full_universe_bitmap());
-            if base.is_empty() {
+            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
             }
-            let view = self.reader().index_view();
-            let mut out = RoaringBitmap::new();
-            for raw_id in &base {
-                let Some(sid) = SeqId::new(raw_id) else {
-                    continue;
-                };
-                let Some(entry) = view.seq_entry(sid) else {
-                    continue;
-                };
-                if !plan
-                    .is_centroid_preds
-                    .iter()
-                    .all(|&want| (entry.local_delta_len == 0) == want)
-                {
-                    continue;
-                }
-                if !plan
-                    .seq_len_preds
-                    .iter()
-                    .all(|np| np.matches_ord(entry.seq_len))
-                {
-                    continue;
-                }
-                if !plan.pct_id_preds.is_empty() {
-                    let Some(pct) = Percentage::new(entry.pct_id_to_centroid) else {
-                        continue;
-                    };
-                    if !plan.pct_id_preds.iter().all(|np| np.matches_ord(pct)) {
-                        continue;
+            let out = self
+                .reader()
+                .filter_by_seq_entry_predicate(running.as_ref(), |_, entry| {
+                    if !plan
+                        .is_centroid_preds
+                        .iter()
+                        .all(|&want| (entry.local_delta_len == 0) == want)
+                    {
+                        return false;
                     }
-                }
-                if !plan.cov_preds.is_empty() {
-                    let Some(cov) = Percentage::new(entry.cov_to_centroid) else {
-                        continue;
-                    };
-                    if !plan.cov_preds.iter().all(|np| np.matches_ord(cov)) {
-                        continue;
+                    if !plan
+                        .seq_len_preds
+                        .iter()
+                        .all(|np| np.matches_ord(entry.seq_len))
+                    {
+                        return false;
                     }
-                }
-                out.insert(raw_id);
-            }
+                    if !plan.pct_id_preds.is_empty() {
+                        let Some(pct) = Percentage::new(entry.pct_id_to_centroid) else {
+                            return false;
+                        };
+                        if !plan.pct_id_preds.iter().all(|np| np.matches_ord(pct)) {
+                            return false;
+                        }
+                    }
+                    if !plan.cov_preds.is_empty() {
+                        let Some(cov) = Percentage::new(entry.cov_to_centroid) else {
+                            return false;
+                        };
+                        if !plan.cov_preds.iter().all(|np| np.matches_ord(cov)) {
+                            return false;
+                        }
+                    }
+                    true
+                });
             if out.is_empty() {
                 return Ok(false);
             }
@@ -610,19 +599,60 @@ impl<S: VaultStorage> VaultService<S> {
                 MAX_EXACT_BIOPHYSICS_CANDIDATES
             );
         }
+        if base.len() >= 256 {
+            let candidates: Vec<u32> = base.iter().collect();
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let chunk_len = candidates.len().div_ceil(target_chunks).max(64);
+            return candidates
+                .par_chunks(chunk_len)
+                .map(|chunk| {
+                    self.eval_exact_member_chunk(chunk, max_cys, compiled_biophys, motif_preds)
+                })
+                .try_reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    Ok(a)
+                });
+        }
+        let candidates: Vec<u32> = base.iter().collect();
+        self.eval_exact_member_chunk(&candidates, max_cys, compiled_biophys, motif_preds)
+    }
+
+    fn eval_exact_member_chunk(
+        &self,
+        chunk: &[u32],
+        max_cys: u16,
+        compiled_biophys: &[CompiledBiophysPred<'_>],
+        motif_preds: &[(&PrositePattern, PredicatePolarity)],
+    ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
+        let mut out = RoaringBitmap::new();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
+
         if motif_preds.is_empty() {
             let mut cluster_cache: Option<(ClusterId, CentroidProfile, AaComposition, Bytes)> =
                 None;
-            let mut out = RoaringBitmap::new();
-            for raw_id in base {
+            for &raw_id in chunk {
                 if let Some(seq_id) = SeqId::new(raw_id) {
                     let comp = reader
                         .decode_aa_composition_with_cluster_cache(seq_id, &mut cluster_cache)?;
-                    if compiled_biophys.iter().all(|cp| cp.matches(&comp)) {
-                        out.insert(raw_id);
+                    if comp.cys_count() <= max_cys
+                        && compiled_biophys.iter().all(|cp| cp.matches(&comp))
+                    {
+                        if run_start < run_end && raw_id == run_end {
+                            run_end = raw_id.saturating_add(1);
+                        } else {
+                            if run_start < run_end {
+                                out.insert_range(run_start..run_end);
+                            }
+                            run_start = raw_id;
+                            run_end = raw_id.saturating_add(1);
+                        }
                     }
                 }
+            }
+            if run_start < run_end {
+                out.insert_range(run_start..run_end);
             }
             return Ok(out);
         }
@@ -631,9 +661,8 @@ impl<S: VaultStorage> VaultService<S> {
         let arena = view.centroid_aa_arena();
         let mut seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
-        let mut out = RoaringBitmap::new();
 
-        for raw_id in base {
+        for &raw_id in chunk {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
@@ -647,7 +676,7 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
 
-            match role {
+            let matched = match role {
                 ClusterMemberRole::Centroid => {
                     let len = cluster_meta.centroid_len;
                     #[expect(
@@ -656,18 +685,15 @@ impl<S: VaultStorage> VaultService<S> {
                     )]
                     let off = cluster_meta.centroid_data_offset as usize;
                     let aa_bytes = packed_5bit_byte_len(len as usize);
-                    let Some(aa_slice) = arena.get(off..off + aa_bytes) else {
-                        continue;
-                    };
-                    if matches_packed_compiled_biophysics_and_motifs(
-                        aa_slice,
-                        len,
-                        max_cys,
-                        compiled_biophys,
-                        motif_preds,
-                    ) {
-                        out.insert(raw_id);
-                    }
+                    arena.get(off..off + aa_bytes).is_some_and(|aa_slice| {
+                        matches_packed_compiled_biophysics_and_motifs(
+                            aa_slice,
+                            len,
+                            max_cys,
+                            compiled_biophys,
+                            motif_preds,
+                        )
+                    })
                 }
                 ClusterMemberRole::DeltaRecord { .. } => {
                     reader.decode_sequence_with_cluster_cache(
@@ -675,25 +701,32 @@ impl<S: VaultStorage> VaultService<S> {
                         &mut seq_cluster_cache,
                         &mut seq_scratch,
                     )?;
-                    let comp_opt = (!compiled_biophys.is_empty() || !motif_preds.is_empty())
-                        .then(|| AaComposition::from_residues(&seq_scratch));
-                    if let Some(ref comp) = comp_opt
-                        && !compiled_biophys.iter().all(|cp| cp.matches(comp))
-                    {
-                        continue;
+                    let comp = AaComposition::from_residues(&seq_scratch);
+                    comp.cys_count() <= max_cys
+                        && compiled_biophys.iter().all(|cp| cp.matches(&comp))
+                        && motif_preds.iter().all(|(pat, pol)| {
+                            if !pat.composition_bounds().is_satisfied_by(&comp) {
+                                return pol.apply(false);
+                            }
+                            pol.apply(pat.is_match(&seq_scratch))
+                        })
+                }
+            };
+
+            if matched {
+                if run_start < run_end && raw_id == run_end {
+                    run_end = raw_id.saturating_add(1);
+                } else {
+                    if run_start < run_end {
+                        out.insert_range(run_start..run_end);
                     }
-                    if motif_preds.iter().all(|(pat, pol)| {
-                        if let Some(ref comp) = comp_opt
-                            && !pat.composition_bounds().is_satisfied_by(comp)
-                        {
-                            return pol.apply(false);
-                        }
-                        pol.apply(pat.is_match(&seq_scratch))
-                    }) {
-                        out.insert(raw_id);
-                    }
+                    run_start = raw_id;
+                    run_end = raw_id.saturating_add(1);
                 }
             }
+        }
+        if run_start < run_end {
+            out.insert_range(run_start..run_end);
         }
         Ok(out)
     }

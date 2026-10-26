@@ -320,8 +320,8 @@ impl<S: VaultStorage> VaultService<S> {
         np: &NumericPredicate<ClusterId>,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
-        let view = self.reader().index_view();
-        let num_clusters = u32::try_from(view.clusters().len()).unwrap_or(u32::MAX);
+        let reader = self.reader();
+        let view = reader.index_view();
         let mut cluster_bm = RoaringBitmap::new();
         match np {
             NumericPredicate::Compare {
@@ -343,14 +343,8 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
             _ => {
-                for raw_c in 0..num_clusters {
-                    if let Some(cid) = ClusterId::new(raw_c)
-                        && np.matches_ord(cid)
-                        && let Some(cm) = view.cluster_meta(cid)
-                    {
-                        cluster_bm.insert_range(cm.seq_id_range());
-                    }
-                }
+                return reader
+                    .filter_by_cluster_predicate_opt(candidates, |cid, _| np.matches_ord(cid));
             }
         }
         match candidates {
@@ -365,7 +359,8 @@ impl<S: VaultStorage> VaultService<S> {
         np: &NumericPredicate<SeqId>,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
-        let num_seqs = self.reader().metadata().num_seqs();
+        let reader = self.reader();
+        let num_seqs = reader.metadata().num_seqs();
         let mut seq_bm = RoaringBitmap::new();
         match np {
             NumericPredicate::Compare {
@@ -398,17 +393,8 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
             _ => {
-                let base = candidates
-                    .cloned()
-                    .unwrap_or_else(|| self.full_universe_bitmap());
-                for raw_id in base {
-                    if let Some(sid) = SeqId::new(raw_id)
-                        && np.matches_ord(sid)
-                    {
-                        seq_bm.insert(raw_id);
-                    }
-                }
-                return seq_bm;
+                return reader
+                    .filter_by_seq_entry_predicate(candidates, |sid, _| np.matches_ord(sid));
             }
         }
         match candidates {
@@ -481,16 +467,17 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> RoaringBitmap {
         let reader = self.reader();
         let view = reader.index_view();
-        let base = candidates
-            .cloned()
-            .unwrap_or_else(|| self.full_universe_bitmap());
         match pred {
             FieldPredicate::ClusterSize(np) => reader
-                .filter_by_cluster_predicate(&base, |_, cmeta| np.matches_ord(cmeta.member_count)),
+                .filter_by_cluster_predicate_opt(candidates, |_, cmeta| {
+                    np.matches_ord(cmeta.member_count)
+                }),
             FieldPredicate::CentroidLen(np) => reader
-                .filter_by_cluster_predicate(&base, |_, cmeta| np.matches_ord(cmeta.centroid_len)),
+                .filter_by_cluster_predicate_opt(candidates, |_, cmeta| {
+                    np.matches_ord(cmeta.centroid_len)
+                }),
             FieldPredicate::ConservedPct(np) => {
-                reader.filter_by_cluster_predicate(&base, |cid, _| {
+                reader.filter_by_cluster_predicate_opt(candidates, |cid, _| {
                     view.cluster_conserved_pct(cid)
                         .is_some_and(|pct| np.matches_f32(pct))
                 })
@@ -506,36 +493,22 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         let reader = self.reader();
-        let view = reader.index_view();
         let meta = reader.metadata();
-        let coarse = match np.positive_bounds(0, u16::MAX) {
-            Some((min_len, max_len)) => {
-                let min_b = LengthBucket::from_len(min_len).as_usize();
-                let max_b = LengthBucket::from_len(max_len).as_usize();
-                let mut bucket_union = RoaringBitmap::new();
-                for b_idx in min_b..=max_b {
-                    let bucket = LengthBucket::ALL[b_idx];
-                    bucket_union |= meta.bitmap_for_length_bucket(bucket);
-                }
-                match candidates {
-                    Some(c) => c & &bucket_union,
-                    None => bucket_union,
-                }
+        let coarse_opt = np.positive_bounds(0, u16::MAX).map(|(min_len, max_len)| {
+            let min_b = LengthBucket::from_len(min_len).as_usize();
+            let max_b = LengthBucket::from_len(max_len).as_usize();
+            let mut bucket_union = RoaringBitmap::new();
+            for b_idx in min_b..=max_b {
+                let bucket = LengthBucket::ALL[b_idx];
+                bucket_union |= meta.bitmap_for_length_bucket(bucket);
             }
-            None => candidates
-                .cloned()
-                .unwrap_or_else(|| self.full_universe_bitmap()),
-        };
-        let mut out = RoaringBitmap::new();
-        for raw_id in &coarse {
-            if SeqId::new(raw_id)
-                .and_then(|sid| view.seq_entry(sid))
-                .is_some_and(|e| np.matches_ord(e.seq_len))
-            {
-                out.insert(raw_id);
+            match candidates {
+                Some(c) => c & &bucket_union,
+                None => bucket_union,
             }
-        }
-        out
+        });
+        let base_ref = coarse_opt.as_ref().or(candidates);
+        reader.filter_by_seq_entry_predicate(base_ref, |_, e| np.matches_ord(e.seq_len))
     }
 
     #[inline]
@@ -544,46 +517,20 @@ impl<S: VaultStorage> VaultService<S> {
         pred: &FieldPredicate,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
-        let view = self.reader().index_view();
-        let base = candidates
-            .cloned()
-            .unwrap_or_else(|| self.full_universe_bitmap());
-        let mut out = RoaringBitmap::new();
+        let reader = self.reader();
         match pred {
-            FieldPredicate::PctId(np) => {
-                for raw_id in &base {
-                    if SeqId::new(raw_id)
-                        .and_then(|sid| view.seq_entry(sid))
-                        .and_then(|e| Percentage::new(e.pct_id_to_centroid))
-                        .is_some_and(|pct| np.matches_ord(pct))
-                    {
-                        out.insert(raw_id);
-                    }
-                }
-            }
-            FieldPredicate::Cov(np) => {
-                for raw_id in &base {
-                    if SeqId::new(raw_id)
-                        .and_then(|sid| view.seq_entry(sid))
-                        .and_then(|e| Percentage::new(e.cov_to_centroid))
-                        .is_some_and(|cov| np.matches_ord(cov))
-                    {
-                        out.insert(raw_id);
-                    }
-                }
-            }
-            FieldPredicate::IsCentroid(want_centroid) => {
-                for raw_id in &base {
-                    if SeqId::new(raw_id)
-                        .and_then(|sid| view.seq_entry(sid))
-                        .is_some_and(|e| (e.local_delta_len == 0) == *want_centroid)
-                    {
-                        out.insert(raw_id);
-                    }
-                }
-            }
-            _ => {}
+            FieldPredicate::PctId(np) => reader
+                .filter_by_seq_entry_predicate(candidates, |_, e| {
+                    Percentage::new(e.pct_id_to_centroid).is_some_and(|pct| np.matches_ord(pct))
+                }),
+            FieldPredicate::Cov(np) => reader.filter_by_seq_entry_predicate(candidates, |_, e| {
+                Percentage::new(e.cov_to_centroid).is_some_and(|cov| np.matches_ord(cov))
+            }),
+            FieldPredicate::IsCentroid(want_centroid) => reader
+                .filter_by_seq_entry_predicate(candidates, |_, e| {
+                    (e.local_delta_len == 0) == *want_centroid
+                }),
+            _ => RoaringBitmap::new(),
         }
-        out
     }
 }

@@ -16,6 +16,7 @@ mod predicates;
 use bytes::Bytes;
 use pvault_core::biophysics::AaComposition;
 use pvault_core::types::{ClusterId, LengthBucket, SeqId, TaxId};
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use super::ast::{
@@ -273,16 +274,39 @@ impl<S: VaultStorage> VaultService<S> {
         let reader = self.reader();
         let meta_index = reader.metadata();
         let matched_seq_count = bitmap.len();
-        let matched_cluster_count = reader.count_clusters_for_bitmap(&bitmap);
 
-        let mut len_buckets = [0u32; LengthBucket::COUNT];
-        for (b_idx, bucket) in LengthBucket::ALL.iter().enumerate() {
-            let bucket_bm = meta_index.bitmap_for_length_bucket(*bucket);
-            len_buckets[b_idx] =
-                u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
-        }
+        let (matched_cluster_count, len_buckets, top_tax_pairs) = if matched_seq_count >= 16_384 {
+            let (cluster_cnt, (buckets, tax_pairs)) = rayon::join(
+                || reader.count_clusters_for_bitmap(&bitmap),
+                || {
+                    rayon::join(
+                        || {
+                            let mut counts = [0u32; LengthBucket::COUNT];
+                            counts.par_iter_mut().enumerate().for_each(|(b_idx, slot)| {
+                                let bucket_bm =
+                                    meta_index.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+                                *slot = u32::try_from(bitmap.intersection_len(bucket_bm))
+                                    .unwrap_or(u32::MAX);
+                            });
+                            counts
+                        },
+                        || meta_index.list_tax_counts_for_bitmap(&bitmap, 5),
+                    )
+                },
+            );
+            (cluster_cnt, buckets, tax_pairs)
+        } else {
+            let cluster_cnt = reader.count_clusters_for_bitmap(&bitmap);
+            let mut buckets = [0u32; LengthBucket::COUNT];
+            for (b_idx, bucket) in LengthBucket::ALL.iter().enumerate() {
+                let bucket_bm = meta_index.bitmap_for_length_bucket(*bucket);
+                buckets[b_idx] =
+                    u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
+            }
+            let tax_pairs = meta_index.list_tax_counts_for_bitmap(&bitmap, 5);
+            (cluster_cnt, buckets, tax_pairs)
+        };
 
-        let top_tax_pairs = meta_index.list_tax_counts_for_bitmap(&bitmap, 5);
         let mut top_tax = Vec::with_capacity(top_tax_pairs.len());
         for (tid, taxon_label, count) in top_tax_pairs {
             top_tax.push(TaxonCountDto {

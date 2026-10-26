@@ -21,6 +21,7 @@ use bytes::Bytes;
 use core::cell::RefCell;
 use core::ops::Range;
 use pvault_core::types::{ByteExtent, FamilyId, LengthBucket, SeqId, ShardId, TaxId};
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -600,6 +601,101 @@ impl MetadataIndex {
                 }
             }
         }
+    }
+
+    pub(in crate::metadata) fn accumulate_seq_tax_counts_parallel(
+        &self,
+        members: &RoaringBitmap,
+        tax_dir_count: usize,
+    ) -> Vec<(usize, u32)> {
+        let is_u16 = self.data.seq_tax_u16_count > 0;
+        let max_idx = if is_u16 {
+            self.data.seq_tax_u16_count
+        } else {
+            self.data.seq_tax_u32_count
+        };
+        if max_idx == 0 || tax_dir_count == 0 {
+            return Vec::new();
+        }
+        let span = if is_u16 {
+            self.data.seq_tax_u16_span.clone()
+        } else {
+            self.data.seq_tax_u32_span.clone()
+        };
+        let Some(slice) = self.data.raw_bytes.get(span) else {
+            return Vec::new();
+        };
+
+        let target_chunks = rayon::current_num_threads().clamp(4, 16);
+        let blocks_per_chunk = max_idx.div_ceil(65_536).div_ceil(target_chunks).max(1);
+        let chunk_len = blocks_per_chunk * 65_536;
+        let num_chunks = max_idx.div_ceil(chunk_len);
+
+        let merged = (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let mut local = vec![0u32; tax_dir_count];
+                let start_idx = chunk_idx * chunk_len;
+                let end_idx = (start_idx + chunk_len).min(max_idx);
+                let Ok(chunk_start_seq) = u32::try_from(start_idx) else {
+                    return local;
+                };
+                let chunk_end_seq = end_idx as u64;
+                let mut iter = members.iter();
+                if chunk_start_seq > 0 {
+                    iter.advance_to(chunk_start_seq);
+                }
+                if is_u16 {
+                    for seq_raw in iter {
+                        if u64::from(seq_raw) >= chunk_end_seq {
+                            break;
+                        }
+                        let pos = (seq_raw as usize) * 2;
+                        let rank = u16::from_le_bytes([slice[pos], slice[pos + 1]]);
+                        if rank > 0 {
+                            let rank_idx = usize::from(rank - 1);
+                            if rank_idx < tax_dir_count {
+                                local[rank_idx] = local[rank_idx].saturating_add(1);
+                            }
+                        }
+                    }
+                } else {
+                    for seq_raw in iter {
+                        if u64::from(seq_raw) >= chunk_end_seq {
+                            break;
+                        }
+                        let pos = (seq_raw as usize) * 4;
+                        let rank = u32::from_le_bytes([
+                            slice[pos],
+                            slice[pos + 1],
+                            slice[pos + 2],
+                            slice[pos + 3],
+                        ]);
+                        if rank > 0 {
+                            let rank_idx = (rank - 1) as usize;
+                            if rank_idx < tax_dir_count {
+                                local[rank_idx] = local[rank_idx].saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .reduce(
+                || vec![0u32; tax_dir_count],
+                |mut a, b| {
+                    for (dst, &src) in a.iter_mut().zip(b.iter()) {
+                        *dst = dst.saturating_add(src);
+                    }
+                    a
+                },
+            );
+
+        merged
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, cnt)| cnt > 0)
+            .collect()
     }
 
     #[inline]

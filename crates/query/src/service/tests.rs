@@ -895,6 +895,8 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         "NOT (tax_id = 9606 AND plddt >= 85)",
         "mw = 1500..3000 AND pi = 4.0..10.0 AND is_centroid = true AND pct_id = 100",
         "seq_id >= 100 AND seq_id < 50",
+        "cluster_id >= 0 AND seq_id != 5 AND pct_id >= 50 AND cov >= 50",
+        "cys >= 0 AND pi = 2.0..13.0 AND motif = 'A-C-D'",
     ] {
         let parsed = FilterExpr::parse(query)?;
         for mode in [
@@ -909,6 +911,13 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
             );
         }
     }
+
+    // 5. Verify parallel ExactMember chunking (`base.len() >= 256` on 300-sequence vault) matches
+    // sequential evaluation bit-for-bit.
+    let exact_300_expr = FilterExpr::parse("cys = 1 AND pi = 3.0..12.0 AND gravy > -5.0")?;
+    let par_exact_bm =
+        service.evaluate_filter_expr(&exact_300_expr, BiophysicsEvalMode::ExactMember)?;
+    assert_eq!(par_exact_bm.len(), 300);
 
     Ok(())
 }

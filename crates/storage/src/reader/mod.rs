@@ -560,14 +560,32 @@ impl<S: VaultStorage> VaultReader<S> {
     where
         F: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
     {
-        if base.is_empty() {
+        self.filter_by_cluster_predicate_opt(Some(base), pred)
+    }
+
+    /// Filters an optional candidate bitmap `base` (`None` = full vault universe) by a cluster-level
+    /// predicate `pred(cluster_id, cluster_meta)`, coalescing contiguous `[run_start..run_end)`
+    /// intervals across adjacent matching clusters (`INV-CLUSTER-RUN-COALESCE`) and merging parallel
+    /// shards via balanced binary tree reduction (`INV-SHARD-TREE-REDUCE`).
+    pub fn filter_by_cluster_predicate_opt<F>(
+        &self,
+        base: Option<&RoaringBitmap>,
+        pred: F,
+    ) -> RoaringBitmap
+    where
+        F: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
+    {
+        if base.is_some_and(RoaringBitmap::is_empty) {
             return RoaringBitmap::new();
         }
         let view = self.index_view();
         let clusters = view.clusters();
+        if clusters.is_empty() {
+            return RoaringBitmap::new();
+        }
         let num_seqs = u64::from(self.metadata.num_seqs());
 
-        if base.len() == num_seqs {
+        let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
             if clusters.len() >= 4_096 {
                 self.storage.advise_sequential_centroids(true);
                 let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
@@ -576,43 +594,17 @@ impl<S: VaultStorage> VaultReader<S> {
                     .par_chunks(chunk_len)
                     .enumerate()
                     .map(|(chunk_idx, cluster_chunk)| {
-                        let base_c = chunk_idx * chunk_len;
-                        let mut local_bm = RoaringBitmap::new();
-                        for (rel_idx, cmeta) in cluster_chunk.iter().enumerate() {
-                            #[expect(
-                                clippy::cast_possible_truncation,
-                                reason = "ClusterDir count is bounded by u32::MAX"
-                            )]
-                            if let Some(cluster_id) = ClusterId::new((base_c + rel_idx) as u32)
-                                && pred(cluster_id, cmeta)
-                            {
-                                local_bm.insert_range(cmeta.seq_id_range());
-                            }
-                        }
-                        local_bm
+                        filter_cluster_slice_full(cluster_chunk, chunk_idx * chunk_len, &pred)
                     })
                     .reduce(RoaringBitmap::new, |mut a, b| {
                         a |= b;
                         a
                     });
             }
+            return filter_cluster_slice_full(clusters, 0, &pred);
+        };
 
-            let mut matching = RoaringBitmap::new();
-            for (c_idx, cmeta) in clusters.iter().enumerate() {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "ClusterDir count is bounded by u32::MAX"
-                )]
-                if let Some(cluster_id) = ClusterId::new(c_idx as u32)
-                    && pred(cluster_id, cmeta)
-                {
-                    matching.insert_range(cmeta.seq_id_range());
-                }
-            }
-            return matching;
-        }
-
-        if base.len() >= 65_536 && clusters.len() >= 4_096 {
+        if base_bm.len() >= 65_536 && clusters.len() >= 4_096 {
             self.storage.advise_sequential_centroids(true);
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
@@ -632,7 +624,7 @@ impl<S: VaultStorage> VaultReader<S> {
                         cluster_chunk,
                         chunk_idx * chunk_len,
                         &[],
-                        base,
+                        base_bm,
                         chunk_start_seq,
                         chunk_end_seq,
                         &pred,
@@ -642,12 +634,83 @@ impl<S: VaultStorage> VaultReader<S> {
                     a |= b;
                     a
                 });
-            return base & &matching;
+            return base_bm & &matching;
         }
 
         let stride = self.cluster_stride_first_seq(clusters);
-        let matching = filter_cluster_slice_gallop(clusters, 0, stride, base, 0, u64::MAX, &pred);
-        base & &matching
+        let matching =
+            filter_cluster_slice_gallop(clusters, 0, stride, base_bm, 0, u64::MAX, &pred);
+        base_bm & &matching
+    }
+
+    /// Filters an optional candidate bitmap `base` (`None` = full vault universe) by a sequence-level
+    /// `SeqDir` predicate `pred(seq_id, raw_seq_entry)` using `65,536`-aligned (`RoaringBitmap`
+    /// container-boundary) parallel shards, contiguous `[run_start..run_end)` interval coalescing,
+    /// and balanced binary tree reduction (`INV-SHARD-TREE-REDUCE`).
+    pub fn filter_by_seq_entry_predicate<F>(
+        &self,
+        base: Option<&RoaringBitmap>,
+        pred: F,
+    ) -> RoaringBitmap
+    where
+        F: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
+    {
+        if base.is_some_and(RoaringBitmap::is_empty) {
+            return RoaringBitmap::new();
+        }
+        let entries = self.index_view().seq_entries();
+        let num_seqs = entries.len();
+        if num_seqs == 0 {
+            return RoaringBitmap::new();
+        }
+
+        let Some(base_bm) = base.filter(|b| b.len() < num_seqs as u64) else {
+            if num_seqs >= 65_536 {
+                let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+                let blocks_per_chunk = num_seqs.div_ceil(65_536).div_ceil(target_chunks).max(1);
+                let chunk_len = blocks_per_chunk * 65_536;
+                return entries
+                    .par_chunks(chunk_len)
+                    .enumerate()
+                    .map(|(chunk_idx, entry_chunk)| {
+                        filter_seq_slice_full(entry_chunk, chunk_idx * chunk_len, &pred)
+                    })
+                    .reduce(RoaringBitmap::new, |mut a, b| {
+                        a |= b;
+                        a
+                    });
+            }
+            return filter_seq_slice_full(entries, 0, &pred);
+        };
+
+        if base_bm.len() >= 65_536 && num_seqs >= 65_536 {
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let blocks_per_chunk = num_seqs.div_ceil(65_536).div_ceil(target_chunks).max(1);
+            let chunk_len = blocks_per_chunk * 65_536;
+            let num_chunks = num_seqs.div_ceil(chunk_len);
+            return (0..num_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let start_idx = chunk_idx * chunk_len;
+                    let end_idx = (start_idx + chunk_len).min(num_seqs);
+                    let Ok(chunk_start_seq) = u32::try_from(start_idx) else {
+                        return RoaringBitmap::new();
+                    };
+                    filter_seq_slice_candidates(
+                        entries,
+                        base_bm,
+                        chunk_start_seq,
+                        end_idx as u64,
+                        &pred,
+                    )
+                })
+                .reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    a
+                });
+        }
+
+        filter_seq_slice_candidates(entries, base_bm, 0, num_seqs as u64, &pred)
     }
 
     /// Unpacks the 5-bit packed Centroid sequence `C_k` and 2-bit column entropy profile for
@@ -1061,6 +1124,46 @@ impl<S: VaultStorage> VaultReader<S> {
 }
 
 #[inline]
+fn filter_cluster_slice_full<F>(
+    cluster_slice: &[RawClusterMeta],
+    base_c: usize,
+    pred: &F,
+) -> RoaringBitmap
+where
+    F: Fn(ClusterId, &RawClusterMeta) -> bool,
+{
+    let mut local_bm = RoaringBitmap::new();
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
+    for (rel_idx, cmeta) in cluster_slice.iter().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "ClusterDir count is bounded by u32::MAX"
+        )]
+        if let Some(cluster_id) = ClusterId::new((base_c + rel_idx) as u32)
+            && pred(cluster_id, cmeta)
+        {
+            let range = cmeta.seq_id_range();
+            if range.start < range.end {
+                if run_start < run_end && range.start == run_end {
+                    run_end = range.end;
+                } else {
+                    if run_start < run_end {
+                        local_bm.insert_range(run_start..run_end);
+                    }
+                    run_start = range.start;
+                    run_end = range.end;
+                }
+            }
+        }
+    }
+    if run_start < run_end {
+        local_bm.insert_range(run_start..run_end);
+    }
+    local_bm
+}
+
+#[inline]
 fn filter_cluster_slice_gallop<F>(
     cluster_slice: &[RawClusterMeta],
     base_c: usize,
@@ -1074,6 +1177,8 @@ where
     F: Fn(ClusterId, &RawClusterMeta) -> bool,
 {
     let mut local_bm = RoaringBitmap::new();
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
     let mut cur_rel_c = 0usize;
     let mut iter = base.iter();
     if chunk_start_seq > 0 {
@@ -1093,7 +1198,18 @@ where
             if let Some(cluster_id) = ClusterId::new((base_c + rel_c) as u32)
                 && pred(cluster_id, cmeta)
             {
-                local_bm.insert_range(cmeta.seq_id_range());
+                let range = cmeta.seq_id_range();
+                if range.start < range.end {
+                    if run_start < run_end && range.start == run_end {
+                        run_end = range.end;
+                    } else {
+                        if run_start < run_end {
+                            local_bm.insert_range(run_start..run_end);
+                        }
+                        run_start = range.start;
+                        run_end = range.end;
+                    }
+                }
             }
             let next_seq = u64::from(cmeta.first_seq_id) + u64::from(cmeta.member_count);
             let Ok(next_u32) = u32::try_from(next_seq) else {
@@ -1101,6 +1217,90 @@ where
             };
             iter.advance_to(next_u32);
         }
+    }
+    if run_start < run_end {
+        local_bm.insert_range(run_start..run_end);
+    }
+    local_bm
+}
+
+#[inline]
+fn filter_seq_slice_full<F>(
+    entry_slice: &[RawSeqEntry],
+    base_seq_idx: usize,
+    pred: &F,
+) -> RoaringBitmap
+where
+    F: Fn(SeqId, &RawSeqEntry) -> bool,
+{
+    let mut local_bm = RoaringBitmap::new();
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
+    for (rel_idx, entry) in entry_slice.iter().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "SeqDir count is bounded by u32::MAX"
+        )]
+        let raw_id = (base_seq_idx + rel_idx) as u32;
+        if let Some(seq_id) = SeqId::new(raw_id)
+            && pred(seq_id, entry)
+        {
+            if run_start < run_end && raw_id == run_end {
+                run_end = raw_id.saturating_add(1);
+            } else {
+                if run_start < run_end {
+                    local_bm.insert_range(run_start..run_end);
+                }
+                run_start = raw_id;
+                run_end = raw_id.saturating_add(1);
+            }
+        }
+    }
+    if run_start < run_end {
+        local_bm.insert_range(run_start..run_end);
+    }
+    local_bm
+}
+
+#[inline]
+fn filter_seq_slice_candidates<F>(
+    entries: &[RawSeqEntry],
+    base: &RoaringBitmap,
+    chunk_start_seq: u32,
+    chunk_end_seq: u64,
+    pred: &F,
+) -> RoaringBitmap
+where
+    F: Fn(SeqId, &RawSeqEntry) -> bool,
+{
+    let mut local_bm = RoaringBitmap::new();
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
+    let mut iter = base.iter();
+    if chunk_start_seq > 0 {
+        iter.advance_to(chunk_start_seq);
+    }
+    for raw_id in iter {
+        if u64::from(raw_id) >= chunk_end_seq {
+            break;
+        }
+        if let Some(seq_id) = SeqId::new(raw_id)
+            && let Some(entry) = entries.get(raw_id as usize)
+            && pred(seq_id, entry)
+        {
+            if run_start < run_end && raw_id == run_end {
+                run_end = raw_id.saturating_add(1);
+            } else {
+                if run_start < run_end {
+                    local_bm.insert_range(run_start..run_end);
+                }
+                run_start = raw_id;
+                run_end = raw_id.saturating_add(1);
+            }
+        }
+    }
+    if run_start < run_end {
+        local_bm.insert_range(run_start..run_end);
     }
     local_bm
 }
