@@ -343,25 +343,25 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Counts the number of unique clusters containing at least one sequence from `seed_members`
     /// without allocating an intermediate `RoaringBitmap`.
     ///
-    /// Exploits the strictly ascending iteration order of `RoaringBitmap` and the contiguous
-    /// `[first_seq_id .. first_seq_id + member_count)` cluster range invariant to skip intra-cluster
-    /// sequence IDs in $O(1)$ (`O(K_unique_clusters log N_clusters)`).
+    /// Exploits the strictly ascending iteration order of `RoaringBitmap`, the contiguous
+    /// `[first_seq_id .. first_seq_id + member_count)` cluster range invariant, and an L1-cache
+    /// exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
     #[must_use]
     pub fn count_clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> u64 {
-        let view = self.index_view();
+        if seed_members.is_empty() {
+            return 0;
+        }
+        let clusters = self.index_view().clusters();
         let mut count = 0u64;
+        let mut cur_c = 0usize;
         let mut skip_until_seq: u64 = 0;
         for raw_seq_id in seed_members {
             if u64::from(raw_seq_id) < skip_until_seq {
                 continue;
             }
-            if let Some(seq_id) = SeqId::new(raw_seq_id)
-                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
-            {
+            if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
                 count += 1;
-                if let Some(meta) = view.cluster_meta(cluster_id) {
-                    skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                }
+                skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
             }
         }
         count
@@ -370,25 +370,29 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Resolves the set of unique `ClusterId`s (as a `RoaringBitmap` of 0-based cluster indices)
     /// containing at least one sequence from `seed_members`.
     ///
-    /// Exploits the strictly ascending iteration order of `RoaringBitmap` and the contiguous
-    /// `[first_seq_id .. first_seq_id + member_count)` cluster range invariant to skip intra-cluster
-    /// sequence IDs in $O(1)$ without binary searching every member (`O(K_unique_clusters log N_clusters)`).
+    /// Exploits the strictly ascending iteration order of `RoaringBitmap`, the contiguous
+    /// `[first_seq_id .. first_seq_id + member_count)` cluster range invariant, and an L1-cache
+    /// exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
     #[must_use]
     pub fn clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> RoaringBitmap {
-        let view = self.index_view();
+        if seed_members.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let clusters = self.index_view().clusters();
         let mut cluster_bitmap = RoaringBitmap::new();
+        let mut cur_c = 0usize;
         let mut skip_until_seq: u64 = 0;
         for raw_seq_id in seed_members {
             if u64::from(raw_seq_id) < skip_until_seq {
                 continue;
             }
-            if let Some(seq_id) = SeqId::new(raw_seq_id)
-                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
-            {
-                cluster_bitmap.insert(cluster_id.get());
-                if let Some(meta) = view.cluster_meta(cluster_id) {
-                    skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                }
+            if let Some((c, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ClusterDir count is bounded by u32::MAX"
+                )]
+                cluster_bitmap.insert(c as u32);
+                skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
             }
         }
         cluster_bitmap
@@ -397,21 +401,22 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Expands `seed_members` to the union of all complete cluster member ranges
     /// `[first_seq_id .. first_seq_id + member_count)` for every cluster represented in `seed_members`.
     ///
-    /// Exploits monotonic ascending `RoaringBitmap` iteration and contiguous cluster ranges to perform
-    /// at most one binary search per unique cluster (`O(K_unique_clusters log N_clusters)`).
+    /// Exploits monotonic ascending `RoaringBitmap` iteration, contiguous cluster ranges, and an
+    /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
     #[must_use]
     pub fn expand_bitmap_to_clusters(&self, seed_members: &RoaringBitmap) -> RoaringBitmap {
-        let view = self.index_view();
+        if seed_members.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let clusters = self.index_view().clusters();
         let mut expanded = RoaringBitmap::new();
+        let mut cur_c = 0usize;
         let mut skip_until_seq: u64 = 0;
         for raw_seq_id in seed_members {
             if u64::from(raw_seq_id) < skip_until_seq {
                 continue;
             }
-            if let Some(seq_id) = SeqId::new(raw_seq_id)
-                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
-                && let Some(meta) = view.cluster_meta(cluster_id)
-            {
+            if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
                 expanded.insert_range(meta.seq_id_range());
                 skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
             }
@@ -422,8 +427,8 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Subtracts the complete member range `[first_seq_id .. first_seq_id + member_count)` of every
     /// cluster represented in `seed_members` from `target` in place (`RM-42` cluster-level `NOT`).
     ///
-    /// Exploits monotonic ascending `RoaringBitmap` iteration and contiguous cluster ranges to skip
-    /// intra-cluster members in $O(1)$ (`O(K_unique_clusters log N_clusters)`).
+    /// Exploits monotonic ascending `RoaringBitmap` iteration, contiguous cluster ranges, and an
+    /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
     pub fn remove_clusters_containing(
         &self,
         target: &mut RoaringBitmap,
@@ -432,16 +437,14 @@ impl<S: VaultStorage> VaultReader<S> {
         if target.is_empty() || seed_members.is_empty() {
             return;
         }
-        let view = self.index_view();
+        let clusters = self.index_view().clusters();
+        let mut cur_c = 0usize;
         let mut skip_until_seq: u64 = 0;
         for raw_seq_id in seed_members {
             if u64::from(raw_seq_id) < skip_until_seq {
                 continue;
             }
-            if let Some(seq_id) = SeqId::new(raw_seq_id)
-                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
-                && let Some(meta) = view.cluster_meta(cluster_id)
-            {
+            if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
                 target.remove_range(meta.seq_id_range());
                 skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
                 if target.is_empty() {
@@ -449,6 +452,60 @@ impl<S: VaultStorage> VaultReader<S> {
                 }
             }
         }
+    }
+
+    /// Filters `base` by a cluster-level predicate `pred(cluster_id, cluster_meta)` in a single
+    /// monotonic pass using an L1-cache galloping cursor (`O(K_active_clusters log(Δc))`).
+    ///
+    /// When `base` spans the full vault universe (`base.len() == num_seqs`), walks `ClusterDir`
+    /// linearly with zero bitmap iteration or binary search.
+    pub fn filter_by_cluster_predicate<F>(&self, base: &RoaringBitmap, mut pred: F) -> RoaringBitmap
+    where
+        F: FnMut(ClusterId, &RawClusterMeta) -> bool,
+    {
+        if base.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let view = self.index_view();
+        let clusters = view.clusters();
+        let num_seqs = u64::from(self.metadata.num_seqs());
+
+        let mut matching = RoaringBitmap::new();
+        if base.len() == num_seqs {
+            for (c_idx, cmeta) in clusters.iter().enumerate() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ClusterDir count is bounded by u32::MAX"
+                )]
+                if let Some(cluster_id) = ClusterId::new(c_idx as u32)
+                    && pred(cluster_id, cmeta)
+                {
+                    matching.insert_range(cmeta.seq_id_range());
+                }
+            }
+            return matching;
+        }
+
+        let mut cur_c = 0usize;
+        let mut skip_until_seq: u64 = 0;
+        for raw_seq_id in base {
+            if u64::from(raw_seq_id) < skip_until_seq {
+                continue;
+            }
+            if let Some((c_idx, cmeta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
+                skip_until_seq = u64::from(cmeta.first_seq_id) + u64::from(cmeta.member_count);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ClusterDir count is bounded by u32::MAX"
+                )]
+                if let Some(cluster_id) = ClusterId::new(c_idx as u32)
+                    && pred(cluster_id, cmeta)
+                {
+                    matching.insert_range(cmeta.seq_id_range());
+                }
+            }
+        }
+        base & &matching
     }
 
     /// Unpacks the 5-bit packed Centroid sequence `C_k` and 2-bit column entropy profile for
@@ -858,5 +915,60 @@ impl<S: VaultStorage> VaultReader<S> {
                 Ok(AlignedA3mRow { seq_id, a3m_ascii })
             })
             .collect()
+    }
+}
+
+/// Resolves the cluster containing `raw_seq_id` starting from the monotonic cursor `*cur_c`
+/// using L1-cache exponential (galloping) search (`O(log(Δc))`).
+///
+/// Advances `*cur_c` to `c + 1` upon match so subsequent unskipped `raw_seq_id`s in the
+/// immediately adjacent cluster `c + 1` resolve on the very first comparison (`O(1)`).
+#[inline]
+fn advance_cluster_gallop<'a>(
+    clusters: &'a [RawClusterMeta],
+    cur_c: &mut usize,
+    raw_seq_id: u32,
+) -> Option<(usize, &'a RawClusterMeta)> {
+    if *cur_c >= clusters.len() {
+        return None;
+    }
+    let first_meta = &clusters[*cur_c];
+    if raw_seq_id < first_meta.first_seq_id {
+        let idx = clusters.partition_point(|m| m.first_seq_id <= raw_seq_id);
+        let c = idx.checked_sub(1)?;
+        let meta = &clusters[c];
+        let end = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+        if u64::from(raw_seq_id) < end {
+            *cur_c = c + 1;
+            return Some((c, meta));
+        }
+        return None;
+    }
+    let first_end = u64::from(first_meta.first_seq_id) + u64::from(first_meta.member_count);
+    if u64::from(raw_seq_id) < first_end {
+        let c = *cur_c;
+        *cur_c = c + 1;
+        return Some((c, first_meta));
+    }
+
+    let mut lo = *cur_c;
+    let mut step = 1usize;
+    let mut hi = (lo + step).min(clusters.len());
+    while hi < clusters.len() && clusters[hi].first_seq_id <= raw_seq_id {
+        lo = hi;
+        step <<= 1;
+        hi = (lo + step).min(clusters.len());
+    }
+
+    let rel = clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+    let c = lo + rel;
+    let meta = &clusters[c];
+    let end = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+    if u64::from(raw_seq_id) < end {
+        *cur_c = c + 1;
+        Some((c, meta))
+    } else {
+        *cur_c = clusters.len();
+        None
     }
 }

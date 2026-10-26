@@ -521,5 +521,57 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     assert_eq!(bio_rep.summary.records[1].seq_id, 2);
     assert_eq!(bio_rep.summary.records[0].biophysics.cys_count, 1);
 
+    // 7. Verify INV-FUSION-SEMANTIC-EQUIVALENCE: fused multi-predicate AND produces bit-identical
+    // bitmaps to unfused pairwise intersections across both CentroidFast and ExactMember modes.
+    let single_preds = [
+        "len IN 15..25",
+        "cluster_size >= 2",
+        "centroid_len >= 18",
+        "conserved_pct >= 50.0",
+        "pct_id >= 80",
+        "cov >= 80",
+        "cys = 1",
+        "pi BETWEEN 4.0 AND 10.0",
+        "gravy < 0.0",
+    ];
+    let combined_where = single_preds.join(" AND ");
+    for mode in [
+        BiophysicsEvalMode::CentroidFast,
+        BiophysicsEvalMode::ExactMember,
+    ] {
+        let fused_bm = service.evaluate_filter_expr(&FilterExpr::parse(&combined_where)?, mode)?;
+        let mut unfused_bm: Option<RoaringBitmap> = None;
+        for p_str in single_preds {
+            let single_bm = service.evaluate_filter_expr(&FilterExpr::parse(p_str)?, mode)?;
+            unfused_bm = Some(match unfused_bm {
+                Some(acc) => acc & single_bm,
+                None => single_bm,
+            });
+        }
+        assert_eq!(fused_bm, unfused_bm.unwrap());
+    }
+
+    // 8. Verify INV-GALLOP-CLUSTER-CURSOR on sparse, single-cluster, and multi-cluster bitmaps
+    let mut sparse_bm = RoaringBitmap::new();
+    sparse_bm.insert(1);
+    sparse_bm.insert(4);
+    assert_eq!(service.reader().count_clusters_for_bitmap(&sparse_bm), 2);
+    assert_eq!(
+        service
+            .reader()
+            .clusters_for_bitmap(&sparse_bm)
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        service
+            .reader()
+            .expand_bitmap_to_clusters(&sparse_bm)
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
+
     Ok(())
 }

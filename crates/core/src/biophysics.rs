@@ -77,6 +77,29 @@ pub enum BiophysicsMetric {
     ShannonEntropyBits = 8,
 }
 
+impl BiophysicsMetric {
+    /// Returns the short-circuit evaluation priority (`1..=8`, lower is cheaper).
+    ///
+    /// Orders $O(1)$ array lookups (`CysCount`, `TrpTyrCount`) and simple ratios/dot-products
+    /// (`CysPct`, `AromaticPct`, `Gravy`, `NetChargePh74`) ahead of transcendental math
+    /// (`ShannonEntropyBits`, `IsoelectricPoint`) when fusing multiple biophysical predicates
+    /// on the same decoded [`AaComposition`].
+    #[inline]
+    #[must_use]
+    pub const fn eval_priority(self) -> u8 {
+        match self {
+            Self::CysCount => 1,
+            Self::TrpTyrCount => 2,
+            Self::CysPct => 3,
+            Self::AromaticPct => 4,
+            Self::Gravy => 5,
+            Self::NetChargePh74 => 6,
+            Self::ShannonEntropyBits => 7,
+            Self::IsoelectricPoint => 8,
+        }
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
 
 /// Serializable summary of 1D biophysical metrics for a sequence record.
