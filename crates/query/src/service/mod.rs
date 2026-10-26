@@ -241,10 +241,14 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         p3d_meta: &crate::metadata::MetadataIndex,
         chains: &[pvault_core::types::RawP3dChainEntry],
+        exclusively_uniref100: bool,
         limit: NonZeroU32,
         matched_pairs: &mut Vec<(u32, P3dChainId)>,
     ) {
         const SECONDARY_ORDER_PER_TASK: usize = 8192;
+        if exclusively_uniref100 {
+            return;
+        }
         let pvault_meta = self.reader.metadata();
         let species_presence = pvault_meta.species_namespace_presence();
         let order_len = p3d_meta.family_name_order_len();
@@ -302,34 +306,39 @@ impl<S: VaultStorage> VaultService<S> {
     pub(crate) fn p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
         let p3d = self.structure_vault.as_ref()?;
         Some(self.p3d_join_cache.get_or_init(|| {
-            const DOMAIN_SCAN_LIMIT: NonZeroU32 = match NonZeroU32::new(512) {
-                Some(n) => n,
-                None => unreachable!(),
-            };
+            const DOMAIN_SCAN_LIMIT: NonZeroU32 = NonZeroU32::new(512).unwrap();
             const PRIMARY_BUCKETS_PER_TASK: usize = 64;
 
-            let p3d_view = p3d.index_view();
             let p3d_meta = p3d.metadata();
             let pvault_meta = self.reader.metadata();
-            let chains = p3d_view.chains();
-            let uniref100_presence = pvault_meta.uniref100_prefix_presence();
-            let species_presence = pvault_meta.species_namespace_presence();
+            let chains = p3d.index_view().chains();
+            let exclusively_uniref100 = pvault_meta.is_exclusively_uniref100();
+            let probe_uniref = matches!(
+                pvault_meta.uniref100_prefix_presence(),
+                crate::metadata::UniRef100PrefixPresence::Present
+            );
+            let probe_bare_stems = !exclusively_uniref100
+                && (!probe_uniref
+                    || matches!(
+                        pvault_meta.species_namespace_presence(),
+                        crate::metadata::SpeciesNamespacePresence::Present
+                    ));
 
             let mut chain_lengths = RoaringBitmap::new();
-            for chain in chains {
-                chain_lengths.insert(u32::from(chain.span_len));
-            }
+            chain_lengths.extend(chains.iter().map(|c| u32::from(c.span_len)));
 
             // Pass 1: Sorted primary accessions from .p3d acc_bucket_arena
             let p3d_buckets = p3d_meta.bucket_count();
-            let primary_tasks = p3d_buckets.div_ceil(PRIMARY_BUCKETS_PER_TASK);
-
-            let mut matched_pairs: Vec<(u32, P3dChainId)> = (0..primary_tasks)
+            let mut matched_pairs: Vec<(u32, P3dChainId)> = (0..p3d_buckets
+                .div_ceil(PRIMARY_BUCKETS_PER_TASK))
                 .into_par_iter()
                 .flat_map_iter(|task_idx| {
                     let b_start = task_idx * PRIMARY_BUCKETS_PER_TASK;
                     let b_end = (b_start + PRIMARY_BUCKETS_PER_TASK).min(p3d_buckets);
-                    let mut cursor = crate::metadata::SortedStemJoinCursor::new(pvault_meta);
+                    let mut uniref_cursor = probe_uniref
+                        .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta));
+                    let mut stem_cursor = probe_bare_stems
+                        .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta));
                     let mut local = Vec::new();
                     let mut uniref_probe = String::new();
 
@@ -342,37 +351,24 @@ impl<S: VaultStorage> VaultService<S> {
                             if idx >= chains.len() || acc.is_empty() {
                                 return;
                             }
-                            let span_len = chains[idx].span_len;
-                            if matches!(
-                                uniref100_presence,
-                                crate::metadata::UniRef100PrefixPresence::Present
-                            ) {
+                            if let Some(uc) = uniref_cursor.as_mut() {
                                 uniref_probe.clear();
                                 uniref_probe.push_str("UniRef100_");
                                 uniref_probe.push_str(acc);
-                                if let Some(sid) = pvault_meta.lookup_accession(&uniref_probe)
-                                    && self
-                                        .reader
-                                        .seq_entry(sid)
-                                        .is_some_and(|e| e.seq_len <= span_len)
-                                {
+                                if let Some(sid) = uc.lookup_exact_monotonic(&uniref_probe) {
                                     local.push((sid.get(), chain_id));
                                 }
-                                if matches!(
-                                    species_presence,
-                                    crate::metadata::SpeciesNamespacePresence::Absent
-                                ) {
-                                    return;
-                                }
                             }
-                            self.collect_pvault_matches_for_stem(
-                                &mut cursor,
-                                acc,
-                                span_len,
-                                chain_id,
-                                DOMAIN_SCAN_LIMIT,
-                                &mut local,
-                            );
+                            if let Some(sc) = stem_cursor.as_mut() {
+                                self.collect_pvault_matches_for_stem(
+                                    sc,
+                                    acc,
+                                    chains[idx].span_len,
+                                    chain_id,
+                                    DOMAIN_SCAN_LIMIT,
+                                    &mut local,
+                                );
+                            }
                         });
                     }
                     local
@@ -383,12 +379,30 @@ impl<S: VaultStorage> VaultService<S> {
             self.scan_p3d_secondary_accession_pass(
                 p3d_meta,
                 chains,
+                exclusively_uniref100,
                 DOMAIN_SCAN_LIMIT,
                 &mut matched_pairs,
             );
 
             matched_pairs.sort_unstable_by_key(|&(sid, cid)| (sid, cid.get()));
             matched_pairs.dedup();
+            if probe_uniref {
+                let keep_pair = |&(sid, cid): &(u32, P3dChainId)| {
+                    let (Some(seq_id), Some(chain)) =
+                        (SeqId::new(sid), chains.get(cid.get() as usize))
+                    else {
+                        return false;
+                    };
+                    self.reader
+                        .seq_entry(seq_id)
+                        .is_some_and(|e| e.seq_len <= chain.span_len)
+                };
+                if matched_pairs.len() > 16_384 {
+                    matched_pairs = matched_pairs.into_par_iter().filter(keep_pair).collect();
+                } else {
+                    matched_pairs.retain(keep_pair);
+                }
+            }
 
             let mut acc_matches = RoaringBitmap::new();
             acc_matches.extend(matched_pairs.iter().map(|&(sid, _)| sid));

@@ -176,6 +176,35 @@ impl HeaderPageCodec {
             )?)),
         }
     }
+
+    /// Decompresses `payload` into `out` in-place, reusing `out`'s existing heap capacity.
+    pub fn decompress_into(
+        self,
+        payload: &[u8],
+        zstd_capacity: usize,
+        out: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        out.clear();
+        match self {
+            Self::None => {
+                out.extend_from_slice(payload);
+                Ok(())
+            }
+            Self::Lz4 => {
+                let (uncompressed_size, block) = lz4_flex::block::uncompressed_size(payload)?;
+                out.resize(uncompressed_size, 0);
+                let written = lz4_flex::block::decompress_into(block, out)?;
+                out.truncate(written);
+                Ok(())
+            }
+            Self::Zstd => {
+                out.resize(zstd_capacity, 0);
+                let written = zstd::bulk::decompress_to_buffer(payload, out)?;
+                out.truncate(written);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// `V2Csr64` 16-byte `#[repr(C)]` sorted inverted-bitmap directory entry with 64-bit `offset`.

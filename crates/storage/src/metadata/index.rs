@@ -627,6 +627,32 @@ impl MetadataIndex {
         }
     }
 
+    /// Probes in $O(1)$ time whether **every** accession in this sorted index begins with `"UniRef100_"`.
+    ///
+    /// By lexicographical monotonicity of `acc_bucket_arena` (`s_0 <= s_i <= s_{n-1}`), if the
+    /// very first entry of bucket `0` and the very last entry of bucket `n_buckets - 1` both
+    /// start with `"UniRef100_"`, then 100% of accessions in the vault carry the `"UniRef100_"`
+    /// prefix and no non-`UniRef100_` bare stem or secondary entry name can match.
+    #[must_use]
+    pub fn is_exclusively_uniref100(&self) -> bool {
+        let n = self.bucket_count();
+        if n == 0 {
+            return false;
+        }
+        if !self
+            .bucket_first_stem_cmp(0, "UniRef100_")
+            .is_some_and(|(_, starts)| starts)
+        {
+            return false;
+        }
+        let mut last_starts = false;
+        self.scan_bucket(n - 1, ACC_BUCKET_SIZE, |_, acc_str, _| {
+            last_starts = acc_str.starts_with("UniRef100_");
+            true
+        });
+        last_starts
+    }
+
     fn scan_single_bucket_stem_matches<F>(
         &self,
         b_idx: usize,
@@ -1296,8 +1322,18 @@ pub struct SortedStemJoinCursor<'a> {
     bucket_stem_arena: Vec<u8>,
     bucket_slots: Vec<CachedBucketSlot>,
     decode_stem_buf: Vec<u8>,
+    tail_decompress_buf: Vec<u8>,
     match_sws_buf: String,
     prev_probe: String,
+    exact_bucket_idx: Option<usize>,
+    exact_tail_decompressed: bool,
+    exact_raw_tail_offset: usize,
+    exact_tail_cur: usize,
+    exact_slot_idx: usize,
+    exact_stem_buf: Vec<u8>,
+    exact_tail_bytes: Vec<u8>,
+    exact_prev_probe: String,
+    exact_parked_slot: Option<crate::metadata::accession::RawDecodedSlot>,
 }
 
 impl<'a> SortedStemJoinCursor<'a> {
@@ -1312,8 +1348,18 @@ impl<'a> SortedStemJoinCursor<'a> {
             bucket_stem_arena: Vec::with_capacity(ACC_BUCKET_SIZE * 16),
             bucket_slots: Vec::with_capacity(ACC_BUCKET_SIZE),
             decode_stem_buf: Vec::with_capacity(64),
+            tail_decompress_buf: Vec::with_capacity(4096),
             match_sws_buf: String::with_capacity(64),
             prev_probe: String::with_capacity(64),
+            exact_bucket_idx: None,
+            exact_tail_decompressed: false,
+            exact_raw_tail_offset: 0,
+            exact_tail_cur: 0,
+            exact_slot_idx: 0,
+            exact_stem_buf: Vec::with_capacity(64),
+            exact_tail_bytes: Vec::with_capacity(4096),
+            exact_prev_probe: String::with_capacity(64),
+            exact_parked_slot: None,
         }
     }
 
@@ -1329,6 +1375,26 @@ impl<'a> SortedStemJoinCursor<'a> {
             target_bytes,
         );
         (ord, starts)
+    }
+
+    #[inline]
+    fn cmp_raw_slot_against_bare_target(
+        &self,
+        stem_bytes: &[u8],
+        slot: crate::metadata::accession::RawDecodedSlot,
+        target_bytes: &[u8],
+    ) -> std::cmp::Ordering {
+        let raw_all = &self.meta.data.raw_bytes[..];
+        let (ord, _, _) = cmp_stem_and_species_bytes(
+            stem_bytes,
+            slot.sp_id,
+            |i| self.meta.data.species_dict.get(raw_all, i),
+            target_bytes,
+        );
+        match ord {
+            std::cmp::Ordering::Equal if slot.range.is_some() => std::cmp::Ordering::Greater,
+            other => other,
+        }
     }
 
     fn load_bucket(&mut self, b_idx: usize) {
@@ -1357,18 +1423,23 @@ impl<'a> SortedStemJoinCursor<'a> {
         if cur0 >= raw_bucket.len() {
             return;
         }
-        let Ok(tail_cow) = self
+        if self
             .meta
             .data
             .page_codec
-            .decompress(&raw_bucket[cur0..], 16 * 1024)
-        else {
+            .decompress_into(
+                &raw_bucket[cur0..],
+                16 * 1024,
+                &mut self.tail_decompress_buf,
+            )
+            .is_err()
+        {
             return;
-        };
+        }
         let (mut cur_tail, mut slot_idx) = (0usize, 1usize);
-        while cur_tail < tail_cow.len() && slot_idx < ACC_BUCKET_SIZE {
+        while cur_tail < self.tail_decompress_buf.len() && slot_idx < ACC_BUCKET_SIZE {
             let Some(slot) = decode_raw_accession_slot(
-                &tail_cow,
+                &self.tail_decompress_buf,
                 &mut cur_tail,
                 use_u24,
                 &mut self.decode_stem_buf,
@@ -1446,6 +1517,32 @@ impl<'a> SortedStemJoinCursor<'a> {
         left
     }
 
+    #[inline]
+    fn gallop_first_acc_le(&self, start_b: usize, target: &str) -> usize {
+        let mut lo = start_b;
+        let mut step = 1usize;
+        while lo + step < self.n_buckets {
+            let idx = lo + step;
+            if self.meta.bucket_first_acc_le(idx, target) {
+                lo = idx;
+                step <<= 1;
+            } else {
+                break;
+            }
+        }
+        let mut left = lo + 1;
+        let mut right = (lo + step).min(self.n_buckets);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            if self.meta.bucket_first_acc_le(mid, target) {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        left.saturating_sub(1).max(start_b)
+    }
+
     fn advance_to_candidate_bucket(&mut self, stem: &str, is_monotonic: bool) -> Option<usize> {
         let stem_bytes = stem.as_bytes();
         if is_monotonic && let Some(cur_b) = self.cached_bucket_idx {
@@ -1468,6 +1565,10 @@ impl<'a> SortedStemJoinCursor<'a> {
                 self.load_bucket(target_b);
             }
         } else {
+            let (ord_first, starts_first) = self.meta.bucket_first_stem_cmp(0, stem)?;
+            if ord_first.is_gt() && !starts_first {
+                return None;
+            }
             let cand_b = self.meta.find_candidate_bucket_by_stem(stem);
             let (ord0, starts0) = self.meta.bucket_first_stem_cmp(cand_b, stem)?;
             if ord0.is_gt() && !starts0 {
@@ -1584,5 +1685,183 @@ impl<'a> SortedStemJoinCursor<'a> {
                 break;
             }
         }
+    }
+
+    /// Resolves an exact bare accession `target` (without `/start-end` domain range suffix) in
+    /// amortized $O(1)$ / $O(\log(\Delta b))$ time when probes are supplied in ascending ASCII order.
+    ///
+    /// Guarantees bit-for-bit identical `Option<SeqId>` results to [`MetadataIndex::lookup_accession`]
+    /// for bare accessions (including both species-interned `UniRef100_<ACC>` slots where `sp_id != 0`
+    /// and overflow slots where `sp_id == 0`), while galloping across bucket headers from the
+    /// previous bucket position and lazily decoding bucket slots only up to the target position
+    /// with zero heap allocations.
+    #[must_use]
+    pub fn lookup_exact_monotonic(&mut self, target: &str) -> Option<SeqId> {
+        if self.n_buckets == 0 || target.is_empty() {
+            return None;
+        }
+        let target_bytes = target.as_bytes();
+        let is_monotonic = target_bytes >= self.exact_prev_probe.as_bytes();
+        self.exact_prev_probe.clear();
+        self.exact_prev_probe.push_str(target);
+
+        let b_idx = if is_monotonic && let Some(cur_b) = self.exact_bucket_idx {
+            if cur_b + 1 >= self.n_buckets || !self.meta.bucket_first_acc_le(cur_b + 1, target) {
+                cur_b
+            } else {
+                self.gallop_first_acc_le(cur_b + 1, target)
+            }
+        } else {
+            if !self.meta.bucket_first_acc_le(0, target) {
+                if !is_monotonic {
+                    self.exact_bucket_idx = None;
+                }
+                return None;
+            }
+            self.meta.find_candidate_bucket(target)
+        };
+
+        let use_u24 = self.meta.use_u24_seq_id();
+        if !is_monotonic || self.exact_bucket_idx != Some(b_idx) {
+            let raw_bucket = self.meta.raw_bucket_slice(b_idx)?;
+            self.exact_stem_buf.clear();
+            let mut cur0 = 0usize;
+            let slot0 = decode_raw_accession_slot(
+                raw_bucket,
+                &mut cur0,
+                use_u24,
+                &mut self.exact_stem_buf,
+            )?;
+            self.exact_bucket_idx = Some(b_idx);
+            self.exact_tail_decompressed = false;
+            self.exact_raw_tail_offset = cur0;
+            self.exact_tail_cur = 0;
+            self.exact_slot_idx = 1;
+            self.exact_parked_slot = Some(slot0);
+        }
+
+        let parked = self.exact_parked_slot?;
+        match self.cmp_raw_slot_against_bare_target(&self.exact_stem_buf, parked, target_bytes) {
+            std::cmp::Ordering::Equal => return SeqId::new(parked.seq_id_raw),
+            std::cmp::Ordering::Greater => return None,
+            std::cmp::Ordering::Less => {}
+        }
+
+        if !self.exact_tail_decompressed {
+            let raw_bucket = self.meta.raw_bucket_slice(b_idx)?;
+            if self.exact_raw_tail_offset >= raw_bucket.len() {
+                self.exact_parked_slot = None;
+                return None;
+            }
+            if self
+                .meta
+                .data
+                .page_codec
+                .decompress_into(
+                    &raw_bucket[self.exact_raw_tail_offset..],
+                    16 * 1024,
+                    &mut self.exact_tail_bytes,
+                )
+                .is_err()
+            {
+                self.exact_parked_slot = None;
+                return None;
+            }
+            self.exact_tail_decompressed = true;
+            self.exact_tail_cur = 0;
+            self.exact_slot_idx = 1;
+        }
+
+        while self.exact_tail_cur < self.exact_tail_bytes.len()
+            && self.exact_slot_idx < ACC_BUCKET_SIZE
+        {
+            let Some(slot) = decode_raw_accession_slot(
+                &self.exact_tail_bytes,
+                &mut self.exact_tail_cur,
+                use_u24,
+                &mut self.exact_stem_buf,
+            ) else {
+                self.exact_parked_slot = None;
+                return None;
+            };
+            self.exact_slot_idx += 1;
+            self.exact_parked_slot = Some(slot);
+            match self.cmp_raw_slot_against_bare_target(&self.exact_stem_buf, slot, target_bytes) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => return SeqId::new(slot.seq_id_raw),
+                std::cmp::Ordering::Greater => return None,
+            }
+        }
+
+        self.exact_parked_slot = None;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::{CsrStringSpool, HeaderPageCodec, StreamingMetadataBuilder};
+
+    #[test]
+    fn test_lookup_exact_monotonic_equivalence_with_lookup_accession() -> anyhow::Result<()> {
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+
+        // Build >3 buckets (>384 sequences) mixing UniRef100_* (interned sp_id != 0 and longer non-interned sp_id == 0),
+        // bare accessions, and domain-range accessions (/1-50).
+        let mut expected_queries = Vec::new();
+        for i in 0..420u32 {
+            let acc = match i % 5 {
+                0 => format!("UniRef100_P{i:05}"),
+                1 => format!("UniRef100_A0A{i:07}"), // >8 char suffix -> sp_id == 0 overflow path
+                2 => format!("UniRef100_Q{i:05}/10-90"), // domain range only (should not match bare exact lookup)
+                3 => {
+                    // Both bare and domain-range entries share the same stem+species
+                    format!("UniRef100_R{:05}", i / 2)
+                }
+                _ => format!("UniRef100_R{:05}/1-40", i / 2),
+            };
+            builder.push_sequence(
+                &acc,
+                "Rep",
+                TaxId::new(9606),
+                None,
+                u16::try_from(40 + (i % 100)).unwrap(),
+            )?;
+            expected_queries.push(format!("UniRef100_P{i:05}"));
+            expected_queries.push(format!("UniRef100_A0A{i:07}"));
+            expected_queries.push(format!("UniRef100_Q{i:05}"));
+            expected_queries.push(format!("UniRef100_R{:05}", i / 2));
+            expected_queries.push(format!("UniRef100_GAP{i:05}"));
+        }
+        expected_queries.push("AAA_BEFORE_FIRST".to_owned());
+        expected_queries.push("ZZZ_AFTER_LAST".to_owned());
+        expected_queries.sort();
+        expected_queries.dedup();
+
+        let bytes = builder.finish(CsrStringSpool::new())?;
+        let index = MetadataIndex::from_bytes(&bytes)?;
+        assert!(index.bucket_count() >= 3);
+
+        // 1. Monotonic ascending pass
+        let mut cursor = SortedStemJoinCursor::new(&index);
+        for q in &expected_queries {
+            assert_eq!(
+                cursor.lookup_exact_monotonic(q),
+                index.lookup_accession(q),
+                "Mismatch on monotonic probe {q}"
+            );
+        }
+
+        // 2. Non-monotonic (reverse order) fallback safety
+        for q in expected_queries.iter().rev() {
+            assert_eq!(
+                cursor.lookup_exact_monotonic(q),
+                index.lookup_accession(q),
+                "Mismatch on non-monotonic fallback probe {q}"
+            );
+        }
+
+        Ok(())
     }
 }

@@ -731,3 +731,161 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies J2 UniRef100_* monotonic cursor join and J3 cached-join cost model + multi-chain equivalence across >256 .p3d chains"
+)]
+fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Result<()> {
+    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use std::fmt::Write as _;
+
+    // Build a Stockholm vault with 300 sequences mixing UniRef100_P* and bare P*_HUMAN entries
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID LargeJoinFam\n#=GF AC PF09999.1\n");
+    for i in 0..300u32 {
+        let name = if i % 2 == 0 {
+            format!("UniRef100_P{i:05}")
+        } else {
+            format!("P{i:05}_HUMAN/1-20")
+        };
+        let _ = writeln!(sto, "#=GS {name} DE Tax=Homo sapiens TaxID=9606");
+    }
+    for i in 0..300u32 {
+        let name = if i % 2 == 0 {
+            format!("UniRef100_P{i:05}")
+        } else {
+            format!("P{i:05}_HUMAN/1-20")
+        };
+        let _ = writeln!(sto, "{name} ACDEFGHIKLMNPQRSTVWY");
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("j2_j3_seqs.pvault");
+    let p3d_path = tmp.path().join("j2_j3_structures.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let seq0_residues = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
+    let ens0 = VaultService::<LocalMmapStorage>::synthesize_default_ensemble(&seq0_residues, 0.20)?;
+    let span = ResidueSpan::new(
+        MemberPos(0),
+        NonZeroU16::new(u16::try_from(seq0_residues.len())?).unwrap(),
+    );
+    let states_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?);
+
+    // Build >256 .p3d chains (270 chains) so `is_large_proteome_p3d` (>256) activates `P3dJoinIndex`.
+    // Include a multi-chain sequence (P00001_HUMAN linked via secondary accession to both chain 1 and chain 269)
+    // where chain 1 has plddt=95, res=3.0A and chain 269 has plddt=70, res=1.5A.
+    let mut p3d_writer = StructureVaultWriter::new();
+    for i in 0..269u32 {
+        let is_high_plddt = i % 3 != 0;
+        let res_hundredths = if i == 1 { 300 } else { 180 };
+        p3d_writer.add_chain(P3dChainInput {
+            accession: format!("P{i:05}"),
+            secondary_accession: Some(format!("P{i:05}_HUMAN")),
+            description: format!("Chain {i}"),
+            tax_id: TaxId::new(9606),
+            residues: seq0_residues.clone(),
+            span,
+            resolution: ExperimentalResolution::from_hundredths(res_hundredths),
+            source: if i % 4 == 0 {
+                StructureSource::Experimental
+            } else {
+                StructureSource::Af3OrBoltz2
+            },
+            mean_plddt: if i == 1 {
+                95
+            } else if is_high_plddt {
+                90
+            } else {
+                65
+            },
+            states_3di: states_3di.clone(),
+            state0_frame: ens0.state0.clone(),
+            variants: Vec::new(),
+        })?;
+    }
+    // Chain 269 also links to P00001_HUMAN via secondary_accession, with plddt=70 and resolution=1.50A
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "Q99999".to_owned(),
+        secondary_accession: Some("P00001_HUMAN".to_owned()),
+        description: "Second isoform chain for P00001_HUMAN".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq0_residues,
+        span,
+        resolution: ExperimentalResolution::from_hundredths(150),
+        source: StructureSource::Experimental,
+        mean_plddt: 70,
+        states_3di,
+        state0_frame: ens0.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
+
+    // 1. Verify J2 cold join index matches all 269 sequences (both UniRef100_P* and P*_HUMAN/1-20)
+    let has_3d_bm = service.evaluate_filter_expr(
+        &FilterExpr::parse("has_3d = true")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert_eq!(has_3d_bm.len(), 269);
+
+    // 2. Verify J3 unconstrained bulk path (`has_3d = true AND plddt >= 85`) matches unfused evaluation
+    let fused_plddt = service.evaluate_filter_expr(
+        &FilterExpr::parse("has_3d = true AND plddt >= 85")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    let unfused_plddt = service.evaluate_filter_expr(
+        &FilterExpr::parse("plddt >= 85")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert_eq!(fused_plddt, &has_3d_bm & &unfused_plddt);
+
+    // 3. Verify selective path (1 candidate: `seq_id = 1 AND has_3d = true AND plddt >= 85 AND resolution <= 2.0`)
+    // and bulk path (`has_3d = true AND plddt >= 85 AND resolution <= 2.0`) both uphold INV-FUSION-SEMANTIC-EQUIVALENCE
+    // on multi-chain sequence 1 (which has plddt=95 on chain 1 and resolution=1.50 on chain 269).
+    let multi_pred_query =
+        "has_3d = true AND plddt >= 85 AND resolution <= 2.0 AND helix_pct >= 0.0";
+    let bulk_multi_bm = service.evaluate_filter_expr(
+        &FilterExpr::parse(multi_pred_query)?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert!(
+        bulk_multi_bm.contains(1),
+        "Multi-chain sequence 1 must match under INV-FUSION-SEMANTIC-EQUIVALENCE"
+    );
+
+    let selective_multi_bm = service.evaluate_filter_expr(
+        &FilterExpr::parse(&format!("seq_id = 1 AND {multi_pred_query}"))?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert_eq!(selective_multi_bm.iter().collect::<Vec<_>>(), vec![1]);
+
+    // Compare fused vs pairwise unfused intersection across all 269 sequences
+    let p1 = service.evaluate_filter_expr(
+        &FilterExpr::parse("plddt >= 85")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    let p2 = service.evaluate_filter_expr(
+        &FilterExpr::parse("resolution <= 2.0")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    let p3 = service.evaluate_filter_expr(
+        &FilterExpr::parse("helix_pct >= 0.0")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert_eq!(bulk_multi_bm, &(&(&has_3d_bm & &p1) & &p2) & &p3);
+
+    Ok(())
+}
