@@ -1,6 +1,7 @@
 //! `pvault_core` (`pvault-core`): Zero-Copy Domain Types, BLOSUM62 Rank Bijection,
 //! Bit-Packed Centroids, and Isomorphic `.a3m` Delta Algebra.
 
+pub mod biophysics;
 pub mod blosum;
 pub mod delta;
 pub mod packed;
@@ -8,6 +9,10 @@ pub mod search;
 pub mod sha256;
 pub mod simd;
 pub mod types;
+
+pub use biophysics::{
+    AaComposition, BiophysicsMetric, BiophysicsSummaryDto, KYTE_DOOLITTLE_HYDROPATHY,
+};
 
 pub use search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, DpPathStats, EValueThreshold,

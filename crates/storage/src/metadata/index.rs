@@ -301,6 +301,22 @@ impl MetadataIndex {
         ]))
     }
 
+    /// Returns the total number of distinct indexed `TaxId` entries in `tax_dir`.
+    #[inline]
+    #[must_use]
+    pub const fn tax_count(&self) -> usize {
+        self.data.tax_dir_count
+    }
+
+    /// Returns the `(TaxId, byte_len)` entry at sorted rank `idx` in `tax_dir`.
+    #[inline]
+    #[must_use]
+    pub fn tax_entry_by_index(&self, idx: usize) -> Option<(TaxId, u32)> {
+        let entry = self.tax_dir_entry(idx)?;
+        let tid = TaxId::new(entry.key_id)?;
+        Some((tid, entry.byte_len))
+    }
+
     #[inline]
     pub(super) const fn tax_dir_count(&self) -> usize {
         self.data.tax_dir_count
@@ -979,8 +995,59 @@ impl MetadataIndex {
     }
 
     #[inline]
-    fn seq_tax_id_and_rank(&self, seq_id: SeqId) -> Option<(TaxId, Option<usize>)> {
-        let idx = seq_id.get() as usize;
+    pub(super) const fn has_seq_tax_sidecar(&self) -> bool {
+        self.data.seq_tax_u16_count > 0 || self.data.seq_tax_u32_count > 0
+    }
+
+    pub(super) fn accumulate_seq_tax_counts(&self, members: &RoaringBitmap, counts: &mut [u32]) {
+        let tax_dir_count = counts.len();
+        if self.data.seq_tax_u16_count > 0 {
+            let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone()) else {
+                return;
+            };
+            let max_idx = self.data.seq_tax_u16_count;
+            for seq_raw in members {
+                let idx = seq_raw as usize;
+                if idx < max_idx {
+                    let pos = idx * 2;
+                    let rank = u16::from_le_bytes([slice[pos], slice[pos + 1]]);
+                    if rank > 0 {
+                        let rank_idx = usize::from(rank - 1);
+                        if rank_idx < tax_dir_count {
+                            counts[rank_idx] = counts[rank_idx].saturating_add(1);
+                        }
+                    }
+                }
+            }
+        } else if self.data.seq_tax_u32_count > 0 {
+            let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone()) else {
+                return;
+            };
+            let max_idx = self.data.seq_tax_u32_count;
+            for seq_raw in members {
+                let idx = seq_raw as usize;
+                if idx < max_idx {
+                    let pos = idx * 4;
+                    let rank = u32::from_le_bytes([
+                        slice[pos],
+                        slice[pos + 1],
+                        slice[pos + 2],
+                        slice[pos + 3],
+                    ]);
+                    if rank > 0 {
+                        let rank_idx = (rank - 1) as usize;
+                        if rank_idx < tax_dir_count {
+                            counts[rank_idx] = counts[rank_idx].saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn seq_tax_rank_idx(&self, seq_raw: u32) -> Option<usize> {
+        let idx = seq_raw as usize;
         if self.data.seq_tax_u16_count == 0 {
             if idx >= self.data.seq_tax_u32_count {
                 return None;
@@ -989,8 +1056,7 @@ impl MetadataIndex {
             let b = self.data.raw_bytes.get(pos..pos + 4)?;
             let rank = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             let rank_idx = usize::try_from(rank.checked_sub(1)?).ok()?;
-            let raw = self.tax_dir_entry(rank_idx)?.key_id;
-            Some((TaxId::new(raw)?, Some(rank_idx)))
+            (rank_idx < self.data.tax_dir_count).then_some(rank_idx)
         } else {
             if idx >= self.data.seq_tax_u16_count {
                 return None;
@@ -999,9 +1065,15 @@ impl MetadataIndex {
             let b = self.data.raw_bytes.get(pos..pos + 2)?;
             let rank = u16::from_le_bytes([b[0], b[1]]);
             let rank_idx = usize::from(rank.checked_sub(1)?);
-            let raw = self.tax_dir_entry(rank_idx)?.key_id;
-            Some((TaxId::new(raw)?, Some(rank_idx)))
+            (rank_idx < self.data.tax_dir_count).then_some(rank_idx)
         }
+    }
+
+    #[inline]
+    fn seq_tax_id_and_rank(&self, seq_id: SeqId) -> Option<(TaxId, Option<usize>)> {
+        let rank_idx = self.seq_tax_rank_idx(seq_id.get())?;
+        let raw = self.tax_dir_entry(rank_idx)?.key_id;
+        Some((TaxId::new(raw)?, Some(rank_idx)))
     }
 
     /// Returns the `TaxId` for `seq_id` in $O(1)$ time (niche-optimized 4-byte `Option<TaxId>`).
@@ -1009,6 +1081,15 @@ impl MetadataIndex {
     #[must_use]
     pub fn seq_tax_id(&self, seq_id: SeqId) -> Option<TaxId> {
         self.seq_tax_id_and_rank(seq_id).map(|(tid, _)| tid)
+    }
+
+    #[inline]
+    pub(super) fn tax_organism_name_by_rank(&self, rank_idx: usize) -> Option<&str> {
+        let org = self
+            .data
+            .tax_organism_names
+            .get(&self.data.raw_bytes[..], rank_idx)?;
+        (!org.is_empty()).then_some(org)
     }
 
     /// Returns the canonical organism name (e.g. `"Homo sapiens"`) for `tax_id` in $O(\log N_{\text{tax}})$
@@ -1020,11 +1101,7 @@ impl MetadataIndex {
             self.data.tax_dir_count,
             tax_id.get(),
         )?;
-        let org = self
-            .data
-            .tax_organism_names
-            .get(&self.data.raw_bytes[..], rank_idx)?;
-        (!org.is_empty()).then_some(org)
+        self.tax_organism_name_by_rank(rank_idx)
     }
 
     /// Formats a canonical display label (`"<Organism> (<TaxId>)"`, `"UniProt:<Mnemonic> (<TaxId>)"`, or `"TaxId:<TaxId>"`)

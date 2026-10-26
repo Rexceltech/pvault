@@ -5,19 +5,19 @@ use crate::{
     InspectArgs, InspectScope, LookupArgs, MsaArgs, ProvenanceCliOpts,
 };
 use pvault_core::types::{
-    CentroidPos, ClusterId, ColumnWindow, DatasetProvenance, ExperimentalResolution,
-    OwnedLicensePolicy, P3dChainId, P3dSectionKind, Percentage, PercentageRange, ProvenancePreset,
-    Residue, SeqId, StructureSource, TaxId, TopologyMode,
+    CentroidPos, ClusterId, ColumnWindow, DatasetProvenance, OwnedLicensePolicy, P3dChainId,
+    P3dSectionKind, Percentage, PercentageRange, ProvenancePreset, Residue, SeqId, TopologyMode,
 };
 use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
+use pvault_query::dsl::FilterPageRequest;
 use pvault_query::reader::{
     AsrSubstitutionModel, ClusterFacetFilter, ClusterSelector, ColumnConstraint, LookupQuery,
     MsaExportQuery, MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit,
     TreeNodeId, VaultConservationExt, VaultEpistasisExt, VaultExportExt,
 };
 use pvault_query::service::{
-    ConformationFilter, FederatedDedupMode, LengthWindow, MetadataFilterSpec, VaultService,
-    federated_lookup, federated_resolve_domain_architecture,
+    FederatedDedupMode, MetadataFilterSpec, VaultService, federated_lookup,
+    federated_resolve_domain_architecture,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
@@ -28,7 +28,6 @@ use pvault_storage::reader::VaultReader;
 use pvault_storage::writer::VaultWriter;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -760,59 +759,55 @@ pub(crate) fn cmd_filter(
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let service = open_vault_service(&args.vault, explicit_p3d)?;
-    let tax_id = args.tax_id.and_then(TaxId::new);
-    let exclude_tax_ids: Vec<TaxId> = args
-        .exclude_tax_id
-        .iter()
-        .copied()
-        .filter_map(TaxId::new)
-        .collect();
-    let length_window = LengthWindow::from_optional_bounds(args.min_len, args.max_len)?;
-    let conformation = args.has_3d.map(ConformationFilter::from_bool);
-    let structure_source = match args.source.as_deref() {
-        Some("pdb" | "experimental") => Some(StructureSource::Experimental),
-        Some("afdb" | "alphafold" | "af3" | "boltz2") => Some(StructureSource::Af3OrBoltz2),
-        Some("esmatlas" | "esm" | "esmfold") => Some(StructureSource::EsmFold),
-        _ => None,
-    };
-    let min_plddt = args.min_plddt.and_then(|v| Percentage::new(v.min(100)));
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "Resolution in Angstroms scaled by 100 fits in u16"
-    )]
-    let max_resolution = args
-        .max_res
-        .filter(|&r| r.is_finite() && r > 0.0)
-        .and_then(|r| ExperimentalResolution::from_hundredths((r * 100.0).round() as u16));
-    let min_conformations = args.min_conformations.and_then(NonZeroU16::new);
-
-    let spec = MetadataFilterSpec {
-        base_bitmap: None,
-        tax_id,
-        exclude_tax_ids: &exclude_tax_ids,
-        species_mnemonic: args.species.as_deref(),
-        family_id: None,
-        family_name: args.family.as_deref(),
-        length_bucket: None,
-        length_window,
-        conformation,
-        min_plddt,
-        max_resolution,
-        structure_source,
-        min_conformations,
-        ..Default::default()
+    let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
+    let page = if matches!(args.format, CliOutputFormat::Json) && !args.all {
+        FilterPageRequest::new_interactive(args.offset, Some(page_limit))
+    } else {
+        FilterPageRequest::summary_only()
     };
 
-    let report = service.filter_metadata_with_summary(&spec)?;
+    let spec =
+        MetadataFilterSpec::parse_where(args.where_clause.as_deref(), args.biophysics_mode.into())?
+            .with_page(page);
+
+    let mut report = service.filter_metadata_with_summary(&spec)?;
     let mut out = std::io::stdout().lock();
+
+    let start_rank = usize::try_from(args.offset).unwrap_or(usize::MAX);
+    let max_take = if args.all {
+        usize::MAX
+    } else {
+        args.limit as usize
+    };
 
     match args.format {
         CliOutputFormat::Json => {
+            if args.all {
+                let mut all_records = Vec::new();
+                let mut cur_off = args.offset;
+                while cur_off < report.bitmap.len() {
+                    let chunk = service.materialize_filter_page(
+                        &report.bitmap,
+                        FilterPageRequest {
+                            offset: cur_off,
+                            limit: 500,
+                        },
+                    )?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    cur_off = cur_off.saturating_add(chunk.len() as u64);
+                    all_records.extend(chunk);
+                }
+                report.summary.offset = args.offset;
+                report.summary.limit = u16::try_from(all_records.len()).unwrap_or(u16::MAX);
+                report.summary.has_more = false;
+                report.summary.records = all_records;
+            }
             writeln!(out, "{}", serde_json::to_string_pretty(&report.summary)?)?;
         }
         CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
-            for raw_id in report.bitmap.iter().take(args.limit.get() as usize) {
+            for raw_id in report.bitmap.iter().skip(start_rank).take(max_take) {
                 if let Some(sid) = SeqId::new(raw_id)
                     && let Ok((acc, desc)) = service.reader().metadata().get_header(sid)
                 {
@@ -821,13 +816,25 @@ pub(crate) fn cmd_filter(
             }
         }
         CliOutputFormat::Fasta | CliOutputFormat::A3m => {
-            for raw_id in report.bitmap.iter().take(args.limit.get() as usize) {
+            let mut cluster_cache = None;
+            let mut seq_scratch = Vec::new();
+            for raw_id in report.bitmap.iter().skip(start_rank).take(max_take) {
                 if let Some(sid) = SeqId::new(raw_id)
-                    && let Ok(recs) = service.lookup(LookupQuery::BySeqId(sid))
+                    && let Ok((acc, desc)) = service.reader().metadata().get_header(sid)
+                    && service
+                        .reader()
+                        .decode_sequence_with_cluster_cache(
+                            sid,
+                            &mut cluster_cache,
+                            &mut seq_scratch,
+                        )
+                        .is_ok()
                 {
-                    for r in recs {
-                        writeln!(out, ">{} {}\n{}", r.accession, r.description, r.sequence)?;
-                    }
+                    let seq_str: String = seq_scratch
+                        .iter()
+                        .map(|r| char::from(r.to_ascii_upper()))
+                        .collect();
+                    writeln!(out, ">{acc} {desc}\n{seq_str}")?;
                 }
             }
         }
@@ -902,9 +909,12 @@ fn parse_column_window(spec: &str) -> anyhow::Result<ColumnWindow> {
     }
 }
 
-pub(crate) fn cmd_msa(args: &MsaArgs) -> anyhow::Result<()> {
-    let storage = LocalMmapStorage::open(&args.vault)?;
-    let reader = VaultReader::open(storage)?;
+pub(crate) fn cmd_msa(
+    args: &MsaArgs,
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let reader = service.reader();
 
     let selector = args.target.to_selector()?;
     let cluster_id = reader.resolve_cluster(selector)?;
@@ -913,17 +923,9 @@ pub(crate) fn cmd_msa(args: &MsaArgs) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("--min-pct-id must be in 0..=100"))?;
     let min_cov_pct = Percentage::new(args.min_cov)
         .ok_or_else(|| anyhow::anyhow!("--min-cov must be in 0..=100"))?;
-    let mut tax_ids = Vec::with_capacity(args.tax_id.len());
-    for &raw_t in &args.tax_id {
-        let t = TaxId::new(raw_t).ok_or_else(|| anyhow::anyhow!("Invalid --tax-id {raw_t}"))?;
-        tax_ids.push(t);
-    }
-    let exclude_tax_ids: Vec<TaxId> = args
-        .exclude_tax_id
-        .iter()
-        .copied()
-        .filter_map(TaxId::new)
-        .collect();
+    let where_spec =
+        MetadataFilterSpec::parse_where(args.where_clause.as_deref(), args.biophysics_mode.into())?;
+    let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
     let cols = match args.cols.as_deref() {
         Some(s) => Some(parse_column_window(s)?),
         None => None,
@@ -949,11 +951,10 @@ pub(crate) fn cmd_msa(args: &MsaArgs) -> anyhow::Result<()> {
         cluster_id,
         mode,
         filter: ClusterFacetFilter {
-            tax_ids: &tax_ids,
-            exclude_tax_ids: &exclude_tax_ids,
             pct_id: PercentageRange::new(min_pct, Percentage::FULL).unwrap_or(PercentageRange::ALL),
             coverage: PercentageRange::new(min_cov_pct, Percentage::FULL)
                 .unwrap_or(PercentageRange::ALL),
+            candidate_seqs: candidate_bm.as_ref(),
             ..Default::default()
         },
         cols,
@@ -964,10 +965,9 @@ pub(crate) fn cmd_msa(args: &MsaArgs) -> anyhow::Result<()> {
     let mut rows = reader.export_cluster_a3m_subsampled(&export_query, subsampling)?;
     if let Some(ref sdp_spec) = args.sdp {
         let rules = ColumnConstraint::parse_rule_list(sdp_spec)?;
-        let svc = VaultService::new(Arc::new(reader));
-        let matched = svc.filter_cluster_by_column_constraints(
+        let matched = service.filter_cluster_by_column_constraints(
             ClusterSelector::ById(cluster_id),
-            None,
+            candidate_bm.as_ref(),
             &rules,
         )?;
         rows.retain(|r| r.seq_id.is_some_and(|sid| matched.contains(sid.get())));

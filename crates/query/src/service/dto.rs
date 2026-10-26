@@ -1,10 +1,8 @@
 //! Canonical DTOs and Domain Filter Specifications (`pvault_query::service::dto`).
 
+use crate::dsl::{BiophysicsEvalMode, FilterExpr, FilterPageRequest, FilteredSeqRecordDto};
 use crate::reader::ClusterSelector;
-use pvault_core::types::{
-    DatasetProvenance, ExperimentalResolution, FamilyId, LengthBucket, MemberPos, Percentage,
-    SeqId, StructureSource, TaxId,
-};
+use pvault_core::types::{DatasetProvenance, LengthBucket, MemberPos, SeqId};
 pub use pvault_storage::p3d::{
     ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
     ResidueContactQuery, StoredEnsemble3D,
@@ -12,7 +10,6 @@ pub use pvault_storage::p3d::{
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
-use std::num::NonZeroU16;
 
 /// Hard upper bound on residue contact pairs evaluated per `measure_3d_geometry` call.
 pub const MAX_CONTACT_PAIRS: usize = 64;
@@ -113,29 +110,59 @@ impl ConformationFilter {
 
 const _: () = assert!(core::mem::size_of::<Option<ConformationFilter>>() == 1);
 
-/// Declarative metadata filter specification for vault-wide filtering, PROSITE scans, and homolog search.
-///
-/// Supports server-side `RM-42` boolean set algebra (`AND` via `base_bitmap`, sequence-level `NOT`
-/// via `exclude_bitmap`, cluster-level `NOT` via `exclude_clusters_of_bitmap`, and `OR` via
-/// `union_bitmap`) directly inside `pvault-query`.
+/// Declarative 4-tier filter specification for vault-wide filtering, PROSITE scans, and homolog search.
 #[derive(Clone, Debug, Default)]
-pub struct MetadataFilterSpec<'a> {
-    pub base_bitmap: Option<&'a RoaringBitmap>,
-    pub exclude_bitmap: Option<&'a RoaringBitmap>,
-    pub exclude_clusters_of_bitmap: Option<&'a RoaringBitmap>,
-    pub union_bitmap: Option<&'a RoaringBitmap>,
-    pub tax_id: Option<TaxId>,
-    pub exclude_tax_ids: &'a [TaxId],
-    pub species_mnemonic: Option<&'a str>,
-    pub family_id: Option<FamilyId>,
-    pub family_name: Option<&'a str>,
-    pub length_bucket: Option<LengthBucket>,
-    pub length_window: Option<LengthWindow>,
-    pub conformation: Option<ConformationFilter>,
-    pub min_plddt: Option<Percentage>,
-    pub max_resolution: Option<ExperimentalResolution>,
-    pub structure_source: Option<StructureSource>,
-    pub min_conformations: Option<NonZeroU16>,
+pub struct MetadataFilterSpec {
+    pub expr: FilterExpr,
+    pub biophysics_mode: BiophysicsEvalMode,
+    pub page: FilterPageRequest,
+}
+
+impl MetadataFilterSpec {
+    /// Constructs a filter specification from a parsed [`FilterExpr`] with default [`BiophysicsEvalMode::ExactMember`]
+    /// and default interactive pagination (`offset = 0, limit = 50`).
+    #[must_use]
+    pub fn new(expr: FilterExpr) -> Self {
+        Self {
+            expr,
+            biophysics_mode: BiophysicsEvalMode::ExactMember,
+            page: FilterPageRequest::default(),
+        }
+    }
+
+    /// Parses an optional SQL-style `WHERE` string and binds `biophysics_mode`.
+    pub fn parse_where(
+        where_clause: Option<&str>,
+        biophysics_mode: BiophysicsEvalMode,
+    ) -> anyhow::Result<Self> {
+        let expr = FilterExpr::parse_opt(where_clause)?;
+        Ok(Self {
+            expr,
+            biophysics_mode,
+            page: FilterPageRequest::default(),
+        })
+    }
+
+    /// Overrides the pagination window (`offset` + `limit`).
+    #[must_use]
+    pub const fn with_page(mut self, page: FilterPageRequest) -> Self {
+        self.page = page;
+        self
+    }
+
+    /// Overrides the 1D biophysics evaluation mode (`ExactMember` vs `CentroidFast`).
+    #[must_use]
+    pub const fn with_biophysics_mode(mut self, mode: BiophysicsEvalMode) -> Self {
+        self.biophysics_mode = mode;
+        self
+    }
+
+    /// Returns `true` if `self.expr` is [`FilterExpr::All`].
+    #[inline]
+    #[must_use]
+    pub const fn is_unconstrained(&self) -> bool {
+        self.expr.is_all()
+    }
 }
 
 /// Taxon frequency entry used in metadata filter and cluster inspection summaries.
@@ -146,12 +173,22 @@ pub struct TaxonCountDto {
     pub count: u64,
 }
 
-/// Serializable aggregate summary returned by `VaultService::filter_metadata_with_summary`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Serializable aggregate summary and paginated records returned by `VaultService::filter_metadata_with_summary`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetadataFilterSummaryDto {
     pub matched_seq_count: u64,
+    #[serde(default)]
+    pub matched_cluster_count: u64,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: u16,
+    #[serde(default)]
+    pub has_more: bool,
     pub length_bucket_histogram: [u32; LengthBucket::COUNT],
     pub top_tax_ids: Vec<TaxonCountDto>,
+    #[serde(default)]
+    pub records: Vec<FilteredSeqRecordDto>,
 }
 
 /// Combined bitmap + statistical summary returned by `VaultService::filter_metadata_with_summary`.

@@ -190,7 +190,7 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn search_prosite_with_bitmap(
         &self,
         pattern: &str,
-        filter: &MetadataFilterSpec<'_>,
+        filter: &MetadataFilterSpec,
         sample_limit: NonZeroU32,
     ) -> anyhow::Result<SearchResultWithBitmap<PrositeSearchDto>> {
         self.search_prosite_with_mode(pattern, filter, sample_limit, PrositeScanMode::default())
@@ -200,19 +200,15 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn search_prosite_with_mode(
         &self,
         pattern: &str,
-        filter: &MetadataFilterSpec<'_>,
+        filter: &MetadataFilterSpec,
         sample_limit: NonZeroU32,
         mode: PrositeScanMode,
     ) -> anyhow::Result<SearchResultWithBitmap<PrositeSearchDto>> {
         let compiled = PrositePattern::compile(pattern)?;
         let candidate_bm = self.resolve_candidate_bitmap(filter)?;
-        let mut hits_bm = self
+        let hits_bm = self
             .reader
             .scan_centroids_prosite(&compiled, candidate_bm.as_ref());
-        if let Some(union_bm) = filter.union_bitmap {
-            hits_bm |= union_bm;
-            Self::clamp_bitmap_to_vault(&mut hits_bm, self.reader.metadata().num_seqs());
-        }
 
         let view = self.reader.index_view();
         let meta_index = self.reader.metadata();
@@ -288,7 +284,7 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn search_prosite(
         &self,
         pattern: &str,
-        filter: &MetadataFilterSpec<'_>,
+        filter: &MetadataFilterSpec,
         sample_limit: NonZeroU32,
     ) -> anyhow::Result<PrositeSearchDto> {
         Ok(self
@@ -302,7 +298,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         query_seq: &str,
         min_pct_id: Percentage,
-        filter: &MetadataFilterSpec<'_>,
+        filter: &MetadataFilterSpec,
         cluster_limit: NonZeroU32,
     ) -> anyhow::Result<SearchResultWithBitmap<HomologSearchDto>> {
         let params = HomologSearchParams {
@@ -318,7 +314,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         query_seq: &str,
         params: &HomologSearchParams<'_>,
-        filter: &MetadataFilterSpec<'_>,
+        filter: &MetadataFilterSpec,
         cluster_limit: NonZeroU32,
     ) -> anyhow::Result<SearchResultWithBitmap<HomologSearchDto>> {
         let residues: Vec<Residue> = query_seq
@@ -363,10 +359,6 @@ impl<S: VaultStorage> VaultService<S> {
                     }
                 }
             }
-        }
-        if let Some(union_bm) = filter.union_bitmap {
-            matched_bitmap |= union_bm;
-            Self::clamp_bitmap_to_vault(&mut matched_bitmap, self.reader.metadata().num_seqs());
         }
 
         let total_homolog_seqs: u64 = hits.iter().map(|h| u64::from(h.member_count)).sum();
@@ -442,7 +434,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         query_seq: &str,
         min_pct_id: Percentage,
-        filter: &MetadataFilterSpec<'_>,
+        filter: &MetadataFilterSpec,
         cluster_limit: NonZeroU32,
     ) -> anyhow::Result<HomologSearchDto> {
         Ok(self
@@ -837,7 +829,7 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage>(
 pub fn federated_search_prosite<S: VaultStorage>(
     services: &[(&str, VaultService<S>)],
     pattern: &str,
-    filter: &MetadataFilterSpec<'_>,
+    filter: &MetadataFilterSpec,
     sample_limit: NonZeroU32,
     mode: PrositeScanMode,
     dedup_mode: FederatedDedupMode,
@@ -859,9 +851,9 @@ pub fn federated_search_prosite<S: VaultStorage>(
         }
         return Ok(res);
     }
-    if filter.family_id.is_some() || filter.base_bitmap.is_some() {
+    if filter.expr.has_vault_local_ordinals() {
         anyhow::bail!(
-            "Vault-local `family_id` or `handle_id` filter requires a single concrete `.pvault` target (use symbolic `family_name` for federated search)"
+            "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target (use symbolic `family` or `accession` for federated search)"
         );
     }
 
@@ -871,15 +863,6 @@ pub fn federated_search_prosite<S: VaultStorage>(
     let per_vault: Vec<PrositeSearchDto> = services
         .par_iter()
         .map(|(vname, svc)| {
-            if let Some(fname) = filter.family_name
-                && svc.reader().resolve_family_name(fname).is_none()
-            {
-                return Ok(PrositeSearchDto {
-                    pattern: pattern.to_owned(),
-                    matched_seq_count: 0,
-                    sample_hits: Vec::new(),
-                });
-            }
             let mut dto = svc
                 .search_prosite_with_mode(pattern, filter, sample_limit, mode)?
                 .dto;
@@ -927,7 +910,7 @@ pub fn federated_search_homologs<S: VaultStorage>(
     services: &[(&str, VaultService<S>)],
     query_seq: &str,
     params: &HomologSearchParams<'_>,
-    filter: &MetadataFilterSpec<'_>,
+    filter: &MetadataFilterSpec,
     cluster_limit: NonZeroU32,
     dedup_mode: FederatedDedupMode,
 ) -> anyhow::Result<HomologSearchDto> {
@@ -950,9 +933,9 @@ pub fn federated_search_homologs<S: VaultStorage>(
         }
         return Ok(dto);
     }
-    if filter.family_id.is_some() || filter.base_bitmap.is_some() {
+    if filter.expr.has_vault_local_ordinals() {
         anyhow::bail!(
-            "Vault-local `family_id` or `handle_id` filter requires a single concrete `.pvault` target (use symbolic `family_name` for federated search)"
+            "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target (use symbolic `family` or `accession` for federated search)"
         );
     }
 
@@ -972,17 +955,6 @@ pub fn federated_search_homologs<S: VaultStorage>(
     let per_vault: Vec<HomologSearchDto> = services
         .par_iter()
         .map(|(vname, svc)| {
-            if let Some(fname) = filter.family_name
-                && svc.reader().resolve_family_name(fname).is_none()
-            {
-                return Ok(HomologSearchDto {
-                    query_len: 0,
-                    min_pct_id: params.min_pct_id,
-                    matched_cluster_count: 0,
-                    total_homolog_seqs: 0,
-                    clusters: Vec::new(),
-                });
-            }
             // Relax per-vault max_e_value before rescaling against combined_total_residues
             let mut local_params = params.clone();
             local_params.max_e_value = None;

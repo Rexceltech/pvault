@@ -108,6 +108,7 @@ pub struct ClusterFacetFilter<'a> {
     pub pct_id: PercentageRange,
     pub coverage: PercentageRange,
     pub seq_len_range: Option<core::ops::RangeInclusive<MemberPos>>,
+    pub candidate_seqs: Option<&'a RoaringBitmap>,
 }
 
 impl Default for ClusterFacetFilter<'_> {
@@ -119,7 +120,23 @@ impl Default for ClusterFacetFilter<'_> {
             pct_id: PercentageRange::ALL,
             coverage: PercentageRange::ALL,
             seq_len_range: None,
+            candidate_seqs: None,
         }
+    }
+}
+
+impl ClusterFacetFilter<'_> {
+    /// Returns `true` when no facet, percentage range, length range, or candidate bitmap constraint is active.
+    #[inline]
+    #[must_use]
+    pub fn is_unconstrained(&self) -> bool {
+        self.tax_ids.is_empty()
+            && self.exclude_tax_ids.is_empty()
+            && self.length_buckets.is_empty()
+            && self.pct_id.is_unconstrained()
+            && self.coverage.is_unconstrained()
+            && self.seq_len_range.is_none()
+            && self.candidate_seqs.is_none()
     }
 }
 
@@ -759,6 +776,13 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
 
         let mut candidates = RoaringBitmap::new();
         candidates.insert_range(seq_range);
+
+        if let Some(cand_bm) = filter.candidate_seqs {
+            candidates &= cand_bm;
+            if candidates.is_empty() {
+                return Ok(candidates);
+            }
+        }
 
         if !filter.tax_ids.is_empty() {
             let mut tax_union = RoaringBitmap::new();

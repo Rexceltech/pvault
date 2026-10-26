@@ -525,12 +525,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
         let mut total_candidate_seqs = 0u32;
 
         let view = self.index_view();
-        let is_unconstrained = query.filter.tax_ids.is_empty()
-            && query.filter.exclude_tax_ids.is_empty()
-            && query.filter.length_buckets.is_empty()
-            && query.filter.pct_id.is_unconstrained()
-            && query.filter.coverage.is_unconstrained()
-            && query.filter.seq_len_range.is_none();
+        let is_unconstrained = query.filter.is_unconstrained();
 
         for hit in &matched_clusters {
             if member_rows.len() >= max_total {

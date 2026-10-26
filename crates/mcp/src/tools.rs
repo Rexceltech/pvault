@@ -16,12 +16,13 @@ use pvault_core::search::{
     CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
 };
 use pvault_core::types::{
-    CentroidPos, ClusterId, ColumnWindow, ConstructDefect, ExperimentalResolution, FamilyId,
-    MemberPos, Percentage, PercentageRange, Residue, RowWindow, SeqId, StructureSource, TaxId,
+    CentroidPos, ClusterId, ColumnWindow, ConstructDefect, MemberPos, Percentage, PercentageRange,
+    Residue, RowWindow, SeqId,
 };
 use pvault_query::colabfold::{
     ColabFoldSearchMode, MultiClusterMsaQuery, ParalogPairingStrategy, VaultColabFoldExt,
 };
+use pvault_query::dsl::{BiophysicsEvalMode, FilterExpr, FilterPageRequest};
 use pvault_query::reader::{
     AsrSubstitutionModel, ClusterFacetFilter, ClusterSelector, ColumnConstraint,
     HomologSearchParams, LookupQuery, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,
@@ -30,9 +31,8 @@ use pvault_query::reader::{
     ViewportQuery,
 };
 use pvault_query::service::{
-    ConformationFilter, DEFAULT_HINGE_AMPLITUDE_RAD, FederatedDedupMode, Geometry3dQuery,
-    LengthWindow, MetadataFilterSpec, ResidueContactQuery, federated_lookup,
-    federated_resolve_domain_architecture,
+    DEFAULT_HINGE_AMPLITUDE_RAD, FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec,
+    ResidueContactQuery, federated_lookup, federated_resolve_domain_architecture,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -73,77 +73,94 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(serde_json::to_value(dto)?)
     }
 
+    fn resolve_where_spec(
+        &self,
+        where_clause: Option<&str>,
+        biophysics_mode: BiophysicsEvalMode,
+        reader: &pvault_storage::reader::VaultReader<S>,
+        concrete_vault_opt: Option<&str>,
+    ) -> anyhow::Result<(
+        MetadataFilterSpec,
+        Option<crate::handle_store::ResultSetHandleId>,
+    )> {
+        let expr = FilterExpr::parse_opt(where_clause)?;
+        if expr.is_all() {
+            return Ok((
+                MetadataFilterSpec::new(FilterExpr::All).with_biophysics_mode(biophysics_mode),
+                None,
+            ));
+        }
+        let bare_handle = match &expr {
+            FilterExpr::Handle(raw) => raw.parse::<crate::handle_store::ResultSetHandleId>().ok(),
+            _ => None,
+        };
+        let resolved = expr.resolve_handles(&mut |raw_handle| {
+            let entry = self
+                .handles
+                .get_by_str_for_vault(raw_handle, reader, concrete_vault_opt)?
+                .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {raw_handle}"))?;
+            Ok(entry.seq_bitmap.clone())
+        })?;
+        Ok((
+            MetadataFilterSpec::new(resolved).with_biophysics_mode(biophysics_mode),
+            bare_handle,
+        ))
+    }
+
+    fn resolve_optional_where_bitmap(
+        &self,
+        where_clause: Option<&str>,
+        biophysics_mode: BiophysicsEvalMode,
+        svc: &pvault_query::service::VaultService<S>,
+        concrete_vault_opt: Option<&str>,
+    ) -> anyhow::Result<Option<RoaringBitmap>> {
+        let (spec, _) = self.resolve_where_spec(
+            where_clause,
+            biophysics_mode,
+            svc.reader(),
+            concrete_vault_opt,
+        )?;
+        svc.resolve_candidate_bitmap(&spec)
+    }
+
     /// Tool 1: `pvault_filter_metadata`
     pub(crate) fn tool_filter_metadata(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: FilterMetadataParams = serde_json::from_value(args.clone())?;
         let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
-        let tax_id = match params.tax_id {
-            Some(raw) => Some(TaxId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid tax_id"))?),
-            None => None,
-        };
-        let exclude_tax_ids: Vec<TaxId> = params
-            .exclude_tax_ids
-            .iter()
-            .copied()
-            .filter_map(TaxId::new)
-            .collect();
-        let family_id = match params.family_id {
-            Some(raw) => {
-                Some(FamilyId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid family_id"))?)
-            }
-            None => None,
-        };
-        let length_window = LengthWindow::from_optional_bounds(params.min_len, params.max_len)?;
-        let conformation = params.has_3d.map(ConformationFilter::from_bool);
-        let structure_source = match params.structure_source.as_deref() {
-            Some("pdb" | "experimental") => Some(StructureSource::Experimental),
-            Some("afdb" | "alphafold" | "af3" | "boltz2") => Some(StructureSource::Af3OrBoltz2),
-            Some("esmatlas" | "esm" | "esmfold") => Some(StructureSource::EsmFold),
-            _ => None,
-        };
-        let min_plddt = params.min_plddt.and_then(|v| Percentage::new(v.min(100)));
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "Resolution in Angstroms scaled by 100 fits in u16"
-        )]
-        let max_resolution = params
-            .max_resolution
-            .filter(|&r| r.is_finite() && r > 0.0)
-            .and_then(|r| ExperimentalResolution::from_hundredths((r * 100.0).round() as u16));
-        let min_conformations = params.min_conformations.and_then(NonZeroU16::new);
-
-        let base_bm_ref =
-            self.resolve_handle_bitmap(params.intersect_handle, svc.reader(), concrete_vault_opt)?;
-        let excl_bm_ref =
-            self.resolve_handle_bitmap(params.exclude_handle, svc.reader(), concrete_vault_opt)?;
-        let excl_clusters_bm_ref = self.resolve_handle_bitmap(
-            params.exclude_clusters_of_handle,
+        let (mut spec, bare_handle_id) = self.resolve_where_spec(
+            params.where_clause.as_deref(),
+            params.biophysics_mode,
             svc.reader(),
             concrete_vault_opt,
         )?;
-        let union_bm_ref =
-            self.resolve_handle_bitmap(params.union_handle, svc.reader(), concrete_vault_opt)?;
 
-        let spec = MetadataFilterSpec {
-            base_bitmap: base_bm_ref,
-            exclude_bitmap: excl_bm_ref,
-            exclude_clusters_of_bitmap: excl_clusters_bm_ref,
-            union_bitmap: union_bm_ref,
-            tax_id,
-            exclude_tax_ids: &exclude_tax_ids,
-            species_mnemonic: params.species.as_deref(),
-            family_id,
-            family_name: params.family_name.as_deref(),
-            length_bucket: None,
-            length_window,
-            conformation,
-            min_plddt,
-            max_resolution,
-            structure_source,
-            min_conformations,
-        };
+        let page_limit = params.limit.map_or(0, |l| l.min(6));
+        let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit));
+        spec = spec.with_page(page);
+
+        // Zero-recomputation paging when `where` is a bare `@h_xxxx` handle reference
+        if let Some(existing_hid) = bare_handle_id
+            && let Some(entry) = self
+                .handles
+                .get_for_vault(existing_hid, svc.reader(), concrete_vault_opt)
+                .ok()
+                .cloned()
+        {
+            let report = svc.build_filter_report_from_bitmap(entry.seq_bitmap.clone(), page)?;
+            return Ok(json!({
+                "handle_id": entry.handle_id,
+                "vault": entry.vault_name,
+                "matched_seq_count": entry.seq_bitmap.len(),
+                "matched_cluster_count": entry.cluster_bitmap.len(),
+                "offset": report.summary.offset,
+                "limit": report.summary.limit,
+                "has_more": report.summary.has_more,
+                "length_bucket_histogram": report.summary.length_bucket_histogram,
+                "top_tax_ids": report.summary.top_tax_ids,
+                "records": report.summary.records,
+            }));
+        }
 
         let report = svc.filter_metadata_with_summary(&spec)?;
         let entry = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, report.bitmap);
@@ -153,26 +170,13 @@ impl<S: VaultStorage> McpServer<S> {
             "vault": entry.vault_name,
             "matched_seq_count": entry.seq_bitmap.len(),
             "matched_cluster_count": entry.cluster_bitmap.len(),
+            "offset": report.summary.offset,
+            "limit": report.summary.limit,
+            "has_more": report.summary.has_more,
             "length_bucket_histogram": report.summary.length_bucket_histogram,
             "top_tax_ids": report.summary.top_tax_ids,
+            "records": report.summary.records,
         }))
-    }
-
-    fn resolve_handle_bitmap(
-        &self,
-        handle_id: Option<crate::handle_store::ResultSetHandleId>,
-        reader: &pvault_storage::reader::VaultReader<S>,
-        concrete_vault_opt: Option<&str>,
-    ) -> anyhow::Result<Option<&RoaringBitmap>> {
-        match handle_id {
-            Some(h_id) => Ok(Some(
-                &self
-                    .handles
-                    .get_for_vault(h_id, reader, concrete_vault_opt)?
-                    .seq_bitmap,
-            )),
-            None => Ok(None),
-        }
     }
 
     /// Tool 2: `pvault_search_motif_or_homologs`
@@ -185,25 +189,12 @@ impl<S: VaultStorage> McpServer<S> {
         let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
 
-        let scope_bm_ref =
-            self.resolve_handle_bitmap(params.scope_handle, svc.reader(), concrete_vault_opt)?;
-        let excl_bm_ref =
-            self.resolve_handle_bitmap(params.exclude_handle, svc.reader(), concrete_vault_opt)?;
-        let excl_clusters_bm_ref = self.resolve_handle_bitmap(
-            params.exclude_clusters_of_handle,
+        let (filter, _) = self.resolve_where_spec(
+            params.where_clause.as_deref(),
+            params.biophysics_mode,
             svc.reader(),
             concrete_vault_opt,
         )?;
-        let union_bm_ref =
-            self.resolve_handle_bitmap(params.union_handle, svc.reader(), concrete_vault_opt)?;
-
-        let filter = MetadataFilterSpec {
-            base_bitmap: scope_bm_ref,
-            exclude_bitmap: excl_bm_ref,
-            exclude_clusters_of_bitmap: excl_clusters_bm_ref,
-            union_bitmap: union_bm_ref,
-            ..Default::default()
-        };
         let top_limit = NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN);
 
         let (matched_seqs, top_hits) = match params.mode {
@@ -298,17 +289,8 @@ impl<S: VaultStorage> McpServer<S> {
                         }
                     }
                 }
-                if let Some(scope_bm) = scope_bm_ref {
-                    bm &= scope_bm;
-                }
-                if let Some(excl_bm) = excl_bm_ref {
-                    bm -= excl_bm;
-                }
-                if let Some(excl_clusters_bm) = excl_clusters_bm_ref {
-                    svc.remove_clusters_containing(&mut bm, excl_clusters_bm);
-                }
-                if let Some(union_bm) = union_bm_ref {
-                    bm |= union_bm;
+                if let Some(scope_bm) = svc.resolve_candidate_bitmap(&filter)? {
+                    bm &= &scope_bm;
                 }
                 let hits: Vec<Value> = hits_dto
                     .into_iter()
@@ -499,18 +481,12 @@ impl<S: VaultStorage> McpServer<S> {
             .ok_or_else(|| anyhow::anyhow!("min_pct_id must be in 0..=100"))?;
         let min_cov = Percentage::new(params.min_cov.unwrap_or(0))
             .ok_or_else(|| anyhow::anyhow!("min_cov must be in 0..=100"))?;
-        let tax_vec: Vec<TaxId> = match params.tax_id {
-            Some(raw) => {
-                vec![TaxId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid tax_id {raw}"))?]
-            }
-            None => Vec::new(),
-        };
-        let exclude_tax_vec: Vec<TaxId> = params
-            .exclude_tax_ids
-            .iter()
-            .copied()
-            .filter_map(TaxId::new)
-            .collect();
+        let where_bm = self.resolve_optional_where_bitmap(
+            params.where_clause.as_deref(),
+            params.biophysics_mode,
+            &svc,
+            Some(concrete_vname.as_str()),
+        )?;
 
         let query_residues: Vec<Residue> = params
             .query_seq
@@ -530,12 +506,13 @@ impl<S: VaultStorage> McpServer<S> {
             mc_query.max_total_seqs = max_rows;
             mc_query.subsampling = subsampling;
             mc_query.filter = ClusterFacetFilter {
-                tax_ids: &tax_vec,
-                exclude_tax_ids: &exclude_tax_vec,
+                tax_ids: &[],
+                exclude_tax_ids: &[],
                 pct_id: PercentageRange::new(min_pct, Percentage::FULL)
                     .unwrap_or(PercentageRange::ALL),
                 coverage: PercentageRange::new(min_cov, Percentage::FULL)
                     .unwrap_or(PercentageRange::ALL),
+                candidate_seqs: where_bm.as_ref(),
                 ..Default::default()
             };
             let bundle = reader.synthesize_query_msa(&mc_query)?;
@@ -593,7 +570,7 @@ impl<S: VaultStorage> McpServer<S> {
             let constraints = ColumnConstraint::parse_rule_list(rules_str)?;
             Some(svc.filter_cluster_by_column_constraints(
                 ClusterSelector::ById(cluster_id),
-                None,
+                where_bm.as_ref(),
                 &constraints,
             )?)
         } else {
@@ -604,12 +581,13 @@ impl<S: VaultStorage> McpServer<S> {
             cluster_id,
             mode,
             filter: ClusterFacetFilter {
-                tax_ids: &tax_vec,
-                exclude_tax_ids: &exclude_tax_vec,
+                tax_ids: &[],
+                exclude_tax_ids: &[],
                 pct_id: PercentageRange::new(min_pct, Percentage::FULL)
                     .unwrap_or(PercentageRange::ALL),
                 coverage: PercentageRange::new(min_cov, Percentage::FULL)
                     .unwrap_or(PercentageRange::ALL),
+                candidate_seqs: where_bm.as_ref(),
                 ..Default::default()
             },
             cols,
@@ -928,16 +906,12 @@ impl<S: VaultStorage> McpServer<S> {
         let selector =
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
         let cluster_id = reader.resolve_cluster(selector)?;
-        let scope_bm: Option<RoaringBitmap> = if let Some(h_id) = params.scope_handle {
-            Some(
-                self.handles
-                    .get_for_vault(h_id, reader, Some(concrete_vname.as_str()))?
-                    .seq_bitmap
-                    .clone(),
-            )
-        } else {
-            None
-        };
+        let scope_bm = self.resolve_optional_where_bitmap(
+            params.where_clause.as_deref(),
+            params.biophysics_mode,
+            &svc,
+            Some(concrete_vname.as_str()),
+        )?;
 
         let construct_res: Vec<Residue> = params
             .construct_seq
@@ -1009,16 +983,12 @@ impl<S: VaultStorage> McpServer<S> {
         let selector =
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
         let cluster_id = reader.resolve_cluster(selector)?;
-        let scope_bm: Option<RoaringBitmap> = if let Some(h_id) = params.scope_handle {
-            Some(
-                self.handles
-                    .get_for_vault(h_id, reader, Some(concrete_vname.as_str()))?
-                    .seq_bitmap
-                    .clone(),
-            )
-        } else {
-            None
-        };
+        let scope_bm = self.resolve_optional_where_bitmap(
+            params.where_clause.as_deref(),
+            params.biophysics_mode,
+            &svc,
+            Some(concrete_vname.as_str()),
+        )?;
 
         let max_cols = params.max_active_cols.clamp(2, 64);
         let top_k = params.top_k.clamp(1, 16);
@@ -1067,16 +1037,12 @@ impl<S: VaultStorage> McpServer<S> {
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
         let cluster_id = reader.resolve_cluster(selector)?;
 
-        let mut base_bm: Option<RoaringBitmap> = if let Some(h_id) = params.scope_handle {
-            Some(
-                self.handles
-                    .get_for_vault(h_id, reader, concrete_vault_opt)?
-                    .seq_bitmap
-                    .clone(),
-            )
-        } else {
-            None
-        };
+        let mut base_bm = self.resolve_optional_where_bitmap(
+            params.where_clause.as_deref(),
+            params.biophysics_mode,
+            &svc,
+            concrete_vault_opt,
+        )?;
 
         if let Some(ref rules_str) = params.sdp_rules
             && !rules_str.trim().is_empty()
@@ -1151,25 +1117,7 @@ mod tests {
         ("pvault_vault_overview", &["vault"]),
         (
             "pvault_filter_metadata",
-            &[
-                "vault",
-                "tax_id",
-                "exclude_tax_ids",
-                "species",
-                "family_id",
-                "family_name",
-                "min_len",
-                "max_len",
-                "has_3d",
-                "min_plddt",
-                "max_resolution",
-                "structure_source",
-                "min_conformations",
-                "intersect_handle",
-                "union_handle",
-                "exclude_handle",
-                "exclude_clusters_of_handle",
-            ],
+            &["vault", "where", "biophysics_mode", "offset", "limit"],
         ),
         (
             "pvault_lookup_accession",
@@ -1181,10 +1129,8 @@ mod tests {
                 "vault",
                 "pattern_or_query_seq",
                 "mode",
-                "scope_handle",
-                "union_handle",
-                "exclude_handle",
-                "exclude_clusters_of_handle",
+                "where",
+                "biophysics_mode",
                 "min_pct_id",
                 "min_cov",
                 "max_e_value",
@@ -1218,8 +1164,8 @@ mod tests {
                 "max_sequences",
                 "min_pct_id",
                 "min_cov",
-                "tax_id",
-                "exclude_tax_ids",
+                "where",
+                "biophysics_mode",
                 "col_start",
                 "col_len",
                 "query_seq",
@@ -1247,7 +1193,8 @@ mod tests {
                 "cluster_id",
                 "family_name",
                 "construct_seq",
-                "scope_handle",
+                "where",
+                "biophysics_mode",
             ],
         ),
         (
@@ -1257,7 +1204,8 @@ mod tests {
                 "cluster_id",
                 "family_name",
                 "construct_seq",
-                "scope_handle",
+                "where",
+                "biophysics_mode",
                 "max_active_cols",
                 "top_k",
             ],
@@ -1272,7 +1220,8 @@ mod tests {
                 "algorithm",
                 "asr_model",
                 "sdp_rules",
-                "scope_handle",
+                "where",
+                "biophysics_mode",
                 "max_leaves",
             ],
         ),

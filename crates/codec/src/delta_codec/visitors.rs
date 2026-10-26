@@ -4,6 +4,7 @@ use super::{DeltaDecodeContext, DeltaOpVisitor, drive_rans_delta_visitor, resolv
 use crate::tables::FrozenStaticCdfTables;
 use core::num::NonZeroU16;
 use core::ops::ControlFlow;
+use pvault_core::biophysics::AaComposition;
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::types::{
     CentroidPos, ColumnWindow, DeltaOp, EntropyBin, Residue, SequenceDelta, SubRank,
@@ -677,4 +678,118 @@ pub fn decode_record_to_centroid_columns_with_lut_into(
     }
     let mut visitor = CentroidColVisitor { out_cols };
     drive_rans_delta_visitor(ctx, record, &mut visitor)
+}
+
+// ============================================================================
+// Visitor 7: Stack-Only 1D Biophysical Composition Decoder (`AaCompositionVisitor`)
+// ============================================================================
+
+struct AaCompositionVisitor<'a> {
+    centroid: &'a [Residue],
+    comp: AaComposition,
+}
+
+impl DeltaOpVisitor for AaCompositionVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        let leading = self
+            .centroid
+            .get(..start_pos)
+            .ok_or_else(|| anyhow::anyhow!("start_pos {start_pos} exceeds centroid len {c_len}"))?;
+        self.comp.remove_slice(leading);
+        if op_count == 0 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        if c_pos.saturating_add(run_len) > centroid.len() {
+            anyhow::bail!("Match out of bounds in AaCompositionVisitor");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, _col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        self.comp
+            .apply_substitution(ref_aa, decode_sub_rank(ref_aa, rank));
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
+        self.comp.add_residue(ins_aa);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, c_pos: usize, run_len: usize, _c_len: usize) -> anyhow::Result<()> {
+        let deleted = self
+            .centroid
+            .get(c_pos..c_pos.saturating_add(run_len))
+            .ok_or_else(|| anyhow::anyhow!("Delete out of bounds in AaCompositionVisitor"))?;
+        self.comp.remove_slice(deleted);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_finish(&mut self, final_c_pos: usize, c_len: usize) -> anyhow::Result<()> {
+        if final_c_pos < c_len {
+            let trailing = self
+                .centroid
+                .get(final_c_pos..c_len)
+                .ok_or_else(|| anyhow::anyhow!("Trailing slice out of bounds"))?;
+            self.comp.remove_slice(trailing);
+        }
+        Ok(())
+    }
+}
+
+/// Reconstructs a member's 1D [`AaComposition`] in a single forward rANS pass without allocating
+/// a sequence buffer, starting from the precomputed `centroid_comp` and applying only deletions,
+/// substitutions, and insertions ($O(\Delta)$ instead of $O(L)$).
+pub fn decode_record_to_aa_composition(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    centroid_comp: AaComposition,
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    record: &[u8],
+) -> anyhow::Result<AaComposition> {
+    let luts = resolve_decode_luts(tables);
+    let ctx = DeltaDecodeContext::new(
+        tables,
+        &luts,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+    );
+    decode_record_to_aa_composition_with_lut(&ctx, centroid_comp, record)
+}
+
+/// Reconstructs a member's 1D [`AaComposition`] using precomputed $O(1)$ 12-bit rANS LUTs.
+pub fn decode_record_to_aa_composition_with_lut(
+    ctx: &DeltaDecodeContext<'_>,
+    centroid_comp: AaComposition,
+    record: &[u8],
+) -> anyhow::Result<AaComposition> {
+    let mut visitor = AaCompositionVisitor {
+        centroid: ctx.centroid,
+        comp: centroid_comp,
+    };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)?;
+    Ok(visitor.comp)
 }

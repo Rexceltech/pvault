@@ -8,6 +8,12 @@ pub mod discovery;
 pub mod dto;
 pub mod structure3d;
 
+pub use crate::dsl::{
+    BiophysicsEvalMode, CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate,
+    FilterExpr, FilterPageRequest, FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES,
+    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_WHERE_LEN,
+    NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+};
 pub use crate::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 pub use crate::reader::PrositeScanMode;
 pub use colabfold::ColabFoldArchiveBundle;
@@ -27,12 +33,9 @@ pub use dto::{
 
 use crate::backend::VaultStorage;
 use crate::p3d::{CrossTableJoinKey, LocalP3dMmapStorage, StructureVaultReader};
-use crate::reader::{CentroidProfile, ClusterSelector, VaultConservationExt, VaultReader};
-use bytes::Bytes;
+use crate::reader::{ClusterSelector, VaultConservationExt, VaultReader};
 use core::num::NonZeroU32;
-use pvault_core::types::{
-    ClusterId, DatasetProvenance, LengthBucket, Residue, SectionKind, SeqHash64, SeqId, TaxId,
-};
+use pvault_core::types::{ClusterId, DatasetProvenance, SectionKind, SeqHash64, SeqId, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
@@ -168,208 +171,29 @@ impl<S: VaultStorage> VaultService<S> {
         self.reader.remove_clusters_containing(target, seed_members);
     }
 
-    fn evaluate_phase1_bitmap(
-        &self,
-        spec: &MetadataFilterSpec<'_>,
-        resolved_family_id: Option<pvault_core::types::FamilyId>,
-    ) -> RoaringBitmap {
-        let num_seqs = self.reader.metadata().num_seqs();
-        let has_3d_quality_pred = spec.min_plddt.is_some()
-            || spec.max_resolution.is_some()
-            || spec.structure_source.is_some()
-            || spec.min_conformations.is_some();
-        let has_entry_pred =
-            spec.length_window.is_some() || spec.conformation.is_some() || has_3d_quality_pred;
-
-        let mut bm = match (
-            spec.tax_id.is_some() || resolved_family_id.is_some() || spec.length_bucket.is_some(),
-            spec.base_bitmap,
-        ) {
-            (false, Some(base)) => {
-                let mut b = base.clone();
-                Self::clamp_bitmap_to_vault(&mut b, num_seqs);
-                b
-            }
-            (_, maybe_base) => {
-                let mut b = self.reader.filter_metadata(
-                    spec.tax_id,
-                    resolved_family_id,
-                    spec.length_bucket,
-                );
-                if let Some(base) = maybe_base {
-                    b &= base;
-                }
-                b
-            }
-        };
-
-        if let Some(species) = spec
-            .species_mnemonic
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            bm &= self.reader.metadata().filter_by_species(species);
-        }
-
-        for &ex_tid in spec.exclude_tax_ids {
-            if let Some(ex_bm) = self.reader.metadata().bitmap_for_tax(ex_tid) {
-                bm -= ex_bm;
-            }
-        }
-
-        if let Some(ex_bm) = spec.exclude_bitmap {
-            bm -= ex_bm;
-        }
-
-        if let Some(ex_clusters_seed) = spec.exclude_clusters_of_bitmap {
-            self.remove_clusters_containing(&mut bm, ex_clusters_seed);
-        }
-
-        if has_entry_pred {
-            bm = self.refine_bitmap_by_seq_entries(&bm, spec);
-        }
-
-        bm
-    }
-
     /// Resolves a [`MetadataFilterSpec`] into an optional candidate `RoaringBitmap` for pre-search pruning.
     ///
-    /// Evaluates all positive predicates (`base_bitmap`, `tax_id`, `family_id`/`family_name`, `length_bucket`,
-    /// `species_mnemonic`, `length_window`, and `.p3d` structure filters) and all negative exclusions
-    /// (`exclude_tax_ids`, `exclude_bitmap`, and `exclude_clusters_of_bitmap`).
-    /// Returns `Ok(None)` when no positive or negative restriction is active.
+    /// Returns `Ok(None)` when `spec.expr` is [`FilterExpr::All`].
     pub fn resolve_candidate_bitmap(
         &self,
-        spec: &MetadataFilterSpec<'_>,
+        spec: &MetadataFilterSpec,
     ) -> anyhow::Result<Option<RoaringBitmap>> {
-        let resolved_family_id = match (spec.family_id, spec.family_name) {
-            (Some(fid), _) => Some(fid),
-            (None, Some(fname)) => {
-                let fid = self
-                    .reader
-                    .resolve_family_name(fname)
-                    .ok_or_else(|| anyhow::anyhow!("Unknown family accession '{fname}'"))?;
-                Some(fid)
-            }
-            (None, None) => None,
-        };
-
-        let has_index_pred = spec.tax_id.is_some()
-            || !spec.exclude_tax_ids.is_empty()
-            || spec.species_mnemonic.is_some_and(|s| !s.trim().is_empty())
-            || resolved_family_id.is_some()
-            || spec.length_bucket.is_some();
-        let has_entry_pred = spec.length_window.is_some()
-            || spec.conformation.is_some()
-            || spec.min_plddt.is_some()
-            || spec.max_resolution.is_some()
-            || spec.structure_source.is_some()
-            || spec.min_conformations.is_some();
-        let has_excl_bitmap =
-            spec.exclude_bitmap.is_some() || spec.exclude_clusters_of_bitmap.is_some();
-
-        if !has_index_pred && !has_entry_pred && spec.base_bitmap.is_none() && !has_excl_bitmap {
+        if spec.expr.is_all() {
             return Ok(None);
         }
-
-        Ok(Some(self.evaluate_phase1_bitmap(spec, resolved_family_id)))
+        let bm = self.evaluate_filter_expr(&spec.expr, spec.biophysics_mode)?;
+        Ok(Some(bm))
     }
 
-    /// Executes metadata filtering (including `RM-42` boolean set algebra: `base_bitmap` [`AND`],
-    /// `exclude_bitmap` [`NOT`], `exclude_clusters_of_bitmap` [cluster-level `NOT`], and `union_bitmap` [`OR`],
-    /// plus `LengthWindow`, `ConformationFilter`, `.p3d` structural predicates, `species_mnemonic`, and
-    /// `exclude_tax_ids`) and computes length-bucket and $O(K_{\text{taxa}})$ top-taxon histograms in a single pass.
+    /// Executes 4-tier metadata & biophysical filtering (`spec.expr` + `spec.biophysics_mode`) and
+    /// computes length-bucket and $O(\min(|C|, K_{\text{taxa}}))$ top-taxon histograms plus paginated
+    /// `RoaringBitmap::select(rank)` records (`spec.page`).
     pub fn filter_metadata_with_summary(
         &self,
-        spec: &MetadataFilterSpec<'_>,
+        spec: &MetadataFilterSpec,
     ) -> anyhow::Result<MetadataFilterReport> {
-        let resolved_family_id = match (spec.family_id, spec.family_name) {
-            (Some(fid), _) => Some(fid),
-            (None, Some(fname)) => {
-                let fid = self
-                    .reader
-                    .resolve_family_name(fname)
-                    .ok_or_else(|| anyhow::anyhow!("Unknown family_name: {fname}"))?;
-                Some(fid)
-            }
-            (None, None) => None,
-        };
-
-        let num_seqs = self.reader.metadata().num_seqs();
-        let has_3d_quality_pred = spec.min_plddt.is_some()
-            || spec.max_resolution.is_some()
-            || spec.structure_source.is_some()
-            || spec.min_conformations.is_some();
-        let is_large_proteome_p3d = self
-            .structure_vault
-            .as_ref()
-            .is_some_and(|p3d| p3d.index_view().chains().len() > 256);
-        let has_base_facets = spec.tax_id.is_some()
-            || resolved_family_id.is_some()
-            || spec.length_bucket.is_some()
-            || spec.base_bitmap.is_some()
-            || spec.species_mnemonic.is_some_and(|s| !s.trim().is_empty())
-            || !spec.exclude_tax_ids.is_empty()
-            || spec.exclude_bitmap.is_some()
-            || spec.exclude_clusters_of_bitmap.is_some()
-            || spec.length_window.is_some()
-            || has_3d_quality_pred;
-
-        let mut bitmap = match (
-            has_base_facets || spec.conformation.is_some(),
-            spec.union_bitmap,
-        ) {
-            (false, Some(union_only)) => {
-                let mut u = union_only.clone();
-                Self::clamp_bitmap_to_vault(&mut u, num_seqs);
-                u
-            }
-            _ => {
-                if !has_base_facets
-                    && is_large_proteome_p3d
-                    && spec.conformation == Some(ConformationFilter::With3dEnsemble)
-                    && let Some((acc_bm, _)) = self.p3d_join_bitmaps()
-                {
-                    acc_bm.clone()
-                } else {
-                    self.evaluate_phase1_bitmap(spec, resolved_family_id)
-                }
-            }
-        };
-
-        if (has_base_facets || spec.conformation.is_some())
-            && let Some(union_bm) = spec.union_bitmap
-        {
-            bitmap |= union_bm;
-            Self::clamp_bitmap_to_vault(&mut bitmap, num_seqs);
-        }
-
-        let mut len_buckets = [0u32; LengthBucket::COUNT];
-        let meta_index = self.reader.metadata();
-
-        for (b_idx, bucket) in LengthBucket::ALL.iter().enumerate() {
-            let bucket_bm = meta_index.bitmap_for_length_bucket(*bucket);
-            len_buckets[b_idx] =
-                u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
-        }
-
-        let top_tax_pairs = meta_index.list_tax_counts_for_bitmap(&bitmap, 5);
-        let mut top_tax = Vec::with_capacity(top_tax_pairs.len());
-        for (tid, taxon_label, count) in top_tax_pairs {
-            top_tax.push(TaxonCountDto {
-                tax_id: tid.get(),
-                taxon_label,
-                count: u64::from(count),
-            });
-        }
-
-        let summary = MetadataFilterSummaryDto {
-            matched_seq_count: bitmap.len(),
-            length_bucket_histogram: len_buckets,
-            top_tax_ids: top_tax,
-        };
-
-        Ok(MetadataFilterReport { bitmap, summary })
+        let bitmap = self.evaluate_filter_expr(&spec.expr, spec.biophysics_mode)?;
+        self.build_filter_report_from_bitmap(bitmap, spec.page)
     }
 
     fn collect_pvault_matches_for_stem(
@@ -462,7 +286,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn p3d_join_bitmaps(&self) -> Option<&(RoaringBitmap, RoaringBitmap)> {
+    pub(crate) fn p3d_join_bitmaps(&self) -> Option<&(RoaringBitmap, RoaringBitmap)> {
         let p3d = self.structure_vault.as_ref()?;
         Some(self.p3d_join_cache.get_or_init(|| {
             const DOMAIN_SCAN_LIMIT: NonZeroU32 = match NonZeroU32::new(512) {
@@ -615,173 +439,6 @@ impl<S: VaultStorage> VaultService<S> {
     #[must_use]
     pub fn cluster_has_3d(&self, cluster_id: ClusterId) -> bool {
         self.first_3d_seq_in_cluster(cluster_id).is_some()
-    }
-
-    fn refine_bitmap_by_seq_entries(
-        &self,
-        bitmap: &RoaringBitmap,
-        spec: &MetadataFilterSpec<'_>,
-    ) -> RoaringBitmap {
-        let has_3d_quality_pred = spec.min_plddt.is_some()
-            || spec.max_resolution.is_some()
-            || spec.structure_source.is_some()
-            || spec.min_conformations.is_some();
-        let cached_p3d = if spec.conformation.is_some() || has_3d_quality_pred {
-            self.p3d_join_bitmaps()
-        } else {
-            None
-        };
-        let is_large_proteome_p3d = self
-            .structure_vault
-            .as_ref()
-            .is_some_and(|p3d| p3d.index_view().chains().len() > 256);
-
-        // Fast O(1) RoaringBitmap algebra when filtering solely by ConformationFilter on a proteome .p3d vault
-        if is_large_proteome_p3d
-            && !has_3d_quality_pred
-            && spec.length_window.is_none()
-            && let (Some(conf_filter), Some((acc_bm, _))) = (spec.conformation, cached_p3d)
-        {
-            return match conf_filter {
-                ConformationFilter::With3dEnsemble => bitmap & acc_bm,
-                ConformationFilter::Without3dEnsemble => bitmap - acc_bm,
-            };
-        }
-
-        let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
-        let mut seq_scratch: Vec<Residue> = Vec::new();
-        let mut refined = RoaringBitmap::new();
-        for raw_id in bitmap {
-            if let Some(seq_id) = SeqId::new(raw_id)
-                && let Some(entry) = self.reader.seq_entry(seq_id)
-            {
-                if let Some(win) = spec.length_window
-                    && !win.contains(entry.seq_len)
-                {
-                    continue;
-                }
-                if spec.conformation.is_some() || has_3d_quality_pred {
-                    let direct_3d = cached_p3d.is_some_and(|(acc_bm, _)| acc_bm.contains(raw_id))
-                        || (!is_large_proteome_p3d
-                            && self.structure_vault.as_ref().is_some_and(|p3d| {
-                                self.reader
-                                    .metadata()
-                                    .get_accession(seq_id)
-                                    .is_ok_and(|acc| {
-                                        !p3d.resolve_matching_chain_ids_for_accession(
-                                            &acc,
-                                            entry.seq_len,
-                                        )
-                                        .is_empty()
-                                    })
-                            }));
-                    let actual_3d = direct_3d
-                        || (!is_large_proteome_p3d
-                            && cached_p3d.is_some_and(|(_, len_bm)| {
-                                len_bm.contains(u32::from(entry.seq_len))
-                            })
-                            && self.structure_vault.as_ref().is_some_and(|p3d| {
-                                self.reader
-                                    .decode_sequence_with_cluster_cache(
-                                        seq_id,
-                                        &mut cluster_cache,
-                                        &mut seq_scratch,
-                                    )
-                                    .is_ok()
-                                    && p3d.contains_join(CrossTableJoinKey::BySeqHash(
-                                        SeqHash64::compute(&seq_scratch),
-                                    ))
-                            }));
-                    if let Some(conf_filter) = spec.conformation
-                        && !conf_filter.matches(actual_3d)
-                    {
-                        continue;
-                    }
-                    if has_3d_quality_pred {
-                        if !actual_3d {
-                            continue;
-                        }
-                        if !self.matches_p3d_quality_predicates(
-                            seq_id,
-                            spec,
-                            &mut cluster_cache,
-                            &mut seq_scratch,
-                        ) {
-                            continue;
-                        }
-                    }
-                }
-                refined.insert(raw_id);
-            }
-        }
-        refined
-    }
-
-    fn matches_p3d_quality_predicates(
-        &self,
-        seq_id: SeqId,
-        spec: &MetadataFilterSpec<'_>,
-        cluster_cache: &mut Option<(ClusterId, CentroidProfile, Bytes)>,
-        seq_scratch: &mut Vec<Residue>,
-    ) -> bool {
-        let Some(ref p3d) = self.structure_vault else {
-            return false;
-        };
-
-        let mut chain_ids = Vec::new();
-        let seq_len = self.reader.seq_entry(seq_id).map_or(0, |e| e.seq_len);
-        if let Ok(acc) = self.reader.metadata().get_accession(seq_id) {
-            chain_ids = p3d.resolve_matching_chain_ids_for_accession(&acc, seq_len);
-        }
-        if chain_ids.is_empty()
-            && self
-                .reader
-                .decode_sequence_with_cluster_cache(seq_id, cluster_cache, seq_scratch)
-                .is_ok()
-        {
-            chain_ids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                seq_scratch,
-            )));
-        }
-
-        let p3d_view = p3d.index_view();
-        for cid in chain_ids {
-            let Some(chain) = p3d_view.chain_entry(cid) else {
-                continue;
-            };
-            if let Some(min_c) = spec.min_conformations
-                && chain.conf_count < min_c.get()
-            {
-                continue;
-            }
-            if let Some(max_res) = spec.max_resolution
-                && (chain.resolution_hundredths == 0
-                    || chain.resolution_hundredths > max_res.hundredths())
-            {
-                continue;
-            }
-            let conf_range = chain.conf_id_range();
-            let confs = p3d_view.confs();
-            let mut conf_ok = true;
-            if let Some(state0) = confs.get(conf_range.start as usize) {
-                if let Some(min_p) = spec.min_plddt
-                    && state0.mean_plddt < min_p.get()
-                {
-                    conf_ok = false;
-                }
-                if let Some(src) = spec.structure_source
-                    && state0.source() != Some(src)
-                {
-                    conf_ok = false;
-                }
-            } else {
-                conf_ok = false;
-            }
-            if conf_ok {
-                return true;
-            }
-        }
-        false
     }
 
     /// Computes a vault-wide layout and compression summary in $O(1)$.

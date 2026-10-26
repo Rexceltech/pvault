@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0 Envelopes, Typed Tool Request Parameters, and Schema Definitions (`pvault_mcp::protocol`).
 
-use crate::handle_store::ResultSetHandleId;
+use pvault_query::dsl::BiophysicsEvalMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -97,29 +97,14 @@ pub struct VaultOverviewParams {
 pub struct FilterMetadataParams {
     #[serde(default)]
     pub vault: Option<String>,
-    pub tax_id: Option<u32>,
+    #[serde(rename = "where", default)]
+    pub where_clause: Option<String>,
     #[serde(default)]
-    pub exclude_tax_ids: Vec<u32>,
+    pub biophysics_mode: BiophysicsEvalMode,
     #[serde(default)]
-    pub species: Option<String>,
-    pub family_id: Option<u32>,
+    pub offset: u64,
     #[serde(default)]
-    pub family_name: Option<String>,
-    pub min_len: Option<u16>,
-    pub max_len: Option<u16>,
-    pub has_3d: Option<bool>,
-    pub min_plddt: Option<u8>,
-    pub max_resolution: Option<f32>,
-    #[serde(default)]
-    pub structure_source: Option<String>,
-    pub min_conformations: Option<u16>,
-    pub intersect_handle: Option<ResultSetHandleId>,
-    #[serde(default)]
-    pub union_handle: Option<ResultSetHandleId>,
-    #[serde(default)]
-    pub exclude_handle: Option<ResultSetHandleId>,
-    #[serde(default)]
-    pub exclude_clusters_of_handle: Option<ResultSetHandleId>,
+    pub limit: Option<u16>,
 }
 
 /// Lookup mode for `pvault_lookup_accession`.
@@ -181,13 +166,10 @@ pub struct SearchMotifOrHomologsParams {
     pub pattern_or_query_seq: String,
     #[serde(default)]
     pub mode: SearchMode,
-    pub scope_handle: Option<ResultSetHandleId>,
+    #[serde(rename = "where", default)]
+    pub where_clause: Option<String>,
     #[serde(default)]
-    pub union_handle: Option<ResultSetHandleId>,
-    #[serde(default)]
-    pub exclude_handle: Option<ResultSetHandleId>,
-    #[serde(default)]
-    pub exclude_clusters_of_handle: Option<ResultSetHandleId>,
+    pub biophysics_mode: BiophysicsEvalMode,
     #[serde(default = "default_min_pct_id")]
     pub min_pct_id: u8,
     #[serde(default)]
@@ -229,8 +211,10 @@ pub struct EvaluateConstructViolationsParams {
     #[serde(default)]
     pub family_name: Option<String>,
     pub construct_seq: String,
+    #[serde(rename = "where", default)]
+    pub where_clause: Option<String>,
     #[serde(default)]
-    pub scope_handle: Option<ResultSetHandleId>,
+    pub biophysics_mode: BiophysicsEvalMode,
 }
 
 /// Typed parameters for `pvault_compute_epistatic_rescue`.
@@ -244,8 +228,10 @@ pub struct ComputeEpistaticRescueParams {
     pub family_name: Option<String>,
     #[serde(default)]
     pub construct_seq: Option<String>,
+    #[serde(rename = "where", default)]
+    pub where_clause: Option<String>,
     #[serde(default)]
-    pub scope_handle: Option<ResultSetHandleId>,
+    pub biophysics_mode: BiophysicsEvalMode,
     #[serde(default = "default_max_active_cols")]
     pub max_active_cols: usize,
     #[serde(default = "default_epistasis_top_k")]
@@ -277,8 +263,10 @@ pub struct SlicePhylogeneticSubcladeParams {
     pub asr_model: Option<String>,
     #[serde(default)]
     pub sdp_rules: Option<String>,
+    #[serde(rename = "where", default)]
+    pub where_clause: Option<String>,
     #[serde(default)]
-    pub scope_handle: Option<ResultSetHandleId>,
+    pub biophysics_mode: BiophysicsEvalMode,
     #[serde(default)]
     pub max_leaves: Option<u16>,
 }
@@ -341,10 +329,10 @@ pub struct MaterializeMsaParams {
     pub min_pct_id: Option<u8>,
     #[serde(default)]
     pub min_cov: Option<u8>,
+    #[serde(rename = "where", default)]
+    pub where_clause: Option<String>,
     #[serde(default)]
-    pub tax_id: Option<u32>,
-    #[serde(default)]
-    pub exclude_tax_ids: Vec<u32>,
+    pub biophysics_mode: BiophysicsEvalMode,
     #[serde(default)]
     pub col_start: Option<u16>,
     #[serde(default)]
@@ -400,27 +388,15 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_filter_metadata",
-                "description": "Filter facets & handle algebra.",
+                "description": "4-Tier WHERE filter & handle algebra.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "vault": {},
-                        "tax_id": {},
-                        "exclude_tax_ids": { "type": "array" },
-                        "species": {},
-                        "family_id": {},
-                        "family_name": {},
-                        "min_len": {},
-                        "max_len": {},
-                        "has_3d": { "type": "boolean" },
-                        "min_plddt": {},
-                        "max_resolution": {},
-                        "structure_source": { "type": "string", "enum": ["pdb", "afdb", "af3", "boltz2", "esmatlas"] },
-                        "min_conformations": {},
-                        "intersect_handle": {},
-                        "union_handle": {},
-                        "exclude_handle": {},
-                        "exclude_clusters_of_handle": {}
+                        "where": { "type": "string" },
+                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
+                        "offset": {},
+                        "limit": {}
                     }
                 }
             },
@@ -448,10 +424,8 @@ pub fn list_tools_payload() -> Value {
                         "vault": {},
                         "pattern_or_query_seq": { "type": "string" },
                         "mode": { "type": "string", "enum": ["prosite_motif", "homolog_align", "structural_3di"] },
-                        "scope_handle": {},
-                        "union_handle": {},
-                        "exclude_handle": {},
-                        "exclude_clusters_of_handle": {},
+                        "where": { "type": "string" },
+                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "min_pct_id": {},
                         "min_cov": {},
                         "max_e_value": {},
@@ -502,8 +476,8 @@ pub fn list_tools_payload() -> Value {
                         "max_sequences": {},
                         "min_pct_id": {},
                         "min_cov": {},
-                        "tax_id": {},
-                        "exclude_tax_ids": { "type": "array" },
+                        "where": { "type": "string" },
+                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "col_start": {},
                         "col_len": {},
                         "query_seq": {},
@@ -541,7 +515,8 @@ pub fn list_tools_payload() -> Value {
                         "cluster_id": {},
                         "family_name": {},
                         "construct_seq": { "type": "string" },
-                        "scope_handle": {}
+                        "where": { "type": "string" },
+                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] }
                     }
                 }
             },
@@ -555,7 +530,8 @@ pub fn list_tools_payload() -> Value {
                         "cluster_id": {},
                         "family_name": {},
                         "construct_seq": {},
-                        "scope_handle": {},
+                        "where": { "type": "string" },
+                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "max_active_cols": {},
                         "top_k": {}
                     }
@@ -574,7 +550,8 @@ pub fn list_tools_payload() -> Value {
                         "algorithm": { "type": "string", "enum": ["nj", "upgma"] },
                         "asr_model": { "type": "string", "enum": ["blosum62", "jukes-cantor"] },
                         "sdp_rules": {},
-                        "scope_handle": {},
+                        "where": { "type": "string" },
+                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "max_leaves": {}
                     }
                 }

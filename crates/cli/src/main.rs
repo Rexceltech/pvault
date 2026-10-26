@@ -12,6 +12,7 @@ use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
 use pvault_ingest::a3m_ingest::IngestFormat;
 use pvault_query::colabfold::ParalogPairingStrategy;
+use pvault_query::dsl::BiophysicsEvalMode;
 use pvault_query::reader::{ClusterSelector, MsaHeaderFormat};
 use pvault_query::service::DEFAULT_HINGE_AMPLITUDE_RAD;
 use pvault_storage::config::{CliResourceOverrides, PvaultResourceConfig};
@@ -102,6 +103,24 @@ impl From<CliMsaHeaderFormat> for MsaHeaderFormat {
         match f {
             CliMsaHeaderFormat::SeqId => Self::OrdinalSeqId,
             CliMsaHeaderFormat::Accession => Self::Accession,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliBiophysicsMode {
+    #[default]
+    #[value(name = "exact", alias = "member")]
+    Exact,
+    #[value(name = "centroid", alias = "fast")]
+    Centroid,
+}
+
+impl From<CliBiophysicsMode> for BiophysicsEvalMode {
+    fn from(m: CliBiophysicsMode) -> Self {
+        match m {
+            CliBiophysicsMode::Exact => Self::ExactMember,
+            CliBiophysicsMode::Centroid => Self::CentroidFast,
         }
     }
 }
@@ -453,42 +472,21 @@ pub(crate) struct FilterArgs {
     /// Path to the `.pvault` file
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
-    /// Include NCBI Taxonomy ID (e.g. `9606`)
+    /// SQL-style 4-tier filter expression (e.g. `"tax_id = 9606 AND len IN 150..350 AND gravy < 0 AND plddt >= 85"`)
+    #[arg(short = 'w', long = "where")]
+    pub(crate) where_clause: Option<String>,
+    /// Evaluation mode for Tier-3A 1D biophysical predicates (`exact` member composition vs `centroid` fast approximation)
+    #[arg(long = "biophysics-mode", value_enum, default_value_t = CliBiophysicsMode::Exact)]
+    pub(crate) biophysics_mode: CliBiophysicsMode,
+    /// 0-based pagination offset into matched sequences (`RoaringBitmap::select(rank)`)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) offset: u64,
+    /// Maximum records returned per page (`1..=500` in JSON mode, or sample limit for FASTA/TSV unless `--all` is set)
+    #[arg(short, long, default_value_t = 50)]
+    pub(crate) limit: u32,
+    /// Stream all matching records without truncation (for `--format fasta`, `tsv`, or `json`)
     #[arg(long)]
-    pub(crate) tax_id: Option<u32>,
-    /// Exclude one or more NCBI Taxonomy IDs
-    #[arg(long)]
-    pub(crate) exclude_tax_id: Vec<u32>,
-    /// Filter by `UniProt` species mnemonic (`HUMAN`, `ECOLI`, `YEAST`)
-    #[arg(long)]
-    pub(crate) species: Option<String>,
-    /// Optional Pfam family accession (`PF00001`)
-    #[arg(long)]
-    pub(crate) family: Option<String>,
-    /// Minimum sequence length in residues
-    #[arg(long)]
-    pub(crate) min_len: Option<u16>,
-    /// Maximum sequence length in residues
-    #[arg(long)]
-    pub(crate) max_len: Option<u16>,
-    /// Require or exclude 3D structural conformations
-    #[arg(long)]
-    pub(crate) has_3d: Option<bool>,
-    /// Minimum mean pLDDT confidence (`0..=100`)
-    #[arg(long)]
-    pub(crate) min_plddt: Option<u8>,
-    /// Maximum experimental crystallographic/cryo-EM resolution in Angstroms
-    #[arg(long)]
-    pub(crate) max_res: Option<f32>,
-    /// Structure source filter (`experimental`, `af3`, `esmfold`)
-    #[arg(long)]
-    pub(crate) source: Option<String>,
-    /// Minimum conformational state count (`>= 2` for multi-state ensembles)
-    #[arg(long)]
-    pub(crate) min_conformations: Option<u16>,
-    /// Maximum sample records emitted when `--format fasta` or `--format tsv` is selected
-    #[arg(short, long, default_value = "50")]
-    pub(crate) limit: NonZeroU32,
+    pub(crate) all: bool,
     /// Output format (`json`, `tsv`, `m8`, `fasta`, `a3m`)
     #[arg(long, value_enum, default_value_t = CliOutputFormat::Json)]
     pub(crate) format: CliOutputFormat,
@@ -537,12 +535,12 @@ pub(crate) struct MsaArgs {
     /// Minimum % coverage of cluster centroid (`0..=100`)
     #[arg(long, default_value_t = 0)]
     pub(crate) min_cov: u8,
-    /// Filter to one or more NCBI Taxonomy IDs (e.g. `--tax-id 9606`)
-    #[arg(long)]
-    pub(crate) tax_id: Vec<u32>,
-    /// Exclude one or more NCBI Taxonomy IDs
-    #[arg(long)]
-    pub(crate) exclude_tax_id: Vec<u32>,
+    /// Optional SQL-style 4-tier `WHERE` expression to filter cluster members
+    #[arg(short = 'w', long = "where")]
+    pub(crate) where_clause: Option<String>,
+    /// Evaluation mode for Tier-3A 1D biophysical predicates (`exact` vs `centroid`)
+    #[arg(long = "biophysics-mode", value_enum, default_value_t = CliBiophysicsMode::Exact)]
+    pub(crate) biophysics_mode: CliBiophysicsMode,
     /// Optional reference column window `START..END` (0-based, end-exclusive) or `START:LEN`
     #[arg(long)]
     pub(crate) cols: Option<String>,
@@ -592,18 +590,12 @@ pub(crate) struct SearchArgs {
     /// Deep member-verified PROSITE motif scan across cluster members
     #[arg(long)]
     pub(crate) deep_members: bool,
-    /// Optional Pfam family filter (e.g. `PF00001`)
-    #[arg(long)]
-    pub(crate) family: Option<String>,
-    /// Optional NCBI Taxonomy ID filter (e.g. `9606`)
-    #[arg(long)]
-    pub(crate) tax_id: Option<u32>,
-    /// Exclude one or more NCBI Taxonomy IDs
-    #[arg(long)]
-    pub(crate) exclude_tax_id: Vec<u32>,
-    /// Optional `UniProt` species mnemonic filter (`HUMAN`, `ECOLI`)
-    #[arg(long)]
-    pub(crate) species: Option<String>,
+    /// Optional SQL-style 4-tier `WHERE` pre-filter expression (e.g. `"tax_id = 9606 AND family = 'PF00001'"`)
+    #[arg(short = 'w', long = "where")]
+    pub(crate) where_clause: Option<String>,
+    /// Evaluation mode for Tier-3A 1D biophysical predicates (`exact` vs `centroid`)
+    #[arg(long = "biophysics-mode", value_enum, default_value_t = CliBiophysicsMode::Exact)]
+    pub(crate) biophysics_mode: CliBiophysicsMode,
     /// Maximum sample sequences or homologous clusters returned (`1..=256`)
     #[arg(short, long, default_value = "25")]
     pub(crate) limit: NonZeroU32,
@@ -734,7 +726,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
         Commands::Filter(ref args) => cmd_filter(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
-        Commands::Msa(ref args) => cmd_msa(args),
+        Commands::Msa(ref args) => cmd_msa(args, explicit_p3d),
         Commands::Search(ref args) => cmd_search(args, explicit_p3d),
         Commands::Measure3d(ref args) => cmd_measure_3d(args, explicit_p3d),
         Commands::Colabfold(ref args) => cmd_colabfold(args, explicit_p3d),
@@ -787,12 +779,14 @@ mod tests {
             "filter",
             "--vault",
             "test.pvault",
-            "--species",
-            "HUMAN",
-            "--exclude-tax-id",
-            "562",
-            "--min-plddt",
-            "80",
+            "--where",
+            "species ~= 'HUMAN' AND tax_id != 562 AND plddt >= 80",
+            "--biophysics-mode",
+            "exact",
+            "--offset",
+            "0",
+            "--limit",
+            "50",
             "--format",
             "tsv",
         ])

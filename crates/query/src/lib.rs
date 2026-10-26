@@ -3,6 +3,7 @@
 //! Multimer Pairing, `.a3m` MSA Export, and Canonical `VaultService<S>` Query Orchestration.
 
 pub mod colabfold;
+pub mod dsl;
 pub mod reader;
 pub mod service;
 

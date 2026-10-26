@@ -5,11 +5,12 @@ use crate::format::{IntegrityPolicy, PinnedIndexView};
 use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::delta_codec::{
     DeltaDecodeContext, decode_delta_record_with_lut, decode_record_to_a3m_with_lut_into,
-    decode_record_to_sequence_with_lut_into,
+    decode_record_to_aa_composition_with_lut, decode_record_to_sequence_with_lut_into,
 };
 use pvault_codec::tables::StaticDecodeLutTables;
+use pvault_core::biophysics::AaComposition;
 use pvault_core::delta::{compose_delta, transcode_to_a3m};
-use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit};
+use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit, unpack_residues_5bit_into};
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
     ByteExtent, ClusterId, ClusterMemberRole, DatasetProvenance, EntropyBin, FamilyId,
@@ -339,6 +340,33 @@ impl<S: VaultStorage> VaultReader<S> {
         })
     }
 
+    /// Counts the number of unique clusters containing at least one sequence from `seed_members`
+    /// without allocating an intermediate `RoaringBitmap`.
+    ///
+    /// Exploits the strictly ascending iteration order of `RoaringBitmap` and the contiguous
+    /// `[first_seq_id .. first_seq_id + member_count)` cluster range invariant to skip intra-cluster
+    /// sequence IDs in $O(1)$ (`O(K_unique_clusters log N_clusters)`).
+    #[must_use]
+    pub fn count_clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> u64 {
+        let view = self.index_view();
+        let mut count = 0u64;
+        let mut skip_until_seq: u64 = 0;
+        for raw_seq_id in seed_members {
+            if u64::from(raw_seq_id) < skip_until_seq {
+                continue;
+            }
+            if let Some(seq_id) = SeqId::new(raw_seq_id)
+                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
+            {
+                count += 1;
+                if let Some(meta) = view.cluster_meta(cluster_id) {
+                    skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                }
+            }
+        }
+        count
+    }
+
     /// Resolves the set of unique `ClusterId`s (as a `RoaringBitmap` of 0-based cluster indices)
     /// containing at least one sequence from `seed_members`.
     ///
@@ -555,6 +583,89 @@ impl<S: VaultStorage> VaultReader<S> {
             }
         }
         Ok(())
+    }
+
+    /// Computes the 20-amino-acid composition [`AaComposition`] of `cluster_id`'s centroid directly
+    /// from the pinned Section 3 `CentroidArena` (zero I/O), reusing `scratch` to avoid heap allocation.
+    pub fn unpack_centroid_aa_composition_into(
+        &self,
+        cluster_id: ClusterId,
+        scratch: &mut Vec<Residue>,
+    ) -> anyhow::Result<AaComposition> {
+        let view = self.index_view();
+        let meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid ClusterId {}", cluster_id.get()))?;
+        let len = meta.centroid_len as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+        )]
+        let offset = meta.centroid_data_offset as usize;
+        let aa_bytes = packed_5bit_byte_len(len);
+        let aa_slice = view
+            .centroid_aa_arena()
+            .get(offset..offset + aa_bytes)
+            .ok_or_else(|| anyhow::anyhow!("Centroid AA slice out of bounds"))?;
+        unpack_residues_5bit_into(aa_slice, len, scratch)
+            .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit AA in CentroidArena"))?;
+        Ok(AaComposition::from_residues(scratch))
+    }
+
+    /// Decodes a sequence `SeqId`'s 20-amino-acid composition [`AaComposition`] in $O(\Delta)$ time
+    /// without materializing the member `Vec<Residue>`, caching the active cluster's
+    /// [`CentroidProfile`], centroid [`AaComposition`], and coalesced Section 5 delta block across
+    /// contiguous ascending `SeqId`s.
+    pub fn decode_aa_composition_with_cluster_cache(
+        &self,
+        seq_id: SeqId,
+        current_cluster: &mut Option<(ClusterId, CentroidProfile, AaComposition, bytes::Bytes)>,
+    ) -> anyhow::Result<AaComposition> {
+        let view = self.index_view();
+        let cluster_id = view
+            .cluster_id_for_seq(seq_id)
+            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
+        let cluster_meta = view
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterMeta missing"))?;
+        let (entry, role) = view
+            .resolve_cluster_member(cluster_meta, seq_id)
+            .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
+
+        if current_cluster
+            .as_ref()
+            .is_none_or(|(cid, _, _, _)| *cid != cluster_id)
+        {
+            let profile = self.unpack_centroid_profile(cluster_id)?;
+            let centroid_comp = AaComposition::from_residues(&profile.residues);
+            *current_cluster = Some((cluster_id, profile, centroid_comp, bytes::Bytes::new()));
+        }
+        let (_, profile, centroid_comp, block_bytes) = current_cluster
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Cluster cache unexpectedly empty"))?;
+
+        match role {
+            ClusterMemberRole::Centroid => Ok(*centroid_comp),
+            ClusterMemberRole::DeltaRecord { .. } => {
+                if block_bytes.is_empty() {
+                    let extent = cluster_meta
+                        .delta_extent()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                    *block_bytes = self.storage.fetch_extent(extent)?;
+                }
+                let rec = role
+                    .slice_from_block(block_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+                let ctx = DeltaDecodeContext {
+                    tables: &view.header().global_rans_cdfs,
+                    luts: &self.decode_luts,
+                    centroid: &profile.residues,
+                    col_entropy_bins: &profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                decode_record_to_aa_composition_with_lut(&ctx, *centroid_comp, rec)
+            }
+        }
     }
 
     /// Reconstructs all member sequences in `cluster_id` in **at most 1 contiguous byte-range read**,

@@ -796,4 +796,23 @@ impl<'a> PinnedIndexView<'a> {
             meta.centroid_len as usize,
         ))
     }
+
+    /// Computes the percentage (`0.0..=100.0`) of centroid columns in `cluster_id` with
+    /// `EntropyBin::Conserved` ($H < 0.25\text{ bits}$) in $O(L / 32)$ time via SWAR `POPCNT`
+    /// without allocating a `Vec<EntropyBin>`.
+    #[inline]
+    #[must_use]
+    pub fn cluster_conserved_pct(&self, cluster_id: ClusterId) -> Option<f32> {
+        let meta = self.clusters.get(cluster_id.get() as usize)?;
+        if meta.centroid_len == 0 {
+            return Some(0.0);
+        }
+        if meta.member_count <= 1 {
+            return Some(100.0);
+        }
+        let slice = self.centroid_entropy_slice(cluster_id)?;
+        let conserved =
+            pvault_core::packed::count_conserved_entropy_2bit(slice, meta.centroid_len as usize);
+        Some((100.0 * (conserved as f32)) / f32::from(meta.centroid_len))
+    }
 }

@@ -88,13 +88,15 @@ fn test_vault_service_inspect_overview_filter_and_3d_geometry() -> anyhow::Resul
 
     assert_service_metadata_and_spans(&service)?;
 
-    let spec = MetadataFilterSpec {
-        tax_id: TaxId::new(9606),
-        length_window: LengthWindow::from_optional_bounds(Some(15), Some(25))?,
-        ..Default::default()
-    };
+    let spec = MetadataFilterSpec::parse_where(
+        Some("tax_id = 9606 AND len IN 15..25"),
+        BiophysicsEvalMode::ExactMember,
+    )?;
     let filter_rep = service.filter_metadata_with_summary(&spec)?;
     assert_eq!(filter_rep.summary.matched_seq_count, 2);
+    assert_eq!(filter_rep.summary.matched_cluster_count, 1);
+    assert_eq!(filter_rep.summary.records.len(), 2);
+    assert!(filter_rep.summary.records[0].biophysics.pi > 3.0);
 
     let pairs = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:5,2:12")?;
     let geo_q = Geometry3dQuery::new(SeqId::new(0).unwrap(), pairs, DEFAULT_HINGE_AMPLITUDE_RAD);
@@ -218,10 +220,10 @@ fn test_identity_cluster_centroid_family_mode_and_pure1d_layout() -> anyhow::Res
     assert_eq!(inspect.cluster_id, 0);
     assert_eq!(inspect.family_name.as_deref(), Some("UniRef100_P99901"));
 
-    let filter_rep = service.filter_metadata_with_summary(&MetadataFilterSpec {
-        family_name: Some("UniRef100_P99901"),
-        ..Default::default()
-    })?;
+    let filter_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
+        Some("family = 'UniRef100_P99901'"),
+        BiophysicsEvalMode::ExactMember,
+    )?)?;
     assert_eq!(filter_rep.summary.matched_seq_count, 2);
 
     Ok(())
@@ -331,10 +333,12 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     );
     assert!(resolved_ens.states_3di.is_some());
 
-    let filter_with_3d = service.filter_metadata_with_summary(&MetadataFilterSpec {
-        conformation: Some(ConformationFilter::With3dEnsemble),
-        ..Default::default()
-    })?;
+    let filter_with_3d = service.filter_metadata_with_summary(
+        &MetadataFilterSpec::parse_where(
+            Some("has_3d = true AND plddt >= 90 AND resolution <= 2.0 AND source = 'pdb' AND conformations >= 2"),
+            BiophysicsEvalMode::ExactMember,
+        )?,
+    )?;
     assert_eq!(filter_with_3d.summary.matched_seq_count, 1);
     assert!(filter_with_3d.bitmap.contains(0));
 
@@ -348,11 +352,10 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     assert!(comp.superposed_rmsd_angstroms >= 0.0);
 
     // Verify domain service capabilities
-    let exclude_mouse = [TaxId::new(10090).unwrap()];
-    let filter_ex = service.filter_metadata_with_summary(&MetadataFilterSpec {
-        exclude_tax_ids: &exclude_mouse,
-        ..Default::default()
-    })?;
+    let filter_ex = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
+        Some("tax_id != 10090"),
+        BiophysicsEvalMode::ExactMember,
+    )?)?;
     assert_eq!(filter_ex.summary.matched_seq_count, 1);
 
     let sdp_rules = crate::reader::ColumnConstraint::parse_rule_list("1A, 20Y")?;
@@ -390,6 +393,10 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end 4-tier DSL, biophysics, and pagination verification suite"
+)]
 fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     let sto = concat!(
         "# STOCKHOLM 1.0\n",
@@ -434,26 +441,26 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
         vec![0]
     );
 
-    // 2. Pure complement: exclude_bitmap without positive predicate starts from full vault (0..5)
+    // 2. Pure complement: NOT bitmap starts from full vault (0..5)
     let mut excl_bm = RoaringBitmap::new();
     excl_bm.insert(0);
     excl_bm.insert(3);
-    let rep_not = service.filter_metadata_with_summary(&MetadataFilterSpec {
-        exclude_bitmap: Some(&excl_bm),
-        ..Default::default()
-    })?;
+    let rep_not = service.filter_metadata_with_summary(&MetadataFilterSpec::new(
+        FilterExpr::Bitmap(excl_bm).negated(),
+    ))?;
     assert_eq!(rep_not.bitmap.iter().collect::<Vec<_>>(), vec![1, 2, 4]);
     assert_eq!(rep_not.summary.matched_seq_count, 3);
 
-    // 3. Cluster-level exclusion (`exclude_clusters_of_bitmap`) + `union_bitmap` (with out-of-bounds ID clamped)
+    // 3. Cluster-level exclusion (`NOT clusters_of(...)`) + `OR` (with out-of-bounds ID clamped)
     let mut union_with_oob = RoaringBitmap::new();
     union_with_oob.insert(0);
     union_with_oob.insert(999);
-    let rep_cluster_not_plus_union = service.filter_metadata_with_summary(&MetadataFilterSpec {
-        exclude_clusters_of_bitmap: Some(&seed_a2),
-        union_bitmap: Some(&union_with_oob),
-        ..Default::default()
-    })?;
+    let expr_cluster_not_plus_union =
+        FilterExpr::ClustersOf(Box::new(FilterExpr::Bitmap(seed_a2.clone())))
+            .negated()
+            .or(FilterExpr::Bitmap(union_with_oob.clone()));
+    let rep_cluster_not_plus_union = service
+        .filter_metadata_with_summary(&MetadataFilterSpec::new(expr_cluster_not_plus_union))?;
     // Cluster 0 (0, 1, 2) excluded leaving (3, 4), then unioned with (0, 999) clamped to 0..5 -> (0, 3, 4)
     assert_eq!(
         rep_cluster_not_plus_union.bitmap.iter().collect::<Vec<_>>(),
@@ -461,22 +468,23 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     );
     assert_eq!(rep_cluster_not_plus_union.summary.matched_seq_count, 3);
 
-    // 4. Pure union (only `union_bitmap` set) returns `union_bitmap` clamped to `0..num_seqs`
-    let rep_pure_union = service.filter_metadata_with_summary(&MetadataFilterSpec {
-        union_bitmap: Some(&union_with_oob),
-        ..Default::default()
-    })?;
+    // 4. Pure bitmap clamped to `0..num_seqs`
+    let rep_pure_union = service.filter_metadata_with_summary(&MetadataFilterSpec::new(
+        FilterExpr::Bitmap(union_with_oob),
+    ))?;
     assert_eq!(rep_pure_union.bitmap.iter().collect::<Vec<_>>(), vec![0]);
 
     // 5. Pre-search pruning in `search_prosite_with_bitmap` and `search_homologs_with_bitmap`:
-    // Excluding cluster 0 via `exclude_clusters_of_bitmap` prevents cluster 0 from being matched or aligned!
+    // Excluding cluster 0 via `NOT clusters_of(@h_seed)` prevents cluster 0 from being matched or aligned!
     let limit = core::num::NonZeroU32::new(10).unwrap();
+    let parsed_where =
+        FilterExpr::parse("NOT clusters_of(@h_seed)")?.resolve_handles(&mut |h| {
+            assert_eq!(h, "h_seed");
+            Ok(seed_a2.clone())
+        })?;
     let prosite_pruned = service.search_prosite_with_bitmap(
         "A-C-D-E",
-        &MetadataFilterSpec {
-            exclude_clusters_of_bitmap: Some(&seed_a2),
-            ..Default::default()
-        },
+        &MetadataFilterSpec::new(parsed_where.clone()),
         limit,
     )?;
     assert_eq!(
@@ -487,20 +495,31 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     let homolog_pruned = service.search_homologs_with_bitmap(
         "ACDEFGHIKLMNPQRSTVWY",
         Percentage::new(80).unwrap(),
-        &MetadataFilterSpec {
-            exclude_clusters_of_bitmap: Some(&seed_a2),
-            union_bitmap: Some(&seed_a2),
-            ..Default::default()
-        },
+        &MetadataFilterSpec::new(parsed_where),
         limit,
     )?;
-    // Only cluster 1 (seqs 3, 4) is aligned by DP; then `union_bitmap` adds seq 1 to `matched_bitmap`
     assert_eq!(homolog_pruned.dto.matched_cluster_count, 1);
     assert_eq!(homolog_pruned.dto.clusters[0].cluster_id, 1);
     assert_eq!(
         homolog_pruned.matched_bitmap.iter().collect::<Vec<_>>(),
-        vec![1, 3, 4]
+        vec![3, 4]
     );
+
+    // 6. Test 4-tier WHERE evaluation + pagination (`offset` & `limit`)
+    let bio_spec = MetadataFilterSpec::parse_where(
+        Some("cluster_size >= 2 AND conserved_pct >= 50.0 AND cys = 1 AND gravy < 0.0"),
+        BiophysicsEvalMode::ExactMember,
+    )?
+    .with_page(FilterPageRequest::new_interactive(1, Some(2)));
+    let bio_rep = service.filter_metadata_with_summary(&bio_spec)?;
+    assert_eq!(bio_rep.summary.matched_seq_count, 5);
+    assert_eq!(bio_rep.summary.offset, 1);
+    assert_eq!(bio_rep.summary.limit, 2);
+    assert!(bio_rep.summary.has_more);
+    assert_eq!(bio_rep.summary.records.len(), 2);
+    assert_eq!(bio_rep.summary.records[0].seq_id, 1);
+    assert_eq!(bio_rep.summary.records[1].seq_id, 2);
+    assert_eq!(bio_rep.summary.records[0].biophysics.cys_count, 1);
 
     Ok(())
 }

@@ -8,7 +8,6 @@ use crate::{
 use pvault_core::search::{
     CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
 };
-use pvault_core::types::TaxId;
 use pvault_mcp::McpServer;
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
 use pvault_query::reader::{HomologSearchParams, MsaSubsamplingMode, PrositeScanMode};
@@ -139,24 +138,8 @@ pub(crate) fn cmd_search(
     }
 
     let services = open_vault_services(&args.vault, explicit_p3d)?;
-
-    let tax_id = args
-        .tax_id
-        .map(|raw| TaxId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid --tax-id {raw}")))
-        .transpose()?;
-    let exclude_tax_ids: Vec<TaxId> = args
-        .exclude_tax_id
-        .iter()
-        .copied()
-        .filter_map(TaxId::new)
-        .collect();
-    let filter = MetadataFilterSpec {
-        tax_id,
-        exclude_tax_ids: &exclude_tax_ids,
-        species_mnemonic: args.species.as_deref(),
-        family_name: args.family.as_deref(),
-        ..Default::default()
-    };
+    let filter =
+        MetadataFilterSpec::parse_where(args.where_clause.as_deref(), args.biophysics_mode.into())?;
 
     match resolved_mode {
         CliSearchMode::Structural3Di { .. } => unreachable!(),

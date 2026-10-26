@@ -684,6 +684,14 @@ impl crate::metadata::MetadataIndex {
         if trimmed.is_empty() {
             return union_bm;
         }
+        let q_bytes = trimmed.as_bytes();
+        let contains_ci = |haystack: &str| {
+            haystack.len() >= q_bytes.len()
+                && haystack
+                    .as_bytes()
+                    .windows(q_bytes.len())
+                    .any(|w| w.eq_ignore_ascii_case(q_bytes))
+        };
         let q_lower = trimmed.to_ascii_lowercase();
         let mnemonic_tax: Option<u32> = match q_lower.as_str() {
             "human" | "hsa" => Some(9606),
@@ -698,6 +706,9 @@ impl crate::metadata::MetadataIndex {
             "bacsu" => Some(224_308),
             _ => trimmed.parse::<u32>().ok(),
         };
+        let synthetic_tax =
+            crate::metadata::extract_uniprot_mnemonic_tax_id(&format!("X_{trimmed}"))
+                .map(pvault_core::types::TaxId::get);
 
         for rank_idx in 0..self.tax_dir_count() {
             let Some(entry) = self.tax_dir_entry(rank_idx) else {
@@ -707,11 +718,18 @@ impl crate::metadata::MetadataIndex {
                 continue;
             };
             let matches_mnemonic = mnemonic_tax == Some(entry.key_id)
-                || (mnemonic_tax == Some(562) && entry.key_id == 83333);
-            let label = self.taxon_display_label(tax_id);
-            if (matches_mnemonic || label.to_ascii_lowercase().contains(&q_lower))
-                && let Some(bm) = self.bitmap_for_tax(tax_id)
-            {
+                || (mnemonic_tax == Some(562) && entry.key_id == 83333)
+                || (mnemonic_tax == Some(4932) && entry.key_id == 559_292)
+                || synthetic_tax == Some(entry.key_id);
+            let matches_label = matches_mnemonic
+                || self
+                    .tax_organism_name_by_rank(rank_idx)
+                    .is_some_and(contains_ci)
+                || crate::metadata::canonical_organism_name_for_tax_id(tax_id)
+                    .is_some_and(contains_ci)
+                || crate::metadata::decode_synthetic_mnemonic_tax_id(tax_id)
+                    .is_some_and(|m| contains_ci(&m));
+            if matches_label && let Some(bm) = self.bitmap_for_tax(tax_id) {
                 union_bm |= bm;
             }
         }
@@ -745,7 +763,8 @@ impl crate::metadata::MetadataIndex {
     }
 
     /// Computes taxonomic distribution `(TaxId, display_label, member_count)` for an arbitrary
-    /// `RoaringBitmap` of cluster/filtered members in $O(\min(|C|, K_{\text{taxa}}))$ time.
+    /// `RoaringBitmap` of cluster/filtered members in $O(\min(|C|, K_{\text{taxa}}))$ time
+    /// (`INV-TAX-HIST-TOPK`).
     #[must_use]
     pub fn list_tax_counts_for_bitmap(
         &self,
@@ -756,9 +775,32 @@ impl crate::metadata::MetadataIndex {
             return Vec::new();
         }
         let tax_dir_count = self.tax_dir_count();
-        let mut out: Vec<(pvault_core::types::TaxId, String, u32)> = if tax_dir_count > 0
-            && usize::try_from(members.len()).unwrap_or(usize::MAX) > tax_dir_count
-        {
+        if tax_dir_count == 0 {
+            return Vec::new();
+        }
+
+        let mut ranked_counts: Vec<(usize, u32)> = if self.has_seq_tax_sidecar() {
+            if members.len() <= 4_096 {
+                let mut map: std::collections::HashMap<usize, u32> =
+                    std::collections::HashMap::with_capacity(
+                        usize::try_from(members.len()).unwrap_or(64).min(256),
+                    );
+                for seq_raw in members {
+                    if let Some(rank_idx) = self.seq_tax_rank_idx(seq_raw) {
+                        *map.entry(rank_idx).or_insert(0) += 1;
+                    }
+                }
+                map.into_iter().collect()
+            } else {
+                let mut counts = vec![0u32; tax_dir_count];
+                self.accumulate_seq_tax_counts(members, &mut counts);
+                counts
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(_, cnt)| cnt > 0)
+                    .collect()
+            }
+        } else {
             let mut acc = Vec::with_capacity(tax_dir_count);
             for rank_idx in 0..tax_dir_count {
                 let Some(entry) = self.tax_dir_entry(rank_idx) else {
@@ -770,29 +812,29 @@ impl crate::metadata::MetadataIndex {
                 if let Some(bm) = self.bitmap_for_tax(tid) {
                     let cnt = u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX);
                     if cnt > 0 {
-                        acc.push((tid, self.taxon_display_label(tid), cnt));
+                        acc.push((rank_idx, cnt));
                     }
                 }
             }
             acc
-        } else {
-            let mut counts: std::collections::HashMap<pvault_core::types::TaxId, u32> =
-                std::collections::HashMap::new();
-            for seq_raw in members {
-                if let Some(seq_id) = pvault_core::types::SeqId::new(seq_raw)
-                    && let Some(tid) = self.seq_tax_id(seq_id)
-                {
-                    *counts.entry(tid).or_insert(0) += 1;
-                }
-            }
-            counts
-                .into_iter()
-                .map(|(tid, cnt)| (tid, self.taxon_display_label(tid), cnt))
-                .collect()
         };
-        out.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.get().cmp(&b.0.get())));
-        if limit > 0 && out.len() > limit {
-            out.truncate(limit);
+
+        let cmp_rank_count =
+            |a: &(usize, u32), b: &(usize, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+
+        if limit > 0 && ranked_counts.len() > limit {
+            ranked_counts.select_nth_unstable_by(limit - 1, cmp_rank_count);
+            ranked_counts.truncate(limit);
+        }
+        ranked_counts.sort_unstable_by(cmp_rank_count);
+
+        let mut out = Vec::with_capacity(ranked_counts.len());
+        for (rank_idx, cnt) in ranked_counts {
+            if let Some(entry) = self.tax_dir_entry(rank_idx)
+                && let Some(tid) = pvault_core::types::TaxId::new(entry.key_id)
+            {
+                out.push((tid, self.taxon_display_label(tid), cnt));
+            }
         }
         out
     }

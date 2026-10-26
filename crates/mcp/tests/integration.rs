@@ -75,8 +75,7 @@ fn verify_handshake_and_scoped_search(
         params: json!({
             "name": "pvault_filter_metadata",
             "arguments": {
-                "tax_id": 9606,
-                "min_len": 30
+                "where": "tax_id = 9606 AND len >= 30"
             }
         }),
     })?;
@@ -100,7 +99,7 @@ fn verify_handshake_and_scoped_search(
             "arguments": {
                 "pattern_or_query_seq": "[AC]-C-D-x(2)-G-H",
                 "mode": "prosite_motif",
-                "scope_handle": handle_1
+                "where": format!("@{handle_1}")
             }
         }),
     })?;
@@ -222,7 +221,7 @@ fn verify_materialization_and_lookup_turns(
             "arguments": {
                 "handle_id_or_cluster_id": "PF00002",
                 "output_path": sliced_a3m.to_str().unwrap(),
-                "tax_id": 9606,
+                "where": "tax_id = 9606",
                 "col_start": 0,
                 "col_len": 10,
                 "header_format": "accession"
@@ -359,10 +358,10 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     assert!(multimer_str.len() < MAX_MCP_RESPONSE_BYTES);
     assert!(multimer_path.exists());
 
-    // Verify RM-42 server-side boolean handle set algebra (union_handle, exclude_handle, exclude_clusters_of_handle)
+    // Verify RM-42 server-side boolean handle set algebra via 4-Tier WHERE DSL (@h_xxxx, OR, AND NOT, NOT clusters_of(@h_xxxx))
     let h_fam0_val = server.call_tool(
         "pvault_filter_metadata",
-        &json!({ "family_name": "PF00001" }),
+        &json!({ "where": "family = 'PF00001'" }),
     )?;
     let h_fam0 = h_fam0_val["handle_id"].as_str().unwrap().to_string();
     assert_eq!(h_fam0_val["matched_seq_count"].as_u64(), Some(16));
@@ -370,7 +369,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 
     let h_fam1_val = server.call_tool(
         "pvault_filter_metadata",
-        &json!({ "family_name": "PF00002" }),
+        &json!({ "where": "family = 'PF00002'" }),
     )?;
     let h_fam1 = h_fam1_val["handle_id"].as_str().unwrap().to_string();
     assert_eq!(h_fam1_val["matched_seq_count"].as_u64(), Some(16));
@@ -379,20 +378,18 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     let h_union_val = server.call_tool(
         "pvault_filter_metadata",
         &json!({
-            "intersect_handle": h_fam0,
-            "union_handle": h_fam1
+            "where": format!("@{h_fam0} OR @{h_fam1}")
         }),
     )?;
     let h_union = h_union_val["handle_id"].as_str().unwrap().to_string();
     assert_eq!(h_union_val["matched_seq_count"].as_u64(), Some(32));
     assert_eq!(h_union_val["matched_cluster_count"].as_u64(), Some(2));
 
-    // Subtract PF00002 via exclude_handle -> back to 16 seqs in 1 cluster
+    // Subtract PF00002 via AND NOT -> back to 16 seqs in 1 cluster
     let h_excl_val = server.call_tool(
         "pvault_filter_metadata",
         &json!({
-            "intersect_handle": h_union,
-            "exclude_handle": h_fam1
+            "where": format!("@{h_union} AND NOT @{h_fam1}")
         }),
     )?;
     assert_eq!(h_excl_val["matched_seq_count"].as_u64(), Some(16));
@@ -402,20 +399,18 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     let h_fam0_human_val = server.call_tool(
         "pvault_filter_metadata",
         &json!({
-            "family_name": "PF00001",
-            "tax_id": 9606
+            "where": "family = 'PF00001' AND tax_id = 9606"
         }),
     )?;
     let h_fam0_human = h_fam0_human_val["handle_id"].as_str().unwrap().to_string();
     assert_eq!(h_fam0_human_val["matched_seq_count"].as_u64(), Some(8));
     assert_eq!(h_fam0_human_val["matched_cluster_count"].as_u64(), Some(1));
 
-    // exclude_clusters_of_handle on h_fam0_human (8 seqs in cluster 0) must remove ALL 16 seqs of cluster 0 from h_union (32 -> 16)
+    // NOT clusters_of(@h_fam0_human) on h_fam0_human (8 seqs in cluster 0) must remove ALL 16 seqs of cluster 0 from h_union (32 -> 16)
     let h_excl_clusters_val = server.call_tool(
         "pvault_filter_metadata",
         &json!({
-            "intersect_handle": h_union,
-            "exclude_clusters_of_handle": h_fam0_human
+            "where": format!("@{h_union} AND NOT clusters_of(@{h_fam0_human})")
         }),
     )?;
     assert_eq!(h_excl_clusters_val["matched_seq_count"].as_u64(), Some(16));
@@ -423,6 +418,19 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         h_excl_clusters_val["matched_cluster_count"].as_u64(),
         Some(1)
     );
+
+    // Zero-recomputation paging on bare handle reference `@h_union`
+    let page_val = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "where": format!("@{h_union}"),
+            "offset": 0,
+            "limit": 3
+        }),
+    )?;
+    assert_eq!(page_val["handle_id"].as_str(), Some(h_union.as_str()));
+    assert_eq!(page_val["records"].as_array().map(Vec::len), Some(3));
+    assert_eq!(page_val["has_more"].as_bool(), Some(true));
 
     // Verify cross-vault handle isolation rejects applying a handle from vault A onto vault B
     let second_path = tmp_dir.join("second.pvault");
@@ -442,7 +450,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
             "name": "pvault_filter_metadata",
             "arguments": {
                 "vault": "other_vault",
-                "intersect_handle": handle_2
+                "where": format!("@{handle_2}")
             }
         }),
     })?;

@@ -928,6 +928,18 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         Ok((frame, state0_conf.mean_plddt, src))
     }
 
+    /// Computes `(helix_pct, sheet_pct, coil_pct)` in `[0.0, 100.0]` for `chain_id`'s State 0
+    /// reference torsion frame with zero heap allocation.
+    #[must_use]
+    pub fn chain_secondary_structure_pcts(&self, chain_id: P3dChainId) -> Option<(f32, f32, f32)> {
+        let view = self.index_view();
+        let entry = view.chain_entry(chain_id)?;
+        let state0_conf = view.confs().get(entry.first_conf_id as usize)?;
+        let extent = state0_conf.frame_extent()?;
+        let bytes = self.storage.fetch_extent(extent).ok()?;
+        AnchoredTorsionFrame::secondary_structure_pcts_from_bytes(&bytes)
+    }
+
     /// Three-stage structural homology search over `.p3d` Section 3 (`State3DiArena`) and Section 5 (`ConformationArena`)
     ///:
     /// - **Stage 1:** Parallel zero-I/O `Query3DiScorer` (+ `QueryKmerScorer`) scan across all chains in `State3DiArena`.

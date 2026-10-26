@@ -259,12 +259,7 @@ fn select_filtered_member_ids<S: VaultStorage>(
     query: &MsaExportQuery<'_>,
     subsampling: MsaSubsamplingMode,
 ) -> anyhow::Result<Vec<u32>> {
-    let is_unconstrained = query.filter.tax_ids.is_empty()
-        && query.filter.exclude_tax_ids.is_empty()
-        && query.filter.length_buckets.is_empty()
-        && query.filter.pct_id.is_unconstrained()
-        && query.filter.coverage.is_unconstrained()
-        && query.filter.seq_len_range.is_none();
+    let is_unconstrained = query.filter.is_unconstrained();
 
     let base_cap = query.max_rows.map_or(usize::MAX, |n| n.get() as usize);
     let cap = match subsampling {

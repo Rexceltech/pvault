@@ -268,6 +268,39 @@ pub fn unpack_entropy_2bit(packed: &[u8], len: usize) -> Vec<EntropyBin> {
         .collect()
 }
 
+/// Counts how many columns in `0..len` have `EntropyBin::Conserved` (`0b00`, $H < 0.25\text{ bits}$)
+/// in $O(L / 32)$ time using 64-bit SWAR bit-parallel masking + hardware `POPCNT` (`0` heap allocations).
+#[inline]
+#[must_use]
+pub fn count_conserved_entropy_2bit(packed: &[u8], len: usize) -> u32 {
+    if len == 0 {
+        return 0;
+    }
+    let needed = packed_2bit_byte_len(len);
+    if packed.len() < needed {
+        return 0;
+    }
+    let full_words = len / 32;
+    let mut count = 0u32;
+    for chunk_idx in 0..full_words {
+        let off = chunk_idx * 8;
+        let b = &packed[off..off + 8];
+        let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let non_zero = (w | (w >> 1)) & 0x5555_5555_5555_5555;
+        let conserved_mask = (!non_zero) & 0x5555_5555_5555_5555;
+        count += conserved_mask.count_ones();
+    }
+    let rem_start = full_words * 32;
+    for i in rem_start..len {
+        let byte_idx = i >> 2;
+        let shift = (i & 3) * 2;
+        if EntropyBin::from_u2((packed[byte_idx] >> shift) & 0x03) == EntropyBin::Conserved {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Computes the 2-bit quantized Shannon `EntropyBin` for each centroid column across a cluster,
 /// reusing the caller-supplied `out_bins` buffer (`0` per-cluster heap allocations after warmup)
 /// and short-circuiting 100%-conserved columns (`total <= 1` or `max_count == total` $\implies H \equiv 0.0\text{ bits}$)

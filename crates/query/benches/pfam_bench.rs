@@ -25,9 +25,7 @@ use pvault_query::reader::{
     TransitiveClusterHit, VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultReader,
     VaultSearchExt, VaultTreeExt,
 };
-use pvault_query::service::{
-    ConformationFilter, MetadataFilterSpec, ResidueContactQuery, VaultService,
-};
+use pvault_query::service::{MetadataFilterSpec, ResidueContactQuery, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::metadata::HeaderPageCodec;
 use pvault_storage::p3d::{
@@ -518,17 +516,62 @@ fn bench_pfam(c: &mut Criterion) {
             seed_cluster_hits.insert(c_meta.first_seq_id);
         }
 
+        let bool_expr = pvault_query::dsl::FilterExpr::Or(vec![
+            pvault_query::dsl::FilterExpr::And(vec![
+                pvault_query::dsl::FilterExpr::Bitmap(seed_base_bm.clone()),
+                pvault_query::dsl::FilterExpr::Not(Box::new(
+                    pvault_query::dsl::FilterExpr::Bitmap(seed_excl_bm.clone()),
+                )),
+            ]),
+            pvault_query::dsl::FilterExpr::Bitmap(seed_union_bm.clone()),
+        ]);
+        let bool_spec = MetadataFilterSpec::new(bool_expr)
+            .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
+
         c.bench_function("pfam_seed_rm42_boolean_and_or_not_filter", |b| {
             b.iter(|| {
                 let rep = seed_svc_plain
-                    .filter_metadata_with_summary(black_box(&MetadataFilterSpec {
-                        base_bitmap: Some(&seed_base_bm),
-                        exclude_bitmap: Some(&seed_excl_bm),
-                        union_bitmap: Some(&seed_union_bm),
-                        ..MetadataFilterSpec::default()
-                    }))
+                    .filter_metadata_with_summary(black_box(&bool_spec))
                     .expect("rm42 boolean and/or/not filter");
                 black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        let tier_where_spec = MetadataFilterSpec::parse_where(
+            Some("len IN 100..250 AND conserved_pct >= 20 AND cys <= 2 AND pi BETWEEN 5.0 AND 9.0"),
+            pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+        )
+        .expect("parse 4-tier where")
+        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+            0,
+            Some(50),
+        ));
+
+        c.bench_function("pfam_seed_4tier_where_centroid_biophysics_page50", |b| {
+            b.iter(|| {
+                let rep = seed_svc_plain
+                    .filter_metadata_with_summary(black_box(&tier_where_spec))
+                    .expect("4-tier where filter");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+
+        let tier_exact_spec = MetadataFilterSpec::parse_where(
+            Some("len IN 100..120 AND conserved_pct >= 60 AND pct_id >= 90 AND cys <= 2 AND pi BETWEEN 5.0 AND 9.0"),
+            pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+        )
+        .expect("parse 4-tier exact where")
+        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+            0,
+            Some(50),
+        ));
+
+        c.bench_function("pfam_seed_4tier_where_exact_biophysics_page50", |b| {
+            b.iter(|| {
+                let rep = seed_svc_plain
+                    .filter_metadata_with_summary(black_box(&tier_exact_spec))
+                    .expect("4-tier exact where filter");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
             });
         });
 
@@ -1143,12 +1186,16 @@ fn bench_pfam(c: &mut Criterion) {
                     });
                 });
 
+                let has_3d_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true"),
+                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+                )
+                .expect("has_3d spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
+
                 let t_join_cold = Instant::now();
                 let join_report = seed_svc
-                    .filter_metadata_with_summary(&MetadataFilterSpec {
-                        conformation: Some(ConformationFilter::With3dEnsemble),
-                        ..MetadataFilterSpec::default()
-                    })
+                    .filter_metadata_with_summary(&has_3d_spec)
                     .expect("filter_metadata_with_summary has_3d");
                 println!(
                     "  [Cross-Vault Join Cold: Pfam-A.seed (1.65M seqs) x afdb_swissprot.p3d (550k chains)] {:.2?} ({} matched domain slices)",
@@ -1159,10 +1206,7 @@ fn bench_pfam(c: &mut Criterion) {
                 c.bench_function("p3d_swissprot_cached_join_filter_pfam_seed", |b| {
                     b.iter(|| {
                         let rep = seed_svc
-                            .filter_metadata_with_summary(black_box(&MetadataFilterSpec {
-                                conformation: Some(ConformationFilter::With3dEnsemble),
-                                ..MetadataFilterSpec::default()
-                            }))
+                            .filter_metadata_with_summary(black_box(&has_3d_spec))
                             .expect("filter_metadata_with_summary warm");
                         black_box(rep.summary.matched_seq_count)
                     });
@@ -1174,12 +1218,15 @@ fn bench_pfam(c: &mut Criterion) {
             {
                 let rp15_svc =
                     VaultService::new(Arc::new(rp15_r)).with_structure_vault(Arc::clone(&p3d_arc));
+                let has_3d_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true"),
+                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+                )
+                .expect("has_3d spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
                 let t_rp15_join = Instant::now();
                 let rp15_rep = rp15_svc
-                    .filter_metadata_with_summary(&MetadataFilterSpec {
-                        conformation: Some(ConformationFilter::With3dEnsemble),
-                        ..MetadataFilterSpec::default()
-                    })
+                    .filter_metadata_with_summary(&has_3d_spec)
                     .expect("rp15 filter_metadata_with_summary");
                 println!(
                     "  [Cross-Vault Join Cold: Pfam-A.rp15 (12.21M seqs) x afdb_swissprot.p3d (550k chains)] {:.2?} ({} matched domain slices)",
@@ -1193,12 +1240,15 @@ fn bench_pfam(c: &mut Criterion) {
             {
                 let rp35_svc =
                     VaultService::new(Arc::new(rp35_r)).with_structure_vault(Arc::clone(&p3d_arc));
+                let has_3d_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true"),
+                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+                )
+                .expect("has_3d spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
                 let t_rp35_join = Instant::now();
                 let rp35_rep = rp35_svc
-                    .filter_metadata_with_summary(&MetadataFilterSpec {
-                        conformation: Some(ConformationFilter::With3dEnsemble),
-                        ..MetadataFilterSpec::default()
-                    })
+                    .filter_metadata_with_summary(&has_3d_spec)
                     .expect("rp35 filter_metadata_with_summary");
                 println!(
                     "  [Cross-Vault Join Cold: Pfam-A.rp35 (35.24M seqs) x afdb_swissprot.p3d (550k chains)] {:.2?} ({} matched domain slices)",

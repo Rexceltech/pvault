@@ -1,0 +1,593 @@
+//! Domain Algebraic Data Types for the 4-Tier Filter Mini-DSL (`pvault_query::dsl::ast`).
+//!
+//! Enforces compile-time niche optimization (`size_of::<Option<T>>() == 1`) on closed domain enums
+//! and makes type-mismatched field comparisons unrepresentable after parsing.
+
+use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto};
+use pvault_core::types::{ClusterId, Percentage, SeqId, StructureSource, TaxId};
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use crate::service::ConformationFilter;
+
+/// Maximum input byte length for a `WHERE` filter expression (`8,192` bytes).
+pub const MAX_WHERE_LEN: usize = 8_192;
+
+/// Maximum AST recursion depth (`32`).
+pub const MAX_EXPR_DEPTH: usize = 32;
+
+/// Maximum total AST nodes/elements (`256`), including `IN (...)` set items.
+pub const MAX_EXPR_NODES: usize = 256;
+
+/// Hard candidate ceiling (`262,144` sequences) before evaluating Tier-3A exact-member biophysics.
+pub const MAX_EXACT_BIOPHYSICS_CANDIDATES: u64 = 262_144;
+
+/// Default interactive page size for `filter` queries (`50` records).
+pub const DEFAULT_FILTER_PAGE_LIMIT: u16 = 50;
+
+/// Maximum interactive page size for JSON/MCP `filter` queries (`500` records).
+pub const MAX_FILTER_PAGE_LIMIT: u16 = 500;
+
+/// Maximum rows streamed by HTTP REST `.FASTA` / `.TSV` export (`5,000` records).
+pub const MAX_EXPORT_ROWS: usize = 5_000;
+
+/// Closed 2-variant evaluation mode for Tier-3A 1D biophysical predicates
+/// (`Option<BiophysicsEvalMode>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiophysicsEvalMode {
+    /// Reconstructs exact member `[u16; 20]` amino acid composition from `CentroidArena` + `DeltaArena`
+    /// (`O(Delta)` per candidate, guarded by [`MAX_EXACT_BIOPHYSICS_CANDIDATES`]).
+    #[default]
+    #[serde(alias = "exact")]
+    ExactMember = 1,
+    /// Evaluates 1D biophysical predicates on the cluster centroid sequence in `CentroidArena`
+    /// (`Section 3A`, zero `DeltaArena` I/O) and applies the result to the cluster's members.
+    #[serde(alias = "centroid")]
+    CentroidFast = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<BiophysicsEvalMode>>() == 1);
+
+impl BiophysicsEvalMode {
+    /// Parses `"exact"` / `"exact_member"` or `"centroid"` / `"centroid_fast"` (case-insensitive).
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "exact" | "exact_member" | "member" => Some(Self::ExactMember),
+            "centroid" | "centroid_fast" | "fast" => Some(Self::CentroidFast),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactMember => "exact",
+            Self::CentroidFast => "centroid",
+        }
+    }
+}
+
+impl fmt::Display for BiophysicsEvalMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed 5-tier execution cost hierarchy (`Option<EvalCostTier>` is 1 byte via niche optimization).
+///
+/// Discriminants are ordered strictly by ascending evaluation cost (`Tier 0 -> Tier 1 -> Tier 2 -> Tier 3B -> Tier 3A`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum EvalCostTier {
+    /// Tier 0: Precomputed `RoaringBitmap`s, binary-searched index tables, and handle bitmaps.
+    Tier0IndexBitmap = 1,
+    /// Tier 1: `ClusterDir` (`RawClusterMeta`) and `CentroidEntropyArena` SWAR `popcnt`.
+    Tier1ClusterDir = 2,
+    /// Tier 2: `SeqDir` (`RawSeqEntry`) linear candidate refinement.
+    Tier2SeqDir = 3,
+    /// Tier 3B: `.p3d` `ChainDir`, `ConformationDir`, and State 0 `SecondaryStructure` torsion frame scan.
+    Tier3BStructure3D = 4,
+    /// Tier 3A: 1D `AaComposition` (`[u16; 20]`) biophysical evaluation over `CentroidArena` + `DeltaArena`.
+    Tier3ABiophysics1D = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
+
+/// Closed 6-variant relational comparison operator (`Option<CompOp>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompOp {
+    Eq = 1,
+    Ne = 2,
+    Lt = 3,
+    Le = 4,
+    Gt = 5,
+    Ge = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CompOp>>() == 1);
+
+impl CompOp {
+    #[inline]
+    #[must_use]
+    pub const fn eval_ordering(self, ord: core::cmp::Ordering) -> bool {
+        match self {
+            Self::Eq => matches!(ord, core::cmp::Ordering::Equal),
+            Self::Ne => !matches!(ord, core::cmp::Ordering::Equal),
+            Self::Lt => matches!(ord, core::cmp::Ordering::Less),
+            Self::Le => matches!(ord, core::cmp::Ordering::Less | core::cmp::Ordering::Equal),
+            Self::Gt => matches!(ord, core::cmp::Ordering::Greater),
+            Self::Ge => matches!(
+                ord,
+                core::cmp::Ordering::Greater | core::cmp::Ordering::Equal
+            ),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+/// Closed 2-variant polarity for range (`IN a..b` / `NOT IN a..b`) and set (`IN (...)` / `NOT IN (...)`) predicates
+/// (`Option<PredicatePolarity>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PredicatePolarity {
+    Positive = 1,
+    Negated = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<PredicatePolarity>>() == 1);
+
+impl PredicatePolarity {
+    #[inline]
+    #[must_use]
+    pub const fn apply(self, matched: bool) -> bool {
+        match self {
+            Self::Positive => matched,
+            Self::Negated => !matched,
+        }
+    }
+}
+
+/// Generic strongly-typed numeric comparison, inclusive range (`min..=max`), or discrete set predicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NumericPredicate<T> {
+    Compare {
+        op: CompOp,
+        val: T,
+    },
+    Between {
+        min: T,
+        max: T,
+        polarity: PredicatePolarity,
+    },
+    InSet {
+        values: Vec<T>,
+        polarity: PredicatePolarity,
+    },
+}
+
+impl<T: Ord + Copy> NumericPredicate<T> {
+    /// Evaluates this predicate against a discrete ordered value `v`.
+    #[inline]
+    #[must_use]
+    pub fn matches_ord(&self, v: T) -> bool {
+        match self {
+            Self::Compare { op, val } => op.eval_ordering(v.cmp(val)),
+            Self::Between { min, max, polarity } => polarity.apply(v >= *min && v <= *max),
+            Self::InSet { values, polarity } => polarity.apply(values.contains(&v)),
+        }
+    }
+
+    /// Returns inclusive `(min_bound, max_bound)` if this predicate restricts values to a positive interval.
+    #[must_use]
+    pub fn positive_bounds(&self, absolute_min: T, absolute_max: T) -> Option<(T, T)> {
+        match self {
+            Self::Compare { op, val } => match op {
+                CompOp::Eq => Some((*val, *val)),
+                CompOp::Lt | CompOp::Le => Some((absolute_min, *val)),
+                CompOp::Gt | CompOp::Ge => Some((*val, absolute_max)),
+                CompOp::Ne => None,
+            },
+            Self::Between {
+                min,
+                max,
+                polarity: PredicatePolarity::Positive,
+            } => Some((*min, *max)),
+            Self::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            } => {
+                let lo = *values.iter().min()?;
+                let hi = *values.iter().max()?;
+                Some((lo, hi))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl NumericPredicate<f32> {
+    /// Evaluates this predicate against an `f32` metric (using `1e-4` tolerance on `=` / `!=`).
+    #[inline]
+    #[must_use]
+    pub fn matches_f32(&self, v: f32) -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        match self {
+            Self::Compare { op, val } => match op {
+                CompOp::Eq => (v - *val).abs() <= 1e-4,
+                CompOp::Ne => (v - *val).abs() > 1e-4,
+                CompOp::Lt => v < *val,
+                CompOp::Le => v <= *val + 1e-5,
+                CompOp::Gt => v > *val,
+                CompOp::Ge => v >= *val - 1e-5,
+            },
+            Self::Between { min, max, polarity } => {
+                polarity.apply(v >= *min - 1e-5 && v <= *max + 1e-5)
+            }
+            Self::InSet { values, polarity } => {
+                let hit = values.iter().any(|x| (v - *x).abs() <= 1e-4);
+                polarity.apply(hit)
+            }
+        }
+    }
+}
+
+/// Strongly-typed string matching predicate for `species`, `family`, and `accession`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StringMatchPredicate {
+    /// Case-insensitive exact match (`=`) or negated exact match (`!=`).
+    Exact {
+        pattern: String,
+        polarity: PredicatePolarity,
+    },
+    /// Case-insensitive prefix match (`^=` or `LIKE 'PF00001%'`).
+    Prefix {
+        prefix: String,
+        polarity: PredicatePolarity,
+    },
+    /// Case-insensitive substring match (`~=` / `CONTAINS` / `LIKE '%HUMAN%'`).
+    Contains {
+        needle: String,
+        polarity: PredicatePolarity,
+    },
+    /// Case-insensitive discrete set membership (`IN ('HUMAN', 'ECOLI')`).
+    InSet {
+        values: Vec<String>,
+        polarity: PredicatePolarity,
+    },
+}
+
+impl StringMatchPredicate {
+    /// Evaluates this string predicate against `candidate` (ASCII case-insensitive).
+    #[must_use]
+    pub fn matches_str(&self, candidate: &str) -> bool {
+        match self {
+            Self::Exact { pattern, polarity } => {
+                polarity.apply(candidate.eq_ignore_ascii_case(pattern))
+            }
+            Self::Prefix { prefix, polarity } => {
+                let hit = candidate.len() >= prefix.len()
+                    && candidate[..prefix.len()].eq_ignore_ascii_case(prefix);
+                polarity.apply(hit)
+            }
+            Self::Contains { needle, polarity } => {
+                let hit = if needle.is_empty() {
+                    true
+                } else if needle.len() > candidate.len() {
+                    false
+                } else {
+                    candidate
+                        .as_bytes()
+                        .windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+                };
+                polarity.apply(hit)
+            }
+            Self::InSet { values, polarity } => {
+                let hit = values.iter().any(|v| candidate.eq_ignore_ascii_case(v));
+                polarity.apply(hit)
+            }
+        }
+    }
+}
+
+/// Closed 6-variant `.p3d` numeric structural metric (`Option<Structure3dMetric>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Structure3dMetric {
+    /// State 0 mean pLDDT confidence score (`0..=100`).
+    Plddt = 1,
+    /// Experimental structure resolution in Ångströms (`> 0.0`, e.g. `2.0`).
+    Resolution = 2,
+    /// Number of stored 3D conformations for the chain (`>= 1`).
+    Conformations = 3,
+    /// Percentage (`0.0..=100.0`) of State 0 residues in $\alpha$-helix (`SecondaryStructure::Helix`).
+    HelixPct = 4,
+    /// Percentage (`0.0..=100.0`) of State 0 residues in $\beta$-sheet (`SecondaryStructure::Sheet`).
+    SheetPct = 5,
+    /// Percentage (`0.0..=100.0`) of State 0 residues in loop/turn/coil (`SecondaryStructure::Loop | Turn`).
+    CoilPct = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<Structure3dMetric>>() == 1);
+
+/// Closed sum type of all 26 filterable fields across Cost Tiers 0–3B.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldPredicate {
+    // --- Tier 0: Index & Bitmap Operations ---
+    TaxId(NumericPredicate<TaxId>),
+    Species(StringMatchPredicate),
+    FamilyId(NumericPredicate<u32>),
+    FamilyName(StringMatchPredicate),
+    ClusterId(NumericPredicate<ClusterId>),
+    SeqId(NumericPredicate<SeqId>),
+    Accession(StringMatchPredicate),
+    Has3d(ConformationFilter),
+
+    // --- Tier 1: ClusterDir & CentroidEntropyArena ---
+    ClusterSize(NumericPredicate<u32>),
+    CentroidLen(NumericPredicate<u16>),
+    ConservedPct(NumericPredicate<f32>),
+
+    // --- Tier 2: SeqDir RawSeqEntry ---
+    SeqLen(NumericPredicate<u16>),
+    PctId(NumericPredicate<Percentage>),
+    Cov(NumericPredicate<Percentage>),
+    IsCentroid(bool),
+
+    // --- Tier 3B: .p3d 3D Structural & Secondary Structure ---
+    StructureSource {
+        sources: Vec<StructureSource>,
+        polarity: PredicatePolarity,
+    },
+    Structure3d {
+        metric: Structure3dMetric,
+        pred: NumericPredicate<f32>,
+    },
+
+    // --- Tier 3A: 1D Biophysical Properties (from AaComposition [u16; 20]) ---
+    Biophysics1d {
+        metric: BiophysicsMetric,
+        pred: NumericPredicate<f32>,
+    },
+}
+
+impl FieldPredicate {
+    /// Returns the execution cost tier for this field predicate.
+    #[inline]
+    #[must_use]
+    pub const fn cost_tier(&self) -> EvalCostTier {
+        match self {
+            Self::TaxId(_)
+            | Self::Species(_)
+            | Self::FamilyId(_)
+            | Self::FamilyName(_)
+            | Self::ClusterId(_)
+            | Self::SeqId(_)
+            | Self::Accession(_)
+            | Self::Has3d(_) => EvalCostTier::Tier0IndexBitmap,
+            Self::ClusterSize(_) | Self::CentroidLen(_) | Self::ConservedPct(_) => {
+                EvalCostTier::Tier1ClusterDir
+            }
+            Self::SeqLen(_) | Self::PctId(_) | Self::Cov(_) | Self::IsCentroid(_) => {
+                EvalCostTier::Tier2SeqDir
+            }
+            Self::StructureSource { .. } | Self::Structure3d { .. } => {
+                EvalCostTier::Tier3BStructure3D
+            }
+            Self::Biophysics1d { .. } => EvalCostTier::Tier3ABiophysics1D,
+        }
+    }
+}
+
+/// Closed Recursive Algebraic Data Type representing a parsed `WHERE` boolean filter expression.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum FilterExpr {
+    /// Unconstrained universe (`0..num_seqs`).
+    #[default]
+    All,
+    /// Atomic field predicate (Tiers 0–3B).
+    Pred(FieldPredicate),
+    /// Symbolic MCP session handle reference (`@h_0001`, stored normalized as `"h_0001"`).
+    Handle(String),
+    /// Resolved in-memory `RoaringBitmap` (substituted from `Handle` or programmatic pre-filtering).
+    Bitmap(RoaringBitmap),
+    /// Cluster-wide expansion operator `clusters_of(expr)`: expands the inner sequence bitmap
+    /// to all complete clusters `[first_seq_id .. first_seq_id + member_count)` containing any match.
+    ClustersOf(Box<FilterExpr>),
+    /// Sequence-level complement `NOT expr` (`universe - eval(expr)`).
+    Not(Box<FilterExpr>),
+    /// Conjunction `expr_1 AND expr_2 AND ...` (evaluated in ascending `EvalCostTier` order).
+    And(Vec<FilterExpr>),
+    /// Disjunction `expr_1 OR expr_2 OR ...`.
+    Or(Vec<FilterExpr>),
+}
+
+impl FilterExpr {
+    /// Returns `true` if this expression is the unconstrained [`FilterExpr::All`].
+    #[inline]
+    #[must_use]
+    pub const fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Computes the maximum [`EvalCostTier`] required by this expression subtree.
+    #[must_use]
+    pub fn max_cost_tier(&self) -> EvalCostTier {
+        match self {
+            Self::All | Self::Handle(_) | Self::Bitmap(_) => EvalCostTier::Tier0IndexBitmap,
+            Self::Pred(p) => p.cost_tier(),
+            Self::ClustersOf(inner) | Self::Not(inner) => inner.max_cost_tier(),
+            Self::And(children) | Self::Or(children) => children
+                .iter()
+                .map(Self::max_cost_tier)
+                .max()
+                .unwrap_or(EvalCostTier::Tier0IndexBitmap),
+        }
+    }
+
+    /// Combines `self` and `other` with logical `AND`, flattening nested `And` nodes and eliding `All`.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, rhs) => rhs,
+            (lhs, Self::All) => lhs,
+            (Self::And(mut a), Self::And(b)) => {
+                a.extend(b);
+                Self::And(a)
+            }
+            (Self::And(mut a), rhs) => {
+                a.push(rhs);
+                Self::And(a)
+            }
+            (lhs, Self::And(mut b)) => {
+                b.insert(0, lhs);
+                Self::And(b)
+            }
+            (lhs, rhs) => Self::And(vec![lhs, rhs]),
+        }
+    }
+
+    /// Combines `self` and `other` with logical `OR`, flattening nested `Or` nodes.
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::Or(mut a), Self::Or(b)) => {
+                a.extend(b);
+                Self::Or(a)
+            }
+            (Self::Or(mut a), rhs) => {
+                a.push(rhs);
+                Self::Or(a)
+            }
+            (lhs, Self::Or(mut b)) => {
+                b.insert(0, lhs);
+                Self::Or(b)
+            }
+            (lhs, rhs) => Self::Or(vec![lhs, rhs]),
+        }
+    }
+
+    /// Negates `self` (`NOT self`).
+    #[must_use]
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Not(inner) => *inner,
+            other => Self::Not(Box::new(other)),
+        }
+    }
+
+    /// Resolves all symbolic `@h_xxxx` [`FilterExpr::Handle`] nodes in the AST into [`FilterExpr::Bitmap`]
+    /// using the supplied `resolver` closure prior to query evaluation.
+    pub fn resolve_handles<F>(&self, resolver: &mut F) -> anyhow::Result<Self>
+    where
+        F: FnMut(&str) -> anyhow::Result<RoaringBitmap>,
+    {
+        match self {
+            Self::All => Ok(Self::All),
+            Self::Pred(p) => Ok(Self::Pred(p.clone())),
+            Self::Bitmap(bm) => Ok(Self::Bitmap(bm.clone())),
+            Self::Handle(h) => {
+                let bm = resolver(h)?;
+                Ok(Self::Bitmap(bm))
+            }
+            Self::ClustersOf(inner) => {
+                Ok(Self::ClustersOf(Box::new(inner.resolve_handles(resolver)?)))
+            }
+            Self::Not(inner) => Ok(Self::Not(Box::new(inner.resolve_handles(resolver)?))),
+            Self::And(children) => {
+                let mut resolved = Vec::with_capacity(children.len());
+                for c in children {
+                    resolved.push(c.resolve_handles(resolver)?);
+                }
+                Ok(Self::And(resolved))
+            }
+            Self::Or(children) => {
+                let mut resolved = Vec::with_capacity(children.len());
+                for c in children {
+                    resolved.push(c.resolve_handles(resolver)?);
+                }
+                Ok(Self::Or(resolved))
+            }
+        }
+    }
+}
+
+/// Bounded pagination parameters (`offset` + `limit`) for lazy `RoaringBitmap::select(rank)` materialization.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterPageRequest {
+    pub offset: u64,
+    pub limit: u16,
+}
+
+impl Default for FilterPageRequest {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            limit: DEFAULT_FILTER_PAGE_LIMIT,
+        }
+    }
+}
+
+impl FilterPageRequest {
+    /// Creates a bounded interactive page request, clamping `limit` to `0..=MAX_FILTER_PAGE_LIMIT` (`500`).
+    #[inline]
+    #[must_use]
+    pub fn new_interactive(offset: u64, limit: Option<u16>) -> Self {
+        let clamped = limit
+            .unwrap_or(DEFAULT_FILTER_PAGE_LIMIT)
+            .min(MAX_FILTER_PAGE_LIMIT);
+        Self {
+            offset,
+            limit: clamped,
+        }
+    }
+
+    /// Creates a summary-only request (`limit = 0`) that skips record materialization.
+    #[inline]
+    #[must_use]
+    pub const fn summary_only() -> Self {
+        Self {
+            offset: 0,
+            limit: 0,
+        }
+    }
+}
+
+/// Paginated sequence record materialized via `RoaringBitmap::select(rank)` with 1D biophysical metrics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilteredSeqRecordDto {
+    pub seq_id: u32,
+    pub cluster_id: u32,
+    pub is_centroid: bool,
+    pub accession: String,
+    pub description: String,
+    pub tax_id: Option<u32>,
+    pub family_id: Option<u32>,
+    pub family_name: Option<String>,
+    pub seq_len: u16,
+    pub pct_id_to_centroid: u8,
+    pub cov_to_centroid: u8,
+    pub has_3d: bool,
+    pub biophysics: BiophysicsSummaryDto,
+}

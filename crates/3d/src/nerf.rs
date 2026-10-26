@@ -445,6 +445,69 @@ impl AnchoredTorsionFrame {
         })
     }
 
+    /// Computes `(helix_pct, sheet_pct, coil_pct)` in `[0.0, 100.0]` from this torsion frame.
+    /// `Loop` and `Turn` are grouped into `coil_pct`.
+    #[must_use]
+    pub fn secondary_structure_pcts(&self) -> (f32, f32, f32) {
+        if self.torsions.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        let mut helix = 0u32;
+        let mut sheet = 0u32;
+        let mut coil = 0u32;
+        for t in &self.torsions {
+            match t.secondary_structure() {
+                SecondaryStructure::Helix => helix += 1,
+                SecondaryStructure::Sheet => sheet += 1,
+                SecondaryStructure::Loop | SecondaryStructure::Turn => coil += 1,
+            }
+        }
+        let n = self.torsions.len() as f32;
+        (
+            (helix as f32 * 100.0) / n,
+            (sheet as f32 * 100.0) / n,
+            (coil as f32 * 100.0) / n,
+        )
+    }
+
+    /// Zero-allocation extraction of `(helix_pct, sheet_pct, coil_pct)` in `[0.0, 100.0]`
+    /// directly from a serialized `AnchoredTorsionFrame` byte slice.
+    #[must_use]
+    pub fn secondary_structure_pcts_from_bytes(bytes: &[u8]) -> Option<(f32, f32, f32)> {
+        if bytes.len() < 12 {
+            return None;
+        }
+        let raw_word0 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let num_res = (raw_word0 & !TORSION_FRAME_V2_RESIDUALS_FLAG) as usize;
+        if num_res == 0 {
+            return Some((0.0, 0.0, 0.0));
+        }
+        let num_anchors = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let anchor_byte_len = num_anchors.checked_mul(core::mem::size_of::<RigidAnchor>())?;
+        let torsion_byte_len =
+            num_res.checked_mul(core::mem::size_of::<QuantizedResidueTorsion>())?;
+        let t_start = 12usize.checked_add(anchor_byte_len)?;
+        let t_end = t_start.checked_add(torsion_byte_len)?;
+        let torsion_slice = bytes.get(t_start..t_end)?;
+
+        let mut helix = 0u32;
+        let mut sheet = 0u32;
+        let mut coil = 0u32;
+        for chunk in torsion_slice.as_chunks::<8>().0 {
+            match SecondaryStructure::from_u2(chunk[6]) {
+                SecondaryStructure::Helix => helix += 1,
+                SecondaryStructure::Sheet => sheet += 1,
+                SecondaryStructure::Loop | SecondaryStructure::Turn => coil += 1,
+            }
+        }
+        let n = num_res as f32;
+        Some((
+            (helix as f32 * 100.0) / n,
+            (sheet as f32 * 100.0) / n,
+            (coil as f32 * 100.0) / n,
+        ))
+    }
+
     /// Inverse Kinematics: extracts an `AnchoredTorsionFrame` from a sequence and its Cartesian
     /// `BackboneResidueAtoms` array (`residues.len() == atoms.len()`).
     #[expect(
