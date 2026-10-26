@@ -52,7 +52,8 @@ fn workspace_data_dir() -> PathBuf {
         .and_then(Path::parent)
         .expect("workspace root");
     let local_data = root.join("data");
-    if local_data.exists() {
+    if local_data.join("pfam_a_seed.pvault").exists() || local_data.join("Pfam-A.seed.gz").exists()
+    {
         return local_data;
     }
     if let Some(parent) = root.parent() {
@@ -860,6 +861,7 @@ fn bench_pfam(c: &mut Criterion) {
     if uniref30_vault.exists()
         && let Ok(u30_reader) = LocalMmapStorage::open(&uniref30_vault).and_then(VaultReader::open)
     {
+        let u30_reader = Arc::new(u30_reader);
         print_vault_section_report("uniref30_2302.pvault", &u30_reader);
 
         let t_meta = Instant::now();
@@ -1020,6 +1022,68 @@ fn bench_pfam(c: &mut Criterion) {
             t_hom.elapsed(),
             u30_hom_hits.len()
         );
+
+        let u30_svc_plain = VaultService::new(Arc::clone(&u30_reader));
+        let u30_biophys_spec = MetadataFilterSpec::parse_where(
+            Some("cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0"),
+            pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+        )
+        .expect("u30_biophys_spec")
+        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+            0,
+            Some(50),
+        ));
+        let _ = u30_svc_plain
+            .evaluate_filter_expr(
+                &u30_biophys_spec.expr,
+                pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+            )
+            .expect("warm u30 evaluate_filter_expr biophysics");
+        let t_eval = Instant::now();
+        let bm = u30_svc_plain
+            .evaluate_filter_expr(
+                &u30_biophys_spec.expr,
+                pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+            )
+            .expect("u30 evaluate_filter_expr biophysics");
+        println!(
+            "  [UniRef30 Full 36.29M-Centroid 4-Predicate Biophysics Eval Only (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matching sequences)",
+            t_eval.elapsed(),
+            bm.len()
+        );
+        let t_u30_biophys = Instant::now();
+        let u30_bio_rep = u30_svc_plain
+            .filter_metadata_with_summary(&u30_biophys_spec)
+            .expect("u30 filter_metadata_with_summary biophysics");
+        println!(
+            "  [UniRef30 Full 36.29M-Centroid 4-Predicate Biophysics + Summary (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matched sequences, {} clusters)",
+            t_u30_biophys.elapsed(),
+            u30_bio_rep.summary.matched_seq_count,
+            u30_bio_rep.summary.matched_cluster_count
+        );
+
+        let mut u30_bio_group = c.benchmark_group("uniref30_where_centroid_biophysics_345m");
+        u30_bio_group.sample_size(10);
+        u30_bio_group.bench_function("eval_only", |b| {
+            b.iter(|| {
+                let hits = u30_svc_plain
+                    .evaluate_filter_expr(
+                        black_box(&u30_biophys_spec.expr),
+                        pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+                    )
+                    .expect("u30 evaluate_filter_expr biophysics");
+                black_box(hits.len())
+            });
+        });
+        u30_bio_group.bench_function("page50_with_summary", |b| {
+            b.iter(|| {
+                let rep = u30_svc_plain
+                    .filter_metadata_with_summary(black_box(&u30_biophys_spec))
+                    .expect("u30 filter_metadata_with_summary biophysics");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+        u30_bio_group.finish();
     }
 
     let swissprot_p3d = std::env::var("PVAULT_BENCH_P3D_PATH")
@@ -1398,44 +1462,6 @@ fn bench_pfam(c: &mut Criterion) {
                     u30_rep.summary.matched_cluster_count
                 );
 
-                let u30_biophys_spec = MetadataFilterSpec::parse_where(
-                    Some("cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0"),
-                    pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-                )
-                .expect("u30_biophys_spec")
-                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
-                    0,
-                    Some(5),
-                ));
-                let _ = u30_svc
-                    .evaluate_filter_expr(
-                        &u30_biophys_spec.expr,
-                        pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-                    )
-                    .expect("warm u30 evaluate_filter_expr biophysics");
-                let t_eval = Instant::now();
-                let bm = u30_svc
-                    .evaluate_filter_expr(
-                        &u30_biophys_spec.expr,
-                        pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-                    )
-                    .expect("u30 evaluate_filter_expr biophysics");
-                println!(
-                    "  [UniRef30 Full 36.29M-Centroid 4-Predicate Biophysics Eval Only (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matching sequences)",
-                    t_eval.elapsed(),
-                    bm.len()
-                );
-                let t_u30_biophys = Instant::now();
-                let u30_bio_rep = u30_svc
-                    .filter_metadata_with_summary(&u30_biophys_spec)
-                    .expect("u30 filter_metadata_with_summary biophysics");
-                println!(
-                    "  [UniRef30 Full 36.29M-Centroid 4-Predicate Biophysics + Summary (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matched sequences, {} clusters)",
-                    t_u30_biophys.elapsed(),
-                    u30_bio_rep.summary.matched_seq_count,
-                    u30_bio_rep.summary.matched_cluster_count
-                );
-
                 let high_conf_3d_spec = MetadataFilterSpec::parse_where(
                     Some("has_3d = true AND plddt >= 85"),
                     pvault_query::dsl::BiophysicsEvalMode::ExactMember,
@@ -1473,6 +1499,29 @@ fn bench_pfam(c: &mut Criterion) {
                         black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
                     });
                 });
+
+                let exact_3d_biophys_u30_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true AND plddt >= 85 AND len = 100..250 AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0"),
+                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+                )
+                .expect("exact_3d_biophys_u30_spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                    0,
+                    Some(10),
+                ));
+
+                let mut u30_exact_bio_group =
+                    c.benchmark_group("p3d_swissprot_exact_biophysics_3d_uniref30");
+                u30_exact_bio_group.sample_size(10);
+                u30_exact_bio_group.bench_function("page10_with_summary", |b| {
+                    b.iter(|| {
+                        let rep = u30_svc
+                            .filter_metadata_with_summary(black_box(&exact_3d_biophys_u30_spec))
+                            .expect("exact_3d_biophys_u30");
+                        black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                    });
+                });
+                u30_exact_bio_group.finish();
             }
         }
     }
