@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod eval;
+pub mod optimizer;
 pub mod parser;
 
 pub use ast::{
@@ -10,6 +11,7 @@ pub use ast::{
     MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_WHERE_LEN,
     NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
 };
+pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
 
 #[cfg(test)]
 mod tests {

@@ -58,7 +58,10 @@ pub struct VaultReader<S: VaultStorage> {
     metadata: MetadataIndex,
     decode_luts: Box<StaticDecodeLutTables>,
     cluster_to_family: OnceLock<Box<[Option<FamilyId>]>>,
+    cluster_stride_first_seq: OnceLock<Box<[u32]>>,
 }
+
+const CLUSTER_STRIDE_STEP: usize = 64;
 
 impl<S: VaultStorage> VaultReader<S> {
     /// Initializes a `VaultReader` over `storage`, validating the pinned index header and Section 4
@@ -90,6 +93,24 @@ impl<S: VaultStorage> VaultReader<S> {
             metadata,
             decode_luts,
             cluster_to_family: OnceLock::new(),
+            cluster_stride_first_seq: OnceLock::new(),
+        })
+    }
+
+    #[inline]
+    fn cluster_stride_first_seq<'a>(&'a self, clusters: &[RawClusterMeta]) -> &'a [u32] {
+        if clusters.len() <= CLUSTER_STRIDE_STEP {
+            return &[];
+        }
+        self.cluster_stride_first_seq.get_or_init(|| {
+            let stride_len = clusters.len().div_ceil(CLUSTER_STRIDE_STEP);
+            let mut v = Vec::with_capacity(stride_len);
+            let mut idx = 0usize;
+            while idx < clusters.len() {
+                v.push(clusters[idx].first_seq_id);
+                idx += CLUSTER_STRIDE_STEP;
+            }
+            v.into_boxed_slice()
         })
     }
 
@@ -351,11 +372,14 @@ impl<S: VaultStorage> VaultReader<S> {
             return 0;
         }
         let clusters = self.index_view().clusters();
+        let stride = self.cluster_stride_first_seq(clusters);
         let mut count = 0u64;
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
         while let Some(raw_seq_id) = iter.next() {
-            if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
+            if let Some((_, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
                 count += 1;
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
                 let Ok(next_u32) = u32::try_from(next_seq) else {
@@ -378,11 +402,14 @@ impl<S: VaultStorage> VaultReader<S> {
             return RoaringBitmap::new();
         }
         let clusters = self.index_view().clusters();
+        let stride = self.cluster_stride_first_seq(clusters);
         let mut cluster_bitmap = RoaringBitmap::new();
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
         while let Some(raw_seq_id) = iter.next() {
-            if let Some((c, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
+            if let Some((c, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "ClusterDir count is bounded by u32::MAX"
@@ -409,11 +436,14 @@ impl<S: VaultStorage> VaultReader<S> {
             return RoaringBitmap::new();
         }
         let clusters = self.index_view().clusters();
+        let stride = self.cluster_stride_first_seq(clusters);
         let mut expanded = RoaringBitmap::new();
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
         while let Some(raw_seq_id) = iter.next() {
-            if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
+            if let Some((_, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
                 expanded.insert_range(meta.seq_id_range());
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
                 let Ok(next_u32) = u32::try_from(next_seq) else {
@@ -428,8 +458,9 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Subtracts the complete member range `[first_seq_id .. first_seq_id + member_count)` of every
     /// cluster represented in `seed_members` from `target` in place (`RM-42` cluster-level `NOT`).
     ///
-    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging and an
-    /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging, an
+    /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`), and batch
+    /// monotonic range subtraction (`*target -= excluded`).
     pub fn remove_clusters_containing(
         &self,
         target: &mut RoaringBitmap,
@@ -439,14 +470,15 @@ impl<S: VaultStorage> VaultReader<S> {
             return;
         }
         let clusters = self.index_view().clusters();
+        let stride = self.cluster_stride_first_seq(clusters);
+        let mut excluded = RoaringBitmap::new();
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
         while let Some(raw_seq_id) = iter.next() {
-            if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
-                target.remove_range(meta.seq_id_range());
-                if target.is_empty() {
-                    break;
-                }
+            if let Some((_, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
+                excluded.insert_range(meta.seq_id_range());
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
                 let Ok(next_u32) = u32::try_from(next_seq) else {
                     break;
@@ -454,6 +486,7 @@ impl<S: VaultStorage> VaultReader<S> {
                 iter.advance_to(next_u32);
             }
         }
+        *target -= excluded;
     }
 
     /// Filters `base` by a cluster-level predicate `pred(cluster_id, cluster_meta)` in a single
@@ -489,10 +522,13 @@ impl<S: VaultStorage> VaultReader<S> {
             return matching;
         }
 
+        let stride = self.cluster_stride_first_seq(clusters);
         let mut cur_c = 0usize;
         let mut iter = base.iter();
         while let Some(raw_seq_id) = iter.next() {
-            if let Some((c_idx, cmeta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
+            if let Some((c_idx, cmeta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "ClusterDir count is bounded by u32::MAX"
@@ -930,6 +966,7 @@ impl<S: VaultStorage> VaultReader<S> {
 #[inline]
 fn advance_cluster_gallop<'a>(
     clusters: &'a [RawClusterMeta],
+    stride_first_seq: &[u32],
     cur_c: &mut usize,
     raw_seq_id: u32,
 ) -> Option<(usize, &'a RawClusterMeta)> {
@@ -955,17 +992,52 @@ fn advance_cluster_gallop<'a>(
         return Some((c, first_meta));
     }
 
-    let mut lo = *cur_c;
-    let mut step = 1usize;
-    let mut hi = (lo + step).min(clusters.len());
-    while hi < clusters.len() && clusters[hi].first_seq_id <= raw_seq_id {
-        lo = hi;
-        step <<= 1;
-        hi = (lo + step).min(clusters.len());
-    }
+    let c = if stride_first_seq.is_empty() {
+        let mut lo = *cur_c;
+        let mut step = 1usize;
+        let mut hi = (lo + step).min(clusters.len());
+        while hi < clusters.len() && clusters[hi].first_seq_id <= raw_seq_id {
+            lo = hi;
+            step <<= 1;
+            hi = (lo + step).min(clusters.len());
+        }
+        let rel = clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+        lo + rel
+    } else {
+        let next_stride_idx = (*cur_c / CLUSTER_STRIDE_STEP) + 1;
+        if next_stride_idx < stride_first_seq.len()
+            && stride_first_seq[next_stride_idx] <= raw_seq_id
+        {
+            let mut s_lo = next_stride_idx;
+            let mut s_step = 1usize;
+            let mut s_hi = (s_lo + s_step).min(stride_first_seq.len());
+            while s_hi < stride_first_seq.len() && stride_first_seq[s_hi] <= raw_seq_id {
+                s_lo = s_hi;
+                s_step <<= 1;
+                s_hi = (s_lo + s_step).min(stride_first_seq.len());
+            }
+            let s_rel = stride_first_seq[s_lo + 1..s_hi]
+                .partition_point(|&first_id| first_id <= raw_seq_id);
+            let target_stride = s_lo + s_rel;
+            let c_lo = target_stride * CLUSTER_STRIDE_STEP;
+            let c_hi = (c_lo + CLUSTER_STRIDE_STEP).min(clusters.len());
+            let rel = clusters[c_lo + 1..c_hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+            c_lo + rel
+        } else {
+            let mut lo = *cur_c;
+            let bound = (next_stride_idx * CLUSTER_STRIDE_STEP).min(clusters.len());
+            let mut step = 1usize;
+            let mut hi = (lo + step).min(bound);
+            while hi < bound && clusters[hi].first_seq_id <= raw_seq_id {
+                lo = hi;
+                step <<= 1;
+                hi = (lo + step).min(bound);
+            }
+            let rel = clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+            lo + rel
+        }
+    };
 
-    let rel = clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
-    let c = lo + rel;
     let meta = &clusters[c];
     let end = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
     if u64::from(raw_seq_id) < end {

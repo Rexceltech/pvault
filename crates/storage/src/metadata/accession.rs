@@ -792,13 +792,33 @@ impl crate::metadata::MetadataIndex {
                 }
                 map.into_iter().collect()
             } else {
-                let mut counts = vec![0u32; tax_dir_count];
-                self.accumulate_seq_tax_counts(members, &mut counts);
-                counts
-                    .into_iter()
-                    .enumerate()
-                    .filter(|&(_, cnt)| cnt > 0)
-                    .collect()
+                thread_local! {
+                    static TLS_TAX_ACCUM: std::cell::RefCell<(Vec<u32>, Vec<u32>)> =
+                        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                }
+                TLS_TAX_ACCUM.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let (counts, touched_ranks) = &mut *guard;
+                    if counts.len() < tax_dir_count {
+                        counts.resize(tax_dir_count, 0);
+                    }
+                    touched_ranks.clear();
+                    self.accumulate_seq_tax_counts(
+                        members,
+                        &mut counts[..tax_dir_count],
+                        touched_ranks,
+                    );
+                    let mut pairs = Vec::with_capacity(touched_ranks.len());
+                    for rank_u32 in touched_ranks.drain(..) {
+                        let rank_idx = rank_u32 as usize;
+                        let cnt = counts[rank_idx];
+                        counts[rank_idx] = 0;
+                        if cnt > 0 {
+                            pairs.push((rank_idx, cnt));
+                        }
+                    }
+                    pairs
+                })
             }
         } else {
             let mut acc = Vec::with_capacity(tax_dir_count);

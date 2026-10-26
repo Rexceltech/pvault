@@ -71,10 +71,13 @@ impl<S: VaultStorage> VaultService<S> {
                     .cloned()
                     .unwrap_or_else(|| self.full_universe_bitmap());
                 if matches!(biophysics_mode, BiophysicsEvalMode::CentroidFast)
-                    && matches!(polarity, PredicatePolarity::Positive)
                     && !pattern.strict_syncmer_anchors().is_empty()
                 {
-                    return Ok(self.reader().scan_centroids_prosite(pattern, Some(&base)));
+                    let hits = self.reader().scan_centroids_prosite(pattern, Some(&base));
+                    return Ok(match polarity {
+                        PredicatePolarity::Positive => hits,
+                        PredicatePolarity::Negated => base - hits,
+                    });
                 }
                 self.eval_fused_biophysics_and_motifs(
                     &base,

@@ -415,6 +415,11 @@ impl<S: VaultStorage> VaultService<S> {
         }))
     }
 
+    /// Pre-warms the [`P3dJoinIndex`] cache for this service if a `.p3d` structure vault is attached.
+    pub fn prewarm_p3d_join_index(&self) {
+        let _ = self.p3d_join_bitmaps();
+    }
+
     /// Fast boolean check testing whether `seq_id` has a `.p3d`-linked 3D conformation.
     /// Uses `O(1)` bitmap lookup when `p3d_join_cache` is already initialized, or `O(log N)` binary search otherwise.
     #[must_use]

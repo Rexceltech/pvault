@@ -12,13 +12,14 @@ pub mod types;
 
 pub use biophysics::{
     AaComposition, BiophysicsMetric, BiophysicsSummaryDto, KYTE_DOOLITTLE_HYDROPATHY,
+    LinearPiPredicate, inferred_len_bounds_for_mw,
 };
 
 pub use search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, DpPathStats, EValueThreshold,
-    KarlinAltschulStats, MotifSpan, MurphyGroup, PrefilterOutcome, PrefilterScore, PrositePattern,
-    QueryKmerScorer, SYNCMER_BYPASS_QUERY_LEN, ScoringMode, SyncmerBucketId,
-    align_query_to_centroid, align_query_to_centroid_with_options,
+    KarlinAltschulStats, MotifCompositionBounds, MotifSpan, MurphyGroup, PrefilterOutcome,
+    PrefilterScore, PrositePattern, QueryKmerScorer, SYNCMER_BYPASS_QUERY_LEN, ScoringMode,
+    SyncmerBucketId, align_query_to_centroid, align_query_to_centroid_with_options,
     align_query_to_centroid_with_threshold, compute_karlin_altschul_stats,
     compute_local_composition_bias, extract_open_syncmers_packed_5bit,
     extract_open_syncmers_residues, homolog_centroid_len_bounds,

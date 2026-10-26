@@ -473,6 +473,272 @@ impl AaComposition {
     }
 }
 
+/// Computes conservative sequence/centroid length bounds `(min_len, max_len)` implied by a
+/// molecular weight interval `[min_da, max_da]` in Daltons (`INV-OPT-DOMAIN-BOUNDS`).
+///
+/// Uses the exact extremum IUPAC residue masses ($m_{\text{Gly}} = 57.0519\text{ Da}$,
+/// $m_{\text{Trp}} = 186.2132\text{ Da}$) plus terminal water ($18.01524\text{ Da}$),
+/// scale-safe floating-point slack $\epsilon(W) = \max(0.5\text{ Da}, 10^{-4}\cdot |W|)$,
+/// and a $\pm 1$ residue integer rounding margin.
+///
+/// Returns `(min_len, max_len)` with `min_len > max_len` (e.g., `(1, 0)`) when the interval
+/// is provably unsatisfiable for any protein sequence in `0..=u16::MAX`.
+#[must_use]
+pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
+    const MIN_RES_MASS: f32 = 57.0519; // Glycine
+    const MAX_RES_MASS: f32 = 186.2132; // Tryptophan
+    if min_da.is_nan() || max_da.is_nan() || min_da > max_da {
+        return (1, 0);
+    }
+    let eps_max = (1e-4 * max_da.abs()).max(0.5);
+    if max_da + eps_max < 0.0 {
+        return (1, 0);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "raw_max is clamped to [0.0, f32::from(u16::MAX)] before converting to u16"
+    )]
+    let max_len = if !max_da.is_finite() || max_da >= f32::from(u16::MAX) * MAX_RES_MASS {
+        u16::MAX
+    } else if max_da + eps_max < TERMINAL_WATER_MASS_DA + MIN_RES_MASS {
+        0
+    } else {
+        let raw_max = ((max_da - TERMINAL_WATER_MASS_DA + eps_max) / MIN_RES_MASS).ceil() + 1.0;
+        if raw_max >= f32::from(u16::MAX) {
+            u16::MAX
+        } else {
+            raw_max.max(0.0) as u16
+        }
+    };
+
+    let eps_min = (1e-4 * min_da.abs()).max(0.5);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "raw_min is verified <= f32::from(u16::MAX) and clamped >= 1.0 before converting to u16"
+    )]
+    let min_len = if !min_da.is_finite() || min_da - eps_min <= 0.0 {
+        0
+    } else {
+        let net = (min_da - TERMINAL_WATER_MASS_DA - eps_min).max(0.0);
+        let raw_min = (net / MAX_RES_MASS).floor() - 1.0;
+        if raw_min > f32::from(u16::MAX) {
+            return (1, 0);
+        }
+        raw_min.max(1.0) as u16
+    };
+    (min_len, max_len)
+}
+
+/// Precomputed Henderson-Hasselbalch cut-point evaluator at a fixed `pH = 14 * k / 4096`.
+///
+/// Evaluates `comp.net_charge_at_ph(ph) > 0.0` in $O(1)$ without transcendental `powf` calls:
+/// uses a fast 7-term FMA linear form when `|q_approx| > 1e-4`, and falls back to the exact
+/// precomputed IEEE-754 division expression when `|q_approx| <= 1e-4` for 100% bit-exact boundary parity.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PiCutPoint {
+    w_term: f32,
+    w_k: f32,
+    w_r: f32,
+    w_h: f32,
+    w_d: f32,
+    w_e: f32,
+    w_c: f32,
+    w_y: f32,
+    p_n_term: f32,
+    q_c_term: f32,
+    d_k: f32,
+    d_r: f32,
+    d_h: f32,
+    d_d: f32,
+    d_e: f32,
+    d_c: f32,
+    d_y: f32,
+}
+
+impl PiCutPoint {
+    #[must_use]
+    pub fn at_ph(ph: f32) -> Self {
+        let p_n_term = 1.0 / (1.0 + 10.0_f32.powf(ph - PKA_N_TERM));
+        let q_c_term = 1.0 / (1.0 + 10.0_f32.powf(PKA_C_TERM - ph));
+        let d_k = 1.0 + 10.0_f32.powf(ph - PKA_LYS);
+        let d_r = 1.0 + 10.0_f32.powf(ph - PKA_ARG);
+        let d_h = 1.0 + 10.0_f32.powf(ph - PKA_HIS);
+        let d_d = 1.0 + 10.0_f32.powf(PKA_ASP - ph);
+        let d_e = 1.0 + 10.0_f32.powf(PKA_GLU - ph);
+        let d_c = 1.0 + 10.0_f32.powf(PKA_CYS - ph);
+        let d_y = 1.0 + 10.0_f32.powf(PKA_TYR - ph);
+        Self {
+            w_term: p_n_term - q_c_term,
+            w_k: 1.0 / d_k,
+            w_r: 1.0 / d_r,
+            w_h: 1.0 / d_h,
+            w_d: -1.0 / d_d,
+            w_e: -1.0 / d_e,
+            w_c: -1.0 / d_c,
+            w_y: -1.0 / d_y,
+            p_n_term,
+            q_c_term,
+            d_k,
+            d_r,
+            d_h,
+            d_d,
+            d_e,
+            d_c,
+            d_y,
+        }
+    }
+
+    /// Returns `true` iff `comp.net_charge_at_ph(ph) > 0.0` (assuming `comp.total_len() > 0`).
+    #[inline]
+    #[must_use]
+    pub fn is_net_charge_positive(&self, comp: &AaComposition) -> bool {
+        let n_k = f32::from(comp.counts[Residue::K.as_usize()]);
+        let n_r = f32::from(comp.counts[Residue::R.as_usize()]);
+        let n_h = f32::from(comp.counts[Residue::H.as_usize()]);
+        let n_d = f32::from(comp.counts[Residue::D.as_usize()]);
+        let n_e = f32::from(comp.counts[Residue::E.as_usize()]);
+        let n_c = f32::from(comp.counts[Residue::C.as_usize()]);
+        let n_y = f32::from(comp.counts[Residue::Y.as_usize()]);
+
+        let q_approx = self.w_term
+            + n_k * self.w_k
+            + n_r * self.w_r
+            + n_h * self.w_h
+            + n_d * self.w_d
+            + n_e * self.w_e
+            + n_c * self.w_c
+            + n_y * self.w_y;
+        if q_approx > 1e-4 {
+            return true;
+        }
+        if q_approx < -1e-4 {
+            return false;
+        }
+        let pos = self.p_n_term + n_k / self.d_k + n_r / self.d_r + n_h / self.d_h;
+        let neg = self.q_c_term + n_d / self.d_d + n_e / self.d_e + n_c / self.d_c + n_y / self.d_y;
+        (pos - neg) > 0.0
+    }
+}
+
+/// Contiguous interval `[k_min, k_max]` of 12-step bisection bins on $[0.0, 14.0]$.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct PiBinInterval {
+    /// Present when `k_min > 0`: requires `net_charge_at_ph(c_{k_min}) > 0.0`.
+    lower_cut: Option<PiCutPoint>,
+    /// Present when `k_max < 4095`: requires `!(net_charge_at_ph(c_{k_max + 1}) > 0.0)`.
+    upper_cut: Option<PiCutPoint>,
+}
+
+impl PiBinInterval {
+    #[inline]
+    fn matches_non_empty(&self, comp: &AaComposition) -> bool {
+        if let Some(ref lo) = self.lower_cut
+            && !lo.is_net_charge_positive(comp)
+        {
+            return false;
+        }
+        if let Some(ref hi) = self.upper_cut
+            && hi.is_net_charge_positive(comp)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Zero-`powf` evaluator for any predicate over `AaComposition::isoelectric_point()` (`INV-PI-MONOTONIC-EQUIVALENCE`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearPiPredicate {
+    matches_empty_seq: bool,
+    intervals: Vec<PiBinInterval>,
+    all_non_empty_match: bool,
+}
+
+impl LinearPiPredicate {
+    /// Compiles any boolean predicate `pred(pi)` over the 4,096 discrete 12-step bisection midpoints
+    /// `m_k = 14 * (2k + 1) / 8192` (`k in 0..4096`) into a [`LinearPiPredicate`].
+    #[must_use]
+    pub fn from_predicate<F>(mut pred: F) -> Self
+    where
+        F: FnMut(f32) -> bool,
+    {
+        const NUM_BINS: u16 = 4096;
+        let matches_empty_seq = pred(7.0);
+        let mut intervals = Vec::new();
+        let mut cur_start: Option<u16> = None;
+
+        for k in 0..NUM_BINS {
+            let mid_ph = (14.0 * f32::from(2 * k + 1)) / 8192.0;
+            if pred(mid_ph) {
+                if cur_start.is_none() {
+                    cur_start = Some(k);
+                }
+            } else if let Some(k_min) = cur_start.take() {
+                let k_max = k - 1;
+                intervals.push(Self::build_interval(k_min, k_max));
+            }
+        }
+        let mut all_non_empty_match = false;
+        if let Some(k_min) = cur_start {
+            let k_max = NUM_BINS - 1;
+            if k_min == 0 {
+                all_non_empty_match = true;
+            }
+            intervals.push(Self::build_interval(k_min, k_max));
+        }
+
+        Self {
+            matches_empty_seq,
+            intervals,
+            all_non_empty_match,
+        }
+    }
+
+    fn build_interval(k_min: u16, k_max: u16) -> PiBinInterval {
+        let lower_cut = (k_min > 0).then(|| {
+            let cut_ph = (14.0 * f32::from(k_min)) / 4096.0;
+            PiCutPoint::at_ph(cut_ph)
+        });
+        let upper_cut = (k_max < 4095).then(|| {
+            let cut_ph = (14.0 * f32::from(k_max + 1)) / 4096.0;
+            PiCutPoint::at_ph(cut_ph)
+        });
+        PiBinInterval {
+            lower_cut,
+            upper_cut,
+        }
+    }
+
+    /// Returns `true` if no sequence (empty or non-empty) can ever satisfy this `pI` predicate.
+    #[inline]
+    #[must_use]
+    pub fn is_always_false(&self) -> bool {
+        !self.matches_empty_seq && self.intervals.is_empty()
+    }
+
+    /// Returns `true` if every sequence (empty and non-empty) satisfies this `pI` predicate.
+    #[inline]
+    #[must_use]
+    pub const fn is_always_true(&self) -> bool {
+        self.matches_empty_seq && self.all_non_empty_match
+    }
+
+    /// Evaluates the compiled `pI` predicate on `comp` with zero `powf` calls (`100%` bit-exact with `pred(comp.isoelectric_point())`).
+    #[inline]
+    #[must_use]
+    pub fn matches(&self, comp: &AaComposition) -> bool {
+        if comp.total_len() == 0 {
+            return self.matches_empty_seq;
+        }
+        if self.all_non_empty_match {
+            return true;
+        }
+        self.intervals.iter().any(|iv| iv.matches_non_empty(comp))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +783,80 @@ mod tests {
         let packed = crate::packed::pack_residues_5bit(&parse_seq("ACDEFGHIKLMNPQRSTVWY"));
         let from_packed = AaComposition::from_packed_5bit(&packed, 20).expect("valid packed");
         assert_eq!(from_packed, pep);
+    }
+
+    #[test]
+    fn test_inferred_len_bounds_for_mw() {
+        let (min_l, max_l) = inferred_len_bounds_for_mw(10_000.0, 20_000.0);
+        // 10 kDa / 186.21 Da ~ 53.6 -> min_l <= 53
+        // 20 kDa / 57.05 Da ~ 350.2 -> max_l >= 351
+        assert!((50..=54).contains(&min_l), "min_l = {min_l}");
+        assert!((350..=355).contains(&max_l), "max_l = {max_l}");
+
+        // Pure Glycine chain of length 100 and pure Tryptophan chain of length 100
+        let gly_100 = AaComposition::from_residues(&parse_seq(&"G".repeat(100)));
+        let trp_100 = AaComposition::from_residues(&parse_seq(&"W".repeat(100)));
+        let mw_gly = gly_100.molecular_weight_da();
+        let mw_trp = trp_100.molecular_weight_da();
+        let (g_min, g_max) = inferred_len_bounds_for_mw(mw_gly, mw_gly);
+        assert!(
+            g_min <= 100 && 100 <= g_max,
+            "gly bounds: ({g_min}, {g_max})"
+        );
+        let (w_min, w_max) = inferred_len_bounds_for_mw(mw_trp, mw_trp);
+        assert!(
+            w_min <= 100 && 100 <= w_max,
+            "trp bounds: ({w_min}, {w_max})"
+        );
+
+        // Impossible negative or inverted bounds
+        let (bad_lo, bad_hi) = inferred_len_bounds_for_mw(30_000.0, 10_000.0);
+        assert!(bad_lo > bad_hi);
+    }
+
+    #[test]
+    fn test_linear_pi_predicate_bit_exact_equivalence() {
+        let sample_seqs = [
+            "",
+            "KKKKKKKKKK",
+            "DDDDDDDDDD",
+            "ACDEFGHIKLMNPQRSTVWY",
+            "MKTIIALSYIFCLVFADYKDDDDK",
+            "CCCCCCCCCC",
+            "HHHHHH",
+            "RRRRRDDDDD",
+            "EEEEEKKKKK",
+            "YYYYYCCCCC",
+            "AGVLI", // no ionizable side chains (only N-term and C-term)
+        ];
+        let comps: Vec<AaComposition> = sample_seqs
+            .iter()
+            .map(|s| AaComposition::from_residues(&parse_seq(s)))
+            .collect();
+
+        let predicates: Vec<Box<dyn Fn(f32) -> bool>> = vec![
+            Box::new(|pi| (5.5..=8.5).contains(&pi)),
+            Box::new(|pi| !(5.5..=8.5).contains(&pi)),
+            Box::new(|pi| pi >= 6.0 - 1e-5),
+            Box::new(|pi| pi <= 7.4 + 1e-5),
+            Box::new(|pi| (pi - 5.998_779_3).abs() <= 1e-4),
+            Box::new(|pi| (pi - 5.998_779_3).abs() > 1e-4),
+            Box::new(|pi| pi > 15.0),
+            Box::new(|pi| (0.0..=14.0).contains(&pi)),
+        ];
+
+        for pred in &predicates {
+            let lin = LinearPiPredicate::from_predicate(pred);
+            for comp in &comps {
+                let exact = pred(comp.isoelectric_point());
+                let fast = lin.matches(comp);
+                assert_eq!(fast, exact, "mismatch on comp={comp:?}");
+            }
+        }
+
+        let impossible = LinearPiPredicate::from_predicate(|pi| pi > 15.0);
+        assert!(impossible.is_always_false());
+        let tautology = LinearPiPredicate::from_predicate(|pi| (0.0..=14.0).contains(&pi));
+        assert!(tautology.is_always_true());
     }
 }

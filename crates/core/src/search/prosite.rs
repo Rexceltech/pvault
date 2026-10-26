@@ -1,10 +1,75 @@
 //! Bit-Parallel PROSITE Motif Scanner (`pvault_core::search::prosite`).
 
+use crate::biophysics::AaComposition;
 use crate::packed::{unpack_3di_at, unpack_residue_at};
 use crate::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
 use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
 use crate::types::{CentroidPos, Residue, State3Di};
 use core::num::NonZeroU16;
+
+const LANE_LSB_5BIT: u64 = 0x0000_0008_4210_8421;
+const LANE_MSB_5BIT: u64 = 0x0000_0084_2108_4210;
+
+#[inline]
+const fn packed_8x_5bit_all_below_26(w: u64) -> bool {
+    ((w & (w << 1) & ((w << 2) | (w << 3))) & LANE_MSB_5BIT) == 0
+}
+
+#[inline]
+const fn packed_8x_5bit_has_lane_eq(w: u64, code: u8) -> bool {
+    let x = w ^ (code as u64).wrapping_mul(LANE_LSB_5BIT);
+    (x.wrapping_sub(LANE_LSB_5BIT) & !x & LANE_MSB_5BIT) != 0
+}
+
+/// Compile-time lower bounds on sequence length and canonical amino acid class counts implied by
+/// mandatory non-wildcard repetitions in a [`PrositePattern`] (`INV-OPT-DOMAIN-BOUNDS`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MotifCompositionBounds {
+    pub min_len: u16,
+    pub min_cys: u16,
+    pub min_his: u16,
+    pub min_pro: u16,
+    pub min_gly: u16,
+    pub min_trp_tyr: u16,
+    pub min_aromatic: u16,
+    pub min_acidic: u16,
+    pub min_basic: u16,
+}
+
+impl MotifCompositionBounds {
+    /// Returns `true` if `comp` satisfies all mandatory residue-count lower bounds of this motif.
+    #[inline]
+    #[must_use]
+    pub fn is_satisfied_by(&self, comp: &AaComposition) -> bool {
+        if comp.total_len() < u32::from(self.min_len) {
+            return false;
+        }
+        let counts = comp.canonical_counts();
+        if counts[Residue::C.as_usize()] < self.min_cys
+            || counts[Residue::H.as_usize()] < self.min_his
+            || counts[Residue::P.as_usize()] < self.min_pro
+            || counts[Residue::G.as_usize()] < self.min_gly
+        {
+            return false;
+        }
+        let trp_tyr = counts[Residue::W.as_usize()].saturating_add(counts[Residue::Y.as_usize()]);
+        if trp_tyr < self.min_trp_tyr {
+            return false;
+        }
+        let aromatic = trp_tyr.saturating_add(counts[Residue::F.as_usize()]);
+        if aromatic < self.min_aromatic {
+            return false;
+        }
+        let acidic = counts[Residue::D.as_usize()].saturating_add(counts[Residue::E.as_usize()]);
+        if acidic < self.min_acidic {
+            return false;
+        }
+        let basic = counts[Residue::K.as_usize()]
+            .saturating_add(counts[Residue::R.as_usize()])
+            .saturating_add(counts[Residue::H.as_usize()]);
+        basic >= self.min_basic
+    }
+}
 
 /// 1-based inclusive motif match coordinate span (`4 bytes`, `size_of::<Option<MotifSpan>>() == 4`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -24,12 +89,20 @@ pub struct PrositePattern {
     /// Bit `j` is `1` if after matching position `j`, the next state can also epsilon-advance
     /// across optional positions (for variable-length wildcards like `x(2,4)`).
     optional_pos_mask: u64,
+    /// Lowest bit of each contiguous `1`-run in `optional_pos_mask` (`opt & !(opt << 1)`),
+    /// ensuring at most one carry is injected per optional run during two's-complement carry propagation.
+    opt_entry_mask: u64,
     /// Minimum possible match length in residues (`1..=len`).
     min_len: usize,
     /// Pattern length in state bits (`1..=64`).
     len: usize,
     /// Match acceptance bitmask `1u64 << (len - 1)`.
     accept_bit: u64,
+    /// Present when position `0` of the pattern matches only a single fixed 5-bit code (`0..26`),
+    /// enabling SWAR 5-bit lane and byte-level anchor skipping while `state == !0u64`.
+    first_fixed_code: Option<u8>,
+    /// Mandatory length and canonical residue class count lower bounds implied by this pattern.
+    composition_bounds: MotifCompositionBounds,
     /// Strictly context-free (`t = 2`) 7-mer Open Syncmer buckets extracted from contiguous
     /// fixed literal sub-blocks of length `>= 7`.
     strict_syncmer_anchors: Vec<SyncmerBucketId>,
@@ -43,6 +116,8 @@ impl PrositePattern {
         let mut optional_pos_mask = 0u64;
         let mut pos = 0usize;
         let mut min_len = 0usize;
+        let mut first_fixed_code: Option<u8> = None;
+        let mut composition_bounds = MotifCompositionBounds::default();
         let mut cur_literal_run: Vec<Residue> = Vec::new();
         let mut strict_syncmer_anchors: Vec<SyncmerBucketId> = Vec::new();
         let mut run_syncmers: Vec<SyncmerBucketId> = Vec::new();
@@ -79,6 +154,14 @@ impl PrositePattern {
                     }
                 }
             }
+
+            if pos == 0
+                && allowed_count == 1
+                && let Some(fixed_r) = single_res
+            {
+                first_fixed_code = Some(fixed_r.as_u8());
+            }
+            accumulate_token_composition_bounds(&mut composition_bounds, &allowed, min_rep);
 
             if allowed_count == 1
                 && min_rep == max_rep
@@ -118,13 +201,18 @@ impl PrositePattern {
         if pos == 0 {
             anyhow::bail!("PROSITE pattern compiled to 0 positions");
         }
+        let eff_min_len = min_len.max(1);
+        composition_bounds.min_len = u16::try_from(eff_min_len).unwrap_or(u16::MAX);
 
         Ok(Self {
             char_masks,
             optional_pos_mask,
-            min_len: min_len.max(1),
+            opt_entry_mask: optional_pos_mask & !(optional_pos_mask << 1),
+            min_len: eff_min_len,
             len: pos,
             accept_bit: 1u64 << (pos - 1),
+            first_fixed_code,
+            composition_bounds,
             strict_syncmer_anchors,
         })
     }
@@ -137,6 +225,7 @@ impl PrositePattern {
         let mut optional_pos_mask = 0u64;
         let mut pos = 0usize;
         let mut min_len = 0usize;
+        let mut first_fixed_code: Option<u8> = None;
 
         let trimmed = pattern.trim().trim_matches('-');
         if trimmed.is_empty() {
@@ -158,6 +247,25 @@ impl PrositePattern {
             }
 
             let allowed = parse_3di_class(base)?;
+            if pos == 0 {
+                let mut single_code: Option<u8> = None;
+                let mut count = 0usize;
+                for (st_idx, &is_ok) in allowed.iter().enumerate() {
+                    if is_ok {
+                        count += 1;
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "st_idx is in 0..State3Di::COUNT (20), which fits in u8"
+                        )]
+                        {
+                            single_code = Some(st_idx as u8);
+                        }
+                    }
+                }
+                if count == 1 {
+                    first_fixed_code = single_code;
+                }
+            }
             for r in 0..max_rep {
                 let bit = 1u64 << (pos + r);
                 for (st_idx, &is_ok) in allowed.iter().enumerate() {
@@ -176,13 +284,20 @@ impl PrositePattern {
         if pos == 0 {
             anyhow::bail!("3Di motif pattern compiled to 0 positions");
         }
+        let eff_min_len = min_len.max(1);
 
         Ok(Self {
             char_masks,
             optional_pos_mask,
-            min_len: min_len.max(1),
+            opt_entry_mask: optional_pos_mask & !(optional_pos_mask << 1),
+            min_len: eff_min_len,
             len: pos,
             accept_bit: 1u64 << (pos - 1),
+            first_fixed_code,
+            composition_bounds: MotifCompositionBounds {
+                min_len: u16::try_from(eff_min_len).unwrap_or(u16::MAX),
+                ..MotifCompositionBounds::default()
+            },
             strict_syncmer_anchors: Vec::new(),
         })
     }
@@ -205,6 +320,13 @@ impl PrositePattern {
         self.len == 0
     }
 
+    /// Returns the compile-time [`MotifCompositionBounds`] for this pattern.
+    #[inline]
+    #[must_use]
+    pub const fn composition_bounds(&self) -> &MotifCompositionBounds {
+        &self.composition_bounds
+    }
+
     /// Returns the sorted, deduplicated strictly context-free (`t = 2`) Open Syncmer buckets
     /// extracted from fixed literal runs of length `>= 7` in this pattern.
     #[inline]
@@ -223,10 +345,9 @@ impl PrositePattern {
         state = shifted | self.char_masks[res.as_usize()];
         let opt = self.optional_pos_mask;
         if opt != 0 {
-            let can_skip = ((!state) << 1) & opt;
+            let newly_entered = ((!state) << 1) & self.opt_entry_mask;
+            let can_skip = (opt.wrapping_add(newly_entered) ^ opt) & opt;
             state &= !can_skip;
-            let can_skip2 = ((!state) << 1) & opt;
-            state &= !can_skip2;
         }
         state
     }
@@ -241,10 +362,9 @@ impl PrositePattern {
         state = (state << 1) | self.char_masks[st.as_usize()];
         let opt = self.optional_pos_mask;
         if opt != 0 {
-            let can_skip = ((!state) << 1) & opt;
+            let newly_entered = ((!state) << 1) & self.opt_entry_mask;
+            let can_skip = (opt.wrapping_add(newly_entered) ^ opt) & opt;
             state &= !can_skip;
-            let can_skip2 = ((!state) << 1) & opt;
-            state &= !can_skip2;
         }
         state
     }
@@ -254,12 +374,37 @@ impl PrositePattern {
     #[inline]
     #[must_use]
     pub fn find_first(&self, seq: &[Residue]) -> Option<usize> {
+        if seq.len() < self.min_len {
+            return None;
+        }
         let mut state = !0u64;
-        for (i, &res) in seq.iter().enumerate() {
-            state = self.step_state(state, res);
+        let mut i = 0usize;
+        if let Some(first_code) = self.first_fixed_code {
+            while i < seq.len() {
+                if state == !0u64 {
+                    if i + self.min_len > seq.len() {
+                        return None;
+                    }
+                    let rel = seq[i..].iter().position(|r| r.as_u8() == first_code)?;
+                    i += rel;
+                    if i + self.min_len > seq.len() {
+                        return None;
+                    }
+                }
+                state = self.step_state(state, seq[i]);
+                if (state & self.accept_bit) == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            return None;
+        }
+        while i < seq.len() {
+            state = self.step_state(state, seq[i]);
             if (state & self.accept_bit) == 0 {
                 return Some(i);
             }
+            i += 1;
         }
         None
     }
@@ -333,6 +478,15 @@ impl PrositePattern {
             while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
                 let b = &packed[byte_idx..byte_idx + 5];
                 let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if state == !0u64
+                    && let Some(first_code) = self.first_fixed_code
+                    && packed_8x_5bit_all_below_26(w)
+                    && !packed_8x_5bit_has_lane_eq(w, first_code)
+                {
+                    idx += 8;
+                    byte_idx += 5;
+                    continue;
+                }
                 if let Some(block) = decode_8_residues_swar(w) {
                     let mut hit_acc = !0u64;
                     for res in block {
@@ -367,6 +521,15 @@ impl PrositePattern {
             while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
                 let b = &packed[byte_idx..byte_idx + 5];
                 let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if state == !0u64
+                    && let Some(first_code) = self.first_fixed_code
+                    && packed_8x_5bit_all_below_26(w)
+                    && !packed_8x_5bit_has_lane_eq(w, first_code)
+                {
+                    idx += 8;
+                    byte_idx += 5;
+                    continue;
+                }
                 if let Some(block) = decode_8_residues_swar(w) {
                     let mut hit_acc = !0u64;
                     for res in block {
@@ -499,6 +662,87 @@ impl PrositePattern {
             }
         }
         false
+    }
+}
+
+fn accumulate_token_composition_bounds(
+    bounds: &mut MotifCompositionBounds,
+    allowed: &[bool; Residue::COUNT],
+    min_rep: usize,
+) {
+    let rep = u16::try_from(min_rep).unwrap_or(u16::MAX);
+    let mut any_allowed = false;
+    let mut only_cys = true;
+    let mut only_his = true;
+    let mut only_pro = true;
+    let mut only_gly = true;
+    let mut only_trp_tyr = true;
+    let mut only_aromatic = true;
+    let mut only_acidic = true;
+    let mut only_basic = true;
+
+    for (idx, &ok) in allowed.iter().enumerate() {
+        if !ok {
+            continue;
+        }
+        any_allowed = true;
+        if idx != Residue::C.as_usize() {
+            only_cys = false;
+        }
+        if idx != Residue::H.as_usize() {
+            only_his = false;
+        }
+        if idx != Residue::P.as_usize() {
+            only_pro = false;
+        }
+        if idx != Residue::G.as_usize() {
+            only_gly = false;
+        }
+        if idx != Residue::W.as_usize() && idx != Residue::Y.as_usize() {
+            only_trp_tyr = false;
+        }
+        if idx != Residue::F.as_usize()
+            && idx != Residue::W.as_usize()
+            && idx != Residue::Y.as_usize()
+        {
+            only_aromatic = false;
+        }
+        if idx != Residue::D.as_usize() && idx != Residue::E.as_usize() {
+            only_acidic = false;
+        }
+        if idx != Residue::K.as_usize()
+            && idx != Residue::R.as_usize()
+            && idx != Residue::H.as_usize()
+        {
+            only_basic = false;
+        }
+    }
+    if !any_allowed {
+        return;
+    }
+    if only_cys {
+        bounds.min_cys = bounds.min_cys.saturating_add(rep);
+    }
+    if only_his {
+        bounds.min_his = bounds.min_his.saturating_add(rep);
+    }
+    if only_pro {
+        bounds.min_pro = bounds.min_pro.saturating_add(rep);
+    }
+    if only_gly {
+        bounds.min_gly = bounds.min_gly.saturating_add(rep);
+    }
+    if only_trp_tyr {
+        bounds.min_trp_tyr = bounds.min_trp_tyr.saturating_add(rep);
+    }
+    if only_aromatic {
+        bounds.min_aromatic = bounds.min_aromatic.saturating_add(rep);
+    }
+    if only_acidic {
+        bounds.min_acidic = bounds.min_acidic.saturating_add(rep);
+    }
+    if only_basic {
+        bounds.min_basic = bounds.min_basic.saturating_add(rep);
     }
 }
 
@@ -661,6 +905,56 @@ mod tests {
                 PrositePattern::compile_3di(invalid).is_err(),
                 "expected '{invalid}' to be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn test_wide_variable_gap_carry_propagation_and_swar_anchor_skip() {
+        use crate::packed::pack_residues_5bit;
+
+        // Wide gap x(2,6) requires skipping up to 4 optional slots in a single step (`opt_entry_mask` carry propagation)
+        let pat = PrositePattern::compile("C-x(2,6)-H-x(3,5)-C").expect("valid pattern");
+        let bounds = pat.composition_bounds();
+        assert_eq!(bounds.min_len, 8);
+        assert_eq!(bounds.min_cys, 2);
+        assert_eq!(bounds.min_his, 1);
+
+        // Test all valid gap combinations (gap1 in 2..=6, gap2 in 3..=5) with a 24-residue A prefix
+        // so the 8-residue SWAR anchor-skip fast path is exercised before the first 'C'.
+        for gap1 in 0..=8 {
+            for gap2 in 0..=7 {
+                let mut seq_str = String::from("AAAAAAAAAAAAAAAAAAAAAAAA");
+                seq_str.push('C');
+                for _ in 0..gap1 {
+                    seq_str.push('A');
+                }
+                seq_str.push('H');
+                for _ in 0..gap2 {
+                    seq_str.push('A');
+                }
+                seq_str.push('C');
+                seq_str.push_str("AAAAAAAAAA");
+
+                let residues: Vec<Residue> =
+                    seq_str.bytes().filter_map(Residue::from_ascii).collect();
+                let packed = pack_residues_5bit(&residues);
+                let expected = (2..=6).contains(&gap1) && (3..=5).contains(&gap2);
+                assert_eq!(
+                    pat.is_match(&residues),
+                    expected,
+                    "is_match failed for gap1={gap1}, gap2={gap2}"
+                );
+                assert_eq!(
+                    pat.is_match_packed(&packed, u16::try_from(residues.len()).unwrap()),
+                    expected,
+                    "is_match_packed failed for gap1={gap1}, gap2={gap2}"
+                );
+                assert_eq!(
+                    pat.find_first(&residues).is_some(),
+                    expected,
+                    "find_first failed for gap1={gap1}, gap2={gap2}"
+                );
+            }
         }
     }
 }

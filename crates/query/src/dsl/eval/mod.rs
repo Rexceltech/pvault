@@ -21,6 +21,7 @@ use roaring::RoaringBitmap;
 use super::ast::{
     BiophysicsEvalMode, FieldPredicate, FilterExpr, FilterPageRequest, FilteredSeqRecordDto,
 };
+use super::optimizer::optimize_filter_expr;
 use crate::backend::VaultStorage;
 use crate::reader::CentroidProfile;
 use crate::service::{MetadataFilterReport, MetadataFilterSummaryDto, TaxonCountDto, VaultService};
@@ -32,7 +33,7 @@ impl FilterExpr {
     #[must_use]
     pub fn has_vault_local_ordinals(&self) -> bool {
         match self {
-            Self::All => false,
+            Self::All | Self::Empty => false,
             Self::Handle(_) | Self::Bitmap(_) => true,
             Self::Pred(p) => matches!(
                 p,
@@ -64,10 +65,14 @@ impl<S: VaultStorage> VaultService<S> {
         expr: &FilterExpr,
         biophysics_mode: BiophysicsEvalMode,
     ) -> anyhow::Result<RoaringBitmap> {
-        self.eval_expr_with_candidates(expr, None, biophysics_mode)
+        let plan = optimize_filter_expr(expr, biophysics_mode);
+        if plan.short_circuited_empty {
+            return Ok(RoaringBitmap::new());
+        }
+        self.eval_expr_with_candidates(&plan.expr, None, biophysics_mode)
     }
 
-    pub(super) fn eval_expr_with_candidates(
+    pub(crate) fn eval_expr_with_candidates(
         &self,
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
@@ -84,6 +89,7 @@ impl<S: VaultStorage> VaultService<S> {
             FilterExpr::All => Ok(candidates
                 .cloned()
                 .unwrap_or_else(|| self.full_universe_bitmap())),
+            FilterExpr::Empty => Ok(RoaringBitmap::new()),
             FilterExpr::Handle(h) => anyhow::bail!(
                 "Unresolved MCP handle '@{h}': handle references require a stateful MCP session"
             ),
@@ -129,11 +135,41 @@ impl<S: VaultStorage> VaultService<S> {
             }
             FilterExpr::And(children) => self.eval_fused_and(children, candidates, biophysics_mode),
             FilterExpr::Or(children) => {
+                if children.is_empty() {
+                    return Ok(RoaringBitmap::new());
+                }
+                if children.len() == 1 {
+                    return self.eval_expr_with_candidates(
+                        &children[0],
+                        candidates,
+                        biophysics_mode,
+                    );
+                }
+                let mut sorted: Vec<&FilterExpr> = children.iter().collect();
+                sorted.sort_by_key(|c| c.max_cost_tier());
                 let mut union_bm = RoaringBitmap::new();
-                for child in children {
+                let mut remaining: Option<RoaringBitmap> = None;
+
+                for (idx, child) in sorted.iter().enumerate() {
+                    let branch_cands = remaining.as_ref().or(candidates);
+                    if branch_cands.is_some_and(RoaringBitmap::is_empty) {
+                        break;
+                    }
                     let branch =
-                        self.eval_expr_with_candidates(child, candidates, biophysics_mode)?;
-                    union_bm |= branch;
+                        self.eval_expr_with_candidates(child, branch_cands, biophysics_mode)?;
+                    if !branch.is_empty() {
+                        union_bm |= &branch;
+                        if idx + 1 < sorted.len() {
+                            if let Some(rem) = &mut remaining {
+                                *rem -= &branch;
+                            } else {
+                                let base = candidates
+                                    .cloned()
+                                    .unwrap_or_else(|| self.full_universe_bitmap());
+                                remaining = Some(base - &union_bm);
+                            }
+                        }
+                    }
                 }
                 Self::clamp_bitmap_to_vault(&mut union_bm, num_seqs);
                 Ok(union_bm)

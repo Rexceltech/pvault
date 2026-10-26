@@ -97,8 +97,9 @@ impl HotDirFootprint {
     }
 }
 
-/// Partition of `.p3d` predicates into hot-mmap predicates (`ChainDir` / `ConformationDir`)
-/// and cold/arena per-chain predicates (`Structure3diMotif`, `HelixPct`, `SheetPct`, `CoilPct`, `HingeResidues`, `HingeRmsd`).
+/// Partition of `.p3d` predicates into hot-mmap predicates (`ChainDir` / `ConformationDir`, plus
+/// Priority-0 `conf_count < 2` checks for `HingeResidues` / `HingeRmsd`) and cold/arena per-chain
+/// predicates (`Structure3diMotif`, `HelixPct`, `SheetPct`, `CoilPct`, `HingeResidues`, `HingeRmsd`).
 struct P3dPredicateSplit<'a> {
     all_preds: &'a [&'a FieldPredicate],
     hot_preds: Vec<&'a FieldPredicate>,
@@ -158,14 +159,14 @@ impl<'a> P3dPredicateSplit<'a> {
     /// Algorithmic cache-line cost comparison deciding whether a linear sequential pre-evaluation pass
     /// over `0..num_chains` (`C_linear`) beats on-demand galloping + random chain probes (`C_ondemand`).
     #[inline]
-    fn should_pre_evaluate_hot_bitset(
+    fn should_pre_evaluate_bitset(
         &self,
         num_chains: u64,
         join_idx: &crate::service::P3dJoinIndex,
         scope: &P3dCandidateScope<'_>,
     ) -> bool {
         const RANDOM_VS_SEQ_WEIGHT: u64 = 8;
-        if self.hot_preds.is_empty() || num_chains == 0 {
+        if self.all_preds.is_empty() || num_chains == 0 {
             return false;
         }
         let k = scope.candidate_count(join_idx);
@@ -188,66 +189,103 @@ impl<'a> P3dPredicateSplit<'a> {
         c_ondemand >= c_linear
     }
 
+    /// Evaluates a single `P3dChainId` against all `hot_preds` (plus Priority-0 `conf_count < 2`
+    /// short-circuits for `HingeResidues` / `HingeRmsd`) and `cold_ss_preds` using a 24-byte stack-local
+    /// [`ChainEvalCache`].
+    #[inline]
+    fn matches_single_chain(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        cid: P3dChainId,
+    ) -> bool {
+        let Some(chain) = p3d.index_view().chain_entry(cid) else {
+            return false;
+        };
+        let mut cache = ChainEvalCache::default();
+        if !self
+            .hot_preds
+            .iter()
+            .all(|pred| matches_p3d_chain_predicate_with_entry(p3d, cid, chain, pred, &mut cache))
+        {
+            return false;
+        }
+        if !self.cold_ss_preds.is_empty() {
+            // Priority-0 short-circuit: before decompressing 3Di or secondary structure frames,
+            // check if any hinge predicate can be decided immediately when `chain.conf_count < 2`.
+            if chain.conf_count < 2 {
+                for &pred in &self.cold_ss_preds {
+                    if let FieldPredicate::Structure3d {
+                        metric: Structure3dMetric::HingeResidues | Structure3dMetric::HingeRmsd,
+                        pred: np,
+                    } = pred
+                        && !np.matches_f32(0.0)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if !self.cold_ss_preds.iter().all(|pred| {
+                matches_p3d_chain_predicate_with_entry(p3d, cid, chain, pred, &mut cache)
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Evaluates `matched_chains` for a single sequence while preserving exact `INV-FUSION-SEMANTIC-EQUIVALENCE`
-    /// ($\forall p \in \text{p3d\_preds}, \exists \text{cid} \in \text{matched\_chains}: p(\text{cid})$).
+    /// ($\forall p \in \text{p3d\_preds}, \exists \text{cid} \in \text{matched\_chains}: p(\text{cid})$)
+    /// with zero per-chain heap allocations (`0 B` vs `13.2 MB`).
     #[inline]
     fn matches_chain_run(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
         matched_chains: &[(u32, P3dChainId)],
-        hot_bitset: Option<&ChainPassBitset>,
-        ss_cache: &mut ChainColdSsCache,
+        bitset: Option<&ChainPassBitset>,
     ) -> bool {
-        if let Some(bitset) = hot_bitset {
-            let any_single_chain_matches_all = matched_chains.iter().any(|&(_, cid)| {
-                bitset.test(cid)
-                    && self.cold_ss_preds.iter().all(|pred| {
-                        matches_p3d_chain_predicate(p3d, cid, pred, ss_cache.slot_mut(cid))
-                    })
-            });
-            if any_single_chain_matches_all {
+        if let Some(bs) = bitset {
+            if matched_chains.iter().any(|&(_, cid)| bs.test(cid)) {
                 return true;
             }
             if matched_chains.len() <= 1 || self.all_preds.len() <= 1 {
                 return false;
             }
         } else if matched_chains.len() == 1 {
-            let cid = matched_chains[0].1;
-            return self.hot_preds.iter().all(|pred| {
-                matches_p3d_chain_predicate(p3d, cid, pred, &mut ChainEvalCache::default())
-            }) && self
-                .cold_ss_preds
-                .iter()
-                .all(|pred| matches_p3d_chain_predicate(p3d, cid, pred, ss_cache.slot_mut(cid)));
+            return self.matches_single_chain(p3d, matched_chains[0].1);
+        } else if matched_chains
+            .iter()
+            .any(|&(_, cid)| self.matches_single_chain(p3d, cid))
+        {
+            return true;
+        } else if self.all_preds.len() <= 1 {
+            return false;
         }
 
-        self.hot_preds.iter().all(|pred| {
+        // Multi-chain existential fallback: no single chain satisfied all predicates simultaneously,
+        // so check whether for every predicate `p` there exists at least one chain in `matched_chains` satisfying `p`.
+        self.all_preds.iter().all(|pred| {
             matched_chains.iter().any(|&(_, cid)| {
-                matches_p3d_chain_predicate(p3d, cid, pred, &mut ChainEvalCache::default())
-            })
-        }) && self.cold_ss_preds.iter().all(|pred| {
-            matched_chains.iter().any(|&(_, cid)| {
-                matches_p3d_chain_predicate(p3d, cid, pred, ss_cache.slot_mut(cid))
+                let mut cache = ChainEvalCache::default();
+                matches_p3d_chain_predicate(p3d, cid, pred, &mut cache)
             })
         })
     }
 }
 
 /// L1/L2-resident dense bitset (`68.8 KiB` for `550,122` chains) recording which `P3dChainId`s
-/// satisfy all hot-index `.p3d` predicates (`StructureSource`, `Conformations`, `Resolution`, `Plddt`).
+/// satisfy all `.p3d` predicates (`hot_preds` + `cold_ss_preds`) simultaneously (`INV-OPT-P3D-BITSET-UNIFIED`).
 struct ChainPassBitset {
     words: Vec<u64>,
 }
 
 impl ChainPassBitset {
-    fn from_hot_predicates(
+    fn from_split(
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
-        hot_preds: &[&FieldPredicate],
+        split: &P3dPredicateSplit<'_>,
     ) -> Self {
         let p3d_view = p3d.index_view();
         let num_chains = usize::try_from(p3d_view.header().num_chains).unwrap_or(0);
         let mut words = vec![0u64; num_chains.div_ceil(64)];
-        let mut dummy_cache = ChainEvalCache::default();
 
         for raw_cid in 0..num_chains {
             let Ok(cid_u32) = u32::try_from(raw_cid) else {
@@ -256,10 +294,7 @@ impl ChainPassBitset {
             let Some(cid) = P3dChainId::new(cid_u32) else {
                 continue;
             };
-            if hot_preds
-                .iter()
-                .all(|pred| matches_p3d_chain_predicate(p3d, cid, pred, &mut dummy_cache))
-            {
+            if split.matches_single_chain(p3d, cid) {
                 words[raw_cid >> 6] |= 1u64 << (raw_cid & 63);
             }
         }
@@ -273,38 +308,6 @@ impl ChainPassBitset {
         self.words
             .get(idx >> 6)
             .is_some_and(|&w| ((w >> (idx & 63)) & 1) != 0)
-    }
-}
-
-/// Lazy per-chain cold metric memoizer (`0 B` when `cold_ss_preds` is empty).
-struct ChainColdSsCache {
-    entries: Vec<ChainEvalCache>,
-    fallback: ChainEvalCache,
-}
-
-impl ChainColdSsCache {
-    #[inline]
-    fn new(num_chains: u64, enabled: bool) -> Self {
-        let cap = usize::try_from(num_chains).unwrap_or(0);
-        Self {
-            entries: if enabled {
-                vec![ChainEvalCache::default(); cap]
-            } else {
-                Vec::new()
-            },
-            fallback: ChainEvalCache::default(),
-        }
-    }
-
-    #[inline]
-    fn slot_mut(&mut self, cid: P3dChainId) -> &mut ChainEvalCache {
-        let idx = cid.get() as usize;
-        if let Some(slot) = self.entries.get_mut(idx) {
-            slot
-        } else {
-            self.fallback = ChainEvalCache::default();
-            &mut self.fallback
-        }
     }
 }
 
@@ -400,21 +403,19 @@ impl<S: VaultStorage> VaultService<S> {
             return RoaringBitmap::new();
         }
         let split = P3dPredicateSplit::from_slice(p3d_preds);
-        let hot_bitset = split
-            .should_pre_evaluate_hot_bitset(num_chains, join_idx, &scope)
-            .then(|| ChainPassBitset::from_hot_predicates(p3d, &split.hot_preds));
-        let mut ss_cache = ChainColdSsCache::new(num_chains, !split.cold_ss_preds.is_empty());
+        let bitset = split
+            .should_pre_evaluate_bitset(num_chains, join_idx, &scope)
+            .then(|| ChainPassBitset::from_split(p3d, &split));
         let seq_to_chain = &join_idx.seq_to_chain;
 
         match scope {
             P3dCandidateScope::AllAccMatches => {
-                if let Some(bitset) = hot_bitset.as_ref()
-                    && split.cold_ss_preds.is_empty()
+                if let Some(bs) = bitset.as_ref()
                     && split.all_preds.len() == 1
                 {
                     let mut last_matched: Option<u32> = None;
                     let matched_iter = seq_to_chain.iter().filter_map(|&(raw_id, cid)| {
-                        if last_matched != Some(raw_id) && bitset.test(cid) {
+                        if last_matched != Some(raw_id) && bs.test(cid) {
                             last_matched = Some(raw_id);
                             Some(raw_id)
                         } else {
@@ -434,12 +435,7 @@ impl<S: VaultStorage> VaultService<S> {
                         cursor += 1;
                     }
                     let matched_chains = &seq_to_chain[start..cursor];
-                    if split.matches_chain_run(
-                        p3d,
-                        matched_chains,
-                        hot_bitset.as_ref(),
-                        &mut ss_cache,
-                    ) {
+                    if split.matches_chain_run(p3d, matched_chains, bitset.as_ref()) {
                         matched_ids.push(raw_id);
                     }
                 }
@@ -463,12 +459,7 @@ impl<S: VaultStorage> VaultService<S> {
                     }
                     let matched_chains = &seq_to_chain[start..cursor];
                     if !matched_chains.is_empty()
-                        && split.matches_chain_run(
-                            p3d,
-                            matched_chains,
-                            hot_bitset.as_ref(),
-                            &mut ss_cache,
-                        )
+                        && split.matches_chain_run(p3d, matched_chains, bitset.as_ref())
                     {
                         refined.insert(raw_id);
                     }
@@ -508,7 +499,6 @@ impl<S: VaultStorage> VaultService<S> {
         };
 
         let split = P3dPredicateSplit::from_slice(p3d_preds);
-        let mut ss_cache = ChainColdSsCache::new(num_chains, !split.cold_ss_preds.is_empty());
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::new();
         let mut refined = RoaringBitmap::new();
@@ -543,14 +533,19 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             let matched = if chain_ids.len() == 1 {
-                let cid = chain_ids[0];
-                p3d_preds
-                    .iter()
-                    .all(|pred| matches_p3d_chain_predicate(p3d, cid, pred, ss_cache.slot_mut(cid)))
+                split.matches_single_chain(p3d, chain_ids[0])
+            } else if chain_ids
+                .iter()
+                .any(|&cid| split.matches_single_chain(p3d, cid))
+            {
+                true
+            } else if p3d_preds.len() <= 1 {
+                false
             } else {
                 p3d_preds.iter().all(|pred| {
                     chain_ids.iter().any(|&cid| {
-                        matches_p3d_chain_predicate(p3d, cid, pred, ss_cache.slot_mut(cid))
+                        let mut cache = ChainEvalCache::default();
+                        matches_p3d_chain_predicate(p3d, cid, pred, &mut cache)
                     })
                 })
             };
@@ -584,10 +579,21 @@ fn matches_p3d_chain_predicate(
     pred: &FieldPredicate,
     cache: &mut ChainEvalCache,
 ) -> bool {
-    let p3d_view = p3d.index_view();
-    let Some(chain) = p3d_view.chain_entry(cid) else {
+    let Some(chain) = p3d.index_view().chain_entry(cid) else {
         return false;
     };
+    matches_p3d_chain_predicate_with_entry(p3d, cid, chain, pred, cache)
+}
+
+#[inline]
+fn matches_p3d_chain_predicate_with_entry(
+    p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    cid: P3dChainId,
+    chain: &RawP3dChainEntry,
+    pred: &FieldPredicate,
+    cache: &mut ChainEvalCache,
+) -> bool {
+    let p3d_view = p3d.index_view();
     match pred {
         FieldPredicate::StructureSource { sources, polarity } => {
             let Some(state0) = p3d_view.confs().get(chain.first_conf_id as usize) else {

@@ -546,6 +546,7 @@ impl MetadataIndex {
         &self,
         members: &RoaringBitmap,
         counts: &mut [u32],
+        touched_ranks: &mut Vec<u32>,
     ) {
         let tax_dir_count = counts.len();
         if self.data.seq_tax_u16_count > 0 {
@@ -561,7 +562,11 @@ impl MetadataIndex {
                     if rank > 0 {
                         let rank_idx = usize::from(rank - 1);
                         if rank_idx < tax_dir_count {
-                            counts[rank_idx] = counts[rank_idx].saturating_add(1);
+                            let prev = counts[rank_idx];
+                            if prev == 0 {
+                                touched_ranks.push(u32::from(rank - 1));
+                            }
+                            counts[rank_idx] = prev.saturating_add(1);
                         }
                     }
                 }
@@ -582,9 +587,14 @@ impl MetadataIndex {
                         slice[pos + 3],
                     ]);
                     if rank > 0 {
-                        let rank_idx = (rank - 1) as usize;
+                        let rank_u32 = rank - 1;
+                        let rank_idx = rank_u32 as usize;
                         if rank_idx < tax_dir_count {
-                            counts[rank_idx] = counts[rank_idx].saturating_add(1);
+                            let prev = counts[rank_idx];
+                            if prev == 0 {
+                                touched_ranks.push(rank_u32);
+                            }
+                            counts[rank_idx] = prev.saturating_add(1);
                         }
                     }
                 }

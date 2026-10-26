@@ -887,5 +887,28 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     )?;
     assert_eq!(bulk_multi_bm, &(&(&has_3d_bm & &p1) & &p2) & &p3);
 
+    // 4. Verify `INV-OPT-SEMANTIC-EQUIVALENCE` between unoptimized (`eval_expr_with_candidates`) and
+    // optimized (`evaluate_filter_expr`) evaluation across De Morgan, OR factoring, and domain bounds.
+    for query in [
+        "NOT (seq_id < 50 OR has_3d = false)",
+        "(tax_id = 9606 AND seq_id < 20) OR (tax_id = 9606 AND seq_id >= 280)",
+        "NOT (tax_id = 9606 AND plddt >= 85)",
+        "mw = 1500..3000 AND pi = 4.0..10.0 AND is_centroid = true AND pct_id = 100",
+        "seq_id >= 100 AND seq_id < 50",
+    ] {
+        let parsed = FilterExpr::parse(query)?;
+        for mode in [
+            BiophysicsEvalMode::CentroidFast,
+            BiophysicsEvalMode::ExactMember,
+        ] {
+            let opt_bm = service.evaluate_filter_expr(&parsed, mode)?;
+            let raw_bm = service.eval_expr_with_candidates(&parsed, None, mode)?;
+            assert_eq!(
+                opt_bm, raw_bm,
+                "INV-OPT-SEMANTIC-EQUIVALENCE mismatch for query '{query}' in mode {mode:?}"
+            );
+        }
+    }
+
     Ok(())
 }

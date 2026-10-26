@@ -142,6 +142,19 @@ impl CompOp {
             Self::Ge => ">=",
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn invert(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Ge => Self::Lt,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+        }
+    }
 }
 
 /// Closed 2-variant polarity for range (`IN a..b` / `NOT IN a..b`) and set (`IN (...)` / `NOT IN (...)`) predicates
@@ -162,6 +175,15 @@ impl PredicatePolarity {
         match self {
             Self::Positive => matched,
             Self::Negated => !matched,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn invert(self) -> Self {
+        match self {
+            Self::Positive => Self::Negated,
+            Self::Negated => Self::Positive,
         }
     }
 }
@@ -193,6 +215,27 @@ impl<T: Ord + Copy> NumericPredicate<T> {
             Self::Compare { op, val } => op.eval_ordering(v.cmp(val)),
             Self::Between { min, max, polarity } => polarity.apply(v >= *min && v <= *max),
             Self::InSet { values, polarity } => polarity.apply(values.contains(&v)),
+        }
+    }
+
+    /// Inverts this discrete ordered numeric predicate (`!(self.matches_ord(v))`).
+    #[inline]
+    #[must_use]
+    pub fn invert_ord(&self) -> Self {
+        match self {
+            Self::Compare { op, val } => Self::Compare {
+                op: op.invert(),
+                val: *val,
+            },
+            Self::Between { min, max, polarity } => Self::Between {
+                min: *min,
+                max: *max,
+                polarity: polarity.invert(),
+            },
+            Self::InSet { values, polarity } => Self::InSet {
+                values: values.clone(),
+                polarity: polarity.invert(),
+            },
         }
     }
 
@@ -248,6 +291,40 @@ impl NumericPredicate<f32> {
                 let hit = values.iter().any(|x| (v - *x).abs() <= 1e-4);
                 polarity.apply(hit)
             }
+        }
+    }
+
+    /// Returns inclusive `(min_bound, max_bound)` if this `f32` predicate restricts values to a positive interval.
+    #[must_use]
+    pub fn positive_bounds_f32(&self, absolute_min: f32, absolute_max: f32) -> Option<(f32, f32)> {
+        match self {
+            Self::Compare { op, val } => match op {
+                CompOp::Eq => Some((*val - 1e-4, *val + 1e-4)),
+                CompOp::Lt | CompOp::Le => Some((absolute_min, *val + 1e-5)),
+                CompOp::Gt | CompOp::Ge => Some((*val - 1e-5, absolute_max)),
+                CompOp::Ne => None,
+            },
+            Self::Between {
+                min,
+                max,
+                polarity: PredicatePolarity::Positive,
+            } => Some((*min - 1e-5, *max + 1e-5)),
+            Self::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            } => {
+                if values.is_empty() {
+                    return None;
+                }
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for &v in values {
+                    lo = lo.min(v - 1e-4);
+                    hi = hi.max(v + 1e-4);
+                }
+                Some((lo, hi))
+            }
+            _ => None,
         }
     }
 }
@@ -307,6 +384,29 @@ impl StringMatchPredicate {
                 let hit = values.iter().any(|v| candidate.eq_ignore_ascii_case(v));
                 polarity.apply(hit)
             }
+        }
+    }
+
+    /// Inverts this string match predicate (`!(self.matches_str(s))`).
+    #[must_use]
+    pub fn invert(&self) -> Self {
+        match self {
+            Self::Exact { pattern, polarity } => Self::Exact {
+                pattern: pattern.clone(),
+                polarity: polarity.invert(),
+            },
+            Self::Prefix { prefix, polarity } => Self::Prefix {
+                prefix: prefix.clone(),
+                polarity: polarity.invert(),
+            },
+            Self::Contains { needle, polarity } => Self::Contains {
+                needle: needle.clone(),
+                polarity: polarity.invert(),
+            },
+            Self::InSet { values, polarity } => Self::InSet {
+                values: values.clone(),
+                polarity: polarity.invert(),
+            },
         }
     }
 }
@@ -441,6 +541,46 @@ impl FieldPredicate {
             _ => 255,
         }
     }
+
+    /// Attempts to invert `self` (`NOT pred -> pred_inverted`) if and only if the predicate is
+    /// total and non-nullable (`INV-OPT-NNF-TOTAL-INVERSION`):
+    /// - `SeqLen`, `CentroidLen`, `ClusterSize`, `ClusterId`, `SeqId`, `IsCentroid`, `Has3d` (`With3dEnsemble <-> Without3dEnsemble`),
+    /// - `Species`, `FamilyName`, `PrositeMotif`, and `Accession` (`Exact`, `Prefix`, `InSet` via `apply_polarity_bitmap`; `Contains` via `matches_str`).
+    ///
+    /// Returns `None` for nullable/optional fields (`TaxId`, `FamilyId`), multi-chain existential `.p3d`
+    /// predicates (`StructureSource`, `Structure3diMotif`, `Structure3d`), `f32`-tolerance predicates
+    /// (`ConservedPct`, `Biophysics1d`), and `PctId`/`Cov`.
+    #[must_use]
+    pub fn try_invert_total(&self) -> Option<Self> {
+        match self {
+            Self::SeqLen(np) => Some(Self::SeqLen(np.invert_ord())),
+            Self::CentroidLen(np) => Some(Self::CentroidLen(np.invert_ord())),
+            Self::ClusterSize(np) => Some(Self::ClusterSize(np.invert_ord())),
+            Self::ClusterId(np) => Some(Self::ClusterId(np.invert_ord())),
+            Self::SeqId(np) => Some(Self::SeqId(np.invert_ord())),
+            Self::IsCentroid(want) => Some(Self::IsCentroid(!want)),
+            Self::Has3d(cf) => {
+                let inv = match cf {
+                    ConformationFilter::With3dEnsemble => ConformationFilter::Without3dEnsemble,
+                    ConformationFilter::Without3dEnsemble => ConformationFilter::With3dEnsemble,
+                };
+                Some(Self::Has3d(inv))
+            }
+            Self::Species(sp) => Some(Self::Species(sp.invert())),
+            Self::FamilyName(sp) => Some(Self::FamilyName(sp.invert())),
+            Self::Accession(sp) => Some(Self::Accession(sp.invert())),
+            Self::PrositeMotif {
+                pattern,
+                raw,
+                polarity,
+            } => Some(Self::PrositeMotif {
+                pattern: pattern.clone(),
+                raw: raw.clone(),
+                polarity: polarity.invert(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Closed Recursive Algebraic Data Type representing a parsed `WHERE` boolean filter expression.
@@ -453,6 +593,8 @@ pub enum FilterExpr {
     /// Unconstrained universe (`0..num_seqs`).
     #[default]
     All,
+    /// Statically unsatisfiable empty set (`\emptyset`), short-circuiting evaluation in $O(1)$ time.
+    Empty,
     /// Atomic field predicate (Tiers 0–3B).
     Pred(FieldPredicate),
     /// Symbolic MCP session handle reference (`@h_0001`, stored normalized as `"h_0001"`).
@@ -478,11 +620,20 @@ impl FilterExpr {
         matches!(self, Self::All)
     }
 
+    /// Returns `true` if this expression is the statically unsatisfiable [`FilterExpr::Empty`].
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
     /// Computes the maximum [`EvalCostTier`] required by this expression subtree.
     #[must_use]
     pub fn max_cost_tier(&self) -> EvalCostTier {
         match self {
-            Self::All | Self::Handle(_) | Self::Bitmap(_) => EvalCostTier::Tier0IndexBitmap,
+            Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => {
+                EvalCostTier::Tier0IndexBitmap
+            }
             Self::Pred(p) => p.cost_tier(),
             Self::ClustersOf(inner) | Self::Not(inner) => inner.max_cost_tier(),
             Self::And(children) | Self::Or(children) => children
@@ -497,6 +648,7 @@ impl FilterExpr {
     #[must_use]
     pub fn and(self, other: Self) -> Self {
         match (self, other) {
+            (Self::Empty, _) | (_, Self::Empty) => Self::Empty,
             (Self::All, rhs) => rhs,
             (lhs, Self::All) => lhs,
             (Self::And(mut a), Self::And(b)) => {
@@ -520,6 +672,8 @@ impl FilterExpr {
     pub fn or(self, other: Self) -> Self {
         match (self, other) {
             (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::Empty, rhs) => rhs,
+            (lhs, Self::Empty) => lhs,
             (Self::Or(mut a), Self::Or(b)) => {
                 a.extend(b);
                 Self::Or(a)
@@ -540,6 +694,8 @@ impl FilterExpr {
     #[must_use]
     pub fn negated(self) -> Self {
         match self {
+            Self::All => Self::Empty,
+            Self::Empty => Self::All,
             Self::Not(inner) => *inner,
             other => Self::Not(Box::new(other)),
         }
@@ -553,6 +709,7 @@ impl FilterExpr {
     {
         match self {
             Self::All => Ok(Self::All),
+            Self::Empty => Ok(Self::Empty),
             Self::Pred(p) => Ok(Self::Pred(p.clone())),
             Self::Bitmap(bm) => Ok(Self::Bitmap(bm.clone())),
             Self::Handle(h) => {
