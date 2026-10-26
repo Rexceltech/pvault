@@ -1,0 +1,459 @@
+//! Ingest, 3D Ingest, PDB Export, Vault/Cluster Inspect, and 3Di Training CLI Handlers.
+
+use super::{build_provenance_from_cli, open_vault_service, read_proc_status_mib};
+use crate::{ExportPdbArgs, Ingest3dArgs, IngestArgs, InspectArgs, InspectScope, Train3diArgs};
+use pvault_core::types::{ClusterId, P3dChainId, P3dSectionKind, Residue, SeqId, TopologyMode};
+use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
+use pvault_query::reader::{ClusterSelector, LookupQuery, VaultConservationExt, VaultEpistasisExt};
+use pvault_query::service::VaultService;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::{
+    P3D_FLAG_HAS_PACKED_RESIDUES, P3dIngestErrorPolicy, P3dIngestOptions, StructureVaultReader,
+    Train3diConfig, ingest_3d_path, run_train_3di_pipeline,
+};
+use pvault_storage::writer::VaultWriter;
+use std::io::Write;
+use std::time::Instant;
+
+pub(crate) fn cmd_ingest(args: &IngestArgs, compute_threads: usize) -> anyhow::Result<()> {
+    let source = IngestSource::resolve(
+        &args.input,
+        args.format.into(),
+        args.clusters_tsv.as_deref(),
+        args.ffindex.as_deref(),
+    )?;
+    let fallback_name = args
+        .output
+        .file_name()
+        .or_else(|| args.input.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("vault.pvault");
+    let mut prov = build_provenance_from_cli(&args.provenance, fallback_name)?;
+    let t0 = Instant::now();
+    let spool_dir = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic)
+        .with_header_codec(args.header_codec.into())
+        .with_spool_dir(spool_dir);
+    let (count, lineage) = ingest_from_source_into_writer_with_lineage(&source, &mut writer)?;
+    let total_seqs = writer.total_ingested_seqs();
+    let total_residues = writer.total_ingested_residues();
+    prov.merkle_root_sha256 = lineage.compute_merkle_root();
+    prov.topology = Some(lineage);
+    writer = writer.with_provenance(prov);
+    let parse_elapsed = t0.elapsed();
+    let rss_after_parse = read_proc_status_mib("VmRSS:");
+    let t_write = Instant::now();
+    writer.finish(&args.output)?;
+    let write_elapsed = t_write.elapsed();
+    let total_elapsed = t0.elapsed();
+    let peak_rss = read_proc_status_mib("VmHWM:");
+    println!(
+        "Ingested {count} clusters ({total_seqs} sequences, {total_residues} residues) into {} [threads={compute_threads}]\n  Parse + Delta Extract: {:.2?} (RSS: {:.1} MiB)\n  rANS + Index Write:    {:.2?} (Peak RSS: {:.1} MiB)\n  Total Time:            {:.2?}",
+        args.output.display(),
+        parse_elapsed,
+        rss_after_parse,
+        write_elapsed,
+        peak_rss,
+        total_elapsed
+    );
+    Ok(())
+}
+
+pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyhow::Result<()> {
+    let has_explicit_prov = args.provenance.source_preset.is_some()
+        || args.provenance.release.is_some()
+        || args.provenance.source_url.is_some()
+        || args.provenance.license.is_some()
+        || args.provenance.citation.is_some();
+    let provenance_override = if has_explicit_prov {
+        let fallback_name = args
+            .input
+            .file_name()
+            .or_else(|| args.output.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("structures.p3d");
+        Some(build_provenance_from_cli(&args.provenance, fallback_name)?)
+    } else {
+        None
+    };
+    let options = P3dIngestOptions {
+        provenance_override,
+        source_override: args.source.to_source_override(),
+        chain_filter: args.chain,
+        error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
+        ..P3dIngestOptions::default()
+    };
+    let t0 = Instant::now();
+    let stats = ingest_3d_path(&args.input, &args.output, &options)?;
+    let total_elapsed = t0.elapsed();
+    let peak_rss = read_proc_status_mib("VmHWM:");
+    let out_bytes = stats.output_p3d_bytes;
+    let bytes_per_residue = if stats.total_residues > 0 {
+        (out_bytes as f64) / (stats.total_residues as f64)
+    } else {
+        0.0
+    };
+
+    if args.json {
+        let val = serde_json::json!({
+            "output_path": args.output,
+            "compute_threads": compute_threads,
+            "files_processed": stats.files_processed,
+            "deduplicated_pdb_entries": stats.deduplicated_pdb_entries,
+            "chains_ingested": stats.num_chains,
+            "conformations_ingested": stats.num_conformations,
+            "total_residues": stats.total_residues,
+            "skipped_entries": stats.skipped_entries,
+            "mean_backbone_rmsd_angstrom": stats.mean_backbone_rmsd_angstroms,
+            "max_backbone_rmsd_angstrom": stats.max_backbone_rmsd_angstroms,
+            "output_bytes": out_bytes,
+            "bytes_per_residue": bytes_per_residue,
+            "elapsed_secs": total_elapsed.as_secs_f64(),
+            "peak_rss_mib": peak_rss,
+        });
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!(
+            "Ingested {} 3D chains ({} conformations, {} residues) from {} files into {} ({:.2} MiB, {:.2} B/res) [threads={compute_threads}]\n  Deduplicated PDBs: {}\n  Skipped Entries:   {}\n  Backbone NeRF v2:  mean RMSD = {:.4} Å, max RMSD = {:.4} Å\n  Total Time:        {:.2?} (Peak RSS: {:.1} MiB)",
+            stats.num_chains,
+            stats.num_conformations,
+            stats.total_residues,
+            stats.files_processed,
+            args.output.display(),
+            (out_bytes as f64) / (1024.0 * 1024.0),
+            bytes_per_residue,
+            stats.deduplicated_pdb_entries,
+            stats.skipped_entries,
+            stats.mean_backbone_rmsd_angstroms,
+            stats.max_backbone_rmsd_angstroms,
+            total_elapsed,
+            peak_rss,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_export_pdb(
+    args: &ExportPdbArgs,
+    explicit_p3d: Option<&std::path::Path>,
+    state_idx: u16,
+) -> anyhow::Result<()> {
+    let is_standalone_p3d = args
+        .vault
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"));
+
+    let pdb_text = if is_standalone_p3d {
+        let p3d = StructureVaultReader::open_path(&args.vault)?;
+        let selector_owned;
+        let selector = if let Some(raw_sid) = args.target.seq_id {
+            let cid = P3dChainId::new(raw_sid)
+                .ok_or_else(|| anyhow::anyhow!("Invalid chain/seq_id {raw_sid}"))?;
+            selector_owned = format!("chain_{}", cid.get());
+            selector_owned.as_str()
+        } else if let Some(ref acc_query) = args.target.accession {
+            acc_query.as_str()
+        } else {
+            anyhow::bail!("One of --seq-id or --accession is required");
+        };
+        p3d.export_chain_pdb(selector, state_idx)?
+    } else {
+        let service = open_vault_service(&args.vault, explicit_p3d)?;
+        let seq_id = if let Some(raw_sid) = args.target.seq_id {
+            SeqId::new(raw_sid).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_sid}"))?
+        } else if let Some(ref acc) = args.target.accession {
+            let recs = service.lookup(LookupQuery::ExactAccession(acc))?;
+            let rec = recs.first().ok_or_else(|| {
+                anyhow::anyhow!("Accession '{acc}' not found in {}", args.vault.display())
+            })?;
+            SeqId::new(rec.seq_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {}", rec.seq_id))?
+        } else {
+            anyhow::bail!("One of --seq-id or --accession is required");
+        };
+        service.export_sequence_pdb(seq_id, state_idx)?
+    };
+
+    if args.output.as_os_str() == "-" {
+        let mut out = std::io::stdout().lock();
+        out.write_all(pdb_text.as_bytes())?;
+    } else {
+        std::fs::write(&args.output, pdb_text.as_bytes())?;
+        println!("Exported PDB structure to {}", args.output.display());
+    }
+    Ok(())
+}
+
+fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
+    let p3d = StructureVaultReader::open_path(&args.vault)?;
+    let view = p3d.index_view();
+    let header = view.header();
+    let total_residues: u64 = view.chains().iter().map(|c| u64::from(c.span_len)).sum();
+    let has_packed_residues = (header.flags & P3D_FLAG_HAS_PACKED_RESIDUES) != 0;
+    let prov = p3d.provenance();
+
+    let mut sections_json = Vec::with_capacity(P3dSectionKind::COUNT);
+    for kind in P3dSectionKind::ALL {
+        let desc = header.descriptor(kind);
+        let mb = (desc.byte_len as f64) / (1024.0 * 1024.0);
+        let bpr = if total_residues > 0 {
+            ((desc.byte_len * 8) as f64) / (total_residues as f64)
+        } else {
+            0.0
+        };
+        sections_json.push(serde_json::json!({
+            "index": kind.as_usize(),
+            "name": kind.name(),
+            "byte_len": desc.byte_len,
+            "megabytes": mb,
+            "bits_per_residue": bpr,
+            "crc32c": format!("0x{:08x}", desc.crc32c),
+        }));
+    }
+
+    if args.json {
+        let val = serde_json::json!({
+            "vault_type": "p3d",
+            "version": header.version,
+            "flags": header.flags,
+            "has_packed_residues": has_packed_residues,
+            "total_chains": header.num_chains,
+            "total_conformations": header.num_conformations,
+            "total_residues": total_residues,
+            "sections": sections_json,
+            "provenance": prov,
+        });
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+
+    println!(
+        "3D Structure Vault (.p3d): {}\n  Version:              {}\n  Chains:               {}\n  Conformations:        {}\n  Total Residues:       {}\n  Packed 5-bit Seq:     {}",
+        args.vault.display(),
+        header.version,
+        header.num_chains,
+        header.num_conformations,
+        total_residues,
+        has_packed_residues,
+    );
+    println!("  Section Breakdown:");
+    for kind in P3dSectionKind::ALL {
+        let desc = header.descriptor(kind);
+        let mb = (desc.byte_len as f64) / (1024.0 * 1024.0);
+        let bpr = if total_residues > 0 {
+            ((desc.byte_len * 8) as f64) / (total_residues as f64)
+        } else {
+            0.0
+        };
+        println!(
+            "    Section {} ({:<24}): {:>10} bytes ({:>6.2} MiB, {:>5.2} bits/residue)",
+            kind.as_usize(),
+            kind.name(),
+            desc.byte_len,
+            mb,
+            bpr
+        );
+    }
+    let pol = prov.license_policy.as_borrowed();
+    println!(
+        "  Provenance ({:?}):\n    Source:      {} (release {})\n    URL:         {}\n    License:     {} ({})",
+        prov.origin,
+        prov.source_name,
+        prov.release_version,
+        prov.source_url,
+        pol.spdx_id(),
+        pol.license_url(),
+    );
+    if !pol.citation().is_empty() {
+        println!("    Citation:    {}", pol.citation());
+    }
+    if let Some(bio) = prov.biological_content_digest {
+        println!("    Bio Digest:  {}", bio.to_hex());
+    }
+    Ok(())
+}
+
+fn inspect_vault_overview(
+    args: &InspectArgs,
+    service: &VaultService<LocalMmapStorage>,
+) -> anyhow::Result<()> {
+    let overview = service.vault_overview();
+    let res_cfg = pvault_storage::config::PvaultResourceConfig::global();
+    if args.json {
+        let mut val = serde_json::to_value(&overview)?;
+        val["resource_config"] = serde_json::to_value(res_cfg)?;
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+    println!(
+        "Vault: {}\n  TopologyMode: {}\n  Clusters:     {}\n  Sequences:    {}\n  Residues:     {}",
+        args.vault.display(),
+        overview.topology_mode,
+        overview.total_clusters,
+        overview.total_sequences,
+        overview.total_residues
+    );
+    println!(
+        "  Resource Governance (physical_cores={}, effective_mem={}, encode_batch={} [{}], syncmer_transpose={} [{}]):",
+        res_cfg.topology.physical_cores.get(),
+        res_cfg.topology.effective_memory,
+        res_cfg.ingest.writer_encode_batch_bytes.get(),
+        res_cfg.ingest.writer_encode_batch_bytes.source,
+        res_cfg.ingest.syncmer_transpose_bytes.get(),
+        res_cfg.ingest.syncmer_transpose_bytes.source,
+    );
+    println!("  Section Breakdown:");
+    for sec in &overview.sections {
+        println!(
+            "    Section {} ({:<24}): {:>10} bytes ({:>6.2} MiB, {:>5.2} bits/residue)",
+            sec.index, sec.name, sec.byte_len, sec.megabytes, sec.bits_per_residue
+        );
+    }
+    let prov = &overview.provenance;
+    let pol = prov.license_policy.as_borrowed();
+    println!(
+        "  Provenance ({:?}):\n    Source:      {} (release {})\n    URL:         {}\n    License:     {} ({})",
+        prov.origin,
+        prov.source_name,
+        prov.release_version,
+        prov.source_url,
+        pol.spdx_id(),
+        pol.license_url(),
+    );
+    if !pol.citation().is_empty() {
+        println!("    Citation:    {}", pol.citation());
+    }
+    if let Some(bio) = prov.biological_content_digest {
+        println!("    Bio Digest:  {}", bio.to_hex());
+    }
+    if let Some(merkle) = prov.merkle_root_sha256 {
+        println!("    Merkle Root: {}", merkle.to_hex());
+    }
+    if let Some(ref topo) = prov.topology {
+        for art in topo.artifacts() {
+            println!(
+                "    Input File:  {} ({} bytes, sha256={})",
+                art.file_name,
+                art.byte_len.get(),
+                art.sha256.map_or_else(
+                    || "none".to_owned(),
+                    pvault_core::types::Sha256Digest::to_hex
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_inspect(
+    args: &InspectArgs,
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    if args
+        .vault
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
+    {
+        return inspect_standalone_p3d(args);
+    }
+    let service = open_vault_service(&args.vault, explicit_p3d)?;
+
+    match args.resolve_scope()? {
+        InspectScope::SingleCluster(sel) => {
+            let dto = service.inspect_cluster(sel, 8)?;
+            let mut val = serde_json::to_value(&dto)?;
+            let cid = ClusterId::new(dto.cluster_id)
+                .ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
+            if args.epistasis {
+                let ep =
+                    service.compute_column_epistasis(ClusterSelector::ById(cid), None, 32, 16)?;
+                val["epistasis"] = serde_json::to_value(ep)?;
+            }
+            if let Some(ref seq_str) = args.construct_seq {
+                let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+                let prof = service
+                    .reader()
+                    .compute_filtered_column_profile(cid, None)?;
+                let fit = service
+                    .reader()
+                    .evaluate_construct_fitness(cid, &prof, &res)?;
+                val["construct_fitness"] = serde_json::to_value(fit)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        InspectScope::VaultOverview => inspect_vault_overview(args, &service)?,
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let cfg = Train3diConfig {
+        p3d_path: &args.p3d,
+        vault_paths: &args.vault,
+        clans_tsv_path: args.clans_tsv.as_deref(),
+        scope40_p3d_path: args.scope40_p3d.as_deref(),
+        min_plddt: args.min_plddt,
+        max_domain_pairs: args.max_domain_pairs,
+        num_seeds: args.seeds,
+        scope40_max_queries: args.scope40_queries,
+        write_weights_rs: args.write_weights.as_deref(),
+        write_blosum_rs: args.write_blosum.as_deref(),
+    };
+    let report = run_train_3di_pipeline(&cfg)?;
+    let elapsed = t0.elapsed();
+    let peak_rss = read_proc_status_mib("VmHWM:");
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "State3Di-v2 Training Complete in {:.2?} (Peak RSS: {:.1} MiB)\n  Joined Pfam Families:      {} (Clans: {}, Total Domains: {})\n  Domain Pairs Sampled:      {} (Refined 3D Alignments: {})\n  Homologous Residue Pairs:  {}\n  Winning Seed Index:        {} (VQ-VAE Loss: {:.4}, MI: {:.4} bits)\n  Centroid Occupancy Range:  {:.2}% .. {:.2}%",
+            elapsed,
+            peak_rss,
+            report.joined_pfam_families,
+            report.joined_pfam_clans,
+            report.joined_domains_total,
+            report.candidate_domain_pairs,
+            report.refined_domain_pairs,
+            report.homologous_residue_pairs,
+            report.winning_seed_index,
+            report.winning_vqvae_loss,
+            report.mutual_information_bits,
+            report.min_centroid_occupancy_pct,
+            report.max_centroid_occupancy_pct,
+        );
+        if let Some(ref leg) = report.legacy_scope40 {
+            println!(
+                "  SCOPe40 Legacy Grid:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
+                leg.family_auc_1st_fp,
+                leg.superfamily_auc_1st_fp,
+                leg.fold_auc_1st_fp,
+                leg.weighted_composite_auc,
+                leg.evaluated_queries,
+            );
+        }
+        if let Some(ref tr) = report.trained_scope40 {
+            println!(
+                "  SCOPe40 State3Di-v2:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
+                tr.family_auc_1st_fp,
+                tr.superfamily_auc_1st_fp,
+                tr.fold_auc_1st_fp,
+                tr.weighted_composite_auc,
+                tr.evaluated_queries,
+            );
+        }
+        if let Some(ref wp) = report.wrote_weights_path {
+            println!("  Wrote VQ-VAE Weights:      {wp}");
+        }
+        if let Some(ref bp) = report.wrote_blosum_path {
+            println!("  Updated BLOSUM 3Di Scores: {bp}");
+        }
+    }
+    Ok(())
+}

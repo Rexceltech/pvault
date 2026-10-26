@@ -1,0 +1,197 @@
+//! Subcommand execution handlers for the `pvault` CLI.
+
+mod analysis;
+mod ingest_inspect;
+
+pub(crate) use self::analysis::{cmd_asr, cmd_filter, cmd_lookup, cmd_msa};
+pub(crate) use self::ingest_inspect::{
+    cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_inspect, cmd_train_3di,
+};
+
+use crate::ProvenanceCliOpts;
+use pvault_core::types::{DatasetProvenance, OwnedLicensePolicy, ProvenancePreset};
+use pvault_query::service::VaultService;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+use pvault_storage::reader::VaultReader;
+use std::sync::Arc;
+
+pub(super) fn read_proc_status_rss_and_hwm_mib() -> (f64, f64) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return (0.0, 0.0);
+    };
+    let mut rss = None;
+    let mut hwm = None;
+    for line in status.lines() {
+        if rss.is_none()
+            && let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            rss = Some((kb as f64) / 1024.0);
+        } else if hwm.is_none()
+            && let Some(rest) = line.strip_prefix("VmHWM:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            hwm = Some((kb as f64) / 1024.0);
+        }
+        if rss.is_some() && hwm.is_some() {
+            break;
+        }
+    }
+    (rss.unwrap_or(0.0), hwm.unwrap_or(0.0))
+}
+
+pub(super) fn read_proc_status_mib(field_prefix: &str) -> f64 {
+    let (rss, hwm) = read_proc_status_rss_and_hwm_mib();
+    match field_prefix {
+        "VmRSS:" => rss,
+        "VmHWM:" => hwm,
+        _ => 0.0,
+    }
+}
+
+pub(crate) fn open_companion_p3d(
+    vault_path: &std::path::Path,
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>> {
+    if let Some(p3d_path) = explicit_p3d {
+        let storage = LocalP3dMmapStorage::open(p3d_path)?;
+        return Ok(Some(Arc::new(StructureVaultReader::open(storage)?)));
+    }
+    let sibling = vault_path.with_extension("p3d");
+    if sibling.is_file() {
+        let storage = LocalP3dMmapStorage::open(&sibling)?;
+        return Ok(Some(Arc::new(StructureVaultReader::open(storage)?)));
+    }
+    if let Some(parent) = vault_path.parent().filter(|p| p.is_dir())
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        let mut candidates: Vec<(u64, std::path::PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_str()?;
+                if !name.starts_with('.')
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
+                    && p.is_file()
+                {
+                    let sz = e.metadata().map_or(0, |m| m.len());
+                    Some((sz, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
+        for (_sz, p3d_path) in candidates {
+            if let Ok(storage) = LocalP3dMmapStorage::open(&p3d_path)
+                && let Ok(reader) = StructureVaultReader::open(storage)
+            {
+                return Ok(Some(Arc::new(reader)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn open_vault_service(
+    vault_path: &std::path::Path,
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+    let storage = LocalMmapStorage::open(vault_path)?;
+    let reader = Arc::new(VaultReader::open(storage)?);
+    let mut service = VaultService::new(reader);
+    if let Some(p3d) = open_companion_p3d(vault_path, explicit_p3d)? {
+        service = service.with_structure_vault(p3d);
+    }
+    Ok(service)
+}
+
+pub(crate) fn open_vault_services(
+    vault_paths: &[std::path::PathBuf],
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<Vec<(String, VaultService<LocalMmapStorage>)>> {
+    if vault_paths.is_empty() {
+        anyhow::bail!("At least one --vault path is required");
+    }
+    let mut services = Vec::with_capacity(vault_paths.len());
+    for p in vault_paths {
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vault.pvault")
+            .to_owned();
+        let svc = open_vault_service(p, explicit_p3d)?;
+        services.push((name, svc));
+    }
+    Ok(services)
+}
+
+pub(crate) fn build_provenance_from_cli(
+    opts: &ProvenanceCliOpts,
+    fallback_name: &str,
+) -> anyhow::Result<DatasetProvenance> {
+    let (inferred_preset, inferred_rel) = ProvenancePreset::infer_from_filename(fallback_name)
+        .unwrap_or((ProvenancePreset::Custom, "1.0"));
+    let preset = match opts.source_preset.as_deref() {
+        Some(raw) => ProvenancePreset::parse_cli(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid --source-preset '{raw}' (expected pfam-a, uniref30, uniprot-swissprot, colabfold-envdb, wwpdb, afdb-v4, or custom)"
+            )
+        })?,
+        None => inferred_preset,
+    };
+    let release = opts
+        .release
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(inferred_rel);
+    let mut prov = DatasetProvenance::from_preset(preset, release);
+    if let Some(ref url) = opts.source_url
+        && !url.trim().is_empty()
+    {
+        url.trim().clone_into(&mut prov.source_url);
+    }
+    if let Some(ref lic) = opts.license {
+        let lower = lic.trim().to_ascii_lowercase();
+        prov.license_policy = match lower.as_str() {
+            "cc0" | "cc0-1.0" => OwnedLicensePolicy::PublicDomainCc0 {
+                license_url: "https://creativecommons.org/publicdomain/zero/1.0/".to_owned(),
+            },
+            "cc-by" | "cc-by-4.0" => OwnedLicensePolicy::AttributionCcBy4 {
+                license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
+                citation: opts
+                    .citation
+                    .clone()
+                    .unwrap_or_else(|| prov.license_policy.as_borrowed().citation().to_owned()),
+                modification_notice:
+                    "Indexed and rANS-delta encoded into .pvault/.p3d format by pvault.".to_owned(),
+            },
+            "mit" | "apache-2.0" => OwnedLicensePolicy::PermissiveOpenSource {
+                spdx_id: lic.trim().to_uppercase(),
+                license_url: "https://opensource.org/licenses/Apache-2.0".to_owned(),
+            },
+            "proprietary" => OwnedLicensePolicy::ProprietaryCustomer {
+                tenant_scope: "customer".to_owned(),
+            },
+            "non-commercial" | "cc-by-nc" | "cc-by-nc-sa-4.0" => {
+                OwnedLicensePolicy::NonCommercialRestricted {
+                    spdx_id: "CC-BY-NC-SA-4.0".to_owned(),
+                    restriction_reason: "Non-commercial research use only".to_owned(),
+                }
+            }
+            _ => anyhow::bail!(
+                "Invalid --license '{lic}' (expected cc0-1.0, cc-by-4.0, mit, apache-2.0, proprietary, or non-commercial)"
+            ),
+        };
+    } else if let Some(ref cit) = opts.citation
+        && let OwnedLicensePolicy::AttributionCcBy4 { citation, .. } = &mut prov.license_policy
+    {
+        cit.trim().clone_into(citation);
+    }
+    Ok(prov)
+}
