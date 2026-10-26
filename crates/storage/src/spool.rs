@@ -18,7 +18,7 @@ use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::OwnedInputArtifact;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, IntoInnerError, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, IntoInnerError, Read, Seek, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -73,11 +73,92 @@ pub fn advise_dontneed_range(file: &File, offset: u64, len: u64) {
 #[inline]
 pub fn advise_dontneed_range(_file: &File, _offset: u64, _len: u64) {}
 
-/// Shared rolling `POSIX_FADV_DONTNEED` page-cache eviction tracker used by both
+#[cfg(target_os = "linux")]
+const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
+#[cfg(target_os = "linux")]
+const SYNC_FILE_RANGE_WRITE: u32 = 2;
+#[cfg(target_os = "linux")]
+const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
+
+#[cfg(target_os = "linux")]
+#[inline]
+#[expect(
+    unsafe_code,
+    reason = "Advisory Linux sync_file_range(2) syscall over valid open File descriptor and non-negative 64-bit range"
+)]
+fn sync_file_range_advisory(file: &File, offset: u64, len: u64, flags: u32) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn sync_file_range(
+            fd: core::ffi::c_int,
+            offset: i64,
+            nbytes: i64,
+            flags: core::ffi::c_uint,
+        ) -> core::ffi::c_int;
+    }
+    if len > 0
+        && let (Ok(off_i64), Ok(len_i64)) = (i64::try_from(offset), i64::try_from(len))
+    {
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor and `off_i64`/`len_i64` are non-negative.
+        let _ = unsafe { sync_file_range(file.as_raw_fd(), off_i64, len_i64, flags) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+fn sync_file_range_advisory(_file: &File, _offset: u64, _len: u64, _flags: u32) {}
+
+/// Releases backing filesystem blocks and page-cache pages for an already-consumed range `[offset..offset + len)`
+/// of an owned, single-consumer transient `O_TMPFILE` spool via `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`,
+/// falling back to `POSIX_FADV_DONTNEED` if hole-punching is unsupported by the underlying filesystem.
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn punch_or_evict_owned_spool_range(file: &File, offset: u64, len: u64) {
+    if len > 0 {
+        let flags = rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE;
+        if rustix::fs::fallocate(file, flags, offset, len).is_err() {
+            advise_dontneed_range(file, offset, len);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub fn punch_or_evict_owned_spool_range(_file: &File, _offset: u64, _len: u64) {}
+
+/// Best-effort `fsync` on the parent directory of `target_path` after an atomic `rename(2)` so the
+/// updated directory entry is durable across power loss.
+#[inline]
+pub fn sync_parent_dir(target_path: &Path) {
+    if let Some(parent) = target_path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir_file) = File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+}
+
+/// Shared two-window rolling writeback + `POSIX_FADV_DONTNEED` page-cache eviction tracker used by both
 /// [`CrcFileWriter`] and [`EvictingFileWriter`].
+///
+/// On Linux, `POSIX_FADV_DONTNEED` silently ignores dirty pages (`mm/fadvise.c`). To guarantee
+/// deterministic page-cache reclamation on multi-GiB streaming writes without stalling `< 64 MiB`
+/// transient spools:
+/// - When window `W_i` `[last_submitted_offset..submit_end)` completes in `on_write`, it initiates
+///   asynchronous writeback (`SYNC_FILE_RANGE_WRITE`).
+/// - Simultaneously, if a prior window `W_{i-1}` `[last_evicted_offset..last_submitted_offset)` was
+///   already in flight, it synchronizes `W_{i-1}` (`SYNC_FILE_RANGE_WAIT_BEFORE | WRITE | WAIT_AFTER`)
+///   and evicts the now-clean pages via `POSIX_FADV_DONTNEED`.
+/// - `evict_remaining` never issues blocking `sync_file_range(WAIT)` barriers, ensuring transient
+///   spools `< 64 MiB` never block on disk flush barriers before immediate re-read.
 #[derive(Copy, Clone, Debug)]
 struct RollingPageCacheEvictor {
     policy: SpoolCachePolicy,
+    last_submitted_offset: u64,
     last_evicted_offset: u64,
 }
 
@@ -86,6 +167,7 @@ impl RollingPageCacheEvictor {
     const fn new(policy: SpoolCachePolicy) -> Self {
         Self {
             policy,
+            last_submitted_offset: 0,
             last_evicted_offset: 0,
         }
     }
@@ -94,15 +176,31 @@ impl RollingPageCacheEvictor {
     fn on_write(&mut self, file: &File, byte_len: u64) {
         if let SpoolCachePolicy::RollingEvict { window_bytes } = self.policy {
             let win = window_bytes.get();
-            if byte_len.saturating_sub(self.last_evicted_offset) >= win {
-                let evict_end = (byte_len / win) * win;
-                if evict_end > self.last_evicted_offset {
-                    advise_dontneed_range(
+            if byte_len.saturating_sub(self.last_submitted_offset) >= win {
+                let submit_end = (byte_len / win) * win;
+                if submit_end > self.last_submitted_offset {
+                    if self.last_submitted_offset > self.last_evicted_offset {
+                        let prev_len = self.last_submitted_offset - self.last_evicted_offset;
+                        #[cfg(target_os = "linux")]
+                        sync_file_range_advisory(
+                            file,
+                            self.last_evicted_offset,
+                            prev_len,
+                            SYNC_FILE_RANGE_WAIT_BEFORE
+                                | SYNC_FILE_RANGE_WRITE
+                                | SYNC_FILE_RANGE_WAIT_AFTER,
+                        );
+                        advise_dontneed_range(file, self.last_evicted_offset, prev_len);
+                        self.last_evicted_offset = self.last_submitted_offset;
+                    }
+                    #[cfg(target_os = "linux")]
+                    sync_file_range_advisory(
                         file,
-                        self.last_evicted_offset,
-                        evict_end - self.last_evicted_offset,
+                        self.last_submitted_offset,
+                        submit_end - self.last_submitted_offset,
+                        SYNC_FILE_RANGE_WRITE,
                     );
-                    self.last_evicted_offset = evict_end;
+                    self.last_submitted_offset = submit_end;
                 }
             }
         }
@@ -119,6 +217,7 @@ impl RollingPageCacheEvictor {
                 byte_len - self.last_evicted_offset,
             );
             self.last_evicted_offset = byte_len;
+            self.last_submitted_offset = byte_len;
         }
     }
 }
@@ -375,7 +474,8 @@ impl BufTempFile {
 
 /// Flushes `writer`, rewinds `spool_file` to offset `0`, and executes a direct `File`-to-`File`
 /// `std::io::copy` (`copy_file_range(2)` on Linux) into `writer.get_mut()`, verifying that
-/// exactly `expected_len` bytes were spliced.
+/// exactly `expected_len` bytes were spliced and releasing clean source page-cache pages via
+/// non-destructive `POSIX_FADV_DONTNEED`.
 pub fn splice_file_to_writer(
     mut spool_file: &File,
     expected_len: u64,
@@ -390,6 +490,7 @@ pub fn splice_file_to_writer(
             format!("short spool splice: expected {expected_len} bytes, copied {copied}"),
         ));
     }
+    advise_dontneed_range(spool_file, 0, expected_len);
     Ok(())
 }
 
@@ -456,12 +557,12 @@ pub fn staging_path(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Creates `path`, pre-allocates `bytes.len()` physical blocks, writes `bytes`, and invokes `sync_all()`.
+/// Creates `path`, pre-allocates `bytes.len()` physical blocks, writes `bytes`, and invokes `sync_data()`.
 pub fn write_and_sync(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut f = File::create(path)?;
     preallocate_file(&f, bytes.len() as u64);
     f.write_all(bytes)?;
-    f.sync_all()?;
+    f.sync_data()?;
     Ok(())
 }
 
@@ -658,12 +759,13 @@ impl ColdPackSink {
                     let mut out_writer = BufWriter::with_capacity(256 * 1024, out_file);
                     splice_file_to_writer(file, total_file_bytes, &mut out_writer)?;
                     out_writer.flush()?;
-                    out_writer.get_ref().sync_all()?;
+                    out_writer.get_ref().sync_data()?;
                 }
             }
         }
 
         fs::rename(&tmp_pack_path, pack_path)?;
+        sync_parent_dir(pack_path);
         guard.disarm();
         Ok((payload_bytes, payload_crc32c))
     }
@@ -702,6 +804,24 @@ fn record_completed_artifact(
             },
         );
     }
+}
+
+/// Computes the SHA-256 [`OwnedInputArtifact`] for an already-loaded in-memory file buffer `payload`
+/// and records it in the artifact cache so subsequent lineage lookups avoid re-reading `path` from disk.
+#[must_use]
+pub fn record_in_memory_input_artifact(path: &Path, payload: &[u8]) -> OwnedInputArtifact {
+    let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let byte_len = payload.len() as u64;
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(payload);
+    let artifact = OwnedInputArtifact::new(file_name, byte_len, Some(hasher.finalize()));
+    record_completed_artifact(path.to_path_buf(), byte_len, modified, artifact.clone());
+    artifact
 }
 
 /// Looks up a previously streamed [`OwnedInputArtifact`] for `path` (validating on-disk size and mtime),
@@ -814,17 +934,12 @@ pub struct BufferedFileStream {
 
 impl BufferedFileStream {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let modified = file.metadata().ok().and_then(|m| m.modified().ok());
-        let mut magic = [0u8; 2];
-        let n = file.read(&mut magic)?;
-        file.seek(SeekFrom::Start(0))?;
         let is_gz_ext = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz"));
-        let is_gz_magic = n == 2 && magic == [0x1f, 0x8b];
-        let is_gzip = is_gz_ext || is_gz_magic;
 
         let lookahead_bytes = crate::config::PvaultResourceConfig::global()
             .ingest
@@ -839,10 +954,13 @@ impl BufferedFileStream {
         let path_owned = path.to_path_buf();
 
         let producer_handle = std::thread::spawn(move || {
-            let hashing = HashingFileReader::new(file);
-            if is_gzip {
-                let mut decoder =
-                    MultiGzDecoder::new(BufReader::with_capacity(STREAM_BUF_CAPACITY, hashing));
+            let mut buffered =
+                BufReader::with_capacity(STREAM_BUF_CAPACITY, HashingFileReader::new(file));
+            let is_gz_magic = buffered
+                .fill_buf()
+                .is_ok_and(|b| b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b);
+            if is_gz_ext || is_gz_magic {
+                let mut decoder = MultiGzDecoder::new(buffered);
                 let ok = pump_reader_to_channel(&mut decoder, &data_tx, &free_rx);
                 drop(data_tx);
                 if ok {
@@ -851,11 +969,11 @@ impl BufferedFileStream {
                     record_completed_artifact(path_owned, len, modified, artifact);
                 }
             } else {
-                let mut plain = hashing;
-                let ok = pump_reader_to_channel(&mut plain, &data_tx, &free_rx);
+                let ok = pump_reader_to_channel(&mut buffered, &data_tx, &free_rx);
                 drop(data_tx);
                 if ok {
-                    let (len, artifact) = plain.drain_remaining_and_finalize(&path_owned);
+                    let hashing_inner = buffered.into_inner();
+                    let (len, artifact) = hashing_inner.drain_remaining_and_finalize(&path_owned);
                     record_completed_artifact(path_owned, len, modified, artifact);
                 }
             }
@@ -869,6 +987,13 @@ impl BufferedFileStream {
             pos: 0,
             eof: false,
         })
+    }
+
+    /// Returns a non-consuming view of the first available chunk in the stream so callers can
+    /// classify format headers without re-opening or re-decompressing the file.
+    #[inline]
+    pub fn peek_prefix(&mut self) -> std::io::Result<&[u8]> {
+        self.fill_buf()
     }
 }
 
@@ -933,8 +1058,7 @@ impl BufRead for BufferedFileStream {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         while self.pos >= self.cur_chunk.len() && !self.eof {
             if self.cur_chunk.capacity() >= STREAM_BUF_CAPACITY {
-                let mut recycled = std::mem::take(&mut self.cur_chunk);
-                recycled.clear();
+                let recycled = std::mem::take(&mut self.cur_chunk);
                 if let Some(ref tx) = self.free_tx {
                     let _ = tx.try_send(recycled);
                 }

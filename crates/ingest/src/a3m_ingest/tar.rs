@@ -75,6 +75,8 @@ where
     let mut cluster_count = 0usize;
     let mut next_path_override: Option<String> = None;
     let mut next_size_override: Option<u64> = None;
+    let mut raw_payload_buf: Vec<u8> = Vec::new();
+    let mut decoded_payload_buf: Vec<u8> = Vec::new();
 
     loop {
         if !read_tar_block_or_eof(&mut reader, &mut header)? {
@@ -145,19 +147,19 @@ where
             );
         }
 
-        let raw_payload = read_tar_payload(&mut reader, entry_len)?;
-        let decoded_payload = if ends_with_ci(file_name, ".gz") {
-            let mut dec = MultiGzDecoder::new(Cursor::new(raw_payload));
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)?;
-            out
+        read_tar_payload_into(&mut reader, entry_len, &mut raw_payload_buf)?;
+        let decoded_payload: &[u8] = if ends_with_ci(file_name, ".gz") {
+            let mut dec = MultiGzDecoder::new(Cursor::new(&raw_payload_buf));
+            decoded_payload_buf.clear();
+            dec.read_to_end(&mut decoded_payload_buf)?;
+            &decoded_payload_buf
         } else {
-            raw_payload
+            &raw_payload_buf
         };
 
         let base_stem = extract_clean_file_stem(Path::new(&entry_path));
         enqueue_tar_a3m_payload(
-            &decoded_payload,
+            decoded_payload,
             &base_stem,
             &mut pending,
             &mut pending_seqs,
@@ -248,15 +250,25 @@ fn read_tar_block_or_eof<R: Read>(
 }
 
 fn read_tar_payload<R: Read>(reader: &mut R, payload_len: usize) -> anyhow::Result<Vec<u8>> {
-    let mut buf = vec![0u8; payload_len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::new();
+    read_tar_payload_into(reader, payload_len, &mut buf)?;
+    Ok(buf)
+}
+
+fn read_tar_payload_into<R: Read>(
+    reader: &mut R,
+    payload_len: usize,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    buf.resize(payload_len, 0);
+    reader.read_exact(buf)?;
     let rem = payload_len % TAR_BLOCK_BYTES;
     if rem != 0 {
         let pad_len = TAR_BLOCK_BYTES - rem;
         let mut pad = [0u8; TAR_BLOCK_BYTES];
         reader.read_exact(&mut pad[..pad_len])?;
     }
-    Ok(buf)
+    Ok(())
 }
 
 fn skip_tar_payload<R: Read>(reader: &mut R, raw_size: u64) -> anyhow::Result<()> {
@@ -402,7 +414,7 @@ where
     }
     let built: anyhow::Result<Vec<Option<IngestCluster>>> = entries
         .par_drain(..)
-        .map(|entry| {
+        .map_init(Vec::new, |buf, entry| {
             let len_u64 = u64::try_from(entry.length).map_err(|_| {
                 anyhow::anyhow!("FFindex entry '{}' length overflows u64", entry.name)
             })?;
@@ -423,10 +435,10 @@ where
                     data_len
                 );
             }
-            let mut buf = vec![0u8; entry.length];
-            data_file.read_exact_at(&mut buf, entry.offset)?;
+            buf.resize(entry.length, 0);
+            data_file.read_exact_at(buf, entry.offset)?;
             let clean_name = extract_clean_file_stem(Path::new(&entry.name));
-            build_cluster_from_a3m_bytes(&buf, &clean_name)
+            build_cluster_from_a3m_bytes(buf, &clean_name)
         })
         .collect();
 

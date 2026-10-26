@@ -7,7 +7,8 @@ use crate::metadata::io::{
 use crate::spool::BufTempFile;
 use core::ops::Range;
 use rayon::prelude::*;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 const CSR_STRING_SPOOL_THRESHOLD_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (~1.3M family names)
@@ -40,6 +41,7 @@ pub struct CsrStringSpool {
     window_base_byte: u64,
     offsets_mem: Vec<u64>,
     bytes_mem: Vec<u8>,
+    match_scratch: Vec<u8>,
     offsets_spool: Option<BufTempFile>,
     bytes_spool: Option<BufTempFile>,
 }
@@ -60,6 +62,7 @@ impl CsrStringSpool {
             window_base_byte: 0,
             offsets_mem: vec![0u64],
             bytes_mem: Vec::new(),
+            match_scratch: Vec::new(),
             offsets_spool: None,
             bytes_spool: None,
         }
@@ -83,6 +86,7 @@ impl CsrStringSpool {
             window_base_byte: 0,
             offsets_mem,
             bytes_mem,
+            match_scratch: Vec::new(),
             offsets_spool: None,
             bytes_spool: None,
         }
@@ -131,8 +135,8 @@ impl CsrStringSpool {
     }
 
     /// Verifies exact byte-slice equality between the string at `idx` and `candidate`, checking
-    /// the active `16 MiB` in-memory window in $O(1)$ RAM and falling back to an exact positional
-    /// read from the spooled window if `idx < self.window_base_idx`.
+    /// the active `16 MiB` in-memory window in $O(1)$ RAM and falling back to positional `pread64`
+    /// reads (`read_exact_at`) from the spooled window if `idx < self.window_base_idx`.
     pub fn matches_at(&mut self, idx: u32, candidate: &str) -> anyhow::Result<bool> {
         if let Some(in_mem) = self.get_in_memory(idx) {
             return Ok(in_mem == candidate);
@@ -143,29 +147,26 @@ impl CsrStringSpool {
         };
         off_spool.writer.flush()?;
         b_spool.writer.flush()?;
-        let off_file = off_spool.writer.get_mut().get_mut();
-        off_file.seek(SeekFrom::Start(u64::from(idx) * 8))?;
+        let off_file = off_spool.writer.get_ref().get_ref();
+        let off_pos = u64::from(idx) * 8;
         let mut span = [0u64; 2];
         if idx + 1 == self.window_base_idx {
             let mut s0 = [0u8; 8];
-            off_file.read_exact(&mut s0)?;
+            off_file.read_exact_at(&mut s0, off_pos)?;
             span[0] = u64::from_le_bytes(s0);
             span[1] = self.window_base_byte;
         } else {
-            off_file.read_exact(bytemuck::bytes_of_mut(&mut span))?;
+            off_file.read_exact_at(bytemuck::bytes_of_mut(&mut span), off_pos)?;
         }
-        off_file.seek(SeekFrom::End(0))?;
 
         let byte_len = span[1].saturating_sub(span[0]);
         if byte_len != candidate.len() as u64 {
             return Ok(false);
         }
-        let b_file = b_spool.writer.get_mut().get_mut();
-        b_file.seek(SeekFrom::Start(span[0]))?;
-        let mut buf = vec![0u8; candidate.len()];
-        b_file.read_exact(&mut buf)?;
-        b_file.seek(SeekFrom::End(0))?;
-        Ok(buf == candidate.as_bytes())
+        let b_file = b_spool.writer.get_ref().get_ref();
+        self.match_scratch.resize(candidate.len(), 0);
+        b_file.read_exact_at(&mut self.match_scratch, span[0])?;
+        Ok(self.match_scratch == candidate.as_bytes())
     }
 
     fn flush_active_window_to_spool(&mut self, dir: &Path) -> anyhow::Result<()> {

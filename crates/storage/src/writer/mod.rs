@@ -1122,7 +1122,7 @@ impl VaultWriter {
             footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..44]);
             writer.write_all(bytemuck::bytes_of(&footer))?;
             writer.flush()?;
-            writer.get_ref().sync_all()?;
+            writer.get_ref().sync_data()?;
             header_crc
         };
 
@@ -1138,6 +1138,7 @@ impl VaultWriter {
         )?;
 
         fs::rename(&tmp_path, target_path)?;
+        crate::spool::sync_parent_dir(target_path);
         guard.disarm();
         Ok(())
     }

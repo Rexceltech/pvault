@@ -1,12 +1,56 @@
 //! Generic External $k$-Way Min-Heap Merger & 16-Bit Radix + 64-Bit Multi-Key Quicksort (`pvault_storage::metadata::merge`).
 
-use crate::spool::BufTempFile;
+use crate::spool::{
+    BufTempFile, DEFAULT_SPOOL_EVICT_WINDOW_BYTES, punch_or_evict_owned_spool_range,
+};
 use rayon::prelude::*;
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::marker::PhantomData;
 use std::path::Path;
+
+/// Single-consumer `Read` wrapper over an owned transient `O_TMPFILE` run file that punches holes
+/// (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`) across completed `64 MiB` windows as they are consumed.
+struct OwnedSpoolReader {
+    file: File,
+    bytes_read: u64,
+    last_punched_offset: u64,
+}
+
+impl OwnedSpoolReader {
+    #[inline]
+    const fn new(file: File) -> Self {
+        Self {
+            file,
+            bytes_read: 0,
+            last_punched_offset: 0,
+        }
+    }
+}
+
+impl Read for OwnedSpoolReader {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if n > 0 {
+            self.bytes_read += n as u64;
+            let win = DEFAULT_SPOOL_EVICT_WINDOW_BYTES;
+            if self.bytes_read.saturating_sub(self.last_punched_offset) >= win {
+                let punch_end = (self.bytes_read / win) * win;
+                if punch_end > self.last_punched_offset {
+                    punch_or_evict_owned_spool_range(
+                        &self.file,
+                        self.last_punched_offset,
+                        punch_end - self.last_punched_offset,
+                    );
+                    self.last_punched_offset = punch_end;
+                }
+            }
+        }
+        Ok(n)
+    }
+}
 
 const MULTIKEY_INSERTION_THRESHOLD: usize = 24;
 const PAR_MULTIKEY_THRESHOLD: usize = 4_096;
@@ -76,11 +120,11 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
     where
         F: FnMut(&T) -> anyhow::Result<()>,
     {
-        let mut readers: Vec<BufReader<File>> = Vec::with_capacity(run_files.len());
+        let mut readers: Vec<BufReader<OwnedSpoolReader>> = Vec::with_capacity(run_files.len());
         let mut heap: BinaryHeap<HeapNode<T>> = BinaryHeap::with_capacity(run_files.len());
 
         for (run_idx, file) in run_files.into_iter().enumerate() {
-            let mut reader = BufReader::with_capacity(buf_cap, file);
+            let mut reader = BufReader::with_capacity(buf_cap, OwnedSpoolReader::new(file));
             if let Some(item) = T::read_from(&mut reader)? {
                 heap.push(HeapNode { item, run_idx });
             }
@@ -202,11 +246,20 @@ impl ExternalRunItem for AccRunRecord {
 
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         let len_u16 = u16::try_from(self.acc.len()).map_err(std::io::Error::other)?;
-        let mut header = [0u8; 6];
-        header[0..2].copy_from_slice(&len_u16.to_le_bytes());
-        header[2..6].copy_from_slice(&self.seq_id.to_le_bytes());
-        writer.write_all(&header)?;
-        writer.write_all(&self.acc)
+        if self.acc.len() <= 58 {
+            let mut stack_buf = [0u8; 64];
+            stack_buf[0..2].copy_from_slice(&len_u16.to_le_bytes());
+            stack_buf[2..6].copy_from_slice(&self.seq_id.to_le_bytes());
+            let total = 6 + self.acc.len();
+            stack_buf[6..total].copy_from_slice(&self.acc);
+            writer.write_all(&stack_buf[..total])
+        } else {
+            let mut header = [0u8; 6];
+            header[0..2].copy_from_slice(&len_u16.to_le_bytes());
+            header[2..6].copy_from_slice(&self.seq_id.to_le_bytes());
+            writer.write_all(&header)?;
+            writer.write_all(&self.acc)
+        }
     }
 
     #[inline]

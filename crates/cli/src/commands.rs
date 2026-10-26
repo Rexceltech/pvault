@@ -32,19 +32,40 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Instant;
 
-fn read_proc_status_mib(field_prefix: &str) -> f64 {
+fn read_proc_status_rss_and_hwm_mib() -> (f64, f64) {
     let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-        return 0.0;
+        return (0.0, 0.0);
     };
+    let mut rss = None;
+    let mut hwm = None;
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix(field_prefix)
+        if rss.is_none()
+            && let Some(rest) = line.strip_prefix("VmRSS:")
             && let Some(kb_str) = rest.split_whitespace().next()
             && let Ok(kb) = kb_str.parse::<u64>()
         {
-            return (kb as f64) / 1024.0;
+            rss = Some((kb as f64) / 1024.0);
+        } else if hwm.is_none()
+            && let Some(rest) = line.strip_prefix("VmHWM:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            hwm = Some((kb as f64) / 1024.0);
+        }
+        if rss.is_some() && hwm.is_some() {
+            break;
         }
     }
-    0.0
+    (rss.unwrap_or(0.0), hwm.unwrap_or(0.0))
+}
+
+fn read_proc_status_mib(field_prefix: &str) -> f64 {
+    let (rss, hwm) = read_proc_status_rss_and_hwm_mib();
+    match field_prefix {
+        "VmRSS:" => rss,
+        "VmHWM:" => hwm,
+        _ => 0.0,
+    }
 }
 
 pub(crate) fn open_companion_p3d(

@@ -750,14 +750,6 @@ impl CompressedBucketSlab {
         }
     }
 
-    #[inline]
-    fn clear(&mut self) {
-        self.raw_bytes.clear();
-        self.frames.clear();
-        self.uncomp_total_bytes = 0;
-        self.total_records = 0;
-    }
-
     fn read_and_index_from_spool(
         &mut self,
         payload_spool: Option<pvault_storage::spool::BufTempFile>,
@@ -767,8 +759,9 @@ impl CompressedBucketSlab {
         expected_frames: usize,
         soft_max_bytes: usize,
     ) -> anyhow::Result<()> {
-        self.clear();
+        self.frames.clear();
         if self.raw_bytes.capacity() > soft_max_bytes && expected_comp_bytes <= soft_max_bytes {
+            self.raw_bytes.truncate(expected_comp_bytes);
             self.raw_bytes.shrink_to(expected_comp_bytes);
         }
         if expected_comp_bytes > self.raw_bytes.capacity() {
@@ -787,6 +780,7 @@ impl CompressedBucketSlab {
                 expected_comp_bytes == 0 && expected_records == 0 && expected_frames == 0,
                 "Empty bucket uncompressed payload with non-zero metadata (comp={expected_comp_bytes}, recs={expected_records}, frames={expected_frames})"
             );
+            self.raw_bytes.clear();
             return Ok(());
         }
 
@@ -798,6 +792,11 @@ impl CompressedBucketSlab {
         let mut payload_file = spool.into_file()?;
         self.raw_bytes.resize(expected_comp_bytes, 0);
         payload_file.read_exact(&mut self.raw_bytes)?;
+        pvault_storage::spool::punch_or_evict_owned_spool_range(
+            &payload_file,
+            0,
+            expected_comp_bytes as u64,
+        );
         drop(payload_file);
 
         self.parse_frame_index(expected_uncomp_bytes, expected_records, expected_frames)
@@ -944,7 +943,6 @@ fn decompress_and_index_lz4_frames_dc(
             let Some(dst_slots) = out_slots.get_mut(local_rec_start..local_rec_end) else {
                 anyhow::bail!("zstd frame destination slot slice out of bounds");
             };
-            frame_scratch.clear();
             frame_scratch.resize(frame.uncomp_len, 0);
             let written = zstd::bulk::decompress_to_buffer(comp_slice, &mut frame_scratch)
                 .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd decompress failed: {e}"))?;
@@ -1160,24 +1158,18 @@ impl BucketRecordArena {
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.payload_arena.clear();
-        self.slots.clear();
-        self.prefix_offsets.clear();
-        self.prefix_shift = 13;
-    }
-
-    #[inline]
     pub(crate) fn prepare_for_bucket(
         &mut self,
         expected_payload_bytes: usize,
         expected_records: usize,
         soft_max_bytes: usize,
     ) {
-        self.clear();
+        self.prefix_offsets.clear();
+        self.prefix_shift = 13;
         if self.payload_arena.capacity() > soft_max_bytes
             && expected_payload_bytes <= soft_max_bytes
         {
+            self.payload_arena.truncate(expected_payload_bytes);
             self.payload_arena.shrink_to(expected_payload_bytes);
         }
         if expected_payload_bytes > self.payload_arena.capacity() {
@@ -1210,6 +1202,8 @@ impl BucketRecordArena {
                 comp_slab.frames.len(),
                 comp_slab.total_records
             );
+            self.payload_arena.clear();
+            self.slots.clear();
             self.rebuild_prefix_directory();
             return Ok(());
         }

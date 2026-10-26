@@ -54,7 +54,7 @@ use pvault_storage::stockholm::{
     parse_stockholm_stream,
 };
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(crate) const PARALLEL_BLOCK_BATCH: usize = 256;
@@ -225,6 +225,16 @@ impl<'a> IngestSource<'a> {
             || name_lower.ends_with(".stockholm.gz")
             || has_ext_ci(input, "seed")
             || name_lower.ends_with(".seed.gz")
+            || has_ext_ci(input, "rp15")
+            || name_lower.ends_with(".rp15.gz")
+            || has_ext_ci(input, "rp35")
+            || name_lower.ends_with(".rp35.gz")
+            || has_ext_ci(input, "rp55")
+            || name_lower.ends_with(".rp55.gz")
+            || has_ext_ci(input, "rp75")
+            || name_lower.ends_with(".rp75.gz")
+            || has_ext_ci(input, "full")
+            || name_lower.ends_with(".full.gz")
         {
             return Ok(Self::StockholmFile { path: input });
         }
@@ -278,36 +288,46 @@ fn sniff_is_a3m(path: &Path) -> anyhow::Result<bool> {
     let Ok(mut file) = File::open(path) else {
         return Ok(false);
     };
-    let mut magic = [0u8; 2];
-    let n = file.read(&mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
-    let is_gz = (n == 2 && magic == [0x1f, 0x8b])
+    let mut raw = [0u8; 8 * 1024];
+    let mut raw_len = 0usize;
+    while raw_len < raw.len() {
+        match file.read(&mut raw[raw_len..]) {
+            Ok(0) => break,
+            Ok(n) => raw_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let is_gz = (raw_len >= 2 && raw[0] == 0x1f && raw[1] == 0x8b)
         || path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz"));
-    let mut reader: Box<dyn BufRead> = if is_gz {
-        Box::new(BufReader::with_capacity(
-            8 * 1024,
-            MultiGzDecoder::new(file),
-        ))
-    } else {
-        Box::new(BufReader::with_capacity(8 * 1024, file))
-    };
-    let mut line = String::new();
-    for _ in 0..16 {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+
+    let mut decomp = [0u8; 8 * 1024];
+    let prefix: &[u8] = if is_gz {
+        let mut dec = MultiGzDecoder::new(&raw[..raw_len]);
+        let mut dec_len = 0usize;
+        while dec_len < decomp.len() {
+            match dec.read(&mut decomp[dec_len..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => dec_len += n,
+            }
         }
-        let trimmed = line.trim();
+        &decomp[..dec_len]
+    } else {
+        &raw[..raw_len]
+    };
+
+    for raw_line in prefix.split(|&b| b == b'\n').take(16) {
+        let trimmed = trim_ascii_slice(raw_line);
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with("# STOCKHOLM") {
+        if trimmed.starts_with(b"# STOCKHOLM") {
             return Ok(false);
         }
-        if trimmed.starts_with('>') {
+        if trimmed.starts_with(b">") {
             return Ok(true);
         }
     }

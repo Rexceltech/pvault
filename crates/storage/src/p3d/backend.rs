@@ -1,7 +1,7 @@
 //! Memory-Mapped Storage Backend for `.p3d` Structural Vaults (`pvault_storage::p3d::backend`).
 
 use super::format::{P3D_MAGIC, P3dPinnedIndexView, RawP3dFooter};
-use crate::backend::{MmapSliceOwner, VaultStorage};
+use crate::backend::{MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage};
 use crate::format::{IntegrityPolicy, p3d_pack_companion_path, validate_pvpack_envelope};
 use crate::metadata::MetadataIndex;
 use bytes::Bytes;
@@ -94,7 +94,10 @@ impl LocalP3dMmapStorage {
         MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
 
         let hot_dir_bytes = header.descriptor(P3dSectionKind::ChainMetadataArena).offset as usize;
-        let _ = mmap.advise_range(Advice::WillNeed, 0, hot_dir_bytes.min(index_byte_len));
+        let willneed_len = hot_dir_bytes
+            .min(index_byte_len)
+            .min(MAX_STARTUP_WILLNEED_BYTES);
+        let _ = mmap.advise_range(Advice::WillNeed, 0, willneed_len);
 
         Ok(Self {
             mmap,
@@ -183,9 +186,10 @@ impl VaultStorage for LocalP3dMmapStorage {
     }
 
     fn fetch_extents(&self, extents: &[ByteExtent]) -> anyhow::Result<Vec<Bytes>> {
-        for &ext in extents {
-            MmapSliceOwner::advise_willneed_extent(&self.pack_mmap, ext);
-        }
+        MmapSliceOwner::advise_willneed_extents_coalesced(
+            core::slice::from_ref(&self.pack_mmap),
+            extents,
+        );
         extents.iter().map(|&e| self.fetch_extent(e)).collect()
     }
 

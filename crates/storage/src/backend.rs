@@ -165,6 +165,81 @@ impl MmapSliceOwner {
         }
     }
 
+    /// Maximum gap (`16 KiB` = 4 pages) across which adjacent `ByteExtent`s are merged into a
+    /// single `madvise(MADV_WILLNEED)` syscall to amortize `mm->mmap_lock` contention.
+    const WILLNEED_COALESCE_GAP_BYTES: u64 = 16 * 1024;
+
+    /// Coalesces overlapping or nearby (`<= 16 KiB` gap) extents per shard and issues merged
+    /// `MADV_WILLNEED` syscalls.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit .pvault/.p3d extent offsets map directly into 64-bit virtual address space"
+    )]
+    pub(crate) fn advise_willneed_extents_coalesced(shards: &[Arc<Mmap>], extents: &[ByteExtent]) {
+        if extents.is_empty() {
+            return;
+        }
+        if extents.len() == 1 {
+            let ext = extents[0];
+            if let Some(mmap) = shards.get(ext.shard.get() as usize) {
+                Self::advise_willneed_extent(mmap, ext);
+            }
+            return;
+        }
+
+        let is_sorted = extents
+            .windows(2)
+            .all(|w| (w[0].shard.get(), w[0].offset) <= (w[1].shard.get(), w[1].offset));
+        let sorted_owned: Vec<ByteExtent>;
+        let ordered: &[ByteExtent] = if is_sorted {
+            extents
+        } else {
+            let mut v = extents.to_vec();
+            v.sort_unstable_by_key(|e| (e.shard.get(), e.offset));
+            sorted_owned = v;
+            &sorted_owned
+        };
+
+        let mut i = 0usize;
+        while i < ordered.len() {
+            let first = ordered[i];
+            if first.len == 0 {
+                i += 1;
+                continue;
+            }
+            let shard_id = first.shard;
+            let span_start = first.offset;
+            let mut span_end = span_start.saturating_add(u64::from(first.len));
+            i += 1;
+            while i < ordered.len() {
+                let next = ordered[i];
+                if next.shard != shard_id {
+                    break;
+                }
+                if next.len == 0 {
+                    i += 1;
+                    continue;
+                }
+                if next.offset <= span_end.saturating_add(Self::WILLNEED_COALESCE_GAP_BYTES) {
+                    let next_end = next.offset.saturating_add(u64::from(next.len));
+                    if next_end > span_end {
+                        span_end = next_end;
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(mmap) = shards.get(shard_id.get() as usize) {
+                let off = span_start as usize;
+                let len = (span_end - span_start) as usize;
+                if len > 0 && off.saturating_add(len) <= mmap.len() {
+                    let _ = mmap.advise_range(Advice::WillNeed, off, len);
+                }
+            }
+        }
+    }
+
     /// Minimum byte span (`2 MiB`) eligible for `MADV_HUGEPAGE` 2 MiB PMD promotion.
     pub(crate) const MIN_HUGEPAGE_SPAN_BYTES: usize = 2 * 1024 * 1024;
 
@@ -247,11 +322,11 @@ pub struct LocalMmapStorage {
     external_page_pack: Option<Arc<Mmap>>,
 }
 
-/// Maximum byte span pre-warmed via `MADV_WILLNEED` during `LocalMmapStorage::open`.
+/// Maximum byte span pre-warmed via `MADV_WILLNEED` during `LocalMmapStorage::open` and `LocalP3dMmapStorage::open`.
 /// Pre-warms 100% of `Sections 0..=3` for `Pfam-A.{seed, rp15, rp35}` (`19..281 MiB`) while preventing
 /// multi-tens-of-gigabytes vaults (`uniref30_2302` at `12.16 GiB` `Sections 0..=3`) from triggering a
 /// startup `NVMe` readahead/eviction storm inside bounded Kubernetes cgroups.
-const MAX_STARTUP_WILLNEED_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_STARTUP_WILLNEED_BYTES: usize = 512 * 1024 * 1024;
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -427,12 +502,8 @@ impl VaultStorage for LocalMmapStorage {
     }
 
     fn fetch_extents(&self, extents: &[ByteExtent]) -> anyhow::Result<Vec<Bytes>> {
-        // Trigger kernel readahead (`MADV_WILLNEED`) across all target extents before returning views
-        for &ext in extents {
-            if let Some(mmap) = self.delta_shards.get(ext.shard.get() as usize) {
-                MmapSliceOwner::advise_willneed_extent(mmap, ext);
-            }
-        }
+        // Trigger coalesced kernel readahead (`MADV_WILLNEED`) across all target extents before returning views
+        MmapSliceOwner::advise_willneed_extents_coalesced(&self.delta_shards, extents);
         extents.iter().map(|&e| self.fetch_extent(e)).collect()
     }
 

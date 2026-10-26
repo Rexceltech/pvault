@@ -219,13 +219,33 @@ const _: () = {
 };
 
 pub(crate) fn resolve_writable_spool_dir(preferred: Option<&Path>) -> PathBuf {
+    use std::sync::{LazyLock, Mutex};
+    static VERIFIED_DIRS: LazyLock<Mutex<Vec<PathBuf>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    let is_verified_or_probe = |dir: &Path| -> bool {
+        if let Ok(guard) = VERIFIED_DIRS.lock()
+            && guard.iter().any(|p| p == dir)
+        {
+            return true;
+        }
+        if tempfile::tempfile_in(dir).is_ok() {
+            if let Ok(mut guard) = VERIFIED_DIRS.lock()
+                && !guard.iter().any(|p| p == dir)
+            {
+                guard.push(dir.to_path_buf());
+            }
+            return true;
+        }
+        false
+    };
+
     if let Some(dir) = preferred
-        && tempfile::tempfile_in(dir).is_ok()
+        && is_verified_or_probe(dir)
     {
         return dir.to_path_buf();
     }
     if let Ok(cwd) = std::env::current_dir()
-        && tempfile::tempfile_in(&cwd).is_ok()
+        && is_verified_or_probe(&cwd)
     {
         return cwd;
     }

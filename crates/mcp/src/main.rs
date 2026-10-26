@@ -7,6 +7,10 @@ use pvault_storage::reader::VaultReader;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> anyhow::Result<()> {
     let mut vault_path: Option<PathBuf> = None;
     let mut p3d_path: Option<PathBuf> = None;

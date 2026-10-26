@@ -13,9 +13,10 @@ use crate::metadata::{
     CsrStringSpool, FamilyMappingMode, HeaderPageCodec, MetadataSectionOutput,
     StreamingMetadataBuilder,
 };
-use crate::spool::{BufferedFileStream, lookup_or_hash_input_artifact};
 use crate::spool::{
-    ColdPackSink, StagingTargetGuard, preallocate_file, staging_path, write_zero_padding,
+    BufferedFileStream, ColdPackSink, SectionPayload, StagingTargetGuard,
+    lookup_or_hash_input_artifact, preallocate_file, record_in_memory_input_artifact, staging_path,
+    sync_parent_dir, write_zero_padding,
 };
 use core::num::NonZeroU16;
 use flate2::read::MultiGzDecoder;
@@ -48,7 +49,7 @@ struct AssembledP3dSections {
     raw_chains: Vec<RawP3dChainEntry>,
     raw_confs: Vec<RawConformationEntry>,
     state3di_arena: Vec<u8>,
-    metadata_bytes: Vec<u8>,
+    metadata_section: MetadataSectionOutput,
     total_residues: u64,
 }
 
@@ -408,19 +409,11 @@ impl StructureVaultWriter {
 
         let metadata_section =
             meta_builder.finish_spooled_with_pack(secondary_codes, Some(&mut self.cold_pack))?;
-        let metadata_bytes = match metadata_section {
-            MetadataSectionOutput::Bytes(b) => b,
-            MetadataSectionOutput::Spooled { mut file, .. } => {
-                let mut b = Vec::new();
-                file.read_to_end(&mut b)?;
-                b
-            }
-        };
         Ok(AssembledP3dSections {
             raw_chains,
             raw_confs,
             state3di_arena,
-            metadata_bytes,
+            metadata_section,
             total_residues,
         })
     }
@@ -429,7 +422,7 @@ impl StructureVaultWriter {
         target_path: &Path,
         header: &RawP3dHeader,
         prov_block: &RawProvenanceBlock,
-        pinned_sections: &[(P3dSectionKind, &[u8]); 4],
+        pinned_sections: &[(P3dSectionKind, SectionPayload<'_>); 4],
         index_total_bytes: u64,
         total_residues: u64,
         cold_pack: &mut ColdPackSink,
@@ -450,11 +443,11 @@ impl StructureVaultWriter {
             writer.write_all(bytemuck::bytes_of(prov_block))?;
 
             let mut written = HEADER_PAGE_BYTES as u64;
-            for (_kind, slice) in pinned_sections {
+            for (_kind, payload) in pinned_sections {
                 let offset = align_up_u64(written, PAGE_ALIGN as u64);
                 write_zero_padding(&mut writer, usize::try_from(offset - written)?)?;
-                writer.write_all(slice)?;
-                written = offset + (slice.len() as u64);
+                payload.write_to(&mut writer)?;
+                written = offset + (payload.byte_len() as u64);
             }
             write_zero_padding(&mut writer, usize::try_from(index_total_bytes - written)?)?;
 
@@ -470,7 +463,7 @@ impl StructureVaultWriter {
             footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..36]);
             writer.write_all(bytemuck::bytes_of(&footer))?;
             writer.flush()?;
-            writer.get_ref().sync_all()?;
+            writer.get_ref().sync_data()?;
         }
 
         let pack_path = p3d_pack_companion_path(target_path);
@@ -484,6 +477,7 @@ impl StructureVaultWriter {
         )?;
 
         fs::rename(&tmp_path, target_path)?;
+        sync_parent_dir(target_path);
         guard.disarm();
         Ok(())
     }
@@ -509,6 +503,10 @@ impl StructureVaultWriter {
 
     /// Calibrates torsion rANS CDF tables, sorts chains deterministically by `(seq_hash64, span_start, span_len)`
     /// for $O(\log N)$ binary search, and writes the `.p3d` + `.p3d.pack` containers atomically.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Sequential calibration, section layout, CRC32C descriptor population, and atomic .p3d+.p3d.pack write"
+    )]
     pub fn finish(&mut self, target_path: &Path) -> anyhow::Result<()> {
         if self.spool_dir.is_none()
             && let Some(parent) = target_path.parent()
@@ -530,13 +528,25 @@ impl StructureVaultWriter {
         // Compute page-aligned section offsets
         let chain_dir_bytes: &[u8] = bytemuck::cast_slice(&assembled.raw_chains);
         let conf_dir_bytes: &[u8] = bytemuck::cast_slice(&assembled.raw_confs);
+        let metadata_payload = match &assembled.metadata_section {
+            MetadataSectionOutput::Bytes(bytes) => SectionPayload::Slice(bytes),
+            MetadataSectionOutput::Spooled {
+                file,
+                byte_len,
+                crc32c,
+            } => SectionPayload::Spool {
+                file,
+                byte_len: *byte_len,
+                crc32c: *crc32c,
+            },
+        };
 
         let mut cur_len = HEADER_PAGE_BYTES as u64;
         for sec_len in [
             chain_dir_bytes.len() as u64,
             conf_dir_bytes.len() as u64,
             assembled.state3di_arena.len() as u64,
-            assembled.metadata_bytes.len() as u64,
+            metadata_payload.byte_len() as u64,
         ] {
             cur_len = align_up_u64(cur_len, PAGE_ALIGN as u64) + sec_len;
         }
@@ -550,25 +560,31 @@ impl StructureVaultWriter {
             byte_len: 0,
         }; P3dSectionKind::COUNT];
 
-        let pinned_sections: [(P3dSectionKind, &[u8]); 4] = [
-            (P3dSectionKind::ChainJoinDir, chain_dir_bytes),
-            (P3dSectionKind::ConformationDir, conf_dir_bytes),
-            (P3dSectionKind::State3DiArena, &assembled.state3di_arena),
+        let pinned_sections: [(P3dSectionKind, SectionPayload<'_>); 4] = [
             (
-                P3dSectionKind::ChainMetadataArena,
-                &assembled.metadata_bytes,
+                P3dSectionKind::ChainJoinDir,
+                SectionPayload::Slice(chain_dir_bytes),
             ),
+            (
+                P3dSectionKind::ConformationDir,
+                SectionPayload::Slice(conf_dir_bytes),
+            ),
+            (
+                P3dSectionKind::State3DiArena,
+                SectionPayload::Slice(&assembled.state3di_arena),
+            ),
+            (P3dSectionKind::ChainMetadataArena, metadata_payload),
         ];
 
         let mut offset_cursor = HEADER_PAGE_BYTES as u64;
-        for (kind, slice) in pinned_sections {
+        for (kind, payload) in pinned_sections {
             let offset = align_up_u64(offset_cursor, PAGE_ALIGN as u64);
-            let len = slice.len() as u64;
+            let len = payload.byte_len() as u64;
             offset_cursor = offset + len;
             descriptors[kind.as_usize()] = RawSectionDescriptor {
                 shard_id: ShardId::MONOLITHIC.get(),
                 pad: 0,
-                crc32c: crc32c::crc32c(slice),
+                crc32c: payload.crc32c(),
                 offset,
                 byte_len: len,
             };
@@ -698,17 +714,18 @@ fn decode_structure_entry(
     source_override: Option<StructureSource>,
     chain_filter: Option<char>,
 ) -> anyhow::Result<DecodedBatchItem> {
-    let uncompressed = match CompressionWrapping::detect(Some(&entry.name), &entry.payload) {
+    let mut decompressed_buf = Vec::new();
+    let uncompressed: &[u8] = match CompressionWrapping::detect(Some(&entry.name), &entry.payload) {
         CompressionWrapping::Gzip => {
             let mut dec = MultiGzDecoder::new(&entry.payload[..]);
-            let mut out = Vec::with_capacity(entry.payload.len() * 4);
-            dec.read_to_end(&mut out)?;
-            out
+            decompressed_buf.reserve(entry.payload.len() * 4);
+            dec.read_to_end(&mut decompressed_buf)?;
+            &decompressed_buf
         }
-        CompressionWrapping::Uncompressed => entry.payload.clone(),
+        CompressionWrapping::Uncompressed => &entry.payload,
     };
 
-    let parsed_chains = parse_structure_bytes(&uncompressed, Some(&entry.name))?;
+    let parsed_chains = parse_structure_bytes(uncompressed, Some(&entry.name))?;
     if parsed_chains.is_empty() {
         anyhow::bail!("No valid polypeptide backbone chains in '{}'", entry.name);
     }
@@ -1049,7 +1066,11 @@ fn collect_directory_structure_files(dir: &Path) -> anyhow::Result<(Vec<PathBuf>
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file() {
+        let is_file = match entry.file_type() {
+            Ok(ft) => ft.is_file() || (ft.is_symlink() && path.is_file()),
+            Err(_) => path.is_file(),
+        };
+        if is_file {
             entries.push(path);
         }
     }
@@ -1123,20 +1144,28 @@ pub fn ingest_3d_path(
             .writer_encode_trigger();
         let mut batch = Vec::with_capacity(512);
         let mut batch_bytes = 0u64;
-        for fpath in files {
-            let payload = fs::read(&fpath)?;
-            input_bytes += payload.len() as u64;
-            batch_bytes += payload.len() as u64;
-            let name = fpath
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("structure.cif")
-                .to_owned();
-            batch.push(RawArchiveEntry { name, payload });
-            if trigger.should_flush(batch_bytes, batch.len()) {
-                process_entry_batch(&batch, options, &mut writer, &mut acc)?;
-                batch.clear();
-                batch_bytes = 0;
+        for path_chunk in files.chunks(256) {
+            let loaded: anyhow::Result<Vec<RawArchiveEntry>> = path_chunk
+                .par_iter()
+                .map(|fpath| {
+                    let payload = fs::read(fpath)?;
+                    let name = fpath
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("structure.cif")
+                        .to_owned();
+                    Ok(RawArchiveEntry { name, payload })
+                })
+                .collect();
+            for entry in loaded? {
+                input_bytes += entry.payload.len() as u64;
+                batch_bytes += entry.payload.len() as u64;
+                batch.push(entry);
+                if trigger.should_flush(batch_bytes, batch.len()) {
+                    process_entry_batch(&batch, options, &mut writer, &mut acc)?;
+                    batch.clear();
+                    batch_bytes = 0;
+                }
             }
         }
         if !batch.is_empty() {
@@ -1153,12 +1182,13 @@ pub fn ingest_3d_path(
     } else {
         let payload = fs::read(input_path)?;
         input_bytes = payload.len() as u64;
+        let artifact = record_in_memory_input_artifact(input_path, &payload);
         let batch = vec![RawArchiveEntry {
             name: file_name_str.to_owned(),
             payload,
         }];
         process_entry_batch(&batch, options, &mut writer, &mut acc)?;
-        Some(lookup_or_hash_input_artifact(input_path))
+        Some(artifact)
     };
 
     if writer.num_chains() == 0 {
