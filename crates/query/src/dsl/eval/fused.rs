@@ -54,6 +54,7 @@ struct FusedAndPlan<'a> {
     anchored_centroid_motifs: Vec<&'a PrositePattern>,
     centroid_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
     compiled_centroid_biophys: Vec<CompiledBiophysPred<'a>>,
+    centroid_max_cys: u16,
     centroid_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
     tier1_other_exprs: Vec<&'a FilterExpr>,
 
@@ -83,6 +84,7 @@ impl<'a> FusedAndPlan<'a> {
             anchored_centroid_motifs: Vec::new(),
             centroid_biophys_preds: Vec::new(),
             compiled_centroid_biophys: Vec::new(),
+            centroid_max_cys: u16::MAX,
             centroid_motif_preds: Vec::new(),
             tier1_other_exprs: Vec::new(),
             is_centroid_preds: Vec::new(),
@@ -114,6 +116,7 @@ impl<'a> FusedAndPlan<'a> {
             .sort_by_key(|e| matches!(e, FilterExpr::Not(_)));
         plan.centroid_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
+        plan.centroid_max_cys = extract_max_cys_bound(&plan.centroid_biophys_preds);
         plan.compiled_centroid_biophys = plan
             .centroid_biophys_preds
             .iter()
@@ -437,6 +440,7 @@ impl<S: VaultStorage> VaultService<S> {
                     if !matches_packed_compiled_biophysics_and_motifs(
                         aa_slice,
                         len,
+                        plan.centroid_max_cys,
                         &plan.compiled_centroid_biophys,
                         &plan.centroid_motif_preds,
                     ) {
@@ -541,6 +545,7 @@ impl<S: VaultStorage> VaultService<S> {
         if base.is_empty() || (biophys_preds.is_empty() && motif_preds.is_empty()) {
             return Ok(RoaringBitmap::new());
         }
+        let max_cys = extract_max_cys_bound(biophys_preds);
         let compiled_biophys: Vec<CompiledBiophysPred<'_>> = biophys_preds
             .iter()
             .map(|&(m, p)| CompiledBiophysPred::from_pair(m, p))
@@ -548,18 +553,23 @@ impl<S: VaultStorage> VaultService<S> {
         match biophysics_mode {
             BiophysicsEvalMode::CentroidFast => Ok(self.eval_centroid_fast_biophysics_and_motifs(
                 base,
+                max_cys,
                 &compiled_biophys,
                 motif_preds,
             )),
-            BiophysicsEvalMode::ExactMember => {
-                self.eval_exact_member_biophysics_and_motifs(base, &compiled_biophys, motif_preds)
-            }
+            BiophysicsEvalMode::ExactMember => self.eval_exact_member_biophysics_and_motifs(
+                base,
+                max_cys,
+                &compiled_biophys,
+                motif_preds,
+            ),
         }
     }
 
     fn eval_centroid_fast_biophysics_and_motifs(
         &self,
         base: &RoaringBitmap,
+        max_cys: u16,
         compiled_biophys: &[CompiledBiophysPred<'_>],
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
     ) -> RoaringBitmap {
@@ -579,6 +589,7 @@ impl<S: VaultStorage> VaultService<S> {
             matches_packed_compiled_biophysics_and_motifs(
                 aa_slice,
                 len,
+                max_cys,
                 compiled_biophys,
                 motif_preds,
             )
@@ -588,6 +599,7 @@ impl<S: VaultStorage> VaultService<S> {
     fn eval_exact_member_biophysics_and_motifs(
         &self,
         base: &RoaringBitmap,
+        max_cys: u16,
         compiled_biophys: &[CompiledBiophysPred<'_>],
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
     ) -> anyhow::Result<RoaringBitmap> {
@@ -650,6 +662,7 @@ impl<S: VaultStorage> VaultService<S> {
                     if matches_packed_compiled_biophysics_and_motifs(
                         aa_slice,
                         len,
+                        max_cys,
                         compiled_biophys,
                         motif_preds,
                     ) {
@@ -687,14 +700,37 @@ impl<S: VaultStorage> VaultService<S> {
 }
 
 #[inline]
+fn extract_max_cys_bound(preds: &[(BiophysicsMetric, &NumericPredicate<f32>)]) -> u16 {
+    let mut max_cys = u16::MAX;
+    for &(metric, pred) in preds {
+        if metric == BiophysicsMetric::CysCount
+            && let Some((_lo, hi)) = pred.positive_bounds_f32(0.0, f32::from(u16::MAX))
+            && hi >= 0.0
+            && hi < f32::from(u16::MAX)
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "hi is verified in [0.0, f32::from(u16::MAX))"
+            )]
+            let cap = hi.floor() as u16;
+            max_cys = max_cys.min(cap);
+        }
+    }
+    max_cys
+}
+
+#[inline]
 fn matches_packed_compiled_biophysics_and_motifs(
     aa_slice: &[u8],
     len: u16,
+    max_cys: u16,
     compiled_biophys: &[CompiledBiophysPred<'_>],
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
 ) -> bool {
     if !compiled_biophys.is_empty() {
-        let Some(comp) = AaComposition::from_packed_5bit(aa_slice, len) else {
+        let Some(comp) = AaComposition::from_packed_5bit_with_max_cys(aa_slice, len, max_cys)
+        else {
             return false;
         };
         if !compiled_biophys.iter().all(|cp| cp.matches(&comp)) {

@@ -13,10 +13,10 @@
 //! - Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$)
 
 use crate::packed::packed_5bit_byte_len;
-use crate::simd::visit_packed_residues_5bit;
+use crate::simd::packed_8x_5bit_has_lane_eq;
 use crate::types::Residue;
-use core::ops::ControlFlow;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 /// Standard IUPAC average isotopic amino acid residue masses in Daltons indexed by canonical `Residue` (`0..20`, `A..=Y`).
 pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = [
@@ -68,6 +68,53 @@ pub const KYTE_DOOLITTLE_HYDROPATHY: [f32; 20] = [
     -0.9, // W (18)
     -1.3, // Y (19)
 ];
+
+/// Exact fixed-point tenths (`10 * hydropathy`) of [`KYTE_DOOLITTLE_HYDROPATHY`], enabling
+/// single-pass `i32` dot-product accumulation with zero IEEE-754 decimal representation noise.
+const KYTE_DOOLITTLE_TENTHS: [i16; 20] = [
+    18,  // A (0)
+    25,  // C (1)
+    -35, // D (2)
+    -35, // E (3)
+    28,  // F (4)
+    -4,  // G (5)
+    -32, // H (6)
+    45,  // I (7)
+    -39, // K (8)
+    38,  // L (9)
+    19,  // M (10)
+    -35, // N (11)
+    -16, // P (12)
+    -35, // Q (13)
+    -45, // R (14)
+    -8,  // S (15)
+    -7,  // T (16)
+    42,  // V (17)
+    -9,  // W (18)
+    -13, // Y (19)
+];
+
+const C_LOG2_C_LUT_LEN: usize = 4096;
+
+/// L1-resident (`16 KiB`) lookup table of `c * log2(c)` for `c in 0..4096`, computed in `f64`
+/// and rounded to `f32` to eliminate per-amino-acid `f32::log2` calls in [`AaComposition::shannon_entropy_bits`].
+static C_LOG2_C_LUT: LazyLock<[f32; C_LOG2_C_LUT_LEN]> = LazyLock::new(|| {
+    core::array::from_fn(|c| {
+        if c <= 1 {
+            0.0
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "c in 2..4096 is exact in f64; c * log2(c) <= 49,152 fits in f32 with 0.5 ULP rounding"
+            )]
+            {
+                let cf = c as f64;
+                (cf * cf.log2()) as f32
+            }
+        }
+    })
+});
 
 // Standard Lehninger / IPC pKa constants:
 // N-term = 8.0, C-term = 3.1, Asp = 3.9, Glu = 4.1, His = 6.0, Cys = 8.3, Tyr = 10.1, Lys = 10.5, Arg = 12.5
@@ -165,10 +212,23 @@ impl AaComposition {
         non_canonical: 0,
     };
 
-    /// Builds an [`AaComposition`] in a single linear pass over `residues`.
+    /// Builds an [`AaComposition`] in a single branchless linear pass over `residues`.
     #[inline]
     #[must_use]
     pub fn from_residues(residues: &[Residue]) -> Self {
+        if u16::try_from(residues.len()).is_ok() {
+            let mut bins = [0u16; 32];
+            for &r in residues {
+                bins[r.as_usize() & 0x1F] += 1;
+            }
+            let mut counts = [0u16; 20];
+            counts.copy_from_slice(&bins[..20]);
+            let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+            return Self {
+                counts,
+                non_canonical,
+            };
+        }
         let mut comp = Self::EMPTY;
         for &r in residues {
             comp.add_residue(r);
@@ -181,17 +241,83 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn from_packed_5bit(packed: &[u8], len: u16) -> Option<Self> {
-        if packed.len() < packed_5bit_byte_len(usize::from(len)) {
+        Self::from_packed_5bit_with_max_cys(packed, len, u16::MAX)
+    }
+
+    /// Builds an [`AaComposition`] directly from a 5-bit packed residue slice while enforcing an
+    /// early-abort upper bound `cys_count <= max_cys`.
+    ///
+    /// Uses a branchless 32-bin `[u16; 32]` stack histogram (deferring invalid-code `26..=31` and
+    /// non-canonical `20..=25` reduction to the end of the sequence) and SWAR 8-lane `Residue::C`
+    /// word rejection when `max_cys == 0`.
+    #[inline]
+    #[must_use]
+    pub fn from_packed_5bit_with_max_cys(packed: &[u8], len: u16, max_cys: u16) -> Option<Self> {
+        let len_usize = usize::from(len);
+        let needed = packed_5bit_byte_len(len_usize);
+        if packed.len() < needed {
             return None;
         }
-        let mut comp = Self::EMPTY;
-        match visit_packed_residues_5bit(packed, len, |_, res| {
-            comp.add_residue(res);
-            ControlFlow::Continue(())
-        }) {
-            ControlFlow::Continue(visited) if visited == len => Some(comp),
-            _ => None,
+        let mut bins = [0u16; 32];
+        let full_groups = len_usize / 8;
+        let rem = len_usize % 8;
+        let cys_code = Residue::C.as_u8();
+        let cys_idx = Residue::C.as_usize();
+
+        for group in 0..full_groups {
+            let off = group * 5;
+            let b = &packed[off..off + 5];
+            let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+            if max_cys == 0 && packed_8x_5bit_has_lane_eq(w, cys_code) {
+                return None;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "masked with 0x1F, so value is in 0..32"
+            )]
+            {
+                bins[(w as usize) & 0x1F] += 1;
+                bins[((w >> 5) as usize) & 0x1F] += 1;
+                bins[((w >> 10) as usize) & 0x1F] += 1;
+                bins[((w >> 15) as usize) & 0x1F] += 1;
+                bins[((w >> 20) as usize) & 0x1F] += 1;
+                bins[((w >> 25) as usize) & 0x1F] += 1;
+                bins[((w >> 30) as usize) & 0x1F] += 1;
+                bins[((w >> 35) as usize) & 0x1F] += 1;
+            }
+            if max_cys < u16::MAX && bins[cys_idx] > max_cys {
+                return None;
+            }
         }
+
+        if rem > 0 {
+            let tail = &packed[full_groups * 5..needed];
+            let mut tail_buf = [0u8; 8];
+            tail_buf[..tail.len()].copy_from_slice(tail);
+            let w = u64::from_le_bytes(tail_buf);
+            for i in 0..rem {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "masked with 0x1F, so value is in 0..32"
+                )]
+                let code = ((w >> (i * 5)) as usize) & 0x1F;
+                bins[code] += 1;
+            }
+        }
+
+        if (bins[26] | bins[27] | bins[28] | bins[29] | bins[30] | bins[31]) != 0
+            || bins[cys_idx] > max_cys
+        {
+            return None;
+        }
+
+        let mut counts = [0u16; 20];
+        counts.copy_from_slice(&bins[..20]);
+        let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+        Some(Self {
+            counts,
+            non_canonical,
+        })
     }
 
     /// Increments the count for `r`.
@@ -366,19 +492,38 @@ impl AaComposition {
         f32::midpoint(lo, hi)
     }
 
+    /// Returns `(sum_tenths, canonical_len)` where `sum_tenths = sum(counts[i] * KYTE_DOOLITTLE_TENTHS[i])`,
+    /// computed in a single 20-element integer pass.
+    #[inline]
+    #[must_use]
+    pub const fn gravy_tenths_sum(&self) -> (i32, u32) {
+        let mut sum_tenths = 0i32;
+        let mut canon = 0u32;
+        let mut i = 0usize;
+        while i < 20 {
+            let cnt = self.counts[i];
+            canon += cnt as u32;
+            sum_tenths += (cnt as i32) * (KYTE_DOOLITTLE_TENTHS[i] as i32);
+            i += 1;
+        }
+        (sum_tenths, canon)
+    }
+
     /// Computes Kyte-Doolittle (1982) Grand Average of Hydropathy (`GRAVY`).
     #[inline]
     #[must_use]
     pub fn gravy(&self) -> f32 {
-        let canon = self.canonical_len();
+        let (sum_tenths, canon) = self.gravy_tenths_sum();
         if canon == 0 {
             return 0.0;
         }
-        let mut sum = 0.0_f32;
-        for (i, &cnt) in self.counts.iter().enumerate() {
-            sum += f32::from(cnt) * KYTE_DOOLITTLE_HYDROPATHY[i];
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sum_tenths in [-2_949_075, +2_949_075] and canon * 10 <= 6_553_500 are both exact in 24-bit IEEE-754 f32 significand"
+        )]
+        {
+            (sum_tenths as f32) / ((canon * 10) as f32)
         }
-        sum / (canon as f32)
     }
 
     /// Returns raw Cysteine (`C`) residue count.
@@ -421,6 +566,10 @@ impl AaComposition {
     }
 
     /// Computes 1D amino acid Shannon composition entropy in bits ($0.0..=4.321928$).
+    ///
+    /// Uses the algebraic identity `(N * log2(N) - sum(c_i * log2(c_i))) / N`
+    /// backed by the L1-resident (`16 KiB`) [`C_LOG2_C_LUT`], eliminating all 20 transcendental
+    /// `f32::log2` calls and per-residue branches when `canonical_len() < 4096`.
     #[inline]
     #[must_use]
     pub fn shannon_entropy_bits(&self) -> f32 {
@@ -428,15 +577,35 @@ impl AaComposition {
         if canon <= 1 {
             return 0.0;
         }
-        let inv_n = 1.0_f32 / (canon as f32);
-        let mut h = 0.0_f32;
+        let lut = &*C_LOG2_C_LUT;
+        let canon_usize = canon as usize;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canon <= 65,535 * 20 fits in f32"
+        )]
+        let canon_f32 = canon as f32;
+
+        if canon_usize < C_LOG2_C_LUT_LEN {
+            let n_log2_n = lut[canon_usize];
+            let mut sum_c_log2_c = 0.0_f32;
+            for &cnt in &self.counts {
+                sum_c_log2_c += lut[cnt as usize];
+            }
+            return ((n_log2_n - sum_c_log2_c) / canon_f32).max(0.0);
+        }
+
+        let n_log2_n = canon_f32 * canon_f32.log2();
+        let mut sum_c_log2_c = 0.0_f32;
         for &cnt in &self.counts {
-            if cnt > 0 {
-                let p = f32::from(cnt) * inv_n;
-                h -= p * p.log2();
+            let idx = cnt as usize;
+            if idx < C_LOG2_C_LUT_LEN {
+                sum_c_log2_c += lut[idx];
+            } else {
+                let cf = f32::from(cnt);
+                sum_c_log2_c += cf * cf.log2();
             }
         }
-        h.max(0.0)
+        ((n_log2_n - sum_c_log2_c) / canon_f32).max(0.0)
     }
 
     /// Computes molecular weight in Daltons (`mw_da`) using standard IUPAC average isotopic
@@ -860,5 +1029,53 @@ mod tests {
         assert!(impossible.is_always_false());
         let tautology = LinearPiPredicate::from_predicate(|pi| (0.0..=14.0).contains(&pi));
         assert!(tautology.is_always_true());
+    }
+
+    #[test]
+    fn test_packed_5bit_with_max_cys_and_luts() {
+        for (i, &kd) in KYTE_DOOLITTLE_HYDROPATHY.iter().enumerate() {
+            let from_tenths = f32::from(KYTE_DOOLITTLE_TENTHS[i]) / 10.0;
+            assert!(
+                (from_tenths - kd).abs() < 1e-6,
+                "mismatch at residue {i}: {from_tenths} vs {kd}"
+            );
+        }
+
+        // Sequence with C in word 0, word 1, and in the < 8 residue tail, plus non-canonical X/B
+        let s_word0 = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+        let packed_w0 = crate::packed::pack_residues_5bit(&s_word0);
+        assert!(AaComposition::from_packed_5bit_with_max_cys(&packed_w0, 20, 0).is_none());
+        assert_eq!(
+            AaComposition::from_packed_5bit_with_max_cys(&packed_w0, 20, 1),
+            Some(AaComposition::from_residues(&s_word0))
+        );
+
+        // Sequence with C only in the tail (pos 17 out of 19) and non-canonical residues B, X, Z
+        let s_tail = parse_seq("ADEFGHIKLMNPQRSTVCBX");
+        let packed_tail = crate::packed::pack_residues_5bit(&s_tail);
+        assert!(AaComposition::from_packed_5bit_with_max_cys(&packed_tail, 20, 0).is_none());
+        let comp_tail =
+            AaComposition::from_packed_5bit_with_max_cys(&packed_tail, 20, 1).expect("1 cys ok");
+        assert_eq!(comp_tail, AaComposition::from_residues(&s_tail));
+        assert_eq!(comp_tail.total_len(), 20);
+        assert_eq!(comp_tail.canonical_len(), 18);
+
+        // Sequence > 4096 residues to exercise the >= 4096 Shannon entropy fallback path
+        let mut giant_seq = Vec::with_capacity(5000);
+        for _ in 0..4500 {
+            giant_seq.push(Residue::A);
+        }
+        for _ in 0..500 {
+            giant_seq.push(Residue::G);
+        }
+        let giant_comp = AaComposition::from_residues(&giant_seq);
+        let p_a = 4500.0_f32 / 5000.0;
+        let p_g = 500.0_f32 / 5000.0;
+        let expected_h = -(p_a * p_a.log2() + p_g * p_g.log2());
+        assert!(
+            (giant_comp.shannon_entropy_bits() - expected_h).abs() < 1e-5,
+            "giant entropy = {}, expected = {expected_h}",
+            giant_comp.shannon_entropy_bits()
+        );
     }
 }

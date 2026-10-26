@@ -136,6 +136,29 @@ fn max_u16_64_sse2(bins: &[u16; 64]) -> u16 {
     }
 }
 
+const LANE_LSB_5BIT: u64 = 0x0000_0008_4210_8421;
+const LANE_MSB_5BIT: u64 = 0x0000_0084_2108_4210;
+
+/// Checks in parallel directly on a packed 40-bit (8 x 5-bit lane) word `w` whether all 8 lanes
+/// hold valid `Residue` discriminants (`< 26`) without butterfly unpacking.
+///
+/// A 5-bit code is `>= 26` (`11010_2 ..= 11111_2`) if and only if bit 4 (`16`) and bit 3 (`8`)
+/// are both `1`, and at least one of bit 2 (`4`) or bit 1 (`2`) is `1`.
+#[inline]
+#[must_use]
+pub const fn packed_8x_5bit_all_below_26(w: u64) -> bool {
+    ((w & (w << 1) & ((w << 2) | (w << 3))) & LANE_MSB_5BIT) == 0
+}
+
+/// Checks in parallel directly on a packed 40-bit (8 x 5-bit lane) word `w` whether any of the 8
+/// 5-bit lanes equals `code` (`0..32`) without butterfly unpacking.
+#[inline]
+#[must_use]
+pub const fn packed_8x_5bit_has_lane_eq(w: u64, code: u8) -> bool {
+    let x = w ^ (code as u64).wrapping_mul(LANE_LSB_5BIT);
+    (x.wrapping_sub(LANE_LSB_5BIT) & !x & LANE_MSB_5BIT) != 0
+}
+
 /// Unpacks 8 consecutive 5-bit codes (`40 bits` in `bits 0..40` of `w`) into the 8 bytes of a `u64`
 /// using a 3-step (`O(log2(8))`) parallel SWAR butterfly.
 ///

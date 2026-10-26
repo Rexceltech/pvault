@@ -3,23 +3,12 @@
 use crate::biophysics::AaComposition;
 use crate::packed::{unpack_3di_at, unpack_residue_at};
 use crate::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
-use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
+use crate::simd::{
+    decode_8_residues_swar, decode_8_state3di_swar, packed_8x_5bit_all_below_26,
+    packed_8x_5bit_has_lane_eq,
+};
 use crate::types::{CentroidPos, Residue, State3Di};
 use core::num::NonZeroU16;
-
-const LANE_LSB_5BIT: u64 = 0x0000_0008_4210_8421;
-const LANE_MSB_5BIT: u64 = 0x0000_0084_2108_4210;
-
-#[inline]
-const fn packed_8x_5bit_all_below_26(w: u64) -> bool {
-    ((w & (w << 1) & ((w << 2) | (w << 3))) & LANE_MSB_5BIT) == 0
-}
-
-#[inline]
-const fn packed_8x_5bit_has_lane_eq(w: u64, code: u8) -> bool {
-    let x = w ^ (code as u64).wrapping_mul(LANE_LSB_5BIT);
-    (x.wrapping_sub(LANE_LSB_5BIT) & !x & LANE_MSB_5BIT) != 0
-}
 
 /// Compile-time lower bounds on sequence length and canonical amino acid class counts implied by
 /// mandatory non-wildcard repetitions in a [`PrositePattern`] (`INV-OPT-DOMAIN-BOUNDS`).
