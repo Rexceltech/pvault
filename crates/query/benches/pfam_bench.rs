@@ -1398,6 +1398,44 @@ fn bench_pfam(c: &mut Criterion) {
                     u30_rep.summary.matched_cluster_count
                 );
 
+                let u30_biophys_spec = MetadataFilterSpec::parse_where(
+                    Some("cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0"),
+                    pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+                )
+                .expect("u30_biophys_spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                    0,
+                    Some(5),
+                ));
+                let _ = u30_svc
+                    .evaluate_filter_expr(
+                        &u30_biophys_spec.expr,
+                        pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+                    )
+                    .expect("warm u30 evaluate_filter_expr biophysics");
+                let t_eval = Instant::now();
+                let bm = u30_svc
+                    .evaluate_filter_expr(
+                        &u30_biophys_spec.expr,
+                        pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+                    )
+                    .expect("u30 evaluate_filter_expr biophysics");
+                println!(
+                    "  [UniRef30 Full 36.29M-Centroid 4-Predicate Biophysics Eval Only (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matching sequences)",
+                    t_eval.elapsed(),
+                    bm.len()
+                );
+                let t_u30_biophys = Instant::now();
+                let u30_bio_rep = u30_svc
+                    .filter_metadata_with_summary(&u30_biophys_spec)
+                    .expect("u30 filter_metadata_with_summary biophysics");
+                println!(
+                    "  [UniRef30 Full 36.29M-Centroid 4-Predicate Biophysics + Summary (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matched sequences, {} clusters)",
+                    t_u30_biophys.elapsed(),
+                    u30_bio_rep.summary.matched_seq_count,
+                    u30_bio_rep.summary.matched_cluster_count
+                );
+
                 let high_conf_3d_spec = MetadataFilterSpec::parse_where(
                     Some("has_3d = true AND plddt >= 85"),
                     pvault_query::dsl::BiophysicsEvalMode::ExactMember,
