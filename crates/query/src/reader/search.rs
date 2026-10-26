@@ -8,15 +8,15 @@ pub use crate::reader::lookup::{
 use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_with_lut_into};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
 use pvault_core::search::{
-    AlignerScratch, CompositionBiasMode, EValueThreshold, HomologSearchPassMode, MotifSpan,
-    PrefilterScore, PrositePattern, QueryKmerScorer, QueryPssmProfile, ScoringMode,
+    AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
+    MotifSpan, PrefilterScore, PrositePattern, QueryKmerScorer, QueryPssmProfile, ScoringMode,
     align_pssm_to_scratch_target_with_options, align_query_to_centroid_with_options,
     align_query_to_scratch_target_with_options, compute_karlin_altschul_stats,
     homolog_centroid_len_bounds,
 };
 use pvault_core::types::{
-    ClusterId, ClusterMemberRole, LengthBucket, MemberPos, PercentageRange, RawClusterMeta,
-    Residue, SeqId, TaxId,
+    ClusterId, ClusterMemberRole, EntropyBin, LengthBucket, MemberPos, PercentageRange,
+    RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
@@ -25,6 +25,10 @@ use pvault_storage::syncmer_index::{
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
+
+const SHORTLIST_CAP: usize = 256;
+const MAX_PASS1_PROFILE_SEEDS: usize = 16;
+const MAX_PASS2_SYNCMER_SEEDS: usize = 4;
 
 /// Summary of a transitive homolog search match against a cluster centroid + its projected members.
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +178,411 @@ pub trait VaultSearchExt<S: VaultStorage> {
     ) -> anyhow::Result<RoaringBitmap>;
 }
 
+/// Borrowed execution context for two-stage homology search across `CentroidArena`.
+struct HomologSearchContext<'a, S: VaultStorage> {
+    reader: &'a VaultReader<S>,
+    query: &'a [Residue],
+    params: &'a HomologSearchParams<'a>,
+    min_centroid_len: u16,
+    max_centroid_len: u16,
+    query_len_u16: u16,
+    db_total_residues: u64,
+}
+
+impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
+    fn new(
+        reader: &'a VaultReader<S>,
+        query: &'a [Residue],
+        params: &'a HomologSearchParams<'a>,
+    ) -> Self {
+        let view = reader.index_view();
+        let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query.len());
+        let query_len_u16 = u16::try_from(query.len()).unwrap_or(u16::MAX);
+        let db_total_residues = view.header().num_seqs.max(1).saturating_mul(250);
+        Self {
+            reader,
+            query,
+            params,
+            min_centroid_len,
+            max_centroid_len,
+            query_len_u16,
+            db_total_residues,
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit slice"
+    )]
+    fn unpack_target_residues(&self, meta: &RawClusterMeta, scratch: &mut AlignerScratch) -> bool {
+        let arena = self.reader.index_view().centroid_arena();
+        let len = meta.centroid_len as usize;
+        let off = meta.centroid_data_offset as usize;
+        let aa_bytes = packed_5bit_byte_len(len);
+        let Some(slice) = arena.get(off..off + aa_bytes) else {
+            return false;
+        };
+        unpack_residues_5bit_into(slice, len, &mut scratch.target_aa)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_idx fits in u32 ClusterId"
+    )]
+    fn unpack_centroid_entropy(&self, c_idx: usize, len: usize) -> Option<Vec<EntropyBin>> {
+        if !matches!(self.params.scoring_mode, ScoringMode::EntropyWeightedCore) {
+            return None;
+        }
+        let cid = ClusterId::new(c_idx as u32)?;
+        self.reader
+            .index_view()
+            .centroid_entropy_slice(cid)
+            .map(|es| unpack_entropy_2bit(es, len))
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_idx fits in u32 ClusterId"
+    )]
+    fn finalize_hit(
+        &self,
+        c_idx: usize,
+        meta: &RawClusterMeta,
+        aln: &CentroidAlignment,
+    ) -> Option<TransitiveClusterHit> {
+        if self.params.min_pct_id > 0 && aln.score <= 0 {
+            return None;
+        }
+        if aln.cov_query < self.params.min_cov && aln.cov_target < self.params.min_cov {
+            return None;
+        }
+        let ka = compute_karlin_altschul_stats(
+            aln.score,
+            self.query_len_u16,
+            meta.centroid_len,
+            self.db_total_residues,
+        );
+        if let Some(max_ev) = self.params.max_e_value
+            && ka.e_value > max_ev.get()
+        {
+            return None;
+        }
+        let len = meta.centroid_len as usize;
+        let (query_start, query_end, centroid_start, centroid_end) = aln.alignment_span_1based();
+        let cigar = aln.to_cigar_string();
+        let pct_id_to_query = if self.query.len() > len.saturating_mul(2) {
+            u8::try_from(
+                ((usize::from(aln.pct_id_aligned) * usize::from(aln.cov_query)) / 100).min(100),
+            )
+            .unwrap_or(aln.pct_id)
+        } else {
+            aln.pct_id
+        };
+        Some(TransitiveClusterHit {
+            cluster_id: ClusterId::new(c_idx as u32)?,
+            centroid_seq_id: SeqId::new(meta.first_seq_id)?,
+            alignment_score: aln.score,
+            bit_score: ka.bit_score,
+            e_value: ka.e_value,
+            pct_id_to_query,
+            pct_id_aligned: aln.pct_id_aligned,
+            core_pct_id: aln.core_pct_id,
+            cov_query: aln.cov_query,
+            cov_target: aln.cov_target,
+            query_start,
+            query_end,
+            centroid_start,
+            centroid_end,
+            centroid_len: meta.centroid_len,
+            member_count: meta.member_count,
+            cigar,
+        })
+    }
+
+    #[inline]
+    fn align_pass1_candidate(
+        &self,
+        c_idx: usize,
+        meta: &RawClusterMeta,
+        scratch: &mut AlignerScratch,
+    ) -> Option<TransitiveClusterHit> {
+        if !self.unpack_target_residues(meta, scratch) {
+            return None;
+        }
+        let ent_bins = self.unpack_centroid_entropy(c_idx, meta.centroid_len as usize);
+        let aln = align_query_to_scratch_target_with_options(
+            self.query,
+            self.params.min_pct_id,
+            self.params.comp_bias,
+            self.params.scoring_mode,
+            ent_bins.as_deref(),
+            scratch,
+        )?;
+        self.finalize_hit(c_idx, meta, &aln)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit slice"
+    )]
+    fn run_pass1(&self) -> Vec<TransitiveClusterHit> {
+        let view = self.reader.index_view();
+        let clusters = view.clusters();
+        let arena = view.centroid_arena();
+        let candidate_seqs = self.params.candidate_seqs;
+
+        if self.query.len() < 5 || clusters.len() <= SHORTLIST_CAP {
+            return clusters
+                .par_iter()
+                .enumerate()
+                .map_init(AlignerScratch::new, |scratch, (c_idx, meta)| {
+                    if let Some(filter_bm) = candidate_seqs
+                        && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+                    {
+                        return None;
+                    }
+                    self.align_pass1_candidate(c_idx, meta, scratch)
+                })
+                .flatten()
+                .collect();
+        }
+
+        let scorer = QueryKmerScorer::new(self.query);
+        let stage0_shortlist = view.syncmer_index().and_then(|syncmer_view| {
+            query_syncmer_shortlist(syncmer_view, self.query, clusters, candidate_seqs)
+        });
+
+        let score_candidate = |c_idx: usize, meta: &RawClusterMeta, check_bm: bool| {
+            let len = meta.centroid_len;
+            if len < self.min_centroid_len || len > self.max_centroid_len {
+                return None;
+            }
+            if check_bm
+                && let Some(filter_bm) = candidate_seqs
+                && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+            {
+                return None;
+            }
+            let off = meta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(len as usize);
+            let slice = arena.get(off..off + aa_bytes)?;
+            let outcome = scorer.evaluate_packed_centroid(slice, len, self.params.min_pct_id);
+            outcome.is_candidate().then_some((outcome.score(), c_idx))
+        };
+
+        let mut candidates: Vec<(PrefilterScore, usize)> = if let Some(shortlist) = stage0_shortlist
+        {
+            shortlist
+                .into_par_iter()
+                .filter_map(|c_idx| score_candidate(c_idx, clusters.get(c_idx)?, false))
+                .collect()
+        } else {
+            self.reader.storage().advise_sequential_centroids(true);
+            let cands = clusters
+                .par_iter()
+                .enumerate()
+                .filter_map(|(c_idx, meta)| score_candidate(c_idx, meta, true))
+                .collect();
+            self.reader.storage().advise_sequential_centroids(false);
+            cands
+        };
+
+        if candidates.len() > SHORTLIST_CAP {
+            candidates.select_nth_unstable_by(SHORTLIST_CAP, |a, b| {
+                b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+            });
+            candidates.truncate(SHORTLIST_CAP);
+        }
+        candidates.sort_unstable_by_key(|&(_, c_idx)| c_idx);
+
+        candidates
+            .into_par_iter()
+            .map_init(AlignerScratch::new, |scratch, (_score, c_idx)| {
+                self.align_pass1_candidate(c_idx, &clusters[c_idx], scratch)
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn should_run_pass2(&self, hits: &[TransitiveClusterHit]) -> bool {
+        if hits.is_empty() || self.query.len() < 5 {
+            return false;
+        }
+        match self.params.pass_mode {
+            HomologSearchPassMode::SinglePassFast => false,
+            HomologSearchPassMode::TwoPassAdaptive => {
+                hits.len() < 8
+                    || hits
+                        .iter()
+                        .take(8)
+                        .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
+                        < 512
+            }
+            HomologSearchPassMode::TwoPassForced => true,
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit slice and c_idx fits in u32"
+    )]
+    fn collect_pass2_seed_centroids(
+        &self,
+        hits: &[TransitiveClusterHit],
+    ) -> Vec<(Vec<Residue>, SequenceDelta, u8)> {
+        let view = self.reader.index_view();
+        let clusters = view.clusters();
+        let arena = view.centroid_arena();
+        let mut profile_scratch = AlignerScratch::new();
+        let mut seed_centroids = Vec::with_capacity(hits.len().min(MAX_PASS1_PROFILE_SEEDS));
+
+        for hit in hits.iter().take(MAX_PASS1_PROFILE_SEEDS) {
+            let c_idx = hit.cluster_id.get() as usize;
+            let Some(meta) = clusters.get(c_idx) else {
+                continue;
+            };
+            let len = meta.centroid_len as usize;
+            let off = meta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(len);
+            let Some(slice) = arena.get(off..off + aa_bytes) else {
+                continue;
+            };
+            let mut centroid_aa = Vec::with_capacity(len);
+            if !unpack_residues_5bit_into(slice, len, &mut centroid_aa) {
+                continue;
+            }
+            if let Some(aln) = align_query_to_centroid_with_options(
+                self.query,
+                &centroid_aa,
+                0,
+                self.params.comp_bias,
+                self.params.scoring_mode,
+                None,
+                &mut profile_scratch,
+            ) {
+                seed_centroids.push((centroid_aa, aln.query_to_centroid, hit.pct_id_aligned));
+            }
+        }
+        seed_centroids
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_idx fits in u32 ClusterId"
+    )]
+    fn build_pass2_shortlist(
+        &self,
+        hits: &[TransitiveClusterHit],
+        seed_centroids: &[(Vec<Residue>, SequenceDelta, u8)],
+    ) -> Vec<usize> {
+        let view = self.reader.index_view();
+        let clusters = view.clusters();
+        let candidate_seqs = self.params.candidate_seqs;
+
+        let mut seen_clusters = RoaringBitmap::new();
+        for hit in hits {
+            seen_clusters.insert(hit.cluster_id.get());
+        }
+
+        let mut pass2_shortlist = Vec::new();
+        if clusters.len() <= SHORTLIST_CAP {
+            for (c_idx, meta) in clusters.iter().enumerate() {
+                if seen_clusters.contains(c_idx as u32) {
+                    continue;
+                }
+                if let Some(filter_bm) = candidate_seqs
+                    && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+                {
+                    continue;
+                }
+                pass2_shortlist.push(c_idx);
+            }
+        } else if let Some(syncmer_view) = view.syncmer_index() {
+            let mut union_bm = RoaringBitmap::new();
+            for (seed_res, _, _) in seed_centroids.iter().take(MAX_PASS2_SYNCMER_SEEDS) {
+                if let Some(cands) =
+                    query_syncmer_shortlist(syncmer_view, seed_res, clusters, candidate_seqs)
+                {
+                    for c_idx in cands {
+                        if !seen_clusters.contains(c_idx as u32) {
+                            union_bm.insert(c_idx as u32);
+                        }
+                    }
+                }
+            }
+            pass2_shortlist.extend(
+                union_bm
+                    .into_iter()
+                    .take(SHORTLIST_CAP)
+                    .map(|id| id as usize),
+            );
+        }
+        pass2_shortlist
+    }
+
+    fn run_pass2(&self, hits: &mut Vec<TransitiveClusterHit>) {
+        let seed_centroids = self.collect_pass2_seed_centroids(hits);
+        if seed_centroids.is_empty() {
+            return;
+        }
+        let pass2_shortlist = self.build_pass2_shortlist(hits, &seed_centroids);
+        if pass2_shortlist.is_empty() {
+            return;
+        }
+
+        let seed_refs: Vec<(&[Residue], &SequenceDelta, u8)> = seed_centroids
+            .iter()
+            .map(|(res, delta, pct)| (res.as_slice(), delta, *pct))
+            .collect();
+        let pssm = QueryPssmProfile::from_pass1_centroids(self.query, &seed_refs);
+        let clusters = self.reader.index_view().clusters();
+
+        let pass2_hits: Vec<TransitiveClusterHit> = pass2_shortlist
+            .into_par_iter()
+            .map_init(AlignerScratch::new, |scratch, c_idx| {
+                let meta = clusters.get(c_idx)?;
+                if meta.centroid_len < self.min_centroid_len
+                    || meta.centroid_len > self.max_centroid_len
+                {
+                    return None;
+                }
+                if !self.unpack_target_residues(meta, scratch) {
+                    return None;
+                }
+                let ent_bins = self.unpack_centroid_entropy(c_idx, meta.centroid_len as usize);
+                let aln = align_pssm_to_scratch_target_with_options(
+                    self.query,
+                    &pssm,
+                    self.params.min_pct_id,
+                    self.params.comp_bias,
+                    self.params.scoring_mode,
+                    ent_bins.as_deref(),
+                    scratch,
+                )?;
+                self.finalize_hit(c_idx, meta, &aln)
+            })
+            .flatten()
+            .collect();
+
+        if !pass2_hits.is_empty() {
+            hits.extend(pass2_hits);
+            sort_homolog_hits(hits);
+        }
+    }
+}
+
+#[inline]
+fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
+    hits.sort_unstable_by(|a, b| {
+        b.alignment_score
+            .cmp(&a.alignment_score)
+            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+    });
+}
+
 impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
     /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
     /// `PrositePattern` (`rayon` data-parallel, zero I/O).
@@ -254,8 +663,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         }
 
         // Full Scan Path: Partition `ClusterDir` into `target_chunks`
-        // contiguous chunks (`8..=64` across active Rayon workers) and build disjoint `RoaringBitmap`s in parallel,
-        // eliminating intermediate `Vec<Range<u32>>` allocation and single-threaded bitmap insertion.
+        // contiguous chunks (`8..=64` across active Rayon workers) and build disjoint `RoaringBitmap`s in parallel.
         self.storage().advise_sequential_centroids(true);
         let mut out = clusters
             .par_chunks(chunk_len)
@@ -382,383 +790,17 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
     }
 
     /// Statistical & entropy-weighted homology search across all (or filtered) centroids.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::too_many_lines,
-        reason = "64-bit centroid_data_offset maps into 64-bit slice and c_idx fits in u32 ClusterId"
-    )]
     fn search_homologous_clusters_with_params(
         &self,
         query: &[Residue],
         params: &HomologSearchParams<'_>,
     ) -> Vec<TransitiveClusterHit> {
-        const SHORTLIST_CAP: usize = 256;
-
-        let min_pct_id = params.min_pct_id;
-        let candidate_seqs = params.candidate_seqs;
-        let view = self.index_view();
-        let clusters = view.clusters();
-        let arena = view.centroid_arena();
-        let scorer = QueryKmerScorer::new(query);
-        let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query.len());
-        let query_len_u16 = u16::try_from(query.len()).unwrap_or(u16::MAX);
-        let db_total_residues = view.header().num_seqs.max(1).saturating_mul(250);
-
-        let align_candidate = |c_idx: usize,
-                               meta: &RawClusterMeta,
-                               scratch: &mut AlignerScratch| {
-            let len = meta.centroid_len as usize;
-            let off = meta.centroid_data_offset as usize;
-            let aa_bytes = packed_5bit_byte_len(len);
-            let slice = arena.get(off..off + aa_bytes)?;
-            if !unpack_residues_5bit_into(slice, len, &mut scratch.target_aa) {
-                return None;
-            }
-            let ent_bins = if matches!(params.scoring_mode, ScoringMode::EntropyWeightedCore) {
-                let cid = ClusterId::new(c_idx as u32)?;
-                view.centroid_entropy_slice(cid)
-                    .map(|es| unpack_entropy_2bit(es, len))
-            } else {
-                None
-            };
-
-            let aln = align_query_to_scratch_target_with_options(
-                query,
-                min_pct_id,
-                params.comp_bias,
-                params.scoring_mode,
-                ent_bins.as_deref(),
-                scratch,
-            )?;
-            if min_pct_id > 0 && aln.score <= 0 {
-                return None;
-            }
-            if aln.cov_query < params.min_cov && aln.cov_target < params.min_cov {
-                return None;
-            }
-            let ka = compute_karlin_altschul_stats(
-                aln.score,
-                query_len_u16,
-                meta.centroid_len,
-                db_total_residues,
-            );
-            if let Some(max_ev) = params.max_e_value
-                && ka.e_value > max_ev.get()
-            {
-                return None;
-            }
-            let (query_start, query_end, centroid_start, centroid_end) =
-                aln.alignment_span_1based();
-            let cigar = aln.to_cigar_string();
-            let pct_id_to_query = if query.len() > len.saturating_mul(2) {
-                u8::try_from(
-                    ((usize::from(aln.pct_id_aligned) * usize::from(aln.cov_query)) / 100).min(100),
-                )
-                .unwrap_or(aln.pct_id)
-            } else {
-                aln.pct_id
-            };
-            Some(TransitiveClusterHit {
-                cluster_id: ClusterId::new(c_idx as u32)?,
-                centroid_seq_id: SeqId::new(meta.first_seq_id)?,
-                alignment_score: aln.score,
-                bit_score: ka.bit_score,
-                e_value: ka.e_value,
-                pct_id_to_query,
-                pct_id_aligned: aln.pct_id_aligned,
-                core_pct_id: aln.core_pct_id,
-                cov_query: aln.cov_query,
-                cov_target: aln.cov_target,
-                query_start,
-                query_end,
-                centroid_start,
-                centroid_end,
-                centroid_len: meta.centroid_len,
-                member_count: meta.member_count,
-                cigar,
-            })
-        };
-
-        let mut hits: Vec<TransitiveClusterHit> =
-            if query.len() < 5 || clusters.len() <= SHORTLIST_CAP {
-                clusters
-                    .par_iter()
-                    .enumerate()
-                    .map_init(AlignerScratch::new, |scratch, (c_idx, meta)| {
-                        let seq_range = meta.seq_id_range();
-                        if let Some(filter_bm) = candidate_seqs
-                            && filter_bm.range_cardinality(seq_range) == 0
-                        {
-                            return None;
-                        }
-                        align_candidate(c_idx, meta, scratch)
-                    })
-                    .flatten()
-                    .collect()
-            } else {
-                let stage0_shortlist = view.syncmer_index().and_then(|syncmer_view| {
-                    query_syncmer_shortlist(syncmer_view, query, clusters, candidate_seqs)
-                });
-
-                let score_candidate = |c_idx: usize, meta: &RawClusterMeta, check_bm: bool| {
-                    let len = meta.centroid_len;
-                    if len < min_centroid_len || len > max_centroid_len {
-                        return None;
-                    }
-                    if check_bm
-                        && let Some(filter_bm) = candidate_seqs
-                        && filter_bm.range_cardinality(meta.seq_id_range()) == 0
-                    {
-                        return None;
-                    }
-                    let off = meta.centroid_data_offset as usize;
-                    let aa_bytes = packed_5bit_byte_len(len as usize);
-                    let slice = arena.get(off..off + aa_bytes)?;
-                    let outcome = scorer.evaluate_packed_centroid(slice, len, min_pct_id);
-                    outcome.is_candidate().then_some((outcome.score(), c_idx))
-                };
-
-                let mut candidates: Vec<(PrefilterScore, usize)> =
-                    if let Some(shortlist) = stage0_shortlist {
-                        shortlist
-                            .into_par_iter()
-                            .filter_map(|c_idx| score_candidate(c_idx, clusters.get(c_idx)?, false))
-                            .collect()
-                    } else {
-                        self.storage().advise_sequential_centroids(true);
-                        let cands = clusters
-                            .par_iter()
-                            .enumerate()
-                            .filter_map(|(c_idx, meta)| score_candidate(c_idx, meta, true))
-                            .collect();
-                        self.storage().advise_sequential_centroids(false);
-                        cands
-                    };
-
-                if candidates.len() > SHORTLIST_CAP {
-                    candidates.select_nth_unstable_by(SHORTLIST_CAP, |a, b| {
-                        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                    });
-                    candidates.truncate(SHORTLIST_CAP);
-                }
-                candidates.sort_unstable_by_key(|&(_, c_idx)| c_idx);
-
-                candidates
-                    .into_par_iter()
-                    .map_init(AlignerScratch::new, |scratch, (_score, c_idx)| {
-                        align_candidate(c_idx, &clusters[c_idx], scratch)
-                    })
-                    .flatten()
-                    .collect()
-            };
-
-        hits.sort_unstable_by(|a, b| {
-            b.alignment_score
-                .cmp(&a.alignment_score)
-                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
-        });
-
-        let should_run_pass2 = match params.pass_mode {
-            HomologSearchPassMode::SinglePassFast => false,
-            HomologSearchPassMode::TwoPassAdaptive => {
-                hits.len() < 8
-                    || hits
-                        .iter()
-                        .take(8)
-                        .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
-                        < 512
-            }
-            HomologSearchPassMode::TwoPassForced => true,
-        };
-
-        if should_run_pass2 && !hits.is_empty() && query.len() >= 5 {
-            const MAX_PASS1_PROFILE_SEEDS: usize = 16;
-            const MAX_PASS2_SYNCMER_SEEDS: usize = 4;
-
-            let mut profile_scratch = AlignerScratch::new();
-            let mut seed_centroids: Vec<(Vec<Residue>, pvault_core::types::SequenceDelta, u8)> =
-                Vec::with_capacity(hits.len().min(MAX_PASS1_PROFILE_SEEDS));
-
-            for hit in hits.iter().take(MAX_PASS1_PROFILE_SEEDS) {
-                let c_idx = hit.cluster_id.get() as usize;
-                let Some(meta) = clusters.get(c_idx) else {
-                    continue;
-                };
-                let len = meta.centroid_len as usize;
-                let off = meta.centroid_data_offset as usize;
-                let aa_bytes = packed_5bit_byte_len(len);
-                let Some(slice) = arena.get(off..off + aa_bytes) else {
-                    continue;
-                };
-                let mut centroid_aa = Vec::with_capacity(len);
-                if !unpack_residues_5bit_into(slice, len, &mut centroid_aa) {
-                    continue;
-                }
-                if let Some(aln) = align_query_to_centroid_with_options(
-                    query,
-                    &centroid_aa,
-                    0,
-                    params.comp_bias,
-                    params.scoring_mode,
-                    None,
-                    &mut profile_scratch,
-                ) {
-                    seed_centroids.push((centroid_aa, aln.query_to_centroid, hit.pct_id_aligned));
-                }
-            }
-
-            if !seed_centroids.is_empty() {
-                let seed_refs: Vec<(&[Residue], &pvault_core::types::SequenceDelta, u8)> =
-                    seed_centroids
-                        .iter()
-                        .map(|(res, delta, pct)| (res.as_slice(), delta, *pct))
-                        .collect();
-                let pssm = QueryPssmProfile::from_pass1_centroids(query, &seed_refs);
-
-                let mut seen_clusters = RoaringBitmap::new();
-                for hit in &hits {
-                    seen_clusters.insert(hit.cluster_id.get());
-                }
-
-                let mut pass2_shortlist: Vec<usize> = Vec::new();
-                if clusters.len() <= SHORTLIST_CAP {
-                    for (c_idx, meta) in clusters.iter().enumerate() {
-                        if seen_clusters.contains(c_idx as u32) {
-                            continue;
-                        }
-                        if let Some(filter_bm) = candidate_seqs
-                            && filter_bm.range_cardinality(meta.seq_id_range()) == 0
-                        {
-                            continue;
-                        }
-                        pass2_shortlist.push(c_idx);
-                    }
-                } else if let Some(syncmer_view) = view.syncmer_index() {
-                    let mut union_bm = RoaringBitmap::new();
-                    for (seed_res, _, _) in seed_centroids.iter().take(MAX_PASS2_SYNCMER_SEEDS) {
-                        if let Some(cands) = query_syncmer_shortlist(
-                            syncmer_view,
-                            seed_res,
-                            clusters,
-                            candidate_seqs,
-                        ) {
-                            for c_idx in cands {
-                                if !seen_clusters.contains(c_idx as u32) {
-                                    union_bm.insert(c_idx as u32);
-                                }
-                            }
-                        }
-                    }
-                    pass2_shortlist.extend(
-                        union_bm
-                            .into_iter()
-                            .take(SHORTLIST_CAP)
-                            .map(|id| id as usize),
-                    );
-                }
-
-                if !pass2_shortlist.is_empty() {
-                    let pass2_hits: Vec<TransitiveClusterHit> = pass2_shortlist
-                        .into_par_iter()
-                        .map_init(AlignerScratch::new, |scratch, c_idx| {
-                            let meta = clusters.get(c_idx)?;
-                            let len = meta.centroid_len as usize;
-                            if len < usize::from(min_centroid_len)
-                                || len > usize::from(max_centroid_len)
-                            {
-                                return None;
-                            }
-                            let off = meta.centroid_data_offset as usize;
-                            let aa_bytes = packed_5bit_byte_len(len);
-                            let slice = arena.get(off..off + aa_bytes)?;
-                            if !unpack_residues_5bit_into(slice, len, &mut scratch.target_aa) {
-                                return None;
-                            }
-                            let ent_bins = if matches!(
-                                params.scoring_mode,
-                                ScoringMode::EntropyWeightedCore
-                            ) {
-                                let cid = ClusterId::new(c_idx as u32)?;
-                                view.centroid_entropy_slice(cid)
-                                    .map(|es| unpack_entropy_2bit(es, len))
-                            } else {
-                                None
-                            };
-                            let aln = align_pssm_to_scratch_target_with_options(
-                                query,
-                                &pssm,
-                                min_pct_id,
-                                params.comp_bias,
-                                params.scoring_mode,
-                                ent_bins.as_deref(),
-                                scratch,
-                            )?;
-                            if min_pct_id > 0 && aln.score <= 0 {
-                                return None;
-                            }
-                            if aln.cov_query < params.min_cov && aln.cov_target < params.min_cov {
-                                return None;
-                            }
-                            let ka = compute_karlin_altschul_stats(
-                                aln.score,
-                                query_len_u16,
-                                meta.centroid_len,
-                                db_total_residues,
-                            );
-                            if let Some(max_ev) = params.max_e_value
-                                && ka.e_value > max_ev.get()
-                            {
-                                return None;
-                            }
-                            let (query_start, query_end, centroid_start, centroid_end) =
-                                aln.alignment_span_1based();
-                            let cigar = aln.to_cigar_string();
-                            let pct_id_to_query = if query.len() > len.saturating_mul(2) {
-                                u8::try_from(
-                                    ((usize::from(aln.pct_id_aligned)
-                                        * usize::from(aln.cov_query))
-                                        / 100)
-                                        .min(100),
-                                )
-                                .unwrap_or(aln.pct_id)
-                            } else {
-                                aln.pct_id
-                            };
-                            Some(TransitiveClusterHit {
-                                cluster_id: ClusterId::new(c_idx as u32)?,
-                                centroid_seq_id: SeqId::new(meta.first_seq_id)?,
-                                alignment_score: aln.score,
-                                bit_score: ka.bit_score,
-                                e_value: ka.e_value,
-                                pct_id_to_query,
-                                pct_id_aligned: aln.pct_id_aligned,
-                                core_pct_id: aln.core_pct_id,
-                                cov_query: aln.cov_query,
-                                cov_target: aln.cov_target,
-                                query_start,
-                                query_end,
-                                centroid_start,
-                                centroid_end,
-                                centroid_len: meta.centroid_len,
-                                member_count: meta.member_count,
-                                cigar,
-                            })
-                        })
-                        .flatten()
-                        .collect();
-
-                    if !pass2_hits.is_empty() {
-                        hits.extend(pass2_hits);
-                        hits.sort_unstable_by(|a, b| {
-                            b.alignment_score
-                                .cmp(&a.alignment_score)
-                                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
-                        });
-                    }
-                }
-            }
+        let ctx = HomologSearchContext::new(self, query, params);
+        let mut hits = ctx.run_pass1();
+        sort_homolog_hits(&mut hits);
+        if ctx.should_run_pass2(&hits) {
+            ctx.run_pass2(&mut hits);
         }
-
         hits
     }
 

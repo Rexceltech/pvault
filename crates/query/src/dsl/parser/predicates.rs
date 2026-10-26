@@ -1,0 +1,857 @@
+//! Predicate Productions & Scalar Value Parsers (`pvault_query::dsl::parser::predicates`).
+
+use pvault_core::search::PrositePattern;
+use pvault_core::types::{ClusterId, Percentage, SeqId, StructureSource, TaxId};
+
+use super::Parser;
+use super::lexer::{SpannedToken, Token};
+use crate::dsl::ast::{
+    CompOp, FieldPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+};
+
+impl<'a> Parser<'a> {
+    pub(super) fn next_value_looks_numeric_only(&self) -> bool {
+        let mut look = self.idx;
+        if let Some(SpannedToken {
+            tok: Token::Ident(s),
+            ..
+        }) = self.tokens.get(look)
+            && s.eq_ignore_ascii_case("NOT")
+        {
+            look += 1;
+        }
+        match self.tokens.get(look).map(|t| &t.tok) {
+            Some(Token::Op(_)) => matches!(
+                self.tokens.get(look + 1).map(|t| &t.tok),
+                Some(Token::Number(_))
+            ),
+            Some(Token::Ident(s))
+                if s.eq_ignore_ascii_case("IN") || s.eq_ignore_ascii_case("BETWEEN") =>
+            {
+                let after = self.tokens.get(look + 1).map(|t| &t.tok);
+                match after {
+                    Some(Token::Number(_)) => true,
+                    Some(Token::LParen) => matches!(
+                        self.tokens.get(look + 2).map(|t| &t.tok),
+                        Some(Token::Number(_))
+                    ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn parse_bool_predicate(&mut self, field_name: &str) -> anyhow::Result<bool> {
+        match self.peek() {
+            Some(SpannedToken {
+                tok: Token::Op(op @ (CompOp::Eq | CompOp::Ne)),
+                offset,
+            }) => {
+                self.next();
+                let val_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected boolean value (true/false/1/0) for '{field_name}' after operator at byte offset {offset}"
+                    )
+                })?;
+                let raw_bool = match val_sp.tok {
+                    Token::Ident(s) | Token::Quoted(s) => {
+                        if s.eq_ignore_ascii_case("true")
+                            || s.eq_ignore_ascii_case("yes")
+                            || s == "1"
+                        {
+                            true
+                        } else if s.eq_ignore_ascii_case("false")
+                            || s.eq_ignore_ascii_case("no")
+                            || s == "0"
+                        {
+                            false
+                        } else {
+                            anyhow::bail!(
+                                "Invalid boolean value '{s}' for '{field_name}' at byte offset {} (expected true or false)",
+                                val_sp.offset
+                            );
+                        }
+                    }
+                    Token::Number("1") => true,
+                    Token::Number("0") => false,
+                    _ => anyhow::bail!(
+                        "Invalid boolean value {:?} for '{field_name}' at byte offset {} (expected true or false)",
+                        val_sp.tok,
+                        val_sp.offset
+                    ),
+                };
+                Ok(if op == CompOp::Eq {
+                    raw_bool
+                } else {
+                    !raw_bool
+                })
+            }
+            Some(SpannedToken {
+                tok: Token::Op(other_op),
+                offset,
+            }) => anyhow::bail!(
+                "Boolean field '{field_name}' only supports '=' or '!=' (found '{}' at byte offset {offset})",
+                other_op.as_str()
+            ),
+            // Bare boolean shorthand: `has_3d` -> `has_3d = true`
+            _ => Ok(true),
+        }
+    }
+
+    fn parse_dotdot_range<T, F>(
+        &mut self,
+        field_name: &str,
+        lo_sp: SpannedToken<'a>,
+        polarity: PredicatePolarity,
+        parse_val: &F,
+    ) -> anyhow::Result<NumericPredicate<T>>
+    where
+        T: PartialOrd + Copy,
+        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+    {
+        let (Token::Number(lo_str) | Token::Ident(lo_str) | Token::Quoted(lo_str)) = lo_sp.tok
+        else {
+            anyhow::bail!(
+                "Expected numeric range start for '{field_name}' at byte offset {}",
+                lo_sp.offset
+            );
+        };
+        let min = parse_val(field_name, lo_str, lo_sp.offset)?;
+        if !matches!(
+            self.next(),
+            Some(SpannedToken {
+                tok: Token::DotDot | Token::DotDotEq,
+                ..
+            })
+        ) {
+            anyhow::bail!(
+                "Expected '..' or '..=' in range predicate for '{field_name}' after byte offset {}",
+                lo_sp.offset
+            );
+        }
+        let hi_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected range end after '..' for '{field_name}' at byte offset {}",
+                lo_sp.offset
+            )
+        })?;
+        let (Token::Number(hi_str) | Token::Ident(hi_str) | Token::Quoted(hi_str)) = hi_sp.tok
+        else {
+            anyhow::bail!(
+                "Expected numeric range end for '{field_name}' at byte offset {}",
+                hi_sp.offset
+            );
+        };
+        let max = parse_val(field_name, hi_str, hi_sp.offset)?;
+        if min > max {
+            anyhow::bail!(
+                "Invalid range for '{field_name}' at byte offset {}: min > max",
+                lo_sp.offset
+            );
+        }
+        Ok(NumericPredicate::Between { min, max, polarity })
+    }
+
+    fn parse_numeric_in_set<T, F>(
+        &mut self,
+        field_name: &str,
+        in_off: usize,
+        polarity: PredicatePolarity,
+        parse_val: &F,
+    ) -> anyhow::Result<NumericPredicate<T>>
+    where
+        T: PartialOrd + Copy,
+        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+    {
+        self.next();
+        let mut values = Vec::new();
+        loop {
+            let item_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                )
+            })?;
+            let (Token::Number(val_str) | Token::Ident(val_str) | Token::Quoted(val_str)) =
+                item_sp.tok
+            else {
+                anyhow::bail!(
+                    "Expected numeric value in '{field_name} IN (...)' at byte offset {}",
+                    item_sp.offset
+                );
+            };
+            self.bump_nodes(1, item_sp.offset)?;
+            values.push(parse_val(field_name, val_str, item_sp.offset)?);
+            match self.peek() {
+                Some(SpannedToken {
+                    tok: Token::Comma, ..
+                }) => {
+                    self.next();
+                }
+                Some(SpannedToken {
+                    tok: Token::RParen, ..
+                }) => {
+                    self.next();
+                    break;
+                }
+                Some(other) => anyhow::bail!(
+                    "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
+                    other.offset,
+                    other.tok
+                ),
+                None => anyhow::bail!(
+                    "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                ),
+            }
+        }
+        Ok(NumericPredicate::InSet { values, polarity })
+    }
+
+    fn parse_numeric_between<T, F>(
+        &mut self,
+        field_name: &str,
+        bet_off: usize,
+        polarity: PredicatePolarity,
+        parse_val: &F,
+    ) -> anyhow::Result<NumericPredicate<T>>
+    where
+        T: PartialOrd + Copy,
+        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+    {
+        let lo_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected lower bound after 'BETWEEN' for '{field_name}' at byte offset {bet_off}"
+            )
+        })?;
+        let (Token::Number(lo_str) | Token::Ident(lo_str)) = lo_sp.tok else {
+            anyhow::bail!(
+                "Expected numeric lower bound for '{field_name}' at byte offset {}",
+                lo_sp.offset
+            );
+        };
+        let min = parse_val(field_name, lo_str, lo_sp.offset)?;
+        if self.consume_ident_eq("AND").is_none() {
+            anyhow::bail!(
+                "Expected 'AND' in '{field_name} BETWEEN <min> AND <max>' after byte offset {}",
+                lo_sp.offset
+            );
+        }
+        let hi_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected upper bound in 'BETWEEN' for '{field_name}' after byte offset {}",
+                lo_sp.offset
+            )
+        })?;
+        let (Token::Number(hi_str) | Token::Ident(hi_str)) = hi_sp.tok else {
+            anyhow::bail!(
+                "Expected numeric upper bound for '{field_name}' at byte offset {}",
+                hi_sp.offset
+            );
+        };
+        let max = parse_val(field_name, hi_str, hi_sp.offset)?;
+        if min > max {
+            anyhow::bail!(
+                "Invalid BETWEEN range for '{field_name}' at byte offset {}: min > max",
+                lo_sp.offset
+            );
+        }
+        Ok(NumericPredicate::Between { min, max, polarity })
+    }
+
+    pub(super) fn parse_numeric_predicate<T, F>(
+        &mut self,
+        field_name: &str,
+        parse_val: F,
+    ) -> anyhow::Result<NumericPredicate<T>>
+    where
+        T: PartialOrd + Copy,
+        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+    {
+        let mut polarity = PredicatePolarity::Positive;
+        if self.consume_ident_eq("NOT").is_some() {
+            polarity = PredicatePolarity::Negated;
+        }
+
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            if matches!(
+                self.peek(),
+                Some(SpannedToken {
+                    tok: Token::LParen,
+                    ..
+                })
+            ) {
+                return self.parse_numeric_in_set(field_name, in_off, polarity, &parse_val);
+            }
+            let lo_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected range start after 'IN' for '{field_name}' at byte offset {in_off}"
+                )
+            })?;
+            return self.parse_dotdot_range(field_name, lo_sp, polarity, &parse_val);
+        }
+
+        if let Some(bet_off) = self.consume_ident_eq("BETWEEN") {
+            return self.parse_numeric_between(field_name, bet_off, polarity, &parse_val);
+        }
+
+        if matches!(polarity, PredicatePolarity::Negated) {
+            anyhow::bail!("Expected 'IN' or 'BETWEEN' after 'NOT' for field '{field_name}'");
+        }
+
+        let op_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected comparison operator (=, !=, <, <=, >, >=, .., IN, BETWEEN) after field '{field_name}'"
+            )
+        })?;
+        if matches!(op_sp.tok, Token::Number(_) | Token::Ident(_))
+            && matches!(
+                self.peek().map(|t| t.tok),
+                Some(Token::DotDot | Token::DotDotEq)
+            )
+        {
+            return self.parse_dotdot_range(field_name, op_sp, polarity, &parse_val);
+        }
+        let Token::Op(op) = op_sp.tok else {
+            anyhow::bail!(
+                "Expected comparison operator (=, !=, <, <=, >, >=, IN, BETWEEN) for numeric field '{field_name}' at byte offset {}, found {:?}",
+                op_sp.offset,
+                op_sp.tok
+            );
+        };
+        let val_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected numeric value after '{}' for field '{field_name}' at byte offset {}",
+                op.as_str(),
+                op_sp.offset
+            )
+        })?;
+        if matches!(op, CompOp::Eq | CompOp::Ne)
+            && matches!(
+                self.peek().map(|t| t.tok),
+                Some(Token::DotDot | Token::DotDotEq)
+            )
+        {
+            let range_pol = if op == CompOp::Eq {
+                PredicatePolarity::Positive
+            } else {
+                PredicatePolarity::Negated
+            };
+            return self.parse_dotdot_range(field_name, val_sp, range_pol, &parse_val);
+        }
+        let (Token::Number(val_str) | Token::Ident(val_str) | Token::Quoted(val_str)) = val_sp.tok
+        else {
+            anyhow::bail!(
+                "Expected numeric value for field '{field_name}' at byte offset {}, found {:?}",
+                val_sp.offset,
+                val_sp.tok
+            );
+        };
+        let val = parse_val(field_name, val_str, val_sp.offset)?;
+        Ok(NumericPredicate::Compare { op, val })
+    }
+
+    fn parse_string_in_set(
+        &mut self,
+        field_name: &str,
+        in_off: usize,
+        polarity: PredicatePolarity,
+    ) -> anyhow::Result<StringMatchPredicate> {
+        if !matches!(
+            self.next(),
+            Some(SpannedToken {
+                tok: Token::LParen,
+                ..
+            })
+        ) {
+            anyhow::bail!(
+                "Expected '(' after 'IN' for string field '{field_name}' at byte offset {in_off}"
+            );
+        }
+        let mut values = Vec::new();
+        loop {
+            let item_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                )
+            })?;
+            let s = extract_string_token(field_name, item_sp)?;
+            self.bump_nodes(1, item_sp.offset)?;
+            values.push(s);
+            match self.peek() {
+                Some(SpannedToken {
+                    tok: Token::Comma, ..
+                }) => {
+                    self.next();
+                }
+                Some(SpannedToken {
+                    tok: Token::RParen, ..
+                }) => {
+                    self.next();
+                    break;
+                }
+                Some(other) => anyhow::bail!(
+                    "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
+                    other.offset,
+                    other.tok
+                ),
+                None => anyhow::bail!(
+                    "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                ),
+            }
+        }
+        Ok(StringMatchPredicate::InSet { values, polarity })
+    }
+
+    pub(super) fn parse_string_predicate(
+        &mut self,
+        field_name: &str,
+        default_eq_is_contains: bool,
+    ) -> anyhow::Result<StringMatchPredicate> {
+        let mut polarity = PredicatePolarity::Positive;
+        if self.consume_ident_eq("NOT").is_some() {
+            polarity = PredicatePolarity::Negated;
+        }
+
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            return self.parse_string_in_set(field_name, in_off, polarity);
+        }
+
+        if self.consume_ident_eq("CONTAINS").is_some() {
+            let val_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!("Expected string value after 'CONTAINS' for '{field_name}'")
+            })?;
+            let needle = extract_string_token(field_name, val_sp)?;
+            return Ok(StringMatchPredicate::Contains { needle, polarity });
+        }
+
+        if self.consume_ident_eq("STARTS_WITH").is_some() {
+            let val_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!("Expected string value after 'STARTS_WITH' for '{field_name}'")
+            })?;
+            let prefix = extract_string_token(field_name, val_sp)?;
+            return Ok(StringMatchPredicate::Prefix { prefix, polarity });
+        }
+
+        if self.consume_ident_eq("LIKE").is_some() || self.consume_ident_eq("ILIKE").is_some() {
+            let val_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!("Expected pattern after 'LIKE' for '{field_name}'")
+            })?;
+            let raw_pat = extract_string_token(field_name, val_sp)?;
+            return Ok(classify_like_pattern(&raw_pat, polarity));
+        }
+
+        if matches!(polarity, PredicatePolarity::Negated) {
+            anyhow::bail!(
+                "Expected 'IN', 'LIKE', 'CONTAINS', or 'STARTS_WITH' after 'NOT' for field '{field_name}'"
+            );
+        }
+
+        let op_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!("Expected operator (=, !=, ~=, ^=, IN, LIKE) after '{field_name}'")
+        })?;
+        match op_sp.tok {
+            Token::TildeEq => {
+                let val_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!("Expected string value after '~=' for '{field_name}'")
+                })?;
+                let needle = extract_string_token(field_name, val_sp)?;
+                Ok(StringMatchPredicate::Contains {
+                    needle,
+                    polarity: PredicatePolarity::Positive,
+                })
+            }
+            Token::CaretEq => {
+                let val_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!("Expected string value after '^=' for '{field_name}'")
+                })?;
+                let prefix = extract_string_token(field_name, val_sp)?;
+                Ok(StringMatchPredicate::Prefix {
+                    prefix,
+                    polarity: PredicatePolarity::Positive,
+                })
+            }
+            Token::Op(op @ (CompOp::Eq | CompOp::Ne)) => {
+                let val_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected string value after '{}' for '{field_name}'",
+                        op.as_str()
+                    )
+                })?;
+                let s = extract_string_token(field_name, val_sp)?;
+                let pol = if op == CompOp::Eq {
+                    PredicatePolarity::Positive
+                } else {
+                    PredicatePolarity::Negated
+                };
+                if s.contains('%') || s.contains('*') {
+                    let norm = s.replace('*', "%");
+                    return Ok(classify_like_pattern(&norm, pol));
+                }
+                if default_eq_is_contains {
+                    Ok(StringMatchPredicate::Contains {
+                        needle: s,
+                        polarity: pol,
+                    })
+                } else {
+                    Ok(StringMatchPredicate::Exact {
+                        pattern: s,
+                        polarity: pol,
+                    })
+                }
+            }
+            _ => anyhow::bail!(
+                "Invalid operator {:?} for string field '{field_name}' at byte offset {} (expected =, !=, ~=, ^=, IN, LIKE)",
+                op_sp.tok,
+                op_sp.offset
+            ),
+        }
+    }
+
+    pub(super) fn parse_structure_source_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut polarity = PredicatePolarity::Positive;
+        if self.consume_ident_eq("NOT").is_some() {
+            polarity = PredicatePolarity::Negated;
+        }
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            if !matches!(
+                self.next(),
+                Some(SpannedToken {
+                    tok: Token::LParen,
+                    ..
+                })
+            ) {
+                anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
+            }
+            let mut sources = Vec::new();
+            loop {
+                let item_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                    )
+                })?;
+                let raw = extract_string_token(field_name, item_sp)?;
+                self.bump_nodes(1, item_sp.offset)?;
+                let src = parse_structure_source_str(&raw, item_sp.offset)?;
+                if !sources.contains(&src) {
+                    sources.push(src);
+                }
+                match self.peek() {
+                    Some(SpannedToken {
+                        tok: Token::Comma, ..
+                    }) => {
+                        self.next();
+                    }
+                    Some(SpannedToken {
+                        tok: Token::RParen, ..
+                    }) => {
+                        self.next();
+                        break;
+                    }
+                    Some(other) => anyhow::bail!(
+                        "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
+                        other.offset,
+                        other.tok
+                    ),
+                    None => anyhow::bail!(
+                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                    ),
+                }
+            }
+            return Ok(FieldPredicate::StructureSource { sources, polarity });
+        }
+
+        if matches!(polarity, PredicatePolarity::Negated) {
+            anyhow::bail!("Expected 'IN' after 'NOT' for field '{field_name}'");
+        }
+
+        let op_sp = self
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Expected '=', '!=', or 'IN' after '{field_name}'"))?;
+        let Token::Op(op @ (CompOp::Eq | CompOp::Ne)) = op_sp.tok else {
+            anyhow::bail!(
+                "Field '{field_name}' only supports '=', '!=', or 'IN (...)' at byte offset {}",
+                op_sp.offset
+            );
+        };
+        let val_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected structure source value after '{}' for '{field_name}'",
+                op.as_str()
+            )
+        })?;
+        let raw = extract_string_token(field_name, val_sp)?;
+        let src = parse_structure_source_str(&raw, val_sp.offset)?;
+        let pol = if op == CompOp::Eq {
+            PredicatePolarity::Positive
+        } else {
+            PredicatePolarity::Negated
+        };
+        Ok(FieldPredicate::StructureSource {
+            sources: vec![src],
+            polarity: pol,
+        })
+    }
+
+    pub(super) fn parse_motif_predicate(
+        &mut self,
+        field_name: &str,
+        is_3di: bool,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut negated = false;
+        if self.consume_ident_eq("NOT").is_some() {
+            negated = true;
+        }
+
+        let op_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected operator (=, !=, ~=, CONTAINS, NOT) after motif field '{field_name}'"
+            )
+        })?;
+
+        let val_sp = match op_sp.tok {
+            Token::Ident(kw) if kw.eq_ignore_ascii_case("CONTAINS") => {
+                self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected PROSITE pattern string after 'CONTAINS' for '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    )
+                })?
+            }
+            Token::TildeEq | Token::Op(CompOp::Eq) => self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected PROSITE pattern string after operator for '{field_name}' at byte offset {}",
+                    op_sp.offset
+                )
+            })?,
+            Token::Op(CompOp::Ne) => {
+                negated = !negated;
+                self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected PROSITE pattern string after '!=' for '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    )
+                })?
+            }
+            Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
+            _ => anyhow::bail!(
+                "Invalid operator {:?} for motif field '{field_name}' at byte offset {} (expected =, !=, ~=, CONTAINS, or NOT)",
+                op_sp.tok,
+                op_sp.offset
+            ),
+        };
+
+        if matches!(
+            self.peek().map(|t| t.tok),
+            Some(Token::DotDot | Token::DotDotEq)
+        ) {
+            anyhow::bail!(
+                "Range operator '..' is not supported for motif field '{field_name}' at byte offset {}",
+                val_sp.offset
+            );
+        }
+
+        let raw = match val_sp.tok {
+            Token::Quoted(s) | Token::Ident(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "Empty motif pattern for field '{field_name}' at byte offset {}",
+                        val_sp.offset
+                    );
+                }
+                trimmed.to_owned()
+            }
+            _ => anyhow::bail!(
+                "Expected string or pattern literal for motif field '{field_name}' at byte offset {}, found {:?}",
+                val_sp.offset,
+                val_sp.tok
+            ),
+        };
+
+        let polarity = if negated {
+            PredicatePolarity::Negated
+        } else {
+            PredicatePolarity::Positive
+        };
+
+        if is_3di {
+            let pattern = PrositePattern::compile_3di(&raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid 3Di motif pattern '{raw}' for field '{field_name}' at byte offset {}: {e}",
+                    val_sp.offset
+                )
+            })?;
+            Ok(FieldPredicate::Structure3diMotif {
+                pattern,
+                raw,
+                polarity,
+            })
+        } else {
+            let pattern = PrositePattern::compile(&raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid PROSITE pattern '{raw}' for field '{field_name}' at byte offset {}: {e}",
+                    val_sp.offset
+                )
+            })?;
+            Ok(FieldPredicate::PrositeMotif {
+                pattern,
+                raw,
+                polarity,
+            })
+        }
+    }
+}
+
+fn extract_string_token(field_name: &str, sp: SpannedToken<'_>) -> anyhow::Result<String> {
+    match sp.tok {
+        Token::Quoted(s) | Token::Ident(s) | Token::Number(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!(
+                    "Empty string literal for field '{field_name}' at byte offset {}",
+                    sp.offset
+                );
+            }
+            Ok(trimmed.to_owned())
+        }
+        _ => anyhow::bail!(
+            "Expected string or identifier value for field '{field_name}' at byte offset {}, found {:?}",
+            sp.offset,
+            sp.tok
+        ),
+    }
+}
+
+fn classify_like_pattern(raw_pat: &str, polarity: PredicatePolarity) -> StringMatchPredicate {
+    let starts_pct = raw_pat.starts_with('%');
+    let ends_pct = raw_pat.ends_with('%');
+    let core = raw_pat.trim_matches('%');
+    if starts_pct {
+        StringMatchPredicate::Contains {
+            needle: core.to_owned(),
+            polarity,
+        }
+    } else if ends_pct {
+        StringMatchPredicate::Prefix {
+            prefix: core.to_owned(),
+            polarity,
+        }
+    } else {
+        StringMatchPredicate::Contains {
+            needle: core.to_owned(),
+            polarity,
+        }
+    }
+}
+
+fn parse_structure_source_str(raw: &str, offset: usize) -> anyhow::Result<StructureSource> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pdb" | "experimental" | "xray" | "cryoem" | "nmr" => Ok(StructureSource::Experimental),
+        "afdb" | "af2" | "af3" | "alphafold" | "boltz2" | "boltz" => {
+            Ok(StructureSource::Af3OrBoltz2)
+        }
+        "esmatlas" | "esmfold" | "esm" => Ok(StructureSource::EsmFold),
+        _ => anyhow::bail!(
+            "Unknown structure source '{raw}' at byte offset {offset} (expected 'pdb', 'afdb'/'af3'/'boltz2', or 'esmatlas'/'esmfold')"
+        ),
+    }
+}
+
+pub(super) fn parse_u32(field: &str, raw: &str, offset: usize) -> anyhow::Result<u32> {
+    raw.parse::<u32>().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid unsigned integer '{raw}' for field '{field}' at byte offset {offset}"
+        )
+    })
+}
+
+pub(super) fn parse_u16(field: &str, raw: &str, offset: usize) -> anyhow::Result<u16> {
+    raw.parse::<u16>().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid 16-bit integer '{raw}' (0..=65535) for field '{field}' at byte offset {offset}"
+        )
+    })
+}
+
+pub(super) fn parse_tax_id(field: &str, raw: &str, offset: usize) -> anyhow::Result<TaxId> {
+    let n = parse_u32(field, raw, offset)?;
+    TaxId::new(n).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid TaxId '{raw}' for field '{field}' at byte offset {offset} (must be > 0)"
+        )
+    })
+}
+
+pub(super) fn parse_cluster_id(field: &str, raw: &str, offset: usize) -> anyhow::Result<ClusterId> {
+    let stripped = raw.strip_prefix("cluster_").unwrap_or(raw);
+    let n = parse_u32(field, stripped, offset)?;
+    ClusterId::new(n).ok_or_else(|| {
+        anyhow::anyhow!("Invalid ClusterId '{raw}' for field '{field}' at byte offset {offset}")
+    })
+}
+
+pub(super) fn parse_seq_id(field: &str, raw: &str, offset: usize) -> anyhow::Result<SeqId> {
+    let stripped = raw.strip_prefix("seq_").unwrap_or(raw);
+    let n = parse_u32(field, stripped, offset)?;
+    SeqId::new(n).ok_or_else(|| {
+        anyhow::anyhow!("Invalid SeqId '{raw}' for field '{field}' at byte offset {offset}")
+    })
+}
+
+pub(super) fn parse_percentage(
+    field: &str,
+    raw: &str,
+    offset: usize,
+) -> anyhow::Result<Percentage> {
+    let n: u8 = raw.parse::<u8>().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid integer percentage '{raw}' (expected 0..=100) for field '{field}' at byte offset {offset}"
+        )
+    })?;
+    Percentage::new(n).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Percentage '{raw}' out of range (0..=100) for field '{field}' at byte offset {offset}"
+        )
+    })
+}
+
+pub(super) fn parse_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
+    let v: f32 = raw.parse::<f32>().map_err(|_| {
+        anyhow::anyhow!("Invalid numeric value '{raw}' for field '{field}' at byte offset {offset}")
+    })?;
+    if !v.is_finite() {
+        anyhow::bail!(
+            "Non-finite numeric value '{raw}' for field '{field}' at byte offset {offset}"
+        );
+    }
+    Ok(v)
+}
+
+pub(super) fn parse_pct_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
+    let v = parse_f32(field, raw, offset)?;
+    if !(0.0..=100.0).contains(&v) {
+        anyhow::bail!(
+            "Percentage value '{raw}' out of bounds (expected 0.0..=100.0) for field '{field}' at byte offset {offset}"
+        );
+    }
+    Ok(v)
+}
+
+pub(super) fn parse_positive_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
+    let v = parse_f32(field, raw, offset)?;
+    if v <= 0.0 {
+        anyhow::bail!("Value '{raw}' must be > 0.0 for field '{field}' at byte offset {offset}");
+    }
+    Ok(v)
+}
+
+pub(super) fn parse_non_negative_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
+    let v = parse_f32(field, raw, offset)?;
+    if v < 0.0 {
+        anyhow::bail!("Value '{raw}' must be >= 0.0 for field '{field}' at byte offset {offset}");
+    }
+    Ok(v)
+}
