@@ -1,0 +1,547 @@
+//! Two-Pass Thresholded Affine-Gap BLOSUM62 Aligner (`pvault_core::search::align_dp`).
+
+pub mod joint_3di_dp;
+pub mod pssm_dp;
+pub mod seq_dp;
+
+pub use joint_3di_dp::*;
+pub use pssm_dp::*;
+pub use seq_dp::*;
+
+use crate::delta::{AlignedCol, extract_delta};
+use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta, State3Di};
+use core::fmt::Write as _;
+
+/// Result of aligning a Query `Q` against a Centroid `C_k`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CentroidAlignment {
+    pub score: i32,
+    pub pct_id: u8,
+    /// Sequence identity (`0..=100`) normalized over aligned columns (`matches * 100 / (matches + subs)`).
+    pub pct_id_aligned: u8,
+    /// Sequence identity (`0..=100`) restricted to conserved structural core columns (`EntropyBin::Conserved`).
+    pub core_pct_id: u8,
+    pub cov_query: u8,
+    /// Percentage of the target centroid covered by aligned columns (`(matches + subs) * 100 / centroid_len`).
+    pub cov_target: u8,
+    pub query_start: QueryPos,
+    /// `Delta(Q -> C_k)` ready for immediate $O(L)$ composition with any member `Delta(C_k -> S_i)`!
+    pub query_to_centroid: SequenceDelta,
+}
+
+/// Cohesive per-cell path statistics (`4 bytes` total) tracked in Pass 1 of
+/// `align_query_to_centroid_with_threshold` to compute exact `pct_id = (matches * 100) / aligned_cols`
+/// without allocating or writing the 2D `trace` matrix.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DpPathStats {
+    pub matches: u16,
+    pub aligned_cols: u16,
+}
+
+/// Reusable bounded dynamic programming workspace eliminating per-candidate heap allocations
+/// during Stage 2 homology search.
+#[derive(Clone, Debug, Default)]
+pub struct AlignerScratch {
+    pub(super) h_packed: Vec<i64>,
+    pub(super) f_packed: Vec<i64>,
+    pub(super) h_row: Vec<i32>,
+    pub(super) f_row: Vec<i32>,
+    pub(super) trace: Vec<u8>,
+    pub(super) comp_bias: Vec<i8>,
+    /// Reusable unpacked target residue buffer for zero-allocation Stage-2 candidate evaluation.
+    pub target_aa: Vec<Residue>,
+    /// Reusable unpacked target 3Di state buffer for zero-allocation Stage-2 candidate evaluation.
+    pub target_3di: Vec<State3Di>,
+}
+
+impl CentroidAlignment {
+    /// Computes the 1-based inclusive alignment span `(query_start, query_end, centroid_start, centroid_end)`
+    /// across matched or substituted positions.
+    #[must_use]
+    pub fn alignment_span_1based(&self) -> (u16, u16, u16, u16) {
+        let mut q_pos = self.query_to_centroid.start_pos.0;
+        let mut c_pos = 0u16;
+        let mut first_q: Option<u16> = None;
+        let mut last_q: u16 = 0;
+        let mut first_c: Option<u16> = None;
+        let mut last_c: u16 = 0;
+
+        for op in &self.query_to_centroid.ops {
+            match op {
+                DeltaOp::Match { len } => {
+                    let n = len.get();
+                    if first_q.is_none() {
+                        first_q = Some(q_pos.saturating_add(1));
+                    }
+                    if first_c.is_none() {
+                        first_c = Some(c_pos.saturating_add(1));
+                    }
+                    q_pos = q_pos.saturating_add(n);
+                    c_pos = c_pos.saturating_add(n);
+                    last_q = q_pos;
+                    last_c = c_pos;
+                }
+                DeltaOp::Substitute { ranks } => {
+                    let n = u16::try_from(ranks.len()).unwrap_or(u16::MAX);
+                    if n > 0 {
+                        if first_q.is_none() {
+                            first_q = Some(q_pos.saturating_add(1));
+                        }
+                        if first_c.is_none() {
+                            first_c = Some(c_pos.saturating_add(1));
+                        }
+                        q_pos = q_pos.saturating_add(n);
+                        c_pos = c_pos.saturating_add(n);
+                        last_q = q_pos;
+                        last_c = c_pos;
+                    }
+                }
+                DeltaOp::Insert { residues } => {
+                    let n = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+                    c_pos = c_pos.saturating_add(n);
+                }
+                DeltaOp::Delete { len } => {
+                    q_pos = q_pos.saturating_add(len.get());
+                }
+            }
+        }
+
+        (first_q.unwrap_or(0), last_q, first_c.unwrap_or(0), last_c)
+    }
+
+    /// Formats the alignment path as a compact standard CIGAR string (`M`, `I`, `D` operations)
+    /// over the aligned core span.
+    #[must_use]
+    pub fn to_cigar_string(&self) -> String {
+        let mut out = String::new();
+        let mut pending_op: Option<(char, u32)> = None;
+
+        let mut push_op = |op_char: char, count: u32| {
+            if count == 0 {
+                return;
+            }
+            if let Some((prev_c, prev_n)) = &mut pending_op {
+                if *prev_c == op_char {
+                    *prev_n = prev_n.saturating_add(count);
+                    return;
+                }
+                let _ = write!(out, "{prev_n}{prev_c}");
+            }
+            pending_op = Some((op_char, count));
+        };
+
+        for op in &self.query_to_centroid.ops {
+            match op {
+                DeltaOp::Match { len } => push_op('M', u32::from(len.get())),
+                DeltaOp::Substitute { ranks } => {
+                    push_op('M', u32::try_from(ranks.len()).unwrap_or(u32::MAX));
+                }
+                DeltaOp::Insert { residues } => {
+                    push_op('I', u32::try_from(residues.len()).unwrap_or(u32::MAX));
+                }
+                DeltaOp::Delete { len } => push_op('D', u32::from(len.get())),
+            }
+        }
+
+        if let Some((prev_c, prev_n)) = pending_op {
+            let _ = write!(out, "{prev_n}{prev_c}");
+        }
+        out
+    }
+
+    /// Computes conserved-core sequence identity (`0..=100`) across aligned columns where the
+    /// centroid has `EntropyBin::Conserved`. Falls back to `self.pct_id` when the
+    /// centroid has zero `EntropyBin::Conserved` aligned columns.
+    #[must_use]
+    pub fn compute_core_pct_id(&self, centroid_entropy_bins: &[EntropyBin]) -> u8 {
+        if centroid_entropy_bins.is_empty() {
+            return self.pct_id;
+        }
+        let mut c_pos = 0usize;
+        let mut core_matches = 0usize;
+        let mut core_aligned = 0usize;
+
+        for op in &self.query_to_centroid.ops {
+            match op {
+                DeltaOp::Match { len } => {
+                    let n = usize::from(len.get());
+                    for col in c_pos..c_pos.saturating_add(n) {
+                        if centroid_entropy_bins.get(col).copied() == Some(EntropyBin::Conserved) {
+                            core_matches += 1;
+                            core_aligned += 1;
+                        }
+                    }
+                    c_pos = c_pos.saturating_add(n);
+                }
+                DeltaOp::Substitute { ranks } => {
+                    let n = ranks.len();
+                    for col in c_pos..c_pos.saturating_add(n) {
+                        if centroid_entropy_bins.get(col).copied() == Some(EntropyBin::Conserved) {
+                            core_aligned += 1;
+                        }
+                    }
+                    c_pos = c_pos.saturating_add(n);
+                }
+                DeltaOp::Insert { residues } => {
+                    c_pos = c_pos.saturating_add(residues.len());
+                }
+                DeltaOp::Delete { .. } => {}
+            }
+        }
+
+        (core_matches * 100)
+            .checked_div(core_aligned)
+            .map_or(self.pct_id, |pct| u8::try_from(pct.min(100)).unwrap_or(100))
+    }
+}
+
+impl AlignerScratch {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            h_packed: Vec::new(),
+            f_packed: Vec::new(),
+            h_row: Vec::new(),
+            f_row: Vec::new(),
+            trace: Vec::new(),
+            comp_bias: Vec::new(),
+            target_aa: Vec::new(),
+            target_3di: Vec::new(),
+        }
+    }
+
+    /// Pre-allocates scratch buffers for queries up to `max_query_len` and centroids up to `max_centroid_len`.
+    #[must_use]
+    pub fn with_capacity(max_query_len: usize, max_centroid_len: usize) -> Self {
+        let stride = max_centroid_len + 1;
+        Self {
+            h_packed: Vec::with_capacity(stride),
+            f_packed: Vec::with_capacity(stride),
+            h_row: Vec::with_capacity(stride),
+            f_row: Vec::with_capacity(stride),
+            trace: Vec::with_capacity((max_query_len + 1) * stride),
+            comp_bias: Vec::with_capacity(max_query_len),
+            target_aa: Vec::with_capacity(max_centroid_len),
+            target_3di: Vec::with_capacity(max_centroid_len),
+        }
+    }
+}
+
+pub(super) const GAP_OPEN: i32 = -11;
+pub(super) const GAP_EXTEND: i32 = -1;
+pub(super) const NEG_INF: i32 = -1_000_000_000;
+pub(super) const GAP_EXTEND_PACKED: i64 = (GAP_EXTEND as i64) << 32;
+pub(super) const NEG_INF_PACKED: i64 = (NEG_INF as i64) << 32;
+
+#[inline]
+pub(super) const fn pack_dp_score_only(score: i32) -> i64 {
+    (score as i64) << 32
+}
+
+#[inline]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "Lower 32 bits of packed DP word hold two unsigned 16-bit counters (matches in bits 16..32, aligned_cols in bits 0..16) masked by 0xFFFF"
+)]
+pub(super) const fn unpack_dp_stats(packed: i64) -> DpPathStats {
+    DpPathStats {
+        matches: ((packed >> 16) & 0xFFFF) as u16,
+        aligned_cols: (packed & 0xFFFF) as u16,
+    }
+}
+
+/// Compares the signed 32-bit `score` stored in the upper 32 bits of `a` and `b` (`score(a) >= score(b)`),
+/// ignoring the `(matches, aligned_cols)` payload in the lower 32 bits.
+#[inline]
+pub(super) const fn ge_packed_score(a: i64, b: i64) -> bool {
+    (a | 0xFFFF_FFFF) >= b
+}
+
+#[inline]
+pub(super) fn empty_centroid_alignment(
+    query: &[Residue],
+    centroid: &[Residue],
+) -> CentroidAlignment {
+    let mut cols = Vec::with_capacity(query.len() + centroid.len());
+    for &q_res in query {
+        cols.push(AlignedCol::Delete { ref_aa: q_res });
+    }
+    for &c_res in centroid {
+        cols.push(AlignedCol::Insert { target_aa: c_res });
+    }
+    let delta = extract_delta(cols);
+    CentroidAlignment {
+        score: 0,
+        pct_id: 0,
+        pct_id_aligned: 0,
+        core_pct_id: 0,
+        cov_query: 0,
+        cov_target: 0,
+        query_start: QueryPos(0),
+        query_to_centroid: delta,
+    }
+}
+
+#[inline]
+pub(super) const fn entropy_adjusted_sub_and_gap(
+    base_sub: i32,
+    bias_delta: i8,
+    bin: Option<EntropyBin>,
+) -> (i32, i32) {
+    let biased = base_sub + (bias_delta as i32);
+    match bin {
+        Some(EntropyBin::Conserved) => (biased * 2, GAP_OPEN - 3),
+        Some(EntropyBin::Low) => (biased + (biased / 2), GAP_OPEN),
+        Some(EntropyBin::High) => (biased, -6),
+        Some(EntropyBin::Medium) | None => (biased, GAP_OPEN),
+    }
+}
+
+/// Packed direction trace bitflags per DP matrix cell `(q_idx, c_idx)`.
+///
+/// - Bits `0..2` (`TRACE_PREDECESSOR_MASK = 0b0011`): `H` predecessor state (`0 = MatchOrSub`, `1 = DeleteFromQuery`, `2 = InsertInCentroid`).
+/// - Bit `2` (`TRACE_EXTEND_E = 0b0100`): `E` came from extending `E` (`1`) vs opening from `H` (`0`).
+/// - Bit `3` (`TRACE_EXTEND_F = 0b1000`): `F` came from extending `F` (`1`) vs opening from `H` (`0`).
+pub(super) const TRACE_PRED_MATCH_OR_SUB: u8 = 0;
+pub(super) const TRACE_PRED_DELETE_FROM_QUERY: u8 = 1;
+pub(super) const TRACE_PRED_INSERT_IN_CENTROID: u8 = 2;
+pub(super) const TRACE_PREDECESSOR_MASK: u8 = 0b0011;
+pub(super) const TRACE_EXTEND_E: u8 = 1 << 2;
+pub(super) const TRACE_EXTEND_F: u8 = 1 << 3;
+
+/// Affine Gotoh DP traceback state.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum DpTraceState {
+    MatchOrSub = 0,
+    DeleteFromQuery = 1,
+    InsertInCentroid = 2,
+}
+
+#[inline]
+pub(super) fn terminal_overhang_gap_params(
+    col_gap_open: i32,
+    is_last_q: bool,
+    is_last_c: bool,
+    free_query_overhang: bool,
+) -> ((i32, i32), i32) {
+    let f_params = if is_last_c {
+        if free_query_overhang {
+            (0, 0)
+        } else {
+            (GAP_EXTEND, GAP_EXTEND)
+        }
+    } else {
+        (col_gap_open, GAP_EXTEND)
+    };
+    let e_open = if is_last_q && !free_query_overhang {
+        GAP_EXTEND
+    } else {
+        col_gap_open
+    };
+    (f_params, e_open)
+}
+
+#[inline]
+pub(super) fn init_trace_first_row(
+    h_row: &mut [i32],
+    trace: &mut [u8],
+    centroid_len: usize,
+    free_query_overhang: bool,
+) {
+    h_row[0] = 0;
+    for c_idx in 1..=centroid_len {
+        let c_i32 = i32::try_from(c_idx).unwrap_or(i32::MAX);
+        h_row[c_idx] = if free_query_overhang {
+            GAP_OPEN + (c_i32 - 1) * GAP_EXTEND
+        } else {
+            c_i32 * GAP_EXTEND
+        };
+        trace[c_idx] = if c_idx > 1 {
+            TRACE_PRED_INSERT_IN_CENTROID | TRACE_EXTEND_E
+        } else {
+            TRACE_PRED_INSERT_IN_CENTROID
+        };
+    }
+}
+
+#[inline]
+pub(super) fn traceback_affine_dp(
+    query: &[Residue],
+    centroid: &[Residue],
+    trace: &[u8],
+    stride: usize,
+) -> Vec<AlignedCol> {
+    let mut i = query.len();
+    let mut j = centroid.len();
+    let mut cols_rev = Vec::with_capacity(i + j);
+    let mut state = DpTraceState::MatchOrSub;
+
+    while i > 0 || j > 0 {
+        if i == 0 {
+            j -= 1;
+            cols_rev.push(AlignedCol::Insert {
+                target_aa: centroid[j],
+            });
+            continue;
+        }
+        if j == 0 {
+            i -= 1;
+            cols_rev.push(AlignedCol::Delete { ref_aa: query[i] });
+            continue;
+        }
+
+        let t = trace[i * stride + j];
+        match state {
+            DpTraceState::MatchOrSub => match t & TRACE_PREDECESSOR_MASK {
+                TRACE_PRED_MATCH_OR_SUB => {
+                    i -= 1;
+                    j -= 1;
+                    cols_rev.push(AlignedCol::MatchOrSub {
+                        ref_aa: query[i],
+                        target_aa: centroid[j],
+                    });
+                }
+                TRACE_PRED_DELETE_FROM_QUERY => state = DpTraceState::DeleteFromQuery,
+                _ => state = DpTraceState::InsertInCentroid,
+            },
+            DpTraceState::DeleteFromQuery => {
+                let stay_f = (t & TRACE_EXTEND_F) != 0;
+                i -= 1;
+                cols_rev.push(AlignedCol::Delete { ref_aa: query[i] });
+                if !stay_f {
+                    state = DpTraceState::MatchOrSub;
+                }
+            }
+            DpTraceState::InsertInCentroid => {
+                let stay_e = (t & TRACE_EXTEND_E) != 0;
+                j -= 1;
+                cols_rev.push(AlignedCol::Insert {
+                    target_aa: centroid[j],
+                });
+                if !stay_e {
+                    state = DpTraceState::MatchOrSub;
+                }
+            }
+        }
+    }
+
+    cols_rev.reverse();
+    cols_rev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::stats::{CompositionBiasMode, ScoringMode};
+
+    #[test]
+    fn test_score_joint_1d_3di_matches_full_traceback_and_skips_trace() {
+        let q_aa = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::F,
+            Residue::A,
+            Residue::G,
+            Residue::T,
+            Residue::S,
+        ];
+        let q_3di = [
+            State3Di::S0,
+            State3Di::S1,
+            State3Di::S2,
+            State3Di::S3,
+            State3Di::S4,
+            State3Di::S5,
+            State3Di::S6,
+            State3Di::S7,
+            State3Di::S8,
+            State3Di::S9,
+        ];
+        let t_aa = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::A,
+            Residue::G,
+            Residue::T,
+            Residue::S,
+            Residue::W,
+        ];
+        let t_3di = [
+            State3Di::S0,
+            State3Di::S1,
+            State3Di::S2,
+            State3Di::S5,
+            State3Di::S6,
+            State3Di::S7,
+            State3Di::S8,
+            State3Di::S10,
+        ];
+
+        for (qa, q3, ta, t3) in [
+            (&q_aa[..], &q_3di[..], &t_aa[..], &t_3di[..]),
+            (&t_aa[..], &t_3di[..], &q_aa[..], &q_3di[..]),
+            (&q_aa[..3], &q_3di[..3], &t_aa[..], &t_3di[..]),
+        ] {
+            let mut score_scratch = AlignerScratch::new();
+            let Some(score_only) =
+                score_joint_1d_3di_into_scratch(qa, q3, ta, t3, 1, 2, &mut score_scratch)
+            else {
+                panic!("Expected Some(JointDpScore) for non-empty inputs");
+            };
+            assert!(
+                score_scratch.trace.is_empty(),
+                "score_joint_1d_3di_into_scratch must never allocate or write scratch.trace"
+            );
+
+            let mut full_scratch = AlignerScratch::new();
+            let full = align_joint_1d_3di_into_scratch(qa, q3, ta, t3, 1, 2, &mut full_scratch);
+            assert_eq!(score_only.0, full.score);
+        }
+    }
+
+    #[test]
+    fn pssm_profile_and_affine_alignment_elevate_conserved_homologs() {
+        let query: Vec<Residue> = "MKWVTFISLLFLFSSAYSRGVFRR"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let pass1_centroid: Vec<Residue> = "MKWVTFIALLFLFSSAYSRGVFRR"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let remote_homolog: Vec<Residue> = "MKWVAFIALLFLFSSAYSRGVFRR"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+
+        let aln1 = align_query_to_centroid(&query, &pass1_centroid);
+        let pssm = QueryPssmProfile::from_pass1_centroids(
+            &query,
+            &[(&pass1_centroid, &aln1.query_to_centroid, aln1.pct_id)],
+        );
+        assert_eq!(pssm.len(), query.len());
+
+        let mut scratch = AlignerScratch::new();
+        let aln2 = align_pssm_to_centroid_with_options(
+            &query,
+            &pssm,
+            &remote_homolog,
+            20,
+            CompositionBiasMode::LocalSlidingWindow20,
+            ScoringMode::StandardBlosum62,
+            None,
+            &mut scratch,
+        )
+        .expect("PSSM alignment should succeed");
+        assert!(aln2.score > 0);
+        assert!(aln2.pct_id >= 90);
+        assert_eq!(aln2.cov_query, 100);
+    }
+}
