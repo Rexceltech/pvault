@@ -1,0 +1,642 @@
+//! Multi-Predicate Conjunction Planner & Fused Scan Evaluators (`pvault_query::dsl::eval::fused`).
+
+use bytes::Bytes;
+use pvault_core::biophysics::{AaComposition, BiophysicsMetric};
+use pvault_core::packed::packed_5bit_byte_len;
+use pvault_core::search::PrositePattern;
+use pvault_core::types::{ClusterId, ClusterMemberRole, LengthBucket, Percentage, Residue, SeqId};
+use roaring::RoaringBitmap;
+
+use crate::backend::VaultStorage;
+use crate::dsl::ast::{
+    BiophysicsEvalMode, EvalCostTier, FieldPredicate, FilterExpr, MAX_EXACT_BIOPHYSICS_CANDIDATES,
+    NumericPredicate, PredicatePolarity,
+};
+use crate::reader::{CentroidProfile, VaultSearchExt};
+use crate::service::{ConformationFilter, VaultService};
+
+/// Partitioned 5-pass execution plan for a flattened `FilterExpr::And` conjunction.
+struct FusedAndPlan<'a> {
+    tier0_exprs: Vec<&'a FilterExpr>,
+    hoisted_len_bounds: Vec<(u16, u16)>,
+    has_3d_with_ensemble: bool,
+
+    cluster_size_preds: Vec<&'a NumericPredicate<u32>>,
+    centroid_len_preds: Vec<&'a NumericPredicate<u16>>,
+    conserved_pct_preds: Vec<&'a NumericPredicate<f32>>,
+    anchored_centroid_motifs: Vec<&'a PrositePattern>,
+    centroid_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
+    centroid_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
+    tier1_other_exprs: Vec<&'a FilterExpr>,
+
+    is_centroid_preds: Vec<bool>,
+    seq_len_preds: Vec<&'a NumericPredicate<u16>>,
+    pct_id_preds: Vec<&'a NumericPredicate<Percentage>>,
+    cov_preds: Vec<&'a NumericPredicate<Percentage>>,
+    tier2_other_exprs: Vec<&'a FilterExpr>,
+
+    p3d_preds: Vec<&'a FieldPredicate>,
+    tier3b_other_exprs: Vec<&'a FilterExpr>,
+
+    exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
+    exact_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
+    tier3a_other_exprs: Vec<&'a FilterExpr>,
+}
+
+impl<'a> FusedAndPlan<'a> {
+    fn from_flat_conjuncts(flat: Vec<&'a FilterExpr>, biophysics_mode: BiophysicsEvalMode) -> Self {
+        let mut plan = Self {
+            tier0_exprs: Vec::new(),
+            hoisted_len_bounds: Vec::new(),
+            has_3d_with_ensemble: false,
+            cluster_size_preds: Vec::new(),
+            centroid_len_preds: Vec::new(),
+            conserved_pct_preds: Vec::new(),
+            anchored_centroid_motifs: Vec::new(),
+            centroid_biophys_preds: Vec::new(),
+            centroid_motif_preds: Vec::new(),
+            tier1_other_exprs: Vec::new(),
+            is_centroid_preds: Vec::new(),
+            seq_len_preds: Vec::new(),
+            pct_id_preds: Vec::new(),
+            cov_preds: Vec::new(),
+            tier2_other_exprs: Vec::new(),
+            p3d_preds: Vec::new(),
+            tier3b_other_exprs: Vec::new(),
+            exact_biophys_preds: Vec::new(),
+            exact_motif_preds: Vec::new(),
+            tier3a_other_exprs: Vec::new(),
+        };
+
+        for expr in flat {
+            match expr {
+                FilterExpr::Pred(p) => plan.push_field_predicate(expr, p, biophysics_mode),
+                _ => match expr.max_cost_tier() {
+                    EvalCostTier::Tier0IndexBitmap => plan.tier0_exprs.push(expr),
+                    EvalCostTier::Tier1ClusterDir => plan.tier1_other_exprs.push(expr),
+                    EvalCostTier::Tier2SeqDir => plan.tier2_other_exprs.push(expr),
+                    EvalCostTier::Tier3BStructure3D => plan.tier3b_other_exprs.push(expr),
+                    EvalCostTier::Tier3ABiophysics1D => plan.tier3a_other_exprs.push(expr),
+                },
+            }
+        }
+
+        plan.tier0_exprs
+            .sort_by_key(|e| matches!(e, FilterExpr::Not(_)));
+        plan.centroid_biophys_preds
+            .sort_by_key(|(m, _)| m.eval_priority());
+        plan.exact_biophys_preds
+            .sort_by_key(|(m, _)| m.eval_priority());
+        plan.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
+        plan
+    }
+
+    fn push_field_predicate(
+        &mut self,
+        expr: &'a FilterExpr,
+        p: &'a FieldPredicate,
+        biophysics_mode: BiophysicsEvalMode,
+    ) {
+        match p {
+            FieldPredicate::ClusterSize(np) => self.cluster_size_preds.push(np),
+            FieldPredicate::CentroidLen(np) => self.centroid_len_preds.push(np),
+            FieldPredicate::ConservedPct(np) => self.conserved_pct_preds.push(np),
+            FieldPredicate::IsCentroid(want) => self.is_centroid_preds.push(*want),
+            FieldPredicate::SeqLen(np) => {
+                if let Some(bounds) = np.positive_bounds(0, u16::MAX) {
+                    self.hoisted_len_bounds.push(bounds);
+                }
+                self.seq_len_preds.push(np);
+            }
+            FieldPredicate::PctId(np) => self.pct_id_preds.push(np),
+            FieldPredicate::Cov(np) => self.cov_preds.push(np),
+            FieldPredicate::StructureSource { .. }
+            | FieldPredicate::Structure3diMotif { .. }
+            | FieldPredicate::Structure3d { .. } => {
+                self.p3d_preds.push(p);
+            }
+            FieldPredicate::Biophysics1d { metric, pred } => match biophysics_mode {
+                BiophysicsEvalMode::CentroidFast => {
+                    self.centroid_biophys_preds.push((*metric, pred));
+                }
+                BiophysicsEvalMode::ExactMember => {
+                    self.exact_biophys_preds.push((*metric, pred));
+                }
+            },
+            FieldPredicate::PrositeMotif {
+                pattern, polarity, ..
+            } => match biophysics_mode {
+                BiophysicsEvalMode::CentroidFast => {
+                    if matches!(polarity, PredicatePolarity::Positive)
+                        && !pattern.strict_syncmer_anchors().is_empty()
+                    {
+                        self.anchored_centroid_motifs.push(pattern);
+                    } else {
+                        self.centroid_motif_preds.push((pattern, *polarity));
+                    }
+                }
+                BiophysicsEvalMode::ExactMember => {
+                    self.exact_motif_preds.push((pattern, *polarity));
+                }
+            },
+            FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => {
+                self.has_3d_with_ensemble = true;
+            }
+            FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => {
+                self.tier3b_other_exprs.push(expr);
+            }
+            _ => self.tier0_exprs.push(expr),
+        }
+    }
+
+    #[inline]
+    const fn has_cluster_pass1(&self) -> bool {
+        !self.cluster_size_preds.is_empty()
+            || !self.centroid_len_preds.is_empty()
+            || !self.conserved_pct_preds.is_empty()
+            || !self.centroid_biophys_preds.is_empty()
+            || !self.centroid_motif_preds.is_empty()
+    }
+
+    #[inline]
+    const fn has_seq_dir_pass2(&self) -> bool {
+        !self.is_centroid_preds.is_empty()
+            || !self.seq_len_preds.is_empty()
+            || !self.pct_id_preds.is_empty()
+            || !self.cov_preds.is_empty()
+    }
+
+    #[inline]
+    const fn has_pass1_or_pass2(&self) -> bool {
+        !self.anchored_centroid_motifs.is_empty()
+            || self.has_cluster_pass1()
+            || !self.tier1_other_exprs.is_empty()
+            || self.has_seq_dir_pass2()
+            || !self.tier2_other_exprs.is_empty()
+    }
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    pub(super) fn eval_fused_and(
+        &self,
+        children: &[FilterExpr],
+        candidates: Option<&RoaringBitmap>,
+        biophysics_mode: BiophysicsEvalMode,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let mut flat = Vec::with_capacity(children.len());
+        collect_and_conjuncts(children, &mut flat);
+        if flat.is_empty() {
+            return Ok(candidates
+                .cloned()
+                .unwrap_or_else(|| self.full_universe_bitmap()));
+        }
+        if flat.len() == 1 {
+            return self.eval_expr_with_candidates(flat[0], candidates, biophysics_mode);
+        }
+
+        let plan = FusedAndPlan::from_flat_conjuncts(flat, biophysics_mode);
+        let mut running: Option<RoaringBitmap> = candidates.cloned();
+
+        // Pass 0: Tier-0 Bitmaps & Hoisted Coarse LengthBucket Unions
+        if !self.run_fused_pass0(&plan, &mut running, biophysics_mode)? {
+            return Ok(RoaringBitmap::new());
+        }
+
+        // Pass 1: Fused Cluster-Level Pass (Syncmer-Anchored Centroid Motifs + Tier-1 + Tier-3A CentroidFast)
+        if !self.run_fused_pass1_clusters(&plan, &mut running, biophysics_mode)? {
+            return Ok(RoaringBitmap::new());
+        }
+
+        // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
+        if !self.run_fused_pass2_seq_dir(&plan, &mut running, biophysics_mode)? {
+            return Ok(RoaringBitmap::new());
+        }
+
+        // Pass 3B: Fused Tier-3B .p3d Structure Pass
+        if !plan.p3d_preds.is_empty() {
+            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                return Ok(RoaringBitmap::new());
+            }
+            let next = self.eval_fused_p3d_predicates(running.as_ref(), &plan.p3d_preds);
+            if next.is_empty() {
+                return Ok(next);
+            }
+            running = Some(next);
+        }
+
+        for expr in &plan.tier3b_other_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref(), biophysics_mode)?;
+            if next.is_empty() {
+                return Ok(next);
+            }
+            running = Some(next);
+        }
+
+        // Pass 3A: Fused Tier-3A ExactMember Biophysics & PROSITE Motif Pass
+        if !plan.exact_biophys_preds.is_empty() || !plan.exact_motif_preds.is_empty() {
+            let base = running.unwrap_or_else(|| self.full_universe_bitmap());
+            if base.is_empty() {
+                return Ok(base);
+            }
+            let next = self.eval_fused_biophysics_and_motifs(
+                &base,
+                &plan.exact_biophys_preds,
+                &plan.exact_motif_preds,
+                biophysics_mode,
+            )?;
+            if next.is_empty() {
+                return Ok(next);
+            }
+            running = Some(next);
+        }
+
+        for expr in &plan.tier3a_other_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref(), biophysics_mode)?;
+            if next.is_empty() {
+                return Ok(next);
+            }
+            running = Some(next);
+        }
+
+        Ok(running.unwrap_or_else(|| self.full_universe_bitmap()))
+    }
+
+    fn run_fused_pass0(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        biophysics_mode: BiophysicsEvalMode,
+    ) -> anyhow::Result<bool> {
+        for expr in &plan.tier0_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref(), biophysics_mode)?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+
+        let meta = self.reader().metadata();
+        for &(min_len, max_len) in &plan.hoisted_len_bounds {
+            let min_b = LengthBucket::from_len(min_len).as_usize();
+            let max_b = LengthBucket::from_len(max_len).as_usize();
+            let mut bucket_union = RoaringBitmap::new();
+            for b_idx in min_b..=max_b {
+                bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+            }
+            let next = match running.take() {
+                Some(mut cur) => {
+                    cur &= &bucket_union;
+                    cur
+                }
+                None => bucket_union,
+            };
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+
+        if plan.has_3d_with_ensemble && (plan.p3d_preds.is_empty() || plan.has_pass1_or_pass2()) {
+            let next =
+                self.eval_has_3d_filter(running.as_ref(), ConformationFilter::With3dEnsemble);
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+        Ok(true)
+    }
+
+    fn run_fused_pass1_clusters(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        biophysics_mode: BiophysicsEvalMode,
+    ) -> anyhow::Result<bool> {
+        for pat in &plan.anchored_centroid_motifs {
+            let next = self.reader().scan_centroids_prosite(pat, running.as_ref());
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+
+        if plan.has_cluster_pass1() {
+            let base = running
+                .take()
+                .unwrap_or_else(|| self.full_universe_bitmap());
+            if base.is_empty() {
+                return Ok(false);
+            }
+            let reader = self.reader();
+            let view = reader.index_view();
+            let arena = view.centroid_aa_arena();
+            let next = reader.filter_by_cluster_predicate(&base, |cid, cmeta| {
+                if !plan
+                    .cluster_size_preds
+                    .iter()
+                    .all(|np| np.matches_ord(cmeta.member_count))
+                {
+                    return false;
+                }
+                if !plan
+                    .centroid_len_preds
+                    .iter()
+                    .all(|np| np.matches_ord(cmeta.centroid_len))
+                {
+                    return false;
+                }
+                if !plan.conserved_pct_preds.is_empty() {
+                    let Some(pct) = view.cluster_conserved_pct(cid) else {
+                        return false;
+                    };
+                    if !plan.conserved_pct_preds.iter().all(|np| np.matches_f32(pct)) {
+                        return false;
+                    }
+                }
+                if !plan.centroid_biophys_preds.is_empty() || !plan.centroid_motif_preds.is_empty()
+                {
+                    let len = cmeta.centroid_len;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+                    )]
+                    let off = cmeta.centroid_data_offset as usize;
+                    let aa_bytes = packed_5bit_byte_len(len as usize);
+                    let Some(aa_slice) = arena.get(off..off + aa_bytes) else {
+                        return false;
+                    };
+                    if !matches_packed_biophysics_and_motifs(
+                        aa_slice,
+                        len,
+                        &plan.centroid_biophys_preds,
+                        &plan.centroid_motif_preds,
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            });
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+
+        for expr in &plan.tier1_other_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref(), biophysics_mode)?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+        Ok(true)
+    }
+
+    fn run_fused_pass2_seq_dir(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        biophysics_mode: BiophysicsEvalMode,
+    ) -> anyhow::Result<bool> {
+        if plan.has_seq_dir_pass2() {
+            let base = running
+                .take()
+                .unwrap_or_else(|| self.full_universe_bitmap());
+            if base.is_empty() {
+                return Ok(false);
+            }
+            let view = self.reader().index_view();
+            let mut out = RoaringBitmap::new();
+            for raw_id in &base {
+                let Some(sid) = SeqId::new(raw_id) else {
+                    continue;
+                };
+                let Some(entry) = view.seq_entry(sid) else {
+                    continue;
+                };
+                if !plan
+                    .is_centroid_preds
+                    .iter()
+                    .all(|&want| (entry.local_delta_len == 0) == want)
+                {
+                    continue;
+                }
+                if !plan
+                    .seq_len_preds
+                    .iter()
+                    .all(|np| np.matches_ord(entry.seq_len))
+                {
+                    continue;
+                }
+                if !plan.pct_id_preds.is_empty() {
+                    let Some(pct) = Percentage::new(entry.pct_id_to_centroid) else {
+                        continue;
+                    };
+                    if !plan.pct_id_preds.iter().all(|np| np.matches_ord(pct)) {
+                        continue;
+                    }
+                }
+                if !plan.cov_preds.is_empty() {
+                    let Some(cov) = Percentage::new(entry.cov_to_centroid) else {
+                        continue;
+                    };
+                    if !plan.cov_preds.iter().all(|np| np.matches_ord(cov)) {
+                        continue;
+                    }
+                }
+                out.insert(raw_id);
+            }
+            if out.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(out);
+        }
+
+        for expr in &plan.tier2_other_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref(), biophysics_mode)?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn eval_fused_biophysics_and_motifs(
+        &self,
+        base: &RoaringBitmap,
+        biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
+        motif_preds: &[(&PrositePattern, PredicatePolarity)],
+        biophysics_mode: BiophysicsEvalMode,
+    ) -> anyhow::Result<RoaringBitmap> {
+        if base.is_empty() || (biophys_preds.is_empty() && motif_preds.is_empty()) {
+            return Ok(RoaringBitmap::new());
+        }
+        match biophysics_mode {
+            BiophysicsEvalMode::CentroidFast => {
+                Ok(self.eval_centroid_fast_biophysics_and_motifs(base, biophys_preds, motif_preds))
+            }
+            BiophysicsEvalMode::ExactMember => {
+                self.eval_exact_member_biophysics_and_motifs(base, biophys_preds, motif_preds)
+            }
+        }
+    }
+
+    fn eval_centroid_fast_biophysics_and_motifs(
+        &self,
+        base: &RoaringBitmap,
+        biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
+        motif_preds: &[(&PrositePattern, PredicatePolarity)],
+    ) -> RoaringBitmap {
+        let reader = self.reader();
+        let arena = reader.index_view().centroid_aa_arena();
+        reader.filter_by_cluster_predicate(base, |_, cmeta| {
+            let len = cmeta.centroid_len;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+            )]
+            let off = cmeta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(len as usize);
+            let Some(aa_slice) = arena.get(off..off + aa_bytes) else {
+                return false;
+            };
+            matches_packed_biophysics_and_motifs(aa_slice, len, biophys_preds, motif_preds)
+        })
+    }
+
+    fn eval_exact_member_biophysics_and_motifs(
+        &self,
+        base: &RoaringBitmap,
+        biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
+        motif_preds: &[(&PrositePattern, PredicatePolarity)],
+    ) -> anyhow::Result<RoaringBitmap> {
+        if base.len() > MAX_EXACT_BIOPHYSICS_CANDIDATES {
+            anyhow::bail!(
+                "Tier-3A exact-member biophysics/motif candidate set ({} sequences) exceeds MAX_EXACT_BIOPHYSICS_CANDIDATES ({}). Narrow your query with Tier 0-2 predicates (e.g. tax_id, family, len, conserved_pct) or use biophysics_mode='centroid' (--biophysics-mode centroid).",
+                base.len(),
+                MAX_EXACT_BIOPHYSICS_CANDIDATES
+            );
+        }
+        let reader = self.reader();
+        if motif_preds.is_empty() {
+            let mut cluster_cache: Option<(ClusterId, CentroidProfile, AaComposition, Bytes)> =
+                None;
+            let mut out = RoaringBitmap::new();
+            for raw_id in base {
+                if let Some(seq_id) = SeqId::new(raw_id) {
+                    let comp = reader
+                        .decode_aa_composition_with_cluster_cache(seq_id, &mut cluster_cache)?;
+                    if biophys_preds
+                        .iter()
+                        .all(|(metric, pred)| pred.matches_f32(comp.evaluate_metric(*metric)))
+                    {
+                        out.insert(raw_id);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        let view = reader.index_view();
+        let arena = view.centroid_aa_arena();
+        let mut seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
+        let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
+        let mut out = RoaringBitmap::new();
+
+        for raw_id in base {
+            let Some(seq_id) = SeqId::new(raw_id) else {
+                continue;
+            };
+            let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
+                continue;
+            };
+            let Some(cluster_meta) = view.cluster_meta(cluster_id) else {
+                continue;
+            };
+            let Some((_, role)) = view.resolve_cluster_member(cluster_meta, seq_id) else {
+                continue;
+            };
+
+            match role {
+                ClusterMemberRole::Centroid => {
+                    let len = cluster_meta.centroid_len;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+                    )]
+                    let off = cluster_meta.centroid_data_offset as usize;
+                    let aa_bytes = packed_5bit_byte_len(len as usize);
+                    let Some(aa_slice) = arena.get(off..off + aa_bytes) else {
+                        continue;
+                    };
+                    if matches_packed_biophysics_and_motifs(
+                        aa_slice,
+                        len,
+                        biophys_preds,
+                        motif_preds,
+                    ) {
+                        out.insert(raw_id);
+                    }
+                }
+                ClusterMemberRole::DeltaRecord { .. } => {
+                    reader.decode_sequence_with_cluster_cache(
+                        seq_id,
+                        &mut seq_cluster_cache,
+                        &mut seq_scratch,
+                    )?;
+                    if !biophys_preds.is_empty() {
+                        let comp = AaComposition::from_residues(&seq_scratch);
+                        if !biophys_preds
+                            .iter()
+                            .all(|(metric, pred)| pred.matches_f32(comp.evaluate_metric(*metric)))
+                        {
+                            continue;
+                        }
+                    }
+                    if motif_preds
+                        .iter()
+                        .all(|(pat, pol)| pol.apply(pat.is_match(&seq_scratch)))
+                    {
+                        out.insert(raw_id);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[inline]
+fn matches_packed_biophysics_and_motifs(
+    aa_slice: &[u8],
+    len: u16,
+    biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
+    motif_preds: &[(&PrositePattern, PredicatePolarity)],
+) -> bool {
+    if !biophys_preds.is_empty() {
+        let Some(comp) = AaComposition::from_packed_5bit(aa_slice, len) else {
+            return false;
+        };
+        if !biophys_preds
+            .iter()
+            .all(|(metric, pred)| pred.matches_f32(comp.evaluate_metric(*metric)))
+        {
+            return false;
+        }
+    }
+    motif_preds
+        .iter()
+        .all(|(pat, pol)| pol.apply(pat.is_match_packed(aa_slice, len)))
+}
+
+fn collect_and_conjuncts<'a>(children: &'a [FilterExpr], out: &mut Vec<&'a FilterExpr>) {
+    for child in children {
+        if let FilterExpr::And(nested) = child {
+            collect_and_conjuncts(nested, out);
+        } else {
+            out.push(child);
+        }
+    }
+}
