@@ -22,7 +22,7 @@ use pvault_query::service::{
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     LocalP3dMmapStorage, P3D_FLAG_HAS_PACKED_RESIDUES, P3dIngestErrorPolicy, P3dIngestOptions,
-    StructureVaultReader, ingest_3d_path, run_train_3di_pipeline,
+    StructureVaultReader, Train3diConfig, ingest_3d_path, run_train_3di_pipeline,
 };
 use pvault_storage::reader::VaultReader;
 use pvault_storage::writer::VaultWriter;
@@ -992,18 +992,19 @@ pub(crate) fn cmd_msa(
 
 pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let report = run_train_3di_pipeline(
-        &args.p3d,
-        &args.vault,
-        args.clans_tsv.as_deref(),
-        args.scope40_p3d.as_deref(),
-        args.min_plddt,
-        args.max_domain_pairs,
-        args.seeds,
-        args.scope40_queries,
-        args.write_weights.as_deref(),
-        args.write_blosum.as_deref(),
-    )?;
+    let cfg = Train3diConfig {
+        p3d_path: &args.p3d,
+        vault_paths: &args.vault,
+        clans_tsv_path: args.clans_tsv.as_deref(),
+        scope40_p3d_path: args.scope40_p3d.as_deref(),
+        min_plddt: args.min_plddt,
+        max_domain_pairs: args.max_domain_pairs,
+        num_seeds: args.seeds,
+        scope40_max_queries: args.scope40_queries,
+        write_weights_rs: args.write_weights.as_deref(),
+        write_blosum_rs: args.write_blosum.as_deref(),
+    };
+    let report = run_train_3di_pipeline(&cfg)?;
     let elapsed = t0.elapsed();
     let peak_rss = read_proc_status_mib("VmHWM:");
 

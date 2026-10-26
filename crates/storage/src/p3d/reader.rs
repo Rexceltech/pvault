@@ -1046,63 +1046,65 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
         // Stage 1: Parallel zero-I/O prefiltering over Section 3 (State3DiArena)
         self.storage.advise_sequential_centroids(true);
-        let is_short_3di_only = !use_1d
-            && scorer_3di
-                .as_ref()
-                .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
-        let mut candidates: Vec<(PrefilterScore, usize)> =
-            if query_len <= 6 || is_short_3di_only || chains.len() <= SHORTLIST_CAP {
-                chains
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.state3di_len > 0)
-                    .map(|(idx, _)| (PrefilterScore::default(), idx))
-                    .collect()
-            } else {
-                chains
-                    .par_iter()
-                    .enumerate()
-                    .filter_map(|(c_idx, entry)| {
-                        let len = entry.state3di_len;
-                        if len < min_len || len > max_len {
-                            return None;
-                        }
-                        let off = entry.state3di_offset as usize;
-                        let s3di_bytes = packed_5bit_byte_len(len as usize);
-                        let s3di_slice = arena.get(off..off + s3di_bytes)?;
-                        let s3di_score = scorer_3di
-                            .as_ref()
-                            .map_or_else(PrefilterScore::default, |s3| {
-                                s3.score_packed_3di(s3di_slice, len)
-                            });
-                        let s1d_score = if let Some(ref s1d) = scorer_1d {
-                            let aa_bytes = packed_5bit_byte_len(entry.span_len as usize);
-                            arena
-                                .get(off + s3di_bytes..off + s3di_bytes + aa_bytes)
-                                .map_or_else(PrefilterScore::default, |aa_slice| {
-                                    s1d.score_packed_centroid(aa_slice, entry.span_len)
-                                })
-                        } else {
-                            PrefilterScore::default()
-                        };
-                        let combined = PrefilterScore {
-                            best_diagonal_hits: s3di_score
-                                .best_diagonal_hits
-                                .saturating_mul(2)
-                                .saturating_add(s1d_score.best_diagonal_hits),
-                            exact_3mer_hits: s3di_score
-                                .exact_3mer_hits
-                                .saturating_mul(2)
-                                .saturating_add(s1d_score.exact_3mer_hits),
-                        };
-                        if combined.best_diagonal_hits >= 1 || combined.exact_3mer_hits >= 2 {
-                            Some((combined, c_idx))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            };
+        let scorer_3di_is_short_bypass = scorer_3di
+            .as_ref()
+            .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
+        let mut candidates: Vec<(PrefilterScore, usize)> = if chains.len() <= SHORTLIST_CAP {
+            chains
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.state3di_len > 0)
+                .map(|(idx, _)| (PrefilterScore::default(), idx))
+                .collect()
+        } else {
+            chains
+                .par_iter()
+                .enumerate()
+                .filter_map(|(c_idx, entry)| {
+                    let len = entry.state3di_len;
+                    if len < min_len || len > max_len {
+                        return None;
+                    }
+                    let off = entry.state3di_offset as usize;
+                    let s3di_bytes = packed_5bit_byte_len(len as usize);
+                    let s3di_slice = arena.get(off..off + s3di_bytes)?;
+                    let s3di_score = scorer_3di
+                        .as_ref()
+                        .map_or_else(PrefilterScore::default, |s3| {
+                            s3.score_packed_3di(s3di_slice, len)
+                        });
+                    let s1d_score = if let Some(ref s1d) = scorer_1d {
+                        let aa_bytes = packed_5bit_byte_len(entry.span_len as usize);
+                        arena
+                            .get(off + s3di_bytes..off + s3di_bytes + aa_bytes)
+                            .map_or_else(PrefilterScore::default, |aa_slice| {
+                                s1d.score_packed_centroid(aa_slice, entry.span_len)
+                            })
+                    } else {
+                        PrefilterScore::default()
+                    };
+                    let combined = PrefilterScore {
+                        best_diagonal_hits: s3di_score
+                            .best_diagonal_hits
+                            .saturating_mul(2)
+                            .saturating_add(s1d_score.best_diagonal_hits),
+                        exact_3mer_hits: s3di_score
+                            .exact_3mer_hits
+                            .saturating_mul(2)
+                            .saturating_add(s1d_score.exact_3mer_hits),
+                    };
+                    let bypass_3di = query_len <= 6 || len <= 6 || scorer_3di_is_short_bypass;
+                    if combined.best_diagonal_hits >= 1
+                        || combined.exact_3mer_hits >= 2
+                        || bypass_3di
+                    {
+                        Some((combined, c_idx))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
         self.storage.advise_sequential_centroids(false);
 
         if candidates.len() > SHORTLIST_CAP {

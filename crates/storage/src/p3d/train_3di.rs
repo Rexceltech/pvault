@@ -161,6 +161,50 @@ impl ScopClassification {
     }
 }
 
+/// Closed specification of which 3Di structural alphabet encoder to evaluate on `SCOPe40`.
+#[derive(Copy, Clone, Debug)]
+pub enum Scope40ModelSpec<'a> {
+    /// Use the 5-bit `State3Di` tokens already stored in Section 3 of the `.p3d` vault.
+    VaultStored,
+    /// Re-extract `State3Di` tokens on the fly using the legacy 3-feature hand-crafted grid.
+    Legacy3FeatGrid,
+    /// Re-extract `State3Di` tokens on the fly using explicit `VqVaeEncoderWeights`.
+    VqVae(&'a VqVaeEncoderWeights),
+}
+
+impl Scope40ModelSpec<'_> {
+    #[inline]
+    #[must_use]
+    pub const fn requires_frame_reconstruction(self) -> bool {
+        matches!(self, Self::Legacy3FeatGrid | Self::VqVae(_))
+    }
+}
+
+/// Cohesive output of `compile_substitution_matrix_and_order_groups` (`INV-3DI-GROUP-ORDER-3`).
+#[derive(Copy, Clone, Debug)]
+pub struct Compiled3DiCodebook {
+    pub weights: VqVaeEncoderWeights,
+    pub substitution_matrix: [[i8; 21]; 21],
+    pub mutual_information_bits: f64,
+    pub min_occupancy_pct: f64,
+    pub max_occupancy_pct: f64,
+}
+
+/// Cohesive configuration parameters for [`run_train_3di_pipeline`].
+#[derive(Clone, Debug)]
+pub struct Train3diConfig<'a> {
+    pub p3d_path: &'a Path,
+    pub vault_paths: &'a [std::path::PathBuf],
+    pub clans_tsv_path: Option<&'a Path>,
+    pub scope40_p3d_path: Option<&'a Path>,
+    pub min_plddt: u8,
+    pub max_domain_pairs: usize,
+    pub num_seeds: usize,
+    pub scope40_max_queries: usize,
+    pub write_weights_rs: Option<&'a Path>,
+    pub write_blosum_rs: Option<&'a Path>,
+}
+
 /// Summary report of `SCOPe40` structural homology sensitivity (`AUC_1st_FP` at Family, Superfamily, Fold).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scope40BenchmarkReport {
@@ -912,12 +956,11 @@ pub fn refine_3d_correspondence(
     }
 }
 
-/// Reconstructs the 3D domain slice `[dom_start0 .. dom_start0 + dom_len)` and extracts its
-/// per-residue 18D [`Chiral3DiDescriptor`] vectors (`INV-3DI-TRAIN-MEM-6`).
-fn load_domain_atoms_and_descriptors(
+/// Reconstructs the 3D domain slice `[dom_start0 .. dom_start0 + dom_len)` (`INV-3DI-TRAIN-MEM-6`).
+fn load_domain_atoms(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     dom: JoinedPfamDomainRef,
-) -> Option<(Vec<BackboneResidueAtoms>, Vec<Option<Chiral3DiDescriptor>>)> {
+) -> Option<Vec<BackboneResidueAtoms>> {
     let (frame, _, _) = p3d.load_state0_frame(dom.p3d_chain_id).ok()?;
     let full_residues = p3d.unpack_chain_residues(dom.p3d_chain_id).ok()?;
     let start = usize::from(dom.dom_start0);
@@ -925,9 +968,7 @@ fn load_domain_atoms_and_descriptors(
     if start >= end || end > frame.len() || full_residues.len() != frame.len() {
         return None;
     }
-    let dom_atoms = frame.reconstruct_segment(&full_residues, start..end).ok()?;
-    let descriptors = extract_3di_descriptors(&dom_atoms);
-    Some((dom_atoms, descriptors))
+    frame.reconstruct_segment(&full_residues, start..end).ok()
 }
 
 /// Streams candidate domain pairs in bounded chunks (`DOMAIN_PAIR_CHUNK_SIZE = 2,048`) with sorted
@@ -968,9 +1009,11 @@ pub fn extract_homologous_descriptor_corpus(
         let chunk_results: Vec<Vec<HomologousDescriptorPair>> = chunk
             .par_iter()
             .filter_map(|pair| {
-                let (atoms_a, desc_a) = load_domain_atoms_and_descriptors(p3d, pair.dom_a)?;
-                let (atoms_b, desc_b) = load_domain_atoms_and_descriptors(p3d, pair.dom_b)?;
+                let atoms_a = load_domain_atoms(p3d, pair.dom_a)?;
+                let atoms_b = load_domain_atoms(p3d, pair.dom_b)?;
                 let (_tm, aligned_uv) = refine_3d_correspondence(&atoms_a, &atoms_b)?;
+                let desc_a = extract_3di_descriptors(&atoms_a);
+                let desc_b = extract_3di_descriptors(&atoms_b);
                 let mut pairs_out = Vec::with_capacity(aligned_uv.len());
                 for (u, v) in aligned_uv {
                     if let (Some(Some(du)), Some(Some(dv))) =
@@ -1622,24 +1665,26 @@ fn train_single_vqvae_seed(
                 }
             }
             // Dead-centroid variance splitting (`n_k < 1.0`)
-            let mut max_k = 0usize;
-            for k in 1..VQVAE_NUM_CENTROIDS {
-                if model.ema_count[k] > model.ema_count[max_k] {
-                    max_k = k;
-                }
-            }
             for k in 0..VQVAE_NUM_CENTROIDS {
-                if model.ema_count[k] < 1.0 && model.ema_count[max_k] > 8.0 && k != max_k {
-                    let half_n = 0.5 * model.ema_count[max_k];
-                    model.ema_count[max_k] = half_n;
-                    model.ema_count[k] = half_n;
-                    for d in 0..VQVAE_LATENT_DIM {
-                        let jitter = rng.next_f32_signed() * 0.08;
-                        let base_c = model.weights.centroids[max_k][d];
-                        model.weights.centroids[k][d] = base_c + jitter;
-                        model.weights.centroids[max_k][d] = base_c - jitter;
-                        model.ema_sum[k][d] = model.weights.centroids[k][d] * half_n;
-                        model.ema_sum[max_k][d] = model.weights.centroids[max_k][d] * half_n;
+                if model.ema_count[k] < 1.0 {
+                    let mut max_k = 0usize;
+                    for m in 1..VQVAE_NUM_CENTROIDS {
+                        if model.ema_count[m] > model.ema_count[max_k] {
+                            max_k = m;
+                        }
+                    }
+                    if model.ema_count[max_k] > 8.0 && k != max_k {
+                        let half_n = 0.5 * model.ema_count[max_k];
+                        model.ema_count[max_k] = half_n;
+                        model.ema_count[k] = half_n;
+                        for d in 0..VQVAE_LATENT_DIM {
+                            let jitter = rng.next_f32_signed() * 0.08;
+                            let base_c = model.weights.centroids[max_k][d];
+                            model.weights.centroids[k][d] = base_c + jitter;
+                            model.weights.centroids[max_k][d] = base_c - jitter;
+                            model.ema_sum[k][d] = model.weights.centroids[k][d] * half_n;
+                            model.ema_sum[max_k][d] = model.weights.centroids[max_k][d] * half_n;
+                        }
                     }
                 }
             }
@@ -1664,7 +1709,7 @@ fn train_single_vqvae_seed(
 pub fn compile_substitution_matrix_and_order_groups(
     mut weights: VqVaeEncoderWeights,
     corpus: &[HomologousDescriptorPair],
-) -> (VqVaeEncoderWeights, [[i8; 21]; 21], f64, f64, f64) {
+) -> Compiled3DiCodebook {
     const GROUP_SIZES: [usize; 8] = [3, 2, 2, 3, 3, 2, 2, 3];
     let mut joint = [[1.0f64; VQVAE_NUM_CENTROIDS]; VQVAE_NUM_CENTROIDS]; // Laplace pseudocount
     let mut marg = [20.0f64; VQVAE_NUM_CENTROIDS];
@@ -1769,12 +1814,17 @@ pub fn compile_substitution_matrix_and_order_groups(
         }
     }
 
-    (weights, mat, mi_bits, min_occ_pct, max_occ_pct)
+    Compiled3DiCodebook {
+        weights,
+        substitution_matrix: mat,
+        mutual_information_bits: mi_bits,
+        min_occupancy_pct: min_occ_pct,
+        max_occupancy_pct: max_occ_pct,
+    }
 }
 
 /// Evaluates `SCOPe40` sensitivity (`AUC_1st_FP` at Family, Superfamily, and Fold levels)
-/// over a `.p3d` vault (`scope40.p3d`) using either custom `(weights, scores_3di)` or the
-/// legacy 3-feature grid baseline (`use_legacy_grid = true`).
+/// over a `.p3d` vault (`scope40.p3d`) using a [`Scope40ModelSpec`] and `scores_3di`.
 #[expect(
     clippy::too_many_lines,
     reason = "Precomputes SCOPe40 domain 3Di profiles and runs parallel all-vs-all two-stage sensitivity evaluation"
@@ -1782,9 +1832,8 @@ pub fn compile_substitution_matrix_and_order_groups(
 pub fn evaluate_scope40_model(
     scope_p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     model_label: &str,
-    weights: Option<&VqVaeEncoderWeights>,
+    model_spec: Scope40ModelSpec<'_>,
     scores_3di: &[[i8; 21]; 21],
-    use_legacy_grid: bool,
     max_queries: usize,
 ) -> anyhow::Result<Scope40BenchmarkReport> {
     const SHORTLIST_CAP: usize = 300;
@@ -1805,7 +1854,7 @@ pub fn evaluate_scope40_model(
     }
 
     // Prefetch all State 0 frames in sorted offset order when re-encoding 3Di sequences
-    if use_legacy_grid || weights.is_some() {
+    if model_spec.requires_frame_reconstruction() {
         let mut extents: Vec<ByteExtent> = (0..num_chains)
             .filter_map(|idx| {
                 confs
@@ -1841,16 +1890,18 @@ pub fn evaluate_scope40_model(
             if residues.len() < 20 {
                 return None;
             }
-            let states_3di = if use_legacy_grid {
-                let (frame, _, _) = scope_p3d.load_state0_frame(cid).ok()?;
-                let atoms = frame.reconstruct_full(&residues).ok()?;
-                extract_legacy_grid_3di_sequence(&atoms)
-            } else if let Some(w) = weights {
-                let (frame, _, _) = scope_p3d.load_state0_frame(cid).ok()?;
-                let atoms = frame.reconstruct_full(&residues).ok()?;
-                extract_3di_sequence_with_weights(&atoms, w)
-            } else {
-                scope_p3d.unpack_chain_3di(cid).ok()?
+            let states_3di = match model_spec {
+                Scope40ModelSpec::VaultStored => scope_p3d.unpack_chain_3di(cid).ok()?,
+                Scope40ModelSpec::Legacy3FeatGrid => {
+                    let (frame, _, _) = scope_p3d.load_state0_frame(cid).ok()?;
+                    let atoms = frame.reconstruct_full(&residues).ok()?;
+                    extract_legacy_grid_3di_sequence(&atoms)
+                }
+                Scope40ModelSpec::VqVae(w) => {
+                    let (frame, _, _) = scope_p3d.load_state0_frame(cid).ok()?;
+                    let atoms = frame.reconstruct_full(&residues).ok()?;
+                    extract_3di_sequence_with_weights(&atoms, w)
+                }
             };
 
             let packed_3di = pvault_core::packed::pack_3di_5bit(&states_3di);
@@ -2028,8 +2079,7 @@ pub fn evaluate_scope40_model(
 #[must_use]
 pub fn format_state3di_weights_rs(weights: &VqVaeEncoderWeights) -> String {
     let mut out = String::with_capacity(16 * 1024);
-    let _ = writeln!(
-        out,
+    out.push_str(
         "//! Static `State3Di-v2` 18-Feature Chiral 4D VQ-VAE Encoder Weights (`pvault_3d::state3di_weights`).\n\
          //!\n\
          //! Architecture & Invariants:\n\
@@ -2049,19 +2099,35 @@ pub fn format_state3di_weights_rs(weights: &VqVaeEncoderWeights) -> String {
          /// Static weight tables for the `18 -> 16 -> 16 -> 4 -> 20 centroids` VQ-VAE encoder.\n\
          #[repr(C)]\n\
          #[derive(Copy, Clone, Debug, PartialEq)]\n\
-         pub struct VqVaeEncoderWeights {{\n\
-         \x20   pub feature_mean: [f32; NUM_3DI_FEATURES],\n\
-         \x20   pub feature_inv_std: [f32; NUM_3DI_FEATURES],\n\
-         \x20   pub w1: [[f32; NUM_3DI_FEATURES]; VQVAE_HIDDEN_DIM],\n\
-         \x20   pub b1: [f32; VQVAE_HIDDEN_DIM],\n\
-         \x20   pub w2: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM],\n\
-         \x20   pub b2: [f32; VQVAE_HIDDEN_DIM],\n\
-         \x20   pub w3: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_LATENT_DIM],\n\
-         \x20   pub b3: [f32; VQVAE_LATENT_DIM],\n\
-         \x20   pub centroids: [[f32; VQVAE_LATENT_DIM]; VQVAE_NUM_CENTROIDS],\n\
-         }}\n\n\
+         pub struct VqVaeEncoderWeights {\n\
+             pub feature_mean: [f32; NUM_3DI_FEATURES],\n\
+             pub feature_inv_std: [f32; NUM_3DI_FEATURES],\n\
+             pub w1: [[f32; NUM_3DI_FEATURES]; VQVAE_HIDDEN_DIM],\n\
+             pub b1: [f32; VQVAE_HIDDEN_DIM],\n\
+             pub w2: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM],\n\
+             pub b2: [f32; VQVAE_HIDDEN_DIM],\n\
+             pub w3: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_LATENT_DIM],\n\
+             pub b3: [f32; VQVAE_LATENT_DIM],\n\
+             pub centroids: [[f32; VQVAE_LATENT_DIM]; VQVAE_NUM_CENTROIDS],\n\
+         }\n\n\
+         impl VqVaeEncoderWeights {\n\
+             /// Returns `true` if and only if every weight, bias, standardization statistic, and 4D centroid\n\
+             /// coordinate in this table is finite (`!is_nan() && !is_infinite()`).\n\
+             #[must_use]\n\
+             pub fn is_all_finite(&self) -> bool {\n\
+                 self.feature_mean.iter().all(|v| v.is_finite())\n\
+                     && self.feature_inv_std.iter().all(|v| v.is_finite())\n\
+                     && self.w1.iter().flatten().all(|v| v.is_finite())\n\
+                     && self.b1.iter().all(|v| v.is_finite())\n\
+                     && self.w2.iter().flatten().all(|v| v.is_finite())\n\
+                     && self.b2.iter().all(|v| v.is_finite())\n\
+                     && self.w3.iter().flatten().all(|v| v.is_finite())\n\
+                     && self.b3.iter().all(|v| v.is_finite())\n\
+                     && self.centroids.iter().flatten().all(|v| v.is_finite())\n\
+             }\n\
+         }\n\n\
          /// Default compiled `State3Di-v2` VQ-VAE encoder weights.\n\
-         pub const DEFAULT_3DI_VQVAE_WEIGHTS: VqVaeEncoderWeights = VqVaeEncoderWeights {{"
+         pub const DEFAULT_3DI_VQVAE_WEIGHTS: VqVaeEncoderWeights = VqVaeEncoderWeights {\n",
     );
 
     let write_f32_array = |buf: &mut String, name: &str, vals: &[f32]| {
@@ -2197,36 +2263,20 @@ pub fn update_blosum_3di_scores_in_place(
 #[derive(Copy, Clone, Debug)]
 struct TrainedSeedCandidate {
     seed_idx: usize,
-    weights: VqVaeEncoderWeights,
-    sub_mat: [[i8; 21]; 21],
+    codebook: Compiled3DiCodebook,
     loss: f64,
-    mi_bits: f64,
-    min_occ: f64,
-    max_occ: f64,
 }
 
 /// End-to-end execution of the `State3Di-v2` training, substitution matrix compilation, and
 /// `SCOPe40` benchmark pipeline.
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "CLI-facing entry point for train-3di pipeline"
 )]
-pub fn run_train_3di_pipeline(
-    p3d_path: &Path,
-    vault_paths: &[std::path::PathBuf],
-    clans_tsv_path: Option<&Path>,
-    scope40_p3d_path: Option<&Path>,
-    min_plddt: u8,
-    max_domain_pairs: usize,
-    num_seeds: usize,
-    scope40_max_queries: usize,
-    write_weights_rs: Option<&Path>,
-    write_blosum_rs: Option<&Path>,
-) -> anyhow::Result<Train3diReport> {
-    let p3d = StructureVaultReader::open_path(p3d_path)?;
-    let mut pfam_vaults = Vec::with_capacity(vault_paths.len());
-    for vp in vault_paths {
+pub fn run_train_3di_pipeline(cfg: &Train3diConfig<'_>) -> anyhow::Result<Train3diReport> {
+    let p3d = StructureVaultReader::open_path(cfg.p3d_path)?;
+    let mut pfam_vaults = Vec::with_capacity(cfg.vault_paths.len());
+    for vp in cfg.vault_paths {
         let storage = LocalMmapStorage::open(vp)?;
         let reader = VaultReader::open(storage)?;
         if matches!(
@@ -2239,17 +2289,17 @@ pub fn run_train_3di_pipeline(
         }
     }
 
-    let pfam_to_clan = match clans_tsv_path {
+    let pfam_to_clan = match cfg.clans_tsv_path {
         Some(p) => load_pfam_clans_tsv(p)?,
         None => HashMap::new(),
     };
 
-    let family_domains = join_p3d_with_pfam_vaults(&p3d, &pfam_vaults, min_plddt);
+    let family_domains = join_p3d_with_pfam_vaults(&p3d, &pfam_vaults, cfg.min_plddt);
     let joined_pfam_families = family_domains.len();
     let joined_domains_total: usize = family_domains.values().map(Vec::len).sum();
 
     let (candidate_pairs, joined_pfam_clans) =
-        sample_candidate_domain_pairs(&family_domains, &pfam_to_clan, max_domain_pairs);
+        sample_candidate_domain_pairs(&family_domains, &pfam_to_clan, cfg.max_domain_pairs);
     let candidate_domain_pairs = candidate_pairs.len();
 
     let (corpus, refined_domain_pairs) =
@@ -2262,28 +2312,23 @@ pub fn run_train_3di_pipeline(
     }
 
     let (feature_mean, feature_inv_std) = compute_feature_standardization(&corpus);
-    let seeds_count = num_seeds.clamp(1, 32);
+    let seeds_count = cfg.num_seeds.clamp(1, 32);
 
     let trained_candidates: Vec<TrainedSeedCandidate> = (0..seeds_count)
         .into_par_iter()
         .map(|seed_idx| {
             let (raw_w, loss) =
                 train_single_vqvae_seed(seed_idx, &corpus, feature_mean, feature_inv_std);
-            let (ordered_w, sub_mat, mi_bits, min_occ, max_occ) =
-                compile_substitution_matrix_and_order_groups(raw_w, &corpus);
+            let codebook = compile_substitution_matrix_and_order_groups(raw_w, &corpus);
             TrainedSeedCandidate {
                 seed_idx,
-                weights: ordered_w,
-                sub_mat,
+                codebook,
                 loss,
-                mi_bits,
-                min_occ,
-                max_occ,
             }
         })
         .collect();
 
-    let scope_reader = match scope40_p3d_path {
+    let scope_reader = match cfg.scope40_p3d_path {
         Some(sp) => Some(StructureVaultReader::open_path(sp)?),
         None => None,
     };
@@ -2324,10 +2369,9 @@ pub fn run_train_3di_pipeline(
             Some(evaluate_scope40_model(
                 sr,
                 "legacy_3feat_grid",
-                None,
+                Scope40ModelSpec::Legacy3FeatGrid,
                 &legacy_mat,
-                true,
-                scope40_max_queries,
+                cfg.scope40_max_queries,
             )?)
         }
         None => None,
@@ -2339,24 +2383,35 @@ pub fn run_train_3di_pipeline(
     let mut best_scope_report: Option<Scope40BenchmarkReport> = None;
 
     for (cand_pos, cand) in trained_candidates.iter().enumerate() {
-        let occ_penalty = if cand.min_occ < 1.0 { -0.50 } else { 0.0 };
+        if !cand.codebook.weights.is_all_finite() || !cand.loss.is_finite() {
+            continue;
+        }
+        let occ_penalty = if cand.codebook.min_occupancy_pct < 1.0 {
+            -0.50
+        } else {
+            0.0
+        };
         let (score, scope_rep) = if let Some(ref sr) = scope_reader {
             // Fast 256-query validation pass per seed, then full evaluation on winner
-            let val_queries = scope40_max_queries.min(256);
+            let val_queries = cfg.scope40_max_queries.min(256);
             let rep = evaluate_scope40_model(
                 sr,
                 &format!("state3di_v2_seed_{}", cand.seed_idx),
-                Some(&cand.weights),
-                &cand.sub_mat,
-                false,
+                Scope40ModelSpec::VqVae(&cand.codebook.weights),
+                &cand.codebook.substitution_matrix,
                 val_queries,
             )?;
             (
-                rep.weighted_composite_auc + 0.15 * cand.mi_bits + occ_penalty,
+                rep.weighted_composite_auc
+                    + 0.15 * cand.codebook.mutual_information_bits
+                    + occ_penalty,
                 Some(rep),
             )
         } else {
-            (cand.mi_bits - 0.05 * cand.loss + occ_penalty, None)
+            (
+                cand.codebook.mutual_information_bits - 0.05 * cand.loss + occ_penalty,
+                None,
+            )
         };
         if score > best_score {
             best_score = score;
@@ -2366,30 +2421,32 @@ pub fn run_train_3di_pipeline(
     }
 
     let winner = trained_candidates[best_idx];
+    if !winner.codebook.weights.is_all_finite() {
+        anyhow::bail!("Winning VQ-VAE seed produced non-finite encoder weights");
+    }
 
     if let Some(ref sr) = scope_reader
-        && scope40_max_queries > 256
+        && cfg.scope40_max_queries > 256
     {
         best_scope_report = Some(evaluate_scope40_model(
             sr,
             &format!("state3di_v2_seed_{}", winner.seed_idx),
-            Some(&winner.weights),
-            &winner.sub_mat,
-            false,
-            scope40_max_queries,
+            Scope40ModelSpec::VqVae(&winner.codebook.weights),
+            &winner.codebook.substitution_matrix,
+            cfg.scope40_max_queries,
         )?);
     }
 
-    let wrote_weights_path = if let Some(wp) = write_weights_rs {
-        let formatted = format_state3di_weights_rs(&winner.weights);
+    let wrote_weights_path = if let Some(wp) = cfg.write_weights_rs {
+        let formatted = format_state3di_weights_rs(&winner.codebook.weights);
         atomic_write_file(wp, &formatted)?;
         Some(wp.display().to_string())
     } else {
         None
     };
 
-    let wrote_blosum_path = if let Some(bp) = write_blosum_rs {
-        update_blosum_3di_scores_in_place(bp, &winner.sub_mat)?;
+    let wrote_blosum_path = if let Some(bp) = cfg.write_blosum_rs {
+        update_blosum_3di_scores_in_place(bp, &winner.codebook.substitution_matrix)?;
         Some(bp.display().to_string())
     } else {
         None
@@ -2404,12 +2461,13 @@ pub fn run_train_3di_pipeline(
         homologous_residue_pairs,
         winning_seed_index: winner.seed_idx,
         winning_vqvae_loss: (winner.loss * 10_000.0).round() / 10_000.0,
-        mutual_information_bits: (winner.mi_bits * 10_000.0).round() / 10_000.0,
-        min_centroid_occupancy_pct: (winner.min_occ * 100.0).round() / 100.0,
-        max_centroid_occupancy_pct: (winner.max_occ * 100.0).round() / 100.0,
+        mutual_information_bits: (winner.codebook.mutual_information_bits * 10_000.0).round()
+            / 10_000.0,
+        min_centroid_occupancy_pct: (winner.codebook.min_occupancy_pct * 100.0).round() / 100.0,
+        max_centroid_occupancy_pct: (winner.codebook.max_occupancy_pct * 100.0).round() / 100.0,
         legacy_scope40,
         trained_scope40: best_scope_report,
-        substitution_matrix: winner.sub_mat,
+        substitution_matrix: winner.codebook.substitution_matrix,
         wrote_weights_path,
         wrote_blosum_path,
     })
@@ -2477,8 +2535,10 @@ mod tests {
         }
         let (mean, inv_std) = compute_feature_standardization(&corpus);
         let (w, _loss) = train_single_vqvae_seed(0, &corpus, mean, inv_std);
-        let (_ordered_w, mat, _mi, _min_occ, _max_occ) =
-            compile_substitution_matrix_and_order_groups(w, &corpus);
+        assert!(w.is_all_finite());
+        let codebook = compile_substitution_matrix_and_order_groups(w, &corpus);
+        assert!(codebook.weights.is_all_finite());
+        let mat = codebook.substitution_matrix;
 
         // Verify matrix symmetry and Unknown=0 row/col invariants
         for (i, row) in mat.iter().enumerate().take(20) {

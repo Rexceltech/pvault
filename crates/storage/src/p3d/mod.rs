@@ -18,8 +18,8 @@ pub use self::format::{
 };
 pub use self::reader::{StructureVaultReader, evaluate_3d_geometry_report};
 pub use self::train_3di::{
-    ScopClassification, Scope40BenchmarkReport, Train3diReport, evaluate_scope40_model,
-    run_train_3di_pipeline,
+    Compiled3DiCodebook, ScopClassification, Scope40BenchmarkReport, Scope40ModelSpec,
+    Train3diConfig, Train3diReport, evaluate_scope40_model, run_train_3di_pipeline,
 };
 pub use self::writer::{
     P3dIngestErrorPolicy, P3dIngestOptions, P3dIngestReport, StructureVaultWriter, ingest_3d_path,

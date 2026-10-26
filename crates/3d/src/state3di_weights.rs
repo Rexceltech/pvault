@@ -34,6 +34,23 @@ pub struct VqVaeEncoderWeights {
     pub centroids: [[f32; VQVAE_LATENT_DIM]; VQVAE_NUM_CENTROIDS],
 }
 
+impl VqVaeEncoderWeights {
+    /// Returns `true` if and only if every weight, bias, standardization statistic, and 4D centroid
+    /// coordinate in this table is finite (`!is_nan() && !is_infinite()`).
+    #[must_use]
+    pub fn is_all_finite(&self) -> bool {
+        self.feature_mean.iter().all(|v| v.is_finite())
+            && self.feature_inv_std.iter().all(|v| v.is_finite())
+            && self.w1.iter().flatten().all(|v| v.is_finite())
+            && self.b1.iter().all(|v| v.is_finite())
+            && self.w2.iter().flatten().all(|v| v.is_finite())
+            && self.b2.iter().all(|v| v.is_finite())
+            && self.w3.iter().flatten().all(|v| v.is_finite())
+            && self.b3.iter().all(|v| v.is_finite())
+            && self.centroids.iter().flatten().all(|v| v.is_finite())
+    }
+}
+
 /// Default compiled `State3Di-v2` VQ-VAE encoder weights.
 pub const DEFAULT_3DI_VQVAE_WEIGHTS: VqVaeEncoderWeights = VqVaeEncoderWeights {
     feature_mean: [
