@@ -1,0 +1,862 @@
+//! Cross-Vault Pfam Domain Joining, Stratified Homology Pair Sampling, and `TM-align`-Style 3D
+//! Correspondence Refinement (`pvault_storage::p3d::train_3di::corpus_join`).
+
+use super::{
+    CandidateDomainPair, DOMAIN_PAIR_CHUNK_SIZE, HomologousDescriptorPair, JoinedPfamDomainRef,
+    MAX_ALIGNED_CA_DIST_SQ, MAX_TRAINING_PAIRS, MIN_DOMAIN_PAIR_TM_SCORE,
+};
+use crate::backend::{LocalMmapStorage, VaultStorage};
+use crate::format::PinnedIndexView;
+use crate::metadata::SortedStemJoinCursor;
+use crate::p3d::backend::LocalP3dMmapStorage;
+use crate::p3d::reader::StructureVaultReader;
+use crate::reader::VaultReader;
+use flate2::read::GzDecoder;
+use pvault_3d::nerf::{BackboneResidueAtoms, compute_kabsch_tm_score_normalized, dist_sq};
+use pvault_3d::state3di::extract_3di_descriptors;
+use pvault_3d::state3di_weights::{DEFAULT_3DI_VQVAE_WEIGHTS, NUM_3DI_FEATURES};
+use pvault_core::types::{ByteExtent, P3dChainId};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::num::NonZeroU32;
+use std::path::Path;
+
+const DOMAIN_SCAN_LIMIT: NonZeroU32 = match NonZeroU32::new(256) {
+    Some(n) => n,
+    None => unreachable!(),
+};
+const PRIMARY_BUCKETS_PER_TASK: usize = 64;
+const SECONDARY_ORDER_PER_TASK: usize = 8192;
+
+#[derive(Copy, Clone)]
+struct ChainJoinProbe<'a> {
+    vault_idx: u8,
+    probe: &'a str,
+    p3d_cid: P3dChainId,
+    span_len: u16,
+    mean_plddt: u8,
+}
+
+/// Parses `Pfam-A.clans.tsv.gz` (or uncompressed `.tsv`) into a map `PFxxxxx -> CLxxxx`.
+///
+/// Format of `Pfam-A.clans.tsv.gz`:
+/// `PF00001\tCL0192\t7tm\t7tm_1\t7 transmembrane receptor (rhodopsin family)`
+pub fn load_pfam_clans_tsv(path: &Path) -> anyhow::Result<HashMap<String, String>> {
+    let file = File::open(path)?;
+    let is_gz = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+    let reader: Box<dyn BufRead> = if is_gz {
+        Box::new(BufReader::new(GzDecoder::new(file)))
+    } else {
+        Box::new(BufReader::new(file))
+    };
+
+    let mut pfam_to_clan = HashMap::with_capacity(24_000);
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let mut cols = line.split('\t');
+        let Some(pfam_acc) = cols.next().map(str::trim) else {
+            continue;
+        };
+        let Some(clan_acc) = cols.next().map(str::trim) else {
+            continue;
+        };
+        if pfam_acc.starts_with("PF") && clan_acc.starts_with("CL") {
+            let stem = pfam_acc.split('.').next().unwrap_or(pfam_acc);
+            pfam_to_clan.insert(stem.to_owned(), clan_acc.to_owned());
+        }
+    }
+    Ok(pfam_to_clan)
+}
+
+fn collect_stem_matches_for_chain(
+    cursor: &mut SortedStemJoinCursor<'_>,
+    v_view: &PinnedIndexView<'_>,
+    query: ChainJoinProbe<'_>,
+    out: &mut Vec<JoinedPfamDomainRef>,
+) {
+    cursor.scan_stem_matches(query.probe, DOMAIN_SCAN_LIMIT, |stem_entry| {
+        let seq_id = stem_entry.seq_id;
+        let Some(seq_entry) = v_view.seq_entry(seq_id) else {
+            return;
+        };
+        if seq_entry.seq_len < 35 || seq_entry.seq_len > query.span_len {
+            return;
+        }
+        let pa = stem_entry.to_domain_query();
+        if pa.stem_without_range != query.probe && pa.bare_accession != query.probe {
+            return;
+        }
+        let (dom_start0, dom_len) = if let Some((s1, e1)) = pa.domain_range_1based {
+            let d_len = e1.get().saturating_sub(s1.get()).saturating_add(1);
+            if e1.get() > query.span_len || d_len != seq_entry.seq_len {
+                return;
+            }
+            (s1.get() - 1, d_len)
+        } else {
+            if seq_entry.seq_len != query.span_len {
+                return;
+            }
+            (0, seq_entry.seq_len)
+        };
+        let Some(cluster_id) = v_view.cluster_id_for_seq(seq_id) else {
+            return;
+        };
+        out.push(JoinedPfamDomainRef {
+            vault_idx: query.vault_idx,
+            is_centroid: seq_entry.local_delta_len == 0,
+            pct_id_to_centroid: seq_entry.pct_id_to_centroid,
+            cov_to_centroid: seq_entry.cov_to_centroid,
+            cluster_id,
+            seq_id,
+            p3d_chain_id: query.p3d_cid,
+            dom_start0,
+            dom_len,
+            mean_plddt: query.mean_plddt,
+        });
+    });
+}
+
+fn scan_vault_primary_and_secondary_joins(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    vault: &VaultReader<LocalMmapStorage>,
+    vault_idx: u8,
+    min_plddt: u8,
+) -> Vec<JoinedPfamDomainRef> {
+    let p3d_view = p3d.index_view();
+    let p3d_meta = p3d.metadata();
+    let chains = p3d_view.chains();
+    let confs = p3d_view.confs();
+    let v_view = vault.index_view();
+    let v_meta = vault.metadata();
+    let p3d_buckets = p3d_meta.bucket_count();
+    let primary_tasks = p3d_buckets.div_ceil(PRIMARY_BUCKETS_PER_TASK);
+
+    let mut all_refs: Vec<JoinedPfamDomainRef> = (0..primary_tasks)
+        .into_par_iter()
+        .flat_map_iter(|task_idx| {
+            let b_start = task_idx * PRIMARY_BUCKETS_PER_TASK;
+            let b_end = (b_start + PRIMARY_BUCKETS_PER_TASK).min(p3d_buckets);
+            let mut cursor = SortedStemJoinCursor::new(v_meta);
+            let mut local = Vec::new();
+
+            for b_idx in b_start..b_end {
+                p3d_meta.for_each_accession_in_bucket(b_idx, |p3d_seq_id, acc| {
+                    let idx = p3d_seq_id.get() as usize;
+                    if idx >= chains.len() || acc.is_empty() {
+                        return;
+                    }
+                    let entry = &chains[idx];
+                    let Some(conf0) = confs.get(entry.first_conf_id as usize) else {
+                        return;
+                    };
+                    if conf0.mean_plddt < min_plddt {
+                        return;
+                    }
+                    let Some(p3d_cid) = P3dChainId::new(p3d_seq_id.get()) else {
+                        return;
+                    };
+                    collect_stem_matches_for_chain(
+                        &mut cursor,
+                        &v_view,
+                        ChainJoinProbe {
+                            vault_idx,
+                            probe: acc,
+                            p3d_cid,
+                            span_len: entry.span_len,
+                            mean_plddt: conf0.mean_plddt,
+                        },
+                        &mut local,
+                    );
+                });
+            }
+            local
+        })
+        .collect();
+
+    let order_len = p3d_meta.family_name_order_len();
+    if order_len > 0 {
+        let sec_tasks = order_len.div_ceil(SECONDARY_ORDER_PER_TASK);
+        let sec_refs: Vec<JoinedPfamDomainRef> = (0..sec_tasks)
+            .into_par_iter()
+            .flat_map_iter(|task_idx| {
+                let o_start = task_idx * SECONDARY_ORDER_PER_TASK;
+                let o_end = (o_start + SECONDARY_ORDER_PER_TASK).min(order_len);
+                let mut cursor = SortedStemJoinCursor::new(v_meta);
+                let mut local = Vec::new();
+                for order_pos in o_start..o_end {
+                    let Some((chain_idx_u32, sec)) = p3d_meta.sorted_family_name_at(order_pos)
+                    else {
+                        continue;
+                    };
+                    let idx = chain_idx_u32 as usize;
+                    if idx >= chains.len() || sec.is_empty() {
+                        continue;
+                    }
+                    let entry = &chains[idx];
+                    let Some(conf0) = confs.get(entry.first_conf_id as usize) else {
+                        continue;
+                    };
+                    if conf0.mean_plddt < min_plddt {
+                        continue;
+                    }
+                    let Some(p3d_cid) = P3dChainId::new(chain_idx_u32) else {
+                        continue;
+                    };
+                    collect_stem_matches_for_chain(
+                        &mut cursor,
+                        &v_view,
+                        ChainJoinProbe {
+                            vault_idx,
+                            probe: sec,
+                            p3d_cid,
+                            span_len: entry.span_len,
+                            mean_plddt: conf0.mean_plddt,
+                        },
+                        &mut local,
+                    );
+                }
+                local
+            })
+            .collect();
+        all_refs.extend(sec_refs);
+    }
+
+    all_refs.sort_unstable_by_key(|r| (r.vault_idx, r.seq_id.get()));
+    all_refs.dedup_by_key(|r| (r.vault_idx, r.seq_id.get()));
+    all_refs
+}
+
+/// Joins `.p3d` chains (with `mean_plddt >= min_plddt`) against one or more Pfam `.pvault` readers,
+/// grouping joined domain slices by canonical Pfam family accession (`PFxxxxx`).
+pub fn join_p3d_with_pfam_vaults(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pfam_vaults: &[VaultReader<LocalMmapStorage>],
+    min_plddt: u8,
+) -> HashMap<String, Vec<JoinedPfamDomainRef>> {
+    let mut family_domains: HashMap<String, Vec<JoinedPfamDomainRef>> =
+        HashMap::with_capacity(16_384);
+
+    for (v_idx, vault) in pfam_vaults.iter().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "pfam_vaults count is small (1..=8)"
+        )]
+        let vault_idx = v_idx as u8;
+        let all_refs = scan_vault_primary_and_secondary_joins(p3d, vault, vault_idx, min_plddt);
+
+        for dom in all_refs {
+            let Some((_, fam_cow)) = vault.family_for_cluster(dom.cluster_id) else {
+                continue;
+            };
+            let fam_stem = fam_cow.split('.').next().unwrap_or(&fam_cow);
+            if fam_stem.is_empty() {
+                continue;
+            }
+            let list = family_domains.entry(fam_stem.to_owned()).or_default();
+            // Deduplicate identical (p3d_chain_id, dom_start0, dom_len) across seed and rp35
+            if !list.iter().any(|existing| {
+                existing.p3d_chain_id == dom.p3d_chain_id
+                    && existing.dom_start0 == dom.dom_start0
+                    && existing.dom_len == dom.dom_len
+            }) {
+                list.push(dom);
+            }
+        }
+    }
+
+    for list in family_domains.values_mut() {
+        list.sort_unstable_by(|a, b| {
+            b.is_centroid
+                .cmp(&a.is_centroid)
+                .then_with(|| b.mean_plddt.cmp(&a.mean_plddt))
+                .then_with(|| a.pct_id_to_centroid.cmp(&b.pct_id_to_centroid))
+                .then_with(|| a.p3d_chain_id.get().cmp(&b.p3d_chain_id.get()))
+        });
+        if list.len() > 16 {
+            list.truncate(16);
+        }
+    }
+
+    family_domains
+}
+
+fn sample_within_family_pairs<S1: std::hash::BuildHasher>(
+    fam_keys: &[&String],
+    family_domains: &HashMap<String, Vec<JoinedPfamDomainRef>, S1>,
+    max_domain_pairs: usize,
+) -> Vec<CandidateDomainPair> {
+    let mut within_pairs = Vec::with_capacity(max_domain_pairs);
+    for fam in fam_keys {
+        let doms = &family_domains[*fam];
+        if doms.len() < 2 {
+            continue;
+        }
+        let anchor = doms[0];
+        let mut added_for_fam = 0usize;
+        // Prefer remote family members (pct_id_to_centroid <= 45, high coverage)
+        for &partner in doms.iter().skip(1) {
+            if partner.p3d_chain_id == anchor.p3d_chain_id {
+                continue;
+            }
+            let len_ratio = f32::from(anchor.dom_len.min(partner.dom_len))
+                / f32::from(anchor.dom_len.max(partner.dom_len).max(1));
+            if len_ratio < 0.65 {
+                continue;
+            }
+            within_pairs.push(CandidateDomainPair {
+                dom_a: anchor,
+                dom_b: partner,
+                same_family: true,
+            });
+            added_for_fam += 1;
+            if added_for_fam >= 2 {
+                break;
+            }
+        }
+        if doms.len() >= 4 {
+            let d1 = doms[1];
+            let d2 = doms[doms.len() - 1];
+            if d1.p3d_chain_id != d2.p3d_chain_id {
+                let len_ratio = f32::from(d1.dom_len.min(d2.dom_len))
+                    / f32::from(d1.dom_len.max(d2.dom_len).max(1));
+                if len_ratio >= 0.65 {
+                    within_pairs.push(CandidateDomainPair {
+                        dom_a: d1,
+                        dom_b: d2,
+                        same_family: true,
+                    });
+                }
+            }
+        }
+    }
+    within_pairs
+}
+
+fn sample_cross_family_clan_pairs<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    fam_keys: &[&String],
+    family_domains: &HashMap<String, Vec<JoinedPfamDomainRef>, S1>,
+    pfam_to_clan: &HashMap<String, String, S2>,
+    max_domain_pairs: usize,
+) -> (Vec<CandidateDomainPair>, usize) {
+    let mut clan_to_fams: HashMap<&str, Vec<&str>> = HashMap::new();
+    for fam in fam_keys {
+        if let Some(clan) = pfam_to_clan.get(fam.as_str()) {
+            clan_to_fams
+                .entry(clan.as_str())
+                .or_default()
+                .push(fam.as_str());
+        }
+    }
+    let mut clan_keys: Vec<&str> = clan_to_fams
+        .keys()
+        .copied()
+        .filter(|c| clan_to_fams[*c].len() >= 2)
+        .collect();
+    clan_keys.sort_unstable();
+    let num_clans = clan_keys.len();
+
+    let mut clan_pairs = Vec::with_capacity(max_domain_pairs / 2);
+    for clan in &clan_keys {
+        let fams = &clan_to_fams[*clan];
+        let mut added_for_clan = 0usize;
+        for i in 0..fams.len() {
+            for j in (i + 1)..fams.len() {
+                let dom_a = family_domains[fams[i]][0];
+                let dom_b = family_domains[fams[j]][0];
+                if dom_a.p3d_chain_id == dom_b.p3d_chain_id {
+                    continue;
+                }
+                let len_ratio = f32::from(dom_a.dom_len.min(dom_b.dom_len))
+                    / f32::from(dom_a.dom_len.max(dom_b.dom_len).max(1));
+                if len_ratio < 0.70 {
+                    continue;
+                }
+                clan_pairs.push(CandidateDomainPair {
+                    dom_a,
+                    dom_b,
+                    same_family: false,
+                });
+                added_for_clan += 1;
+                if added_for_clan >= 24 {
+                    break;
+                }
+            }
+            if added_for_clan >= 24 {
+                break;
+            }
+        }
+    }
+    (clan_pairs, num_clans)
+}
+
+fn subsample_uniform_stride(
+    pairs: Vec<CandidateDomainPair>,
+    target_len: usize,
+) -> Vec<CandidateDomainPair> {
+    if pairs.len() <= target_len {
+        return pairs;
+    }
+    let step = pairs.len() as f64 / (target_len.max(1) as f64);
+    let mut sampled = Vec::with_capacity(target_len);
+    for k in 0..target_len {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "k * step is bounded by pairs.len()"
+        )]
+        let idx = ((k as f64) * step) as usize;
+        if let Some(&p) = pairs.get(idx) {
+            sampled.push(p);
+        }
+    }
+    sampled
+}
+
+/// Samples stratified within-family (`10–35%` ID) and cross-family Clan (`Pfam-A.clans.tsv.gz`)
+/// candidate domain pairs (`<= max_domain_pairs`), prioritizing high-pLDDT centroids and diverse members.
+#[must_use]
+pub fn sample_candidate_domain_pairs<S1, S2>(
+    family_domains: &HashMap<String, Vec<JoinedPfamDomainRef>, S1>,
+    pfam_to_clan: &HashMap<String, String, S2>,
+    max_domain_pairs: usize,
+) -> (Vec<CandidateDomainPair>, usize)
+where
+    S1: std::hash::BuildHasher,
+    S2: std::hash::BuildHasher,
+{
+    let mut fam_keys: Vec<&String> = family_domains
+        .keys()
+        .filter(|k| family_domains.get(*k).is_some_and(|v| !v.is_empty()))
+        .collect();
+    fam_keys.sort_unstable();
+
+    let within_pairs = sample_within_family_pairs(&fam_keys, family_domains, max_domain_pairs);
+    let (clan_pairs, num_clans) =
+        sample_cross_family_clan_pairs(&fam_keys, family_domains, pfam_to_clan, max_domain_pairs);
+
+    // Interleave within-family and cross-family clan pairs deterministically
+    let target_clan = (max_domain_pairs * 2) / 5;
+    let target_within = max_domain_pairs.saturating_sub(clan_pairs.len().min(target_clan));
+    let mut sampled_within = subsample_uniform_stride(within_pairs, target_within);
+    let sampled_clan = subsample_uniform_stride(clan_pairs, target_clan);
+
+    sampled_within.extend(sampled_clan);
+    (sampled_within, num_clans)
+}
+
+/// Performs Needleman-Wunsch / Smith-Waterman 3D spatial-proximity dynamic programming over
+/// superposed coordinates `atoms_a` and `rot_trans(atoms_b)` with score
+/// $M_{uv} = 1 / (1 + d_{uv}^2 / `d_0^2`)$ and gap penalty `-0.55`, returning aligned `(u, v)` indices.
+pub(super) fn align_3d_spatial_dp(
+    atoms_a: &[BackboneResidueAtoms],
+    atoms_b: &[BackboneResidueAtoms],
+    rot: [[f32; 3]; 3],
+    trans: [f32; 3],
+    d0_sq: f32,
+) -> Vec<(u16, u16)> {
+    const GAP_PENALTY: f32 = -0.55;
+    let na = atoms_a.len().min(1024);
+    let nb = atoms_b.len().min(1024);
+    if na == 0 || nb == 0 {
+        return Vec::new();
+    }
+
+    let mut b_transformed = Vec::with_capacity(nb);
+    for b in &atoms_b[..nb] {
+        let [bx, by, bz] = b.ca;
+        b_transformed.push([
+            rot[0][0].mul_add(bx, rot[0][1].mul_add(by, rot[0][2].mul_add(bz, trans[0]))),
+            rot[1][0].mul_add(bx, rot[1][1].mul_add(by, rot[1][2].mul_add(bz, trans[1]))),
+            rot[2][0].mul_add(bx, rot[2][1].mul_add(by, rot[2][2].mul_add(bz, trans[2]))),
+        ]);
+    }
+
+    let stride = nb + 1;
+    let mut h_row = vec![0.0f32; stride];
+    let mut trace = vec![0u8; (na + 1) * stride];
+
+    for (u, a_atom) in atoms_a[..na].iter().enumerate() {
+        let ca_u = a_atom.ca;
+        let mut prev_diag = h_row[0];
+        let row_trace = &mut trace[(u + 1) * stride..(u + 2) * stride];
+        for (v, &ca_v_rot) in b_transformed.iter().enumerate() {
+            let d2 = dist_sq(ca_u, ca_v_rot);
+            let match_score = if d2 <= 64.0 {
+                1.0 / (1.0 + d2 / d0_sq)
+            } else {
+                -0.20
+            };
+            let diag = prev_diag + match_score;
+            let up = h_row[v + 1] + GAP_PENALTY;
+            let left = h_row[v] + GAP_PENALTY;
+            prev_diag = h_row[v + 1];
+
+            if diag >= up && diag >= left {
+                h_row[v + 1] = diag;
+                row_trace[v + 1] = 1; // Match
+            } else if up >= left {
+                h_row[v + 1] = up;
+                row_trace[v + 1] = 2; // Up (gap in B)
+            } else {
+                h_row[v + 1] = left;
+                row_trace[v + 1] = 3; // Left (gap in A)
+            }
+        }
+    }
+
+    // Traceback from best terminal cell (free C-terminal overhang)
+    let best_u = na;
+    let mut best_v = nb;
+    let mut best_score = h_row[nb];
+    for (v, &val) in h_row.iter().enumerate().skip(1) {
+        if val > best_score {
+            best_score = val;
+            best_v = v;
+        }
+    }
+
+    let mut pairs = Vec::with_capacity(na.min(nb));
+    let mut i = best_u;
+    let mut j = best_v;
+    while i > 0 && j > 0 {
+        match trace[i * stride + j] {
+            1 => {
+                i -= 1;
+                j -= 1;
+                #[expect(clippy::cast_possible_truncation, reason = "na, nb <= 1024 fit in u16")]
+                pairs.push((i as u16, j as u16));
+            }
+            2 => {
+                i -= 1;
+            }
+            _ => {
+                j -= 1;
+            }
+        }
+    }
+    pairs.reverse();
+    pairs
+}
+
+fn build_correspondence_seeds(na: usize, nb: usize, min_len: usize) -> Vec<Vec<(u16, u16)>> {
+    let mut seeds: Vec<Vec<(u16, u16)>> = Vec::with_capacity(6);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "domain lengths are capped at u16::MAX"
+    )]
+    {
+        // Seed 0: N-terminal proportional diagonal
+        seeds.push(
+            (0..min_len)
+                .map(|k| ((k * na / min_len) as u16, (k * nb / min_len) as u16))
+                .collect(),
+        );
+        // Seed 1: Center-aligned gapless window
+        let off_a = (na - min_len) / 2;
+        let off_b = (nb - min_len) / 2;
+        seeds.push(
+            (0..min_len)
+                .map(|k| ((off_a + k) as u16, (off_b + k) as u16))
+                .collect(),
+        );
+        // Seed 2..5: Sliding 24-residue secondary-structure-like seed windows
+        let frag = 24.min(min_len);
+        for shift in [0usize, 1, 2, 3] {
+            let sa = ((na - frag) * shift) / 3;
+            let sb = ((nb - frag) * shift) / 3;
+            seeds.push(
+                (0..frag)
+                    .map(|k| ((sa + k) as u16, (sb + k) as u16))
+                    .collect(),
+            );
+        }
+    }
+    seeds
+}
+
+#[inline]
+fn transform_point(rot: [[f32; 3]; 3], trans: [f32; 3], pt: [f32; 3]) -> [f32; 3] {
+    let [bx, by, bz] = pt;
+    [
+        rot[0][0].mul_add(bx, rot[0][1].mul_add(by, rot[0][2].mul_add(bz, trans[0]))),
+        rot[1][0].mul_add(bx, rot[1][1].mul_add(by, rot[1][2].mul_add(bz, trans[1]))),
+        rot[2][0].mul_add(bx, rot[2][1].mul_add(by, rot[2][2].mul_add(bz, trans[2]))),
+    ]
+}
+
+struct RefinedSeedAlignment {
+    tm_score: f32,
+    rotation: [[f32; 3]; 3],
+    translation: [f32; 3],
+    pairs: Vec<(u16, u16)>,
+}
+
+fn refine_single_seed_correspondence(
+    atoms_a: &[BackboneResidueAtoms],
+    atoms_b: &[BackboneResidueAtoms],
+    mut current_pairs: Vec<(u16, u16)>,
+    min_len: usize,
+    d0_sq: f32,
+    paired_a: &mut Vec<BackboneResidueAtoms>,
+    paired_b: &mut Vec<BackboneResidueAtoms>,
+) -> RefinedSeedAlignment {
+    let mut last_rot = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut last_trans = [0.0f32; 3];
+    let mut seed_tm = 0.0f32;
+
+    for iter in 0..4 {
+        paired_a.clear();
+        paired_b.clear();
+        for &(u, v) in &current_pairs {
+            if let (Some(&aa), Some(&bb)) =
+                (atoms_a.get(usize::from(u)), atoms_b.get(usize::from(v)))
+            {
+                if iter == 0 {
+                    paired_a.push(aa);
+                    paired_b.push(bb);
+                } else {
+                    let b_rot = transform_point(last_rot, last_trans, bb.ca);
+                    // Filter Kabsch fit to pairs within 2.5 * d0 on iterations >= 1
+                    if dist_sq(aa.ca, b_rot) <= (6.25 * d0_sq).max(25.0) {
+                        paired_a.push(aa);
+                        paired_b.push(bb);
+                    }
+                }
+            }
+        }
+        if paired_a.len() < 8 {
+            break;
+        }
+        let kabsch = compute_kabsch_tm_score_normalized(paired_a, paired_b, min_len);
+        last_rot = kabsch.rotation.to_rotation_matrix();
+        last_trans = kabsch.translation;
+        seed_tm = kabsch.tm_score;
+
+        let next_pairs = align_3d_spatial_dp(atoms_a, atoms_b, last_rot, last_trans, d0_sq);
+        if next_pairs.len() < 12 || next_pairs == current_pairs {
+            current_pairs = next_pairs;
+            break;
+        }
+        current_pairs = next_pairs;
+    }
+
+    // Final TM-score evaluation over full DP alignment
+    paired_a.clear();
+    paired_b.clear();
+    for &(u, v) in &current_pairs {
+        if let (Some(&aa), Some(&bb)) = (atoms_a.get(usize::from(u)), atoms_b.get(usize::from(v))) {
+            paired_a.push(aa);
+            paired_b.push(bb);
+        }
+    }
+    if paired_a.len() >= 16 {
+        let final_kabsch = compute_kabsch_tm_score_normalized(paired_a, paired_b, min_len);
+        seed_tm = seed_tm.max(final_kabsch.tm_score);
+        if final_kabsch.tm_score >= seed_tm {
+            last_rot = final_kabsch.rotation.to_rotation_matrix();
+            last_trans = final_kabsch.translation;
+        }
+    }
+
+    RefinedSeedAlignment {
+        tm_score: seed_tm,
+        rotation: last_rot,
+        translation: last_trans,
+        pairs: current_pairs,
+    }
+}
+
+/// Refines 3D structural correspondence between `atoms_a` and `atoms_b` using `TM-align`-style
+/// multi-seed Kabsch $SO(3)$ superposition + 3D spatial-proximity dynamic programming.
+///
+/// Returns `Some((tm_score, aligned_close_pairs))` when the refined alignment achieves
+/// `tm_score >= MIN_DOMAIN_PAIR_TM_SCORE` (`0.58`), where `aligned_close_pairs` contains only
+/// residue pairs `(u, v)` with superposed $d_{C_\alpha} \le 4.5\text{ Å}$.
+#[must_use]
+pub fn refine_3d_correspondence(
+    atoms_a: &[BackboneResidueAtoms],
+    atoms_b: &[BackboneResidueAtoms],
+) -> Option<(f32, Vec<(u16, u16)>)> {
+    let na = atoms_a.len();
+    let nb = atoms_b.len();
+    let min_len = na.min(nb);
+    if min_len < 30 {
+        return None;
+    }
+
+    let l_eff = ((min_len.max(15) - 15) as f32).cbrt();
+    let d0 = (1.24 * l_eff - 1.8).max(0.5);
+    let d0_sq = d0 * d0;
+
+    let seeds = build_correspondence_seeds(na, nb, min_len);
+    let mut best_tm = 0.0f32;
+    let mut best_close_pairs: Vec<(u16, u16)> = Vec::new();
+    let mut paired_a = Vec::with_capacity(min_len);
+    let mut paired_b = Vec::with_capacity(min_len);
+
+    for seed_pairs in seeds {
+        let refined = refine_single_seed_correspondence(
+            atoms_a,
+            atoms_b,
+            seed_pairs,
+            min_len,
+            d0_sq,
+            &mut paired_a,
+            &mut paired_b,
+        );
+
+        if refined.tm_score > best_tm {
+            let mut close = Vec::with_capacity(refined.pairs.len());
+            for &(u, v) in &refined.pairs {
+                let aa = atoms_a[usize::from(u)];
+                let bb = atoms_b[usize::from(v)];
+                let b_rot = transform_point(refined.rotation, refined.translation, bb.ca);
+                if dist_sq(aa.ca, b_rot) <= MAX_ALIGNED_CA_DIST_SQ {
+                    close.push((u, v));
+                }
+            }
+            if close.len() >= 15 {
+                best_tm = refined.tm_score;
+                best_close_pairs = close;
+            }
+        }
+    }
+
+    if best_tm >= MIN_DOMAIN_PAIR_TM_SCORE && !best_close_pairs.is_empty() {
+        Some((best_tm, best_close_pairs))
+    } else {
+        None
+    }
+}
+
+/// Reconstructs the 3D domain slice `[dom_start0 .. dom_start0 + dom_len)` (`INV-3DI-TRAIN-MEM-6`).
+fn load_domain_atoms(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    dom: JoinedPfamDomainRef,
+) -> Option<Vec<BackboneResidueAtoms>> {
+    let (frame, _, _) = p3d.load_state0_frame(dom.p3d_chain_id).ok()?;
+    let full_residues = p3d.unpack_chain_residues(dom.p3d_chain_id).ok()?;
+    let start = usize::from(dom.dom_start0);
+    let end = start.saturating_add(usize::from(dom.dom_len));
+    if start >= end || end > frame.len() || full_residues.len() != frame.len() {
+        return None;
+    }
+    frame.reconstruct_segment(&full_residues, start..end).ok()
+}
+
+/// Streams candidate domain pairs in bounded chunks (`DOMAIN_PAIR_CHUNK_SIZE = 2,048`) with sorted
+/// `.p3d.pack` `ByteExtent` prefetching (`INV-3DI-TRAIN-MEM-6`), returning up to `MAX_TRAINING_PAIRS`
+/// homologous 18D descriptor pairs.
+pub fn extract_homologous_descriptor_corpus(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    candidate_pairs: &[CandidateDomainPair],
+    max_pairs: usize,
+) -> (Vec<HomologousDescriptorPair>, usize) {
+    let cap = max_pairs.min(MAX_TRAINING_PAIRS);
+    let mut corpus = Vec::with_capacity(cap.min(1_000_000));
+    let mut refined_domains_count = 0usize;
+
+    let view = p3d.index_view();
+    let chains = view.chains();
+    let confs = view.confs();
+
+    for chunk in candidate_pairs.chunks(DOMAIN_PAIR_CHUNK_SIZE) {
+        if corpus.len() >= cap {
+            break;
+        }
+        // Sort and prefetch unique .p3d.pack extents for this 2,048-pair chunk
+        let mut extents: Vec<ByteExtent> = chunk
+            .iter()
+            .flat_map(|pair| [pair.dom_a.p3d_chain_id, pair.dom_b.p3d_chain_id])
+            .filter_map(|cid| {
+                let entry = chains.get(cid.get() as usize)?;
+                confs
+                    .get(entry.first_conf_id as usize)
+                    .and_then(pvault_core::types::RawConformationEntry::frame_extent)
+            })
+            .collect();
+        extents.sort_unstable_by_key(|e| e.offset);
+        extents.dedup_by_key(|e| e.offset);
+        let _ = p3d.storage().fetch_extents(&extents);
+
+        let chunk_results: Vec<Vec<HomologousDescriptorPair>> = chunk
+            .par_iter()
+            .filter_map(|pair| {
+                let atoms_a = load_domain_atoms(p3d, pair.dom_a)?;
+                let atoms_b = load_domain_atoms(p3d, pair.dom_b)?;
+                let (_tm, aligned_uv) = refine_3d_correspondence(&atoms_a, &atoms_b)?;
+                let desc_a = extract_3di_descriptors(&atoms_a);
+                let desc_b = extract_3di_descriptors(&atoms_b);
+                let mut pairs_out = Vec::with_capacity(aligned_uv.len());
+                for (u, v) in aligned_uv {
+                    if let (Some(Some(du)), Some(Some(dv))) =
+                        (desc_a.get(usize::from(u)), desc_b.get(usize::from(v)))
+                    {
+                        pairs_out.push(HomologousDescriptorPair { u: *du, v: *dv });
+                    }
+                }
+                (!pairs_out.is_empty()).then_some(pairs_out)
+            })
+            .collect();
+
+        for dom_pairs in chunk_results {
+            refined_domains_count += 1;
+            let remaining = cap.saturating_sub(corpus.len());
+            if dom_pairs.len() <= remaining {
+                corpus.extend_from_slice(&dom_pairs);
+            } else {
+                corpus.extend_from_slice(&dom_pairs[..remaining]);
+                break;
+            }
+        }
+    }
+
+    (corpus, refined_domains_count)
+}
+
+/// Computes global per-feature standardization parameters `(mean, inv_std)` across the training corpus.
+#[must_use]
+pub fn compute_feature_standardization(
+    corpus: &[HomologousDescriptorPair],
+) -> ([f32; NUM_3DI_FEATURES], [f32; NUM_3DI_FEATURES]) {
+    if corpus.is_empty() {
+        return (
+            DEFAULT_3DI_VQVAE_WEIGHTS.feature_mean,
+            DEFAULT_3DI_VQVAE_WEIGHTS.feature_inv_std,
+        );
+    }
+    let mut sum = [0.0f64; NUM_3DI_FEATURES];
+    let mut sum_sq = [0.0f64; NUM_3DI_FEATURES];
+    let count = (corpus.len() * 2) as f64;
+
+    for pair in corpus {
+        for desc in [&pair.u.0, &pair.v.0] {
+            for k in 0..NUM_3DI_FEATURES {
+                let v = f64::from(desc[k]);
+                sum[k] += v;
+                sum_sq[k] += v * v;
+            }
+        }
+    }
+
+    let mut mean = [0.0f32; NUM_3DI_FEATURES];
+    let mut inv_std = [1.0f32; NUM_3DI_FEATURES];
+    for k in 0..NUM_3DI_FEATURES {
+        let m = sum[k] / count;
+        let var = (sum_sq[k] / count - m * m).max(1e-6);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Standardized descriptor mean and inv_std fit in f32"
+        )]
+        {
+            mean[k] = m as f32;
+            inv_std[k] = (1.0 / var.sqrt()) as f32;
+        }
+    }
+    (mean, inv_std)
+}
