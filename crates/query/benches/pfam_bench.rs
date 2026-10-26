@@ -597,6 +597,44 @@ fn bench_pfam(c: &mut Criterion) {
             },
         );
 
+        let contradiction_spec = MetadataFilterSpec::parse_where(
+            Some("len >= 300 AND len <= 200 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H' AND pi BETWEEN 5.5 AND 8.5"),
+            pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+        )
+        .expect("parse contradiction where")
+        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+            0,
+            Some(50),
+        ));
+
+        c.bench_function("pfam_seed_optimizer_contradiction_short_circuit", |b| {
+            b.iter(|| {
+                let rep = seed_svc_plain
+                    .filter_metadata_with_summary(black_box(&contradiction_spec))
+                    .expect("contradiction short-circuit");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        let factored_or_spec = MetadataFilterSpec::parse_where(
+            Some("(len IN 100..200 AND cys = 0 AND motif = 'G-x(2)-G-x-G-K-[ST]') OR (len IN 100..200 AND cys = 0 AND pi BETWEEN 6.0 AND 7.5)"),
+            pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+        )
+        .expect("parse factored OR where")
+        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+            0,
+            Some(50),
+        ));
+
+        c.bench_function("pfam_seed_or_common_conjunct_factoring_page50", |b| {
+            b.iter(|| {
+                let rep = seed_svc_plain
+                    .filter_metadata_with_summary(black_box(&factored_or_spec))
+                    .expect("factored OR filter");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+
         c.bench_function("pfam_seed_rm42_exclude_clusters_of_bitmap", |b| {
             b.iter(|| {
                 let mut target = seed_base_bm.clone();
@@ -1271,6 +1309,25 @@ fn bench_pfam(c: &mut Criterion) {
                         black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
                     });
                 });
+
+                let c2h2_3d_biophys_seed_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true AND plddt >= 80 AND len BETWEEN 150 AND 350 AND pi BETWEEN 5.5 AND 8.5 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'"),
+                    pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+                )
+                .expect("c2h2_3d_biophys_seed_spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                    0,
+                    Some(10),
+                ));
+
+                c.bench_function("p3d_swissprot_c2h2_zinc_finger_3d_biophys_pfam_seed", |b| {
+                    b.iter(|| {
+                        let rep = seed_svc
+                            .filter_metadata_with_summary(black_box(&c2h2_3d_biophys_seed_spec))
+                            .expect("c2h2_3d_biophys_seed");
+                        black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                    });
+                });
             }
 
             if rp15_vault.exists()
@@ -1356,6 +1413,25 @@ fn bench_pfam(c: &mut Criterion) {
                         let rep = u30_svc
                             .filter_metadata_with_summary(black_box(&high_conf_3d_spec))
                             .expect("uniref30 filter_metadata_with_summary high_conf_3d");
+                        black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                    });
+                });
+
+                let c2h2_3d_biophys_u30_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true AND plddt >= 80 AND len BETWEEN 150 AND 350 AND pi BETWEEN 5.5 AND 8.5 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'"),
+                    pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+                )
+                .expect("c2h2_3d_biophys_u30_spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                    0,
+                    Some(10),
+                ));
+
+                c.bench_function("p3d_swissprot_c2h2_zinc_finger_3d_biophys_uniref30", |b| {
+                    b.iter(|| {
+                        let rep = u30_svc
+                            .filter_metadata_with_summary(black_box(&c2h2_3d_biophys_u30_spec))
+                            .expect("c2h2_3d_biophys_u30");
                         black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
                     });
                 });
