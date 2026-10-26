@@ -1,0 +1,351 @@
+//! LPT Work-Balanced Parallel Cluster Encoding (`pvault_storage::writer::parallel_encode`).
+
+use crate::metadata::PreDecomposedMemberMeta;
+use crate::stockholm::{IngestCluster, IngestMember};
+use pvault_codec::delta_codec::{DeltaEncodeScratch, encode_delta_record_with_scratch};
+use pvault_codec::tables::FrozenStaticCdfTables;
+use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
+use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
+use pvault_core::types::{
+    BiologicalContentAccumulator, ClusterDeltaOffset, RawSeqEntry, SeqHash64, TaxId,
+};
+use rayon::prelude::*;
+use std::hash::{Hash, Hasher};
+
+/// Maximum number of light clusters (`weight < heavy_singleton_threshold`) grouped into a single
+/// stealable LPT micro-batch.
+const LIGHT_MICRO_BATCH_CLUSTERS: usize = 16;
+
+#[inline]
+#[must_use]
+pub fn hash_family_accession(s: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.as_bytes().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Compact per-member metadata descriptor indexing into [`EncodedCluster::header_arena`].
+#[derive(Copy, Clone, Debug)]
+pub struct EncodedMemberMetaRecord {
+    pub acc_offset: u32,
+    pub acc_len: u16,
+    pub desc_len: u16,
+    pub tax_id: Option<TaxId>,
+    pub seq_len: u16,
+    pub pre: PreDecomposedMemberMeta,
+}
+
+/// Self-contained encoded cluster payload ready for [`super::commit_pipe::BackgroundCommitPipe`].
+pub struct EncodedCluster {
+    pub centroid_len: u16,
+    pub family_acc_len: u16,
+    pub packed_centroid_aa: Vec<u8>,
+    pub packed_centroid_ent: Vec<u8>,
+    pub syncmer_buckets: Vec<SyncmerBucketId>,
+    pub cluster_delta_buf: Vec<u8>,
+    pub seq_entries: Vec<RawSeqEntry>,
+    pub local_delta_offsets: Vec<ClusterDeltaOffset>,
+    pub header_arena: Vec<u8>,
+    pub member_meta: Vec<EncodedMemberMetaRecord>,
+    pub cluster_residues: u64,
+    pub family_hash: u64,
+    pub cluster_bio_digest: BiologicalContentAccumulator,
+}
+
+impl EncodedCluster {
+    #[inline]
+    pub(super) fn family_accession(&self) -> &str {
+        std::str::from_utf8(&self.header_arena[..usize::from(self.family_acc_len)]).unwrap_or("")
+    }
+
+    #[inline]
+    pub(super) fn member_acc_desc(&self, m: &EncodedMemberMetaRecord) -> (&str, &str) {
+        let acc_s = m.acc_offset as usize;
+        let acc_e = acc_s + usize::from(m.acc_len);
+        let desc_e = acc_e + usize::from(m.desc_len);
+        let acc =
+            std::str::from_utf8(self.header_arena.get(acc_s..acc_e).unwrap_or(&[])).unwrap_or("");
+        let desc =
+            std::str::from_utf8(self.header_arena.get(acc_e..desc_e).unwrap_or(&[])).unwrap_or("");
+        (acc, desc)
+    }
+}
+
+/// Partitions `(orig_idx, work_weight)` items into deterministic Longest-Processing-Time-First (LPT)
+/// stripes for dynamic work-stealing execution.
+///
+/// - Items are sorted in strict descending `work_weight` order (with `orig_idx` tie-breaking).
+/// - All heavy items (`weight >= heavy_singleton_threshold`) are placed at the very front of the
+///   returned slice (`0..H`) as 1-item singleton stripes so all Rayon worker threads immediately
+///   pull the heaviest clusters at $t = 0$.
+/// - All remaining light items (`weight < heavy_singleton_threshold`) are grouped in descending
+///   LPT order into fine-grained stealable micro-batches of at most `16` clusters (`H..M`),
+///   preventing tail stragglers while amortizing atomic work-queue pulls.
+#[must_use]
+pub fn partition_work_balanced_stripes(
+    mut order: Vec<(usize, u64)>,
+    heavy_singleton_threshold: u64,
+) -> Vec<Vec<usize>> {
+    if order.is_empty() {
+        return Vec::new();
+    }
+    order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let split_idx = order.partition_point(|&(_, weight)| weight >= heavy_singleton_threshold);
+    let (heavy_slice, light_slice) = order.split_at(split_idx);
+
+    let num_light_batches = light_slice.len().div_ceil(LIGHT_MICRO_BATCH_CLUSTERS);
+    let mut out: Vec<Vec<usize>> = Vec::with_capacity(heavy_slice.len() + num_light_batches);
+    for &(orig_idx, _) in heavy_slice {
+        out.push(vec![orig_idx]);
+    }
+    for chunk in light_slice.chunks(LIGHT_MICRO_BATCH_CLUSTERS) {
+        out.push(chunk.iter().map(|&(orig_idx, _)| orig_idx).collect());
+    }
+    out
+}
+
+#[inline]
+fn append_member_header_and_digest(
+    cluster: &IngestCluster,
+    member: &IngestMember,
+    m_idx: usize,
+    centroid_hash: SeqHash64,
+    header_arena: &mut Vec<u8>,
+    cluster_bio_digest: &mut BiologicalContentAccumulator,
+) -> anyhow::Result<EncodedMemberMetaRecord> {
+    let pre =
+        PreDecomposedMemberMeta::from_member(&member.accession, &member.description, member.tax_id);
+    let acc_bytes = member.accession.as_bytes();
+    let desc_bytes = member.description.as_bytes();
+    let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
+    let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
+    let acc_offset = if m_idx == 0 && member.accession == cluster.family_accession {
+        0u32
+    } else {
+        let off = u32::try_from(header_arena.len())?;
+        header_arena.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
+        off
+    };
+    header_arena.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
+
+    if m_idx == 0 {
+        cluster_bio_digest.record_sequence(
+            centroid_hash,
+            member.tax_id,
+            &member.accession,
+            member.seq_len,
+        );
+    } else {
+        cluster_bio_digest.record_indexed_entry(
+            centroid_hash,
+            member.tax_id,
+            &member.accession,
+            member.seq_len,
+            member.pct_id_to_centroid,
+            member.cov_to_centroid,
+        );
+    }
+
+    Ok(EncodedMemberMetaRecord {
+        acc_offset,
+        acc_len,
+        desc_len,
+        tax_id: member.tax_id,
+        seq_len: member.seq_len,
+        pre,
+    })
+}
+
+fn encode_single_cluster(
+    cluster: &IngestCluster,
+    tables: &FrozenStaticCdfTables,
+    rans_scratch: &mut DeltaEncodeScratch,
+) -> anyhow::Result<EncodedCluster> {
+    let centroid_len = u16::try_from(cluster.centroid.len())?;
+    let packed_centroid_aa = pack_residues_5bit(&cluster.centroid);
+    let packed_centroid_ent = if cluster.members.len() <= 1 {
+        Vec::new()
+    } else {
+        pack_entropy_2bit(&cluster.col_entropy_bins)
+    };
+
+    let mut syncmer_buckets = Vec::with_capacity(cluster.centroid.len() / 2);
+    extract_open_syncmers_residues(&cluster.centroid, &mut syncmer_buckets);
+
+    let family_hash = if cluster.family_accession.is_empty() {
+        0
+    } else {
+        hash_family_accession(&cluster.family_accession)
+    };
+    let centroid_hash = SeqHash64::compute(&cluster.centroid);
+    let mut cluster_bio_digest = BiologicalContentAccumulator::new();
+
+    let mut cluster_delta_buf = Vec::new();
+    let mut seq_entries = Vec::with_capacity(cluster.members.len());
+    let mut local_delta_offsets = Vec::with_capacity(cluster.members.len());
+    let mut header_arena =
+        Vec::with_capacity(cluster.family_accession.len() + cluster.members.len() * 48);
+    let family_acc_bytes = cluster.family_accession.as_bytes();
+    let family_acc_len = u16::try_from(family_acc_bytes.len()).unwrap_or(u16::MAX);
+    header_arena.extend_from_slice(&family_acc_bytes[..usize::from(family_acc_len)]);
+
+    let mut member_meta = Vec::with_capacity(cluster.members.len());
+    let mut cluster_residues = 0u64;
+
+    for (m_idx, member) in cluster.members.iter().enumerate() {
+        cluster_residues += u64::from(member.seq_len);
+        let meta_rec = append_member_header_and_digest(
+            cluster,
+            member,
+            m_idx,
+            centroid_hash,
+            &mut header_arena,
+            &mut cluster_bio_digest,
+        )?;
+        member_meta.push(meta_rec);
+
+        let (local_delta_offset, local_delta_len) = if m_idx == 0 {
+            (ClusterDeltaOffset::ZERO, 0u16)
+        } else {
+            let delta = member
+                .delta_from_centroid
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Non-centroid member missing SequenceDelta"))?;
+            let rec_start = cluster_delta_buf.len();
+            encode_delta_record_with_scratch(
+                tables,
+                &cluster.centroid,
+                &cluster.col_entropy_bins,
+                member.pct_id_to_centroid,
+                delta,
+                rans_scratch,
+                &mut cluster_delta_buf,
+            );
+            let rec_len = cluster_delta_buf.len() - rec_start;
+            (
+                ClusterDeltaOffset(u32::try_from(rec_start)?),
+                u16::try_from(rec_len)?,
+            )
+        };
+
+        seq_entries.push(RawSeqEntry {
+            local_delta_len,
+            seq_len: member.seq_len,
+            pct_id_to_centroid: member.pct_id_to_centroid,
+            cov_to_centroid: member.cov_to_centroid,
+        });
+        local_delta_offsets.push(local_delta_offset);
+    }
+
+    Ok(EncodedCluster {
+        centroid_len,
+        family_acc_len,
+        packed_centroid_aa,
+        packed_centroid_ent,
+        syncmer_buckets,
+        cluster_delta_buf,
+        seq_entries,
+        local_delta_offsets,
+        header_arena,
+        member_meta,
+        cluster_residues,
+        family_hash,
+        cluster_bio_digest,
+    })
+}
+
+/// Pre-encodes a batch of clusters (packed centroid, rANS member delta block, `RawSeqEntry` structs,
+/// pre-hashed family accession, and commutative `BiologicalContentAccumulator`) in parallel via `rayon`.
+pub(super) fn encode_clusters_parallel(
+    clusters: &[IngestCluster],
+    tables: &FrozenStaticCdfTables,
+) -> anyhow::Result<Vec<EncodedCluster>> {
+    let order: Vec<(usize, u64)> = clusters
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| (idx, c.work_weight()))
+        .collect();
+    let stripes = partition_work_balanced_stripes(order, 65_536);
+
+    let next_stripe = std::sync::atomic::AtomicUsize::new(0);
+    let worker_count = rayon::current_num_threads().max(1).min(stripes.len());
+    let stripe_results = (0..worker_count)
+        .into_par_iter()
+        .with_max_len(1)
+        .map(|_| -> anyhow::Result<Vec<(usize, EncodedCluster)>> {
+            let mut rans_scratch = DeltaEncodeScratch::default();
+            let mut out = Vec::new();
+            loop {
+                let s_idx = next_stripe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(stripe) = stripes.get(s_idx) else {
+                    break;
+                };
+                for &orig_idx in stripe {
+                    let enc =
+                        encode_single_cluster(&clusters[orig_idx], tables, &mut rans_scratch)?;
+                    out.push((orig_idx, enc));
+                }
+            }
+            Ok(out)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut slots: Vec<Option<EncodedCluster>> = std::iter::repeat_with(|| None)
+        .take(clusters.len())
+        .collect();
+    for (orig_idx, enc) in stripe_results.into_iter().flatten() {
+        slots[orig_idx] = Some(enc);
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIGHT_MICRO_BATCH_CLUSTERS, partition_work_balanced_stripes};
+
+    #[test]
+    fn test_partition_work_balanced_stripes_bijective_and_isolates_heavy_singletons() {
+        assert!(partition_work_balanced_stripes(Vec::new(), 256).is_empty());
+
+        let n = 500usize;
+        let order: Vec<(usize, u64)> = (0..n)
+            .map(|i| {
+                let w = if i < 10 {
+                    5_500 + (i as u64) * 500
+                } else {
+                    (250 - ((i - 10) % 250)) as u64
+                };
+                (i, w)
+            })
+            .collect();
+
+        let stripes = partition_work_balanced_stripes(order, 256);
+        let expected_light_batches = (n - 10).div_ceil(LIGHT_MICRO_BATCH_CLUSTERS);
+        assert_eq!(stripes.len(), 10 + expected_light_batches);
+
+        // Verify strict front-loaded descending LPT order for heavy singletons (0..10)
+        for (rank, stripe) in stripes[..10].iter().enumerate() {
+            assert_eq!(stripe, &[9 - rank]);
+        }
+        // Verify light micro-batches are bounded by LIGHT_MICRO_BATCH_CLUSTERS (16)
+        for stripe in &stripes[10..] {
+            assert!(!stripe.is_empty());
+            assert!(stripe.len() <= LIGHT_MICRO_BATCH_CLUSTERS);
+        }
+
+        let mut seen = vec![false; n];
+        let mut singleton_heavy_count = 0usize;
+        for stripe in &stripes {
+            assert!(!stripe.is_empty());
+            if stripe.len() == 1 && stripe[0] < 10 {
+                singleton_heavy_count += 1;
+            }
+            for &idx in stripe {
+                assert!(!seen[idx], "duplicate index {idx}");
+                seen[idx] = true;
+            }
+        }
+        assert_eq!(singleton_heavy_count, 10);
+        assert!(seen.into_iter().all(|v| v));
+    }
+}
