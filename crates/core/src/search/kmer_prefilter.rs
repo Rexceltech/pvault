@@ -1,5 +1,6 @@
 //! Reduced-Alphabet 5-mer & Exact 3-mer Diagonal Prefilter (`pvault_core::search::kmer_prefilter`).
 
+use crate::blosum::FOLDSEEK_3DI_SCORES;
 use crate::simd::{max_u16_64, visit_packed_3di_5bit, visit_packed_residues_5bit};
 use crate::types::{CentroidPos, QueryPos, Residue, State3Di};
 use core::num::NonZeroU16;
@@ -701,6 +702,11 @@ impl Rolling3Di5Mer {
 
     #[inline]
     pub fn push(&mut self, st: State3Di) -> Option<State3Di5Mer> {
+        if st == State3Di::Unknown {
+            self.bits = 0;
+            self.primed = 0;
+            return None;
+        }
         let grp = Structural3DiGroup::from_state3di(st).as_u16();
         self.bits = ((self.bits << 3) | grp) & State3Di5Mer::MASK;
         if (self.primed as usize) < Self::WINDOW {
@@ -732,6 +738,11 @@ impl RollingExact3Di3Mer {
 
     #[inline]
     pub fn push(&mut self, st: State3Di) -> Option<Exact3Di3Mer> {
+        if st == State3Di::Unknown {
+            self.bits = 0;
+            self.primed = 0;
+            return None;
+        }
         self.bits = ((self.bits << 5) | u16::from(st.as_u8())) & Exact3Di3Mer::MASK;
         if (self.primed as usize) < Self::WINDOW {
             self.primed += 1;
@@ -761,9 +772,62 @@ pub enum Query3DiScorer {
 }
 
 impl Query3DiScorer {
-    /// Builds a `Query3DiScorer` in 2 linear `O(L_Q)` passes with zero jagged allocations.
+    #[inline]
+    fn insert_3mer_with_neighbors(
+        e3: Exact3Di3Mer,
+        scores_3di: &[[i8; 21]; 21],
+        exact_3mer_bits: &mut [u64],
+    ) {
+        let (w, mask) = e3.word_and_mask();
+        exact_3mer_bits[w] |= mask;
+
+        let raw = e3.0;
+        let a = ((raw >> 10) & 0x1F) as usize;
+        let b = ((raw >> 5) & 0x1F) as usize;
+        let c = (raw & 0x1F) as usize;
+        if a >= 20 || b >= 20 || c >= 20 {
+            return;
+        }
+
+        let row_a = &scores_3di[a][..20];
+        let row_b = &scores_3di[b][..20];
+        let row_c = &scores_3di[c][..20];
+
+        for (alt, ((&sa, &sb), &sc)) in row_a.iter().zip(row_b).zip(row_c).enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "alt is in 0..20 which fits in u16"
+            )]
+            let alt_u16 = alt as u16;
+            if sa >= 2 {
+                let nb = Exact3Di3Mer((alt_u16 << 10) | (raw & 0x03FF));
+                let (nw, nmask) = nb.word_and_mask();
+                exact_3mer_bits[nw] |= nmask;
+            }
+            if sb >= 2 {
+                let nb = Exact3Di3Mer((raw & 0x7C1F) | (alt_u16 << 5));
+                let (nw, nmask) = nb.word_and_mask();
+                exact_3mer_bits[nw] |= nmask;
+            }
+            if sc >= 2 {
+                let nb = Exact3Di3Mer((raw & 0x7FE0) | alt_u16);
+                let (nw, nmask) = nb.word_and_mask();
+                exact_3mer_bits[nw] |= nmask;
+            }
+        }
+    }
+
+    /// Builds a `Query3DiScorer` in 2 linear `O(L_Q)` passes with zero jagged allocations,
+    /// using the compiled `FOLDSEEK_3DI_SCORES` substitution matrix for 3-mer neighbor expansion.
     #[must_use]
     pub fn new(query_3di: &[State3Di]) -> Self {
+        Self::with_scores(query_3di, &FOLDSEEK_3DI_SCORES)
+    }
+
+    /// Builds a `Query3DiScorer` using an explicit $21 \times 21$ `scores_3di` log-odds matrix
+    /// for 3-mer neighbor expansion (`scores_3di[x][alt] >= 2`).
+    #[must_use]
+    pub fn with_scores(query_3di: &[State3Di], scores_3di: &[[i8; 21]; 21]) -> Self {
         let capped_len = query_3di.len().min(usize::from(u16::MAX));
         if capped_len < Rolling3Di5Mer::WINDOW {
             return Self::ShortBypass {
@@ -782,8 +846,7 @@ impl Query3DiScorer {
         let mut e3_roller = RollingExact3Di3Mer::new();
         for &st in query_slice {
             if let Some(e3) = e3_roller.push(st) {
-                let (w, mask) = e3.word_and_mask();
-                exact_3mer_bits[w] |= mask;
+                Self::insert_3mer_with_neighbors(e3, scores_3di, &mut exact_3mer_bits);
             }
             if let Some(s5) = s5_roller.push(st) {
                 let slot = &mut head_offsets[s5.as_usize() + 1];
@@ -797,7 +860,13 @@ impl Query3DiScorer {
             *slot = running;
         }
 
-        let num_kmers = capped_len - (Rolling3Di5Mer::WINDOW - 1);
+        if running == 0 {
+            return Self::ShortBypass {
+                query_len: u8::try_from(capped_len.min(usize::from(u8::MAX))).unwrap_or(u8::MAX),
+            };
+        }
+
+        let num_kmers = usize::from(running);
         let mut positions = vec![QueryPos(0); num_kmers];
         let mut s5_roller2 = Rolling3Di5Mer::new();
         for (idx, &st) in query_slice.iter().enumerate() {
@@ -889,8 +958,9 @@ impl Query3DiScorer {
         target_len: u16,
         min_pct_id_3di: u8,
     ) -> PrefilterOutcome {
-        if self.query_len() < Rolling3Di5Mer::WINDOW
-            || usize::from(target_len) < Rolling3Di5Mer::WINDOW
+        if matches!(self, Self::ShortBypass { .. })
+            || self.query_len() <= 6
+            || usize::from(target_len) <= 6
         {
             return PrefilterOutcome::ShortSequenceBypass;
         }

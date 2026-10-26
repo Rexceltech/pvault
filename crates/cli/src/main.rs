@@ -6,7 +6,7 @@ mod commands_search;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
     cmd_asr, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_inspect, cmd_lookup,
-    cmd_msa,
+    cmd_msa, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
@@ -663,6 +663,43 @@ pub(crate) struct ServeMcpArgs {
     pub(crate) vault: PathBuf,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct Train3diArgs {
+    /// Training `.p3d` structure vault path (e.g. `afdb_swissprot.p3d`)
+    #[arg(long)]
+    pub(crate) p3d: PathBuf,
+    /// Path(s) to Pfam `.pvault` file(s) (accepts comma-separated paths or repeated `--vault`)
+    #[arg(short, long, value_delimiter = ',', required = true)]
+    pub(crate) vault: Vec<PathBuf>,
+    /// Optional `Pfam-A.clans.tsv.gz` path for cross-family clan homology pairing
+    #[arg(long)]
+    pub(crate) clans_tsv: Option<PathBuf>,
+    /// Optional held-out `SCOPe40` `.p3d` vault path for sensitivity benchmarking
+    #[arg(long)]
+    pub(crate) scope40_p3d: Option<PathBuf>,
+    /// Minimum chain mean `pLDDT` (`0..=100`) for training structure selection
+    #[arg(long, default_value_t = 80)]
+    pub(crate) min_plddt: u8,
+    /// Maximum stratified homologous domain pairs to sample
+    #[arg(long, default_value_t = 25_000)]
+    pub(crate) max_domain_pairs: usize,
+    /// Number of parallel deterministic RNG seeds (`1..=32`) for 4D VQ-VAE training
+    #[arg(long, default_value_t = 12)]
+    pub(crate) seeds: usize,
+    /// Maximum `SCOPe40` queries to evaluate (`1..=15177`)
+    #[arg(long, default_value_t = 2048)]
+    pub(crate) scope40_queries: usize,
+    /// Optional path to `crates/3d/src/state3di_weights.rs` to atomically write trained weights
+    #[arg(long)]
+    pub(crate) write_weights: Option<PathBuf>,
+    /// Optional path to `crates/core/src/blosum.rs` to atomically update `FOLDSEEK_3DI_SCORES`
+    #[arg(long)]
+    pub(crate) write_blosum: Option<PathBuf>,
+    /// Emit structured JSON summary
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
@@ -694,6 +731,9 @@ enum Commands {
     Colabfold(ColabfoldArgs),
     /// Start the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio
     ServeMcp(ServeMcpArgs),
+    /// Train the 18-feature chiral 4D VQ-VAE `State3Di-v2` structural alphabet encoder and log-odds substitution matrix
+    #[command(name = "train-3di", visible_alias = "train3di")]
+    Train3di(Train3diArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -731,6 +771,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Measure3d(ref args) => cmd_measure_3d(args, explicit_p3d),
         Commands::Colabfold(ref args) => cmd_colabfold(args, explicit_p3d),
         Commands::ServeMcp(ref args) => cmd_serve_mcp(args, explicit_p3d),
+        Commands::Train3di(ref args) => cmd_train_3di(args),
     }
 }
 

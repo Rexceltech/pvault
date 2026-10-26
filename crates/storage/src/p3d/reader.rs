@@ -1046,8 +1046,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
         // Stage 1: Parallel zero-I/O prefiltering over Section 3 (State3DiArena)
         self.storage.advise_sequential_centroids(true);
+        let is_short_3di_only = !use_1d
+            && scorer_3di
+                .as_ref()
+                .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
         let mut candidates: Vec<(PrefilterScore, usize)> =
-            if query_len < 5 || chains.len() <= SHORTLIST_CAP {
+            if query_len <= 6 || is_short_3di_only || chains.len() <= SHORTLIST_CAP {
                 chains
                     .iter()
                     .enumerate()

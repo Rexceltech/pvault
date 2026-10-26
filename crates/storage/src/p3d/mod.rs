@@ -4,6 +4,7 @@
 pub mod backend;
 pub mod format;
 pub mod reader;
+pub mod train_3di;
 pub mod writer;
 
 pub use self::backend::LocalP3dMmapStorage;
@@ -16,6 +17,10 @@ pub use self::format::{
     ResolvedSequenceEnsemble3D, StoredEnsemble3D, compute_p3d_header_crc32c,
 };
 pub use self::reader::{StructureVaultReader, evaluate_3d_geometry_report};
+pub use self::train_3di::{
+    ScopClassification, Scope40BenchmarkReport, Train3diReport, evaluate_scope40_model,
+    run_train_3di_pipeline,
+};
 pub use self::writer::{
     P3dIngestErrorPolicy, P3dIngestOptions, P3dIngestReport, StructureVaultWriter, ingest_3d_path,
 };

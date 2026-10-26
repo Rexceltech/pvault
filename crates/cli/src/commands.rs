@@ -2,7 +2,7 @@
 
 use crate::{
     AsrArgs, CliLookupFormat, CliOutputFormat, ExportPdbArgs, FilterArgs, Ingest3dArgs, IngestArgs,
-    InspectArgs, InspectScope, LookupArgs, MsaArgs, ProvenanceCliOpts,
+    InspectArgs, InspectScope, LookupArgs, MsaArgs, ProvenanceCliOpts, Train3diArgs,
 };
 use pvault_core::types::{
     CentroidPos, ClusterId, ColumnWindow, DatasetProvenance, OwnedLicensePolicy, P3dChainId,
@@ -22,7 +22,7 @@ use pvault_query::service::{
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     LocalP3dMmapStorage, P3D_FLAG_HAS_PACKED_RESIDUES, P3dIngestErrorPolicy, P3dIngestOptions,
-    StructureVaultReader, ingest_3d_path,
+    StructureVaultReader, ingest_3d_path, run_train_3di_pipeline,
 };
 use pvault_storage::reader::VaultReader;
 use pvault_storage::writer::VaultWriter;
@@ -987,5 +987,71 @@ pub(crate) fn cmd_msa(
         cluster_id.get(),
         args.output.display()
     );
+    Ok(())
+}
+
+pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let report = run_train_3di_pipeline(
+        &args.p3d,
+        &args.vault,
+        args.clans_tsv.as_deref(),
+        args.scope40_p3d.as_deref(),
+        args.min_plddt,
+        args.max_domain_pairs,
+        args.seeds,
+        args.scope40_queries,
+        args.write_weights.as_deref(),
+        args.write_blosum.as_deref(),
+    )?;
+    let elapsed = t0.elapsed();
+    let peak_rss = read_proc_status_mib("VmHWM:");
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "State3Di-v2 Training Complete in {:.2?} (Peak RSS: {:.1} MiB)\n  Joined Pfam Families:      {} (Clans: {}, Total Domains: {})\n  Domain Pairs Sampled:      {} (Refined 3D Alignments: {})\n  Homologous Residue Pairs:  {}\n  Winning Seed Index:        {} (VQ-VAE Loss: {:.4}, MI: {:.4} bits)\n  Centroid Occupancy Range:  {:.2}% .. {:.2}%",
+            elapsed,
+            peak_rss,
+            report.joined_pfam_families,
+            report.joined_pfam_clans,
+            report.joined_domains_total,
+            report.candidate_domain_pairs,
+            report.refined_domain_pairs,
+            report.homologous_residue_pairs,
+            report.winning_seed_index,
+            report.winning_vqvae_loss,
+            report.mutual_information_bits,
+            report.min_centroid_occupancy_pct,
+            report.max_centroid_occupancy_pct,
+        );
+        if let Some(ref leg) = report.legacy_scope40 {
+            println!(
+                "  SCOPe40 Legacy Grid:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
+                leg.family_auc_1st_fp,
+                leg.superfamily_auc_1st_fp,
+                leg.fold_auc_1st_fp,
+                leg.weighted_composite_auc,
+                leg.evaluated_queries,
+            );
+        }
+        if let Some(ref tr) = report.trained_scope40 {
+            println!(
+                "  SCOPe40 State3Di-v2:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
+                tr.family_auc_1st_fp,
+                tr.superfamily_auc_1st_fp,
+                tr.fold_auc_1st_fp,
+                tr.weighted_composite_auc,
+                tr.evaluated_queries,
+            );
+        }
+        if let Some(ref wp) = report.wrote_weights_path {
+            println!("  Wrote VQ-VAE Weights:      {wp}");
+        }
+        if let Some(ref bp) = report.wrote_blosum_path {
+            println!("  Updated BLOSUM 3Di Scores: {bp}");
+        }
+    }
     Ok(())
 }

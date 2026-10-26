@@ -705,6 +705,9 @@ fn strip_structure_extensions(name: &str) -> Option<(&str, bool)> {
     {
         return Some((stem, false));
     }
+    if !without_gz.is_empty() && !without_gz.contains('.') {
+        return Some((without_gz, false));
+    }
     None
 }
 

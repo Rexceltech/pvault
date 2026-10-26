@@ -1240,6 +1240,35 @@ pub fn score_joint_1d_3di_into_scratch(
     w_3di: i32,
     scratch: &mut AlignerScratch,
 ) -> Option<JointDpScore> {
+    score_joint_1d_3di_with_scores_into_scratch(
+        query_aa,
+        query_3di,
+        target_aa,
+        target_3di,
+        w_1d,
+        w_3di,
+        &FOLDSEEK_3DI_SCORES,
+        scratch,
+    )
+}
+
+/// Computes the exact signed semi-global/global Gotoh alignment score using an explicit
+/// $21 \times 21$ `scores_3di` log-odds matrix.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit scores_3di parameter avoids heap allocation during VQ-VAE model selection"
+)]
+pub fn score_joint_1d_3di_with_scores_into_scratch(
+    query_aa: &[Residue],
+    query_3di: &[State3Di],
+    target_aa: &[Residue],
+    target_3di: &[State3Di],
+    w_1d: i32,
+    w_3di: i32,
+    scores_3di: &[[i8; 21]; 21],
+    scratch: &mut AlignerScratch,
+) -> Option<JointDpScore> {
     let query_len = query_3di.len().min(usize::from(u16::MAX));
     let target_len = target_3di.len().min(usize::from(u16::MAX));
     if query_len == 0 || target_len == 0 {
@@ -1270,7 +1299,7 @@ pub fn score_joint_1d_3di_into_scratch(
 
     for q_idx in 1..=query_len {
         let is_last_q = q_idx == query_len;
-        let scores_3di_q = &FOLDSEEK_3DI_SCORES[query_3di[q_idx - 1].as_usize()];
+        let scores_3di_q = &scores_3di[query_3di[q_idx - 1].as_usize()];
         let scores_1d_q = use_1d.then(|| &BLOSUM62_SCORES[query_aa[q_idx - 1].as_usize()]);
         let mut prev_h_diag = h_row[0];
         h_row[0] = if free_query_overhang {

@@ -487,6 +487,12 @@ impl ExtractedStructureMeta {
                         .unwrap_or(file_base)
                         .strip_suffix(".pdb")
                 })
+                .or_else(|| {
+                    file_base
+                        .strip_suffix(".gz")
+                        .unwrap_or(file_base)
+                        .strip_suffix(".ent")
+                })
                 .unwrap_or(file_base);
             if num_chains > 1 && !chain_label.is_empty() {
                 format!("{stem}_{chain_label}")
@@ -501,11 +507,13 @@ impl ExtractedStructureMeta {
 
         let secondary =
             if !self.db_code.is_empty() && !self.db_code.eq_ignore_ascii_case(&base_stem) {
-                Some(if num_chains > 1 && !chain_label.is_empty() {
-                    format!("{}_{chain_label}", self.db_code)
-                } else {
-                    self.db_code.clone()
-                })
+                Some(
+                    if num_chains > 1 && !chain_label.is_empty() && !self.db_code.contains('.') {
+                        format!("{}_{chain_label}", self.db_code)
+                    } else {
+                        self.db_code.clone()
+                    },
+                )
             } else if !self.db_accession.is_empty()
                 && !self.db_accession.eq_ignore_ascii_case(&base_stem)
             {
@@ -1067,9 +1075,33 @@ pub fn parse_pdb_bytes(
         if line.starts_with("HEADER") {
             if line.len() >= 66 {
                 let id_code = line[62..66].trim();
-                if !id_code.is_empty() {
+                if !id_code.is_empty() && id_code != "0000" && meta.entry_id.is_empty() {
                     id_code.clone_into(&mut meta.entry_id);
                 }
+            }
+        } else if let Some(sid_rest) = line.strip_prefix("REMARK  99 ASTRAL SCOPe-sid:") {
+            let sid = sid_rest.trim();
+            if !sid.is_empty() {
+                sid.clone_into(&mut meta.entry_id);
+            }
+        } else if let Some(sccs_rest) = line.strip_prefix("REMARK  99 ASTRAL SCOPe-sccs:") {
+            let sccs = sccs_rest.trim();
+            if !sccs.is_empty() {
+                sccs.clone_into(&mut meta.db_code);
+                if !meta.title.is_empty() {
+                    meta.title.push(' ');
+                }
+                meta.title.push_str("SCOPe-sccs:");
+                meta.title.push_str(sccs);
+            }
+        } else if let Some(src_pdb_rest) = line.strip_prefix("REMARK  99 ASTRAL Source-PDB:") {
+            let src_pdb = src_pdb_rest.trim();
+            if !src_pdb.is_empty() {
+                if !meta.title.is_empty() {
+                    meta.title.push(' ');
+                }
+                meta.title.push_str("Source-PDB:");
+                meta.title.push_str(src_pdb);
             }
         } else if let Some(rest) = line.strip_prefix("TITLE ") {
             let chunk = rest.get(4..).unwrap_or(rest).trim();

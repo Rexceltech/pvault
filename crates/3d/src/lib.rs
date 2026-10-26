@@ -9,6 +9,7 @@ pub mod pdb_ingest;
 pub mod picking;
 pub mod ribbon;
 pub mod state3di;
+pub mod state3di_weights;
 pub mod wire;
 
 pub use crate::metrics::{
