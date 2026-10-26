@@ -1275,6 +1275,50 @@ fn bench_pfam(c: &mut Criterion) {
                     rp35_rep.summary.matched_seq_count
                 );
             }
+
+            if uniref30_vault.exists()
+                && let Ok(u30_r) =
+                    LocalMmapStorage::open(&uniref30_vault).and_then(VaultReader::open)
+            {
+                let u30_svc =
+                    VaultService::new(Arc::new(u30_r)).with_structure_vault(Arc::clone(&p3d_arc));
+                let has_3d_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true"),
+                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+                )
+                .expect("has_3d spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
+
+                let t_u30_join = Instant::now();
+                let u30_rep = u30_svc
+                    .filter_metadata_with_summary(&has_3d_spec)
+                    .expect("uniref30 filter_metadata_with_summary");
+                println!(
+                    "  [Cross-Vault Join Cold: uniref30_2302 (345.24M seqs) x afdb_swissprot.p3d (550k chains)] {:.2?} ({} matched sequences, {} clusters)",
+                    t_u30_join.elapsed(),
+                    u30_rep.summary.matched_seq_count,
+                    u30_rep.summary.matched_cluster_count
+                );
+
+                let high_conf_3d_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true AND plddt >= 85"),
+                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+                )
+                .expect("high_conf_3d spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                    0,
+                    Some(10),
+                ));
+
+                c.bench_function("p3d_swissprot_high_conf_3d_plddt85_uniref30", |b| {
+                    b.iter(|| {
+                        let rep = u30_svc
+                            .filter_metadata_with_summary(black_box(&high_conf_3d_spec))
+                            .expect("uniref30 filter_metadata_with_summary high_conf_3d");
+                        black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                    });
+                });
+            }
         }
     }
 }
