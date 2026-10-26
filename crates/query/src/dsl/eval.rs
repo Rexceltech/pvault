@@ -977,10 +977,10 @@ impl<S: VaultStorage> VaultService<S> {
         let is_large_proteome_p3d = p3d.index_view().chains().len() > 256;
         let cached_p3d = self.p3d_join_bitmaps();
 
-        if is_large_proteome_p3d && let Some((acc_bm, _)) = cached_p3d {
+        if is_large_proteome_p3d && let Some(join_idx) = cached_p3d {
             return match conf_filter {
-                ConformationFilter::With3dEnsemble => base & acc_bm,
-                ConformationFilter::Without3dEnsemble => base - acc_bm,
+                ConformationFilter::With3dEnsemble => base & &join_idx.acc_matches,
+                ConformationFilter::Without3dEnsemble => base - &join_idx.acc_matches,
             };
         }
 
@@ -992,7 +992,7 @@ impl<S: VaultStorage> VaultService<S> {
             if let Some(seq_id) = SeqId::new(raw_id)
                 && let Some(entry) = self.reader().seq_entry(seq_id)
             {
-                let direct_3d = cached_p3d.is_some_and(|(acc_bm, _)| acc_bm.contains(raw_id))
+                let direct_3d = cached_p3d.is_some_and(|j| j.acc_matches.contains(raw_id))
                     || self
                         .reader()
                         .metadata()
@@ -1003,7 +1003,7 @@ impl<S: VaultStorage> VaultService<S> {
                         });
                 let actual_3d = direct_3d
                     || (cached_p3d
-                        .is_some_and(|(_, len_bm)| len_bm.contains(u32::from(entry.seq_len)))
+                        .is_some_and(|j| j.chain_lengths.contains(u32::from(entry.seq_len)))
                         && self
                             .reader()
                             .decode_sequence_with_cluster_cache(
@@ -1023,6 +1023,66 @@ impl<S: VaultStorage> VaultService<S> {
         refined
     }
 
+    fn eval_fused_p3d_predicates_cached_join(
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        join_idx: &crate::service::P3dJoinIndex,
+        base: &RoaringBitmap,
+        p3d_preds: &[&FieldPredicate],
+    ) -> RoaringBitmap {
+        let candidates_with_3d = base & &join_idx.acc_matches;
+        if candidates_with_3d.is_empty() {
+            return candidates_with_3d;
+        }
+        let seq_to_chain = &join_idx.seq_to_chain;
+        let mut cursor = 0usize;
+        let mut refined = RoaringBitmap::new();
+
+        for raw_id in candidates_with_3d {
+            let rem = &seq_to_chain[cursor..];
+            if rem.is_empty() {
+                break;
+            }
+            let offset = if rem[0].0 == raw_id {
+                0
+            } else {
+                let mut step = 1usize;
+                let mut lo = 0usize;
+                while step < rem.len() && rem[step].0 < raw_id {
+                    lo = step;
+                    step <<= 1;
+                }
+                let hi = step.min(rem.len());
+                lo + rem[lo..hi].partition_point(|&(sid, _)| sid < raw_id)
+            };
+            cursor += offset;
+            let start = cursor;
+            while cursor < seq_to_chain.len() && seq_to_chain[cursor].0 == raw_id {
+                cursor += 1;
+            }
+            let matched_chains = &seq_to_chain[start..cursor];
+            if matched_chains.is_empty() {
+                continue;
+            }
+            let matched = if matched_chains.len() == 1 {
+                let cid = matched_chains[0].1;
+                let mut ss_cache = CachedSsPcts::Uncomputed;
+                p3d_preds
+                    .iter()
+                    .all(|pred| matches_p3d_chain_predicate(p3d, cid, pred, &mut ss_cache))
+            } else {
+                p3d_preds.iter().all(|pred| {
+                    matched_chains.iter().any(|&(_, cid)| {
+                        matches_p3d_chain_predicate(p3d, cid, pred, &mut CachedSsPcts::Uncomputed)
+                    })
+                })
+            };
+            if matched {
+                refined.insert(raw_id);
+            }
+        }
+        refined
+    }
+
     fn eval_fused_p3d_predicates(
         &self,
         base: &RoaringBitmap,
@@ -1037,17 +1097,15 @@ impl<S: VaultStorage> VaultService<S> {
         let is_large_proteome_p3d = p3d.index_view().chains().len() > 256;
         let cached_p3d = self.p3d_join_bitmaps();
 
-        let candidates_with_3d = if is_large_proteome_p3d && let Some((acc_bm, _)) = cached_p3d {
-            base & acc_bm
-        } else {
-            base.clone()
-        };
+        if is_large_proteome_p3d && let Some(join_idx) = cached_p3d {
+            return Self::eval_fused_p3d_predicates_cached_join(p3d, join_idx, base, p3d_preds);
+        }
 
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::new();
         let mut refined = RoaringBitmap::new();
 
-        for raw_id in candidates_with_3d {
+        for raw_id in base {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
@@ -1059,8 +1117,7 @@ impl<S: VaultStorage> VaultService<S> {
                 chain_ids = p3d.resolve_matching_chain_ids_for_accession(&acc, entry.seq_len);
             }
             if chain_ids.is_empty()
-                && !is_large_proteome_p3d
-                && cached_p3d.is_some_and(|(_, len_bm)| len_bm.contains(u32::from(entry.seq_len)))
+                && cached_p3d.is_some_and(|j| j.chain_lengths.contains(u32::from(entry.seq_len)))
                 && self
                     .reader()
                     .decode_sequence_with_cluster_cache(

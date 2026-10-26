@@ -35,11 +35,24 @@ use crate::backend::VaultStorage;
 use crate::p3d::{CrossTableJoinKey, LocalP3dMmapStorage, StructureVaultReader};
 use crate::reader::{ClusterSelector, VaultConservationExt, VaultReader};
 use core::num::NonZeroU32;
-use pvault_core::types::{ClusterId, DatasetProvenance, SectionKind, SeqHash64, SeqId, TaxId};
+use pvault_core::types::{
+    ClusterId, DatasetProvenance, P3dChainId, SectionKind, SeqHash64, SeqId, TaxId,
+};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+
+/// Precomputed cross-vault join index between a `.pvault` sequence vault and its companion `.p3d` structure vault.
+pub struct P3dJoinIndex {
+    /// Bitmap of `.pvault` `SeqId`s that have a matching `.p3d` structure chain.
+    pub acc_matches: RoaringBitmap,
+    /// Bitmap of `.p3d` chain lengths (`span_len`) present in the companion `.p3d` vault.
+    pub chain_lengths: RoaringBitmap,
+    /// Sorted `(pvault_seq_id, p3d_chain_id)` pairs enabling $O(1)$ / L1-gallop `.p3d` chain
+    /// resolution without decompressing Section 4 zstd Cold Header Pages at query time.
+    pub seq_to_chain: Box<[(u32, P3dChainId)]>,
+}
 
 /// Canonical query service wrapping `Arc<VaultReader<S>>` and an optional orthogonal `.p3d`
 /// `StructureVaultReader`.
@@ -48,8 +61,8 @@ pub struct VaultService<S: VaultStorage> {
     structure_vault: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     /// Optional auxiliary environmental `.pvault` readers (`colabfold_envdb_202108.pvault`) for parallel `ColabFold` synthesis.
     env_vaults: Vec<Arc<VaultReader<S>>>,
-    /// Lazily populated `(p3d_acc_matches, p3d_chain_lengths)` bitmaps for `.p3d <-> .pvault` joins.
-    p3d_join_cache: Arc<OnceLock<(RoaringBitmap, RoaringBitmap)>>,
+    /// Lazily populated [`P3dJoinIndex`] for `.p3d <-> .pvault` cross-vault joins.
+    p3d_join_cache: Arc<OnceLock<P3dJoinIndex>>,
 }
 
 impl<S: VaultStorage> Clone for VaultService<S> {
@@ -126,12 +139,9 @@ impl<S: VaultStorage> VaultService<S> {
         &self.env_vaults
     }
 
-    /// Attaches a shared `(p3d_acc_matches, p3d_chain_lengths)` join bitmap cache (`OnceLock`) across requests.
+    /// Attaches a shared [`P3dJoinIndex`] cache (`OnceLock`) across requests.
     #[must_use]
-    pub fn with_shared_join_cache(
-        mut self,
-        cache: Arc<OnceLock<(RoaringBitmap, RoaringBitmap)>>,
-    ) -> Self {
+    pub fn with_shared_join_cache(mut self, cache: Arc<OnceLock<P3dJoinIndex>>) -> Self {
         self.p3d_join_cache = cache;
         self
     }
@@ -201,8 +211,9 @@ impl<S: VaultStorage> VaultService<S> {
         cursor: &mut crate::metadata::SortedStemJoinCursor<'_>,
         stem: &str,
         span_len: u16,
+        chain_id: P3dChainId,
         limit: NonZeroU32,
-        out: &mut Vec<u32>,
+        out: &mut Vec<(u32, P3dChainId)>,
     ) {
         cursor.scan_stem_matches(stem, limit, |stem_entry| {
             let pvault_seq_id = stem_entry.seq_id;
@@ -222,7 +233,7 @@ impl<S: VaultStorage> VaultService<S> {
                     return;
                 }
             }
-            out.push(pvault_seq_id.get());
+            out.push((pvault_seq_id.get(), chain_id));
         });
     }
 
@@ -231,7 +242,7 @@ impl<S: VaultStorage> VaultService<S> {
         p3d_meta: &crate::metadata::MetadataIndex,
         chains: &[pvault_core::types::RawP3dChainEntry],
         limit: NonZeroU32,
-        out_bm: &mut RoaringBitmap,
+        matched_pairs: &mut Vec<(u32, P3dChainId)>,
     ) {
         const SECONDARY_ORDER_PER_TASK: usize = 8192;
         let pvault_meta = self.reader.metadata();
@@ -246,7 +257,7 @@ impl<S: VaultStorage> VaultService<S> {
             return;
         }
         let sec_tasks = order_len.div_ceil(SECONDARY_ORDER_PER_TASK);
-        let sec_matched: Vec<u32> = (0..sec_tasks)
+        let mut sec_matched: Vec<(u32, P3dChainId)> = (0..sec_tasks)
             .into_par_iter()
             .flat_map_iter(|task_idx| {
                 let o_start = task_idx * SECONDARY_ORDER_PER_TASK;
@@ -260,6 +271,9 @@ impl<S: VaultStorage> VaultService<S> {
                         continue;
                     };
                     let idx = chain_idx_u32 as usize;
+                    let Some(chain_id) = P3dChainId::new(chain_idx_u32) else {
+                        continue;
+                    };
                     if idx >= chains.len()
                         || sec.is_empty()
                         || (matches!(
@@ -273,6 +287,7 @@ impl<S: VaultStorage> VaultService<S> {
                         &mut cursor,
                         sec,
                         chains[idx].span_len,
+                        chain_id,
                         limit,
                         &mut local,
                     );
@@ -281,12 +296,10 @@ impl<S: VaultStorage> VaultService<S> {
             })
             .collect();
 
-        for raw_id in sec_matched {
-            out_bm.insert(raw_id);
-        }
+        matched_pairs.append(&mut sec_matched);
     }
 
-    pub(crate) fn p3d_join_bitmaps(&self) -> Option<&(RoaringBitmap, RoaringBitmap)> {
+    pub(crate) fn p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
         let p3d = self.structure_vault.as_ref()?;
         Some(self.p3d_join_cache.get_or_init(|| {
             const DOMAIN_SCAN_LIMIT: NonZeroU32 = match NonZeroU32::new(512) {
@@ -300,18 +313,18 @@ impl<S: VaultStorage> VaultService<S> {
             let pvault_meta = self.reader.metadata();
             let chains = p3d_view.chains();
             let uniref100_presence = pvault_meta.uniref100_prefix_presence();
+            let species_presence = pvault_meta.species_namespace_presence();
 
-            let mut p3d_chain_lengths = RoaringBitmap::new();
+            let mut chain_lengths = RoaringBitmap::new();
             for chain in chains {
-                p3d_chain_lengths.insert(u32::from(chain.span_len));
+                chain_lengths.insert(u32::from(chain.span_len));
             }
 
             // Pass 1: Sorted primary accessions from .p3d acc_bucket_arena
             let p3d_buckets = p3d_meta.bucket_count();
             let primary_tasks = p3d_buckets.div_ceil(PRIMARY_BUCKETS_PER_TASK);
-            let mut p3d_acc_matches = RoaringBitmap::new();
 
-            let primary_matched: Vec<u32> = (0..primary_tasks)
+            let mut matched_pairs: Vec<(u32, P3dChainId)> = (0..primary_tasks)
                 .into_par_iter()
                 .flat_map_iter(|task_idx| {
                     let b_start = task_idx * PRIMARY_BUCKETS_PER_TASK;
@@ -323,6 +336,9 @@ impl<S: VaultStorage> VaultService<S> {
                     for b_idx in b_start..b_end {
                         p3d_meta.for_each_accession_in_bucket(b_idx, |p3d_seq_id, acc| {
                             let idx = p3d_seq_id.get() as usize;
+                            let Some(chain_id) = P3dChainId::new(p3d_seq_id.get()) else {
+                                return;
+                            };
                             if idx >= chains.len() || acc.is_empty() {
                                 return;
                             }
@@ -340,13 +356,20 @@ impl<S: VaultStorage> VaultService<S> {
                                         .seq_entry(sid)
                                         .is_some_and(|e| e.seq_len <= span_len)
                                 {
-                                    local.push(sid.get());
+                                    local.push((sid.get(), chain_id));
+                                }
+                                if matches!(
+                                    species_presence,
+                                    crate::metadata::SpeciesNamespacePresence::Absent
+                                ) {
+                                    return;
                                 }
                             }
                             self.collect_pvault_matches_for_stem(
                                 &mut cursor,
                                 acc,
                                 span_len,
+                                chain_id,
                                 DOMAIN_SCAN_LIMIT,
                                 &mut local,
                             );
@@ -356,19 +379,25 @@ impl<S: VaultStorage> VaultService<S> {
                 })
                 .collect();
 
-            for raw_id in primary_matched {
-                p3d_acc_matches.insert(raw_id);
-            }
-
             // Pass 2: Sorted secondary UniProt entry names from .p3d family_name_order
             self.scan_p3d_secondary_accession_pass(
                 p3d_meta,
                 chains,
                 DOMAIN_SCAN_LIMIT,
-                &mut p3d_acc_matches,
+                &mut matched_pairs,
             );
 
-            (p3d_acc_matches, p3d_chain_lengths)
+            matched_pairs.sort_unstable_by_key(|&(sid, cid)| (sid, cid.get()));
+            matched_pairs.dedup();
+
+            let mut acc_matches = RoaringBitmap::new();
+            acc_matches.extend(matched_pairs.iter().map(|&(sid, _)| sid));
+
+            P3dJoinIndex {
+                acc_matches,
+                chain_lengths,
+                seq_to_chain: matched_pairs.into_boxed_slice(),
+            }
         }))
     }
 
@@ -382,8 +411,8 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(ref p3d) = self.structure_vault else {
             return false;
         };
-        if let Some((acc_bm, _)) = self.p3d_join_cache.get()
-            && acc_bm.contains(seq_id.get())
+        if let Some(join_idx) = self.p3d_join_cache.get()
+            && join_idx.acc_matches.contains(seq_id.get())
         {
             return true;
         }
@@ -412,11 +441,11 @@ impl<S: VaultStorage> VaultService<S> {
         if self.has_3d_for_seq(centroid_sid) {
             return Some(centroid_sid);
         }
-        if let Some((acc_bm, _)) = self.p3d_join_cache.get() {
+        if let Some(join_idx) = self.p3d_join_cache.get() {
             let range = meta.seq_id_range();
-            if acc_bm.range_cardinality(range.clone()) > 0 {
+            if join_idx.acc_matches.range_cardinality(range.clone()) > 0 {
                 for raw_id in range {
-                    if acc_bm.contains(raw_id)
+                    if join_idx.acc_matches.contains(raw_id)
                         && let Some(sid) = SeqId::new(raw_id)
                     {
                         return Some(sid);

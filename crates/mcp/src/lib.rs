@@ -43,7 +43,7 @@ pub struct McpServer<S: VaultStorage> {
     pub reader: Arc<VaultReader<S>>,
     pub(crate) default_vault_name: String,
     pub(crate) p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
-    pub(crate) p3d_join_cache: Arc<std::sync::OnceLock<(RoaringBitmap, RoaringBitmap)>>,
+    pub(crate) p3d_join_cache: Arc<std::sync::OnceLock<pvault_query::service::P3dJoinIndex>>,
     pub(crate) named_vaults: HashMap<String, VaultService<S>>,
     pub(crate) vault_groups: HashMap<String, Vec<String>>,
     pub(crate) artifact_sink: Option<ArtifactUrlSink>,

@@ -343,8 +343,7 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Counts the number of unique clusters containing at least one sequence from `seed_members`
     /// without allocating an intermediate `RoaringBitmap`.
     ///
-    /// Exploits the strictly ascending iteration order of `RoaringBitmap`, the contiguous
-    /// `[first_seq_id .. first_seq_id + member_count)` cluster range invariant, and an L1-cache
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging and an L1-cache
     /// exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
     #[must_use]
     pub fn count_clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> u64 {
@@ -354,14 +353,15 @@ impl<S: VaultStorage> VaultReader<S> {
         let clusters = self.index_view().clusters();
         let mut count = 0u64;
         let mut cur_c = 0usize;
-        let mut skip_until_seq: u64 = 0;
-        for raw_seq_id in seed_members {
-            if u64::from(raw_seq_id) < skip_until_seq {
-                continue;
-            }
+        let mut iter = seed_members.iter();
+        while let Some(raw_seq_id) = iter.next() {
             if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
                 count += 1;
-                skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let Ok(next_u32) = u32::try_from(next_seq) else {
+                    break;
+                };
+                iter.advance_to(next_u32);
             }
         }
         count
@@ -370,8 +370,7 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Resolves the set of unique `ClusterId`s (as a `RoaringBitmap` of 0-based cluster indices)
     /// containing at least one sequence from `seed_members`.
     ///
-    /// Exploits the strictly ascending iteration order of `RoaringBitmap`, the contiguous
-    /// `[first_seq_id .. first_seq_id + member_count)` cluster range invariant, and an L1-cache
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging and an L1-cache
     /// exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
     #[must_use]
     pub fn clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> RoaringBitmap {
@@ -381,18 +380,19 @@ impl<S: VaultStorage> VaultReader<S> {
         let clusters = self.index_view().clusters();
         let mut cluster_bitmap = RoaringBitmap::new();
         let mut cur_c = 0usize;
-        let mut skip_until_seq: u64 = 0;
-        for raw_seq_id in seed_members {
-            if u64::from(raw_seq_id) < skip_until_seq {
-                continue;
-            }
+        let mut iter = seed_members.iter();
+        while let Some(raw_seq_id) = iter.next() {
             if let Some((c, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "ClusterDir count is bounded by u32::MAX"
                 )]
                 cluster_bitmap.insert(c as u32);
-                skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let Ok(next_u32) = u32::try_from(next_seq) else {
+                    break;
+                };
+                iter.advance_to(next_u32);
             }
         }
         cluster_bitmap
@@ -401,7 +401,7 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Expands `seed_members` to the union of all complete cluster member ranges
     /// `[first_seq_id .. first_seq_id + member_count)` for every cluster represented in `seed_members`.
     ///
-    /// Exploits monotonic ascending `RoaringBitmap` iteration, contiguous cluster ranges, and an
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging and an
     /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
     #[must_use]
     pub fn expand_bitmap_to_clusters(&self, seed_members: &RoaringBitmap) -> RoaringBitmap {
@@ -411,14 +411,15 @@ impl<S: VaultStorage> VaultReader<S> {
         let clusters = self.index_view().clusters();
         let mut expanded = RoaringBitmap::new();
         let mut cur_c = 0usize;
-        let mut skip_until_seq: u64 = 0;
-        for raw_seq_id in seed_members {
-            if u64::from(raw_seq_id) < skip_until_seq {
-                continue;
-            }
+        let mut iter = seed_members.iter();
+        while let Some(raw_seq_id) = iter.next() {
             if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
                 expanded.insert_range(meta.seq_id_range());
-                skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let Ok(next_u32) = u32::try_from(next_seq) else {
+                    break;
+                };
+                iter.advance_to(next_u32);
             }
         }
         expanded
@@ -427,7 +428,7 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Subtracts the complete member range `[first_seq_id .. first_seq_id + member_count)` of every
     /// cluster represented in `seed_members` from `target` in place (`RM-42` cluster-level `NOT`).
     ///
-    /// Exploits monotonic ascending `RoaringBitmap` iteration, contiguous cluster ranges, and an
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging and an
     /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
     pub fn remove_clusters_containing(
         &self,
@@ -439,23 +440,25 @@ impl<S: VaultStorage> VaultReader<S> {
         }
         let clusters = self.index_view().clusters();
         let mut cur_c = 0usize;
-        let mut skip_until_seq: u64 = 0;
-        for raw_seq_id in seed_members {
-            if u64::from(raw_seq_id) < skip_until_seq {
-                continue;
-            }
+        let mut iter = seed_members.iter();
+        while let Some(raw_seq_id) = iter.next() {
             if let Some((_, meta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
                 target.remove_range(meta.seq_id_range());
-                skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
                 if target.is_empty() {
                     break;
                 }
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let Ok(next_u32) = u32::try_from(next_seq) else {
+                    break;
+                };
+                iter.advance_to(next_u32);
             }
         }
     }
 
     /// Filters `base` by a cluster-level predicate `pred(cluster_id, cluster_meta)` in a single
-    /// monotonic pass using an L1-cache galloping cursor (`O(K_active_clusters log(Δc))`).
+    /// monotonic pass using `RoaringBitmap::iter().advance_to(...)` and an L1-cache galloping cursor
+    /// (`O(K_active_clusters log(Δc))`).
     ///
     /// When `base` spans the full vault universe (`base.len() == num_seqs`), walks `ClusterDir`
     /// linearly with zero bitmap iteration or binary search.
@@ -487,13 +490,9 @@ impl<S: VaultStorage> VaultReader<S> {
         }
 
         let mut cur_c = 0usize;
-        let mut skip_until_seq: u64 = 0;
-        for raw_seq_id in base {
-            if u64::from(raw_seq_id) < skip_until_seq {
-                continue;
-            }
+        let mut iter = base.iter();
+        while let Some(raw_seq_id) = iter.next() {
             if let Some((c_idx, cmeta)) = advance_cluster_gallop(clusters, &mut cur_c, raw_seq_id) {
-                skip_until_seq = u64::from(cmeta.first_seq_id) + u64::from(cmeta.member_count);
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "ClusterDir count is bounded by u32::MAX"
@@ -503,6 +502,11 @@ impl<S: VaultStorage> VaultReader<S> {
                 {
                     matching.insert_range(cmeta.seq_id_range());
                 }
+                let next_seq = u64::from(cmeta.first_seq_id) + u64::from(cmeta.member_count);
+                let Ok(next_u32) = u32::try_from(next_seq) else {
+                    break;
+                };
+                iter.advance_to(next_u32);
             }
         }
         base & &matching

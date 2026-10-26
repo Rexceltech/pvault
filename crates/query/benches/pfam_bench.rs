@@ -1211,6 +1211,25 @@ fn bench_pfam(c: &mut Criterion) {
                         black_box(rep.summary.matched_seq_count)
                     });
                 });
+
+                let high_conf_3d_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true AND plddt >= 85"),
+                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+                )
+                .expect("high_conf_3d spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                    0,
+                    Some(10),
+                ));
+
+                c.bench_function("p3d_swissprot_high_conf_3d_plddt85_pfam_seed", |b| {
+                    b.iter(|| {
+                        let rep = seed_svc
+                            .filter_metadata_with_summary(black_box(&high_conf_3d_spec))
+                            .expect("filter_metadata_with_summary high_conf_3d");
+                        black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                    });
+                });
             }
 
             if rp15_vault.exists()
