@@ -1,0 +1,363 @@
+//! Niche-Optimized 256-Bit Cryptographic & Biological Digests (`pvault_core::types::provenance::digest`).
+
+use crate::sha256::{format_hex_32, parse_hex_32};
+use crate::types::{SeqHash64, TaxId};
+use core::fmt;
+use core::num::NonZeroU64;
+use serde::{Deserialize, Serialize};
+
+/// 256-bit SHA-256 file or Merkle digest with a `NonZeroU64` leading-lane niche
+/// (`size_of::<Sha256Digest>() == 32`, `size_of::<Option<Sha256Digest>>() == 32`).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha256Digest {
+    head: NonZeroU64,
+    tail: [u64; 3],
+}
+
+impl Sha256Digest {
+    /// Converts a raw 32-byte array into `Option<Sha256Digest>`, treating `[0u8; 32]` as `None`.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_bytes(bytes: [u8; 32]) -> Option<Self> {
+        let mut i = 0usize;
+        let mut any_non_zero = false;
+        while i < 32 {
+            if bytes[i] != 0 {
+                any_non_zero = true;
+                break;
+            }
+            i += 1;
+        }
+        if !any_non_zero {
+            return None;
+        }
+        Some(Self::from_bytes_lossless_non_zero(bytes))
+    }
+
+    /// Converts a computed SHA-256 digest into `Sha256Digest`, folding a theoretical all-zero first
+    /// 8-byte lane to `1` so `NonZeroU64` is always inhabited.
+    #[inline]
+    #[must_use]
+    pub const fn from_bytes_lossless_non_zero(bytes: [u8; 32]) -> Self {
+        let w0 = u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1 = u64::from_be_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let w2 = u64::from_be_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        let w3 = u64::from_be_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        let non_zero = if w0 == 0 { 1 } else { w0 };
+        match NonZeroU64::new(non_zero) {
+            Some(head) => Self {
+                head,
+                tail: [w1, w2, w3],
+            },
+            None => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 32] {
+        let b0 = self.head.get().to_be_bytes();
+        let b1 = self.tail[0].to_be_bytes();
+        let b2 = self.tail[1].to_be_bytes();
+        let b3 = self.tail[2].to_be_bytes();
+        [
+            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3],
+            b1[4], b1[5], b1[6], b1[7], b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7],
+            b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
+        ]
+    }
+
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        format_hex_32(&self.to_bytes())
+    }
+
+    #[must_use]
+    pub fn from_hex(s: &str) -> Option<Self> {
+        let bytes = parse_hex_32(s)?;
+        Self::from_raw_bytes(bytes)
+    }
+}
+
+impl fmt::Debug for Sha256Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sha256Digest({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for Sha256Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl Serialize for Sha256Digest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Sha256Digest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_hex(&s).ok_or_else(|| serde::de::Error::custom("Invalid 64-char SHA-256 hex"))
+    }
+}
+
+/// Format-, compression-, and shard-order-independent 256-bit biological content fingerprint
+/// reduced across `(SeqHash64, TaxId, Accession, SeqLen)` (`size_of::<Option<BiologicalContentDigest>>() == 32`).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BiologicalContentDigest {
+    head: NonZeroU64,
+    tail: [u64; 3],
+}
+
+impl BiologicalContentDigest {
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_bytes(bytes: [u8; 32]) -> Option<Self> {
+        let mut i = 0usize;
+        let mut any_non_zero = false;
+        while i < 32 {
+            if bytes[i] != 0 {
+                any_non_zero = true;
+                break;
+            }
+            i += 1;
+        }
+        if !any_non_zero {
+            return None;
+        }
+        Some(Self::from_bytes_lossless_non_zero(bytes))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_bytes_lossless_non_zero(bytes: [u8; 32]) -> Self {
+        let w0 = u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1 = u64::from_be_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let w2 = u64::from_be_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        let w3 = u64::from_be_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        let non_zero = if w0 == 0 { 1 } else { w0 };
+        match NonZeroU64::new(non_zero) {
+            Some(head) => Self {
+                head,
+                tail: [w1, w2, w3],
+            },
+            None => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 32] {
+        let b0 = self.head.get().to_be_bytes();
+        let b1 = self.tail[0].to_be_bytes();
+        let b2 = self.tail[1].to_be_bytes();
+        let b3 = self.tail[2].to_be_bytes();
+        [
+            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3],
+            b1[4], b1[5], b1[6], b1[7], b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7],
+            b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
+        ]
+    }
+
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        format_hex_32(&self.to_bytes())
+    }
+
+    #[must_use]
+    pub fn from_hex(s: &str) -> Option<Self> {
+        let bytes = parse_hex_32(s)?;
+        Self::from_raw_bytes(bytes)
+    }
+}
+
+impl fmt::Debug for BiologicalContentDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BiologicalContentDigest({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for BiologicalContentDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl Serialize for BiologicalContentDigest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for BiologicalContentDigest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_hex(&s)
+            .ok_or_else(|| serde::de::Error::custom("Invalid 64-char biological digest hex"))
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Sha256Digest>() == 32);
+    assert!(core::mem::size_of::<Option<Sha256Digest>>() == 32);
+    assert!(core::mem::size_of::<BiologicalContentDigest>() == 32);
+    assert!(core::mem::size_of::<Option<BiologicalContentDigest>>() == 32);
+};
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    splitmix64(h)
+}
+
+/// Order-independent commutative 256-bit accumulator for `BiologicalContentDigest`.
+///
+/// Combines per-record `(SeqHash64, TaxId, Accession, seq_len)` tuples via 4 orthogonal
+/// `SplitMix64` bijective streams reduced with wrapping 64-bit addition so Rayon worker
+/// scheduling order never alters the resulting digest.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BiologicalContentAccumulator {
+    lanes: [u64; 4],
+    record_count: u64,
+}
+
+impl BiologicalContentAccumulator {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            lanes: [0; 4],
+            record_count: 0,
+        }
+    }
+
+    /// Incorporates a biological sequence/chain record into the commutative accumulator.
+    #[inline]
+    pub const fn record_sequence(
+        &mut self,
+        seq_hash: SeqHash64,
+        tax_id: Option<TaxId>,
+        accession: &str,
+        seq_len: u16,
+    ) {
+        let h_seq = seq_hash.get();
+        let h_acc = fnv1a_bytes(accession.as_bytes());
+        let tax_raw = match tax_id {
+            Some(t) => t.get() as u64,
+            None => 0,
+        };
+        let meta = (tax_raw << 16) | (seq_len as u64);
+        let l0 = splitmix64(h_seq ^ h_acc.rotate_left(17) ^ meta);
+        let l1 =
+            splitmix64(h_acc ^ h_seq.rotate_left(31) ^ meta.wrapping_mul(0x517c_c1b7_2722_0a95));
+        let l2 = splitmix64(meta ^ h_seq.wrapping_add(h_acc) ^ 0xd6e8_feb8_6659_fd93);
+        let l3 = splitmix64(
+            h_seq
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(h_acc)
+                ^ tax_raw,
+        );
+        self.lanes[0] = self.lanes[0].wrapping_add(l0);
+        self.lanes[1] = self.lanes[1].wrapping_add(l1);
+        self.lanes[2] = self.lanes[2].wrapping_add(l2);
+        self.lanes[3] = self.lanes[3].wrapping_add(l3);
+        self.record_count = self.record_count.wrapping_add(1);
+    }
+
+    /// Incorporates a fast summary record when stamping an existing vault from its pinned index
+    /// without decoding every member delta (`(centroid_hash, member_seq_len, pct_id, cov, tax_id, accession)`).
+    #[inline]
+    pub const fn record_indexed_entry(
+        &mut self,
+        centroid_hash: SeqHash64,
+        tax_id: Option<TaxId>,
+        accession: &str,
+        seq_len: u16,
+        pct_id: u8,
+        cov: u8,
+    ) {
+        let synthetic_seed = centroid_hash.get()
+            ^ ((pct_id as u64) << 40)
+            ^ ((cov as u64) << 48)
+            ^ ((seq_len as u64) << 24);
+        let folded = if synthetic_seed == 0 {
+            1
+        } else {
+            synthetic_seed
+        };
+        let Some(hash) = SeqHash64::from_raw(folded) else {
+            return;
+        };
+        self.record_sequence(hash, tax_id, accession, seq_len);
+    }
+
+    /// Commutatively merges another worker's accumulator into `self`.
+    #[inline]
+    pub const fn merge(&mut self, other: Self) {
+        self.lanes[0] = self.lanes[0].wrapping_add(other.lanes[0]);
+        self.lanes[1] = self.lanes[1].wrapping_add(other.lanes[1]);
+        self.lanes[2] = self.lanes[2].wrapping_add(other.lanes[2]);
+        self.lanes[3] = self.lanes[3].wrapping_add(other.lanes[3]);
+        self.record_count = self.record_count.wrapping_add(other.record_count);
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn finalize(self) -> Option<BiologicalContentDigest> {
+        if self.record_count == 0
+            && self.lanes[0] == 0
+            && self.lanes[1] == 0
+            && self.lanes[2] == 0
+            && self.lanes[3] == 0
+        {
+            return None;
+        }
+        let w0 = splitmix64(self.lanes[0] ^ self.record_count);
+        let w1 = splitmix64(self.lanes[1] ^ w0);
+        let w2 = splitmix64(self.lanes[2] ^ w1);
+        let w3 = splitmix64(self.lanes[3] ^ w2);
+        let b0 = w0.to_be_bytes();
+        let b1 = w1.to_be_bytes();
+        let b2 = w2.to_be_bytes();
+        let b3 = w3.to_be_bytes();
+        let raw = [
+            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3],
+            b1[4], b1[5], b1[6], b1[7], b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7],
+            b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
+        ];
+        Some(BiologicalContentDigest::from_bytes_lossless_non_zero(raw))
+    }
+}
