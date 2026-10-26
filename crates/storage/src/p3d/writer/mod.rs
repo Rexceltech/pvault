@@ -1,0 +1,744 @@
+//! Atomic `.p3d` Container Builder, Parallel Archive Ingestor & Torsion rANS Calibrator
+//! (`pvault_storage::p3d::writer`).
+
+pub mod ingest;
+
+pub use self::ingest::{P3dIngestErrorPolicy, P3dIngestOptions, P3dIngestReport, ingest_3d_path};
+
+use super::format::{
+    P3D_FLAG_HAS_PACKED_RESIDUES, P3D_MAGIC, P3dChainInput, P3dVariantInput, RawP3dFooter,
+    RawP3dHeader, compute_p3d_header_crc32c,
+};
+use crate::format::{
+    CACHE_LINE_ALIGN, HEADER_PAGE_BYTES, PAGE_ALIGN, align_up, p3d_pack_companion_path,
+};
+use crate::metadata::{
+    CsrStringSpool, FamilyMappingMode, HeaderPageCodec, MetadataSectionOutput,
+    StreamingMetadataBuilder,
+};
+use crate::spool::{
+    ColdPackSink, SectionPayload, StagingTargetGuard, preallocate_file, staging_path,
+    sync_parent_dir, write_zero_padding,
+};
+use pvault_3d::nerf::AnchoredTorsionFrame;
+use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
+use pvault_core::packed::{pack_3di_5bit, pack_residues_5bit};
+use pvault_core::types::{
+    BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance,
+    ExperimentalResolution, FamilyId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
+    RawConformationEntry, RawP3dChainEntry, RawProvenanceBlock, RawSectionDescriptor, ResidueSpan,
+    SeqHash64, ShardId, StructureSource, TaxId,
+};
+use rayon::prelude::*;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+#[inline]
+pub(super) const fn align_up_u64(val: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (val + align - 1) & !(align - 1)
+}
+
+struct AssembledP3dSections {
+    raw_chains: Vec<RawP3dChainEntry>,
+    raw_confs: Vec<RawConformationEntry>,
+    state3di_arena: Vec<u8>,
+    metadata_section: MetadataSectionOutput,
+    total_residues: u64,
+}
+
+enum StagedState0Frame {
+    PreSpooled {
+        pack_offset: u64,
+        byte_len: u32,
+    },
+    WithVariants {
+        state0_frame: AnchoredTorsionFrame,
+        variants: Vec<P3dVariantInput>,
+    },
+}
+
+struct StagedP3dChain {
+    accession: String,
+    secondary_accession: Option<String>,
+    description: String,
+    tax_id: Option<TaxId>,
+    seq_hash: SeqHash64,
+    span: ResidueSpan,
+    resolution: Option<ExperimentalResolution>,
+    source: StructureSource,
+    mean_plddt: u8,
+    state3di_len: u16,
+    packed_3di: Vec<u8>,
+    packed_residues: Vec<u8>,
+    state0: StagedState0Frame,
+}
+
+/// Atomic builder/writer for `.p3d` Orthogonal 3D Structural Vault containers.
+#[derive(Default)]
+pub struct StructureVaultWriter {
+    chains: Vec<StagedP3dChain>,
+    cold_pack: ColdPackSink,
+    spool_dir: Option<PathBuf>,
+    header_codec: HeaderPageCodec,
+    provenance: Option<DatasetProvenance>,
+}
+
+impl StructureVaultWriter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            chains: Vec::new(),
+            cold_pack: ColdPackSink::new(),
+            spool_dir: None,
+            header_codec: HeaderPageCodec::Lz4,
+            provenance: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_spool_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.spool_dir = Some(dir.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_header_codec(mut self, codec: HeaderPageCodec) -> Self {
+        self.header_codec = codec;
+        self
+    }
+
+    #[must_use]
+    pub fn with_provenance(mut self, provenance: DatasetProvenance) -> Self {
+        self.provenance = Some(provenance);
+        self
+    }
+
+    pub fn set_provenance(&mut self, provenance: DatasetProvenance) {
+        self.provenance = Some(provenance);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn num_chains(&self) -> usize {
+        self.chains.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn first_chain_source(&self) -> Option<StructureSource> {
+        self.chains.first().map(|c| c.source)
+    }
+
+    #[must_use]
+    pub(super) fn compute_biological_content_digest(&self) -> Option<BiologicalContentDigest> {
+        let mut acc = BiologicalContentAccumulator::new();
+        for chain in &self.chains {
+            acc.record_sequence(
+                chain.seq_hash,
+                chain.tax_id,
+                &chain.accession,
+                chain.span.len.get(),
+            );
+        }
+        acc.finalize()
+    }
+
+    fn validate_chain_input(chain: &P3dChainInput) -> anyhow::Result<()> {
+        if chain.residues.is_empty() {
+            anyhow::bail!(
+                "Cannot add empty chain '{}' to StructureVaultWriter",
+                chain.accession
+            );
+        }
+        if chain.state0_frame.len() != chain.residues.len() {
+            anyhow::bail!(
+                "Chain '{}' state0_frame len ({}) != residues len ({})",
+                chain.accession,
+                chain.state0_frame.len(),
+                chain.residues.len()
+            );
+        }
+        if usize::from(chain.span.len.get()) != chain.residues.len() {
+            anyhow::bail!(
+                "Chain '{}' ResidueSpan len ({}) != residues len ({})",
+                chain.accession,
+                chain.span.len.get(),
+                chain.residues.len()
+            );
+        }
+        if !chain.states_3di.is_empty() && chain.states_3di.len() != chain.residues.len() {
+            anyhow::bail!(
+                "Chain '{}' states_3di len ({}) != residues len ({})",
+                chain.accession,
+                chain.states_3di.len(),
+                chain.residues.len()
+            );
+        }
+        let expected_mask_bytes = chain.residues.len().div_ceil(8);
+        let expected_anchors = chain.state0_frame.anchors.len();
+        for (v_idx, var) in chain.variants.iter().enumerate() {
+            if var.delta.active_residue_mask.len() != expected_mask_bytes {
+                anyhow::bail!(
+                    "Chain '{}' variant {v_idx} active_residue_mask len ({}) != expected ({expected_mask_bytes})",
+                    chain.accession,
+                    var.delta.active_residue_mask.len()
+                );
+            }
+            let active_bits: usize = (0..chain.residues.len())
+                .filter(|&r| (var.delta.active_residue_mask[r >> 3] & (1u8 << (r & 7))) != 0)
+                .count();
+            if active_bits != var.delta.folded_backbone_deltas.len() {
+                anyhow::bail!(
+                    "Chain '{}' variant {v_idx} active bit count ({active_bits}) != folded_backbone_deltas len ({})",
+                    chain.accession,
+                    var.delta.folded_backbone_deltas.len()
+                );
+            }
+            if var.delta.variant_anchors.len() != expected_anchors {
+                anyhow::bail!(
+                    "Chain '{}' variant {v_idx} variant_anchors len ({}) != state0 anchors len ({expected_anchors})",
+                    chain.accession,
+                    var.delta.variant_anchors.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_chain(&mut self, chain: P3dChainInput) -> anyhow::Result<()> {
+        Self::validate_chain_input(&chain)?;
+
+        let seq_hash = chain.seq_hash();
+        let state3di_len = u16::try_from(chain.states_3di.len())?;
+        let packed_3di = pack_3di_5bit(&chain.states_3di);
+        let packed_residues = pack_residues_5bit(&chain.residues);
+
+        let state0 = if chain.variants.is_empty() {
+            let state0_bytes = chain.state0_frame.to_bytes();
+            let (pack_offset, byte_len) =
+                self.cold_pack
+                    .append_aligned(&state0_bytes, 1, self.spool_dir.as_deref())?;
+            StagedState0Frame::PreSpooled {
+                pack_offset,
+                byte_len,
+            }
+        } else {
+            StagedState0Frame::WithVariants {
+                state0_frame: chain.state0_frame,
+                variants: chain.variants,
+            }
+        };
+
+        self.chains.push(StagedP3dChain {
+            accession: chain.accession,
+            secondary_accession: chain.secondary_accession,
+            description: chain.description,
+            tax_id: chain.tax_id,
+            seq_hash,
+            span: chain.span,
+            resolution: chain.resolution,
+            source: chain.source,
+            mean_plddt: chain.mean_plddt,
+            state3di_len,
+            packed_3di,
+            packed_residues,
+            state0,
+        });
+        Ok(())
+    }
+
+    fn append_chain_conformations(
+        cold_pack: &mut ColdPackSink,
+        spool_dir: Option<&Path>,
+        chain_ord: u32,
+        first_conf_id: u32,
+        chain: &StagedP3dChain,
+        tables: &FrozenStaticCdfTables,
+        raw_confs: &mut Vec<RawConformationEntry>,
+    ) -> anyhow::Result<u16> {
+        match &chain.state0 {
+            StagedState0Frame::PreSpooled {
+                pack_offset,
+                byte_len,
+            } => {
+                let (state0_len_lo, state0_reserved) =
+                    RawConformationEntry::encode_frame_byte_len(*byte_len);
+                raw_confs.push(RawConformationEntry {
+                    seq_id: chain_ord,
+                    parent_conf_id: u32::MAX,
+                    condition_dict_id: 0,
+                    source_kind: chain.source.as_u8(),
+                    mean_plddt: chain.mean_plddt,
+                    frame_shard_id: ShardId::MONOLITHIC.get(),
+                    frame_byte_len: state0_len_lo,
+                    frame_offset: *pack_offset,
+                    reserved: state0_reserved,
+                });
+                Ok(1u16)
+            }
+            StagedState0Frame::WithVariants {
+                state0_frame,
+                variants,
+            } => {
+                let state0_bytes = state0_frame.to_bytes();
+                let (state0_offset, state0_len_u32) =
+                    cold_pack.append_aligned(&state0_bytes, 1, spool_dir)?;
+                let (state0_len_lo, state0_reserved) =
+                    RawConformationEntry::encode_frame_byte_len(state0_len_u32);
+                raw_confs.push(RawConformationEntry {
+                    seq_id: chain_ord,
+                    parent_conf_id: u32::MAX,
+                    condition_dict_id: 0,
+                    source_kind: chain.source.as_u8(),
+                    mean_plddt: chain.mean_plddt,
+                    frame_shard_id: ShardId::MONOLITHIC.get(),
+                    frame_byte_len: state0_len_lo,
+                    frame_offset: state0_offset,
+                    reserved: state0_reserved,
+                });
+                for var in variants {
+                    let var_bytes = var.delta.encode_rans(tables, state0_frame);
+                    let (var_offset, var_len_u32) =
+                        cold_pack.append_aligned(&var_bytes, 1, spool_dir)?;
+                    let (var_len_lo, var_reserved) =
+                        RawConformationEntry::encode_frame_byte_len(var_len_u32);
+                    raw_confs.push(RawConformationEntry {
+                        seq_id: chain_ord,
+                        parent_conf_id: first_conf_id,
+                        condition_dict_id: var.condition_dict_id,
+                        source_kind: var.source.as_u8(),
+                        mean_plddt: var.mean_plddt,
+                        frame_shard_id: ShardId::MONOLITHIC.get(),
+                        frame_byte_len: var_len_lo,
+                        frame_offset: var_offset,
+                        reserved: var_reserved,
+                    });
+                }
+                Ok(u16::try_from(1 + variants.len())?)
+            }
+        }
+    }
+
+    fn assemble_p3d_sections(
+        &mut self,
+        tables: &FrozenStaticCdfTables,
+    ) -> anyhow::Result<AssembledP3dSections> {
+        let total_residues: u64 = self
+            .chains
+            .iter()
+            .map(|c| u64::from(c.span.len.get()))
+            .sum();
+        let mut raw_chains = Vec::with_capacity(self.chains.len());
+        let mut raw_confs = Vec::with_capacity(self.chains.len());
+        let mut state3di_arena = Vec::with_capacity(self.chains.len() * 256);
+        let mut meta_builder = StreamingMetadataBuilder::new(self.header_codec);
+        meta_builder.set_family_mapping_mode(FamilyMappingMode::ExplicitFamilyNames);
+        let mut secondary_codes = CsrStringSpool::new();
+        let spool_dir = self.spool_dir.as_deref();
+
+        for (chain_idx, chain) in self.chains.iter().enumerate() {
+            let chain_ord = u32::try_from(chain_idx)?;
+            let first_conf_id = u32::try_from(raw_confs.len())?;
+
+            let state3di_offset = state3di_arena.len() as u64;
+            state3di_arena.extend_from_slice(&chain.packed_3di);
+            state3di_arena.extend_from_slice(&chain.packed_residues);
+
+            let res_hundredths = chain
+                .resolution
+                .map_or(0u16, ExperimentalResolution::hundredths);
+            let conf_count = Self::append_chain_conformations(
+                &mut self.cold_pack,
+                spool_dir,
+                chain_ord,
+                first_conf_id,
+                chain,
+                tables,
+                &mut raw_confs,
+            )?;
+
+            raw_chains.push(RawP3dChainEntry {
+                seq_hash64: chain.seq_hash.get(),
+                first_conf_id,
+                conf_count,
+                span_start: chain.span.start.0,
+                span_len: chain.span.len.get(),
+                resolution_hundredths: res_hundredths,
+                state3di_len: chain.state3di_len,
+                pad: 0,
+                state3di_offset,
+            });
+
+            let sec_code = chain.secondary_accession.as_deref().unwrap_or("");
+            let fam_idx = secondary_codes.push(sec_code, None)?;
+            let fam_id = FamilyId::new(fam_idx);
+
+            meta_builder.push_sequence_with_pack(
+                &chain.accession,
+                &chain.description,
+                chain.tax_id,
+                fam_id,
+                chain.span.len.get(),
+                Some(&mut self.cold_pack),
+            )?;
+        }
+        let aligned_3di_len = align_up(state3di_arena.len(), CACHE_LINE_ALIGN);
+        state3di_arena.resize(aligned_3di_len, 0);
+
+        let metadata_section =
+            meta_builder.finish_spooled_with_pack(secondary_codes, Some(&mut self.cold_pack))?;
+        Ok(AssembledP3dSections {
+            raw_chains,
+            raw_confs,
+            state3di_arena,
+            metadata_section,
+            total_residues,
+        })
+    }
+
+    fn write_p3d_atomic(
+        target_path: &Path,
+        header: &RawP3dHeader,
+        prov_block: &RawProvenanceBlock,
+        pinned_sections: &[(P3dSectionKind, SectionPayload<'_>); 4],
+        index_total_bytes: u64,
+        total_residues: u64,
+        cold_pack: &mut ColdPackSink,
+    ) -> anyhow::Result<()> {
+        let header_size = core::mem::size_of::<RawP3dHeader>();
+        let total_file_bytes = index_total_bytes + (core::mem::size_of::<RawP3dFooter>() as u64);
+        let header_crc = header.descriptor(P3dSectionKind::Header).crc32c;
+
+        let tmp_path = staging_path(target_path);
+        let guard = StagingTargetGuard::new_file(tmp_path.clone());
+        {
+            let file = File::create(&tmp_path)?;
+            preallocate_file(&file, total_file_bytes);
+            let mut writer = BufWriter::with_capacity(512 * 1024, file);
+
+            writer.write_all(bytemuck::bytes_of(header))?;
+            write_zero_padding(&mut writer, PROVENANCE_BLOCK_OFFSET - header_size)?;
+            writer.write_all(bytemuck::bytes_of(prov_block))?;
+
+            let mut written = HEADER_PAGE_BYTES as u64;
+            for (_kind, payload) in pinned_sections {
+                let offset = align_up_u64(written, PAGE_ALIGN as u64);
+                write_zero_padding(&mut writer, usize::try_from(offset - written)?)?;
+                payload.write_to(&mut writer)?;
+                written = offset + (payload.byte_len() as u64);
+            }
+            write_zero_padding(&mut writer, usize::try_from(index_total_bytes - written)?)?;
+
+            let mut footer = RawP3dFooter {
+                magic: P3D_MAGIC,
+                index_total_bytes,
+                num_chains: header.num_chains,
+                num_conformations: header.num_conformations,
+                header_crc32c: header_crc,
+                footer_crc32c: 0,
+                reserved: [0; 24],
+            };
+            footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..36]);
+            writer.write_all(bytemuck::bytes_of(&footer))?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+        }
+
+        let pack_path = p3d_pack_companion_path(target_path);
+        cold_pack.finalize_to_path(
+            &pack_path,
+            header.num_chains,
+            header.num_conformations,
+            total_residues,
+            header_crc,
+            prov_block.biological_content_digest,
+        )?;
+
+        fs::rename(&tmp_path, target_path)?;
+        sync_parent_dir(target_path);
+        guard.disarm();
+        Ok(())
+    }
+
+    fn build_provenance_block(&self) -> anyhow::Result<RawProvenanceBlock> {
+        let Some(mut prov) = self.provenance.clone() else {
+            return Ok(RawProvenanceBlock::default());
+        };
+        if prov.biological_content_digest.is_none() {
+            prov.biological_content_digest = self.compute_biological_content_digest();
+        }
+        RawProvenanceBlock::encode(&prov)
+    }
+
+    fn build_p3d_header(
+        num_chains: u64,
+        num_conformations: u64,
+        pinned_sections: &[(P3dSectionKind, SectionPayload<'_>); 4],
+        conf_payload_bytes: u64,
+        conf_payload_crc: u32,
+        tables: &FrozenStaticCdfTables,
+    ) -> RawP3dHeader {
+        let mut descriptors = [RawSectionDescriptor {
+            shard_id: ShardId::MONOLITHIC.get(),
+            pad: 0,
+            crc32c: 0,
+            offset: 0,
+            byte_len: 0,
+        }; P3dSectionKind::COUNT];
+
+        let mut offset_cursor = HEADER_PAGE_BYTES as u64;
+        for (kind, payload) in pinned_sections {
+            let offset = align_up_u64(offset_cursor, PAGE_ALIGN as u64);
+            let len = payload.byte_len() as u64;
+            offset_cursor = offset + len;
+            descriptors[kind.as_usize()] = RawSectionDescriptor {
+                shard_id: ShardId::MONOLITHIC.get(),
+                pad: 0,
+                crc32c: payload.crc32c(),
+                offset,
+                byte_len: len,
+            };
+        }
+
+        descriptors[P3dSectionKind::ConformationArena.as_usize()] = RawSectionDescriptor {
+            shard_id: ShardId::MONOLITHIC.get(),
+            pad: 0,
+            crc32c: conf_payload_crc,
+            offset: 64,
+            byte_len: conf_payload_bytes,
+        };
+
+        let header_size = core::mem::size_of::<RawP3dHeader>();
+        let mut header = RawP3dHeader {
+            magic: P3D_MAGIC,
+            version: 1,
+            pad: [0; 7],
+            flags: P3D_FLAG_HAS_PACKED_RESIDUES,
+            num_chains,
+            num_conformations,
+            section_descriptors: descriptors,
+            global_rans_cdfs: *tables,
+        };
+        *header.descriptor_mut(P3dSectionKind::Header) = RawSectionDescriptor {
+            shard_id: ShardId::MONOLITHIC.get(),
+            pad: 0,
+            crc32c: 0,
+            offset: 0,
+            byte_len: header_size as u64,
+        };
+        let header_crc = compute_p3d_header_crc32c(&header);
+        header.descriptor_mut(P3dSectionKind::Header).crc32c = header_crc;
+        header
+    }
+
+    /// Calibrates torsion rANS CDF tables, sorts chains deterministically by `(seq_hash64, span_start, span_len)`
+    /// for $O(\log N)$ binary search, and writes the `.p3d` + `.p3d.pack` containers atomically.
+    pub fn finish(&mut self, target_path: &Path) -> anyhow::Result<()> {
+        if self.spool_dir.is_none()
+            && let Some(parent) = target_path.parent()
+        {
+            self.spool_dir = Some(parent.to_path_buf());
+        }
+        self.chains.par_sort_by_cached_key(|c| {
+            (
+                c.seq_hash.get(),
+                c.span.start.0,
+                c.span.len.get(),
+                c.accession.clone(),
+            )
+        });
+
+        let tables = Self::calibrate_torsion_tables(&self.chains);
+        let assembled = self.assemble_p3d_sections(&tables)?;
+
+        let chain_dir_bytes: &[u8] = bytemuck::cast_slice(&assembled.raw_chains);
+        let conf_dir_bytes: &[u8] = bytemuck::cast_slice(&assembled.raw_confs);
+        let metadata_payload = match &assembled.metadata_section {
+            MetadataSectionOutput::Bytes(bytes) => SectionPayload::Slice(bytes),
+            MetadataSectionOutput::Spooled {
+                file,
+                byte_len,
+                crc32c,
+            } => SectionPayload::Spool {
+                file,
+                byte_len: *byte_len,
+                crc32c: *crc32c,
+            },
+        };
+
+        let mut cur_len = HEADER_PAGE_BYTES as u64;
+        for sec_len in [
+            chain_dir_bytes.len() as u64,
+            conf_dir_bytes.len() as u64,
+            assembled.state3di_arena.len() as u64,
+            metadata_payload.byte_len() as u64,
+        ] {
+            cur_len = align_up_u64(cur_len, PAGE_ALIGN as u64) + sec_len;
+        }
+        let index_total_bytes = align_up_u64(cur_len, PAGE_ALIGN as u64);
+
+        let pinned_sections: [(P3dSectionKind, SectionPayload<'_>); 4] = [
+            (
+                P3dSectionKind::ChainJoinDir,
+                SectionPayload::Slice(chain_dir_bytes),
+            ),
+            (
+                P3dSectionKind::ConformationDir,
+                SectionPayload::Slice(conf_dir_bytes),
+            ),
+            (
+                P3dSectionKind::State3DiArena,
+                SectionPayload::Slice(&assembled.state3di_arena),
+            ),
+            (P3dSectionKind::ChainMetadataArena, metadata_payload),
+        ];
+
+        let (conf_payload_bytes, conf_payload_crc) = self.cold_pack.flush_payload_stats()?;
+        let header = Self::build_p3d_header(
+            assembled.raw_chains.len() as u64,
+            assembled.raw_confs.len() as u64,
+            &pinned_sections,
+            conf_payload_bytes,
+            conf_payload_crc,
+            &tables,
+        );
+        let prov_block = self.build_provenance_block()?;
+
+        Self::write_p3d_atomic(
+            target_path,
+            &header,
+            &prov_block,
+            &pinned_sections,
+            index_total_bytes,
+            assembled.total_residues,
+            &mut self.cold_pack,
+        )
+    }
+
+    fn calibrate_torsion_tables(chains: &[StagedP3dChain]) -> FrozenStaticCdfTables {
+        let mut trainer = CorpusTrainer::from_default_biological_priors(1);
+
+        for chain in chains {
+            if let StagedState0Frame::WithVariants {
+                state0_frame,
+                variants,
+            } = &chain.state0
+            {
+                for var in variants {
+                    let mut bb_idx = 0usize;
+                    for r in 0..state0_frame.len() {
+                        let is_active =
+                            (var.delta.active_residue_mask[r >> 3] & (1u8 << (r & 7))) != 0;
+                        if is_active && let Some(bb) = var.delta.folded_backbone_deltas.get(bb_idx)
+                        {
+                            bb_idx += 1;
+                            let ss =
+                                (state0_frame.torsions[r].secondary_structure() as usize).min(3);
+                            for z in *bb {
+                                let sym = usize::from(z.0).min(63);
+                                trainer.torsion_delta[ss][sym] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        trainer.build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p3d::format::CrossTableJoinKey;
+    use crate::p3d::reader::StructureVaultReader;
+    use core::num::NonZeroU16;
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{MemberPos, Residue};
+
+    #[test]
+    fn p3d_multi_batch_header_pages_preserve_all_accessions_in_cold_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let p3d_path = dir.path().join("multi_batch.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+
+        let residues: Vec<Residue> = b"ACDEF"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
+        let span = ResidueSpan {
+            start: MemberPos(0),
+            len: NonZeroU16::new(5).unwrap(),
+        };
+
+        // 8,250 chains > 8,192 (PARALLEL_PAGE_BATCH_LIMIT = 64 pages * 128 chains/page)
+        let total_chains = 8_250usize;
+        for idx in 0..total_chains {
+            let accession = format!("AF-P{idx:05}-F1");
+            let secondary = format!("GENE{idx:05}_HUMAN");
+            let description = format!("Synthetic multi-batch structure {idx}");
+            writer
+                .add_chain(P3dChainInput {
+                    accession,
+                    secondary_accession: Some(secondary),
+                    description,
+                    tax_id: TaxId::new(9606),
+                    span,
+                    resolution: None,
+                    source: StructureSource::Af3OrBoltz2,
+                    mean_plddt: 92,
+                    residues: residues.clone(),
+                    states_3di: states_3di.clone(),
+                    state0_frame: state0_frame.clone(),
+                    variants: Vec::new(),
+                })
+                .unwrap();
+        }
+        writer.finish(&p3d_path).unwrap();
+
+        let reader = StructureVaultReader::open_path(&p3d_path).unwrap();
+        assert_eq!(reader.index_view().header().num_chains, total_chains as u64);
+
+        for probe_idx in [0usize, 127, 128, 4096, 8191, 8192, 8249] {
+            let expected_acc = format!("AF-P{probe_idx:05}-F1");
+            let expected_sec = format!("GENE{probe_idx:05}_HUMAN");
+            let expected_desc = format!("Synthetic multi-batch structure {probe_idx}");
+            let hits = reader.resolve_join(CrossTableJoinKey::ByAccession(&expected_acc));
+            assert_eq!(hits.len(), 1, "Failed to resolve {expected_acc}");
+            let loaded = reader.load_chain(hits[0]).unwrap();
+            assert_eq!(loaded.accession, expected_acc);
+            assert_eq!(
+                loaded.secondary_accession.as_deref(),
+                Some(expected_sec.as_str())
+            );
+            assert_eq!(loaded.description, expected_desc);
+        }
+
+        // Verify HeaderPageSpooler fails closed if >= 8,192 sequences are pushed with
+        // `cold_pack = None` (flushing intermediate batch to internal page_arena) and then finalized
+        // with `Some(&mut cold_pack)`.
+        let mut mixed_builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        let mut mixed_fams = CsrStringSpool::new();
+        for idx in 0..total_chains {
+            let acc = format!("AF-M{idx:05}-F1");
+            let fam_idx = mixed_fams.push("", None).unwrap();
+            mixed_builder
+                .push_sequence(&acc, "Mixed sink test", None, FamilyId::new(fam_idx), 5)
+                .unwrap();
+        }
+        let mut mixed_pack = ColdPackSink::new();
+        let mixed_res = mixed_builder.finish_spooled_with_pack(mixed_fams, Some(&mut mixed_pack));
+        assert!(
+            mixed_res.is_err(),
+            "Expected HeaderPageSpooler to reject mixed non-pack and cold_pack flushes"
+        );
+    }
+}

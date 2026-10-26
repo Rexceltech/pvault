@@ -1,0 +1,703 @@
+//! Streaming Tar/Directory/File 3D Structure Ingestion Pipeline (`pvault_storage::p3d::writer::ingest`).
+
+use super::{StructureVaultWriter, align_up_u64};
+use crate::config::PvaultResourceConfig;
+use crate::format::p3d_pack_companion_path;
+use crate::metadata::HeaderPageCodec;
+use crate::p3d::format::{P3dChainInput, P3dVariantInput};
+use crate::spool::{
+    BufferedFileStream, lookup_or_hash_input_artifact, record_in_memory_input_artifact,
+};
+use core::num::NonZeroU16;
+use flate2::read::MultiGzDecoder;
+use pvault_3d::conf_delta::ConformationDelta;
+use pvault_3d::nerf::{AnchoredTorsionFrame, compute_backbone_rmsd};
+use pvault_3d::pdb_ingest::{CompressionWrapping, ParsedStructureChain, parse_structure_bytes};
+use pvault_3d::state3di::extract_3di_sequence;
+use pvault_core::types::{
+    DatasetProvenance, MemberPos, OwnedInputArtifact, OwnedInputLineageTopology, ProvenancePreset,
+    ResidueSpan, StructureSource,
+};
+use rayon::prelude::*;
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Closed error policy for malformed structure entries during batch/archive ingestion.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum P3dIngestErrorPolicy {
+    /// Skip malformed or non-protein entries and record `skipped_entries` telemetry.
+    #[default]
+    SkipMalformedEntries = 0,
+    /// Abort immediately on the first malformed structure entry.
+    FailFastStrict = 1,
+}
+
+/// Configuration options for [`ingest_3d_path`].
+#[derive(Clone, Debug)]
+pub struct P3dIngestOptions {
+    pub preset: Option<ProvenancePreset>,
+    pub release_version: Option<String>,
+    pub provenance_override: Option<DatasetProvenance>,
+    pub source_override: Option<StructureSource>,
+    pub chain_filter: Option<char>,
+    pub header_codec: HeaderPageCodec,
+    pub error_policy: P3dIngestErrorPolicy,
+}
+
+impl Default for P3dIngestOptions {
+    fn default() -> Self {
+        Self {
+            preset: None,
+            release_version: None,
+            provenance_override: None,
+            source_override: None,
+            chain_filter: None,
+            header_codec: HeaderPageCodec::Lz4,
+            error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
+        }
+    }
+}
+
+/// Telemetry and verification receipt returned by [`ingest_3d_path`].
+#[derive(Clone, Debug)]
+pub struct P3dIngestReport {
+    pub files_processed: u64,
+    pub num_chains: u64,
+    pub num_conformations: u64,
+    pub total_residues: u64,
+    pub skipped_entries: u64,
+    pub deduplicated_pdb_entries: u64,
+    pub input_bytes: u64,
+    pub output_p3d_bytes: u64,
+    pub elapsed_secs: f64,
+    pub sampled_rmsd_count: u64,
+    pub mean_backbone_rmsd_angstroms: f32,
+    pub max_backbone_rmsd_angstroms: f32,
+    pub provenance: DatasetProvenance,
+}
+
+#[derive(Clone, Debug)]
+struct RawArchiveEntry {
+    name: String,
+    payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct DecodedBatchItem {
+    chains: Vec<P3dChainInput>,
+    sampled_rmsd_sum: f64,
+    sampled_rmsd_max: f32,
+    sampled_rmsd_count: u64,
+}
+
+#[derive(Default)]
+struct BatchMetricsAccumulator {
+    files_processed: u64,
+    total_residues: u64,
+    num_conformations: u64,
+    skipped_entries: u64,
+    deduplicated_pdb_entries: u64,
+    sampled_rmsd_sum: f64,
+    sampled_rmsd_max: f32,
+    sampled_rmsd_count: u64,
+}
+
+#[inline]
+fn strip_structure_extensions(name: &str) -> Option<(&str, bool)> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if base.starts_with('.') || base.starts_with("._") {
+        return None;
+    }
+    let without_gz = base
+        .strip_suffix(".gz")
+        .or_else(|| base.strip_suffix(".GZ"))
+        .unwrap_or(base);
+    if let Some(stem) = without_gz
+        .strip_suffix(".cif")
+        .or_else(|| without_gz.strip_suffix(".CIF"))
+        .or_else(|| without_gz.strip_suffix(".mmcif"))
+        .or_else(|| without_gz.strip_suffix(".MMCIF"))
+    {
+        return Some((stem, true));
+    }
+    if let Some(stem) = without_gz
+        .strip_suffix(".pdb")
+        .or_else(|| without_gz.strip_suffix(".PDB"))
+        .or_else(|| without_gz.strip_suffix(".ent"))
+        .or_else(|| without_gz.strip_suffix(".ENT"))
+    {
+        return Some((stem, false));
+    }
+    if !without_gz.is_empty() && !without_gz.contains('.') {
+        return Some((without_gz, false));
+    }
+    None
+}
+
+fn decode_structure_entry(
+    entry: &RawArchiveEntry,
+    measure_rmsd: bool,
+    source_override: Option<StructureSource>,
+    chain_filter: Option<char>,
+) -> anyhow::Result<DecodedBatchItem> {
+    let mut decompressed_buf = Vec::new();
+    let uncompressed: &[u8] = match CompressionWrapping::detect(Some(&entry.name), &entry.payload) {
+        CompressionWrapping::Gzip => {
+            let mut dec = MultiGzDecoder::new(&entry.payload[..]);
+            decompressed_buf.reserve(entry.payload.len() * 4);
+            dec.read_to_end(&mut decompressed_buf)?;
+            &decompressed_buf
+        }
+        CompressionWrapping::Uncompressed => &entry.payload,
+    };
+
+    let parsed_chains = parse_structure_bytes(uncompressed, Some(&entry.name))?;
+    if parsed_chains.is_empty() {
+        anyhow::bail!("No valid polypeptide backbone chains in '{}'", entry.name);
+    }
+
+    let mut out_chains = Vec::with_capacity(parsed_chains.len());
+    let mut sampled_rmsd_sum = 0.0f64;
+    let mut sampled_rmsd_max = 0.0f32;
+    let mut sampled_rmsd_count = 0u64;
+
+    for mut parsed in parsed_chains {
+        if let Some(ch_filter) = chain_filter
+            && !parsed
+                .chain_label
+                .chars()
+                .next()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&ch_filter))
+        {
+            continue;
+        }
+        if let Some(src) = source_override {
+            parsed.source = src;
+        }
+        if let Some(chain_input) = convert_parsed_chain_to_p3d_input(
+            parsed,
+            measure_rmsd,
+            &mut sampled_rmsd_sum,
+            &mut sampled_rmsd_max,
+            &mut sampled_rmsd_count,
+        )? {
+            out_chains.push(chain_input);
+        }
+    }
+
+    if out_chains.is_empty() {
+        anyhow::bail!(
+            "No chains within valid 16-bit residue span in '{}'",
+            entry.name
+        );
+    }
+
+    Ok(DecodedBatchItem {
+        chains: out_chains,
+        sampled_rmsd_sum,
+        sampled_rmsd_max,
+        sampled_rmsd_count,
+    })
+}
+
+fn convert_parsed_chain_to_p3d_input(
+    parsed: ParsedStructureChain,
+    measure_rmsd: bool,
+    sampled_rmsd_sum: &mut f64,
+    sampled_rmsd_max: &mut f32,
+    sampled_rmsd_count: &mut u64,
+) -> anyhow::Result<Option<P3dChainInput>> {
+    let Some(model0) = parsed.models.first() else {
+        return Ok(None);
+    };
+    let Ok(len_u16) = u16::try_from(model0.residues.len()) else {
+        return Ok(None);
+    };
+    let Some(len_nz) = NonZeroU16::new(len_u16) else {
+        return Ok(None);
+    };
+    let span_start_0based = model0.span_start_1based.saturating_sub(1);
+    let span = ResidueSpan {
+        start: MemberPos(span_start_0based),
+        len: len_nz,
+    };
+
+    let state0_frame = AnchoredTorsionFrame::from_cartesian(&model0.residues, &model0.atoms, None)?;
+    if measure_rmsd {
+        let recon = state0_frame.reconstruct_full(&model0.residues)?;
+        let rmsd = compute_backbone_rmsd(&model0.atoms, &recon);
+        *sampled_rmsd_sum += f64::from(rmsd);
+        if rmsd > *sampled_rmsd_max {
+            *sampled_rmsd_max = rmsd;
+        }
+        *sampled_rmsd_count += 1;
+    }
+
+    let states_3di = extract_3di_sequence(&model0.atoms);
+    let mut variants = Vec::with_capacity(parsed.models.len().saturating_sub(1));
+    for (v_idx, var_model) in parsed.models.iter().skip(1).enumerate() {
+        if var_model.residues.len() != model0.residues.len() {
+            continue;
+        }
+        let var_frame =
+            AnchoredTorsionFrame::from_cartesian(&var_model.residues, &var_model.atoms, None)?;
+        let delta = ConformationDelta::extract(&state0_frame, &var_frame, 0)?;
+        let cond_id = u16::try_from(v_idx + 1).unwrap_or(u16::MAX);
+        variants.push(P3dVariantInput {
+            delta,
+            condition_dict_id: cond_id,
+            source: parsed.source,
+            mean_plddt: var_model.mean_plddt,
+        });
+    }
+
+    Ok(Some(P3dChainInput {
+        accession: parsed.primary_accession,
+        secondary_accession: parsed.secondary_entry_code,
+        description: parsed.description,
+        tax_id: parsed.tax_id,
+        residues: model0.residues.clone(),
+        span,
+        resolution: parsed.resolution,
+        source: parsed.source,
+        mean_plddt: model0.mean_plddt,
+        states_3di,
+        state0_frame,
+        variants,
+    }))
+}
+
+fn process_entry_batch(
+    batch: &[RawArchiveEntry],
+    options: &P3dIngestOptions,
+    writer: &mut StructureVaultWriter,
+    acc: &mut BatchMetricsAccumulator,
+) -> anyhow::Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    acc.files_processed += batch.len() as u64;
+    let sample_stride = if batch.len() <= 512 { 1 } else { 32 };
+    let results: Vec<(usize, anyhow::Result<DecodedBatchItem>)> = batch
+        .par_iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let measure_rmsd = (idx % sample_stride) == 0;
+            (
+                idx,
+                decode_structure_entry(
+                    entry,
+                    measure_rmsd,
+                    options.source_override,
+                    options.chain_filter,
+                ),
+            )
+        })
+        .collect();
+
+    for (_idx, res) in results {
+        match res {
+            Ok(item) => {
+                acc.sampled_rmsd_sum += item.sampled_rmsd_sum;
+                if item.sampled_rmsd_max > acc.sampled_rmsd_max {
+                    acc.sampled_rmsd_max = item.sampled_rmsd_max;
+                }
+                acc.sampled_rmsd_count += item.sampled_rmsd_count;
+                for chain in item.chains {
+                    acc.total_residues += u64::from(chain.span.len.get());
+                    acc.num_conformations += 1 + (chain.variants.len() as u64);
+                    writer.add_chain(chain)?;
+                }
+            }
+            Err(err) => {
+                if options.error_policy == P3dIngestErrorPolicy::FailFastStrict {
+                    return Err(err);
+                }
+                acc.skipped_entries += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_tar_octal_u64(field: &[u8]) -> Option<u64> {
+    if field.first().copied() == Some(0x80) {
+        // GNU base-256 binary length extension
+        let mut val = 0u64;
+        for &b in &field[1..] {
+            val = (val << 8) | u64::from(b);
+        }
+        return Some(val);
+    }
+    let trimmed_end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..trimmed_end]).ok()?.trim();
+    if s.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(s, 8).ok()
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut total = 0usize;
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => {
+                if total == 0 {
+                    return Ok(false);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Truncated tar block",
+                ));
+            }
+            Ok(n) => {
+                total += n;
+                buf = &mut buf[n..];
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn skip_bytes<R: Read>(reader: &mut R, mut to_skip: u64) -> std::io::Result<()> {
+    let mut scratch = [0u8; 8 * 1024];
+    while to_skip > 0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Min with 8 KiB scratch buffer length fits in usize"
+        )]
+        let chunk = (to_skip.min(scratch.len() as u64)) as usize;
+        let n = reader.read(&mut scratch[..chunk])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Unexpected EOF while skipping tar member payload",
+            ));
+        }
+        to_skip -= n as u64;
+    }
+    Ok(())
+}
+
+fn stream_tar_archive<R: Read>(
+    reader: &mut R,
+    options: &P3dIngestOptions,
+    writer: &mut StructureVaultWriter,
+    acc: &mut BatchMetricsAccumulator,
+) -> anyhow::Result<()> {
+    let trigger = PvaultResourceConfig::global()
+        .ingest
+        .writer_encode_trigger();
+    let mut batch: Vec<RawArchiveEntry> = Vec::with_capacity(1024);
+    let mut batch_bytes: u64 = 0;
+    let mut seen_cif_stems: HashSet<String> = HashSet::new();
+    let mut next_long_name: Option<String> = None;
+    let mut header = [0u8; 512];
+
+    while read_exact_or_eof(reader, &mut header)? {
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let Some(entry_size) = parse_tar_octal_u64(&header[124..136]) else {
+            anyhow::bail!("Invalid octal size in tar header");
+        };
+        let aligned_size = align_up_u64(entry_size, 512);
+        let typeflag = header[156];
+
+        if typeflag == b'L' {
+            // GNU LongLink filename block
+            let sz = usize::try_from(entry_size)?;
+            let mut name_buf = vec![0u8; sz];
+            reader.read_exact(&mut name_buf)?;
+            skip_bytes(reader, aligned_size - entry_size)?;
+            let end = name_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_buf.len());
+            next_long_name = Some(String::from_utf8_lossy(&name_buf[..end]).into_owned());
+            continue;
+        }
+
+        let name = if let Some(long_name) = next_long_name.take() {
+            long_name
+        } else {
+            let name_end = header[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let base_name = std::str::from_utf8(&header[0..name_end]).unwrap_or("");
+            let prefix_end = header[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+            let prefix = std::str::from_utf8(&header[345..345 + prefix_end]).unwrap_or("");
+            if prefix.is_empty() {
+                base_name.to_owned()
+            } else {
+                format!("{prefix}/{base_name}")
+            }
+        };
+
+        let is_regular_file = matches!(typeflag, 0 | b'0');
+        if !is_regular_file || entry_size == 0 {
+            skip_bytes(reader, aligned_size)?;
+            continue;
+        }
+
+        let Some((stem, is_cif)) = strip_structure_extensions(&name) else {
+            skip_bytes(reader, aligned_size)?;
+            continue;
+        };
+
+        if is_cif {
+            seen_cif_stems.insert(stem.to_owned());
+        } else if seen_cif_stems.contains(stem) {
+            // Prefer .cif.gz over duplicate .pdb.gz in EBI AlphaFold proteome tarballs
+            acc.deduplicated_pdb_entries += 1;
+            skip_bytes(reader, aligned_size)?;
+            continue;
+        }
+
+        let payload_len = usize::try_from(entry_size)?;
+        let mut payload = vec![0u8; payload_len];
+        reader.read_exact(&mut payload)?;
+        skip_bytes(reader, aligned_size - entry_size)?;
+
+        batch_bytes += payload.len() as u64;
+        batch.push(RawArchiveEntry { name, payload });
+
+        if trigger.should_flush(batch_bytes, batch.len()) {
+            process_entry_batch(&batch, options, writer, acc)?;
+            batch.clear();
+            batch_bytes = 0;
+        }
+    }
+
+    if !batch.is_empty() {
+        process_entry_batch(&batch, options, writer, acc)?;
+    }
+    Ok(())
+}
+
+fn collect_directory_structure_files(dir: &Path) -> anyhow::Result<(Vec<PathBuf>, u64)> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let is_file = match entry.file_type() {
+            Ok(ft) => ft.is_file() || (ft.is_symlink() && path.is_file()),
+            Err(_) => path.is_file(),
+        };
+        if is_file {
+            entries.push(path);
+        }
+    }
+    entries.sort();
+
+    let mut cif_stems: HashSet<String> = HashSet::new();
+    for path in &entries {
+        if let Some(fname) = path.file_name().and_then(|s| s.to_str())
+            && let Some((stem, true)) = strip_structure_extensions(fname)
+        {
+            cif_stems.insert(stem.to_owned());
+        }
+    }
+
+    let mut filtered = Vec::with_capacity(entries.len());
+    let mut deduped = 0u64;
+    for path in entries {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some((stem, is_cif)) = strip_structure_extensions(fname) else {
+            continue;
+        };
+        if !is_cif && cif_stems.contains(stem) {
+            deduped += 1;
+            continue;
+        }
+        filtered.push(path);
+    }
+    Ok((filtered, deduped))
+}
+
+fn ingest_directory_batches(
+    input_path: &Path,
+    options: &P3dIngestOptions,
+    writer: &mut StructureVaultWriter,
+    acc: &mut BatchMetricsAccumulator,
+) -> anyhow::Result<u64> {
+    let (files, deduped) = collect_directory_structure_files(input_path)?;
+    acc.deduplicated_pdb_entries += deduped;
+    let trigger = PvaultResourceConfig::global()
+        .ingest
+        .writer_encode_trigger();
+    let mut batch = Vec::with_capacity(512);
+    let mut batch_bytes = 0u64;
+    let mut input_bytes = 0u64;
+
+    for path_chunk in files.chunks(256) {
+        let loaded: anyhow::Result<Vec<RawArchiveEntry>> = path_chunk
+            .par_iter()
+            .map(|fpath| {
+                let payload = fs::read(fpath)?;
+                let name = fpath
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("structure.cif")
+                    .to_owned();
+                Ok(RawArchiveEntry { name, payload })
+            })
+            .collect();
+        for entry in loaded? {
+            input_bytes += entry.payload.len() as u64;
+            batch_bytes += entry.payload.len() as u64;
+            batch.push(entry);
+            if trigger.should_flush(batch_bytes, batch.len()) {
+                process_entry_batch(&batch, options, writer, acc)?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+        }
+    }
+    if !batch.is_empty() {
+        process_entry_batch(&batch, options, writer, acc)?;
+    }
+    Ok(input_bytes)
+}
+
+fn resolve_ingest_provenance(
+    lower_name: &str,
+    options: &P3dIngestOptions,
+    writer: &StructureVaultWriter,
+    primary_artifact: Option<OwnedInputArtifact>,
+) -> DatasetProvenance {
+    let mut prov = if let Some(ref custom_prov) = options.provenance_override {
+        custom_prov.clone()
+    } else {
+        let inferred_preset = options.preset.unwrap_or_else(|| {
+            if lower_name.contains("up000")
+                || lower_name.contains("afdb")
+                || lower_name.contains("alphafold")
+                || lower_name.starts_with("af-")
+                || writer.first_chain_source() == Some(StructureSource::Af3OrBoltz2)
+            {
+                ProvenancePreset::AlphaFoldDbV4
+            } else {
+                ProvenancePreset::WwPdb
+            }
+        });
+        let release = options
+            .release_version
+            .clone()
+            .unwrap_or_else(|| match inferred_preset {
+                ProvenancePreset::AlphaFoldDbV4 => "v4".to_owned(),
+                ProvenancePreset::WwPdb => "wwpdb".to_owned(),
+                _ => "1.0".to_owned(),
+            });
+        DatasetProvenance::from_preset(inferred_preset, release)
+    };
+    prov.ingested_at_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Some(art) = primary_artifact {
+        let topology = OwnedInputLineageTopology::SingleStream(art);
+        prov.merkle_root_sha256 = topology.compute_merkle_root();
+        prov.topology = Some(topology);
+    }
+    prov.biological_content_digest = writer.compute_biological_content_digest();
+    prov
+}
+
+/// High-throughput parallel 3D structure ingestion from a single `.cif`/`.pdb`/`.gz` file,
+/// directory of structure files, or `.tar`/`.tar.gz` proteome archive (e.g. `UP000000625_83333_ECOLI_v4.tar`)
+/// into an atomic `.p3d` Orthogonal Structural Vault.
+pub fn ingest_3d_path(
+    input_path: &Path,
+    output_path: &Path,
+    options: &P3dIngestOptions,
+) -> anyhow::Result<P3dIngestReport> {
+    let t0 = Instant::now();
+    let spool_dir = output_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut writer = StructureVaultWriter::new()
+        .with_header_codec(options.header_codec)
+        .with_spool_dir(spool_dir);
+    let mut acc = BatchMetricsAccumulator::default();
+
+    let file_name_str = input_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("structures");
+    let lower_name = file_name_str.to_ascii_lowercase();
+    let ext = input_path.extension().and_then(|s| s.to_str());
+    let is_tar = ext
+        .is_some_and(|e| e.eq_ignore_ascii_case("tar") || e.eq_ignore_ascii_case("tgz"))
+        || lower_name.ends_with(".tar.gz");
+
+    let (input_bytes, primary_artifact) = if input_path.is_dir() {
+        let bytes = ingest_directory_batches(input_path, options, &mut writer, &mut acc)?;
+        (bytes, None)
+    } else if is_tar {
+        let bytes = fs::metadata(input_path).map_or(0, |m| m.len());
+        {
+            let mut stream = BufferedFileStream::open(input_path)?;
+            stream_tar_archive(&mut stream, options, &mut writer, &mut acc)?;
+        }
+        (bytes, Some(lookup_or_hash_input_artifact(input_path)))
+    } else {
+        let payload = fs::read(input_path)?;
+        let bytes = payload.len() as u64;
+        let artifact = record_in_memory_input_artifact(input_path, &payload);
+        let batch = vec![RawArchiveEntry {
+            name: file_name_str.to_owned(),
+            payload,
+        }];
+        process_entry_batch(&batch, options, &mut writer, &mut acc)?;
+        (bytes, Some(artifact))
+    };
+
+    if writer.num_chains() == 0 {
+        anyhow::bail!(
+            "No valid 3D polypeptide chains found in '{}'",
+            input_path.display()
+        );
+    }
+
+    let prov = resolve_ingest_provenance(&lower_name, options, &writer, primary_artifact);
+    writer.set_provenance(prov.clone());
+    writer.finish(output_path)?;
+
+    let hot_p3d_bytes = fs::metadata(output_path).map_or(0, |m| m.len());
+    let pack_p3d_bytes = fs::metadata(p3d_pack_companion_path(output_path)).map_or(0, |m| m.len());
+    let output_p3d_bytes = hot_p3d_bytes + pack_p3d_bytes;
+    let num_chains = writer.num_chains() as u64;
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "Mean RMSD in Angstroms fits in f32"
+    )]
+    let mean_rmsd = if acc.sampled_rmsd_count > 0 {
+        (acc.sampled_rmsd_sum / (acc.sampled_rmsd_count as f64)) as f32
+    } else {
+        0.0
+    };
+
+    Ok(P3dIngestReport {
+        files_processed: acc.files_processed,
+        num_chains,
+        num_conformations: acc.num_conformations,
+        total_residues: acc.total_residues,
+        skipped_entries: acc.skipped_entries,
+        deduplicated_pdb_entries: acc.deduplicated_pdb_entries,
+        input_bytes,
+        output_p3d_bytes,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+        sampled_rmsd_count: acc.sampled_rmsd_count,
+        mean_backbone_rmsd_angstroms: mean_rmsd,
+        max_backbone_rmsd_angstroms: acc.sampled_rmsd_max,
+        provenance: prov,
+    })
+}

@@ -3,7 +3,9 @@
 
 pub mod backend;
 pub mod format;
+pub mod geometry;
 pub mod reader;
+pub mod search_3di;
 pub mod train_3di;
 pub mod writer;
 

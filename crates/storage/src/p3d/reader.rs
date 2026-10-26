@@ -1,161 +1,26 @@
 //! Zero-Copy `.p3d` Query & Cross-Table Biological Identity Join Engine (`pvault_storage::p3d::reader`).
 
+pub use super::geometry::evaluate_3d_geometry_report;
+
 use super::backend::LocalP3dMmapStorage;
 use super::format::{
-    AccessionDomainQuery, ChainLookupQuery, ConformationComparisonDto, CrossTableJoinKey,
-    Geometry3dReportDto, P3D_FLAG_HAS_PACKED_RESIDUES, P3dChainSearchHitDto, P3dChainSelector,
-    P3dPinnedIndexView, P3dStructuralQueryInput, P3dStructuralSearchHitDto,
-    ResidueContactMeasurementDto, ResidueContactQuery, ResolvedP3dChain, StoredEnsemble3D,
+    AccessionDomainQuery, ChainLookupQuery, CrossTableJoinKey, P3D_FLAG_HAS_PACKED_RESIDUES,
+    P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
 };
 use crate::backend::VaultStorage;
 use crate::format::IntegrityPolicy;
 use crate::metadata::MetadataIndex;
 use core::num::NonZeroU32;
 use pvault_3d::conf_delta::ConformationDelta;
-use pvault_3d::nerf::{
-    ANCHOR_STRIDE, AnchoredTorsionFrame, BackboneResidueAtoms, FoldSimilarityClass,
-    LddtInclusionRadius, compute_backbone_rmsd, compute_ca_lddt, compute_ca_lddt_normalized,
-    compute_kabsch_tm_score, compute_kabsch_tm_score_normalized, dist_sq,
-};
-use pvault_3d::pdb_ingest::{PdbExportSpec, format_pdb_with_provenance};
-use pvault_3d::state3di::extract_3di_sequence;
+use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_codec::tables::StaticDecodeLutTables;
-use pvault_core::packed::{
-    packed_5bit_byte_len, unpack_3di_5bit, unpack_3di_5bit_into, unpack_residues_5bit,
-    unpack_residues_5bit_into,
-};
-use pvault_core::search::{
-    AlignerScratch, JointDpScore, PrefilterScore, Query3DiScorer, QueryKmerScorer,
-    align_joint_1d_3di_into_scratch, align_joint_1d_3di_scratch_targets,
-    compute_karlin_altschul_stats, homolog_centroid_len_bounds, score_joint_1d_3di_scratch_targets,
-};
+use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_5bit, unpack_residues_5bit};
 use pvault_core::types::{
     ByteExtent, ConformationStateRole, DatasetProvenance, P3dChainId, ProvenanceView, Residue,
-    SeqHash64, SeqId, State3Di, StructureSource, TaxId,
+    SeqId, State3Di, StructureSource, TaxId,
 };
-use rayon::prelude::*;
-use std::borrow::Cow;
 use std::num::NonZeroU16;
 use std::path::Path;
-
-enum FullChainAtomsState {
-    NotMaterialized,
-    Materialized(Vec<BackboneResidueAtoms>),
-}
-
-impl FullChainAtomsState {
-    #[inline]
-    fn get_or_reconstruct(
-        &mut self,
-        state0: &AnchoredTorsionFrame,
-        seq_residues: &[Residue],
-    ) -> anyhow::Result<&[BackboneResidueAtoms]> {
-        if let Self::NotMaterialized = self {
-            *self = Self::Materialized(state0.reconstruct_full(seq_residues)?);
-        }
-        match self {
-            Self::Materialized(atoms) => Ok(atoms),
-            Self::NotMaterialized => unreachable!(),
-        }
-    }
-}
-
-/// Canonical helper evaluating local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$),
-/// structural `3Di` state prefixes, and conformational hinge RMSD/TM-score/lDDT.
-pub fn evaluate_3d_geometry_report(
-    seq_id: u32,
-    accession: String,
-    seq_residues: &[Residue],
-    ensemble: &StoredEnsemble3D,
-    precomputed_3di: Option<&[State3Di]>,
-    contact_pairs: &[ResidueContactQuery],
-) -> anyhow::Result<Geometry3dReportDto> {
-    let seq_len = seq_residues.len();
-    for pair in contact_pairs {
-        let r1 = pair.r1.0 as usize;
-        let r2 = pair.r2.0 as usize;
-        if r1 >= seq_len || r2 >= seq_len {
-            anyhow::bail!("Residue pair ({r1}, {r2}) out of bounds for sequence len {seq_len}");
-        }
-    }
-
-    let mut pair_distances = Vec::with_capacity(contact_pairs.len());
-    for pair in contact_pairs {
-        let r1 = pair.r1.0 as usize;
-        let r2 = pair.r2.0 as usize;
-        let seg1 = ensemble
-            .state0
-            .reconstruct_segment(seq_residues, r1..r1 + 1)?;
-        let seg2 = ensemble
-            .state0
-            .reconstruct_segment(seq_residues, r2..r2 + 1)?;
-        let a1 = &seg1[0];
-        let a2 = &seg2[0];
-
-        let ca_dist = dist_sq(a1.ca, a2.ca).sqrt();
-        let cb_dist = dist_sq(a1.cb, a2.cb).sqrt();
-        let ca_rounded = (ca_dist * 1000.0).round() / 1000.0;
-        let cb_rounded = (cb_dist * 1000.0).round() / 1000.0;
-
-        pair_distances.push(ResidueContactMeasurementDto {
-            r1: pair.r1.0,
-            r2: pair.r2.0,
-            anchor_blocks_decoded: [r1 / ANCHOR_STRIDE, r2 / ANCHOR_STRIDE],
-            ca_ca_angstroms: ca_rounded,
-            cb_cb_angstroms: cb_rounded,
-            contact_8a: cb_dist <= 8.0,
-        });
-    }
-
-    let mut full_atoms0_state = FullChainAtomsState::NotMaterialized;
-    let computed_3di;
-    let states_3di: &[State3Di] = match precomputed_3di {
-        Some(s) if s.len() == seq_len => s,
-        _ => {
-            let full_atoms0 =
-                full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
-            computed_3di = extract_3di_sequence(full_atoms0);
-            &computed_3di
-        }
-    };
-    let state3di_prefix_32: String = states_3di
-        .iter()
-        .take(32)
-        .map(|s| char::from(b'A' + (*s as u8).min(20)))
-        .collect();
-
-    let conformation_comparison = if ensemble.variant_deltas.is_empty() {
-        None
-    } else {
-        let full_atoms0 = full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
-        let frame1 = ensemble.variant_deltas[0].apply(&ensemble.state0)?;
-        let full_atoms1 = frame1.reconstruct_full(seq_residues)?;
-        let rmsd = compute_backbone_rmsd(full_atoms0, &full_atoms1);
-        let lddt = compute_ca_lddt(full_atoms0, &full_atoms1, LddtInclusionRadius::default());
-        let kabsch = compute_kabsch_tm_score(full_atoms0, &full_atoms1);
-        let active_hinge_residues = ensemble.variant_deltas[0].folded_backbone_deltas.len();
-        Some(ConformationComparisonDto {
-            compared_states: [0, 1],
-            active_hinge_residues,
-            backbone_rmsd_angstroms: (rmsd * 1000.0).round() / 1000.0,
-            superposed_rmsd_angstroms: (kabsch.superposed_rmsd * 1000.0).round() / 1000.0,
-            tm_score: (kabsch.tm_score * 1000.0).round() / 1000.0,
-            fold_similarity_class: kabsch.fold_class,
-            global_lddt: (lddt.global_lddt * 1000.0).round() / 1000.0,
-            min_residue_lddt: (lddt.min_residue_lddt * 1000.0).round() / 1000.0,
-        })
-    };
-
-    Ok(Geometry3dReportDto {
-        seq_id,
-        accession,
-        seq_len,
-        anchor_stride: ANCHOR_STRIDE,
-        pair_distances,
-        state3di_prefix_32,
-        conformation_comparison,
-    })
-}
 
 /// Maximum `.p3d` chain entries scanned linearly during substring search (`16,384`).
 pub const MAX_P3D_SEARCH_SCAN: usize = 16_384;
@@ -243,6 +108,11 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     #[inline]
     pub const fn metadata(&self) -> &MetadataIndex {
         &self.metadata
+    }
+
+    #[inline]
+    pub(super) fn decode_luts(&self) -> &StaticDecodeLutTables {
+        &self.decode_luts
     }
 
     /// Returns the zero-copy [`ProvenanceView`] decoded from Section 0 (`31,744..32,768`),
@@ -561,57 +431,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         out
     }
 
-    /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
-    /// state prefixes, and conformational hinge RMSD directly on a `.p3d` chain or domain slice.
-    pub fn measure_chain_geometry(
-        &self,
-        selector: &str,
-        contact_pairs: &[ResidueContactQuery],
-        hinge_amplitude_rad: f32,
-    ) -> anyhow::Result<Geometry3dReportDto> {
-        let parsed = P3dChainSelector::parse(selector)
-            .ok_or_else(|| anyhow::anyhow!("Invalid or empty .p3d chain selector '{selector}'"))?;
-        self.measure_chain_geometry_by_selector(parsed, contact_pairs, hinge_amplitude_rad)
-    }
-
-    /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
-    /// state prefixes, and conformational hinge RMSD from a strongly-typed [`P3dChainSelector`].
-    pub fn measure_chain_geometry_by_selector(
-        &self,
-        selector: P3dChainSelector<'_>,
-        contact_pairs: &[ResidueContactQuery],
-        _hinge_amplitude_rad: f32,
-    ) -> anyhow::Result<Geometry3dReportDto> {
-        let resolved = self.resolve_and_load_chain_by_p3d_selector(selector)?;
-        evaluate_3d_geometry_report(
-            resolved.chain_id.get(),
-            resolved.accession,
-            &resolved.residues,
-            &resolved.ensemble,
-            Some(&resolved.states_3di),
-            contact_pairs,
-        )
-    }
-
-    /// Exports an explicit atomistic `PDB` string (`N, CA, C, O, CB` + `REMARK 800` provenance)
-    /// directly for a `.p3d` chain or domain slice.
-    pub fn export_chain_pdb(&self, selector: &str, state_idx: u16) -> anyhow::Result<String> {
-        let resolved = self.resolve_and_load_chain_by_selector(selector)?;
-        let frame = resolved.ensemble.materialize_frame(state_idx)?;
-        let prov = self.provenance();
-        format_pdb_with_provenance(&PdbExportSpec {
-            accession: &resolved.accession,
-            description: &resolved.description,
-            residues: &resolved.residues,
-            frame: &frame,
-            span_start_1based: resolved.span.start.0.saturating_add(1),
-            mean_plddt: resolved.mean_plddt,
-            provenance: Some(&prov),
-        })
-    }
-
     /// Resolves a [`CrossTableJoinKey`] to all matching `P3dChainId` ordinals in $O(\log N_{\text{chains}})$ time
     /// with zero heap allocation on the binary search path.
+    #[inline]
     #[must_use]
     pub fn resolve_join(&self, key: CrossTableJoinKey<'_>) -> Vec<P3dChainId> {
         let view = self.index_view();
@@ -671,6 +493,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 
     /// Fast boolean check (`O(log N)`) testing whether `seq_hash` or `accession` has a linked 3D chain in `.p3d`.
+    #[inline]
     #[must_use]
     pub fn contains_join(&self, key: CrossTableJoinKey<'_>) -> bool {
         let view = self.index_view();
@@ -704,6 +527,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     /// Resolves all `.p3d` `P3dChainId`s matching a `.pvault` accession (exact accession,
     /// `UniProt` entry code `CH60_ECOLI`, bare accession `P0A6F5`, or Pfam domain slice `CH60_ECOLI/19-524`)
     /// verified against `seq_len` in $O(\log N)$ time without decoding the 1D sequence.
+    #[inline]
     #[must_use]
     pub fn resolve_matching_chain_ids_for_accession(
         &self,
@@ -741,6 +565,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
     /// Returns the zero-copy 5-bit packed `State3Di` byte slice and residue length for `chain_id`
     /// directly from Section 3 (`State3DiArena`, zero I/O, zero heap allocation).
+    #[inline]
     pub fn chain_3di_packed(&self, chain_id: P3dChainId) -> anyhow::Result<(&[u8], usize)> {
         let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
         let entry = view
@@ -764,6 +589,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 
     /// Unpacks the 5-bit `State3Di` structural alphabet profile for `chain_id` from Section 3 (`State3DiArena`, zero I/O).
+    #[inline]
     pub fn unpack_chain_3di(&self, chain_id: P3dChainId) -> anyhow::Result<Vec<State3Di>> {
         let (slice, len) = self.chain_3di_packed(chain_id)?;
         if len == 0 {
@@ -775,6 +601,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
     /// Unpacks the mandatory 5-bit `Residue` sequence for `chain_id` from Section 3 (`State3DiArena`, zero I/O,
     /// mandatory packed residue validation).
+    #[inline]
     pub fn unpack_chain_residues(&self, chain_id: P3dChainId) -> anyhow::Result<Vec<Residue>> {
         let view = self.index_view();
         if (view.header().flags & P3D_FLAG_HAS_PACKED_RESIDUES) == 0 {
@@ -936,619 +763,5 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let frame = AnchoredTorsionFrame::from_bytes(&bytes)?;
         let src = state0_conf.source().unwrap_or(StructureSource::Af3OrBoltz2);
         Ok((frame, state0_conf.mean_plddt, src))
-    }
-
-    /// Computes `(helix_pct, sheet_pct, coil_pct)` in `[0.0, 100.0]` for `chain_id`'s State 0
-    /// reference torsion frame with zero heap allocation.
-    #[must_use]
-    pub fn chain_secondary_structure_pcts(&self, chain_id: P3dChainId) -> Option<(f32, f32, f32)> {
-        let view = self.index_view();
-        let entry = view.chain_entry(chain_id)?;
-        let state0_conf = view.confs().get(entry.first_conf_id as usize)?;
-        let extent = state0_conf.frame_extent()?;
-        let bytes = self.storage.fetch_extent(extent).ok()?;
-        AnchoredTorsionFrame::secondary_structure_pcts_from_bytes(&bytes)
-    }
-
-    /// Returns the number of active hinge residues between `State 0` and `State 1` for `chain_id`
-    /// by reading only the unencoded `active_residue_mask` prefix of `State 1`'s conformation record
-    /// (`POPCNT`, zero rANS decoding, zero State 0 frame read, zero `NeRF` coordinate reconstruction).
-    /// Returns `Ok(0)` immediately if `conf_count < 2`.
-    pub fn chain_active_hinge_residues(&self, chain_id: P3dChainId) -> anyhow::Result<u32> {
-        let view = self.index_view();
-        let entry = view
-            .chain_entry(chain_id)
-            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        if entry.conf_count < 2 {
-            return Ok(0);
-        }
-        let state1_idx = (entry.first_conf_id as usize).saturating_add(1);
-        let state1_conf = view
-            .confs()
-            .get(state1_idx)
-            .ok_or_else(|| anyhow::anyhow!("P3D State 1 conformation out of bounds"))?;
-        let extent = state1_conf
-            .frame_extent()
-            .ok_or_else(|| anyhow::anyhow!("Invalid ShardId on State 1 RawConformationEntry"))?;
-        let bytes = self.storage.fetch_extent(extent)?;
-        ConformationDelta::active_residue_count_from_bytes(&bytes)
-    }
-
-    /// Computes the direct anchored 3D backbone RMSD in Ångströms (`compute_backbone_rmsd`) between
-    /// reconstructed `State 0` and `State 1` coordinates for `chain_id`.
-    /// Returns `Ok(0.0)` immediately if `conf_count < 2`.
-    pub fn chain_hinge_backbone_rmsd(&self, chain_id: P3dChainId) -> anyhow::Result<f32> {
-        let view = self.index_view();
-        let entry = view
-            .chain_entry(chain_id)
-            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        if entry.conf_count < 2 {
-            return Ok(0.0);
-        }
-        let conf_start = entry.first_conf_id as usize;
-        let conf_pair = view
-            .confs()
-            .get(conf_start..conf_start + 2)
-            .ok_or_else(|| anyhow::anyhow!("P3D ConformationDir State 0..2 range out of bounds"))?;
-        let state0_conf = &conf_pair[0];
-        let state1_conf = &conf_pair[1];
-        if !state0_conf.is_reference_state() {
-            anyhow::bail!(
-                "First conformation of P3dChainId {} is not ReferenceState0",
-                chain_id.get()
-            );
-        }
-
-        let first_extent = state0_conf
-            .frame_extent()
-            .ok_or_else(|| anyhow::anyhow!("Invalid ShardId on State 0 RawConformationEntry"))?;
-        let second_extent = state1_conf
-            .frame_extent()
-            .ok_or_else(|| anyhow::anyhow!("Invalid ShardId on State 1 RawConformationEntry"))?;
-        let total_span_bytes = u32::try_from(
-            (second_extent.offset + u64::from(second_extent.len))
-                .saturating_sub(first_extent.offset),
-        )?;
-        let coalesced_extent =
-            ByteExtent::new(first_extent.shard, first_extent.offset, total_span_bytes);
-        let arena_bytes = self.storage.fetch_extent(coalesced_extent)?;
-
-        let rel0_end = state0_conf.total_frame_byte_len() as usize;
-        let state0_slice = arena_bytes
-            .get(0..rel0_end)
-            .ok_or_else(|| anyhow::anyhow!("State 0 frame slice out of bounds"))?;
-        let state0 = AnchoredTorsionFrame::from_bytes(state0_slice)?;
-
-        let rel1_start = usize::try_from(state1_conf.frame_offset - first_extent.offset)?;
-        let rel1_end = rel1_start + (state1_conf.total_frame_byte_len() as usize);
-        let state1_slice = arena_bytes
-            .get(rel1_start..rel1_end)
-            .ok_or_else(|| anyhow::anyhow!("State 1 conformation slice out of bounds"))?;
-        let delta1 = ConformationDelta::decode_rans_with_lut(
-            &view.header().global_rans_cdfs,
-            &self.decode_luts,
-            &state0,
-            state1_slice,
-        )?;
-        let frame1 = delta1.apply(&state0)?;
-
-        let residues = self.unpack_chain_residues(chain_id)?;
-        let coords0 = state0.reconstruct_full(&residues)?;
-        let coords1 = frame1.reconstruct_full(&residues)?;
-        Ok(compute_backbone_rmsd(&coords0, &coords1))
-    }
-
-    /// Three-stage structural homology search over `.p3d` Section 3 (`State3DiArena`) and Section 5 (`ConformationArena`)
-    ///:
-    /// - **Stage 1:** Parallel zero-I/O `Query3DiScorer` (+ `QueryKmerScorer`) scan across all chains in `State3DiArena`.
-    /// - **Stage 2:** Parallel joint $1\text{D}\ (\text{BLOSUM62}) + 3\text{Di}\ (\text{Foldseek } 21\times 21)$ affine-gap DP on top 256 candidates.
-    /// - **Stage 3:** Analytical Kabsch `TM-score` and superposition-free $C_\alpha$ `lDDT` ranking on the top `limit` hits.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::too_many_lines,
-        reason = "64-bit state3di_offset maps into 64-bit State3DiArena slice and chain ordinal fits in u32"
-    )]
-    pub fn search_3di_homologs(
-        &self,
-        input: P3dStructuralQueryInput<'_>,
-        min_pct_id_3di: u8,
-        limit: NonZeroU32,
-    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        const SHORTLIST_CAP: usize = 256;
-
-        let view = self.index_view();
-        let chains = view.chains();
-        if chains.is_empty() {
-            return Ok(Vec::new());
-        }
-        let confs = view.confs();
-        let arena = view.state3di_arena();
-
-        let resolved_chain_holder: Option<ResolvedP3dChain>;
-        let (query_aa, query_3di, query_frame, has_real_query_3di) = match input {
-            P3dStructuralQueryInput::ByChainSelector(sel) => {
-                let resolved = self.resolve_and_load_chain_by_p3d_selector(sel)?;
-                resolved_chain_holder = Some(resolved);
-                let r = resolved_chain_holder
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Unreachable empty resolved_chain_holder"))?;
-                (
-                    Cow::Borrowed(r.residues.as_slice()),
-                    Cow::Borrowed(r.states_3di.as_slice()),
-                    Some(&r.ensemble.state0),
-                    true,
-                )
-            }
-            P3dStructuralQueryInput::BySequenceAnd3Di {
-                residues,
-                states_3di,
-                query_frame,
-            } => (
-                Cow::Borrowed(residues),
-                Cow::Borrowed(states_3di),
-                query_frame,
-                true,
-            ),
-            P3dStructuralQueryInput::BySequenceOnly { residues } => {
-                if residues.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let seq_hash = SeqHash64::compute(residues);
-                let matched_cids = self.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash));
-                if let Some(&cid) = matched_cids.first()
-                    && let Ok(resolved) = self.load_chain(cid)
-                {
-                    resolved_chain_holder = Some(resolved);
-                    let r = resolved_chain_holder.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!("Unreachable empty resolved_chain_holder")
-                    })?;
-                    let q_aa = if r.residues.len() == r.states_3di.len() {
-                        Cow::Borrowed(r.residues.as_slice())
-                    } else {
-                        Cow::Borrowed(residues)
-                    };
-                    (
-                        q_aa,
-                        Cow::Borrowed(r.states_3di.as_slice()),
-                        Some(&r.ensemble.state0),
-                        true,
-                    )
-                } else {
-                    (
-                        Cow::Borrowed(residues),
-                        Cow::Owned(vec![State3Di::Unknown; residues.len()]),
-                        None,
-                        false,
-                    )
-                }
-            }
-        };
-
-        let query_len = query_3di.len();
-        if query_len == 0 {
-            return Ok(Vec::new());
-        }
-
-        let use_1d = !query_aa.is_empty();
-        let (w_1d, w_3di) = match (use_1d, has_real_query_3di) {
-            (true, true) => (1i32, 2i32),
-            (true, false) => (2i32, 0i32),
-            (false, _) => (0i32, 2i32),
-        };
-
-        let scorer_3di = has_real_query_3di.then(|| Query3DiScorer::new(&query_3di));
-        let scorer_1d = use_1d.then(|| QueryKmerScorer::new(&query_aa));
-        let (min_len, max_len) = homolog_centroid_len_bounds(query_len);
-        let query_len_u16 = u16::try_from(query_len).unwrap_or(u16::MAX);
-        let db_total_residues = view.header().num_chains.max(1).saturating_mul(300);
-
-        // Stage 1: Parallel zero-I/O prefiltering over Section 3 (State3DiArena)
-        self.storage.advise_sequential_centroids(true);
-        let scorer_3di_is_short_bypass = scorer_3di
-            .as_ref()
-            .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
-        let mut candidates: Vec<(PrefilterScore, usize)> = if chains.len() <= SHORTLIST_CAP {
-            chains
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.state3di_len > 0)
-                .map(|(idx, _)| (PrefilterScore::default(), idx))
-                .collect()
-        } else {
-            chains
-                .par_iter()
-                .enumerate()
-                .filter_map(|(c_idx, entry)| {
-                    let len = entry.state3di_len;
-                    if len < min_len || len > max_len {
-                        return None;
-                    }
-                    let off = entry.state3di_offset as usize;
-                    let s3di_bytes = packed_5bit_byte_len(len as usize);
-                    let s3di_slice = arena.get(off..off + s3di_bytes)?;
-                    let s3di_score = scorer_3di
-                        .as_ref()
-                        .map_or_else(PrefilterScore::default, |s3| {
-                            s3.score_packed_3di(s3di_slice, len)
-                        });
-                    let s1d_score = if let Some(ref s1d) = scorer_1d {
-                        let aa_bytes = packed_5bit_byte_len(entry.span_len as usize);
-                        arena
-                            .get(off + s3di_bytes..off + s3di_bytes + aa_bytes)
-                            .map_or_else(PrefilterScore::default, |aa_slice| {
-                                s1d.score_packed_centroid(aa_slice, entry.span_len)
-                            })
-                    } else {
-                        PrefilterScore::default()
-                    };
-                    let combined = PrefilterScore {
-                        best_diagonal_hits: s3di_score
-                            .best_diagonal_hits
-                            .saturating_mul(2)
-                            .saturating_add(s1d_score.best_diagonal_hits),
-                        exact_3mer_hits: s3di_score
-                            .exact_3mer_hits
-                            .saturating_mul(2)
-                            .saturating_add(s1d_score.exact_3mer_hits),
-                    };
-                    let bypass_3di = query_len <= 6 || len <= 6 || scorer_3di_is_short_bypass;
-                    if combined.best_diagonal_hits >= 1
-                        || combined.exact_3mer_hits >= 2
-                        || bypass_3di
-                    {
-                        Some((combined, c_idx))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        self.storage.advise_sequential_centroids(false);
-
-        if candidates.len() > SHORTLIST_CAP {
-            candidates.select_nth_unstable_by(SHORTLIST_CAP, |a, b| {
-                b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-            });
-            candidates.truncate(SHORTLIST_CAP);
-        }
-        candidates.sort_unstable_by_key(|&(_, c_idx)| c_idx);
-
-        // Stage 2: Parallel score-only joint 1D + 3Di affine-gap DP over shortlisted candidates
-        // (zero Section 5 I/O, zero `scratch.trace` writes, and zero per-candidate heap allocations)
-        let unpack_candidate_into_scratch =
-            |c_idx: usize, scratch: &mut AlignerScratch| -> Option<()> {
-                let entry = &chains[c_idx];
-                let len = entry.state3di_len as usize;
-                let off = entry.state3di_offset as usize;
-                let s3di_bytes = packed_5bit_byte_len(len);
-                let s3di_slice = arena.get(off..off + s3di_bytes)?;
-                if !unpack_3di_5bit_into(s3di_slice, len, &mut scratch.target_3di) {
-                    return None;
-                }
-                if use_1d {
-                    let aa_len = entry.span_len as usize;
-                    let aa_bytes = packed_5bit_byte_len(aa_len);
-                    let aa_slice = arena.get(off + s3di_bytes..off + s3di_bytes + aa_bytes)?;
-                    if !unpack_residues_5bit_into(aa_slice, aa_len, &mut scratch.target_aa) {
-                        return None;
-                    }
-                } else {
-                    scratch.target_aa.clear();
-                }
-                Some(())
-            };
-
-        let mut scored_candidates: Vec<(usize, JointDpScore)> = candidates
-            .into_par_iter()
-            .map_init(AlignerScratch::new, |scratch, (_score, c_idx)| {
-                unpack_candidate_into_scratch(c_idx, scratch)?;
-                let dp_score = score_joint_1d_3di_scratch_targets(
-                    &query_aa, &query_3di, w_1d, w_3di, scratch,
-                )?;
-                if dp_score.0 <= 0 && min_pct_id_3di > 0 {
-                    return None;
-                }
-                Some((c_idx, dp_score))
-            })
-            .flatten()
-            .collect();
-
-        scored_candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let cap = (limit.get().clamp(1, 64)) as usize;
-        let mut stage2_hits: Vec<(usize, pvault_core::search::Joint3DiAlignment)> =
-            Vec::with_capacity(cap.min(scored_candidates.len()));
-        let mut trace_scratch = AlignerScratch::new();
-        for (c_idx, _dp_score) in scored_candidates {
-            if stage2_hits.len() >= cap {
-                break;
-            }
-            if unpack_candidate_into_scratch(c_idx, &mut trace_scratch).is_none() {
-                continue;
-            }
-            let aln = align_joint_1d_3di_scratch_targets(
-                &query_aa,
-                &query_3di,
-                w_1d,
-                w_3di,
-                &mut trace_scratch,
-            );
-            if min_pct_id_3di > 0
-                && aln.pct_id_3di < min_pct_id_3di
-                && aln.pct_id_1d < min_pct_id_3di
-            {
-                continue;
-            }
-            if aln.score <= 0 && min_pct_id_3di > 0 {
-                continue;
-            }
-            stage2_hits.push((c_idx, aln));
-        }
-
-        // Stage 3: Analytical Kabsch TM-score + superposition-free Ca lDDT on top-M hits
-        let query_atoms: Option<Vec<BackboneResidueAtoms>> = query_frame.and_then(|qf| {
-            (query_aa.len() == qf.len())
-                .then(|| qf.reconstruct_full(&query_aa).ok())
-                .flatten()
-        });
-
-        if query_atoms.is_some() && !stage2_hits.is_empty() {
-            let mut prefetch_extents: Vec<ByteExtent> = stage2_hits
-                .iter()
-                .filter(|(_, aln)| aln.aligned_pairs.len() >= 3)
-                .filter_map(|&(c_idx, _)| {
-                    confs
-                        .get(chains[c_idx].first_conf_id as usize)
-                        .and_then(pvault_core::types::RawConformationEntry::frame_extent)
-                })
-                .collect();
-            prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
-            let _ = self.storage.fetch_extents(&prefetch_extents);
-        }
-
-        let weight_denom = (w_1d + w_3di).max(1);
-        let mut results = Vec::with_capacity(stage2_hits.len());
-        let mut paired_q = Vec::new();
-        let mut paired_t = Vec::new();
-
-        for (c_idx, aln) in stage2_hits {
-            let chain_ord = c_idx as u32;
-            let Some(cid) = P3dChainId::new(chain_ord) else {
-                continue;
-            };
-            let entry = &chains[c_idx];
-            let norm_score = (aln.score / weight_denom).max(1);
-            let ka = compute_karlin_altschul_stats(
-                norm_score,
-                query_len_u16,
-                entry.span_len,
-                db_total_residues,
-            );
-
-            let state0_conf = confs.get(entry.first_conf_id as usize);
-            let mean_plddt = state0_conf.map_or(0, |c| c.mean_plddt);
-            let source_label =
-                match state0_conf.and_then(pvault_core::types::RawConformationEntry::source) {
-                    Some(StructureSource::Experimental) => "pdb",
-                    Some(StructureSource::Af3OrBoltz2) => "af2",
-                    Some(StructureSource::EsmFold) => "esmfold",
-                    None => "unknown",
-                }
-                .to_owned();
-
-            let (tm_score, superposed_rmsd_angstroms, lddt, fold_class) = if let Some(ref q_atoms) =
-                query_atoms
-                && aln.aligned_pairs.len() >= 3
-                && let Ok((t_frame, _, _)) = self.load_state0_frame(cid)
-                && let Ok(t_res) = self.unpack_chain_residues(cid)
-                && t_res.len() == t_frame.len()
-            {
-                let t_atoms = t_frame.reconstruct_full(&t_res)?;
-                paired_q.clear();
-                paired_t.clear();
-                paired_q.reserve(aln.aligned_pairs.len());
-                paired_t.reserve(aln.aligned_pairs.len());
-                for &(qp, tp) in &aln.aligned_pairs {
-                    if let (Some(&qa), Some(&ta)) =
-                        (q_atoms.get(usize::from(qp)), t_atoms.get(usize::from(tp)))
-                    {
-                        paired_q.push(qa);
-                        paired_t.push(ta);
-                    }
-                }
-                if paired_q.len() >= 3 {
-                    let tm_res =
-                        compute_kabsch_tm_score_normalized(&paired_q, &paired_t, t_atoms.len());
-                    let lddt_res = compute_ca_lddt_normalized(
-                        q_atoms,
-                        &t_atoms,
-                        &aln.aligned_pairs,
-                        LddtInclusionRadius::default(),
-                    );
-                    (
-                        tm_res.tm_score,
-                        Some(tm_res.superposed_rmsd),
-                        Some(lddt_res.global_lddt),
-                        tm_res.fold_class,
-                    )
-                } else {
-                    let est_tm = (f32::from(aln.pct_id_3di) * 0.007
-                        + f32::from(aln.cov_query.min(aln.cov_target)) * 0.003)
-                        .clamp(0.05, 1.0);
-                    (
-                        est_tm,
-                        None,
-                        None,
-                        FoldSimilarityClass::from_tm_score(est_tm),
-                    )
-                }
-            } else {
-                let est_tm = (f32::from(aln.pct_id_3di) * 0.007
-                    + f32::from(aln.cov_query.min(aln.cov_target)) * 0.003)
-                    .clamp(0.05, 1.0);
-                (
-                    est_tm,
-                    None,
-                    None,
-                    FoldSimilarityClass::from_tm_score(est_tm),
-                )
-            };
-
-            let (accession, description, tax_id) = if let Some(seq_id) = SeqId::new(chain_ord) {
-                let (acc, desc) = self
-                    .metadata()
-                    .get_header(seq_id)
-                    .unwrap_or_else(|_| (format!("chain_{chain_ord}"), String::new()));
-                let tid = self.metadata().seq_tax_id(seq_id).map(TaxId::get);
-                (acc, desc, tid)
-            } else {
-                (format!("chain_{chain_ord}"), String::new(), None)
-            };
-            let secondary_accession = self.secondary_accession(cid).map(str::to_owned);
-
-            results.push(P3dStructuralSearchHitDto {
-                chain_id: chain_ord,
-                accession,
-                secondary_accession,
-                description,
-                tax_id,
-                span_len: entry.span_len,
-                mean_plddt,
-                source: source_label,
-                alignment_score: aln.score,
-                bit_score: ka.bit_score,
-                e_value: ka.e_value,
-                pct_id_1d: aln.pct_id_1d,
-                pct_id_3di: aln.pct_id_3di,
-                cov_query: aln.cov_query,
-                cov_target: aln.cov_target,
-                query_start: aln.query_start,
-                query_end: aln.query_end,
-                target_start: aln.target_start,
-                target_end: aln.target_end,
-                cigar: aln.cigar,
-                tm_score,
-                superposed_rmsd_angstroms,
-                lddt,
-                fold_similarity_class: fold_class.as_str().to_owned(),
-            });
-        }
-
-        results.sort_unstable_by(|a, b| {
-            b.tm_score
-                .total_cmp(&a.tm_score)
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score))
-                .then_with(|| a.chain_id.cmp(&b.chain_id))
-        });
-
-        Ok(results)
-    }
-
-    /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
-    /// without scanning the full `State3DiArena`.
-    #[must_use]
-    pub fn evaluate_direct_template_candidates(
-        &self,
-        query_residues: &[Residue],
-        candidate_cids: &[P3dChainId],
-    ) -> Vec<P3dStructuralSearchHitDto> {
-        if query_residues.is_empty() || candidate_cids.is_empty() {
-            return Vec::new();
-        }
-        let view = self.index_view();
-        let chains = view.chains();
-        let confs = view.confs();
-        let db_total_residues = view.header().num_chains.max(1).saturating_mul(300);
-        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
-        let dummy_query_3di = vec![State3Di::Unknown; query_residues.len()];
-        let mut scratch = AlignerScratch::new();
-        let mut out = Vec::with_capacity(candidate_cids.len());
-
-        for &cid in candidate_cids {
-            let chain_ord = cid.get();
-            let Some(entry) = chains.get(chain_ord as usize) else {
-                continue;
-            };
-            let Ok(target_3di) = self.unpack_chain_3di(cid) else {
-                continue;
-            };
-            if target_3di.is_empty() {
-                continue;
-            }
-            let target_aa = self.unpack_chain_residues(cid).unwrap_or_default();
-            let (w_1d, w_3di) = if target_aa.is_empty() {
-                (0i32, 2i32)
-            } else {
-                (2i32, 0i32)
-            };
-            let aln = align_joint_1d_3di_into_scratch(
-                query_residues,
-                &dummy_query_3di,
-                &target_aa,
-                &target_3di,
-                w_1d,
-                w_3di,
-                &mut scratch,
-            );
-            let norm_score = (aln.score / 2).max(1);
-            let ka = compute_karlin_altschul_stats(
-                norm_score,
-                query_len_u16,
-                entry.span_len,
-                db_total_residues,
-            );
-            let state0_conf = confs.get(entry.first_conf_id as usize);
-            let mean_plddt = state0_conf.map_or(0, |c| c.mean_plddt);
-            let source_label =
-                match state0_conf.and_then(pvault_core::types::RawConformationEntry::source) {
-                    Some(StructureSource::Experimental) => "pdb",
-                    Some(StructureSource::Af3OrBoltz2) => "af2",
-                    Some(StructureSource::EsmFold) => "esmfold",
-                    None => "unknown",
-                }
-                .to_owned();
-            let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
-            let est_tm = (f32::from(eff_pct) * 0.007
-                + f32::from(aln.cov_query.min(aln.cov_target)) * 0.003)
-                .clamp(0.05, 1.0);
-            let fold_class = FoldSimilarityClass::from_tm_score(est_tm);
-            let (accession, description, tax_id) = if let Some(seq_id) = SeqId::new(chain_ord) {
-                let (acc, desc) = self
-                    .metadata()
-                    .get_header(seq_id)
-                    .unwrap_or_else(|_| (format!("chain_{chain_ord}"), String::new()));
-                let tid = self.metadata().seq_tax_id(seq_id).map(TaxId::get);
-                (acc, desc, tid)
-            } else {
-                (format!("chain_{chain_ord}"), String::new(), None)
-            };
-            out.push(P3dStructuralSearchHitDto {
-                chain_id: chain_ord,
-                accession,
-                secondary_accession: self.secondary_accession(cid).map(str::to_owned),
-                description,
-                tax_id,
-                span_len: entry.span_len,
-                mean_plddt,
-                source: source_label,
-                alignment_score: aln.score,
-                bit_score: ka.bit_score,
-                e_value: ka.e_value,
-                pct_id_1d: aln.pct_id_1d,
-                pct_id_3di: aln.pct_id_3di,
-                cov_query: aln.cov_query,
-                cov_target: aln.cov_target,
-                query_start: aln.query_start,
-                query_end: aln.query_end,
-                target_start: aln.target_start,
-                target_end: aln.target_end,
-                cigar: aln.cigar,
-                tm_score: est_tm,
-                superposed_rmsd_angstroms: None,
-                lddt: None,
-                fold_similarity_class: fold_class.as_str().to_owned(),
-            });
-        }
-        out
     }
 }
