@@ -14,9 +14,21 @@ const PAR_MULTIKEY_THRESHOLD: usize = 4_096;
 /// Trait implemented by external sort run items (`AccRunRecord`, `TaxSeqPair`, `FamilySeqInterval`)
 /// so a single generic `ExternalKWayMerger<T>` consolidates all min-heap streaming merge and
 /// intermediate compaction loops.
-pub trait ExternalRunItem: Sized {
+pub trait ExternalRunItem: Sized + Clone {
     /// Reads the next item from `reader`, returning `Ok(None)` on `UnexpectedEof`.
     fn read_from<R: Read>(reader: &mut R) -> std::io::Result<Option<Self>>;
+    /// Reads the next item from `reader` in-place into `self` (reusing any heap allocations),
+    /// returning `Ok(false)` on `UnexpectedEof`.
+    #[inline]
+    fn read_into<R: Read>(&mut self, reader: &mut R) -> std::io::Result<bool> {
+        match Self::read_from(reader)? {
+            Some(next) => {
+                *self = next;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
     /// Writes `self` into `writer`.
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()>;
     /// Total ordering key used for ascending min-heap merge.
@@ -58,10 +70,11 @@ impl<T: ExternalRunItem> PartialOrd for HeapNode<T> {
 pub struct ExternalKWayMerger<T>(PhantomData<T>);
 
 impl<T: ExternalRunItem> ExternalKWayMerger<T> {
-    /// Streams all sorted `run_files` in ascending `cmp_key` order, invoking `visit(item)` for each record.
+    /// Streams all sorted `run_files` in ascending `cmp_key` order, invoking `visit(&item)` for each record
+    /// while reusing heap node buffers in-place via `BinaryHeap::peek_mut()`.
     pub fn merge_runs<F>(run_files: Vec<File>, buf_cap: usize, mut visit: F) -> anyhow::Result<()>
     where
-        F: FnMut(T) -> anyhow::Result<()>,
+        F: FnMut(&T) -> anyhow::Result<()>,
     {
         let mut readers: Vec<BufReader<File>> = Vec::with_capacity(run_files.len());
         let mut heap: BinaryHeap<HeapNode<T>> = BinaryHeap::with_capacity(run_files.len());
@@ -74,14 +87,11 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
             readers.push(reader);
         }
 
-        while let Some(node) = heap.pop() {
-            let r_idx = node.run_idx;
-            visit(node.item)?;
-            if let Some(next_item) = T::read_from(&mut readers[r_idx])? {
-                heap.push(HeapNode {
-                    item: next_item,
-                    run_idx: r_idx,
-                });
+        while let Some(mut top) = heap.peek_mut() {
+            visit(&top.item)?;
+            let r_idx = top.run_idx;
+            if !top.item.read_into(&mut readers[r_idx])? {
+                std::collections::binary_heap::PeekMut::pop(top);
             }
         }
         Ok(())
@@ -107,12 +117,12 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
 
         Self::merge_runs(run_files, 64 * 1024, |item| {
             if let Some(cur) = &mut pending {
-                if !coalesce(cur, &item) {
+                if !coalesce(cur, item) {
                     cur.write_to(&mut merged_file.writer)?;
-                    *cur = item;
+                    cur.clone_from(item);
                 }
             } else {
-                pending = Some(item);
+                pending = Some(item.clone());
             }
             Ok(())
         })?;
@@ -125,26 +135,69 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
     }
 }
 
-/// External sort run record for `(accession_bytes, seq_id)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[inline]
+fn compute_acc_sort_prefix(acc: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    let n = acc.len().min(8);
+    b[..n].copy_from_slice(&acc[..n]);
+    u64::from_be_bytes(b)
+}
+
+/// External sort run record for `(accession_bytes, seq_id)` with an inline 8-byte big-endian prefix
+/// (`sort_prefix`) for $O(1)$ register comparisons in the min-heap.
+#[derive(Debug, PartialEq, Eq)]
 pub struct AccRunRecord {
+    pub sort_prefix: u64,
     pub acc: Vec<u8>,
     pub seq_id: u32,
 }
 
+impl Clone for AccRunRecord {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            sort_prefix: self.sort_prefix,
+            acc: self.acc.clone(),
+            seq_id: self.seq_id,
+        }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        self.sort_prefix = source.sort_prefix;
+        self.acc.clone_from(&source.acc);
+        self.seq_id = source.seq_id;
+    }
+}
+
 impl ExternalRunItem for AccRunRecord {
     fn read_from<R: Read>(reader: &mut R) -> std::io::Result<Option<Self>> {
+        let mut rec = Self {
+            sort_prefix: 0,
+            acc: Vec::new(),
+            seq_id: 0,
+        };
+        if rec.read_into(reader)? {
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn read_into<R: Read>(&mut self, reader: &mut R) -> std::io::Result<bool> {
         let mut header = [0u8; 6];
         match reader.read_exact(&mut header) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(e) => return Err(e),
         }
         let acc_len = u16::from_le_bytes([header[0], header[1]]) as usize;
-        let seq_id = u32::from_le_bytes([header[2], header[3], header[4], header[5]]);
-        let mut acc = vec![0u8; acc_len];
-        reader.read_exact(&mut acc)?;
-        Ok(Some(Self { acc, seq_id }))
+        self.seq_id = u32::from_le_bytes([header[2], header[3], header[4], header[5]]);
+        self.acc.resize(acc_len, 0);
+        reader.read_exact(&mut self.acc)?;
+        self.sort_prefix = compute_acc_sort_prefix(&self.acc);
+        Ok(true)
     }
 
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
@@ -158,8 +211,9 @@ impl ExternalRunItem for AccRunRecord {
 
     #[inline]
     fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
-        self.acc
-            .cmp(&other.acc)
+        self.sort_prefix
+            .cmp(&other.sort_prefix)
+            .then_with(|| self.acc.cmp(&other.acc))
             .then_with(|| self.seq_id.cmp(&other.seq_id))
     }
 }

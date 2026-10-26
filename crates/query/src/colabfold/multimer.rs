@@ -173,6 +173,8 @@ fn decode_winning_paired_rows<S: VaultStorage>(
         }
     }
 
+    unique_keys.sort_unstable_by_key(|&(chain_idx, cid)| (cid, chain_idx));
+
     let built_cache_entries: Vec<((usize, ClusterId), CachedClusterState)> = unique_keys
         .into_par_iter()
         .map(|(chain_idx, cluster_id)| {
@@ -181,10 +183,14 @@ fn decode_winning_paired_rows<S: VaultStorage>(
                 .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
             let profile = reader.unpack_centroid_profile(cluster_id)?;
             let aln = align_query_to_centroid(chains[chain_idx].residues, &profile.residues);
-            let extent = meta
-                .delta_extent()
-                .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-            let block_bytes = reader.storage().fetch_extent(extent)?;
+            let block_bytes = if meta.member_count <= 1 {
+                Bytes::new()
+            } else {
+                let extent = meta
+                    .delta_extent()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                reader.storage().fetch_extent(extent)?
+            };
             Ok((
                 (chain_idx, cluster_id),
                 (profile, aln.query_to_centroid, block_bytes),

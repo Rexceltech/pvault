@@ -1095,6 +1095,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             });
             candidates.truncate(SHORTLIST_CAP);
         }
+        candidates.sort_unstable_by_key(|&(_, c_idx)| c_idx);
 
         // Stage 2: Parallel score-only joint 1D + 3Di affine-gap DP over shortlisted candidates
         // (zero Section 5 I/O, zero `scratch.trace` writes, and zero per-candidate heap allocations)
@@ -1174,6 +1175,20 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 .then(|| qf.reconstruct_full(&query_aa).ok())
                 .flatten()
         });
+
+        if query_atoms.is_some() && !stage2_hits.is_empty() {
+            let mut prefetch_extents: Vec<ByteExtent> = stage2_hits
+                .iter()
+                .filter(|(_, aln)| aln.aligned_pairs.len() >= 3)
+                .filter_map(|&(c_idx, _)| {
+                    confs
+                        .get(chains[c_idx].first_conf_id as usize)
+                        .and_then(pvault_core::types::RawConformationEntry::frame_extent)
+                })
+                .collect();
+            prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
+            let _ = self.storage.fetch_extents(&prefetch_extents);
+        }
 
         let weight_denom = (w_1d + w_3di).max(1);
         let mut results = Vec::with_capacity(stage2_hits.len());

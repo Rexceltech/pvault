@@ -311,8 +311,6 @@ impl StructureVaultWriter {
             let state3di_offset = state3di_arena.len() as u64;
             state3di_arena.extend_from_slice(&chain.packed_3di);
             state3di_arena.extend_from_slice(&chain.packed_residues);
-            let aligned_3di_len = align_up(state3di_arena.len(), CACHE_LINE_ALIGN);
-            state3di_arena.resize(aligned_3di_len, 0);
 
             let res_hundredths = chain
                 .resolution
@@ -405,6 +403,8 @@ impl StructureVaultWriter {
                 Some(&mut self.cold_pack),
             )?;
         }
+        let aligned_3di_len = align_up(state3di_arena.len(), CACHE_LINE_ALIGN);
+        state3di_arena.resize(aligned_3di_len, 0);
 
         let metadata_section =
             meta_builder.finish_spooled_with_pack(secondary_codes, Some(&mut self.cold_pack))?;

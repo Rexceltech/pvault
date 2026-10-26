@@ -560,8 +560,8 @@ impl CompactIdIndex {
 /// of a self-indexing `UnifiedSpoolRecord`.
 pub(crate) const UNIFIED_SPOOL_RECORD_PREFIX_BYTES: usize = 14;
 
-/// Encodes a single co-located `UnifiedSpoolRecord` (`[14B prefix: mid, tax_id, acc_len, desc_len, seq_len][28B pre_meta (when acc_len > 0)][acc][desc][5-bit packed seq]`)
-/// into `record_scratch`, computing `TaxId` and [`pvault_storage::metadata::PreDecomposedMemberMeta`] in parallel on Rayon worker threads.
+/// Encodes a single co-located `UnifiedSpoolRecord` (`[14B prefix: mid, tax_id, acc_len, desc_len, seq_len][acc][desc][5-bit packed seq]`)
+/// into `record_scratch`, resolving `TaxId` in parallel on Rayon worker threads.
 pub(crate) fn encode_unified_spool_payload(
     record_scratch: &mut Vec<u8>,
     packed_seq_scratch: &mut Vec<u8>,
@@ -579,29 +579,17 @@ pub(crate) fn encode_unified_spool_payload(
     let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
     let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
 
-    let (tax_id, pre_meta_wire) = if acc_len > 0 {
+    let tax_id = if acc_len > 0 {
         let acc_str = std::str::from_utf8(&acc_bytes[..usize::from(acc_len)]).unwrap_or("");
         let desc_str = std::str::from_utf8(&desc_bytes[..usize::from(desc_len)]).unwrap_or("");
-        let resolved_tax = maybe_tax_id.or_else(|| super::resolve_header_tax_id(acc_str, desc_str));
-        let pre = pvault_storage::metadata::PreDecomposedMemberMeta::from_member(
-            acc_str,
-            desc_str,
-            resolved_tax,
-        );
-        (resolved_tax, Some(pre.to_wire_bytes()))
+        maybe_tax_id.or_else(|| super::resolve_header_tax_id(acc_str, desc_str))
     } else {
-        (maybe_tax_id, None)
+        maybe_tax_id
     };
 
     pack_residues_5bit(residues, packed_seq_scratch);
 
-    let meta_wire_len = if pre_meta_wire.is_some() {
-        pvault_storage::metadata::PreDecomposedMemberMeta::WIRE_BYTES
-    } else {
-        0
-    };
     let total_byte_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES
-        + meta_wire_len
         + usize::from(acc_len)
         + usize::from(desc_len)
         + packed_seq_scratch.len();
@@ -612,9 +600,6 @@ pub(crate) fn encode_unified_spool_payload(
     record_scratch.extend_from_slice(&acc_len.to_le_bytes());
     record_scratch.extend_from_slice(&desc_len.to_le_bytes());
     record_scratch.extend_from_slice(&seq_len.to_le_bytes());
-    if let Some(ref wire) = pre_meta_wire {
-        record_scratch.extend_from_slice(wire);
-    }
     record_scratch.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
     record_scratch.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
     record_scratch.extend_from_slice(packed_seq_scratch);
@@ -647,15 +632,9 @@ pub(crate) fn inspect_unified_spool_record_header(
     if seq_residues == 0 {
         anyhow::bail!("Corrupt UnifiedSpoolRecord for mid={mid}: zero seq_len");
     }
-    let meta_wire_len = if acc_len > 0 {
-        pvault_storage::metadata::PreDecomposedMemberMeta::WIRE_BYTES
-    } else {
-        0
-    };
     let seq_len = packed_5bit_byte_len(seq_residues);
     let total_byte_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES
-        .checked_add(meta_wire_len)
-        .and_then(|v| v.checked_add(acc_len))
+        .checked_add(acc_len)
         .and_then(|v| v.checked_add(desc_len))
         .and_then(|v| v.checked_add(seq_len))
         .ok_or_else(|| anyhow::anyhow!("UnifiedSpoolRecord total byte length overflow"))?;
@@ -665,7 +644,7 @@ pub(crate) fn inspect_unified_spool_record_header(
     })
 }
 
-/// Decodes a `UnifiedSpoolRecord` slice into `seq_out` and returns the inline `(acc, desc, tax_id, pre_meta)` if `acc_len > 0`.
+/// Decodes a `UnifiedSpoolRecord` slice into `seq_out` and returns the inline `(acc, desc, tax_id, pre_meta: None)` if `acc_len > 0`.
 #[inline]
 pub(crate) fn decode_unified_spool_record<'a>(
     raw: &'a [u8],
@@ -682,20 +661,14 @@ pub(crate) fn decode_unified_spool_record<'a>(
     let desc_len = usize::from(u16::from_le_bytes([raw[10], raw[11]]));
     let seq_len = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
     let packed_len = packed_5bit_byte_len(seq_len);
-    let meta_wire_len = if acc_len > 0 {
-        pvault_storage::metadata::PreDecomposedMemberMeta::WIRE_BYTES
-    } else {
-        0
-    };
-    let expected_total =
-        UNIFIED_SPOOL_RECORD_PREFIX_BYTES + meta_wire_len + acc_len + desc_len + packed_len;
+    let expected_total = UNIFIED_SPOOL_RECORD_PREFIX_BYTES + acc_len + desc_len + packed_len;
     if raw.len() < expected_total {
         anyhow::bail!(
             "Corrupt UnifiedSpoolRecord length: expected {expected_total}, got {}",
             raw.len()
         );
     }
-    let acc_start = UNIFIED_SPOOL_RECORD_PREFIX_BYTES + meta_wire_len;
+    let acc_start = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
     let desc_start = acc_start + acc_len;
     let seq_start = desc_start + desc_len;
     unpack_residues_5bit(&raw[seq_start..seq_start + packed_len], seq_len, seq_out)?;
@@ -704,13 +677,10 @@ pub(crate) fn decode_unified_spool_record<'a>(
     }
     let acc = std::str::from_utf8(&raw[acc_start..desc_start]).unwrap_or("");
     let desc = std::str::from_utf8(&raw[desc_start..seq_start]).unwrap_or("");
-    let mut wire = [0u8; pvault_storage::metadata::PreDecomposedMemberMeta::WIRE_BYTES];
-    wire.copy_from_slice(&raw[UNIFIED_SPOOL_RECORD_PREFIX_BYTES..acc_start]);
-    let pre_meta = pvault_storage::metadata::PreDecomposedMemberMeta::from_wire_bytes(acc, &wire);
     Ok(Some(BorrowedHeaderView {
         accession: acc,
         description: desc,
         tax_id: TaxId::new(tax_raw),
-        pre_meta: Some(pre_meta),
+        pre_meta: None,
     }))
 }

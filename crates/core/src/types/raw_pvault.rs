@@ -261,22 +261,30 @@ impl ClusterMemberRole {
     }
 }
 
-/// Computes the exact byte length of Section 2 (`[RawSeqEntry; num_seqs]` followed by
+/// Computes the 4-byte aligned byte length of the `[RawSeqEntry; num_seqs]` prefix in Section 2.
+#[inline]
+#[must_use]
+pub const fn aligned_seq_entries_byte_len(num_seqs: usize) -> usize {
+    let entries_bytes = num_seqs * core::mem::size_of::<RawSeqEntry>();
+    (entries_bytes + 3) & !3
+}
+
+/// Computes the exact byte length of Section 2 (`pad4([RawSeqEntry; num_seqs])` followed by
 /// `[ClusterDeltaOffset; num_seqs.div_ceil(16)]`).
 #[inline]
 #[must_use]
 pub const fn expected_seq_dir_byte_len(num_seqs: usize) -> usize {
-    let entries_bytes = num_seqs * core::mem::size_of::<RawSeqEntry>();
+    let entries_bytes = aligned_seq_entries_byte_len(num_seqs);
     let checkpoints_bytes =
         num_seqs.div_ceil(SEQ_CHECKPOINT_STRIDE) * core::mem::size_of::<ClusterDeltaOffset>();
     entries_bytes + checkpoints_bytes
 }
 
-/// Section 2: Compact Sequence Directory Entry (8 bytes, 8 per 64B CPU cache line).
+/// Section 2: Compact Sequence Directory Entry (6 bytes, `#[repr(C)]`, `align(2)`).
 ///
 /// Paired with a 1-per-16-sequence `ClusterDeltaOffset` checkpoint array at the tail of Section 2
 /// so any sequence's intra-cluster byte offset is resolved in at most 15 `u16` additions (`< 4 ns`).
-#[repr(C, align(8))]
+#[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSeqEntry {
     /// Byte length of this member's rANS record (`0` if cluster centroid).
@@ -287,12 +295,10 @@ pub struct RawSeqEntry {
     pub pct_id_to_centroid: u8,
     /// Quantized 0..=100 coverage of centroid.
     pub cov_to_centroid: u8,
-    /// Reserved zero padding for 8-byte alignment.
-    pub reserved: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<RawSeqEntry>() == 8);
-const _: () = assert!(core::mem::align_of::<RawSeqEntry>() == 8);
+const _: () = assert!(core::mem::size_of::<RawSeqEntry>() == 6);
+const _: () = assert!(core::mem::align_of::<RawSeqEntry>() == 2);
 
 impl RawSeqEntry {
     #[inline]

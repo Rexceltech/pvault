@@ -61,8 +61,8 @@ fn test_niche_and_pod_sizes() {
     assert_eq!(core::mem::size_of::<RawSectionDescriptor>(), 24);
     assert_eq!(core::mem::size_of::<RawClusterMeta>(), 32);
     assert_eq!(core::mem::align_of::<RawClusterMeta>(), 32);
-    assert_eq!(core::mem::size_of::<RawSeqEntry>(), 8);
-    assert_eq!(core::mem::align_of::<RawSeqEntry>(), 8);
+    assert_eq!(core::mem::size_of::<RawSeqEntry>(), 6);
+    assert_eq!(core::mem::align_of::<RawSeqEntry>(), 2);
     assert_eq!(core::mem::size_of::<RawConformationEntry>(), 32);
     assert_eq!(core::mem::align_of::<RawConformationEntry>(), 32);
     assert_eq!(core::mem::size_of::<RawP3dChainEntry>(), 32);

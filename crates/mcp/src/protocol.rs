@@ -114,6 +114,12 @@ pub struct FilterMetadataParams {
     pub structure_source: Option<String>,
     pub min_conformations: Option<u16>,
     pub intersect_handle: Option<ResultSetHandleId>,
+    #[serde(default)]
+    pub union_handle: Option<ResultSetHandleId>,
+    #[serde(default)]
+    pub exclude_handle: Option<ResultSetHandleId>,
+    #[serde(default)]
+    pub exclude_clusters_of_handle: Option<ResultSetHandleId>,
 }
 
 /// Lookup mode for `pvault_lookup_accession`.
@@ -176,6 +182,12 @@ pub struct SearchMotifOrHomologsParams {
     #[serde(default)]
     pub mode: SearchMode,
     pub scope_handle: Option<ResultSetHandleId>,
+    #[serde(default)]
+    pub union_handle: Option<ResultSetHandleId>,
+    #[serde(default)]
+    pub exclude_handle: Option<ResultSetHandleId>,
+    #[serde(default)]
+    pub exclude_clusters_of_handle: Option<ResultSetHandleId>,
     #[serde(default = "default_min_pct_id")]
     pub min_pct_id: u8,
     #[serde(default)]
@@ -380,7 +392,7 @@ pub fn list_tools_payload() -> Value {
         "tools": [
             {
                 "name": "pvault_vault_overview",
-                "description": "Vault layout and record counts.",
+                "description": "Vault summary & counts.",
                 "inputSchema": {
                     "type": "object",
                     "properties": { "vault": {} }
@@ -388,7 +400,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_filter_metadata",
-                "description": "Filter by taxonomy, family, length, or 3D quality.",
+                "description": "Filter facets & handle algebra.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -405,13 +417,16 @@ pub fn list_tools_payload() -> Value {
                         "max_resolution": {},
                         "structure_source": { "type": "string", "enum": ["pdb", "afdb", "af3", "boltz2", "esmatlas"] },
                         "min_conformations": {},
-                        "intersect_handle": {}
+                        "intersect_handle": {},
+                        "union_handle": {},
+                        "exclude_handle": {},
+                        "exclude_clusters_of_handle": {}
                     }
                 }
             },
             {
                 "name": "pvault_lookup_accession",
-                "description": "Look up accessions, stems, hashes, or domain architectures.",
+                "description": "Lookup accessions, stems, or domains.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["query"],
@@ -425,7 +440,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_search_motif_or_homologs",
-                "description": "PROSITE motif scan, 1D homolog alignment, or 3Di search.",
+                "description": "Motif, 1D homolog, or 3Di search.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["pattern_or_query_seq"],
@@ -434,6 +449,9 @@ pub fn list_tools_payload() -> Value {
                         "pattern_or_query_seq": { "type": "string" },
                         "mode": { "type": "string", "enum": ["prosite_motif", "homolog_align", "structural_3di"] },
                         "scope_handle": {},
+                        "union_handle": {},
+                        "exclude_handle": {},
+                        "exclude_clusters_of_handle": {},
                         "min_pct_id": {},
                         "min_cov": {},
                         "max_e_value": {},
@@ -446,7 +464,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_inspect_cluster",
-                "description": "Cluster conservation, Neff depth, and consensus preview.",
+                "description": "Cluster profile & Neff summary.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -458,7 +476,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_measure_3d_geometry",
-                "description": "Compute Ca/Cb distances and conformational lDDT/TM-score.",
+                "description": "Ca/Cb distances, lDDT & TM-score.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -473,7 +491,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_materialize_msa",
-                "description": "Materialize .a3m MSA with subsampling and SDP rules.",
+                "description": "Export .a3m MSA with subsampling.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["handle_id_or_cluster_id"],
@@ -497,7 +515,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_synthesize_multimer_msa",
-                "description": "Synthesize unpaired and species-paired multimer .a3m MSAs.",
+                "description": "Synthesize multimer .a3m MSAs.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["fasta_query"],
@@ -514,7 +532,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_evaluate_construct_violations",
-                "description": "Report conserved construct violations and ΔE fitness.",
+                "description": "Audit construct violations & ΔE.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["construct_seq"],
@@ -529,7 +547,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_compute_epistatic_rescue",
-                "description": "Compute MI_APC couplings and epistatic mutational rescue.",
+                "description": "Compute MI_APC epistatic rescue.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -545,7 +563,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_slice_phylogenetic_subclade",
-                "description": "Build NJ/UPGMA tree, reconstruct ASR, and scope subclade.",
+                "description": "Build tree, ASR & subclade handle.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

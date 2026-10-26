@@ -200,17 +200,18 @@ impl FacetSpooler {
     ) -> anyhow::Result<Vec<u32>> {
         let tax_keys: Vec<u32> = std::mem::take(&mut self.tax_keys_bitmap).iter().collect();
         let use_u16_tax = tax_keys.len() < usize::from(u16::MAX);
-        let rank_of = |raw_tax: u32| -> u16 {
+        let rank_u32_of = |raw_tax: u32| -> u32 {
             if raw_tax == 0 {
                 0
             } else {
                 tax_keys
                     .binary_search(&raw_tax)
                     .ok()
-                    .and_then(|idx| u16::try_from(idx + 1).ok())
+                    .and_then(|idx| u32::try_from(idx + 1).ok())
                     .unwrap_or(0)
             }
         };
+        let rank_of = |raw_tax: u32| -> u16 { u16::try_from(rank_u32_of(raw_tax)).unwrap_or(0) };
 
         if let Some(mut spool) = self.tax_seq_spool.take() {
             if !self.raw_tax_mem.is_empty() {
@@ -237,7 +238,17 @@ impl FacetSpooler {
             } else {
                 write_u32_io(out, 0)?;
                 write_u32_io(out, num_seqs)?;
-                std::io::copy(&mut reader, out)?;
+                let mut raw_buf = vec![0u32; 16_384];
+                let mut u32_buf = Vec::with_capacity(16_384);
+                let mut remaining = num_seqs as usize;
+                while remaining > 0 {
+                    let chunk = remaining.min(raw_buf.len());
+                    reader.read_exact(bytemuck::cast_slice_mut(&mut raw_buf[..chunk]))?;
+                    u32_buf.clear();
+                    u32_buf.extend(raw_buf[..chunk].iter().map(|&t| rank_u32_of(t)));
+                    out.write_all(bytemuck::cast_slice(&u32_buf))?;
+                    remaining -= chunk;
+                }
             }
         } else {
             let raw_tax = std::mem::take(&mut self.raw_tax_mem);
@@ -248,7 +259,8 @@ impl FacetSpooler {
                 write_u32_io(out, 0)?;
             } else {
                 write_u32_io(out, 0)?;
-                write_pod_slice_io(out, &raw_tax)?;
+                let u32_vec: Vec<u32> = raw_tax.into_iter().map(rank_u32_of).collect();
+                write_pod_slice_io(out, &u32_vec)?;
             }
         }
         Ok(tax_keys)

@@ -141,7 +141,26 @@ impl<S: VaultStorage> McpServer<S> {
             min_conformations,
         };
 
-        let report = svc.filter_metadata_with_summary(&spec)?;
+        let mut report = svc.filter_metadata_with_summary(&spec)?;
+        if params.exclude_handle.is_some()
+            || params.exclude_clusters_of_handle.is_some()
+            || params.union_handle.is_some()
+        {
+            self.apply_rm42_handle_algebra(
+                svc.reader(),
+                concrete_vault_opt,
+                &mut report.bitmap,
+                params.exclude_handle,
+                params.exclude_clusters_of_handle,
+                params.union_handle,
+            )?;
+            report.summary = svc
+                .filter_metadata_with_summary(&MetadataFilterSpec {
+                    base_bitmap: Some(&report.bitmap),
+                    ..Default::default()
+                })?
+                .summary;
+        }
         let entry = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, report.bitmap);
 
         Ok(json!({
@@ -154,6 +173,43 @@ impl<S: VaultStorage> McpServer<S> {
         }))
     }
 
+    fn apply_rm42_handle_algebra(
+        &self,
+        reader: &pvault_storage::reader::VaultReader<S>,
+        concrete_vault_opt: Option<&str>,
+        bitmap: &mut RoaringBitmap,
+        exclude_handle: Option<crate::handle_store::ResultSetHandleId>,
+        exclude_clusters_of_handle: Option<crate::handle_store::ResultSetHandleId>,
+        union_handle: Option<crate::handle_store::ResultSetHandleId>,
+    ) -> anyhow::Result<()> {
+        if let Some(excl_id) = exclude_handle {
+            let excl_entry = self
+                .handles
+                .get_for_vault(excl_id, reader, concrete_vault_opt)?;
+            *bitmap -= &excl_entry.seq_bitmap;
+        }
+        if let Some(excl_clusters_id) = exclude_clusters_of_handle {
+            let excl_entry =
+                self.handles
+                    .get_for_vault(excl_clusters_id, reader, concrete_vault_opt)?;
+            let view = reader.index_view();
+            for raw_cid in &excl_entry.cluster_bitmap {
+                if let Some(cid) = ClusterId::new(raw_cid)
+                    && let Some(meta) = view.cluster_meta(cid)
+                {
+                    bitmap.remove_range(meta.seq_id_range());
+                }
+            }
+        }
+        if let Some(u_id) = union_handle {
+            let u_entry = self
+                .handles
+                .get_for_vault(u_id, reader, concrete_vault_opt)?;
+            *bitmap |= &u_entry.seq_bitmap;
+        }
+        Ok(())
+    }
+
     /// Tool 2: `pvault_search_motif_or_homologs`
     #[expect(
         clippy::too_many_lines,
@@ -164,13 +220,29 @@ impl<S: VaultStorage> McpServer<S> {
         let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
 
-        let scope_seqs: Option<RoaringBitmap> = if let Some(h_id) = params.scope_handle {
-            Some(
+        let scope_seqs: Option<RoaringBitmap> = if params.scope_handle.is_some()
+            || params.exclude_handle.is_some()
+            || params.exclude_clusters_of_handle.is_some()
+        {
+            let mut bm = if let Some(h_id) = params.scope_handle {
                 self.handles
                     .get_for_vault(h_id, svc.reader(), concrete_vault_opt)?
                     .seq_bitmap
-                    .clone(),
-            )
+                    .clone()
+            } else {
+                let mut all = RoaringBitmap::new();
+                all.insert_range(0..svc.reader().metadata().num_seqs());
+                all
+            };
+            self.apply_rm42_handle_algebra(
+                svc.reader(),
+                concrete_vault_opt,
+                &mut bm,
+                params.exclude_handle,
+                params.exclude_clusters_of_handle,
+                None,
+            )?;
+            Some(bm)
         } else {
             None
         };
@@ -181,7 +253,7 @@ impl<S: VaultStorage> McpServer<S> {
         };
         let top_limit = NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN);
 
-        let (matched_seqs, top_hits) = match params.mode {
+        let (mut matched_seqs, top_hits) = match params.mode {
             SearchMode::PrositeMotif => {
                 let scan_mode = match params.prosite_scan_mode.as_deref() {
                     Some("deep" | "member_verified") => PrositeScanMode::DeepClusterMembers,
@@ -297,6 +369,19 @@ impl<S: VaultStorage> McpServer<S> {
             }
         };
 
+        if params.exclude_handle.is_some()
+            || params.exclude_clusters_of_handle.is_some()
+            || params.union_handle.is_some()
+        {
+            self.apply_rm42_handle_algebra(
+                svc.reader(),
+                concrete_vault_opt,
+                &mut matched_seqs,
+                params.exclude_handle,
+                params.exclude_clusters_of_handle,
+                params.union_handle,
+            )?;
+        }
         let entry = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, matched_seqs);
         Ok(json!({
             "handle_id": entry.handle_id,
@@ -1129,6 +1214,9 @@ mod tests {
                 "structure_source",
                 "min_conformations",
                 "intersect_handle",
+                "union_handle",
+                "exclude_handle",
+                "exclude_clusters_of_handle",
             ],
         ),
         (
@@ -1142,6 +1230,9 @@ mod tests {
                 "pattern_or_query_seq",
                 "mode",
                 "scope_handle",
+                "union_handle",
+                "exclude_handle",
+                "exclude_clusters_of_handle",
                 "min_pct_id",
                 "min_cov",
                 "max_e_value",

@@ -20,7 +20,7 @@ use pvault_codec::delta_codec::{DeltaEncodeScratch, encode_delta_ops_with_scratc
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::delta::{decode_cigar_to_delta, decode_cigar_to_delta_into};
 use pvault_core::packed::{
-    compute_column_entropy_bins_into, pack_entropy_2bit, pack_residues_5bit, packed_2bit_byte_len,
+    compute_column_entropy_bins_into, pack_entropy_2bit, pack_residues_5bit,
 };
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
@@ -767,7 +767,7 @@ fn encode_cluster_from_cigar_slice_directly(
 
     let packed_centroid_aa = pack_residues_5bit(&scratch.centroid_seq);
     let packed_centroid_ent = if scratch.member_deltas.is_empty() {
-        vec![0u8; packed_2bit_byte_len(scratch.centroid_seq.len())]
+        Vec::new()
     } else {
         compute_column_entropy_bins_into(
             scratch.centroid_seq.len(),
@@ -789,7 +789,6 @@ fn encode_cluster_from_cigar_slice_directly(
         seq_len: centroid_len,
         pct_id_to_centroid: 100,
         cov_to_centroid: 100,
-        reserved: 0,
     });
     local_delta_offsets.push(ClusterDeltaOffset::ZERO);
 
@@ -812,7 +811,6 @@ fn encode_cluster_from_cigar_slice_directly(
             seq_len: md.seq_len,
             pct_id_to_centroid: md.pct_id,
             cov_to_centroid: md.cov,
-            reserved: 0,
         });
         local_delta_offsets.push(ClusterDeltaOffset(u32::try_from(rec_start)?));
     }
@@ -1092,15 +1090,14 @@ mod tests {
         assert_eq!(encoded.len(), 2);
         assert_eq!(built.len(), 2);
 
-        // Singleton cluster (index 0): packed_centroid_ent must be all-zero and match built cluster
+        // Singleton cluster (index 0): packed_centroid_ent is elided (0 bytes) on disk
         let singleton_built = built[0].as_ref().unwrap();
-        assert_eq!(
-            encoded[0].packed_centroid_ent,
-            vec![0u8; packed_2bit_byte_len(20)]
-        );
-        assert_eq!(
-            encoded[0].packed_centroid_ent,
-            pack_entropy_2bit(&singleton_built.col_entropy_bins)
+        assert!(encoded[0].packed_centroid_ent.is_empty());
+        assert!(
+            singleton_built
+                .col_entropy_bins
+                .iter()
+                .all(|&b| b == EntropyBin::Conserved)
         );
 
         // Multi-member cluster (index 1): 19 conserved columns + 1 substituted column

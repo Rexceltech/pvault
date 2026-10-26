@@ -524,6 +524,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                     });
                     candidates.truncate(SHORTLIST_CAP);
                 }
+                candidates.sort_unstable_by_key(|&(_, c_idx)| c_idx);
 
                 candidates
                     .into_par_iter()

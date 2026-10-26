@@ -18,11 +18,19 @@ use crate::metadata::page_builder::{
 };
 use crate::metadata::{ACC_BUCKET_SIZE, BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec};
 use bytes::Bytes;
+use core::cell::RefCell;
 use core::ops::Range;
 use pvault_core::types::{ByteExtent, FamilyId, LengthBucket, SeqId, ShardId, TaxId};
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+static NEXT_METADATA_INDEX_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_DECOMPRESSED_HEADER_PAGE: RefCell<(u64, u32, Vec<u8>)> = const { RefCell::new((0, u32::MAX, Vec::new())) };
+}
 
 /// Closed domain sum type representing the backing source for external cold 128-sequence
 /// compressed header pages in `Monolithic` mode.
@@ -54,6 +62,7 @@ impl core::fmt::Debug for ColdPayloadSource {
 /// Cohesive immutable deserialized layout for [`MetadataIndex`].
 #[derive(Clone, Debug, Default)]
 struct MetadataIndexData {
+    instance_id: u64,
     raw_bytes: Bytes,
     num_seqs: u32,
     page_codec: HeaderPageCodec,
@@ -165,6 +174,7 @@ impl MetadataIndex {
 
         Ok(Self {
             data: MetadataIndexData {
+                instance_id: NEXT_METADATA_INDEX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 raw_bytes,
                 num_seqs,
                 page_codec,
@@ -820,7 +830,7 @@ impl MetadataIndex {
     }
 
     /// Decompresses the 128-sequence binary-encoded header page for `seq_id` and invokes `f(accession, raw_description)`
-    /// in $O(1)$ time (`~2.4 µs`, `0 B` persistent RAM).
+    /// in $O(1)$ time (`~2.4 µs`, `0 B` persistent RAM), with a 1-slot thread-local page cache for sequential cluster scans.
     fn with_seq_page_line<R, F>(&self, seq_id: SeqId, f: F) -> anyhow::Result<R>
     where
         F: FnOnce(&str, &str) -> R,
@@ -833,68 +843,87 @@ impl MetadataIndex {
             idx / Self::SEQS_PER_HEADER_PAGE,
             idx % Self::SEQS_PER_HEADER_PAGE,
         );
-        let fetched_remote: Bytes;
-        let page: &[u8] = if self.data.page_arena_span.is_empty() {
-            let (pack_off, comp_len) = self
-                .page_external_pack_span(page_idx)
-                .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
-            if comp_len == 0 {
-                return Ok(f("", ""));
-            }
-            match &self.data.cold_payload_source {
-                ColdPayloadSource::MappedPvpack(pack) => {
-                    let end = pack_off
-                        .checked_add(comp_len)
-                        .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
-                    pack.get(pack_off..end).ok_or_else(|| {
-                        anyhow::anyhow!("External header page slice out of bounds")
-                    })?
-                }
-                ColdPayloadSource::RemoteExtentFetcher(fetcher) => {
-                    let extent = ByteExtent::new(
-                        ShardId::MONOLITHIC,
-                        pack_off as u64,
-                        u32::try_from(comp_len)?,
-                    );
-                    fetched_remote = fetcher(extent)?;
-                    &fetched_remote[..]
-                }
-                ColdPayloadSource::None => {
-                    anyhow::bail!(
-                        "External cold payload source required to read monolithic header page {page_idx}"
-                    );
-                }
-            }
-        } else {
-            let (start_u64, end_u64) = self
-                .page_offset_range(page_idx)
-                .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
-            if end_u64 <= start_u64 {
-                return Ok(f("", ""));
-            }
-            let base = self.data.page_arena_span.start;
-            let start = base
-                .checked_add(usize::try_from(start_u64)?)
-                .ok_or_else(|| anyhow::anyhow!("Header page start overflow"))?;
-            let end = base
-                .checked_add(usize::try_from(end_u64)?)
-                .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
-            if end > self.data.page_arena_span.end {
-                anyhow::bail!("Header page slice out of bounds");
-            }
-            self.data
-                .raw_bytes
-                .get(start..end)
-                .ok_or_else(|| anyhow::anyhow!("Header page slice out of bounds"))?
-        };
-        let raw_cow = self.data.page_codec.decompress(page, 64 * 1024)?;
+        let page_idx_u32 = u32::try_from(page_idx)?;
+        let inst_id = self.data.instance_id;
         let raw_all = &self.data.raw_bytes[..];
-        decode_page_slot_with(
-            &raw_cow,
-            line_idx,
-            |i| self.data.species_dict.get(raw_all, i),
-            f,
-        )
+
+        TLS_DECOMPRESSED_HEADER_PAGE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if inst_id != 0 && guard.0 == inst_id && guard.1 == page_idx_u32 {
+                return decode_page_slot_with(
+                    &guard.2,
+                    line_idx,
+                    |i| self.data.species_dict.get(raw_all, i),
+                    f,
+                );
+            }
+
+            let fetched_remote: Bytes;
+            let page: &[u8] = if self.data.page_arena_span.is_empty() {
+                let (pack_off, comp_len) = self
+                    .page_external_pack_span(page_idx)
+                    .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
+                if comp_len == 0 {
+                    return Ok(f("", ""));
+                }
+                match &self.data.cold_payload_source {
+                    ColdPayloadSource::MappedPvpack(pack) => {
+                        let end = pack_off
+                            .checked_add(comp_len)
+                            .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
+                        pack.get(pack_off..end).ok_or_else(|| {
+                            anyhow::anyhow!("External header page slice out of bounds")
+                        })?
+                    }
+                    ColdPayloadSource::RemoteExtentFetcher(fetcher) => {
+                        let extent = ByteExtent::new(
+                            ShardId::MONOLITHIC,
+                            pack_off as u64,
+                            u32::try_from(comp_len)?,
+                        );
+                        fetched_remote = fetcher(extent)?;
+                        &fetched_remote[..]
+                    }
+                    ColdPayloadSource::None => {
+                        anyhow::bail!(
+                            "External cold payload source required to read monolithic header page {page_idx}"
+                        );
+                    }
+                }
+            } else {
+                let (start_u64, end_u64) = self
+                    .page_offset_range(page_idx)
+                    .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
+                if end_u64 <= start_u64 {
+                    return Ok(f("", ""));
+                }
+                let base = self.data.page_arena_span.start;
+                let start = base
+                    .checked_add(usize::try_from(start_u64)?)
+                    .ok_or_else(|| anyhow::anyhow!("Header page start overflow"))?;
+                let end = base
+                    .checked_add(usize::try_from(end_u64)?)
+                    .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
+                if end > self.data.page_arena_span.end {
+                    anyhow::bail!("Header page slice out of bounds");
+                }
+                self.data
+                    .raw_bytes
+                    .get(start..end)
+                    .ok_or_else(|| anyhow::anyhow!("Header page slice out of bounds"))?
+            };
+            let raw_cow = self.data.page_codec.decompress(page, 64 * 1024)?;
+            guard.0 = inst_id;
+            guard.1 = page_idx_u32;
+            guard.2.clear();
+            guard.2.extend_from_slice(&raw_cow);
+            decode_page_slot_with(
+                &guard.2,
+                line_idx,
+                |i| self.data.species_dict.get(raw_all, i),
+                f,
+            )
+        })
     }
 
     /// Reconstructs the exact accession string for `seq_id` in $O(1)$ time directly from its
@@ -958,10 +987,10 @@ impl MetadataIndex {
             }
             let pos = self.data.seq_tax_u32_span.start + idx * 4;
             let b = self.data.raw_bytes.get(pos..pos + 4)?;
-            Some((
-                TaxId::new(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))?,
-                None,
-            ))
+            let rank = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let rank_idx = usize::try_from(rank.checked_sub(1)?).ok()?;
+            let raw = self.tax_dir_entry(rank_idx)?.key_id;
+            Some((TaxId::new(raw)?, Some(rank_idx)))
         } else {
             if idx >= self.data.seq_tax_u16_count {
                 return None;

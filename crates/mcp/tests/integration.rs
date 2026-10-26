@@ -359,6 +359,71 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     assert!(multimer_str.len() < MAX_MCP_RESPONSE_BYTES);
     assert!(multimer_path.exists());
 
+    // Verify RM-42 server-side boolean handle set algebra (union_handle, exclude_handle, exclude_clusters_of_handle)
+    let h_fam0_val = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "family_name": "PF00001" }),
+    )?;
+    let h_fam0 = h_fam0_val["handle_id"].as_str().unwrap().to_string();
+    assert_eq!(h_fam0_val["matched_seq_count"].as_u64(), Some(16));
+    assert_eq!(h_fam0_val["matched_cluster_count"].as_u64(), Some(1));
+
+    let h_fam1_val = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "family_name": "PF00002" }),
+    )?;
+    let h_fam1 = h_fam1_val["handle_id"].as_str().unwrap().to_string();
+    assert_eq!(h_fam1_val["matched_seq_count"].as_u64(), Some(16));
+
+    // Union of PF00001 (16 seqs) and PF00002 (16 seqs) -> 32 seqs across 2 clusters
+    let h_union_val = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "intersect_handle": h_fam0,
+            "union_handle": h_fam1
+        }),
+    )?;
+    let h_union = h_union_val["handle_id"].as_str().unwrap().to_string();
+    assert_eq!(h_union_val["matched_seq_count"].as_u64(), Some(32));
+    assert_eq!(h_union_val["matched_cluster_count"].as_u64(), Some(2));
+
+    // Subtract PF00002 via exclude_handle -> back to 16 seqs in 1 cluster
+    let h_excl_val = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "intersect_handle": h_union,
+            "exclude_handle": h_fam1
+        }),
+    )?;
+    assert_eq!(h_excl_val["matched_seq_count"].as_u64(), Some(16));
+    assert_eq!(h_excl_val["matched_cluster_count"].as_u64(), Some(1));
+
+    // Subset of PF00001 with tax_id=9606 (8 seqs out of 16 in cluster 0)
+    let h_fam0_human_val = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "family_name": "PF00001",
+            "tax_id": 9606
+        }),
+    )?;
+    let h_fam0_human = h_fam0_human_val["handle_id"].as_str().unwrap().to_string();
+    assert_eq!(h_fam0_human_val["matched_seq_count"].as_u64(), Some(8));
+    assert_eq!(h_fam0_human_val["matched_cluster_count"].as_u64(), Some(1));
+
+    // exclude_clusters_of_handle on h_fam0_human (8 seqs in cluster 0) must remove ALL 16 seqs of cluster 0 from h_union (32 -> 16)
+    let h_excl_clusters_val = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "intersect_handle": h_union,
+            "exclude_clusters_of_handle": h_fam0_human
+        }),
+    )?;
+    assert_eq!(h_excl_clusters_val["matched_seq_count"].as_u64(), Some(16));
+    assert_eq!(
+        h_excl_clusters_val["matched_cluster_count"].as_u64(),
+        Some(1)
+    );
+
     // Verify cross-vault handle isolation rejects applying a handle from vault A onto vault B
     let second_path = tmp_dir.join("second.pvault");
     std::fs::copy(&vault_path, &second_path)?;

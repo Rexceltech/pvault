@@ -12,7 +12,7 @@ use pvault_core::types::{
     ClusterDeltaOffset, ClusterId, ClusterMemberRole, PROVENANCE_BLOCK_BYTES,
     PROVENANCE_BLOCK_OFFSET, ProvenanceView, RawClusterMeta, RawProvenanceBlock,
     RawSectionDescriptor, RawSeqEntry, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId,
-    expected_seq_dir_byte_len,
+    aligned_seq_entries_byte_len, expected_seq_dir_byte_len,
 };
 
 pub const PVAULT_MAGIC: [u8; 8] = *b"PVAULT11";
@@ -493,13 +493,15 @@ impl<'a> PinnedIndexView<'a> {
         let seq_bytes = slice_fast(SectionKind::SeqDir);
         let num_seqs = header.num_seqs as usize;
         let entries_byte_len = num_seqs * core::mem::size_of::<RawSeqEntry>();
+        let cp_start = aligned_seq_entries_byte_len(num_seqs);
         let seq_dir = if seq_bytes.is_empty() {
             SeqDirView {
                 entries: &[],
                 checkpoints: &[],
             }
         } else {
-            let (entry_bytes, cp_bytes) = seq_bytes.split_at(entries_byte_len);
+            let entry_bytes = &seq_bytes[..entries_byte_len];
+            let cp_bytes = &seq_bytes[cp_start..];
             SeqDirView {
                 entries: bytemuck::cast_slice(entry_bytes),
                 checkpoints: if cp_bytes.is_empty() {
@@ -547,7 +549,9 @@ impl<'a> PinnedIndexView<'a> {
             });
         }
         let entries_byte_len = num_seqs * core::mem::size_of::<RawSeqEntry>();
-        let (entry_bytes, cp_bytes) = bytes.split_at(entries_byte_len);
+        let cp_start = aligned_seq_entries_byte_len(num_seqs);
+        let entry_bytes = &bytes[..entries_byte_len];
+        let cp_bytes = &bytes[cp_start..];
         let entries: &'a [RawSeqEntry] = bytemuck::try_cast_slice(entry_bytes)
             .map_err(|e| anyhow::anyhow!("SeqDir entries slice cast error: {e}"))?;
         let checkpoints: &'a [ClusterDeltaOffset] = if cp_bytes.is_empty() {
@@ -735,11 +739,16 @@ impl<'a> PinnedIndexView<'a> {
     /// Resolves cluster `cluster_id`'s 2-bit packed Shannon entropy bin slice from the
     /// de-interleaved `ent_sub_arena` in Section 3 (`CentroidArena`)
     /// in $O(1)$ time via the 32-cluster stride checkpoint table.
+    ///
+    /// Singleton clusters (`member_count <= 1`) store `0` entropy bytes on disk and return `Some(&[])`.
     #[inline]
     #[must_use]
     pub fn centroid_entropy_slice(&self, cluster_id: ClusterId) -> Option<&'a [u8]> {
         let c_idx = cluster_id.get() as usize;
         let meta = self.clusters.get(c_idx)?;
+        if meta.member_count <= 1 {
+            return Some(&[]);
+        }
         let last = self.clusters.last()?;
         let aa_raw_end = (last.centroid_data_offset as usize).checked_add(
             pvault_core::packed::packed_5bit_byte_len(last.centroid_len as usize),
@@ -755,9 +764,11 @@ impl<'a> PinnedIndexView<'a> {
         let mut ent_off = (*cp_slice.get(cp_idx)?) as usize;
         let scan_start = cp_idx * ENT_CHECKPOINT_STRIDE;
         for m in &self.clusters[scan_start..c_idx] {
-            ent_off = ent_off.checked_add(pvault_core::packed::packed_2bit_byte_len(
-                m.centroid_len as usize,
-            ))?;
+            if m.member_count > 1 {
+                ent_off = ent_off.checked_add(pvault_core::packed::packed_2bit_byte_len(
+                    m.centroid_len as usize,
+                ))?;
+            }
         }
         let ent_len = pvault_core::packed::packed_2bit_byte_len(meta.centroid_len as usize);
         let abs_start = ent_arena_start.checked_add(ent_off)?;
@@ -773,6 +784,12 @@ impl<'a> PinnedIndexView<'a> {
         cluster_id: ClusterId,
     ) -> Option<Vec<pvault_core::types::EntropyBin>> {
         let meta = self.clusters.get(cluster_id.get() as usize)?;
+        if meta.member_count <= 1 {
+            return Some(vec![
+                pvault_core::types::EntropyBin::Conserved;
+                meta.centroid_len as usize
+            ]);
+        }
         let slice = self.centroid_entropy_slice(cluster_id)?;
         Some(pvault_core::packed::unpack_entropy_2bit(
             slice,

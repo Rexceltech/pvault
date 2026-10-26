@@ -26,13 +26,13 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
-/// Strongly-typed 6-bit cluster partition bucket identifier (`0..64`).
+/// Strongly-typed 7-bit cluster partition bucket identifier (`0..128`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClusterBucketId(u8);
 
 impl ClusterBucketId {
-    pub const COUNT: usize = 64;
+    pub const COUNT: usize = 128;
     pub const MASK: usize = Self::COUNT - 1;
 
     #[inline]
@@ -48,7 +48,7 @@ impl ClusterBucketId {
     #[inline]
     #[must_use]
     pub const fn from_ordinal(cluster_ordinal: usize) -> Self {
-        #[expect(clippy::cast_possible_truncation, reason = "Self::MASK is 63")]
+        #[expect(clippy::cast_possible_truncation, reason = "Self::MASK is 127")]
         Self((cluster_ordinal & Self::MASK) as u8)
     }
 
@@ -66,19 +66,19 @@ impl ClusterBucketId {
 
     #[inline]
     #[must_use]
-    pub const fn bit_mask(self) -> u64 {
-        1u64 << self.0
+    pub const fn bit_mask(self) -> u128 {
+        1u128 << self.0
     }
 }
 
-/// Compact 1-byte routing slot for a `MemberSeqId` across the 64 cluster buckets.
+/// Compact 1-byte routing slot for a `MemberSeqId` across the 128 cluster buckets.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MidBucketSlot(u8);
 
 impl MidBucketSlot {
+    pub const MULTI: Self = Self(0xFE);
     pub const UNASSIGNED: Self = Self(0xFF);
-    const MULTI_FLAG: u8 = 0x80;
 
     #[inline]
     #[must_use]
@@ -88,8 +88,8 @@ impl MidBucketSlot {
 
     #[inline]
     #[must_use]
-    pub const fn multi(first_bucket: ClusterBucketId) -> Self {
-        Self(Self::MULTI_FLAG | first_bucket.as_u8())
+    pub const fn multi(_first_bucket: ClusterBucketId) -> Self {
+        Self::MULTI
     }
 
     #[inline]
@@ -101,7 +101,7 @@ impl MidBucketSlot {
     #[inline]
     #[must_use]
     pub const fn is_multi(self) -> bool {
-        self.0 != 0xFF && (self.0 & Self::MULTI_FLAG) != 0
+        self.0 == Self::MULTI.0
     }
 }
 
@@ -110,11 +110,11 @@ const _: () = {
     assert!(core::mem::size_of::<MidBucketSlot>() == 1);
 };
 
-/// Routes each `MemberSeqId` to the exact subset of the 64 cluster buckets that reference it.
+/// Routes each `MemberSeqId` to the exact subset of the 128 cluster buckets that reference it.
 #[derive(Default)]
 pub struct MidBucketRouter {
     slots: Vec<MidBucketSlot>,
-    overflow_masks: std::collections::HashMap<MemberSeqId, u64>,
+    overflow_masks: std::collections::HashMap<MemberSeqId, u128>,
 }
 
 impl MidBucketRouter {
@@ -149,7 +149,7 @@ impl MidBucketRouter {
 
     #[inline]
     #[must_use]
-    pub fn bucket_mask(&self, mid: MemberSeqId) -> u64 {
+    pub fn bucket_mask(&self, mid: MemberSeqId) -> u128 {
         let idx = mid.0 as usize;
         if let Some(&slot) = self.slots.get(idx) {
             if slot == MidBucketSlot::UNASSIGNED {
@@ -237,10 +237,10 @@ impl BucketAlnSpool {
     }
 }
 
-/// Target uncompressed block size (`1 MiB`) per bucket before parallel `zstd -1` 3-way columnar
-/// block compression ($64 \times 1\text{ MiB} = 64\text{ MiB}$ max total uncompressed staging
-/// across all 64 buckets).
-const BUCKET_BLOCK_TARGET_BYTES: usize = 1024 * 1024;
+/// Target uncompressed block size (`512 KiB`) per bucket before parallel `zstd -1` 3-way columnar
+/// block compression ($128 \times 512\text{ KiB} = 64\text{ MiB}$ max total uncompressed staging
+/// across all 128 buckets).
+const BUCKET_BLOCK_TARGET_BYTES: usize = 512 * 1024;
 
 /// Fixed `20-byte` little-endian frame header
 /// (`[uncomp_len: u32][comp_len: u32][rec_count: u32][meta_len: u32][ascii_len: u32]`)
@@ -631,12 +631,7 @@ impl BucketSeqSpool {
             let hdr = super::quartet_types::inspect_unified_spool_record_header(rem)?;
             let acc_len = usize::from(u16::from_le_bytes([rem[8], rem[9]]));
             let desc_len = usize::from(u16::from_le_bytes([rem[10], rem[11]]));
-            let meta_wire_len = if acc_len > 0 {
-                pvault_storage::metadata::PreDecomposedMemberMeta::WIRE_BYTES
-            } else {
-                0
-            };
-            let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES + meta_wire_len;
+            let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
             let rec_ascii_len = acc_len + desc_len;
             let rec_total_len = hdr.total_byte_len;
             let Some(rec_slice) = rem.get(..rec_total_len) else {
@@ -845,7 +840,7 @@ impl CompressedBucketSlab {
             if uncomp_len == 0
                 || comp_len == 0
                 || rec_count == 0
-                || meta_len < rec_count.saturating_mul(UNIFIED_SPOOL_RECORD_PREFIX_BYTES)
+                || meta_len != rec_count.saturating_mul(UNIFIED_SPOOL_RECORD_PREFIX_BYTES)
                 || meta_plus_ascii >= uncomp_len
             {
                 anyhow::bail!(
@@ -1038,12 +1033,7 @@ fn reassemble_and_index_columnar_frame_in_cache(
         let acc_len = usize::from(u16::from_le_bytes([m_rem[8], m_rem[9]]));
         let desc_len = usize::from(u16::from_le_bytes([m_rem[10], m_rem[11]]));
         let seq_residues = usize::from(u16::from_le_bytes([m_rem[12], m_rem[13]]));
-        let meta_wire_len = if acc_len > 0 {
-            pvault_storage::metadata::PreDecomposedMemberMeta::WIRE_BYTES
-        } else {
-            0
-        };
-        let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES + meta_wire_len;
+        let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
         let rec_ascii_len = acc_len + desc_len;
         let rec_seq_len = packed_5bit_byte_len(seq_residues);
         let rec_total_len = hdr.total_byte_len;
@@ -1388,7 +1378,7 @@ const PASS2_CHUNK_ROWS: usize = 4_096;
 #[derive(Copy, Clone)]
 struct Pass2StagedRow {
     mid: u32,
-    mask: u64,
+    mask: u128,
     seq_start: u32,
     seq_end: u32,
     acc_start: u32,
@@ -2166,12 +2156,7 @@ mod tests {
             assert_eq!(view.description, expected_desc);
             assert_eq!(view.tax_id, pvault_core::types::TaxId::new(562));
             assert_eq!(decoded_seq, seq);
-            let expected_pre = pvault_storage::metadata::PreDecomposedMemberMeta::from_member(
-                &expected_acc,
-                &expected_desc,
-                view.tax_id,
-            );
-            assert_eq!(view.pre_meta, Some(expected_pre));
+            assert!(view.pre_meta.is_none());
         }
     }
 
@@ -2182,7 +2167,7 @@ mod tests {
             uncomp_len: 64,
             comp_len: 100,
             rec_count: 1,
-            meta_len: 42,
+            meta_len: 14,
             ascii_len: 10,
         };
         let mut slab = CompressedBucketSlab {
@@ -2198,7 +2183,7 @@ mod tests {
             uncomp_len: 64,
             comp_len: 4,
             rec_count: 1,
-            meta_len: 42,
+            meta_len: 14,
             ascii_len: 10,
         };
         let mut raw_bytes = Vec::with_capacity(24);

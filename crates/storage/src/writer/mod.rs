@@ -613,7 +613,11 @@ impl VaultWriter {
             let cluster = &clusters[orig_idx];
             let centroid_len = u16::try_from(cluster.centroid.len())?;
             let packed_centroid_aa = pack_residues_5bit(&cluster.centroid);
-            let packed_centroid_ent = pack_entropy_2bit(&cluster.col_entropy_bins);
+            let packed_centroid_ent = if cluster.members.len() <= 1 {
+                Vec::new()
+            } else {
+                pack_entropy_2bit(&cluster.col_entropy_bins)
+            };
 
             let mut syncmer_buckets = Vec::with_capacity(cluster.centroid.len() / 2);
             extract_open_syncmers_residues(&cluster.centroid, &mut syncmer_buckets);
@@ -712,7 +716,6 @@ impl VaultWriter {
                     seq_len: member.seq_len,
                     pct_id_to_centroid: member.pct_id_to_centroid,
                     cov_to_centroid: member.cov_to_centroid,
-                    reserved: 0,
                 });
                 local_delta_offsets.push(local_delta_offset);
             }

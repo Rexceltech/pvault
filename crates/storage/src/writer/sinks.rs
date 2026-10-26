@@ -6,7 +6,10 @@ use crate::metadata::{
 };
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool, SectionPayload, write_zero_padding};
 use crate::syncmer_index::SyncmerIndexSink;
-use pvault_core::types::{ClusterDeltaOffset, RawClusterMeta, RawSeqEntry, SEQ_CHECKPOINT_STRIDE};
+use pvault_core::types::{
+    ClusterDeltaOffset, RawClusterMeta, RawSeqEntry, SEQ_CHECKPOINT_STRIDE,
+    aligned_seq_entries_byte_len,
+};
 use std::io::Write;
 use std::path::Path;
 
@@ -340,17 +343,21 @@ impl SeqDirSink {
 
     pub(super) fn finalize_section(&mut self) -> std::io::Result<()> {
         let cp_bytes: &[u8] = bytemuck::cast_slice(&self.checkpoints);
+        let entries_bytes_len = self.seq_count * core::mem::size_of::<RawSeqEntry>();
+        let aligned_entries_len = aligned_seq_entries_byte_len(self.seq_count);
+        let pad_len = aligned_entries_len - entries_bytes_len;
         match &mut self.backing {
             SeqDirBacking::InMemory {
                 entries,
                 serialized,
             } => {
                 let entry_bytes: &[u8] = bytemuck::cast_slice(entries);
-                let expected = entry_bytes.len() + cp_bytes.len();
+                let expected = aligned_entries_len + cp_bytes.len();
                 if serialized.len() != expected {
                     serialized.clear();
                     serialized.reserve_exact(expected);
                     serialized.extend_from_slice(entry_bytes);
+                    serialized.resize(aligned_entries_len, 0);
                     serialized.extend_from_slice(cp_bytes);
                 }
                 Ok(())
@@ -360,6 +367,9 @@ impl SeqDirSink {
                 checkpoints_flushed,
             } => {
                 if !*checkpoints_flushed {
+                    if pad_len > 0 {
+                        write_zero_padding(spool.writer_mut(), pad_len)?;
+                    }
                     if !cp_bytes.is_empty() {
                         spool.writer_mut().write_all(cp_bytes)?;
                     }

@@ -318,6 +318,7 @@ impl SyncmerIndexSink {
             self.bucket_byte_lens = vec![0u32; SyncmerBucketId::SPACE];
         }
         self.cur_shard_postings.par_sort_unstable();
+        self.cur_shard_postings.dedup();
 
         let base_dir = spool_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
         let postings = &self.cur_shard_postings[..];
@@ -560,6 +561,7 @@ impl SyncmerIndexSink {
             let _ = self.push_active_shard_meta()?;
         }
         self.cur_shard_postings.par_sort_unstable();
+        self.cur_shard_postings.dedup();
         self.bucket_byte_lens = vec![0u32; SyncmerBucketId::SPACE];
 
         let postings = &self.cur_shard_postings[..];
