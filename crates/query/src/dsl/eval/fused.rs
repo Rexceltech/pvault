@@ -18,14 +18,16 @@ use crate::service::{ConformationFilter, VaultService};
 /// Precompiled 1D biophysical predicate, upgrading `IsoelectricPoint` (`pi`) to a zero-`powf`
 /// [`LinearPiPredicate`] at plan construction time (`INV-OPT-LINEAR-PI`).
 enum CompiledBiophysPred<'a> {
-    LinearPi(LinearPiPredicate),
+    LinearPi(Box<LinearPiPredicate>),
     Metric(BiophysicsMetric, &'a NumericPredicate<f32>),
 }
 
 impl<'a> CompiledBiophysPred<'a> {
     fn from_pair(metric: BiophysicsMetric, pred: &'a NumericPredicate<f32>) -> Self {
         if metric == BiophysicsMetric::IsoelectricPoint {
-            Self::LinearPi(LinearPiPredicate::from_predicate(|ph| pred.matches_f32(ph)))
+            Self::LinearPi(Box::new(LinearPiPredicate::from_predicate(|ph| {
+                pred.matches_f32(ph)
+            })))
         } else {
             Self::Metric(metric, pred)
         }
@@ -691,26 +693,24 @@ fn matches_packed_compiled_biophysics_and_motifs(
     compiled_biophys: &[CompiledBiophysPred<'_>],
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
 ) -> bool {
-    let comp_opt = if compiled_biophys.is_empty() {
-        None
-    } else {
+    if !compiled_biophys.is_empty() {
         let Some(comp) = AaComposition::from_packed_5bit(aa_slice, len) else {
             return false;
         };
         if !compiled_biophys.iter().all(|cp| cp.matches(&comp)) {
             return false;
         }
-        Some(comp)
-    };
+        return motif_preds.iter().all(|(pat, pol)| {
+            if !pat.composition_bounds().is_satisfied_by(&comp) {
+                return pol.apply(false);
+            }
+            pol.apply(pat.is_match_packed(aa_slice, len))
+        });
+    }
 
-    motif_preds.iter().all(|(pat, pol)| {
-        if let Some(ref comp) = comp_opt
-            && !pat.composition_bounds().is_satisfied_by(comp)
-        {
-            return pol.apply(false);
-        }
-        pol.apply(pat.is_match_packed(aa_slice, len))
-    })
+    motif_preds
+        .iter()
+        .all(|(pat, pol)| pol.apply(pat.is_match_packed(aa_slice, len)))
 }
 
 fn collect_and_conjuncts<'a>(children: &'a [FilterExpr], out: &mut Vec<&'a FilterExpr>) {

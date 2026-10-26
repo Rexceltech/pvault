@@ -99,7 +99,8 @@ impl<S: VaultStorage> VaultReader<S> {
 
     #[inline]
     fn cluster_stride_first_seq<'a>(&'a self, clusters: &[RawClusterMeta]) -> &'a [u32] {
-        if clusters.len() <= CLUSTER_STRIDE_STEP {
+        // Only build the 64-cluster stride table when ClusterDir exceeds 65,536 clusters (2 MiB L2 cache).
+        if clusters.len() <= 65_536 {
             return &[];
         }
         self.cluster_stride_first_seq.get_or_init(|| {
@@ -471,22 +472,41 @@ impl<S: VaultStorage> VaultReader<S> {
         }
         let clusters = self.index_view().clusters();
         let stride = self.cluster_stride_first_seq(clusters);
-        let mut excluded = RoaringBitmap::new();
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
-        while let Some(raw_seq_id) = iter.next() {
-            if let Some((_, meta)) =
-                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
-            {
-                excluded.insert_range(meta.seq_id_range());
-                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                let Ok(next_u32) = u32::try_from(next_seq) else {
-                    break;
-                };
-                iter.advance_to(next_u32);
+
+        if clusters.len() <= 65_536 || seed_members.len() <= 256 {
+            while let Some(raw_seq_id) = iter.next() {
+                if let Some((_, meta)) =
+                    advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+                {
+                    target.remove_range(meta.seq_id_range());
+                    if target.is_empty() {
+                        break;
+                    }
+                    let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                    let Ok(next_u32) = u32::try_from(next_seq) else {
+                        break;
+                    };
+                    iter.advance_to(next_u32);
+                }
             }
+        } else {
+            let mut excluded = RoaringBitmap::new();
+            while let Some(raw_seq_id) = iter.next() {
+                if let Some((_, meta)) =
+                    advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+                {
+                    excluded.insert_range(meta.seq_id_range());
+                    let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                    let Ok(next_u32) = u32::try_from(next_seq) else {
+                        break;
+                    };
+                    iter.advance_to(next_u32);
+                }
+            }
+            *target -= excluded;
         }
-        *target -= excluded;
     }
 
     /// Filters `base` by a cluster-level predicate `pred(cluster_id, cluster_meta)` in a single

@@ -49,6 +49,17 @@ impl FilterExpr {
     }
 }
 
+fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Pred(_) | FilterExpr::Empty | FilterExpr::All => true,
+        FilterExpr::Bitmap(_) | FilterExpr::Handle(_) => false,
+        FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => expr_needs_ast_optimizer(inner),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            children.iter().any(expr_needs_ast_optimizer)
+        }
+    }
+}
+
 impl<S: VaultStorage> VaultService<S> {
     #[inline]
     pub(super) fn full_universe_bitmap(&self) -> RoaringBitmap {
@@ -65,6 +76,9 @@ impl<S: VaultStorage> VaultService<S> {
         expr: &FilterExpr,
         biophysics_mode: BiophysicsEvalMode,
     ) -> anyhow::Result<RoaringBitmap> {
+        if !expr_needs_ast_optimizer(expr) {
+            return self.eval_expr_with_candidates(expr, None, biophysics_mode);
+        }
         let plan = optimize_filter_expr(expr, biophysics_mode);
         if plan.short_circuited_empty {
             return Ok(RoaringBitmap::new());
@@ -151,6 +165,16 @@ impl<S: VaultStorage> VaultService<S> {
                 let mut remaining: Option<RoaringBitmap> = None;
 
                 for (idx, child) in sorted.iter().enumerate() {
+                    let tier = child.max_cost_tier();
+                    if tier > super::ast::EvalCostTier::Tier0IndexBitmap
+                        && remaining.is_none()
+                        && !union_bm.is_empty()
+                    {
+                        let base = candidates
+                            .cloned()
+                            .unwrap_or_else(|| self.full_universe_bitmap());
+                        remaining = Some(base - &union_bm);
+                    }
                     let branch_cands = remaining.as_ref().or(candidates);
                     if branch_cands.is_some_and(RoaringBitmap::is_empty) {
                         break;
@@ -159,15 +183,10 @@ impl<S: VaultStorage> VaultService<S> {
                         self.eval_expr_with_candidates(child, branch_cands, biophysics_mode)?;
                     if !branch.is_empty() {
                         union_bm |= &branch;
-                        if idx + 1 < sorted.len() {
-                            if let Some(rem) = &mut remaining {
-                                *rem -= &branch;
-                            } else {
-                                let base = candidates
-                                    .cloned()
-                                    .unwrap_or_else(|| self.full_universe_bitmap());
-                                remaining = Some(base - &union_bm);
-                            }
+                        if idx + 1 < sorted.len()
+                            && let Some(rem) = &mut remaining
+                        {
+                            *rem -= &branch;
                         }
                     }
                 }

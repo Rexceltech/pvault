@@ -379,7 +379,9 @@ impl PrositePattern {
         }
         let mut state = !0u64;
         let mut i = 0usize;
-        if let Some(first_code) = self.first_fixed_code {
+        if self.optional_pos_mask != 0
+            && let Some(first_code) = self.first_fixed_code
+        {
             while i < seq.len() {
                 if state == !0u64 {
                     if i + self.min_len > seq.len() {
@@ -480,8 +482,8 @@ impl PrositePattern {
                 let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
                 if state == !0u64
                     && let Some(first_code) = self.first_fixed_code
-                    && packed_8x_5bit_all_below_26(w)
                     && !packed_8x_5bit_has_lane_eq(w, first_code)
+                    && packed_8x_5bit_all_below_26(w)
                 {
                     idx += 8;
                     byte_idx += 5;
@@ -523,8 +525,8 @@ impl PrositePattern {
                 let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
                 if state == !0u64
                     && let Some(first_code) = self.first_fixed_code
-                    && packed_8x_5bit_all_below_26(w)
                     && !packed_8x_5bit_has_lane_eq(w, first_code)
+                    && packed_8x_5bit_all_below_26(w)
                 {
                     idx += 8;
                     byte_idx += 5;
