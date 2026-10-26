@@ -575,6 +575,28 @@ fn bench_pfam(c: &mut Criterion) {
             });
         });
 
+        let tier_motif_biophys_spec = MetadataFilterSpec::parse_where(
+            Some("len IN 80..350 AND cys = 0 AND gravy < 0.0 AND mw = 10000..40000 AND ai >= 75.0 AND motif != 'N-x-[ST]'"),
+            pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+        )
+        .expect("parse motif + biophysics where")
+        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+            0,
+            Some(50),
+        ));
+
+        c.bench_function(
+            "pfam_seed_4tier_where_motif_deglyco_biophysics_page50",
+            |b| {
+                b.iter(|| {
+                    let rep = seed_svc_plain
+                        .filter_metadata_with_summary(black_box(&tier_motif_biophys_spec))
+                        .expect("4-tier motif + biophysics where filter");
+                    black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                });
+            },
+        );
+
         c.bench_function("pfam_seed_rm42_exclude_clusters_of_bitmap", |b| {
             b.iter(|| {
                 let mut target = seed_base_bm.clone();
@@ -1227,6 +1249,25 @@ fn bench_pfam(c: &mut Criterion) {
                         let rep = seed_svc
                             .filter_metadata_with_summary(black_box(&high_conf_3d_spec))
                             .expect("filter_metadata_with_summary high_conf_3d");
+                        black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                    });
+                });
+
+                let motif_3di_hinge_spec = MetadataFilterSpec::parse_where(
+                    Some("has_3d = true AND plddt >= 85 AND 3di = 'D-P-x(2)-T' AND hinge_residues = 0"),
+                    pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
+                )
+                .expect("motif_3di + hinge spec")
+                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                    0,
+                    Some(10),
+                ));
+
+                c.bench_function("p3d_swissprot_3di_motif_and_hinge_pfam_seed", |b| {
+                    b.iter(|| {
+                        let rep = seed_svc
+                            .filter_metadata_with_summary(black_box(&motif_3di_hinge_spec))
+                            .expect("filter_metadata_with_summary 3di_motif_and_hinge");
                         black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
                     });
                 });

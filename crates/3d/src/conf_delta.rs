@@ -273,6 +273,23 @@ impl ConformationDelta {
         Self::decode_rans_with_lut(tables, &luts, ref_frame, record)
     }
 
+    /// Counts the number of active hinge residues (`POPCNT` of `active_residue_mask`) directly
+    /// from the unencoded header prefix of a `ConformationDelta` record in $O(\text{mask\_len})$
+    /// with **zero heap allocation and zero rANS decoding**.
+    pub fn active_residue_count_from_bytes(record: &[u8]) -> anyhow::Result<u32> {
+        if record.len() < 4 {
+            anyhow::bail!("ConformationDelta record too short (< 4B)");
+        }
+        let num_anchors = u16::from_le_bytes([record[0], record[1]]) as usize;
+        let mask_len = u16::from_le_bytes([record[2], record[3]]) as usize;
+        let anchor_byte_len = num_anchors * core::mem::size_of::<RigidAnchor>();
+        let header_end = 4 + anchor_byte_len + mask_len;
+        let mask_slice = record
+            .get(4 + anchor_byte_len..header_end)
+            .ok_or_else(|| anyhow::anyhow!("ConformationDelta truncated in header/mask"))?;
+        Ok(mask_slice.iter().map(|b| b.count_ones()).sum())
+    }
+
     /// Decodes a `ConformationDelta` from its headerless rANS bitstream using precomputed $O(1)$
     /// 12-bit rANS decode slot LUTs.
     pub fn decode_rans_with_lut(

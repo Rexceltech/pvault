@@ -9,9 +9,41 @@
 //! - Aromatic residue percentage (`F + W + Y`, `aromatic_pct`)
 //! - Tryptophan + Tyrosine count (`W + Y`, `trp_tyr` for $\text{UV}_{280}$ extinction)
 //! - 1D amino acid Shannon composition entropy in bits (`seq_entropy`, $0.0..=4.322$)
+//! - Molecular weight in Daltons (`mw_da`, IUPAC average isotopic residue masses + terminal $\text{H}_2\text{O}$)
+//! - Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$)
 
+use crate::packed::packed_5bit_byte_len;
+use crate::simd::visit_packed_residues_5bit;
 use crate::types::Residue;
+use core::ops::ControlFlow;
 use serde::{Deserialize, Serialize};
+
+/// Standard IUPAC average isotopic amino acid residue masses in Daltons indexed by canonical `Residue` (`0..20`, `A..=Y`).
+pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = [
+    71.0788,  // A (0)
+    103.1388, // C (1)
+    115.0886, // D (2)
+    129.1155, // E (3)
+    147.1766, // F (4)
+    57.0519,  // G (5)
+    137.1411, // H (6)
+    113.1594, // I (7)
+    128.1741, // K (8)
+    113.1594, // L (9)
+    131.1926, // M (10)
+    114.1038, // N (11)
+    97.1167,  // P (12)
+    128.1307, // Q (13)
+    156.1875, // R (14)
+    87.0782,  // S (15)
+    101.1051, // T (16)
+    99.1326,  // V (17)
+    186.2132, // W (18)
+    163.176,  // Y (19)
+];
+
+const TERMINAL_WATER_MASS_DA: f32 = 18.01524;
+const NON_CANONICAL_RESIDUE_MASS_DA: f32 = 110.0;
 
 /// Kyte-Doolittle (1982) hydropathy index table indexed by canonical `Residue` (`0..20`, `A..=Y`).
 pub const KYTE_DOOLITTLE_HYDROPATHY: [f32; 20] = [
@@ -62,7 +94,7 @@ const Q74_GLU: f32 = -0.999_498_8; // -1 / (1 + 10^(4.1 - 7.4))
 const Q74_CYS: f32 = -0.111_656_24; // -1 / (1 + 10^(8.3 - 7.4))
 const Q74_TYR: f32 = -0.001_991_299; // -1 / (1 + 10^(10.1 - 7.4))
 
-/// Closed 8-variant ADT identifying a 1D biophysical sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).
+/// Closed 10-variant ADT identifying a 1D biophysical sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,22 +107,24 @@ pub enum BiophysicsMetric {
     AromaticPct = 6,
     TrpTyrCount = 7,
     ShannonEntropyBits = 8,
+    MolecularWeightDa = 9,
+    AliphaticIndex = 10,
 }
 
 impl BiophysicsMetric {
     /// Returns the short-circuit evaluation priority (`1..=8`, lower is cheaper).
     ///
     /// Orders $O(1)$ array lookups (`CysCount`, `TrpTyrCount`) and simple ratios/dot-products
-    /// (`CysPct`, `AromaticPct`, `Gravy`, `NetChargePh74`) ahead of transcendental math
-    /// (`ShannonEntropyBits`, `IsoelectricPoint`) when fusing multiple biophysical predicates
-    /// on the same decoded [`AaComposition`].
+    /// (`CysPct`, `AliphaticIndex`, `MolecularWeightDa`, `AromaticPct`, `Gravy`, `NetChargePh74`)
+    /// ahead of transcendental math (`ShannonEntropyBits`, `IsoelectricPoint`) when fusing
+    /// multiple biophysical predicates on the same decoded [`AaComposition`].
     #[inline]
     #[must_use]
     pub const fn eval_priority(self) -> u8 {
         match self {
             Self::CysCount => 1,
             Self::TrpTyrCount => 2,
-            Self::CysPct => 3,
+            Self::CysPct | Self::AliphaticIndex | Self::MolecularWeightDa => 3,
             Self::AromaticPct => 4,
             Self::Gravy => 5,
             Self::NetChargePh74 => 6,
@@ -100,6 +134,7 @@ impl BiophysicsMetric {
     }
 }
 
+const _: () = assert!(core::mem::size_of::<BiophysicsMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
 
 /// Serializable summary of 1D biophysical metrics for a sequence record.
@@ -113,6 +148,8 @@ pub struct BiophysicsSummaryDto {
     pub aromatic_pct: f32,
     pub trp_tyr_count: u16,
     pub seq_entropy: f32,
+    pub mw_da: f32,
+    pub aliphatic_index: f32,
 }
 
 /// Stack-allocated (`42 bytes`), zero-heap-allocation amino acid composition vector.
@@ -137,6 +174,24 @@ impl AaComposition {
             comp.add_residue(r);
         }
         comp
+    }
+
+    /// Builds an [`AaComposition`] directly from a 5-bit packed residue slice (`0` heap allocations).
+    /// Returns `None` if `packed` is shorter than `packed_5bit_byte_len(len)` or contains an invalid 5-bit code.
+    #[inline]
+    #[must_use]
+    pub fn from_packed_5bit(packed: &[u8], len: u16) -> Option<Self> {
+        if packed.len() < packed_5bit_byte_len(usize::from(len)) {
+            return None;
+        }
+        let mut comp = Self::EMPTY;
+        match visit_packed_residues_5bit(packed, len, |_, res| {
+            comp.add_residue(res);
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Continue(visited) if visited == len => Some(comp),
+            _ => None,
+        }
     }
 
     /// Increments the count for `r`.
@@ -216,10 +271,12 @@ impl AaComposition {
             BiophysicsMetric::AromaticPct => self.aromatic_pct(),
             BiophysicsMetric::TrpTyrCount => f32::from(self.trp_tyr_count()),
             BiophysicsMetric::ShannonEntropyBits => self.shannon_entropy_bits(),
+            BiophysicsMetric::MolecularWeightDa => self.molecular_weight_da(),
+            BiophysicsMetric::AliphaticIndex => self.aliphatic_index(),
         }
     }
 
-    /// Computes all 8 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`].
+    /// Computes all 10 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`].
     #[must_use]
     pub fn to_summary_dto(&self) -> BiophysicsSummaryDto {
         BiophysicsSummaryDto {
@@ -231,6 +288,8 @@ impl AaComposition {
             aromatic_pct: (self.aromatic_pct() * 100.0).round() / 100.0,
             trp_tyr_count: self.trp_tyr_count(),
             seq_entropy: (self.shannon_entropy_bits() * 1000.0).round() / 1000.0,
+            mw_da: (self.molecular_weight_da() * 10.0).round() / 10.0,
+            aliphatic_index: (self.aliphatic_index() * 100.0).round() / 100.0,
         }
     }
 
@@ -379,6 +438,39 @@ impl AaComposition {
         }
         h.max(0.0)
     }
+
+    /// Computes molecular weight in Daltons (`mw_da`) using standard IUPAC average isotopic
+    /// residue masses plus terminal water ($18.01524\text{ Da}$) when `total_len() > 0`.
+    #[inline]
+    #[must_use]
+    pub fn molecular_weight_da(&self) -> f32 {
+        if self.total_len() == 0 {
+            return 0.0;
+        }
+        let mut mass =
+            TERMINAL_WATER_MASS_DA + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
+        for (i, &cnt) in self.counts.iter().enumerate() {
+            mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
+        }
+        mass
+    }
+
+    /// Computes Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$):
+    /// $\text{AI} = \frac{100}{L_{\text{canon}}}\left(n_{\text{Ala}} + 2.9\,n_{\text{Val}} + 3.9\,(n_{\text{Ile}} + n_{\text{Leu}})\right)$.
+    #[inline]
+    #[must_use]
+    pub fn aliphatic_index(&self) -> f32 {
+        let canon = self.canonical_len();
+        if canon == 0 {
+            return 0.0;
+        }
+        let weighted = f32::from(self.counts[Residue::A.as_usize()])
+            + 2.9 * f32::from(self.counts[Residue::V.as_usize()])
+            + 3.9
+                * (f32::from(self.counts[Residue::I.as_usize()])
+                    + f32::from(self.counts[Residue::L.as_usize()]));
+        (100.0 * weighted) / (canon as f32)
+    }
 }
 
 #[cfg(test)]
@@ -414,5 +506,16 @@ mod tests {
         assert_eq!(pep.trp_tyr_count(), 2);
         // Uniform 20-AA distribution has maximum Shannon entropy log2(20) = 4.321928 bits
         assert!((pep.shannon_entropy_bits() - 20.0_f32.log2()).abs() < 1e-4);
+
+        // Molecular weight and Ikai (1980) aliphatic index
+        assert_eq!(AaComposition::EMPTY.molecular_weight_da(), 0.0);
+        assert_eq!(AaComposition::EMPTY.aliphatic_index(), 0.0);
+        // Uniform 20-AA peptide: 1 Ala + 1 Val + 1 Ile + 1 Leu over 20 residues -> 100 * (1 + 2.9 + 7.8) / 20 = 58.5
+        assert!((pep.aliphatic_index() - 58.5).abs() < 1e-4);
+        assert!((pep.molecular_weight_da() - 2395.7136).abs() < 0.05);
+
+        let packed = crate::packed::pack_residues_5bit(&parse_seq("ACDEFGHIKLMNPQRSTVWY"));
+        let from_packed = AaComposition::from_packed_5bit(&packed, 20).expect("valid packed");
+        assert_eq!(from_packed, pep);
     }
 }

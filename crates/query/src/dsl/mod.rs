@@ -39,7 +39,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dsl_parser_all_26_fields() {
+    fn test_dsl_parser_all_32_fields() {
         let queries = [
             "tax_id IN (9606, 10090)",
             "species ~= 'HUMAN'",
@@ -68,11 +68,29 @@ mod tests {
             "aromatic_pct >= 5.0",
             "trp_tyr >= 2",
             "seq_entropy >= 3.5",
+            "mw = 15000..45000",
+            "mol_weight <= 50000",
+            "da >= 10000",
+            "aliphatic_index >= 80.0",
+            "aliphatic = 70.0..110.0",
+            "ai >= 65.0",
+            "motif = 'C-x(2,4)-C-x(3)-[LIVMFYWC]-x(8)-H-x(3,5)-H'",
+            "prosite != 'N-x-[ST]'",
+            "pattern CONTAINS '[AC]-x-V-x(4)-{ED}'",
+            "motif ~= 'A-C-D-E'",
             "plddt >= 80",
             "resolution <= 2.2",
             "source IN ('pdb', 'afdb')",
             "conformations >= 2",
             "helix_pct >= 30.0 AND sheet_pct <= 40.0 AND coil_pct < 60.0",
+            "motif_3di = 'A-C-D-x(2,4)-[EF]'",
+            "3di != 'A-A-A-A'",
+            "state_3di CONTAINS 'D-P-x(2)-T'",
+            "struct_motif = 'A-x-C'",
+            "hinge_residues >= 5",
+            "hinge_count = 3..25",
+            "hinge_rmsd >= 2.5",
+            "conf_rmsd = 1.5..8.0",
         ];
         for q in queries {
             FilterExpr::parse(q).unwrap_or_else(|e| panic!("Failed to parse '{q}': {e}"));
@@ -98,14 +116,23 @@ mod tests {
         assert!(FilterExpr::parse("len IN 300..100").is_err());
         assert!(FilterExpr::parse("source = 'invalid_src'").is_err());
         assert!(FilterExpr::parse("plddt > 120").is_err());
+        assert!(FilterExpr::parse("motif >= 'C-x-C'").is_err());
+        assert!(FilterExpr::parse("motif = 10..20").is_err());
+        assert!(FilterExpr::parse("motif_3di = 'U-V-W'").is_err());
+        assert!(FilterExpr::parse("hinge_residues = -1").is_err());
+        assert!(FilterExpr::parse("hinge_rmsd = -0.5").is_err());
     }
 
     #[test]
-    fn test_biophysics_metric_predicates() {
-        let expr = FilterExpr::parse("pi >= 6.0 AND cys = 0").unwrap();
+    fn test_biophysics_and_motif_predicates() {
+        let expr = FilterExpr::parse(
+            "pi >= 6.0 AND cys = 0 AND mw <= 50000 AND aliphatic_index >= 80.0 AND motif != 'N-x-[ST]' AND 3di = 'A-C-D' AND hinge_residues >= 2 AND hinge_rmsd >= 1.5",
+        )
+        .unwrap();
         let FilterExpr::And(items) = expr else {
             panic!("expected And");
         };
+        assert_eq!(items.len(), 8);
         assert!(matches!(
             items[0],
             FilterExpr::Pred(FieldPredicate::Biophysics1d {
@@ -117,6 +144,48 @@ mod tests {
             items[1],
             FilterExpr::Pred(FieldPredicate::Biophysics1d {
                 metric: BiophysicsMetric::CysCount,
+                ..
+            })
+        ));
+        assert!(matches!(
+            items[2],
+            FilterExpr::Pred(FieldPredicate::Biophysics1d {
+                metric: BiophysicsMetric::MolecularWeightDa,
+                ..
+            })
+        ));
+        assert!(matches!(
+            items[3],
+            FilterExpr::Pred(FieldPredicate::Biophysics1d {
+                metric: BiophysicsMetric::AliphaticIndex,
+                ..
+            })
+        ));
+        assert!(matches!(
+            items[4],
+            FilterExpr::Pred(FieldPredicate::PrositeMotif {
+                polarity: PredicatePolarity::Negated,
+                ..
+            })
+        ));
+        assert!(matches!(
+            items[5],
+            FilterExpr::Pred(FieldPredicate::Structure3diMotif {
+                polarity: PredicatePolarity::Positive,
+                ..
+            })
+        ));
+        assert!(matches!(
+            items[6],
+            FilterExpr::Pred(FieldPredicate::Structure3d {
+                metric: Structure3dMetric::HingeResidues,
+                ..
+            })
+        ));
+        assert!(matches!(
+            items[7],
+            FilterExpr::Pred(FieldPredicate::Structure3d {
+                metric: Structure3dMetric::HingeRmsd,
                 ..
             })
         ));

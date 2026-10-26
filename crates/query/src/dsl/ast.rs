@@ -4,6 +4,7 @@
 //! and makes type-mismatched field comparisons unrepresentable after parsing.
 
 use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto};
+use pvault_core::search::PrositePattern;
 use pvault_core::types::{ClusterId, Percentage, SeqId, StructureSource, TaxId};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -310,7 +311,7 @@ impl StringMatchPredicate {
     }
 }
 
-/// Closed 6-variant `.p3d` numeric structural metric (`Option<Structure3dMetric>` is 1 byte via niche optimization).
+/// Closed 8-variant `.p3d` numeric structural metric (`Option<Structure3dMetric>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Structure3dMetric {
@@ -326,11 +327,30 @@ pub enum Structure3dMetric {
     SheetPct = 5,
     /// Percentage (`0.0..=100.0`) of State 0 residues in loop/turn/coil (`SecondaryStructure::Loop | Turn`).
     CoilPct = 6,
+    /// Active hinge residue count between State 0 and State 1 (`POPCNT` of `active_residue_mask`, `0` if `conf_count < 2`).
+    HingeResidues = 7,
+    /// Reconstructed 3D backbone RMSD in Ångströms between State 0 and State 1 (`0.0` if `conf_count < 2`).
+    HingeRmsd = 8,
 }
 
+impl Structure3dMetric {
+    /// Returns the short-circuit evaluation priority within Tier 3B (`1..=5`, lower is cheaper).
+    #[inline]
+    #[must_use]
+    pub const fn eval_priority(self) -> u8 {
+        match self {
+            Self::Plddt | Self::Resolution | Self::Conformations => 1,
+            Self::HingeResidues => 3,
+            Self::HelixPct | Self::SheetPct | Self::CoilPct => 4,
+            Self::HingeRmsd => 5,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Structure3dMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<Structure3dMetric>>() == 1);
 
-/// Closed sum type of all 26 filterable fields across Cost Tiers 0–3B.
+/// Closed sum type of all 32 filterable fields across Cost Tiers 0–3B.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldPredicate {
     // --- Tier 0: Index & Bitmap Operations ---
@@ -354,9 +374,14 @@ pub enum FieldPredicate {
     Cov(NumericPredicate<Percentage>),
     IsCentroid(bool),
 
-    // --- Tier 3B: .p3d 3D Structural & Secondary Structure ---
+    // --- Tier 3B: .p3d 3D Structural, 3Di Motif, Secondary Structure & Hinge Dynamics ---
     StructureSource {
         sources: Vec<StructureSource>,
+        polarity: PredicatePolarity,
+    },
+    Structure3diMotif {
+        pattern: PrositePattern,
+        raw: String,
         polarity: PredicatePolarity,
     },
     Structure3d {
@@ -364,10 +389,15 @@ pub enum FieldPredicate {
         pred: NumericPredicate<f32>,
     },
 
-    // --- Tier 3A: 1D Biophysical Properties (from AaComposition [u16; 20]) ---
+    // --- Tier 3A: 1D Biophysical Properties & PROSITE Sequence Motifs ---
     Biophysics1d {
         metric: BiophysicsMetric,
         pred: NumericPredicate<f32>,
+    },
+    PrositeMotif {
+        pattern: PrositePattern,
+        raw: String,
+        polarity: PredicatePolarity,
     },
 }
 
@@ -391,16 +421,34 @@ impl FieldPredicate {
             Self::SeqLen(_) | Self::PctId(_) | Self::Cov(_) | Self::IsCentroid(_) => {
                 EvalCostTier::Tier2SeqDir
             }
-            Self::StructureSource { .. } | Self::Structure3d { .. } => {
-                EvalCostTier::Tier3BStructure3D
+            Self::StructureSource { .. }
+            | Self::Structure3diMotif { .. }
+            | Self::Structure3d { .. } => EvalCostTier::Tier3BStructure3D,
+            Self::Biophysics1d { .. } | Self::PrositeMotif { .. } => {
+                EvalCostTier::Tier3ABiophysics1D
             }
-            Self::Biophysics1d { .. } => EvalCostTier::Tier3ABiophysics1D,
+        }
+    }
+
+    /// Returns the short-circuit evaluation priority within Tier 3B (`1..=5`, lower is cheaper).
+    #[inline]
+    #[must_use]
+    pub const fn p3d_eval_priority(&self) -> u8 {
+        match self {
+            Self::StructureSource { .. } => 1,
+            Self::Structure3diMotif { .. } => 2,
+            Self::Structure3d { metric, .. } => metric.eval_priority(),
+            _ => 255,
         }
     }
 }
 
 /// Closed Recursive Algebraic Data Type representing a parsed `WHERE` boolean filter expression.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "FilterExpr nodes live in small parsed query ASTs (<= 64 nodes) and are not stored in bulk collections"
+)]
 pub enum FilterExpr {
     /// Unconstrained universe (`0..num_seqs`).
     #[default]

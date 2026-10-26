@@ -575,3 +575,159 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end verification of 1D PROSITE motifs, 3Di structural motifs, MW/Aliphatic Index, and multi-state hinge predicates"
+)]
+fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
+    use crate::p3d::{P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter};
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+
+    // FamA: A1/A2/A3 have N-x-[ST] glycosylation site ("NQST" -> N-Q-S at pos 12..14) and A3 has C-terminal F.
+    // FamB: B1/B2 replace N-Q-S-T with A-Q-R-A (de-glycosylated) and have higher Aliphatic Index (extra A/V/L).
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamA\n",
+        "#=GF AC PF00100.1\n",
+        "#=GS A1/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A3/1-20 DE Tax=Mus musculus TaxID=10090\n",
+        "A1/1-20 ACDEFGHIKLMNQSTPVVWY\n",
+        "A2/1-20 ACDEFGHIKLMNQSTPVVWY\n",
+        "A3/1-20 ACDEFGHIKLMNQSTPVVWF\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamB\n",
+        "#=GF AC PF00200.1\n",
+        "#=GS B1/1-20 DE Tax=Danio rerio TaxID=7955\n",
+        "#=GS B2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "B1/1-20 ACDEFGHIKLMAQRAPVVLL\n",
+        "B2/1-20 ACDEFGHIKLMAQRAPVVLL\n",
+        "//\n"
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("motifs_test.pvault");
+    let p3d_path = tmp.path().join("motifs_test.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let seq0_res = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
+    let seq3_res = pvault_reader.decode_sequence(SeqId::new(3).unwrap())?;
+
+    // Chain 0 (A1/1-20, seq 0): 2 conformations with 0.35 rad hinge perturbation
+    let ens0 = VaultService::<LocalMmapStorage>::synthesize_default_ensemble(&seq0_res, 0.35)?;
+    let states0_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_res)?);
+    let span20 = ResidueSpan::new(MemberPos(0), NonZeroU16::new(20).unwrap());
+
+    // Chain 1 (B1/1-20, seq 3): 1 conformation only (single-state static structure)
+    let ens3 = VaultService::<LocalMmapStorage>::synthesize_default_ensemble(&seq3_res, 0.0)?;
+    let mut states3_3di = vec![pvault_core::types::State3Di::S0; 20];
+    states3_3di[0] = pvault_core::types::State3Di::S2; // 'C'
+    states3_3di[1] = pvault_core::types::State3Di::S3; // 'D'
+    states3_3di[2] = pvault_core::types::State3Di::S4; // 'E'
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "A1/1-20".to_owned(),
+        secondary_accession: None,
+        description: "Multi-state chain A1".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq0_res.clone(),
+        span: span20,
+        resolution: Some(ExperimentalResolution::from_hundredths(180).unwrap()),
+        source: StructureSource::Experimental,
+        mean_plddt: 92,
+        states_3di: states0_3di,
+        state0_frame: ens0.state0,
+        variants: vec![P3dVariantInput {
+            delta: ens0.variant_deltas[0].clone(),
+            condition_dict_id: 1,
+            source: StructureSource::Experimental,
+            mean_plddt: 90,
+        }],
+    })?;
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "B1/1-20".to_owned(),
+        secondary_accession: None,
+        description: "Single-state chain B1".to_owned(),
+        tax_id: TaxId::new(7955),
+        residues: seq3_res.clone(),
+        span: span20,
+        resolution: None,
+        source: StructureSource::Af3OrBoltz2,
+        mean_plddt: 88,
+        states_3di: states3_3di,
+        state0_frame: ens3.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
+
+    // 1. 1D PROSITE motif: `motif != "N-x-[ST]"` selects only FamB (seqs 3, 4)
+    for mode in [
+        BiophysicsEvalMode::CentroidFast,
+        BiophysicsEvalMode::ExactMember,
+    ] {
+        let deglyco =
+            service.evaluate_filter_expr(&FilterExpr::parse("motif != 'N-x-[ST]'")?, mode)?;
+        assert_eq!(deglyco.iter().collect::<Vec<_>>(), vec![3, 4]);
+
+        // Anchored >= 7-aa literal run (`A-C-D-E-F-G-H-I`) exercises SyncmerIndex shortlisting in CentroidFast
+        let anchored = service.evaluate_filter_expr(
+            &FilterExpr::parse("motif = 'A-C-D-E-F-G-H-I' AND motif != 'N-x-[ST]'")?,
+            mode,
+        )?;
+        assert_eq!(anchored.iter().collect::<Vec<_>>(), vec![3, 4]);
+    }
+
+    // 2. ExactMember vs CentroidFast difference on member-specific C-terminal residue (`V-W-F` only in seq 2)
+    let exact_vwf = service.evaluate_filter_expr(
+        &FilterExpr::parse("motif = 'V-W-F'")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert_eq!(exact_vwf.iter().collect::<Vec<_>>(), vec![2]);
+
+    // 3. MW and Aliphatic Index in WHERE and BiophysicsSummaryDto
+    let b_ai = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
+        Some("aliphatic_index >= 80.0 AND mw = 1500..3000"),
+        BiophysicsEvalMode::ExactMember,
+    )?)?;
+    assert_eq!(b_ai.bitmap.iter().collect::<Vec<_>>(), vec![3, 4]);
+    assert!(b_ai.summary.records[0].biophysics.mw_da > 2000.0);
+    assert!(b_ai.summary.records[0].biophysics.aliphatic_index >= 80.0);
+
+    // 4. 3Di structural motif (`3di = "C-D-E"` matches chain 1 -> seq 3 by accession and seq 4 by identical SeqHash64)
+    let m3di = service.evaluate_filter_expr(
+        &FilterExpr::parse("3di = 'C-D-E'")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert_eq!(m3di.iter().collect::<Vec<_>>(), vec![3, 4]);
+
+    // 5. Multi-state hinge predicates (`hinge_residues` & `hinge_rmsd`):
+    // Chain 0 (seq 0 & seq 1 via SeqHash64) has 2 conformations with active hinge residues > 0 and RMSD > 0.
+    // Chain 1 (seq 3 & seq 4 via SeqHash64) has only 1 conformation -> hinge_residues == 0 and hinge_rmsd == 0.0.
+    let hinge_active = service.evaluate_filter_expr(
+        &FilterExpr::parse("hinge_residues >= 1 AND hinge_rmsd > 0.05")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert_eq!(hinge_active.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    let hinge_zero = service.evaluate_filter_expr(
+        &FilterExpr::parse("has_3d = true AND hinge_residues = 0 AND hinge_rmsd = 0.0")?,
+        BiophysicsEvalMode::ExactMember,
+    )?;
+    assert_eq!(hinge_zero.iter().collect::<Vec<_>>(), vec![3, 4]);
+
+    Ok(())
+}

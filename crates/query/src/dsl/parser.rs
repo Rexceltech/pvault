@@ -11,6 +11,7 @@
 )]
 
 use pvault_core::biophysics::BiophysicsMetric;
+use pvault_core::search::PrositePattern;
 use pvault_core::types::{ClusterId, Percentage, SeqId, StructureSource, TaxId};
 
 use super::ast::{
@@ -582,8 +583,26 @@ impl<'a> Parser<'a> {
                     pred: np,
                 })
             }
+            "hinge_residues" | "hinge_count" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_non_negative_f32)?;
+                Ok(FieldPredicate::Structure3d {
+                    metric: Structure3dMetric::HingeResidues,
+                    pred: np,
+                })
+            }
+            "hinge_rmsd" | "conf_rmsd" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_non_negative_f32)?;
+                Ok(FieldPredicate::Structure3d {
+                    metric: Structure3dMetric::HingeRmsd,
+                    pred: np,
+                })
+            }
+            "motif_3di" | "3di" | "state_3di" | "struct_motif" => {
+                self.parse_motif_predicate(field_raw, true)
+            }
 
-            // Tier 3A (1D Biophysics)
+            // Tier 3A (1D Biophysics & PROSITE Sequence Motifs)
+            "motif" | "prosite" | "pattern" => self.parse_motif_predicate(field_raw, false),
             "pi" | "isoelectric_point" => {
                 let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
                 Ok(FieldPredicate::Biophysics1d {
@@ -640,8 +659,22 @@ impl<'a> Parser<'a> {
                     pred: np,
                 })
             }
+            "mw" | "mol_weight" | "da" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
+                Ok(FieldPredicate::Biophysics1d {
+                    metric: BiophysicsMetric::MolecularWeightDa,
+                    pred: np,
+                })
+            }
+            "aliphatic_index" | "aliphatic" | "ai" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
+                Ok(FieldPredicate::Biophysics1d {
+                    metric: BiophysicsMetric::AliphaticIndex,
+                    pred: np,
+                })
+            }
             _ => anyhow::bail!(
-                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, cluster_id, seq_id, accession, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, pi, charge, gravy, cys, cys_pct, aromatic_pct, trp_tyr, seq_entropy, plddt, resolution, source, conformations, helix_pct, sheet_pct, coil_pct"
+                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, cluster_id, seq_id, accession, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, aromatic_pct, trp_tyr, seq_entropy, plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
             ),
         }
     }
@@ -1189,6 +1222,115 @@ impl<'a> Parser<'a> {
             polarity: pol,
         })
     }
+
+    fn parse_motif_predicate(
+        &mut self,
+        field_name: &str,
+        is_3di: bool,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut negated = false;
+        if self.consume_ident_eq("NOT").is_some() {
+            negated = true;
+        }
+
+        let op_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected operator (=, !=, ~=, CONTAINS, NOT) after motif field '{field_name}'"
+            )
+        })?;
+
+        let val_sp = match op_sp.tok {
+            Token::Ident(kw) if kw.eq_ignore_ascii_case("CONTAINS") => {
+                self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected PROSITE pattern string after 'CONTAINS' for '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    )
+                })?
+            }
+            Token::TildeEq | Token::Op(CompOp::Eq) => self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected PROSITE pattern string after operator for '{field_name}' at byte offset {}",
+                    op_sp.offset
+                )
+            })?,
+            Token::Op(CompOp::Ne) => {
+                negated = !negated;
+                self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected PROSITE pattern string after '!=' for '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    )
+                })?
+            }
+            Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
+            _ => anyhow::bail!(
+                "Invalid operator {:?} for motif field '{field_name}' at byte offset {} (expected =, !=, ~=, CONTAINS, or NOT)",
+                op_sp.tok,
+                op_sp.offset
+            ),
+        };
+
+        if matches!(
+            self.peek().map(|t| t.tok),
+            Some(Token::DotDot | Token::DotDotEq)
+        ) {
+            anyhow::bail!(
+                "Range operator '..' is not supported for motif field '{field_name}' at byte offset {}",
+                val_sp.offset
+            );
+        }
+
+        let raw = match val_sp.tok {
+            Token::Quoted(s) | Token::Ident(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "Empty motif pattern for field '{field_name}' at byte offset {}",
+                        val_sp.offset
+                    );
+                }
+                trimmed.to_owned()
+            }
+            _ => anyhow::bail!(
+                "Expected string or pattern literal for motif field '{field_name}' at byte offset {}, found {:?}",
+                val_sp.offset,
+                val_sp.tok
+            ),
+        };
+
+        let polarity = if negated {
+            PredicatePolarity::Negated
+        } else {
+            PredicatePolarity::Positive
+        };
+
+        if is_3di {
+            let pattern = PrositePattern::compile_3di(&raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid 3Di motif pattern '{raw}' for field '{field_name}' at byte offset {}: {e}",
+                    val_sp.offset
+                )
+            })?;
+            Ok(FieldPredicate::Structure3diMotif {
+                pattern,
+                raw,
+                polarity,
+            })
+        } else {
+            let pattern = PrositePattern::compile(&raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid PROSITE pattern '{raw}' for field '{field_name}' at byte offset {}: {e}",
+                    val_sp.offset
+                )
+            })?;
+            Ok(FieldPredicate::PrositeMotif {
+                pattern,
+                raw,
+                polarity,
+            })
+        }
+    }
 }
 
 fn extract_string_token(field_name: &str, sp: SpannedToken<'_>) -> anyhow::Result<String> {
@@ -1326,6 +1468,14 @@ fn parse_positive_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f
     let v = parse_f32(field, raw, offset)?;
     if v <= 0.0 {
         anyhow::bail!("Value '{raw}' must be > 0.0 for field '{field}' at byte offset {offset}");
+    }
+    Ok(v)
+}
+
+fn parse_non_negative_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
+    let v = parse_f32(field, raw, offset)?;
+    if v < 0.0 {
+        anyhow::bail!("Value '{raw}' must be >= 0.0 for field '{field}' at byte offset {offset}");
     }
     Ok(v)
 }

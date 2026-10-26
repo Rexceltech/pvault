@@ -1,9 +1,9 @@
 //! Bit-Parallel PROSITE Motif Scanner (`pvault_core::search::prosite`).
 
-use crate::packed::unpack_residue_at;
+use crate::packed::{unpack_3di_at, unpack_residue_at};
 use crate::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
-use crate::simd::decode_8_residues_swar;
-use crate::types::{CentroidPos, Residue};
+use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
+use crate::types::{CentroidPos, Residue, State3Di};
 use core::num::NonZeroU16;
 
 /// 1-based inclusive motif match coordinate span (`4 bytes`, `size_of::<Option<MotifSpan>>() == 4`).
@@ -17,7 +17,7 @@ const _: () = assert!(core::mem::size_of::<MotifSpan>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<MotifSpan>>() == 4);
 
 /// Compiled bit-parallel Shift-Or (Baeza-Yates) pattern matcher for PROSITE motifs up to 64 positions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrositePattern {
     /// For each residue `0..26`, bit `j` is `0` if position `j` matches that residue, else `1`.
     char_masks: [u64; Residue::COUNT],
@@ -129,6 +129,64 @@ impl PrositePattern {
         })
     }
 
+    /// Compiles a 3Di structural motif pattern over the 20-state `State3Di` alphabet (`A..=T` plus `x`/`X` wildcard,
+    /// `[...]` inclusion brackets, `{...}` exclusion braces, and `(n)` / `(n,m)` bounded quantifiers)
+    /// into a bit-parallel Shift-Or `PrositePattern`.
+    pub fn compile_3di(pattern: &str) -> anyhow::Result<Self> {
+        let mut char_masks = [!0u64; Residue::COUNT];
+        let mut optional_pos_mask = 0u64;
+        let mut pos = 0usize;
+        let mut min_len = 0usize;
+
+        let trimmed = pattern.trim().trim_matches('-');
+        if trimmed.is_empty() {
+            anyhow::bail!("Empty 3Di motif pattern");
+        }
+
+        for token in trimmed.split('-') {
+            if token.is_empty() {
+                continue;
+            }
+            let (base, min_rep, max_rep) = parse_token_repetition(token)?;
+            if min_rep == 0 || max_rep < min_rep {
+                anyhow::bail!(
+                    "Invalid repetition range ({min_rep}, {max_rep}) in 3Di token '{token}'"
+                );
+            }
+            if pos + max_rep > 64 {
+                anyhow::bail!("3Di motif pattern exceeds 64-bit Shift-Or state capacity");
+            }
+
+            let allowed = parse_3di_class(base)?;
+            for r in 0..max_rep {
+                let bit = 1u64 << (pos + r);
+                for (st_idx, &is_ok) in allowed.iter().enumerate() {
+                    if is_ok {
+                        char_masks[st_idx] &= !bit;
+                    }
+                }
+                if r >= min_rep {
+                    optional_pos_mask |= bit;
+                }
+            }
+            pos += max_rep;
+            min_len += min_rep;
+        }
+
+        if pos == 0 {
+            anyhow::bail!("3Di motif pattern compiled to 0 positions");
+        }
+
+        Ok(Self {
+            char_masks,
+            optional_pos_mask,
+            min_len: min_len.max(1),
+            len: pos,
+            accept_bit: 1u64 << (pos - 1),
+            strict_syncmer_anchors: Vec::new(),
+        })
+    }
+
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -176,6 +234,19 @@ impl PrositePattern {
     #[inline]
     fn step_state(&self, state: u64, res: Residue) -> u64 {
         self.step_state_with_entry(state, res, true)
+    }
+
+    #[inline]
+    fn step_state_3di(&self, mut state: u64, st: State3Di) -> u64 {
+        state = (state << 1) | self.char_masks[st.as_usize()];
+        let opt = self.optional_pos_mask;
+        if opt != 0 {
+            let can_skip = ((!state) << 1) & opt;
+            state &= !can_skip;
+            let can_skip2 = ((!state) << 1) & opt;
+            state &= !can_skip2;
+        }
+        state
     }
 
     /// Scans an unpacked `&[Residue]` slice in $O(L)$ branchless bitwise operations, returning
@@ -329,6 +400,106 @@ impl PrositePattern {
         }
         false
     }
+
+    /// Returns `true` if unpacked `states` matches the compiled 3Di structural motif anywhere.
+    #[inline]
+    #[must_use]
+    pub fn is_match_3di(&self, states: &[State3Di]) -> bool {
+        if states.len() < self.min_len {
+            return false;
+        }
+        let mut state = !0u64;
+        for &st in states {
+            state = self.step_state_3di(state, st);
+            if (state & self.accept_bit) == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Scans a 5-bit packed `State3Di` buffer directly without allocating a `Vec<State3Di>`.
+    ///
+    /// Uses an unrolled 8-state (`40-bit` = `5-byte` stride) SWAR Shift-Or inner loop that
+    /// accumulates active match states in `hit_acc` and branches only once per 8 residues.
+    #[inline]
+    #[must_use]
+    pub fn is_match_packed_3di(&self, packed: &[u8], len: usize) -> bool {
+        if len < self.min_len {
+            return false;
+        }
+        let mut state = !0u64;
+        let accept = self.accept_bit;
+        let mut idx = 0usize;
+        let mut byte_idx = 0usize;
+
+        if self.optional_pos_mask == 0 {
+            while idx + 8 <= len && byte_idx + 5 <= packed.len() {
+                let b = &packed[byte_idx..byte_idx + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if let Some(block) = decode_8_state3di_swar(w) {
+                    let mut hit_acc = !0u64;
+                    for st in block {
+                        state = (state << 1) | self.char_masks[st.as_usize()];
+                        hit_acc &= state;
+                    }
+                    if (hit_acc & accept) == 0 {
+                        return true;
+                    }
+                    idx += 8;
+                    byte_idx += 5;
+                } else {
+                    break;
+                }
+            }
+            while idx < len {
+                let Ok(pos) = u16::try_from(idx) else {
+                    return false;
+                };
+                let Some(st) = unpack_3di_at(packed, CentroidPos(pos)) else {
+                    return false;
+                };
+                state = (state << 1) | self.char_masks[st.as_usize()];
+                if (state & accept) == 0 {
+                    return true;
+                }
+                idx += 1;
+            }
+        } else {
+            while idx + 8 <= len && byte_idx + 5 <= packed.len() {
+                let b = &packed[byte_idx..byte_idx + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if let Some(block) = decode_8_state3di_swar(w) {
+                    let mut hit_acc = !0u64;
+                    for st in block {
+                        state = self.step_state_3di(state, st);
+                        hit_acc &= state;
+                    }
+                    if (hit_acc & accept) == 0 {
+                        return true;
+                    }
+                    idx += 8;
+                    byte_idx += 5;
+                } else {
+                    break;
+                }
+            }
+            while idx < len {
+                let Ok(pos) = u16::try_from(idx) else {
+                    return false;
+                };
+                let Some(st) = unpack_3di_at(packed, CentroidPos(pos)) else {
+                    return false;
+                };
+                state = self.step_state_3di(state, st);
+                if (state & accept) == 0 {
+                    return true;
+                }
+                idx += 1;
+            }
+        }
+        false
+    }
 }
 
 fn parse_token_repetition(token: &str) -> anyhow::Result<(&str, usize, usize)> {
@@ -383,4 +554,113 @@ fn parse_residue_class(base: &str) -> anyhow::Result<[bool; Residue::COUNT]> {
         return Ok(mask);
     }
     anyhow::bail!("Unrecognized PROSITE token '{base}'");
+}
+
+#[inline]
+const fn parse_3di_symbol(b: u8) -> Option<usize> {
+    let upper = b.to_ascii_uppercase();
+    if upper >= b'A' && upper <= b'T' {
+        Some((upper - b'A') as usize)
+    } else {
+        None
+    }
+}
+
+fn parse_3di_class(base: &str) -> anyhow::Result<[bool; State3Di::COUNT]> {
+    if base.eq_ignore_ascii_case("x") {
+        return Ok([true; State3Di::COUNT]);
+    }
+    if base.starts_with('[') && base.ends_with(']') {
+        let inner = &base[1..base.len() - 1];
+        if inner.is_empty() {
+            anyhow::bail!("Empty 3Di bracket '[]' in motif_3di pattern");
+        }
+        let mut mask = [false; State3Di::COUNT];
+        for b in inner.bytes() {
+            let idx = parse_3di_symbol(b).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid 3Di state '{}' in bracket (expected A..=T)",
+                    b as char
+                )
+            })?;
+            mask[idx] = true;
+        }
+        return Ok(mask);
+    }
+    if base.starts_with('{') && base.ends_with('}') {
+        let inner = &base[1..base.len() - 1];
+        if inner.is_empty() {
+            anyhow::bail!("Empty 3Di negation '{{}}' in motif_3di pattern");
+        }
+        let mut mask = [true; State3Di::COUNT];
+        for b in inner.bytes() {
+            let idx = parse_3di_symbol(b).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid 3Di state '{}' in negation (expected A..=T)",
+                    b as char
+                )
+            })?;
+            mask[idx] = false;
+        }
+        return Ok(mask);
+    }
+    if base.len() == 1 {
+        let b = base.as_bytes()[0];
+        let idx = parse_3di_symbol(b).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid single 3Di state '{base}' in motif_3di pattern (expected A..=T or x)"
+            )
+        })?;
+        let mut mask = [false; State3Di::COUNT];
+        mask[idx] = true;
+        return Ok(mask);
+    }
+    anyhow::bail!("Unrecognized 3Di motif token '{base}'");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packed::pack_3di_5bit;
+
+    #[test]
+    fn test_compile_and_match_packed_3di() {
+        let pat = PrositePattern::compile_3di("A-[BD]-x(2,4)-{P}-T").expect("valid 3Di pattern");
+        // Build a 14-state 3Di sequence (> 8 states to exercise 8-state SWAR + scalar tail):
+        // S2(C), S2(C), S0(A), S3(D), S5(F), S6(G), S7(H), S1(B), S19(T), S0(A), S0(A), S0(A), S0(A), S0(A)
+        let states = [
+            State3Di::S2,
+            State3Di::S2,
+            State3Di::S0,  // A
+            State3Di::S3,  // D (matches [BD])
+            State3Di::S5,  // x1
+            State3Di::S6,  // x2
+            State3Di::S7,  // x3
+            State3Di::S1,  // B (matches {P}, since P is S15)
+            State3Di::S19, // T
+            State3Di::S0,
+            State3Di::S0,
+            State3Di::S0,
+            State3Di::S0,
+            State3Di::S0,
+        ];
+        let packed = pack_3di_5bit(&states);
+        assert!(pat.is_match_3di(&states));
+        assert!(pat.is_match_packed_3di(&packed, states.len()));
+
+        // Replace S1(B) at index 7 with S15(P), which violates {P}
+        let mut bad_states = states;
+        bad_states[7] = State3Di::S15;
+        let bad_packed = pack_3di_5bit(&bad_states);
+        assert!(!pat.is_match_3di(&bad_states));
+        assert!(!pat.is_match_packed_3di(&bad_packed, bad_states.len()));
+
+        // Verify invalid 3Di characters (U..=Z) are rejected at compile time
+        for invalid in ["U-A-B", "A-[UV]-C", "A-{W}-D", "A-Y-B", "A-Z-B"] {
+            assert!(
+                PrositePattern::compile_3di(invalid).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+    }
 }

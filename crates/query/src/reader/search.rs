@@ -189,7 +189,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         }
         let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
         let chunk_len = clusters.len().div_ceil(target_chunks).clamp(256, 32_768);
-        let arena = view.centroid_arena();
+        let arena = view.centroid_aa_arena();
         #[expect(
             clippy::cast_possible_truncation,
             reason = "pattern.min_len() is <= 64, which fits in u16"

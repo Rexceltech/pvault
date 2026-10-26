@@ -739,15 +739,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         out
     }
 
-    /// Unpacks the 5-bit `State3Di` structural alphabet profile for `chain_id` from Section 3 (`State3DiArena`, zero I/O).
-    pub fn unpack_chain_3di(&self, chain_id: P3dChainId) -> anyhow::Result<Vec<State3Di>> {
-        let view = self.index_view();
+    /// Returns the zero-copy 5-bit packed `State3Di` byte slice and residue length for `chain_id`
+    /// directly from Section 3 (`State3DiArena`, zero I/O, zero heap allocation).
+    pub fn chain_3di_packed(&self, chain_id: P3dChainId) -> anyhow::Result<(&[u8], usize)> {
+        let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
         let len = entry.state3di_len as usize;
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok((&[], 0));
         }
         #[expect(
             clippy::cast_possible_truncation,
@@ -759,6 +760,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .state3di_arena()
             .get(offset..offset + byte_len)
             .ok_or_else(|| anyhow::anyhow!("P3D State3Di slice out of bounds"))?;
+        Ok((slice, len))
+    }
+
+    /// Unpacks the 5-bit `State3Di` structural alphabet profile for `chain_id` from Section 3 (`State3DiArena`, zero I/O).
+    pub fn unpack_chain_3di(&self, chain_id: P3dChainId) -> anyhow::Result<Vec<State3Di>> {
+        let (slice, len) = self.chain_3di_packed(chain_id)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         unpack_3di_5bit(slice, len)
             .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit State3Di token in P3D State3DiArena"))
     }
@@ -938,6 +948,94 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let extent = state0_conf.frame_extent()?;
         let bytes = self.storage.fetch_extent(extent).ok()?;
         AnchoredTorsionFrame::secondary_structure_pcts_from_bytes(&bytes)
+    }
+
+    /// Returns the number of active hinge residues between `State 0` and `State 1` for `chain_id`
+    /// by reading only the unencoded `active_residue_mask` prefix of `State 1`'s conformation record
+    /// (`POPCNT`, zero rANS decoding, zero State 0 frame read, zero `NeRF` coordinate reconstruction).
+    /// Returns `Ok(0)` immediately if `conf_count < 2`.
+    pub fn chain_active_hinge_residues(&self, chain_id: P3dChainId) -> anyhow::Result<u32> {
+        let view = self.index_view();
+        let entry = view
+            .chain_entry(chain_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        if entry.conf_count < 2 {
+            return Ok(0);
+        }
+        let state1_idx = (entry.first_conf_id as usize).saturating_add(1);
+        let state1_conf = view
+            .confs()
+            .get(state1_idx)
+            .ok_or_else(|| anyhow::anyhow!("P3D State 1 conformation out of bounds"))?;
+        let extent = state1_conf
+            .frame_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid ShardId on State 1 RawConformationEntry"))?;
+        let bytes = self.storage.fetch_extent(extent)?;
+        ConformationDelta::active_residue_count_from_bytes(&bytes)
+    }
+
+    /// Computes the direct anchored 3D backbone RMSD in Ångströms (`compute_backbone_rmsd`) between
+    /// reconstructed `State 0` and `State 1` coordinates for `chain_id`.
+    /// Returns `Ok(0.0)` immediately if `conf_count < 2`.
+    pub fn chain_hinge_backbone_rmsd(&self, chain_id: P3dChainId) -> anyhow::Result<f32> {
+        let view = self.index_view();
+        let entry = view
+            .chain_entry(chain_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        if entry.conf_count < 2 {
+            return Ok(0.0);
+        }
+        let conf_start = entry.first_conf_id as usize;
+        let conf_pair = view
+            .confs()
+            .get(conf_start..conf_start + 2)
+            .ok_or_else(|| anyhow::anyhow!("P3D ConformationDir State 0..2 range out of bounds"))?;
+        let state0_conf = &conf_pair[0];
+        let state1_conf = &conf_pair[1];
+        if !state0_conf.is_reference_state() {
+            anyhow::bail!(
+                "First conformation of P3dChainId {} is not ReferenceState0",
+                chain_id.get()
+            );
+        }
+
+        let first_extent = state0_conf
+            .frame_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid ShardId on State 0 RawConformationEntry"))?;
+        let second_extent = state1_conf
+            .frame_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid ShardId on State 1 RawConformationEntry"))?;
+        let total_span_bytes = u32::try_from(
+            (second_extent.offset + u64::from(second_extent.len))
+                .saturating_sub(first_extent.offset),
+        )?;
+        let coalesced_extent =
+            ByteExtent::new(first_extent.shard, first_extent.offset, total_span_bytes);
+        let arena_bytes = self.storage.fetch_extent(coalesced_extent)?;
+
+        let rel0_end = state0_conf.total_frame_byte_len() as usize;
+        let state0_slice = arena_bytes
+            .get(0..rel0_end)
+            .ok_or_else(|| anyhow::anyhow!("State 0 frame slice out of bounds"))?;
+        let state0 = AnchoredTorsionFrame::from_bytes(state0_slice)?;
+
+        let rel1_start = usize::try_from(state1_conf.frame_offset - first_extent.offset)?;
+        let rel1_end = rel1_start + (state1_conf.total_frame_byte_len() as usize);
+        let state1_slice = arena_bytes
+            .get(rel1_start..rel1_end)
+            .ok_or_else(|| anyhow::anyhow!("State 1 conformation slice out of bounds"))?;
+        let delta1 = ConformationDelta::decode_rans_with_lut(
+            &view.header().global_rans_cdfs,
+            &self.decode_luts,
+            &state0,
+            state1_slice,
+        )?;
+        let frame1 = delta1.apply(&state0)?;
+
+        let residues = self.unpack_chain_residues(chain_id)?;
+        let coords0 = state0.reconstruct_full(&residues)?;
+        let coords1 = frame1.reconstruct_full(&residues)?;
+        Ok(compute_backbone_rmsd(&coords0, &coords1))
     }
 
     /// Three-stage structural homology search over `.p3d` Section 3 (`State3DiArena`) and Section 5 (`ConformationArena`)
