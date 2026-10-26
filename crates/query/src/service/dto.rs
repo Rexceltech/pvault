@@ -114,9 +114,16 @@ impl ConformationFilter {
 const _: () = assert!(core::mem::size_of::<Option<ConformationFilter>>() == 1);
 
 /// Declarative metadata filter specification for vault-wide filtering, PROSITE scans, and homolog search.
+///
+/// Supports server-side `RM-42` boolean set algebra (`AND` via `base_bitmap`, sequence-level `NOT`
+/// via `exclude_bitmap`, cluster-level `NOT` via `exclude_clusters_of_bitmap`, and `OR` via
+/// `union_bitmap`) directly inside `pvault-query`.
 #[derive(Clone, Debug, Default)]
 pub struct MetadataFilterSpec<'a> {
     pub base_bitmap: Option<&'a RoaringBitmap>,
+    pub exclude_bitmap: Option<&'a RoaringBitmap>,
+    pub exclude_clusters_of_bitmap: Option<&'a RoaringBitmap>,
+    pub union_bitmap: Option<&'a RoaringBitmap>,
     pub tax_id: Option<TaxId>,
     pub exclude_tax_ids: &'a [TaxId],
     pub species_mnemonic: Option<&'a str>,

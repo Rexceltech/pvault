@@ -339,6 +339,90 @@ impl<S: VaultStorage> VaultReader<S> {
         })
     }
 
+    /// Resolves the set of unique `ClusterId`s (as a `RoaringBitmap` of 0-based cluster indices)
+    /// containing at least one sequence from `seed_members`.
+    ///
+    /// Exploits the strictly ascending iteration order of `RoaringBitmap` and the contiguous
+    /// `[first_seq_id .. first_seq_id + member_count)` cluster range invariant to skip intra-cluster
+    /// sequence IDs in $O(1)$ without binary searching every member (`O(K_unique_clusters log N_clusters)`).
+    #[must_use]
+    pub fn clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> RoaringBitmap {
+        let view = self.index_view();
+        let mut cluster_bitmap = RoaringBitmap::new();
+        let mut skip_until_seq: u64 = 0;
+        for raw_seq_id in seed_members {
+            if u64::from(raw_seq_id) < skip_until_seq {
+                continue;
+            }
+            if let Some(seq_id) = SeqId::new(raw_seq_id)
+                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
+            {
+                cluster_bitmap.insert(cluster_id.get());
+                if let Some(meta) = view.cluster_meta(cluster_id) {
+                    skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                }
+            }
+        }
+        cluster_bitmap
+    }
+
+    /// Expands `seed_members` to the union of all complete cluster member ranges
+    /// `[first_seq_id .. first_seq_id + member_count)` for every cluster represented in `seed_members`.
+    ///
+    /// Exploits monotonic ascending `RoaringBitmap` iteration and contiguous cluster ranges to perform
+    /// at most one binary search per unique cluster (`O(K_unique_clusters log N_clusters)`).
+    #[must_use]
+    pub fn expand_bitmap_to_clusters(&self, seed_members: &RoaringBitmap) -> RoaringBitmap {
+        let view = self.index_view();
+        let mut expanded = RoaringBitmap::new();
+        let mut skip_until_seq: u64 = 0;
+        for raw_seq_id in seed_members {
+            if u64::from(raw_seq_id) < skip_until_seq {
+                continue;
+            }
+            if let Some(seq_id) = SeqId::new(raw_seq_id)
+                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
+                && let Some(meta) = view.cluster_meta(cluster_id)
+            {
+                expanded.insert_range(meta.seq_id_range());
+                skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+            }
+        }
+        expanded
+    }
+
+    /// Subtracts the complete member range `[first_seq_id .. first_seq_id + member_count)` of every
+    /// cluster represented in `seed_members` from `target` in place (`RM-42` cluster-level `NOT`).
+    ///
+    /// Exploits monotonic ascending `RoaringBitmap` iteration and contiguous cluster ranges to skip
+    /// intra-cluster members in $O(1)$ (`O(K_unique_clusters log N_clusters)`).
+    pub fn remove_clusters_containing(
+        &self,
+        target: &mut RoaringBitmap,
+        seed_members: &RoaringBitmap,
+    ) {
+        if target.is_empty() || seed_members.is_empty() {
+            return;
+        }
+        let view = self.index_view();
+        let mut skip_until_seq: u64 = 0;
+        for raw_seq_id in seed_members {
+            if u64::from(raw_seq_id) < skip_until_seq {
+                continue;
+            }
+            if let Some(seq_id) = SeqId::new(raw_seq_id)
+                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
+                && let Some(meta) = view.cluster_meta(cluster_id)
+            {
+                target.remove_range(meta.seq_id_range());
+                skip_until_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                if target.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Unpacks the 5-bit packed Centroid sequence `C_k` and 2-bit column entropy profile for
     /// `cluster_id` directly from the pinned Section 3 `CentroidArena` (zero I/O).
     pub fn unpack_centroid_profile(

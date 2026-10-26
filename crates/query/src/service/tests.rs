@@ -388,3 +388,119 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
 
     Ok(())
 }
+
+#[test]
+fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamA\n",
+        "#=GF AC PF00100.1\n",
+        "#=GS A1/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A3/1-20 DE Tax=Mus musculus TaxID=10090\n",
+        "A1/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "A2/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "A3/1-20 ACDEFGHIKLMNPQRSTVWF\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamB\n",
+        "#=GF AC PF00200.1\n",
+        "#=GS B1/1-20 DE Tax=Danio rerio TaxID=7955\n",
+        "#=GS B2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "B1/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "B2/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("rm42_service.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+
+    // 1. Expand single member (seq 1 in cluster 0) to full cluster 0 (seqs 0, 1, 2)
+    let mut seed_a2 = RoaringBitmap::new();
+    seed_a2.insert(1);
+    let expanded = service.expand_bitmap_to_clusters(&seed_a2);
+    assert_eq!(expanded.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert_eq!(
+        service
+            .reader()
+            .clusters_for_bitmap(&expanded)
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+
+    // 2. Pure complement: exclude_bitmap without positive predicate starts from full vault (0..5)
+    let mut excl_bm = RoaringBitmap::new();
+    excl_bm.insert(0);
+    excl_bm.insert(3);
+    let rep_not = service.filter_metadata_with_summary(&MetadataFilterSpec {
+        exclude_bitmap: Some(&excl_bm),
+        ..Default::default()
+    })?;
+    assert_eq!(rep_not.bitmap.iter().collect::<Vec<_>>(), vec![1, 2, 4]);
+    assert_eq!(rep_not.summary.matched_seq_count, 3);
+
+    // 3. Cluster-level exclusion (`exclude_clusters_of_bitmap`) + `union_bitmap` (with out-of-bounds ID clamped)
+    let mut union_with_oob = RoaringBitmap::new();
+    union_with_oob.insert(0);
+    union_with_oob.insert(999);
+    let rep_cluster_not_plus_union = service.filter_metadata_with_summary(&MetadataFilterSpec {
+        exclude_clusters_of_bitmap: Some(&seed_a2),
+        union_bitmap: Some(&union_with_oob),
+        ..Default::default()
+    })?;
+    // Cluster 0 (0, 1, 2) excluded leaving (3, 4), then unioned with (0, 999) clamped to 0..5 -> (0, 3, 4)
+    assert_eq!(
+        rep_cluster_not_plus_union.bitmap.iter().collect::<Vec<_>>(),
+        vec![0, 3, 4]
+    );
+    assert_eq!(rep_cluster_not_plus_union.summary.matched_seq_count, 3);
+
+    // 4. Pure union (only `union_bitmap` set) returns `union_bitmap` clamped to `0..num_seqs`
+    let rep_pure_union = service.filter_metadata_with_summary(&MetadataFilterSpec {
+        union_bitmap: Some(&union_with_oob),
+        ..Default::default()
+    })?;
+    assert_eq!(rep_pure_union.bitmap.iter().collect::<Vec<_>>(), vec![0]);
+
+    // 5. Pre-search pruning in `search_prosite_with_bitmap` and `search_homologs_with_bitmap`:
+    // Excluding cluster 0 via `exclude_clusters_of_bitmap` prevents cluster 0 from being matched or aligned!
+    let limit = core::num::NonZeroU32::new(10).unwrap();
+    let prosite_pruned = service.search_prosite_with_bitmap(
+        "A-C-D-E",
+        &MetadataFilterSpec {
+            exclude_clusters_of_bitmap: Some(&seed_a2),
+            ..Default::default()
+        },
+        limit,
+    )?;
+    assert_eq!(
+        prosite_pruned.matched_bitmap.iter().collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    let homolog_pruned = service.search_homologs_with_bitmap(
+        "ACDEFGHIKLMNPQRSTVWY",
+        Percentage::new(80).unwrap(),
+        &MetadataFilterSpec {
+            exclude_clusters_of_bitmap: Some(&seed_a2),
+            union_bitmap: Some(&seed_a2),
+            ..Default::default()
+        },
+        limit,
+    )?;
+    // Only cluster 1 (seqs 3, 4) is aligned by DP; then `union_bitmap` adds seq 1 to `matched_bitmap`
+    assert_eq!(homolog_pruned.dto.matched_cluster_count, 1);
+    assert_eq!(homolog_pruned.dto.clusters[0].cluster_id, 1);
+    assert_eq!(
+        homolog_pruned.matched_bitmap.iter().collect::<Vec<_>>(),
+        vec![1, 3, 4]
+    );
+
+    Ok(())
+}

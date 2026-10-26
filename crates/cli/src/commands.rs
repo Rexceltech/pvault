@@ -780,6 +780,7 @@ pub(crate) fn cmd_filter(
         max_resolution,
         structure_source,
         min_conformations,
+        ..Default::default()
     };
 
     let report = service.filter_metadata_with_summary(&spec)?;

@@ -4,7 +4,7 @@
 //!   `String` keys in the FIFO eviction ring and lookup table.
 //! - Retains at most `MAX_ACTIVE_HANDLES = 256` active handles, evicting the oldest handle in $O(1)$ time.
 
-use pvault_core::types::{ByteBudget, ItemCountCeiling, SeqId};
+use pvault_core::types::{ByteBudget, ItemCountCeiling};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::config::PvaultResourceConfig;
 use pvault_storage::reader::VaultReader;
@@ -162,15 +162,7 @@ impl ResultSetStore {
         reader: &VaultReader<S>,
         seq_bitmap: RoaringBitmap,
     ) -> ResultSetEntry {
-        let view = reader.index_view();
-        let mut cluster_bitmap = RoaringBitmap::new();
-        for raw_seq_id in &seq_bitmap {
-            if let Some(seq_id) = SeqId::new(raw_seq_id)
-                && let Some(cluster_id) = view.cluster_id_for_seq(seq_id)
-            {
-                cluster_bitmap.insert(cluster_id.get());
-            }
-        }
+        let cluster_bitmap = reader.clusters_for_bitmap(&seq_bitmap);
 
         let handle_id = ResultSetHandleId(self.next_seq);
         self.next_seq = self.next_seq.saturating_add(1);

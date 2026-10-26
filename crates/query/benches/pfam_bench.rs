@@ -497,6 +497,49 @@ fn bench_pfam(c: &mut Criterion) {
                 black_box(bm.len())
             });
         });
+
+        // RM-42 Boolean Set Algebra (`AND`, `OR`, `NOT`, and `exclude_clusters_of_bitmap`) benchmarks on Pfam-A.seed
+        let seed_arc = Arc::new(seed_reader);
+        let seed_svc_plain = VaultService::new(Arc::clone(&seed_arc));
+        let seed_base_bm = seed_arc
+            .metadata()
+            .bitmap_for_length_bucket(pvault_core::types::LengthBucket::ALL[1])
+            .clone();
+        let mut seed_excl_bm = roaring::RoaringBitmap::new();
+        for s in seed_base_bm.iter().step_by(4) {
+            seed_excl_bm.insert(s);
+        }
+        let seed_union_bm = seed_arc
+            .metadata()
+            .bitmap_for_length_bucket(pvault_core::types::LengthBucket::ALL[0])
+            .clone();
+        let mut seed_cluster_hits = roaring::RoaringBitmap::new();
+        for c_meta in seed_arc.index_view().clusters().iter().step_by(24) {
+            seed_cluster_hits.insert(c_meta.first_seq_id);
+        }
+
+        c.bench_function("pfam_seed_rm42_boolean_and_or_not_filter", |b| {
+            b.iter(|| {
+                let rep = seed_svc_plain
+                    .filter_metadata_with_summary(black_box(&MetadataFilterSpec {
+                        base_bitmap: Some(&seed_base_bm),
+                        exclude_bitmap: Some(&seed_excl_bm),
+                        union_bitmap: Some(&seed_union_bm),
+                        ..MetadataFilterSpec::default()
+                    }))
+                    .expect("rm42 boolean and/or/not filter");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        c.bench_function("pfam_seed_rm42_exclude_clusters_of_bitmap", |b| {
+            b.iter(|| {
+                let mut target = seed_base_bm.clone();
+                seed_svc_plain
+                    .remove_clusters_containing(&mut target, black_box(&seed_cluster_hits));
+                black_box(target.len())
+            });
+        });
     }
 
     // 3D NeRF Forward Kinematics benchmark (250-residue protein chain)
@@ -771,6 +814,38 @@ fn bench_pfam(c: &mut Criterion) {
                     .get_description(black_box(seq0))
                     .expect("get_description(seq0)");
                 black_box(desc.len())
+            });
+        });
+
+        c.bench_function("uniref30_seq_tax_u32_o1_rank_lookup", |b| {
+            b.iter(|| {
+                let tid = u30_meta.seq_tax_id(black_box(seq0)).expect("seq_tax_id");
+                let label = u30_meta.taxon_display_label(tid);
+                black_box((tid.get(), label.len()))
+            });
+        });
+
+        // RM-42 Boolean Set Algebra & Cluster-Level Novelty Exclusion across 345.24M sequences in uniref30_2302
+        let u30_lb1 = u30_meta
+            .bitmap_for_length_bucket(pvault_core::types::LengthBucket::ALL[1])
+            .clone();
+        let u30_lb2 = u30_meta
+            .bitmap_for_length_bucket(pvault_core::types::LengthBucket::ALL[2])
+            .clone();
+        let u30_lb0 = u30_meta
+            .bitmap_for_length_bucket(pvault_core::types::LengthBucket::ALL[0])
+            .clone();
+        let mut u30_cluster_seeds = roaring::RoaringBitmap::new();
+        for c_meta in clusters.iter().step_by(36_294) {
+            u30_cluster_seeds.insert(c_meta.first_seq_id);
+        }
+
+        c.bench_function("uniref30_rm42_boolean_algebra_345m", |b| {
+            b.iter(|| {
+                let mut bm = black_box(&u30_lb1) - black_box(&u30_lb2);
+                u30_reader.remove_clusters_containing(&mut bm, black_box(&u30_cluster_seeds));
+                bm |= black_box(&u30_lb0);
+                black_box(bm.len())
             });
         });
 

@@ -206,9 +206,13 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<SearchResultWithBitmap<PrositeSearchDto>> {
         let compiled = PrositePattern::compile(pattern)?;
         let candidate_bm = self.resolve_candidate_bitmap(filter)?;
-        let hits_bm = self
+        let mut hits_bm = self
             .reader
             .scan_centroids_prosite(&compiled, candidate_bm.as_ref());
+        if let Some(union_bm) = filter.union_bitmap {
+            hits_bm |= union_bm;
+            Self::clamp_bitmap_to_vault(&mut hits_bm, self.reader.metadata().num_seqs());
+        }
 
         let view = self.reader.index_view();
         let meta_index = self.reader.metadata();
@@ -330,7 +334,11 @@ impl<S: VaultStorage> VaultService<S> {
             anyhow::bail!("Query sequence cannot be empty");
         }
 
-        let candidate_bm = self.resolve_candidate_bitmap(filter)?;
+        let mut candidate_bm = self.resolve_candidate_bitmap(filter)?;
+        if let (Some(bm), Some(param_cands)) = (&mut candidate_bm, params.candidate_seqs) {
+            *bm &= param_cands;
+        }
+        let active_mask = candidate_bm.as_ref().or(params.candidate_seqs);
         let merged_params = HomologSearchParams {
             min_pct_id: params.min_pct_id,
             min_cov: params.min_cov,
@@ -338,7 +346,7 @@ impl<S: VaultStorage> VaultService<S> {
             comp_bias: params.comp_bias,
             scoring_mode: params.scoring_mode,
             pass_mode: params.pass_mode,
-            candidate_seqs: candidate_bm.as_ref().or(params.candidate_seqs),
+            candidate_seqs: active_mask,
         };
         let hits = self
             .reader
@@ -347,66 +355,28 @@ impl<S: VaultStorage> VaultService<S> {
         let mut matched_bitmap = RoaringBitmap::new();
         for hit in &hits {
             if let Some(meta) = self.reader.cluster_meta(hit.cluster_id) {
-                for s_raw in meta.seq_id_range() {
-                    if let Some(ref mask) = candidate_bm
-                        && !mask.contains(s_raw)
-                    {
-                        continue;
+                let range = meta.seq_id_range();
+                match active_mask {
+                    Some(mask) => matched_bitmap.extend(range.filter(|&s| mask.contains(s))),
+                    None => {
+                        matched_bitmap.insert_range(range);
                     }
-                    matched_bitmap.insert(s_raw);
                 }
             }
+        }
+        if let Some(union_bm) = filter.union_bitmap {
+            matched_bitmap |= union_bm;
+            Self::clamp_bitmap_to_vault(&mut matched_bitmap, self.reader.metadata().num_seqs());
         }
 
         let total_homolog_seqs: u64 = hits.iter().map(|h| u64::from(h.member_count)).sum();
         let matched_cluster_count = hits.len();
-        let meta_index = self.reader.metadata();
         let cap = (cluster_limit.get() as usize).min(256);
 
         let clusters: Vec<HomologClusterHitDto> = hits
             .into_iter()
             .take(cap)
-            .map(|h| {
-                let family_name = self
-                    .reader
-                    .family_for_cluster(h.cluster_id)
-                    .map(|(_, name)| name.into_owned());
-                let (centroid_accession, centroid_description) = meta_index
-                    .get_header(h.centroid_seq_id)
-                    .unwrap_or_else(|_| {
-                        (format!("seq_{}", h.centroid_seq_id.get()), String::new())
-                    });
-                let tid_opt = meta_index.seq_tax_id(h.centroid_seq_id);
-                let centroid_tax_id = tid_opt.map(TaxId::get);
-                let centroid_taxon_label = tid_opt.map(|tid| meta_index.taxon_display_label(tid));
-                let has_3d = self.cluster_has_3d(h.cluster_id);
-                HomologClusterHitDto {
-                    vault: None,
-                    cluster_id: h.cluster_id.get(),
-                    family_name,
-                    centroid_seq_id: h.centroid_seq_id.get(),
-                    centroid_accession,
-                    centroid_description,
-                    centroid_tax_id,
-                    centroid_taxon_label,
-                    alignment_score: h.alignment_score,
-                    bit_score: h.bit_score,
-                    e_value: h.e_value,
-                    pct_id_to_query: h.pct_id_to_query,
-                    pct_id_aligned: h.pct_id_aligned,
-                    core_pct_id: h.core_pct_id,
-                    cov_query: h.cov_query,
-                    cov_target: h.cov_target,
-                    query_start: h.query_start,
-                    query_end: h.query_end,
-                    centroid_start: h.centroid_start,
-                    centroid_end: h.centroid_end,
-                    centroid_len: h.centroid_len,
-                    cigar: h.cigar,
-                    member_count: h.member_count,
-                    has_3d,
-                }
-            })
+            .map(|h| self.map_homolog_cluster_hit(h))
             .collect();
 
         let dto = HomologSearchDto {
@@ -421,6 +391,50 @@ impl<S: VaultStorage> VaultService<S> {
             dto,
             matched_bitmap,
         })
+    }
+
+    fn map_homolog_cluster_hit(
+        &self,
+        h: crate::reader::TransitiveClusterHit,
+    ) -> HomologClusterHitDto {
+        let meta_index = self.reader.metadata();
+        let family_name = self
+            .reader
+            .family_for_cluster(h.cluster_id)
+            .map(|(_, name)| name.into_owned());
+        let (centroid_accession, centroid_description) = meta_index
+            .get_header(h.centroid_seq_id)
+            .unwrap_or_else(|_| (format!("seq_{}", h.centroid_seq_id.get()), String::new()));
+        let tid_opt = meta_index.seq_tax_id(h.centroid_seq_id);
+        let centroid_tax_id = tid_opt.map(TaxId::get);
+        let centroid_taxon_label = tid_opt.map(|tid| meta_index.taxon_display_label(tid));
+        let has_3d = self.cluster_has_3d(h.cluster_id);
+        HomologClusterHitDto {
+            vault: None,
+            cluster_id: h.cluster_id.get(),
+            family_name,
+            centroid_seq_id: h.centroid_seq_id.get(),
+            centroid_accession,
+            centroid_description,
+            centroid_tax_id,
+            centroid_taxon_label,
+            alignment_score: h.alignment_score,
+            bit_score: h.bit_score,
+            e_value: h.e_value,
+            pct_id_to_query: h.pct_id_to_query,
+            pct_id_aligned: h.pct_id_aligned,
+            core_pct_id: h.core_pct_id,
+            cov_query: h.cov_query,
+            cov_target: h.cov_target,
+            query_start: h.query_start,
+            query_end: h.query_end,
+            centroid_start: h.centroid_start,
+            centroid_end: h.centroid_end,
+            centroid_len: h.centroid_len,
+            cigar: h.cigar,
+            member_count: h.member_count,
+            has_3d,
+        }
     }
 
     /// Executes the two-stage `QueryKmerScorer` + 64-bit SWAR affine-gap DP homolog search.
