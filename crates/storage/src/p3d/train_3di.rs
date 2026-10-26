@@ -2077,6 +2077,10 @@ pub fn evaluate_scope40_model(
 
 /// Renders the complete `crates/3d/src/state3di_weights.rs` Rust source file for `weights`.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Renders the complete self-contained state3di_weights.rs module with struct, finite check, and static f32 arrays"
+)]
 pub fn format_state3di_weights_rs(weights: &VqVaeEncoderWeights) -> String {
     let mut out = String::with_capacity(16 * 1024);
     out.push_str(
@@ -2127,6 +2131,11 @@ pub fn format_state3di_weights_rs(weights: &VqVaeEncoderWeights) -> String {
              }\n\
          }\n\n\
          /// Default compiled `State3Di-v2` VQ-VAE encoder weights.\n\
+         #[expect(\n\
+             clippy::unreadable_literal,\n\
+             clippy::excessive_precision,\n\
+             reason = \"Machine-generated 6-decimal f32 weight tables from pvault train-3di\"\n\
+         )]\n\
          pub const DEFAULT_3DI_VQVAE_WEIGHTS: VqVaeEncoderWeights = VqVaeEncoderWeights {\n",
     );
 
