@@ -374,17 +374,29 @@ impl<S: VaultStorage> VaultReader<S> {
             return 0;
         }
         let clusters = self.index_view().clusters();
+        let stride = self.cluster_stride_first_seq(clusters);
         if seed_members.len() >= 65_536 && clusters.len() >= 4_096 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-            let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
+            let chunk_len = clusters
+                .len()
+                .div_ceil(target_chunks)
+                .max(1_024)
+                .next_multiple_of(CLUSTER_STRIDE_STEP);
             return clusters
                 .par_chunks(chunk_len)
-                .map(|cluster_chunk| {
+                .enumerate()
+                .map(|(chunk_idx, cluster_chunk)| {
                     let (Some(first_meta), Some(last_meta)) =
                         (cluster_chunk.first(), cluster_chunk.last())
                     else {
                         return 0u64;
                     };
+                    let base_c = chunk_idx * chunk_len;
+                    let stride_start = base_c / CLUSTER_STRIDE_STEP;
+                    let stride_end = (stride_start
+                        + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
+                    .min(stride.len());
+                    let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
                     let chunk_start_seq = first_meta.first_seq_id;
                     let chunk_end_seq =
                         u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
@@ -396,9 +408,12 @@ impl<S: VaultStorage> VaultReader<S> {
                         if u64::from(raw_seq_id) >= chunk_end_seq {
                             break;
                         }
-                        if let Some((_, meta)) =
-                            advance_cluster_gallop(cluster_chunk, &[], &mut cur_rel_c, raw_seq_id)
-                        {
+                        if let Some((_, meta)) = advance_cluster_gallop(
+                            cluster_chunk,
+                            chunk_stride,
+                            &mut cur_rel_c,
+                            raw_seq_id,
+                        ) {
                             count += 1;
                             let next_seq =
                                 u64::from(meta.first_seq_id) + u64::from(meta.member_count);
@@ -413,7 +428,6 @@ impl<S: VaultStorage> VaultReader<S> {
                 .sum();
         }
 
-        let stride = self.cluster_stride_first_seq(clusters);
         let mut count = 0u64;
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
@@ -587,7 +601,6 @@ impl<S: VaultStorage> VaultReader<S> {
 
         let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
             if clusters.len() >= 4_096 {
-                self.storage.advise_sequential_centroids(true);
                 let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
                 let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
                 return clusters
@@ -604,10 +617,14 @@ impl<S: VaultStorage> VaultReader<S> {
             return filter_cluster_slice_full(clusters, 0, &pred);
         };
 
+        let stride = self.cluster_stride_first_seq(clusters);
         if base_bm.len() >= 65_536 && clusters.len() >= 4_096 {
-            self.storage.advise_sequential_centroids(true);
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-            let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
+            let chunk_len = clusters
+                .len()
+                .div_ceil(target_chunks)
+                .max(1_024)
+                .next_multiple_of(CLUSTER_STRIDE_STEP);
             let matching = clusters
                 .par_chunks(chunk_len)
                 .enumerate()
@@ -617,13 +634,19 @@ impl<S: VaultStorage> VaultReader<S> {
                     else {
                         return RoaringBitmap::new();
                     };
+                    let base_c = chunk_idx * chunk_len;
+                    let stride_start = base_c / CLUSTER_STRIDE_STEP;
+                    let stride_end = (stride_start
+                        + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
+                    .min(stride.len());
+                    let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
                     let chunk_start_seq = first_meta.first_seq_id;
                     let chunk_end_seq =
                         u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
                     filter_cluster_slice_gallop(
                         cluster_chunk,
-                        chunk_idx * chunk_len,
-                        &[],
+                        base_c,
+                        chunk_stride,
                         base_bm,
                         chunk_start_seq,
                         chunk_end_seq,
@@ -637,7 +660,6 @@ impl<S: VaultStorage> VaultReader<S> {
             return base_bm & &matching;
         }
 
-        let stride = self.cluster_stride_first_seq(clusters);
         let matching =
             filter_cluster_slice_gallop(clusters, 0, stride, base_bm, 0, u64::MAX, &pred);
         base_bm & &matching
