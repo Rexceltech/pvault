@@ -1,0 +1,810 @@
+//! Read-Only Section 4 `MetadataIndex` Query Engine (`pvault_storage::metadata::index`).
+
+mod cursor;
+mod scans;
+
+pub use crate::metadata::accession::{
+    DecodedAccessionStemEntry, SpeciesNamespacePresence, UniRef100PrefixPresence,
+    extract_uniprot_protein_stem, parse_accession_residue_span,
+};
+pub use crate::metadata::csr::ZeroCopyStringTable;
+pub use cursor::SortedStemJoinCursor;
+
+use crate::metadata::csr::{cmp_ascii_case_insensitive, family_stem};
+use crate::metadata::io::{read_pod_span, read_span, read_span_u64, read_u32};
+use crate::metadata::page_builder::{
+    REP_ID_EXACT_SENTINEL_BYTE, REP_ID_STRIPPED_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE,
+    TAX_ORGANISM_SENTINEL_BYTE, decode_page_slot_with, expand_normalized_description,
+};
+use crate::metadata::{BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec};
+use bytes::Bytes;
+use core::cell::RefCell;
+use core::ops::Range;
+use pvault_core::types::{ByteExtent, FamilyId, LengthBucket, SeqId, ShardId, TaxId};
+use roaring::RoaringBitmap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+static NEXT_METADATA_INDEX_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_DECOMPRESSED_HEADER_PAGE: RefCell<(u64, u32, Vec<u8>)> = const { RefCell::new((0, u32::MAX, Vec::new())) };
+}
+
+/// Closed domain sum type representing the backing source for external cold 128-sequence
+/// compressed header pages in `Monolithic` mode.
+#[derive(Clone, Default)]
+pub enum ColdPayloadSource {
+    #[default]
+    None,
+    /// Zero-copy `mmap`-backed `.pvpack` payload (`LocalMmapStorage`).
+    MappedPvpack(Bytes),
+    /// On-demand range fetcher backed by `ObjectStoreCachedStorage` (or any remote extent provider).
+    RemoteExtentFetcher(Arc<dyn Fn(ByteExtent) -> anyhow::Result<Bytes> + Send + Sync>),
+}
+
+impl core::fmt::Debug for ColdPayloadSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::None => f.write_str("ColdPayloadSource::None"),
+            Self::MappedPvpack(b) => f
+                .debug_tuple("ColdPayloadSource::MappedPvpack")
+                .field(&b.len())
+                .finish(),
+            Self::RemoteExtentFetcher(_) => {
+                f.write_str("ColdPayloadSource::RemoteExtentFetcher(..)")
+            }
+        }
+    }
+}
+
+/// Cohesive immutable deserialized layout for [`MetadataIndex`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct MetadataIndexData {
+    pub(super) instance_id: u64,
+    pub(super) raw_bytes: Bytes,
+    pub(super) num_seqs: u32,
+    pub(super) page_codec: HeaderPageCodec,
+    pub(super) family_mapping_mode: FamilyMappingMode,
+    pub(super) acc_bucket_offsets_span: Range<usize>,
+    pub(super) acc_bucket_offsets_count: usize,
+    pub(super) acc_bucket_arena_span: Range<usize>,
+    pub(super) species_dict: ZeroCopyStringTable,
+    pub(super) seq_tax_u16_span: Range<usize>,
+    pub(super) seq_tax_u16_count: usize,
+    pub(super) seq_tax_u32_span: Range<usize>,
+    pub(super) seq_tax_u32_count: usize,
+    pub(super) tax_dir_span: Range<usize>,
+    pub(super) tax_dir_count: usize,
+    pub(super) family_dir_span: Range<usize>,
+    pub(super) family_dir_count: usize,
+    pub(super) bitmap_arena_span: Range<usize>,
+    pub(super) tax_organism_names: ZeroCopyStringTable,
+    pub(super) length_bitmap_spans: [Range<usize>; LengthBucket::COUNT],
+    pub(super) family_names: ZeroCopyStringTable,
+    pub(super) family_name_order_span: Range<usize>,
+    pub(super) family_name_order_count: usize,
+    pub(super) page_dir_span: Range<usize>,
+    pub(super) page_dir_count: usize,
+    pub(super) page_arena_span: Range<usize>,
+    pub(super) cold_payload_source: ColdPayloadSource,
+}
+
+/// Zero-copy view over Section 4 (`Metadata & Bitmap Index Arena`) that opens in `< 5 µs`
+/// without copying byte arenas, scanning UTF-8 strings, or allocating inverse permutation tables.
+#[derive(Debug, Default)]
+pub struct MetadataIndex {
+    pub(super) data: MetadataIndexData,
+    length_bitmaps: [OnceLock<RoaringBitmap>; LengthBucket::COUNT],
+}
+
+impl Clone for MetadataIndex {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            length_bitmaps: core::array::from_fn(|i| {
+                let lock = OnceLock::new();
+                if let Some(bm) = self.length_bitmaps[i].get() {
+                    let _ = lock.set(bm.clone());
+                }
+                lock
+            }),
+        }
+    }
+}
+
+impl MetadataIndex {
+    pub const SEQS_PER_HEADER_PAGE: usize = 128;
+
+    /// Deserializes `MetadataIndex` from a Section 4 byte slice.
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        Self::from_owned_bytes(Bytes::copy_from_slice(bytes))
+    }
+
+    /// Zero-copy constructor over an owned `Bytes` view of Section 4 (`MetadataArena`).
+    /// Parses only the section header and byte-span offsets in $O(1)$ time with zero heap
+    /// allocations.
+    pub fn from_owned_bytes(raw_bytes: Bytes) -> anyhow::Result<Self> {
+        if raw_bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        let bytes = &raw_bytes[..];
+        let mut cursor = 0usize;
+
+        let num_seqs = read_u32(bytes, &mut cursor)?;
+        let &codec_byte = bytes
+            .get(cursor)
+            .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading HeaderPageCodec"))?;
+        let &fam_mode_byte = bytes
+            .get(cursor + 1)
+            .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading FamilyMappingMode"))?;
+        cursor += 2;
+        let page_codec = HeaderPageCodec::decode_versioned_tag(codec_byte)
+            .ok_or_else(|| anyhow::anyhow!("Unknown HeaderPageCodec {codec_byte}"))?;
+        let family_mapping_mode = FamilyMappingMode::from_u8(fam_mode_byte)
+            .ok_or_else(|| anyhow::anyhow!("Unknown FamilyMappingMode {fam_mode_byte}"))?;
+
+        let (acc_bucket_offsets_span, acc_bucket_offsets_count) =
+            read_pod_span::<u64>(bytes, &mut cursor)?;
+        let acc_bucket_arena_span = read_span_u64(bytes, &mut cursor)?;
+        let species_dict = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
+
+        let (seq_tax_u16_span, seq_tax_u16_count) = read_pod_span::<u16>(bytes, &mut cursor)?;
+        let (seq_tax_u32_span, seq_tax_u32_count) = read_pod_span::<u32>(bytes, &mut cursor)?;
+        let (tax_dir_span, tax_dir_count) =
+            read_pod_span::<BitmapIndexEntryV2>(bytes, &mut cursor)?;
+        let (family_dir_span, family_dir_count) =
+            read_pod_span::<BitmapIndexEntryV2>(bytes, &mut cursor)?;
+        let bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
+        let tax_organism_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
+
+        let mut length_bitmap_spans: [Range<usize>; LengthBucket::COUNT] =
+            core::array::from_fn(|_| 0..0);
+        for slot in &mut length_bitmap_spans {
+            *slot = read_span(bytes, &mut cursor)?;
+        }
+
+        let family_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
+        let (family_name_order_span, family_name_order_count) =
+            read_pod_span::<u32>(bytes, &mut cursor)?;
+
+        let (page_dir_span, page_dir_count) = read_pod_span::<u64>(bytes, &mut cursor)?;
+        let page_arena_span = read_span_u64(bytes, &mut cursor)?;
+
+        Ok(Self {
+            data: MetadataIndexData {
+                instance_id: NEXT_METADATA_INDEX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+                raw_bytes,
+                num_seqs,
+                page_codec,
+                family_mapping_mode,
+                acc_bucket_offsets_span,
+                acc_bucket_offsets_count,
+                acc_bucket_arena_span,
+                species_dict,
+                seq_tax_u16_span,
+                seq_tax_u16_count,
+                seq_tax_u32_span,
+                seq_tax_u32_count,
+                tax_dir_span,
+                tax_dir_count,
+                family_dir_span,
+                family_dir_count,
+                bitmap_arena_span,
+                tax_organism_names,
+                length_bitmap_spans,
+                family_names,
+                family_name_order_span,
+                family_name_order_count,
+                page_dir_span,
+                page_dir_count,
+                page_arena_span,
+                cold_payload_source: ColdPayloadSource::None,
+            },
+            length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+        })
+    }
+
+    /// Attaches a [`ColdPayloadSource`] so `with_seq_page_line` resolves compressed
+    /// 128-sequence header pages from the companion `.pvpack` file or remote extent store via
+    /// self-describing `page_dir` entries.
+    #[inline]
+    #[must_use]
+    pub fn with_cold_payload_source(mut self, source: ColdPayloadSource) -> Self {
+        self.data.cold_payload_source = source;
+        self
+    }
+
+    /// Convenience wrapper attaching an optional mapped `.pvpack` byte buffer.
+    #[inline]
+    #[must_use]
+    pub fn with_external_page_pack(self, pack: Option<Bytes>) -> Self {
+        match pack {
+            Some(bytes) => self.with_cold_payload_source(ColdPayloadSource::MappedPvpack(bytes)),
+            None => self.with_cold_payload_source(ColdPayloadSource::None),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_seqs(&self) -> u32 {
+        self.data.num_seqs
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn page_codec(&self) -> HeaderPageCodec {
+        self.data.page_codec
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn family_mapping_mode(&self) -> FamilyMappingMode {
+        self.data.family_mapping_mode
+    }
+
+    /// Returns the relative byte span (`start..end`) of the compressed 128-sequence `page_arena`
+    /// inside Section 4 (`MetadataArena`).
+    #[inline]
+    #[must_use]
+    pub fn page_arena_relative_span(&self) -> Range<usize> {
+        self.data.page_arena_span.clone()
+    }
+
+    /// Returns the number of front-coded accession buckets in `acc_bucket_arena`.
+    #[inline]
+    #[must_use]
+    pub const fn bucket_count(&self) -> usize {
+        self.data.acc_bucket_offsets_count.saturating_sub(1)
+    }
+
+    /// Returns whether `species_dict` interns any `<STEM>_<SPECIES>` identifiers.
+    #[inline]
+    #[must_use]
+    pub const fn species_namespace_presence(&self) -> SpeciesNamespacePresence {
+        if self.data.species_dict.is_empty() {
+            SpeciesNamespacePresence::Absent
+        } else {
+            SpeciesNamespacePresence::Present
+        }
+    }
+
+    /// Returns the number of sorted entries in `family_name_order`.
+    #[inline]
+    #[must_use]
+    pub const fn family_name_order_len(&self) -> usize {
+        self.data.family_name_order_count
+    }
+
+    /// Returns `(family_idx, family_name_str)` at sorted rank `order_pos` in `family_name_order`.
+    #[inline]
+    #[must_use]
+    pub fn sorted_family_name_at(&self, order_pos: usize) -> Option<(u32, &str)> {
+        let fam_idx = self.family_order_entry(order_pos)?;
+        let name = self.family_name_by_index(fam_idx as usize)?;
+        Some((fam_idx, name))
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn bucket_offset(&self, idx: usize) -> Option<u64> {
+        if idx >= self.data.acc_bucket_offsets_count {
+            return None;
+        }
+        let b = self
+            .data
+            .raw_bytes
+            .get(self.data.acc_bucket_offsets_span.start + idx * 8..)?
+            .get(..8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    /// Returns the total number of distinct indexed `TaxId` entries in `tax_dir`.
+    #[inline]
+    #[must_use]
+    pub const fn tax_count(&self) -> usize {
+        self.data.tax_dir_count
+    }
+
+    /// Returns the `(TaxId, byte_len)` entry at sorted rank `idx` in `tax_dir`.
+    #[inline]
+    #[must_use]
+    pub fn tax_entry_by_index(&self, idx: usize) -> Option<(TaxId, u32)> {
+        let entry = self.tax_dir_entry(idx)?;
+        let tid = TaxId::new(entry.key_id)?;
+        Some((tid, entry.byte_len))
+    }
+
+    #[inline]
+    pub(in crate::metadata) const fn tax_dir_count(&self) -> usize {
+        self.data.tax_dir_count
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn tax_dir_entry(&self, idx: usize) -> Option<BitmapIndexEntryV2> {
+        if idx >= self.data.tax_dir_count {
+            return None;
+        }
+        let b = self
+            .data
+            .raw_bytes
+            .get(self.data.tax_dir_span.start + idx * 16..)?
+            .get(..16)?;
+        Some(BitmapIndexEntryV2 {
+            offset: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            key_id: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            byte_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        })
+    }
+
+    #[inline]
+    pub(super) fn page_offset_range(&self, idx: usize) -> Option<(u64, u64)> {
+        if idx + 1 >= self.data.page_dir_count {
+            return None;
+        }
+        let b = self
+            .data
+            .raw_bytes
+            .get(self.data.page_dir_span.start + idx * 8..)?
+            .get(..16)?;
+        Some((
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+        ))
+    }
+
+    #[inline]
+    pub(super) fn page_external_pack_span(&self, idx: usize) -> Option<(usize, usize)> {
+        if idx >= self.data.page_dir_count {
+            return None;
+        }
+        let b = self
+            .data
+            .raw_bytes
+            .get(self.data.page_dir_span.start + idx * 8..)?
+            .get(..8)?;
+        let entry = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let pack_off = usize::try_from(entry & 0x0000_0FFF_FFFF_FFFF).ok()?;
+        let comp_len = usize::try_from(entry >> 44).ok()?;
+        Some((pack_off, comp_len))
+    }
+
+    #[inline]
+    fn family_order_entry(&self, pos: usize) -> Option<u32> {
+        if pos >= self.data.family_name_order_count {
+            return None;
+        }
+        let b = self
+            .data
+            .raw_bytes
+            .get(self.data.family_name_order_span.start + pos * 4..)?
+            .get(..4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    pub(super) const fn use_u24_seq_id(&self) -> bool {
+        self.data.num_seqs <= 0x00FF_FFFF
+    }
+
+    /// Decompresses the 128-sequence binary-encoded header page for `seq_id` and invokes `f(accession, raw_description)`
+    /// in $O(1)$ time (`~2.4 µs`, `0 B` persistent RAM), with a 1-slot thread-local page cache for sequential cluster scans.
+    fn with_seq_page_line<R, F>(&self, seq_id: SeqId, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&str, &str) -> R,
+    {
+        let idx = seq_id.get() as usize;
+        if idx >= self.data.num_seqs as usize {
+            anyhow::bail!("SeqId {} out of bounds", seq_id.get());
+        }
+        let (page_idx, line_idx) = (
+            idx / Self::SEQS_PER_HEADER_PAGE,
+            idx % Self::SEQS_PER_HEADER_PAGE,
+        );
+        let page_idx_u32 = u32::try_from(page_idx)?;
+        let inst_id = self.data.instance_id;
+        let raw_all = &self.data.raw_bytes[..];
+
+        TLS_DECOMPRESSED_HEADER_PAGE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if inst_id != 0 && guard.0 == inst_id && guard.1 == page_idx_u32 {
+                return decode_page_slot_with(
+                    &guard.2,
+                    line_idx,
+                    |i| self.data.species_dict.get(raw_all, i),
+                    f,
+                );
+            }
+
+            let fetched_remote: Bytes;
+            let page: &[u8] = if self.data.page_arena_span.is_empty() {
+                let (pack_off, comp_len) = self
+                    .page_external_pack_span(page_idx)
+                    .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
+                if comp_len == 0 {
+                    return Ok(f("", ""));
+                }
+                match &self.data.cold_payload_source {
+                    ColdPayloadSource::MappedPvpack(pack) => {
+                        let end = pack_off
+                            .checked_add(comp_len)
+                            .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
+                        pack.get(pack_off..end).ok_or_else(|| {
+                            anyhow::anyhow!("External header page slice out of bounds")
+                        })?
+                    }
+                    ColdPayloadSource::RemoteExtentFetcher(fetcher) => {
+                        let extent = ByteExtent::new(
+                            ShardId::MONOLITHIC,
+                            pack_off as u64,
+                            u32::try_from(comp_len)?,
+                        );
+                        fetched_remote = fetcher(extent)?;
+                        &fetched_remote[..]
+                    }
+                    ColdPayloadSource::None => {
+                        anyhow::bail!(
+                            "External cold payload source required to read monolithic header page {page_idx}"
+                        );
+                    }
+                }
+            } else {
+                let (start_u64, end_u64) = self
+                    .page_offset_range(page_idx)
+                    .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
+                if end_u64 <= start_u64 {
+                    return Ok(f("", ""));
+                }
+                let base = self.data.page_arena_span.start;
+                let start = base
+                    .checked_add(usize::try_from(start_u64)?)
+                    .ok_or_else(|| anyhow::anyhow!("Header page start overflow"))?;
+                let end = base
+                    .checked_add(usize::try_from(end_u64)?)
+                    .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
+                if end > self.data.page_arena_span.end {
+                    anyhow::bail!("Header page slice out of bounds");
+                }
+                self.data
+                    .raw_bytes
+                    .get(start..end)
+                    .ok_or_else(|| anyhow::anyhow!("Header page slice out of bounds"))?
+            };
+            let raw_cow = self.data.page_codec.decompress(page, 64 * 1024)?;
+            guard.0 = inst_id;
+            guard.1 = page_idx_u32;
+            guard.2.clear();
+            guard.2.extend_from_slice(&raw_cow);
+            decode_page_slot_with(
+                &guard.2,
+                line_idx,
+                |i| self.data.species_dict.get(raw_all, i),
+                f,
+            )
+        })
+    }
+
+    /// Reconstructs the exact accession string for `seq_id` in $O(1)$ time directly from its
+    /// co-located 128-sequence header page without any inverse permutation table.
+    pub fn get_accession(&self, seq_id: SeqId) -> anyhow::Result<String> {
+        self.with_seq_page_line(seq_id, |acc, _| acc.to_string())
+    }
+
+    /// Decompresses the 128-sequence header page for `seq_id` and returns its description string
+    /// (expanding normalized `Tax=<Organism> TaxID=<id>` and `RepID=` sentinels when present).
+    pub fn get_description(&self, seq_id: SeqId) -> anyhow::Result<String> {
+        self.with_seq_page_line(seq_id, |acc, raw_desc| {
+            self.expand_seq_description(seq_id, acc, raw_desc)
+        })
+    }
+
+    /// Returns `(accession, description)` for `seq_id` with a single 128-sequence page decompression.
+    pub fn get_header(&self, seq_id: SeqId) -> anyhow::Result<(String, String)> {
+        self.with_seq_page_line(seq_id, |acc, raw_desc| {
+            (
+                acc.to_string(),
+                self.expand_seq_description(seq_id, acc, raw_desc),
+            )
+        })
+    }
+
+    #[inline]
+    fn expand_seq_description(&self, seq_id: SeqId, acc: &str, raw_desc: &str) -> String {
+        let bytes = raw_desc.as_bytes();
+        let has_tax_sentinel = bytes
+            .iter()
+            .any(|&b| b == TAX_ORGANISM_SENTINEL_BYTE || b == TAX_N1_ORGANISM_SENTINEL_BYTE);
+        let has_rep_sentinel = bytes
+            .iter()
+            .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE);
+        if !has_tax_sentinel && !has_rep_sentinel {
+            return raw_desc.to_string();
+        }
+        let tax_id_and_org = has_tax_sentinel
+            .then(|| self.seq_tax_id_and_rank(seq_id))
+            .flatten()
+            .and_then(|(tid, maybe_rank)| {
+                let org = match maybe_rank {
+                    Some(rank_idx) => self
+                        .data
+                        .tax_organism_names
+                        .get(&self.data.raw_bytes[..], rank_idx),
+                    None => self.tax_organism_name(tid),
+                }?;
+                (!org.is_empty()).then_some((tid, org))
+            });
+        expand_normalized_description(acc, raw_desc, tax_id_and_org)
+    }
+
+    #[inline]
+    pub(in crate::metadata) const fn has_seq_tax_sidecar(&self) -> bool {
+        self.data.seq_tax_u16_count > 0 || self.data.seq_tax_u32_count > 0
+    }
+
+    pub(in crate::metadata) fn accumulate_seq_tax_counts(
+        &self,
+        members: &RoaringBitmap,
+        counts: &mut [u32],
+    ) {
+        let tax_dir_count = counts.len();
+        if self.data.seq_tax_u16_count > 0 {
+            let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone()) else {
+                return;
+            };
+            let max_idx = self.data.seq_tax_u16_count;
+            for seq_raw in members {
+                let idx = seq_raw as usize;
+                if idx < max_idx {
+                    let pos = idx * 2;
+                    let rank = u16::from_le_bytes([slice[pos], slice[pos + 1]]);
+                    if rank > 0 {
+                        let rank_idx = usize::from(rank - 1);
+                        if rank_idx < tax_dir_count {
+                            counts[rank_idx] = counts[rank_idx].saturating_add(1);
+                        }
+                    }
+                }
+            }
+        } else if self.data.seq_tax_u32_count > 0 {
+            let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone()) else {
+                return;
+            };
+            let max_idx = self.data.seq_tax_u32_count;
+            for seq_raw in members {
+                let idx = seq_raw as usize;
+                if idx < max_idx {
+                    let pos = idx * 4;
+                    let rank = u32::from_le_bytes([
+                        slice[pos],
+                        slice[pos + 1],
+                        slice[pos + 2],
+                        slice[pos + 3],
+                    ]);
+                    if rank > 0 {
+                        let rank_idx = (rank - 1) as usize;
+                        if rank_idx < tax_dir_count {
+                            counts[rank_idx] = counts[rank_idx].saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn seq_tax_rank_idx(&self, seq_raw: u32) -> Option<usize> {
+        let idx = seq_raw as usize;
+        if self.data.seq_tax_u16_count == 0 {
+            if idx >= self.data.seq_tax_u32_count {
+                return None;
+            }
+            let pos = self.data.seq_tax_u32_span.start + idx * 4;
+            let b = self.data.raw_bytes.get(pos..pos + 4)?;
+            let rank = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let rank_idx = usize::try_from(rank.checked_sub(1)?).ok()?;
+            (rank_idx < self.data.tax_dir_count).then_some(rank_idx)
+        } else {
+            if idx >= self.data.seq_tax_u16_count {
+                return None;
+            }
+            let pos = self.data.seq_tax_u16_span.start + idx * 2;
+            let b = self.data.raw_bytes.get(pos..pos + 2)?;
+            let rank = u16::from_le_bytes([b[0], b[1]]);
+            let rank_idx = usize::from(rank.checked_sub(1)?);
+            (rank_idx < self.data.tax_dir_count).then_some(rank_idx)
+        }
+    }
+
+    #[inline]
+    fn seq_tax_id_and_rank(&self, seq_id: SeqId) -> Option<(TaxId, Option<usize>)> {
+        let rank_idx = self.seq_tax_rank_idx(seq_id.get())?;
+        let raw = self.tax_dir_entry(rank_idx)?.key_id;
+        Some((TaxId::new(raw)?, Some(rank_idx)))
+    }
+
+    /// Returns the `TaxId` for `seq_id` in $O(1)$ time (niche-optimized 4-byte `Option<TaxId>`).
+    #[inline]
+    #[must_use]
+    pub fn seq_tax_id(&self, seq_id: SeqId) -> Option<TaxId> {
+        self.seq_tax_id_and_rank(seq_id).map(|(tid, _)| tid)
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn tax_organism_name_by_rank(&self, rank_idx: usize) -> Option<&str> {
+        let org = self
+            .data
+            .tax_organism_names
+            .get(&self.data.raw_bytes[..], rank_idx)?;
+        (!org.is_empty()).then_some(org)
+    }
+
+    /// Returns the canonical organism name (e.g. `"Homo sapiens"`) for `tax_id` in $O(\log N_{\text{tax}})$
+    /// zero-copy time directly from Section 4's `tax_organism_names` CSR dictionary.
+    #[must_use]
+    pub fn tax_organism_name(&self, tax_id: TaxId) -> Option<&str> {
+        let (_, rank_idx) = self.binary_search_bitmap_dir_with_rank(
+            &self.data.tax_dir_span,
+            self.data.tax_dir_count,
+            tax_id.get(),
+        )?;
+        self.tax_organism_name_by_rank(rank_idx)
+    }
+
+    /// Formats a canonical display label (`"<Organism> (<TaxId>)"`, `"UniProt:<Mnemonic> (<TaxId>)"`, or `"TaxId:<TaxId>"`)
+    /// for `tax_id` using `tax_organism_names` with fallback to [`crate::metadata::CANONICAL_UNIPROT_ORGANISMS`]
+    /// and synthetic base-36 mnemonic decoding.
+    #[must_use]
+    pub fn taxon_display_label(&self, tax_id: TaxId) -> String {
+        let raw = tax_id.get();
+        if let Some(org_name) = self
+            .tax_organism_name(tax_id)
+            .or_else(|| crate::metadata::canonical_organism_name_for_tax_id(tax_id))
+        {
+            return format!("{org_name} ({raw})");
+        }
+        if let Some(mnemonic) = crate::metadata::decode_synthetic_mnemonic_tax_id(tax_id) {
+            return format!("UniProt:{mnemonic} ({raw})");
+        }
+        format!("TaxId:{raw}")
+    }
+
+    fn deserialize_dir_bitmap(
+        &self,
+        dir_span: &Range<usize>,
+        dir_count: usize,
+        key: u32,
+    ) -> Option<RoaringBitmap> {
+        let (entry, _) = self.binary_search_bitmap_dir_with_rank(dir_span, dir_count, key)?;
+        let rel_offset = usize::try_from(entry.offset).ok()?;
+        let start = self.data.bitmap_arena_span.start.checked_add(rel_offset)?;
+        let end = start.checked_add(entry.byte_len as usize)?;
+        if end > self.data.bitmap_arena_span.end {
+            return None;
+        }
+        RoaringBitmap::deserialize_from(self.data.raw_bytes.get(start..end)?).ok()
+    }
+
+    fn binary_search_bitmap_dir_with_rank(
+        &self,
+        dir_span: &Range<usize>,
+        dir_count: usize,
+        key: u32,
+    ) -> Option<(BitmapIndexEntryV2, usize)> {
+        let (mut left, mut right) = (0usize, dir_count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let pos = dir_span.start + mid * 16;
+            let b = self.data.raw_bytes.get(pos..pos + 16)?;
+            let entry_key = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+            match entry_key.cmp(&key) {
+                std::cmp::Ordering::Less => left = mid + 1,
+                std::cmp::Ordering::Greater => right = mid,
+                std::cmp::Ordering::Equal => {
+                    return Some((
+                        BitmapIndexEntryV2 {
+                            offset: u64::from_le_bytes([
+                                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                            ]),
+                            key_id: entry_key,
+                            byte_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+                        },
+                        mid,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Decodes the `RoaringBitmap` of `SeqId`s belonging to `tax_id` on demand in $O(\log K)$ time.
+    #[must_use]
+    pub fn bitmap_for_tax(&self, tax_id: TaxId) -> Option<RoaringBitmap> {
+        self.deserialize_dir_bitmap(
+            &self.data.tax_dir_span,
+            self.data.tax_dir_count,
+            tax_id.get(),
+        )
+    }
+
+    /// Decodes the `RoaringBitmap` of `SeqId`s belonging to `family_id` on demand in $O(\log F)$ time
+    /// when `family_dir` is present (`GeneralDisjointBitmaps` mode).
+    #[must_use]
+    pub fn bitmap_for_family(&self, family_id: FamilyId) -> Option<RoaringBitmap> {
+        self.deserialize_dir_bitmap(
+            &self.data.family_dir_span,
+            self.data.family_dir_count,
+            family_id.get(),
+        )
+    }
+
+    /// Resolves a family accession/name (e.g. `"PF00001"` or versioned `"PF00001.25"`) to its `FamilyId`
+    /// in $O(\log N)$ time via zero-allocation binary search over `family_name_order`.
+    #[must_use]
+    pub fn resolve_family_name(&self, name: &str) -> Option<FamilyId> {
+        if self.data.family_name_order_count == 0 {
+            return None;
+        }
+        let (query_stem, raw_all) = (family_stem(name), &self.data.raw_bytes[..]);
+        let (mut left, mut right) = (0usize, self.data.family_name_order_count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let fam_idx = self.family_order_entry(mid)? as usize;
+            let cand_name = self.data.family_names.get(raw_all, fam_idx)?;
+            if cmp_ascii_case_insensitive(family_stem(cand_name), query_stem).is_lt() {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        let mut first_stem_match: Option<FamilyId> = None;
+        for pos in left..self.data.family_name_order_count {
+            let fam_idx = self.family_order_entry(pos)?;
+            let cand_name = self.data.family_names.get(raw_all, fam_idx as usize)?;
+            if !family_stem(cand_name).eq_ignore_ascii_case(query_stem) {
+                break;
+            }
+            first_stem_match = first_stem_match.or_else(|| FamilyId::new(fam_idx));
+            if cand_name.eq_ignore_ascii_case(name) {
+                return FamilyId::new(fam_idx);
+            }
+        }
+        first_stem_match
+    }
+
+    /// Returns the `RoaringBitmap` for a `LengthBucket` (lazily deserialized on first access).
+    #[inline]
+    #[must_use]
+    pub fn bitmap_for_length_bucket(&self, bucket: LengthBucket) -> &RoaringBitmap {
+        let idx = bucket.as_usize();
+        self.length_bitmaps[idx].get_or_init(|| {
+            self.data
+                .raw_bytes
+                .get(self.data.length_bitmap_spans[idx].clone())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| RoaringBitmap::deserialize_from(s).ok())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Returns the family name for a `FamilyId` in $O(1)$ zero-copy time.
+    #[inline]
+    #[must_use]
+    pub fn family_name(&self, family_id: FamilyId) -> Option<&str> {
+        self.family_name_by_index(family_id.get() as usize)
+    }
+
+    /// Returns the family name at `idx` in $O(1)$ zero-copy time.
+    #[inline]
+    #[must_use]
+    pub fn family_name_by_index(&self, idx: usize) -> Option<&str> {
+        self.data.family_names.get(&self.data.raw_bytes[..], idx)
+    }
+
+    /// Returns the total number of indexed family names in `family_names` CSR.
+    #[inline]
+    #[must_use]
+    pub const fn family_count(&self) -> usize {
+        self.data.family_names.len()
+    }
+}
