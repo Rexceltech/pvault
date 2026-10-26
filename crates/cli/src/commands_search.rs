@@ -8,6 +8,7 @@ use crate::{
 use pvault_core::search::{
     CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
 };
+use pvault_core::types::Percentage;
 use pvault_mcp::McpServer;
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
 use pvault_query::reader::{HomologSearchParams, MsaSubsamplingMode, PrositeScanMode};
@@ -20,21 +21,349 @@ use pvault_storage::reader::VaultReader;
 use std::io::Write;
 use std::sync::Arc;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "CLI search dispatcher supporting PROSITE motifs, homolog alignments, and JSON/TSV/M8/FASTA/A3M output formats"
-)]
+impl SearchArgs {
+    fn wants_json(&self) -> bool {
+        self.json || matches!(self.format, Some(CliOutputFormat::Json))
+    }
+
+    fn is_standalone_p3d(&self) -> bool {
+        self.vault.len() == 1
+            && self.vault[0]
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
+    }
+}
+
+fn write_3di_search_results(
+    args: &SearchArgs,
+    hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    if args.wants_json() {
+        let _ = writeln!(out, "{}", serde_json::to_string_pretty(hits)?);
+        return Ok(());
+    }
+    if matches!(args.format, Some(CliOutputFormat::Tsv)) {
+        for h in hits {
+            writeln!(
+                out,
+                "{}\t{}\t{:.3}\t{}\t{}\t{:.1}\t{:.2e}\t{}\t{}",
+                h.chain_id,
+                h.accession,
+                h.tm_score,
+                h.pct_id_3di,
+                h.pct_id_1d,
+                h.bit_score,
+                h.e_value,
+                h.fold_similarity_class,
+                h.cigar
+            )?;
+        }
+        return Ok(());
+    }
+    writeln!(out, "Found {} 3Di structural homologs", hits.len())?;
+    for h in hits {
+        let rmsd_str = h
+            .superposed_rmsd_angstroms
+            .map_or_else(|| "-".to_owned(), |r| format!("{r:.2}A"));
+        let lddt_str = h.lddt.map_or_else(|| "-".to_owned(), |l| format!("{l:.3}"));
+        writeln!(
+            out,
+            "  chain_id={} acc={} tm={:.3} ({}) rmsd={rmsd_str} lddt={lddt_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
+            h.chain_id,
+            h.accession,
+            h.tm_score,
+            h.fold_similarity_class,
+            h.pct_id_3di,
+            h.pct_id_1d,
+            h.alignment_score,
+            h.bit_score,
+            h.e_value,
+            h.query_start,
+            h.query_end,
+            h.target_start,
+            h.target_end,
+            h.span_len,
+            h.description
+        )?;
+    }
+    Ok(())
+}
+
+fn run_search_3di(
+    args: &SearchArgs,
+    explicit_p3d: Option<&std::path::Path>,
+    query: &str,
+    min_pct_id_3di: Percentage,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let hits = if args.is_standalone_p3d() {
+        let p3d = pvault_storage::p3d::StructureVaultReader::open_path(&args.vault[0])?;
+        let trimmed = query.trim();
+        if let Some(sel) = pvault_storage::p3d::P3dChainSelector::parse(trimmed)
+            && p3d.resolve_and_load_chain_by_p3d_selector(sel).is_ok()
+        {
+            p3d.search_3di_homologs(
+                pvault_storage::p3d::P3dStructuralQueryInput::ByChainSelector(sel),
+                min_pct_id_3di.get(),
+                args.limit,
+            )?
+        } else {
+            let residues: Vec<pvault_core::types::Residue> = trimmed
+                .bytes()
+                .filter_map(pvault_core::types::Residue::from_ascii)
+                .collect();
+            if residues.is_empty() {
+                anyhow::bail!("Query '{trimmed}' did not match any .p3d chain or valid sequence");
+            }
+            p3d.search_3di_homologs(
+                pvault_storage::p3d::P3dStructuralQueryInput::BySequenceOnly {
+                    residues: &residues,
+                },
+                min_pct_id_3di.get(),
+                args.limit,
+            )?
+        }
+    } else {
+        let services = open_vault_services(&args.vault, explicit_p3d)?;
+        if services.len() == 1 {
+            services[0]
+                .1
+                .search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?
+        } else {
+            let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.clone()))
+                .collect();
+            federated_search_3di_by_query_str(&refs, query, min_pct_id_3di.get(), args.limit)?
+        }
+    };
+
+    write_3di_search_results(args, &hits, out)
+}
+
+fn run_search_motif(
+    args: &SearchArgs,
+    services: &[(String, VaultService<LocalMmapStorage>)],
+    filter: &MetadataFilterSpec,
+    pattern: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let scan_mode = if args.deep_members {
+        PrositeScanMode::DeepClusterMembers
+    } else {
+        PrositeScanMode::CentroidFast
+    };
+    let dto = if services.len() == 1 {
+        services[0]
+            .1
+            .search_prosite_with_mode(pattern, filter, args.limit, scan_mode)?
+            .dto
+    } else {
+        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.clone()))
+            .collect();
+        federated_search_prosite(
+            &refs,
+            pattern,
+            filter,
+            args.limit,
+            scan_mode,
+            FederatedDedupMode::DeduplicateByAccessionAndLength,
+        )?
+    };
+    if args.wants_json() {
+        let _ = writeln!(out, "{}", serde_json::to_string_pretty(&dto)?);
+        return Ok(());
+    }
+    if matches!(args.format, Some(CliOutputFormat::Tsv)) {
+        for hit in &dto.sample_hits {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}",
+                hit.seq_id,
+                hit.cluster_id.unwrap_or(0),
+                hit.accession,
+                hit.seq_len,
+                hit.description
+            )?;
+        }
+        return Ok(());
+    }
+    if let Err(e) = writeln!(
+        out,
+        "Found {} matching member sequences",
+        dto.matched_seq_count
+    ) && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(e.into());
+    }
+    for hit in &dto.sample_hits {
+        let tax_str = hit.taxon_label.as_deref().unwrap_or("-");
+        let cid_str = hit
+            .cluster_id
+            .map_or_else(|| "-".to_owned(), |c| c.to_string());
+        if let Err(e) = writeln!(
+            out,
+            "  seq_id={} cluster_id={cid_str} accession={} len={} tax={tax_str} desc=\"{}\"",
+            hit.seq_id, hit.accession, hit.seq_len, hit.description
+        ) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                break;
+            }
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+fn write_homolog_search_results(
+    args: &SearchArgs,
+    dto: &pvault_query::service::HomologSearchDto,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    if args.wants_json() {
+        let _ = writeln!(out, "{}", serde_json::to_string_pretty(dto)?);
+        return Ok(());
+    }
+    if matches!(args.format, Some(CliOutputFormat::BlastM8)) {
+        for c in &dto.clusters {
+            let aln_len = c
+                .query_end
+                .saturating_sub(c.query_start)
+                .max(c.centroid_end.saturating_sub(c.centroid_start));
+            let mismatches = u32::from(aln_len) * u32::from(100 - c.pct_id_to_query) / 100;
+            writeln!(
+                out,
+                "query\t{}\t{:.1}\t{}\t{}\t0\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}",
+                c.centroid_accession,
+                f32::from(c.pct_id_to_query),
+                aln_len,
+                mismatches,
+                c.query_start + 1,
+                c.query_end,
+                c.centroid_start + 1,
+                c.centroid_end,
+                c.e_value,
+                c.bit_score
+            )?;
+        }
+        return Ok(());
+    }
+    if matches!(args.format, Some(CliOutputFormat::Tsv)) {
+        for c in &dto.clusters {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{:.1}\t{:.2e}\t{}\t{}\t{}",
+                c.cluster_id,
+                c.centroid_accession,
+                c.pct_id_to_query,
+                c.bit_score,
+                c.e_value,
+                c.cov_query,
+                c.member_count,
+                c.cigar
+            )?;
+        }
+        return Ok(());
+    }
+    if let Err(e) = writeln!(
+        out,
+        "Found {} homologous clusters ({} total member sequences)",
+        dto.matched_cluster_count, dto.total_homolog_seqs
+    ) && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(e.into());
+    }
+    for c in &dto.clusters {
+        let tax_str = c.centroid_taxon_label.as_deref().unwrap_or("-");
+        let fam_str = c.family_name.as_deref().unwrap_or("-");
+        if let Err(e) = writeln!(
+            out,
+            "  cluster_id={} family={fam_str} centroid={} score={} bits={:.1} eval={:.2e} pct_id={}% core_id={}% cov={}% span=Q:{}-{}..C:{}-{}/{} members={} tax={tax_str} desc=\"{}\"",
+            c.cluster_id,
+            c.centroid_accession,
+            c.alignment_score,
+            c.bit_score,
+            c.e_value,
+            c.pct_id_to_query,
+            c.core_pct_id,
+            c.cov_query,
+            c.query_start,
+            c.query_end,
+            c.centroid_start,
+            c.centroid_end,
+            c.centroid_len,
+            c.member_count,
+            c.centroid_description
+        ) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                break;
+            }
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+fn run_search_sequence(
+    args: &SearchArgs,
+    services: &[(String, VaultService<LocalMmapStorage>)],
+    filter: &MetadataFilterSpec,
+    query_seq: &str,
+    min_pct_id: Percentage,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let search_params = HomologSearchParams {
+        min_pct_id: min_pct_id.get(),
+        min_cov: args.min_cov.min(100),
+        max_e_value: args.max_eval.and_then(EValueThreshold::new),
+        comp_bias: if args.no_comp_bias {
+            CompositionBiasMode::Disabled
+        } else {
+            CompositionBiasMode::LocalSlidingWindow20
+        },
+        scoring_mode: if args.entropy_weighted {
+            ScoringMode::EntropyWeightedCore
+        } else {
+            ScoringMode::StandardBlosum62
+        },
+        pass_mode: if args.two_pass {
+            HomologSearchPassMode::TwoPassForced
+        } else {
+            HomologSearchPassMode::SinglePassFast
+        },
+        candidate_seqs: None,
+    };
+    let dto = if services.len() == 1 {
+        services[0]
+            .1
+            .search_homologs_with_params(query_seq, &search_params, filter, args.limit)?
+            .dto
+    } else {
+        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.clone()))
+            .collect();
+        federated_search_homologs(
+            &refs,
+            query_seq,
+            &search_params,
+            filter,
+            args.limit,
+            FederatedDedupMode::DeduplicateByAccessionAndLength,
+        )?
+    };
+    write_homolog_search_results(args, &dto, out)
+}
+
 pub(crate) fn cmd_search(
     args: &SearchArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let mut out = std::io::stdout().lock();
-    let want_json = args.json || matches!(args.format, Some(CliOutputFormat::Json));
-    let is_standalone_p3d = args.vault.len() == 1
-        && args.vault[0]
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"));
 
     let resolved_mode = args.target.resolve(args.min_id)?;
     if let CliSearchMode::Structural3Di {
@@ -42,99 +371,7 @@ pub(crate) fn cmd_search(
         min_pct_id_3di,
     } = resolved_mode
     {
-        let hits = if is_standalone_p3d {
-            let p3d = pvault_storage::p3d::StructureVaultReader::open_path(&args.vault[0])?;
-            let trimmed = query.trim();
-            if let Some(sel) = pvault_storage::p3d::P3dChainSelector::parse(trimmed)
-                && p3d.resolve_and_load_chain_by_p3d_selector(sel).is_ok()
-            {
-                p3d.search_3di_homologs(
-                    pvault_storage::p3d::P3dStructuralQueryInput::ByChainSelector(sel),
-                    min_pct_id_3di.get(),
-                    args.limit,
-                )?
-            } else {
-                let residues: Vec<pvault_core::types::Residue> = trimmed
-                    .bytes()
-                    .filter_map(pvault_core::types::Residue::from_ascii)
-                    .collect();
-                if residues.is_empty() {
-                    anyhow::bail!(
-                        "Query '{trimmed}' did not match any .p3d chain or valid sequence"
-                    );
-                }
-                p3d.search_3di_homologs(
-                    pvault_storage::p3d::P3dStructuralQueryInput::BySequenceOnly {
-                        residues: &residues,
-                    },
-                    min_pct_id_3di.get(),
-                    args.limit,
-                )?
-            }
-        } else {
-            let services = open_vault_services(&args.vault, explicit_p3d)?;
-            if services.len() == 1 {
-                services[0]
-                    .1
-                    .search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?
-            } else {
-                let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-                    .iter()
-                    .map(|(n, s)| (n.as_str(), s.clone()))
-                    .collect();
-                federated_search_3di_by_query_str(&refs, query, min_pct_id_3di.get(), args.limit)?
-            }
-        };
-
-        if want_json {
-            let _ = writeln!(out, "{}", serde_json::to_string_pretty(&hits)?);
-            return Ok(());
-        }
-        if matches!(args.format, Some(CliOutputFormat::Tsv)) {
-            for h in &hits {
-                writeln!(
-                    out,
-                    "{}\t{}\t{:.3}\t{}\t{}\t{:.1}\t{:.2e}\t{}\t{}",
-                    h.chain_id,
-                    h.accession,
-                    h.tm_score,
-                    h.pct_id_3di,
-                    h.pct_id_1d,
-                    h.bit_score,
-                    h.e_value,
-                    h.fold_similarity_class,
-                    h.cigar
-                )?;
-            }
-            return Ok(());
-        }
-        writeln!(out, "Found {} 3Di structural homologs", hits.len())?;
-        for h in &hits {
-            let rmsd_str = h
-                .superposed_rmsd_angstroms
-                .map_or_else(|| "-".to_owned(), |r| format!("{r:.2}A"));
-            let lddt_str = h.lddt.map_or_else(|| "-".to_owned(), |l| format!("{l:.3}"));
-            writeln!(
-                out,
-                "  chain_id={} acc={} tm={:.3} ({}) rmsd={rmsd_str} lddt={lddt_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
-                h.chain_id,
-                h.accession,
-                h.tm_score,
-                h.fold_similarity_class,
-                h.pct_id_3di,
-                h.pct_id_1d,
-                h.alignment_score,
-                h.bit_score,
-                h.e_value,
-                h.query_start,
-                h.query_end,
-                h.target_start,
-                h.target_end,
-                h.span_len,
-                h.description
-            )?;
-        }
-        return Ok(());
+        return run_search_3di(args, explicit_p3d, query, min_pct_id_3di, &mut out);
     }
 
     let services = open_vault_services(&args.vault, explicit_p3d)?;
@@ -144,202 +381,13 @@ pub(crate) fn cmd_search(
     match resolved_mode {
         CliSearchMode::Structural3Di { .. } => unreachable!(),
         CliSearchMode::PrositeMotif(pattern) => {
-            let scan_mode = if args.deep_members {
-                PrositeScanMode::DeepClusterMembers
-            } else {
-                PrositeScanMode::CentroidFast
-            };
-            let dto = if services.len() == 1 {
-                services[0]
-                    .1
-                    .search_prosite_with_mode(pattern, &filter, args.limit, scan_mode)?
-                    .dto
-            } else {
-                let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-                    .iter()
-                    .map(|(n, s)| (n.as_str(), s.clone()))
-                    .collect();
-                federated_search_prosite(
-                    &refs,
-                    pattern,
-                    &filter,
-                    args.limit,
-                    scan_mode,
-                    FederatedDedupMode::DeduplicateByAccessionAndLength,
-                )?
-            };
-            if want_json {
-                let _ = writeln!(out, "{}", serde_json::to_string_pretty(&dto)?);
-                return Ok(());
-            }
-            if matches!(args.format, Some(CliOutputFormat::Tsv)) {
-                for hit in &dto.sample_hits {
-                    writeln!(
-                        out,
-                        "{}\t{}\t{}\t{}\t{}",
-                        hit.seq_id,
-                        hit.cluster_id.unwrap_or(0),
-                        hit.accession,
-                        hit.seq_len,
-                        hit.description
-                    )?;
-                }
-                return Ok(());
-            }
-            if let Err(e) = writeln!(
-                out,
-                "Found {} matching member sequences",
-                dto.matched_seq_count
-            ) && e.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(e.into());
-            }
-            for hit in &dto.sample_hits {
-                let tax_str = hit.taxon_label.as_deref().unwrap_or("-");
-                let cid_str = hit
-                    .cluster_id
-                    .map_or_else(|| "-".to_owned(), |c| c.to_string());
-                if let Err(e) = writeln!(
-                    out,
-                    "  seq_id={} cluster_id={cid_str} accession={} len={} tax={tax_str} desc=\"{}\"",
-                    hit.seq_id, hit.accession, hit.seq_len, hit.description
-                ) {
-                    if e.kind() == std::io::ErrorKind::BrokenPipe {
-                        break;
-                    }
-                    return Err(e.into());
-                }
-            }
+            run_search_motif(args, &services, &filter, pattern, &mut out)
         }
         CliSearchMode::HomologQuery {
             query_seq,
             min_pct_id,
-        } => {
-            let search_params = HomologSearchParams {
-                min_pct_id: min_pct_id.get(),
-                min_cov: args.min_cov.min(100),
-                max_e_value: args.max_eval.and_then(EValueThreshold::new),
-                comp_bias: if args.no_comp_bias {
-                    CompositionBiasMode::Disabled
-                } else {
-                    CompositionBiasMode::LocalSlidingWindow20
-                },
-                scoring_mode: if args.entropy_weighted {
-                    ScoringMode::EntropyWeightedCore
-                } else {
-                    ScoringMode::StandardBlosum62
-                },
-                pass_mode: if args.two_pass {
-                    HomologSearchPassMode::TwoPassForced
-                } else {
-                    HomologSearchPassMode::SinglePassFast
-                },
-                candidate_seqs: None,
-            };
-            let dto = if services.len() == 1 {
-                services[0]
-                    .1
-                    .search_homologs_with_params(query_seq, &search_params, &filter, args.limit)?
-                    .dto
-            } else {
-                let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-                    .iter()
-                    .map(|(n, s)| (n.as_str(), s.clone()))
-                    .collect();
-                federated_search_homologs(
-                    &refs,
-                    query_seq,
-                    &search_params,
-                    &filter,
-                    args.limit,
-                    FederatedDedupMode::DeduplicateByAccessionAndLength,
-                )?
-            };
-            if want_json {
-                let _ = writeln!(out, "{}", serde_json::to_string_pretty(&dto)?);
-                return Ok(());
-            }
-            if matches!(args.format, Some(CliOutputFormat::BlastM8)) {
-                for c in &dto.clusters {
-                    let aln_len = c
-                        .query_end
-                        .saturating_sub(c.query_start)
-                        .max(c.centroid_end.saturating_sub(c.centroid_start));
-                    let mismatches = u32::from(aln_len) * u32::from(100 - c.pct_id_to_query) / 100;
-                    writeln!(
-                        out,
-                        "query\t{}\t{:.1}\t{}\t{}\t0\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}",
-                        c.centroid_accession,
-                        f32::from(c.pct_id_to_query),
-                        aln_len,
-                        mismatches,
-                        c.query_start + 1,
-                        c.query_end,
-                        c.centroid_start + 1,
-                        c.centroid_end,
-                        c.e_value,
-                        c.bit_score
-                    )?;
-                }
-                return Ok(());
-            }
-            if matches!(args.format, Some(CliOutputFormat::Tsv)) {
-                for c in &dto.clusters {
-                    writeln!(
-                        out,
-                        "{}\t{}\t{}\t{:.1}\t{:.2e}\t{}\t{}\t{}",
-                        c.cluster_id,
-                        c.centroid_accession,
-                        c.pct_id_to_query,
-                        c.bit_score,
-                        c.e_value,
-                        c.cov_query,
-                        c.member_count,
-                        c.cigar
-                    )?;
-                }
-                return Ok(());
-            }
-            if let Err(e) = writeln!(
-                out,
-                "Found {} homologous clusters ({} total member sequences)",
-                dto.matched_cluster_count, dto.total_homolog_seqs
-            ) && e.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(e.into());
-            }
-            for c in &dto.clusters {
-                let tax_str = c.centroid_taxon_label.as_deref().unwrap_or("-");
-                let fam_str = c.family_name.as_deref().unwrap_or("-");
-                if let Err(e) = writeln!(
-                    out,
-                    "  cluster_id={} family={fam_str} centroid={} score={} bits={:.1} eval={:.2e} pct_id={}% core_id={}% cov={}% span=Q:{}-{}..C:{}-{}/{} members={} tax={tax_str} desc=\"{}\"",
-                    c.cluster_id,
-                    c.centroid_accession,
-                    c.alignment_score,
-                    c.bit_score,
-                    c.e_value,
-                    c.pct_id_to_query,
-                    c.core_pct_id,
-                    c.cov_query,
-                    c.query_start,
-                    c.query_end,
-                    c.centroid_start,
-                    c.centroid_end,
-                    c.centroid_len,
-                    c.member_count,
-                    c.centroid_description
-                ) {
-                    if e.kind() == std::io::ErrorKind::BrokenPipe {
-                        break;
-                    }
-                    return Err(e.into());
-                }
-            }
-        }
+        } => run_search_sequence(args, &services, &filter, query_seq, min_pct_id, &mut out),
     }
-
-    Ok(())
 }
 
 pub(crate) fn cmd_measure_3d(
