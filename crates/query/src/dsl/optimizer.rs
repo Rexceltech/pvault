@@ -219,11 +219,13 @@ fn optimize_single_pred(
     )
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct DiscreteInterval<T: Copy + Ord> {
     lo: T,
     hi: T,
     excluded: bool,
+    not_eq: Vec<T>,
+    not_between: Vec<(T, T)>,
 }
 
 impl<T: Copy + Ord> DiscreteInterval<T> {
@@ -232,6 +234,8 @@ impl<T: Copy + Ord> DiscreteInterval<T> {
             lo: min_val,
             hi: max_val,
             excluded: false,
+            not_eq: Vec::new(),
+            not_between: Vec::new(),
         }
     }
 
@@ -256,13 +260,73 @@ impl<T: Copy + Ord> DiscreteInterval<T> {
     fn is_contradictory(&self) -> bool {
         self.excluded || self.lo > self.hi
     }
+
+    fn record_ne(&mut self, val: T) {
+        if !self.not_eq.contains(&val) {
+            self.not_eq.push(val);
+        }
+    }
+
+    fn record_not_between(&mut self, min: T, max: T) {
+        if !self.not_between.contains(&(min, max)) {
+            self.not_between.push((min, max));
+        }
+    }
 }
 
-fn tighten_u16_interval(
-    iv: &mut DiscreteInterval<u16>,
-    np: &NumericPredicate<u16>,
-    not_eq: &mut Vec<u16>,
-) -> bool {
+fn trim_u16_interval_exclusions(iv: &mut DiscreteInterval<u16>) -> bool {
+    let mut changed = false;
+    loop {
+        if iv.is_contradictory() {
+            break;
+        }
+        let mut step_changed = false;
+        if iv.not_eq.contains(&iv.lo) {
+            if iv.lo == u16::MAX {
+                iv.excluded = true;
+            } else {
+                iv.lo += 1;
+            }
+            step_changed = true;
+        }
+        if !iv.is_contradictory() && iv.not_eq.contains(&iv.hi) {
+            if iv.hi == 0 {
+                iv.excluded = true;
+            } else {
+                iv.hi -= 1;
+            }
+            step_changed = true;
+        }
+        for &(min, max) in &iv.not_between {
+            if iv.is_contradictory() {
+                break;
+            }
+            if min > max {
+                continue;
+            }
+            if iv.lo >= min && iv.hi <= max {
+                iv.excluded = true;
+                step_changed = true;
+                break;
+            }
+            if min <= iv.lo && max >= iv.lo && max < iv.hi {
+                iv.lo = max + 1;
+                step_changed = true;
+            }
+            if max >= iv.hi && min <= iv.hi && min > iv.lo {
+                iv.hi = min - 1;
+                step_changed = true;
+            }
+        }
+        if !step_changed {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn tighten_u16_interval(iv: &mut DiscreteInterval<u16>, np: &NumericPredicate<u16>) -> bool {
     let mut changed = false;
     match np {
         NumericPredicate::Compare { op, val } => match op {
@@ -271,8 +335,8 @@ fn tighten_u16_interval(
                 changed |= iv.tighten_hi(*val);
             }
             CompOp::Ne => {
-                if !not_eq.contains(val) {
-                    not_eq.push(*val);
+                if !iv.not_eq.contains(val) {
+                    iv.not_eq.push(*val);
                 }
             }
             CompOp::Lt => {
@@ -316,9 +380,9 @@ fn tighten_u16_interval(
             max,
             polarity: PredicatePolarity::Negated,
         } => {
-            if iv.lo >= *min && iv.hi <= *max {
-                iv.excluded = true;
-                changed = true;
+            let pair = (*min, *max);
+            if !iv.not_between.contains(&pair) {
+                iv.not_between.push(pair);
             }
         }
         NumericPredicate::InSet {
@@ -338,36 +402,69 @@ fn tighten_u16_interval(
             polarity: PredicatePolarity::Negated,
         } => {
             for &v in values {
-                if !not_eq.contains(&v) {
-                    not_eq.push(v);
+                if !iv.not_eq.contains(&v) {
+                    iv.not_eq.push(v);
                 }
             }
         }
     }
-    while !iv.is_contradictory() && not_eq.contains(&iv.lo) {
-        if iv.lo == u16::MAX {
-            iv.excluded = true;
-        } else {
-            iv.lo += 1;
+    changed |= trim_u16_interval_exclusions(iv);
+    changed
+}
+
+fn trim_u32_interval_exclusions(iv: &mut DiscreteInterval<u32>) -> bool {
+    let mut changed = false;
+    loop {
+        if iv.is_contradictory() {
+            break;
         }
-        changed = true;
-    }
-    while !iv.is_contradictory() && not_eq.contains(&iv.hi) {
-        if iv.hi == 0 {
-            iv.excluded = true;
-        } else {
-            iv.hi -= 1;
+        let mut step_changed = false;
+        if iv.not_eq.contains(&iv.lo) {
+            if iv.lo == u32::MAX {
+                iv.excluded = true;
+            } else {
+                iv.lo += 1;
+            }
+            step_changed = true;
+        }
+        if !iv.is_contradictory() && iv.not_eq.contains(&iv.hi) {
+            if iv.hi == 0 {
+                iv.excluded = true;
+            } else {
+                iv.hi -= 1;
+            }
+            step_changed = true;
+        }
+        for &(min, max) in &iv.not_between {
+            if iv.is_contradictory() {
+                break;
+            }
+            if min > max {
+                continue;
+            }
+            if iv.lo >= min && iv.hi <= max {
+                iv.excluded = true;
+                step_changed = true;
+                break;
+            }
+            if min <= iv.lo && max >= iv.lo && max < iv.hi {
+                iv.lo = max + 1;
+                step_changed = true;
+            }
+            if max >= iv.hi && min <= iv.hi && min > iv.lo {
+                iv.hi = min - 1;
+                step_changed = true;
+            }
+        }
+        if !step_changed {
+            break;
         }
         changed = true;
     }
     changed
 }
 
-fn tighten_u32_interval(
-    iv: &mut DiscreteInterval<u32>,
-    np: &NumericPredicate<u32>,
-    not_eq: &mut Vec<u32>,
-) -> bool {
+fn tighten_u32_interval(iv: &mut DiscreteInterval<u32>, np: &NumericPredicate<u32>) -> bool {
     let mut changed = false;
     match np {
         NumericPredicate::Compare { op, val } => match op {
@@ -376,8 +473,8 @@ fn tighten_u32_interval(
                 changed |= iv.tighten_hi(*val);
             }
             CompOp::Ne => {
-                if !not_eq.contains(val) {
-                    not_eq.push(*val);
+                if !iv.not_eq.contains(val) {
+                    iv.not_eq.push(*val);
                 }
             }
             CompOp::Lt => {
@@ -421,9 +518,9 @@ fn tighten_u32_interval(
             max,
             polarity: PredicatePolarity::Negated,
         } => {
-            if iv.lo >= *min && iv.hi <= *max {
-                iv.excluded = true;
-                changed = true;
+            let pair = (*min, *max);
+            if !iv.not_between.contains(&pair) {
+                iv.not_between.push(pair);
             }
         }
         NumericPredicate::InSet {
@@ -443,28 +540,13 @@ fn tighten_u32_interval(
             polarity: PredicatePolarity::Negated,
         } => {
             for &v in values {
-                if !not_eq.contains(&v) {
-                    not_eq.push(v);
+                if !iv.not_eq.contains(&v) {
+                    iv.not_eq.push(v);
                 }
             }
         }
     }
-    while !iv.is_contradictory() && not_eq.contains(&iv.lo) {
-        if iv.lo == u32::MAX {
-            iv.excluded = true;
-        } else {
-            iv.lo += 1;
-        }
-        changed = true;
-    }
-    while !iv.is_contradictory() && not_eq.contains(&iv.hi) {
-        if iv.hi == 0 {
-            iv.excluded = true;
-        } else {
-            iv.hi -= 1;
-        }
-        changed = true;
-    }
+    changed |= trim_u32_interval_exclusions(iv);
     changed
 }
 
@@ -658,31 +740,22 @@ fn optimize_and(
     }
 
     let mut seq_len_iv = DiscreteInterval::full(0u16, u16::MAX);
-    let mut seq_len_ne = Vec::new();
     let mut seq_len_pred_count = 0usize;
 
     let mut centroid_len_iv = DiscreteInterval::full(0u16, u16::MAX);
-    let mut centroid_len_ne = Vec::new();
     let mut centroid_len_pred_count = 0usize;
 
     let mut cluster_size_iv = DiscreteInterval::full(1u32, u32::MAX);
-    let mut cluster_size_ne = Vec::new();
     let mut cluster_size_pred_count = 0usize;
 
     let mut cluster_id_iv = DiscreteInterval::full(0u32, u32::MAX - 1);
-    let mut cluster_id_ne = Vec::new();
-
     let mut seq_id_iv = DiscreteInterval::full(0u32, u32::MAX - 1);
-    let mut seq_id_ne = Vec::new();
-
     let mut tax_id_iv = DiscreteInterval::full(1u32, u32::MAX);
-    let mut tax_id_ne = Vec::new();
-
     let mut family_id_iv = DiscreteInterval::full(0u32, u32::MAX - 1);
-    let mut family_id_ne = Vec::new();
 
     let mut is_centroid_val: Option<bool> = None;
     let mut has_3d_val: Option<ConformationFilter> = None;
+    let mut has_p3d_pred = false;
 
     // Upper bounds on integer-valued biophysical residue counts (`cys`, `trp_tyr`).
     let mut max_cys_count: u16 = u16::MAX;
@@ -707,7 +780,7 @@ fn optimize_and(
         match &pred {
             FieldPredicate::SeqLen(np) => {
                 seq_len_pred_count += 1;
-                tighten_u16_interval(&mut seq_len_iv, np, &mut seq_len_ne);
+                tighten_u16_interval(&mut seq_len_iv, np);
                 if seq_len_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
@@ -716,7 +789,7 @@ fn optimize_and(
             }
             FieldPredicate::CentroidLen(np) => {
                 centroid_len_pred_count += 1;
-                tighten_u16_interval(&mut centroid_len_iv, np, &mut centroid_len_ne);
+                tighten_u16_interval(&mut centroid_len_iv, np);
                 if centroid_len_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
@@ -725,7 +798,7 @@ fn optimize_and(
             }
             FieldPredicate::ClusterSize(np) => {
                 cluster_size_pred_count += 1;
-                tighten_u32_interval(&mut cluster_size_iv, np, &mut cluster_size_ne);
+                tighten_u32_interval(&mut cluster_size_iv, np);
                 if cluster_size_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
@@ -734,7 +807,7 @@ fn optimize_and(
             }
             FieldPredicate::ClusterId(np) => {
                 let u32_np = map_numeric_to_u32(np, ClusterId::get);
-                tighten_u32_interval(&mut cluster_id_iv, &u32_np, &mut cluster_id_ne);
+                tighten_u32_interval(&mut cluster_id_iv, &u32_np);
                 if cluster_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
@@ -743,7 +816,7 @@ fn optimize_and(
             }
             FieldPredicate::SeqId(np) => {
                 let u32_np = map_numeric_to_u32(np, SeqId::get);
-                tighten_u32_interval(&mut seq_id_iv, &u32_np, &mut seq_id_ne);
+                tighten_u32_interval(&mut seq_id_iv, &u32_np);
                 if seq_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
@@ -752,7 +825,7 @@ fn optimize_and(
             }
             FieldPredicate::TaxId(np) => {
                 let u32_np = map_numeric_to_u32(np, TaxId::get);
-                tighten_u32_interval(&mut tax_id_iv, &u32_np, &mut tax_id_ne);
+                tighten_u32_interval(&mut tax_id_iv, &u32_np);
                 if tax_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
@@ -760,7 +833,7 @@ fn optimize_and(
                 kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::FamilyId(np) => {
-                tighten_u32_interval(&mut family_id_iv, np, &mut family_id_ne);
+                tighten_u32_interval(&mut family_id_iv, np);
                 if family_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
@@ -796,16 +869,14 @@ fn optimize_and(
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
                 }
-                DomainVerdict::AlwaysTrue => {
-                    bump_rewrite(rewrites);
+                // `ConservedPct` is partial (requires family association + conservation profile),
+                // so never elide `AlwaysTrue` to `All`.
+                DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
+                    kept_exprs.push(FilterExpr::Pred(pred));
                 }
-                DomainVerdict::Keep => kept_exprs.push(FilterExpr::Pred(pred)),
             },
             FieldPredicate::Structure3d { metric, pred: np } => {
-                if has_3d_val == Some(ConformationFilter::Without3dEnsemble) {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
+                has_p3d_pred = true;
                 let verdict = match metric {
                     Structure3dMetric::Plddt
                     | Structure3dMetric::HelixPct
@@ -854,24 +925,16 @@ fn optimize_and(
                         bump_rewrite(rewrites);
                         return FilterExpr::Empty;
                     }
-                    DomainVerdict::AlwaysTrue => {
-                        // A tautological .p3d predicate still requires the sequence to have a 3D structure!
-                        bump_rewrite(rewrites);
-                        if has_3d_val.is_none() {
-                            has_3d_val = Some(ConformationFilter::With3dEnsemble);
-                            kept_exprs.push(FilterExpr::Pred(FieldPredicate::Has3d(
-                                ConformationFilter::With3dEnsemble,
-                            )));
-                        }
+                    // Many `.p3d` metrics (e.g., `resolution` on computational models where
+                    // `resolution_hundredths == 0`, or `helix_pct` without SS arenas) are partial
+                    // even among chains in the `.p3d` vault, so keep in-domain predicates intact.
+                    DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
+                        kept_exprs.push(FilterExpr::Pred(pred));
                     }
-                    DomainVerdict::Keep => kept_exprs.push(FilterExpr::Pred(pred)),
                 }
             }
             FieldPredicate::StructureSource { sources, polarity } => {
-                if has_3d_val == Some(ConformationFilter::Without3dEnsemble) {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
+                has_p3d_pred = true;
                 if sources.is_empty() && *polarity == PredicatePolarity::Positive {
                     bump_rewrite(rewrites);
                     return FilterExpr::Empty;
@@ -879,10 +942,7 @@ fn optimize_and(
                 kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::Structure3diMotif { .. } => {
-                if has_3d_val == Some(ConformationFilter::Without3dEnsemble) {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
+                has_p3d_pred = true;
                 kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::Biophysics1d { metric, pred: np } => {
@@ -964,10 +1024,11 @@ fn optimize_and(
                         bump_rewrite(rewrites);
                         return FilterExpr::Empty;
                     }
-                    DomainVerdict::AlwaysTrue => {
-                        bump_rewrite(rewrites);
+                    // Keep `AlwaysTrue` biophysical predicates intact so `ExactMember` mode still
+                    // enforces `EXACT_MEMBER_CANDIDATE_CEILING` when a biophysical predicate is present.
+                    DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
+                        kept_exprs.push(FilterExpr::Pred(pred));
                     }
-                    DomainVerdict::Keep => kept_exprs.push(FilterExpr::Pred(pred)),
                 }
             }
             FieldPredicate::PrositeMotif {
@@ -990,7 +1051,13 @@ fn optimize_and(
         }
     }
 
-    // Check cross-predicate contradictions and domain propagations:
+    // Check cross-predicate contradictions and domain propagations (order-independent):
+    // 0. Any positive `.p3d` predicate requires a 3D structure and contradicts `has_3d = false`.
+    if has_p3d_pred && has_3d_val == Some(ConformationFilter::Without3dEnsemble) {
+        bump_rewrite(rewrites);
+        return FilterExpr::Empty;
+    }
+
     // 1. Positive HingeResidues / HingeRmsd (> 0) implies Conformations >= 2.
     if implies_multi_conformation && max_conformations_allowed < 2.0 - 1e-4 {
         bump_rewrite(rewrites);
@@ -1084,9 +1151,30 @@ fn optimize_and(
         inject_seq_len_bound |= seq_len_iv.tighten_hi(unified_hi);
         inject_centroid_len_bound |= centroid_len_iv.tighten_lo(unified_lo);
         inject_centroid_len_bound |= centroid_len_iv.tighten_hi(unified_hi);
+
+        for &v in &centroid_len_iv.not_eq {
+            seq_len_iv.record_ne(v);
+        }
+        for &(lo, hi) in &centroid_len_iv.not_between {
+            seq_len_iv.record_not_between(lo, hi);
+        }
+        for &v in &seq_len_iv.not_eq {
+            centroid_len_iv.record_ne(v);
+        }
+        for &(lo, hi) in &seq_len_iv.not_between {
+            centroid_len_iv.record_not_between(lo, hi);
+        }
     }
 
-    if seq_len_iv.is_contradictory() || centroid_len_iv.is_contradictory() {
+    // Re-apply stored `!=` and `NOT BETWEEN` exclusions after all bounds and cross-field propagations.
+    trim_u16_interval_exclusions(&mut seq_len_iv);
+    trim_u16_interval_exclusions(&mut centroid_len_iv);
+    trim_u32_interval_exclusions(&mut cluster_size_iv);
+
+    if seq_len_iv.is_contradictory()
+        || centroid_len_iv.is_contradictory()
+        || cluster_size_iv.is_contradictory()
+    {
         bump_rewrite(rewrites);
         return FilterExpr::Empty;
     }
@@ -1094,7 +1182,8 @@ fn optimize_and(
     // 5. Consolidate multiple positive `SeqLen`, `CentroidLen`, or `ClusterSize` predicates when possible,
     // or inject tight inferred bounds (`INV-OPT-DOMAIN-BOUNDS`).
     let can_replace_seq_len_with_single_iv = seq_len_pred_count > 1
-        && seq_len_ne.is_empty()
+        && seq_len_iv.not_eq.is_empty()
+        && seq_len_iv.not_between.is_empty()
         && kept_exprs.iter().all(|e| match e {
             FilterExpr::Pred(FieldPredicate::SeqLen(np)) => matches!(
                 np,
@@ -1123,7 +1212,8 @@ fn optimize_and(
     }
 
     let can_replace_centroid_len_with_single_iv = centroid_len_pred_count > 1
-        && centroid_len_ne.is_empty()
+        && centroid_len_iv.not_eq.is_empty()
+        && centroid_len_iv.not_between.is_empty()
         && kept_exprs.iter().all(|e| match e {
             FilterExpr::Pred(FieldPredicate::CentroidLen(np)) => matches!(
                 np,
@@ -1153,7 +1243,8 @@ fn optimize_and(
     }
 
     let can_replace_cluster_size_with_single_iv = cluster_size_pred_count > 1
-        && cluster_size_ne.is_empty()
+        && cluster_size_iv.not_eq.is_empty()
+        && cluster_size_iv.not_between.is_empty()
         && kept_exprs.iter().all(|e| match e {
             FilterExpr::Pred(FieldPredicate::ClusterSize(np)) => matches!(
                 np,
@@ -1350,11 +1441,17 @@ mod tests {
         for q in [
             "len >= 300 AND len <= 200",
             "len = 150 AND len != 150",
+            "len != 150 AND len = 150",
+            "len NOT BETWEEN 100 AND 200 AND len = 150",
+            "is_centroid = true AND len != 100 AND centroid_len = 100",
             "cluster_size >= 10 AND cluster_size < 5",
             "tax_id = 9606 AND tax_id = 10090",
             "is_centroid = true AND is_centroid = false",
             "has_3d = true AND has_3d = false",
             "has_3d = false AND plddt >= 80",
+            "plddt >= 80 AND has_3d = false",
+            "source = 'pdb' AND has_3d = false",
+            "motif_3di = 'A-C-D-E-F' AND has_3d = false",
             "cys = 0 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
             "len <= 10 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
             "is_centroid = true AND pct_id < 90",
@@ -1372,6 +1469,22 @@ mod tests {
                 plan.expr
             );
         }
+
+        // Nullable/partial 3D metrics like `resolution >= 0.01` must NOT be elided to `has_3d = true`
+        // because computational models in `.p3d` have `resolution_hundredths == 0` and return false.
+        let res_expr = FilterExpr::parse("resolution >= 0.01").unwrap();
+        let res_plan = optimize_filter_expr(&res_expr, BiophysicsEvalMode::ExactMember);
+        assert!(
+            matches!(
+                res_plan.expr,
+                FilterExpr::Pred(FieldPredicate::Structure3d {
+                    metric: Structure3dMetric::Resolution,
+                    ..
+                })
+            ),
+            "expected resolution >= 0.01 to preserve Structure3d predicate, got {:?}",
+            res_plan.expr
+        );
 
         // Verify interval merging on `len`
         let expr = FilterExpr::parse("len >= 100 AND len >= 200 AND len <= 500 AND len <= 400")

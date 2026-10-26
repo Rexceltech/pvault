@@ -610,10 +610,12 @@ impl PiCutPoint {
             + n_e * self.w_e
             + n_c * self.w_c
             + n_y * self.w_y;
-        if q_approx > 1e-4 {
+        let n_ion = n_k + n_r + n_h + n_d + n_e + n_c + n_y;
+        let tol = 1e-4_f32.max(n_ion * 1e-5);
+        if q_approx > tol {
             return true;
         }
-        if q_approx < -1e-4 {
+        if q_approx < -tol {
             return false;
         }
         let pos = self.p_n_term + n_k / self.d_k + n_r / self.d_r + n_h / self.d_h;

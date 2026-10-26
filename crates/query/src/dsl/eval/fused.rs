@@ -243,11 +243,37 @@ impl<S: VaultStorage> VaultService<S> {
             running = Some(next);
         }
 
-        // Pass 3B (Hoisted): Fused Tier-3B .p3d Structure Pass (`ChainPassBitset` + `seq_to_chain` gallop).
-        // Hoisted ahead of unanchored Pass 1 (`filter_by_cluster_predicate`) and Pass 2 (`SeqDir`)
-        // because `ChainPassBitset` evaluates 550K chains in ~1-3 ms and prunes the candidate set
-        // before unanchored cluster/sequence scans (`filter_by_cluster_predicate` intersects with `base`).
-        if !plan.p3d_preds.is_empty() {
+        // Pass 3B (Hoisted when P3dJoinIndex + ChainPassBitset is active on large .p3d vaults):
+        // Evaluates 550K chains in ~1-3 ms and prunes the candidate set before unanchored Pass 1B / Pass 2 scans.
+        let hoist_p3d_preds = !plan.p3d_preds.is_empty()
+            && self
+                .structure_vault()
+                .is_some_and(|p3d| p3d.index_view().header().num_chains > 256);
+
+        if hoist_p3d_preds {
+            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                return Ok(RoaringBitmap::new());
+            }
+            let next = self.eval_fused_p3d_predicates(running.as_ref(), &plan.p3d_preds);
+            if next.is_empty() {
+                return Ok(next);
+            }
+            running = Some(next);
+        }
+
+        // Pass 1B: Fused Cluster-Level Pass (Tier-1 + Tier-3A CentroidFast over surviving clusters)
+        if !self.run_fused_pass1_clusters(&plan, &mut running, biophysics_mode)? {
+            return Ok(RoaringBitmap::new());
+        }
+
+        // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
+        if !self.run_fused_pass2_seq_dir(&plan, &mut running, biophysics_mode)? {
+            return Ok(RoaringBitmap::new());
+        }
+
+        // Pass 3B (Remaining): non-hoisted `p3d_preds` (small vaults <= 256 chains) & `tier3b_other_exprs`
+        // (`has_3d = false`, `NOT (<p3d_pred>)`, Tier-3B `OR`s) after Pass 1B & Pass 2 have narrowed `running`.
+        if !hoist_p3d_preds && !plan.p3d_preds.is_empty() {
             if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
                 return Ok(RoaringBitmap::new());
             }
@@ -264,16 +290,6 @@ impl<S: VaultStorage> VaultService<S> {
                 return Ok(next);
             }
             running = Some(next);
-        }
-
-        // Pass 1B: Fused Cluster-Level Pass (Tier-1 + Tier-3A CentroidFast over surviving clusters)
-        if !self.run_fused_pass1_clusters(&plan, &mut running, biophysics_mode)? {
-            return Ok(RoaringBitmap::new());
-        }
-
-        // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
-        if !self.run_fused_pass2_seq_dir(&plan, &mut running, biophysics_mode)? {
-            return Ok(RoaringBitmap::new());
         }
 
         // Pass 3A: Fused Tier-3A ExactMember Biophysics & PROSITE Motif Pass
