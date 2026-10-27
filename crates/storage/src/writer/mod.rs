@@ -10,7 +10,9 @@ pub use parallel_encode::{
 
 use self::commit_pipe::{BackgroundCommitPipe, CommitBatchJob, CommitSinkState};
 use self::parallel_encode::encode_clusters_parallel;
-use self::sinks::{AssembledClusterSections, CentroidArenaSink, ClusterDirSink, SeqDirSink};
+use self::sinks::{
+    AssembledClusterSections, BiophysIndexSink, CentroidArenaSink, ClusterDirSink, SeqDirSink,
+};
 use crate::format::{
     HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter, RawHeader, compute_header_crc32c,
     pvpack_companion_path,
@@ -25,7 +27,7 @@ use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance, DualBatchTrigger,
     PROVENANCE_BLOCK_OFFSET, RawClusterMeta, RawProvenanceBlock, RawSectionDescriptor, SectionKind,
-    ShardId, TopologyMode, expected_seq_dir_byte_len,
+    ShardId, TopologyMode, expected_biophys_index_byte_len, expected_seq_dir_byte_len,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -43,7 +45,7 @@ const fn align_up_u64(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
-/// Pre-computed offset, byte length, and CRC32C for Section 6 (`DeltaArena`)
+/// Pre-computed offset, byte length, and CRC32C for Section 7 (`DeltaArena`)
 /// embedded inside a Monolithic `.pvault` file.
 #[derive(Copy, Clone, Debug)]
 struct MonolithicSectionDescriptor {
@@ -63,6 +65,7 @@ struct PinnedIndexSections<'a> {
     centroid_arena: SectionPayload<'a>,
     metadata_arena: SectionPayload<'a>,
     syncmer_index: SectionPayload<'a>,
+    biophys_index: SectionPayload<'a>,
     monolithic_delta_desc: MonolithicSectionDescriptor,
 }
 
@@ -449,6 +452,7 @@ impl VaultWriter {
             centroid_len,
             metadata_len as u64,
             syncmer_len,
+            expected_biophys_index_byte_len(num_seqs, num_clusters) as u64,
         ] {
             len = align_up_u64(len, PAGE_ALIGN as u64) + sec_bytes;
         }
@@ -467,12 +471,13 @@ impl VaultWriter {
             byte_len: 0,
         }; SectionKind::COUNT];
 
-        let ordered_sections: [(SectionKind, SectionPayload<'_>); 5] = [
+        let ordered_sections: [(SectionKind, SectionPayload<'_>); 6] = [
             (SectionKind::ClusterDir, sections.cluster_dir),
             (SectionKind::SeqDir, sections.seq_dir),
             (SectionKind::CentroidArena, sections.centroid_arena),
             (SectionKind::MetadataArena, sections.metadata_arena),
             (SectionKind::SyncmerIndex, sections.syncmer_index),
+            (SectionKind::BiophysIndex, sections.biophys_index),
         ];
 
         let mut cur_len = HEADER_PAGE_BYTES as u64;
@@ -548,6 +553,7 @@ impl VaultWriter {
         SectionPayload<'a>,
         SectionPayload<'a>,
         SectionPayload<'a>,
+        SectionPayload<'a>,
     ) {
         let cluster_payload = assembled.raw_clusters.as_payload();
         let seq_payload = assembled.seq_dir.as_payload();
@@ -565,12 +571,14 @@ impl VaultWriter {
             },
         };
         let syncmer_payload = assembled.syncmer_index.as_payload();
+        let biophys_payload = assembled.biophys_index.as_payload();
         (
             cluster_payload,
             seq_payload,
             centroid_payload,
             meta_payload,
             syncmer_payload,
+            biophys_payload,
         )
     }
 
@@ -584,6 +592,7 @@ impl VaultWriter {
         assembled.seq_dir.finalize_section()?;
         assembled.centroid_arena.finalize_section()?;
         assembled.syncmer_index.finalize_section(ctx.spool_dir)?;
+        assembled.biophys_index.finalize_section()?;
 
         let index_total_bytes = Self::compute_pinned_index_len(
             num_clusters,
@@ -603,8 +612,14 @@ impl VaultWriter {
             preallocate_file(&file, total_file_bytes);
             let mut writer = BufWriter::with_capacity(1024 * 1024, file);
             let (_, header_crc) = {
-                let (cluster_dir, seq_dir, centroid_arena, metadata_arena, syncmer_index) =
-                    Self::resolve_index_payloads(assembled, ctx.metadata_section);
+                let (
+                    cluster_dir,
+                    seq_dir,
+                    centroid_arena,
+                    metadata_arena,
+                    syncmer_index,
+                    biophys_index,
+                ) = Self::resolve_index_payloads(assembled, ctx.metadata_section);
                 Self::write_pinned_index_streaming(
                     &mut writer,
                     &PinnedIndexSections {
@@ -618,6 +633,7 @@ impl VaultWriter {
                         centroid_arena,
                         metadata_arena,
                         syncmer_index,
+                        biophys_index,
                         monolithic_delta_desc: MonolithicSectionDescriptor {
                             offset: 64,
                             byte_len: cold_payload_bytes,
@@ -630,6 +646,7 @@ impl VaultWriter {
             assembled.seq_dir = SeqDirSink::new();
             assembled.centroid_arena = CentroidArenaSink::new();
             assembled.syncmer_index = SyncmerIndexSink::new();
+            assembled.biophys_index = BiophysIndexSink::new();
 
             let mut footer = RawFooter {
                 magic: PVAULT_MAGIC,

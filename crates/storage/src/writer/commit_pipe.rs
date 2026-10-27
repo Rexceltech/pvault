@@ -105,6 +105,12 @@ impl CommitSinkState {
                 spool_dir,
             )?;
 
+            self.assembled.biophys_index.append_cluster_biophys(
+                &encoded.member_biophys,
+                encoded.cluster_biophys_zone,
+                spool_dir,
+            )?;
+
             for m in &encoded.member_meta {
                 let (acc, desc) = encoded.member_acc_desc(m);
                 let slot_input = self.assembled.meta_builder.stage_sequence_for_page_batch(

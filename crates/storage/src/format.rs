@@ -10,9 +10,10 @@ use crate::syncmer_index::SyncmerIndexView;
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::types::{
     ClusterDeltaOffset, ClusterId, ClusterMemberRole, PROVENANCE_BLOCK_BYTES,
-    PROVENANCE_BLOCK_OFFSET, ProvenanceView, RawClusterMeta, RawProvenanceBlock,
-    RawSectionDescriptor, RawSeqEntry, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId,
-    aligned_seq_entries_byte_len, expected_seq_dir_byte_len,
+    PROVENANCE_BLOCK_OFFSET, ProvenanceView, RawClusterBiophysZone, RawClusterMeta,
+    RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys, RawSeqEntry, SEQ_CHECKPOINT_STRIDE,
+    SectionKind, SeqId, aligned_seq_biophys_byte_len, aligned_seq_entries_byte_len,
+    expected_biophys_index_byte_len, expected_seq_dir_byte_len,
 };
 
 pub const PVAULT_MAGIC: [u8; 8] = *b"PVAULT11";
@@ -28,6 +29,7 @@ pub const SECTION_SEQ_DIR: usize = SectionKind::SeqDir.as_usize();
 pub const SECTION_CENTROID_ARENA: usize = SectionKind::CentroidArena.as_usize();
 pub const SECTION_METADATA_ARENA: usize = SectionKind::MetadataArena.as_usize();
 pub const SECTION_SYNCMER_INDEX: usize = SectionKind::SyncmerIndex.as_usize();
+pub const SECTION_BIOPHYS_INDEX: usize = SectionKind::BiophysIndex.as_usize();
 pub const SECTION_DELTA_ARENA: usize = SectionKind::DeltaArena.as_usize();
 
 /// Explicit checksum verification policy when opening or validating a `.pvault` pinned index.
@@ -384,7 +386,28 @@ pub(crate) fn cast_validated_pod_section<'a, T: bytemuck::Pod>(
     Ok(slice)
 }
 
-/// Zero-copy, bounds-and-CRC32C-verified view over the pinned index region (`Sections 0..=5`).
+/// Zero-copy domain view over Section 6 (`pad64([RawSeqBiophys; num_seqs])` + `[RawClusterBiophysZone; num_clusters]`).
+#[derive(Copy, Clone, Debug)]
+pub struct BiophysIndexView<'a> {
+    seq_biophys: &'a [RawSeqBiophys],
+    cluster_zones: &'a [RawClusterBiophysZone],
+}
+
+impl<'a> BiophysIndexView<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn seq_biophys(self) -> &'a [RawSeqBiophys] {
+        self.seq_biophys
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cluster_zones(self) -> &'a [RawClusterBiophysZone] {
+        self.cluster_zones
+    }
+}
+
+/// Zero-copy, bounds-and-CRC32C-verified view over the pinned index region (`Sections 0..=6`).
 #[derive(Clone, Copy)]
 pub struct PinnedIndexView<'a> {
     raw: &'a [u8],
@@ -394,6 +417,7 @@ pub struct PinnedIndexView<'a> {
     centroid_arena: &'a [u8],
     metadata_arena: &'a [u8],
     syncmer_arena: &'a [u8],
+    biophys_index: BiophysIndexView<'a>,
 }
 
 /// Computes the Section 0 Header CRC32C (covering the entire `RawHeader` with
@@ -454,6 +478,7 @@ impl<'a> PinnedIndexView<'a> {
         let metadata_arena = Self::slice_section(raw, header, SectionKind::MetadataArena, policy)?;
         let syncmer_arena = Self::slice_section(raw, header, SectionKind::SyncmerIndex, policy)?;
         let _ = SyncmerIndexView::parse_and_validate(syncmer_arena, header.num_clusters)?;
+        let biophys_index = Self::parse_biophys_index_section(raw, header, policy)?;
 
         Ok(Self {
             raw,
@@ -463,6 +488,7 @@ impl<'a> PinnedIndexView<'a> {
             centroid_arena,
             metadata_arena,
             syncmer_arena,
+            biophys_index,
         })
     }
 
@@ -516,6 +542,31 @@ impl<'a> PinnedIndexView<'a> {
         let metadata_arena = slice_fast(SectionKind::MetadataArena);
         let syncmer_arena = slice_fast(SectionKind::SyncmerIndex);
 
+        let biophys_bytes = slice_fast(SectionKind::BiophysIndex);
+        let biophys_index = if biophys_bytes.is_empty() {
+            BiophysIndexView {
+                seq_biophys: &[],
+                cluster_zones: &[],
+            }
+        } else {
+            let members_byte_len = num_seqs * core::mem::size_of::<RawSeqBiophys>();
+            let zones_start = aligned_seq_biophys_byte_len(num_seqs);
+            let member_bytes = &biophys_bytes[..members_byte_len];
+            let zone_bytes = &biophys_bytes[zones_start..];
+            BiophysIndexView {
+                seq_biophys: if member_bytes.is_empty() {
+                    &[]
+                } else {
+                    bytemuck::cast_slice(member_bytes)
+                },
+                cluster_zones: if zone_bytes.is_empty() {
+                    &[]
+                } else {
+                    bytemuck::cast_slice(zone_bytes)
+                },
+            }
+        };
+
         Self {
             raw,
             header,
@@ -524,6 +575,7 @@ impl<'a> PinnedIndexView<'a> {
             centroid_arena,
             metadata_arena,
             syncmer_arena,
+            biophys_index,
         }
     }
 
@@ -563,6 +615,57 @@ impl<'a> PinnedIndexView<'a> {
         Ok(SeqDirView {
             entries,
             checkpoints,
+        })
+    }
+
+    fn parse_biophys_index_section(
+        raw: &'a [u8],
+        header: &RawHeader,
+        policy: IntegrityPolicy,
+    ) -> anyhow::Result<BiophysIndexView<'a>> {
+        let bytes = Self::slice_section(raw, header, SectionKind::BiophysIndex, policy)?;
+        let num_seqs = header.num_seqs as usize;
+        let num_clusters = header.num_clusters as usize;
+        let expected_bytes = expected_biophys_index_byte_len(num_seqs, num_clusters);
+        if bytes.len() != expected_bytes {
+            anyhow::bail!(
+                "Section 6 (BiophysIndex) byte length {} != expected {} for {num_seqs} sequences and {num_clusters} clusters",
+                bytes.len(),
+                expected_bytes
+            );
+        }
+        if bytes.is_empty() {
+            return Ok(BiophysIndexView {
+                seq_biophys: &[],
+                cluster_zones: &[],
+            });
+        }
+        let members_byte_len = num_seqs * core::mem::size_of::<RawSeqBiophys>();
+        let zones_start = aligned_seq_biophys_byte_len(num_seqs);
+        let member_bytes = &bytes[..members_byte_len];
+        let zone_bytes = &bytes[zones_start..];
+        let seq_biophys: &'a [RawSeqBiophys] = if member_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(member_bytes)
+                .map_err(|e| anyhow::anyhow!("BiophysIndex seq_biophys slice cast error: {e}"))?
+        };
+        let cluster_zones: &'a [RawClusterBiophysZone] = if zone_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(zone_bytes)
+                .map_err(|e| anyhow::anyhow!("BiophysIndex cluster_zones slice cast error: {e}"))?
+        };
+        if seq_biophys.len() != num_seqs || cluster_zones.len() != num_clusters {
+            anyhow::bail!(
+                "Section 6 (BiophysIndex) cardinality mismatch: got ({}, {}), expected ({num_seqs}, {num_clusters})",
+                seq_biophys.len(),
+                cluster_zones.len()
+            );
+        }
+        Ok(BiophysIndexView {
+            seq_biophys,
+            cluster_zones,
         })
     }
 
@@ -821,5 +924,25 @@ impl<'a> PinnedIndexView<'a> {
         let conserved =
             pvault_core::packed::count_conserved_entropy_2bit(slice, meta.centroid_len as usize);
         Some((100.0 * (conserved as f32)) / f32::from(meta.centroid_len))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn biophys_index(&self) -> BiophysIndexView<'a> {
+        self.biophys_index
+    }
+
+    /// Zero-copy slice view of all `RawSeqBiophys` records in Section 6 (`BiophysIndex`).
+    #[inline]
+    #[must_use]
+    pub const fn seq_biophys(&self) -> &'a [RawSeqBiophys] {
+        self.biophys_index.seq_biophys()
+    }
+
+    /// Zero-copy slice view of all `RawClusterBiophysZone` records in Section 6 (`BiophysIndex`).
+    #[inline]
+    #[must_use]
+    pub const fn cluster_biophys_zones(&self) -> &'a [RawClusterBiophysZone] {
+        self.biophys_index.cluster_zones()
     }
 }

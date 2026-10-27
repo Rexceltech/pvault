@@ -7,8 +7,8 @@ use crate::metadata::{
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool, SectionPayload, write_zero_padding};
 use crate::syncmer_index::SyncmerIndexSink;
 use pvault_core::types::{
-    ClusterDeltaOffset, RawClusterMeta, RawSeqEntry, SEQ_CHECKPOINT_STRIDE,
-    aligned_seq_entries_byte_len,
+    ClusterDeltaOffset, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys, RawSeqEntry,
+    SEQ_CHECKPOINT_STRIDE, aligned_seq_biophys_byte_len, aligned_seq_entries_byte_len,
 };
 use std::io::Write;
 use std::path::Path;
@@ -396,12 +396,160 @@ impl SeqDirSink {
     }
 }
 
+/// Mutually exclusive state machine for Section 6 (`BiophysIndex`) storage (`pad64([RawSeqBiophys; num_seqs])`
+/// followed by `[RawClusterBiophysZone; num_clusters]`, `INV-BIOPHYS-INGEST-SPOOL`).
+enum BiophysIndexBacking {
+    InMemory {
+        members: Vec<RawSeqBiophys>,
+        zones: Vec<RawClusterBiophysZone>,
+        serialized: Vec<u8>,
+    },
+    Spooled {
+        member_spool: CrcSpool,
+        zone_spool: Option<BufTempFile>,
+        zones_flushed: bool,
+    },
+}
+
+pub(super) struct BiophysIndexSink {
+    seq_count: usize,
+    cluster_count: usize,
+    backing: BiophysIndexBacking,
+}
+
+impl BiophysIndexSink {
+    pub(super) fn new() -> Self {
+        Self {
+            seq_count: 0,
+            cluster_count: 0,
+            backing: BiophysIndexBacking::InMemory {
+                members: Vec::new(),
+                zones: Vec::new(),
+                serialized: Vec::new(),
+            },
+        }
+    }
+
+    pub(super) fn append_cluster_biophys(
+        &mut self,
+        member_biophys: &[RawSeqBiophys],
+        zone: RawClusterBiophysZone,
+        spool_dir: Option<&Path>,
+    ) -> std::io::Result<()> {
+        if member_biophys.is_empty() {
+            return Ok(());
+        }
+        self.seq_count += member_biophys.len();
+        self.cluster_count += 1;
+
+        if let BiophysIndexBacking::InMemory { members, zones, .. } = &self.backing
+            && let Some(dir) = spool_dir
+        {
+            let mut member_spool = CrcSpool::create(dir)?;
+            if !members.is_empty() {
+                member_spool
+                    .writer_mut()
+                    .write_all(bytemuck::cast_slice(members))?;
+            }
+            let mut zone_spool = BufTempFile::create(dir)?;
+            if !zones.is_empty() {
+                zone_spool.writer.write_all(bytemuck::cast_slice(zones))?;
+            }
+            self.backing = BiophysIndexBacking::Spooled {
+                member_spool,
+                zone_spool: Some(zone_spool),
+                zones_flushed: false,
+            };
+        }
+
+        match &mut self.backing {
+            BiophysIndexBacking::InMemory { members, zones, .. } => {
+                members.extend_from_slice(member_biophys);
+                zones.push(zone);
+                Ok(())
+            }
+            BiophysIndexBacking::Spooled {
+                member_spool,
+                zone_spool,
+                ..
+            } => {
+                member_spool
+                    .writer_mut()
+                    .write_all(bytemuck::cast_slice(member_biophys))?;
+                if let Some(zs) = zone_spool {
+                    zs.writer.write_all(bytemuck::bytes_of(&zone))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn finalize_section(&mut self) -> std::io::Result<()> {
+        let members_bytes_len = self.seq_count * core::mem::size_of::<RawSeqBiophys>();
+        let aligned_members_len = aligned_seq_biophys_byte_len(self.seq_count);
+        let pad_len = aligned_members_len - members_bytes_len;
+
+        match &mut self.backing {
+            BiophysIndexBacking::InMemory {
+                members,
+                zones,
+                serialized,
+            } => {
+                let member_bytes: &[u8] = bytemuck::cast_slice(members);
+                let zone_bytes: &[u8] = bytemuck::cast_slice(zones);
+                let expected = aligned_members_len + zone_bytes.len();
+                if serialized.len() != expected {
+                    serialized.clear();
+                    serialized.reserve_exact(expected);
+                    serialized.extend_from_slice(member_bytes);
+                    serialized.resize(aligned_members_len, 0);
+                    serialized.extend_from_slice(zone_bytes);
+                }
+                Ok(())
+            }
+            BiophysIndexBacking::Spooled {
+                member_spool,
+                zone_spool,
+                zones_flushed,
+            } => {
+                if !*zones_flushed {
+                    if pad_len > 0 {
+                        write_zero_padding(member_spool.writer_mut(), pad_len)?;
+                    }
+                    if let Some(zs) = zone_spool.take() {
+                        let mut reader = zs.into_reader()?;
+                        std::io::copy(&mut reader, member_spool.writer_mut())?;
+                    }
+                    *zones_flushed = true;
+                }
+                member_spool.flush_stats()?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn as_payload(&self) -> SectionPayload<'_> {
+        match &self.backing {
+            BiophysIndexBacking::InMemory { serialized, .. } => SectionPayload::Slice(serialized),
+            BiophysIndexBacking::Spooled { member_spool, .. } => {
+                let inner = member_spool.writer_ref();
+                SectionPayload::Spool {
+                    file: &inner.file,
+                    byte_len: inner.byte_len,
+                    crc32c: inner.crc32c,
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct AssembledClusterSections {
     pub(super) raw_clusters: ClusterDirSink,
     pub(super) seq_dir: SeqDirSink,
     pub(super) centroid_arena: CentroidArenaSink,
     pub(super) meta_builder: StreamingMetadataBuilder,
     pub(super) syncmer_index: SyncmerIndexSink,
+    pub(super) biophys_index: BiophysIndexSink,
     pub(super) family_names: CsrStringSpool,
     pub(super) all_clusters_1to1_family: bool,
     pub(super) all_families_match_centroid: bool,
@@ -417,6 +565,7 @@ impl AssembledClusterSections {
             centroid_arena: CentroidArenaSink::new(),
             meta_builder: StreamingMetadataBuilder::new(HeaderPageCodec::Lz4),
             syncmer_index: SyncmerIndexSink::new(),
+            biophys_index: BiophysIndexSink::new(),
             family_names: CsrStringSpool::new(),
             all_clusters_1to1_family: true,
             all_families_match_centroid: true,

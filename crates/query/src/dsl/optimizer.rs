@@ -11,7 +11,9 @@
 //!   `motif <-> len/cys/trp_tyr`, `is_centroid = true -> pct_id = 100 / cov = 100`, `hinge > 0 -> conformations >= 2`)
 //!   and static contradiction detection (`FilterExpr::Empty`).
 
-use pvault_core::biophysics::{BiophysicsMetric, LinearPiPredicate, inferred_len_bounds_for_mw};
+use pvault_core::biophysics::{
+    BiophysicsMetric, CompiledBiophysPredicate, LinearPiPredicate, inferred_len_bounds_for_mw,
+};
 use pvault_core::types::{ClusterId, Percentage, SeqId, TaxId};
 
 use super::ast::{
@@ -1018,7 +1020,31 @@ fn optimize_and(
                         }
                     }
                     BiophysicsMetric::NetChargePh74 => DomainVerdict::Keep,
+                    BiophysicsMetric::ProCount => {
+                        if let Some((lo, hi)) = np.positive_bounds_f32(0.0, 65535.0) {
+                            if lo.ceil() > hi.floor() {
+                                DomainVerdict::AlwaysFalse
+                            } else {
+                                check_f32_domain_bounds(np, 0.0, 65535.0)
+                            }
+                        } else {
+                            check_f32_domain_bounds(np, 0.0, 65535.0)
+                        }
+                    }
+                    BiophysicsMetric::Uv280Extinction => check_f32_domain_bounds(np, 0.0, 30.0),
+                    BiophysicsMetric::FractionChargedResidues => {
+                        check_f32_domain_bounds(np, 0.0, 1.0)
+                    }
+                    BiophysicsMetric::MaxHydropathyWindow19 => {
+                        check_f32_domain_bounds(np, -4.5, 4.5)
+                    }
                 };
+                let compiled =
+                    CompiledBiophysPredicate::from_predicate(*metric, |v| np.matches_f32(v));
+                if compiled.is_always_false() {
+                    bump_rewrite(rewrites);
+                    return FilterExpr::Empty;
+                }
                 match verdict {
                     DomainVerdict::AlwaysFalse => {
                         bump_rewrite(rewrites);

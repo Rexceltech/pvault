@@ -14,8 +14,8 @@ mod p3d_bridge;
 mod predicates;
 
 use bytes::Bytes;
-use pvault_core::biophysics::AaComposition;
-use pvault_core::types::{ClusterId, LengthBucket, SeqId, TaxId};
+use pvault_core::biophysics::BiophysicsSummaryDto;
+use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -241,7 +241,8 @@ impl<S: VaultStorage> VaultService<S> {
         let view = reader.index_view();
         let meta = reader.metadata();
         let mut records = Vec::with_capacity(raw_ids.len());
-        let mut cluster_cache: Option<(ClusterId, CentroidProfile, AaComposition, Bytes)> = None;
+        let mut seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
+        let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
 
         for &raw_id in raw_ids {
             let Some(seq_id) = SeqId::new(raw_id) else {
@@ -261,9 +262,18 @@ impl<S: VaultStorage> VaultService<S> {
                 Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
                 None => (None, None),
             };
-            let comp = reader
-                .decode_aa_composition_with_cluster_cache(seq_id, &mut cluster_cache)
-                .unwrap_or_default();
+            let biophysics = if reader
+                .decode_sequence_with_cluster_cache(
+                    seq_id,
+                    &mut seq_cluster_cache,
+                    &mut seq_scratch,
+                )
+                .is_ok()
+            {
+                BiophysicsSummaryDto::from_residues(&seq_scratch)
+            } else {
+                BiophysicsSummaryDto::default()
+            };
             let has_3d = self.has_3d_for_seq(seq_id);
 
             records.push(FilteredSeqRecordDto {
@@ -279,7 +289,7 @@ impl<S: VaultStorage> VaultService<S> {
                 pct_id_to_centroid: entry.pct_id_to_centroid,
                 cov_to_centroid: entry.cov_to_centroid,
                 has_3d,
-                biophysics: comp.to_summary_dto(),
+                biophysics,
             });
         }
         records

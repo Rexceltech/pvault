@@ -346,6 +346,7 @@ impl LocalMmapStorage {
             SectionKind::SeqDir,
             SectionKind::CentroidArena,
             SectionKind::SyncmerIndex,
+            SectionKind::BiophysIndex,
         ] {
             let desc = header.descriptor(kind);
             MmapSliceOwner::advise_hugepage_span(
@@ -693,9 +694,9 @@ impl ObjectStoreCachedStorage {
             let aligned_hdr = AlignedIndexBytes::from_slice(&header_bytes);
             let header: &RawHeader = bytemuck::try_from_bytes(aligned_hdr.as_slice())
                 .map_err(|e| anyhow::anyhow!("Invalid monolithic header on ObjectStore: {e}"))?;
-            let syncmer_desc = header.descriptor(SectionKind::SyncmerIndex);
+            let biophys_desc = header.descriptor(SectionKind::BiophysIndex);
             let index_end = crate::format::align_up(
-                (syncmer_desc.offset + syncmer_desc.byte_len) as usize,
+                (biophys_desc.offset + biophys_desc.byte_len) as usize,
                 crate::format::PAGE_ALIGN,
             ) as u64;
             let idx_bytes = run_async(async {

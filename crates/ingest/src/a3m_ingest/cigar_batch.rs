@@ -25,7 +25,7 @@ use pvault_core::packed::{
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
     BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, DeltaOp, EntropyBin,
-    RawSeqEntry, Residue, SeqHash64, TaxId,
+    RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::stockholm::IngestCluster;
@@ -664,7 +664,10 @@ fn encode_cluster_from_cigar_slice_directly(
     let cap_members = rows.len() + 1;
     let mut header_arena = Vec::with_capacity(cap_members * 48);
     let mut member_meta = Vec::with_capacity(cap_members);
+    let mut member_biophys = Vec::with_capacity(cap_members);
     let mut cluster_residues = u64::from(centroid_len);
+
+    member_biophys.push(RawSeqBiophys::from_residues(&scratch.centroid_seq));
 
     let c_acc_bytes = c_view.accession.as_bytes();
     let c_desc_bytes = c_view.description.as_bytes();
@@ -720,6 +723,7 @@ fn encode_cluster_from_cigar_slice_directly(
             &mut scratch.col_counts,
             &mut scratch.member_ops,
         )?;
+        member_biophys.push(RawSeqBiophys::from_residues(mem_slice));
         let ops_start = u32::try_from(scratch.cluster_ops_arena.len())?;
         scratch.cluster_ops_arena.append(&mut scratch.member_ops);
         let ops_end = u32::try_from(scratch.cluster_ops_arena.len())?;
@@ -815,6 +819,9 @@ fn encode_cluster_from_cigar_slice_directly(
         local_delta_offsets.push(ClusterDeltaOffset(u32::try_from(rec_start)?));
     }
 
+    let cluster_biophys_zone =
+        RawClusterBiophysZone::from_members(&scratch.centroid_seq, &member_biophys, &seq_entries);
+
     Ok(Some(EncodedCluster {
         centroid_len,
         family_acc_len,
@@ -824,6 +831,8 @@ fn encode_cluster_from_cigar_slice_directly(
         cluster_delta_buf,
         seq_entries,
         local_delta_offsets,
+        member_biophys,
+        cluster_biophys_zone,
         header_arena,
         member_meta,
         cluster_residues,

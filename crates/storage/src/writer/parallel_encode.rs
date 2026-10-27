@@ -4,10 +4,12 @@ use crate::metadata::PreDecomposedMemberMeta;
 use crate::stockholm::{IngestCluster, IngestMember};
 use pvault_codec::delta_codec::{DeltaEncodeScratch, encode_delta_record_with_scratch};
 use pvault_codec::tables::FrozenStaticCdfTables;
+use pvault_core::delta::decode_sequence_into;
 use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
 use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
 use pvault_core::types::{
-    BiologicalContentAccumulator, ClusterDeltaOffset, RawSeqEntry, SeqHash64, TaxId,
+    BiologicalContentAccumulator, ClusterDeltaOffset, RawClusterBiophysZone, RawSeqBiophys,
+    RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use rayon::prelude::*;
 use std::hash::{Hash, Hasher};
@@ -45,6 +47,8 @@ pub struct EncodedCluster {
     pub cluster_delta_buf: Vec<u8>,
     pub seq_entries: Vec<RawSeqEntry>,
     pub local_delta_offsets: Vec<ClusterDeltaOffset>,
+    pub member_biophys: Vec<RawSeqBiophys>,
+    pub cluster_biophys_zone: RawClusterBiophysZone,
     pub header_arena: Vec<u8>,
     pub member_meta: Vec<EncodedMemberMetaRecord>,
     pub cluster_residues: u64,
@@ -160,6 +164,7 @@ fn encode_single_cluster(
     cluster: &IngestCluster,
     tables: &FrozenStaticCdfTables,
     rans_scratch: &mut DeltaEncodeScratch,
+    member_seq_scratch: &mut Vec<Residue>,
 ) -> anyhow::Result<EncodedCluster> {
     let centroid_len = u16::try_from(cluster.centroid.len())?;
     let packed_centroid_aa = pack_residues_5bit(&cluster.centroid);
@@ -183,6 +188,7 @@ fn encode_single_cluster(
     let mut cluster_delta_buf = Vec::new();
     let mut seq_entries = Vec::with_capacity(cluster.members.len());
     let mut local_delta_offsets = Vec::with_capacity(cluster.members.len());
+    let mut member_biophys = Vec::with_capacity(cluster.members.len());
     let mut header_arena =
         Vec::with_capacity(cluster.family_accession.len() + cluster.members.len() * 48);
     let family_acc_bytes = cluster.family_accession.as_bytes();
@@ -204,8 +210,12 @@ fn encode_single_cluster(
         )?;
         member_meta.push(meta_rec);
 
-        let (local_delta_offset, local_delta_len) = if m_idx == 0 {
-            (ClusterDeltaOffset::ZERO, 0u16)
+        let (local_delta_offset, local_delta_len, bio_rec) = if m_idx == 0 {
+            (
+                ClusterDeltaOffset::ZERO,
+                0u16,
+                RawSeqBiophys::from_residues(&cluster.centroid),
+            )
         } else {
             let delta = member
                 .delta_from_centroid
@@ -222,9 +232,12 @@ fn encode_single_cluster(
                 &mut cluster_delta_buf,
             );
             let rec_len = cluster_delta_buf.len() - rec_start;
+            decode_sequence_into(&cluster.centroid, delta, member_seq_scratch)?;
+            let bio = RawSeqBiophys::from_residues(member_seq_scratch);
             (
                 ClusterDeltaOffset(u32::try_from(rec_start)?),
                 u16::try_from(rec_len)?,
+                bio,
             )
         };
 
@@ -235,7 +248,11 @@ fn encode_single_cluster(
             cov_to_centroid: member.cov_to_centroid,
         });
         local_delta_offsets.push(local_delta_offset);
+        member_biophys.push(bio_rec);
     }
+
+    let cluster_biophys_zone =
+        RawClusterBiophysZone::from_members(&cluster.centroid, &member_biophys, &seq_entries);
 
     Ok(EncodedCluster {
         centroid_len,
@@ -246,6 +263,8 @@ fn encode_single_cluster(
         cluster_delta_buf,
         seq_entries,
         local_delta_offsets,
+        member_biophys,
+        cluster_biophys_zone,
         header_arena,
         member_meta,
         cluster_residues,
@@ -274,6 +293,7 @@ pub(super) fn encode_clusters_parallel(
         .with_max_len(1)
         .map(|_| -> anyhow::Result<Vec<(usize, EncodedCluster)>> {
             let mut rans_scratch = DeltaEncodeScratch::default();
+            let mut member_seq_scratch = Vec::with_capacity(1024);
             let mut out = Vec::new();
             loop {
                 let s_idx = next_stripe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -281,8 +301,12 @@ pub(super) fn encode_clusters_parallel(
                     break;
                 };
                 for &orig_idx in stripe {
-                    let enc =
-                        encode_single_cluster(&clusters[orig_idx], tables, &mut rans_scratch)?;
+                    let enc = encode_single_cluster(
+                        &clusters[orig_idx],
+                        tables,
+                        &mut rans_scratch,
+                        &mut member_seq_scratch,
+                    )?;
                     out.push((orig_idx, enc));
                 }
             }

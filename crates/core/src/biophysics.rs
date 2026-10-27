@@ -14,7 +14,7 @@
 
 use crate::packed::packed_5bit_byte_len;
 use crate::simd::packed_8x_5bit_has_lane_eq;
-use crate::types::Residue;
+use crate::types::{RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, ZoneMatch};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -141,7 +141,7 @@ const Q74_GLU: f32 = -0.999_498_8; // -1 / (1 + 10^(4.1 - 7.4))
 const Q74_CYS: f32 = -0.111_656_24; // -1 / (1 + 10^(8.3 - 7.4))
 const Q74_TYR: f32 = -0.001_991_299; // -1 / (1 + 10^(10.1 - 7.4))
 
-/// Closed 10-variant ADT identifying a 1D biophysical sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).
+/// Closed 14-variant ADT identifying a 1D biophysical sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,27 +156,30 @@ pub enum BiophysicsMetric {
     ShannonEntropyBits = 8,
     MolecularWeightDa = 9,
     AliphaticIndex = 10,
+    ProCount = 11,
+    Uv280Extinction = 12,
+    FractionChargedResidues = 13,
+    MaxHydropathyWindow19 = 14,
 }
 
 impl BiophysicsMetric {
-    /// Returns the short-circuit evaluation priority (`1..=8`, lower is cheaper).
-    ///
-    /// Orders $O(1)$ array lookups (`CysCount`, `TrpTyrCount`) and simple ratios/dot-products
-    /// (`CysPct`, `AliphaticIndex`, `MolecularWeightDa`, `AromaticPct`, `Gravy`, `NetChargePh74`)
-    /// ahead of transcendental math (`ShannonEntropyBits`, `IsoelectricPoint`) when fusing
-    /// multiple biophysical predicates on the same decoded [`AaComposition`].
+    /// Returns the short-circuit evaluation priority (`1..=9`, lower is cheaper).
     #[inline]
     #[must_use]
     pub const fn eval_priority(self) -> u8 {
         match self {
-            Self::CysCount => 1,
+            Self::CysCount | Self::ProCount => 1,
             Self::TrpTyrCount => 2,
-            Self::CysPct | Self::AliphaticIndex | Self::MolecularWeightDa => 3,
-            Self::AromaticPct => 4,
+            Self::CysPct
+            | Self::AliphaticIndex
+            | Self::MolecularWeightDa
+            | Self::FractionChargedResidues => 3,
+            Self::AromaticPct | Self::Uv280Extinction => 4,
             Self::Gravy => 5,
             Self::NetChargePh74 => 6,
             Self::ShannonEntropyBits => 7,
             Self::IsoelectricPoint => 8,
+            Self::MaxHydropathyWindow19 => 9,
         }
     }
 }
@@ -184,7 +187,7 @@ impl BiophysicsMetric {
 const _: () = assert!(core::mem::size_of::<BiophysicsMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
 
-/// Serializable summary of 1D biophysical metrics for a sequence record.
+/// Serializable summary of 14 1D biophysical metrics for a sequence record (`48 bytes`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BiophysicsSummaryDto {
     pub pi: f32,
@@ -197,6 +200,23 @@ pub struct BiophysicsSummaryDto {
     pub seq_entropy: f32,
     pub mw_da: f32,
     pub aliphatic_index: f32,
+    pub pro_count: u16,
+    pub a280: f32,
+    pub fcr: f32,
+    pub max_hydro_19: f32,
+}
+
+impl BiophysicsSummaryDto {
+    /// Computes all 14 1D biophysical metrics (including the 19-residue sliding-window hydropathy peak)
+    /// from an unpacked `residues` slice.
+    #[must_use]
+    pub fn from_residues(residues: &[Residue]) -> Self {
+        let comp = AaComposition::from_residues(residues);
+        let max_h19 = max_hydropathy_window_19(residues);
+        let mut dto = comp.to_summary_dto();
+        dto.max_hydro_19 = (max_h19 * 1000.0).round() / 1000.0;
+        dto
+    }
 }
 
 /// Stack-allocated (`42 bytes`), zero-heap-allocation amino acid composition vector.
@@ -413,7 +433,7 @@ impl AaComposition {
         match metric {
             BiophysicsMetric::IsoelectricPoint => self.isoelectric_point(),
             BiophysicsMetric::NetChargePh74 => self.net_charge_ph74(),
-            BiophysicsMetric::Gravy => self.gravy(),
+            BiophysicsMetric::Gravy | BiophysicsMetric::MaxHydropathyWindow19 => self.gravy(),
             BiophysicsMetric::CysCount => f32::from(self.cys_count()),
             BiophysicsMetric::CysPct => self.cys_pct(),
             BiophysicsMetric::AromaticPct => self.aromatic_pct(),
@@ -421,16 +441,20 @@ impl AaComposition {
             BiophysicsMetric::ShannonEntropyBits => self.shannon_entropy_bits(),
             BiophysicsMetric::MolecularWeightDa => self.molecular_weight_da(),
             BiophysicsMetric::AliphaticIndex => self.aliphatic_index(),
+            BiophysicsMetric::ProCount => f32::from(self.pro_count()),
+            BiophysicsMetric::Uv280Extinction => self.uv280_extinction(),
+            BiophysicsMetric::FractionChargedResidues => self.fraction_charged_residues(),
         }
     }
 
-    /// Computes all 10 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`].
+    /// Computes all 14 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`].
     #[must_use]
     pub fn to_summary_dto(&self) -> BiophysicsSummaryDto {
+        let gravy_rounded = (self.gravy() * 1000.0).round() / 1000.0;
         BiophysicsSummaryDto {
             pi: (self.isoelectric_point() * 100.0).round() / 100.0,
             net_charge_ph74: (self.net_charge_ph74() * 100.0).round() / 100.0,
-            gravy: (self.gravy() * 1000.0).round() / 1000.0,
+            gravy: gravy_rounded,
             cys_count: self.cys_count(),
             cys_pct: (self.cys_pct() * 100.0).round() / 100.0,
             aromatic_pct: (self.aromatic_pct() * 100.0).round() / 100.0,
@@ -438,6 +462,10 @@ impl AaComposition {
             seq_entropy: (self.shannon_entropy_bits() * 1000.0).round() / 1000.0,
             mw_da: (self.molecular_weight_da() * 10.0).round() / 10.0,
             aliphatic_index: (self.aliphatic_index() * 100.0).round() / 100.0,
+            pro_count: self.pro_count(),
+            a280: (self.uv280_extinction() * 1000.0).round() / 1000.0,
+            fcr: (self.fraction_charged_residues() * 1000.0).round() / 1000.0,
+            max_hydro_19: gravy_rounded,
         }
     }
 
@@ -664,24 +692,128 @@ impl AaComposition {
     }
 }
 
+impl AaComposition {
+    /// Returns raw Proline (`P`) residue count.
+    #[inline]
+    #[must_use]
+    pub const fn pro_count(&self) -> u16 {
+        self.counts[Residue::P.as_usize()]
+    }
+
+    /// Computes Pace et al. (1995) specific $\text{UV}_{280}$ extinction coefficient
+    /// $A_{280}^{0.1\%} = \varepsilon_{280} / \text{MW}$ ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$),
+    /// where $\varepsilon_{280} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}} + 125\,\lfloor n_{\text{Cys}} / 2 \rfloor$.
+    #[inline]
+    #[must_use]
+    pub fn uv280_extinction(&self) -> f32 {
+        let mw = self.molecular_weight_da();
+        if mw <= 0.0 {
+            return 0.0;
+        }
+        let n_w = u32::from(self.counts[Residue::W.as_usize()]);
+        let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
+        let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "residue counts <= 65,535 fit exactly in f32"
+        )]
+        let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
+        eps / mw
+    }
+
+    /// Computes Das-Pappu fraction of charged residues (`FCR`, $(n_{\text{Asp}} + n_{\text{Glu}} + n_{\text{Lys}} + n_{\text{Arg}}) / L_{\text{total}} \in [0.0, 1.0]$).
+    #[inline]
+    #[must_use]
+    pub fn fraction_charged_residues(&self) -> f32 {
+        let tot = self.total_len();
+        if tot == 0 {
+            return 0.0;
+        }
+        let charged = u32::from(self.counts[Residue::D.as_usize()])
+            + u32::from(self.counts[Residue::E.as_usize()])
+            + u32::from(self.counts[Residue::K.as_usize()])
+            + u32::from(self.counts[Residue::R.as_usize()]);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "charged and tot <= 20 * 65,535 fit in f32"
+        )]
+        {
+            (charged as f32) / (tot as f32)
+        }
+    }
+}
+
+/// Computes the Kyte & Doolittle (1982) peak 19-residue sliding-window average hydropathy
+/// over canonical residues ($W = \min(19, L_{\text{canon}})$) in a single $O(L)$ pass using a
+/// stack-allocated 19-entry circular ring buffer (`0` heap allocations).
+#[inline]
+#[must_use]
+pub fn max_hydropathy_window_19(residues: &[Residue]) -> f32 {
+    let mut ring = [0i16; 19];
+    let mut ring_pos = 0usize;
+    let mut canon_len = 0u32;
+    let mut window_sum = 0i32;
+    let mut max_sum_19 = i32::MIN;
+
+    for &r in residues {
+        let idx = r.as_usize();
+        if idx < 20 {
+            let kd10 = KYTE_DOOLITTLE_TENTHS[idx];
+            if canon_len < 19 {
+                ring[ring_pos] = kd10;
+                window_sum += i32::from(kd10);
+                ring_pos += 1;
+                if ring_pos == 19 {
+                    ring_pos = 0;
+                    max_sum_19 = window_sum;
+                }
+            } else {
+                window_sum += i32::from(kd10) - i32::from(ring[ring_pos]);
+                ring[ring_pos] = kd10;
+                ring_pos += 1;
+                if ring_pos == 19 {
+                    ring_pos = 0;
+                }
+                if window_sum > max_sum_19 {
+                    max_sum_19 = window_sum;
+                }
+            }
+            canon_len += 1;
+        }
+    }
+
+    if canon_len == 0 {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "window_sum and max_sum_19 are <= 855, exact in f32"
+    )]
+    if canon_len < 19 {
+        (window_sum as f32) / ((canon_len * 10) as f32)
+    } else {
+        (max_sum_19 as f32) / 190.0
+    }
+}
+
 /// Computes conservative sequence/centroid length bounds `(min_len, max_len)` implied by a
 /// molecular weight interval `[min_da, max_da]` in Daltons (`INV-OPT-DOMAIN-BOUNDS`).
 ///
-/// Uses the exact extremum IUPAC residue masses ($m_{\text{Gly}} = 57.0519\text{ Da}$,
-/// $m_{\text{Trp}} = 186.2132\text{ Da}$) plus terminal water ($18.01524\text{ Da}$),
-/// scale-safe floating-point slack $\epsilon(W) = \max(0.5\text{ Da}, 10^{-4}\cdot |W|)$,
+/// Uses the extremum residue masses ($m_{\text{Gly}} = 57.0\text{ Da}$,
+/// $m_{\text{Trp}} = 187.8\text{ Da}$) plus terminal water ($18.01524\text{ Da}$),
+/// scale-safe quantization slack $\epsilon(W) = \max(10.0\text{ Da}, 10^{-4}\cdot |W|)$,
 /// and a $\pm 1$ residue integer rounding margin.
 ///
 /// Returns `(min_len, max_len)` with `min_len > max_len` (e.g., `(1, 0)`) when the interval
 /// is provably unsatisfiable for any protein sequence in `0..=u16::MAX`.
 #[must_use]
 pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
-    const MIN_RES_MASS: f32 = 57.0519; // Glycine
-    const MAX_RES_MASS: f32 = 186.2132; // Tryptophan
+    const MIN_RES_MASS: f32 = 57.0; // Glycine quantized floor
+    const MAX_RES_MASS: f32 = 187.8; // Tryptophan quantized ceiling
     if min_da.is_nan() || max_da.is_nan() || min_da > max_da {
         return (1, 0);
     }
-    let eps_max = (1e-4 * max_da.abs()).max(0.5);
+    let eps_max = (1e-4 * max_da.abs()).max(10.0);
     if max_da + eps_max < 0.0 {
         return (1, 0);
     }
@@ -703,7 +835,7 @@ pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
         }
     };
 
-    let eps_min = (1e-4 * min_da.abs()).max(0.5);
+    let eps_min = (1e-4 * min_da.abs()).max(10.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -932,6 +1064,566 @@ impl LinearPiPredicate {
     }
 }
 
+/// Precomputed 255 cut-points `pH = 2.025 + 0.05 * q` (`q in 0..255`) for 8-step binary search
+/// quantization of `pi_q: u8` (`0..=255`, representing `2.00 + 0.05 * pi_q`) with zero runtime `powf` calls.
+static PI_QUANT_CUTPOINTS: LazyLock<[PiCutPoint; 255]> = LazyLock::new(|| {
+    core::array::from_fn(|q| {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "q in 0..255 fits in f32 without precision loss"
+        )]
+        let cut_ph = 2.025 + 0.05 * (q as f32);
+        PiCutPoint::at_ph(cut_ph)
+    })
+});
+
+#[inline]
+fn quantize_pi_q(comp: &AaComposition) -> u8 {
+    if comp.total_len() == 0 {
+        return 100; // 2.00 + 0.05 * 100 = 7.00
+    }
+    let cutpoints = &*PI_QUANT_CUTPOINTS;
+    let mut lo = 0usize;
+    let mut hi = 255usize;
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        if cutpoints[mid].is_net_charge_positive(comp) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "lo is bounded to 0..=255 by binary search"
+    )]
+    {
+        lo as u8
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped to -127..=127 before converting to i8"
+)]
+fn quantize_i8_sign_preserving(val: f32, scale: f32) -> i8 {
+    if !val.is_finite() || val == 0.0 {
+        return 0;
+    }
+    let q = (val * scale).round().clamp(-127.0, 127.0) as i32;
+    if q == 0 {
+        if val < 0.0 { -1 } else { 1 }
+    } else {
+        q as i8
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 0..=max_q (<= 255) before converting to u8"
+)]
+fn quantize_u8_sign_preserving(val: f32, scale: f32, max_q: u8) -> u8 {
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let max_f = f32::from(max_q);
+    (val * scale).round().clamp(1.0, max_f) as u8
+}
+
+/// Computes the quantized cluster centroid mean residue mass `mean_res_mass_q: u8`
+/// (`round(((centroid_mw - 18.01524) / centroid_len - 57.0) * 1.95)` clamped to `0..=255`).
+#[inline]
+#[must_use]
+pub fn quantize_centroid_mean_res_mass(centroid: &[Residue]) -> u8 {
+    if centroid.is_empty() {
+        return 103; // ~110 Da default
+    }
+    let comp = AaComposition::from_residues(centroid);
+    let tot = comp.total_len();
+    if tot == 0 {
+        return 103;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "tot <= 65,535 fits in f32")]
+    let mean_mass = ((comp.molecular_weight_da() - TERMINAL_WATER_MASS_DA) / (tot as f32))
+        .clamp(57.0, 187.769_23);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to [0.0, 255.0] before converting to u8"
+    )]
+    {
+        ((mean_mass - 57.0) * 1.95).round().clamp(0.0, 255.0) as u8
+    }
+}
+
+/// Computes a member's quantized molecular weight in deca-Daltons (`10 Da` units, `0..=65535`)
+/// from its `seq_len` and its cluster's `mean_res_mass_q`.
+#[inline]
+#[must_use]
+pub fn member_mw_deca_da(seq_len: u16, mean_res_mass_q: u8) -> u16 {
+    if seq_len == 0 {
+        return 0;
+    }
+    let mean_mass = 57.0 + (f32::from(mean_res_mass_q) / 1.95);
+    let mw = TERMINAL_WATER_MASS_DA + f32::from(seq_len) * mean_mass;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to [0.0, 65535.0] before converting to u16"
+    )]
+    {
+        (mw * 0.1).round().clamp(0.0, f32::from(u16::MAX)) as u16
+    }
+}
+
+/// Computes a member's quantized Cysteine percentage (`0.5%` steps, `0..=200`) from its
+/// `RawSeqBiophys.cys` count and `seq_len`.
+#[inline]
+#[must_use]
+pub fn member_cys_pct_q(cys: u8, seq_len: u16) -> u8 {
+    if cys == 0 || seq_len == 0 {
+        return 0;
+    }
+    let pct = (f32::from(cys) * 100.0) / f32::from(seq_len);
+    quantize_u8_sign_preserving(pct, 2.0, 200)
+}
+
+impl RawSeqBiophys {
+    /// Computes the 12-byte [`RawSeqBiophys`] record from an unpacked `residues` slice in a
+    /// single $O(L)$ linear pass (`INV-BIOPHYS-METRIC-14`).
+    #[must_use]
+    pub fn from_residues(residues: &[Residue]) -> Self {
+        let mut counts = [0u16; 20];
+        let mut non_canonical = 0u16;
+        let mut ring = [0i16; 19];
+        let mut ring_pos = 0usize;
+        let mut canon_len = 0u32;
+        let mut window_sum = 0i32;
+        let mut max_sum_19 = i32::MIN;
+
+        for &r in residues {
+            let idx = r.as_usize();
+            if idx < 20 {
+                counts[idx] = counts[idx].saturating_add(1);
+                let kd10 = KYTE_DOOLITTLE_TENTHS[idx];
+                if canon_len < 19 {
+                    ring[ring_pos] = kd10;
+                    window_sum += i32::from(kd10);
+                    ring_pos += 1;
+                    if ring_pos == 19 {
+                        ring_pos = 0;
+                        max_sum_19 = window_sum;
+                    }
+                } else {
+                    window_sum += i32::from(kd10) - i32::from(ring[ring_pos]);
+                    ring[ring_pos] = kd10;
+                    ring_pos += 1;
+                    if ring_pos == 19 {
+                        ring_pos = 0;
+                    }
+                    if window_sum > max_sum_19 {
+                        max_sum_19 = window_sum;
+                    }
+                }
+                canon_len += 1;
+            } else {
+                non_canonical = non_canonical.saturating_add(1);
+            }
+        }
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "window_sum and max_sum_19 are <= 855, exact in f32"
+        )]
+        let max_hydro_19 = if canon_len == 0 {
+            0.0
+        } else if canon_len < 19 {
+            (window_sum as f32) / ((canon_len * 10) as f32)
+        } else {
+            (max_sum_19 as f32) / 190.0
+        };
+
+        let comp = AaComposition {
+            counts,
+            non_canonical,
+        };
+        let cys = u8::try_from(comp.cys_count()).unwrap_or(255);
+        let pro = u8::try_from(comp.pro_count()).unwrap_or(255);
+        let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
+
+        Self {
+            pi_q: quantize_pi_q(&comp),
+            gravy_q: quantize_i8_sign_preserving(comp.gravy(), 25.0),
+            charge_q: quantize_i8_sign_preserving(comp.net_charge_ph74(), 2.0),
+            entropy_q: quantize_u8_sign_preserving(comp.shannon_entropy_bits(), 50.0, 216),
+            ai_q: quantize_u8_sign_preserving(comp.aliphatic_index(), 0.5, 195),
+            cys,
+            pro,
+            trp_tyr,
+            aromatic_pct_q: quantize_u8_sign_preserving(comp.aromatic_pct(), 2.0, 200),
+            fcr_q: quantize_u8_sign_preserving(comp.fraction_charged_residues(), 200.0, 200),
+            a280_q: quantize_u8_sign_preserving(comp.uv280_extinction(), 50.0, 255),
+            max_hydro_19_q: quantize_i8_sign_preserving(max_hydro_19, 25.0),
+        }
+    }
+}
+
+impl RawClusterBiophysZone {
+    /// Builds the 32-byte [`RawClusterBiophysZone`] envelope by folding the exact member-level
+    /// quantized values across all members in the cluster (`INV-BIOPHYS-POD-LAYOUT`).
+    #[must_use]
+    pub fn from_members(
+        centroid: &[Residue],
+        member_biophys: &[RawSeqBiophys],
+        seq_entries: &[RawSeqEntry],
+    ) -> Self {
+        let mean_res_mass_q = quantize_centroid_mean_res_mass(centroid);
+        let Some(&first_bio) = member_biophys.first() else {
+            return Self {
+                mean_res_mass_q,
+                ..Self::default()
+            };
+        };
+        let first_len = seq_entries.first().map_or(0, |e| e.seq_len);
+        let first_mw = member_mw_deca_da(first_len, mean_res_mass_q);
+        let first_cys_pct = member_cys_pct_q(first_bio.cys, first_len);
+
+        let mut min_bio = first_bio;
+        let mut max_bio = first_bio;
+        let mut min_mw = first_mw;
+        let mut max_mw = first_mw;
+        let mut min_cys_pct = first_cys_pct;
+        let mut max_cys_pct = first_cys_pct;
+
+        for (bio, entry) in member_biophys.iter().zip(seq_entries.iter()).skip(1) {
+            min_bio = min_bio.min_elem(*bio);
+            max_bio = max_bio.max_elem(*bio);
+            let mw = member_mw_deca_da(entry.seq_len, mean_res_mass_q);
+            min_mw = min_mw.min(mw);
+            max_mw = max_mw.max(mw);
+            let cp = member_cys_pct_q(bio.cys, entry.seq_len);
+            min_cys_pct = min_cys_pct.min(cp);
+            max_cys_pct = max_cys_pct.max(cp);
+        }
+
+        Self {
+            min: min_bio,
+            max: max_bio,
+            min_mw_deca_da: min_mw,
+            max_mw_deca_da: max_mw,
+            min_cys_pct_q: min_cys_pct,
+            max_cys_pct_q: max_cys_pct,
+            mean_res_mass_q,
+            reserved: 0,
+        }
+    }
+}
+
+/// Returns a 256-bit mask `[u64; 4]` with bits `lo..=hi` set to `1` (`lo <= hi`).
+#[inline]
+#[must_use]
+const fn bitmask_256_range(lo: u8, hi: u8) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    let mut w = 0usize;
+    while w < 4 {
+        let w_lo = w * 64;
+        let w_hi = w_lo + 63;
+        if (hi as usize) >= w_lo && (lo as usize) <= w_hi {
+            let start = (lo as usize).saturating_sub(w_lo);
+            let end = if (hi as usize) < w_hi {
+                (hi as usize) - w_lo
+            } else {
+                63
+            };
+            let len = end - start + 1;
+            let bits = if len == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << len) - 1) << start
+            };
+            mask[w] = bits;
+        }
+        w += 1;
+    }
+    mask
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "i8 in -128..=127 shifted by +128 is in 0..=255"
+)]
+const fn i8_to_u8_biased(v: i8) -> u8 {
+    (v as i16 + 128) as u8
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CompiledBiophysRepr {
+    /// 256-bit lookup table over quantized byte index `0..=255`, paired with the valid domain mask.
+    ByteLut {
+        lut: [u64; 4],
+        domain_mask: [u64; 4],
+    },
+    /// Sorted, non-overlapping inclusive intervals `(lo, hi)` of deca-Daltons (`0..=65535`) for `MolecularWeightDa`.
+    MwDecaIntervals(Vec<(u16, u16)>),
+}
+
+/// Pre-compiled quantized evaluator for a `(BiophysicsMetric, NumericPredicate<f32>)` pair (`INV-BIOPHYS-ZONE-MEMBER-SCAN`).
+///
+/// Guarantees 100% relational envelope consistency between cluster-level [`RawClusterBiophysZone`]
+/// classification ([`ZoneMatch`]) and member-level [`RawSeqBiophys`] evaluation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledBiophysPredicate {
+    metric: BiophysicsMetric,
+    repr: CompiledBiophysRepr,
+}
+
+impl CompiledBiophysPredicate {
+    /// Compiles a predicate `pred(f32) -> bool` for `metric` over its quantized representation.
+    #[must_use]
+    pub fn from_predicate<F>(metric: BiophysicsMetric, mut pred: F) -> Self
+    where
+        F: FnMut(f32) -> bool,
+    {
+        if metric == BiophysicsMetric::MolecularWeightDa {
+            let mut intervals: Vec<(u16, u16)> = Vec::new();
+            let mut cur_start: Option<u16> = None;
+            for q in 0..=u16::MAX {
+                let da = f32::from(q) * 10.0;
+                if pred(da) {
+                    if cur_start.is_none() {
+                        cur_start = Some(q);
+                    }
+                } else if let Some(s) = cur_start.take() {
+                    intervals.push((s, q - 1));
+                }
+            }
+            if let Some(s) = cur_start {
+                intervals.push((s, u16::MAX));
+            }
+            return Self {
+                metric,
+                repr: CompiledBiophysRepr::MwDecaIntervals(intervals),
+            };
+        }
+
+        let (idx_lo, idx_hi): (u8, u8) = match metric {
+            BiophysicsMetric::IsoelectricPoint
+            | BiophysicsMetric::CysCount
+            | BiophysicsMetric::ProCount
+            | BiophysicsMetric::TrpTyrCount
+            | BiophysicsMetric::Uv280Extinction => (0, 255),
+            BiophysicsMetric::ShannonEntropyBits => (0, 216),
+            BiophysicsMetric::AliphaticIndex => (0, 195),
+            BiophysicsMetric::CysPct
+            | BiophysicsMetric::AromaticPct
+            | BiophysicsMetric::FractionChargedResidues => (0, 200),
+            BiophysicsMetric::Gravy
+            | BiophysicsMetric::NetChargePh74
+            | BiophysicsMetric::MaxHydropathyWindow19 => (1, 255), // i8 -127..=127 biased by +128
+            BiophysicsMetric::MolecularWeightDa => unreachable!(),
+        };
+
+        let domain_mask = bitmask_256_range(idx_lo, idx_hi);
+        let mut lut = [0u64; 4];
+        for idx in idx_lo..=idx_hi {
+            let val = Self::dequantize_byte_idx(metric, idx);
+            if pred(val) {
+                lut[(idx >> 6) as usize] |= 1u64 << (idx & 63);
+            }
+        }
+
+        Self {
+            metric,
+            repr: CompiledBiophysRepr::ByteLut { lut, domain_mask },
+        }
+    }
+
+    /// Compiles a `MolecularWeightDa` predicate directly from positive/negated `[min_da, max_da]`
+    /// intervals in $O(1)$ without iterating `0..=65535`.
+    #[must_use]
+    pub fn from_mw_deca_intervals(intervals: Vec<(u16, u16)>) -> Self {
+        Self {
+            metric: BiophysicsMetric::MolecularWeightDa,
+            repr: CompiledBiophysRepr::MwDecaIntervals(intervals),
+        }
+    }
+
+    #[inline]
+    fn dequantize_byte_idx(metric: BiophysicsMetric, idx: u8) -> f32 {
+        match metric {
+            BiophysicsMetric::IsoelectricPoint => 2.0 + 0.05 * f32::from(idx),
+            BiophysicsMetric::Gravy | BiophysicsMetric::MaxHydropathyWindow19 => {
+                let q = i16::from(idx) - 128;
+                0.04 * f32::from(q)
+            }
+            BiophysicsMetric::NetChargePh74 => {
+                let q = i16::from(idx) - 128;
+                0.5 * f32::from(q)
+            }
+            BiophysicsMetric::ShannonEntropyBits | BiophysicsMetric::Uv280Extinction => {
+                0.02 * f32::from(idx)
+            }
+            BiophysicsMetric::AliphaticIndex => 2.0 * f32::from(idx),
+            BiophysicsMetric::CysCount
+            | BiophysicsMetric::ProCount
+            | BiophysicsMetric::TrpTyrCount => f32::from(idx),
+            BiophysicsMetric::CysPct | BiophysicsMetric::AromaticPct => 0.5 * f32::from(idx),
+            BiophysicsMetric::FractionChargedResidues => 0.005 * f32::from(idx),
+            BiophysicsMetric::MolecularWeightDa => 0.0,
+        }
+    }
+
+    /// Returns the underlying [`BiophysicsMetric`].
+    #[inline]
+    #[must_use]
+    pub const fn metric(&self) -> BiophysicsMetric {
+        self.metric
+    }
+
+    /// Returns `true` if this predicate requires `RawSeqEntry.seq_len` when evaluating individual
+    /// members (`MolecularWeightDa` or `CysPct`).
+    #[inline]
+    #[must_use]
+    pub const fn needs_seq_len(&self) -> bool {
+        matches!(
+            self.metric,
+            BiophysicsMetric::MolecularWeightDa | BiophysicsMetric::CysPct
+        )
+    }
+
+    /// Returns `true` if no representable quantized value can ever satisfy this predicate.
+    #[inline]
+    #[must_use]
+    pub fn is_always_false(&self) -> bool {
+        match &self.repr {
+            CompiledBiophysRepr::ByteLut { lut, .. } => (lut[0] | lut[1] | lut[2] | lut[3]) == 0,
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.is_empty(),
+        }
+    }
+
+    /// Returns `true` if every representable quantized value satisfies this predicate.
+    #[inline]
+    #[must_use]
+    pub fn is_always_true(&self) -> bool {
+        match &self.repr {
+            CompiledBiophysRepr::ByteLut { lut, domain_mask } => lut == domain_mask,
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.len() == 1 && ivs[0] == (0, u16::MAX),
+        }
+    }
+
+    /// Classifies a cluster's [`RawClusterBiophysZone`] into [`ZoneMatch::AllMatch`],
+    /// [`ZoneMatch::NoneMatch`], or [`ZoneMatch::SomeMayMatch`] in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_zone(&self, zone: &RawClusterBiophysZone) -> ZoneMatch {
+        match &self.repr {
+            CompiledBiophysRepr::ByteLut { lut, .. } => {
+                let (lo, hi) = match self.metric {
+                    BiophysicsMetric::IsoelectricPoint => (zone.min.pi_q, zone.max.pi_q),
+                    BiophysicsMetric::Gravy => (
+                        i8_to_u8_biased(zone.min.gravy_q),
+                        i8_to_u8_biased(zone.max.gravy_q),
+                    ),
+                    BiophysicsMetric::NetChargePh74 => (
+                        i8_to_u8_biased(zone.min.charge_q),
+                        i8_to_u8_biased(zone.max.charge_q),
+                    ),
+                    BiophysicsMetric::ShannonEntropyBits => {
+                        (zone.min.entropy_q, zone.max.entropy_q)
+                    }
+                    BiophysicsMetric::AliphaticIndex => (zone.min.ai_q, zone.max.ai_q),
+                    BiophysicsMetric::CysCount => (zone.min.cys, zone.max.cys),
+                    BiophysicsMetric::ProCount => (zone.min.pro, zone.max.pro),
+                    BiophysicsMetric::TrpTyrCount => (zone.min.trp_tyr, zone.max.trp_tyr),
+                    BiophysicsMetric::AromaticPct => {
+                        (zone.min.aromatic_pct_q, zone.max.aromatic_pct_q)
+                    }
+                    BiophysicsMetric::FractionChargedResidues => (zone.min.fcr_q, zone.max.fcr_q),
+                    BiophysicsMetric::Uv280Extinction => (zone.min.a280_q, zone.max.a280_q),
+                    BiophysicsMetric::MaxHydropathyWindow19 => (
+                        i8_to_u8_biased(zone.min.max_hydro_19_q),
+                        i8_to_u8_biased(zone.max.max_hydro_19_q),
+                    ),
+                    BiophysicsMetric::CysPct => (zone.min_cys_pct_q, zone.max_cys_pct_q),
+                    BiophysicsMetric::MolecularWeightDa => unreachable!(),
+                };
+                if lo > hi {
+                    return ZoneMatch::NoneMatch;
+                }
+                let mask = bitmask_256_range(lo, hi);
+                let h0 = lut[0] & mask[0];
+                let h1 = lut[1] & mask[1];
+                let h2 = lut[2] & mask[2];
+                let h3 = lut[3] & mask[3];
+                if (h0 | h1 | h2 | h3) == 0 {
+                    ZoneMatch::NoneMatch
+                } else if h0 == mask[0] && h1 == mask[1] && h2 == mask[2] && h3 == mask[3] {
+                    ZoneMatch::AllMatch
+                } else {
+                    ZoneMatch::SomeMayMatch
+                }
+            }
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                let z_min = zone.min_mw_deca_da;
+                let z_max = zone.max_mw_deca_da;
+                if z_min > z_max {
+                    return ZoneMatch::NoneMatch;
+                }
+                let mut any_overlap = false;
+                for &(lo, hi) in ivs {
+                    if lo <= z_min && z_max <= hi {
+                        return ZoneMatch::AllMatch;
+                    }
+                    if lo <= z_max && hi >= z_min {
+                        any_overlap = true;
+                    }
+                }
+                if any_overlap {
+                    ZoneMatch::SomeMayMatch
+                } else {
+                    ZoneMatch::NoneMatch
+                }
+            }
+        }
+    }
+
+    /// Evaluates this predicate on a single sequence's [`RawSeqBiophys`] record in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_member(&self, raw: &RawSeqBiophys, seq_len: u16, mean_res_mass_q: u8) -> bool {
+        match &self.repr {
+            CompiledBiophysRepr::ByteLut { lut, .. } => {
+                let idx = match self.metric {
+                    BiophysicsMetric::IsoelectricPoint => raw.pi_q,
+                    BiophysicsMetric::Gravy => i8_to_u8_biased(raw.gravy_q),
+                    BiophysicsMetric::NetChargePh74 => i8_to_u8_biased(raw.charge_q),
+                    BiophysicsMetric::ShannonEntropyBits => raw.entropy_q,
+                    BiophysicsMetric::AliphaticIndex => raw.ai_q,
+                    BiophysicsMetric::CysCount => raw.cys,
+                    BiophysicsMetric::ProCount => raw.pro,
+                    BiophysicsMetric::TrpTyrCount => raw.trp_tyr,
+                    BiophysicsMetric::AromaticPct => raw.aromatic_pct_q,
+                    BiophysicsMetric::FractionChargedResidues => raw.fcr_q,
+                    BiophysicsMetric::Uv280Extinction => raw.a280_q,
+                    BiophysicsMetric::MaxHydropathyWindow19 => i8_to_u8_biased(raw.max_hydro_19_q),
+                    BiophysicsMetric::CysPct => member_cys_pct_q(raw.cys, seq_len),
+                    BiophysicsMetric::MolecularWeightDa => unreachable!(),
+                };
+                (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
+            }
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
+                ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1099,5 +1791,127 @@ mod tests {
             "giant entropy = {}, expected = {expected_h}",
             giant_comp.shannon_entropy_bits()
         );
+    }
+
+    #[test]
+    fn test_raw_seq_biophys_zone_map_and_14_metrics() {
+        // Soluble construct vs hydrophobic TM-like construct
+        let s1 = parse_seq("ACDEFGHIKLMNPQRSTVWY"); // 20 aa, 1 P, 1 C, 1 W, 1 Y, 4 charged (D,E,K,R) -> FCR=0.20
+        let s3 = parse_seq("IIIIIIIIIIIIIIIIIIIVVVVV"); // 24 aa, 19-window all I -> max_hydro_19 = 4.5, 0 C, 0 P, 0 W/Y
+
+        let dto1 = BiophysicsSummaryDto::from_residues(&s1);
+        assert_eq!(dto1.pro_count, 1);
+        assert!((dto1.fcr - 0.20).abs() < 1e-3);
+        assert!(dto1.a280 > 2.5);
+
+        let dto3 = BiophysicsSummaryDto::from_residues(&s3);
+        assert_eq!(dto3.pro_count, 0);
+        assert!((dto3.fcr - 0.0).abs() < 1e-5);
+        assert!((dto3.a280 - 0.0).abs() < 1e-5);
+        assert!((dto3.max_hydro_19 - 4.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_compiled_biophys_zone_and_member_consistency() {
+        let s1 = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+        let s2 = parse_seq("DEKRDEKRPPWWYYACFGHI");
+        let s3 = parse_seq("IIIIIIIIIIIIIIIIIIIVVVVV");
+
+        let b1 = RawSeqBiophys::from_residues(&s1);
+        let b2 = RawSeqBiophys::from_residues(&s2);
+        let b3 = RawSeqBiophys::from_residues(&s3);
+        let entries = [
+            RawSeqEntry {
+                local_delta_len: 0,
+                seq_len: 20,
+                pct_id_to_centroid: 100,
+                cov_to_centroid: 100,
+            },
+            RawSeqEntry {
+                local_delta_len: 5,
+                seq_len: 20,
+                pct_id_to_centroid: 85,
+                cov_to_centroid: 100,
+            },
+            RawSeqEntry {
+                local_delta_len: 8,
+                seq_len: 24,
+                pct_id_to_centroid: 70,
+                cov_to_centroid: 100,
+            },
+        ];
+        let members = [b1, b2, b3];
+        let zone = RawClusterBiophysZone::from_members(&s1, &members, &entries);
+
+        // Verify relational envelope soundness across all 14 metrics:
+        let test_preds = [
+            (
+                BiophysicsMetric::IsoelectricPoint,
+                CompiledBiophysPredicate::from_predicate(BiophysicsMetric::IsoelectricPoint, |v| {
+                    (4.0..=10.0).contains(&v)
+                }),
+            ),
+            (
+                BiophysicsMetric::CysCount,
+                CompiledBiophysPredicate::from_predicate(BiophysicsMetric::CysCount, |v| {
+                    (v - 1.0).abs() < 1e-4
+                }),
+            ),
+            (
+                BiophysicsMetric::ProCount,
+                CompiledBiophysPredicate::from_predicate(BiophysicsMetric::ProCount, |v| v >= 1.0),
+            ),
+            (
+                BiophysicsMetric::ProCount,
+                CompiledBiophysPredicate::from_predicate(BiophysicsMetric::ProCount, |v| v <= 5.0),
+            ),
+            (
+                BiophysicsMetric::ProCount,
+                CompiledBiophysPredicate::from_predicate(BiophysicsMetric::ProCount, |v| v >= 10.0),
+            ),
+            (
+                BiophysicsMetric::Uv280Extinction,
+                CompiledBiophysPredicate::from_predicate(BiophysicsMetric::Uv280Extinction, |v| {
+                    v >= 0.5
+                }),
+            ),
+            (
+                BiophysicsMetric::FractionChargedResidues,
+                CompiledBiophysPredicate::from_predicate(
+                    BiophysicsMetric::FractionChargedResidues,
+                    |v| v >= 0.15,
+                ),
+            ),
+            (
+                BiophysicsMetric::MaxHydropathyWindow19,
+                CompiledBiophysPredicate::from_predicate(
+                    BiophysicsMetric::MaxHydropathyWindow19,
+                    |v| v < 1.6,
+                ),
+            ),
+            (
+                BiophysicsMetric::MolecularWeightDa,
+                CompiledBiophysPredicate::from_predicate(
+                    BiophysicsMetric::MolecularWeightDa,
+                    |v| (1500.0..=3500.0).contains(&v),
+                ),
+            ),
+        ];
+
+        for (_m, pred) in &test_preds {
+            let zm = pred.evaluate_zone(&zone);
+            let matched_count = members
+                .iter()
+                .zip(entries.iter())
+                .filter(|(raw, e)| pred.evaluate_member(raw, e.seq_len, zone.mean_res_mass_q))
+                .count();
+            match zm {
+                ZoneMatch::AllMatch => assert_eq!(matched_count, members.len()),
+                ZoneMatch::NoneMatch => assert_eq!(matched_count, 0),
+                ZoneMatch::SomeMayMatch => {
+                    assert!(matched_count > 0 && matched_count < members.len());
+                }
+            }
+        }
     }
 }

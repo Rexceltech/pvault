@@ -356,6 +356,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps all 14 biophysics metric aliases plus motif predicates"
+    )]
     fn parse_tier3a_field_predicate(
         &mut self,
         field_lower: &str,
@@ -434,8 +438,36 @@ impl<'a> Parser<'a> {
                     pred: np,
                 })
             }
+            "pro" | "prolines" | "pro_count" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
+                Ok(FieldPredicate::Biophysics1d {
+                    metric: BiophysicsMetric::ProCount,
+                    pred: np,
+                })
+            }
+            "a280" | "uv280" | "ext_coeff_280" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
+                Ok(FieldPredicate::Biophysics1d {
+                    metric: BiophysicsMetric::Uv280Extinction,
+                    pred: np,
+                })
+            }
+            "fcr" | "charged_fraction" | "charged_pct" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
+                Ok(FieldPredicate::Biophysics1d {
+                    metric: BiophysicsMetric::FractionChargedResidues,
+                    pred: np,
+                })
+            }
+            "max_hydro_19" | "tm_hydropathy" | "max_hydro" | "hydro_window_19" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
+                Ok(FieldPredicate::Biophysics1d {
+                    metric: BiophysicsMetric::MaxHydropathyWindow19,
+                    pred: np,
+                })
+            }
             _ => anyhow::bail!(
-                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, cluster_id, seq_id, accession, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, aromatic_pct, trp_tyr, seq_entropy, plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
+                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, cluster_id, seq_id, accession, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
             ),
         }
     }

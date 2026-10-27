@@ -53,34 +53,27 @@ impl<S: VaultStorage> VaultService<S> {
             }
 
             // Tier 3A: 1D Biophysical Properties & PROSITE Sequence Motifs
-            FieldPredicate::Biophysics1d { metric, pred } => {
-                let base = candidates
-                    .cloned()
-                    .unwrap_or_else(|| self.full_universe_bitmap());
-                self.eval_fused_biophysics_and_motifs(
-                    &base,
-                    &[(*metric, pred)],
-                    &[],
-                    biophysics_mode,
-                )
-            }
+            FieldPredicate::Biophysics1d { metric, pred } => self.eval_fused_biophysics_and_motifs(
+                candidates,
+                &[(*metric, pred)],
+                &[],
+                biophysics_mode,
+            ),
             FieldPredicate::PrositeMotif {
                 pattern, polarity, ..
             } => {
-                let base = candidates
-                    .cloned()
-                    .unwrap_or_else(|| self.full_universe_bitmap());
                 if matches!(biophysics_mode, BiophysicsEvalMode::CentroidFast)
                     && !pattern.strict_syncmer_anchors().is_empty()
                 {
-                    let hits = self.reader().scan_centroids_prosite(pattern, Some(&base));
-                    return Ok(match polarity {
-                        PredicatePolarity::Positive => hits,
-                        PredicatePolarity::Negated => base - hits,
+                    let hits = self.reader().scan_centroids_prosite(pattern, candidates);
+                    return Ok(match (candidates, polarity) {
+                        (_, PredicatePolarity::Positive) => hits,
+                        (Some(c), PredicatePolarity::Negated) => c - hits,
+                        (None, PredicatePolarity::Negated) => self.full_universe_bitmap() - hits,
                     });
                 }
                 self.eval_fused_biophysics_and_motifs(
-                    &base,
+                    candidates,
                     &[],
                     &[(pattern, *polarity)],
                     biophysics_mode,
