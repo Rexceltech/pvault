@@ -14,8 +14,8 @@
 
 use crate::nerf::{BackboneResidueAtoms, cross, dot, normalize, sub};
 use crate::state3di_weights::{
-    DEFAULT_3DI_VQVAE_WEIGHTS, NUM_3DI_FEATURES, VQVAE_HIDDEN_DIM, VQVAE_LATENT_DIM,
-    VQVAE_NUM_CENTROIDS, VqVaeEncoderWeights,
+    AlignedTransposedVqVaeWeights, DEFAULT_3DI_VQVAE_WEIGHTS, DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED,
+    NUM_3DI_FEATURES, VQVAE_LATENT_DIM, VQVAE_NUM_CENTROIDS, VqVaeEncoderWeights,
 };
 use pvault_core::types::State3Di;
 
@@ -46,25 +46,12 @@ struct NearestVirtualPartner {
 }
 
 impl NearestVirtualPartner {
-    const NONE: Self = Self {
-        partner_idx: u32::MAX,
-        dist_sq: f32::MAX,
-    };
-
     #[inline]
     const fn partner_index_within_cutoff(self) -> Option<usize> {
         if self.partner_idx == u32::MAX || self.dist_sq > MAX_VIRTUAL_CONTACT_DIST_SQ {
             None
         } else {
             Some(self.partner_idx as usize)
-        }
-    }
-
-    #[inline]
-    fn record_if_closer(&mut self, candidate_idx: u32, d2: f32) {
-        if d2 < self.dist_sq {
-            self.dist_sq = d2;
-            self.partner_idx = candidate_idx;
         }
     }
 }
@@ -122,42 +109,11 @@ fn compute_residue_phi_psi_sincos(
     [sin_phi, cos_phi, sin_psi, cos_psi]
 }
 
-struct TransposedVqVaeWeights {
-    w1: [[f32; VQVAE_HIDDEN_DIM]; NUM_3DI_FEATURES],
-    w2: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM],
-    w3: [[f32; VQVAE_LATENT_DIM]; VQVAE_HIDDEN_DIM],
-}
-
-impl TransposedVqVaeWeights {
-    #[inline]
-    fn from_weights(weights: &VqVaeEncoderWeights) -> Self {
-        let mut w1 = [[0.0f32; VQVAE_HIDDEN_DIM]; NUM_3DI_FEATURES];
-        for (o, row) in weights.w1.iter().enumerate() {
-            for (k, &val) in row.iter().enumerate() {
-                w1[k][o] = val;
-            }
-        }
-        let mut w2 = [[0.0f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM];
-        for (o, row) in weights.w2.iter().enumerate() {
-            for (k, &val) in row.iter().enumerate() {
-                w2[k][o] = val;
-            }
-        }
-        let mut w3 = [[0.0f32; VQVAE_LATENT_DIM]; VQVAE_HIDDEN_DIM];
-        for (o, row) in weights.w3.iter().enumerate() {
-            for (k, &val) in row.iter().enumerate() {
-                w3[k][o] = val;
-            }
-        }
-        Self { w1, w2, w3 }
-    }
-}
-
 #[inline]
 fn project_descriptor_latent_4d_transposed(
     desc: &Chiral3DiDescriptor,
     weights: &VqVaeEncoderWeights,
-    trans: &TransposedVqVaeWeights,
+    trans: &AlignedTransposedVqVaeWeights,
 ) -> [f32; VQVAE_LATENT_DIM] {
     let mut x_norm = [0.0f32; NUM_3DI_FEATURES];
     for (((dst, &raw), &mean), &inv_std) in x_norm
@@ -210,15 +166,23 @@ pub fn project_descriptor_latent_4d(
     desc: &Chiral3DiDescriptor,
     weights: &VqVaeEncoderWeights,
 ) -> [f32; VQVAE_LATENT_DIM] {
-    let trans = TransposedVqVaeWeights::from_weights(weights);
-    project_descriptor_latent_4d_transposed(desc, weights, &trans)
+    if std::ptr::eq(weights, &DEFAULT_3DI_VQVAE_WEIGHTS) {
+        project_descriptor_latent_4d_transposed(
+            desc,
+            weights,
+            &DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED,
+        )
+    } else {
+        let trans = AlignedTransposedVqVaeWeights::from_weights(weights);
+        project_descriptor_latent_4d_transposed(desc, weights, &trans)
+    }
 }
 
 #[inline]
 fn encode_descriptor_with_transposed_weights(
     desc: &Chiral3DiDescriptor,
     weights: &VqVaeEncoderWeights,
-    trans: &TransposedVqVaeWeights,
+    trans: &AlignedTransposedVqVaeWeights,
 ) -> State3Di {
     let z = project_descriptor_latent_4d_transposed(desc, weights, trans);
     if !z.iter().all(|v| v.is_finite()) {
@@ -247,8 +211,16 @@ pub fn encode_descriptor_with_weights(
     desc: &Chiral3DiDescriptor,
     weights: &VqVaeEncoderWeights,
 ) -> State3Di {
-    let trans = TransposedVqVaeWeights::from_weights(weights);
-    encode_descriptor_with_transposed_weights(desc, weights, &trans)
+    if std::ptr::eq(weights, &DEFAULT_3DI_VQVAE_WEIGHTS) {
+        encode_descriptor_with_transposed_weights(
+            desc,
+            weights,
+            &DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED,
+        )
+    } else {
+        let trans = AlignedTransposedVqVaeWeights::from_weights(weights);
+        encode_descriptor_with_transposed_weights(desc, weights, &trans)
+    }
 }
 
 #[inline]
@@ -324,40 +296,71 @@ fn precompute_chain_kinematics(
     atoms: &[BackboneResidueAtoms],
 ) -> (Vec<NearestVirtualPartner>, Vec<[f32; 3]>, Vec<[f32; 4]>) {
     let n = atoms.len();
-    let mut vc = Vec::with_capacity(n);
+    let mut vc_x = Vec::with_capacity(n);
+    let mut vc_y = Vec::with_capacity(n);
+    let mut vc_z = Vec::with_capacity(n);
     for a in atoms {
         let d = sub(a.cb, a.ca);
-        vc.push([
-            1.5f32.mul_add(d[0], a.ca[0]),
-            1.5f32.mul_add(d[1], a.ca[1]),
-            1.5f32.mul_add(d[2], a.ca[2]),
-        ]);
+        vc_x.push(1.5f32.mul_add(d[0], a.ca[0]));
+        vc_y.push(1.5f32.mul_add(d[1], a.ca[1]));
+        vc_z.push(1.5f32.mul_add(d[2], a.ca[2]));
     }
 
-    let mut nearest_partners = vec![NearestVirtualPartner::NONE; n];
+    let mut best_dist_sq = vec![f32::MAX; n];
+    let mut best_partner_idx = vec![u32::MAX; n];
     for i in 0..n.saturating_sub(2) {
-        let vi = vc[i];
-        let mut partner_i = nearest_partners[i];
+        let vix = vc_x[i];
+        let viy = vc_y[i];
+        let viz = vc_z[i];
+        let mut best_d2_i = best_dist_sq[i];
+        let mut best_idx_i = best_partner_idx[i];
         #[expect(
             clippy::cast_possible_truncation,
             reason = "protein chain length n fits well within u32"
         )]
         let i_u32 = i as u32;
-        for (j, &vj) in vc.iter().enumerate().skip(i + 2) {
-            let dx = vi[0] - vj[0];
-            let dy = vi[1] - vj[1];
-            let dz = vi[2] - vj[2];
+        let start = i + 2;
+        for (offset, (((&vx, &vy), &vz), (d2_j, idx_j))) in vc_x[start..]
+            .iter()
+            .zip(&vc_y[start..])
+            .zip(&vc_z[start..])
+            .zip(
+                best_dist_sq[start..]
+                    .iter_mut()
+                    .zip(&mut best_partner_idx[start..]),
+            )
+            .enumerate()
+        {
+            let dx = vix - vx;
+            let dy = viy - vy;
+            let dz = viz - vz;
             let d2 = dx * dx + dy * dy + dz * dz;
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "protein chain length n fits well within u32"
             )]
-            let j_u32 = j as u32;
-            partner_i.record_if_closer(j_u32, d2);
-            nearest_partners[j].record_if_closer(i_u32, d2);
+            let j_u32 = (start + offset) as u32;
+            if d2 < best_d2_i {
+                best_d2_i = d2;
+                best_idx_i = j_u32;
+            }
+            if d2 < *d2_j {
+                *d2_j = d2;
+                *idx_j = i_u32;
+            }
         }
-        nearest_partners[i] = partner_i;
+        best_dist_sq[i] = best_d2_i;
+        best_partner_idx[i] = best_idx_i;
     }
+
+    let nearest_partners: Vec<NearestVirtualPartner> = best_partner_idx
+        .into_iter()
+        .zip(best_dist_sq)
+        .map(|(partner_idx, dist_sq)| NearestVirtualPartner {
+            partner_idx,
+            dist_sq,
+        })
+        .collect();
 
     let mut ca_steps = vec![[0.0f32; 3]; n];
     for r in 1..n {
@@ -405,7 +408,13 @@ pub fn extract_3di_sequence_with_weights(
     if n < 3 {
         return vec![State3Di::Unknown; n];
     }
-    let trans = TransposedVqVaeWeights::from_weights(weights);
+    let owned_trans;
+    let trans = if std::ptr::eq(weights, &DEFAULT_3DI_VQVAE_WEIGHTS) {
+        &DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED
+    } else {
+        owned_trans = AlignedTransposedVqVaeWeights::from_weights(weights);
+        &owned_trans
+    };
     let (nearest_partners, ca_steps, sincos_torsions) = precompute_chain_kinematics(atoms);
     let mut out = Vec::with_capacity(n);
     out.push(State3Di::Unknown);
@@ -416,7 +425,7 @@ pub fn extract_3di_sequence_with_weights(
         };
         let desc = build_residue_descriptor(i, j, n, atoms, &ca_steps, &sincos_torsions);
         out.push(encode_descriptor_with_transposed_weights(
-            &desc, weights, &trans,
+            &desc, weights, trans,
         ));
     }
     out.push(State3Di::Unknown);

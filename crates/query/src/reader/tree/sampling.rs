@@ -141,8 +141,13 @@ pub(super) fn decode_sampled_centroid_matrix<S: VaultStorage>(
 
     let tables = &view.header().global_rans_cdfs;
     let luts = reader.decode_luts();
+    let centroid_u8 = pvault_core::simd::residue_slice_as_u8(&profile.residues);
 
-    for (leaf_idx, rep) in reps.iter().enumerate() {
+    let mut seq_order: Vec<usize> = (0..reps.len()).collect();
+    seq_order.sort_unstable_by_key(|&leaf_idx| reps[leaf_idx].raw_seq_id);
+
+    for leaf_idx in seq_order {
+        let rep = &reps[leaf_idx];
         let row_slice = &mut aligned_matrix[leaf_idx * c_len..(leaf_idx + 1) * c_len];
         let seq_id = SeqId::new(rep.raw_seq_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {}", rep.raw_seq_id))?;
@@ -152,9 +157,7 @@ pub(super) fn decode_sampled_centroid_matrix<S: VaultStorage>(
 
         match role {
             ClusterMemberRole::Centroid => {
-                for (dst, &aa) in row_slice.iter_mut().zip(&profile.residues) {
-                    *dst = aa.as_u8();
-                }
+                row_slice.copy_from_slice(centroid_u8);
             }
             ClusterMemberRole::DeltaRecord { .. } => {
                 let rec = role
@@ -181,6 +184,49 @@ pub(super) fn decode_sampled_centroid_matrix<S: VaultStorage>(
     Ok(aligned_matrix)
 }
 
+fn resolve_leaf_headers_and_taxa(
+    meta_idx: &MetadataIndex,
+    reps: &[SampledBioRep],
+) -> (Vec<(String, Option<String>)>, Vec<String>) {
+    let n_reps = reps.len();
+
+    // Resolve headers in ascending `raw_seq_id` order so each 128-sequence LZ4 header page in
+    // `MetadataIndex` (`TLS_DECOMPRESSED_HEADER_PAGE`) is decompressed at most once.
+    let mut seq_order: Vec<usize> = (0..n_reps).collect();
+    seq_order.sort_unstable_by_key(|&i| reps[i].raw_seq_id);
+    let mut resolved_headers: Vec<(String, Option<String>)> = vec![(String::new(), None); n_reps];
+    for &i in &seq_order {
+        let raw_seq_id = reps[i].raw_seq_id;
+        let sid = SeqId::new(raw_seq_id);
+        resolved_headers[i] = sid.and_then(|s| meta_idx.get_header(s).ok()).map_or_else(
+            || (format!("seq_{raw_seq_id}"), None),
+            |(acc, desc)| (acc, (!desc.is_empty()).then_some(desc)),
+        );
+    }
+
+    // Resolve taxonomy labels in `tax_id_raw`-sorted order so each distinct taxon among the leaves
+    // queries `MetadataIndex` at most once regardless of round-robin pass interleaving.
+    let mut tax_order: Vec<usize> = (0..n_reps).collect();
+    tax_order.sort_unstable_by_key(|&i| reps[i].tax_id_raw);
+    let mut resolved_taxa: Vec<String> = vec![String::new(); n_reps];
+    let mut cached_tax: Option<(u32, String)> = None;
+    for &i in &tax_order {
+        let raw_tax = reps[i].tax_id_raw;
+        let label = match &cached_tax {
+            Some((prev_raw, prev_label)) if *prev_raw == raw_tax => prev_label.clone(),
+            _ => {
+                let tax_id = TaxId::new(raw_tax).filter(|t| t.get() > 0);
+                let formatted = format_taxon_label(meta_idx, tax_id);
+                cached_tax = Some((raw_tax, formatted.clone()));
+                formatted
+            }
+        };
+        resolved_taxa[i] = label;
+    }
+
+    (resolved_headers, resolved_taxa)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "total_leaves <= MaxTreeLeaves::MAX (512), pct_id/cov <= 100, and seq_len <= u16::MAX"
@@ -201,16 +247,15 @@ pub(super) fn build_initial_leaf_nodes<S: VaultStorage>(
     let view = reader.index_view();
     let seq_dir = view.seqs();
     let meta_idx = reader.metadata();
+    let (mut resolved_headers, mut resolved_taxa) =
+        resolve_leaf_headers_and_taxa(meta_idx, &partition.reps);
 
     for (i, rep) in partition.reps.iter().enumerate() {
         let sid = SeqId::new(rep.raw_seq_id);
         let entry = seq_dir.get(rep.raw_seq_id as usize);
-        let (accession, description) = sid.and_then(|s| meta_idx.get_header(s).ok()).map_or_else(
-            || (format!("seq_{}", rep.raw_seq_id), None),
-            |(acc, desc)| (acc, (!desc.is_empty()).then_some(desc)),
-        );
+        let (accession, description) = core::mem::take(&mut resolved_headers[i]);
         let tax_id = TaxId::new(rep.tax_id_raw).filter(|t| t.get() > 0);
-        let taxon_label = format_taxon_label(meta_idx, tax_id);
+        let taxon_label = core::mem::take(&mut resolved_taxa[i]);
         let pct_id = entry.map_or(rep.pct_id, |e| e.pct_id_to_centroid);
         let cov = entry.map_or(100, |e| e.cov_to_centroid);
         let seq_len = entry.map_or(meta.centroid_len, |e| e.seq_len);

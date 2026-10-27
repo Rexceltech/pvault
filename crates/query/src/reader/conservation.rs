@@ -221,12 +221,12 @@ impl ColumnConservationStats {
         }; 4];
 
         if non_gap_total > 0 {
-            let denom = non_gap_total as f32;
+            let inv_denom = 1.0 / (non_gap_total as f32);
             for (r_idx, &c) in counts.iter().enumerate() {
                 if c == 0 {
                     continue;
                 }
-                let p = (c as f32) / denom;
+                let p = (c as f32) * inv_denom;
                 entropy -= p * p.log2();
 
                 let res = Residue::ALL[r_idx];
@@ -245,19 +245,18 @@ impl ColumnConservationStats {
             }
         }
 
-        // Compute Dirichlet-regularized zero-shot DMS landscape across the 20 canonical amino acids
+        // Compute Dirichlet-regularized zero-shot DMS landscape across the 20 canonical amino acids.
+        // Because both p_mut and p_wt share the same Dirichlet denominator (non_gap_total + 1.0),
+        // the denominator cancels identically in p_mut / p_wt = mut_num / wt_num.
         let wt_idx = fallback_aa.as_usize().min(19);
-        let denom_dirichlet = (non_gap_total as f32) + 1.0;
-        let p_wt =
-            ((counts[wt_idx] as f32) + BLOSUM62_BG_PROBS[wt_idx].max(1e-4)) / denom_dirichlet;
+        let inv_wt_num = 1.0 / ((counts[wt_idx] as f32) + BLOSUM62_BG_PROBS[wt_idx].max(1e-4));
         let mut dms_delta_e = [0.0f32; 20];
         for (aa_idx, slot) in dms_delta_e.iter_mut().enumerate() {
             if aa_idx == wt_idx {
                 *slot = 0.0;
             } else {
-                let p_mut = ((counts[aa_idx] as f32) + BLOSUM62_BG_PROBS[aa_idx].max(1e-4))
-                    / denom_dirichlet;
-                *slot = (p_mut / p_wt).log2();
+                let mut_num = (counts[aa_idx] as f32) + BLOSUM62_BG_PROBS[aa_idx].max(1e-4);
+                *slot = (mut_num * inv_wt_num).log2();
             }
         }
 

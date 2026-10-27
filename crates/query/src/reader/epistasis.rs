@@ -9,7 +9,7 @@ use crate::reader::conservation::{
 };
 use crate::reader::search::project_delta_columns;
 use pvault_codec::delta_codec::{
-    CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
+    CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_prefix_with_lut_into,
 };
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{CentroidPos, ClusterId, ClusterMemberRole, Residue, SeqId};
@@ -71,14 +71,14 @@ struct SiteSampledMasks {
 pub fn dirichlet_epistatic_probs(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> (f32, f32, f32) {
     const LAMBDA: f32 = EPISTASIS_DIRICHLET_LAMBDA;
     const AA_PRIOR: f32 = LAMBDA / 20.0;
-    let denom = (n_ij as f32) + LAMBDA;
-    let p_a = ((c_a as f32) + AA_PRIOR) / denom;
-    let p_b = ((c_b as f32) + AA_PRIOR) / denom;
+    let inv_denom = 1.0 / ((n_ij as f32) + LAMBDA);
+    let p_a = ((c_a as f32) + AA_PRIOR) * inv_denom;
+    let p_b = ((c_b as f32) + AA_PRIOR) * inv_denom;
     let p_ind = p_a * p_b;
     let p_ab = if c_ab == 0 && (c_a == 0 || c_b == 0) {
         p_ind
     } else {
-        ((c_ab as f32) + LAMBDA * p_ind) / denom
+        ((c_ab as f32) + LAMBDA * p_ind) * inv_denom
     };
     (p_a, p_b, p_ab)
 }
@@ -258,7 +258,10 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
 
         // Alphabet size = 21 (0..20 canonical residues, 20 = gap or non-canonical)
         let mut active_matrix = Vec::with_capacity(n_eval * m);
-        let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; c_len];
+        let max_active_col = ranked_cols.last().copied().unwrap_or(0);
+        let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; max_active_col + 1];
+        let tables = &view.header().global_rans_cdfs;
+        let luts = self.decode_luts();
 
         for &raw_id in &matched_ids {
             let Some(seq_id) = SeqId::new(raw_id) else {
@@ -278,16 +281,17 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
                         continue;
                     };
                     let ctx = DeltaDecodeContext {
-                        tables: &view.header().global_rans_cdfs,
-                        luts: self.decode_luts(),
+                        tables,
+                        luts,
                         centroid: &profile.residues,
                         col_entropy_bins: &profile.entropy_bins,
                         pct_id_to_centroid: entry.pct_id_to_centroid,
                     };
-                    if decode_record_to_centroid_columns_with_lut_into(
+                    if decode_record_to_centroid_columns_prefix_with_lut_into(
                         &ctx,
                         rec,
                         &mut col_bytes_buf,
+                        max_active_col,
                     )
                     .is_err()
                     {
@@ -448,9 +452,12 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             && let Ok(block_bytes) = self.storage().fetch_extent(extent)
         {
             let view = self.index_view();
+            let tables = &view.header().global_rans_cdfs;
+            let luts = self.decode_luts();
             let k = site_masks.len();
+            let max_mut_col = site_masks[k - 1].col_idx;
             let mut sampled_rows = 0usize;
-            let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; c_len];
+            let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; max_mut_col + 1];
 
             for raw_id in meta.seq_id_range().take(256) {
                 let Some(seq_id) = SeqId::new(raw_id) else {
@@ -477,17 +484,18 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
                     }
                     ClusterMemberRole::DeltaRecord { .. } => {
                         let ctx = DeltaDecodeContext {
-                            tables: &view.header().global_rans_cdfs,
-                            luts: self.decode_luts(),
+                            tables,
+                            luts,
                             centroid: &profile.residues,
                             col_entropy_bins: &profile.entropy_bins,
                             pct_id_to_centroid: entry.pct_id_to_centroid,
                         };
                         if let Some(rec) = role.slice_from_block(&block_bytes)
-                            && decode_record_to_centroid_columns_with_lut_into(
+                            && decode_record_to_centroid_columns_prefix_with_lut_into(
                                 &ctx,
                                 rec,
                                 &mut col_bytes_buf,
+                                max_mut_col,
                             )
                             .is_ok()
                         {

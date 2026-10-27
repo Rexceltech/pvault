@@ -595,6 +595,7 @@ pub const CENTROID_GAP_BYTE: u8 = 0xFF;
 
 struct CentroidColVisitor<'a> {
     out_cols: &'a mut [u8],
+    horizon: usize,
 }
 
 impl DeltaOpVisitor for CentroidColVisitor<'_> {
@@ -608,11 +609,21 @@ impl DeltaOpVisitor for CentroidColVisitor<'_> {
         if start_pos > c_len {
             anyhow::bail!("start_pos {start_pos} exceeds centroid len {c_len}");
         }
-        self.out_cols[..start_pos].fill(CENTROID_GAP_BYTE);
-        if op_count == 0 {
+        let gap_end = start_pos.min(self.horizon);
+        self.out_cols[..gap_end].fill(CENTROID_GAP_BYTE);
+        if op_count == 0 || start_pos >= self.horizon {
             Ok(ControlFlow::Break(()))
         } else {
             Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn should_continue(&self, c_pos: usize) -> ControlFlow<()> {
+        if c_pos >= self.horizon {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     }
 
@@ -627,15 +638,20 @@ impl DeltaOpVisitor for CentroidColVisitor<'_> {
         let slice = centroid
             .get(c_pos..end)
             .ok_or_else(|| anyhow::anyhow!("Match out of bounds"))?;
-        for (dst, &aa) in self.out_cols[c_pos..end].iter_mut().zip(slice) {
-            *dst = aa.as_u8();
+        let copy_end = end.min(self.horizon);
+        if c_pos < copy_end {
+            let copy_len = copy_end - c_pos;
+            self.out_cols[c_pos..copy_end]
+                .copy_from_slice(pvault_core::simd::residue_slice_as_u8(&slice[..copy_len]));
         }
         Ok(())
     }
 
     #[inline]
     fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
-        self.out_cols[col] = decode_sub_rank(ref_aa, rank).as_u8();
+        if col < self.horizon {
+            self.out_cols[col] = decode_sub_rank(ref_aa, rank).as_u8();
+        }
         Ok(())
     }
 
@@ -650,17 +666,49 @@ impl DeltaOpVisitor for CentroidColVisitor<'_> {
         if end > c_len {
             anyhow::bail!("Delete out of bounds");
         }
-        self.out_cols[c_pos..end].fill(CENTROID_GAP_BYTE);
+        let fill_end = end.min(self.horizon);
+        if c_pos < fill_end {
+            self.out_cols[c_pos..fill_end].fill(CENTROID_GAP_BYTE);
+        }
         Ok(())
     }
 
     #[inline]
-    fn on_finish(&mut self, final_c_pos: usize, c_len: usize) -> anyhow::Result<()> {
-        if final_c_pos < c_len {
-            self.out_cols[final_c_pos..c_len].fill(CENTROID_GAP_BYTE);
+    fn on_finish(&mut self, final_c_pos: usize, _c_len: usize) -> anyhow::Result<()> {
+        if final_c_pos < self.horizon {
+            self.out_cols[final_c_pos..self.horizon].fill(CENTROID_GAP_BYTE);
         }
         Ok(())
     }
+}
+
+/// Horizon-bounded streaming centroid-column projection decoder (`[0..=max_col_inclusive]`).
+///
+/// Terminates rANS symbol decoding as soon as the centroid cursor reaches
+/// `horizon = (max_col_inclusive + 1).min(ctx.centroid.len())`.
+pub fn decode_record_to_centroid_columns_prefix_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    out_cols: &mut [u8],
+    max_col_inclusive: usize,
+) -> anyhow::Result<()> {
+    let c_len = ctx.centroid.len();
+    let horizon = if c_len == 0 {
+        0
+    } else {
+        max_col_inclusive.saturating_add(1).min(c_len)
+    };
+    if out_cols.len() < horizon {
+        anyhow::bail!(
+            "out_cols buffer length {} < required horizon {horizon}",
+            out_cols.len()
+        );
+    }
+    let mut visitor = CentroidColVisitor {
+        out_cols: &mut out_cols[..horizon],
+        horizon,
+    };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)
 }
 
 /// Zero-allocation streaming centroid-column projection decoder.
@@ -676,8 +724,12 @@ pub fn decode_record_to_centroid_columns_with_lut_into(
             out_cols.len()
         );
     }
-    let mut visitor = CentroidColVisitor { out_cols };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)
+    decode_record_to_centroid_columns_prefix_with_lut_into(
+        ctx,
+        record,
+        out_cols,
+        c_len.saturating_sub(1),
+    )
 }
 
 // ============================================================================
@@ -792,4 +844,86 @@ pub fn decode_record_to_aa_composition_with_lut(
     };
     drive_rans_delta_visitor(ctx, record, &mut visitor)?;
     Ok(visitor.comp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delta_codec::encode_delta_record;
+
+    #[test]
+    fn prefix_centroid_column_decoder_matches_full_across_all_horizons() -> anyhow::Result<()> {
+        let tables = FrozenStaticCdfTables::default_biological_ref();
+        let luts = FrozenStaticCdfTables::default_decode_luts();
+        let centroid = [
+            Residue::A,
+            Residue::C,
+            Residue::D,
+            Residue::E,
+            Residue::F,
+            Residue::G,
+            Residue::H,
+            Residue::I,
+            Residue::K,
+            Residue::L,
+            Residue::M,
+            Residue::N,
+        ];
+        let bins = [EntropyBin::Low; 12];
+        let delta = SequenceDelta {
+            start_pos: CentroidPos(2),
+            ops: vec![
+                DeltaOp::Match {
+                    len: NonZeroU16::new(3).ok_or_else(|| anyhow::anyhow!("nz"))?,
+                },
+                DeltaOp::Insert {
+                    residues: vec![Residue::W, Residue::Y],
+                },
+                DeltaOp::Substitute {
+                    ranks: vec![
+                        SubRank::from_u8(0).ok_or_else(|| anyhow::anyhow!("r0"))?,
+                        SubRank::from_u8(2).ok_or_else(|| anyhow::anyhow!("r2"))?,
+                    ],
+                },
+                DeltaOp::Delete {
+                    len: NonZeroU16::new(2).ok_or_else(|| anyhow::anyhow!("nz"))?,
+                },
+                DeltaOp::Match {
+                    len: NonZeroU16::new(1).ok_or_else(|| anyhow::anyhow!("nz"))?,
+                },
+            ],
+        };
+        let record = encode_delta_record(tables, &centroid, &bins, 80, &delta);
+        let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 80);
+
+        let mut full_cols = vec![0u8; centroid.len()];
+        decode_record_to_centroid_columns_with_lut_into(&ctx, &record, &mut full_cols)?;
+
+        for max_col in 0..centroid.len() {
+            let horizon = max_col + 1;
+            let mut prefix_cols = vec![0xAAu8; horizon];
+            decode_record_to_centroid_columns_prefix_with_lut_into(
+                &ctx,
+                &record,
+                &mut prefix_cols,
+                max_col,
+            )?;
+            assert_eq!(&prefix_cols[..], &full_cols[..horizon]);
+        }
+
+        let mut short_buf = vec![0u8; 3];
+        assert!(
+            decode_record_to_centroid_columns_prefix_with_lut_into(
+                &ctx,
+                &record,
+                &mut short_buf,
+                3,
+            )
+            .is_err()
+        );
+        assert!(
+            decode_record_to_centroid_columns_with_lut_into(&ctx, &record, &mut short_buf).is_err()
+        );
+        Ok(())
+    }
 }

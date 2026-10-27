@@ -1,7 +1,8 @@
 //! Reduced-Alphabet 5-mer & Exact 3-mer Diagonal Prefilter (`pvault_core::search::kmer_prefilter`).
 
 use crate::blosum::FOLDSEEK_3DI_SCORES;
-use crate::simd::{max_u16_64, visit_packed_3di_5bit, visit_packed_residues_5bit};
+use crate::packed::unpack_residue_at;
+use crate::simd::{max_u16_64, visit_packed_3di_5bit, visit_packed_residue_blocks_5bit};
 use crate::types::{CentroidPos, QueryPos, Residue, State3Di};
 use core::num::NonZeroU16;
 use core::ops::ControlFlow;
@@ -65,6 +66,24 @@ impl MurphyGroup {
     pub const fn as_u16(self) -> u16 {
         self as u16
     }
+
+    /// 32-entry constant lookup table mapping `Residue::as_u8() & 31` (`0..=25`) to its 3-bit `MurphyGroup` code (`0..=7`).
+    pub const LUT_U16: [u16; 32] = {
+        let mut lut = [0u16; 32];
+        let mut i = 0usize;
+        while i < Residue::ALL.len() {
+            let r = Residue::ALL[i];
+            lut[r.as_u8() as usize] = Self::from_residue(r).as_u16();
+            i += 1;
+        }
+        lut
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn code_u16(res: Residue) -> u16 {
+        Self::LUT_U16[(res.as_u8() as usize) & 31]
+    }
 }
 
 /// 15-bit reduced-alphabet 5-mer key (`0..32,768`).
@@ -77,6 +96,7 @@ pub struct Murphy5Mer(u16);
 
 impl Murphy5Mer {
     pub const SPACE: usize = 1 << 15; // 32,768
+    pub const BITSET_WORDS: usize = Self::SPACE / 64; // 512 u64 words (4 KiB)
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Murphy5Mer::SPACE is 32,768 (1 << 15), so SPACE - 1 is 0x7FFF which fits in u16"
@@ -87,6 +107,13 @@ impl Murphy5Mer {
     #[must_use]
     pub const fn as_usize(self) -> usize {
         self.0 as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn word_and_mask(self) -> (usize, u64) {
+        let idx = self.0 as usize;
+        (idx >> 6, 1u64 << (idx & 63))
     }
 }
 
@@ -134,7 +161,7 @@ impl RollingMurphy5Mer {
     /// once at least 5 residues have been shifted in.
     #[inline]
     pub fn push(&mut self, res: Residue) -> Option<Murphy5Mer> {
-        let grp = MurphyGroup::from_residue(res).as_u16();
+        let grp = MurphyGroup::code_u16(res);
         self.bits = ((self.bits << 3) | grp) & Murphy5Mer::MASK;
         if (self.primed as usize) < Self::WINDOW {
             self.primed += 1;
@@ -349,6 +376,10 @@ pub struct IndexedQueryKmers {
     positions: Vec<QueryPos>,
     /// Exact 3-mer presence bitset (`512` `u64` words = `4 KiB`).
     exact_3mer_bits: Box<[u64]>,
+    /// Reduced-alphabet 5-mer presence bitset (`512` `u64` words = `4 KiB`), keeping the hot
+    /// per-residue presence working set at `8 KiB` (100% L1D-resident) and bypassing the `64 KiB`
+    /// `head_offsets` lookup on >99% of centroid residues.
+    murphy_5mer_bits: Box<[u64]>,
 }
 
 /// Maximum CSR posting list entries visited per centroid position to guarantee strict `O(L_C)`
@@ -384,8 +415,9 @@ impl QueryKmerScorer {
 
         let mut head_offsets = vec![0u16; Murphy5Mer::SPACE + 1].into_boxed_slice();
         let mut exact_3mer_bits = vec![0u64; Exact3Mer::BITSET_WORDS].into_boxed_slice();
+        let mut murphy_5mer_bits = vec![0u64; Murphy5Mer::BITSET_WORDS].into_boxed_slice();
 
-        // Pass 1: count Murphy5Mer frequencies and populate the exact 3-mer bitset
+        // Pass 1: count Murphy5Mer frequencies and populate the 3-mer and 5-mer presence bitsets
         let mut m5_roller = RollingMurphy5Mer::new();
         let mut e3_roller = RollingExact3Mer::new();
         for &res in query_slice {
@@ -394,6 +426,8 @@ impl QueryKmerScorer {
                 exact_3mer_bits[w] |= mask;
             }
             if let Some(m5) = m5_roller.push(res) {
+                let (w, mask) = m5.word_and_mask();
+                murphy_5mer_bits[w] |= mask;
                 let slot = &mut head_offsets[m5.as_usize() + 1];
                 *slot = slot.saturating_add(1);
             }
@@ -432,6 +466,7 @@ impl QueryKmerScorer {
             head_offsets,
             positions,
             exact_3mer_bits,
+            murphy_5mer_bits,
         })
     }
 
@@ -456,16 +491,29 @@ impl QueryKmerScorer {
         }
 
         let mut acc = PrefilterHitAccumulator::new();
-        let mut m5_roller = RollingMurphy5Mer::new();
-        let mut e3_roller = RollingExact3Mer::new();
-
-        for (c_idx, &res) in centroid[..capped_c_len].iter().enumerate() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "capped_c_len <= usize::from(u16::MAX) guarantees c_idx fits in u16"
-            )]
-            let c_idx_u16 = c_idx as u16;
-            Self::step_residue(ix, res, c_idx_u16, &mut m5_roller, &mut e3_roller, &mut acc);
+        let slice = &centroid[..capped_c_len];
+        if slice.len() >= RollingMurphy5Mer::WINDOW {
+            let (mut m5_bits, mut e3_bits) =
+                Self::prime_first_4(ix, slice[0], slice[1], slice[2], slice[3], &mut acc);
+            for (offset, &res) in slice[4..].iter().enumerate() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "capped_c_len <= usize::from(u16::MAX) guarantees offset + 4 fits in u16"
+                )]
+                let c_idx_u16 = (offset + 4) as u16;
+                Self::step_residue_primed(ix, res, c_idx_u16, &mut m5_bits, &mut e3_bits, &mut acc);
+            }
+        } else {
+            let mut m5_roller = RollingMurphy5Mer::new();
+            let mut e3_roller = RollingExact3Mer::new();
+            for (c_idx, &res) in slice.iter().enumerate() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "slice.len() < 5 fits in u16"
+                )]
+                let c_idx_u16 = c_idx as u16;
+                Self::step_residue(ix, res, c_idx_u16, &mut m5_roller, &mut e3_roller, &mut acc);
+            }
         }
 
         acc.into_score()
@@ -484,13 +532,84 @@ impl QueryKmerScorer {
         }
 
         let mut acc = PrefilterHitAccumulator::new();
-        let mut m5_roller = RollingMurphy5Mer::new();
-        let mut e3_roller = RollingExact3Mer::new();
+        let mut m5_bits = 0u16;
+        let mut e3_bits = 0u16;
 
-        let _ = visit_packed_residues_5bit(packed_aa, centroid_len, |c_idx, res| {
-            Self::step_residue(ix, res, c_idx, &mut m5_roller, &mut e3_roller, &mut acc);
-            ControlFlow::Continue(())
-        });
+        let tail_start =
+            visit_packed_residue_blocks_5bit(packed_aa, centroid_len, |base, block| {
+                if base == 0 {
+                    let (m5, e3) =
+                        Self::prime_first_4(ix, block[0], block[1], block[2], block[3], &mut acc);
+                    m5_bits = m5;
+                    e3_bits = e3;
+                    Self::step_residue_primed(
+                        ix,
+                        block[4],
+                        4,
+                        &mut m5_bits,
+                        &mut e3_bits,
+                        &mut acc,
+                    );
+                    Self::step_residue_primed(
+                        ix,
+                        block[5],
+                        5,
+                        &mut m5_bits,
+                        &mut e3_bits,
+                        &mut acc,
+                    );
+                    Self::step_residue_primed(
+                        ix,
+                        block[6],
+                        6,
+                        &mut m5_bits,
+                        &mut e3_bits,
+                        &mut acc,
+                    );
+                    Self::step_residue_primed(
+                        ix,
+                        block[7],
+                        7,
+                        &mut m5_bits,
+                        &mut e3_bits,
+                        &mut acc,
+                    );
+                } else {
+                    for (k, res) in block.into_iter().enumerate() {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "block has fixed length 8, so k is in 0..8"
+                        )]
+                        let k_u16 = k as u16;
+                        Self::step_residue_primed(
+                            ix,
+                            res,
+                            base + k_u16,
+                            &mut m5_bits,
+                            &mut e3_bits,
+                            &mut acc,
+                        );
+                    }
+                }
+            });
+
+        if tail_start > 0 {
+            for c_idx in tail_start..centroid_len {
+                let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                    break;
+                };
+                Self::step_residue_primed(ix, res, c_idx, &mut m5_bits, &mut e3_bits, &mut acc);
+            }
+        } else {
+            let mut m5_roller = RollingMurphy5Mer::new();
+            let mut e3_roller = RollingExact3Mer::new();
+            for c_idx in 0..centroid_len {
+                let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                    break;
+                };
+                Self::step_residue(ix, res, c_idx, &mut m5_roller, &mut e3_roller, &mut acc);
+            }
+        }
 
         acc.into_score()
     }
@@ -556,6 +675,76 @@ impl QueryKmerScorer {
     }
 
     #[inline]
+    fn prime_first_4(
+        ix: &IndexedQueryKmers,
+        r0: Residue,
+        r1: Residue,
+        r2: Residue,
+        r3: Residue,
+        acc: &mut PrefilterHitAccumulator,
+    ) -> (u16, u16) {
+        let c0 = u16::from(r0.as_u8());
+        let c1 = u16::from(r1.as_u8());
+        let c2 = u16::from(r2.as_u8());
+        let c3 = u16::from(r3.as_u8());
+
+        let e3_2 = Exact3Mer(((c0 << 10) | (c1 << 5) | c2) & Exact3Mer::MASK);
+        let (w2, mask2) = e3_2.word_and_mask();
+        if (ix.exact_3mer_bits[w2] & mask2) != 0 {
+            acc.exact_3mer_hits = acc.exact_3mer_hits.saturating_add(1);
+        }
+
+        let e3_3 = Exact3Mer(((c1 << 10) | (c2 << 5) | c3) & Exact3Mer::MASK);
+        let (w3, mask3) = e3_3.word_and_mask();
+        if (ix.exact_3mer_bits[w3] & mask3) != 0 {
+            acc.exact_3mer_hits = acc.exact_3mer_hits.saturating_add(1);
+        }
+
+        let g0 = MurphyGroup::code_u16(r0);
+        let g1 = MurphyGroup::code_u16(r1);
+        let g2 = MurphyGroup::code_u16(r2);
+        let g3 = MurphyGroup::code_u16(r3);
+        let m5_bits = (g0 << 9) | (g1 << 6) | (g2 << 3) | g3;
+
+        (m5_bits, e3_3.0)
+    }
+
+    #[inline]
+    fn step_residue_primed(
+        ix: &IndexedQueryKmers,
+        res: Residue,
+        c_idx: u16,
+        m5_bits: &mut u16,
+        e3_bits: &mut u16,
+        acc: &mut PrefilterHitAccumulator,
+    ) {
+        let code = u16::from(res.as_u8());
+        let next_e3 = ((*e3_bits << 5) | code) & Exact3Mer::MASK;
+        *e3_bits = next_e3;
+        let (ew, emask) = Exact3Mer(next_e3).word_and_mask();
+        if (ix.exact_3mer_bits[ew] & emask) != 0 {
+            acc.exact_3mer_hits = acc.exact_3mer_hits.saturating_add(1);
+        }
+
+        let grp = MurphyGroup::LUT_U16[(code as usize) & 31];
+        let next_m5 = ((*m5_bits << 3) | grp) & Murphy5Mer::MASK;
+        *m5_bits = next_m5;
+        let m5 = Murphy5Mer(next_m5);
+        let (mw, mmask) = m5.word_and_mask();
+        if (ix.murphy_5mer_bits[mw] & mmask) != 0 {
+            let c_start = CentroidPos(c_idx - 4);
+            let bucket = m5.as_usize();
+            let start = ix.head_offsets[bucket] as usize;
+            let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
+            acc.diag_presence = DiagonalHitPresence::NonEmpty;
+            for &q_pos in &ix.positions[start..end] {
+                let bin = DiagonalBin::from_positions(c_start, q_pos);
+                acc.diag_hist.record_hit(bin);
+            }
+        }
+    }
+
+    #[inline]
     fn step_residue(
         ix: &IndexedQueryKmers,
         res: Residue,
@@ -571,16 +760,17 @@ impl QueryKmerScorer {
             }
         }
         if let Some(m5) = m5_roller.push(res) {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "RollingMurphy5Mer::WINDOW is the constant 5, which fits in u16"
-            )]
-            let window_u16 = RollingMurphy5Mer::WINDOW as u16;
-            let c_start = CentroidPos(c_idx + 1 - window_u16);
-            let bucket = m5.as_usize();
-            let start = ix.head_offsets[bucket] as usize;
-            let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
-            if start < end {
+            let (mw, mmask) = m5.word_and_mask();
+            if (ix.murphy_5mer_bits[mw] & mmask) != 0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "RollingMurphy5Mer::WINDOW is the constant 5, which fits in u16"
+                )]
+                let window_u16 = RollingMurphy5Mer::WINDOW as u16;
+                let c_start = CentroidPos(c_idx + 1 - window_u16);
+                let bucket = m5.as_usize();
+                let start = ix.head_offsets[bucket] as usize;
+                let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
                 acc.diag_presence = DiagonalHitPresence::NonEmpty;
                 for &q_pos in &ix.positions[start..end] {
                     let bin = DiagonalBin::from_positions(c_start, q_pos);
@@ -640,6 +830,24 @@ impl Structural3DiGroup {
     pub const fn as_u16(self) -> u16 {
         self as u16
     }
+
+    /// 32-entry constant lookup table mapping `State3Di::as_u8() & 31` (`0..=20`) to its 3-bit `Structural3DiGroup` code (`0..=7`).
+    pub const LUT_U16: [u16; 32] = {
+        let mut lut = [Self::HelixForward as u16; 32];
+        let mut i = 0usize;
+        while i < State3Di::ALL.len() {
+            let st = State3Di::ALL[i];
+            lut[st.as_u8() as usize] = Self::from_state3di(st).as_u16();
+            i += 1;
+        }
+        lut
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn code_u16(st: State3Di) -> u16 {
+        Self::LUT_U16[(st.as_u8() as usize) & 31]
+    }
 }
 
 /// 15-bit reduced-alphabet `State3Di` 5-mer key (`0..32,768`).
@@ -649,6 +857,7 @@ pub struct State3Di5Mer(u16);
 
 impl State3Di5Mer {
     pub const SPACE: usize = 1 << 15;
+    pub const BITSET_WORDS: usize = Self::SPACE / 64;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "State3Di5Mer::SPACE is 32,768 (1 << 15), so SPACE - 1 is 0x7FFF which fits in u16"
@@ -659,6 +868,13 @@ impl State3Di5Mer {
     #[must_use]
     pub const fn as_usize(self) -> usize {
         self.0 as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn word_and_mask(self) -> (usize, u64) {
+        let idx = self.0 as usize;
+        (idx >> 6, 1u64 << (idx & 63))
     }
 }
 
@@ -707,7 +923,7 @@ impl Rolling3Di5Mer {
             self.primed = 0;
             return None;
         }
-        let grp = Structural3DiGroup::from_state3di(st).as_u16();
+        let grp = Structural3DiGroup::code_u16(st);
         self.bits = ((self.bits << 3) | grp) & State3Di5Mer::MASK;
         if (self.primed as usize) < Self::WINDOW {
             self.primed += 1;
@@ -762,6 +978,7 @@ pub struct IndexedQuery3DiKmers {
     head_offsets: Box<[u16]>,
     positions: Vec<QueryPos>,
     exact_3mer_bits: Box<[u64]>,
+    structural_5mer_bits: Box<[u64]>,
 }
 
 /// Zero-allocation `State3Di` 5-mer diagonal & exact 3-mer prefilter over a query's 3Di profile.
@@ -841,6 +1058,7 @@ impl Query3DiScorer {
 
         let mut head_offsets = vec![0u16; State3Di5Mer::SPACE + 1].into_boxed_slice();
         let mut exact_3mer_bits = vec![0u64; Exact3Di3Mer::BITSET_WORDS].into_boxed_slice();
+        let mut structural_5mer_bits = vec![0u64; State3Di5Mer::BITSET_WORDS].into_boxed_slice();
 
         let mut s5_roller = Rolling3Di5Mer::new();
         let mut e3_roller = RollingExact3Di3Mer::new();
@@ -849,6 +1067,8 @@ impl Query3DiScorer {
                 Self::insert_3mer_with_neighbors(e3, scores_3di, &mut exact_3mer_bits);
             }
             if let Some(s5) = s5_roller.push(st) {
+                let (w, mask) = s5.word_and_mask();
+                structural_5mer_bits[w] |= mask;
                 let slot = &mut head_offsets[s5.as_usize() + 1];
                 *slot = slot.saturating_add(1);
             }
@@ -889,6 +1109,7 @@ impl Query3DiScorer {
             head_offsets,
             positions,
             exact_3mer_bits,
+            structural_5mer_bits,
         })
     }
 
@@ -999,16 +1220,17 @@ impl Query3DiScorer {
             }
         }
         if let Some(s5) = s5_roller.push(st) {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "Rolling3Di5Mer::WINDOW is the constant 5, which fits in u16"
-            )]
-            let window_u16 = Rolling3Di5Mer::WINDOW as u16;
-            let t_start = CentroidPos(t_idx + 1 - window_u16);
-            let bucket = s5.as_usize();
-            let start = ix.head_offsets[bucket] as usize;
-            let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
-            if start < end {
+            let (sw, smask) = s5.word_and_mask();
+            if (ix.structural_5mer_bits[sw] & smask) != 0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Rolling3Di5Mer::WINDOW is the constant 5, which fits in u16"
+                )]
+                let window_u16 = Rolling3Di5Mer::WINDOW as u16;
+                let t_start = CentroidPos(t_idx + 1 - window_u16);
+                let bucket = s5.as_usize();
+                let start = ix.head_offsets[bucket] as usize;
+                let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
                 acc.diag_presence = DiagonalHitPresence::NonEmpty;
                 for &q_pos in &ix.positions[start..end] {
                     let bin = DiagonalBin::from_positions(t_start, q_pos);

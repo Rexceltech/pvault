@@ -277,6 +277,58 @@ pub const fn decode_8_residues_swar(w: u64) -> Option<[Residue; 8]> {
     Some(unsafe { core::mem::transmute::<[u8; 8], [Residue; 8]>(bytes) })
 }
 
+const _: () = assert!(core::mem::size_of::<Residue>() == core::mem::size_of::<u8>());
+const _: () = assert!(core::mem::align_of::<Residue>() == core::mem::align_of::<u8>());
+
+/// Zero-copy view of a `&[Residue]` slice as its underlying `#[repr(u8)]` discriminant bytes (`0..=25`).
+#[inline]
+#[must_use]
+pub const fn residue_slice_as_u8(slice: &[Residue]) -> &[u8] {
+    // SAFETY: `Residue` is `#[repr(u8)]` with size 1 and alignment 1 (enforced by compile-time assertions above),
+    // and every `Residue` value is an initialized `u8` in `0..=25`. Reinterpreting `&[Residue]`
+    // of length `slice.len()` as `&[u8]` of the same length and lifetime is sound.
+    unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len()) }
+}
+
+/// Visits 5-bit packed residues in 8-residue SWAR blocks (`[Residue; 8]`) while valid 8-byte windows
+/// remain, returning the residue index (`0`, `8`, `16`, ...) where block processing stopped so the
+/// caller can process the `< 8` residue tail via [`unpack_residue_at`].
+#[inline]
+pub fn visit_packed_residue_blocks_5bit<B>(packed: &[u8], len: u16, mut on_block: B) -> u16
+where
+    B: FnMut(u16, [Residue; 8]),
+{
+    let len_usize = usize::from(len);
+    let mut idx = 0usize;
+    let mut byte_idx = 0usize;
+
+    while idx + 8 <= len_usize && byte_idx + 8 <= packed.len() {
+        // SAFETY: The loop condition guarantees `byte_idx + 8 <= packed.len()`, so reading 8 bytes
+        // starting at `packed.as_ptr().add(byte_idx)` is strictly in-bounds of `packed`.
+        // `read_unaligned` is sound for arbitrary byte alignment.
+        let w =
+            u64::from_le(unsafe { packed.as_ptr().add(byte_idx).cast::<u64>().read_unaligned() });
+        if let Some(block) = decode_8_residues_swar(w) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "idx + 8 <= usize::from(len: u16) guarantees idx fits in u16"
+            )]
+            let base = idx as u16;
+            on_block(base, block);
+            idx += 8;
+            byte_idx += 5;
+        } else {
+            break;
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "idx <= usize::from(len: u16) guarantees idx fits in u16"
+    )]
+    (idx as u16)
+}
+
 /// Visits up to `len` 5-bit packed residues in `packed` in exact sequential order `0..len`.
 ///
 /// Processes 8 residues (`40 bits` = `5 bytes`) per iteration via an unaligned `u64` load and

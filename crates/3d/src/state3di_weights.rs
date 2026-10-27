@@ -265,3 +265,62 @@ pub const DEFAULT_3DI_VQVAE_WEIGHTS: VqVaeEncoderWeights = VqVaeEncoderWeights {
         [-7.142017, -1.236336, -3.052181, 0.320889],
     ],
 };
+
+/// 32-byte-aligned column-major (transposed) VQ-VAE encoder weight tables for contiguous SIMD FMA
+/// accumulation across the 16-lane hidden layers (`h1 += x_k * col_k`) and 4-lane latent layer.
+#[repr(C, align(32))]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AlignedTransposedVqVaeWeights {
+    pub w1: [[f32; VQVAE_HIDDEN_DIM]; NUM_3DI_FEATURES],
+    pub w2: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM],
+    pub w3: [[f32; VQVAE_LATENT_DIM]; VQVAE_HIDDEN_DIM],
+}
+
+const _: () = assert!(core::mem::align_of::<AlignedTransposedVqVaeWeights>() == 32);
+
+impl AlignedTransposedVqVaeWeights {
+    /// Transposes `VqVaeEncoderWeights` (`w1`, `w2`, `w3`) into contiguous output-lane columns at
+    /// compile time (`const fn`) or runtime.
+    #[inline]
+    #[must_use]
+    pub const fn from_weights(weights: &VqVaeEncoderWeights) -> Self {
+        let mut w1 = [[0.0f32; VQVAE_HIDDEN_DIM]; NUM_3DI_FEATURES];
+        let mut o = 0usize;
+        while o < VQVAE_HIDDEN_DIM {
+            let mut k = 0usize;
+            while k < NUM_3DI_FEATURES {
+                w1[k][o] = weights.w1[o][k];
+                k += 1;
+            }
+            o += 1;
+        }
+
+        let mut w2 = [[0.0f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM];
+        let mut o2 = 0usize;
+        while o2 < VQVAE_HIDDEN_DIM {
+            let mut k2 = 0usize;
+            while k2 < VQVAE_HIDDEN_DIM {
+                w2[k2][o2] = weights.w2[o2][k2];
+                k2 += 1;
+            }
+            o2 += 1;
+        }
+
+        let mut w3 = [[0.0f32; VQVAE_LATENT_DIM]; VQVAE_HIDDEN_DIM];
+        let mut o3 = 0usize;
+        while o3 < VQVAE_LATENT_DIM {
+            let mut k3 = 0usize;
+            while k3 < VQVAE_HIDDEN_DIM {
+                w3[k3][o3] = weights.w3[o3][k3];
+                k3 += 1;
+            }
+            o3 += 1;
+        }
+
+        Self { w1, w2, w3 }
+    }
+}
+
+/// Compile-time pre-transposed, 32-byte-aligned `.rodata` static for [`DEFAULT_3DI_VQVAE_WEIGHTS`].
+pub static DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED: AlignedTransposedVqVaeWeights =
+    AlignedTransposedVqVaeWeights::from_weights(&DEFAULT_3DI_VQVAE_WEIGHTS);
