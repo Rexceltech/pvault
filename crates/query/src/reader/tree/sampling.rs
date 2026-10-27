@@ -2,7 +2,7 @@
 
 use super::{TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind};
 use crate::backend::VaultStorage;
-use crate::metadata::MetadataIndex;
+use crate::metadata::{MetadataIndex, SeqTaxRankCache};
 use crate::reader::{CentroidProfile, VaultReader};
 use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
@@ -62,6 +62,7 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
 
     let seq_dir = reader.index_view().seqs();
     let meta_idx = reader.metadata();
+    let mut tax_cache = SeqTaxRankCache::default();
 
     if active_ids.len() <= max_bio_leaves {
         let mut reps = Vec::with_capacity(active_ids.len());
@@ -72,7 +73,7 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
                 .get(raw_id as usize)
                 .map_or(100, |e| e.pct_id_to_centroid);
             let tax_id_raw = SeqId::new(raw_id)
-                .and_then(|sid| meta_idx.seq_tax_id(sid))
+                .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
                 .map_or(0, TaxId::get);
             reps.push(SampledBioRep {
                 raw_seq_id: raw_id,
@@ -94,7 +95,7 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
             .get(raw_id as usize)
             .map_or(100, |e| e.pct_id_to_centroid);
         let tax_id_raw = SeqId::new(raw_id)
-            .and_then(|sid| meta_idx.seq_tax_id(sid))
+            .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
             .map_or(0, TaxId::get);
         let id_bucket = IdentityBucket::from_pct_id(pct_id) as u8;
         let group_key = (u64::from(tax_id_raw) << 8) | u64::from(id_bucket);

@@ -19,12 +19,22 @@ use crate::metadata::page_builder::{
 use crate::metadata::{BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec};
 use bytes::Bytes;
 use core::cell::RefCell;
+use core::num::NonZeroU32;
 use core::ops::Range;
 use pvault_core::types::{ByteExtent, FamilyId, LengthBucket, SeqId, ShardId, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+/// Niche-optimized 8-byte sequential `TaxId` lookup cache for [`MetadataIndex::seq_tax_id_cached`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeqTaxRankCache {
+    rank_idx_plus_one: Option<NonZeroU32>,
+    tax_id: Option<TaxId>,
+}
+
+const _: () = assert!(core::mem::size_of::<SeqTaxRankCache>() == 8);
 
 static NEXT_METADATA_INDEX_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -472,11 +482,12 @@ impl MetadataIndex {
                     .get(start..end)
                     .ok_or_else(|| anyhow::anyhow!("Header page slice out of bounds"))?
             };
-            let raw_cow = self.data.page_codec.decompress(page, 64 * 1024)?;
+            guard.0 = 0;
+            self.data
+                .page_codec
+                .decompress_into(page, 64 * 1024, &mut guard.2)?;
             guard.0 = inst_id;
             guard.1 = page_idx_u32;
-            guard.2.clear();
-            guard.2.extend_from_slice(&raw_cow);
             decode_page_slot_with(
                 &guard.2,
                 line_idx,
@@ -512,13 +523,20 @@ impl MetadataIndex {
 
     #[inline]
     fn expand_seq_description(&self, seq_id: SeqId, acc: &str, raw_desc: &str) -> String {
-        let bytes = raw_desc.as_bytes();
-        let has_tax_sentinel = bytes
-            .iter()
-            .any(|&b| b == TAX_ORGANISM_SENTINEL_BYTE || b == TAX_N1_ORGANISM_SENTINEL_BYTE);
-        let has_rep_sentinel = bytes
-            .iter()
-            .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE);
+        let mut has_tax_sentinel = false;
+        let mut has_rep_sentinel = false;
+        for &b in raw_desc.as_bytes() {
+            if b <= TAX_N1_ORGANISM_SENTINEL_BYTE {
+                if b == TAX_ORGANISM_SENTINEL_BYTE || b == TAX_N1_ORGANISM_SENTINEL_BYTE {
+                    has_tax_sentinel = true;
+                } else if b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE {
+                    has_rep_sentinel = true;
+                }
+                if has_tax_sentinel && has_rep_sentinel {
+                    break;
+                }
+            }
+        }
         if !has_tax_sentinel && !has_rep_sentinel {
             return raw_desc.to_string();
         }
@@ -736,6 +754,27 @@ impl MetadataIndex {
         self.seq_tax_id_and_rank(seq_id).map(|(tid, _)| tid)
     }
 
+    /// Resolves `Option<TaxId>` for `seq_id` using a caller-maintained [`SeqTaxRankCache`] to
+    /// skip `tax_dir` entry reads when consecutive sequences share the same 1-based taxon rank.
+    #[inline]
+    #[must_use]
+    pub fn seq_tax_id_cached(&self, seq_id: SeqId, cache: &mut SeqTaxRankCache) -> Option<TaxId> {
+        let rank_idx = self.seq_tax_rank_idx(seq_id.get())?;
+        let rank_nz = u32::try_from(rank_idx)
+            .ok()
+            .and_then(|r| r.checked_add(1))
+            .and_then(NonZeroU32::new)?;
+        if cache.rank_idx_plus_one == Some(rank_nz) {
+            return cache.tax_id;
+        }
+        let tax_id = self
+            .tax_dir_entry(rank_idx)
+            .and_then(|e| TaxId::new(e.key_id));
+        cache.rank_idx_plus_one = Some(rank_nz);
+        cache.tax_id = tax_id;
+        tax_id
+    }
+
     #[inline]
     pub(in crate::metadata) fn tax_organism_name_by_rank(&self, rank_idx: usize) -> Option<&str> {
         let org = self
@@ -749,6 +788,11 @@ impl MetadataIndex {
     /// zero-copy time directly from Section 4's `tax_organism_names` CSR dictionary.
     #[must_use]
     pub fn tax_organism_name(&self, tax_id: TaxId) -> Option<&str> {
+        if self.data.tax_organism_names.is_empty()
+            || tax_id.get() >= crate::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
+        {
+            return None;
+        }
         let (_, rank_idx) = self.binary_search_bitmap_dir_with_rank(
             &self.data.tax_dir_span,
             self.data.tax_dir_count,

@@ -23,8 +23,8 @@ pub use crate::spool::CrcFileWriter;
 pub use builder::{ExternalRunBudget, StreamingMetadataBuilder};
 pub use csr::{CsrStringSpool, ZeroCopyStringTable};
 pub use index::{
-    DecodedAccessionStemEntry, MetadataIndex, SortedStemJoinCursor, SpeciesNamespacePresence,
-    UniRef100PrefixPresence,
+    DecodedAccessionStemEntry, MetadataIndex, SeqTaxRankCache, SortedStemJoinCursor,
+    SpeciesNamespacePresence, UniRef100PrefixPresence,
 };
 pub use merge::{
     ExternalKWayMerger, ExternalRunItem, RadixBucket16, sort_accessions_radix_multikey,
@@ -177,31 +177,46 @@ impl HeaderPageCodec {
         }
     }
 
-    /// Decompresses `payload` into `out` in-place, reusing `out`'s existing heap capacity.
+    /// Decompresses `payload` into `out` in-place, reusing `out`'s existing heap capacity
+    /// and avoiding redundant zero-fills over already-initialized prefix bytes.
     pub fn decompress_into(
         self,
         payload: &[u8],
         zstd_capacity: usize,
         out: &mut Vec<u8>,
     ) -> anyhow::Result<()> {
-        out.clear();
         match self {
             Self::None => {
+                out.clear();
                 out.extend_from_slice(payload);
                 Ok(())
             }
             Self::Lz4 => {
                 let (uncompressed_size, block) = lz4_flex::block::uncompressed_size(payload)?;
                 out.resize(uncompressed_size, 0);
-                let written = lz4_flex::block::decompress_into(block, out)?;
-                out.truncate(written);
-                Ok(())
+                match lz4_flex::block::decompress_into(block, out) {
+                    Ok(written) => {
+                        out.truncate(written);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        out.clear();
+                        Err(e.into())
+                    }
+                }
             }
             Self::Zstd => {
                 out.resize(zstd_capacity, 0);
-                let written = zstd::bulk::decompress_to_buffer(payload, out)?;
-                out.truncate(written);
-                Ok(())
+                match zstd::bulk::decompress_to_buffer(payload, out) {
+                    Ok(written) => {
+                        out.truncate(written);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        out.clear();
+                        Err(e.into())
+                    }
+                }
             }
         }
     }

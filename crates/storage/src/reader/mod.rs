@@ -1311,11 +1311,11 @@ impl<S: VaultStorage> VaultReader<S> {
                     .resolve_cluster_member(meta, seq_id)
                     .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
                 let Some(rec) = role.slice_from_block(&block_bytes) else {
-                    let a3m_ascii: Vec<u8> = profile
-                        .residues
-                        .iter()
-                        .map(|r| r.to_ascii_upper())
-                        .collect();
+                    let mut a3m_ascii = Vec::with_capacity(profile.residues.len());
+                    pvault_core::simd::extend_residues_ascii_upper(
+                        &mut a3m_ascii,
+                        &profile.residues,
+                    );
                     return Ok(AlignedA3mRow { seq_id, a3m_ascii });
                 };
                 let ctx = DeltaDecodeContext {

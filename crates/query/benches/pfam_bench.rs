@@ -14,19 +14,24 @@ use pvault_3d::ribbon::{
     recolor_ribbon_mesh_with_target_in_place,
 };
 use pvault_3d::state3di::extract_3di_sequence;
+use pvault_codec::delta_codec::{
+    DeltaDecodeContext, decode_record_to_a3m_sliced_with_lut_into,
+    decode_record_to_a3m_with_lut_into,
+};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit};
 use pvault_core::search::{
     AlignerScratch, PrositePattern, QueryKmerScorer, align_query_to_centroid_with_threshold,
 };
 use pvault_core::types::{
-    CentroidPos, ClusterId, MemberPos, Residue, SecondaryStructure, SeqHash64, SeqId, TopologyMode,
+    CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, MemberPos, Residue,
+    SecondaryStructure, SeqHash64, SeqId, TopologyMode,
 };
 use pvault_query::reader::{
     TransitiveClusterHit, VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultReader,
     VaultSearchExt, VaultTreeExt,
 };
 use pvault_query::service::{MetadataFilterSpec, ResidueContactQuery, VaultService};
-use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::metadata::HeaderPageCodec;
 use pvault_storage::p3d::{
     ChainLookupQuery, CrossTableJoinKey, LocalP3dMmapStorage, P3dChainSelector,
@@ -292,6 +297,22 @@ fn bench_pfam(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("pfam_seed_header_page_cold_lz4_decode", |b| {
+            let ring_seqs = (64 * 128).min(seed_meta.num_seqs().max(1));
+            for s in (0..ring_seqs).step_by(128) {
+                let _ = seed_meta.get_header(SeqId::new(s).expect("valid SeqId"));
+            }
+            let mut cursor = 0u32;
+            b.iter(|| {
+                let sid = SeqId::new(cursor).expect("valid SeqId");
+                cursor = (cursor + 128) % ring_seqs;
+                let hdr = seed_meta
+                    .get_header(black_box(sid))
+                    .expect("get_header(sid)");
+                black_box(hdr.0.len() + hdr.1.len())
+            });
+        });
+
         let seed_q_seq = seed_reader.decode_sequence(seq0).expect("decode seq0");
         let (seed_cand_count, seed_pref_hits) =
             search_homologs_kmer_prefiltered(&seed_reader, &seed_q_seq, 60, 128);
@@ -359,6 +380,102 @@ fn bench_pfam(c: &mut Criterion) {
             large_cid.get(),
             large_meta.member_count,
             large_profile.residues.len()
+        );
+
+        let large_extent = large_meta.delta_extent().expect("large_cid delta_extent");
+        let large_block_bytes = seed_reader
+            .storage()
+            .fetch_extent(large_extent)
+            .expect("fetch large_cid delta_extent");
+        let large_slice_win =
+            ColumnWindow::from_raw(CentroidPos(20), 80).expect("valid 80-col window");
+
+        c.bench_function("pfam_seed_large_cluster_a3m_single_thread", |b| {
+            let view = seed_reader.index_view();
+            let tables = &view.header().global_rans_cdfs;
+            let luts = seed_reader.decode_luts();
+            let mut a3m_scratch = Vec::with_capacity(large_profile.residues.len() + 32);
+            b.iter(|| {
+                let mut total_bytes = 0usize;
+                for m_idx in 0..large_meta.member_count {
+                    let raw_id = large_meta.first_seq_id + m_idx;
+                    let sid = SeqId::new(raw_id).expect("valid SeqId");
+                    let (entry, role) = view
+                        .resolve_cluster_member(large_meta, sid)
+                        .expect("resolve member");
+                    a3m_scratch.clear();
+                    if let ClusterMemberRole::DeltaRecord { .. } = role {
+                        let rec = role
+                            .slice_from_block(&large_block_bytes)
+                            .expect("member slice");
+                        let ctx = DeltaDecodeContext {
+                            tables,
+                            luts,
+                            centroid: &large_profile.residues,
+                            col_entropy_bins: &large_profile.entropy_bins,
+                            pct_id_to_centroid: entry.pct_id_to_centroid,
+                        };
+                        decode_record_to_a3m_with_lut_into(&ctx, rec, &mut a3m_scratch)
+                            .expect("decode a3m");
+                    } else {
+                        pvault_core::simd::extend_residues_ascii_upper(
+                            &mut a3m_scratch,
+                            &large_profile.residues,
+                        );
+                    }
+                    total_bytes += a3m_scratch.len();
+                }
+                black_box(total_bytes)
+            });
+        });
+
+        c.bench_function(
+            "pfam_seed_large_cluster_viewport_sliced_single_thread",
+            |b| {
+                let view = seed_reader.index_view();
+                let tables = &view.header().global_rans_cdfs;
+                let luts = seed_reader.decode_luts();
+                let mut a3m_scratch = Vec::with_capacity(128);
+                b.iter(|| {
+                    let mut total_bytes = 0usize;
+                    for m_idx in 0..large_meta.member_count {
+                        let raw_id = large_meta.first_seq_id + m_idx;
+                        let sid = SeqId::new(raw_id).expect("valid SeqId");
+                        let (entry, role) = view
+                            .resolve_cluster_member(large_meta, sid)
+                            .expect("resolve member");
+                        a3m_scratch.clear();
+                        if let ClusterMemberRole::DeltaRecord { .. } = role {
+                            let rec = role
+                                .slice_from_block(&large_block_bytes)
+                                .expect("member slice");
+                            let ctx = DeltaDecodeContext {
+                                tables,
+                                luts,
+                                centroid: &large_profile.residues,
+                                col_entropy_bins: &large_profile.entropy_bins,
+                                pct_id_to_centroid: entry.pct_id_to_centroid,
+                            };
+                            decode_record_to_a3m_sliced_with_lut_into(
+                                &ctx,
+                                rec,
+                                large_slice_win,
+                                &mut a3m_scratch,
+                            )
+                            .expect("decode sliced a3m");
+                        } else {
+                            let rng =
+                                large_slice_win.clamp_to_centroid(large_profile.residues.len());
+                            pvault_core::simd::extend_residues_ascii_upper(
+                                &mut a3m_scratch,
+                                &large_profile.residues[rng],
+                            );
+                        }
+                        total_bytes += a3m_scratch.len();
+                    }
+                    black_box(total_bytes)
+                });
+            },
         );
 
         let tree_query = pvault_query::reader::tree::TreeBuildQuery::new(large_cid);

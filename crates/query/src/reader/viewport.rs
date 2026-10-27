@@ -336,9 +336,10 @@ fn decode_viewport_rows<S: VaultStorage>(
             let mut a3m_slice = Vec::with_capacity(col_slice_range.len() + 8);
             match role {
                 ClusterMemberRole::Centroid => {
-                    for &r in &profile.residues[col_slice_range.clone()] {
-                        a3m_slice.push(r.to_ascii_upper());
-                    }
+                    pvault_core::simd::extend_residues_ascii_upper(
+                        &mut a3m_slice,
+                        &profile.residues[col_slice_range.clone()],
+                    );
                 }
                 ClusterMemberRole::DeltaRecord { .. } => {
                     let rec = role

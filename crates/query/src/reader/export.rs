@@ -308,14 +308,16 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
             match (role, cols) {
                 (ClusterMemberRole::Centroid, Some(win)) => {
                     let rng = win.clamp_to_centroid(ctx.profile.residues.len());
-                    for &r in &ctx.profile.residues[rng] {
-                        a3m_ascii.push(r.to_ascii_upper());
-                    }
+                    pvault_core::simd::extend_residues_ascii_upper(
+                        &mut a3m_ascii,
+                        &ctx.profile.residues[rng],
+                    );
                 }
                 (ClusterMemberRole::Centroid, None) => {
-                    for &r in &ctx.profile.residues {
-                        a3m_ascii.push(r.to_ascii_upper());
-                    }
+                    pvault_core::simd::extend_residues_ascii_upper(
+                        &mut a3m_ascii,
+                        &ctx.profile.residues,
+                    );
                 }
                 (ClusterMemberRole::DeltaRecord { .. }, Some(win)) => {
                     let rec = role

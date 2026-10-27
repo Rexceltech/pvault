@@ -290,6 +290,89 @@ pub const fn residue_slice_as_u8(slice: &[Residue]) -> &[u8] {
     unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len()) }
 }
 
+const RESIDUE_ASCII_UPPER_LUT: [u8; 32] = {
+    let mut lut = [b'X'; 32];
+    let mut i = 0usize;
+    while i < Residue::COUNT {
+        lut[i] = Residue::ALL[i].to_ascii_upper();
+        i += 1;
+    }
+    lut
+};
+
+/// Appends the uppercase ASCII representation (`'A'..='Z'`) of `residues` to `out` in a single
+/// pass without redundant zero-initialization or per-residue `Vec::push` capacity checks.
+///
+/// Uses 16-byte vector table lookups on `x86_64` `AVX2` (`_mm_shuffle_epi8` + `_mm_blendv_epi8`)
+/// and `aarch64` `NEON` (`vqtbl2q_u8`), with a scalar LUT tail for remaining residues.
+#[inline]
+#[cfg_attr(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm_loadu_si128 and _mm_storeu_si128 support arbitrary unaligned byte addresses"
+    )
+)]
+pub fn extend_residues_ascii_upper(out: &mut Vec<u8>, residues: &[Residue]) {
+    let n = residues.len();
+    if n == 0 {
+        return;
+    }
+    let start = out.len();
+    out.reserve(n);
+    let src = residue_slice_as_u8(residues);
+    // SAFETY: `out.reserve(n)` guarantees `out.capacity() >= start + n`, and `src.len() == n`.
+    // Every byte in `dst..dst.add(n)` is initialized before `out.set_len(start + n)`.
+    unsafe {
+        let sp = src.as_ptr();
+        let dst = out.as_mut_ptr().add(start);
+        let mut i = 0usize;
+
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use core::arch::x86_64::{
+                __m128i, _mm_blendv_epi8, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_set1_epi8,
+                _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8,
+            };
+            let lut_lo = _mm_loadu_si128(RESIDUE_ASCII_UPPER_LUT.as_ptr().cast::<__m128i>());
+            let lut_hi =
+                _mm_loadu_si128(RESIDUE_ASCII_UPPER_LUT.as_ptr().add(16).cast::<__m128i>());
+            let v15 = _mm_set1_epi8(15);
+            let v16 = _mm_set1_epi8(16);
+            while i + 16 <= n {
+                let v = _mm_loadu_si128(sp.add(i).cast::<__m128i>());
+                let lo = _mm_shuffle_epi8(lut_lo, v);
+                let hi = _mm_shuffle_epi8(lut_hi, _mm_sub_epi8(v, v16));
+                let is_hi = _mm_cmpgt_epi8(v, v15);
+                let res = _mm_blendv_epi8(lo, hi, is_hi);
+                _mm_storeu_si128(dst.add(i).cast::<__m128i>(), res);
+                i += 16;
+            }
+        }
+
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use core::arch::aarch64::{uint8x16x2_t, vld1q_u8, vqtbl2q_u8, vst1q_u8};
+            let tbl = uint8x16x2_t(
+                vld1q_u8(RESIDUE_ASCII_UPPER_LUT.as_ptr()),
+                vld1q_u8(RESIDUE_ASCII_UPPER_LUT.as_ptr().add(16)),
+            );
+            while i + 16 <= n {
+                let v = vld1q_u8(sp.add(i));
+                vst1q_u8(dst.add(i), vqtbl2q_u8(tbl, v));
+                i += 16;
+            }
+        }
+
+        while i < n {
+            let b = *src.get_unchecked(i);
+            *dst.add(i) = RESIDUE_ASCII_UPPER_LUT[usize::from(b & 31)];
+            i += 1;
+        }
+        out.set_len(start + n);
+    }
+}
+
 /// Visits 5-bit packed residues in 8-residue SWAR blocks (`[Residue; 8]`) while valid 8-byte windows
 /// remain, returning the residue index (`0`, `8`, `16`, ...) where block processing stopped so the
 /// caller can process the `< 8` residue tail via [`unpack_residue_at`].
@@ -1253,5 +1336,17 @@ mod tests {
                 b[diff_pos] = b'A';
             }
         }
+    }
+
+    #[test]
+    fn extend_residues_ascii_upper_matches_per_residue_push() {
+        let mut out = b"PREFIX-".to_vec();
+        let residues = Residue::ALL;
+        extend_residues_ascii_upper(&mut out, &residues);
+        let mut expected = b"PREFIX-".to_vec();
+        for &r in &residues {
+            expected.push(r.to_ascii_upper());
+        }
+        assert_eq!(out, expected);
     }
 }

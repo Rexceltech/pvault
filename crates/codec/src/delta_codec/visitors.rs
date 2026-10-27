@@ -273,9 +273,7 @@ impl DeltaOpVisitor for A3mVisitor<'_> {
         let slice = centroid
             .get(c_pos..c_pos + run_len)
             .ok_or_else(|| anyhow::anyhow!("Match out of bounds"))?;
-        for &aa in slice {
-            self.out.push(aa.to_ascii_upper());
-        }
+        pvault_core::simd::extend_residues_ascii_upper(self.out, slice);
         Ok(())
     }
 
@@ -496,9 +494,7 @@ impl DeltaOpVisitor for SlicedA3mVisitor<'_> {
         let ov_start = c_pos.max(self.win.start);
         let ov_end = end.min(self.win.end);
         if ov_start < ov_end {
-            for &aa in &centroid[ov_start..ov_end] {
-                self.out.push(aa.to_ascii_upper());
-            }
+            pvault_core::simd::extend_residues_ascii_upper(self.out, &centroid[ov_start..ov_end]);
         }
         Ok(())
     }
