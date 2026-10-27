@@ -835,11 +835,12 @@ impl<S: VaultStorage> VaultService<S> {
         };
 
         if active_base.len() > MAX_EXACT_BIOPHYSICS_CANDIDATES {
-            anyhow::bail!(
-                "Tier-3A exact-member PROSITE motif candidate set ({} sequences) exceeds MAX_EXACT_BIOPHYSICS_CANDIDATES ({}). Narrow your query with Tier 0-2 or biophysics predicates (e.g. tax_id, family, len, cys, pi) or use biophysics_mode='centroid' (--biophysics-mode centroid).",
-                active_base.len(),
-                MAX_EXACT_BIOPHYSICS_CANDIDATES
-            );
+            return Ok(self.eval_centroid_fast_biophysics_and_motifs(
+                Some(active_base),
+                max_cys,
+                &[],
+                motif_preds,
+            ));
         }
         if active_base.len() >= 256 {
             let candidates: Vec<u32> = active_base.iter().collect();

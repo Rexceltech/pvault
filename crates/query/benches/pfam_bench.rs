@@ -138,7 +138,8 @@ fn print_vault_section_report(label: &str, reader: &VaultReader<LocalMmapStorage
         "Section 3 (Centroid Arena)    ",
         "Section 4 (Metadata + Bitmaps)",
         "Section 5 (Syncmer Index)     ",
-        "Section 6 (rANS Delta Arena)  ",
+        "Section 6 (Biophysics Index)  ",
+        "Section 7 (rANS Delta Arena)  ",
     ];
     println!(
         "\n=== {label} Section Breakdown ({} clusters, {} seqs, {} residues) ===",
@@ -1084,6 +1085,76 @@ fn bench_pfam(c: &mut Criterion) {
             });
         });
         u30_bio_group.finish();
+
+        let u30_exact_spec = MetadataFilterSpec::parse_where(
+            Some("cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0"),
+            pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+        )
+        .expect("u30_exact_spec")
+        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+            0,
+            Some(50),
+        ));
+        let _ = u30_svc_plain
+            .evaluate_filter_expr(
+                &u30_exact_spec.expr,
+                pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+            )
+            .expect("warm u30 ExactMember evaluate_filter_expr");
+        let t_exact_eval = Instant::now();
+        let exact_bm = u30_svc_plain
+            .evaluate_filter_expr(
+                &u30_exact_spec.expr,
+                pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+            )
+            .expect("u30 ExactMember evaluate_filter_expr");
+        println!(
+            "  [UniRef30 Full 345.24M-Member Exact Biophysics Zone+Member Eval Only (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matching sequences)",
+            t_exact_eval.elapsed(),
+            exact_bm.len()
+        );
+        let t_exact_full = Instant::now();
+        let u30_exact_rep = u30_svc_plain
+            .filter_metadata_with_summary(&u30_exact_spec)
+            .expect("u30 ExactMember filter_metadata_with_summary");
+        println!(
+            "  [UniRef30 Full 345.24M-Member Exact Biophysics Zone+Member + Summary (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matched sequences, {} clusters)",
+            t_exact_full.elapsed(),
+            u30_exact_rep.summary.matched_seq_count,
+            u30_exact_rep.summary.matched_cluster_count
+        );
+
+        let u30_new4_spec = MetadataFilterSpec::parse_where(
+            Some("pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6"),
+            pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+        )
+        .expect("u30_new4_spec")
+        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+            0,
+            Some(50),
+        ));
+        let t_new4_eval = Instant::now();
+        let new4_bm = u30_svc_plain
+            .evaluate_filter_expr(
+                &u30_new4_spec.expr,
+                pvault_query::dsl::BiophysicsEvalMode::ExactMember,
+            )
+            .expect("u30 ExactMember new4 evaluate_filter_expr");
+        println!(
+            "  [UniRef30 Full 345.24M-Member New 4 Biophysics Eval Only (pro>=1 & a280=0.8..2.5 & fcr=0.15..0.35 & max_hydro_19<=1.6)] {:.2?} ({} matching sequences)",
+            t_new4_eval.elapsed(),
+            new4_bm.len()
+        );
+        let t_new4_full = Instant::now();
+        let u30_new4_rep = u30_svc_plain
+            .filter_metadata_with_summary(&u30_new4_spec)
+            .expect("u30 ExactMember new4 filter_metadata_with_summary");
+        println!(
+            "  [UniRef30 Full 345.24M-Member New 4 Biophysics + Summary] {:.2?} ({} matched sequences, {} clusters)",
+            t_new4_full.elapsed(),
+            u30_new4_rep.summary.matched_seq_count,
+            u30_new4_rep.summary.matched_cluster_count
+        );
     }
 
     let swissprot_p3d = std::env::var("PVAULT_BENCH_P3D_PATH")
@@ -1522,8 +1593,118 @@ fn bench_pfam(c: &mut Criterion) {
                     });
                 });
                 u30_exact_bio_group.finish();
+
+                if std::env::var("PVAULT_BENCH_PRESETS").as_deref() == Ok("1") {
+                    print_uniref30_preset_suite(&u30_svc);
+                }
             }
         }
+    }
+}
+
+fn print_uniref30_preset_suite(u30_svc: &VaultService<LocalMmapStorage>) {
+    use pvault_query::dsl::{BiophysicsEvalMode, FilterPageRequest};
+    let presets: &[(&str, &str, BiophysicsEvalMode)] = &[
+        (
+            "1. Zinc-Finger 3D (ExactMember)",
+            "cys >= 4 AND motif = \"C-x(2)-C-x(12)-H-x(3)-H\" AND plddt >= 75.0",
+            BiophysicsEvalMode::ExactMember,
+        ),
+        (
+            "1b. Zinc-Finger 3D (CentroidFast)",
+            "cys >= 4 AND motif = \"C-x(2)-C-x(12)-H-x(3)-H\" AND plddt >= 75.0",
+            BiophysicsEvalMode::CentroidFast,
+        ),
+        (
+            "2. De-glycosylated (CentroidFast)",
+            "motif != \"N-x-[ST]\" AND cys = 0 AND gravy < 0.0 AND len = 80..350",
+            BiophysicsEvalMode::CentroidFast,
+        ),
+        (
+            "3a. Acidic Soluble (ExactMember 345.24M)",
+            "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
+            BiophysicsEvalMode::ExactMember,
+        ),
+        (
+            "3b. Acidic Soluble (CentroidFast)",
+            "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
+            BiophysicsEvalMode::CentroidFast,
+        ),
+        (
+            "4. Rigid Compact 3D",
+            "plddt >= 85.0 AND helix_pct >= 35.0 AND hinge_residues <= 15",
+            BiophysicsEvalMode::ExactMember,
+        ),
+        (
+            "5a. Conserved Deep (ExactMember 345.24M)",
+            "cluster_size >= 5 AND pct_id >= 50 AND seq_entropy >= 3.2",
+            BiophysicsEvalMode::ExactMember,
+        ),
+        (
+            "5b. Conserved Deep (CentroidFast)",
+            "cluster_size >= 5 AND pct_id >= 50 AND seq_entropy >= 3.2",
+            BiophysicsEvalMode::CentroidFast,
+        ),
+        (
+            "6a. Human Disulfide-Poor (CentroidFast)",
+            "tax_id = 9606 AND len = 100..600 AND cys <= 2",
+            BiophysicsEvalMode::CentroidFast,
+        ),
+        (
+            "6b. Human Disulfide-Poor (ExactMember)",
+            "tax_id = 9606 AND len = 100..600 AND cys <= 2",
+            BiophysicsEvalMode::ExactMember,
+        ),
+        (
+            "7a. 4-Predicate Biophysics (ExactMember 345.24M)",
+            "cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
+            BiophysicsEvalMode::ExactMember,
+        ),
+        (
+            "7b. 4-Predicate Biophysics (CentroidFast)",
+            "cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
+            BiophysicsEvalMode::CentroidFast,
+        ),
+        (
+            "8. 3D + Exact 4-Predicate Biophysics",
+            "has_3d = true AND plddt >= 85 AND len = 100..250 AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
+            BiophysicsEvalMode::ExactMember,
+        ),
+        (
+            "9. New 4 Biophysics (pro, a280, fcr, max_hydro_19 — ExactMember 345.24M)",
+            "pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
+            BiophysicsEvalMode::ExactMember,
+        ),
+        (
+            "10. Transmembrane Helices (max_hydro_19 >= 1.6 AND len = 150..600 — ExactMember 345.24M)",
+            "max_hydro_19 >= 1.6 AND len = 150..600 AND fcr <= 0.25",
+            BiophysicsEvalMode::ExactMember,
+        ),
+    ];
+    println!("\n=== UniRef30 (345.24M Seqs) x SwissProt 3D (550K Chains) Preset Suite ===");
+    for &(label, dsl, mode) in presets {
+        let spec = MetadataFilterSpec::parse_where(Some(dsl), mode)
+            .expect("parse preset")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        // Warm cache
+        let _ = u30_svc
+            .evaluate_filter_expr(&spec.expr, mode)
+            .expect("warm preset eval");
+        let t_eval = Instant::now();
+        let bm = u30_svc
+            .evaluate_filter_expr(&spec.expr, mode)
+            .expect("preset eval");
+        let eval_el = t_eval.elapsed();
+        let t_full = Instant::now();
+        let rep = u30_svc
+            .filter_metadata_with_summary(&spec)
+            .expect("preset full");
+        let full_el = t_full.elapsed();
+        println!(
+            "  [{label}] eval={eval_el:.2?} | full_page50={full_el:.2?} | seqs={} | clusters={}",
+            bm.len(),
+            rep.summary.matched_cluster_count
+        );
     }
 }
 
