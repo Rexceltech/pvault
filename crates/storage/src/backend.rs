@@ -53,6 +53,13 @@ pub trait VaultStorage: Send + Sync {
         }
     }
 
+    /// Zero-copy slice borrow of `extent` when backed by an in-process memory map (`LocalMmapStorage`).
+    /// Returns `Ok(None)` for remote/cached backends (`ObjectStoreCachedStorage`), which fall back to `fetch_extent`.
+    #[inline]
+    fn borrow_extent(&self, _extent: ByteExtent) -> anyhow::Result<Option<&[u8]>> {
+        Ok(None)
+    }
+
     /// Fetch a single contiguous payload extent (e.g., 1 sequence delta or 1 whole cluster MSA block).
     fn fetch_extent(&self, extent: ByteExtent) -> anyhow::Result<Bytes>;
 
@@ -487,6 +494,31 @@ impl VaultStorage for LocalMmapStorage {
         self.external_page_pack
             .as_ref()
             .map(|m| MmapSliceOwner::slice_bytes(m, 0, m.len()))
+    }
+
+    #[inline]
+    fn borrow_extent(&self, extent: ByteExtent) -> anyhow::Result<Option<&[u8]>> {
+        if extent.len == 0 {
+            return Ok(Some(&[]));
+        }
+        let shard_idx = extent.shard.get() as usize;
+        let mmap = self
+            .delta_shards
+            .get(shard_idx)
+            .ok_or_else(|| anyhow::anyhow!("Delta shard {shard_idx} not found"))?;
+        let offset = extent.offset as usize;
+        let len = extent.len as usize;
+        let slice = mmap
+            .get(offset..offset.saturating_add(len))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Extent ({offset}..{}) out of bounds for shard {:?} (len {})",
+                    offset + len,
+                    extent.shard,
+                    mmap.len()
+                )
+            })?;
+        Ok(Some(slice))
     }
 
     #[inline]

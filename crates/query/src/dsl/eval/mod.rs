@@ -52,6 +52,20 @@ impl FilterExpr {
             }
         }
     }
+
+    /// Returns `true` if this expression contains a `FieldPredicate::PrositeMotif` node,
+    /// used to order `Biophysics1d` Pod scans ahead of `DeltaArena` motif decompression within `FilterExpr::Or`.
+    #[must_use]
+    pub fn contains_prosite_motif(&self) -> bool {
+        match self {
+            Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => false,
+            Self::Pred(p) => matches!(p, FieldPredicate::PrositeMotif { .. }),
+            Self::ClustersOf(inner) | Self::Not(inner) => inner.contains_prosite_motif(),
+            Self::And(children) | Self::Or(children) => {
+                children.iter().any(Self::contains_prosite_motif)
+            }
+        }
+    }
 }
 
 fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
@@ -260,7 +274,7 @@ impl<S: VaultStorage> VaultService<S> {
                     return self.eval_expr_with_candidates(&children[0], candidates);
                 }
                 let mut sorted: Vec<&FilterExpr> = children.iter().collect();
-                sorted.sort_by_key(|c| c.max_cost_tier());
+                sorted.sort_by_key(|c| (c.max_cost_tier(), c.contains_prosite_motif()));
                 let mut union_bm = RoaringBitmap::new();
                 let mut remaining: Option<RoaringBitmap> = None;
 

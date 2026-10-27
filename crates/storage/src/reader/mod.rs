@@ -10,7 +10,7 @@ use pvault_codec::delta_codec::{
 use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::biophysics::AaComposition;
 use pvault_core::delta::{compose_delta, transcode_to_a3m};
-use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit, unpack_residues_5bit_into};
+use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
     ByteExtent, ClusterId, ClusterMemberRole, DatasetProvenance, EntropyBin, FamilyId,
@@ -1002,11 +1002,13 @@ impl<S: VaultStorage> VaultReader<S> {
     }
 
     /// Unpacks the 5-bit packed Centroid sequence `C_k` and 2-bit column entropy profile for
-    /// `cluster_id` directly from the pinned Section 3 `CentroidArena` (zero I/O).
-    pub fn unpack_centroid_profile(
+    /// Unpacks the 5-bit `CentroidArena` sequence and 2-bit column `EntropyBin` profile for
+    /// `cluster_id` into reusable `profile` buffers (`0` heap allocations after warmup).
+    pub fn unpack_centroid_profile_into(
         &self,
         cluster_id: ClusterId,
-    ) -> anyhow::Result<CentroidProfile> {
+        profile: &mut CentroidProfile,
+    ) -> anyhow::Result<()> {
         let view = self.index_view();
         let meta = view
             .cluster_meta(cluster_id)
@@ -1023,17 +1025,26 @@ impl<S: VaultStorage> VaultReader<S> {
         let aa_slice = arena
             .get(offset..offset + aa_bytes)
             .ok_or_else(|| anyhow::anyhow!("Centroid AA slice out of bounds"))?;
-        let residues = unpack_residues_5bit(aa_slice, len)
-            .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit AA in CentroidArena"))?;
+        if !unpack_residues_5bit_into(aa_slice, len, &mut profile.residues) {
+            anyhow::bail!("Invalid 5-bit AA in CentroidArena");
+        }
+        if !view.unpack_centroid_entropy_into(cluster_id, &mut profile.entropy_bins) {
+            anyhow::bail!("Centroid entropy slice out of bounds");
+        }
+        Ok(())
+    }
 
-        let entropy_bins = view
-            .unpack_centroid_entropy(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("Centroid entropy slice out of bounds"))?;
-
-        Ok(CentroidProfile {
-            residues,
-            entropy_bins,
-        })
+    /// `cluster_id` directly from the pinned Section 3 `CentroidArena` (zero I/O).
+    pub fn unpack_centroid_profile(
+        &self,
+        cluster_id: ClusterId,
+    ) -> anyhow::Result<CentroidProfile> {
+        let mut profile = CentroidProfile {
+            residues: Vec::new(),
+            entropy_bins: Vec::new(),
+        };
+        self.unpack_centroid_profile_into(cluster_id, &mut profile)?;
+        Ok(profile)
     }
 
     /// Decodes a single sequence `SeqId` using the 3-stage `Plan -> Fetch -> Decode` pipeline.
@@ -1063,7 +1074,6 @@ impl<S: VaultStorage> VaultReader<S> {
             u32::from(byte_len),
         );
 
-        let record_bytes = self.storage.fetch_extent(extent)?;
         let ctx = DeltaDecodeContext {
             tables: &view.header().global_rans_cdfs,
             luts: &self.decode_luts,
@@ -1072,33 +1082,42 @@ impl<S: VaultStorage> VaultReader<S> {
             pct_id_to_centroid: entry.pct_id_to_centroid,
         };
         let mut out = Vec::with_capacity(entry.seq_len as usize);
-        decode_record_to_sequence_with_lut_into(&ctx, &record_bytes, &mut out)?;
+        if let Some(record_slice) = self.storage.borrow_extent(extent)? {
+            decode_record_to_sequence_with_lut_into(&ctx, record_slice, &mut out)?;
+        } else {
+            let record_bytes = self.storage.fetch_extent(extent)?;
+            decode_record_to_sequence_with_lut_into(&ctx, &record_bytes, &mut out)?;
+        }
         Ok(out)
     }
 
-    /// Decodes a sequence `SeqId` into reusable `out_residues` while caching the active cluster's
-    /// [`CentroidProfile`] and coalesced Section 5 delta block across contiguous ascending `SeqId`s.
-    pub fn decode_sequence_with_cluster_cache(
+    /// Decodes a pre-resolved cluster member `(cluster_id, cluster_meta, entry, role)` into reusable
+    /// `out_residues`, reusing `CentroidProfile` allocations in place across cluster transitions.
+    ///
+    /// When `has_more_in_cluster` is `false` and the cluster's delta block is not yet cached, fetches
+    /// only the single member's record extent rather than the full cluster delta block.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pre-resolved cluster member decode avoids duplicate ClusterDir binary searches and reuses caller scratch buffers"
+    )]
+    pub fn decode_resolved_member_with_cluster_cache(
         &self,
-        seq_id: SeqId,
+        cluster_id: ClusterId,
+        cluster_meta: &RawClusterMeta,
+        entry: &RawSeqEntry,
+        role: ClusterMemberRole,
+        has_more_in_cluster: bool,
         current_cluster: &mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
         out_residues: &mut Vec<Residue>,
     ) -> anyhow::Result<()> {
         let view = self.index_view();
-        let cluster_id = view
-            .cluster_id_for_seq(seq_id)
-            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
-        let cluster_meta = view
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("ClusterMeta missing"))?;
-        let (entry, role) = view
-            .resolve_cluster_member(cluster_meta, seq_id)
-            .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
-
-        if current_cluster
-            .as_ref()
-            .is_none_or(|(cid, _, _)| *cid != cluster_id)
-        {
+        if let Some((cid, profile, block_bytes)) = current_cluster {
+            if *cid != cluster_id {
+                self.unpack_centroid_profile_into(cluster_id, profile)?;
+                *cid = cluster_id;
+                *block_bytes = bytes::Bytes::new();
+            }
+        } else {
             let profile = self.unpack_centroid_profile(cluster_id)?;
             *current_cluster = Some((cluster_id, profile, bytes::Bytes::new()));
         }
@@ -1111,16 +1130,7 @@ impl<S: VaultStorage> VaultReader<S> {
             ClusterMemberRole::Centroid => {
                 out_residues.extend_from_slice(&profile.residues);
             }
-            ClusterMemberRole::DeltaRecord { .. } => {
-                if block_bytes.is_empty() {
-                    let extent = cluster_meta
-                        .delta_extent()
-                        .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-                    *block_bytes = self.storage.fetch_extent(extent)?;
-                }
-                let rec = role
-                    .slice_from_block(block_bytes)
-                    .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+            ClusterMemberRole::DeltaRecord { offset, byte_len } => {
                 out_residues.reserve(entry.seq_len as usize);
                 let ctx = DeltaDecodeContext {
                     tables: &view.header().global_rans_cdfs,
@@ -1129,10 +1139,63 @@ impl<S: VaultStorage> VaultReader<S> {
                     col_entropy_bins: &profile.entropy_bins,
                     pct_id_to_centroid: entry.pct_id_to_centroid,
                 };
-                decode_record_to_sequence_with_lut_into(&ctx, rec, out_residues)?;
+                let shard = cluster_meta
+                    .delta_shard_id()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid ShardId"))?;
+                let record_extent = ByteExtent::new(
+                    shard,
+                    cluster_meta.delta_block_offset + offset.as_u64(),
+                    u32::from(byte_len),
+                );
+                if let Some(record_slice) = self.storage.borrow_extent(record_extent)? {
+                    decode_record_to_sequence_with_lut_into(&ctx, record_slice, out_residues)?;
+                } else if block_bytes.is_empty() && !has_more_in_cluster {
+                    let record_bytes = self.storage.fetch_extent(record_extent)?;
+                    decode_record_to_sequence_with_lut_into(&ctx, &record_bytes, out_residues)?;
+                } else {
+                    if block_bytes.is_empty() {
+                        let extent = cluster_meta
+                            .delta_extent()
+                            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                        *block_bytes = self.storage.fetch_extent(extent)?;
+                    }
+                    let rec = role
+                        .slice_from_block(block_bytes)
+                        .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+                    decode_record_to_sequence_with_lut_into(&ctx, rec, out_residues)?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Decodes a sequence `SeqId` into reusable `out_residues` while caching the active cluster's
+    /// [`CentroidProfile`] and coalesced Section 5 delta block across contiguous ascending `SeqId`s.
+    pub fn decode_sequence_with_cluster_cache(
+        &self,
+        seq_id: SeqId,
+        current_cluster: &mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
+        out_residues: &mut Vec<Residue>,
+    ) -> anyhow::Result<()> {
+        let view = self.index_view();
+        let start_idx = current_cluster
+            .as_ref()
+            .map_or(0, |(cid, _, _)| cid.get() as usize);
+        let (cluster_id, cluster_meta) = view
+            .cluster_id_for_seq_from(seq_id, start_idx)
+            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
+        let (entry, role) = view
+            .resolve_cluster_member(cluster_meta, seq_id)
+            .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
+        self.decode_resolved_member_with_cluster_cache(
+            cluster_id,
+            cluster_meta,
+            entry,
+            role,
+            true,
+            current_cluster,
+            out_residues,
+        )
     }
 
     /// Computes the 20-amino-acid composition [`AaComposition`] of `cluster_id`'s centroid directly
@@ -1232,7 +1295,13 @@ impl<S: VaultStorage> VaultReader<S> {
         let extent = meta
             .delta_extent()
             .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-        let block_bytes = self.storage.fetch_extent(extent)?;
+        let owned_block;
+        let block_bytes: &[u8] = if let Some(slice) = self.storage.borrow_extent(extent)? {
+            slice
+        } else {
+            owned_block = self.storage.fetch_extent(extent)?;
+            &owned_block
+        };
 
         let first_id = meta.first_seq_id;
         let count = meta.member_count;
@@ -1249,7 +1318,7 @@ impl<S: VaultStorage> VaultReader<S> {
                 let (entry, role) = view
                     .resolve_cluster_member(meta, seq_id)
                     .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
-                let Some(rec) = role.slice_from_block(&block_bytes) else {
+                let Some(rec) = role.slice_from_block(block_bytes) else {
                     return Ok((seq_id, profile.residues.clone()));
                 };
                 let ctx = DeltaDecodeContext {
@@ -1283,7 +1352,13 @@ impl<S: VaultStorage> VaultReader<S> {
         let extent = meta
             .delta_extent()
             .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-        let block_bytes = self.storage.fetch_extent(extent)?;
+        let owned_block;
+        let block_bytes: &[u8] = if let Some(slice) = self.storage.borrow_extent(extent)? {
+            slice
+        } else {
+            owned_block = self.storage.fetch_extent(extent)?;
+            &owned_block
+        };
 
         let first_id = meta.first_seq_id;
         let count = meta.member_count;
@@ -1310,7 +1385,7 @@ impl<S: VaultStorage> VaultReader<S> {
                 let (entry, role) = view
                     .resolve_cluster_member(meta, seq_id)
                     .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
-                let Some(rec) = role.slice_from_block(&block_bytes) else {
+                let Some(rec) = role.slice_from_block(block_bytes) else {
                     let mut a3m_ascii = Vec::with_capacity(profile.residues.len());
                     pvault_core::simd::extend_residues_ascii_upper(
                         &mut a3m_ascii,
@@ -1385,7 +1460,13 @@ impl<S: VaultStorage> VaultReader<S> {
         let extent = meta
             .delta_extent()
             .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-        let block_bytes = self.storage.fetch_extent(extent)?;
+        let owned_block;
+        let block_bytes: &[u8] = if let Some(slice) = self.storage.borrow_extent(extent)? {
+            slice
+        } else {
+            owned_block = self.storage.fetch_extent(extent)?;
+            &owned_block
+        };
 
         let first_id = meta.first_seq_id;
         let count = meta.member_count;
@@ -1403,7 +1484,7 @@ impl<S: VaultStorage> VaultReader<S> {
                     &profile,
                     query,
                     q_to_c,
-                    &block_bytes,
+                    block_bytes,
                 )?;
                 Ok(AlignedA3mRow { seq_id, a3m_ascii })
             })

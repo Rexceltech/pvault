@@ -3,11 +3,10 @@
 
 use super::{
     AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_OPEN, NEG_INF, NEG_INF_PACKED,
-    TRACE_EXTEND_E, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_INSERT_IN_CENTROID,
-    TRACE_PRED_MATCH_OR_SUB, align_query_to_centroid_with_options, empty_centroid_alignment,
-    entropy_adjusted_sub_and_gap, init_trace_first_row, pack_dp_score_only,
-    step_pass1_row_entropy_weighted, step_pass1_row_uniform_gaps, terminal_overhang_gap_params,
-    traceback_affine_dp, unpack_dp_stats,
+    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, align_query_to_centroid_with_options,
+    empty_centroid_alignment, init_trace_first_row, pack_dp_score_only,
+    step_pass1_row_entropy_weighted, step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted,
+    step_trace_row_uniform_gaps, traceback_affine_dp, unpack_dp_stats,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
@@ -330,8 +329,9 @@ fn align_pssm_with_trace_into_scratch_with_options(
     let stride = centroid_len + 1;
     let trace_len = (query_len + 1) * stride;
 
-    scratch.trace.clear();
-    scratch.trace.resize(trace_len, 0u8);
+    if scratch.trace.len() < trace_len {
+        scratch.trace.resize(trace_len, 0u8);
+    }
     scratch.h_row.clear();
     scratch.h_row.resize(stride, NEG_INF);
     scratch.f_row.clear();
@@ -349,67 +349,45 @@ fn align_pssm_with_trace_into_scratch_with_options(
         let is_last_q = q_idx == query_len;
         let q_bias = comp_bias.get(q_idx - 1).copied().unwrap_or(0);
         let scores_q = pssm.row(q_idx - 1);
-        let mut prev_h_diag = h_row[0];
+        let prev_h_diag = h_row[0];
         h_row[0] = if free_query_overhang {
             0
         } else {
             i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
         };
         f_row[0] = NEG_INF;
-        trace[q_idx * stride] = if q_idx > 1 {
+        let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
+        row_trace[0] = if q_idx > 1 {
             TRACE_PRED_DELETE_FROM_QUERY | TRACE_EXTEND_F
         } else {
             TRACE_PRED_DELETE_FROM_QUERY
         };
 
-        let mut e_val = NEG_INF;
-        let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
-        for c_idx in 1..=centroid_len {
-            let c_bin = entropy_bins.and_then(|bins| bins.get(c_idx - 1).copied());
-            let c_aa = centroid[c_idx - 1].as_usize();
-            let (sub_score, col_gap_open) =
-                entropy_adjusted_sub_and_gap(i32::from(scores_q[c_aa]), q_bias, c_bin);
-            let ((f_open, f_ext), e_open) = terminal_overhang_gap_params(
-                col_gap_open,
+        if let Some(bins) = entropy_bins {
+            step_trace_row_entropy_weighted(
+                centroid,
+                bins,
+                scores_q,
+                q_bias,
                 is_last_q,
-                c_idx == centroid_len,
                 free_query_overhang,
+                prev_h_diag,
+                h_row,
+                f_row,
+                row_trace,
             );
-
-            let f_from_m = h_row[c_idx] + f_open;
-            let f_from_f = f_row[c_idx] + f_ext;
-            let mut t_byte = TRACE_PRED_MATCH_OR_SUB;
-            let f_curr = if f_from_f >= f_from_m {
-                t_byte |= TRACE_EXTEND_F;
-                f_from_f
-            } else {
-                f_from_m
-            };
-            f_row[c_idx] = f_curr;
-
-            let e_from_m = h_row[c_idx - 1] + e_open;
-            let e_from_e = e_val + GAP_EXTEND;
-            let e_curr = if e_from_e >= e_from_m {
-                t_byte |= TRACE_EXTEND_E;
-                e_from_e
-            } else {
-                e_from_m
-            };
-            e_val = e_curr;
-
-            let diag = prev_h_diag + sub_score;
-            prev_h_diag = h_row[c_idx];
-
-            if diag >= e_curr && diag >= f_curr {
-                h_row[c_idx] = diag;
-            } else if f_curr >= e_curr {
-                h_row[c_idx] = f_curr;
-                t_byte |= TRACE_PRED_DELETE_FROM_QUERY;
-            } else {
-                h_row[c_idx] = e_curr;
-                t_byte |= TRACE_PRED_INSERT_IN_CENTROID;
-            }
-            row_trace[c_idx] = t_byte;
+        } else {
+            step_trace_row_uniform_gaps(
+                centroid,
+                scores_q,
+                q_bias,
+                is_last_q,
+                free_query_overhang,
+                prev_h_diag,
+                h_row,
+                f_row,
+                row_trace,
+            );
         }
     }
 

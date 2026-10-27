@@ -1,7 +1,7 @@
 //! Multi-Predicate Conjunction Planner & Fused Scan Evaluators (`pvault_query::dsl::eval::fused`).
 
 use bytes::Bytes;
-use pvault_core::biophysics::{AaComposition, BiophysicsMetric, CompiledBiophysPredicate};
+use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate};
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::PrositePattern;
 use pvault_core::types::{
@@ -297,17 +297,17 @@ impl<S: VaultStorage> VaultService<S> {
         let plan = FusedAndPlan::from_flat_conjuncts(flat);
         let mut running: Option<RoaringBitmap> = candidates.cloned();
 
-        // Pass 0: Tier-0 Bitmaps & Hoisted Coarse LengthBucket Unions
-        if !self.run_fused_pass0(&plan, &mut running)? {
-            return Ok(RoaringBitmap::new());
-        }
-
         // Pass 3B (Hoisted when P3dJoinIndex + ChainPassBitset is active on large .p3d vaults):
         // Evaluates 550K chains in ~1-3 ms and prunes the candidate set before Pass 1 / Pass 2 scans.
         let hoist_p3d_preds = !plan.p3d_preds.is_empty()
             && self
                 .structure_vault()
                 .is_some_and(|p3d| p3d.index_view().header().num_chains > 256);
+
+        // Pass 0: Tier-0 Bitmaps & Hoisted Coarse LengthBucket Unions
+        if !self.run_fused_pass0(&plan, &mut running, hoist_p3d_preds)? {
+            return Ok(RoaringBitmap::new());
+        }
 
         if hoist_p3d_preds {
             if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
@@ -397,6 +397,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
+        hoist_p3d_preds: bool,
     ) -> anyhow::Result<bool> {
         for expr in &plan.tier0_exprs {
             let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
@@ -406,18 +407,31 @@ impl<S: VaultStorage> VaultService<S> {
             *running = Some(next);
         }
 
-        // Skip materializing a coarse LengthBucket union over the full vault when the query will
-        // immediately run a full-universe pipelined cluster/zone + SeqDir scan (`running == None`),
-        // which checks `entry.seq_len` directly in `filter_cluster_zone_and_seq_slice_full` without
-        // allocating a multi-hundred-million-bit intermediate bitmap.
-        let skip_full_vault_len_bucket_union = running.is_none()
-            && !plan.has_3d_with_ensemble
-            && plan.p3d_preds.is_empty()
-            && plan.tier1_other_exprs.is_empty()
-            && (plan.can_fuse_exact_biophys_with_pass1_or_pass2(false)
-                || plan.can_fuse_cluster_and_seq_dir());
+        if plan.has_3d_with_ensemble
+            && !hoist_p3d_preds
+            && (plan.p3d_preds.is_empty() || plan.has_pass1_or_pass2())
+        {
+            let next =
+                self.eval_has_3d_filter(running.as_ref(), ConformationFilter::With3dEnsemble);
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
 
-        if !plan.hoisted_len_bounds.is_empty() && !skip_full_vault_len_bucket_union {
+        // Skip materializing a coarse LengthBucket union over the full vault when the query will
+        // either restrict to `.p3d` chains (`hoist_p3d_preds` or `has_3d_with_ensemble`) or
+        // immediately run a pipelined cluster/zone + SeqDir scan that checks `entry.seq_len` directly
+        // without allocating a multi-hundred-million-bit intermediate bitmap.
+        let skip_full_vault_len_bucket_union = hoist_p3d_preds
+            || plan.has_3d_with_ensemble
+            || (running.is_none()
+                && plan.p3d_preds.is_empty()
+                && plan.tier1_other_exprs.is_empty()
+                && (plan.can_fuse_exact_biophys_with_pass1_or_pass2(false)
+                    || plan.can_fuse_cluster_and_seq_dir()));
+
+        if !plan.hoisted_len_bounds.is_empty() {
             let mut merged_min = 0u16;
             let mut merged_max = u16::MAX;
             for &(lo, hi) in &plan.hoisted_len_bounds {
@@ -427,34 +441,28 @@ impl<S: VaultStorage> VaultService<S> {
             if merged_min > merged_max {
                 return Ok(false);
             }
-            let meta = self.reader().metadata();
-            let min_b = LengthBucket::from_len(merged_min).as_usize();
-            let max_b = LengthBucket::from_len(merged_max).as_usize();
-            let mut bucket_union = RoaringBitmap::new();
-            for b_idx in min_b..=max_b {
-                bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
-            }
-            let next = match running.take() {
-                Some(mut cur) => {
-                    cur &= &bucket_union;
-                    cur
+            if !skip_full_vault_len_bucket_union {
+                let meta = self.reader().metadata();
+                let min_b = LengthBucket::from_len(merged_min).as_usize();
+                let max_b = LengthBucket::from_len(merged_max).as_usize();
+                let mut bucket_union = RoaringBitmap::new();
+                for b_idx in min_b..=max_b {
+                    bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
                 }
-                None => bucket_union,
-            };
-            if next.is_empty() {
-                return Ok(false);
+                let next = match running.take() {
+                    Some(mut cur) => {
+                        cur &= &bucket_union;
+                        cur
+                    }
+                    None => bucket_union,
+                };
+                if next.is_empty() {
+                    return Ok(false);
+                }
+                *running = Some(next);
             }
-            *running = Some(next);
         }
 
-        if plan.has_3d_with_ensemble && (plan.p3d_preds.is_empty() || plan.has_pass1_or_pass2()) {
-            let next =
-                self.eval_has_3d_filter(running.as_ref(), ConformationFilter::With3dEnsemble);
-            if next.is_empty() {
-                return Ok(false);
-            }
-            *running = Some(next);
-        }
         Ok(true)
     }
 
@@ -723,24 +731,35 @@ impl<S: VaultStorage> VaultService<S> {
         let mut run_start = 0u32;
         let mut run_end = 0u32;
 
+        let min_positive_len: u16 = motif_preds
+            .iter()
+            .filter(|(_, pol)| matches!(pol, PredicatePolarity::Positive))
+            .map(|(pat, _)| u16::try_from(pat.min_len()).unwrap_or(u16::MAX))
+            .max()
+            .unwrap_or(0);
+
         let view = reader.index_view();
         let arena = view.centroid_aa_arena();
+        let mut cursor_cluster_idx = 0usize;
         let mut seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
 
-        for &raw_id in chunk {
+        for (idx, &raw_id) in chunk.iter().enumerate() {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
-            let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
+            let Some((cluster_id, cluster_meta)) =
+                view.cluster_id_for_seq_from(seq_id, cursor_cluster_idx)
+            else {
                 continue;
             };
-            let Some(cluster_meta) = view.cluster_meta(cluster_id) else {
+            cursor_cluster_idx = cluster_id.get() as usize;
+            let Some((entry, role)) = view.resolve_cluster_member(cluster_meta, seq_id) else {
                 continue;
             };
-            let Some((_, role)) = view.resolve_cluster_member(cluster_meta, seq_id) else {
+            if entry.seq_len < min_positive_len {
                 continue;
-            };
+            }
 
             let matched = match role {
                 ClusterMemberRole::Centroid => {
@@ -756,18 +775,21 @@ impl<S: VaultStorage> VaultService<S> {
                         .is_some_and(|aa_slice| matches_packed_motifs(aa_slice, len, motif_preds))
                 }
                 ClusterMemberRole::DeltaRecord { .. } => {
-                    reader.decode_sequence_with_cluster_cache(
-                        seq_id,
+                    let has_more_in_cluster = chunk
+                        .get(idx + 1)
+                        .is_some_and(|&next_raw| cluster_meta.seq_id_range().contains(&next_raw));
+                    reader.decode_resolved_member_with_cluster_cache(
+                        cluster_id,
+                        cluster_meta,
+                        entry,
+                        role,
+                        has_more_in_cluster,
                         &mut seq_cluster_cache,
                         &mut seq_scratch,
                     )?;
-                    let comp = AaComposition::from_residues(&seq_scratch);
-                    motif_preds.iter().all(|(pat, pol)| {
-                        if !pat.composition_bounds().is_satisfied_by(&comp) {
-                            return pol.apply(false);
-                        }
-                        pol.apply(pat.is_match(&seq_scratch))
-                    })
+                    motif_preds
+                        .iter()
+                        .all(|(pat, pol)| pol.apply(pat.is_match(&seq_scratch)))
                 }
             };
 
@@ -794,12 +816,9 @@ fn compile_biophys_and_motif_bounds(
     biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
 ) -> Vec<CompiledBiophysPredicate> {
-    let mut sorted_biophys: Vec<(BiophysicsMetric, &NumericPredicate<f32>)> =
-        biophys_preds.to_vec();
-    sorted_biophys.sort_by_key(|(m, _)| m.eval_priority());
-    let mut compiled: Vec<CompiledBiophysPredicate> = sorted_biophys
-        .into_iter()
-        .map(|(m, p)| CompiledBiophysPredicate::from_predicate(m, |v| p.matches_f32(v)))
+    let mut compiled: Vec<CompiledBiophysPredicate> = biophys_preds
+        .iter()
+        .map(|&(m, p)| CompiledBiophysPredicate::from_predicate(m, |v| p.matches_f32(v)))
         .collect();
 
     let mut min_cys = 0u16;
@@ -834,6 +853,13 @@ fn compile_biophys_and_motif_bounds(
             |v| v >= lo,
         ));
     }
+    compiled.sort_by_key(|cp| {
+        (
+            cp.needs_seq_len(),
+            cp.active_quantized_bins(),
+            cp.metric().eval_priority(),
+        )
+    });
     compiled
 }
 
@@ -843,15 +869,9 @@ fn matches_packed_motifs(
     len: u16,
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
 ) -> bool {
-    let Some(comp) = AaComposition::from_packed_5bit_with_max_cys(aa_slice, len, u16::MAX) else {
-        return false;
-    };
-    motif_preds.iter().all(|(pat, pol)| {
-        if !pat.composition_bounds().is_satisfied_by(&comp) {
-            return pol.apply(false);
-        }
-        pol.apply(pat.is_match_packed(aa_slice, len))
-    })
+    motif_preds
+        .iter()
+        .all(|(pat, pol)| pol.apply(pat.is_match_packed(aa_slice, len)))
 }
 
 fn collect_and_conjuncts<'a>(children: &'a [FilterExpr], out: &mut Vec<&'a FilterExpr>) {

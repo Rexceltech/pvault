@@ -1454,21 +1454,19 @@ const fn bitmask_256_range(lo: u8, hi: u8) -> [u64; 4] {
 }
 
 #[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "i8 in -128..=127 shifted by +128 is in 0..=255"
-)]
 const fn i8_to_u8_biased(v: i8) -> u8 {
-    (v as i16 + 128) as u8
+    v.cast_unsigned() ^ 0x80
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CompiledBiophysRepr {
-    /// 256-bit lookup table over quantized byte index `0..=255`, paired with the valid domain mask.
+    /// 256-bit lookup table over quantized byte index `0..=255`, paired with the valid domain mask,
+    /// optional closed contiguous interval `(p_lo, p_hi)`, and total active quantized bins (`0..=256`).
     ByteLut {
         lut: [u64; 4],
         domain_mask: [u64; 4],
+        single_interval: Option<(u8, u8)>,
+        active_bins: u16,
     },
     /// Sorted, non-overlapping inclusive intervals `(lo, hi)` of deca-Daltons (`0..=65535`) for `MolecularWeightDa`.
     MwDecaIntervals(Vec<(u16, u16)>),
@@ -1532,16 +1530,36 @@ impl CompiledBiophysPredicate {
 
         let domain_mask = bitmask_256_range(idx_lo, idx_hi);
         let mut lut = [0u64; 4];
+        let mut first_one: Option<u8> = None;
+        let mut last_one: u8 = 0;
+        let mut total_ones: u32 = 0;
         for idx in idx_lo..=idx_hi {
             let val = Self::dequantize_byte_idx(metric, idx);
             if pred(val) {
                 lut[(idx >> 6) as usize] |= 1u64 << (idx & 63);
+                if first_one.is_none() {
+                    first_one = Some(idx);
+                }
+                last_one = idx;
+                total_ones += 1;
             }
         }
+        let single_interval = first_one
+            .and_then(|lo| (u32::from(last_one - lo) + 1 == total_ones).then_some((lo, last_one)));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "total_ones is bounded by 0..=256, which fits in u16"
+        )]
+        let active_bins = total_ones as u16;
 
         Self {
             metric,
-            repr: CompiledBiophysRepr::ByteLut { lut, domain_mask },
+            repr: CompiledBiophysRepr::ByteLut {
+                lut,
+                domain_mask,
+                single_interval,
+                active_bins,
+            },
         }
     }
 
@@ -1552,6 +1570,30 @@ impl CompiledBiophysPredicate {
         Self {
             metric: BiophysicsMetric::MolecularWeightDa,
             repr: CompiledBiophysRepr::MwDecaIntervals(intervals),
+        }
+    }
+
+    /// Returns the number of active quantized bins (`0..=256`) matched by this predicate,
+    /// used by the query planner to evaluate the most selective predicates first.
+    #[inline]
+    #[must_use]
+    pub fn active_quantized_bins(&self) -> u16 {
+        match &self.repr {
+            CompiledBiophysRepr::ByteLut { active_bins, .. } => *active_bins,
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                let mut total_span: u32 = 0;
+                for &(lo, hi) in ivs {
+                    if hi >= lo {
+                        total_span = total_span.saturating_add(u32::from(hi - lo) + 1);
+                    }
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "total_span <= 65536 shifted right by 8 is in 0..=256"
+                )]
+                let bins = (total_span.div_ceil(256)) as u16;
+                bins
+            }
         }
     }
 
@@ -1603,7 +1645,7 @@ impl CompiledBiophysPredicate {
     #[must_use]
     pub fn is_always_false(&self) -> bool {
         match &self.repr {
-            CompiledBiophysRepr::ByteLut { lut, .. } => (lut[0] | lut[1] | lut[2] | lut[3]) == 0,
+            CompiledBiophysRepr::ByteLut { active_bins, .. } => *active_bins == 0,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.is_empty(),
         }
     }
@@ -1613,7 +1655,9 @@ impl CompiledBiophysPredicate {
     #[must_use]
     pub fn is_always_true(&self) -> bool {
         match &self.repr {
-            CompiledBiophysRepr::ByteLut { lut, domain_mask } => lut == domain_mask,
+            CompiledBiophysRepr::ByteLut {
+                lut, domain_mask, ..
+            } => lut == domain_mask,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.len() == 1 && ivs[0] == (0, u16::MAX),
         }
     }
@@ -1624,7 +1668,11 @@ impl CompiledBiophysPredicate {
     #[must_use]
     pub fn evaluate_zone(&self, zone: &RawClusterBiophysZone) -> ZoneMatch {
         match &self.repr {
-            CompiledBiophysRepr::ByteLut { lut, .. } => {
+            CompiledBiophysRepr::ByteLut {
+                lut,
+                single_interval,
+                ..
+            } => {
                 let (lo, hi) = match self.metric {
                     BiophysicsMetric::IsoelectricPoint => (zone.min.pi_q, zone.max.pi_q),
                     BiophysicsMetric::Gravy => (
@@ -1656,6 +1704,15 @@ impl CompiledBiophysPredicate {
                 };
                 if lo > hi {
                     return ZoneMatch::NoneMatch;
+                }
+                if let Some((p_lo, p_hi)) = *single_interval {
+                    return if hi < p_lo || lo > p_hi {
+                        ZoneMatch::NoneMatch
+                    } else if lo >= p_lo && hi <= p_hi {
+                        ZoneMatch::AllMatch
+                    } else {
+                        ZoneMatch::SomeMayMatch
+                    };
                 }
                 let mask = bitmask_256_range(lo, hi);
                 let h0 = lut[0] & mask[0];
@@ -1699,7 +1756,11 @@ impl CompiledBiophysPredicate {
     #[must_use]
     pub fn evaluate_member(&self, raw: &RawSeqBiophys, seq_len: u16, mean_res_mass_q: u8) -> bool {
         match &self.repr {
-            CompiledBiophysRepr::ByteLut { lut, .. } => {
+            CompiledBiophysRepr::ByteLut {
+                lut,
+                single_interval,
+                ..
+            } => {
                 let idx = match self.metric {
                     BiophysicsMetric::IsoelectricPoint => raw.pi_q,
                     BiophysicsMetric::Gravy => i8_to_u8_biased(raw.gravy_q),
@@ -1716,7 +1777,11 @@ impl CompiledBiophysPredicate {
                     BiophysicsMetric::CysPct => member_cys_pct_q(raw.cys, seq_len),
                     BiophysicsMetric::MolecularWeightDa => unreachable!(),
                 };
-                (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
+                if let Some((p_lo, p_hi)) = *single_interval {
+                    idx >= p_lo && idx <= p_hi
+                } else {
+                    (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
+                }
             }
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);

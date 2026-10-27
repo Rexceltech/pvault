@@ -3,8 +3,8 @@
 
 use super::{
     AlignerScratch, DpTraceState, GAP_EXTEND, GAP_OPEN, NEG_INF, TRACE_EXTEND_E, TRACE_EXTEND_F,
-    TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_INSERT_IN_CENTROID, TRACE_PRED_MATCH_OR_SUB,
-    TRACE_PREDECESSOR_MASK, init_trace_first_row, terminal_overhang_gap_params,
+    TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_MATCH_OR_SUB, TRACE_PREDECESSOR_MASK,
+    init_trace_first_row, pack_trace_byte,
 };
 use crate::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
 use crate::types::{Residue, State3Di};
@@ -105,7 +105,7 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
             lut
         });
 
-        let mut prev_h_diag = h_row[0];
+        let prev_h_diag = h_row[0];
         h_row[0] = if free_query_overhang {
             0
         } else {
@@ -113,66 +113,107 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
         };
         f_row[0] = NEG_INF;
 
-        let e_open = if is_last_q && !free_query_overhang {
-            GAP_EXTEND
-        } else {
-            GAP_OPEN
-        };
-
-        let mut e_val = NEG_INF;
-        let inner_len = target_len.saturating_sub(1);
-
-        if let Some(ref s1d_lut) = scores_1d_lut {
-            for t_idx in 1..=inner_len {
-                let sub_score = scores_3di_lut[target_3di[t_idx - 1].as_usize()]
-                    + s1d_lut[target_aa[t_idx - 1].as_usize()];
-                let f_curr = (f_row[t_idx] + GAP_EXTEND).max(h_row[t_idx] + GAP_OPEN);
-                f_row[t_idx] = f_curr;
-
-                let e_curr = (e_val + GAP_EXTEND).max(h_row[t_idx - 1] + e_open);
-                e_val = e_curr;
-
-                let diag = prev_h_diag + sub_score;
-                prev_h_diag = h_row[t_idx];
-
-                h_row[t_idx] = diag.max(f_curr).max(e_curr);
-            }
-        } else {
-            for t_idx in 1..=inner_len {
-                let sub_score = scores_3di_lut[target_3di[t_idx - 1].as_usize()];
-                let f_curr = (f_row[t_idx] + GAP_EXTEND).max(h_row[t_idx] + GAP_OPEN);
-                f_row[t_idx] = f_curr;
-
-                let e_curr = (e_val + GAP_EXTEND).max(h_row[t_idx - 1] + e_open);
-                e_val = e_curr;
-
-                let diag = prev_h_diag + sub_score;
-                prev_h_diag = h_row[t_idx];
-
-                h_row[t_idx] = diag.max(f_curr).max(e_curr);
-            }
-        }
-
-        // Epilogue for final column `t_idx == target_len` (`is_last_c == true`)
-        let t_idx = target_len;
-        let mut sub_score = scores_3di_lut[target_3di[t_idx - 1].as_usize()];
-        if let Some(ref s1d_lut) = scores_1d_lut {
-            sub_score += s1d_lut[target_aa[t_idx - 1].as_usize()];
-        }
-        let (f_open_last, f_ext_last) = if free_query_overhang {
-            (0, 0)
-        } else {
-            (GAP_EXTEND, GAP_EXTEND)
-        };
-        let f_curr = (f_row[t_idx] + f_ext_last).max(h_row[t_idx] + f_open_last);
-        f_row[t_idx] = f_curr;
-
-        let e_curr = (e_val + GAP_EXTEND).max(h_row[t_idx - 1] + e_open);
-        let diag = prev_h_diag + sub_score;
-        h_row[t_idx] = diag.max(f_curr).max(e_curr);
+        step_joint_score_row(
+            target_aa,
+            target_3di,
+            target_len,
+            &scores_3di_lut,
+            scores_1d_lut.as_ref(),
+            is_last_q,
+            free_query_overhang,
+            prev_h_diag,
+            h_row,
+            f_row,
+        );
     }
 
     Some(JointDpScore(h_row[target_len]))
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hot-path joint 1D+3Di DP row kernel operates directly on borrowed scratch slices"
+)]
+fn step_joint_score_row(
+    target_aa: &[Residue],
+    target_3di: &[State3Di],
+    target_len: usize,
+    scores_3di_lut: &[i32; 21],
+    scores_1d_lut: Option<&[i32; Residue::COUNT]>,
+    is_last_q: bool,
+    free_query_overhang: bool,
+    mut prev_h_diag: i32,
+    h_row: &mut [i32],
+    f_row: &mut [i32],
+) {
+    let e_open = if is_last_q && !free_query_overhang {
+        GAP_EXTEND
+    } else {
+        GAP_OPEN
+    };
+
+    let mut e_val = NEG_INF;
+    let mut h_left = h_row[0];
+    let inner_len = target_len.saturating_sub(1);
+    assert!(h_row.len() > target_len && f_row.len() > target_len && target_3di.len() >= target_len);
+
+    if let Some(s1d_lut) = scores_1d_lut {
+        assert!(target_aa.len() >= target_len);
+        for c_idx in 0..inner_len {
+            let col = c_idx + 1;
+            let sub_score =
+                scores_3di_lut[target_3di[c_idx].as_usize()] + s1d_lut[target_aa[c_idx].as_usize()];
+            let h_up = h_row[col];
+            let f_curr = (f_row[col] + GAP_EXTEND).max(h_up + GAP_OPEN);
+            f_row[col] = f_curr;
+
+            let e_curr = (e_val + GAP_EXTEND).max(h_left + e_open);
+            e_val = e_curr;
+
+            let diag = prev_h_diag + sub_score;
+            prev_h_diag = h_up;
+
+            let h_curr = diag.max(f_curr).max(e_curr);
+            h_row[col] = h_curr;
+            h_left = h_curr;
+        }
+    } else {
+        for (c_idx, &t_st) in target_3di[..inner_len].iter().enumerate() {
+            let col = c_idx + 1;
+            let sub_score = scores_3di_lut[t_st.as_usize()];
+            let h_up = h_row[col];
+            let f_curr = (f_row[col] + GAP_EXTEND).max(h_up + GAP_OPEN);
+            f_row[col] = f_curr;
+
+            let e_curr = (e_val + GAP_EXTEND).max(h_left + e_open);
+            e_val = e_curr;
+
+            let diag = prev_h_diag + sub_score;
+            prev_h_diag = h_up;
+
+            let h_curr = diag.max(f_curr).max(e_curr);
+            h_row[col] = h_curr;
+            h_left = h_curr;
+        }
+    }
+
+    let t_idx = target_len;
+    let mut sub_score = scores_3di_lut[target_3di[t_idx - 1].as_usize()];
+    if let Some(s1d_lut) = scores_1d_lut {
+        sub_score += s1d_lut[target_aa[t_idx - 1].as_usize()];
+    }
+    let (f_open_last, f_ext_last) = if free_query_overhang {
+        (0, 0)
+    } else {
+        (GAP_EXTEND, GAP_EXTEND)
+    };
+    let f_curr = (f_row[t_idx] + f_ext_last).max(h_row[t_idx] + f_open_last);
+    f_row[t_idx] = f_curr;
+
+    let e_curr = (e_val + GAP_EXTEND).max(h_left + e_open);
+    let diag = prev_h_diag + sub_score;
+    h_row[t_idx] = diag.max(f_curr).max(e_curr);
 }
 
 /// Scores `(query_aa, query_3di)` against the unpacked target sequences stored in
@@ -377,8 +418,9 @@ fn fill_joint_1d_3di_dp_trace(
     let stride = target_len + 1;
     let trace_len = (query_len + 1) * stride;
 
-    scratch.trace.clear();
-    scratch.trace.resize(trace_len, 0u8);
+    if scratch.trace.len() < trace_len {
+        scratch.trace.resize(trace_len, 0u8);
+    }
     scratch.h_row.clear();
     scratch.h_row.resize(stride, NEG_INF);
     scratch.f_row.clear();
@@ -395,72 +437,186 @@ fn fill_joint_1d_3di_dp_trace(
         let is_last_q = q_idx == query_len;
         let scores_3di_q = &FOLDSEEK_3DI_SCORES[query_3di[q_idx - 1].as_usize()];
         let scores_1d_q = use_1d.then(|| &BLOSUM62_SCORES[query_aa[q_idx - 1].as_usize()]);
-        let mut prev_h_diag = h_row[0];
+
+        let mut scores_3di_lut = [0i32; 21];
+        for (st_idx, slot) in scores_3di_lut.iter_mut().enumerate() {
+            *slot = i32::from(scores_3di_q[st_idx]) * w_3di;
+        }
+        let scores_1d_lut = scores_1d_q.map(|s1d| {
+            let mut lut = [0i32; Residue::COUNT];
+            for (aa_idx, slot) in lut.iter_mut().enumerate() {
+                *slot = i32::from(s1d[aa_idx]) * w_1d;
+            }
+            lut
+        });
+
+        let prev_h_diag = h_row[0];
         h_row[0] = if free_query_overhang {
             0
         } else {
             i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
         };
         f_row[0] = NEG_INF;
-        trace[q_idx * stride] = if q_idx > 1 {
+        let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
+        row_trace[0] = if q_idx > 1 {
             TRACE_PRED_DELETE_FROM_QUERY | TRACE_EXTEND_F
         } else {
             TRACE_PRED_DELETE_FROM_QUERY
         };
 
-        let mut e_val = NEG_INF;
-        let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
-        for t_idx in 1..=target_len {
-            let t_st = target_3di[t_idx - 1].as_usize();
-            let mut sub_score = i32::from(scores_3di_q[t_st]) * w_3di;
-            if let Some(s1d) = scores_1d_q {
-                sub_score += i32::from(s1d[target_aa[t_idx - 1].as_usize()]) * w_1d;
-            }
-            let ((f_open, f_ext), e_open) = terminal_overhang_gap_params(
-                GAP_OPEN,
-                is_last_q,
-                t_idx == target_len,
-                free_query_overhang,
-            );
-
-            let f_from_m = h_row[t_idx] + f_open;
-            let f_from_f = f_row[t_idx] + f_ext;
-            let mut t_byte = TRACE_PRED_MATCH_OR_SUB;
-            let f_curr = if f_from_f >= f_from_m {
-                t_byte |= TRACE_EXTEND_F;
-                f_from_f
-            } else {
-                f_from_m
-            };
-            f_row[t_idx] = f_curr;
-
-            let e_from_m = h_row[t_idx - 1] + e_open;
-            let e_from_e = e_val + GAP_EXTEND;
-            let e_curr = if e_from_e >= e_from_m {
-                t_byte |= TRACE_EXTEND_E;
-                e_from_e
-            } else {
-                e_from_m
-            };
-            e_val = e_curr;
-
-            let diag = prev_h_diag + sub_score;
-            prev_h_diag = h_row[t_idx];
-
-            if diag >= e_curr && diag >= f_curr {
-                h_row[t_idx] = diag;
-            } else if f_curr >= e_curr {
-                h_row[t_idx] = f_curr;
-                t_byte |= TRACE_PRED_DELETE_FROM_QUERY;
-            } else {
-                h_row[t_idx] = e_curr;
-                t_byte |= TRACE_PRED_INSERT_IN_CENTROID;
-            }
-            row_trace[t_idx] = t_byte;
-        }
+        step_joint_trace_row(
+            target_aa,
+            target_3di,
+            target_len,
+            &scores_3di_lut,
+            scores_1d_lut.as_ref(),
+            is_last_q,
+            free_query_overhang,
+            prev_h_diag,
+            h_row,
+            f_row,
+            row_trace,
+        );
     }
 
     h_row[target_len]
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Inlined single-cell Gotoh trace update shared by 1D+3Di and 3Di-only row loops"
+)]
+fn step_joint_trace_cell(
+    sub_score: i32,
+    f_open: i32,
+    f_ext: i32,
+    e_open: i32,
+    prev_h_diag: &mut i32,
+    e_val: &mut i32,
+    h_left: &mut i32,
+    h_slot: &mut i32,
+    f_slot: &mut i32,
+    t_slot: &mut u8,
+) {
+    let h_up = *h_slot;
+    let f_from_m = h_up + f_open;
+    let f_from_f = *f_slot + f_ext;
+    let ext_f = f_from_f >= f_from_m;
+    let f_curr = f_from_f.max(f_from_m);
+    *f_slot = f_curr;
+
+    let e_from_m = *h_left + e_open;
+    let e_from_e = *e_val + GAP_EXTEND;
+    let ext_e = e_from_e >= e_from_m;
+    let e_curr = e_from_e.max(e_from_m);
+    *e_val = e_curr;
+
+    let diag = *prev_h_diag + sub_score;
+    *prev_h_diag = h_up;
+
+    let best_gap = f_curr.max(e_curr);
+    let h_curr = diag.max(best_gap);
+    *h_slot = h_curr;
+    *h_left = h_curr;
+
+    *t_slot = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hot-path joint 1D+3Di DP trace row kernel operates directly on borrowed scratch slices"
+)]
+fn step_joint_trace_row(
+    target_aa: &[Residue],
+    target_3di: &[State3Di],
+    target_len: usize,
+    scores_3di_lut: &[i32; 21],
+    scores_1d_lut: Option<&[i32; Residue::COUNT]>,
+    is_last_q: bool,
+    free_query_overhang: bool,
+    mut prev_h_diag: i32,
+    h_row: &mut [i32],
+    f_row: &mut [i32],
+    row_trace: &mut [u8],
+) {
+    let inner_len = target_len.saturating_sub(1);
+    let e_open = if is_last_q && !free_query_overhang {
+        GAP_EXTEND
+    } else {
+        GAP_OPEN
+    };
+    let mut e_val = NEG_INF;
+    let mut h_left = h_row[0];
+
+    if let Some(s1d_lut) = scores_1d_lut {
+        for ((((&t_st, &t_aa), h_slot), f_slot), t_slot) in target_3di[..inner_len]
+            .iter()
+            .zip(&target_aa[..inner_len])
+            .zip(&mut h_row[1..=inner_len])
+            .zip(&mut f_row[1..=inner_len])
+            .zip(&mut row_trace[1..=inner_len])
+        {
+            let sub_score = scores_3di_lut[t_st.as_usize()] + s1d_lut[t_aa.as_usize()];
+            step_joint_trace_cell(
+                sub_score,
+                GAP_OPEN,
+                GAP_EXTEND,
+                e_open,
+                &mut prev_h_diag,
+                &mut e_val,
+                &mut h_left,
+                h_slot,
+                f_slot,
+                t_slot,
+            );
+        }
+    } else {
+        for (((&t_st, h_slot), f_slot), t_slot) in target_3di[..inner_len]
+            .iter()
+            .zip(&mut h_row[1..=inner_len])
+            .zip(&mut f_row[1..=inner_len])
+            .zip(&mut row_trace[1..=inner_len])
+        {
+            let sub_score = scores_3di_lut[t_st.as_usize()];
+            step_joint_trace_cell(
+                sub_score,
+                GAP_OPEN,
+                GAP_EXTEND,
+                e_open,
+                &mut prev_h_diag,
+                &mut e_val,
+                &mut h_left,
+                h_slot,
+                f_slot,
+                t_slot,
+            );
+        }
+    }
+
+    let t_idx = target_len;
+    let mut sub_score = scores_3di_lut[target_3di[t_idx - 1].as_usize()];
+    if let Some(s1d_lut) = scores_1d_lut {
+        sub_score += s1d_lut[target_aa[t_idx - 1].as_usize()];
+    }
+    let (f_open_last, f_ext_last) = if free_query_overhang {
+        (0, 0)
+    } else {
+        (GAP_EXTEND, GAP_EXTEND)
+    };
+    step_joint_trace_cell(
+        sub_score,
+        f_open_last,
+        f_ext_last,
+        e_open,
+        &mut prev_h_diag,
+        &mut e_val,
+        &mut h_left,
+        &mut h_row[t_idx],
+        &mut f_row[t_idx],
+        &mut row_trace[t_idx],
+    );
 }
 
 #[inline]

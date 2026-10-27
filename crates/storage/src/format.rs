@@ -794,6 +794,66 @@ impl<'a> PinnedIndexView<'a> {
         }
     }
 
+    /// Resolves `(ClusterId, &RawClusterMeta)` for `seq_id` starting from `start_cluster_idx`,
+    /// checking the current and immediately adjacent cluster in $O(1)$ before binary searching
+    /// the remaining prefix or suffix.
+    #[inline]
+    #[must_use]
+    pub fn cluster_id_for_seq_from(
+        &self,
+        seq_id: SeqId,
+        start_cluster_idx: usize,
+    ) -> Option<(ClusterId, &'a RawClusterMeta)> {
+        if self.clusters.is_empty() {
+            return None;
+        }
+        let raw_id = seq_id.get();
+        let cur_idx = start_cluster_idx.min(self.clusters.len() - 1);
+        let cur_meta = &self.clusters[cur_idx];
+        if cur_meta.seq_id_range().contains(&raw_id) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clusters.len() is bounded by u32::MAX in Section 1"
+            )]
+            let cid = ClusterId::new(cur_idx as u32)?;
+            return Some((cid, cur_meta));
+        }
+        let idx = if raw_id > cur_meta.first_seq_id {
+            let next_idx = cur_idx + 1;
+            let next_meta = self.clusters.get(next_idx)?;
+            if next_meta.seq_id_range().contains(&raw_id) {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "clusters.len() is bounded by u32::MAX in Section 1"
+                )]
+                let cid = ClusterId::new(next_idx as u32)?;
+                return Some((cid, next_meta));
+            }
+            if raw_id < next_meta.first_seq_id {
+                return None;
+            }
+            let rel = self.clusters[next_idx..]
+                .partition_point(|c| c.first_seq_id <= raw_id)
+                .checked_sub(1)?;
+            next_idx + rel
+        } else {
+            self.clusters[..cur_idx]
+                .partition_point(|c| c.first_seq_id <= raw_id)
+                .checked_sub(1)?
+        };
+        let meta = self.clusters.get(idx)?;
+        if meta.seq_id_range().contains(&raw_id) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clusters.len() is bounded by u32::MAX in Section 1"
+            )]
+            let cid = ClusterId::new(idx as u32)?;
+            Some((cid, meta))
+        } else {
+            None
+        }
+    }
+
     /// Resolves a cluster member's `&RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
     /// `DeltaRecord { offset, byte_len }`) in **at most 15 `u16` additions (`< 4 ns`)**.
     #[inline]
@@ -886,6 +946,29 @@ impl<'a> PinnedIndexView<'a> {
             .get(abs_start..abs_start.checked_add(ent_len)?)
     }
 
+    /// Unpacks the 2-bit Shannon entropy bins for `cluster_id` into a reusable `Vec<EntropyBin>` buffer.
+    #[inline]
+    pub fn unpack_centroid_entropy_into(
+        &self,
+        cluster_id: ClusterId,
+        out: &mut Vec<pvault_core::types::EntropyBin>,
+    ) -> bool {
+        let Some(meta) = self.clusters.get(cluster_id.get() as usize) else {
+            return false;
+        };
+        let len = meta.centroid_len as usize;
+        if meta.member_count <= 1 {
+            out.clear();
+            out.resize(len, pvault_core::types::EntropyBin::Conserved);
+            return true;
+        }
+        let Some(slice) = self.centroid_entropy_slice(cluster_id) else {
+            return false;
+        };
+        pvault_core::packed::unpack_entropy_2bit_into(slice, len, out);
+        true
+    }
+
     /// Unpacks the 2-bit Shannon entropy bins for `cluster_id` from the de-interleaved `ent_sub_arena`.
     #[inline]
     #[must_use]
@@ -894,17 +977,9 @@ impl<'a> PinnedIndexView<'a> {
         cluster_id: ClusterId,
     ) -> Option<Vec<pvault_core::types::EntropyBin>> {
         let meta = self.clusters.get(cluster_id.get() as usize)?;
-        if meta.member_count <= 1 {
-            return Some(vec![
-                pvault_core::types::EntropyBin::Conserved;
-                meta.centroid_len as usize
-            ]);
-        }
-        let slice = self.centroid_entropy_slice(cluster_id)?;
-        Some(pvault_core::packed::unpack_entropy_2bit(
-            slice,
-            meta.centroid_len as usize,
-        ))
+        let mut out = Vec::with_capacity(meta.centroid_len as usize);
+        self.unpack_centroid_entropy_into(cluster_id, &mut out)
+            .then_some(out)
     }
 
     /// Computes the percentage (`0.0..=100.0`) of centroid columns in `cluster_id` with

@@ -266,23 +266,48 @@ pub fn unpack_entropy_at(packed: &[u8], pos: CentroidPos) -> EntropyBin {
     EntropyBin::from_u2((packed[byte_idx] >> shift) & 0x03)
 }
 
+const ENTROPY_2BIT_BYTE_LUT: [[EntropyBin; 4]; 256] = {
+    let mut table = [[EntropyBin::Conserved; 4]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Loop invariant guarantees b < 256"
+        )]
+        let u = b as u8;
+        table[b] = [
+            EntropyBin::from_u2(u & 0x03),
+            EntropyBin::from_u2((u >> 2) & 0x03),
+            EntropyBin::from_u2((u >> 4) & 0x03),
+            EntropyBin::from_u2((u >> 6) & 0x03),
+        ];
+        b += 1;
+    }
+    table
+};
+
+/// Unpacks `len` 2-bit column `EntropyBin`s into a reusable `Vec<EntropyBin>` buffer (`0` heap allocations after warmup).
+pub fn unpack_entropy_2bit_into(packed: &[u8], len: usize, out: &mut Vec<EntropyBin>) {
+    out.resize(len, EntropyBin::Conserved);
+    let (chunks, tail) = out.as_chunks_mut::<4>();
+    let full_bytes = chunks.len().min(packed.len());
+    for (dst, &b) in chunks[..full_bytes].iter_mut().zip(&packed[..full_bytes]) {
+        *dst = ENTROPY_2BIT_BYTE_LUT[b as usize];
+    }
+    if !tail.is_empty()
+        && full_bytes == chunks.len()
+        && let Some(&last_b) = packed.get(full_bytes)
+    {
+        let lut_entry = &ENTROPY_2BIT_BYTE_LUT[last_b as usize];
+        tail.copy_from_slice(&lut_entry[..tail.len()]);
+    }
+}
+
 /// Unpacks `len` 2-bit column `EntropyBin`s.
 #[must_use]
 pub fn unpack_entropy_2bit(packed: &[u8], len: usize) -> Vec<EntropyBin> {
     let mut out = Vec::with_capacity(len);
-    let full_bytes = (len / 4).min(packed.len());
-    for &b in &packed[..full_bytes] {
-        out.extend_from_slice(&[
-            EntropyBin::from_u2(b & 0x03),
-            EntropyBin::from_u2((b >> 2) & 0x03),
-            EntropyBin::from_u2((b >> 4) & 0x03),
-            EntropyBin::from_u2((b >> 6) & 0x03),
-        ]);
-    }
-    for i in (full_bytes * 4)..len {
-        let pos = u16::try_from(i).unwrap_or(u16::MAX);
-        out.push(unpack_entropy_at(packed, CentroidPos(pos)));
-    }
+    unpack_entropy_2bit_into(packed, len, &mut out);
     out
 }
 
