@@ -1,17 +1,18 @@
-//! Narrowly-Scoped SIMD (`AVX2`) & 64-Bit SWAR Hot-Path Kernels (`pvault_core::simd`).
+//! Narrowly-Scoped Cross-ISA SIMD (`AVX2`, `NEON`, `wasm32 simd128`) & 64-Bit SWAR Hot-Path Kernels (`pvault_core::simd`).
 //!
 //! This module is the **only** module in `pvault_core` permitted to use `unsafe` code
-//! (`#![allow(unsafe_code)]`), guarded by `#![deny(clippy::undocumented_unsafe_blocks)]` and
-//! verified for bit-exact equivalence against safe scalar/SWAR reference routines via `proptest`.
+//! (`#![expect(unsafe_code)]`), guarded by `#![deny(clippy::undocumented_unsafe_blocks)]` and
+//! verified for bit-exact equivalence against safe scalar/SWAR reference routines via `proptest`
+//! and boundary unit tests.
 
 #![expect(
     unsafe_code,
-    reason = "SIMD (SSE2/wasm32 simd128) and SWAR 8-residue bit-unpacking kernels require narrowly-scoped unsafe intrinsics verified by proptest"
+    reason = "Cross-ISA SIMD (x86_64 AVX2/SSE2, aarch64 NEON, wasm32 simd128) and SWAR 8-residue bit-unpacking kernels require narrowly-scoped unsafe intrinsics verified against scalar references"
 )]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::packed::{unpack_3di_at, unpack_residue_at};
-use crate::types::{CentroidPos, Residue, State3Di};
+use crate::types::{CentroidPos, RawSeqBiophys, Residue, State3Di};
 use core::ops::ControlFlow;
 
 /// Scalar reference implementation for computing the maximum `u16` across a 64-bin `DiagonalHistogram`.
@@ -30,15 +31,23 @@ pub const fn max_u16_64_scalar(bins: &[u16; 64]) -> u16 {
     m
 }
 
-/// Computes the maximum `u16` across a 64-bin (`128-byte`) histogram using baseline `x86_64` `SSE2`
-/// (inlined directly into `score_packed_centroid` with zero function-call or `vzeroupper` boundary),
-/// `wasm32` `simd128` (`u16x8_max`), or `max_u16_64_scalar`.
+/// Computes the maximum `u16` across a 64-bin (`128-byte`) histogram using `x86_64` `AVX2`
+/// (`_mm256_max_epu16`, or `SSE4.1` `_mm_max_epu16` / `SSE2` fallback), `aarch64` `NEON`
+/// (`vmaxq_u16` + `vmaxvq_u16`), `wasm32` `simd128` (`u16x8_max`), or `max_u16_64_scalar`.
 #[inline]
 #[must_use]
 pub fn max_u16_64(bins: &[u16; 64]) -> u16 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        max_u16_64_avx2(bins)
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
         max_u16_64_sse2(bins)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        max_u16_64_neon(bins)
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -46,10 +55,76 @@ pub fn max_u16_64(bins: &[u16; 64]) -> u16 {
     }
     #[cfg(not(any(
         target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
         max_u16_64_scalar(bins)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 is an unaligned AVX2 load instruction; DiagonalHistogram is also #[repr(C, align(64))]"
+)]
+fn max_u16_64_avx2(bins: &[u16; 64]) -> u16 {
+    use core::arch::x86_64::{
+        __m256i, _mm_cvtsi128_si32, _mm_max_epu16, _mm_srli_si128, _mm256_castsi256_si128,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_max_epu16,
+    };
+
+    let base = bins.as_ptr().cast::<__m256i>();
+    // SAFETY: `bins` is a valid reference to `[u16; 64]` (`128` contiguous initialized bytes,
+    // i.e., exactly 4 `__m256i` 32-byte vectors), and `target_feature = "avx2"` is enabled at compile time.
+    // `_mm256_loadu_si256` supports arbitrary byte alignment and reads offsets `0..4` (`0..128` bytes).
+    unsafe {
+        let v0 = _mm256_loadu_si256(base);
+        let v1 = _mm256_loadu_si256(base.add(1));
+        let v2 = _mm256_loadu_si256(base.add(2));
+        let v3 = _mm256_loadu_si256(base.add(3));
+
+        let m01 = _mm256_max_epu16(v0, v1);
+        let m23 = _mm256_max_epu16(v2, v3);
+        let m256 = _mm256_max_epu16(m01, m23);
+
+        let lo = _mm256_castsi256_si128(m256);
+        let hi = _mm256_extracti128_si256::<1>(m256);
+        let mut m128 = _mm_max_epu16(lo, hi);
+        m128 = _mm_max_epu16(m128, _mm_srli_si128(m128, 8));
+        m128 = _mm_max_epu16(m128, _mm_srli_si128(m128, 4));
+        m128 = _mm_max_epu16(m128, _mm_srli_si128(m128, 2));
+        (_mm_cvtsi128_si32(m128).cast_unsigned() & 0xFFFF) as u16
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+fn max_u16_64_neon(bins: &[u16; 64]) -> u16 {
+    use core::arch::aarch64::{vld1q_u16, vmaxq_u16, vmaxvq_u16};
+
+    let base = bins.as_ptr();
+    // SAFETY: `bins` is a valid reference to `[u16; 64]` (`128` initialized bytes = 8 `uint16x8_t` vectors)
+    // and `neon` is enabled on `aarch64`. `vld1q_u16` reads 8 `u16` lanes per call within `0..64`.
+    unsafe {
+        let v0 = vld1q_u16(base);
+        let v1 = vld1q_u16(base.add(8));
+        let v2 = vld1q_u16(base.add(16));
+        let v3 = vld1q_u16(base.add(24));
+        let v4 = vld1q_u16(base.add(32));
+        let v5 = vld1q_u16(base.add(40));
+        let v6 = vld1q_u16(base.add(48));
+        let v7 = vld1q_u16(base.add(56));
+
+        let m01 = vmaxq_u16(v0, v1);
+        let m23 = vmaxq_u16(v2, v3);
+        let m45 = vmaxq_u16(v4, v5);
+        let m67 = vmaxq_u16(v6, v7);
+        let m = vmaxq_u16(vmaxq_u16(m01, m23), vmaxq_u16(m45, m67));
+        vmaxvq_u16(m)
     }
 }
 
@@ -86,7 +161,7 @@ fn max_u16_64_wasm_simd128(bins: &[u16; 64]) -> u16 {
     l0.max(l1).max(l2.max(l3)).max(l4.max(l5).max(l6.max(l7)))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[inline]
 #[must_use]
 #[expect(
@@ -715,5 +790,416 @@ unsafe fn sha256_compress_blocks_aarch64_sha2(state: &mut [u32; 8], blocks: &[u8
     unsafe {
         vst1q_u32(state.as_mut_ptr(), abcd);
         vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+}
+
+// ============================================================================
+// Cross-ISA Pairwise MSA Overlap & Mismatch Counting (`distance.rs`)
+// ============================================================================
+
+/// Scalar reference implementation for counting `(mismatches, shared_non_gap)` across two aligned MSA rows.
+///
+/// Only columns where `row_a[i] != gap_byte && row_b[i] != gap_byte` contribute to `shared`;
+/// among those shared columns, `row_a[i] != row_b[i]` increments `mismatches`.
+#[inline]
+#[must_use]
+pub const fn count_pairwise_mismatches_and_shared_scalar(
+    row_a: &[u8],
+    row_b: &[u8],
+    gap_byte: u8,
+) -> (u32, u32) {
+    let n = if row_a.len() < row_b.len() {
+        row_a.len()
+    } else {
+        row_b.len()
+    };
+    let mut mismatches = 0u32;
+    let mut shared = 0u32;
+    let mut i = 0usize;
+    while i < n {
+        let a = row_a[i];
+        let b = row_b[i];
+        if a != gap_byte && b != gap_byte {
+            shared += 1;
+            if a != b {
+                mismatches += 1;
+            }
+        }
+        i += 1;
+    }
+    (mismatches, shared)
+}
+
+/// Counts `(mismatches, shared_non_gap)` across two aligned MSA byte slices using `x86_64` `AVX2`
+/// (`_mm256_cmpeq_epi8` + `_mm256_movemask_epi8` + hardware `POPCNT`), `aarch64` `NEON`
+/// (`vceqq_u8` + `vcntq_u8` + `vaddlvq_u8`), `wasm32` `simd128` (`u8x16_eq` + `u8x16_bitmask`),
+/// or `count_pairwise_mismatches_and_shared_scalar`.
+#[inline]
+#[must_use]
+pub fn count_pairwise_mismatches_and_shared(
+    row_a: &[u8],
+    row_b: &[u8],
+    gap_byte: u8,
+) -> (u32, u32) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        count_pairwise_mismatches_and_shared_avx2(row_a, row_b, gap_byte)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        count_pairwise_mismatches_and_shared_neon(row_a, row_b, gap_byte)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        count_pairwise_mismatches_and_shared_wasm_simd128(row_a, row_b, gap_byte)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        count_pairwise_mismatches_and_shared_scalar(row_a, row_b, gap_byte)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 supports arbitrary unaligned byte addresses"
+)]
+fn count_pairwise_mismatches_and_shared_avx2(
+    row_a: &[u8],
+    row_b: &[u8],
+    gap_byte: u8,
+) -> (u32, u32) {
+    use core::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+    };
+
+    let n = row_a.len().min(row_b.len());
+    let mut mismatches = 0u32;
+    let mut shared = 0u32;
+    let mut idx = 0usize;
+
+    // SAFETY: `avx2` is enabled on this target. `_mm256_set1_epi8` is a pure register broadcast.
+    let v_gap = unsafe { _mm256_set1_epi8(gap_byte.cast_signed()) };
+    let pa = row_a.as_ptr();
+    let pb = row_b.as_ptr();
+
+    while idx + 32 <= n {
+        // SAFETY: `idx + 32 <= n <= row_a.len().min(row_b.len())` guarantees 32 readable bytes
+        // at `pa.add(idx)` and `pb.add(idx)`. `_mm256_loadu_si256` allows unaligned addresses.
+        let (mask_shared, mask_mismatch) = unsafe {
+            let va = _mm256_loadu_si256(pa.add(idx).cast::<__m256i>());
+            let vb = _mm256_loadu_si256(pb.add(idx).cast::<__m256i>());
+            let gap_a = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, v_gap)).cast_unsigned();
+            let gap_b = _mm256_movemask_epi8(_mm256_cmpeq_epi8(vb, v_gap)).cast_unsigned();
+            let eq_ab = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)).cast_unsigned();
+            let sh = !(gap_a | gap_b);
+            (sh, sh & !eq_ab)
+        };
+        shared += mask_shared.count_ones();
+        mismatches += mask_mismatch.count_ones();
+        idx += 32;
+    }
+
+    if idx < n {
+        let (rem_mm, rem_sh) =
+            count_pairwise_mismatches_and_shared_scalar(&row_a[idx..n], &row_b[idx..n], gap_byte);
+        mismatches += rem_mm;
+        shared += rem_sh;
+    }
+
+    (mismatches, shared)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+fn count_pairwise_mismatches_and_shared_neon(
+    row_a: &[u8],
+    row_b: &[u8],
+    gap_byte: u8,
+) -> (u32, u32) {
+    use core::arch::aarch64::{
+        vaddlvq_u8, vbicq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vorrq_u8, vshrq_n_u8,
+    };
+
+    let n = row_a.len().min(row_b.len());
+    let mut mismatches = 0u32;
+    let mut shared = 0u32;
+    let mut idx = 0usize;
+
+    // SAFETY: `neon` is enabled on `aarch64`. `vdupq_n_u8` broadcasts `gap_byte` across 16 lanes.
+    let v_gap = unsafe { vdupq_n_u8(gap_byte) };
+    let pa = row_a.as_ptr();
+    let pb = row_b.as_ptr();
+
+    while idx + 16 <= n {
+        // SAFETY: `idx + 16 <= n` guarantees 16 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
+        let (sh_cnt, mm_cnt) = unsafe {
+            let va = vld1q_u8(pa.add(idx));
+            let vb = vld1q_u8(pb.add(idx));
+            let any_gap = vorrq_u8(vceqq_u8(va, v_gap), vceqq_u8(vb, v_gap));
+            let eq_ab = vceqq_u8(va, vb);
+            // Lanes where neither is gap have 0xFF in ` vmvnq_u8(any_gap)`; shift right by 7 -> 1 per shared lane
+            let sh_ones = vshrq_n_u8::<7>(vbicq_u8(vdupq_n_u8(0xFF), any_gap));
+            let mm_ones = vbicq_u8(sh_ones, eq_ab);
+            (
+                u32::from(vaddlvq_u8(sh_ones)),
+                u32::from(vaddlvq_u8(mm_ones)),
+            )
+        };
+        shared += sh_cnt;
+        mismatches += mm_cnt;
+        idx += 16;
+    }
+
+    if idx < n {
+        let (rem_mm, rem_sh) =
+            count_pairwise_mismatches_and_shared_scalar(&row_a[idx..n], &row_b[idx..n], gap_byte);
+        mismatches += rem_mm;
+        shared += rem_sh;
+    }
+
+    (mismatches, shared)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "v128_load supports arbitrary unaligned byte addresses"
+)]
+fn count_pairwise_mismatches_and_shared_wasm_simd128(
+    row_a: &[u8],
+    row_b: &[u8],
+    gap_byte: u8,
+) -> (u32, u32) {
+    use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128, v128_load};
+
+    let n = row_a.len().min(row_b.len());
+    let mut mismatches = 0u32;
+    let mut shared = 0u32;
+    let mut idx = 0usize;
+
+    let v_gap = u8x16_splat(gap_byte);
+    let pa = row_a.as_ptr();
+    let pb = row_b.as_ptr();
+
+    while idx + 16 <= n {
+        // SAFETY: `idx + 16 <= n` guarantees 16 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
+        let (va, vb) = unsafe {
+            (
+                v128_load(pa.add(idx).cast::<v128>()),
+                v128_load(pb.add(idx).cast::<v128>()),
+            )
+        };
+        let gap_a = u32::from(u8x16_bitmask(u8x16_eq(va, v_gap)));
+        let gap_b = u32::from(u8x16_bitmask(u8x16_eq(vb, v_gap)));
+        let eq_ab = u32::from(u8x16_bitmask(u8x16_eq(va, vb)));
+        let sh = !(gap_a | gap_b) & 0xFFFF;
+        let mm = sh & !eq_ab;
+        shared += sh.count_ones();
+        mismatches += mm.count_ones();
+        idx += 16;
+    }
+
+    if idx < n {
+        let (rem_mm, rem_sh) =
+            count_pairwise_mismatches_and_shared_scalar(&row_a[idx..n], &row_b[idx..n], gap_byte);
+        mismatches += rem_mm;
+        shared += rem_sh;
+    }
+
+    (mismatches, shared)
+}
+
+// ============================================================================
+// Cross-ISA Fast Match-Run Prefix Length (`first_mismatch_offset`)
+// ============================================================================
+
+/// Scalar reference implementation returning the index of the first differing byte between `a` and `b`,
+/// or `a.len().min(b.len())` if all shared prefix bytes are identical.
+#[inline]
+#[must_use]
+pub const fn first_mismatch_offset_scalar(a: &[u8], b: &[u8]) -> usize {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i = 0usize;
+    while i < n {
+        if a[i] != b[i] {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Returns the index of the first differing byte between `a` and `b` (or `a.len().min(b.len())`
+/// if all bytes match) using 32-byte `AVX2` (`_mm256_cmpeq_epi8` + `trailing_zeros`) and 8-byte
+/// `u64` SWAR word comparisons (`(wa ^ wb).trailing_zeros() / 8`).
+#[inline]
+#[must_use]
+#[cfg_attr(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm256_loadu_si256 supports arbitrary unaligned byte addresses"
+    )
+)]
+pub fn first_mismatch_offset(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut idx = 0usize;
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        };
+        while idx + 32 <= n {
+            // SAFETY: `idx + 32 <= n` guarantees 32 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
+            let eq_mask = unsafe {
+                let va = _mm256_loadu_si256(pa.add(idx).cast::<__m256i>());
+                let vb = _mm256_loadu_si256(pb.add(idx).cast::<__m256i>());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)).cast_unsigned()
+            };
+            if eq_mask != u32::MAX {
+                return idx + (!eq_mask).trailing_zeros() as usize;
+            }
+            idx += 32;
+        }
+    }
+
+    while idx + 8 <= n {
+        // SAFETY: `idx + 8 <= n` guarantees 8 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
+        let diff = unsafe {
+            let wa = u64::from_le(pa.add(idx).cast::<u64>().read_unaligned());
+            let wb = u64::from_le(pb.add(idx).cast::<u64>().read_unaligned());
+            wa ^ wb
+        };
+        if diff != 0 {
+            return idx + (diff.trailing_zeros() as usize / 8);
+        }
+        idx += 8;
+    }
+
+    while idx < n {
+        if a[idx] != b[idx] {
+            return idx;
+        }
+        idx += 1;
+    }
+    n
+}
+
+/// Returns the index of the first differing `Residue` between `a` and `b` (or `a.len().min(b.len())`
+/// if all residues match).
+#[inline]
+#[must_use]
+pub fn first_residue_mismatch_offset(a: &[Residue], b: &[Residue]) -> usize {
+    // SAFETY: `Residue` is `#[repr(u8)]` (`size_of::<Residue>() == 1`, `align_of::<Residue>() == 1`)
+    // with no uninitialized padding bytes. Reinterpreting `&[Residue]` as `&[u8]` of the exact same
+    // length and lifetime is sound.
+    let (a_bytes, b_bytes) = unsafe {
+        (
+            core::slice::from_raw_parts(a.as_ptr().cast::<u8>(), a.len()),
+            core::slice::from_raw_parts(b.as_ptr().cast::<u8>(), b.len()),
+        )
+    };
+    first_mismatch_offset(a_bytes, b_bytes)
+}
+
+// ============================================================================
+// Cross-ISA Cluster Biophysics Envelope Reduction (`minmax_raw_seq_biophys`)
+// ============================================================================
+
+/// Computes the element-wise `(min, max)` envelope across a non-empty slice of [`RawSeqBiophys`] records.
+#[inline]
+#[must_use]
+pub fn minmax_raw_seq_biophys(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawSeqBiophys) {
+    let Some(&first) = members.first() else {
+        return (RawSeqBiophys::default(), RawSeqBiophys::default());
+    };
+    let mut min_b = first;
+    let mut max_b = first;
+    for &b in &members[1..] {
+        min_b = min_b.min_elem(b);
+        max_b = max_b.max_elem(b);
+    }
+    (min_b, max_b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_u16_64_matches_scalar_across_all_positions() {
+        let mut bins = [0u16; 64];
+        assert_eq!(max_u16_64(&bins), 0);
+        for pos in 0u16..64 {
+            bins.fill(17);
+            bins[usize::from(pos)] = 65_000 + pos;
+            assert_eq!(max_u16_64(&bins), max_u16_64_scalar(&bins));
+        }
+    }
+
+    #[test]
+    fn count_pairwise_mismatches_and_shared_matches_scalar_on_all_boundary_lengths() {
+        let gap = b'-';
+        for len in [
+            0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+        ] {
+            let mut row_a = Vec::with_capacity(len);
+            let mut row_b = Vec::with_capacity(len);
+            for i in 0..len {
+                let a = match i % 5 {
+                    0 => gap,
+                    1 => b'A',
+                    2 => b'C',
+                    3 => b'D',
+                    _ => b'E',
+                };
+                let b = match i % 7 {
+                    0 | 5 => gap,
+                    1 => b'A',
+                    2 => b'F',
+                    3 => b'D',
+                    4 => b'G',
+                    _ => b'E',
+                };
+                row_a.push(a);
+                row_b.push(b);
+            }
+            assert_eq!(
+                count_pairwise_mismatches_and_shared(&row_a, &row_b, gap),
+                count_pairwise_mismatches_and_shared_scalar(&row_a, &row_b, gap),
+                "mismatch at len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_mismatch_offset_matches_scalar_across_boundaries() {
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 64, 65, 100] {
+            let a = vec![b'A'; len];
+            let mut b = vec![b'A'; len];
+            assert_eq!(first_mismatch_offset(&a, &b), len);
+            for diff_pos in 0..len {
+                b[diff_pos] = b'W';
+                assert_eq!(
+                    first_mismatch_offset(&a, &b),
+                    first_mismatch_offset_scalar(&a, &b),
+                    "mismatch at len={len}, diff_pos={diff_pos}"
+                );
+                b[diff_pos] = b'A';
+            }
+        }
     }
 }

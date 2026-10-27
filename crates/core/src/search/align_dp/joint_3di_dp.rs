@@ -92,6 +92,19 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
         let is_last_q = q_idx == query_len;
         let scores_3di_q = &scores_3di[query_3di[q_idx - 1].as_usize()];
         let scores_1d_q = use_1d.then(|| &BLOSUM62_SCORES[query_aa[q_idx - 1].as_usize()]);
+
+        let mut scores_3di_lut = [0i32; 21];
+        for (st_idx, slot) in scores_3di_lut.iter_mut().enumerate() {
+            *slot = i32::from(scores_3di_q[st_idx]) * w_3di;
+        }
+        let scores_1d_lut = scores_1d_q.map(|s1d| {
+            let mut lut = [0i32; Residue::COUNT];
+            for (aa_idx, slot) in lut.iter_mut().enumerate() {
+                *slot = i32::from(s1d[aa_idx]) * w_1d;
+            }
+            lut
+        });
+
         let mut prev_h_diag = h_row[0];
         h_row[0] = if free_query_overhang {
             0
@@ -100,31 +113,63 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
         };
         f_row[0] = NEG_INF;
 
+        let e_open = if is_last_q && !free_query_overhang {
+            GAP_EXTEND
+        } else {
+            GAP_OPEN
+        };
+
         let mut e_val = NEG_INF;
-        for t_idx in 1..=target_len {
-            let t_st = target_3di[t_idx - 1].as_usize();
-            let mut sub_score = i32::from(scores_3di_q[t_st]) * w_3di;
-            if let Some(s1d) = scores_1d_q {
-                sub_score += i32::from(s1d[target_aa[t_idx - 1].as_usize()]) * w_1d;
+        let inner_len = target_len.saturating_sub(1);
+
+        if let Some(ref s1d_lut) = scores_1d_lut {
+            for t_idx in 1..=inner_len {
+                let sub_score = scores_3di_lut[target_3di[t_idx - 1].as_usize()]
+                    + s1d_lut[target_aa[t_idx - 1].as_usize()];
+                let f_curr = (f_row[t_idx] + GAP_EXTEND).max(h_row[t_idx] + GAP_OPEN);
+                f_row[t_idx] = f_curr;
+
+                let e_curr = (e_val + GAP_EXTEND).max(h_row[t_idx - 1] + e_open);
+                e_val = e_curr;
+
+                let diag = prev_h_diag + sub_score;
+                prev_h_diag = h_row[t_idx];
+
+                h_row[t_idx] = diag.max(f_curr).max(e_curr);
             }
-            let ((f_open, f_ext), e_open) = terminal_overhang_gap_params(
-                GAP_OPEN,
-                is_last_q,
-                t_idx == target_len,
-                free_query_overhang,
-            );
+        } else {
+            for t_idx in 1..=inner_len {
+                let sub_score = scores_3di_lut[target_3di[t_idx - 1].as_usize()];
+                let f_curr = (f_row[t_idx] + GAP_EXTEND).max(h_row[t_idx] + GAP_OPEN);
+                f_row[t_idx] = f_curr;
 
-            let f_curr = (f_row[t_idx] + f_ext).max(h_row[t_idx] + f_open);
-            f_row[t_idx] = f_curr;
+                let e_curr = (e_val + GAP_EXTEND).max(h_row[t_idx - 1] + e_open);
+                e_val = e_curr;
 
-            let e_curr = (e_val + GAP_EXTEND).max(h_row[t_idx - 1] + e_open);
-            e_val = e_curr;
+                let diag = prev_h_diag + sub_score;
+                prev_h_diag = h_row[t_idx];
 
-            let diag = prev_h_diag + sub_score;
-            prev_h_diag = h_row[t_idx];
-
-            h_row[t_idx] = diag.max(f_curr).max(e_curr);
+                h_row[t_idx] = diag.max(f_curr).max(e_curr);
+            }
         }
+
+        // Epilogue for final column `t_idx == target_len` (`is_last_c == true`)
+        let t_idx = target_len;
+        let mut sub_score = scores_3di_lut[target_3di[t_idx - 1].as_usize()];
+        if let Some(ref s1d_lut) = scores_1d_lut {
+            sub_score += s1d_lut[target_aa[t_idx - 1].as_usize()];
+        }
+        let (f_open_last, f_ext_last) = if free_query_overhang {
+            (0, 0)
+        } else {
+            (GAP_EXTEND, GAP_EXTEND)
+        };
+        let f_curr = (f_row[t_idx] + f_ext_last).max(h_row[t_idx] + f_open_last);
+        f_row[t_idx] = f_curr;
+
+        let e_curr = (e_val + GAP_EXTEND).max(h_row[t_idx - 1] + e_open);
+        let diag = prev_h_diag + sub_score;
+        h_row[t_idx] = diag.max(f_curr).max(e_curr);
     }
 
     Some(JointDpScore(h_row[target_len]))

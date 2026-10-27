@@ -17,6 +17,7 @@ pub use a3m::{
 };
 
 use crate::blosum::encode_sub_rank;
+use crate::simd::first_residue_mismatch_offset;
 use crate::types::{CentroidPos, DeltaOp, Residue, SequenceDelta, SubRank};
 use core::num::NonZeroU16;
 
@@ -322,12 +323,31 @@ impl DeltaEncoder {
             .checked_add(add_len)
             .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u16::MAX"))?;
 
+        let slice_len = ref_slice.len();
         let mut match_run = 0u16;
-        for (i, (&ref_aa, &target_aa)) in ref_slice.iter().zip(target_slice.iter()).enumerate() {
-            col_counts[c_offset + i][target_aa.as_usize()] += 1;
-            if ref_aa != target_aa
-                && let Some(rank) = encode_sub_rank(ref_aa, target_aa)
-            {
+        let mut pos = 0usize;
+        while pos < slice_len {
+            let eq_len = first_residue_mismatch_offset(&ref_slice[pos..], &target_slice[pos..]);
+            if eq_len > 0 {
+                for (c, &aa) in ref_slice[pos..pos + eq_len].iter().enumerate() {
+                    col_counts[c_offset + pos + c][aa.as_usize()] += 1;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "slice_len <= u16::MAX verified above, so eq_len fits in u16"
+                )]
+                {
+                    match_run = match_run.saturating_add(eq_len as u16);
+                }
+                pos += eq_len;
+                if pos >= slice_len {
+                    break;
+                }
+            }
+            let ref_aa = ref_slice[pos];
+            let target_aa = target_slice[pos];
+            col_counts[c_offset + pos][target_aa.as_usize()] += 1;
+            if let Some(rank) = encode_sub_rank(ref_aa, target_aa) {
                 if match_run > 0 {
                     push_match(&mut self.ops, match_run);
                     self.matches = self.matches.saturating_add(match_run);
@@ -338,6 +358,7 @@ impl DeltaEncoder {
             } else {
                 match_run += 1;
             }
+            pos += 1;
         }
         if match_run > 0 {
             push_match(&mut self.ops, match_run);

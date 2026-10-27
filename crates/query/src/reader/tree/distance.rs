@@ -2,6 +2,7 @@
 
 use super::{ColumnOccupancyThreshold, EvolutionaryDistanceMetric, MAX_EVOLUTIONARY_DISTANCE};
 use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
+use pvault_core::simd::count_pairwise_mismatches_and_shared;
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -58,15 +59,7 @@ pub(super) fn compute_pairwise_distance_slab(
 
 #[inline]
 fn count_pairwise_overlap_full(row_a: &[u8], row_b: &[u8]) -> (u32, u32) {
-    let mut mismatches = 0u32;
-    let mut shared = 0u32;
-    for (&a, &b) in row_a.iter().zip(row_b) {
-        if a != CENTROID_GAP_BYTE && b != CENTROID_GAP_BYTE {
-            shared += 1;
-            mismatches += u32::from(a != b);
-        }
-    }
-    (mismatches, shared)
+    count_pairwise_mismatches_and_shared(row_a, row_b, CENTROID_GAP_BYTE)
 }
 
 #[inline]

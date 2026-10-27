@@ -259,6 +259,195 @@ pub(super) const fn ge_packed_score(a: i64, b: i64) -> bool {
     (a | 0xFFFF_FFFF) >= b
 }
 
+/// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
+/// affine Gotoh DP cells when `entropy_bins` is `None`, hoisting all gap penalties out of the
+/// `0..(centroid.len() - 1)` main loop.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hot-path DP row kernel operates directly on borrowed scratch slices and pre-unpacked query parameters"
+)]
+pub(super) fn step_pass1_row_uniform_gaps(
+    centroid: &[Residue],
+    scores_q: &[i8; Residue::COUNT],
+    q_aa: usize,
+    q_bias: i8,
+    is_last_q: bool,
+    free_query_overhang: bool,
+    mut prev_h_diag: i64,
+    h_packed: &mut [i64],
+    f_packed: &mut [i64],
+) {
+    let centroid_len = centroid.len();
+    let q_bias_i32 = i32::from(q_bias);
+    let mut sub_lut = [0i64; Residue::COUNT];
+    for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
+        let adj_sub = i32::from(scores_q[aa_idx]) + q_bias_i32;
+        *slot = (i64::from(adj_sub) << 32) | (i64::from(q_aa == aa_idx) << 16) | 1;
+    }
+    let gap_open_packed = i64::from(GAP_OPEN) << 32;
+    let e_open_packed = if is_last_q && !free_query_overhang {
+        GAP_EXTEND_PACKED
+    } else {
+        gap_open_packed
+    };
+
+    let mut e_val = NEG_INF_PACKED;
+    let inner_len = centroid_len.saturating_sub(1);
+    for (c_idx, &c_res) in centroid[..inner_len].iter().enumerate() {
+        let col = c_idx + 1;
+        let diag = prev_h_diag + sub_lut[c_res.as_usize()];
+        let h_up = h_packed[col];
+        prev_h_diag = h_up;
+
+        let f_from_m = h_up + gap_open_packed;
+        let f_from_f = f_packed[col] + GAP_EXTEND_PACKED;
+        let f_curr = if ge_packed_score(f_from_f, f_from_m) {
+            f_from_f
+        } else {
+            f_from_m
+        };
+        f_packed[col] = f_curr;
+
+        let e_from_m = h_packed[col - 1] + e_open_packed;
+        let e_from_e = e_val + GAP_EXTEND_PACKED;
+        let e_curr = if ge_packed_score(e_from_e, e_from_m) {
+            e_from_e
+        } else {
+            e_from_m
+        };
+        e_val = e_curr;
+
+        let best_gap = if ge_packed_score(f_curr, e_curr) {
+            f_curr
+        } else {
+            e_curr
+        };
+        h_packed[col] = if ge_packed_score(diag, best_gap) {
+            diag
+        } else {
+            best_gap
+        };
+    }
+
+    let col = centroid_len;
+    let c_aa = centroid[col - 1].as_usize();
+    let diag = prev_h_diag + sub_lut[c_aa];
+    let h_up = h_packed[col];
+    let (f_open_last, f_ext_last) = if free_query_overhang {
+        (0, 0)
+    } else {
+        (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
+    };
+    let f_from_m = h_up + f_open_last;
+    let f_from_f = f_packed[col] + f_ext_last;
+    let f_curr = if ge_packed_score(f_from_f, f_from_m) {
+        f_from_f
+    } else {
+        f_from_m
+    };
+    f_packed[col] = f_curr;
+
+    let e_from_m = h_packed[col - 1] + e_open_packed;
+    let e_from_e = e_val + GAP_EXTEND_PACKED;
+    let e_curr = if ge_packed_score(e_from_e, e_from_m) {
+        e_from_e
+    } else {
+        e_from_m
+    };
+
+    let best_gap = if ge_packed_score(f_curr, e_curr) {
+        f_curr
+    } else {
+        e_curr
+    };
+    h_packed[col] = if ge_packed_score(diag, best_gap) {
+        diag
+    } else {
+        best_gap
+    };
+}
+
+/// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
+/// affine Gotoh DP cells when per-column `entropy_bins` are active.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hot-path DP row kernel operates directly on borrowed scratch slices and pre-unpacked query parameters"
+)]
+pub(super) fn step_pass1_row_entropy_weighted(
+    centroid: &[Residue],
+    bins: &[EntropyBin],
+    scores_q: &[i8; Residue::COUNT],
+    q_aa: usize,
+    q_bias: i8,
+    is_last_q: bool,
+    free_query_overhang: bool,
+    mut prev_h_diag: i64,
+    h_packed: &mut [i64],
+    f_packed: &mut [i64],
+) {
+    let centroid_len = centroid.len();
+    let mut e_val = NEG_INF_PACKED;
+    for (c_idx, &c_res) in centroid.iter().enumerate() {
+        let col = c_idx + 1;
+        let is_last_c = col == centroid_len;
+        let c_bin = bins.get(c_idx).copied();
+        let c_aa = c_res.as_usize();
+        let (adj_sub, col_gap_open) =
+            entropy_adjusted_sub_and_gap(i32::from(scores_q[c_aa]), q_bias, c_bin);
+        let col_gap_open_packed = i64::from(col_gap_open) << 32;
+        let (f_open_packed, f_ext_packed) = if is_last_c {
+            if free_query_overhang {
+                (0, 0)
+            } else {
+                (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
+            }
+        } else {
+            (col_gap_open_packed, GAP_EXTEND_PACKED)
+        };
+        let e_open_packed = if is_last_q && !free_query_overhang {
+            GAP_EXTEND_PACKED
+        } else {
+            col_gap_open_packed
+        };
+        let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q_aa == c_aa) << 16) | 1;
+        let diag = prev_h_diag + sub_and_stats;
+
+        let h_up = h_packed[col];
+        prev_h_diag = h_up;
+
+        let f_from_m = h_up + f_open_packed;
+        let f_from_f = f_packed[col] + f_ext_packed;
+        let f_curr = if ge_packed_score(f_from_f, f_from_m) {
+            f_from_f
+        } else {
+            f_from_m
+        };
+        f_packed[col] = f_curr;
+
+        let e_from_m = h_packed[col - 1] + e_open_packed;
+        let e_from_e = e_val + GAP_EXTEND_PACKED;
+        let e_curr = if ge_packed_score(e_from_e, e_from_m) {
+            e_from_e
+        } else {
+            e_from_m
+        };
+        e_val = e_curr;
+
+        let best_gap = if ge_packed_score(f_curr, e_curr) {
+            f_curr
+        } else {
+            e_curr
+        };
+        h_packed[col] = if ge_packed_score(diag, best_gap) {
+            diag
+        } else {
+            best_gap
+        };
+    }
+}
+
 #[inline]
 pub(super) fn empty_centroid_alignment(
     query: &[Residue],

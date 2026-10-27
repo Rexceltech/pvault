@@ -1291,16 +1291,13 @@ impl RawClusterBiophysZone {
         let first_mw = member_mw_deca_da(first_len, mean_res_mass_q);
         let first_cys_pct = member_cys_pct_q(first_bio.cys, first_len);
 
-        let mut min_bio = first_bio;
-        let mut max_bio = first_bio;
+        let (min_bio, max_bio) = crate::simd::minmax_raw_seq_biophys(member_biophys);
         let mut min_mw = first_mw;
         let mut max_mw = first_mw;
         let mut min_cys_pct = first_cys_pct;
         let mut max_cys_pct = first_cys_pct;
 
         for (bio, entry) in member_biophys.iter().zip(seq_entries.iter()).skip(1) {
-            min_bio = min_bio.min_elem(*bio);
-            max_bio = max_bio.max_elem(*bio);
             let mw = member_mw_deca_da(entry.seq_len, mean_res_mass_q);
             min_mw = min_mw.min(mw);
             max_mw = max_mw.max(mw);

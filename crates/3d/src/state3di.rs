@@ -12,7 +12,7 @@
 //!   features + 8 exact chiral `sin/cos(phi, psi)` backbone torsion components for `i` and `j`) and
 //!   quantizes through a 4D VQ-VAE encoder (`18 -> 16 -> 16 -> 4 -> 20 centroids`).
 
-use crate::nerf::{BackboneResidueAtoms, cross, dist_sq, dot, normalize, sub};
+use crate::nerf::{BackboneResidueAtoms, cross, dot, normalize, sub};
 use crate::state3di_weights::{
     DEFAULT_3DI_VQVAE_WEIGHTS, NUM_3DI_FEATURES, VQVAE_HIDDEN_DIM, VQVAE_LATENT_DIM,
     VQVAE_NUM_CENTROIDS, VqVaeEncoderWeights,
@@ -122,12 +122,42 @@ fn compute_residue_phi_psi_sincos(
     [sin_phi, cos_phi, sin_psi, cos_psi]
 }
 
-/// Evaluates the 4D latent embedding `z in R^4` of `desc` using `weights`.
+struct TransposedVqVaeWeights {
+    w1: [[f32; VQVAE_HIDDEN_DIM]; NUM_3DI_FEATURES],
+    w2: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM],
+    w3: [[f32; VQVAE_LATENT_DIM]; VQVAE_HIDDEN_DIM],
+}
+
+impl TransposedVqVaeWeights {
+    #[inline]
+    fn from_weights(weights: &VqVaeEncoderWeights) -> Self {
+        let mut w1 = [[0.0f32; VQVAE_HIDDEN_DIM]; NUM_3DI_FEATURES];
+        for (o, row) in weights.w1.iter().enumerate() {
+            for (k, &val) in row.iter().enumerate() {
+                w1[k][o] = val;
+            }
+        }
+        let mut w2 = [[0.0f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM];
+        for (o, row) in weights.w2.iter().enumerate() {
+            for (k, &val) in row.iter().enumerate() {
+                w2[k][o] = val;
+            }
+        }
+        let mut w3 = [[0.0f32; VQVAE_LATENT_DIM]; VQVAE_HIDDEN_DIM];
+        for (o, row) in weights.w3.iter().enumerate() {
+            for (k, &val) in row.iter().enumerate() {
+                w3[k][o] = val;
+            }
+        }
+        Self { w1, w2, w3 }
+    }
+}
+
 #[inline]
-#[must_use]
-pub fn project_descriptor_latent_4d(
+fn project_descriptor_latent_4d_transposed(
     desc: &Chiral3DiDescriptor,
     weights: &VqVaeEncoderWeights,
+    trans: &TransposedVqVaeWeights,
 ) -> [f32; VQVAE_LATENT_DIM] {
     let mut x_norm = [0.0f32; NUM_3DI_FEATURES];
     for (((dst, &raw), &mean), &inv_std) in x_norm
@@ -144,43 +174,53 @@ pub fn project_descriptor_latent_4d(
         };
     }
 
-    let mut h1 = [0.0f32; VQVAE_HIDDEN_DIM];
-    for (o, (row, &bias)) in weights.w1.iter().zip(weights.b1.iter()).enumerate() {
-        let mut acc = bias;
-        for (w, &x) in row.iter().zip(x_norm.iter()) {
-            acc = w.mul_add(x, acc);
+    let mut h1 = weights.b1;
+    for (&x, col) in x_norm.iter().zip(&trans.w1) {
+        for (slot, &w) in h1.iter_mut().zip(col) {
+            *slot = w.mul_add(x, *slot);
         }
-        h1[o] = acc.max(0.0);
+    }
+    for slot in &mut h1 {
+        *slot = slot.max(0.0);
     }
 
-    let mut h2 = [0.0f32; VQVAE_HIDDEN_DIM];
-    for (o, (row, &bias)) in weights.w2.iter().zip(weights.b2.iter()).enumerate() {
-        let mut acc = bias;
-        for (w, &x) in row.iter().zip(h1.iter()) {
-            acc = w.mul_add(x, acc);
+    let mut h2 = weights.b2;
+    for (&x, col) in h1.iter().zip(&trans.w2) {
+        for (slot, &w) in h2.iter_mut().zip(col) {
+            *slot = w.mul_add(x, *slot);
         }
-        h2[o] = acc.max(0.0);
+    }
+    for slot in &mut h2 {
+        *slot = slot.max(0.0);
     }
 
-    let mut z = [0.0f32; VQVAE_LATENT_DIM];
-    for (o, (row, &bias)) in weights.w3.iter().zip(weights.b3.iter()).enumerate() {
-        let mut acc = bias;
-        for (w, &x) in row.iter().zip(h2.iter()) {
-            acc = w.mul_add(x, acc);
+    let mut z = weights.b3;
+    for (&x, col) in h2.iter().zip(&trans.w3) {
+        for (slot, &w) in z.iter_mut().zip(col) {
+            *slot = w.mul_add(x, *slot);
         }
-        z[o] = acc;
     }
     z
 }
 
-/// Quantizes an 18-dimensional [`Chiral3DiDescriptor`] to the nearest of the 20 4D codebook centroids (`S0..=S19`).
+/// Evaluates the 4D latent embedding `z in R^4` of `desc` using `weights`.
 #[inline]
 #[must_use]
-pub fn encode_descriptor_with_weights(
+pub fn project_descriptor_latent_4d(
     desc: &Chiral3DiDescriptor,
     weights: &VqVaeEncoderWeights,
+) -> [f32; VQVAE_LATENT_DIM] {
+    let trans = TransposedVqVaeWeights::from_weights(weights);
+    project_descriptor_latent_4d_transposed(desc, weights, &trans)
+}
+
+#[inline]
+fn encode_descriptor_with_transposed_weights(
+    desc: &Chiral3DiDescriptor,
+    weights: &VqVaeEncoderWeights,
+    trans: &TransposedVqVaeWeights,
 ) -> State3Di {
-    let z = project_descriptor_latent_4d(desc, weights);
+    let z = project_descriptor_latent_4d_transposed(desc, weights, trans);
     if !z.iter().all(|v| v.is_finite()) {
         return State3Di::Unknown;
     }
@@ -198,6 +238,17 @@ pub fn encode_descriptor_with_weights(
         }
     }
     State3Di::ALL[best_idx.min(VQVAE_NUM_CENTROIDS - 1)]
+}
+
+/// Quantizes an 18-dimensional [`Chiral3DiDescriptor`] to the nearest of the 20 4D codebook centroids (`S0..=S19`).
+#[inline]
+#[must_use]
+pub fn encode_descriptor_with_weights(
+    desc: &Chiral3DiDescriptor,
+    weights: &VqVaeEncoderWeights,
+) -> State3Di {
+    let trans = TransposedVqVaeWeights::from_weights(weights);
+    encode_descriptor_with_transposed_weights(desc, weights, &trans)
 }
 
 #[inline]
@@ -273,36 +324,39 @@ fn precompute_chain_kinematics(
     atoms: &[BackboneResidueAtoms],
 ) -> (Vec<NearestVirtualPartner>, Vec<[f32; 3]>, Vec<[f32; 4]>) {
     let n = atoms.len();
-    let virtual_centers: Vec<[f32; 3]> = atoms
-        .iter()
-        .map(|a| {
-            let d = sub(a.cb, a.ca);
-            [
-                1.5f32.mul_add(d[0], a.ca[0]),
-                1.5f32.mul_add(d[1], a.ca[1]),
-                1.5f32.mul_add(d[2], a.ca[2]),
-            ]
-        })
-        .collect();
+    let mut vc = Vec::with_capacity(n);
+    for a in atoms {
+        let d = sub(a.cb, a.ca);
+        vc.push([
+            1.5f32.mul_add(d[0], a.ca[0]),
+            1.5f32.mul_add(d[1], a.ca[1]),
+            1.5f32.mul_add(d[2], a.ca[2]),
+        ]);
+    }
 
     let mut nearest_partners = vec![NearestVirtualPartner::NONE; n];
     for i in 0..n.saturating_sub(2) {
-        let vi = virtual_centers[i];
+        let vi = vc[i];
+        let mut partner_i = nearest_partners[i];
         #[expect(
             clippy::cast_possible_truncation,
             reason = "protein chain length n fits well within u32"
         )]
         let i_u32 = i as u32;
-        for j in (i + 2)..n {
-            let d2 = dist_sq(vi, virtual_centers[j]);
+        for (j, &vj) in vc.iter().enumerate().skip(i + 2) {
+            let dx = vi[0] - vj[0];
+            let dy = vi[1] - vj[1];
+            let dz = vi[2] - vj[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "protein chain length n fits well within u32"
             )]
             let j_u32 = j as u32;
-            nearest_partners[i].record_if_closer(j_u32, d2);
+            partner_i.record_if_closer(j_u32, d2);
             nearest_partners[j].record_if_closer(i_u32, d2);
         }
+        nearest_partners[i] = partner_i;
     }
 
     let mut ca_steps = vec![[0.0f32; 3]; n];
@@ -351,6 +405,7 @@ pub fn extract_3di_sequence_with_weights(
     if n < 3 {
         return vec![State3Di::Unknown; n];
     }
+    let trans = TransposedVqVaeWeights::from_weights(weights);
     let (nearest_partners, ca_steps, sincos_torsions) = precompute_chain_kinematics(atoms);
     let mut out = Vec::with_capacity(n);
     out.push(State3Di::Unknown);
@@ -360,7 +415,9 @@ pub fn extract_3di_sequence_with_weights(
             continue;
         };
         let desc = build_residue_descriptor(i, j, n, atoms, &ca_steps, &sincos_torsions);
-        out.push(encode_descriptor_with_weights(&desc, weights));
+        out.push(encode_descriptor_with_transposed_weights(
+            &desc, weights, &trans,
+        ));
     }
     out.push(State3Di::Unknown);
     out

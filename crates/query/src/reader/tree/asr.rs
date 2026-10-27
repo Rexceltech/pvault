@@ -196,18 +196,17 @@ impl AsrLeafColumnState {
             Self::Uniform => 0.05,
         }
     }
+}
 
-    #[inline]
-    fn upward_transition_contrib(self, trans_row: &[f32; 20]) -> f32 {
-        match self {
-            Self::Gap => 1.0,
-            Self::Observed { idx20 } => {
-                let p = trans_row[usize::from(idx20)];
-                p + 1e-6 * (1.0 - p)
-            }
-            Self::Uniform => 0.05,
+#[inline]
+fn transpose_20x20(m: &[[f32; 20]; 20]) -> [[f32; 20]; 20] {
+    let mut t = [[0.0_f32; 20]; 20];
+    for (r, row) in m.iter().enumerate() {
+        for (c, &val) in row.iter().enumerate() {
+            t[c][r] = val;
         }
     }
+    t
 }
 
 /// Single directed parent-to-child step along the root-to-target ancestor chain.
@@ -215,7 +214,7 @@ struct AsrDownwardStep {
     child_idx: usize,
     sibling_idx: Option<usize>,
     trans_child: [[f32; 20]; 20],
-    trans_sib: [[f32; 20]; 20],
+    trans_sib_t: [[f32; 20]; 20],
 }
 
 /// Directed ancestor path from `root_id` to `target_idx` exploiting tree $d$-separation.
@@ -266,7 +265,7 @@ impl AsrAncestorPath {
                 child_idx: cur,
                 sibling_idx,
                 trans_child: build_asr_transition_matrix(model, t_child),
-                trans_sib: build_asr_transition_matrix(model, t_sib),
+                trans_sib_t: transpose_20x20(&build_asr_transition_matrix(model, t_sib)),
             });
             cur = parent_idx;
             guard += 1;
@@ -306,7 +305,7 @@ impl AsrAncestorPath {
 
                 // Stage 1: Factor sibling upward contribution + parent downward weight in O(20^2)
                 let sib_contrib = match step.sibling_idx {
-                    Some(sib) => tree.child_upward_vector(sib, col, &step.trans_sib, up_slab),
+                    Some(sib) => tree.child_upward_vector(sib, col, &step.trans_sib_t, up_slab),
                     None => [1.0_f32; 20],
                 };
                 let mut parent_weight = [0.0_f32; 20];
@@ -314,23 +313,25 @@ impl AsrAncestorPath {
                     parent_weight[p_state] = cur_down[p_state] * sib_contrib[p_state];
                 }
 
-                // Stage 2: Contract parent_weight with trans_child in O(20^2)
+                // Stage 2: Contract parent_weight with trans_child in O(20^2) via contiguous row AXPY
                 let mut next_down = [0.0_f32; 20];
-                let mut max_d = 0.0_f32;
-                for (a_child, slot) in next_down.iter_mut().enumerate() {
-                    let mut sum_p = 0.0_f32;
-                    for (p_state, &pw) in parent_weight.iter().enumerate() {
-                        sum_p += pw * step.trans_child[p_state][a_child];
+                for (&pw, row) in parent_weight.iter().zip(&step.trans_child) {
+                    for (slot, &t_val) in next_down.iter_mut().zip(row) {
+                        *slot += pw * t_val;
                     }
-                    let val = sum_p.max(1e-30);
+                }
+                let mut max_d = 0.0_f32;
+                for slot in &mut next_down {
+                    let val = slot.max(1e-30);
                     *slot = val;
                     if val > max_d {
                         max_d = val;
                     }
                 }
                 if max_d > 0.0 {
+                    let inv_max_d = 1.0 / max_d;
                     for val in &mut next_down {
-                        *val /= max_d;
+                        *val *= inv_max_d;
                     }
                 }
                 cur_down = next_down;
@@ -370,27 +371,31 @@ impl PhylogeneticTree {
         &self,
         child_idx: usize,
         col: usize,
-        trans_child: &[[f32; 20]; 20],
+        trans_child_t: &[[f32; 20]; 20],
         up_slab: &[f32],
     ) -> [f32; 20] {
         if matches!(self.nodes[child_idx].kind, TreeNodeKind::Leaf(_)) {
-            let state = self.leaf_column_state(child_idx, col);
-            let mut out = [0.0_f32; 20];
-            for (a, row) in trans_child.iter().enumerate() {
-                out[a] = state.upward_transition_contrib(row);
+            match self.leaf_column_state(child_idx, col) {
+                AsrLeafColumnState::Gap => [1.0_f32; 20],
+                AsrLeafColumnState::Uniform => [0.05_f32; 20],
+                AsrLeafColumnState::Observed { idx20 } => {
+                    let col_vec = &trans_child_t[usize::from(idx20)];
+                    let mut out = [0.0_f32; 20];
+                    for (slot, &p) in out.iter_mut().zip(col_vec) {
+                        *slot = p + 1e-6 * (1.0 - p);
+                    }
+                    out
+                }
             }
-            out
         } else {
             let c_len = self.centroid_len as usize;
             let base_child = (child_idx * c_len + col) * 20;
             let child_up = &up_slab[base_child..base_child + 20];
             let mut out = [0.0_f32; 20];
-            for (a, row) in trans_child.iter().enumerate() {
-                let mut sum = 0.0_f32;
-                for b in 0..20 {
-                    sum += row[b] * child_up[b];
+            for (&cu, col_vec) in child_up.iter().zip(trans_child_t) {
+                for (slot, &t_val) in out.iter_mut().zip(col_vec) {
+                    *slot += t_val * cu;
                 }
-                out[a] = sum;
             }
             out
         }
@@ -431,8 +436,8 @@ impl PhylogeneticTree {
                     let t_r = rc
                         .and_then(|i| self.nodes.get(i))
                         .map_or(0.05, |n| n.branch_length.clamp(1e-4, 5.0));
-                    let trans_l = build_asr_transition_matrix(model, t_l);
-                    let trans_r = build_asr_transition_matrix(model, t_r);
+                    let trans_l_t = transpose_20x20(&build_asr_transition_matrix(model, t_l));
+                    let trans_r_t = transpose_20x20(&build_asr_transition_matrix(model, t_r));
 
                     for c in 0..c_len {
                         let s_l = lc.map_or(0b10, |l| indel_slab[l * c_len + c]);
@@ -441,26 +446,28 @@ impl PhylogeneticTree {
                         indel_slab[u * c_len + c] = if inter != 0 { inter } else { s_l | s_r };
 
                         let l_vec = match lc {
-                            Some(l) => self.child_upward_vector(l, c, &trans_l, &up_slab),
+                            Some(l) => self.child_upward_vector(l, c, &trans_l_t, &up_slab),
                             None => [1.0_f32; 20],
                         };
                         let r_vec = match rc {
-                            Some(r) => self.child_upward_vector(r, c, &trans_r, &up_slab),
+                            Some(r) => self.child_upward_vector(r, c, &trans_r_t, &up_slab),
                             None => [1.0_f32; 20],
                         };
 
                         let base_u = (u * c_len + c) * 20;
+                        let up_slice = &mut up_slab[base_u..base_u + 20];
                         let mut max_val = 0.0_f32;
-                        for a in 0..20 {
-                            let prod = (l_vec[a] * r_vec[a]).max(1e-30);
-                            up_slab[base_u + a] = prod;
+                        for ((slot, &lv), &rv) in up_slice.iter_mut().zip(&l_vec).zip(&r_vec) {
+                            let prod = (lv * rv).max(1e-30);
+                            *slot = prod;
                             if prod > max_val {
                                 max_val = prod;
                             }
                         }
                         if max_val > 0.0 {
-                            for a in 0..20 {
-                                up_slab[base_u + a] /= max_val;
+                            let inv_max = 1.0 / max_val;
+                            for slot in up_slice {
+                                *slot *= inv_max;
                             }
                         }
                     }

@@ -2,11 +2,12 @@
 //! (`pvault_core::search::align_dp::pssm_dp`).
 
 use super::{
-    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_EXTEND_PACKED, GAP_OPEN,
-    NEG_INF, NEG_INF_PACKED, TRACE_EXTEND_E, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY,
-    TRACE_PRED_INSERT_IN_CENTROID, TRACE_PRED_MATCH_OR_SUB, align_query_to_centroid_with_options,
-    empty_centroid_alignment, entropy_adjusted_sub_and_gap, ge_packed_score, init_trace_first_row,
-    pack_dp_score_only, terminal_overhang_gap_params, traceback_affine_dp, unpack_dp_stats,
+    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_OPEN, NEG_INF, NEG_INF_PACKED,
+    TRACE_EXTEND_E, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_INSERT_IN_CENTROID,
+    TRACE_PRED_MATCH_OR_SUB, align_query_to_centroid_with_options, empty_centroid_alignment,
+    entropy_adjusted_sub_and_gap, init_trace_first_row, pack_dp_score_only,
+    step_pass1_row_entropy_weighted, step_pass1_row_uniform_gaps, terminal_overhang_gap_params,
+    traceback_affine_dp, unpack_dp_stats,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
@@ -275,7 +276,7 @@ fn score_and_stats_pass1_pssm_with_options(
         let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
         let q_aa = q_res.as_usize();
         let scores_q = pssm.row(q_idx);
-        let mut prev_h_diag = h_packed[0];
+        let prev_h_diag = h_packed[0];
 
         if free_query_overhang {
             h_packed[0] = 0;
@@ -285,64 +286,31 @@ fn score_and_stats_pass1_pssm_with_options(
         }
         f_packed[0] = NEG_INF_PACKED;
 
-        let mut e_val = NEG_INF_PACKED;
-
-        for (c_idx, &c_res) in centroid.iter().enumerate() {
-            let col = c_idx + 1;
-            let is_last_c = col == centroid_len;
-            let c_bin = entropy_bins.and_then(|bins| bins.get(c_idx).copied());
-            let c_aa = c_res.as_usize();
-            let (adj_sub, col_gap_open) =
-                entropy_adjusted_sub_and_gap(i32::from(scores_q[c_aa]), q_bias, c_bin);
-            let col_gap_open_packed = i64::from(col_gap_open) << 32;
-            let (f_open_packed, f_ext_packed) = if is_last_c {
-                if free_query_overhang {
-                    (0, 0)
-                } else {
-                    (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
-                }
-            } else {
-                (col_gap_open_packed, GAP_EXTEND_PACKED)
-            };
-            let e_open_packed = if is_last_q && !free_query_overhang {
-                GAP_EXTEND_PACKED
-            } else {
-                col_gap_open_packed
-            };
-            let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q_aa == c_aa) << 16) | 1;
-            let diag = prev_h_diag + sub_and_stats;
-
-            let h_up = h_packed[col];
-            prev_h_diag = h_up;
-
-            let f_from_m = h_up + f_open_packed;
-            let f_from_f = f_packed[col] + f_ext_packed;
-            let f_curr = if ge_packed_score(f_from_f, f_from_m) {
-                f_from_f
-            } else {
-                f_from_m
-            };
-            f_packed[col] = f_curr;
-
-            let e_from_m = h_packed[col - 1] + e_open_packed;
-            let e_from_e = e_val + GAP_EXTEND_PACKED;
-            let e_curr = if ge_packed_score(e_from_e, e_from_m) {
-                e_from_e
-            } else {
-                e_from_m
-            };
-            e_val = e_curr;
-
-            let best_gap = if ge_packed_score(f_curr, e_curr) {
-                f_curr
-            } else {
-                e_curr
-            };
-            h_packed[col] = if ge_packed_score(diag, best_gap) {
-                diag
-            } else {
-                best_gap
-            };
+        if let Some(bins) = entropy_bins {
+            step_pass1_row_entropy_weighted(
+                centroid,
+                bins,
+                scores_q,
+                q_aa,
+                q_bias,
+                is_last_q,
+                free_query_overhang,
+                prev_h_diag,
+                h_packed,
+                f_packed,
+            );
+        } else {
+            step_pass1_row_uniform_gaps(
+                centroid,
+                scores_q,
+                q_aa,
+                q_bias,
+                is_last_q,
+                free_query_overhang,
+                prev_h_diag,
+                h_packed,
+                f_packed,
+            );
         }
     }
 

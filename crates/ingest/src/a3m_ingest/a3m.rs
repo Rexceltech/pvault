@@ -4,7 +4,9 @@ use super::{
     ClusterProfileAccumulator, PARALLEL_BLOCK_BATCH, PARALLEL_BYTE_BUDGET, PARALLEL_SEQ_BATCH,
     ParsedFastaHeader, parse_fasta_header, strip_nul_and_outer_whitespace, trim_ascii_slice,
 };
+use core::num::NonZeroU16;
 use pvault_core::delta::{DeltaEncoder, EncodedMemberDelta};
+use pvault_core::simd::first_mismatch_offset;
 use pvault_core::types::{CentroidPos, Residue};
 use pvault_storage::stockholm::IngestCluster;
 use rayon::prelude::*;
@@ -66,12 +68,20 @@ fn parse_a3m_records<'a>(
     Ok((family_ac, family_id, records))
 }
 
+struct ParsedCentroidMaster {
+    centroid: Vec<Residue>,
+    centroid_upper: Vec<u8>,
+    master_cols: Vec<MasterCentroidCol>,
+    has_centroid_gaps: bool,
+}
+
 fn parse_centroid_master_cols(
     centroid_acc: &str,
     centroid_slices: &[&[u8]],
     default_family: &str,
-) -> anyhow::Result<(Vec<Residue>, Vec<MasterCentroidCol>, bool)> {
+) -> anyhow::Result<ParsedCentroidMaster> {
     let mut centroid: Vec<Residue> = Vec::new();
+    let mut centroid_upper: Vec<u8> = Vec::new();
     let mut master_cols: Vec<MasterCentroidCol> = Vec::new();
     let mut has_centroid_gaps = false;
 
@@ -93,6 +103,7 @@ fn parse_centroid_master_cols(
                     })?;
                     let c_idx = centroid.len();
                     centroid.push(res);
+                    centroid_upper.push(res.to_ascii_upper());
                     master_cols.push(MasterCentroidCol::CentroidResidue { c_idx, ref_aa: res });
                 }
                 _ => {
@@ -103,7 +114,12 @@ fn parse_centroid_master_cols(
             }
         }
     }
-    Ok((centroid, master_cols, has_centroid_gaps))
+    Ok(ParsedCentroidMaster {
+        centroid,
+        centroid_upper,
+        master_cols,
+        has_centroid_gaps,
+    })
 }
 
 /// Builds a single `IngestCluster` from an in-memory `.a3m` byte slice with **zero dynamic programming**.
@@ -125,8 +141,12 @@ pub fn build_cluster_from_a3m_bytes(
 
     // Record 0 is the Centroid `C_k`.
     let (centroid_hdr, centroid_slices) = &records[0];
-    let (centroid, master_cols, has_centroid_gaps) =
-        parse_centroid_master_cols(&centroid_hdr.accession, centroid_slices, default_family)?;
+    let ParsedCentroidMaster {
+        centroid,
+        centroid_upper,
+        master_cols,
+        has_centroid_gaps,
+    } = parse_centroid_master_cols(&centroid_hdr.accession, centroid_slices, default_family)?;
 
     let centroid_len = centroid.len();
     if centroid_len == 0 {
@@ -162,6 +182,7 @@ pub fn build_cluster_from_a3m_bytes(
         } else {
             encode_member_delta_gapless_centroid(
                 &acc.centroid,
+                &centroid_upper,
                 &m_slices,
                 &m_hdr.accession,
                 default_family,
@@ -190,6 +211,7 @@ pub fn build_cluster_from_a3m_bytes(
 #[inline]
 fn encode_member_delta_gapless_centroid(
     centroid: &[Residue],
+    centroid_upper: &[u8],
     m_slices: &[&[u8]],
     member_acc: &str,
     cluster_name: &str,
@@ -200,7 +222,28 @@ fn encode_member_delta_gapless_centroid(
     let mut encoder = DeltaEncoder::with_leading_overhang(CentroidPos(0), 8);
 
     for &slice in m_slices {
-        for &b in slice {
+        let mut s_pos = 0usize;
+        while s_pos < slice.len() {
+            if c_idx < centroid_len {
+                let eq_len = first_mismatch_offset(&slice[s_pos..], &centroid_upper[c_idx..]);
+                if eq_len > 0
+                    && let Ok(eq_u16) = u16::try_from(eq_len)
+                    && let Some(nz_len) = NonZeroU16::new(eq_u16)
+                {
+                    for (offset, &aa) in centroid[c_idx..c_idx + eq_len].iter().enumerate() {
+                        col_counts[c_idx + offset][aa.as_usize()] += 1;
+                    }
+                    encoder.emit_match_run(nz_len)?;
+                    c_idx += eq_len;
+                    s_pos += eq_len;
+                    if s_pos >= slice.len() {
+                        break;
+                    }
+                }
+            }
+
+            let b = slice[s_pos];
+            s_pos += 1;
             match b {
                 b'.' | b' ' | b'\t' | b'\r' | b'\n' => {}
                 b'-' => {

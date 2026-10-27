@@ -305,17 +305,20 @@ pub fn compute_ca_lddt(
     let max_d_b_sq = max_d_b * max_d_b;
     let mut accumulators = vec![ResidueLddtAccumulator::default(); n_ali];
 
+    let ca_a: Vec<[f32; 3]> = a.iter().map(|r| r.ca).collect();
+    let ca_b: Vec<[f32; 3]> = b.iter().take(n_ali).map(|r| r.ca).collect();
+
     for i in 0..n_ali {
-        let ca_a_i = a[i].ca;
-        let ca_b_i = b[i].ca;
+        let ca_a_i = ca_a[i];
+        let ca_b_i = ca_b[i];
 
         for j in (i + 1)..n_ali {
-            let d_a_sq = dist_sq(ca_a_i, a[j].ca);
+            let d_a_sq = dist_sq(ca_a_i, ca_a[j]);
             if d_a_sq <= r0_sq {
                 accumulators[i].total_checks += 4;
                 accumulators[j].total_checks += 4;
 
-                let d_b_sq = dist_sq(ca_b_i, b[j].ca);
+                let d_b_sq = dist_sq(ca_b_i, ca_b[j]);
                 if d_b_sq >= max_d_b_sq {
                     continue;
                 }
@@ -336,8 +339,8 @@ pub fn compute_ca_lddt(
 
         // Unaligned reference partners j in n_ali..l_ref within r0 contribute to the
         // reference denominator (total_checks += 4) with 0 preserved thresholds.
-        for unaligned_ref in &a[n_ali..l_ref] {
-            if dist_sq(ca_a_i, unaligned_ref.ca) <= r0_sq {
+        for &unaligned_ca in &ca_a[n_ali..l_ref] {
+            if dist_sq(ca_a_i, unaligned_ca) <= r0_sq {
                 accumulators[i].total_checks += 4;
             }
         }
@@ -385,6 +388,10 @@ pub fn compute_ca_lddt(
     clippy::cast_precision_loss,
     reason = "lDDT ratios are in [0.0, 1.0] and residue counts fit in f32/f64"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Full-chain reference normalized lDDT keeps contiguous SoA coordinate extraction and upper-triangle evaluation in-place"
+)]
 pub fn compute_ca_lddt_normalized(
     full_query: &[BackboneResidueAtoms],
     full_target: &[BackboneResidueAtoms],
@@ -423,13 +430,18 @@ pub fn compute_ca_lddt_normalized(
         };
     }
 
-    let mut aligned = Vec::with_capacity(aligned_pairs.len().min(l_ref));
-    let mut unaligned = Vec::new();
+    let mut aligned_q_idx = Vec::with_capacity(aligned_pairs.len().min(l_ref));
+    let mut aligned_ca_q = Vec::with_capacity(aligned_pairs.len().min(l_ref));
+    let mut aligned_ca_t = Vec::with_capacity(aligned_pairs.len().min(l_ref));
+    let mut unaligned_ca_q = Vec::new();
     for (q_idx, &t_mapped) in query_to_target.iter().enumerate() {
         if t_mapped == u32::MAX {
-            unaligned.push(q_idx);
+            unaligned_ca_q.push(full_query[q_idx].ca);
         } else {
-            aligned.push((q_idx, t_mapped as usize));
+            let t_idx = t_mapped as usize;
+            aligned_q_idx.push(q_idx);
+            aligned_ca_q.push(full_query[q_idx].ca);
+            aligned_ca_t.push(full_target[t_idx].ca);
         }
     }
 
@@ -440,18 +452,20 @@ pub fn compute_ca_lddt_normalized(
     let mut accumulators = vec![ResidueLddtAccumulator::default(); l_ref];
 
     // 1. Symmetric upper-triangle evaluation over aligned query residue pairs (a < b)
-    for a_idx in 0..aligned.len() {
-        let (qi, ti) = aligned[a_idx];
-        let ca_q_i = full_query[qi].ca;
-        let ca_t_i = full_target[ti].ca;
+    let n_aligned = aligned_q_idx.len();
+    for a_idx in 0..n_aligned {
+        let qi = aligned_q_idx[a_idx];
+        let ca_q_i = aligned_ca_q[a_idx];
+        let ca_t_i = aligned_ca_t[a_idx];
 
-        for &(qj, tj) in &aligned[(a_idx + 1)..] {
-            let d_q_sq = dist_sq(ca_q_i, full_query[qj].ca);
+        for b_idx in (a_idx + 1)..n_aligned {
+            let d_q_sq = dist_sq(ca_q_i, aligned_ca_q[b_idx]);
             if d_q_sq <= r0_sq {
+                let qj = aligned_q_idx[b_idx];
                 accumulators[qi].total_checks += 4;
                 accumulators[qj].total_checks += 4;
 
-                let d_t_sq = dist_sq(ca_t_i, full_target[tj].ca);
+                let d_t_sq = dist_sq(ca_t_i, aligned_ca_t[b_idx]);
                 if d_t_sq >= max_d_b_sq {
                     continue;
                 }
@@ -472,8 +486,8 @@ pub fn compute_ca_lddt_normalized(
 
         // 2. Unaligned spatial partners within r0 contribute to the reference denominator
         // (total_checks += 4) with 0 preserved thresholds and zero sqrt() calls.
-        for &qu in &unaligned {
-            if dist_sq(ca_q_i, full_query[qu].ca) <= r0_sq {
+        for &ca_u in &unaligned_ca_q {
+            if dist_sq(ca_q_i, ca_u) <= r0_sq {
                 accumulators[qi].total_checks += 4;
             }
         }

@@ -4,6 +4,7 @@
 //! (5 bits/residue)—never 8-bit ASCII FASTA with headers interspersed.
 //! Also provides 5-bit `State3Di` packing and 2-bit per-column Shannon entropy packing.
 
+use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
 use crate::types::{CentroidPos, EntropyBin, Residue, State3Di};
 
 /// Returns the byte length required to store `len` 5-bit symbols: `ceil(len * 5 / 8)`.
@@ -25,6 +26,7 @@ pub const fn packed_2bit_byte_len(len: usize) -> usize {
 trait PackedSymbol5Bit: Copy {
     fn to_u5(self) -> u8;
     fn from_u5(code: u8) -> Option<Self>;
+    fn decode_8_swar(w: u64) -> Option<[Self; 8]>;
 }
 
 impl PackedSymbol5Bit for Residue {
@@ -37,6 +39,11 @@ impl PackedSymbol5Bit for Residue {
     fn from_u5(code: u8) -> Option<Self> {
         Self::from_u8(code)
     }
+
+    #[inline]
+    fn decode_8_swar(w: u64) -> Option<[Self; 8]> {
+        decode_8_residues_swar(w)
+    }
 }
 
 impl PackedSymbol5Bit for State3Di {
@@ -48,6 +55,11 @@ impl PackedSymbol5Bit for State3Di {
     #[inline]
     fn from_u5(code: u8) -> Option<Self> {
         Self::from_u8(code)
+    }
+
+    #[inline]
+    fn decode_8_swar(w: u64) -> Option<[Self; 8]> {
+        decode_8_state3di_swar(w)
     }
 }
 
@@ -123,14 +135,11 @@ fn unpack_5bit_symbols_into<T: PackedSymbol5Bit>(
     for _ in 0..full_groups {
         let b = &packed[src_off..src_off + 5];
         let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
-        for shift in [0u32, 5, 10, 15, 20, 25, 30, 35] {
-            let code = ((w >> shift) & 0x1F) as u8;
-            let Some(sym) = T::from_u5(code) else {
-                out.clear();
-                return false;
-            };
-            out.push(sym);
-        }
+        let Some(block) = T::decode_8_swar(w) else {
+            out.clear();
+            return false;
+        };
+        out.extend_from_slice(&block);
         src_off += 5;
     }
     let rem = len % 8;
@@ -260,12 +269,21 @@ pub fn unpack_entropy_at(packed: &[u8], pos: CentroidPos) -> EntropyBin {
 /// Unpacks `len` 2-bit column `EntropyBin`s.
 #[must_use]
 pub fn unpack_entropy_2bit(packed: &[u8], len: usize) -> Vec<EntropyBin> {
-    (0..len)
-        .map(|i| {
-            let pos = u16::try_from(i).unwrap_or(u16::MAX);
-            unpack_entropy_at(packed, CentroidPos(pos))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(len);
+    let full_bytes = (len / 4).min(packed.len());
+    for &b in &packed[..full_bytes] {
+        out.extend_from_slice(&[
+            EntropyBin::from_u2(b & 0x03),
+            EntropyBin::from_u2((b >> 2) & 0x03),
+            EntropyBin::from_u2((b >> 4) & 0x03),
+            EntropyBin::from_u2((b >> 6) & 0x03),
+        ]);
+    }
+    for i in (full_bytes * 4)..len {
+        let pos = u16::try_from(i).unwrap_or(u16::MAX);
+        out.push(unpack_entropy_at(packed, CentroidPos(pos)));
+    }
+    out
 }
 
 /// Counts how many columns in `0..len` have `EntropyBin::Conserved` (`0b00`, $H < 0.25\text{ bits}$)

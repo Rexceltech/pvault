@@ -47,16 +47,20 @@ fn find_best_nj_pair(
     row_sums: &[f32],
     max_nodes: usize,
 ) -> (usize, usize) {
-    let r = active.len() as f32;
+    let n = active.len();
+    let r_minus_2 = (n as f32) - 2.0;
     let mut best_pair = (0usize, 1usize);
     let mut best_q = f32::INFINITY;
-    for (a_idx, &u) in active.iter().enumerate() {
-        for (b_idx, &v) in active.iter().enumerate().skip(a_idx + 1) {
-            let d_uv = dist_slab[u * max_nodes + v];
-            let q = (r - 2.0) * d_uv - row_sums[u] - row_sums[v];
+    for a_idx in 0..n {
+        let u = active[a_idx];
+        let u_row = &dist_slab[u * max_nodes..];
+        let r_u = row_sums[u];
+        for (offset, &v) in active[a_idx + 1..].iter().enumerate() {
+            let d_uv = u_row[v];
+            let q = r_minus_2 * d_uv - r_u - row_sums[v];
             if q < best_q {
                 best_q = q;
-                best_pair = (a_idx, b_idx);
+                best_pair = (a_idx, a_idx + 1 + offset);
             }
         }
     }
