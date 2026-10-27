@@ -157,7 +157,6 @@ impl<S: VaultStorage> McpServer<S> {
 
         let (filter, _) = self.resolve_where_spec(
             params.where_clause.as_deref(),
-            params.biophysics_mode,
             svc.reader(),
             concrete_vault_opt,
         )?;

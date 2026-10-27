@@ -12,7 +12,6 @@ use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
 use pvault_ingest::a3m_ingest::IngestFormat;
 use pvault_query::colabfold::ParalogPairingStrategy;
-use pvault_query::dsl::BiophysicsEvalMode;
 use pvault_query::reader::{ClusterSelector, MsaHeaderFormat};
 use pvault_query::service::DEFAULT_HINGE_AMPLITUDE_RAD;
 use pvault_storage::config::{CliResourceOverrides, PvaultResourceConfig};
@@ -103,24 +102,6 @@ impl From<CliMsaHeaderFormat> for MsaHeaderFormat {
         match f {
             CliMsaHeaderFormat::SeqId => Self::OrdinalSeqId,
             CliMsaHeaderFormat::Accession => Self::Accession,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CliBiophysicsMode {
-    #[default]
-    #[value(name = "exact", alias = "member")]
-    Exact,
-    #[value(name = "centroid", alias = "fast")]
-    Centroid,
-}
-
-impl From<CliBiophysicsMode> for BiophysicsEvalMode {
-    fn from(m: CliBiophysicsMode) -> Self {
-        match m {
-            CliBiophysicsMode::Exact => Self::ExactMember,
-            CliBiophysicsMode::Centroid => Self::CentroidFast,
         }
     }
 }
@@ -475,9 +456,6 @@ pub(crate) struct FilterArgs {
     /// SQL-style 4-tier filter expression (e.g. `"tax_id = 9606 AND len IN 150..350 AND gravy < 0 AND plddt >= 85"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
-    /// Evaluation mode for Tier-3A 1D biophysical predicates (`exact` member composition vs `centroid` fast approximation)
-    #[arg(long = "biophysics-mode", value_enum, default_value_t = CliBiophysicsMode::Exact)]
-    pub(crate) biophysics_mode: CliBiophysicsMode,
     /// 0-based pagination offset into matched sequences (`RoaringBitmap::select(rank)`)
     #[arg(long, default_value_t = 0)]
     pub(crate) offset: u64,
@@ -538,9 +516,6 @@ pub(crate) struct MsaArgs {
     /// Optional SQL-style 4-tier `WHERE` expression to filter cluster members
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
-    /// Evaluation mode for Tier-3A 1D biophysical predicates (`exact` vs `centroid`)
-    #[arg(long = "biophysics-mode", value_enum, default_value_t = CliBiophysicsMode::Exact)]
-    pub(crate) biophysics_mode: CliBiophysicsMode,
     /// Optional reference column window `START..END` (0-based, end-exclusive) or `START:LEN`
     #[arg(long)]
     pub(crate) cols: Option<String>,
@@ -593,9 +568,6 @@ pub(crate) struct SearchArgs {
     /// Optional SQL-style 4-tier `WHERE` pre-filter expression (e.g. `"tax_id = 9606 AND family = 'PF00001'"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
-    /// Evaluation mode for Tier-3A 1D biophysical predicates (`exact` vs `centroid`)
-    #[arg(long = "biophysics-mode", value_enum, default_value_t = CliBiophysicsMode::Exact)]
-    pub(crate) biophysics_mode: CliBiophysicsMode,
     /// Maximum sample sequences or homologous clusters returned (`1..=256`)
     #[arg(short, long, default_value = "25")]
     pub(crate) limit: NonZeroU32,
@@ -822,8 +794,6 @@ mod tests {
             "test.pvault",
             "--where",
             "species ~= 'HUMAN' AND tax_id != 562 AND plddt >= 80",
-            "--biophysics-mode",
-            "exact",
             "--offset",
             "0",
             "--limit",

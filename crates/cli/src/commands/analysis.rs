@@ -211,9 +211,7 @@ pub(crate) fn cmd_filter(
         FilterPageRequest::summary_only()
     };
 
-    let spec =
-        MetadataFilterSpec::parse_where(args.where_clause.as_deref(), args.biophysics_mode.into())?
-            .with_page(page);
+    let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
 
     let mut report = service.filter_metadata_with_summary(&spec)?;
     let mut out = std::io::stdout().lock();
@@ -368,8 +366,7 @@ pub(crate) fn cmd_msa(
         .ok_or_else(|| anyhow::anyhow!("--min-pct-id must be in 0..=100"))?;
     let min_cov_pct = Percentage::new(args.min_cov)
         .ok_or_else(|| anyhow::anyhow!("--min-cov must be in 0..=100"))?;
-    let where_spec =
-        MetadataFilterSpec::parse_where(args.where_clause.as_deref(), args.biophysics_mode.into())?;
+    let where_spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
     let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
     let cols = match args.cols.as_deref() {
         Some(s) => Some(parse_column_window(s)?),

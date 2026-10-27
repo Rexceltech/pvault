@@ -6,10 +6,8 @@ use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
 use crate::dsl::ast::{
-    BiophysicsEvalMode, CompOp, FieldPredicate, NumericPredicate, PredicatePolarity,
-    StringMatchPredicate,
+    CompOp, FieldPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
-use crate::reader::VaultSearchExt;
 use crate::service::VaultService;
 
 impl<S: VaultStorage> VaultService<S> {
@@ -17,7 +15,6 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         pred: &FieldPredicate,
         candidates: Option<&RoaringBitmap>,
-        biophysics_mode: BiophysicsEvalMode,
     ) -> anyhow::Result<RoaringBitmap> {
         match pred {
             // Tier 0: Index & Bitmap Operations
@@ -53,32 +50,12 @@ impl<S: VaultStorage> VaultService<S> {
             }
 
             // Tier 3A: 1D Biophysical Properties & PROSITE Sequence Motifs
-            FieldPredicate::Biophysics1d { metric, pred } => self.eval_fused_biophysics_and_motifs(
-                candidates,
-                &[(*metric, pred)],
-                &[],
-                biophysics_mode,
-            ),
+            FieldPredicate::Biophysics1d { metric, pred } => {
+                self.eval_fused_biophysics_and_motifs(candidates, &[(*metric, pred)], &[])
+            }
             FieldPredicate::PrositeMotif {
                 pattern, polarity, ..
-            } => {
-                if matches!(biophysics_mode, BiophysicsEvalMode::CentroidFast)
-                    && !pattern.strict_syncmer_anchors().is_empty()
-                {
-                    let hits = self.reader().scan_centroids_prosite(pattern, candidates);
-                    return Ok(match (candidates, polarity) {
-                        (_, PredicatePolarity::Positive) => hits,
-                        (Some(c), PredicatePolarity::Negated) => c - hits,
-                        (None, PredicatePolarity::Negated) => self.full_universe_bitmap() - hits,
-                    });
-                }
-                self.eval_fused_biophysics_and_motifs(
-                    candidates,
-                    &[],
-                    &[(pattern, *polarity)],
-                    biophysics_mode,
-                )
-            }
+            } => self.eval_fused_biophysics_and_motifs(candidates, &[], &[(pattern, *polarity)]),
         }
     }
 

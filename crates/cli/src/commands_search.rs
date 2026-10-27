@@ -375,8 +375,7 @@ pub(crate) fn cmd_search(
     }
 
     let services = open_vault_services(&args.vault, explicit_p3d)?;
-    let filter =
-        MetadataFilterSpec::parse_where(args.where_clause.as_deref(), args.biophysics_mode.into())?;
+    let filter = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
 
     match resolved_mode {
         CliSearchMode::Structural3Di { .. } => unreachable!(),

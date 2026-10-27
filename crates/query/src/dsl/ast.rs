@@ -8,7 +8,6 @@ use pvault_core::search::PrositePattern;
 use pvault_core::types::{ClusterId, Percentage, SeqId, StructureSource, TaxId};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 use crate::service::ConformationFilter;
 
@@ -21,7 +20,7 @@ pub const MAX_EXPR_DEPTH: usize = 32;
 /// Maximum total AST nodes/elements (`256`), including `IN (...)` set items.
 pub const MAX_EXPR_NODES: usize = 256;
 
-/// Hard candidate ceiling (`262,144` sequences) before evaluating Tier-3A exact-member biophysics.
+/// Hard candidate ceiling (`262,144` sequences) before evaluating Tier-3A exact-member motif spans.
 pub const MAX_EXACT_BIOPHYSICS_CANDIDATES: u64 = 262_144;
 
 /// Default interactive page size for `filter` queries (`50` records).
@@ -32,52 +31,6 @@ pub const MAX_FILTER_PAGE_LIMIT: u16 = 500;
 
 /// Maximum rows streamed by HTTP REST `.FASTA` / `.TSV` export (`5,000` records).
 pub const MAX_EXPORT_ROWS: usize = 5_000;
-
-/// Closed 2-variant evaluation mode for Tier-3A 1D biophysical predicates
-/// (`Option<BiophysicsEvalMode>` is 1 byte via niche optimization).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BiophysicsEvalMode {
-    /// Reconstructs exact member `[u16; 20]` amino acid composition from `CentroidArena` + `DeltaArena`
-    /// (`O(Delta)` per candidate, guarded by [`MAX_EXACT_BIOPHYSICS_CANDIDATES`]).
-    #[default]
-    #[serde(alias = "exact")]
-    ExactMember = 1,
-    /// Evaluates 1D biophysical predicates on the cluster centroid sequence in `CentroidArena`
-    /// (`Section 3A`, zero `DeltaArena` I/O) and applies the result to the cluster's members.
-    #[serde(alias = "centroid")]
-    CentroidFast = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<Option<BiophysicsEvalMode>>() == 1);
-
-impl BiophysicsEvalMode {
-    /// Parses `"exact"` / `"exact_member"` or `"centroid"` / `"centroid_fast"` (case-insensitive).
-    #[must_use]
-    pub fn parse_str(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "" | "exact" | "exact_member" | "member" => Some(Self::ExactMember),
-            "centroid" | "centroid_fast" | "fast" => Some(Self::CentroidFast),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ExactMember => "exact",
-            Self::CentroidFast => "centroid",
-        }
-    }
-}
-
-impl fmt::Display for BiophysicsEvalMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Closed 5-tier execution cost hierarchy (`Option<EvalCostTier>` is 1 byte via niche optimization).
 ///

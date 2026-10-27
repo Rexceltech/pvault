@@ -1,6 +1,5 @@
 //! JSON-RPC 2.0 Envelopes, Typed Tool Request Parameters, and Schema Definitions (`pvault_mcp::protocol`).
 
-use pvault_query::dsl::BiophysicsEvalMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -100,8 +99,6 @@ pub struct FilterMetadataParams {
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
     #[serde(default)]
-    pub biophysics_mode: BiophysicsEvalMode,
-    #[serde(default)]
     pub offset: u64,
     #[serde(default)]
     pub limit: Option<u16>,
@@ -168,8 +165,6 @@ pub struct SearchMotifOrHomologsParams {
     pub mode: SearchMode,
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
-    #[serde(default)]
-    pub biophysics_mode: BiophysicsEvalMode,
     #[serde(default = "default_min_pct_id")]
     pub min_pct_id: u8,
     #[serde(default)]
@@ -213,8 +208,6 @@ pub struct EvaluateConstructViolationsParams {
     pub construct_seq: String,
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
-    #[serde(default)]
-    pub biophysics_mode: BiophysicsEvalMode,
 }
 
 /// Typed parameters for `pvault_compute_epistatic_rescue`.
@@ -230,8 +223,6 @@ pub struct ComputeEpistaticRescueParams {
     pub construct_seq: Option<String>,
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
-    #[serde(default)]
-    pub biophysics_mode: BiophysicsEvalMode,
     #[serde(default = "default_max_active_cols")]
     pub max_active_cols: usize,
     #[serde(default = "default_epistasis_top_k")]
@@ -265,8 +256,6 @@ pub struct SlicePhylogeneticSubcladeParams {
     pub sdp_rules: Option<String>,
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
-    #[serde(default)]
-    pub biophysics_mode: BiophysicsEvalMode,
     #[serde(default)]
     pub max_leaves: Option<u16>,
 }
@@ -332,8 +321,6 @@ pub struct MaterializeMsaParams {
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
     #[serde(default)]
-    pub biophysics_mode: BiophysicsEvalMode,
-    #[serde(default)]
     pub col_start: Option<u16>,
     #[serde(default)]
     pub col_len: Option<u16>,
@@ -394,7 +381,6 @@ pub fn list_tools_payload() -> Value {
                     "properties": {
                         "vault": {},
                         "where": { "type": "string" },
-                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "offset": {},
                         "limit": {}
                     }
@@ -425,7 +411,6 @@ pub fn list_tools_payload() -> Value {
                         "pattern_or_query_seq": { "type": "string" },
                         "mode": { "type": "string", "enum": ["prosite_motif", "homolog_align", "structural_3di"] },
                         "where": { "type": "string" },
-                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "min_pct_id": {},
                         "min_cov": {},
                         "max_e_value": {},
@@ -477,7 +462,6 @@ pub fn list_tools_payload() -> Value {
                         "min_pct_id": {},
                         "min_cov": {},
                         "where": { "type": "string" },
-                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "col_start": {},
                         "col_len": {},
                         "query_seq": {},
@@ -515,8 +499,7 @@ pub fn list_tools_payload() -> Value {
                         "cluster_id": {},
                         "family_name": {},
                         "construct_seq": { "type": "string" },
-                        "where": { "type": "string" },
-                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] }
+                        "where": { "type": "string" }
                     }
                 }
             },
@@ -531,7 +514,6 @@ pub fn list_tools_payload() -> Value {
                         "family_name": {},
                         "construct_seq": {},
                         "where": { "type": "string" },
-                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "max_active_cols": {},
                         "top_k": {}
                     }
@@ -551,7 +533,6 @@ pub fn list_tools_payload() -> Value {
                         "asr_model": { "type": "string", "enum": ["blosum62", "jukes-cantor"] },
                         "sdp_rules": {},
                         "where": { "type": "string" },
-                        "biophysics_mode": { "type": "string", "enum": ["exact", "centroid"] },
                         "max_leaves": {}
                     }
                 }

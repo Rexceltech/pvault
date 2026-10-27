@@ -656,10 +656,9 @@ fn bench_pfam(c: &mut Criterion) {
             });
         });
 
-        let tier_where_spec = MetadataFilterSpec::parse_where(
-            Some("len IN 100..250 AND conserved_pct >= 20 AND cys <= 2 AND pi BETWEEN 5.0 AND 9.0"),
-            pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-        )
+        let tier_where_spec = MetadataFilterSpec::parse_where(Some(
+            "len IN 100..250 AND conserved_pct >= 20 AND cys <= 2 AND pi BETWEEN 5.0 AND 9.0",
+        ))
         .expect("parse 4-tier where")
         .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
             0,
@@ -675,10 +674,9 @@ fn bench_pfam(c: &mut Criterion) {
             });
         });
 
-        let tier_exact_spec = MetadataFilterSpec::parse_where(
-            Some("len IN 100..120 AND conserved_pct >= 60 AND pct_id >= 90 AND cys <= 2 AND pi BETWEEN 5.0 AND 9.0"),
-            pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-        )
+        let tier_exact_spec = MetadataFilterSpec::parse_where(Some(
+            "len IN 100..120 AND conserved_pct >= 60 AND pct_id >= 90 AND cys <= 2 AND pi BETWEEN 5.0 AND 9.0",
+        ))
         .expect("parse 4-tier exact where")
         .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
             0,
@@ -694,10 +692,9 @@ fn bench_pfam(c: &mut Criterion) {
             });
         });
 
-        let tier_motif_biophys_spec = MetadataFilterSpec::parse_where(
-            Some("len IN 80..350 AND cys = 0 AND gravy < 0.0 AND mw = 10000..40000 AND ai >= 75.0 AND motif != 'N-x-[ST]'"),
-            pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-        )
+        let tier_motif_biophys_spec = MetadataFilterSpec::parse_where(Some(
+            "len IN 80..350 AND cys = 0 AND gravy < 0.0 AND mw = 10000..40000 AND ai >= 75.0 AND motif != 'N-x-[ST]'",
+        ))
         .expect("parse motif + biophysics where")
         .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
             0,
@@ -716,10 +713,9 @@ fn bench_pfam(c: &mut Criterion) {
             },
         );
 
-        let contradiction_spec = MetadataFilterSpec::parse_where(
-            Some("len >= 300 AND len <= 200 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H' AND pi BETWEEN 5.5 AND 8.5"),
-            pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-        )
+        let contradiction_spec = MetadataFilterSpec::parse_where(Some(
+            "len >= 300 AND len <= 200 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H' AND pi BETWEEN 5.5 AND 8.5",
+        ))
         .expect("parse contradiction where")
         .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
             0,
@@ -735,10 +731,9 @@ fn bench_pfam(c: &mut Criterion) {
             });
         });
 
-        let factored_or_spec = MetadataFilterSpec::parse_where(
-            Some("(len IN 100..200 AND cys = 0 AND motif = 'G-x(2)-G-x-G-K-[ST]') OR (len IN 100..200 AND cys = 0 AND pi BETWEEN 6.0 AND 7.5)"),
-            pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-        )
+        let factored_or_spec = MetadataFilterSpec::parse_where(Some(
+            "(len IN 100..200 AND cys = 0 AND motif = 'G-x(2)-G-x-G-K-[ST]') OR (len IN 100..200 AND cys = 0 AND pi BETWEEN 6.0 AND 7.5)",
+        ))
         .expect("parse factored OR where")
         .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
             0,
@@ -1142,88 +1137,20 @@ fn bench_pfam(c: &mut Criterion) {
         );
 
         let u30_svc_plain = VaultService::new(Arc::clone(&u30_reader));
-        let u30_biophys_spec = MetadataFilterSpec::parse_where(
-            Some("cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0"),
-            pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-        )
-        .expect("u30_biophys_spec")
-        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
-            0,
-            Some(50),
-        ));
-        let _ = u30_svc_plain
-            .evaluate_filter_expr(
-                &u30_biophys_spec.expr,
-                pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-            )
-            .expect("warm u30 evaluate_filter_expr biophysics");
-        let t_eval = Instant::now();
-        let bm = u30_svc_plain
-            .evaluate_filter_expr(
-                &u30_biophys_spec.expr,
-                pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-            )
-            .expect("u30 evaluate_filter_expr biophysics");
-        println!(
-            "  [UniRef30 Full 36.29M-Centroid 4-Predicate Biophysics Eval Only (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matching sequences)",
-            t_eval.elapsed(),
-            bm.len()
-        );
-        let t_u30_biophys = Instant::now();
-        let u30_bio_rep = u30_svc_plain
-            .filter_metadata_with_summary(&u30_biophys_spec)
-            .expect("u30 filter_metadata_with_summary biophysics");
-        println!(
-            "  [UniRef30 Full 36.29M-Centroid 4-Predicate Biophysics + Summary (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matched sequences, {} clusters)",
-            t_u30_biophys.elapsed(),
-            u30_bio_rep.summary.matched_seq_count,
-            u30_bio_rep.summary.matched_cluster_count
-        );
-
-        let mut u30_bio_group = c.benchmark_group("uniref30_where_centroid_biophysics_345m");
-        u30_bio_group.sample_size(10);
-        u30_bio_group.bench_function("eval_only", |b| {
-            b.iter(|| {
-                let hits = u30_svc_plain
-                    .evaluate_filter_expr(
-                        black_box(&u30_biophys_spec.expr),
-                        pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-                    )
-                    .expect("u30 evaluate_filter_expr biophysics");
-                black_box(hits.len())
-            });
-        });
-        u30_bio_group.bench_function("page50_with_summary", |b| {
-            b.iter(|| {
-                let rep = u30_svc_plain
-                    .filter_metadata_with_summary(black_box(&u30_biophys_spec))
-                    .expect("u30 filter_metadata_with_summary biophysics");
-                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
-            });
-        });
-        u30_bio_group.finish();
-
-        let u30_exact_spec = MetadataFilterSpec::parse_where(
-            Some("cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0"),
-            pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-        )
+        let u30_exact_spec = MetadataFilterSpec::parse_where(Some(
+            "cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
+        ))
         .expect("u30_exact_spec")
         .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
             0,
             Some(50),
         ));
         let _ = u30_svc_plain
-            .evaluate_filter_expr(
-                &u30_exact_spec.expr,
-                pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-            )
+            .evaluate_filter_expr(&u30_exact_spec.expr)
             .expect("warm u30 ExactMember evaluate_filter_expr");
         let t_exact_eval = Instant::now();
         let exact_bm = u30_svc_plain
-            .evaluate_filter_expr(
-                &u30_exact_spec.expr,
-                pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-            )
+            .evaluate_filter_expr(&u30_exact_spec.expr)
             .expect("u30 ExactMember evaluate_filter_expr");
         println!(
             "  [UniRef30 Full 345.24M-Member Exact Biophysics Zone+Member Eval Only (cys=0 & gravy<0 & pi=5.5..7.5 & entropy>=3.0)] {:.2?} ({} matching sequences)",
@@ -1241,10 +1168,29 @@ fn bench_pfam(c: &mut Criterion) {
             u30_exact_rep.summary.matched_cluster_count
         );
 
-        let u30_new4_spec = MetadataFilterSpec::parse_where(
-            Some("pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6"),
-            pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-        )
+        let mut u30_bio_group = c.benchmark_group("uniref30_where_exact_biophysics_345m");
+        u30_bio_group.sample_size(10);
+        u30_bio_group.bench_function("eval_only", |b| {
+            b.iter(|| {
+                let hits = u30_svc_plain
+                    .evaluate_filter_expr(black_box(&u30_exact_spec.expr))
+                    .expect("u30 evaluate_filter_expr biophysics");
+                black_box(hits.len())
+            });
+        });
+        u30_bio_group.bench_function("page50_with_summary", |b| {
+            b.iter(|| {
+                let rep = u30_svc_plain
+                    .filter_metadata_with_summary(black_box(&u30_exact_spec))
+                    .expect("u30 filter_metadata_with_summary biophysics");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+        u30_bio_group.finish();
+
+        let u30_new4_spec = MetadataFilterSpec::parse_where(Some(
+            "pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
+        ))
         .expect("u30_new4_spec")
         .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
             0,
@@ -1252,10 +1198,7 @@ fn bench_pfam(c: &mut Criterion) {
         ));
         let t_new4_eval = Instant::now();
         let new4_bm = u30_svc_plain
-            .evaluate_filter_expr(
-                &u30_new4_spec.expr,
-                pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-            )
+            .evaluate_filter_expr(&u30_new4_spec.expr)
             .expect("u30 ExactMember new4 evaluate_filter_expr");
         println!(
             "  [UniRef30 Full 345.24M-Member New 4 Biophysics Eval Only (pro>=1 & a280=0.8..2.5 & fcr=0.15..0.35 & max_hydro_19<=1.6)] {:.2?} ({} matching sequences)",
@@ -1498,12 +1441,9 @@ fn bench_pfam(c: &mut Criterion) {
                     });
                 });
 
-                let has_3d_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true"),
-                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-                )
-                .expect("has_3d spec")
-                .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
+                let has_3d_spec = MetadataFilterSpec::parse_where(Some("has_3d = true"))
+                    .expect("has_3d spec")
+                    .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
 
                 let t_join_cold = Instant::now();
                 let join_report = seed_svc
@@ -1524,15 +1464,13 @@ fn bench_pfam(c: &mut Criterion) {
                     });
                 });
 
-                let high_conf_3d_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true AND plddt >= 85"),
-                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-                )
-                .expect("high_conf_3d spec")
-                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
-                    0,
-                    Some(10),
-                ));
+                let high_conf_3d_spec =
+                    MetadataFilterSpec::parse_where(Some("has_3d = true AND plddt >= 85"))
+                        .expect("high_conf_3d spec")
+                        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                            0,
+                            Some(10),
+                        ));
 
                 c.bench_function("p3d_swissprot_high_conf_3d_plddt85_pfam_seed", |b| {
                     b.iter(|| {
@@ -1543,10 +1481,9 @@ fn bench_pfam(c: &mut Criterion) {
                     });
                 });
 
-                let motif_3di_hinge_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true AND plddt >= 85 AND 3di = 'D-P-x(2)-T' AND hinge_residues = 0"),
-                    pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-                )
+                let motif_3di_hinge_spec = MetadataFilterSpec::parse_where(Some(
+                    "has_3d = true AND plddt >= 85 AND 3di = 'D-P-x(2)-T' AND hinge_residues = 0",
+                ))
                 .expect("motif_3di + hinge spec")
                 .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
                     0,
@@ -1562,10 +1499,9 @@ fn bench_pfam(c: &mut Criterion) {
                     });
                 });
 
-                let c2h2_3d_biophys_seed_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true AND plddt >= 80 AND len BETWEEN 150 AND 350 AND pi BETWEEN 5.5 AND 8.5 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'"),
-                    pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-                )
+                let c2h2_3d_biophys_seed_spec = MetadataFilterSpec::parse_where(Some(
+                    "has_3d = true AND plddt >= 80 AND len BETWEEN 150 AND 350 AND pi BETWEEN 5.5 AND 8.5 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
+                ))
                 .expect("c2h2_3d_biophys_seed_spec")
                 .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
                     0,
@@ -1587,12 +1523,9 @@ fn bench_pfam(c: &mut Criterion) {
             {
                 let rp15_svc =
                     VaultService::new(Arc::new(rp15_r)).with_structure_vault(Arc::clone(&p3d_arc));
-                let has_3d_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true"),
-                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-                )
-                .expect("has_3d spec")
-                .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
+                let has_3d_spec = MetadataFilterSpec::parse_where(Some("has_3d = true"))
+                    .expect("has_3d spec")
+                    .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
                 let t_rp15_join = Instant::now();
                 let rp15_rep = rp15_svc
                     .filter_metadata_with_summary(&has_3d_spec)
@@ -1609,12 +1542,9 @@ fn bench_pfam(c: &mut Criterion) {
             {
                 let rp35_svc =
                     VaultService::new(Arc::new(rp35_r)).with_structure_vault(Arc::clone(&p3d_arc));
-                let has_3d_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true"),
-                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-                )
-                .expect("has_3d spec")
-                .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
+                let has_3d_spec = MetadataFilterSpec::parse_where(Some("has_3d = true"))
+                    .expect("has_3d spec")
+                    .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
                 let t_rp35_join = Instant::now();
                 let rp35_rep = rp35_svc
                     .filter_metadata_with_summary(&has_3d_spec)
@@ -1632,12 +1562,9 @@ fn bench_pfam(c: &mut Criterion) {
             {
                 let u30_svc =
                     VaultService::new(Arc::new(u30_r)).with_structure_vault(Arc::clone(&p3d_arc));
-                let has_3d_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true"),
-                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-                )
-                .expect("has_3d spec")
-                .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
+                let has_3d_spec = MetadataFilterSpec::parse_where(Some("has_3d = true"))
+                    .expect("has_3d spec")
+                    .with_page(pvault_query::dsl::FilterPageRequest::summary_only());
 
                 let t_u30_join = Instant::now();
                 let u30_rep = u30_svc
@@ -1650,15 +1577,13 @@ fn bench_pfam(c: &mut Criterion) {
                     u30_rep.summary.matched_cluster_count
                 );
 
-                let high_conf_3d_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true AND plddt >= 85"),
-                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-                )
-                .expect("high_conf_3d spec")
-                .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
-                    0,
-                    Some(10),
-                ));
+                let high_conf_3d_spec =
+                    MetadataFilterSpec::parse_where(Some("has_3d = true AND plddt >= 85"))
+                        .expect("high_conf_3d spec")
+                        .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
+                            0,
+                            Some(10),
+                        ));
 
                 c.bench_function("p3d_swissprot_high_conf_3d_plddt85_uniref30", |b| {
                     b.iter(|| {
@@ -1669,10 +1594,9 @@ fn bench_pfam(c: &mut Criterion) {
                     });
                 });
 
-                let c2h2_3d_biophys_u30_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true AND plddt >= 80 AND len BETWEEN 150 AND 350 AND pi BETWEEN 5.5 AND 8.5 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'"),
-                    pvault_query::dsl::BiophysicsEvalMode::CentroidFast,
-                )
+                let c2h2_3d_biophys_u30_spec = MetadataFilterSpec::parse_where(Some(
+                    "has_3d = true AND plddt >= 80 AND len BETWEEN 150 AND 350 AND pi BETWEEN 5.5 AND 8.5 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
+                ))
                 .expect("c2h2_3d_biophys_u30_spec")
                 .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
                     0,
@@ -1688,10 +1612,9 @@ fn bench_pfam(c: &mut Criterion) {
                     });
                 });
 
-                let exact_3d_biophys_u30_spec = MetadataFilterSpec::parse_where(
-                    Some("has_3d = true AND plddt >= 85 AND len = 100..250 AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0"),
-                    pvault_query::dsl::BiophysicsEvalMode::ExactMember,
-                )
+                let exact_3d_biophys_u30_spec = MetadataFilterSpec::parse_where(Some(
+                    "has_3d = true AND plddt >= 85 AND len = 100..250 AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
+                ))
                 .expect("exact_3d_biophys_u30_spec")
                 .with_page(pvault_query::dsl::FilterPageRequest::new_interactive(
                     0,
@@ -1720,96 +1643,61 @@ fn bench_pfam(c: &mut Criterion) {
 }
 
 fn print_uniref30_preset_suite(u30_svc: &VaultService<LocalMmapStorage>) {
-    use pvault_query::dsl::{BiophysicsEvalMode, FilterPageRequest};
-    let presets: &[(&str, &str, BiophysicsEvalMode)] = &[
+    use pvault_query::dsl::FilterPageRequest;
+    let presets: &[(&str, &str)] = &[
         (
-            "1. Zinc-Finger 3D (ExactMember)",
+            "1. Zinc-Finger 3D",
             "cys >= 4 AND motif = \"C-x(2)-C-x(12)-H-x(3)-H\" AND plddt >= 75.0",
-            BiophysicsEvalMode::ExactMember,
         ),
         (
-            "1b. Zinc-Finger 3D (CentroidFast)",
-            "cys >= 4 AND motif = \"C-x(2)-C-x(12)-H-x(3)-H\" AND plddt >= 75.0",
-            BiophysicsEvalMode::CentroidFast,
-        ),
-        (
-            "2. De-glycosylated (CentroidFast)",
+            "2. De-glycosylated",
             "motif != \"N-x-[ST]\" AND cys = 0 AND gravy < 0.0 AND len = 80..350",
-            BiophysicsEvalMode::CentroidFast,
         ),
         (
-            "3a. Acidic Soluble (ExactMember 345.24M)",
+            "3. Acidic Soluble (345.24M)",
             "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
-            BiophysicsEvalMode::ExactMember,
-        ),
-        (
-            "3b. Acidic Soluble (CentroidFast)",
-            "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
-            BiophysicsEvalMode::CentroidFast,
         ),
         (
             "4. Rigid Compact 3D",
             "plddt >= 85.0 AND helix_pct >= 35.0 AND hinge_residues <= 15",
-            BiophysicsEvalMode::ExactMember,
         ),
         (
-            "5a. Conserved Deep (ExactMember 345.24M)",
+            "5. Conserved Deep (345.24M)",
             "cluster_size >= 5 AND pct_id >= 50 AND seq_entropy >= 3.2",
-            BiophysicsEvalMode::ExactMember,
         ),
         (
-            "5b. Conserved Deep (CentroidFast)",
-            "cluster_size >= 5 AND pct_id >= 50 AND seq_entropy >= 3.2",
-            BiophysicsEvalMode::CentroidFast,
-        ),
-        (
-            "6a. Human Disulfide-Poor (CentroidFast)",
+            "6. Human Disulfide-Poor",
             "tax_id = 9606 AND len = 100..600 AND cys <= 2",
-            BiophysicsEvalMode::CentroidFast,
         ),
         (
-            "6b. Human Disulfide-Poor (ExactMember)",
-            "tax_id = 9606 AND len = 100..600 AND cys <= 2",
-            BiophysicsEvalMode::ExactMember,
-        ),
-        (
-            "7a. 4-Predicate Biophysics (ExactMember 345.24M)",
+            "7. 4-Predicate Biophysics (345.24M)",
             "cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
-            BiophysicsEvalMode::ExactMember,
-        ),
-        (
-            "7b. 4-Predicate Biophysics (CentroidFast)",
-            "cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
-            BiophysicsEvalMode::CentroidFast,
         ),
         (
             "8. 3D + Exact 4-Predicate Biophysics",
             "has_3d = true AND plddt >= 85 AND len = 100..250 AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
-            BiophysicsEvalMode::ExactMember,
         ),
         (
-            "9. New 4 Biophysics (pro, a280, fcr, max_hydro_19 — ExactMember 345.24M)",
+            "9. New 4 Biophysics (pro, a280, fcr, max_hydro_19 — 345.24M)",
             "pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
-            BiophysicsEvalMode::ExactMember,
         ),
         (
-            "10. Transmembrane Helices (max_hydro_19 >= 1.6 AND len = 150..600 — ExactMember 345.24M)",
+            "10. Transmembrane Helices (max_hydro_19 >= 1.6 AND len = 150..600 — 345.24M)",
             "max_hydro_19 >= 1.6 AND len = 150..600 AND fcr <= 0.25",
-            BiophysicsEvalMode::ExactMember,
         ),
     ];
     println!("\n=== UniRef30 (345.24M Seqs) x SwissProt 3D (550K Chains) Preset Suite ===");
-    for &(label, dsl, mode) in presets {
-        let spec = MetadataFilterSpec::parse_where(Some(dsl), mode)
+    for &(label, dsl) in presets {
+        let spec = MetadataFilterSpec::parse_where(Some(dsl))
             .expect("parse preset")
             .with_page(FilterPageRequest::new_interactive(0, Some(50)));
         // Warm cache
         let _ = u30_svc
-            .evaluate_filter_expr(&spec.expr, mode)
+            .evaluate_filter_expr(&spec.expr)
             .expect("warm preset eval");
         let t_eval = Instant::now();
         let bm = u30_svc
-            .evaluate_filter_expr(&spec.expr, mode)
+            .evaluate_filter_expr(&spec.expr)
             .expect("preset eval");
         let eval_el = t_eval.elapsed();
         let t_full = Instant::now();

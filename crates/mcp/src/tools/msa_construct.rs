@@ -99,7 +99,6 @@ impl<S: VaultStorage> McpServer<S> {
             .ok_or_else(|| anyhow::anyhow!("min_cov must be in 0..=100"))?;
         let where_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
-            params.biophysics_mode,
             &svc,
             Some(concrete_vname.as_str()),
         )?;
@@ -287,7 +286,6 @@ impl<S: VaultStorage> McpServer<S> {
         let cluster_id = reader.resolve_cluster(selector)?;
         let scope_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
-            params.biophysics_mode,
             &svc,
             Some(concrete_vname.as_str()),
         )?;
@@ -364,7 +362,6 @@ impl<S: VaultStorage> McpServer<S> {
         let cluster_id = reader.resolve_cluster(selector)?;
         let scope_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
-            params.biophysics_mode,
             &svc,
             Some(concrete_vname.as_str()),
         )?;
@@ -418,7 +415,6 @@ impl<S: VaultStorage> McpServer<S> {
 
         let mut base_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
-            params.biophysics_mode,
             &svc,
             concrete_vault_opt,
         )?;

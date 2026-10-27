@@ -19,9 +19,7 @@ use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use super::ast::{
-    BiophysicsEvalMode, FieldPredicate, FilterExpr, FilterPageRequest, FilteredSeqRecordDto,
-};
+use super::ast::{FieldPredicate, FilterExpr, FilterPageRequest, FilteredSeqRecordDto};
 use super::optimizer::optimize_filter_expr;
 use crate::backend::VaultStorage;
 use crate::reader::CentroidProfile;
@@ -70,28 +68,23 @@ impl<S: VaultStorage> VaultService<S> {
         all
     }
 
-    /// Evaluates a [`FilterExpr`] under the specified [`BiophysicsEvalMode`], returning the matching
+    /// Evaluates a [`FilterExpr`] with exact member semantics, returning the matching
     /// `RoaringBitmap` of sequence IDs.
-    pub fn evaluate_filter_expr(
-        &self,
-        expr: &FilterExpr,
-        biophysics_mode: BiophysicsEvalMode,
-    ) -> anyhow::Result<RoaringBitmap> {
+    pub fn evaluate_filter_expr(&self, expr: &FilterExpr) -> anyhow::Result<RoaringBitmap> {
         if !expr_needs_ast_optimizer(expr) {
-            return self.eval_expr_with_candidates(expr, None, biophysics_mode);
+            return self.eval_expr_with_candidates(expr, None);
         }
-        let plan = optimize_filter_expr(expr, biophysics_mode);
+        let plan = optimize_filter_expr(expr);
         if plan.short_circuited_empty {
             return Ok(RoaringBitmap::new());
         }
-        self.eval_expr_with_candidates(&plan.expr, None, biophysics_mode)
+        self.eval_expr_with_candidates(&plan.expr, None)
     }
 
     pub(crate) fn eval_expr_with_candidates(
         &self,
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
-        biophysics_mode: BiophysicsEvalMode,
     ) -> anyhow::Result<RoaringBitmap> {
         if let Some(c) = candidates
             && c.is_empty()
@@ -119,7 +112,7 @@ impl<S: VaultStorage> VaultService<S> {
             FilterExpr::ClustersOf(inner) => {
                 // `clusters_of(inner)` evaluates `inner` across the full vault so any matching member
                 // expands its parent cluster, then intersects with `candidates` if present.
-                let seed = self.eval_expr_with_candidates(inner, None, biophysics_mode)?;
+                let seed = self.eval_expr_with_candidates(inner, None)?;
                 let expanded = self.expand_bitmap_to_clusters(&seed);
                 Ok(match candidates {
                     Some(c) => c & &expanded,
@@ -139,26 +132,21 @@ impl<S: VaultStorage> VaultService<S> {
                     .cloned()
                     .unwrap_or_else(|| self.full_universe_bitmap());
                 if let FilterExpr::ClustersOf(seed_expr) = inner.as_ref() {
-                    let seed = self.eval_expr_with_candidates(seed_expr, None, biophysics_mode)?;
+                    let seed = self.eval_expr_with_candidates(seed_expr, None)?;
                     let mut out = base;
                     self.remove_clusters_containing(&mut out, &seed);
                     return Ok(out);
                 }
-                let matched_in_base =
-                    self.eval_expr_with_candidates(inner, Some(&base), biophysics_mode)?;
+                let matched_in_base = self.eval_expr_with_candidates(inner, Some(&base))?;
                 Ok(base - matched_in_base)
             }
-            FilterExpr::And(children) => self.eval_fused_and(children, candidates, biophysics_mode),
+            FilterExpr::And(children) => self.eval_fused_and(children, candidates),
             FilterExpr::Or(children) => {
                 if children.is_empty() {
                     return Ok(RoaringBitmap::new());
                 }
                 if children.len() == 1 {
-                    return self.eval_expr_with_candidates(
-                        &children[0],
-                        candidates,
-                        biophysics_mode,
-                    );
+                    return self.eval_expr_with_candidates(&children[0], candidates);
                 }
                 let mut sorted: Vec<&FilterExpr> = children.iter().collect();
                 sorted.sort_by_key(|c| c.max_cost_tier());
@@ -180,8 +168,7 @@ impl<S: VaultStorage> VaultService<S> {
                     if branch_cands.is_some_and(RoaringBitmap::is_empty) {
                         break;
                     }
-                    let branch =
-                        self.eval_expr_with_candidates(child, branch_cands, biophysics_mode)?;
+                    let branch = self.eval_expr_with_candidates(child, branch_cands)?;
                     if !branch.is_empty() {
                         union_bm |= &branch;
                         if idx + 1 < sorted.len()
@@ -194,7 +181,7 @@ impl<S: VaultStorage> VaultService<S> {
                 Self::clamp_bitmap_to_vault(&mut union_bm, num_seqs);
                 Ok(union_bm)
             }
-            FilterExpr::Pred(pred) => self.eval_field_predicate(pred, candidates, biophysics_mode),
+            FilterExpr::Pred(pred) => self.eval_field_predicate(pred, candidates),
         }
     }
 

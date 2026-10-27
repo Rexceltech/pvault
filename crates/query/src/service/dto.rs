@@ -1,6 +1,6 @@
 //! Canonical DTOs and Domain Filter Specifications (`pvault_query::service::dto`).
 
-use crate::dsl::{BiophysicsEvalMode, FilterExpr, FilterPageRequest, FilteredSeqRecordDto};
+use crate::dsl::{FilterExpr, FilterPageRequest, FilteredSeqRecordDto};
 use crate::reader::ClusterSelector;
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::types::{DatasetProvenance, LengthBucket, MemberPos, SeqId};
@@ -115,31 +115,24 @@ const _: () = assert!(core::mem::size_of::<Option<ConformationFilter>>() == 1);
 #[derive(Clone, Debug, Default)]
 pub struct MetadataFilterSpec {
     pub expr: FilterExpr,
-    pub biophysics_mode: BiophysicsEvalMode,
     pub page: FilterPageRequest,
 }
 
 impl MetadataFilterSpec {
-    /// Constructs a filter specification from a parsed [`FilterExpr`] with default [`BiophysicsEvalMode::ExactMember`]
-    /// and default interactive pagination (`offset = 0, limit = 50`).
+    /// Constructs a filter specification from a parsed [`FilterExpr`] with default interactive pagination (`offset = 0, limit = 50`).
     #[must_use]
     pub fn new(expr: FilterExpr) -> Self {
         Self {
             expr,
-            biophysics_mode: BiophysicsEvalMode::ExactMember,
             page: FilterPageRequest::default(),
         }
     }
 
-    /// Parses an optional SQL-style `WHERE` string and binds `biophysics_mode`.
-    pub fn parse_where(
-        where_clause: Option<&str>,
-        biophysics_mode: BiophysicsEvalMode,
-    ) -> anyhow::Result<Self> {
+    /// Parses an optional SQL-style `WHERE` string.
+    pub fn parse_where(where_clause: Option<&str>) -> anyhow::Result<Self> {
         let expr = FilterExpr::parse_opt(where_clause)?;
         Ok(Self {
             expr,
-            biophysics_mode,
             page: FilterPageRequest::default(),
         })
     }
@@ -148,13 +141,6 @@ impl MetadataFilterSpec {
     #[must_use]
     pub const fn with_page(mut self, page: FilterPageRequest) -> Self {
         self.page = page;
-        self
-    }
-
-    /// Overrides the 1D biophysics evaluation mode (`ExactMember` vs `CentroidFast`).
-    #[must_use]
-    pub const fn with_biophysics_mode(mut self, mode: BiophysicsEvalMode) -> Self {
-        self.biophysics_mode = mode;
         self
     }
 

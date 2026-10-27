@@ -2,13 +2,12 @@
 //! (`pvault_query::dsl::optimizer`).
 //!
 //! Enforces:
-//! - `INV-OPT-SEMANTIC-EQUIVALENCE`: Every AST rewrite preserves the exact matching `RoaringBitmap`
-//!   under the active [`BiophysicsEvalMode`].
+//! - `INV-OPT-SEMANTIC-EQUIVALENCE`: Every AST rewrite preserves the exact matching `RoaringBitmap`.
 //! - `INV-OPT-NNF-TOTAL-INVERSION`: Asymmetric De Morgan pushes `NOT` across `OR` (`Not(Or) -> And(Not, ...)`)
 //!   while preserving multi-conjunct `Not(And)` so fused `AND` passes prune first; leaf `Not(Pred)`
 //!   inversions are strictly restricted to total, non-nullable fields via [`FieldPredicate::try_invert_total`].
-//! - `INV-OPT-DOMAIN-BOUNDS`: Mode-aware cross-tier physical domain propagation (`mw <-> len/centroid_len`,
-//!   `motif <-> len/cys/trp_tyr`, `is_centroid = true -> pct_id = 100 / cov = 100`, `hinge > 0 -> conformations >= 2`)
+//! - `INV-OPT-DOMAIN-BOUNDS`: Cross-tier physical domain propagation (`mw <-> len/centroid_len`,
+//!   `motif <-> len/cys/trp_tyr/pro`, `is_centroid = true -> pct_id = 100 / cov = 100`, `hinge > 0 -> conformations >= 2`)
 //!   and static contradiction detection (`FilterExpr::Empty`).
 
 use pvault_core::biophysics::{
@@ -17,8 +16,7 @@ use pvault_core::biophysics::{
 use pvault_core::types::{ClusterId, Percentage, SeqId, TaxId};
 
 use super::ast::{
-    BiophysicsEvalMode, CompOp, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity,
-    Structure3dMetric,
+    CompOp, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity, Structure3dMetric,
 };
 use crate::service::ConformationFilter;
 
@@ -35,15 +33,12 @@ pub struct OptimizedFilterPlan {
     pub applied_rewrites: u16,
 }
 
-/// Optimizes `expr` under `biophysics_mode` into an [`OptimizedFilterPlan`].
+/// Optimizes `expr` into an [`OptimizedFilterPlan`].
 #[must_use]
-pub fn optimize_filter_expr(
-    expr: &FilterExpr,
-    biophysics_mode: BiophysicsEvalMode,
-) -> OptimizedFilterPlan {
+pub fn optimize_filter_expr(expr: &FilterExpr) -> OptimizedFilterPlan {
     let mut rewrites = 0u16;
     let mut top_len_bounds: Option<(u16, u16)> = None;
-    let optimized = optimize_node(expr, biophysics_mode, &mut rewrites, &mut top_len_bounds);
+    let optimized = optimize_node(expr, &mut rewrites, &mut top_len_bounds);
     let short_circuited_empty = optimized.is_empty();
     OptimizedFilterPlan {
         expr: optimized,
@@ -59,7 +54,6 @@ fn bump_rewrite(rewrites: &mut u16) {
 
 fn optimize_node(
     expr: &FilterExpr,
-    mode: BiophysicsEvalMode,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<(u16, u16)>,
 ) -> FilterExpr {
@@ -75,10 +69,10 @@ fn optimize_node(
                 FilterExpr::Bitmap(bm.clone())
             }
         }
-        FilterExpr::Pred(pred) => optimize_single_pred(pred, mode, rewrites, out_len_bounds),
+        FilterExpr::Pred(pred) => optimize_single_pred(pred, rewrites, out_len_bounds),
         FilterExpr::ClustersOf(inner) => {
             let mut inner_bounds = None;
-            let opt_inner = optimize_node(inner, mode, rewrites, &mut inner_bounds);
+            let opt_inner = optimize_node(inner, rewrites, &mut inner_bounds);
             match opt_inner {
                 FilterExpr::All => {
                     bump_rewrite(rewrites);
@@ -91,15 +85,14 @@ fn optimize_node(
                 other => FilterExpr::ClustersOf(Box::new(other)),
             }
         }
-        FilterExpr::Not(inner) => optimize_not(inner, mode, rewrites, out_len_bounds),
-        FilterExpr::And(children) => optimize_and(children, mode, rewrites, out_len_bounds),
-        FilterExpr::Or(children) => optimize_or(children, mode, rewrites, out_len_bounds),
+        FilterExpr::Not(inner) => optimize_not(inner, rewrites, out_len_bounds),
+        FilterExpr::And(children) => optimize_and(children, rewrites, out_len_bounds),
+        FilterExpr::Or(children) => optimize_or(children, rewrites, out_len_bounds),
     }
 }
 
 fn optimize_not(
     inner: &FilterExpr,
-    mode: BiophysicsEvalMode,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<(u16, u16)>,
 ) -> FilterExpr {
@@ -114,7 +107,7 @@ fn optimize_not(
         }
         FilterExpr::Not(double_inner) => {
             bump_rewrite(rewrites);
-            optimize_node(double_inner, mode, rewrites, out_len_bounds)
+            optimize_node(double_inner, rewrites, out_len_bounds)
         }
         FilterExpr::Or(branches) => {
             // Asymmetric De Morgan: NOT (A OR B) -> (NOT A) AND (NOT B)
@@ -123,12 +116,12 @@ fn optimize_not(
                 .iter()
                 .map(|b| FilterExpr::Not(Box::new(b.clone())))
                 .collect();
-            optimize_and(&negated_branches, mode, rewrites, out_len_bounds)
+            optimize_and(&negated_branches, rewrites, out_len_bounds)
         }
         FilterExpr::And(conjuncts) => {
             // Preserve multi-conjunct NOT (A AND B) so fused AND passes prune first!
             let mut inner_bounds = None;
-            let opt_and = optimize_and(conjuncts, mode, rewrites, &mut inner_bounds);
+            let opt_and = optimize_and(conjuncts, rewrites, &mut inner_bounds);
             match opt_and {
                 FilterExpr::All => {
                     bump_rewrite(rewrites);
@@ -141,7 +134,7 @@ fn optimize_not(
                 FilterExpr::Pred(p) => {
                     if let Some(inv) = p.try_invert_total() {
                         bump_rewrite(rewrites);
-                        optimize_single_pred(&inv, mode, rewrites, out_len_bounds)
+                        optimize_single_pred(&inv, rewrites, out_len_bounds)
                     } else {
                         FilterExpr::Not(Box::new(FilterExpr::Pred(p)))
                     }
@@ -156,10 +149,10 @@ fn optimize_not(
         FilterExpr::Pred(p) => {
             if let Some(inv) = p.try_invert_total() {
                 bump_rewrite(rewrites);
-                optimize_single_pred(&inv, mode, rewrites, out_len_bounds)
+                optimize_single_pred(&inv, rewrites, out_len_bounds)
             } else {
                 let mut inner_bounds = None;
-                let opt_p = optimize_single_pred(p, mode, rewrites, &mut inner_bounds);
+                let opt_p = optimize_single_pred(p, rewrites, &mut inner_bounds);
                 match opt_p {
                     FilterExpr::All => {
                         bump_rewrite(rewrites);
@@ -175,7 +168,7 @@ fn optimize_not(
         }
         other => {
             let mut inner_bounds = None;
-            let opt_inner = optimize_node(other, mode, rewrites, &mut inner_bounds);
+            let opt_inner = optimize_node(other, rewrites, &mut inner_bounds);
             match opt_inner {
                 FilterExpr::All => {
                     bump_rewrite(rewrites);
@@ -192,7 +185,7 @@ fn optimize_not(
                 FilterExpr::Pred(p) => {
                     if let Some(inv) = p.try_invert_total() {
                         bump_rewrite(rewrites);
-                        optimize_single_pred(&inv, mode, rewrites, out_len_bounds)
+                        optimize_single_pred(&inv, rewrites, out_len_bounds)
                     } else {
                         FilterExpr::Not(Box::new(FilterExpr::Pred(p)))
                     }
@@ -207,7 +200,6 @@ fn optimize_not(
 /// tautological (`All`), or implies tight domain constraints.
 fn optimize_single_pred(
     pred: &FieldPredicate,
-    mode: BiophysicsEvalMode,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<(u16, u16)>,
 ) -> FilterExpr {
@@ -215,7 +207,6 @@ fn optimize_single_pred(
     // domain bounds and tautology/contradiction rules apply uniformly.
     optimize_and(
         std::slice::from_ref(&FilterExpr::Pred(pred.clone())),
-        mode,
         rewrites,
         out_len_bounds,
     )
@@ -705,7 +696,6 @@ fn map_numeric_to_u32<T: Copy>(
 )]
 fn optimize_and(
     children: &[FilterExpr],
-    mode: BiophysicsEvalMode,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<(u16, u16)>,
 ) -> FilterExpr {
@@ -718,7 +708,7 @@ fn optimize_and(
             FilterExpr::Pred(p) => FilterExpr::Pred(p),
             other => {
                 let mut sub_bounds = None;
-                optimize_node(&other, mode, rewrites, &mut sub_bounds)
+                optimize_node(&other, rewrites, &mut sub_bounds)
             }
         };
         match opt {
@@ -759,9 +749,10 @@ fn optimize_and(
     let mut has_3d_val: Option<ConformationFilter> = None;
     let mut has_p3d_pred = false;
 
-    // Upper bounds on integer-valued biophysical residue counts (`cys`, `trp_tyr`).
+    // Upper bounds on integer-valued biophysical residue counts (`cys`, `trp_tyr`, `pro`).
     let mut max_cys_count: u16 = u16::MAX;
     let mut max_trp_tyr_count: u16 = u16::MAX;
+    let mut max_pro_count: u16 = u16::MAX;
     let mut max_mw_inferred_len: Option<(u16, u16)> = None;
     let mut max_motif_min_len: u16 = 0;
     let mut implies_multi_conformation = false;
@@ -1020,6 +1011,15 @@ fn optimize_and(
                             if lo.ceil() > hi.floor() {
                                 DomainVerdict::AlwaysFalse
                             } else {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    clippy::cast_sign_loss,
+                                    reason = "hi is clamped to [0.0, 65535.0]"
+                                )]
+                                let hi_u16 = hi.floor().clamp(0.0, 65535.0) as u16;
+                                if hi_u16 < 255 {
+                                    max_pro_count = max_pro_count.min(hi_u16);
+                                }
                                 check_f32_domain_bounds(np, 0.0, 65535.0)
                             }
                         } else {
@@ -1085,7 +1085,7 @@ fn optimize_and(
         return FilterExpr::Empty;
     }
 
-    // 2. Motif minimum amino acid counts vs upper bounds on CysCount / TrpTyrCount,
+    // 2. Motif minimum amino acid counts vs upper bounds on CysCount / TrpTyrCount / ProCount,
     // and elision of redundant negated motifs when upper bounds make a match impossible.
     let mut filtered_kept = Vec::with_capacity(kept_exprs.len());
     for item in kept_exprs {
@@ -1096,13 +1096,10 @@ fn optimize_and(
         }) = item
         {
             let b = pattern.composition_bounds();
-            let impossible_by_counts =
-                b.min_cys > max_cys_count || b.min_trp_tyr > max_trp_tyr_count;
-            let active_max_len = match mode {
-                BiophysicsEvalMode::CentroidFast => centroid_len_iv.hi,
-                BiophysicsEvalMode::ExactMember => seq_len_iv.hi,
-            };
-            let impossible_by_len = b.min_len > active_max_len;
+            let impossible_by_counts = b.min_cys > max_cys_count
+                || b.min_trp_tyr > max_trp_tyr_count
+                || b.min_pro > max_pro_count;
+            let impossible_by_len = b.min_len > seq_len_iv.hi;
             if impossible_by_counts || impossible_by_len {
                 bump_rewrite(rewrites);
                 match polarity {
@@ -1115,7 +1112,7 @@ fn optimize_and(
     }
     let mut kept_exprs = filtered_kept;
 
-    // 3. Apply inferred length bounds from `mw` and positive `motif` according to BiophysicsEvalMode (`INV-OPT-DOMAIN-BOUNDS`).
+    // 3. Apply inferred length bounds from `mw` and positive `motif` (`INV-OPT-DOMAIN-BOUNDS`).
     let mut inject_centroid_len_bound = false;
     let mut inject_seq_len_bound = false;
 
@@ -1124,27 +1121,12 @@ fn optimize_and(
             bump_rewrite(rewrites);
             return FilterExpr::Empty;
         }
-        match mode {
-            BiophysicsEvalMode::CentroidFast => {
-                inject_centroid_len_bound |= centroid_len_iv.tighten_lo(mw_lo);
-                inject_centroid_len_bound |= centroid_len_iv.tighten_hi(mw_hi);
-            }
-            BiophysicsEvalMode::ExactMember => {
-                inject_seq_len_bound |= seq_len_iv.tighten_lo(mw_lo);
-                inject_seq_len_bound |= seq_len_iv.tighten_hi(mw_hi);
-            }
-        }
+        inject_seq_len_bound |= seq_len_iv.tighten_lo(mw_lo);
+        inject_seq_len_bound |= seq_len_iv.tighten_hi(mw_hi);
     }
 
     if max_motif_min_len > 0 {
-        match mode {
-            BiophysicsEvalMode::CentroidFast => {
-                inject_centroid_len_bound |= centroid_len_iv.tighten_lo(max_motif_min_len);
-            }
-            BiophysicsEvalMode::ExactMember => {
-                inject_seq_len_bound |= seq_len_iv.tighten_lo(max_motif_min_len);
-            }
-        }
+        inject_seq_len_bound |= seq_len_iv.tighten_lo(max_motif_min_len);
     }
 
     // 4. When `is_centroid = true`, `seq_len == centroid_len`, `pct_id == 100`, `cov == 100`.
@@ -1371,7 +1353,6 @@ fn extract_branch_conjuncts(branch: &FilterExpr) -> Vec<FilterExpr> {
 
 fn optimize_or(
     children: &[FilterExpr],
-    mode: BiophysicsEvalMode,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<(u16, u16)>,
 ) -> FilterExpr {
@@ -1381,7 +1362,7 @@ fn optimize_or(
     let mut branches = Vec::with_capacity(flat_raw.len());
     for c in flat_raw {
         let mut sub_bounds = None;
-        let opt = optimize_node(&c, mode, rewrites, &mut sub_bounds);
+        let opt = optimize_node(&c, rewrites, &mut sub_bounds);
         match opt {
             FilterExpr::All => {
                 bump_rewrite(rewrites);
@@ -1432,7 +1413,7 @@ fn optimize_or(
                 let rem: Vec<FilterExpr> = b.into_iter().filter(|x| !common.contains(x)).collect();
                 if rem.is_empty() {
                     // `(A) OR (A AND B) -> A`
-                    return optimize_and(&common, mode, rewrites, out_len_bounds);
+                    return optimize_and(&common, rewrites, out_len_bounds);
                 }
                 let rem_expr = if rem.len() == 1 {
                     rem.into_iter().next().unwrap_or(FilterExpr::All)
@@ -1443,7 +1424,7 @@ fn optimize_or(
             }
             let factored_or = FilterExpr::Or(stripped_branches);
             common.push(factored_or);
-            return optimize_and(&common, mode, rewrites, out_len_bounds);
+            return optimize_and(&common, rewrites, out_len_bounds);
         }
     }
 
@@ -1474,6 +1455,7 @@ mod tests {
             "source = 'pdb' AND has_3d = false",
             "motif_3di = 'A-C-D-E-F' AND has_3d = false",
             "cys = 0 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
+            "pro = 0 AND motif = 'P-x(2)-P'",
             "len <= 10 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
             "is_centroid = true AND pct_id < 90",
             "hinge_residues >= 5 AND conformations = 1",
@@ -1483,7 +1465,7 @@ mod tests {
             "seq_entropy > 4.5",
         ] {
             let expr = FilterExpr::parse(q).unwrap_or_else(|e| panic!("parse '{q}': {e}"));
-            let plan = optimize_filter_expr(&expr, BiophysicsEvalMode::ExactMember);
+            let plan = optimize_filter_expr(&expr);
             assert!(
                 plan.short_circuited_empty && plan.expr.is_empty(),
                 "expected '{q}' to optimize to Empty, got {:?}",
@@ -1494,7 +1476,7 @@ mod tests {
         // Nullable/partial 3D metrics like `resolution >= 0.01` must NOT be elided to `has_3d = true`
         // because computational models in `.p3d` have `resolution_hundredths == 0` and return false.
         let res_expr = FilterExpr::parse("resolution >= 0.01").unwrap();
-        let res_plan = optimize_filter_expr(&res_expr, BiophysicsEvalMode::ExactMember);
+        let res_plan = optimize_filter_expr(&res_expr);
         assert!(
             matches!(
                 res_plan.expr,
@@ -1510,7 +1492,7 @@ mod tests {
         // Verify interval merging on `len`
         let expr = FilterExpr::parse("len >= 100 AND len >= 200 AND len <= 500 AND len <= 400")
             .expect("valid len conjunction");
-        let plan = optimize_filter_expr(&expr, BiophysicsEvalMode::ExactMember);
+        let plan = optimize_filter_expr(&expr);
         assert!(!plan.short_circuited_empty);
         assert_eq!(plan.inferred_len_bounds, Some((200, 400)));
         assert_eq!(
@@ -1527,7 +1509,7 @@ mod tests {
     fn test_optimizer_asymmetric_de_morgan_and_totality_guard() {
         // NOT (A OR B) -> (NOT A) AND (NOT B) with total leaf inversion on `len` and `has_3d`
         let expr = FilterExpr::parse("NOT (len < 100 OR has_3d = false)").unwrap();
-        let plan = optimize_filter_expr(&expr, BiophysicsEvalMode::ExactMember);
+        let plan = optimize_filter_expr(&expr);
         assert_eq!(
             plan.expr,
             FilterExpr::And(vec![
@@ -1541,7 +1523,7 @@ mod tests {
 
         // Multi-conjunct NOT (A AND B) is preserved as Not(And(...)) so fused AND runs first!
         let expr_not_and = FilterExpr::parse("NOT (tax_id = 9606 AND motif = 'C-x(2)-C')").unwrap();
-        let plan_not_and = optimize_filter_expr(&expr_not_and, BiophysicsEvalMode::CentroidFast);
+        let plan_not_and = optimize_filter_expr(&expr_not_and);
         assert!(
             matches!(plan_not_and.expr, FilterExpr::Not(ref inner) if matches!(**inner, FilterExpr::And(_))),
             "expected Not(And(...)) to be preserved, got {:?}",
@@ -1556,7 +1538,7 @@ mod tests {
             "NOT (plddt >= 80)",
         ] {
             let e = FilterExpr::parse(non_total).unwrap();
-            let p = optimize_filter_expr(&e, BiophysicsEvalMode::ExactMember);
+            let p = optimize_filter_expr(&e);
             assert!(
                 matches!(p.expr, FilterExpr::Not(_)),
                 "expected '{non_total}' to preserve outer FilterExpr::Not, got {:?}",
@@ -1566,12 +1548,11 @@ mod tests {
     }
 
     #[test]
-    fn test_optimizer_mode_aware_mw_and_or_factoring() {
+    fn test_optimizer_mw_and_or_factoring() {
         let mw_expr = FilterExpr::parse("mw BETWEEN 20000 AND 30000").unwrap();
-        let exact_plan = optimize_filter_expr(&mw_expr, BiophysicsEvalMode::ExactMember);
-        let centroid_plan = optimize_filter_expr(&mw_expr, BiophysicsEvalMode::CentroidFast);
+        let exact_plan = optimize_filter_expr(&mw_expr);
 
-        // In ExactMember mode, `mw` injects `SeqLen`; in CentroidFast mode, `mw` injects `CentroidLen`.
+        // `mw` injects `SeqLen` bounds unconditionally.
         let FilterExpr::And(exact_items) = exact_plan.expr else {
             panic!("expected And in exact_plan");
         };
@@ -1580,20 +1561,12 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, FilterExpr::Pred(FieldPredicate::SeqLen(_))))
         );
-        let FilterExpr::And(centroid_items) = centroid_plan.expr else {
-            panic!("expected And in centroid_plan");
-        };
-        assert!(
-            centroid_items
-                .iter()
-                .any(|e| matches!(e, FilterExpr::Pred(FieldPredicate::CentroidLen(_))))
-        );
 
         // Common-conjunct OR factoring: `(tax_id = 9606 AND len >= 100) OR (tax_id = 9606 AND len <= 50)`
         let or_expr =
             FilterExpr::parse("(tax_id = 9606 AND len >= 100) OR (tax_id = 9606 AND len <= 50)")
                 .unwrap();
-        let factored = optimize_filter_expr(&or_expr, BiophysicsEvalMode::ExactMember);
+        let factored = optimize_filter_expr(&or_expr);
         let FilterExpr::And(top_and) = factored.expr else {
             panic!(
                 "expected factored And at top level, got {:?}",

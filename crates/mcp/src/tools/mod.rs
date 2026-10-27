@@ -12,7 +12,7 @@ mod structure_3d;
 use crate::McpServer;
 use crate::protocol::{FilterMetadataParams, VaultOverviewParams};
 use pvault_core::types::{ClusterId, SeqId};
-use pvault_query::dsl::{BiophysicsEvalMode, FilterExpr, FilterPageRequest};
+use pvault_query::dsl::{FilterExpr, FilterPageRequest};
 use pvault_query::reader::{ClusterSelector, MsaSubsamplingMode};
 use pvault_query::service::MetadataFilterSpec;
 use pvault_storage::backend::VaultStorage;
@@ -55,7 +55,6 @@ impl<S: VaultStorage> McpServer<S> {
     pub(super) fn resolve_where_spec(
         &self,
         where_clause: Option<&str>,
-        biophysics_mode: BiophysicsEvalMode,
         reader: &pvault_storage::reader::VaultReader<S>,
         concrete_vault_opt: Option<&str>,
     ) -> anyhow::Result<(
@@ -64,10 +63,7 @@ impl<S: VaultStorage> McpServer<S> {
     )> {
         let expr = FilterExpr::parse_opt(where_clause)?;
         if expr.is_all() {
-            return Ok((
-                MetadataFilterSpec::new(FilterExpr::All).with_biophysics_mode(biophysics_mode),
-                None,
-            ));
+            return Ok((MetadataFilterSpec::new(FilterExpr::All), None));
         }
         let bare_handle = match &expr {
             FilterExpr::Handle(raw) => raw.parse::<crate::handle_store::ResultSetHandleId>().ok(),
@@ -80,25 +76,16 @@ impl<S: VaultStorage> McpServer<S> {
                 .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {raw_handle}"))?;
             Ok(entry.seq_bitmap.clone())
         })?;
-        Ok((
-            MetadataFilterSpec::new(resolved).with_biophysics_mode(biophysics_mode),
-            bare_handle,
-        ))
+        Ok((MetadataFilterSpec::new(resolved), bare_handle))
     }
 
     pub(super) fn resolve_optional_where_bitmap(
         &self,
         where_clause: Option<&str>,
-        biophysics_mode: BiophysicsEvalMode,
         svc: &pvault_query::service::VaultService<S>,
         concrete_vault_opt: Option<&str>,
     ) -> anyhow::Result<Option<RoaringBitmap>> {
-        let (spec, _) = self.resolve_where_spec(
-            where_clause,
-            biophysics_mode,
-            svc.reader(),
-            concrete_vault_opt,
-        )?;
+        let (spec, _) = self.resolve_where_spec(where_clause, svc.reader(), concrete_vault_opt)?;
         svc.resolve_candidate_bitmap(&spec)
     }
 
@@ -177,7 +164,6 @@ impl<S: VaultStorage> McpServer<S> {
         let concrete_vault_opt = Some(concrete_vname.as_str());
         let (mut spec, bare_handle_id) = self.resolve_where_spec(
             params.where_clause.as_deref(),
-            params.biophysics_mode,
             svc.reader(),
             concrete_vault_opt,
         )?;
@@ -237,7 +223,7 @@ mod tests {
         ("pvault_vault_overview", &["vault"]),
         (
             "pvault_filter_metadata",
-            &["vault", "where", "biophysics_mode", "offset", "limit"],
+            &["vault", "where", "offset", "limit"],
         ),
         (
             "pvault_lookup_accession",
@@ -250,7 +236,6 @@ mod tests {
                 "pattern_or_query_seq",
                 "mode",
                 "where",
-                "biophysics_mode",
                 "min_pct_id",
                 "min_cov",
                 "max_e_value",
@@ -285,7 +270,6 @@ mod tests {
                 "min_pct_id",
                 "min_cov",
                 "where",
-                "biophysics_mode",
                 "col_start",
                 "col_len",
                 "query_seq",
@@ -314,7 +298,6 @@ mod tests {
                 "family_name",
                 "construct_seq",
                 "where",
-                "biophysics_mode",
             ],
         ),
         (
@@ -325,7 +308,6 @@ mod tests {
                 "family_name",
                 "construct_seq",
                 "where",
-                "biophysics_mode",
                 "max_active_cols",
                 "top_k",
             ],
@@ -341,7 +323,6 @@ mod tests {
                 "asr_model",
                 "sdp_rules",
                 "where",
-                "biophysics_mode",
                 "max_leaves",
             ],
         ),

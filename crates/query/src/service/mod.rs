@@ -9,10 +9,10 @@ pub mod dto;
 pub mod structure3d;
 
 pub use crate::dsl::{
-    BiophysicsEvalMode, CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate,
-    FilterExpr, FilterPageRequest, FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES,
-    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_WHERE_LEN,
-    NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate, FilterExpr, FilterPageRequest,
+    FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
+    MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_WHERE_LEN, NumericPredicate, PredicatePolarity,
+    StringMatchPredicate, Structure3dMetric,
 };
 pub use crate::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 pub use crate::reader::PrositeScanMode;
@@ -191,18 +191,18 @@ impl<S: VaultStorage> VaultService<S> {
         if spec.expr.is_all() {
             return Ok(None);
         }
-        let bm = self.evaluate_filter_expr(&spec.expr, spec.biophysics_mode)?;
+        let bm = self.evaluate_filter_expr(&spec.expr)?;
         Ok(Some(bm))
     }
 
-    /// Executes 4-tier metadata & biophysical filtering (`spec.expr` + `spec.biophysics_mode`) and
+    /// Executes 4-tier metadata & biophysical filtering (`spec.expr`) and
     /// computes length-bucket and $O(\min(|C|, K_{\text{taxa}}))$ top-taxon histograms plus paginated
     /// `RoaringBitmap::select(rank)` records (`spec.page`).
     pub fn filter_metadata_with_summary(
         &self,
         spec: &MetadataFilterSpec,
     ) -> anyhow::Result<MetadataFilterReport> {
-        let bitmap = self.evaluate_filter_expr(&spec.expr, spec.biophysics_mode)?;
+        let bitmap = self.evaluate_filter_expr(&spec.expr)?;
         self.build_filter_report_from_bitmap(bitmap, spec.page)
     }
 

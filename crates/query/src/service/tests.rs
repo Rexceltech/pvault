@@ -88,10 +88,7 @@ fn test_vault_service_inspect_overview_filter_and_3d_geometry() -> anyhow::Resul
 
     assert_service_metadata_and_spans(&service)?;
 
-    let spec = MetadataFilterSpec::parse_where(
-        Some("tax_id = 9606 AND len IN 15..25"),
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let spec = MetadataFilterSpec::parse_where(Some("tax_id = 9606 AND len IN 15..25"))?;
     let filter_rep = service.filter_metadata_with_summary(&spec)?;
     assert_eq!(filter_rep.summary.matched_seq_count, 2);
     assert_eq!(filter_rep.summary.matched_cluster_count, 1);
@@ -222,7 +219,6 @@ fn test_identity_cluster_centroid_family_mode_and_pure1d_layout() -> anyhow::Res
 
     let filter_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
         Some("family = 'UniRef100_P99901'"),
-        BiophysicsEvalMode::ExactMember,
     )?)?;
     assert_eq!(filter_rep.summary.matched_seq_count, 2);
 
@@ -336,7 +332,6 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     let filter_with_3d = service.filter_metadata_with_summary(
         &MetadataFilterSpec::parse_where(
             Some("has_3d = true AND plddt >= 90 AND resolution <= 2.0 AND source = 'pdb' AND conformations >= 2"),
-            BiophysicsEvalMode::ExactMember,
         )?,
     )?;
     assert_eq!(filter_with_3d.summary.matched_seq_count, 1);
@@ -352,10 +347,8 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     assert!(comp.superposed_rmsd_angstroms >= 0.0);
 
     // Verify domain service capabilities
-    let filter_ex = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
-        Some("tax_id != 10090"),
-        BiophysicsEvalMode::ExactMember,
-    )?)?;
+    let filter_ex = service
+        .filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some("tax_id != 10090"))?)?;
     assert_eq!(filter_ex.summary.matched_seq_count, 1);
 
     let sdp_rules = crate::reader::ColumnConstraint::parse_rule_list("1A, 20Y")?;
@@ -506,10 +499,9 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     );
 
     // 6. Test 4-tier WHERE evaluation + pagination (`offset` & `limit`)
-    let bio_spec = MetadataFilterSpec::parse_where(
-        Some("cluster_size >= 2 AND conserved_pct >= 50.0 AND cys = 1 AND gravy < 0.0"),
-        BiophysicsEvalMode::ExactMember,
-    )?
+    let bio_spec = MetadataFilterSpec::parse_where(Some(
+        "cluster_size >= 2 AND conserved_pct >= 50.0 AND cys = 1 AND gravy < 0.0",
+    ))?
     .with_page(FilterPageRequest::new_interactive(1, Some(2)));
     let bio_rep = service.filter_metadata_with_summary(&bio_spec)?;
     assert_eq!(bio_rep.summary.matched_seq_count, 5);
@@ -522,7 +514,7 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     assert_eq!(bio_rep.summary.records[0].biophysics.cys_count, 1);
 
     // 7. Verify INV-FUSION-SEMANTIC-EQUIVALENCE: fused multi-predicate AND produces bit-identical
-    // bitmaps to unfused pairwise intersections across both CentroidFast and ExactMember modes.
+    // bitmaps to unfused pairwise intersections.
     let single_preds = [
         "len IN 15..25",
         "cluster_size >= 2",
@@ -535,21 +527,16 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
         "gravy < 0.0",
     ];
     let combined_where = single_preds.join(" AND ");
-    for mode in [
-        BiophysicsEvalMode::CentroidFast,
-        BiophysicsEvalMode::ExactMember,
-    ] {
-        let fused_bm = service.evaluate_filter_expr(&FilterExpr::parse(&combined_where)?, mode)?;
-        let mut unfused_bm: Option<RoaringBitmap> = None;
-        for p_str in single_preds {
-            let single_bm = service.evaluate_filter_expr(&FilterExpr::parse(p_str)?, mode)?;
-            unfused_bm = Some(match unfused_bm {
-                Some(acc) => acc & single_bm,
-                None => single_bm,
-            });
-        }
-        assert_eq!(fused_bm, unfused_bm.unwrap());
+    let fused_bm = service.evaluate_filter_expr(&FilterExpr::parse(&combined_where)?)?;
+    let mut unfused_bm: Option<RoaringBitmap> = None;
+    for p_str in single_preds {
+        let single_bm = service.evaluate_filter_expr(&FilterExpr::parse(p_str)?)?;
+        unfused_bm = Some(match unfused_bm {
+            Some(acc) => acc & single_bm,
+            None => single_bm,
+        });
     }
+    assert_eq!(fused_bm, unfused_bm.unwrap());
 
     // 8. Verify INV-GALLOP-CLUSTER-CURSOR on sparse, single-cluster, and multi-cluster bitmaps
     let mut sparse_bm = RoaringBitmap::new();
@@ -675,58 +662,44 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
 
     // 1. 1D PROSITE motif: `motif != "N-x-[ST]"` selects only FamB (seqs 3, 4)
-    for mode in [
-        BiophysicsEvalMode::CentroidFast,
-        BiophysicsEvalMode::ExactMember,
-    ] {
-        let deglyco =
-            service.evaluate_filter_expr(&FilterExpr::parse("motif != 'N-x-[ST]'")?, mode)?;
-        assert_eq!(deglyco.iter().collect::<Vec<_>>(), vec![3, 4]);
+    let deglyco = service.evaluate_filter_expr(&FilterExpr::parse("motif != 'N-x-[ST]'")?)?;
+    assert_eq!(deglyco.iter().collect::<Vec<_>>(), vec![3, 4]);
 
-        // Anchored >= 7-aa literal run (`A-C-D-E-F-G-H-I`) exercises SyncmerIndex shortlisting in CentroidFast
-        let anchored = service.evaluate_filter_expr(
-            &FilterExpr::parse("motif = 'A-C-D-E-F-G-H-I' AND motif != 'N-x-[ST]'")?,
-            mode,
-        )?;
-        assert_eq!(anchored.iter().collect::<Vec<_>>(), vec![3, 4]);
-    }
+    let anchored = service.evaluate_filter_expr(&FilterExpr::parse(
+        "motif = 'A-C-D-E-F-G-H-I' AND motif != 'N-x-[ST]'",
+    )?)?;
+    assert_eq!(anchored.iter().collect::<Vec<_>>(), vec![3, 4]);
 
-    // 2. ExactMember vs CentroidFast difference on member-specific C-terminal residue (`V-W-F` only in seq 2)
-    let exact_vwf = service.evaluate_filter_expr(
-        &FilterExpr::parse("motif = 'V-W-F'")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    // 2. Exact member C-terminal residue (`V-W-F` only in seq 2, `P-V-V-W-Y` in seqs 0, 1 pushes min_pro=1, min_trp_tyr=2)
+    let exact_vwf = service.evaluate_filter_expr(&FilterExpr::parse("motif = 'V-W-F'")?)?;
     assert_eq!(exact_vwf.iter().collect::<Vec<_>>(), vec![2]);
+    let exact_pvvwy =
+        service.evaluate_filter_expr(&FilterExpr::parse("motif = 'C-x(13)-P-V-V-W-Y'")?)?;
+    assert_eq!(exact_pvvwy.iter().collect::<Vec<_>>(), vec![0, 1]);
 
     // 3. MW and Aliphatic Index in WHERE and BiophysicsSummaryDto
-    let b_ai = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
-        Some("aliphatic_index >= 80.0 AND mw = 1500..3000"),
-        BiophysicsEvalMode::ExactMember,
-    )?)?;
+    let b_ai = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(
+        "aliphatic_index >= 80.0 AND mw = 1500..3000",
+    ))?)?;
     assert_eq!(b_ai.bitmap.iter().collect::<Vec<_>>(), vec![3, 4]);
     assert!(b_ai.summary.records[0].biophysics.mw_da > 2000.0);
     assert!(b_ai.summary.records[0].biophysics.aliphatic_index >= 80.0);
 
     // 4. 3Di structural motif (`3di = "C-D-E"` matches chain 1 -> seq 3 by accession and seq 4 by identical SeqHash64)
-    let m3di = service.evaluate_filter_expr(
-        &FilterExpr::parse("3di = 'C-D-E'")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let m3di = service.evaluate_filter_expr(&FilterExpr::parse("3di = 'C-D-E'")?)?;
     assert_eq!(m3di.iter().collect::<Vec<_>>(), vec![3, 4]);
 
     // 5. Multi-state hinge predicates (`hinge_residues` & `hinge_rmsd`):
     // Chain 0 (seq 0 & seq 1 via SeqHash64) has 2 conformations with active hinge residues > 0 and RMSD > 0.
     // Chain 1 (seq 3 & seq 4 via SeqHash64) has only 1 conformation -> hinge_residues == 0 and hinge_rmsd == 0.0.
-    let hinge_active = service.evaluate_filter_expr(
-        &FilterExpr::parse("hinge_residues >= 1 AND hinge_rmsd > 0.05")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let hinge_active = service.evaluate_filter_expr(&FilterExpr::parse(
+        "hinge_residues >= 1 AND hinge_rmsd > 0.05",
+    )?)?;
     assert_eq!(hinge_active.iter().collect::<Vec<_>>(), vec![0, 1]);
 
-    let hinge_zero = service.evaluate_filter_expr(
-        &FilterExpr::parse("has_3d = true AND hinge_residues = 0 AND hinge_rmsd = 0.0")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let hinge_zero = service.evaluate_filter_expr(&FilterExpr::parse(
+        "has_3d = true AND hinge_residues = 0 AND hinge_rmsd = 0.0",
+    )?)?;
     assert_eq!(hinge_zero.iter().collect::<Vec<_>>(), vec![3, 4]);
 
     Ok(())
@@ -835,21 +808,13 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
 
     // 1. Verify J2 cold join index matches all 269 sequences (both UniRef100_P* and P*_HUMAN/1-20)
-    let has_3d_bm = service.evaluate_filter_expr(
-        &FilterExpr::parse("has_3d = true")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let has_3d_bm = service.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
     assert_eq!(has_3d_bm.len(), 269);
 
     // 2. Verify J3 unconstrained bulk path (`has_3d = true AND plddt >= 85`) matches unfused evaluation
-    let fused_plddt = service.evaluate_filter_expr(
-        &FilterExpr::parse("has_3d = true AND plddt >= 85")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
-    let unfused_plddt = service.evaluate_filter_expr(
-        &FilterExpr::parse("plddt >= 85")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let fused_plddt =
+        service.evaluate_filter_expr(&FilterExpr::parse("has_3d = true AND plddt >= 85")?)?;
+    let unfused_plddt = service.evaluate_filter_expr(&FilterExpr::parse("plddt >= 85")?)?;
     assert_eq!(fused_plddt, &has_3d_bm & &unfused_plddt);
 
     // 3. Verify selective path (1 candidate: `seq_id = 1 AND has_3d = true AND plddt >= 85 AND resolution <= 2.0`)
@@ -857,34 +822,21 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     // on multi-chain sequence 1 (which has plddt=95 on chain 1 and resolution=1.50 on chain 269).
     let multi_pred_query =
         "has_3d = true AND plddt >= 85 AND resolution <= 2.0 AND helix_pct >= 0.0";
-    let bulk_multi_bm = service.evaluate_filter_expr(
-        &FilterExpr::parse(multi_pred_query)?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let bulk_multi_bm = service.evaluate_filter_expr(&FilterExpr::parse(multi_pred_query)?)?;
     assert!(
         bulk_multi_bm.contains(1),
         "Multi-chain sequence 1 must match under INV-FUSION-SEMANTIC-EQUIVALENCE"
     );
 
-    let selective_multi_bm = service.evaluate_filter_expr(
-        &FilterExpr::parse(&format!("seq_id = 1 AND {multi_pred_query}"))?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let selective_multi_bm = service.evaluate_filter_expr(&FilterExpr::parse(&format!(
+        "seq_id = 1 AND {multi_pred_query}"
+    ))?)?;
     assert_eq!(selective_multi_bm.iter().collect::<Vec<_>>(), vec![1]);
 
     // Compare fused vs pairwise unfused intersection across all 269 sequences
-    let p1 = service.evaluate_filter_expr(
-        &FilterExpr::parse("plddt >= 85")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
-    let p2 = service.evaluate_filter_expr(
-        &FilterExpr::parse("resolution <= 2.0")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
-    let p3 = service.evaluate_filter_expr(
-        &FilterExpr::parse("helix_pct >= 0.0")?,
-        BiophysicsEvalMode::ExactMember,
-    )?;
+    let p1 = service.evaluate_filter_expr(&FilterExpr::parse("plddt >= 85")?)?;
+    let p2 = service.evaluate_filter_expr(&FilterExpr::parse("resolution <= 2.0")?)?;
+    let p3 = service.evaluate_filter_expr(&FilterExpr::parse("helix_pct >= 0.0")?)?;
     assert_eq!(bulk_multi_bm, &(&(&has_3d_bm & &p1) & &p2) & &p3);
 
     // 4. Verify `INV-OPT-SEMANTIC-EQUIVALENCE` between unoptimized (`eval_expr_with_candidates`) and
@@ -902,17 +854,12 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         "len = 15..25 AND cys = 1 AND NOT (has_3d = false)",
     ] {
         let parsed = FilterExpr::parse(query)?;
-        for mode in [
-            BiophysicsEvalMode::CentroidFast,
-            BiophysicsEvalMode::ExactMember,
-        ] {
-            let opt_bm = service.evaluate_filter_expr(&parsed, mode)?;
-            let raw_bm = service.eval_expr_with_candidates(&parsed, None, mode)?;
-            assert_eq!(
-                opt_bm, raw_bm,
-                "INV-OPT-SEMANTIC-EQUIVALENCE mismatch for query '{query}' in mode {mode:?}"
-            );
-        }
+        let opt_bm = service.evaluate_filter_expr(&parsed)?;
+        let raw_bm = service.eval_expr_with_candidates(&parsed, None)?;
+        assert_eq!(
+            opt_bm, raw_bm,
+            "INV-OPT-SEMANTIC-EQUIVALENCE mismatch for query '{query}'"
+        );
     }
 
     // 5. Verify parallel ExactMember chunking (`base.len() >= 256` on 300-sequence vault) and
@@ -920,11 +867,10 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     let exact_300_expr = FilterExpr::parse(
         "cys = 1 AND pi = 3.0..12.0 AND gravy > -5.0 AND pro >= 0 AND a280 >= 0.0 AND fcr = 0.0..1.0 AND max_hydro_19 <= 4.5",
     )?;
-    let par_exact_bm =
-        service.evaluate_filter_expr(&exact_300_expr, BiophysicsEvalMode::ExactMember)?;
+    let par_exact_bm = service.evaluate_filter_expr(&exact_300_expr)?;
     assert_eq!(par_exact_bm.len(), 300);
 
-    // 6. Verify Pipelined Pass 1B -> Pass 2 Operator Fusion (`INV-FUSED-CLUSTER-SEQ-SCAN`)
+    // 6. Verify Pipelined Pass 1 -> Pass 2 Operator Fusion (`INV-FUSED-CLUSTER-SEQ-SCAN`)
     // across both full-universe (`candidates == None`) and candidate-gallop (`tax_id = 9606`) paths,
     // comparing fused conjunction against pairwise intersection of individual predicates.
     for (cluster_q, seq_q, prefix_q) in [
@@ -943,19 +889,11 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
             Some(p) => format!("{p} AND {cluster_q} AND {seq_q}"),
             None => format!("{cluster_q} AND {seq_q}"),
         };
-        let fused_bm = service.evaluate_filter_expr(
-            &FilterExpr::parse(&full_q)?,
-            BiophysicsEvalMode::CentroidFast,
-        )?;
-        let mut expected_bm = service.evaluate_filter_expr(
-            &FilterExpr::parse(cluster_q)?,
-            BiophysicsEvalMode::CentroidFast,
-        )?;
-        expected_bm &= service
-            .evaluate_filter_expr(&FilterExpr::parse(seq_q)?, BiophysicsEvalMode::CentroidFast)?;
+        let fused_bm = service.evaluate_filter_expr(&FilterExpr::parse(&full_q)?)?;
+        let mut expected_bm = service.evaluate_filter_expr(&FilterExpr::parse(cluster_q)?)?;
+        expected_bm &= service.evaluate_filter_expr(&FilterExpr::parse(seq_q)?)?;
         if let Some(p) = prefix_q {
-            expected_bm &= service
-                .evaluate_filter_expr(&FilterExpr::parse(p)?, BiophysicsEvalMode::CentroidFast)?;
+            expected_bm &= service.evaluate_filter_expr(&FilterExpr::parse(p)?)?;
         }
         assert_eq!(
             fused_bm, expected_bm,
