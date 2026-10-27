@@ -497,7 +497,9 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("uniref30_motif_scan_cx2c", |b| {
+    let mut u30_scans = c.benchmark_group("uniref30_large_scans");
+    MeasurementTier::LargeCorpus.configure_group(&mut u30_scans, None);
+    u30_scans.bench_function("uniref30_motif_scan_cx2c", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
         let pattern = PrositePattern::compile("C-x(2)-C").expect("compile PROSITE pattern");
@@ -507,8 +509,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
-
-    c.bench_function("uniref30_motif_scan_syncmer_anchored", |b| {
+    u30_scans.bench_function("uniref30_motif_scan_syncmer_anchored", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
         let anchored_pattern = PrositePattern::compile("G-K-S-T-L-L-K-L-I-M")
@@ -519,8 +520,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
-
-    c.bench_function("uniref30_homology_search_syncmer_dp", |b| {
+    u30_scans.bench_function("uniref30_homology_search_syncmer_dp", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
         let seq0 = SeqId::new(0).expect("SeqId(0)");
@@ -530,6 +530,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
+    u30_scans.finish();
 
     let mut u30_centroid_bio_group = c.benchmark_group("uniref30_where_centroid_biophysics_345m");
     MeasurementTier::LargeCorpus.configure_group(
