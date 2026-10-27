@@ -8,6 +8,7 @@
 mod common;
 
 use bytes::Bytes;
+use common::MeasurementTier;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_codec::delta_codec::{
     DeltaDecodeContext, decode_record_to_a3m_sliced_with_lut_into,
@@ -17,7 +18,7 @@ use pvault_core::search::PrositePattern;
 use pvault_core::types::{
     CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, LengthBucket, Residue, SeqId,
 };
-use pvault_query::dsl::{FilterExpr, FilterPageRequest};
+use pvault_query::dsl::FilterPageRequest;
 use pvault_query::reader::lookup::ColumnConstraint;
 use pvault_query::reader::tree::{
     AsrSubstitutionModel, PhylogeneticTree, TreeBuildQuery, TreeNodeId, TreeNodeKind,
@@ -32,7 +33,6 @@ use roaring::RoaringBitmap;
 use std::hint::black_box;
 use std::num::NonZeroU32;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 struct UniRef30SampleClusters {
     m150: ClusterId,
@@ -65,38 +65,80 @@ fn sample_clusters() -> &'static UniRef30SampleClusters {
     })
 }
 
-struct UniRef30Cluster150Fixture {
+/// Strictly single-threaded cluster fixture (`INV-BENCH-THREAD-ISOLATION`):
+/// Performs zero Rayon calls (`compute_cluster_phylogeny` and `compute_filtered_column_profile`
+/// are isolated to `UniRef30MultiThreadPhyloFixture`).
+struct UniRef30SingleThreadClusterFixture {
     cid: ClusterId,
     first_seq_id: u32,
     member_count: u32,
     profile: CentroidProfile,
     block_bytes: Bytes,
     slice_win: ColumnWindow,
+    all_cands: RoaringBitmap,
+    active_rules: Vec<ColumnConstraint>,
+}
+
+impl UniRef30SingleThreadClusterFixture {
+    fn build(cid: ClusterId) -> Self {
+        let reader = common::uniref30_reader();
+        let meta = &reader.index_view().clusters()[cid.get() as usize];
+        let profile = reader
+            .unpack_centroid_profile(cid)
+            .expect("unpack_centroid_profile");
+        let extent = meta.delta_extent().expect("delta_extent");
+        let block_bytes = reader
+            .storage()
+            .fetch_extent(extent)
+            .expect("fetch delta_extent");
+        let slice_win =
+            ColumnWindow::from_raw(CentroidPos(20), 80).expect("valid 80-col viewport window");
+        let mut all_cands = RoaringBitmap::new();
+        all_cands.insert_range(meta.first_seq_id..(meta.first_seq_id + meta.member_count));
+        let col1 = profile.residues[0].to_char();
+        let col5 = profile.residues[4.min(profile.residues.len() - 1)].to_char();
+        let rule_spec = format!("1{col1}, 5{col5}");
+        let active_rules =
+            ColumnConstraint::parse_rule_list(&rule_spec).expect("parse_rule_list single_thread");
+        Self {
+            cid,
+            first_seq_id: meta.first_seq_id,
+            member_count: meta.member_count,
+            profile,
+            block_bytes,
+            slice_win,
+            all_cands,
+            active_rules,
+        }
+    }
+}
+
+fn cluster_6000_single_thread_fixture() -> &'static UniRef30SingleThreadClusterFixture {
+    static FIXTURE: OnceLock<UniRef30SingleThreadClusterFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| UniRef30SingleThreadClusterFixture::build(sample_clusters().m6000))
+}
+
+fn cluster_150_single_thread_fixture() -> &'static UniRef30SingleThreadClusterFixture {
+    static FIXTURE: OnceLock<UniRef30SingleThreadClusterFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| UniRef30SingleThreadClusterFixture::build(sample_clusters().m150))
+}
+
+struct UniRef30MultiThreadPhyloFixture {
+    cid: ClusterId,
     phylo_tree: PhylogeneticTree,
     root_nid: TreeNodeId,
     desc_nid: TreeNodeId,
     clade_prof: CladeConservationProfile,
     unaligned_construct: Vec<Residue>,
-    all_cands: RoaringBitmap,
-    active_rules: Vec<ColumnConstraint>,
 }
 
-fn cluster_150_fixture() -> &'static UniRef30Cluster150Fixture {
-    static FIXTURE: OnceLock<UniRef30Cluster150Fixture> = OnceLock::new();
+fn cluster_150_phylo_fixture() -> &'static UniRef30MultiThreadPhyloFixture {
+    static FIXTURE: OnceLock<UniRef30MultiThreadPhyloFixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
+        common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
-        let cid = sample_clusters().m150;
-        let meta = &reader.index_view().clusters()[cid.get() as usize];
-        let profile = reader
-            .unpack_centroid_profile(cid)
-            .expect("unpack_centroid_profile cid_150");
-        let extent = meta.delta_extent().expect("cid_150 delta_extent");
-        let block_bytes = reader
-            .storage()
-            .fetch_extent(extent)
-            .expect("fetch cid_150 delta_extent");
-        let slice_win =
-            ColumnWindow::from_raw(CentroidPos(20), 80).expect("valid 80-col viewport window");
+        let st = cluster_150_single_thread_fixture();
+        let cid = st.cid;
 
         let tree_query = TreeBuildQuery::new(cid);
         let phylo_tree = reader
@@ -118,7 +160,7 @@ fn cluster_150_fixture() -> &'static UniRef30Cluster150Fixture {
         let clade_prof = reader
             .compute_filtered_column_profile(cid, None)
             .expect("compute_filtered_column_profile cid_150");
-        let mut mutated_construct = profile.residues.clone();
+        let mut mutated_construct = st.profile.residues.clone();
         let mut mut_applied = 0usize;
         for (i, slot) in mutated_construct.iter_mut().enumerate() {
             if i % 5 == 0 && mut_applied < 16 {
@@ -133,28 +175,13 @@ fn cluster_150_fixture() -> &'static UniRef30Cluster150Fixture {
         let mut unaligned_construct = vec![Residue::M];
         unaligned_construct.extend_from_slice(&mutated_construct);
 
-        let mut all_cands = RoaringBitmap::new();
-        all_cands.insert_range(meta.first_seq_id..(meta.first_seq_id + meta.member_count));
-        let col1 = profile.residues[0].to_char();
-        let col5 = profile.residues[4.min(profile.residues.len() - 1)].to_char();
-        let rule_spec = format!("1{col1}, 5{col5}");
-        let active_rules =
-            ColumnConstraint::parse_rule_list(&rule_spec).expect("parse_rule_list cid_150");
-
-        UniRef30Cluster150Fixture {
+        UniRef30MultiThreadPhyloFixture {
             cid,
-            first_seq_id: meta.first_seq_id,
-            member_count: meta.member_count,
-            profile,
-            block_bytes,
-            slice_win,
             phylo_tree,
             root_nid,
             desc_nid,
             clade_prof,
             unaligned_construct,
-            all_cands,
-            active_rules,
         }
     })
 }
@@ -272,9 +299,9 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("uniref30_cluster_150_a3m_single_thread", |b| {
+    c.bench_function("uniref30_cluster_6000_a3m_single_thread", |b| {
         let reader = common::uniref30_reader();
-        let fx = cluster_150_fixture();
+        let fx = cluster_6000_single_thread_fixture();
         let view = reader.index_view();
         let meta = &view.clusters()[fx.cid.get() as usize];
         let tables = &view.header().global_rans_cdfs;
@@ -310,9 +337,9 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("uniref30_cluster_150_viewport_sliced_single_thread", |b| {
+    c.bench_function("uniref30_cluster_6000_viewport_sliced_single_thread", |b| {
         let reader = common::uniref30_reader();
-        let fx = cluster_150_fixture();
+        let fx = cluster_6000_single_thread_fixture();
         let view = reader.index_view();
         let meta = &view.clusters()[fx.cid.get() as usize];
         let tables = &view.header().global_rans_cdfs;
@@ -351,6 +378,21 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
                 total_bytes += a3m_scratch.len();
             }
             black_box(total_bytes)
+        });
+    });
+
+    c.bench_function("uniref30_filter_cluster_by_column_constraints", |b| {
+        let reader = common::uniref30_reader();
+        let fx = cluster_6000_single_thread_fixture();
+        b.iter(|| {
+            let bm = reader
+                .filter_cluster_by_column_constraints(
+                    black_box(fx.cid),
+                    black_box(&fx.all_cands),
+                    black_box(&fx.active_rules),
+                )
+                .expect("filter_cluster_by_column_constraints cid_6000");
+            black_box(bm.len())
         });
     });
 }
@@ -396,10 +438,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("uniref30_cluster_150_phylogeny_nj", |b| {
+    c.bench_function("uniref30_compute_cluster_phylogeny_nj", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
-        let fx = cluster_150_fixture();
+        let fx = cluster_150_phylo_fixture();
         let tree_query = TreeBuildQuery::new(fx.cid);
         b.iter(|| {
             let t = reader
@@ -409,9 +451,9 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("uniref30_cluster_150_asr_reconstruct_root_blosum62", |b| {
+    c.bench_function("uniref30_asr_reconstruct_root_blosum62", |b| {
         common::ensure_rayon_pool();
-        let fx = cluster_150_fixture();
+        let fx = cluster_150_phylo_fixture();
         b.iter(|| {
             let asr = fx
                 .phylo_tree
@@ -424,67 +466,38 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         });
     });
 
-    c.bench_function(
-        "uniref30_cluster_150_asr_reconstruct_descendant_blosum62",
-        |b| {
-            common::ensure_rayon_pool();
-            let fx = cluster_150_fixture();
-            b.iter(|| {
-                let asr = fx
-                    .phylo_tree
-                    .reconstruct_ancestral_node(
-                        black_box(fx.desc_nid),
-                        black_box(AsrSubstitutionModel::Blosum62Empirical),
-                    )
-                    .expect("reconstruct_ancestral_node descendant");
-                black_box(asr.mean_posterior_prob)
-            });
-        },
-    );
-
-    c.bench_function(
-        "uniref30_cluster_150_epistasis_evaluate_construct_16mut",
-        |b| {
-            common::ensure_rayon_pool();
-            let reader = common::uniref30_reader();
-            let fx = cluster_150_fixture();
-            b.iter(|| {
-                let fit = reader
-                    .evaluate_construct_fitness(
-                        black_box(fx.cid),
-                        black_box(&fx.clade_prof),
-                        black_box(&fx.unaligned_construct),
-                    )
-                    .expect("evaluate_construct_fitness cid_150");
-                black_box(fit.delta_e_total)
-            });
-        },
-    );
-
-    c.bench_function("uniref30_cluster_150_filter_by_column_constraints", |b| {
+    c.bench_function("uniref30_asr_reconstruct_descendant_blosum62", |b| {
         common::ensure_rayon_pool();
-        let reader = common::uniref30_reader();
-        let fx = cluster_150_fixture();
+        let fx = cluster_150_phylo_fixture();
         b.iter(|| {
-            let bm = reader
-                .filter_cluster_by_column_constraints(
-                    black_box(fx.cid),
-                    black_box(&fx.all_cands),
-                    black_box(&fx.active_rules),
+            let asr = fx
+                .phylo_tree
+                .reconstruct_ancestral_node(
+                    black_box(fx.desc_nid),
+                    black_box(AsrSubstitutionModel::Blosum62Empirical),
                 )
-                .expect("filter_cluster_by_column_constraints cid_150");
-            black_box(bm.len())
+                .expect("reconstruct_ancestral_node descendant");
+            black_box(asr.mean_posterior_prob)
         });
     });
 
-    // Large-Corpus Tier (10 samples) for full 36.29M-cluster / 345.24M-sequence scans
-    let mut scan_group = c.benchmark_group("uniref30_corpus_scans_36m");
-    scan_group.sample_size(10);
-    scan_group.warm_up_time(Duration::from_secs(1));
-    scan_group.measurement_time(Duration::from_secs(5));
-    scan_group.throughput(Throughput::Elements(36_293_491));
+    c.bench_function("uniref30_epistasis_evaluate_construct_fitness_16mut", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let fx = cluster_150_phylo_fixture();
+        b.iter(|| {
+            let fit = reader
+                .evaluate_construct_fitness(
+                    black_box(fx.cid),
+                    black_box(&fx.clade_prof),
+                    black_box(&fx.unaligned_construct),
+                )
+                .expect("evaluate_construct_fitness cid_150");
+            black_box(fit.delta_e_total)
+        });
+    });
 
-    scan_group.bench_function("motif_scan_cx2c", |b| {
+    c.bench_function("uniref30_motif_scan_cx2c", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
         let pattern = PrositePattern::compile("C-x(2)-C").expect("compile PROSITE pattern");
@@ -495,7 +508,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         });
     });
 
-    scan_group.bench_function("motif_scan_syncmer_anchored", |b| {
+    c.bench_function("uniref30_motif_scan_syncmer_anchored", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
         let anchored_pattern = PrositePattern::compile("G-K-S-T-L-L-K-L-I-M")
@@ -507,7 +520,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         });
     });
 
-    scan_group.bench_function("homology_two_stage_search", |b| {
+    c.bench_function("uniref30_homology_search_syncmer_dp", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
         let seq0 = SeqId::new(0).expect("SeqId(0)");
@@ -517,11 +530,53 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
-    scan_group.finish();
+
+    let mut u30_centroid_bio_group = c.benchmark_group("uniref30_where_centroid_biophysics_345m");
+    MeasurementTier::LargeCorpus.configure_group(
+        &mut u30_centroid_bio_group,
+        Some(Throughput::Elements(36_293_491)),
+    );
+    u30_centroid_bio_group.bench_function("eval_only", |b| {
+        common::ensure_rayon_pool();
+        let svc = common::uniref30_service_plain();
+        let spec = MetadataFilterSpec::parse_where(Some(
+            "is_centroid = true AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
+        ))
+        .expect("u30_centroid_spec")
+        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        let _ = svc
+            .evaluate_filter_expr(&spec.expr)
+            .expect("warm u30 centroid evaluate_filter_expr");
+        b.iter(|| {
+            let hits = svc
+                .evaluate_filter_expr(black_box(&spec.expr))
+                .expect("u30 centroid evaluate_filter_expr biophysics");
+            black_box(hits.len())
+        });
+    });
+    u30_centroid_bio_group.bench_function("page50_with_summary", |b| {
+        common::ensure_rayon_pool();
+        let svc = common::uniref30_service_plain();
+        let spec = MetadataFilterSpec::parse_where(Some(
+            "is_centroid = true AND cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
+        ))
+        .expect("u30_centroid_spec")
+        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        let _ = svc
+            .filter_metadata_with_summary(&spec)
+            .expect("warm u30 centroid filter_metadata_with_summary");
+        b.iter(|| {
+            let rep = svc
+                .filter_metadata_with_summary(black_box(&spec))
+                .expect("u30 centroid filter_metadata_with_summary biophysics");
+            black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+        });
+    });
+    u30_centroid_bio_group.finish();
 
     let mut u30_bio_group = c.benchmark_group("uniref30_where_exact_biophysics_345m");
-    u30_bio_group.sample_size(10);
-    u30_bio_group.throughput(Throughput::Elements(345_238_555));
+    MeasurementTier::LargeCorpus
+        .configure_group(&mut u30_bio_group, Some(Throughput::Elements(345_238_555)));
     u30_bio_group.bench_function("eval_only", |b| {
         common::ensure_rayon_pool();
         let svc = common::uniref30_service_plain();
@@ -561,8 +616,8 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
     u30_bio_group.finish();
 
     let mut u30_new4_group = c.benchmark_group("uniref30_where_new4_biophysics_345m");
-    u30_new4_group.sample_size(10);
-    u30_new4_group.throughput(Throughput::Elements(345_238_555));
+    MeasurementTier::LargeCorpus
+        .configure_group(&mut u30_new4_group, Some(Throughput::Elements(345_238_555)));
     u30_new4_group.bench_function("eval_only", |b| {
         common::ensure_rayon_pool();
         let svc = common::uniref30_service_plain();
@@ -610,7 +665,6 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 MetadataFilterSpec::parse_where(Some("has_3d = true AND plddt >= 85"))
                     .expect("high_conf_3d spec")
                     .with_page(FilterPageRequest::new_interactive(0, Some(10)));
-            // Warm cross-vault join cache once before timing
             let _ = svc
                 .filter_metadata_with_summary(&high_conf_3d_spec)
                 .expect("warm high_conf_3d_spec");
@@ -643,7 +697,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
 
         let mut u30_exact_bio_group =
             c.benchmark_group("p3d_swissprot_exact_biophysics_3d_uniref30");
-        u30_exact_bio_group.sample_size(10);
+        MeasurementTier::LargeCorpus.configure_group(
+            &mut u30_exact_bio_group,
+            Some(Throughput::Elements(345_238_555)),
+        );
         u30_exact_bio_group.bench_function("page10_with_summary", |b| {
             common::ensure_rayon_pool();
             let svc = common::uniref30_service_with_3d();
@@ -664,8 +721,6 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         });
         u30_exact_bio_group.finish();
     }
-
-    let _ = FilterExpr::All;
 }
 
 criterion_group!(

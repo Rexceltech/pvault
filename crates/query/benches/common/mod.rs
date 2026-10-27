@@ -6,6 +6,8 @@
     reason = "Shared Criterion benchmark harness utilities across uniref30_bench, p3d_swissprot_bench, and pfam_bench"
 )]
 
+use criterion::measurement::Measurement;
+use criterion::{BenchmarkGroup, Throughput};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit};
 use pvault_core::search::{
     AlignerScratch, QueryKmerScorer, align_query_to_centroid_with_threshold,
@@ -19,6 +21,47 @@ use pvault_storage::runtime::init_rayon_pool;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// Tiered Criterion sampling and measurement profile (`INV-BENCH-THROUGHPUT-PROFILES`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MeasurementTier {
+    /// Sub-millisecond primitives (`200` samples, `2s` warm-up, `4s` measurement).
+    Micro,
+    /// Multi-millisecond vault operations (`50` samples, `2s` warm-up, `5s` measurement).
+    StandardVault,
+    /// Full `uniref30_2302` (`36.29M`-cluster / `345.24M`-sequence) scans (`10` samples, `3s` warm-up, `8s` measurement).
+    LargeCorpus,
+}
+
+impl MeasurementTier {
+    pub fn configure_group<M: Measurement>(
+        self,
+        group: &mut BenchmarkGroup<'_, M>,
+        throughput: Option<Throughput>,
+    ) {
+        match self {
+            Self::Micro => {
+                group.sample_size(200);
+                group.warm_up_time(Duration::from_secs(2));
+                group.measurement_time(Duration::from_secs(4));
+            }
+            Self::StandardVault => {
+                group.sample_size(50);
+                group.warm_up_time(Duration::from_secs(2));
+                group.measurement_time(Duration::from_secs(5));
+            }
+            Self::LargeCorpus => {
+                group.sample_size(10);
+                group.warm_up_time(Duration::from_secs(3));
+                group.measurement_time(Duration::from_secs(8));
+            }
+        }
+        if let Some(tp) = throughput {
+            group.throughput(tp);
+        }
+    }
+}
 
 /// Resolves the benchmark dataset directory without touching or opening any files.
 /// Checks:

@@ -35,17 +35,16 @@ use roaring::RoaringBitmap;
 use std::hint::black_box;
 use std::sync::OnceLock;
 
-struct PfamSeedLargeClusterFixture {
+/// Strictly single-threaded cluster fixture (`INV-BENCH-THREAD-ISOLATION`):
+/// Performs zero Rayon calls (`compute_cluster_phylogeny` and `compute_filtered_column_profile`
+/// are isolated to `PfamSeedMultiThreadPhyloFixture`).
+struct PfamSeedSingleThreadClusterFixture {
     cid: ClusterId,
     first_seq_id: u32,
     member_count: u32,
     profile: CentroidProfile,
     block_bytes: Bytes,
     slice_win: ColumnWindow,
-    phylo_tree: PhylogeneticTree,
-    root_nid: TreeNodeId,
-    desc_nid: TreeNodeId,
-    clade_prof: CladeConservationProfile,
     unaligned_construct: Vec<Residue>,
     q_to_c: SequenceDelta,
     c_to_m: SequenceDelta,
@@ -53,8 +52,8 @@ struct PfamSeedLargeClusterFixture {
     active_rules: Vec<ColumnConstraint>,
 }
 
-fn seed_large_cluster_fixture() -> &'static PfamSeedLargeClusterFixture {
-    static FIXTURE: OnceLock<PfamSeedLargeClusterFixture> = OnceLock::new();
+fn seed_single_thread_cluster_fixture() -> &'static PfamSeedSingleThreadClusterFixture {
+    static FIXTURE: OnceLock<PfamSeedSingleThreadClusterFixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         let seed_reader = common::pfam_seed_reader();
         let (large_cid_idx, large_meta) = seed_reader
@@ -76,26 +75,6 @@ fn seed_large_cluster_fixture() -> &'static PfamSeedLargeClusterFixture {
         let slice_win =
             ColumnWindow::from_raw(CentroidPos(20), 80).expect("valid 80-col viewport window");
 
-        let tree_query = TreeBuildQuery::new(cid);
-        let phylo_tree = seed_reader
-            .compute_cluster_phylogeny(&tree_query)
-            .expect("compute_cluster_phylogeny");
-        let root_nid = phylo_tree.root.expect("tree root");
-        let mut desc_nid = root_nid;
-        for _ in 0..4 {
-            if let Some(lc) = phylo_tree.nodes[desc_nid.as_usize()].left_child
-                && matches!(
-                    phylo_tree.nodes[lc.as_usize()].kind,
-                    TreeNodeKind::Internal { .. }
-                )
-            {
-                desc_nid = lc;
-            }
-        }
-
-        let clade_prof = seed_reader
-            .compute_filtered_column_profile(cid, None)
-            .expect("compute_filtered_column_profile");
         let mut mutated_construct = profile.residues.clone();
         let mut mut_applied = 0usize;
         for (i, slot) in mutated_construct.iter_mut().enumerate() {
@@ -128,22 +107,65 @@ fn seed_large_cluster_fixture() -> &'static PfamSeedLargeClusterFixture {
         let rule_spec = format!("1{col1}, 5{col5}");
         let active_rules = ColumnConstraint::parse_rule_list(&rule_spec).expect("parse_rule_list");
 
-        PfamSeedLargeClusterFixture {
+        PfamSeedSingleThreadClusterFixture {
             cid,
             first_seq_id: large_meta.first_seq_id,
             member_count: large_meta.member_count,
             profile,
             block_bytes,
             slice_win,
-            phylo_tree,
-            root_nid,
-            desc_nid,
-            clade_prof,
             unaligned_construct,
             q_to_c,
             c_to_m,
             all_cands,
             active_rules,
+        }
+    })
+}
+
+struct PfamSeedMultiThreadPhyloFixture {
+    cid: ClusterId,
+    phylo_tree: PhylogeneticTree,
+    root_nid: TreeNodeId,
+    desc_nid: TreeNodeId,
+    clade_prof: CladeConservationProfile,
+}
+
+fn seed_multi_thread_phylo_fixture() -> &'static PfamSeedMultiThreadPhyloFixture {
+    static FIXTURE: OnceLock<PfamSeedMultiThreadPhyloFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        common::ensure_rayon_pool();
+        let seed_reader = common::pfam_seed_reader();
+        let st = seed_single_thread_cluster_fixture();
+        let cid = st.cid;
+
+        let tree_query = TreeBuildQuery::new(cid);
+        let phylo_tree = seed_reader
+            .compute_cluster_phylogeny(&tree_query)
+            .expect("compute_cluster_phylogeny");
+        let root_nid = phylo_tree.root.expect("tree root");
+        let mut desc_nid = root_nid;
+        for _ in 0..4 {
+            if let Some(lc) = phylo_tree.nodes[desc_nid.as_usize()].left_child
+                && matches!(
+                    phylo_tree.nodes[lc.as_usize()].kind,
+                    TreeNodeKind::Internal { .. }
+                )
+            {
+                desc_nid = lc;
+            }
+        }
+
+        let clade_prof = seed_reader
+            .compute_filtered_column_profile(cid, None)
+            .expect("compute_filtered_column_profile");
+
+        PfamSeedMultiThreadPhyloFixture {
+            cid,
+            phylo_tree,
+            root_nid,
+            desc_nid,
+            clade_prof,
         }
     })
 }
@@ -233,7 +255,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
 
         c.bench_function("pfam_seed_large_cluster_a3m_single_thread", |b| {
             let seed_reader = common::pfam_seed_reader();
-            let fx = seed_large_cluster_fixture();
+            let fx = seed_single_thread_cluster_fixture();
             let view = seed_reader.index_view();
             let large_meta = &view.clusters()[fx.cid.get() as usize];
             let tables = &view.header().global_rans_cdfs;
@@ -277,7 +299,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
             "pfam_seed_large_cluster_viewport_sliced_single_thread",
             |b| {
                 let seed_reader = common::pfam_seed_reader();
-                let fx = seed_large_cluster_fixture();
+                let fx = seed_single_thread_cluster_fixture();
                 let view = seed_reader.index_view();
                 let large_meta = &view.clusters()[fx.cid.get() as usize];
                 let tables = &view.header().global_rans_cdfs;
@@ -325,7 +347,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
         );
 
         c.bench_function("compose_delta_single_member", |b| {
-            let fx = seed_large_cluster_fixture();
+            let fx = seed_single_thread_cluster_fixture();
             b.iter(|| {
                 let d = pvault_core::delta::compose_delta(
                     black_box(&fx.unaligned_construct),
@@ -335,6 +357,21 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                 )
                 .expect("compose_delta");
                 black_box(d.ops.len())
+            });
+        });
+
+        c.bench_function("filter_cluster_by_column_constraints", |b| {
+            let seed_reader = common::pfam_seed_reader();
+            let fx = seed_single_thread_cluster_fixture();
+            b.iter(|| {
+                let bm = seed_reader
+                    .filter_cluster_by_column_constraints(
+                        black_box(fx.cid),
+                        black_box(&fx.all_cands),
+                        black_box(&fx.active_rules),
+                    )
+                    .expect("filter_cluster_by_column_constraints");
+                black_box(bm.len())
             });
         });
 
@@ -452,7 +489,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
         c.bench_function("compute_cluster_phylogeny_nj", |b| {
             common::ensure_rayon_pool();
             let seed_reader = common::pfam_seed_reader();
-            let fx = seed_large_cluster_fixture();
+            let fx = seed_multi_thread_phylo_fixture();
             let tree_query = TreeBuildQuery::new(fx.cid);
             b.iter(|| {
                 let t = seed_reader
@@ -464,7 +501,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
 
         c.bench_function("asr_reconstruct_root_blosum62", |b| {
             common::ensure_rayon_pool();
-            let fx = seed_large_cluster_fixture();
+            let fx = seed_multi_thread_phylo_fixture();
             b.iter(|| {
                 let asr = fx
                     .phylo_tree
@@ -479,7 +516,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
 
         c.bench_function("asr_reconstruct_descendant_blosum62", |b| {
             common::ensure_rayon_pool();
-            let fx = seed_large_cluster_fixture();
+            let fx = seed_multi_thread_phylo_fixture();
             b.iter(|| {
                 let asr = fx
                     .phylo_tree
@@ -495,32 +532,17 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
         c.bench_function("epistasis_evaluate_construct_fitness_16mut", |b| {
             common::ensure_rayon_pool();
             let seed_reader = common::pfam_seed_reader();
-            let fx = seed_large_cluster_fixture();
+            let st = seed_single_thread_cluster_fixture();
+            let fx = seed_multi_thread_phylo_fixture();
             b.iter(|| {
                 let fit = seed_reader
                     .evaluate_construct_fitness(
                         black_box(fx.cid),
                         black_box(&fx.clade_prof),
-                        black_box(&fx.unaligned_construct),
+                        black_box(&st.unaligned_construct),
                     )
                     .expect("evaluate_construct_fitness");
                 black_box(fit.delta_e_total)
-            });
-        });
-
-        c.bench_function("filter_cluster_by_column_constraints", |b| {
-            common::ensure_rayon_pool();
-            let seed_reader = common::pfam_seed_reader();
-            let fx = seed_large_cluster_fixture();
-            b.iter(|| {
-                let bm = seed_reader
-                    .filter_cluster_by_column_constraints(
-                        black_box(fx.cid),
-                        black_box(&fx.all_cands),
-                        black_box(&fx.active_rules),
-                    )
-                    .expect("filter_cluster_by_column_constraints");
-                black_box(bm.len())
             });
         });
 

@@ -76,15 +76,6 @@ fn fixture_393aa() -> &'static SyntheticChainFixture {
     FIXTURE_393.get_or_init(|| SyntheticChainFixture::build(393))
 }
 
-fn configure_micro(c: &mut Criterion, name: &str, elements: u64) {
-    let mut group = c.benchmark_group(name);
-    group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(3));
-    group.sample_size(100);
-    group.throughput(Throughput::Elements(elements));
-    group.finish();
-}
-
 fn bench_p3d(c: &mut Criterion) {
     // Preserve exact historical flat benchmark ID `nerf_reconstruct_250aa`
     c.bench_function("nerf_reconstruct_250aa", |b| {
@@ -98,7 +89,13 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("nerf_reconstruct_393aa", |b| {
+    let mut group = c.benchmark_group("p3d_micro");
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(4));
+    group.sample_size(200);
+    group.throughput(Throughput::Elements(393));
+
+    group.bench_function("nerf_reconstruct_393aa", |b| {
         let fx = fixture_393aa();
         b.iter(|| {
             let atoms = fx
@@ -109,7 +106,7 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("nerf_local_pair_distance_393aa", |b| {
+    group.bench_function("nerf_local_pair_distance_393aa", |b| {
         let fx = fixture_393aa();
         b.iter(|| {
             let seg1 = fx
@@ -125,7 +122,7 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("nerf_from_cartesian_393aa", |b| {
+    group.bench_function("nerf_from_cartesian_393aa", |b| {
         let fx = fixture_393aa();
         b.iter(|| {
             let frame = AnchoredTorsionFrame::from_cartesian(
@@ -138,7 +135,8 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("nerf_slice_domain_194aa", |b| {
+    group.throughput(Throughput::Elements(194));
+    group.bench_function("nerf_slice_domain_194aa", |b| {
         let fx = fixture_393aa();
         b.iter(|| {
             let (dom_seq, dom_frame) = fx
@@ -149,7 +147,8 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("extract_3di_393aa", |b| {
+    group.throughput(Throughput::Elements(393));
+    group.bench_function("extract_3di_393aa", |b| {
         let fx = fixture_393aa();
         b.iter(|| {
             let s3di = extract_3di_sequence(black_box(&fx.atoms));
@@ -157,7 +156,7 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("spatial_contacts_5a_393aa", |b| {
+    group.bench_function("spatial_contacts_5a_393aa", |b| {
         let fx = fixture_393aa();
         b.iter(|| {
             let hits = find_spatial_contacts_angstroms(
@@ -169,7 +168,7 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("build_ribbon_mesh_393aa", |b| {
+    group.bench_function("build_ribbon_mesh_393aa", |b| {
         let fx = fixture_393aa();
         b.iter(|| {
             let mesh = build_cartoon_ribbon_mesh_with_target(
@@ -184,7 +183,7 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("recolor_ribbon_mesh_393aa", |b| {
+    group.bench_function("recolor_ribbon_mesh_393aa", |b| {
         let fx = fixture_393aa();
         let mut mesh = build_cartoon_ribbon_mesh_with_target(
             &fx.seq,
@@ -208,7 +207,7 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
-    let _ = configure_micro;
+    group.finish();
 }
 
 criterion_group!(benches, bench_p3d);
