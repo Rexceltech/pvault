@@ -223,6 +223,9 @@ pub fn drive_rans_delta_visitor<V: DeltaOpVisitor>(
                 OP_SUB => {
                     visitor.on_sub_start(c_pos, run_len)?;
                     for _ in 0..run_len {
+                        if visitor.should_continue(c_pos).is_break() {
+                            break;
+                        }
                         let ref_aa = visitor.resolve_sub_ref(c_pos, centroid)?;
                         let ent_bin = col_entropy_bins
                             .get(c_pos)

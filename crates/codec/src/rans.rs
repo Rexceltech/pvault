@@ -227,22 +227,17 @@ impl RansEncoder {
 /// Forward-streaming 32-bit rANS Decoder with zero division instructions.
 pub struct RansDecoder<'a> {
     state: u32,
-    bytes: &'a [u8],
-    cursor: usize,
+    rem: &'a [u8],
 }
 
 impl<'a> RansDecoder<'a> {
     #[inline]
     pub fn new(bytes: &'a [u8]) -> anyhow::Result<Self> {
-        if bytes.len() < 4 {
+        let Some((&head, rem)) = bytes.split_first_chunk::<4>() else {
             anyhow::bail!("rANS bitstream too short (< 4 bytes)");
-        }
-        let state = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        Ok(Self {
-            state,
-            bytes,
-            cursor: 4,
-        })
+        };
+        let state = u32::from_le_bytes(head);
+        Ok(Self { state, rem })
     }
 
     /// Decodes the next symbol using `model` with zero division instructions.
@@ -256,15 +251,11 @@ impl<'a> RansDecoder<'a> {
 
         // Renormalize if state < RANS_L
         if self.state < RANS_L {
-            if self.cursor + 2 > self.bytes.len() {
+            let Some((&pair, rest)) = self.rem.split_first_chunk::<2>() else {
                 anyhow::bail!("rANS bitstream truncated during renormalization");
-            }
-            let word = u32::from(u16::from_le_bytes([
-                self.bytes[self.cursor],
-                self.bytes[self.cursor + 1],
-            ]));
-            self.cursor += 2;
-            self.state = (self.state << 16) | word;
+            };
+            self.rem = rest;
+            self.state = (self.state << 16) | u32::from(u16::from_le_bytes(pair));
         }
 
         Ok(sym)
@@ -286,15 +277,11 @@ impl<'a> RansDecoder<'a> {
 
         // Renormalize if state < RANS_L
         if self.state < RANS_L {
-            if self.cursor + 2 > self.bytes.len() {
+            let Some((&pair, rest)) = self.rem.split_first_chunk::<2>() else {
                 anyhow::bail!("rANS bitstream truncated during renormalization");
-            }
-            let word = u32::from(u16::from_le_bytes([
-                self.bytes[self.cursor],
-                self.bytes[self.cursor + 1],
-            ]));
-            self.cursor += 2;
-            self.state = (self.state << 16) | word;
+            };
+            self.rem = rest;
+            self.state = (self.state << 16) | u32::from(u16::from_le_bytes(pair));
         }
 
         Ok(sym)

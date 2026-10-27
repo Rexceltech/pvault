@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 /// Closed 26-symbol biological alphabet (20 canonical + 6 extended IUPAC ambiguity codes).
 /// Values `26..=255` are exploited by `rustc` as memory niches (`size_of::<Option<Residue>>() == 1`).
+#[expect(
+    clippy::unsafe_derive_deserialize,
+    reason = "Residue is a closed #[repr(u8)] enum whose serde::Deserialize implementation validates variant tags"
+)]
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Residue {
@@ -73,7 +77,12 @@ impl Residue {
     #[must_use]
     pub const fn from_u8(val: u8) -> Option<Self> {
         if val < 26 {
-            Some(Self::ALL[val as usize])
+            #[expect(
+                unsafe_code,
+                reason = "Residue is #[repr(u8)] with contiguous discriminants 0..=25 verified by const assertion"
+            )]
+            // SAFETY: `Residue` is `#[repr(u8)]` with contiguous variants `0..=25`, and `val < 26` is checked above.
+            Some(unsafe { core::mem::transmute::<u8, Self>(val) })
         } else {
             None
         }
@@ -147,37 +156,14 @@ impl Residue {
         }
     }
 
+    /// 26-entry constant lookup table mapping `Residue` discriminants (`0..=25`) directly to
+    /// uppercase IUPAC ASCII bytes (`'A'..='Z'`).
+    pub const ASCII_UPPER_LUT: [u8; 26] = *b"ACDEFGHIKLMNPQRSTVWYBZJUOX";
+
     #[inline]
     #[must_use]
     pub const fn to_ascii_upper(self) -> u8 {
-        match self {
-            Self::A => b'A',
-            Self::C => b'C',
-            Self::D => b'D',
-            Self::E => b'E',
-            Self::F => b'F',
-            Self::G => b'G',
-            Self::H => b'H',
-            Self::I => b'I',
-            Self::K => b'K',
-            Self::L => b'L',
-            Self::M => b'M',
-            Self::N => b'N',
-            Self::P => b'P',
-            Self::Q => b'Q',
-            Self::R => b'R',
-            Self::S => b'S',
-            Self::T => b'T',
-            Self::V => b'V',
-            Self::W => b'W',
-            Self::Y => b'Y',
-            Self::B => b'B',
-            Self::Z => b'Z',
-            Self::J => b'J',
-            Self::U => b'U',
-            Self::O => b'O',
-            Self::X => b'X',
-        }
+        Self::ASCII_UPPER_LUT[self as usize]
     }
 
     #[inline]
@@ -251,7 +237,12 @@ impl State3Di {
     #[must_use]
     pub const fn from_u8(val: u8) -> Option<Self> {
         if val < 21 {
-            Some(Self::ALL[val as usize])
+            #[expect(
+                unsafe_code,
+                reason = "State3Di is #[repr(u8)] with contiguous discriminants 0..=20 verified by const assertion"
+            )]
+            // SAFETY: `State3Di` is `#[repr(u8)]` with contiguous variants `0..=20`, and `val < 21` is checked above.
+            Some(unsafe { core::mem::transmute::<u8, Self>(val) })
         } else {
             None
         }
@@ -375,7 +366,12 @@ impl SubRank {
     #[must_use]
     pub const fn from_u8(val: u8) -> Option<Self> {
         if val < 25 {
-            Some(Self::ALL[val as usize])
+            #[expect(
+                unsafe_code,
+                reason = "SubRank is #[repr(u8)] with contiguous discriminants 0..=24 verified by const assertion"
+            )]
+            // SAFETY: `SubRank` is `#[repr(u8)]` with contiguous variants `0..=24`, and `val < 25` is checked above.
+            Some(unsafe { core::mem::transmute::<u8, Self>(val) })
         } else {
             None
         }
@@ -397,3 +393,23 @@ impl SubRank {
 const _: () = assert!(core::mem::size_of::<Option<Residue>>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<State3Di>>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<SubRank>>() == 1);
+const _: () = {
+    let mut i = 0usize;
+    while i < Residue::COUNT {
+        let r = Residue::ALL[i];
+        assert!(r as usize == i);
+        let ascii = r.to_ascii_upper();
+        assert!(matches!(Residue::from_ascii_slow(ascii), Some(parsed) if parsed as u8 == r as u8));
+        i += 1;
+    }
+    let mut s = 0usize;
+    while s < State3Di::COUNT {
+        assert!(State3Di::ALL[s] as usize == s);
+        s += 1;
+    }
+    let mut k = 0usize;
+    while k < SubRank::COUNT {
+        assert!(SubRank::ALL[k] as usize == k);
+        k += 1;
+    }
+};

@@ -192,11 +192,14 @@ struct BlosumTables {
     encode: [[Option<SubRank>; 26]; 26],
     /// `decode[ref_aa][rank]` -> `Residue`.
     decode: [[Residue; 25]; 26],
+    /// `decode_ascii_upper[ref_aa][rank]` -> uppercase ASCII byte (`'A'..='Z'`).
+    decode_ascii_upper: [[u8; 25]; 26],
 }
 
 const TABLES: BlosumTables = {
     let mut encode = [[None; 26]; 26];
     let mut decode = [[Residue::A; 25]; 26];
+    let mut decode_ascii_upper = [[b'A'; 25]; 26];
 
     let mut r = 0;
     while r < 26 {
@@ -250,15 +253,21 @@ const TABLES: BlosumTables = {
         while rank_idx < 25 {
             let target_aa = candidates[rank_idx];
             let rank = SubRank::ALL[rank_idx];
+            let res = Residue::ALL[target_aa];
             encode[r][target_aa] = Some(rank);
-            decode[r][rank_idx] = Residue::ALL[target_aa];
+            decode[r][rank_idx] = res;
+            decode_ascii_upper[r][rank_idx] = res.to_ascii_upper();
             rank_idx += 1;
         }
 
         r += 1;
     }
 
-    BlosumTables { encode, decode }
+    BlosumTables {
+        encode,
+        decode,
+        decode_ascii_upper,
+    }
 };
 
 /// Standard Robinson & Robinson / BLOSUM62 background amino acid probabilities for `Residue::ALL[0..26]`.
@@ -304,4 +313,12 @@ pub const fn encode_sub_rank(ref_aa: Residue, mut_aa: Residue) -> Option<SubRank
 #[must_use]
 pub const fn decode_sub_rank(ref_aa: Residue, rank: SubRank) -> Residue {
     TABLES.decode[ref_aa as usize][rank as usize]
+}
+
+/// Maps `(ref_aa, rank)` directly to the mutated residue's uppercase IUPAC ASCII byte (`'A'..='Z'`)
+/// in a single table lookup.
+#[inline]
+#[must_use]
+pub const fn decode_sub_rank_ascii_upper(ref_aa: Residue, rank: SubRank) -> u8 {
+    TABLES.decode_ascii_upper[ref_aa as usize][rank as usize]
 }

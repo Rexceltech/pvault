@@ -5,7 +5,7 @@ use crate::tables::FrozenStaticCdfTables;
 use core::num::NonZeroU16;
 use core::ops::ControlFlow;
 use pvault_core::biophysics::AaComposition;
-use pvault_core::blosum::decode_sub_rank;
+use pvault_core::blosum::{decode_sub_rank, decode_sub_rank_ascii_upper};
 use pvault_core::types::{
     CentroidPos, ColumnWindow, DeltaOp, EntropyBin, Residue, SequenceDelta, SubRank,
 };
@@ -279,8 +279,7 @@ impl DeltaOpVisitor for A3mVisitor<'_> {
 
     #[inline]
     fn on_sub_step(&mut self, _col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
-        self.out
-            .push(decode_sub_rank(ref_aa, rank).to_ascii_upper());
+        self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
         Ok(())
     }
 
@@ -502,8 +501,7 @@ impl DeltaOpVisitor for SlicedA3mVisitor<'_> {
     #[inline]
     fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
         if self.win.contains(&col) {
-            self.out
-                .push(decode_sub_rank(ref_aa, rank).to_ascii_upper());
+            self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
         }
         Ok(())
     }
@@ -920,6 +918,88 @@ mod tests {
         assert!(
             decode_record_to_centroid_columns_with_lut_into(&ctx, &record, &mut short_buf).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sliced_a3m_straddling_sub_run_and_boundary_insertions_match_across_windows()
+    -> anyhow::Result<()> {
+        let tables = FrozenStaticCdfTables::default_biological_ref();
+        let luts = FrozenStaticCdfTables::default_decode_luts();
+        let centroid = [
+            Residue::A,
+            Residue::C,
+            Residue::D,
+            Residue::E,
+            Residue::F,
+            Residue::G,
+            Residue::H,
+            Residue::I,
+            Residue::K,
+            Residue::L,
+        ];
+        let bins = [EntropyBin::Medium; 10];
+        let delta = SequenceDelta {
+            start_pos: CentroidPos(1),
+            ops: vec![
+                DeltaOp::Substitute {
+                    ranks: vec![
+                        SubRank::R0,
+                        SubRank::R1,
+                        SubRank::R2,
+                        SubRank::R3,
+                        SubRank::R4,
+                        SubRank::R5,
+                    ],
+                },
+                DeltaOp::Insert {
+                    residues: vec![Residue::W, Residue::Y],
+                },
+                DeltaOp::Substitute {
+                    ranks: vec![SubRank::R0, SubRank::R1],
+                },
+            ],
+        };
+        let record = encode_delta_record(tables, &centroid, &bins, 75, &delta);
+        let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 75);
+
+        let mut full_a3m = Vec::new();
+        decode_record_to_a3m_with_lut_into(&ctx, &record, &mut full_a3m)?;
+        let mut sliced_full = Vec::new();
+        let full_count = NonZeroU16::new(u16::try_from(centroid.len())?)
+            .ok_or_else(|| anyhow::anyhow!("non-zero centroid len"))?;
+        decode_record_to_a3m_sliced_with_lut_into(
+            &ctx,
+            &record,
+            ColumnWindow::new(CentroidPos(0), full_count),
+            &mut sliced_full,
+        )?;
+        assert_eq!(sliced_full, full_a3m);
+
+        // Verify every sub-window inside and straddling the 6-residue substitution run (cols 1..7)
+        for end in 1..=centroid.len() {
+            let mut out = Vec::new();
+            let count = NonZeroU16::new(u16::try_from(end)?)
+                .ok_or_else(|| anyhow::anyhow!("non-zero window end"))?;
+            decode_record_to_a3m_sliced_with_lut_into(
+                &ctx,
+                &record,
+                ColumnWindow::new(CentroidPos(0), count),
+                &mut out,
+            )?;
+            let upper_or_gap_count = out
+                .iter()
+                .filter(|&&b| b == b'-' || b.is_ascii_uppercase())
+                .count();
+            assert_eq!(upper_or_gap_count, end);
+            if end == 7 {
+                // Window [0..7) ends right at the Insert at c_pos == 7, so 'wy' must be included
+                assert!(out.ends_with(b"wy"));
+            } else if end < 7 {
+                // Straddling inside the OP_SUB run (cols 1..7) stops before the Insert at c_pos == 7
+                assert!(!out.iter().any(u8::is_ascii_lowercase));
+            }
+        }
         Ok(())
     }
 }
