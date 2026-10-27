@@ -861,8 +861,9 @@ impl crate::metadata::MetadataIndex {
         out
     }
 
-    /// Resolves an unversioned/un-ranged accession stem (e.g. `"P00533"`, `"P00533_HUMAN"`, or
-    /// `"P00533.2/712-979"`) across the front-coded accession index.
+    /// Resolves an unversioned/un-ranged accession stem (e.g. `"P00533"`, `"P00533_HUMAN"`,
+    /// `"P00533.2/712-979"`, or bare `"C5CXH0"` against `"UniRef100_C5CXH0"`) across the
+    /// front-coded accession index.
     #[must_use]
     pub fn lookup_accession_stem(
         &self,
@@ -873,18 +874,52 @@ impl crate::metadata::MetadataIndex {
         if base.is_empty() {
             return Vec::new();
         }
+        let max_hits = limit.get() as usize;
         let scan_limit = std::num::NonZeroU32::new(limit.get().saturating_mul(4).clamp(64, 4096))
             .unwrap_or(limit);
-        let raw_hits = self.scan_accession_prefix(base, scan_limit);
-        let mut filtered = Vec::with_capacity(raw_hits.len().min(limit.get() as usize));
-        for (seq_id, acc) in raw_hits {
-            let cand_stem = extract_uniprot_protein_stem(&acc);
-            if cand_stem.eq_ignore_ascii_case(base) || acc.starts_with(base) {
-                filtered.push((seq_id, acc));
-                if filtered.len() >= limit.get() as usize {
-                    break;
+        let bare = strip_uniref_prefix(base);
+        let mut filtered = Vec::new();
+
+        let has_delimited_prefix = |s: &str, p: &str| -> bool {
+            s.strip_prefix(p).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with('.')
+                    || rest.starts_with('/')
+                    || rest.starts_with('_')
+                    || rest.starts_with('|')
+            })
+        };
+
+        let mut collect_prefix = |prefix: &str| {
+            if filtered.len() >= max_hits || prefix.is_empty() {
+                return;
+            }
+            let raw_hits = self.scan_accession_prefix(prefix, scan_limit);
+            for (seq_id, acc) in raw_hits {
+                let cand_stem = extract_uniprot_protein_stem(&acc);
+                let cand_bare = strip_uniref_prefix(cand_stem);
+                if (cand_stem.eq_ignore_ascii_case(base)
+                    || cand_bare.eq_ignore_ascii_case(bare)
+                    || has_delimited_prefix(&acc, prefix)
+                    || has_delimited_prefix(cand_bare, bare))
+                    && !filtered.iter().any(|(sid, _)| *sid == seq_id)
+                {
+                    filtered.push((seq_id, acc));
+                    if filtered.len() >= max_hits {
+                        break;
+                    }
                 }
             }
+        };
+
+        collect_prefix(base);
+        if bare.len() == base.len() {
+            for uniref_prefix in ["UniRef100_", "UniRef90_", "UniRef50_"] {
+                let prefixed = format!("{uniref_prefix}{bare}");
+                collect_prefix(&prefixed);
+            }
+        } else {
+            collect_prefix(bare);
         }
         filtered
     }
@@ -922,6 +957,17 @@ impl crate::metadata::MetadataIndex {
         }
         None
     }
+}
+
+/// Strips an optional `UniRef100_`, `UniRef90_`, or `UniRef50_` cluster prefix from an accession stem.
+#[inline]
+#[must_use]
+pub fn strip_uniref_prefix(accession: &str) -> &str {
+    accession
+        .strip_prefix("UniRef100_")
+        .or_else(|| accession.strip_prefix("UniRef90_"))
+        .or_else(|| accession.strip_prefix("UniRef50_"))
+        .unwrap_or(accession)
 }
 
 /// Extracts the base protein identifier stem before version `.v` or domain range `/start-end`

@@ -837,7 +837,7 @@ fn resolve_residue_color_with_context(
             } else {
                 hydropathy_window_19_at(centroid_seq, r)
             };
-            hydrophobicity_kd_rgba(kd19)
+            hydropathy_window_19_rgba(kd19)
         }
         RibbonColorMode::ElectrostaticChargePh74 => {
             let q = residue_charge_ph74(active_res, r == 0, r + 1 == seq_len.max(1));
@@ -889,6 +889,48 @@ pub fn hydrophobicity_kd_rgba(kd: f32) -> [f32; 4] {
             0.973 + (0.906 - 0.973) * t,
             0.980 + (0.298 - 0.980) * t,
             0.988 + (0.235 - 0.988) * t,
+            1.0,
+        ]
+    }
+}
+
+/// Maps 19-residue sliding-window Kyte-Doolittle hydropathy (`[-1.6, +1.6]`) to high-contrast RGBA:
+/// soluble hydrophilic deep blue (`#1e5dec`) at `<= -1.4` -> sky cyan (`#38a8f5`) at `-0.5` ->
+/// amphipathic slate-teal (`#8cb8d1`) at `0.0` -> hydrophobic core amber (`#f59e0b`) at `+0.6` ->
+/// transmembrane helix crimson-orange (`#e83625`) at `>= +1.6`.
+#[inline]
+#[must_use]
+pub fn hydropathy_window_19_rgba(kd19: f32) -> [f32; 4] {
+    if kd19 <= -0.5 {
+        let t = ((kd19 + 1.4) / 0.9).clamp(0.0, 1.0);
+        [
+            0.118 + (0.220 - 0.118) * t,
+            0.365 + (0.659 - 0.365) * t,
+            0.925 + (0.961 - 0.925) * t,
+            1.0,
+        ]
+    } else if kd19 < 0.0 {
+        let t = ((kd19 + 0.5) / 0.5).clamp(0.0, 1.0);
+        [
+            0.220 + (0.549 - 0.220) * t,
+            0.659 + (0.722 - 0.659) * t,
+            0.961 + (0.820 - 0.961) * t,
+            1.0,
+        ]
+    } else if kd19 < 0.6 {
+        let t = (kd19 / 0.6).clamp(0.0, 1.0);
+        [
+            0.549 + (0.961 - 0.549) * t,
+            0.722 + (0.620 - 0.722) * t,
+            0.820 + (0.043 - 0.820) * t,
+            1.0,
+        ]
+    } else {
+        let t = ((kd19 - 0.6) / 1.0).clamp(0.0, 1.0);
+        [
+            0.961 + (0.910 - 0.961) * t,
+            0.620 + (0.212 - 0.620) * t,
+            0.043 + (0.145 - 0.043) * t,
             1.0,
         ]
     }

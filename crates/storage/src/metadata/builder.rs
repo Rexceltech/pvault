@@ -1024,4 +1024,46 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_lookup_accession_stem_uniref_prefix_symmetry() -> anyhow::Result<()> {
+        let mut b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        b.push_sequence(
+            "P00533_HUMAN/712-979",
+            "EGFR kinase",
+            TaxId::new(9606),
+            None,
+            268,
+        )?;
+        b.push_sequence(
+            "UniRef100_C5CXH0",
+            "Uncharacterized",
+            TaxId::new(562),
+            None,
+            435,
+        )?;
+        b.push_sequence("UniRef100_Q0CJC7", "PGMD", TaxId::new(9606), None, 255)?;
+        let idx = MetadataIndex::from_bytes(&b.finish(CsrStringSpool::new())?)?;
+        let lim = NonZeroU32::new(8).expect("non-zero");
+
+        // Bare .p3d stem resolves UniRef100_ prefixed entry in .pvault
+        let c5_hits = idx.lookup_accession_stem("C5CXH0", lim);
+        assert_eq!(c5_hits.len(), 1);
+        assert_eq!(c5_hits[0].1, "UniRef100_C5CXH0");
+
+        let q0_hits = idx.lookup_accession_stem("Q0CJC7", lim);
+        assert_eq!(q0_hits.len(), 1);
+        assert_eq!(q0_hits[0].1, "UniRef100_Q0CJC7");
+
+        // UniRef100_ prefixed query resolves bare Pfam stem
+        let egfr_hits = idx.lookup_accession_stem("UniRef100_P00533", lim);
+        assert_eq!(egfr_hits.len(), 1);
+        assert_eq!(egfr_hits[0].1, "P00533_HUMAN/712-979");
+
+        // Shorter non-delimited prefixes must NOT falsely match longer alphanumeric stems
+        assert!(idx.lookup_accession_stem("C5CXH", lim).is_empty());
+        assert!(idx.lookup_accession_stem("P0053", lim).is_empty());
+        assert!(idx.lookup_accession_stem("UniRef100_C5CXH", lim).is_empty());
+        Ok(())
+    }
 }
