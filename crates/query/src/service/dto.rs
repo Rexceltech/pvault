@@ -2,6 +2,7 @@
 
 use crate::dsl::{BiophysicsEvalMode, FilterExpr, FilterPageRequest, FilteredSeqRecordDto};
 use crate::reader::ClusterSelector;
+use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::types::{DatasetProvenance, LengthBucket, MemberPos, SeqId};
 pub use pvault_storage::p3d::{
     ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
@@ -343,7 +344,7 @@ impl FederatedDedupMode {
 }
 
 /// Serializable DTO for a looked-up sequence record (`GET /api/v1/lookup`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SequenceLookupRecordDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
@@ -363,6 +364,8 @@ pub struct SequenceLookupRecordDto {
     #[serde(default)]
     pub has_3d: bool,
     pub sequence: String,
+    #[serde(default)]
+    pub biophysics: BiophysicsSummaryDto,
 }
 
 /// 1-based inclusive coordinate span of a verified PROSITE motif match.

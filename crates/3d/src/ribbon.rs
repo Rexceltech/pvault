@@ -8,6 +8,9 @@
 
 use crate::nerf::{BackboneResidueAtoms, cross, dot, normalize, sub};
 use crate::wire::WireColumnStat;
+use pvault_core::biophysics::{
+    KYTE_DOOLITTLE_HYDROPATHY, hydropathy_window_19_at, residue_charge_ph74,
+};
 use pvault_core::types::{CentroidPos, Residue, SecondaryStructure};
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +65,7 @@ pub const VERTEX_FLAG_TARGET_GAP: u8 = 0x02;
 /// Vertex flag bit indicating a residue substitution (`target_aa != centroid_aa`) in the active target sequence.
 pub const VERTEX_FLAG_TARGET_SUB: u8 = 0x04;
 
-/// Closed domain ADT governing 3D Cartoon Ribbon vertex coloring.
+/// Closed 13-variant domain ADT governing 3D Cartoon Ribbon vertex coloring (`INV-RIBBON-COLOR-ADT`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RibbonColorMode {
@@ -71,7 +74,19 @@ pub enum RibbonColorMode {
     SecondaryStructure = 1,
     RainbowNToC = 2,
     TargetSequenceMatch = 3,
+    AiConfidencePlddt = 4,
+    StructuralState3Di = 5,
+    HydrophobicityKd = 6,
+    ShapelyAminoAcid = 7,
+    HydropathyWindow19 = 8,
+    ElectrostaticChargePh74 = 9,
+    SurfaceAggregationPropensity = 10,
+    MutationalSensitivityDms = 11,
+    LocalSuperpositionLddt = 12,
 }
+
+const _: () = assert!(core::mem::size_of::<RibbonColorMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<RibbonColorMode>>() == 1);
 
 impl RibbonColorMode {
     #[inline]
@@ -81,6 +96,15 @@ impl RibbonColorMode {
             1 => Self::SecondaryStructure,
             2 => Self::RainbowNToC,
             3 => Self::TargetSequenceMatch,
+            4 => Self::AiConfidencePlddt,
+            5 => Self::StructuralState3Di,
+            6 => Self::HydrophobicityKd,
+            7 => Self::ShapelyAminoAcid,
+            8 => Self::HydropathyWindow19,
+            9 => Self::ElectrostaticChargePh74,
+            10 => Self::SurfaceAggregationPropensity,
+            11 => Self::MutationalSensitivityDms,
+            12 => Self::LocalSuperpositionLddt,
             _ => Self::ConservationEntropy,
         }
     }
@@ -333,11 +357,15 @@ impl ResolvedResidueStyle {
         let (is_target_gap, is_target_sub) =
             classify_target_column(ctx.centroid_seq, ctx.valid_target, r);
         let flags = encode_vertex_flags(is_violated, is_target_gap, is_target_sub);
-        let ribbon_color_rgba = resolve_residue_color_with_target(
+        let active_res =
+            resolve_active_residue(ctx.centroid_seq, ctx.valid_target, ctx.col_stats, r);
+        let ribbon_color_rgba = resolve_residue_color_with_context(
             r,
             ctx.seq_len,
             ss,
             ctx.mode,
+            active_res,
+            ctx.centroid_seq,
             ctx.col_stats,
             is_violated,
             is_target_gap,
@@ -682,6 +710,32 @@ fn resolve_residue_color(
 }
 
 #[inline]
+fn resolve_active_residue(
+    centroid_seq: &[Residue],
+    target_aligned_ascii: Option<&[u8]>,
+    col_stats: Option<&[WireColumnStat]>,
+    col_idx: usize,
+) -> Residue {
+    if let Some(target) = target_aligned_ascii
+        && let Some(&tb) = target.get(col_idx)
+        && tb != b'-'
+        && tb != b'.'
+        && let Some(r) = Residue::from_ascii(tb)
+    {
+        return r;
+    }
+    if let Some(&r) = centroid_seq.get(col_idx) {
+        return r;
+    }
+    if let Some(stats) = col_stats
+        && let Some(stat) = stats.get(col_idx)
+    {
+        return stat.dominant_residue;
+    }
+    Residue::A
+}
+
+#[inline]
 #[must_use]
 pub fn resolve_residue_color_with_mode(
     r: usize,
@@ -698,13 +752,45 @@ pub fn resolve_residue_color_with_mode(
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
-    reason = "Evaluates 4-mode color ramp alongside conserved violation, target deletion gap, and target substitution flags"
+    reason = "Evaluates 13-mode color ramp alongside conserved violation, target deletion gap, and target substitution flags"
 )]
 pub fn resolve_residue_color_with_target(
     r: usize,
     seq_len: usize,
     ss: SecondaryStructure,
     mode: RibbonColorMode,
+    col_stats: Option<&[WireColumnStat]>,
+    is_violated: bool,
+    is_target_gap: bool,
+    is_target_sub: bool,
+) -> [f32; 4] {
+    let active_res = resolve_active_residue(&[], None, col_stats, r);
+    resolve_residue_color_with_context(
+        r,
+        seq_len,
+        ss,
+        mode,
+        active_res,
+        &[],
+        col_stats,
+        is_violated,
+        is_target_gap,
+        is_target_sub,
+    )
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Evaluates 13-mode color ramp with active sequence context, column stats, and target flags"
+)]
+fn resolve_residue_color_with_context(
+    r: usize,
+    seq_len: usize,
+    ss: SecondaryStructure,
+    mode: RibbonColorMode,
+    active_res: Residue,
+    centroid_seq: &[Residue],
     col_stats: Option<&[WireColumnStat]>,
     is_violated: bool,
     is_target_gap: bool,
@@ -722,6 +808,12 @@ pub fn resolve_residue_color_with_target(
         }
         return [0.12, 0.76, 0.70, 1.0];
     }
+    let res_idx = active_res.as_usize();
+    let kd = if res_idx < 20 {
+        KYTE_DOOLITTLE_HYDROPATHY[res_idx]
+    } else {
+        0.0
+    };
     let base = match mode {
         RibbonColorMode::ConservationEntropy => {
             if let Some(stats) = col_stats
@@ -735,6 +827,35 @@ pub fn resolve_residue_color_with_target(
         RibbonColorMode::SecondaryStructure => secondary_structure_rgba(ss),
         RibbonColorMode::RainbowNToC => rainbow_n_to_c_rgba(r, seq_len),
         RibbonColorMode::TargetSequenceMatch => [0.12, 0.76, 0.70, 1.0],
+        RibbonColorMode::AiConfidencePlddt => [0.396, 0.796, 0.953, 1.0],
+        RibbonColorMode::StructuralState3Di => state_3di_rgba(res_idx),
+        RibbonColorMode::HydrophobicityKd => hydrophobicity_kd_rgba(kd),
+        RibbonColorMode::ShapelyAminoAcid => shapely_residue_rgba(active_res),
+        RibbonColorMode::HydropathyWindow19 => {
+            let kd19 = if centroid_seq.is_empty() {
+                kd
+            } else {
+                hydropathy_window_19_at(centroid_seq, r)
+            };
+            hydrophobicity_kd_rgba(kd19)
+        }
+        RibbonColorMode::ElectrostaticChargePh74 => {
+            let q = residue_charge_ph74(active_res, r == 0, r + 1 == seq_len.max(1));
+            electrostatic_charge_rgba(q)
+        }
+        RibbonColorMode::SurfaceAggregationPropensity => surface_sap_rgba(kd * 0.5),
+        RibbonColorMode::MutationalSensitivityDms => {
+            if let Some(stats) = col_stats
+                && let Some(stat) = stats.get(r)
+            {
+                let h = stat.shannon_entropy_bits.clamp(0.0, 4.321_928);
+                let delta_e_proxy = -((4.321_928 - h) * 1.4) * stat.occupancy.clamp(0.0, 1.0);
+                dms_sensitivity_rgba(delta_e_proxy)
+            } else {
+                dms_sensitivity_rgba(0.0)
+            }
+        }
+        RibbonColorMode::LocalSuperpositionLddt => [0.145, 0.451, 0.965, 1.0],
     };
     if is_target_gap {
         [
@@ -746,6 +867,146 @@ pub fn resolve_residue_color_with_target(
     } else {
         base
     }
+}
+
+/// Maps Kyte-Doolittle hydropathy (`[-4.5, +4.5]`) to RGBA:
+/// hydrophilic blue (`#3498db`) at `-4.5` -> neutral white (`#f8fafc`) at `0.0` -> hydrophobic crimson (`#e74c3c`) at `+4.5`.
+#[inline]
+#[must_use]
+pub fn hydrophobicity_kd_rgba(kd: f32) -> [f32; 4] {
+    let norm = (kd / 4.5).clamp(-1.0, 1.0);
+    if norm < 0.0 {
+        let t = 1.0 + norm;
+        [
+            0.204 + (0.973 - 0.204) * t,
+            0.596 + (0.980 - 0.596) * t,
+            0.859 + (0.988 - 0.859) * t,
+            1.0,
+        ]
+    } else {
+        let t = norm;
+        [
+            0.973 + (0.906 - 0.973) * t,
+            0.980 + (0.298 - 0.980) * t,
+            0.988 + (0.235 - 0.988) * t,
+            1.0,
+        ]
+    }
+}
+
+/// Maps Henderson-Hasselbalch partial charge at pH 7.4 (`[-1.0, +1.0]`) to Poisson-Boltzmann RGBA:
+/// acidic red (`#ef4444`) at `-1.0` -> neutral white (`#f8fafc`) at `0.0` -> basic blue (`#2563eb`) at `+1.0`.
+#[inline]
+#[must_use]
+pub fn electrostatic_charge_rgba(charge: f32) -> [f32; 4] {
+    let norm = charge.clamp(-1.0, 1.0);
+    if norm < 0.0 {
+        let t = 1.0 + norm;
+        [
+            0.937 + (0.973 - 0.937) * t,
+            0.267 + (0.980 - 0.267) * t,
+            0.267 + (0.988 - 0.267) * t,
+            1.0,
+        ]
+    } else {
+        let t = norm;
+        [
+            0.973 + (0.145 - 0.973) * t,
+            0.980 + (0.388 - 0.980) * t,
+            0.988 + (0.922 - 0.988) * t,
+            1.0,
+        ]
+    }
+}
+
+/// Maps 3D Spatial Aggregation Propensity (`SAP = exposure * KD` in `[-2.5, +2.5]`) to RGBA:
+/// exposed hydrophilic sky-blue (`#0ea5e9`) -> buried/neutral slate-white (`#f8fafc`) -> exposed hydrophobic amber-red (`#ea580c`).
+#[inline]
+#[must_use]
+pub fn surface_sap_rgba(sap: f32) -> [f32; 4] {
+    let norm = (sap / 2.5).clamp(-1.0, 1.0);
+    if norm < 0.0 {
+        let t = 1.0 + norm;
+        [
+            0.055 + (0.973 - 0.055) * t,
+            0.647 + (0.980 - 0.647) * t,
+            0.914 + (0.988 - 0.914) * t,
+            1.0,
+        ]
+    } else {
+        let t = norm;
+        [
+            0.973 + (0.918 - 0.973) * t,
+            0.980 + (0.345 - 0.980) * t,
+            0.988 + (0.047 - 0.988) * t,
+            1.0,
+        ]
+    }
+}
+
+/// Maps mutational log-odds sensitivity (`ΔE` in `[-6.0, +1.0]`) to RGBA:
+/// deleterious/intolerant crimson (`#e11d48`) at `<= -4.5` -> neutral white (`#f8fafc`) at `0.0` -> tolerant teal (`#14b8a6`) at `>= +0.5`.
+#[inline]
+#[must_use]
+pub fn dms_sensitivity_rgba(delta_e: f32) -> [f32; 4] {
+    if delta_e < 0.0 {
+        let t = (-delta_e / 4.5).clamp(0.0, 1.0);
+        [
+            0.973 + (0.882 - 0.973) * t,
+            0.980 + (0.114 - 0.980) * t,
+            0.988 + (0.282 - 0.988) * t,
+            1.0,
+        ]
+    } else {
+        let t = (delta_e / 1.5).clamp(0.0, 1.0);
+        [
+            0.973 + (0.078 - 0.973) * t,
+            0.980 + (0.722 - 0.980) * t,
+            0.988 + (0.651 - 0.988) * t,
+            1.0,
+        ]
+    }
+}
+
+#[inline]
+const fn shapely_residue_rgba(res: Residue) -> [f32; 4] {
+    match res {
+        Residue::D | Residue::E => [0.902, 0.039, 0.039, 1.0],
+        Residue::C | Residue::M => [0.902, 0.902, 0.0, 1.0],
+        Residue::K | Residue::R => [0.078, 0.353, 1.0, 1.0],
+        Residue::S | Residue::T => [0.980, 0.588, 0.0, 1.0],
+        Residue::F | Residue::Y => [0.196, 0.196, 0.667, 1.0],
+        Residue::N | Residue::Q => [0.0, 0.863, 0.863, 1.0],
+        Residue::G => [0.922, 0.922, 0.922, 1.0],
+        Residue::L | Residue::V | Residue::I => [0.059, 0.510, 0.059, 1.0],
+        Residue::A => [0.784, 0.784, 0.784, 1.0],
+        Residue::W => [0.706, 0.353, 0.706, 1.0],
+        Residue::H => [0.510, 0.510, 0.824, 1.0],
+        Residue::P => [0.863, 0.588, 0.510, 1.0],
+        _ => [0.650, 0.720, 0.820, 1.0],
+    }
+}
+
+#[inline]
+fn state_3di_rgba(code: usize) -> [f32; 4] {
+    let hue = ((code % 20) * 18) as f32;
+    let sector = hue / 60.0;
+    let chroma = 0.76_f32;
+    let mid = chroma * (1.0 - ((sector % 2.0) - 1.0).abs());
+    let (red, green, blue) = if sector < 1.0 {
+        (chroma, mid, 0.0)
+    } else if sector < 2.0 {
+        (mid, chroma, 0.0)
+    } else if sector < 3.0 {
+        (0.0, chroma, mid)
+    } else if sector < 4.0 {
+        (0.0, mid, chroma)
+    } else if sector < 5.0 {
+        (mid, 0.0, chroma)
+    } else {
+        (chroma, 0.0, mid)
+    };
+    [red + 0.2, green + 0.2, blue + 0.2, 1.0]
 }
 
 #[inline]

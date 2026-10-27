@@ -118,6 +118,9 @@ fn fallback_p3d_lookup<S: VaultStorage>(
                 {
                     continue;
                 }
+                let biophysics = pvault_core::biophysics::BiophysicsSummaryDto::from_residues(
+                    &resolved.residues,
+                );
                 let sequence: String = resolved
                     .residues
                     .iter()
@@ -144,6 +147,7 @@ fn fallback_p3d_lookup<S: VaultStorage>(
                     conf_count: u16::try_from(resolved.state_roles.len()).unwrap_or(1),
                     has_3d: true,
                     sequence,
+                    biophysics,
                 });
                 if merged.len() >= limit_cap {
                     return merged;

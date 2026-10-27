@@ -12,8 +12,9 @@ pub mod types;
 
 pub use biophysics::{
     AaComposition, BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate,
-    KYTE_DOOLITTLE_HYDROPATHY, LinearPiPredicate, inferred_len_bounds_for_mw,
-    max_hydropathy_window_19, member_cys_pct_q, member_mw_deca_da, quantize_centroid_mean_res_mass,
+    KYTE_DOOLITTLE_HYDROPATHY, LinearPiPredicate, compute_hydropathy_window_19_profile,
+    hydropathy_window_19_at, inferred_len_bounds_for_mw, max_hydropathy_window_19,
+    member_cys_pct_q, member_mw_deca_da, quantize_centroid_mean_res_mass, residue_charge_ph74,
 };
 
 pub use search::{

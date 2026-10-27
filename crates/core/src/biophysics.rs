@@ -213,9 +213,7 @@ impl BiophysicsSummaryDto {
     pub fn from_residues(residues: &[Residue]) -> Self {
         let comp = AaComposition::from_residues(residues);
         let max_h19 = max_hydropathy_window_19(residues);
-        let mut dto = comp.to_summary_dto();
-        dto.max_hydro_19 = (max_h19 * 1000.0).round() / 1000.0;
-        dto
+        comp.to_summary_dto_with_max_hydro_19(max_h19)
     }
 }
 
@@ -447,9 +445,10 @@ impl AaComposition {
         }
     }
 
-    /// Computes all 14 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`].
+    /// Computes all 14 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
+    /// sequence-order-dependent `max_hydro_19` peak (`INV-BIOPHYS-DTO-COMPLETE`).
     #[must_use]
-    pub fn to_summary_dto(&self) -> BiophysicsSummaryDto {
+    pub fn to_summary_dto_with_max_hydro_19(&self, max_hydro_19: f32) -> BiophysicsSummaryDto {
         let gravy_rounded = (self.gravy() * 1000.0).round() / 1000.0;
         BiophysicsSummaryDto {
             pi: (self.isoelectric_point() * 100.0).round() / 100.0,
@@ -465,7 +464,7 @@ impl AaComposition {
             pro_count: self.pro_count(),
             a280: (self.uv280_extinction() * 1000.0).round() / 1000.0,
             fcr: (self.fraction_charged_residues() * 1000.0).round() / 1000.0,
-            max_hydro_19: gravy_rounded,
+            max_hydro_19: (max_hydro_19 * 1000.0).round() / 1000.0,
         }
     }
 
@@ -794,6 +793,112 @@ pub fn max_hydropathy_window_19(residues: &[Residue]) -> f32 {
     } else {
         (max_sum_19 as f32) / 190.0
     }
+}
+
+/// Returns the Henderson-Hasselbalch partial electrostatic charge of `res` at physiological
+/// $\text{pH } 7.4$ (`[-1.9996, +1.7993]`), including optional N-terminal (`+0.7993`) and
+/// C-terminal (`-0.9999`) backbone group contributions.
+#[inline]
+#[must_use]
+pub const fn residue_charge_ph74(res: Residue, is_n_term: bool, is_c_term: bool) -> f32 {
+    let sc = match res {
+        Residue::K => Q74_LYS,
+        Residue::R => Q74_ARG,
+        Residue::H => Q74_HIS,
+        Residue::D => Q74_ASP,
+        Residue::E => Q74_GLU,
+        Residue::C => Q74_CYS,
+        Residue::Y => Q74_TYR,
+        _ => 0.0,
+    };
+    let n_q = if is_n_term { Q74_N_TERM } else { 0.0 };
+    let c_q = if is_c_term { Q74_C_TERM } else { 0.0 };
+    sc + n_q + c_q
+}
+
+/// Evaluates the clamped 19-residue sliding-window Kyte-Doolittle hydropathy centered at
+/// `idx` in `O(1)` (`<= 19` iterations, `0` heap allocations).
+///
+/// For canonical sequences, `max_i(hydropathy_window_19_at(residues, i)) == max_hydropathy_window_19(residues)`.
+#[inline]
+#[must_use]
+pub fn hydropathy_window_19_at(residues: &[Residue], idx: usize) -> f32 {
+    let n = residues.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let clamped_idx = idx.min(n - 1);
+    let win_len = n.min(19);
+    let start = clamped_idx.saturating_sub(9).min(n - win_len);
+    let end = start + win_len;
+    let mut sum_tenths = 0i32;
+    let mut canon = 0u32;
+    for &r in &residues[start..end] {
+        let r_idx = r.as_usize();
+        if r_idx < 20 {
+            sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
+            canon += 1;
+        }
+    }
+    if canon == 0 {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sum_tenths in [-855, 855] and canon * 10 <= 190 are exact in f32"
+    )]
+    {
+        (sum_tenths as f32) / ((canon * 10) as f32)
+    }
+}
+
+/// Computes the per-residue clamped 19-residue sliding-window Kyte-Doolittle hydropathy profile
+/// across `residues` in a single $O(L)$ sliding-window pass (`1` output allocation).
+#[must_use]
+pub fn compute_hydropathy_window_19_profile(residues: &[Residue]) -> Vec<f32> {
+    let n = residues.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let win_len = n.min(19);
+    let mut sum_tenths = 0i32;
+    let mut canon = 0u32;
+    for &r in &residues[..win_len] {
+        let r_idx = r.as_usize();
+        if r_idx < 20 {
+            sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
+            canon += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut prev_start = 0usize;
+    for i in 0..n {
+        let start = i.saturating_sub(9).min(n - win_len);
+        while prev_start < start {
+            let out_idx = residues[prev_start].as_usize();
+            if out_idx < 20 {
+                sum_tenths -= i32::from(KYTE_DOOLITTLE_TENTHS[out_idx]);
+                canon -= 1;
+            }
+            let in_idx = residues[prev_start + win_len].as_usize();
+            if in_idx < 20 {
+                sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS[in_idx]);
+                canon += 1;
+            }
+            prev_start += 1;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sum_tenths in [-855, 855] and canon * 10 <= 190 are exact in f32"
+        )]
+        let val = if canon == 0 {
+            0.0
+        } else {
+            (sum_tenths as f32) / ((canon * 10) as f32)
+        };
+        out.push(val);
+    }
+    out
 }
 
 /// Computes conservative sequence/centroid length bounds `(min_len, max_len)` implied by a
@@ -1800,12 +1905,57 @@ mod tests {
         assert_eq!(dto1.pro_count, 1);
         assert!((dto1.fcr - 0.20).abs() < 1e-3);
         assert!(dto1.a280 > 2.5);
+        assert!((dto1.max_hydro_19 - max_hydropathy_window_19(&s1)).abs() < 1e-3);
+
+        let comp1 = AaComposition::from_residues(&s1);
+        let dto1_via_comp = comp1.to_summary_dto_with_max_hydro_19(max_hydropathy_window_19(&s1));
+        assert_eq!(dto1, dto1_via_comp);
 
         let dto3 = BiophysicsSummaryDto::from_residues(&s3);
         assert_eq!(dto3.pro_count, 0);
         assert!((dto3.fcr - 0.0).abs() < 1e-5);
         assert!((dto3.a280 - 0.0).abs() < 1e-5);
         assert!((dto3.max_hydro_19 - 4.5).abs() < 1e-3);
+
+        // Verify per-residue 19-window profile and O(1) point query parity with max_hydropathy_window_19
+        for seq in [&s1, &s3] {
+            let prof = compute_hydropathy_window_19_profile(seq);
+            assert_eq!(prof.len(), seq.len());
+            let mut max_prof = f32::NEG_INFINITY;
+            for (idx, &val) in prof.iter().enumerate() {
+                let pt = hydropathy_window_19_at(seq, idx);
+                assert!(
+                    (val - pt).abs() < 1e-6,
+                    "profile vs point mismatch at {idx}: {val} vs {pt}"
+                );
+                if val > max_prof {
+                    max_prof = val;
+                }
+            }
+            let expected_max = max_hydropathy_window_19(seq);
+            assert!(
+                (max_prof - expected_max).abs() < 1e-5,
+                "max(profile)={max_prof} != max_hydropathy_window_19={expected_max}"
+            );
+        }
+        assert!(compute_hydropathy_window_19_profile(&[]).is_empty());
+        assert!((hydropathy_window_19_at(&[], 0) - 0.0).abs() < 1e-6);
+
+        // Verify per-residue physiological charge at pH 7.4 (with and without terminal contributions)
+        assert!(residue_charge_ph74(Residue::K, false, false) > 0.99);
+        assert!(residue_charge_ph74(Residue::R, false, false) > 0.99);
+        assert!(residue_charge_ph74(Residue::H, false, false) > 0.03);
+        assert!(residue_charge_ph74(Residue::D, false, false) < -0.99);
+        assert!(residue_charge_ph74(Residue::E, false, false) < -0.99);
+        assert!((residue_charge_ph74(Residue::A, false, false) - 0.0).abs() < 1e-6);
+        assert!(
+            residue_charge_ph74(Residue::A, true, false)
+                > residue_charge_ph74(Residue::A, false, false)
+        );
+        assert!(
+            residue_charge_ph74(Residue::A, false, true)
+                < residue_charge_ph74(Residue::A, false, false)
+        );
     }
 
     #[test]

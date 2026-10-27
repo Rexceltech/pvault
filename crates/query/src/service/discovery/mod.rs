@@ -75,6 +75,50 @@ impl<S: VaultStorage> VaultService<S> {
         (candidate_chain_ids, limit)
     }
 
+    fn build_p3d_chain_lookup_dtos(
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        candidate_chain_ids: Vec<pvault_core::types::P3dChainId>,
+        limit: usize,
+    ) -> Vec<SequenceLookupRecordDto> {
+        let mut p3d_dtos = Vec::with_capacity(candidate_chain_ids.len());
+        for cid in candidate_chain_ids.into_iter().take(limit) {
+            if let Ok(resolved) = p3d.load_chain(cid) {
+                let biophysics = pvault_core::biophysics::BiophysicsSummaryDto::from_residues(
+                    &resolved.residues,
+                );
+                let sequence: String = resolved
+                    .residues
+                    .iter()
+                    .map(|r| char::from(r.to_ascii_upper()))
+                    .collect();
+                let tax_id = resolved.tax_id.map(TaxId::get);
+                let taxon_label = resolved
+                    .tax_id
+                    .map(|tid| p3d.metadata().taxon_display_label(tid));
+                p3d_dtos.push(SequenceLookupRecordDto {
+                    vault: None,
+                    seq_id: cid.get(),
+                    cluster_id: 0,
+                    is_centroid: true,
+                    accession: resolved.accession,
+                    description: resolved.description,
+                    tax_id,
+                    taxon_label,
+                    family_id: None,
+                    family_name: resolved.secondary_accession,
+                    pct_id_to_centroid: 100,
+                    cov_to_centroid: 100,
+                    seq_len: resolved.span.len.get(),
+                    conf_count: u16::try_from(resolved.state_roles.len()).unwrap_or(1),
+                    has_3d: true,
+                    sequence,
+                    biophysics,
+                });
+            }
+        }
+        p3d_dtos
+    }
+
     /// Executes a sub-millisecond [`LookupQuery`] and maps the records to serializable [`SequenceLookupRecordDto`]s,
     /// bridging full-length precursor sequence hashes and primary/secondary `UniProt` accession aliases
     /// across the companion `.p3d` vault when `.pvault` stores domain slices.
@@ -120,39 +164,11 @@ impl<S: VaultStorage> VaultService<S> {
             }
 
             if records.is_empty() && !candidate_chain_ids.is_empty() {
-                let mut p3d_dtos = Vec::with_capacity(candidate_chain_ids.len());
-                for cid in candidate_chain_ids.into_iter().take(limit.get() as usize) {
-                    if let Ok(resolved) = p3d.load_chain(cid) {
-                        let sequence: String = resolved
-                            .residues
-                            .iter()
-                            .map(|r| char::from(r.to_ascii_upper()))
-                            .collect();
-                        let tax_id = resolved.tax_id.map(TaxId::get);
-                        let taxon_label = resolved
-                            .tax_id
-                            .map(|tid| p3d.metadata().taxon_display_label(tid));
-                        p3d_dtos.push(SequenceLookupRecordDto {
-                            vault: None,
-                            seq_id: cid.get(),
-                            cluster_id: 0,
-                            is_centroid: true,
-                            accession: resolved.accession,
-                            description: resolved.description,
-                            tax_id,
-                            taxon_label,
-                            family_id: None,
-                            family_name: resolved.secondary_accession,
-                            pct_id_to_centroid: 100,
-                            cov_to_centroid: 100,
-                            seq_len: resolved.span.len.get(),
-                            conf_count: u16::try_from(resolved.state_roles.len()).unwrap_or(1),
-                            has_3d: true,
-                            sequence,
-                        });
-                    }
-                }
-                return Ok(p3d_dtos);
+                return Ok(Self::build_p3d_chain_lookup_dtos(
+                    p3d,
+                    candidate_chain_ids,
+                    limit.get() as usize,
+                ));
             }
         }
 
@@ -160,6 +176,8 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(records
             .into_iter()
             .map(|r| {
+                let biophysics =
+                    pvault_core::biophysics::BiophysicsSummaryDto::from_residues(&r.residues);
                 let sequence = r.residues_ascii();
                 let taxon_label = r.tax_id.map(|tid| meta_index.taxon_display_label(tid));
                 let has_3d = self.has_3d_for_seq(r.seq_id);
@@ -180,6 +198,7 @@ impl<S: VaultStorage> VaultService<S> {
                     conf_count: u16::from(has_3d),
                     has_3d,
                     sequence,
+                    biophysics,
                 }
             })
             .collect())
@@ -589,6 +608,8 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(records
             .into_iter()
             .map(|r| {
+                let biophysics =
+                    pvault_core::biophysics::BiophysicsSummaryDto::from_residues(&r.residues);
                 let sequence = r.residues_ascii();
                 let taxon_label = r.tax_id.map(|tid| meta_index.taxon_display_label(tid));
                 let has_3d = self.has_3d_for_seq(r.seq_id);
@@ -609,6 +630,7 @@ impl<S: VaultStorage> VaultService<S> {
                     conf_count: u16::from(has_3d),
                     has_3d,
                     sequence,
+                    biophysics,
                 }
             })
             .collect())
