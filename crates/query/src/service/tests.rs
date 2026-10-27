@@ -592,7 +592,7 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
         "#=GS B1/1-20 DE Tax=Danio rerio TaxID=7955\n",
         "#=GS B2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
         "B1/1-20 ACDEFGHIKLMAQRAPVVLL\n",
-        "B2/1-20 ACDEFGHIKLMAQRAPVVLL\n",
+        "B2/1-20 AADEFGHIKLMAQRAPVVLL\n",
         "//\n"
     );
 
@@ -668,7 +668,29 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     let anchored = service.evaluate_filter_expr(&FilterExpr::parse(
         "motif = 'A-C-D-E-F-G-H-I' AND motif != 'N-x-[ST]'",
     )?)?;
-    assert_eq!(anchored.iter().collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(anchored.iter().collect::<Vec<_>>(), vec![3]);
+
+    // Verify `cys = 0` + `motif` on non-centroid member B2 (seq 4 has cys=0, while centroid B1 has cys=1)
+    // and exercise `eval_centroid_motif_fallback` with Syncmer-anchored positive/negated motifs.
+    let cys_zero_bm = service.evaluate_filter_expr(&FilterExpr::parse("cys = 0")?)?;
+    assert_eq!(cys_zero_bm.iter().collect::<Vec<_>>(), vec![4]);
+    let fused_cys_zero_deglyco =
+        service.evaluate_filter_expr(&FilterExpr::parse("cys = 0 AND motif != 'N-x-[ST]'")?)?;
+    assert_eq!(fused_cys_zero_deglyco, &cys_zero_bm & &deglyco);
+    assert_eq!(fused_cys_zero_deglyco.iter().collect::<Vec<_>>(), vec![4]);
+
+    let pat_anchored =
+        pvault_core::search::PrositePattern::compile("A-C-D-E-F-G-H-I-K-L-M-A-Q-R-A-P-V-V-L-L")?;
+    assert!(!pat_anchored.strict_syncmer_anchors().is_empty());
+    let pat_glyco = pvault_core::search::PrositePattern::compile("N-x-[ST]")?;
+    let fallback_bm = service.eval_centroid_motif_fallback(
+        Some(&cys_zero_bm),
+        &[
+            (&pat_anchored, crate::dsl::PredicatePolarity::Positive),
+            (&pat_glyco, crate::dsl::PredicatePolarity::Negated),
+        ],
+    );
+    assert_eq!(fallback_bm.iter().collect::<Vec<_>>(), vec![4]);
 
     // 2. Exact member C-terminal residue (`V-W-F` only in seq 2, `P-V-V-W-Y` in seqs 0, 1 pushes min_pro=1, min_trp_tyr=2)
     let exact_vwf = service.evaluate_filter_expr(&FilterExpr::parse("motif = 'V-W-F'")?)?;
@@ -685,13 +707,13 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     assert!(b_ai.summary.records[0].biophysics.mw_da > 2000.0);
     assert!(b_ai.summary.records[0].biophysics.aliphatic_index >= 80.0);
 
-    // 4. 3Di structural motif (`3di = "C-D-E"` matches chain 1 -> seq 3 by accession and seq 4 by identical SeqHash64)
+    // 4. 3Di structural motif (`3di = "C-D-E"` matches chain 1 -> seq 3 by accession)
     let m3di = service.evaluate_filter_expr(&FilterExpr::parse("3di = 'C-D-E'")?)?;
-    assert_eq!(m3di.iter().collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(m3di.iter().collect::<Vec<_>>(), vec![3]);
 
     // 5. Multi-state hinge predicates (`hinge_residues` & `hinge_rmsd`):
     // Chain 0 (seq 0 & seq 1 via SeqHash64) has 2 conformations with active hinge residues > 0 and RMSD > 0.
-    // Chain 1 (seq 3 & seq 4 via SeqHash64) has only 1 conformation -> hinge_residues == 0 and hinge_rmsd == 0.0.
+    // Chain 1 (seq 3) has only 1 conformation -> hinge_residues == 0 and hinge_rmsd == 0.0.
     let hinge_active = service.evaluate_filter_expr(&FilterExpr::parse(
         "hinge_residues >= 1 AND hinge_rmsd > 0.05",
     )?)?;
@@ -700,7 +722,7 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     let hinge_zero = service.evaluate_filter_expr(&FilterExpr::parse(
         "has_3d = true AND hinge_residues = 0 AND hinge_rmsd = 0.0",
     )?)?;
-    assert_eq!(hinge_zero.iter().collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(hinge_zero.iter().collect::<Vec<_>>(), vec![3]);
 
     Ok(())
 }

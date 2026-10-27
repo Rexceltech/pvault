@@ -17,7 +17,7 @@ use crate::dsl::ast::{
     EvalCostTier, FieldPredicate, FilterExpr, MAX_EXACT_BIOPHYSICS_CANDIDATES, NumericPredicate,
     PredicatePolarity,
 };
-use crate::reader::CentroidProfile;
+use crate::reader::{CentroidProfile, VaultSearchExt};
 use crate::service::{ConformationFilter, VaultService};
 
 #[inline]
@@ -74,7 +74,6 @@ struct FusedAndPlan<'a> {
 
     exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
     compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
-    exact_max_cys: u16,
     exact_biophys_needs_seq_len: bool,
     exact_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
     tier3a_other_exprs: Vec<&'a FilterExpr>,
@@ -99,7 +98,6 @@ impl<'a> FusedAndPlan<'a> {
             tier3b_other_exprs: Vec::new(),
             exact_biophys_preds: Vec::new(),
             compiled_exact_biophys: Vec::new(),
-            exact_max_cys: u16::MAX,
             exact_biophys_needs_seq_len: false,
             exact_motif_preds: Vec::new(),
             tier3a_other_exprs: Vec::new(),
@@ -122,7 +120,6 @@ impl<'a> FusedAndPlan<'a> {
             .sort_by_key(|e| matches!(e, FilterExpr::Not(_)));
         plan.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
-        plan.exact_max_cys = extract_max_cys_bound(&plan.exact_biophys_preds);
         plan.compiled_exact_biophys =
             compile_biophys_and_motif_bounds(&plan.exact_biophys_preds, &plan.exact_motif_preds);
         plan.exact_biophys_needs_seq_len = plan
@@ -376,7 +373,6 @@ impl<S: VaultStorage> VaultService<S> {
             }
             let next = self.eval_exact_member_biophysics_and_motifs(
                 running.as_ref(),
-                plan.exact_max_cys,
                 rem_compiled_biophys,
                 &plan.exact_motif_preds,
             )?;
@@ -593,26 +589,53 @@ impl<S: VaultStorage> VaultService<S> {
         {
             return Ok(RoaringBitmap::new());
         }
-        let max_cys = extract_max_cys_bound(biophys_preds);
         let compiled_biophys = compile_biophys_and_motif_bounds(biophys_preds, motif_preds);
-        self.eval_exact_member_biophysics_and_motifs(
-            candidates,
-            max_cys,
-            &compiled_biophys,
-            motif_preds,
-        )
+        self.eval_exact_member_biophysics_and_motifs(candidates, &compiled_biophys, motif_preds)
     }
 
-    fn eval_centroid_motif_fallback(
+    pub(crate) fn eval_centroid_motif_fallback(
         &self,
         candidates: Option<&RoaringBitmap>,
-        max_cys: u16,
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
     ) -> RoaringBitmap {
         let reader = self.reader();
+        let mut current: Option<RoaringBitmap> = candidates.cloned();
+        let mut unanchored: Vec<(&PrositePattern, PredicatePolarity)> = Vec::new();
+
+        for &(pat, pol) in motif_preds {
+            if pat.strict_syncmer_anchors().is_empty() {
+                unanchored.push((pat, pol));
+            } else {
+                match pol {
+                    PredicatePolarity::Positive => {
+                        let hits = reader.scan_centroids_prosite(pat, current.as_ref());
+                        if hits.is_empty() {
+                            return RoaringBitmap::new();
+                        }
+                        current = Some(hits);
+                    }
+                    PredicatePolarity::Negated => {
+                        let hits = reader.scan_centroids_prosite(pat, current.as_ref());
+                        if !hits.is_empty() {
+                            let base = current.unwrap_or_else(|| self.full_universe_bitmap());
+                            let diff = base - hits;
+                            if diff.is_empty() {
+                                return RoaringBitmap::new();
+                            }
+                            current = Some(diff);
+                        }
+                    }
+                }
+            }
+        }
+
+        if unanchored.is_empty() {
+            return current.unwrap_or_else(|| self.full_universe_bitmap());
+        }
+
         let view = reader.index_view();
         let arena = view.centroid_aa_arena();
-        reader.filter_by_cluster_predicate_opt(candidates, |_, cmeta| {
+        reader.filter_by_cluster_predicate_opt(current.as_ref(), |_, cmeta| {
             let len = cmeta.centroid_len;
             #[expect(
                 clippy::cast_possible_truncation,
@@ -623,14 +646,13 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(aa_slice) = arena.get(off..off + aa_bytes) else {
                 return false;
             };
-            matches_packed_motifs(aa_slice, len, max_cys, motif_preds)
+            matches_packed_motifs(aa_slice, len, &unanchored)
         })
     }
 
     fn eval_exact_member_biophysics_and_motifs(
         &self,
         candidates: Option<&RoaringBitmap>,
-        max_cys: u16,
         compiled_biophys: &[CompiledBiophysPredicate],
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
     ) -> anyhow::Result<RoaringBitmap> {
@@ -673,7 +695,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         if active_base.len() > MAX_EXACT_BIOPHYSICS_CANDIDATES {
-            return Ok(self.eval_centroid_motif_fallback(Some(active_base), max_cys, motif_preds));
+            return Ok(self.eval_centroid_motif_fallback(Some(active_base), motif_preds));
         }
         if active_base.len() >= 256 {
             let candidates: Vec<u32> = active_base.iter().collect();
@@ -681,20 +703,19 @@ impl<S: VaultStorage> VaultService<S> {
             let chunk_len = candidates.len().div_ceil(target_chunks).max(64);
             return candidates
                 .par_chunks(chunk_len)
-                .map(|chunk| self.eval_exact_member_motif_chunk(chunk, max_cys, motif_preds))
+                .map(|chunk| self.eval_exact_member_motif_chunk(chunk, motif_preds))
                 .try_reduce(RoaringBitmap::new, |mut a, b| {
                     a |= b;
                     Ok(a)
                 });
         }
         let candidates: Vec<u32> = active_base.iter().collect();
-        self.eval_exact_member_motif_chunk(&candidates, max_cys, motif_preds)
+        self.eval_exact_member_motif_chunk(&candidates, motif_preds)
     }
 
     fn eval_exact_member_motif_chunk(
         &self,
         chunk: &[u32],
-        max_cys: u16,
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
@@ -730,9 +751,9 @@ impl<S: VaultStorage> VaultService<S> {
                     )]
                     let off = cluster_meta.centroid_data_offset as usize;
                     let aa_bytes = packed_5bit_byte_len(len as usize);
-                    arena.get(off..off + aa_bytes).is_some_and(|aa_slice| {
-                        matches_packed_motifs(aa_slice, len, max_cys, motif_preds)
-                    })
+                    arena
+                        .get(off..off + aa_bytes)
+                        .is_some_and(|aa_slice| matches_packed_motifs(aa_slice, len, motif_preds))
                 }
                 ClusterMemberRole::DeltaRecord { .. } => {
                     reader.decode_sequence_with_cluster_cache(
@@ -741,13 +762,12 @@ impl<S: VaultStorage> VaultService<S> {
                         &mut seq_scratch,
                     )?;
                     let comp = AaComposition::from_residues(&seq_scratch);
-                    comp.cys_count() <= max_cys
-                        && motif_preds.iter().all(|(pat, pol)| {
-                            if !pat.composition_bounds().is_satisfied_by(&comp) {
-                                return pol.apply(false);
-                            }
-                            pol.apply(pat.is_match(&seq_scratch))
-                        })
+                    motif_preds.iter().all(|(pat, pol)| {
+                        if !pat.composition_bounds().is_satisfied_by(&comp) {
+                            return pol.apply(false);
+                        }
+                        pol.apply(pat.is_match(&seq_scratch))
+                    })
                 }
             };
 
@@ -818,33 +838,12 @@ fn compile_biophys_and_motif_bounds(
 }
 
 #[inline]
-fn extract_max_cys_bound(preds: &[(BiophysicsMetric, &NumericPredicate<f32>)]) -> u16 {
-    let mut max_cys = u16::MAX;
-    for &(metric, pred) in preds {
-        if metric == BiophysicsMetric::CysCount
-            && let Some((_lo, hi)) = pred.positive_bounds_f32(0.0, f32::from(u16::MAX))
-            && (0.0..255.0).contains(&hi)
-        {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "hi is verified in [0.0, 255.0)"
-            )]
-            let cap = hi.floor() as u16;
-            max_cys = max_cys.min(cap);
-        }
-    }
-    max_cys
-}
-
-#[inline]
 fn matches_packed_motifs(
     aa_slice: &[u8],
     len: u16,
-    max_cys: u16,
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
 ) -> bool {
-    let Some(comp) = AaComposition::from_packed_5bit_with_max_cys(aa_slice, len, max_cys) else {
+    let Some(comp) = AaComposition::from_packed_5bit_with_max_cys(aa_slice, len, u16::MAX) else {
         return false;
     };
     motif_preds.iter().all(|(pat, pol)| {
