@@ -897,6 +897,9 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         "seq_id >= 100 AND seq_id < 50",
         "cluster_id >= 0 AND seq_id != 5 AND pct_id >= 50 AND cov >= 50",
         "cys >= 0 AND pi = 2.0..13.0 AND motif = 'A-C-D'",
+        "pi = 5.5",
+        "NOT (pi = 5.5)",
+        "len = 15..25 AND cys = 1 AND NOT (has_3d = false)",
     ] {
         let parsed = FilterExpr::parse(query)?;
         for mode in [

@@ -12,7 +12,7 @@
 //!   and static contradiction detection (`FilterExpr::Empty`).
 
 use pvault_core::biophysics::{
-    BiophysicsMetric, CompiledBiophysPredicate, LinearPiPredicate, inferred_len_bounds_for_mw,
+    BiophysicsMetric, CompiledBiophysPredicate, inferred_len_bounds_for_mw,
 };
 use pvault_core::types::{ClusterId, Percentage, SeqId, TaxId};
 
@@ -949,16 +949,7 @@ fn optimize_and(
             }
             FieldPredicate::Biophysics1d { metric, pred: np } => {
                 let verdict = match metric {
-                    BiophysicsMetric::IsoelectricPoint => {
-                        let lin = LinearPiPredicate::from_predicate(|ph| np.matches_f32(ph));
-                        if lin.is_always_false() {
-                            DomainVerdict::AlwaysFalse
-                        } else if lin.is_always_true() {
-                            DomainVerdict::AlwaysTrue
-                        } else {
-                            DomainVerdict::Keep
-                        }
-                    }
+                    BiophysicsMetric::IsoelectricPoint => check_f32_domain_bounds(np, 2.0, 14.0),
                     BiophysicsMetric::Gravy => check_f32_domain_bounds(np, -4.5, 4.5),
                     BiophysicsMetric::CysPct | BiophysicsMetric::AromaticPct => {
                         check_f32_domain_bounds(np, 0.0, 100.0)
@@ -976,7 +967,9 @@ fn optimize_and(
                                     reason = "hi is clamped to [0.0, 65535.0]"
                                 )]
                                 let hi_u16 = hi.floor().clamp(0.0, 65535.0) as u16;
-                                max_cys_count = max_cys_count.min(hi_u16);
+                                if hi_u16 < 255 {
+                                    max_cys_count = max_cys_count.min(hi_u16);
+                                }
                                 check_f32_domain_bounds(np, 0.0, 65535.0)
                             }
                         } else {
@@ -994,7 +987,9 @@ fn optimize_and(
                                     reason = "hi is clamped to [0.0, 65535.0]"
                                 )]
                                 let hi_u16 = hi.floor().clamp(0.0, 65535.0) as u16;
-                                max_trp_tyr_count = max_trp_tyr_count.min(hi_u16);
+                                if hi_u16 < 255 {
+                                    max_trp_tyr_count = max_trp_tyr_count.min(hi_u16);
+                                }
                                 check_f32_domain_bounds(np, 0.0, 65535.0)
                             }
                         } else {

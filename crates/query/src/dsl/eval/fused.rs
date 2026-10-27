@@ -531,7 +531,8 @@ impl<S: VaultStorage> VaultService<S> {
             && plan.p3d_preds.is_empty()
             && plan.anchored_centroid_motifs.is_empty()
             && plan.tier1_other_exprs.is_empty()
-            && (plan.has_cluster_pass1() || !plan.compiled_exact_biophys.is_empty());
+            && (plan.can_fuse_exact_biophys_with_pass1_or_pass2(false)
+                || plan.can_fuse_cluster_and_seq_dir(None));
 
         if !plan.hoisted_len_bounds.is_empty() && !skip_full_vault_len_bucket_union {
             let mut merged_min = 0u16;
@@ -941,13 +942,12 @@ fn extract_max_cys_bound(preds: &[(BiophysicsMetric, &NumericPredicate<f32>)]) -
     for &(metric, pred) in preds {
         if metric == BiophysicsMetric::CysCount
             && let Some((_lo, hi)) = pred.positive_bounds_f32(0.0, f32::from(u16::MAX))
-            && hi >= 0.0
-            && hi < f32::from(u16::MAX)
+            && (0.0..255.0).contains(&hi)
         {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
-                reason = "hi is verified in [0.0, f32::from(u16::MAX))"
+                reason = "hi is verified in [0.0, 255.0)"
             )]
             let cap = hi.floor() as u16;
             max_cys = max_cys.min(cap);
