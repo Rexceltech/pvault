@@ -919,5 +919,68 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         service.evaluate_filter_expr(&exact_300_expr, BiophysicsEvalMode::ExactMember)?;
     assert_eq!(par_exact_bm.len(), 300);
 
+    // 6. Verify Pipelined Pass 1B -> Pass 2 Operator Fusion (`INV-FUSED-CLUSTER-SEQ-SCAN`)
+    // across both full-universe (`candidates == None`) and candidate-gallop (`tax_id = 9606`) paths,
+    // comparing fused conjunction against pairwise intersection of individual predicates.
+    for (cluster_q, seq_q, prefix_q) in [
+        (
+            "cluster_size >= 1 AND conserved_pct >= 0.0",
+            "pct_id >= 90 AND cov >= 90",
+            None,
+        ),
+        (
+            "cluster_size >= 1 AND pi = 3.0..12.0 AND gravy > -5.0",
+            "is_centroid = true AND pct_id = 100",
+            Some("tax_id = 9606"),
+        ),
+    ] {
+        let full_q = match prefix_q {
+            Some(p) => format!("{p} AND {cluster_q} AND {seq_q}"),
+            None => format!("{cluster_q} AND {seq_q}"),
+        };
+        let fused_bm = service.evaluate_filter_expr(
+            &FilterExpr::parse(&full_q)?,
+            BiophysicsEvalMode::CentroidFast,
+        )?;
+        let mut expected_bm = service.evaluate_filter_expr(
+            &FilterExpr::parse(cluster_q)?,
+            BiophysicsEvalMode::CentroidFast,
+        )?;
+        expected_bm &= service
+            .evaluate_filter_expr(&FilterExpr::parse(seq_q)?, BiophysicsEvalMode::CentroidFast)?;
+        if let Some(p) = prefix_q {
+            expected_bm &= service
+                .evaluate_filter_expr(&FilterExpr::parse(p)?, BiophysicsEvalMode::CentroidFast)?;
+        }
+        assert_eq!(
+            fused_bm, expected_bm,
+            "INV-FUSED-CLUSTER-SEQ-SCAN mismatch for '{full_q}'"
+        );
+    }
+
+    // 7. Verify parallel page materialization (`take_count >= 8`, `INV-PARALLEL-PAGE-MATERIALIZE`)
+    // preserves exact rank ordering compared to single-record materialization.
+    let page_20 = service.materialize_filter_page(
+        &par_exact_bm,
+        FilterPageRequest {
+            offset: 5,
+            limit: 20,
+        },
+    )?;
+    assert_eq!(page_20.len(), 20);
+    for (idx, rec) in page_20.iter().enumerate() {
+        let single = service.materialize_filter_page(
+            &par_exact_bm,
+            FilterPageRequest {
+                offset: 5 + idx as u64,
+                limit: 1,
+            },
+        )?;
+        assert_eq!(single.len(), 1);
+        assert_eq!(rec.seq_id, single[0].seq_id);
+        assert_eq!(rec.accession, single[0].accession);
+        assert_eq!(rec.biophysics, single[0].biophysics);
+    }
+
     Ok(())
 }

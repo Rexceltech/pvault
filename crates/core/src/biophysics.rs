@@ -264,29 +264,51 @@ impl AaComposition {
         let cys_code = Residue::C.as_u8();
         let cys_idx = Residue::C.as_usize();
 
-        for group in 0..full_groups {
-            let off = group * 5;
-            let b = &packed[off..off + 5];
-            let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
-            if max_cys == 0 && packed_8x_5bit_has_lane_eq(w, cys_code) {
-                return None;
+        if max_cys == u16::MAX {
+            for group in 0..full_groups {
+                let off = group * 5;
+                let b = &packed[off..off + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "masked with 0x1F, so value is in 0..32"
+                )]
+                {
+                    bins[(w as usize) & 0x1F] += 1;
+                    bins[((w >> 5) as usize) & 0x1F] += 1;
+                    bins[((w >> 10) as usize) & 0x1F] += 1;
+                    bins[((w >> 15) as usize) & 0x1F] += 1;
+                    bins[((w >> 20) as usize) & 0x1F] += 1;
+                    bins[((w >> 25) as usize) & 0x1F] += 1;
+                    bins[((w >> 30) as usize) & 0x1F] += 1;
+                    bins[((w >> 35) as usize) & 0x1F] += 1;
+                }
             }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "masked with 0x1F, so value is in 0..32"
-            )]
-            {
-                bins[(w as usize) & 0x1F] += 1;
-                bins[((w >> 5) as usize) & 0x1F] += 1;
-                bins[((w >> 10) as usize) & 0x1F] += 1;
-                bins[((w >> 15) as usize) & 0x1F] += 1;
-                bins[((w >> 20) as usize) & 0x1F] += 1;
-                bins[((w >> 25) as usize) & 0x1F] += 1;
-                bins[((w >> 30) as usize) & 0x1F] += 1;
-                bins[((w >> 35) as usize) & 0x1F] += 1;
-            }
-            if max_cys < u16::MAX && bins[cys_idx] > max_cys {
-                return None;
+        } else {
+            for group in 0..full_groups {
+                let off = group * 5;
+                let b = &packed[off..off + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if max_cys == 0 && packed_8x_5bit_has_lane_eq(w, cys_code) {
+                    return None;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "masked with 0x1F, so value is in 0..32"
+                )]
+                {
+                    bins[(w as usize) & 0x1F] += 1;
+                    bins[((w >> 5) as usize) & 0x1F] += 1;
+                    bins[((w >> 10) as usize) & 0x1F] += 1;
+                    bins[((w >> 15) as usize) & 0x1F] += 1;
+                    bins[((w >> 20) as usize) & 0x1F] += 1;
+                    bins[((w >> 25) as usize) & 0x1F] += 1;
+                    bins[((w >> 30) as usize) & 0x1F] += 1;
+                    bins[((w >> 35) as usize) & 0x1F] += 1;
+                }
+                if bins[cys_idx] > max_cys {
+                    return None;
+                }
             }
         }
 

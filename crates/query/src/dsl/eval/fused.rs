@@ -4,7 +4,11 @@ use bytes::Bytes;
 use pvault_core::biophysics::{AaComposition, BiophysicsMetric, LinearPiPredicate};
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::PrositePattern;
-use pvault_core::types::{ClusterId, ClusterMemberRole, LengthBucket, Percentage, Residue, SeqId};
+use pvault_core::types::{
+    ClusterId, ClusterMemberRole, LengthBucket, Percentage, RawClusterMeta, RawSeqEntry, Residue,
+    SeqId,
+};
+use pvault_storage::format::PinnedIndexView;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -212,6 +216,125 @@ impl<'a> FusedAndPlan<'a> {
             || self.has_seq_dir_pass2()
             || !self.tier2_other_exprs.is_empty()
     }
+
+    #[inline]
+    fn can_fuse_cluster_and_seq_dir(&self, running: Option<&RoaringBitmap>) -> bool {
+        if !self.has_cluster_pass1()
+            || !self.tier1_other_exprs.is_empty()
+            || !self.has_seq_dir_pass2()
+        {
+            return false;
+        }
+        // Fuse Pass 1B + Pass 2 when scanning the full universe (`running == None`), when
+        // Pass 1B only inspects `ClusterDir` metadata (`cluster_size`, `centroid_len`,
+        // `conserved_pct`), or when prior Tier-0 / 3D / Syncmer passes have narrowed
+        // `running` to `< 4,194,304` sequences. Skip fusion only when `running` is a
+        // medium-density candidate bitmap (`>= 4M` sequences, such as a coarse `LengthBucket`
+        // union) AND Pass 1B touches the 5.94 GiB `CentroidArena`, where two-pass evaluation
+        // keeps `CentroidArena` and `SeqDir` (2.06 GiB) in separate page-cache phases.
+        let touches_centroid_arena =
+            !self.compiled_centroid_biophys.is_empty() || !self.centroid_motif_preds.is_empty();
+        if !touches_centroid_arena {
+            return true;
+        }
+        match running {
+            None => true,
+            Some(bm) => bm.len() < 4_194_304,
+        }
+    }
+
+    #[inline]
+    fn matches_cluster_pass1(
+        &self,
+        view: &PinnedIndexView<'_>,
+        arena: &[u8],
+        cid: ClusterId,
+        cmeta: &RawClusterMeta,
+    ) -> bool {
+        if !self
+            .cluster_size_preds
+            .iter()
+            .all(|np| np.matches_ord(cmeta.member_count))
+        {
+            return false;
+        }
+        if !self
+            .centroid_len_preds
+            .iter()
+            .all(|np| np.matches_ord(cmeta.centroid_len))
+        {
+            return false;
+        }
+        if !self.conserved_pct_preds.is_empty() {
+            let Some(pct) = view.cluster_conserved_pct(cid) else {
+                return false;
+            };
+            if !self
+                .conserved_pct_preds
+                .iter()
+                .all(|np| np.matches_f32(pct))
+            {
+                return false;
+            }
+        }
+        if !self.compiled_centroid_biophys.is_empty() || !self.centroid_motif_preds.is_empty() {
+            let len = cmeta.centroid_len;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+            )]
+            let off = cmeta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(len as usize);
+            let Some(aa_slice) = arena.get(off..off + aa_bytes) else {
+                return false;
+            };
+            if !matches_packed_compiled_biophysics_and_motifs(
+                aa_slice,
+                len,
+                self.centroid_max_cys,
+                &self.compiled_centroid_biophys,
+                &self.centroid_motif_preds,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn matches_seq_dir_pass2(&self, entry: RawSeqEntry) -> bool {
+        if !self
+            .is_centroid_preds
+            .iter()
+            .all(|&want| (entry.local_delta_len == 0) == want)
+        {
+            return false;
+        }
+        if !self
+            .seq_len_preds
+            .iter()
+            .all(|np| np.matches_ord(entry.seq_len))
+        {
+            return false;
+        }
+        if !self.pct_id_preds.is_empty() {
+            let Some(pct) = Percentage::new(entry.pct_id_to_centroid) else {
+                return false;
+            };
+            if !self.pct_id_preds.iter().all(|np| np.matches_ord(pct)) {
+                return false;
+            }
+        }
+        if !self.cov_preds.is_empty() {
+            let Some(cov) = Percentage::new(entry.cov_to_centroid) else {
+                return false;
+            };
+            if !self.cov_preds.iter().all(|np| np.matches_ord(cov)) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -267,14 +390,23 @@ impl<S: VaultStorage> VaultService<S> {
             running = Some(next);
         }
 
-        // Pass 1B: Fused Cluster-Level Pass (Tier-1 + Tier-3A CentroidFast over surviving clusters)
-        if !self.run_fused_pass1_clusters(&plan, &mut running, biophysics_mode)? {
-            return Ok(RoaringBitmap::new());
-        }
+        if plan.can_fuse_cluster_and_seq_dir(running.as_ref()) {
+            // Pipelined Pass 1B -> Pass 2 Operator Fusion (`INV-FUSED-CLUSTER-SEQ-SCAN`):
+            // Evaluates cluster-level Pass 1B predicates and immediately scans surviving cluster members
+            // in SeqDir for Pass 2 predicates without materializing an intermediate 100M-250M bit bitmap.
+            if !self.run_fused_pass1_and_pass2_pipelined(&plan, &mut running, biophysics_mode)? {
+                return Ok(RoaringBitmap::new());
+            }
+        } else {
+            // Pass 1B: Fused Cluster-Level Pass (Tier-1 + Tier-3A CentroidFast over surviving clusters)
+            if !self.run_fused_pass1_clusters(&plan, &mut running, biophysics_mode)? {
+                return Ok(RoaringBitmap::new());
+            }
 
-        // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
-        if !self.run_fused_pass2_seq_dir(&plan, &mut running, biophysics_mode)? {
-            return Ok(RoaringBitmap::new());
+            // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
+            if !self.run_fused_pass2_seq_dir(&plan, &mut running, biophysics_mode)? {
+                return Ok(RoaringBitmap::new());
+            }
         }
 
         // Pass 3B (Remaining): non-hoisted `p3d_preds` (small vaults <= 256 chains) & `tier3b_other_exprs`
@@ -386,6 +518,38 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(true)
     }
 
+    fn run_fused_pass1_and_pass2_pipelined(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        biophysics_mode: BiophysicsEvalMode,
+    ) -> anyhow::Result<bool> {
+        if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+            return Ok(false);
+        }
+        let reader = self.reader();
+        let view = reader.index_view();
+        let arena = view.centroid_aa_arena();
+        let next = reader.filter_by_cluster_and_seq_predicate_opt(
+            running.as_ref(),
+            |cid, cmeta| plan.matches_cluster_pass1(&view, arena, cid, cmeta),
+            |_, entry| plan.matches_seq_dir_pass2(*entry),
+        );
+        if next.is_empty() {
+            return Ok(false);
+        }
+        *running = Some(next);
+
+        for expr in &plan.tier2_other_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref(), biophysics_mode)?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+        Ok(true)
+    }
+
     fn run_fused_pass1_clusters(
         &self,
         plan: &FusedAndPlan<'_>,
@@ -400,52 +564,7 @@ impl<S: VaultStorage> VaultService<S> {
             let view = reader.index_view();
             let arena = view.centroid_aa_arena();
             let next = reader.filter_by_cluster_predicate_opt(running.as_ref(), |cid, cmeta| {
-                if !plan
-                    .cluster_size_preds
-                    .iter()
-                    .all(|np| np.matches_ord(cmeta.member_count))
-                {
-                    return false;
-                }
-                if !plan
-                    .centroid_len_preds
-                    .iter()
-                    .all(|np| np.matches_ord(cmeta.centroid_len))
-                {
-                    return false;
-                }
-                if !plan.conserved_pct_preds.is_empty() {
-                    let Some(pct) = view.cluster_conserved_pct(cid) else {
-                        return false;
-                    };
-                    if !plan.conserved_pct_preds.iter().all(|np| np.matches_f32(pct)) {
-                        return false;
-                    }
-                }
-                if !plan.compiled_centroid_biophys.is_empty()
-                    || !plan.centroid_motif_preds.is_empty()
-                {
-                    let len = cmeta.centroid_len;
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
-                    )]
-                    let off = cmeta.centroid_data_offset as usize;
-                    let aa_bytes = packed_5bit_byte_len(len as usize);
-                    let Some(aa_slice) = arena.get(off..off + aa_bytes) else {
-                        return false;
-                    };
-                    if !matches_packed_compiled_biophysics_and_motifs(
-                        aa_slice,
-                        len,
-                        plan.centroid_max_cys,
-                        &plan.compiled_centroid_biophys,
-                        &plan.centroid_motif_preds,
-                    ) {
-                        return false;
-                    }
-                }
-                true
+                plan.matches_cluster_pass1(&view, arena, cid, cmeta)
             });
             if next.is_empty() {
                 return Ok(false);
@@ -476,37 +595,7 @@ impl<S: VaultStorage> VaultService<S> {
             let out = self
                 .reader()
                 .filter_by_seq_entry_predicate(running.as_ref(), |_, entry| {
-                    if !plan
-                        .is_centroid_preds
-                        .iter()
-                        .all(|&want| (entry.local_delta_len == 0) == want)
-                    {
-                        return false;
-                    }
-                    if !plan
-                        .seq_len_preds
-                        .iter()
-                        .all(|np| np.matches_ord(entry.seq_len))
-                    {
-                        return false;
-                    }
-                    if !plan.pct_id_preds.is_empty() {
-                        let Some(pct) = Percentage::new(entry.pct_id_to_centroid) else {
-                            return false;
-                        };
-                        if !plan.pct_id_preds.iter().all(|np| np.matches_ord(pct)) {
-                            return false;
-                        }
-                    }
-                    if !plan.cov_preds.is_empty() {
-                        let Some(cov) = Percentage::new(entry.cov_to_centroid) else {
-                            return false;
-                        };
-                        if !plan.cov_preds.iter().all(|np| np.matches_ord(cov)) {
-                            return false;
-                        }
-                    }
-                    true
+                    plan.matches_seq_dir_pass2(*entry)
                 });
             if out.is_empty() {
                 return Ok(false);

@@ -665,6 +665,118 @@ impl<S: VaultStorage> VaultReader<S> {
         base_bm & &matching
     }
 
+    /// Pipelined operator fusion (`INV-FUSED-CLUSTER-SEQ-SCAN`) combining a cluster-level Pass 1B
+    /// predicate `cluster_pred(cluster_id, cluster_meta)` with a sequence-level Pass 2 `SeqDir`
+    /// predicate `seq_pred(seq_id, raw_seq_entry)` in a single streaming pass without materializing
+    /// an intermediate Pass 1B `RoaringBitmap`.
+    pub fn filter_by_cluster_and_seq_predicate_opt<FC, FS>(
+        &self,
+        base: Option<&RoaringBitmap>,
+        cluster_pred: FC,
+        seq_pred: FS,
+    ) -> RoaringBitmap
+    where
+        FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
+        FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
+    {
+        if base.is_some_and(RoaringBitmap::is_empty) {
+            return RoaringBitmap::new();
+        }
+        let view = self.index_view();
+        let clusters = view.clusters();
+        let entries = view.seq_entries();
+        if clusters.is_empty() || entries.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let num_seqs = entries.len() as u64;
+
+        let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
+            if clusters.len() >= 4_096 {
+                let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+                let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
+                return clusters
+                    .par_chunks(chunk_len)
+                    .enumerate()
+                    .map(|(chunk_idx, cluster_chunk)| {
+                        filter_cluster_and_seq_slice_full(
+                            cluster_chunk,
+                            chunk_idx * chunk_len,
+                            entries,
+                            &cluster_pred,
+                            &seq_pred,
+                        )
+                    })
+                    .reduce(RoaringBitmap::new, |mut a, b| {
+                        a |= b;
+                        a
+                    });
+            }
+            return filter_cluster_and_seq_slice_full(
+                clusters,
+                0,
+                entries,
+                &cluster_pred,
+                &seq_pred,
+            );
+        };
+
+        let stride = self.cluster_stride_first_seq(clusters);
+        if base_bm.len() >= 65_536 && clusters.len() >= 4_096 {
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let chunk_len = clusters
+                .len()
+                .div_ceil(target_chunks)
+                .max(1_024)
+                .next_multiple_of(CLUSTER_STRIDE_STEP);
+            return clusters
+                .par_chunks(chunk_len)
+                .enumerate()
+                .map(|(chunk_idx, cluster_chunk)| {
+                    let (Some(first_meta), Some(last_meta)) =
+                        (cluster_chunk.first(), cluster_chunk.last())
+                    else {
+                        return RoaringBitmap::new();
+                    };
+                    let base_c = chunk_idx * chunk_len;
+                    let stride_start = base_c / CLUSTER_STRIDE_STEP;
+                    let stride_end = (stride_start
+                        + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
+                    .min(stride.len());
+                    let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
+                    let chunk_start_seq = first_meta.first_seq_id;
+                    let chunk_end_seq =
+                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                    filter_cluster_and_seq_slice_gallop(
+                        cluster_chunk,
+                        base_c,
+                        chunk_stride,
+                        entries,
+                        base_bm,
+                        chunk_start_seq,
+                        chunk_end_seq,
+                        &cluster_pred,
+                        &seq_pred,
+                    )
+                })
+                .reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    a
+                });
+        }
+
+        filter_cluster_and_seq_slice_gallop(
+            clusters,
+            0,
+            stride,
+            entries,
+            base_bm,
+            0,
+            u64::MAX,
+            &cluster_pred,
+            &seq_pred,
+        )
+    }
+
     /// Filters an optional candidate bitmap `base` (`None` = full vault universe) by a sequence-level
     /// `SeqDir` predicate `pred(seq_id, raw_seq_entry)` using `65,536`-aligned (`RoaringBitmap`
     /// container-boundary) parallel shards, contiguous `[run_start..run_end)` interval coalescing,
@@ -1177,6 +1289,150 @@ where
                     run_end = range.end;
                 }
             }
+        }
+    }
+    if run_start < run_end {
+        local_bm.insert_range(run_start..run_end);
+    }
+    local_bm
+}
+
+#[inline]
+fn filter_cluster_and_seq_slice_full<FC, FS>(
+    cluster_slice: &[RawClusterMeta],
+    base_c: usize,
+    entries: &[RawSeqEntry],
+    cluster_pred: &FC,
+    seq_pred: &FS,
+) -> RoaringBitmap
+where
+    FC: Fn(ClusterId, &RawClusterMeta) -> bool,
+    FS: Fn(SeqId, &RawSeqEntry) -> bool,
+{
+    let mut local_bm = RoaringBitmap::new();
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
+    for (rel_idx, cmeta) in cluster_slice.iter().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "ClusterDir count is bounded by u32::MAX"
+        )]
+        if let Some(cluster_id) = ClusterId::new((base_c + rel_idx) as u32)
+            && cluster_pred(cluster_id, cmeta)
+        {
+            let range = cmeta.seq_id_range();
+            let start_idx = range.start as usize;
+            let end_idx = (range.end as usize).min(entries.len());
+            if start_idx < end_idx {
+                for (seq_rel, entry) in entries[start_idx..end_idx].iter().enumerate() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "SeqDir count is bounded by u32::MAX"
+                    )]
+                    let raw_id = (start_idx + seq_rel) as u32;
+                    if let Some(seq_id) = SeqId::new(raw_id)
+                        && seq_pred(seq_id, entry)
+                    {
+                        if run_start < run_end && raw_id == run_end {
+                            run_end = raw_id.saturating_add(1);
+                        } else {
+                            if run_start < run_end {
+                                local_bm.insert_range(run_start..run_end);
+                            }
+                            run_start = raw_id;
+                            run_end = raw_id.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if run_start < run_end {
+        local_bm.insert_range(run_start..run_end);
+    }
+    local_bm
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal shard kernel passes cluster slice, stride slice, seq_entries, and both predicates without wrapper allocation"
+)]
+fn filter_cluster_and_seq_slice_gallop<FC, FS>(
+    cluster_slice: &[RawClusterMeta],
+    base_c: usize,
+    stride: &[u32],
+    entries: &[RawSeqEntry],
+    base: &RoaringBitmap,
+    chunk_start_seq: u32,
+    chunk_end_seq: u64,
+    cluster_pred: &FC,
+    seq_pred: &FS,
+) -> RoaringBitmap
+where
+    FC: Fn(ClusterId, &RawClusterMeta) -> bool,
+    FS: Fn(SeqId, &RawSeqEntry) -> bool,
+{
+    let mut local_bm = RoaringBitmap::new();
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
+    let mut cur_rel_c = 0usize;
+    let mut iter = base.iter();
+    if chunk_start_seq > 0 {
+        iter.advance_to(chunk_start_seq);
+    }
+    let mut pending_seq = iter.next();
+    while let Some(raw_seq_id) = pending_seq {
+        if u64::from(raw_seq_id) >= chunk_end_seq {
+            break;
+        }
+        let Some((rel_c, cmeta)) =
+            advance_cluster_gallop(cluster_slice, stride, &mut cur_rel_c, raw_seq_id)
+        else {
+            break;
+        };
+        let next_seq = u64::from(cmeta.first_seq_id) + u64::from(cmeta.member_count);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "ClusterDir count is bounded by u32::MAX"
+        )]
+        let cluster_matches = ClusterId::new((base_c + rel_c) as u32)
+            .is_some_and(|cluster_id| cluster_pred(cluster_id, cmeta));
+
+        if cluster_matches {
+            let member_limit = next_seq.min(chunk_end_seq);
+            let mut cur_seq = raw_seq_id;
+            loop {
+                if let Some(seq_id) = SeqId::new(cur_seq)
+                    && let Some(entry) = entries.get(cur_seq as usize)
+                    && seq_pred(seq_id, entry)
+                {
+                    if run_start < run_end && cur_seq == run_end {
+                        run_end = cur_seq.saturating_add(1);
+                    } else {
+                        if run_start < run_end {
+                            local_bm.insert_range(run_start..run_end);
+                        }
+                        run_start = cur_seq;
+                        run_end = cur_seq.saturating_add(1);
+                    }
+                }
+                match iter.next() {
+                    Some(next_cand) if u64::from(next_cand) < member_limit => {
+                        cur_seq = next_cand;
+                    }
+                    other => {
+                        pending_seq = other;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let Ok(next_u32) = u32::try_from(next_seq) else {
+                break;
+            };
+            iter.advance_to(next_u32);
+            pending_seq = iter.next();
         }
     }
     if run_start < run_end {

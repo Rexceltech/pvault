@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use pvault_core::types::{ClusterId, P3dChainId, RawP3dChainEntry, Residue, SeqHash64, SeqId};
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
@@ -310,27 +311,54 @@ impl ChainPassBitset {
     fn from_split(
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
         split: &P3dPredicateSplit<'_>,
+        eager_cold: bool,
     ) -> Self {
         let p3d_view = p3d.index_view();
         let num_chains = usize::try_from(p3d_view.header().num_chains).unwrap_or(0);
         let word_len = num_chains.div_ceil(64);
         let mut words = vec![0u64; word_len];
-        let cold_evaluated = if split.cold_ss_preds.is_empty() {
+        let eval_cold_now = eager_cold && !split.cold_ss_preds.is_empty();
+        let cold_evaluated = if split.cold_ss_preds.is_empty() || eval_cold_now {
             Vec::new()
         } else {
             vec![0u64; word_len]
         };
 
-        for raw_cid in 0..num_chains {
-            let Ok(cid_u32) = u32::try_from(raw_cid) else {
-                break;
-            };
-            let Some(cid) = P3dChainId::new(cid_u32) else {
-                continue;
-            };
-            if split.matches_hot_and_hinge_short_circuit(p3d, cid) {
-                words[raw_cid >> 6] |= 1u64 << (raw_cid & 63);
+        let eval_word = |(w_idx, slot): (usize, &mut u64)| {
+            let base_cid = w_idx * 64;
+            let end_cid = (base_cid + 64).min(num_chains);
+            let mut w = 0u64;
+            for raw_cid in base_cid..end_cid {
+                let Ok(cid_u32) = u32::try_from(raw_cid) else {
+                    break;
+                };
+                if let Some(cid) = P3dChainId::new(cid_u32)
+                    && split.matches_hot_and_hinge_short_circuit(p3d, cid)
+                {
+                    w |= 1u64 << (raw_cid - base_cid);
+                }
             }
+            if eval_cold_now && w != 0 {
+                let mut rem = w;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let raw_cid = base_cid + bit;
+                    if let Ok(cid_u32) = u32::try_from(raw_cid)
+                        && let Some(cid) = P3dChainId::new(cid_u32)
+                        && !split.matches_cold_only(p3d, cid)
+                    {
+                        w &= !(1u64 << bit);
+                    }
+                }
+            }
+            *slot = w;
+        };
+
+        if word_len >= 64 {
+            words.par_iter_mut().enumerate().for_each(eval_word);
+        } else {
+            words.iter_mut().enumerate().for_each(eval_word);
         }
 
         Self {
@@ -479,8 +507,10 @@ impl<S: VaultStorage> VaultService<S> {
             return RoaringBitmap::new();
         }
         let split = P3dPredicateSplit::from_slice(p3d_preds);
+        let eager_cold = matches!(scope, P3dCandidateScope::AllAccMatches)
+            || scope.candidate_count(join_idx) >= 32_768;
         let mut bitset = if split.should_pre_evaluate_bitset(num_chains, join_idx, &scope) {
-            Some(ChainPassBitset::from_split(p3d, &split))
+            Some(ChainPassBitset::from_split(p3d, &split, eager_cold))
         } else if !split.cold_ss_preds.is_empty() {
             Some(ChainPassBitset::from_lazy_all(num_chains))
         } else {

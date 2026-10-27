@@ -209,20 +209,41 @@ impl<S: VaultStorage> VaultService<S> {
         if page.limit == 0 || page.offset >= bitmap.len() {
             return Ok(Vec::new());
         }
-        let reader = self.reader();
-        let view = reader.index_view();
-        let meta = reader.metadata();
         let available = bitmap.len().saturating_sub(page.offset);
         let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);
-        let mut records = Vec::with_capacity(take_count);
-        let mut cluster_cache: Option<(ClusterId, CentroidProfile, AaComposition, Bytes)> = None;
-
         let start_rank = u32::try_from(page.offset).unwrap_or(u32::MAX);
+        let mut selected_raw_ids = Vec::with_capacity(take_count);
         for i in 0..take_count {
             let rank = start_rank.saturating_add(u32::try_from(i).unwrap_or(0));
             let Some(raw_id) = bitmap.select(rank) else {
                 break;
             };
+            selected_raw_ids.push(raw_id);
+        }
+        if selected_raw_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if selected_raw_ids.len() >= 8 {
+            let chunk_len = selected_raw_ids
+                .len()
+                .div_ceil(rayon::current_num_threads().max(1))
+                .max(4);
+            return Ok(selected_raw_ids
+                .par_chunks(chunk_len)
+                .flat_map_iter(|chunk| self.materialize_filter_page_chunk(chunk))
+                .collect());
+        }
+        Ok(self.materialize_filter_page_chunk(&selected_raw_ids))
+    }
+
+    fn materialize_filter_page_chunk(&self, raw_ids: &[u32]) -> Vec<FilteredSeqRecordDto> {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta = reader.metadata();
+        let mut records = Vec::with_capacity(raw_ids.len());
+        let mut cluster_cache: Option<(ClusterId, CentroidProfile, AaComposition, Bytes)> = None;
+
+        for &raw_id in raw_ids {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
@@ -261,7 +282,7 @@ impl<S: VaultStorage> VaultService<S> {
                 biophysics: comp.to_summary_dto(),
             });
         }
-        Ok(records)
+        records
     }
 
     /// Computes a [`MetadataFilterReport`] (including `matched_seq_count`, `matched_cluster_count`,
@@ -275,37 +296,44 @@ impl<S: VaultStorage> VaultService<S> {
         let meta_index = reader.metadata();
         let matched_seq_count = bitmap.len();
 
-        let (matched_cluster_count, len_buckets, top_tax_pairs) = if matched_seq_count >= 16_384 {
-            let (cluster_cnt, (buckets, tax_pairs)) = rayon::join(
-                || reader.count_clusters_for_bitmap(&bitmap),
-                || {
-                    rayon::join(
-                        || {
-                            let mut counts = [0u32; LengthBucket::COUNT];
-                            counts.par_iter_mut().enumerate().for_each(|(b_idx, slot)| {
-                                let bucket_bm =
-                                    meta_index.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
-                                *slot = u32::try_from(bitmap.intersection_len(bucket_bm))
-                                    .unwrap_or(u32::MAX);
-                            });
-                            counts
-                        },
-                        || meta_index.list_tax_counts_for_bitmap(&bitmap, 5),
-                    )
-                },
-            );
-            (cluster_cnt, buckets, tax_pairs)
-        } else {
-            let cluster_cnt = reader.count_clusters_for_bitmap(&bitmap);
-            let mut buckets = [0u32; LengthBucket::COUNT];
-            for (b_idx, bucket) in LengthBucket::ALL.iter().enumerate() {
-                let bucket_bm = meta_index.bitmap_for_length_bucket(*bucket);
-                buckets[b_idx] =
-                    u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
-            }
-            let tax_pairs = meta_index.list_tax_counts_for_bitmap(&bitmap, 5);
-            (cluster_cnt, buckets, tax_pairs)
-        };
+        let (matched_cluster_count, len_buckets, top_tax_pairs, records) =
+            if matched_seq_count >= 16_384 {
+                let ((cluster_cnt, records_res), (buckets, tax_pairs)) = rayon::join(
+                    || {
+                        rayon::join(
+                            || reader.count_clusters_for_bitmap(&bitmap),
+                            || self.materialize_filter_page(&bitmap, page),
+                        )
+                    },
+                    || {
+                        rayon::join(
+                            || {
+                                let mut counts = [0u32; LengthBucket::COUNT];
+                                counts.par_iter_mut().enumerate().for_each(|(b_idx, slot)| {
+                                    let bucket_bm = meta_index
+                                        .bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+                                    *slot = u32::try_from(bitmap.intersection_len(bucket_bm))
+                                        .unwrap_or(u32::MAX);
+                                });
+                                counts
+                            },
+                            || meta_index.list_tax_counts_for_bitmap(&bitmap, 5),
+                        )
+                    },
+                );
+                (cluster_cnt, buckets, tax_pairs, records_res?)
+            } else {
+                let cluster_cnt = reader.count_clusters_for_bitmap(&bitmap);
+                let mut buckets = [0u32; LengthBucket::COUNT];
+                for (b_idx, bucket) in LengthBucket::ALL.iter().enumerate() {
+                    let bucket_bm = meta_index.bitmap_for_length_bucket(*bucket);
+                    buckets[b_idx] =
+                        u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
+                }
+                let tax_pairs = meta_index.list_tax_counts_for_bitmap(&bitmap, 5);
+                let records = self.materialize_filter_page(&bitmap, page)?;
+                (cluster_cnt, buckets, tax_pairs, records)
+            };
 
         let mut top_tax = Vec::with_capacity(top_tax_pairs.len());
         for (tid, taxon_label, count) in top_tax_pairs {
@@ -316,7 +344,6 @@ impl<S: VaultStorage> VaultService<S> {
             });
         }
 
-        let records = self.materialize_filter_page(&bitmap, page)?;
         let next_end = page.offset.saturating_add(u64::from(page.limit));
         let has_more = page.limit > 0 && next_end < matched_seq_count;
 
