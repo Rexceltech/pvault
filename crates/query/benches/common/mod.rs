@@ -1,0 +1,299 @@
+#![allow(
+    dead_code,
+    clippy::expect_used,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Shared Criterion benchmark harness utilities across uniref30_bench, p3d_swissprot_bench, and pfam_bench"
+)]
+
+use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit};
+use pvault_core::search::{
+    AlignerScratch, QueryKmerScorer, align_query_to_centroid_with_threshold,
+};
+use pvault_core::types::{ClusterId, Residue, SeqId};
+use pvault_query::reader::{TransitiveClusterHit, VaultReader};
+use pvault_query::service::VaultService;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+use pvault_storage::runtime::init_rayon_pool;
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// Resolves the benchmark dataset directory without touching or opening any files.
+/// Checks:
+/// 1. `PVAULT_DATA_DIR` environment variable
+/// 2. `<workspace_root>/data`
+/// 3. `<superproject_root>/data`
+/// 4. Sibling `<projects_dir>/rexceltech_db/data` (for isolated git worktrees)
+pub fn workspace_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("PVAULT_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let local_data = root.join("data");
+    if local_data.join("uniref30_2302.pvault").exists()
+        || local_data.join("pfam_a_seed.pvault").exists()
+    {
+        return local_data;
+    }
+    if let Some(parent) = root.parent() {
+        let parent_data = parent.join("data");
+        if parent_data.join("uniref30_2302.pvault").exists()
+            || parent_data.join("pfam_a_seed.pvault").exists()
+        {
+            return parent_data;
+        }
+        if let Some(projects_dir) = parent.parent() {
+            let main_repo_data = projects_dir.join("rexceltech_db").join("data");
+            if main_repo_data.exists() {
+                return main_repo_data;
+            }
+        }
+    }
+    local_data
+}
+
+pub fn uniref30_vault_path() -> PathBuf {
+    std::env::var("PVAULT_BENCH_UNIREF30_PATH").map_or_else(
+        |_| workspace_data_dir().join("uniref30_2302.pvault"),
+        PathBuf::from,
+    )
+}
+
+pub fn swissprot_p3d_path() -> PathBuf {
+    std::env::var("PVAULT_BENCH_P3D_PATH").map_or_else(
+        |_| workspace_data_dir().join("afdb_swissprot.p3d"),
+        PathBuf::from,
+    )
+}
+
+pub fn pfam_seed_vault_path() -> PathBuf {
+    workspace_data_dir().join("pfam_a_seed.pvault")
+}
+
+pub fn pfam_rp15_vault_path() -> PathBuf {
+    workspace_data_dir().join("pfam_a_rp15.pvault")
+}
+
+pub fn pfam_rp35_vault_path() -> PathBuf {
+    workspace_data_dir().join("pfam_a_rp35.pvault")
+}
+
+/// Lazily initializes the global Rayon worker pool on first multi-threaded benchmark execution.
+/// Single-threaded benchmarks never call this function so their OS process remains free of
+/// background Rayon worker threads.
+pub fn ensure_rayon_pool() -> usize {
+    static RAYON_THREADS: OnceLock<usize> = OnceLock::new();
+    *RAYON_THREADS.get_or_init(|| init_rayon_pool(None))
+}
+
+pub fn uniref30_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
+    static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
+    READER.get_or_init(|| {
+        let path = uniref30_vault_path();
+        let storage = LocalMmapStorage::open(&path)
+            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+        let reader = VaultReader::open(storage)
+            .unwrap_or_else(|e| panic!("failed to open VaultReader on {}: {e}", path.display()));
+        if std::env::var("PVAULT_BENCH_REPORT").as_deref() == Ok("1") {
+            print_vault_section_report("uniref30_2302.pvault", &reader);
+        }
+        Arc::new(reader)
+    })
+}
+
+pub fn swissprot_p3d_reader() -> &'static Arc<StructureVaultReader<LocalP3dMmapStorage>> {
+    static READER: OnceLock<Arc<StructureVaultReader<LocalP3dMmapStorage>>> = OnceLock::new();
+    READER.get_or_init(|| {
+        let path = swissprot_p3d_path();
+        let storage = LocalP3dMmapStorage::open(&path)
+            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+        let reader = StructureVaultReader::open(storage).unwrap_or_else(|e| {
+            panic!(
+                "failed to open StructureVaultReader on {}: {e}",
+                path.display()
+            )
+        });
+        Arc::new(reader)
+    })
+}
+
+pub fn uniref30_service_plain() -> &'static VaultService<LocalMmapStorage> {
+    static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
+    SVC.get_or_init(|| VaultService::new(Arc::clone(uniref30_reader())))
+}
+
+pub fn uniref30_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
+    static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
+    SVC.get_or_init(|| {
+        VaultService::new(Arc::clone(uniref30_reader()))
+            .with_structure_vault(Arc::clone(swissprot_p3d_reader()))
+    })
+}
+
+pub fn pfam_seed_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
+    static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
+    READER.get_or_init(|| {
+        let path = pfam_seed_vault_path();
+        let storage = LocalMmapStorage::open(&path)
+            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+        let reader = VaultReader::open(storage)
+            .unwrap_or_else(|e| panic!("failed to open VaultReader on {}: {e}", path.display()));
+        if std::env::var("PVAULT_BENCH_REPORT").as_deref() == Ok("1") {
+            print_vault_section_report("pfam_a_seed.pvault", &reader);
+        }
+        Arc::new(reader)
+    })
+}
+
+pub fn pfam_seed_service_plain() -> &'static VaultService<LocalMmapStorage> {
+    static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
+    SVC.get_or_init(|| VaultService::new(Arc::clone(pfam_seed_reader())))
+}
+
+pub fn pfam_seed_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
+    static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
+    SVC.get_or_init(|| {
+        VaultService::new(Arc::clone(pfam_seed_reader()))
+            .with_structure_vault(Arc::clone(swissprot_p3d_reader()))
+    })
+}
+
+pub fn pfam_rp15_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
+    static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
+    READER.get_or_init(|| {
+        let path = pfam_rp15_vault_path();
+        let storage = LocalMmapStorage::open(&path)
+            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+        let reader = VaultReader::open(storage)
+            .unwrap_or_else(|e| panic!("failed to open VaultReader on {}: {e}", path.display()));
+        if std::env::var("PVAULT_BENCH_REPORT").as_deref() == Ok("1") {
+            print_vault_section_report("pfam_a_rp15.pvault", &reader);
+        }
+        Arc::new(reader)
+    })
+}
+
+pub fn pfam_rp35_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
+    static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
+    READER.get_or_init(|| {
+        let path = pfam_rp35_vault_path();
+        let storage = LocalMmapStorage::open(&path)
+            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+        let reader = VaultReader::open(storage)
+            .unwrap_or_else(|e| panic!("failed to open VaultReader on {}: {e}", path.display()));
+        if std::env::var("PVAULT_BENCH_REPORT").as_deref() == Ok("1") {
+            print_vault_section_report("pfam_a_rp35.pvault", &reader);
+        }
+        Arc::new(reader)
+    })
+}
+
+pub fn print_vault_section_report(label: &str, reader: &VaultReader<LocalMmapStorage>) {
+    let view = reader.index_view();
+    let header = view.header();
+    let total_res: u64 = header.total_residues;
+    let names = [
+        "Section 0 (Header + rANS CDFs)",
+        "Section 1 (Cluster Directory) ",
+        "Section 2 (Sequence Directory)",
+        "Section 3 (Centroid Arena)    ",
+        "Section 4 (Metadata + Bitmaps)",
+        "Section 5 (Syncmer Index)     ",
+        "Section 6 (Biophysics Index)  ",
+        "Section 7 (rANS Delta Arena)  ",
+    ];
+    println!(
+        "\n=== {label} Section Breakdown ({} clusters, {} seqs, {} residues) ===",
+        header.num_clusters, header.num_seqs, total_res
+    );
+    for (i, desc) in header.section_descriptors.iter().enumerate() {
+        let mb = (desc.byte_len as f64) / (1024.0 * 1024.0);
+        let bpr = if total_res > 0 {
+            (desc.byte_len as f64 * 8.0) / (total_res as f64)
+        } else {
+            0.0
+        };
+        println!(
+            "  {}: {:>10} bytes ({:>6.2} MiB, {:>5.2} bits/residue)",
+            names[i], desc.byte_len, mb, bpr
+        );
+    }
+}
+
+pub fn search_homologs_kmer_prefiltered(
+    reader: &VaultReader<LocalMmapStorage>,
+    query: &[Residue],
+    min_pct_id: u8,
+    top_k: usize,
+) -> (usize, Vec<TransitiveClusterHit>) {
+    let scorer = QueryKmerScorer::new(query);
+    let view = reader.index_view();
+    let clusters = view.clusters();
+    let arena = view.centroid_arena();
+
+    // Stage 1: Zero-allocation O(L_C) k-mer prefilter over 5-bit packed centroids
+    let mut candidates: Vec<(pvault_core::PrefilterScore, usize)> = clusters
+        .par_iter()
+        .enumerate()
+        .filter_map(|(c_idx, meta)| {
+            let len = meta.centroid_len;
+            let off = meta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(len as usize);
+            let slice = arena.get(off..off + aa_bytes)?;
+            let outcome = scorer.evaluate_packed_centroid(slice, len, min_pct_id);
+            outcome.is_candidate().then_some((outcome.score(), c_idx))
+        })
+        .collect();
+
+    if candidates.len() > top_k {
+        candidates.select_nth_unstable_by(top_k, |a, b| b.0.cmp(&a.0));
+        candidates.truncate(top_k);
+    }
+    let candidate_count = candidates.len();
+
+    // Stage 2: Two-pass thresholded affine-gap DP alignment on top-K shortlisted candidates
+    // using per-task reusable `AlignerScratch` (zero `trace` allocations for rejected candidates).
+    let mut hits: Vec<TransitiveClusterHit> = candidates
+        .par_iter()
+        .map_init(AlignerScratch::new, |scratch, &(_, c_idx)| {
+            let meta = &clusters[c_idx];
+            let len = meta.centroid_len as usize;
+            let off = meta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(len);
+            let slice = arena.get(off..off + aa_bytes)?;
+            let centroid = unpack_residues_5bit(slice, len)?;
+            let aln =
+                align_query_to_centroid_with_threshold(query, &centroid, min_pct_id, scratch)?;
+            let (query_start, query_end, centroid_start, centroid_end) =
+                aln.alignment_span_1based();
+            Some(TransitiveClusterHit {
+                cluster_id: ClusterId::new(c_idx as u32)?,
+                centroid_seq_id: SeqId::new(meta.first_seq_id)?,
+                alignment_score: aln.score,
+                bit_score: 0.0,
+                e_value: 0.0,
+                pct_id_to_query: aln.pct_id,
+                pct_id_aligned: aln.pct_id_aligned,
+                core_pct_id: aln.core_pct_id,
+                cov_query: aln.cov_query,
+                cov_target: aln.cov_target,
+                query_start,
+                query_end,
+                centroid_start,
+                centroid_end,
+                centroid_len: meta.centroid_len,
+                member_count: meta.member_count,
+                cigar: String::new(),
+            })
+        })
+        .flatten()
+        .collect();
+
+    hits.sort_unstable_by_key(|b| std::cmp::Reverse(b.alignment_score));
+    (candidate_count, hits)
+}

@@ -1,60 +1,62 @@
 #![expect(
-    clippy::unwrap_used,
+    clippy::expect_used,
     clippy::too_many_lines,
     clippy::cast_possible_truncation,
     reason = "Criterion benchmark harness builds deterministic synthetic fixtures with known bounded indices"
 )]
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_codec::delta_codec::{
-    decode_delta_record, decode_record_to_sequence_into, encode_byte_aligned_opcodes,
-    encode_delta_record,
+    DeltaDecodeContext, accumulate_record_column_counts_with_lut, decode_delta_record_with_lut,
+    decode_record_to_a3m_sliced_with_lut_into, decode_record_to_a3m_with_lut_into,
+    decode_record_to_aa_composition_with_lut,
+    decode_record_to_centroid_columns_prefix_with_lut_into,
+    decode_record_to_sequence_with_lut_into, encode_delta_record,
 };
-use pvault_codec::tables::CorpusTrainer;
+use pvault_codec::tables::{FrozenStaticCdfTables, StaticDecodeLutTables};
+use pvault_core::biophysics::AaComposition;
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::delta::{AlignedCol, compute_delta_stats, extract_delta};
-use pvault_core::packed::{compute_column_entropy_bins, pack_residues_5bit};
-use pvault_core::types::{EntropyBin, Residue, SubRank};
+use pvault_core::packed::compute_column_entropy_bins;
+use pvault_core::types::{CentroidPos, ColumnWindow, EntropyBin, Residue, SequenceDelta, SubRank};
 use std::hint::black_box;
+use std::sync::OnceLock;
+use std::time::Duration;
 
-struct FamilyFixture {
+struct SyntheticClusterFixture {
+    tables: &'static FrozenStaticCdfTables,
+    luts: &'static StaticDecodeLutTables,
     centroid: Vec<Residue>,
+    centroid_comp: AaComposition,
     ent_bins: Vec<EntropyBin>,
+    deltas: Vec<SequenceDelta>,
     pct_ids: Vec<u8>,
     rans_records: Vec<Vec<u8>>,
-    total_residues: usize,
-    raw_ascii_bytes: usize,
-    packed_5bit_bytes: usize,
-    per_rec_zstd_dict_bytes: usize,
-    byte_opcode_bytes: usize,
-    pvault_codec_bytes: usize,
+    total_residues: u64,
+    total_rans_bytes: u64,
 }
 
-fn build_500_families_corpus() -> (
-    pvault_codec::tables::FrozenStaticCdfTables,
-    Vec<FamilyFixture>,
-) {
-    let mut rng_state = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next_u32 = || -> u32 {
-        rng_state ^= rng_state << 13;
-        rng_state ^= rng_state >> 7;
-        rng_state ^= rng_state << 17;
-        (rng_state & 0xFFFF_FFFF) as u32
-    };
+fn cluster_fixture() -> &'static SyntheticClusterFixture {
+    static FIXTURE: OnceLock<SyntheticClusterFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u32 = || -> u32 {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            (rng_state & 0xFFFF_FFFF) as u32
+        };
 
-    let canonical_aas = &Residue::ALL[0..20];
-    let num_families = 500usize;
-    let members_per_family = 20usize; // 10,000 sequences across 500 families
+        let tables = FrozenStaticCdfTables::default_biological_ref();
+        let luts = FrozenStaticCdfTables::default_decode_luts();
+        let canonical_aas = &Residue::ALL[0..20];
+        let centroid_len = 256_usize;
+        let member_count = 1024_usize;
 
-    let mut trainer = CorpusTrainer::new();
-    let mut raw_families = Vec::with_capacity(num_families);
-    let mut zstd_training_samples = Vec::new();
-
-    for fam_idx in 0..num_families {
-        let centroid_len = 120 + ((fam_idx * 17) % 160);
         let centroid: Vec<Residue> = (0..centroid_len)
             .map(|_| canonical_aas[(next_u32() as usize) % 20])
             .collect();
+        let centroid_comp = AaComposition::from_residues(&centroid);
 
         let col_mut_prob: Vec<u32> = (0..centroid_len)
             .map(|i| {
@@ -73,13 +75,12 @@ fn build_500_families_corpus() -> (
             col_counts[i][aa.as_usize()] += 1;
         }
 
-        let mut deltas = Vec::with_capacity(members_per_family);
-        let mut pct_ids = Vec::with_capacity(members_per_family);
-        let mut member_seqs = Vec::with_capacity(members_per_family);
+        let mut deltas = Vec::with_capacity(member_count);
+        let mut pct_ids = Vec::with_capacity(member_count);
+        let mut total_residues = 0_u64;
 
-        for _m in 0..members_per_family {
+        for _ in 0..member_count {
             let mut cols = Vec::with_capacity(centroid_len + 8);
-            let mut seq = Vec::with_capacity(centroid_len + 8);
             let mut c_idx = 0usize;
 
             while c_idx < centroid_len {
@@ -102,11 +103,11 @@ fn build_500_families_corpus() -> (
                         } else {
                             4 + ((next_u32() as usize) % 6)
                         };
-                        let rank = SubRank::from_u8(rank_idx as u8).unwrap();
+                        let rank = SubRank::from_u8(rank_idx as u8).expect("valid SubRank");
                         let target_aa = decode_sub_rank(ref_aa, rank);
                         cols.push(AlignedCol::MatchOrSub { ref_aa, target_aa });
-                        seq.push(target_aa);
                         col_counts[c_idx][target_aa.as_usize()] += 1;
+                        total_residues += 1;
                         c_idx += 1;
                     } else if sub_roll < 95 {
                         let del_len = (1 + (next_u32() as usize % 3)).min(centroid_len - c_idx);
@@ -121,7 +122,7 @@ fn build_500_families_corpus() -> (
                         for _ in 0..ins_len {
                             let ins_aa = canonical_aas[(next_u32() as usize) % 20];
                             cols.push(AlignedCol::Insert { target_aa: ins_aa });
-                            seq.push(ins_aa);
+                            total_residues += 1;
                         }
                     }
                 } else {
@@ -129,152 +130,282 @@ fn build_500_families_corpus() -> (
                         ref_aa,
                         target_aa: ref_aa,
                     });
-                    seq.push(ref_aa);
                     col_counts[c_idx][ref_aa.as_usize()] += 1;
+                    total_residues += 1;
                     c_idx += 1;
                 }
-            }
-
-            if zstd_training_samples.len() < 1000 {
-                let ascii: Vec<u8> = seq.iter().map(|r| r.to_ascii_upper()).collect();
-                zstd_training_samples.push(ascii);
             }
 
             let delta = extract_delta(cols);
             let (pct_id, _) = compute_delta_stats(centroid_len, &delta);
             deltas.push(delta);
             pct_ids.push(pct_id);
-            member_seqs.push(seq);
         }
 
         let ent_bins = compute_column_entropy_bins(centroid_len, &col_counts);
+        let mut rans_records = Vec::with_capacity(member_count);
+        let mut total_rans_bytes = 0_u64;
         for (delta, &pct_id) in deltas.iter().zip(pct_ids.iter()) {
-            trainer.observe_delta(&centroid, &ent_bins, pct_id, delta);
+            let rec = encode_delta_record(tables, &centroid, &ent_bins, pct_id, delta);
+            total_rans_bytes += rec.len() as u64;
+            rans_records.push(rec);
         }
 
-        raw_families.push((centroid, ent_bins, deltas, pct_ids, member_seqs));
-    }
-
-    let tables = trainer.build();
-    let zstd_dict = zstd::dict::from_samples(&zstd_training_samples, 16 * 1024).unwrap_or_default();
-    let mut zstd_comp = zstd::bulk::Compressor::with_dictionary(3, &zstd_dict).unwrap();
-
-    let mut fixtures = Vec::with_capacity(num_families);
-    for (centroid, ent_bins, deltas, pct_ids, member_seqs) in raw_families {
-        let mut total_residues = centroid.len();
-        let mut raw_ascii_bytes = centroid.len();
-        let mut packed_5bit_bytes = pack_residues_5bit(&centroid).len();
-        let mut per_rec_zstd_dict_bytes = packed_5bit_bytes;
-        let mut byte_opcode_bytes = packed_5bit_bytes;
-        let mut pvault_codec_bytes = packed_5bit_bytes;
-        let mut rans_records = Vec::with_capacity(deltas.len());
-
-        for ((delta, &pct_id), seq) in deltas
-            .into_iter()
-            .zip(pct_ids.iter())
-            .zip(member_seqs.iter())
-        {
-            total_residues += seq.len();
-            raw_ascii_bytes += seq.len();
-            packed_5bit_bytes += pack_residues_5bit(seq).len();
-
-            let ascii_seq: Vec<u8> = seq.iter().map(|r| r.to_ascii_upper()).collect();
-            let z_rec = zstd_comp.compress(&ascii_seq).unwrap();
-            per_rec_zstd_dict_bytes += z_rec.len();
-
-            let op_rec = encode_byte_aligned_opcodes(&delta);
-            byte_opcode_bytes += op_rec.len();
-
-            let rans_rec = encode_delta_record(&tables, &centroid, &ent_bins, pct_id, &delta);
-            pvault_codec_bytes += rans_rec.len();
-            rans_records.push(rans_rec);
-        }
-
-        fixtures.push(FamilyFixture {
+        SyntheticClusterFixture {
+            tables,
+            luts,
             centroid,
+            centroid_comp,
             ent_bins,
+            deltas,
             pct_ids,
             rans_records,
             total_residues,
-            raw_ascii_bytes,
-            packed_5bit_bytes,
-            per_rec_zstd_dict_bytes,
-            byte_opcode_bytes,
-            pvault_codec_bytes,
-        });
-    }
-
-    (tables, fixtures)
+            total_rans_bytes,
+        }
+    })
 }
 
-fn bench_codec(c: &mut Criterion) {
-    let (tables, fixtures) = build_500_families_corpus();
-
-    let tot_res: usize = fixtures.iter().map(|f| f.total_residues).sum();
-    let tot_ascii: usize = fixtures.iter().map(|f| f.raw_ascii_bytes).sum();
-    let tot_5bit: usize = fixtures.iter().map(|f| f.packed_5bit_bytes).sum();
-    let tot_zstd: usize = fixtures.iter().map(|f| f.per_rec_zstd_dict_bytes).sum();
-    let tot_opcodes: usize = fixtures.iter().map(|f| f.byte_opcode_bytes).sum();
-    let tot_pvault: usize = fixtures.iter().map(|f| f.pvault_codec_bytes).sum();
-
-    let bpr = |bytes: usize| (bytes as f64 * 8.0) / (tot_res as f64);
-    println!("\n=== Corpus Compression Report (500 Families, {tot_res} Residues) ===");
-    println!(
-        "  Raw ASCII (8-bit)          : {:6.2} bpr ({tot_ascii} bytes)",
-        bpr(tot_ascii)
-    );
-    println!(
-        "  Solid 5-bit Packed         : {:6.2} bpr ({tot_5bit} bytes)",
-        bpr(tot_5bit)
-    );
-    println!(
-        "  Per-Record zstd + Dict     : {:6.2} bpr ({tot_zstd} bytes)",
-        bpr(tot_zstd)
-    );
-    println!(
-        "  Byte-Aligned Opcode Baseline   : {:6.2} bpr ({tot_opcodes} bytes)",
-        bpr(tot_opcodes)
-    );
-    println!(
-        "  pvault-codec (rANS + CDF)  : {:6.2} bpr ({tot_pvault} bytes) [{:.2}x vs opcodes]\n",
-        bpr(tot_pvault),
-        tot_opcodes as f64 / tot_pvault as f64
-    );
-
-    let fam0 = &fixtures[0];
-    let rec0 = &fam0.rans_records[0];
-    let pct0 = fam0.pct_ids[0];
-
+fn bench_single_record_random_access(c: &mut Criterion) {
+    // Historical IDs preserved from docs/evidence/2026-10-20-pfam-a-seed-benchmarks.md
     c.bench_function("rans_random_access_decode_delta_op", |b| {
+        let fix = cluster_fixture();
+        let ctx = DeltaDecodeContext::new(
+            fix.tables,
+            fix.luts,
+            &fix.centroid,
+            &fix.ent_bins,
+            fix.pct_ids[0],
+        );
+        let rec0 = &fix.rans_records[0];
         b.iter(|| {
-            let d = decode_delta_record(
-                black_box(&tables),
-                black_box(&fam0.centroid),
-                black_box(&fam0.ent_bins),
-                black_box(pct0),
-                black_box(rec0),
-            )
-            .unwrap();
-            black_box(d)
+            let d = decode_delta_record_with_lut(black_box(&ctx), black_box(rec0))
+                .expect("decode_delta_record_with_lut");
+            black_box(d.ops.len())
         });
     });
 
     c.bench_function("rans_random_access_stream_sequence", |b| {
-        let mut out = Vec::with_capacity(fam0.centroid.len() + 16);
+        let fix = cluster_fixture();
+        let ctx = DeltaDecodeContext::new(
+            fix.tables,
+            fix.luts,
+            &fix.centroid,
+            &fix.ent_bins,
+            fix.pct_ids[0],
+        );
+        let rec0 = &fix.rans_records[0];
+        let mut out = Vec::with_capacity(fix.centroid.len() + 16);
         b.iter(|| {
-            decode_record_to_sequence_into(
-                black_box(&tables),
-                black_box(&fam0.centroid),
-                black_box(&fam0.ent_bins),
-                black_box(pct0),
-                black_box(rec0),
-                &mut out,
-            )
-            .unwrap();
+            decode_record_to_sequence_with_lut_into(black_box(&ctx), black_box(rec0), &mut out)
+                .expect("decode_record_to_sequence_with_lut_into");
             black_box(out.len())
         });
     });
+
+    let mut group = c.benchmark_group("codec_single_record");
+    group.sample_size(200);
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(4));
+    group.throughput(Throughput::Elements(256));
+    group.bench_function("encode_single_delta_record_256aa", |b| {
+        let fix = cluster_fixture();
+        let d0 = &fix.deltas[0];
+        let pct0 = fix.pct_ids[0];
+        b.iter(|| {
+            let rec = encode_delta_record(
+                black_box(fix.tables),
+                black_box(&fix.centroid),
+                black_box(&fix.ent_bins),
+                black_box(pct0),
+                black_box(d0),
+            );
+            black_box(rec.len())
+        });
+    });
+
+    group.finish();
 }
 
-criterion_group!(benches, bench_codec);
+fn bench_cluster_visitors_1024_members(c: &mut Criterion) {
+    let mut group = c.benchmark_group("codec_visitors_1024_members");
+    group.sample_size(100);
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(5));
+    group.throughput(Throughput::Elements(1024 * 256));
+
+    group.bench_function("visitor_1_sequence_delta_ast", |b| {
+        let fix = cluster_fixture();
+        b.iter(|| {
+            let mut total_ops = 0usize;
+            for (rec, &pct_id) in fix.rans_records.iter().zip(fix.pct_ids.iter()) {
+                let ctx = DeltaDecodeContext::new(
+                    fix.tables,
+                    fix.luts,
+                    &fix.centroid,
+                    &fix.ent_bins,
+                    pct_id,
+                );
+                let d = decode_delta_record_with_lut(&ctx, black_box(rec))
+                    .expect("decode_delta_record_with_lut");
+                total_ops += d.ops.len();
+            }
+            black_box((total_ops, fix.total_residues, fix.total_rans_bytes))
+        });
+    });
+
+    group.bench_function("visitor_2_stream_sequence", |b| {
+        let fix = cluster_fixture();
+        let mut out = Vec::with_capacity(fix.centroid.len() + 32);
+        b.iter(|| {
+            let mut total_len = 0usize;
+            for (rec, &pct_id) in fix.rans_records.iter().zip(fix.pct_ids.iter()) {
+                let ctx = DeltaDecodeContext::new(
+                    fix.tables,
+                    fix.luts,
+                    &fix.centroid,
+                    &fix.ent_bins,
+                    pct_id,
+                );
+                decode_record_to_sequence_with_lut_into(&ctx, black_box(rec), &mut out)
+                    .expect("decode_record_to_sequence_with_lut_into");
+                total_len += out.len();
+            }
+            black_box(total_len)
+        });
+    });
+
+    group.bench_function("visitor_3_stream_a3m_full", |b| {
+        let fix = cluster_fixture();
+        let mut out = Vec::with_capacity(fix.centroid.len() + 32);
+        b.iter(|| {
+            let mut total_bytes = 0usize;
+            for (rec, &pct_id) in fix.rans_records.iter().zip(fix.pct_ids.iter()) {
+                out.clear();
+                let ctx = DeltaDecodeContext::new(
+                    fix.tables,
+                    fix.luts,
+                    &fix.centroid,
+                    &fix.ent_bins,
+                    pct_id,
+                );
+                decode_record_to_a3m_with_lut_into(&ctx, black_box(rec), &mut out)
+                    .expect("decode_record_to_a3m_with_lut_into");
+                total_bytes += out.len();
+            }
+            black_box(total_bytes)
+        });
+    });
+
+    group.bench_function("visitor_4_accumulate_column_counts", |b| {
+        let fix = cluster_fixture();
+        let c_len = fix.centroid.len();
+        let mut match_diff = vec![0i32; c_len + 1];
+        let mut sub_counts = vec![[0u32; Residue::COUNT]; c_len];
+        b.iter(|| {
+            match_diff.fill(0);
+            for row in &mut sub_counts {
+                row.fill(0);
+            }
+            for (rec, &pct_id) in fix.rans_records.iter().zip(fix.pct_ids.iter()) {
+                let ctx = DeltaDecodeContext::new(
+                    fix.tables,
+                    fix.luts,
+                    &fix.centroid,
+                    &fix.ent_bins,
+                    pct_id,
+                );
+                accumulate_record_column_counts_with_lut(
+                    &ctx,
+                    black_box(rec),
+                    &mut match_diff,
+                    &mut sub_counts,
+                )
+                .expect("accumulate_record_column_counts_with_lut");
+            }
+            black_box(match_diff[0])
+        });
+    });
+
+    group.bench_function("visitor_5_stream_a3m_sliced_80col", |b| {
+        let fix = cluster_fixture();
+        let win = ColumnWindow::from_raw(CentroidPos(40), 80).expect("80-col window");
+        let mut out = Vec::with_capacity(112);
+        b.iter(|| {
+            let mut total_bytes = 0usize;
+            for (rec, &pct_id) in fix.rans_records.iter().zip(fix.pct_ids.iter()) {
+                out.clear();
+                let ctx = DeltaDecodeContext::new(
+                    fix.tables,
+                    fix.luts,
+                    &fix.centroid,
+                    &fix.ent_bins,
+                    pct_id,
+                );
+                decode_record_to_a3m_sliced_with_lut_into(&ctx, black_box(rec), win, &mut out)
+                    .expect("decode_record_to_a3m_sliced_with_lut_into");
+                total_bytes += out.len();
+            }
+            black_box(total_bytes)
+        });
+    });
+
+    group.bench_function("visitor_6_stream_centroid_columns_prefix_96col", |b| {
+        let fix = cluster_fixture();
+        let mut out_cols = vec![0u8; fix.centroid.len()];
+        b.iter(|| {
+            let mut acc = 0u32;
+            for (rec, &pct_id) in fix.rans_records.iter().zip(fix.pct_ids.iter()) {
+                let ctx = DeltaDecodeContext::new(
+                    fix.tables,
+                    fix.luts,
+                    &fix.centroid,
+                    &fix.ent_bins,
+                    pct_id,
+                );
+                decode_record_to_centroid_columns_prefix_with_lut_into(
+                    &ctx,
+                    black_box(rec),
+                    &mut out_cols,
+                    95,
+                )
+                .expect("decode_record_to_centroid_columns_prefix_with_lut_into");
+                acc = acc.wrapping_add(u32::from(out_cols[0]));
+            }
+            black_box(acc)
+        });
+    });
+
+    group.bench_function("visitor_7_stream_aa_composition", |b| {
+        let fix = cluster_fixture();
+        b.iter(|| {
+            let mut total_cys = 0u32;
+            for (rec, &pct_id) in fix.rans_records.iter().zip(fix.pct_ids.iter()) {
+                let ctx = DeltaDecodeContext::new(
+                    fix.tables,
+                    fix.luts,
+                    &fix.centroid,
+                    &fix.ent_bins,
+                    pct_id,
+                );
+                let comp = decode_record_to_aa_composition_with_lut(
+                    &ctx,
+                    fix.centroid_comp,
+                    black_box(rec),
+                )
+                .expect("decode_record_to_aa_composition_with_lut");
+                total_cys += u32::from(comp.cys_count());
+            }
+            black_box(total_cys)
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_single_record_random_access,
+    bench_cluster_visitors_1024_members
+);
 criterion_main!(benches);

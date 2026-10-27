@@ -14,8 +14,17 @@ workspace = true
 bench = false
 
 [[bench]]
+name = "uniref30_bench"
+harness = false
+
+[[bench]]
+name = "p3d_swissprot_bench"
+harness = false
+
+[[bench]]
 name = "pfam_bench"
 harness = false
+
 
 [dependencies]
 pvault-core.workspace = true

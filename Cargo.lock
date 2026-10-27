@@ -1061,6 +1061,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "criterion",
  "proptest",
  "pvault-codec",
  "pvault-core",
@@ -1108,6 +1109,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "crc32c",
+ "criterion",
  "nonmax",
  "proptest",
  "serde",

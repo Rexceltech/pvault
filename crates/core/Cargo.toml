@@ -23,3 +23,9 @@ serde.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "core_bench"
+harness = false
+
