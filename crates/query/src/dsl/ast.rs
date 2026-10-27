@@ -8,6 +8,7 @@ use pvault_core::search::PrositePattern;
 use pvault_core::types::{ClusterId, Percentage, SeqId, StructureSource, TaxId};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 use crate::service::ConformationFilter;
 
@@ -31,6 +32,239 @@ pub const MAX_FILTER_PAGE_LIMIT: u16 = 500;
 
 /// Maximum rows streamed by HTTP REST `.FASTA` / `.TSV` export (`5,000` records).
 pub const MAX_EXPORT_ROWS: usize = 5_000;
+
+/// Maximum `offset + limit` window (`50,000` records) allowed when sorting a filter result set
+/// by a non-ordinal key (`FilterSortOrder != SeqIdAsc | SeqIdDesc`).
+pub const MAX_SORT_WINDOW: u64 = 50_000;
+
+/// Closed 21-variant sort order for sequence filter and motif search results
+/// (`Option<FilterSortOrder>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterSortOrder {
+    /// Ascending global `SeqId` order (`0..num_seqs`, zero-overhead `RoaringBitmap::select(rank)`).
+    #[default]
+    #[serde(alias = "id_asc", alias = "default")]
+    SeqIdAsc = 1,
+    /// Descending global `SeqId` order (`RoaringBitmap::select(len - 1 - rank)`).
+    #[serde(alias = "id_desc")]
+    SeqIdDesc = 2,
+    /// Shortest amino acid sequence length first (`RawSeqEntry.seq_len` Asc, then `SeqId` Asc).
+    #[serde(alias = "len_asc")]
+    SeqLenAsc = 3,
+    /// Longest amino acid sequence length first (`RawSeqEntry.seq_len` Desc, then `SeqId` Asc).
+    #[serde(alias = "len_desc")]
+    SeqLenDesc = 4,
+    /// Highest sequence identity to cluster centroid first (`RawSeqEntry.pct_id_to_centroid` Desc).
+    PctIdDesc = 5,
+    /// Lowest sequence identity to cluster centroid first (`RawSeqEntry.pct_id_to_centroid` Asc).
+    PctIdAsc = 6,
+    /// Highest alignment coverage to cluster centroid first (`RawSeqEntry.cov_to_centroid` Desc).
+    CovDesc = 7,
+    /// Largest protein family cluster member count first (`RawClusterMeta.member_count` Desc).
+    #[serde(alias = "members_desc")]
+    ClusterSizeDesc = 8,
+    /// Smallest protein family cluster member count first (`RawClusterMeta.member_count` Asc).
+    #[serde(alias = "members_asc")]
+    ClusterSizeAsc = 9,
+    /// Most hydrophilic / soluble first (`RawSeqBiophys.gravy_q` Asc, refined by exact `gravy` Asc).
+    GravyAsc = 10,
+    /// Most hydrophobic first (`RawSeqBiophys.gravy_q` Desc, refined by exact `gravy` Desc).
+    GravyDesc = 11,
+    /// Lowest isoelectric point first (`RawSeqBiophys.pi_q` Asc, refined by exact `pi` Asc).
+    PiAsc = 12,
+    /// Highest isoelectric point first (`RawSeqBiophys.pi_q` Desc, refined by exact `pi` Desc).
+    PiDesc = 13,
+    /// Most acidic net charge at pH 7.4 first (`RawSeqBiophys.charge_q` Asc, refined by exact `net_charge_ph74` Asc).
+    ChargeAsc = 14,
+    /// Most basic net charge at pH 7.4 first (`RawSeqBiophys.charge_q` Desc, refined by exact `net_charge_ph74` Desc).
+    ChargeDesc = 15,
+    /// Highest Ikai (1980) Aliphatic Index thermostability first (`RawSeqBiophys.ai_q` Desc, refined by exact `aliphatic_index` Desc).
+    #[serde(alias = "ai_desc", alias = "aliphatic_desc")]
+    AliphaticIndexDesc = 16,
+    /// Lowest Ikai (1980) Aliphatic Index first (`RawSeqBiophys.ai_q` Asc, refined by exact `aliphatic_index` Asc).
+    #[serde(alias = "ai_asc", alias = "aliphatic_asc")]
+    AliphaticIndexAsc = 17,
+    /// Highest 1D compositional Shannon entropy first (`RawSeqBiophys.entropy_q` Desc, refined by exact `seq_entropy` Desc).
+    #[serde(alias = "entropy_desc")]
+    SeqEntropyDesc = 18,
+    /// Lowest 1D compositional Shannon entropy first (`RawSeqBiophys.entropy_q` Asc, refined by exact `seq_entropy` Asc).
+    #[serde(alias = "entropy_asc")]
+    SeqEntropyAsc = 19,
+    /// Fewest Cysteine (`C`) residues first (`RawSeqBiophys.cys` Asc, refined by exact `cys_count` Asc).
+    #[serde(alias = "cys_asc")]
+    CysCountAsc = 20,
+    /// Most Cysteine (`C`) residues first (`RawSeqBiophys.cys` Desc, refined by exact `cys_count` Desc).
+    #[serde(alias = "cys_desc")]
+    CysCountDesc = 21,
+    /// Lowest monomeric molecular weight in Daltons first (`member_mw_deca_da` Asc, refined by exact `mw_da` Asc).
+    #[serde(alias = "mw_da_asc")]
+    MwAsc = 22,
+    /// Highest monomeric molecular weight in Daltons first (`member_mw_deca_da` Desc, refined by exact `mw_da` Desc).
+    #[serde(alias = "mw_da_desc")]
+    MwDesc = 23,
+    /// Highest specific UV280 absorbance ($A_{280}^{0.1\%}$) first (`RawSeqBiophys.a280_q` Desc, refined by exact `a280` Desc).
+    #[serde(alias = "uv280_desc")]
+    A280Desc = 24,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterSortOrder>>() == 1);
+
+impl FilterSortOrder {
+    /// Parses a wire/CLI sort identifier (case-insensitive). Empty string maps to [`Self::SeqIdAsc`].
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "seq_id_asc" | "id_asc" | "seq_id" | "default" => Some(Self::SeqIdAsc),
+            "seq_id_desc" | "id_desc" => Some(Self::SeqIdDesc),
+            "seq_len_asc" | "len_asc" | "length_asc" => Some(Self::SeqLenAsc),
+            "seq_len_desc" | "len_desc" | "length_desc" => Some(Self::SeqLenDesc),
+            "pct_id_desc" | "pct_id" | "id_pct_desc" => Some(Self::PctIdDesc),
+            "pct_id_asc" | "id_pct_asc" => Some(Self::PctIdAsc),
+            "cov_desc" | "cov" | "coverage_desc" => Some(Self::CovDesc),
+            "cluster_size_desc" | "members_desc" | "member_count_desc" => {
+                Some(Self::ClusterSizeDesc)
+            }
+            "cluster_size_asc" | "members_asc" | "member_count_asc" => Some(Self::ClusterSizeAsc),
+            "gravy_asc" | "soluble" => Some(Self::GravyAsc),
+            "gravy_desc" | "hydrophobic" => Some(Self::GravyDesc),
+            "pi_asc" => Some(Self::PiAsc),
+            "pi_desc" => Some(Self::PiDesc),
+            "charge_asc" | "net_charge_asc" => Some(Self::ChargeAsc),
+            "charge_desc" | "net_charge_desc" => Some(Self::ChargeDesc),
+            "aliphatic_index_desc" | "ai_desc" | "aliphatic_desc" => Some(Self::AliphaticIndexDesc),
+            "aliphatic_index_asc" | "ai_asc" | "aliphatic_asc" => Some(Self::AliphaticIndexAsc),
+            "seq_entropy_desc" | "entropy_desc" => Some(Self::SeqEntropyDesc),
+            "seq_entropy_asc" | "entropy_asc" => Some(Self::SeqEntropyAsc),
+            "cys_count_asc" | "cys_asc" => Some(Self::CysCountAsc),
+            "cys_count_desc" | "cys_desc" => Some(Self::CysCountDesc),
+            "mw_asc" | "mw_da_asc" => Some(Self::MwAsc),
+            "mw_desc" | "mw_da_desc" => Some(Self::MwDesc),
+            "a280_desc" | "uv280_desc" => Some(Self::A280Desc),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical wire string identifier for this sort order.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SeqIdAsc => "seq_id_asc",
+            Self::SeqIdDesc => "seq_id_desc",
+            Self::SeqLenAsc => "seq_len_asc",
+            Self::SeqLenDesc => "seq_len_desc",
+            Self::PctIdDesc => "pct_id_desc",
+            Self::PctIdAsc => "pct_id_asc",
+            Self::CovDesc => "cov_desc",
+            Self::ClusterSizeDesc => "cluster_size_desc",
+            Self::ClusterSizeAsc => "cluster_size_asc",
+            Self::GravyAsc => "gravy_asc",
+            Self::GravyDesc => "gravy_desc",
+            Self::PiAsc => "pi_asc",
+            Self::PiDesc => "pi_desc",
+            Self::ChargeAsc => "charge_asc",
+            Self::ChargeDesc => "charge_desc",
+            Self::AliphaticIndexDesc => "aliphatic_index_desc",
+            Self::AliphaticIndexAsc => "aliphatic_index_asc",
+            Self::SeqEntropyDesc => "seq_entropy_desc",
+            Self::SeqEntropyAsc => "seq_entropy_asc",
+            Self::CysCountAsc => "cys_count_asc",
+            Self::CysCountDesc => "cys_count_desc",
+            Self::MwAsc => "mw_asc",
+            Self::MwDesc => "mw_desc",
+            Self::A280Desc => "a280_desc",
+        }
+    }
+
+    /// Returns `true` if this sort order requires evaluating Pod metadata beyond `RoaringBitmap::select(rank)`.
+    #[inline]
+    #[must_use]
+    pub const fn requires_pod_ranking(self) -> bool {
+        !matches!(self, Self::SeqIdAsc | Self::SeqIdDesc)
+    }
+
+    /// Returns `true` if this sort order refines quantized Pod keys with exact `f32` biophysical values
+    /// after record materialization.
+    #[inline]
+    #[must_use]
+    pub const fn requires_materialized_refinement(self) -> bool {
+        !matches!(
+            self,
+            Self::SeqIdAsc
+                | Self::SeqIdDesc
+                | Self::SeqLenAsc
+                | Self::SeqLenDesc
+                | Self::PctIdDesc
+                | Self::PctIdAsc
+                | Self::CovDesc
+                | Self::ClusterSizeDesc
+                | Self::ClusterSizeAsc
+        )
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records using exact `f32` biophysical
+    /// values and a deterministic ascending `seq_id` tie-breaker (`INV-SORT-TOTAL-ORDER`).
+    #[inline]
+    #[must_use]
+    pub fn compare_records(
+        self,
+        a: &FilteredSeqRecordDto,
+        b: &FilteredSeqRecordDto,
+    ) -> core::cmp::Ordering {
+        let primary = match self {
+            Self::SeqIdAsc => a.seq_id.cmp(&b.seq_id),
+            Self::SeqIdDesc => b.seq_id.cmp(&a.seq_id),
+            Self::SeqLenAsc => a.seq_len.cmp(&b.seq_len),
+            Self::SeqLenDesc => b.seq_len.cmp(&a.seq_len),
+            Self::PctIdDesc => b.pct_id_to_centroid.cmp(&a.pct_id_to_centroid),
+            Self::PctIdAsc => a.pct_id_to_centroid.cmp(&b.pct_id_to_centroid),
+            Self::CovDesc => b.cov_to_centroid.cmp(&a.cov_to_centroid),
+            Self::ClusterSizeDesc | Self::ClusterSizeAsc => core::cmp::Ordering::Equal,
+            Self::GravyAsc => a.biophysics.gravy.total_cmp(&b.biophysics.gravy),
+            Self::GravyDesc => b.biophysics.gravy.total_cmp(&a.biophysics.gravy),
+            Self::PiAsc => a.biophysics.pi.total_cmp(&b.biophysics.pi),
+            Self::PiDesc => b.biophysics.pi.total_cmp(&a.biophysics.pi),
+            Self::ChargeAsc => a
+                .biophysics
+                .net_charge_ph74
+                .total_cmp(&b.biophysics.net_charge_ph74),
+            Self::ChargeDesc => b
+                .biophysics
+                .net_charge_ph74
+                .total_cmp(&a.biophysics.net_charge_ph74),
+            Self::AliphaticIndexDesc => b
+                .biophysics
+                .aliphatic_index
+                .total_cmp(&a.biophysics.aliphatic_index),
+            Self::AliphaticIndexAsc => a
+                .biophysics
+                .aliphatic_index
+                .total_cmp(&b.biophysics.aliphatic_index),
+            Self::SeqEntropyDesc => b
+                .biophysics
+                .seq_entropy
+                .total_cmp(&a.biophysics.seq_entropy),
+            Self::SeqEntropyAsc => a
+                .biophysics
+                .seq_entropy
+                .total_cmp(&b.biophysics.seq_entropy),
+            Self::CysCountAsc => a.biophysics.cys_count.cmp(&b.biophysics.cys_count),
+            Self::CysCountDesc => b.biophysics.cys_count.cmp(&a.biophysics.cys_count),
+            Self::MwAsc => a.biophysics.mw_da.total_cmp(&b.biophysics.mw_da),
+            Self::MwDesc => b.biophysics.mw_da.total_cmp(&a.biophysics.mw_da),
+            Self::A280Desc => b.biophysics.a280.total_cmp(&a.biophysics.a280),
+        };
+        primary.then_with(|| a.seq_id.cmp(&b.seq_id))
+    }
+}
+
+impl fmt::Display for FilterSortOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Closed 5-tier execution cost hierarchy (`Option<EvalCostTier>` is 1 byte via niche optimization).
 ///
@@ -691,11 +925,13 @@ impl FilterExpr {
     }
 }
 
-/// Bounded pagination parameters (`offset` + `limit`) for lazy `RoaringBitmap::select(rank)` materialization.
+/// Bounded pagination and sort parameters (`offset` + `limit` + `sort`) for lazy `RoaringBitmap` materialization.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterPageRequest {
     pub offset: u64,
     pub limit: u16,
+    #[serde(default)]
+    pub sort: FilterSortOrder,
 }
 
 impl Default for FilterPageRequest {
@@ -703,6 +939,7 @@ impl Default for FilterPageRequest {
         Self {
             offset: 0,
             limit: DEFAULT_FILTER_PAGE_LIMIT,
+            sort: FilterSortOrder::SeqIdAsc,
         }
     }
 }
@@ -718,6 +955,7 @@ impl FilterPageRequest {
         Self {
             offset,
             limit: clamped,
+            sort: FilterSortOrder::SeqIdAsc,
         }
     }
 
@@ -728,7 +966,16 @@ impl FilterPageRequest {
         Self {
             offset: 0,
             limit: 0,
+            sort: FilterSortOrder::SeqIdAsc,
         }
+    }
+
+    /// Overrides the sort order for this page request.
+    #[inline]
+    #[must_use]
+    pub const fn with_sort(mut self, sort: FilterSortOrder) -> Self {
+        self.sort = sort;
+        self
     }
 }
 

@@ -10,9 +10,9 @@ pub mod structure3d;
 
 pub use crate::dsl::{
     CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate, FilterExpr, FilterPageRequest,
-    FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
-    MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_WHERE_LEN, NumericPredicate, PredicatePolarity,
-    StringMatchPredicate, Structure3dMetric,
+    FilterSortOrder, FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES, MAX_EXPORT_ROWS,
+    MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN,
+    NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
 };
 pub use crate::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 pub use crate::reader::PrositeScanMode;
@@ -24,11 +24,11 @@ pub use discovery::{
 pub use dto::{
     ClusterInspectionDto, ConformationComparisonDto, ConformationFilter, ConservedColumnDto,
     DEFAULT_HINGE_AMPLITUDE_RAD, FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto,
-    HomologClusterHitDto, HomologSearchDto, InspectSelector, LengthWindow, MAX_CONTACT_PAIRS,
-    Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
-    MotifSpanDto, PrositeSampleHitDto, PrositeSearchDto, ResidueContactMeasurementDto,
-    ResidueContactQuery, SearchResultWithBitmap, SequenceLookupRecordDto, StoredEnsemble3D,
-    TaxonCountDto, VaultOverviewDto, VaultSectionDto,
+    HomologClusterHitDto, HomologSearchDto, HomologSortOrder, InspectSelector, LengthWindow,
+    MAX_CONTACT_PAIRS, Measure3dTarget, MetadataFilterReport, MetadataFilterSpec,
+    MetadataFilterSummaryDto, MotifSpanDto, PrositeSampleHitDto, PrositeSearchDto,
+    ResidueContactMeasurementDto, ResidueContactQuery, SearchResultWithBitmap,
+    SequenceLookupRecordDto, StoredEnsemble3D, TaxonCountDto, VaultOverviewDto, VaultSectionDto,
 };
 
 use crate::backend::VaultStorage;

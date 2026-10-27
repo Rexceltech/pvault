@@ -1,6 +1,6 @@
 //! Canonical DTOs and Domain Filter Specifications (`pvault_query::service::dto`).
 
-use crate::dsl::{FilterExpr, FilterPageRequest, FilteredSeqRecordDto};
+use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto};
 use crate::reader::ClusterSelector;
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::types::{DatasetProvenance, LengthBucket, MemberPos, SeqId};
@@ -170,6 +170,8 @@ pub struct MetadataFilterSummaryDto {
     pub offset: u64,
     #[serde(default)]
     pub limit: u16,
+    #[serde(default)]
+    pub sort: FilterSortOrder,
     #[serde(default)]
     pub has_more: bool,
     pub length_bucket_histogram: [u32; LengthBucket::COUNT],
@@ -432,4 +434,102 @@ pub struct HomologSearchDto {
     pub matched_cluster_count: usize,
     pub total_homolog_seqs: u64,
     pub clusters: Vec<HomologClusterHitDto>,
+}
+
+/// Closed 6-variant sort order for homologous cluster hits returned by `GET|POST /api/v1/search`
+/// (`Option<HomologSortOrder>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomologSortOrder {
+    /// Default alignment ranking (`e_value` Asc, `bit_score` Desc, `alignment_score` Desc, `vault` Asc, `cluster_id` Asc).
+    #[default]
+    #[serde(alias = "evalue_asc", alias = "bit_score_desc", alias = "default")]
+    ScoreDesc = 1,
+    /// Highest percent identity to query first (`pct_id_to_query` Desc, `alignment_score` Desc).
+    PctIdDesc = 2,
+    /// Highest query coverage first (`cov_query` Desc, `alignment_score` Desc).
+    #[serde(alias = "cov_desc")]
+    CovQueryDesc = 3,
+    /// Largest cluster member count first (`member_count` Desc, `alignment_score` Desc).
+    #[serde(alias = "members_desc", alias = "cluster_size_desc")]
+    MemberCountDesc = 4,
+    /// Shortest centroid sequence length first (`centroid_len` Asc, `alignment_score` Desc).
+    #[serde(alias = "len_asc", alias = "seq_len_asc")]
+    CentroidLenAsc = 5,
+    /// Longest centroid sequence length first (`centroid_len` Desc, `alignment_score` Desc).
+    #[serde(alias = "len_desc", alias = "seq_len_desc")]
+    CentroidLenDesc = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<HomologSortOrder>>() == 1);
+
+impl HomologSortOrder {
+    /// Parses a wire sort identifier (case-insensitive). Empty string maps to [`Self::ScoreDesc`].
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "score_desc" | "evalue_asc" | "bit_score_desc" | "default" | "seq_id_asc" => {
+                Some(Self::ScoreDesc)
+            }
+            "pct_id_desc" | "pct_id" => Some(Self::PctIdDesc),
+            "cov_query_desc" | "cov_desc" | "cov" => Some(Self::CovQueryDesc),
+            "member_count_desc" | "members_desc" | "cluster_size_desc" => {
+                Some(Self::MemberCountDesc)
+            }
+            "centroid_len_asc" | "len_asc" | "seq_len_asc" => Some(Self::CentroidLenAsc),
+            "centroid_len_desc" | "len_desc" | "seq_len_desc" => Some(Self::CentroidLenDesc),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical wire string identifier for this homolog sort order.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ScoreDesc => "score_desc",
+            Self::PctIdDesc => "pct_id_desc",
+            Self::CovQueryDesc => "cov_desc",
+            Self::MemberCountDesc => "members_desc",
+            Self::CentroidLenAsc => "len_asc",
+            Self::CentroidLenDesc => "len_desc",
+        }
+    }
+
+    /// Sorts a slice of [`HomologClusterHitDto`] in place using a deterministic tie-breaker (`vault` Asc, `cluster_id` Asc).
+    pub fn sort_clusters(self, clusters: &mut [HomologClusterHitDto]) {
+        clusters.sort_by(|a, b| {
+            let primary = match self {
+                Self::ScoreDesc => a
+                    .e_value
+                    .total_cmp(&b.e_value)
+                    .then_with(|| b.bit_score.total_cmp(&a.bit_score))
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
+                Self::PctIdDesc => b
+                    .pct_id_to_query
+                    .cmp(&a.pct_id_to_query)
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
+                Self::CovQueryDesc => b
+                    .cov_query
+                    .cmp(&a.cov_query)
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
+                Self::MemberCountDesc => b
+                    .member_count
+                    .cmp(&a.member_count)
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
+                Self::CentroidLenAsc => a
+                    .centroid_len
+                    .cmp(&b.centroid_len)
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
+                Self::CentroidLenDesc => b
+                    .centroid_len
+                    .cmp(&a.centroid_len)
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
+            };
+            primary
+                .then_with(|| a.vault.cmp(&b.vault))
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+        });
+    }
 }

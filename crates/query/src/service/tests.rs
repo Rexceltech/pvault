@@ -927,25 +927,63 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     // preserves exact rank ordering compared to single-record materialization.
     let page_20 = service.materialize_filter_page(
         &par_exact_bm,
-        FilterPageRequest {
-            offset: 5,
-            limit: 20,
-        },
+        FilterPageRequest::new_interactive(5, Some(20)),
     )?;
     assert_eq!(page_20.len(), 20);
     for (idx, rec) in page_20.iter().enumerate() {
         let single = service.materialize_filter_page(
             &par_exact_bm,
-            FilterPageRequest {
-                offset: 5 + idx as u64,
-                limit: 1,
-            },
+            FilterPageRequest::new_interactive(5 + idx as u64, Some(1)),
         )?;
         assert_eq!(single.len(), 1);
         assert_eq!(rec.seq_id, single[0].seq_id);
         assert_eq!(rec.accession, single[0].accession);
         assert_eq!(rec.biophysics, single[0].biophysics);
     }
+
+    // 8. Verify sorted page materialization (`INV-SORT-ZERO-DECOMPRESS`, `INV-SORT-TOTAL-ORDER`, `INV-SORT-WINDOW-BOUND`)
+    let sorted_gravy = service.materialize_filter_page(
+        &par_exact_bm,
+        FilterPageRequest::new_interactive(0, Some(25)).with_sort(FilterSortOrder::GravyAsc),
+    )?;
+    assert_eq!(sorted_gravy.len(), 25);
+    for pair in sorted_gravy.windows(2) {
+        let ord = FilterSortOrder::GravyAsc.compare_records(&pair[0], &pair[1]);
+        assert!(
+            ord.is_le(),
+            "GravyAsc records out of order: {:?} vs {:?}",
+            (pair[0].seq_id, pair[0].biophysics.gravy),
+            (pair[1].seq_id, pair[1].biophysics.gravy)
+        );
+    }
+
+    let sorted_len_desc = service.materialize_filter_page(
+        &par_exact_bm,
+        FilterPageRequest::new_interactive(0, Some(25)).with_sort(FilterSortOrder::SeqLenDesc),
+    )?;
+    for pair in sorted_len_desc.windows(2) {
+        assert!(
+            (pair[0].seq_len, std::cmp::Reverse(pair[0].seq_id))
+                >= (pair[1].seq_len, std::cmp::Reverse(pair[1].seq_id))
+        );
+    }
+
+    let sorted_id_desc = service.materialize_filter_page(
+        &par_exact_bm,
+        FilterPageRequest::new_interactive(0, Some(25)).with_sort(FilterSortOrder::SeqIdDesc),
+    )?;
+    for pair in sorted_id_desc.windows(2) {
+        assert!(pair[0].seq_id > pair[1].seq_id);
+    }
+
+    // Window exceeding MAX_SORT_WINDOW (50,000) is rejected for non-ordinal sort orders
+    let mut big_bm = RoaringBitmap::new();
+    big_bm.insert_range(0..60_000);
+    let over_window_err = service.select_sorted_page_raw_ids(
+        &big_bm,
+        FilterPageRequest::new_interactive(50_000, Some(10)).with_sort(FilterSortOrder::GravyAsc),
+    );
+    assert!(over_window_err.is_err());
 
     Ok(())
 }

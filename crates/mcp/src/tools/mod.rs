@@ -169,7 +169,8 @@ impl<S: VaultStorage> McpServer<S> {
         )?;
 
         let page_limit = params.limit.map_or(0, |l| l.min(6));
-        let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit));
+        let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
+            .with_sort(params.sort);
         spec = spec.with_page(page);
 
         // Zero-recomputation paging when `where` is a bare `@h_xxxx` handle reference
@@ -188,6 +189,7 @@ impl<S: VaultStorage> McpServer<S> {
                 "matched_cluster_count": entry.cluster_bitmap.len(),
                 "offset": report.summary.offset,
                 "limit": report.summary.limit,
+                "sort": report.summary.sort.as_str(),
                 "has_more": report.summary.has_more,
                 "length_bucket_histogram": report.summary.length_bucket_histogram,
                 "top_tax_ids": report.summary.top_tax_ids,
@@ -205,6 +207,7 @@ impl<S: VaultStorage> McpServer<S> {
             "matched_cluster_count": entry.cluster_bitmap.len(),
             "offset": report.summary.offset,
             "limit": report.summary.limit,
+            "sort": report.summary.sort.as_str(),
             "has_more": report.summary.has_more,
             "length_bucket_histogram": report.summary.length_bucket_histogram,
             "top_tax_ids": report.summary.top_tax_ids,
@@ -223,7 +226,7 @@ mod tests {
         ("pvault_vault_overview", &["vault"]),
         (
             "pvault_filter_metadata",
-            &["vault", "where", "offset", "limit"],
+            &["vault", "where", "offset", "limit", "sort"],
         ),
         (
             "pvault_lookup_accession",

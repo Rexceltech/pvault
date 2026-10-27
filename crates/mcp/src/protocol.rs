@@ -1,5 +1,6 @@
 //! JSON-RPC 2.0 Envelopes, Typed Tool Request Parameters, and Schema Definitions (`pvault_mcp::protocol`).
 
+use pvault_query::dsl::FilterSortOrder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -102,6 +103,8 @@ pub struct FilterMetadataParams {
     pub offset: u64,
     #[serde(default)]
     pub limit: Option<u16>,
+    #[serde(default)]
+    pub sort: FilterSortOrder,
 }
 
 /// Lookup mode for `pvault_lookup_accession`.
@@ -382,7 +385,8 @@ pub fn list_tools_payload() -> Value {
                         "vault": {},
                         "where": { "type": "string" },
                         "offset": {},
-                        "limit": {}
+                        "limit": {},
+                        "sort": { "type": "string" }
                     }
                 }
             },

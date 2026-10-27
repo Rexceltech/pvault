@@ -14,12 +14,18 @@ mod p3d_bridge;
 mod predicates;
 
 use bytes::Bytes;
-use pvault_core::biophysics::BiophysicsSummaryDto;
-use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId, TaxId};
+use pvault_core::biophysics::{BiophysicsSummaryDto, member_mw_deca_da};
+use pvault_core::types::{
+    ClusterId, LengthBucket, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys, RawSeqEntry,
+    Residue, SeqId, TaxId,
+};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use super::ast::{FieldPredicate, FilterExpr, FilterPageRequest, FilteredSeqRecordDto};
+use super::ast::{
+    FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto,
+    MAX_SORT_WINDOW,
+};
 use super::optimizer::optimize_filter_expr;
 use crate::backend::VaultStorage;
 use crate::reader::CentroidProfile;
@@ -57,6 +63,111 @@ fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
             children.iter().any(expr_needs_ast_optimizer)
         }
     }
+}
+
+#[inline]
+const fn i8_biased_u32(v: i8) -> u32 {
+    (v.cast_unsigned() ^ 0x80) as u32
+}
+
+#[inline]
+fn pod_sort_key_for_seq(
+    sort: FilterSortOrder,
+    raw_id: u32,
+    entry: RawSeqEntry,
+    biophys: Option<&RawSeqBiophys>,
+    cluster: Option<&RawClusterMeta>,
+    zone: Option<&RawClusterBiophysZone>,
+) -> u64 {
+    let primary: u32 = match sort {
+        FilterSortOrder::SeqIdAsc => raw_id,
+        FilterSortOrder::SeqIdDesc => !raw_id,
+        FilterSortOrder::SeqLenAsc => u32::from(entry.seq_len),
+        FilterSortOrder::SeqLenDesc => u32::from(!entry.seq_len),
+        FilterSortOrder::PctIdDesc => u32::from(!entry.pct_id_to_centroid),
+        FilterSortOrder::PctIdAsc => u32::from(entry.pct_id_to_centroid),
+        FilterSortOrder::CovDesc => u32::from(!entry.cov_to_centroid),
+        FilterSortOrder::ClusterSizeDesc => !cluster.map_or(1, |c| c.member_count),
+        FilterSortOrder::ClusterSizeAsc => cluster.map_or(1, |c| c.member_count),
+        FilterSortOrder::GravyAsc => biophys.map_or(u32::MAX, |b| i8_biased_u32(b.gravy_q)),
+        FilterSortOrder::GravyDesc => biophys.map_or(u32::MAX, |b| !i8_biased_u32(b.gravy_q)),
+        FilterSortOrder::PiAsc => biophys.map_or(u32::MAX, |b| u32::from(b.pi_q)),
+        FilterSortOrder::PiDesc => biophys.map_or(u32::MAX, |b| u32::from(!b.pi_q)),
+        FilterSortOrder::ChargeAsc => biophys.map_or(u32::MAX, |b| i8_biased_u32(b.charge_q)),
+        FilterSortOrder::ChargeDesc => biophys.map_or(u32::MAX, |b| !i8_biased_u32(b.charge_q)),
+        FilterSortOrder::AliphaticIndexDesc => biophys.map_or(u32::MAX, |b| u32::from(!b.ai_q)),
+        FilterSortOrder::AliphaticIndexAsc => biophys.map_or(u32::MAX, |b| u32::from(b.ai_q)),
+        FilterSortOrder::SeqEntropyDesc => biophys.map_or(u32::MAX, |b| u32::from(!b.entropy_q)),
+        FilterSortOrder::SeqEntropyAsc => biophys.map_or(u32::MAX, |b| u32::from(b.entropy_q)),
+        FilterSortOrder::CysCountAsc => biophys.map_or(u32::MAX, |b| u32::from(b.cys)),
+        FilterSortOrder::CysCountDesc => biophys.map_or(u32::MAX, |b| u32::from(!b.cys)),
+        FilterSortOrder::MwAsc => {
+            let mean_res_q = zone.map_or(110, |z| z.mean_res_mass_q);
+            u32::from(member_mw_deca_da(entry.seq_len, mean_res_q))
+        }
+        FilterSortOrder::MwDesc => {
+            let mean_res_q = zone.map_or(110, |z| z.mean_res_mass_q);
+            u32::from(!member_mw_deca_da(entry.seq_len, mean_res_q))
+        }
+        FilterSortOrder::A280Desc => biophys.map_or(u32::MAX, |b| u32::from(!b.a280_q)),
+    };
+    (u64::from(primary) << 32) | u64::from(raw_id)
+}
+
+#[inline]
+fn resolve_cluster_idx_monotonic(
+    clusters: &[RawClusterMeta],
+    cursor: &mut usize,
+    raw_id: u32,
+) -> usize {
+    if clusters.is_empty() {
+        return 0;
+    }
+    let idx = (*cursor).min(clusters.len() - 1);
+    let c = &clusters[idx];
+    if raw_id >= c.first_seq_id && raw_id < c.first_seq_id.saturating_add(c.member_count) {
+        return idx;
+    }
+    if idx + 1 < clusters.len() {
+        let next = &clusters[idx + 1];
+        if raw_id >= next.first_seq_id
+            && raw_id < next.first_seq_id.saturating_add(next.member_count)
+        {
+            *cursor = idx + 1;
+            return idx + 1;
+        }
+    }
+    let found = clusters
+        .partition_point(|cl| cl.first_seq_id <= raw_id)
+        .saturating_sub(1);
+    *cursor = found;
+    found
+}
+
+fn select_top_k_u64<I: IntoIterator<Item = u64>>(iter: I, k: usize) -> Vec<u64> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let cap = k.saturating_mul(2).max(256);
+    let mut buf = Vec::with_capacity(cap);
+    let mut threshold = u64::MAX;
+    for key in iter {
+        if key >= threshold {
+            continue;
+        }
+        buf.push(key);
+        if buf.len() == cap {
+            buf.select_nth_unstable(k - 1);
+            threshold = buf[k - 1];
+            buf.truncate(k);
+        }
+    }
+    if buf.len() > k {
+        buf.select_nth_unstable(k - 1);
+        buf.truncate(k);
+    }
+    buf.sort_unstable();
+    buf
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -185,42 +296,131 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`.
+    ///
+    /// - For [`FilterSortOrder::SeqIdAsc`] and [`FilterSortOrder::SeqIdDesc`], uses $O(\text{limit})$
+    ///   `RoaringBitmap::select(rank)`.
+    /// - For Pod metadata/biophysical sort orders, enforces `offset + limit <= MAX_SORT_WINDOW` (`50,000`)
+    ///   and performs a zero-decompression bounded Top-$K$ selection (`K = offset + limit`) over
+    ///   `SeqDir`, `SeqBiophysDir`, `ClusterDir`, and `ClusterBiophysZoneDir`.
+    pub fn select_sorted_page_raw_ids(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<u32>> {
+        let total = bitmap.len();
+        if page.limit == 0 || page.offset >= total {
+            return Ok(Vec::new());
+        }
+        let available = total.saturating_sub(page.offset);
+        let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);
+        if take_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        match page.sort {
+            FilterSortOrder::SeqIdAsc => {
+                let start_rank = u32::try_from(page.offset).unwrap_or(u32::MAX);
+                let mut selected = Vec::with_capacity(take_count);
+                for i in 0..take_count {
+                    let rank = start_rank.saturating_add(u32::try_from(i).unwrap_or(0));
+                    let Some(raw_id) = bitmap.select(rank) else {
+                        break;
+                    };
+                    selected.push(raw_id);
+                }
+                Ok(selected)
+            }
+            FilterSortOrder::SeqIdDesc => {
+                let start_offset = page.offset;
+                let mut selected = Vec::with_capacity(take_count);
+                for i in 0..take_count {
+                    let rev_idx = total
+                        .saturating_sub(1)
+                        .saturating_sub(start_offset.saturating_add(i as u64));
+                    let Ok(rank) = u32::try_from(rev_idx) else {
+                        break;
+                    };
+                    let Some(raw_id) = bitmap.select(rank) else {
+                        break;
+                    };
+                    selected.push(raw_id);
+                }
+                Ok(selected)
+            }
+            sort => {
+                let window = page.offset.saturating_add(u64::from(page.limit));
+                if window > MAX_SORT_WINDOW {
+                    anyhow::bail!(
+                        "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
+                        page.offset,
+                        page.limit,
+                        window,
+                        MAX_SORT_WINDOW,
+                        sort.as_str()
+                    );
+                }
+                let k = usize::try_from(window.min(total)).unwrap_or(take_count);
+                let offset_usize = usize::try_from(page.offset).unwrap_or(0);
+                let reader = self.reader();
+                let view = reader.index_view();
+                let seq_entries = view.seq_entries();
+                let seq_biophys = view.seq_biophys();
+                let clusters = view.clusters();
+                let zones = view.cluster_biophys_zones();
+
+                let mut cluster_cursor = 0usize;
+                let key_iter = bitmap.iter().filter_map(|raw_id| {
+                    let idx = raw_id as usize;
+                    let entry = *seq_entries.get(idx)?;
+                    let biophys = seq_biophys.get(idx);
+                    let cluster_idx =
+                        resolve_cluster_idx_monotonic(clusters, &mut cluster_cursor, raw_id);
+                    let cluster = clusters.get(cluster_idx);
+                    let zone = zones.get(cluster_idx);
+                    Some(pod_sort_key_for_seq(
+                        sort, raw_id, entry, biophys, cluster, zone,
+                    ))
+                });
+
+                let top_k = select_top_k_u64(key_iter, k);
+                Ok(top_k
+                    .into_iter()
+                    .skip(offset_usize)
+                    .take(take_count)
+                    .map(|key| u32::try_from(key & 0xFFFF_FFFF).unwrap_or(0))
+                    .collect())
+            }
+        }
+    }
+
     /// Materializes a slice `[offset .. offset + limit)` of sequence records from `bitmap`
-    /// in $O(\text{limit})$ time via `RoaringBitmap::select(rank)`, enriching each record with
-    /// 1D biophysical metrics (`pI`, `net_charge`, `gravy`, `cys_count`, `aromatic_pct`, `seq_entropy`).
+    /// ordered according to `page.sort`, enriching each record with 1D biophysical metrics.
     pub fn materialize_filter_page(
         &self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-        if page.limit == 0 || page.offset >= bitmap.len() {
-            return Ok(Vec::new());
-        }
-        let available = bitmap.len().saturating_sub(page.offset);
-        let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);
-        let start_rank = u32::try_from(page.offset).unwrap_or(u32::MAX);
-        let mut selected_raw_ids = Vec::with_capacity(take_count);
-        for i in 0..take_count {
-            let rank = start_rank.saturating_add(u32::try_from(i).unwrap_or(0));
-            let Some(raw_id) = bitmap.select(rank) else {
-                break;
-            };
-            selected_raw_ids.push(raw_id);
-        }
+        let selected_raw_ids = self.select_sorted_page_raw_ids(bitmap, page)?;
         if selected_raw_ids.is_empty() {
             return Ok(Vec::new());
         }
-        if selected_raw_ids.len() >= 8 {
+        let mut records = if selected_raw_ids.len() >= 8 {
             let chunk_len = selected_raw_ids
                 .len()
                 .div_ceil(rayon::current_num_threads().max(1))
                 .max(4);
-            return Ok(selected_raw_ids
+            selected_raw_ids
                 .par_chunks(chunk_len)
                 .flat_map_iter(|chunk| self.materialize_filter_page_chunk(chunk))
-                .collect());
+                .collect()
+        } else {
+            self.materialize_filter_page_chunk(&selected_raw_ids)
+        };
+        if page.sort.requires_materialized_refinement() && records.len() > 1 {
+            records.sort_by(|a, b| page.sort.compare_records(a, b));
         }
-        Ok(self.materialize_filter_page_chunk(&selected_raw_ids))
+        Ok(records)
     }
 
     fn materialize_filter_page_chunk(&self, raw_ids: &[u32]) -> Vec<FilteredSeqRecordDto> {
@@ -349,6 +549,7 @@ impl<S: VaultStorage> VaultService<S> {
             matched_cluster_count,
             offset: page.offset,
             limit: page.limit,
+            sort: page.sort,
             has_more,
             length_bucket_histogram: len_buckets,
             top_tax_ids: top_tax,

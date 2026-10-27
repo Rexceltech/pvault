@@ -9,6 +9,7 @@ pub use federated::{
 };
 
 use crate::backend::VaultStorage;
+use crate::dsl::FilterPageRequest;
 use crate::p3d::{AccessionDomainQuery, CrossTableJoinKey};
 use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
@@ -236,8 +237,21 @@ impl<S: VaultStorage> VaultService<S> {
         let mut sample_hits = Vec::with_capacity(cap.min(hits_len_usize));
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::new();
+        let scan_window_limit: u16 = if mode == PrositeScanMode::DeepClusterMembers {
+            u16::try_from(cap.saturating_mul(8).min(2048)).unwrap_or(2048)
+        } else {
+            u16::try_from(cap).unwrap_or(256)
+        };
+        let ordered_raw_ids = self.select_sorted_page_raw_ids(
+            &hits_bm,
+            FilterPageRequest {
+                offset: 0,
+                limit: scan_window_limit,
+                sort: filter.page.sort,
+            },
+        )?;
 
-        for raw_id in &hits_bm {
+        for raw_id in ordered_raw_ids {
             if sample_hits.len() >= cap {
                 break;
             }

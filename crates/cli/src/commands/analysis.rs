@@ -231,10 +231,7 @@ pub(crate) fn cmd_filter(
                 while cur_off < report.bitmap.len() {
                     let chunk = service.materialize_filter_page(
                         &report.bitmap,
-                        FilterPageRequest {
-                            offset: cur_off,
-                            limit: 500,
-                        },
+                        FilterPageRequest::new_interactive(cur_off, Some(500)),
                     )?;
                     if chunk.is_empty() {
                         break;
