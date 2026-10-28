@@ -6,6 +6,7 @@
 //! - **Pass 2:** Ray-Marched Shader Impostor instance generators (`AtomImpostorInstance`, `BondImpostorInstance`)
 //!   for backbone/sidechain ball-and-stick and spatial contact capsules.
 
+use crate::hse::HotspotQuadrant;
 use crate::nerf::{BackboneResidueAtoms, cross, dot, normalize, sub};
 use crate::wire::WireColumnStat;
 use pvault_core::biophysics::{
@@ -65,7 +66,7 @@ pub const VERTEX_FLAG_TARGET_GAP: u8 = 0x02;
 /// Vertex flag bit indicating a residue substitution (`target_aa != centroid_aa`) in the active target sequence.
 pub const VERTEX_FLAG_TARGET_SUB: u8 = 0x04;
 
-/// Closed 13-variant domain ADT governing 3D Cartoon Ribbon vertex coloring (`INV-RIBBON-COLOR-ADT`).
+/// Closed 15-variant domain ADT governing 3D Cartoon Ribbon vertex coloring (`INV-RIBBON-COLOR-ADT`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RibbonColorMode {
@@ -83,6 +84,8 @@ pub enum RibbonColorMode {
     SurfaceAggregationPropensity = 10,
     MutationalSensitivityDms = 11,
     LocalSuperpositionLddt = 12,
+    ContactEntropy8A = 13,
+    HotspotQuadrantHse = 14,
 }
 
 const _: () = assert!(core::mem::size_of::<RibbonColorMode>() == 1);
@@ -105,6 +108,8 @@ impl RibbonColorMode {
             10 => Self::SurfaceAggregationPropensity,
             11 => Self::MutationalSensitivityDms,
             12 => Self::LocalSuperpositionLddt,
+            13 => Self::ContactEntropy8A,
+            14 => Self::HotspotQuadrantHse,
             _ => Self::ConservationEntropy,
         }
     }
@@ -856,6 +861,26 @@ fn resolve_residue_color_with_context(
             }
         }
         RibbonColorMode::LocalSuperpositionLddt => [0.145, 0.451, 0.965, 1.0],
+        RibbonColorMode::ContactEntropy8A => {
+            if let Some(stats) = col_stats
+                && let Some(stat) = stats.get(r)
+            {
+                contact_entropy_8a_rgba(stat.shannon_entropy_bits)
+            } else {
+                secondary_structure_rgba(ss)
+            }
+        }
+        RibbonColorMode::HotspotQuadrantHse => {
+            if let Some(stats) = col_stats
+                && let Some(stat) = stats.get(r)
+            {
+                let hse_proxy = if kd >= 0.8 { 14 } else { 6 };
+                let quad = HotspotQuadrant::classify(stat.shannon_entropy_bits, hse_proxy);
+                hotspot_quadrant_rgba(quad)
+            } else {
+                hotspot_quadrant_rgba(HotspotQuadrant::SurfaceMutable)
+            }
+        }
     };
     if is_target_gap {
         [
@@ -867,6 +892,61 @@ fn resolve_residue_color_with_context(
     } else {
         base
     }
+}
+
+/// Maps $8.0\text{ \AA}$ contact-averaged Shannon entropy $\bar{H}_{8\text{\AA}} \in [0.35, 2.35]\text{ bits}$
+/// to a 5-stop high-contrast color ramp (`INV-CONTACT-ENTROPY-WELL-DEFINED`):
+/// - $\le 0.45\text{ bits}$: Deep conserved magenta-rose (`#e11d48`)
+/// - $0.85\text{ bits}$: Vivid violet (`#7c3aed`)
+/// - $1.30\text{ bits}$: Cyan-teal (`#06b6d4`)
+/// - $1.80\text{ bits}$: Slate-blue (`#64748b`)
+/// - $\ge 2.30\text{ bits}$: Muted hypervariable slate (`#475569`)
+#[inline]
+#[must_use]
+pub fn contact_entropy_8a_rgba(h_8a: f32) -> [f32; 4] {
+    let h = if h_8a.is_finite() { h_8a } else { 2.30 };
+    if h <= 0.45 {
+        [0.882, 0.114, 0.282, 1.0]
+    } else if h <= 0.85 {
+        let t = ((h - 0.45) / 0.40).clamp(0.0, 1.0);
+        [
+            0.882 + (0.486 - 0.882) * t,
+            0.114 + (0.227 - 0.114) * t,
+            0.282 + (0.929 - 0.282) * t,
+            1.0,
+        ]
+    } else if h <= 1.30 {
+        let t = ((h - 0.85) / 0.45).clamp(0.0, 1.0);
+        [
+            0.486 + (0.024 - 0.486) * t,
+            0.227 + (0.714 - 0.227) * t,
+            0.929 + (0.831 - 0.929) * t,
+            1.0,
+        ]
+    } else if h <= 1.80 {
+        let t = ((h - 1.30) / 0.50).clamp(0.0, 1.0);
+        [
+            0.024 + (0.392 - 0.024) * t,
+            0.714 + (0.455 - 0.714) * t,
+            0.831 + (0.545 - 0.831) * t,
+            1.0,
+        ]
+    } else {
+        let t = ((h - 1.80) / 0.50).clamp(0.0, 1.0);
+        [
+            0.392 + (0.278 - 0.392) * t,
+            0.455 + (0.333 - 0.455) * t,
+            0.545 + (0.412 - 0.545) * t,
+            1.0,
+        ]
+    }
+}
+
+/// Maps a 4-quadrant `HotspotQuadrant` (`HSE × H`) classification to its discrete RGBA color (`Mode 14`).
+#[inline]
+#[must_use]
+pub const fn hotspot_quadrant_rgba(quadrant: HotspotQuadrant) -> [f32; 4] {
+    quadrant.rgba()
 }
 
 /// Maps Kyte-Doolittle hydropathy (`[-4.5, +4.5]`) to RGBA:

@@ -1,6 +1,6 @@
 //! Zero-Copy `.p3d` Query & Cross-Table Biological Identity Join Engine (`pvault_storage::p3d::reader`).
 
-pub use super::geometry::evaluate_3d_geometry_report;
+pub use super::geometry::{evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy};
 
 use super::backend::LocalP3dMmapStorage;
 use super::format::{
@@ -374,7 +374,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             Some(StructureSource::Experimental) => "pdb",
             Some(StructureSource::Af3OrBoltz2) => "af2",
             Some(StructureSource::EsmFold) => "esmfold",
-            None => "synthesized",
+            None => "unknown",
         }
         .to_owned();
         Some(P3dChainSearchHitDto {

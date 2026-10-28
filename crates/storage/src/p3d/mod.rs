@@ -18,7 +18,10 @@ pub use self::format::{
     RawP3dHeader, ResidueContactMeasurementDto, ResidueContactQuery, ResolvedP3dChain,
     ResolvedSequenceEnsemble3D, StoredEnsemble3D, compute_p3d_header_crc32c,
 };
-pub use self::reader::{P3dResidueSlice, StructureVaultReader, evaluate_3d_geometry_report};
+pub use self::reader::{
+    P3dResidueSlice, StructureVaultReader, evaluate_3d_geometry_report,
+    evaluate_3d_geometry_report_with_entropy,
+};
 pub use self::train_3di::{
     Compiled3DiCodebook, ScopClassification, Scope40BenchmarkReport, Scope40ModelSpec,
     Train3diConfig, Train3diReport, evaluate_scope40_model, run_train_3di_pipeline,

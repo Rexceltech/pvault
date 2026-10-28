@@ -49,7 +49,16 @@ impl<S: VaultStorage> McpServer<S> {
         let params: VaultOverviewParams = serde_json::from_value(args.clone())?;
         let svc = self.service_for_vault(params.vault.as_deref())?;
         let dto = svc.vault_overview();
-        Ok(serde_json::to_value(dto)?)
+        let mut val = serde_json::to_value(dto)?;
+        for key in ["provenance", "structure_provenance"] {
+            if let Some(obj) = val.get_mut(key).and_then(Value::as_object_mut) {
+                obj.remove("merkle_root_sha256");
+                obj.remove("biological_content_digest");
+                obj.remove("license_policy");
+                obj.remove("source_url");
+            }
+        }
+        Ok(val)
     }
 
     pub(super) fn resolve_where_spec(

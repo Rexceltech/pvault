@@ -1,108 +1,66 @@
 //! 3D Structural Resolution & Local `NeRF` Geometry Evaluation (`pvault_query::service::structure3d`).
 
 use super::VaultService;
-use super::dto::{
-    Geometry3dQuery, Geometry3dReportDto, MAX_CONTACT_PAIRS, ResidueContactQuery, StoredEnsemble3D,
-};
+use super::dto::{Geometry3dQuery, Geometry3dReportDto, MAX_CONTACT_PAIRS, ResidueContactQuery};
 use crate::backend::VaultStorage;
 use crate::p3d::{
     ChainLookupQuery, EnsembleResolutionSource, P3dChainSelector, P3dStructuralQueryInput,
     P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D,
 };
 use crate::reader::VaultLookupExt;
+use crate::reader::conservation::VaultConservationExt;
 use core::num::NonZeroU32;
-use pvault_3d::conf_delta::ConformationDelta;
-use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
 use pvault_3d::pdb_ingest::{PdbExportSpec, format_pdb_with_provenance};
 use pvault_core::types::{MemberPos, Residue, SeqHash64, SeqId};
-pub use pvault_storage::p3d::evaluate_3d_geometry_report;
-use std::f32::consts::PI;
+pub use pvault_storage::p3d::{
+    evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
+};
 
 impl<S: VaultStorage> VaultService<S> {
-    /// Synthesizes a deterministic 2-state 3D conformational ensemble (`State 0` ideal alpha-helical
-    /// reference frame + `State 1` hinge-perturbed sparse delta) for sequences without experimental 3D frames.
-    pub fn synthesize_default_ensemble(
-        seq_residues: &[Residue],
-        hinge_amplitude_rad: f32,
-    ) -> anyhow::Result<StoredEnsemble3D> {
-        let len = seq_residues.len();
-        let angles0: Vec<(f32, f32, f32)> = (0..len)
-            .map(|i| {
-                (
-                    -60.0 * PI / 180.0 + (i as f32) * 0.002,
-                    -45.0 * PI / 180.0,
-                    PI,
-                )
-            })
-            .collect();
-        let atoms0 = synthesize_ideal_backbone(seq_residues, &angles0);
-        let frame0 = AnchoredTorsionFrame::from_cartesian(seq_residues, &atoms0, None)?;
-
-        let mut angles1 = angles0;
-        let hinge_start = len / 3;
-        let hinge_end = (hinge_start + 8).min(len);
-        for a in &mut angles1[hinge_start..hinge_end] {
-            a.0 += hinge_amplitude_rad;
-            a.1 -= hinge_amplitude_rad * (5.0 / 6.0);
-        }
-        let atoms1 = synthesize_ideal_backbone(seq_residues, &angles1);
-        let frame1 = AnchoredTorsionFrame::from_cartesian(seq_residues, &atoms1, None)?;
-        let delta1 = ConformationDelta::extract(&frame0, &frame1, 0)?;
-
-        Ok(StoredEnsemble3D {
-            state0: frame0,
-            variant_deltas: vec![delta1],
-        })
-    }
-
-    /// Resolves the 3D conformational ensemble and optional precomputed `3Di` state sequence for
-    /// `seq_id` following the deterministic 2-tier `EnsembleResolutionSource` hierarchy:
-    /// 1. `LinkedStructureVault { chain_id }` (`.p3d` lookup by `SeqHash64`, then by `Accession`)
-    /// 2. `SynthesizedIdealHelix`
+    /// Resolves the 3D conformational ensemble and precomputed `3Di` state sequence for `seq_id`
+    /// exclusively from the attached `.p3d` Structural Vault (`INV-AUTHENTIC-3D-ONLY`).
     pub fn resolve_sequence_ensemble_3d(
         &self,
         seq_id: SeqId,
         seq_residues: &[Residue],
-        hinge_amplitude_rad: f32,
+        _hinge_amplitude_rad: f32,
     ) -> anyhow::Result<ResolvedSequenceEnsemble3D> {
-        if let Some(ref p3d) = self.structure_vault {
-            let seq_hash = SeqHash64::compute(seq_residues);
-            let acc = self.reader.metadata().get_accession(seq_id).ok();
-            if let Some(resolved) = p3d.resolve_and_load_matching_chain(ChainLookupQuery {
-                seq_hash,
-                accession: acc.as_deref(),
-                target_residues: seq_residues,
-            })? {
-                return Ok(ResolvedSequenceEnsemble3D {
-                    source: EnsembleResolutionSource::LinkedStructureVault {
-                        chain_id: resolved.chain_id,
-                    },
-                    ensemble: resolved.ensemble,
-                    states_3di: Some(resolved.states_3di),
-                    span: Some(resolved.span),
-                    full_chain_len: Some(resolved.full_chain_len),
-                    mean_plddt: Some(resolved.mean_plddt),
-                    primary_accession: Some(resolved.accession),
-                    secondary_accession: resolved.secondary_accession,
-                });
-            }
+        let p3d = self.structure_vault.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No orthogonal .p3d structure vault is attached to resolve 3D structure for seq_id {}",
+                seq_id.get()
+            )
+        })?;
+        let seq_hash = SeqHash64::compute(seq_residues);
+        let acc = self.reader.metadata().get_accession(seq_id).ok();
+        if let Some(resolved) = p3d.resolve_and_load_matching_chain(ChainLookupQuery {
+            seq_hash,
+            accession: acc.as_deref(),
+            target_residues: seq_residues,
+        })? {
+            return Ok(ResolvedSequenceEnsemble3D {
+                source: EnsembleResolutionSource::LinkedStructureVault {
+                    chain_id: resolved.chain_id,
+                },
+                ensemble: resolved.ensemble,
+                states_3di: Some(resolved.states_3di),
+                span: Some(resolved.span),
+                full_chain_len: Some(resolved.full_chain_len),
+                mean_plddt: Some(resolved.mean_plddt),
+                primary_accession: Some(resolved.accession),
+                secondary_accession: resolved.secondary_accession,
+            });
         }
 
-        let synth = Self::synthesize_default_ensemble(seq_residues, hinge_amplitude_rad)?;
-        Ok(ResolvedSequenceEnsemble3D {
-            source: EnsembleResolutionSource::SynthesizedIdealHelix,
-            ensemble: synth,
-            states_3di: None,
-            span: None,
-            full_chain_len: None,
-            mean_plddt: None,
-            primary_accession: None,
-            secondary_accession: None,
-        })
+        anyhow::bail!(
+            "No 3D structure found in .p3d vault for sequence '{}' (seq_id {})",
+            acc.as_deref().unwrap_or("<unknown>"),
+            seq_id.get()
+        )
     }
 
     /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
-    /// state prefixes, and conformational hinge RMSD.
+    /// state prefixes, conformational hinge RMSD, and 3D spatial conservation pooling (`RM-44`).
     pub fn measure_3d_geometry(
         &self,
         query: &Geometry3dQuery,
@@ -119,13 +77,27 @@ impl<S: VaultStorage> VaultService<S> {
             .get_accession(query.seq_id)
             .unwrap_or_else(|_| format!("seq_{}", query.seq_id.get()));
 
-        evaluate_3d_geometry_report(
+        let col_entropies: Option<Vec<f32>> = self
+            .reader
+            .index_view()
+            .cluster_id_for_seq(query.seq_id)
+            .and_then(|cid| self.reader.compute_filtered_column_profile(cid, None).ok())
+            .filter(|prof| prof.columns.len() == seq_residues.len())
+            .map(|prof| {
+                prof.columns
+                    .iter()
+                    .map(|c| c.shannon_entropy_bits)
+                    .collect()
+            });
+
+        evaluate_3d_geometry_report_with_entropy(
             query.seq_id.get(),
             accession,
             &seq_residues,
             &resolved_3d.ensemble,
             resolved_3d.states_3di.as_deref(),
             &query.contact_pairs,
+            col_entropies.as_deref(),
         )
     }
 
@@ -294,12 +266,12 @@ impl<S: VaultStorage> VaultService<S> {
             })
         {
             let residues = self.reader.decode_sequence(seq_id)?;
-            let resolved_3d = self.resolve_sequence_ensemble_3d(
+            if let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(
                 seq_id,
                 &residues,
                 super::DEFAULT_HINGE_AMPLITUDE_RAD,
-            )?;
-            if let Some(states_3di) = resolved_3d.states_3di {
+            ) && let Some(states_3di) = resolved_3d.states_3di
+            {
                 return p3d.search_3di_homologs(
                     P3dStructuralQueryInput::BySequenceAnd3Di {
                         residues: &residues,

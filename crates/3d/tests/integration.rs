@@ -24,7 +24,10 @@ use pvault_3d::wire::{
     WireViewportTile, decode_conservation_profile_binary, decode_viewport_tile_binary,
     encode_conservation_profile_binary, encode_viewport_tile_binary,
 };
-use pvault_3d::{measure_local_ca_distance, synthesize_centroid_ensemble};
+use pvault_3d::{
+    HotspotQuadrant, SpatialConservationTier, compute_spatial_conservation_and_hse,
+    measure_local_ca_distance, synthesize_hinged_variant,
+};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::types::{
     CentroidPos, ClusterId, ColumnWindow, ConstructDefect, LogoResidueCount, MemberPos, Percentage,
@@ -219,11 +222,19 @@ fn test_wire_binary_roundtrip_profile_and_tile() {
 #[test]
 fn test_3d_ribbon_picking_and_torsion_morph_bond_invariance() {
     let seq: Vec<Residue> = (0..60).map(|i| Residue::ALL[i % 20]).collect();
-    let states_3di: Vec<State3Di> = (0..60u8)
-        .map(|i| State3Di::from_u8(i % 20).unwrap())
+    let angles_0: Vec<(f32, f32, f32)> = (0..60)
+        .map(|i| {
+            let (phi_deg, psi_deg) = if (i % 20) < 10 {
+                (-57.0, -47.0)
+            } else {
+                (-125.0, 120.0)
+            };
+            (phi_deg * PI / 180.0, psi_deg * PI / 180.0, PI)
+        })
         .collect();
-
-    let (frame_0, frame_1, atoms_0) = synthesize_centroid_ensemble(&seq, &states_3di).unwrap();
+    let atoms_0 = synthesize_ideal_backbone(&seq, &angles_0);
+    let frame_0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms_0, None).unwrap();
+    let frame_1 = synthesize_hinged_variant(&seq, &frame_0).unwrap();
 
     let target_ca = atoms_0[15].ca;
     let ray_origin = [target_ca[0], target_ca[1], target_ca[2] - 25.0];
@@ -453,6 +464,88 @@ fn test_dihedral_3di_picking_and_ribbon_equivalence() {
         Some(&target_ascii),
     );
     assert_eq!(mesh.vertices, orig_vertices);
+}
+
+#[test]
+fn test_spatial_conservation_pooling_morans_i_and_hse_quadrants() {
+    use pvault_3d::ribbon::{RibbonColorMode, contact_entropy_8a_rgba, hotspot_quadrant_rgba};
+
+    assert_eq!(core::mem::size_of::<RibbonColorMode>(), 1);
+    assert_eq!(core::mem::size_of::<Option<RibbonColorMode>>(), 1);
+    assert_eq!(core::mem::size_of::<HotspotQuadrant>(), 1);
+    assert_eq!(core::mem::size_of::<Option<HotspotQuadrant>>(), 1);
+    assert_eq!(core::mem::size_of::<SpatialConservationTier>(), 1);
+    assert_eq!(core::mem::size_of::<Option<SpatialConservationTier>>(), 1);
+    assert_eq!(
+        RibbonColorMode::from_u8_lossy(13),
+        RibbonColorMode::ContactEntropy8A
+    );
+    assert_eq!(
+        RibbonColorMode::from_u8_lossy(14),
+        RibbonColorMode::HotspotQuadrantHse
+    );
+
+    let len = 48usize;
+    let seq: Vec<Residue> = (0..len).map(|i| Residue::ALL[i % 20]).collect();
+    let angles: Vec<(f32, f32, f32)> = (0..len)
+        .map(|_| (-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI))
+        .collect();
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+
+    // 1. Spatially segregated conservation (N-terminal pocket H = 0.25 bits, C-terminal tail H = 2.60 bits)
+    // should produce a strongly positive Global Moran's I >= 0.35 (ClusteredPocket).
+    let clustered_h: Vec<f32> = (0..len)
+        .map(|i| if i < len / 2 { 0.25 } else { 2.60 })
+        .collect();
+    let (hotspots, summary) = compute_spatial_conservation_and_hse(&atoms, Some(&clustered_h));
+    assert_eq!(hotspots.len(), len);
+    let morans_i = summary.morans_i_8a.expect("Expected valid Moran's I");
+    assert!(
+        morans_i >= 0.35,
+        "Expected spatially clustered pocket Moran's I >= 0.35, got {morans_i}"
+    );
+    assert_eq!(
+        summary.spatial_tier,
+        SpatialConservationTier::ClusteredPocket
+    );
+    assert!(!summary.top_surface_hotspots.is_empty());
+    assert!(summary.top_surface_hotspots.len() <= 8);
+
+    // 2. Amphipathic striping (alternating H = 0.30, 2.50 every residue) gets smoothed by 8A pooling.
+    let striped_h: Vec<f32> = (0..len)
+        .map(|i| if i % 2 == 0 { 0.30 } else { 2.50 })
+        .collect();
+    let (striped_res, _) = compute_spatial_conservation_and_hse(&atoms, Some(&striped_h));
+    for (r, item) in striped_res.iter().enumerate().take(len - 4).skip(4) {
+        let h_8a = item.contact_entropy_8a;
+        assert!(
+            h_8a > 0.70 && h_8a < 2.10,
+            "Expected 8A contact pooling to cancel 1D amphipathic striping at residue {r}, got {h_8a}"
+        );
+    }
+
+    // 3. Zero-variance singleton cluster (all H = 0.0) returns morans_i_8a = None (InsufficientData) without NaN.
+    let zero_var_h = vec![0.0f32; len];
+    let (_, zero_summary) = compute_spatial_conservation_and_hse(&atoms, Some(&zero_var_h));
+    assert_eq!(zero_summary.morans_i_8a, None);
+    assert_eq!(
+        zero_summary.spatial_tier,
+        SpatialConservationTier::InsufficientData
+    );
+
+    // 4. Verify color ramp stops for Mode 13 and Mode 14.
+    let c_conserved = contact_entropy_8a_rgba(0.35);
+    let c_variable = contact_entropy_8a_rgba(2.35);
+    assert!(c_conserved[0] > 0.80 && c_conserved[1] < 0.20);
+    assert!(c_variable[0] < 0.35 && c_variable[2] > 0.35);
+    assert_eq!(
+        hotspot_quadrant_rgba(HotspotQuadrant::SurfaceHotspot),
+        [0.957, 0.247, 0.369, 1.0]
+    );
+    assert_eq!(
+        hotspot_quadrant_rgba(HotspotQuadrant::BuriedCore),
+        [0.388, 0.400, 0.945, 1.0]
+    );
 }
 
 proptest! {

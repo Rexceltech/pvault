@@ -2,6 +2,7 @@
 //! and Sparse Bitmasked Conformational Deltas.
 
 pub mod conf_delta;
+pub mod hse;
 pub mod metrics;
 pub mod morph;
 pub mod nerf;
@@ -12,6 +13,11 @@ pub mod state3di;
 pub mod state3di_weights;
 pub mod wire;
 
+pub use crate::hse::{
+    HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto, MAX_REPORTED_HOTSPOTS,
+    ResidueSpatialHotspot, SpatialConservationSummaryDto, SpatialConservationTier,
+    compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
+};
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,
     compute_ca_lddt, compute_kabsch_tm_score,
@@ -20,7 +26,7 @@ use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist, synthesize_ideal_backbone};
 use crate::ribbon::{RibbonMesh, build_cartoon_ribbon_mesh};
 use crate::wire::WireColumnStat;
-use pvault_core::types::{CentroidPos, Residue, SecondaryStructure, State3Di};
+use pvault_core::types::{CentroidPos, Residue, SecondaryStructure};
 use std::f32::consts::PI;
 
 /// Computes the 3D Euclidean $C_\alpha - C_\alpha$ distance (in Angstroms) between residue `r1`
@@ -35,61 +41,6 @@ pub fn measure_local_ca_distance(
     let seg1 = frame.reconstruct_segment(seq, r1..(r1 + 1))?;
     let seg2 = frame.reconstruct_segment(seq, r2..(r2 + 1))?;
     Ok(dist(seg1[0].ca, seg2[0].ca))
-}
-
-/// Synthesizes a deterministic dual-state (`State 0` reference + `State 1` hinged conformational variant)
-/// `AnchoredTorsionFrame` ensemble from a centroid sequence and its `State3Di` profile when Section 6/7
-/// has `conf_count == 0` (e.g., sequence-only `.pvault` databases).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Residue index i is <= 65535 and used for smooth trigonometric torsion phase synthesis"
-)]
-pub fn synthesize_centroid_ensemble(
-    seq: &[Residue],
-    states_3di: &[State3Di],
-) -> anyhow::Result<(
-    AnchoredTorsionFrame,
-    AnchoredTorsionFrame,
-    Vec<BackboneResidueAtoms>,
-)> {
-    let n = seq.len();
-    let mut angles_0 = Vec::with_capacity(n);
-    let mut angles_1 = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let s3 = states_3di
-            .get(i)
-            .copied()
-            .map_or_else(|| u8::try_from(i % 20).unwrap_or(0), State3Di::as_u8);
-        let (phi_deg, psi_deg) = match s3 % 4 {
-            0 => (-58.0 + f32::from(s3 % 5), -47.0 + f32::from(s3 % 3)),
-            1 => (-128.0 + f32::from(s3 % 6), 124.0 - f32::from(s3 % 4)),
-            2 => (-65.0, -25.0),
-            _ => (
-                -78.0 + (i as f32 * 9.0) % 45.0,
-                18.0 + (i as f32 * 7.0) % 35.0,
-            ),
-        };
-        let phi_0 = phi_deg * PI / 180.0;
-        let psi_0 = psi_deg * PI / 180.0;
-        angles_0.push((phi_0, psi_0, PI));
-
-        let hinge_start = n / 3;
-        let hinge_end = (n * 2) / 3;
-        if i >= hinge_start && i < hinge_end {
-            let phase = ((i - hinge_start) as f32) / ((hinge_end - hinge_start).max(1) as f32);
-            let delta_rad = (phase * PI).sin() * (8.5 * PI / 180.0);
-            angles_1.push((phi_0 + delta_rad, psi_0 - delta_rad * 0.75, PI));
-        } else {
-            angles_1.push((phi_0, psi_0, PI));
-        }
-    }
-
-    let atoms_0 = synthesize_ideal_backbone(seq, &angles_0);
-    let atoms_1 = synthesize_ideal_backbone(seq, &angles_1);
-    let frame_0 = AnchoredTorsionFrame::from_cartesian(seq, &atoms_0, None)?;
-    let frame_1 = AnchoredTorsionFrame::from_cartesian(seq, &atoms_1, None)?;
-    Ok((frame_0, frame_1, atoms_0))
 }
 
 /// Synthesizes a smooth conformational hinge variant (`State 1`) from an existing reference `frame_0` (`State 0`)

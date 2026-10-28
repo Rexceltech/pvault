@@ -1,0 +1,498 @@
+//! 3D Spatial Conservation Pooling ($\bar{H}_{8\text{\AA}}$ & Global Moran's $I_{8\text{\AA}}$) and
+//! Half-Sphere Exposure (`HSE-up` / `HSE-down`) × Clade Entropy 4-Quadrant Hotspot Discovery (`RM-44`).
+//!
+//! Operates in a single fused upper-triangle $0 \le i < j < L$ distance pass over `BackboneResidueAtoms`
+//! without `sqrt()` calls in the inner neighbor loop (`INV-CONTACT-ENTROPY-WELL-DEFINED`,
+//! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
+
+use crate::nerf::{BackboneResidueAtoms, dot, normalize, sub};
+use serde::{Deserialize, Serialize};
+
+/// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
+pub const MAX_REPORTED_HOTSPOTS: usize = 8;
+
+/// Clade Shannon entropy threshold (in bits) separating conserved (`<= 1.2`) from variable (`> 1.2`) columns.
+pub const HOTSPOT_ENTROPY_THRESHOLD_BITS: f32 = 1.20;
+
+/// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold separating
+/// solvent-exposed (`<= 10`) from buried core (`> 10`) residues.
+pub const HOTSPOT_HSE_UP_THRESHOLD: u8 = 10;
+
+/// Closed 4-variant domain ADT representing the `HSE-up × Clade Entropy (H)` protein-engineering
+/// quadrant (`INV-HOTSPOT-QUADRANT-ADT`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotspotQuadrant {
+    /// Conserved ($H \le 1.2\text{ bits}$) + Solvent-Exposed ($\text{HSE}_{\text{up}} \le 10$):
+    /// active-site pocket, catalytic triad, or protein-protein interaction (PPI) binding patch (`#f43f5e`).
+    SurfaceHotspot = 1,
+    /// Conserved ($H \le 1.2\text{ bits}$) + Buried ($\text{HSE}_{\text{up}} > 10$):
+    /// hydrophobic folding scaffold (`#6366f1`, unsafe to mutate).
+    BuriedCore = 2,
+    /// Variable ($H > 1.2\text{ bits}$) + Solvent-Exposed ($\text{HSE}_{\text{up}} \le 10$):
+    /// safe surface target for affinity maturation, solubility, or de-immunization (`#10b981`).
+    SurfaceMutable = 3,
+    /// Variable ($H > 1.2\text{ bits}$) + Buried ($\text{HSE}_{\text{up}} > 10$):
+    /// epistatically coupled interior packing site (`#f59e0b`).
+    BuriedVariable = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<HotspotQuadrant>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<HotspotQuadrant>>() == 1);
+
+impl HotspotQuadrant {
+    /// Classifies a residue from its 1D clade Shannon entropy $H$ (bits) and outward upper-hemisphere
+    /// $10.0\text{ \AA}$ neighbor count $\text{HSE}_{\text{up}}$.
+    #[inline]
+    #[must_use]
+    pub fn classify(shannon_entropy_bits: f32, hse_up: u8) -> Self {
+        let is_conserved = shannon_entropy_bits <= HOTSPOT_ENTROPY_THRESHOLD_BITS;
+        let is_exposed = hse_up <= HOTSPOT_HSE_UP_THRESHOLD;
+        match (is_conserved, is_exposed) {
+            (true, true) => Self::SurfaceHotspot,
+            (true, false) => Self::BuriedCore,
+            (false, true) => Self::SurfaceMutable,
+            (false, false) => Self::BuriedVariable,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u8_lossy(raw: u8) -> Self {
+        match raw {
+            1 => Self::SurfaceHotspot,
+            2 => Self::BuriedCore,
+            4 => Self::BuriedVariable,
+            _ => Self::SurfaceMutable,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SurfaceHotspot => "surface_hotspot",
+            Self::BuriedCore => "buried_core",
+            Self::SurfaceMutable => "surface_mutable",
+            Self::BuriedVariable => "buried_variable",
+        }
+    }
+
+    /// Returns the RGBA color (`[f32; 4]`) for `Mode 14: 3D Hotspot Quadrants (HSE × H)`.
+    #[inline]
+    #[must_use]
+    pub const fn rgba(self) -> [f32; 4] {
+        match self {
+            // Crimson-Rose (#f43f5e)
+            Self::SurfaceHotspot => [0.957, 0.247, 0.369, 1.0],
+            // Royal Indigo (#6366f1)
+            Self::BuriedCore => [0.388, 0.400, 0.945, 1.0],
+            // Emerald-Teal (#10b981)
+            Self::SurfaceMutable => [0.063, 0.725, 0.506, 1.0],
+            // Warm Amber (#f59e0b)
+            Self::BuriedVariable => [0.961, 0.620, 0.043, 1.0],
+        }
+    }
+}
+
+/// Closed 4-variant domain ADT categorizing whole-structure 3D spatial conservation clustering
+/// via Global Moran's $I_{8\text{\AA}}$ (`INV-HOTSPOT-QUADRANT-ADT`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialConservationTier {
+    /// Strong 3D spatial clustering ($I_{8\text{\AA}} \ge +0.35$): localized active-site pocket or core.
+    ClusteredPocket = 1,
+    /// Moderate 3D spatial clustering ($+0.15 \le I_{8\text{\AA}} < +0.35$).
+    ModerateGradient = 2,
+    /// Diffuse or unclustered 3D conservation ($I_{8\text{\AA}} < +0.15$).
+    DiffuseConservation = 3,
+    /// Insufficient mapped residues ($N < 3$) or zero clade entropy variance ($N_{\text{seqs}} = 1$).
+    InsufficientData = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<SpatialConservationTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SpatialConservationTier>>() == 1);
+
+impl SpatialConservationTier {
+    #[inline]
+    #[must_use]
+    pub fn from_morans_i(morans_i_8a: Option<f32>) -> Self {
+        let Some(val) = morans_i_8a else {
+            return Self::InsufficientData;
+        };
+        if !val.is_finite() {
+            return Self::InsufficientData;
+        }
+        if val >= 0.35 {
+            Self::ClusteredPocket
+        } else if val >= 0.15 {
+            Self::ModerateGradient
+        } else {
+            Self::DiffuseConservation
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClusteredPocket => "clustered_pocket",
+            Self::ModerateGradient => "moderate_gradient",
+            Self::DiffuseConservation => "diffuse_conservation",
+            Self::InsufficientData => "insufficient_data",
+        }
+    }
+}
+
+/// Per-residue 3D Half-Sphere Exposure (`HSE`) and $8.0\text{ \AA}$ contact-pooled conservation record.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResidueSpatialHotspot {
+    pub residue_idx: u16,
+    pub hse_up: u8,
+    pub hse_down: u8,
+    pub coord_8a: u8,
+    pub coord_10a: u8,
+    pub shannon_entropy_bits: f32,
+    pub contact_entropy_8a: f32,
+    pub quadrant: HotspotQuadrant,
+}
+
+/// Aggregate residue counts across the four `HotspotQuadrant` categories.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotspotQuadrantCounts {
+    pub surface_hotspot: u16,
+    pub buried_core: u16,
+    pub surface_mutable: u16,
+    pub buried_variable: u16,
+}
+
+/// Compact wire DTO for a top-ranked `SurfaceHotspot` residue (`INV-5.1`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HotspotResidueDto {
+    pub residue_idx: u16,
+    pub residue_num: u16,
+    pub hse_up: u8,
+    pub coord_8a: u8,
+    pub shannon_entropy_bits: f32,
+    pub contact_entropy_8a: f32,
+}
+
+/// Whole-structure 3D spatial conservation & `HSE × H` hotspot summary DTO.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpatialConservationSummaryDto {
+    pub morans_i_8a: Option<f32>,
+    pub spatial_tier: SpatialConservationTier,
+    pub mean_coord_8a: f32,
+    pub mean_hse_up: f32,
+    pub quadrant_counts: HotspotQuadrantCounts,
+    pub top_surface_hotspots: Vec<HotspotResidueDto>,
+}
+
+/// Computes the outward sidechain unit direction vector $\hat{\mathbf{u}}_i$ for residue $i$
+/// (`INV-HSE-HEMISPHERE-ORTHONORMAL`).
+///
+/// Uses $\text{normalize}(C_{\beta,i} - C_{\alpha,i})$ when $\|C_{\beta,i} - C_{\alpha,i}\|^2 > 10^{-4}$,
+/// and falls back to the outward virtual $C_\alpha$-trace bisector for Glycine or $C_\alpha$-only traces.
+#[inline]
+#[must_use]
+pub fn compute_outward_sidechain_unit_vector(
+    atoms: &[BackboneResidueAtoms],
+    idx: usize,
+) -> [f32; 3] {
+    let n = atoms.len();
+    if n == 0 || idx >= n {
+        return [0.0, 1.0, 0.0];
+    }
+    let ca = atoms[idx].ca;
+    let cb_vec = sub(atoms[idx].cb, ca);
+    if dot(cb_vec, cb_vec) > 1e-4 {
+        return normalize(cb_vec);
+    }
+    if n == 1 {
+        return [0.0, 1.0, 0.0];
+    }
+    let prev_ca = atoms[idx.saturating_sub(1)].ca;
+    let next_ca = atoms[(idx + 1).min(n - 1)].ca;
+    let v_prev = sub(prev_ca, ca);
+    let v_next = sub(next_ca, ca);
+    let bisector = [
+        -(v_prev[0] + v_next[0]),
+        -(v_prev[1] + v_next[1]),
+        -(v_prev[2] + v_next[2]),
+    ];
+    if dot(bisector, bisector) > 1e-6 {
+        normalize(bisector)
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+/// Evaluates per-residue $8.0\text{ \AA}$ contact-averaged Shannon entropy ($\bar{H}_{8\text{\AA}}$),
+/// $10.0\text{ \AA}$ Half-Sphere Exposure (`hse_up`, `hse_down`), 4-quadrant `HotspotQuadrant` classification,
+/// and whole-chain Global Moran's $I_{8\text{\AA}}$ in a single fused upper-triangle pass ($0 \le i < j < L$).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
+)]
+pub fn compute_spatial_conservation_and_hse(
+    atoms: &[BackboneResidueAtoms],
+    col_entropies: Option<&[f32]>,
+) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+    let n = atoms.len();
+    if n == 0 {
+        return (
+            Vec::new(),
+            SpatialConservationSummaryDto {
+                morans_i_8a: None,
+                spatial_tier: SpatialConservationTier::InsufficientData,
+                mean_coord_8a: 0.0,
+                mean_hse_up: 0.0,
+                quadrant_counts: HotspotQuadrantCounts::default(),
+                top_surface_hotspots: Vec::new(),
+            },
+        );
+    }
+
+    let unit_dirs: Vec<[f32; 3]> = (0..n)
+        .map(|i| compute_outward_sidechain_unit_vector(atoms, i))
+        .collect();
+    let mut map_buf = init_entropy_mapping(n, col_entropies);
+
+    let (mut hse_up, mut hse_down, mut coord_8a) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+    let (mut moran_num, mut moran_w_sum) = (0.0f32, 0.0f32);
+
+    for i in 0..n {
+        let (ca_i, u_i, h_i, dh_i, i_mapped) = (
+            atoms[i].ca,
+            unit_dirs[i],
+            map_buf.entropies[i],
+            map_buf.entropies[i] - map_buf.mean_h,
+            map_buf.has_h[i],
+        );
+        for j in (i + 1)..n {
+            let d = sub(atoms[j].ca, ca_i);
+            let d_sq = dot(d, d);
+            if d_sq > 100.0 || d_sq <= 1e-8 {
+                continue;
+            }
+            if dot(d, u_i) >= 0.0 {
+                hse_up[i] = hse_up[i].saturating_add(1);
+            } else {
+                hse_down[i] = hse_down[i].saturating_add(1);
+            }
+            if dot(d, unit_dirs[j]) <= 0.0 {
+                hse_up[j] = hse_up[j].saturating_add(1);
+            } else {
+                hse_down[j] = hse_down[j].saturating_add(1);
+            }
+            if d_sq <= 64.0 {
+                coord_8a[i] = coord_8a[i].saturating_add(1);
+                coord_8a[j] = coord_8a[j].saturating_add(1);
+                let (w, j_mapped, h_j) =
+                    ((-d_sq / 36.0).exp(), map_buf.has_h[j], map_buf.entropies[j]);
+                if j_mapped {
+                    map_buf.weighted_h_sum[i] += w * h_j;
+                    map_buf.weight_sum[i] += w;
+                }
+                if i_mapped {
+                    map_buf.weighted_h_sum[j] += w * h_i;
+                    map_buf.weight_sum[j] += w;
+                }
+                if i_mapped && j_mapped {
+                    moran_num += 2.0 * w * dh_i * (h_j - map_buf.mean_h);
+                    moran_w_sum += 2.0 * w;
+                }
+            }
+        }
+    }
+
+    let morans_i_8a = if map_buf.mapped_count >= 3 && moran_w_sum > 1e-6 && map_buf.var_sum > 1e-6 {
+        let raw_i = ((map_buf.mapped_count as f32) / moran_w_sum) * (moran_num / map_buf.var_sum);
+        Some(raw_i.clamp(-1.0, 1.0))
+    } else {
+        None
+    };
+
+    build_spatial_summary_and_hotspots(
+        n,
+        &hse_up,
+        &hse_down,
+        &coord_8a,
+        &map_buf.entropies,
+        &map_buf.has_h,
+        &map_buf.weighted_h_sum,
+        &map_buf.weight_sum,
+        morans_i_8a,
+    )
+}
+
+struct EntropyMappingBuffer {
+    entropies: Vec<f32>,
+    has_h: Vec<bool>,
+    weighted_h_sum: Vec<f32>,
+    weight_sum: Vec<f32>,
+    mapped_count: usize,
+    mean_h: f32,
+    var_sum: f32,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
+)]
+fn init_entropy_mapping(n: usize, col_entropies: Option<&[f32]>) -> EntropyMappingBuffer {
+    let mut entropies = Vec::with_capacity(n);
+    let mut has_h = Vec::with_capacity(n);
+    let mut weighted_h_sum = Vec::with_capacity(n);
+    let mut weight_sum = Vec::with_capacity(n);
+    let mut mapped_count = 0usize;
+    let mut sum_h = 0.0f32;
+
+    for i in 0..n {
+        if let Some(raw) = col_entropies
+            .and_then(|s| s.get(i).copied())
+            .filter(|h| h.is_finite())
+        {
+            let h = raw.clamp(0.0, 4.321_928);
+            entropies.push(h);
+            has_h.push(true);
+            weighted_h_sum.push(h);
+            weight_sum.push(1.0);
+            mapped_count += 1;
+            sum_h += h;
+        } else {
+            entropies.push(2.30);
+            has_h.push(false);
+            weighted_h_sum.push(0.0);
+            weight_sum.push(0.0);
+        }
+    }
+    let mean_h = if mapped_count > 0 {
+        sum_h / (mapped_count as f32)
+    } else {
+        0.0
+    };
+    let var_sum: f32 = (0..n)
+        .filter(|&i| has_h[i])
+        .map(|i| (entropies[i] - mean_h).powi(2))
+        .sum();
+    EntropyMappingBuffer {
+        entropies,
+        has_h,
+        weighted_h_sum,
+        weight_sum,
+        mapped_count,
+        mean_h,
+        var_sum,
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal flat-buffer aggregation step for compute_spatial_conservation_and_hse"
+)]
+fn build_spatial_summary_and_hotspots(
+    n: usize,
+    hse_up: &[u8],
+    hse_down: &[u8],
+    coord_8a: &[u8],
+    entropies: &[f32],
+    has_h: &[bool],
+    weighted_h_sum: &[f32],
+    weight_sum: &[f32],
+    morans_i_8a: Option<f32>,
+) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+    let spatial_tier = SpatialConservationTier::from_morans_i(morans_i_8a);
+    let mut residues = Vec::with_capacity(n);
+    let mut quadrant_counts = HotspotQuadrantCounts::default();
+    let mut surface_hotspot_candidates = Vec::new();
+    let mut sum_coord_8a = 0u32;
+    let mut sum_hse_up = 0u32;
+
+    for i in 0..n {
+        let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
+        let up = hse_up[i];
+        let down = hse_down[i];
+        let c8 = coord_8a[i];
+        let c10 = up.saturating_add(down);
+        let h_8a = if weight_sum[i] > 0.0 {
+            (weighted_h_sum[i] / weight_sum[i]).clamp(0.0, 4.321_928)
+        } else {
+            2.30
+        };
+        let h_1d = if has_h[i] { entropies[i] } else { h_8a };
+        let quadrant = HotspotQuadrant::classify(h_1d, up);
+
+        match quadrant {
+            HotspotQuadrant::SurfaceHotspot => {
+                quadrant_counts.surface_hotspot = quadrant_counts.surface_hotspot.saturating_add(1);
+                if has_h[i] {
+                    surface_hotspot_candidates.push(HotspotResidueDto {
+                        residue_idx,
+                        residue_num: residue_idx.saturating_add(1),
+                        hse_up: up,
+                        coord_8a: c8,
+                        shannon_entropy_bits: (h_1d * 1000.0).round() / 1000.0,
+                        contact_entropy_8a: (h_8a * 1000.0).round() / 1000.0,
+                    });
+                }
+            }
+            HotspotQuadrant::BuriedCore => {
+                quadrant_counts.buried_core = quadrant_counts.buried_core.saturating_add(1);
+            }
+            HotspotQuadrant::SurfaceMutable => {
+                quadrant_counts.surface_mutable = quadrant_counts.surface_mutable.saturating_add(1);
+            }
+            HotspotQuadrant::BuriedVariable => {
+                quadrant_counts.buried_variable = quadrant_counts.buried_variable.saturating_add(1);
+            }
+        }
+
+        sum_coord_8a += u32::from(c8);
+        sum_hse_up += u32::from(up);
+
+        residues.push(ResidueSpatialHotspot {
+            residue_idx,
+            hse_up: up,
+            hse_down: down,
+            coord_8a: c8,
+            coord_10a: c10,
+            shannon_entropy_bits: h_1d,
+            contact_entropy_8a: h_8a,
+            quadrant,
+        });
+    }
+
+    surface_hotspot_candidates.sort_by(|a, b| {
+        a.contact_entropy_8a
+            .total_cmp(&b.contact_entropy_8a)
+            .then_with(|| a.shannon_entropy_bits.total_cmp(&b.shannon_entropy_bits))
+            .then_with(|| a.residue_idx.cmp(&b.residue_idx))
+    });
+    surface_hotspot_candidates.truncate(MAX_REPORTED_HOTSPOTS);
+
+    let inv_n = 1.0 / (n as f32);
+    let summary = SpatialConservationSummaryDto {
+        morans_i_8a: morans_i_8a.map(|v| (v * 1000.0).round() / 1000.0),
+        spatial_tier,
+        mean_coord_8a: ((sum_coord_8a as f32) * inv_n * 100.0).round() / 100.0,
+        mean_hse_up: ((sum_hse_up as f32) * inv_n * 100.0).round() / 100.0,
+        quadrant_counts,
+        top_surface_hotspots: surface_hotspot_candidates,
+    };
+
+    (residues, summary)
+}

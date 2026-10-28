@@ -136,6 +136,7 @@ fn verify_inspect_and_geometry_turns(
         turn3_val["result"]["structuredContent"]["member_count"].as_u64(),
         Some(16)
     );
+    assert!(turn3_val["result"]["structuredContent"]["spatial_conservation"].is_object());
 
     let turn4_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -165,6 +166,7 @@ fn verify_inspect_and_geometry_turns(
             .unwrap()
             > 0.0
     );
+    assert!(turn4_val["result"]["structuredContent"]["spatial_conservation"].is_object());
     Ok(())
 }
 
@@ -259,7 +261,61 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 
     let storage = LocalMmapStorage::open(&vault_path)?;
     let reader = VaultReader::open(storage)?;
-    let mut server = McpServer::new(reader);
+
+    // Build an authentic .p3d test structure vault for seq_id 0 (SEQ_0_0/1-40)
+    let p3d_path = tmp_dir.join("agent_test.p3d");
+    {
+        use core::num::NonZeroU16;
+        use pvault_3d::conf_delta::ConformationDelta;
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{MemberPos, ResidueSpan, SeqId, StructureSource, TaxId};
+        use pvault_storage::p3d::{P3dChainInput, P3dVariantInput, StructureVaultWriter};
+        use std::f32::consts::PI;
+
+        let seq0_res = reader.decode_sequence(SeqId::new(0).unwrap())?;
+        let len = seq0_res.len();
+        let angles0: Vec<(f32, f32, f32)> = (0..len)
+            .map(|_| (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI))
+            .collect();
+        let atoms0 = synthesize_ideal_backbone(&seq0_res, &angles0);
+        let frame0 = AnchoredTorsionFrame::from_cartesian(&seq0_res, &atoms0, None)?;
+        let mut angles1 = angles0;
+        for a in &mut angles1[12..20] {
+            a.0 += 0.25;
+            a.1 -= 0.20;
+        }
+        let atoms1 = synthesize_ideal_backbone(&seq0_res, &angles1);
+        let frame1 = AnchoredTorsionFrame::from_cartesian(&seq0_res, &atoms1, None)?;
+        let delta1 = ConformationDelta::extract(&frame0, &frame1, 0)?;
+        let states_3di = extract_3di_sequence(&atoms0);
+
+        let mut p3d_writer = StructureVaultWriter::new();
+        p3d_writer.add_chain(P3dChainInput {
+            accession: "SEQ_0_0/1-40".to_owned(),
+            secondary_accession: None,
+            description: "Sample protein 0".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: seq0_res,
+            span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(u16::try_from(len)?).unwrap()),
+            resolution: None,
+            source: StructureSource::Af3OrBoltz2,
+            mean_plddt: 92,
+            states_3di,
+            state0_frame: frame0,
+            variants: vec![P3dVariantInput {
+                delta: delta1,
+                condition_dict_id: 1,
+                source: StructureSource::Af3OrBoltz2,
+                mean_plddt: 90,
+            }],
+        })?;
+        p3d_writer.finish(&p3d_path)?;
+    }
+    let p3d_reader = std::sync::Arc::new(pvault_storage::p3d::StructureVaultReader::open(
+        pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path)?,
+    )?);
+    let mut server = McpServer::new(reader).with_structure_vault(p3d_reader);
 
     let handle_2 = verify_handshake_and_scoped_search(&mut server)?;
     verify_inspect_and_geometry_turns(&mut server)?;

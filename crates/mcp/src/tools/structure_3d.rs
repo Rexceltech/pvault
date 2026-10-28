@@ -26,6 +26,9 @@ impl<S: VaultStorage> McpServer<S> {
 
         let mut dto = svc.inspect_cluster(selector, 5)?;
         dto.top_tax_ids.truncate(5);
+        if let Some(ref mut sc) = dto.spatial_conservation {
+            sc.top_surface_hotspots.truncate(3);
+        }
         Ok(serde_json::to_value(dto)?)
     }
 
@@ -45,7 +48,7 @@ impl<S: VaultStorage> McpServer<S> {
             contact_pairs.push(ResidueContactQuery::new(MemberPos(p1), MemberPos(p2)));
         }
         let target = params.resolve_target()?;
-        let dto = match target {
+        let mut dto = match target {
             pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
                 let query =
                     Geometry3dQuery::new(seq_id, contact_pairs, DEFAULT_HINGE_AMPLITUDE_RAD);
@@ -55,6 +58,9 @@ impl<S: VaultStorage> McpServer<S> {
                 svc.measure_3d_by_accession(acc, contact_pairs, DEFAULT_HINGE_AMPLITUDE_RAD)?
             }
         };
+        if let Some(ref mut sc) = dto.spatial_conservation {
+            sc.top_surface_hotspots.truncate(3);
+        }
 
         let mut val = serde_json::to_value(&dto)?;
         let wants_pdb = params.export_pdb

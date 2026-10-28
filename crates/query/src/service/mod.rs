@@ -638,9 +638,11 @@ impl<S: VaultStorage> VaultService<S> {
         for kind in SectionKind::ALL {
             let desc = header.descriptor(kind);
             total_bytes = total_bytes.max(desc.offset.saturating_add(desc.byte_len));
-            let megabytes = (desc.byte_len as f64) / (1024.0 * 1024.0);
+            let megabytes =
+                (((desc.byte_len as f64) / (1024.0 * 1024.0)) * 10_000.0).round() / 10_000.0;
             let bits_per_residue = if total_residues > 0 {
-                (desc.byte_len as f64 * 8.0) / (total_residues as f64)
+                ((((desc.byte_len as f64) * 8.0) / (total_residues as f64)) * 10_000.0).round()
+                    / 10_000.0
             } else {
                 0.0
             };
@@ -656,7 +658,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         let overall_bpr = if total_residues > 0 {
-            (total_bytes as f64 * 8.0) / (total_residues as f64)
+            ((((total_bytes as f64) * 8.0) / (total_residues as f64)) * 10_000.0).round() / 10_000.0
         } else {
             0.0
         };
@@ -786,6 +788,26 @@ impl<S: VaultStorage> VaultService<S> {
             .and_then(|sid| meta_index.get_header(sid).ok())
             .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()));
 
+        let spatial_conservation = self.first_3d_seq_in_cluster(cluster_id).and_then(|sid| {
+            let residues = self.reader.decode_sequence(sid).ok()?;
+            let resolved_3d = self
+                .resolve_sequence_ensemble_3d(sid, &residues, DEFAULT_HINGE_AMPLITUDE_RAD)
+                .ok()?;
+            let atoms0 = resolved_3d
+                .ensemble
+                .state0
+                .reconstruct_full(&residues)
+                .ok()?;
+            let col_entropies: Vec<f32> = profile
+                .columns
+                .iter()
+                .map(|c| c.shannon_entropy_bits)
+                .collect();
+            let (_, summary) =
+                pvault_3d::compute_spatial_conservation_and_hse(&atoms0, Some(&col_entropies));
+            Some(summary)
+        });
+
         Ok(ClusterInspectionDto {
             cluster_id: cluster_id.get(),
             family_id,
@@ -803,6 +825,7 @@ impl<S: VaultStorage> VaultService<S> {
             most_conserved_columns: col_dtos,
             top_tax_ids,
             consensus_preview,
+            spatial_conservation,
         })
     }
 }

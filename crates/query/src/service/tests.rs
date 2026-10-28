@@ -7,9 +7,46 @@ use crate::p3d::EnsembleResolutionSource;
 use crate::reader::LookupQuery;
 use crate::stockholm::parse_stockholm_stream;
 use crate::writer::VaultWriter;
+use pvault_3d::conf_delta::ConformationDelta;
+use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
-use pvault_core::types::{MemberPos, Percentage, TopologyMode};
+use pvault_core::types::{MemberPos, Percentage, Residue, TopologyMode};
+use std::f32::consts::PI;
 use std::io::Cursor;
+
+fn build_test_ensemble(
+    seq_residues: &[Residue],
+    hinge_amplitude_rad: f32,
+) -> anyhow::Result<StoredEnsemble3D> {
+    let len = seq_residues.len();
+    let angles0: Vec<(f32, f32, f32)> = (0..len)
+        .map(|i| {
+            (
+                -60.0 * PI / 180.0 + (i as f32) * 0.002,
+                -45.0 * PI / 180.0,
+                PI,
+            )
+        })
+        .collect();
+    let atoms0 = synthesize_ideal_backbone(seq_residues, &angles0);
+    let frame0 = AnchoredTorsionFrame::from_cartesian(seq_residues, &atoms0, None)?;
+
+    let mut angles1 = angles0;
+    let hinge_start = len / 3;
+    let hinge_end = (hinge_start + 8).min(len);
+    for a in &mut angles1[hinge_start..hinge_end] {
+        a.0 += hinge_amplitude_rad;
+        a.1 -= hinge_amplitude_rad * (5.0 / 6.0);
+    }
+    let atoms1 = synthesize_ideal_backbone(seq_residues, &angles1);
+    let frame1 = AnchoredTorsionFrame::from_cartesian(seq_residues, &atoms1, None)?;
+    let delta1 = ConformationDelta::extract(&frame0, &frame1, 0)?;
+
+    Ok(StoredEnsemble3D {
+        state0: frame0,
+        variant_deltas: vec![delta1],
+    })
+}
 
 #[test]
 fn test_length_window_and_conformation_filter_adts() {
@@ -97,10 +134,11 @@ fn test_vault_service_inspect_overview_filter_and_3d_geometry() -> anyhow::Resul
 
     let pairs = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:5,2:12")?;
     let geo_q = Geometry3dQuery::new(SeqId::new(0).unwrap(), pairs, DEFAULT_HINGE_AMPLITUDE_RAD);
-    let geo = service.measure_3d_geometry(&geo_q)?;
-    assert_eq!(geo.seq_id, 0);
-    assert_eq!(geo.pair_distances.len(), 2);
-    assert!(geo.conformation_comparison.is_some());
+    assert!(
+        service.measure_3d_geometry(&geo_q).is_err(),
+        "measure_3d_geometry must fail fast when no .p3d structure vault is attached (INV-AUTHENTIC-3D-ONLY)"
+    );
+    assert!(inspect.spatial_conservation.is_none());
 
     Ok(())
 }
@@ -248,7 +286,7 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     let seq0 = SeqId::new(0).unwrap();
     let seq0_residues = pvault_reader.decode_sequence(seq0)?;
 
-    let ens0 = VaultService::<LocalMmapStorage>::synthesize_default_ensemble(
+    let ens0 = build_test_ensemble(
         &seq0_residues,
         0.25, // distinct 0.25 rad hinge perturbation
     )?;
@@ -345,6 +383,9 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     assert!(comp.global_lddt > 0.0 && comp.global_lddt <= 1.0);
     assert!(comp.tm_score > 0.0 && comp.tm_score <= 1.0);
     assert!(comp.superposed_rmsd_angstroms >= 0.0);
+    assert!(geo.spatial_conservation.is_some());
+    let inspect_with_3d = service.inspect_cluster(ClusterSelector::ByFamily("PF00888"), 5)?;
+    assert!(inspect_with_3d.spatial_conservation.is_some());
 
     // Verify domain service capabilities
     let filter_ex = service
@@ -609,12 +650,12 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     let seq3_res = pvault_reader.decode_sequence(SeqId::new(3).unwrap())?;
 
     // Chain 0 (A1/1-20, seq 0): 2 conformations with 0.35 rad hinge perturbation
-    let ens0 = VaultService::<LocalMmapStorage>::synthesize_default_ensemble(&seq0_res, 0.35)?;
+    let ens0 = build_test_ensemble(&seq0_res, 0.35)?;
     let states0_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_res)?);
     let span20 = ResidueSpan::new(MemberPos(0), NonZeroU16::new(20).unwrap());
 
     // Chain 1 (B1/1-20, seq 3): 1 conformation only (single-state static structure)
-    let ens3 = VaultService::<LocalMmapStorage>::synthesize_default_ensemble(&seq3_res, 0.0)?;
+    let ens3 = build_test_ensemble(&seq3_res, 0.0)?;
     let mut states3_3di = vec![pvault_core::types::State3Di::S0; 20];
     states3_3di[0] = pvault_core::types::State3Di::S2; // 'C'
     states3_3di[1] = pvault_core::types::State3Di::S3; // 'D'
@@ -768,7 +809,7 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
 
     let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
     let seq0_residues = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
-    let ens0 = VaultService::<LocalMmapStorage>::synthesize_default_ensemble(&seq0_residues, 0.20)?;
+    let ens0 = build_test_ensemble(&seq0_residues, 0.20)?;
     let span = ResidueSpan::new(
         MemberPos(0),
         NonZeroU16::new(u16::try_from(seq0_residues.len())?).unwrap(),
@@ -1038,8 +1079,7 @@ fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Resu
                 .bytes()
                 .map(|b| Residue::from_ascii(b).unwrap())
                 .collect();
-            let ens =
-                VaultService::<LocalMmapStorage>::synthesize_default_ensemble(&residues, 0.15)?;
+            let ens = build_test_ensemble(&residues, 0.15)?;
             let span = ResidueSpan::new(
                 MemberPos(0),
                 NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),

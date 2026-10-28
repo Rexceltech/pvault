@@ -5,6 +5,7 @@ use crate::format::{
     validate_section0_provenance_block,
 };
 use core::num::NonZeroU16;
+use pvault_3d::SpatialConservationSummaryDto;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{AnchoredTorsionFrame, FoldSimilarityClass};
 use pvault_codec::tables::FrozenStaticCdfTables;
@@ -95,6 +96,8 @@ pub struct Geometry3dReportDto {
     pub pair_distances: Vec<ResidueContactMeasurementDto>,
     pub state3di_prefix_32: String,
     pub conformation_comparison: Option<ConformationComparisonDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_conservation: Option<SpatialConservationSummaryDto>,
 }
 
 /// 8-byte magic signature identifying a `.p3d` v1.0 Orthogonal 3D Structural Vault.
@@ -208,17 +211,15 @@ impl<'a> P3dChainSelector<'a> {
     }
 }
 
-/// Closed sum type identifying where `VaultService` resolved a 3D conformational ensemble.
+/// Closed sum type identifying where `VaultService` resolved a 3D conformational ensemble (`INV-AUTHENTIC-3D-ONLY`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EnsembleResolutionSource {
     /// Cross-table join against an orthogonal `.p3d` Structural Vault (`chain_id`).
     LinkedStructureVault { chain_id: P3dChainId },
-    /// Deterministic ideal alpha-helical + hinge synthesis when no experimental/predicted 3D frame exists.
-    SynthesizedIdealHelix,
 }
 
 const _: () = assert!(core::mem::size_of::<EnsembleResolutionSource>() == 4);
-const _: () = assert!(core::mem::size_of::<Option<EnsembleResolutionSource>>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<EnsembleResolutionSource>>() == 4);
 
 /// Variant conformation state (`States 1..M`) attached to a `P3dChainInput`.
 #[derive(Clone, Debug)]

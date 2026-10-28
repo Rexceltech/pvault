@@ -2,6 +2,7 @@
 
 use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto};
 use crate::reader::ClusterSelector;
+pub use pvault_3d::SpatialConservationSummaryDto;
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::types::{DatasetProvenance, LengthBucket, MemberPos, SeqId};
 pub use pvault_storage::p3d::{
@@ -263,6 +264,8 @@ pub struct ClusterInspectionDto {
     pub most_conserved_columns: Vec<ConservedColumnDto>,
     pub top_tax_ids: Vec<TaxonCountDto>,
     pub consensus_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_conservation: Option<SpatialConservationSummaryDto>,
 }
 
 /// Pairs a serializable search response DTO with its underlying `RoaringBitmap` for stateful handle registration.

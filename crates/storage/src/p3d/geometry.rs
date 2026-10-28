@@ -48,6 +48,28 @@ pub fn evaluate_3d_geometry_report(
     precomputed_3di: Option<&[State3Di]>,
     contact_pairs: &[ResidueContactQuery],
 ) -> anyhow::Result<Geometry3dReportDto> {
+    evaluate_3d_geometry_report_with_entropy(
+        seq_id,
+        accession,
+        seq_residues,
+        ensemble,
+        precomputed_3di,
+        contact_pairs,
+        None,
+    )
+}
+
+/// Evaluates 3D residue pair distances, `3Di` state prefixes, conformational comparison, and
+/// $8.0\text{ \AA}$ contact-pooled conservation / `HSE × H` hotspot summary (`RM-44`).
+pub fn evaluate_3d_geometry_report_with_entropy(
+    seq_id: u32,
+    accession: String,
+    seq_residues: &[Residue],
+    ensemble: &StoredEnsemble3D,
+    precomputed_3di: Option<&[State3Di]>,
+    contact_pairs: &[ResidueContactQuery],
+    col_entropies: Option<&[f32]>,
+) -> anyhow::Result<Geometry3dReportDto> {
     let seq_len = seq_residues.len();
     for pair in contact_pairs {
         let r1 = pair.r1.0 as usize;
@@ -124,6 +146,10 @@ pub fn evaluate_3d_geometry_report(
         })
     };
 
+    let full_atoms0 = full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
+    let (_, spatial_summary) =
+        pvault_3d::compute_spatial_conservation_and_hse(full_atoms0, col_entropies);
+
     Ok(Geometry3dReportDto {
         seq_id,
         accession,
@@ -132,6 +158,7 @@ pub fn evaluate_3d_geometry_report(
         pair_distances,
         state3di_prefix_32,
         conformation_comparison,
+        spatial_conservation: Some(spatial_summary),
     })
 }
 
