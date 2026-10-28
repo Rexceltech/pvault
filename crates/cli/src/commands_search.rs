@@ -541,10 +541,26 @@ pub(crate) fn cmd_serve_mcp(
     args: &ServeMcpArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let storage = LocalMmapStorage::open(&args.vault)?;
+    let mut resolved_vault = args.vault.clone();
+    let mut default_vault_alias: Option<String> = None;
+    if !resolved_vault.exists()
+        && let Some(file_name) = resolved_vault.file_name().and_then(|s| s.to_str())
+        && let Some((parent_name, _tier)) =
+            VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias(file_name)
+    {
+        let parent_path = resolved_vault.with_file_name(parent_name);
+        if parent_path.exists() {
+            default_vault_alias = Some(file_name.to_owned());
+            resolved_vault = parent_path;
+        }
+    }
+    let storage = LocalMmapStorage::open(&resolved_vault)?;
     let reader = VaultReader::open(storage)?;
     let mut server = McpServer::new(reader);
-    if let Some(p3d) = open_companion_p3d(&args.vault, explicit_p3d)? {
+    if let Some(alias) = default_vault_alias {
+        server = server.with_default_vault_name(alias);
+    }
+    if let Some(p3d) = open_companion_p3d(&resolved_vault, explicit_p3d)? {
         server = server.with_structure_vault(p3d);
     }
     let stdin = std::io::stdin();

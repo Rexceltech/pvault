@@ -1225,9 +1225,8 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
                 };
                 if let Some(c_len) = index.cluster_centroid_len(cid)
                     && (min_centroid_len..=max_centroid_len).contains(&c_len)
-                    && candidate_seqs.is_none_or(|bm| {
-                        bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0
-                    })
+                    && candidate_seqs
+                        .is_none_or(|bm| bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0)
                 {
                     out_hits.push((score.ranking_key(), c_idx));
                 }
@@ -1560,6 +1559,7 @@ pub fn query_prosite_strict_anchor_clusters(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pvault_core::types::RawClusterMeta;
 
     #[test]
     fn test_packed_syncmer_score_multi_hit_and_saturation() {

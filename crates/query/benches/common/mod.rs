@@ -79,6 +79,7 @@ pub fn workspace_data_dir() -> PathBuf {
         .expect("workspace root");
     let local_data = root.join("data");
     if local_data.join("uniref30_2302.pvault").exists()
+        || local_data.join("pfam_a.pvault").exists()
         || local_data.join("pfam_a_seed.pvault").exists()
     {
         return local_data;
@@ -86,6 +87,7 @@ pub fn workspace_data_dir() -> PathBuf {
     if let Some(parent) = root.parent() {
         let parent_data = parent.join("data");
         if parent_data.join("uniref30_2302.pvault").exists()
+            || parent_data.join("pfam_a.pvault").exists()
             || parent_data.join("pfam_a_seed.pvault").exists()
         {
             return parent_data;
@@ -114,16 +116,17 @@ pub fn swissprot_p3d_path() -> PathBuf {
     )
 }
 
+pub fn pfam_a_vault_path() -> PathBuf {
+    workspace_data_dir().join("pfam_a.pvault")
+}
+
 pub fn pfam_seed_vault_path() -> PathBuf {
-    workspace_data_dir().join("pfam_a_seed.pvault")
-}
-
-pub fn pfam_rp15_vault_path() -> PathBuf {
-    workspace_data_dir().join("pfam_a_rp15.pvault")
-}
-
-pub fn pfam_rp35_vault_path() -> PathBuf {
-    workspace_data_dir().join("pfam_a_rp35.pvault")
+    let unified = pfam_a_vault_path();
+    if unified.exists() {
+        unified
+    } else {
+        workspace_data_dir().join("pfam_a_seed.pvault")
+    }
 }
 
 /// Lazily initializes the global Rayon worker pool on first multi-threaded benchmark execution.
@@ -187,7 +190,11 @@ pub fn pfam_seed_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
         let reader = VaultReader::open(storage)
             .unwrap_or_else(|e| panic!("failed to open VaultReader on {}: {e}", path.display()));
         if std::env::var("PVAULT_BENCH_REPORT").as_deref() == Ok("1") {
-            print_vault_section_report("pfam_a_seed.pvault", &reader);
+            let label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pfam_a.pvault");
+            print_vault_section_report(label, &reader);
         }
         Arc::new(reader)
     })
@@ -195,44 +202,24 @@ pub fn pfam_seed_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
 
 pub fn pfam_seed_service_plain() -> &'static VaultService<LocalMmapStorage> {
     static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
-    SVC.get_or_init(|| VaultService::new(Arc::clone(pfam_seed_reader())))
+    SVC.get_or_init(|| {
+        let reader = Arc::clone(pfam_seed_reader());
+        let svc = VaultService::new(Arc::clone(&reader));
+        if reader.domain_sidecar().is_some() {
+            svc.with_pfam_tier(pvault_core::types::PfamTier::Seed)
+                .expect("PfamTier::Seed on unified pfam_a.pvault")
+        } else {
+            svc
+        }
+    })
 }
 
 pub fn pfam_seed_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
     static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
     SVC.get_or_init(|| {
-        VaultService::new(Arc::clone(pfam_seed_reader()))
+        pfam_seed_service_plain()
+            .clone()
             .with_structure_vault(Arc::clone(swissprot_p3d_reader()))
-    })
-}
-
-pub fn pfam_rp15_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
-    static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
-    READER.get_or_init(|| {
-        let path = pfam_rp15_vault_path();
-        let storage = LocalMmapStorage::open(&path)
-            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
-        let reader = VaultReader::open(storage)
-            .unwrap_or_else(|e| panic!("failed to open VaultReader on {}: {e}", path.display()));
-        if std::env::var("PVAULT_BENCH_REPORT").as_deref() == Ok("1") {
-            print_vault_section_report("pfam_a_rp15.pvault", &reader);
-        }
-        Arc::new(reader)
-    })
-}
-
-pub fn pfam_rp35_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
-    static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
-    READER.get_or_init(|| {
-        let path = pfam_rp35_vault_path();
-        let storage = LocalMmapStorage::open(&path)
-            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
-        let reader = VaultReader::open(storage)
-            .unwrap_or_else(|e| panic!("failed to open VaultReader on {}: {e}", path.display()));
-        if std::env::var("PVAULT_BENCH_REPORT").as_deref() == Ok("1") {
-            print_vault_section_report("pfam_a_rp35.pvault", &reader);
-        }
-        Arc::new(reader)
     })
 }
 

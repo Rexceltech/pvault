@@ -48,11 +48,28 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let vault = vault_path
+    let mut vault = vault_path
         .ok_or_else(|| anyhow::anyhow!("Usage: pvault-mcp --vault <PATH> [--p3d <PATH>]"))?;
+    let mut default_vault_alias: Option<String> = None;
+    if !vault.exists()
+        && let Some(file_name) = vault.file_name().and_then(|s| s.to_str())
+        && let Some((parent_name, _tier)) =
+            pvault_query::service::VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias(
+                file_name,
+            )
+    {
+        let parent_path = vault.with_file_name(parent_name);
+        if parent_path.exists() {
+            default_vault_alias = Some(file_name.to_owned());
+            vault = parent_path;
+        }
+    }
     let storage = LocalMmapStorage::open(&vault)?;
     let reader = VaultReader::open(storage)?;
     let mut server = McpServer::new(reader);
+    if let Some(alias) = default_vault_alias {
+        server = server.with_default_vault_name(alias);
+    }
 
     let resolved_p3d = p3d_path.or_else(|| {
         let candidate = vault.with_extension("p3d");

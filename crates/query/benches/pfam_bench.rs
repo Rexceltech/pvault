@@ -61,8 +61,9 @@ fn seed_single_thread_cluster_fixture() -> &'static PfamSeedSingleThreadClusterF
             .clusters()
             .iter()
             .enumerate()
+            .filter(|&(_, m)| m.member_count <= 2_000)
             .max_by_key(|&(_, m)| m.member_count)
-            .expect("largest cluster");
+            .expect("largest seed-sized cluster");
         let cid = ClusterId::new(large_cid_idx as u32).expect("valid ClusterId");
         let profile = seed_reader
             .unpack_centroid_profile(cid)
@@ -180,18 +181,25 @@ fn seed_rm42_fixture() -> &'static PfamSeedRm42Fixture {
     static FIXTURE: OnceLock<PfamSeedRm42Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         let seed_arc = common::pfam_seed_reader();
-        let base_bm = seed_arc
+        let tier_mask = seed_arc.pfam_tier_bitmap(pvault_core::types::PfamTier::Seed);
+        let mut base_bm = seed_arc
             .metadata()
             .bitmap_for_length_bucket(LengthBucket::ALL[1])
             .clone();
+        if let Some(ref tm) = tier_mask {
+            base_bm &= tm.as_ref();
+        }
         let mut excl_bm = RoaringBitmap::new();
         for s in base_bm.iter().step_by(4) {
             excl_bm.insert(s);
         }
-        let union_bm = seed_arc
+        let mut union_bm = seed_arc
             .metadata()
             .bitmap_for_length_bucket(LengthBucket::ALL[0])
             .clone();
+        if let Some(ref tm) = tier_mask {
+            union_bm &= tm.as_ref();
+        }
         let mut cluster_hits = RoaringBitmap::new();
         for c_meta in seed_arc.index_view().clusters().iter().step_by(24) {
             cluster_hits.insert(c_meta.first_seq_id);
@@ -402,28 +410,6 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
             b.iter(|| {
                 let counts = seed_meta.list_species_counts(black_box(25));
                 black_box(counts.len())
-            });
-        });
-    }
-
-    if common::pfam_rp15_vault_path().exists() {
-        c.bench_function("pfam_rp15_metadata_accession_lookup", |b| {
-            let rp15_meta = common::pfam_rp15_reader().metadata();
-            let (rp15_acc, _) = rp15_meta.get_header(seq0).expect("rp15 get_header(0)");
-            b.iter(|| {
-                let hit = rp15_meta.lookup_accession(black_box(&rp15_acc));
-                black_box(hit)
-            });
-        });
-    }
-
-    if common::pfam_rp35_vault_path().exists() {
-        c.bench_function("pfam_rp35_metadata_accession_lookup", |b| {
-            let rp35_meta = common::pfam_rp35_reader().metadata();
-            let (rp35_acc, _) = rp35_meta.get_header(seq0).expect("rp35 get_header(0)");
-            b.iter(|| {
-                let hit = rp35_meta.lookup_accession(black_box(&rp35_acc));
-                black_box(hit)
             });
         });
     }
@@ -750,178 +736,6 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 },
             );
         }
-    }
-
-    if common::pfam_rp15_vault_path().exists() {
-        c.bench_function("pfam_rp15_motif_scan_cx2c", |b| {
-            common::ensure_rayon_pool();
-            let rp15_reader = common::pfam_rp15_reader();
-            let pattern = PrositePattern::compile("C-x(2)-C").expect("compile PROSITE pattern");
-            b.iter(|| {
-                let hits = rp15_reader.scan_centroids_prosite(black_box(&pattern), None);
-                black_box(hits.len())
-            });
-        });
-
-        c.bench_function("pfam_rp15_cluster0_msa_a3m", |b| {
-            common::ensure_rayon_pool();
-            let rp15_reader = common::pfam_rp15_reader();
-            b.iter(|| {
-                let rows = rp15_reader
-                    .reconstruct_cluster_a3m(black_box(cid0), 0, 0)
-                    .expect("rp15 reconstruct_cluster_a3m");
-                black_box(rows.len())
-            });
-        });
-
-        c.bench_function("pfam_rp15_kmer_prefilter_only", |b| {
-            common::ensure_rayon_pool();
-            let rp15_reader = common::pfam_rp15_reader();
-            let rp15_q_seq = rp15_reader.decode_sequence(seq0).expect("rp15 decode seq0");
-            let scorer = QueryKmerScorer::new(&rp15_q_seq);
-            let view = rp15_reader.index_view();
-            let num_clusters = view.header().num_clusters as usize;
-            let clusters = view.clusters();
-            let arena = view.centroid_arena();
-            b.iter(|| {
-                let count: usize = (0..num_clusters)
-                    .into_par_iter()
-                    .filter(|&c_idx| {
-                        let Some((len, off)) = clusters
-                            .get(c_idx)
-                            .map(|m| (m.centroid_len, m.centroid_data_offset as usize))
-                            .or_else(|| {
-                                let cid = ClusterId::new(c_idx as u32)?;
-                                Some((
-                                    view.cluster_centroid_len(cid)?,
-                                    view.canonical_seq_offset(cid)? as usize,
-                                ))
-                            })
-                        else {
-                            return false;
-                        };
-                        let aa_bytes = packed_5bit_byte_len(len as usize);
-                        arena.get(off..off + aa_bytes).is_some_and(|slice| {
-                            scorer
-                                .evaluate_packed_centroid(slice, len, 60)
-                                .is_candidate()
-                        })
-                    })
-                    .count();
-                black_box(count)
-            });
-        });
-
-        c.bench_function("pfam_rp15_homology_kmer_filtered_dp", |b| {
-            common::ensure_rayon_pool();
-            let rp15_reader = common::pfam_rp15_reader();
-            let rp15_q_seq = rp15_reader.decode_sequence(seq0).expect("rp15 decode seq0");
-            b.iter(|| {
-                let (cands, hits) = common::search_homologs_kmer_prefiltered(
-                    rp15_reader,
-                    black_box(&rp15_q_seq),
-                    60,
-                    128,
-                );
-                black_box((cands, hits.len()))
-            });
-        });
-
-        c.bench_function("pfam_rp15_homology_unfiltered_dp", |b| {
-            common::ensure_rayon_pool();
-            let rp15_reader = common::pfam_rp15_reader();
-            let rp15_q_seq = rp15_reader.decode_sequence(seq0).expect("rp15 decode seq0");
-            b.iter(|| {
-                let hits = rp15_reader.search_homologous_clusters(black_box(&rp15_q_seq), 60, None);
-                black_box(hits.len())
-            });
-        });
-    }
-
-    if common::pfam_rp35_vault_path().exists() {
-        c.bench_function("pfam_rp35_motif_scan_cx2c", |b| {
-            common::ensure_rayon_pool();
-            let rp35_reader = common::pfam_rp35_reader();
-            let pattern = PrositePattern::compile("C-x(2)-C").expect("compile PROSITE pattern");
-            b.iter(|| {
-                let hits = rp35_reader.scan_centroids_prosite(black_box(&pattern), None);
-                black_box(hits.len())
-            });
-        });
-
-        c.bench_function("pfam_rp35_cluster0_msa_a3m", |b| {
-            common::ensure_rayon_pool();
-            let rp35_reader = common::pfam_rp35_reader();
-            b.iter(|| {
-                let rows = rp35_reader
-                    .reconstruct_cluster_a3m(black_box(cid0), 0, 0)
-                    .expect("rp35 reconstruct_cluster_a3m");
-                black_box(rows.len())
-            });
-        });
-
-        c.bench_function("pfam_rp35_kmer_prefilter_only", |b| {
-            common::ensure_rayon_pool();
-            let rp35_reader = common::pfam_rp35_reader();
-            let rp35_q_seq = rp35_reader.decode_sequence(seq0).expect("rp35 decode seq0");
-            let scorer = QueryKmerScorer::new(&rp35_q_seq);
-            let view = rp35_reader.index_view();
-            let num_clusters = view.header().num_clusters as usize;
-            let clusters = view.clusters();
-            let arena = view.centroid_arena();
-            b.iter(|| {
-                let count: usize = (0..num_clusters)
-                    .into_par_iter()
-                    .filter(|&c_idx| {
-                        let Some((len, off)) = clusters
-                            .get(c_idx)
-                            .map(|m| (m.centroid_len, m.centroid_data_offset as usize))
-                            .or_else(|| {
-                                let cid = ClusterId::new(c_idx as u32)?;
-                                Some((
-                                    view.cluster_centroid_len(cid)?,
-                                    view.canonical_seq_offset(cid)? as usize,
-                                ))
-                            })
-                        else {
-                            return false;
-                        };
-                        let aa_bytes = packed_5bit_byte_len(len as usize);
-                        arena.get(off..off + aa_bytes).is_some_and(|slice| {
-                            scorer
-                                .evaluate_packed_centroid(slice, len, 60)
-                                .is_candidate()
-                        })
-                    })
-                    .count();
-                black_box(count)
-            });
-        });
-
-        c.bench_function("pfam_rp35_homology_kmer_filtered_dp", |b| {
-            common::ensure_rayon_pool();
-            let rp35_reader = common::pfam_rp35_reader();
-            let rp35_q_seq = rp35_reader.decode_sequence(seq0).expect("rp35 decode seq0");
-            b.iter(|| {
-                let (cands, hits) = common::search_homologs_kmer_prefiltered(
-                    rp35_reader,
-                    black_box(&rp35_q_seq),
-                    60,
-                    128,
-                );
-                black_box((cands, hits.len()))
-            });
-        });
-
-        c.bench_function("pfam_rp35_homology_unfiltered_dp", |b| {
-            common::ensure_rayon_pool();
-            let rp35_reader = common::pfam_rp35_reader();
-            let rp35_q_seq = rp35_reader.decode_sequence(seq0).expect("rp35 decode seq0");
-            b.iter(|| {
-                let hits = rp35_reader.search_homologous_clusters(black_box(&rp35_q_seq), 60, None);
-                black_box(hits.len())
-            });
-        });
     }
 }
 
