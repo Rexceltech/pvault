@@ -721,6 +721,48 @@ impl<S: VaultStorage> VaultService<S> {
         self.eval_exact_member_motif_chunk(&candidates, motif_preds)
     }
 
+    #[inline]
+    fn try_eval_p3d_motif_fast_path(
+        p3d_bridge: Option<(
+            &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+            &crate::service::P3dJoinIndex,
+        )>,
+        seq_id: SeqId,
+        min_positive_len: u16,
+        motif_preds: &[(&PrositePattern, PredicatePolarity)],
+        cursor_join_idx: &mut usize,
+        seq_scratch: &mut Vec<Residue>,
+    ) -> Option<bool> {
+        let (p3d, join_idx) = p3d_bridge?;
+        if !join_idx.acc_matches.contains(seq_id.get()) {
+            return None;
+        }
+        let join_entry = join_idx.lookup_anchored_seq_entry_from(seq_id, cursor_join_idx)?;
+        if join_entry.slice_len < min_positive_len {
+            return Some(false);
+        }
+        match p3d.resolve_residue_slice(
+            join_entry.chain_id,
+            join_entry.chain_start_0based,
+            join_entry.slice_len,
+        )? {
+            crate::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
+                Some(matches_packed_motifs(packed_5bit, len, motif_preds))
+            }
+            slice @ crate::p3d::P3dResidueSlice::SubChainWindow { .. } => {
+                if slice.unpack_into(seq_scratch) {
+                    Some(
+                        motif_preds
+                            .iter()
+                            .all(|(pat, pol)| pol.apply(pat.is_match(seq_scratch))),
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     fn eval_exact_member_motif_chunk(
         &self,
         chunk: &[u32],
@@ -740,6 +782,14 @@ impl<S: VaultStorage> VaultService<S> {
 
         let view = reader.index_view();
         let arena = view.centroid_aa_arena();
+        let p3d_bridge = self.structure_vault().and_then(|p3d| {
+            if p3d.has_packed_residues() {
+                Some((p3d.as_ref(), self.p3d_join_bitmaps()?))
+            } else {
+                None
+            }
+        });
+        let mut cursor_join_idx = 0usize;
         let mut cursor_cluster_idx = 0usize;
         let mut seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
@@ -748,48 +798,58 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
-            let Some((cluster_id, cluster_meta)) =
-                view.cluster_id_for_seq_from(seq_id, cursor_cluster_idx)
-            else {
-                continue;
-            };
-            cursor_cluster_idx = cluster_id.get() as usize;
-            let Some((entry, role)) = view.resolve_cluster_member(cluster_meta, seq_id) else {
-                continue;
-            };
-            if entry.seq_len < min_positive_len {
-                continue;
-            }
-
-            let matched = match role {
-                ClusterMemberRole::Centroid => {
-                    let len = cluster_meta.centroid_len;
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
-                    )]
-                    let off = cluster_meta.centroid_data_offset as usize;
-                    let aa_bytes = packed_5bit_byte_len(len as usize);
-                    arena
-                        .get(off..off + aa_bytes)
-                        .is_some_and(|aa_slice| matches_packed_motifs(aa_slice, len, motif_preds))
+            let matched = if let Some(p3d_hit) = Self::try_eval_p3d_motif_fast_path(
+                p3d_bridge,
+                seq_id,
+                min_positive_len,
+                motif_preds,
+                &mut cursor_join_idx,
+                &mut seq_scratch,
+            ) {
+                p3d_hit
+            } else {
+                let Some((cluster_id, cluster_meta)) =
+                    view.cluster_id_for_seq_from(seq_id, cursor_cluster_idx)
+                else {
+                    continue;
+                };
+                cursor_cluster_idx = cluster_id.get() as usize;
+                let Some((entry, role)) = view.resolve_cluster_member(cluster_meta, seq_id) else {
+                    continue;
+                };
+                if entry.seq_len < min_positive_len {
+                    continue;
                 }
-                ClusterMemberRole::DeltaRecord { .. } => {
-                    let has_more_in_cluster = chunk
-                        .get(idx + 1)
-                        .is_some_and(|&next_raw| cluster_meta.seq_id_range().contains(&next_raw));
-                    reader.decode_resolved_member_with_cluster_cache(
-                        cluster_id,
-                        cluster_meta,
-                        entry,
-                        role,
-                        has_more_in_cluster,
-                        &mut seq_cluster_cache,
-                        &mut seq_scratch,
-                    )?;
-                    motif_preds
-                        .iter()
-                        .all(|(pat, pol)| pol.apply(pat.is_match(&seq_scratch)))
+                match role {
+                    ClusterMemberRole::Centroid => {
+                        let len = cluster_meta.centroid_len;
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+                        )]
+                        let off = cluster_meta.centroid_data_offset as usize;
+                        let aa_bytes = packed_5bit_byte_len(len as usize);
+                        arena.get(off..off + aa_bytes).is_some_and(|aa_slice| {
+                            matches_packed_motifs(aa_slice, len, motif_preds)
+                        })
+                    }
+                    ClusterMemberRole::DeltaRecord { .. } => {
+                        let has_more_in_cluster = chunk.get(idx + 1).is_some_and(|&next_raw| {
+                            cluster_meta.seq_id_range().contains(&next_raw)
+                        });
+                        reader.decode_resolved_member_with_cluster_cache(
+                            cluster_id,
+                            cluster_meta,
+                            entry,
+                            role,
+                            has_more_in_cluster,
+                            &mut seq_cluster_cache,
+                            &mut seq_scratch,
+                        )?;
+                        motif_preds
+                            .iter()
+                            .all(|(pat, pol)| pol.apply(pat.is_match(&seq_scratch)))
+                    }
                 }
             };
 

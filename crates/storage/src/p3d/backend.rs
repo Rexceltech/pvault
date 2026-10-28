@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 /// Memory-mapped read-only storage backend for `.p3d` + `.p3d.pack` Structural Vault files.
 pub struct LocalP3dMmapStorage {
+    index_path: std::path::PathBuf,
     mmap: Arc<Mmap>,
     index_byte_len: usize,
     pack_mmap: Arc<Mmap>,
@@ -100,6 +101,7 @@ impl LocalP3dMmapStorage {
         let _ = mmap.advise_range(Advice::WillNeed, 0, willneed_len);
 
         Ok(Self {
+            index_path: file_path.to_path_buf(),
             mmap,
             index_byte_len,
             pack_mmap,
@@ -157,6 +159,11 @@ impl VaultStorage for LocalP3dMmapStorage {
     #[inline]
     fn index_bytes(&self) -> &[u8] {
         &self.mmap[..self.index_byte_len]
+    }
+
+    #[inline]
+    fn local_index_path(&self) -> Option<&Path> {
+        Some(&self.index_path)
     }
 
     #[inline]

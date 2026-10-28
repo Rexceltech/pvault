@@ -987,3 +987,203 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
 
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies Phase 1 .p3d 5-bit 1D motif fast-path across full-length, Pfam domain-range, and unanchored subfragment members plus .p3djoin sidecar persistence and CRC32C invalidation"
+)]
+fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Result<()> {
+    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use crate::service::p3djoin_companion_path;
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, Residue, ResidueSpan, StructureSource};
+
+    // Build a 1-cluster Stockholm alignment where:
+    // - Seq 0 (centroid, consensus medoid at len 24): `UniRef100_P10000` (`ACDEFGHIKLMNPQRSTVWYACDE`)
+    // - Seq 1 (member, full-length match, len 24): `UniRef100_P10001` (`ACDEFGHIKLMNPQRSTVWYCCHH`, has `C-C-H-H` at C-terminus, absent from centroid!)
+    // - Seq 2 (member, Pfam domain slice `P10002_HUMAN/5-24` of a 28-aa chain, len 20): (`FGHIKLMNPQRSTVWYCCWH`, has `C-C-W-H` at C-terminus)
+    // - Seq 3 (member, unanchored subfragment `UniRef100_P10003` of len 20 against a 28-aa chain `P10003` where `C-C-Y-H` is only at positions 24..28 of the chain, NOT in the 20-aa member!)
+    // - Seq 4 (member, len 24): `UniRef100_P10004` (`ACDEFGHIKLMNPQRSTVWYACDE`, ensures `ACDE` is the majority consensus at cols 20..24 so Seq 0 is selected as medoid!)
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Phase1BridgeFam\n",
+        "#=GF AC PF12345.1\n",
+        "#=GS UniRef100_P10000 DE Centroid TaxID=9606\n",
+        "#=GS UniRef100_P10001 DE FullLenMember TaxID=9606\n",
+        "#=GS P10002_HUMAN/5-24 DE DomainSliceMember TaxID=9606\n",
+        "#=GS UniRef100_P10003 DE UnanchoredSubfrag TaxID=9606\n",
+        "#=GS UniRef100_P10004 DE ConsensusSupport TaxID=9606\n",
+        "UniRef100_P10000    ACDEFGHIKLMNPQRSTVWYACDE\n",
+        "UniRef100_P10001    ACDEFGHIKLMNPQRSTVWYCCHH\n",
+        "P10002_HUMAN/5-24   ----FGHIKLMNPQRSTVWYCCWH\n",
+        "UniRef100_P10003    ACDEFGHIKLMNPQRSTVWY----\n",
+        "UniRef100_P10004    ACDEFGHIKLMNPQRSTVWYACDE\n",
+        "//\n",
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("phase1_bridge.pvault");
+    let p3d_path = tmp.path().join("phase1_bridge.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+
+    let make_chain =
+        |acc: &str, sec: Option<&str>, seq_str: &str| -> anyhow::Result<P3dChainInput> {
+            let residues: Vec<Residue> = seq_str
+                .bytes()
+                .map(|b| Residue::from_ascii(b).unwrap())
+                .collect();
+            let ens =
+                VaultService::<LocalMmapStorage>::synthesize_default_ensemble(&residues, 0.15)?;
+            let span = ResidueSpan::new(
+                MemberPos(0),
+                NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),
+            );
+            let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&residues)?);
+            Ok(P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: sec.map(str::to_owned),
+                description: format!("Chain {acc}"),
+                tax_id: TaxId::new(9606),
+                residues,
+                span,
+                resolution: ExperimentalResolution::from_hundredths(180),
+                source: StructureSource::Af3OrBoltz2,
+                mean_plddt: 92,
+                states_3di,
+                state0_frame: ens.state0,
+                variants: Vec::new(),
+            })
+        };
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(make_chain(
+        "P10000",
+        Some("P10000_HUMAN"),
+        "ACDEFGHIKLMNPQRSTVWYACDE",
+    )?)?;
+    p3d_writer.add_chain(make_chain(
+        "P10001",
+        Some("P10001_HUMAN"),
+        "ACDEFGHIKLMNPQRSTVWYCCHH",
+    )?)?;
+    // Full 28-aa chain for P10002_HUMAN where 1-based 5..=24 is `FGHIKLMNPQRSTVWYCCWH` (and 1..=4 is `MKKK`, 25..=28 is `AAAA`)
+    p3d_writer.add_chain(make_chain(
+        "P10002",
+        Some("P10002_HUMAN"),
+        "MKKKFGHIKLMNPQRSTVWYCCWHAAAA",
+    )?)?;
+    // Full 28-aa chain for P10003 where the tail 25..=28 has `CCYH`, which is NOT in the 20-aa unanchored subfragment `UniRef100_P10003`
+    p3d_writer.add_chain(make_chain(
+        "P10003",
+        Some("P10003_HUMAN"),
+        "ACDEFGHIKLMNPQRSTVWYAAAACCYH",
+    )?)?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    // Compare service without .p3d (pure .pvpack delta decode) vs service with .p3d (5-bit .p3d bridge)
+    let svc_no_p3d = VaultService::new(Arc::clone(&pvault_reader));
+    let svc_with_p3d =
+        VaultService::new(Arc::clone(&pvault_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+
+    let sidecar_path = p3djoin_companion_path(&pvault_path);
+    assert!(!sidecar_path.exists());
+    svc_with_p3d.prewarm_p3d_join_index();
+    assert!(
+        sidecar_path.exists(),
+        "Expected .p3djoin sidecar to be written on prewarm"
+    );
+
+    for motif_q in [
+        "motif = 'C-C-H-H'",
+        "motif = 'C-C-W-H'",
+        "motif = 'M-K-K-K'",
+        "motif = 'C-C-Y-H'",
+        "motif = 'F-G-H-I-K-L'",
+        "motif != 'C-C-[HW]-H'",
+    ] {
+        let expr = FilterExpr::parse(motif_q)?;
+        let bm_pvpack = svc_no_p3d.evaluate_filter_expr(&expr)?;
+        let bm_p3d_bridge = svc_with_p3d.evaluate_filter_expr(&expr)?;
+        assert_eq!(
+            bm_p3d_bridge, bm_pvpack,
+            "Motif equivalence mismatch on '{motif_q}'"
+        );
+    }
+
+    // Specifically verify:
+    // - `C-C-H-H` matches only seq 1 (full-length non-centroid member)
+    assert_eq!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-H-H' AND has_3d = true")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    // - `C-C-W-H` matches only seq 2 (Pfam domain slice `P10002_HUMAN/5-24`)
+    assert_eq!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-W-H' AND has_3d = true")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    // - `M-K-K-K` (present in P10002 chain prefix 1..=4 outside `/5-24`) does NOT match seq 2
+    assert!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'M-K-K-K'")?)?
+            .is_empty()
+    );
+    // - `C-C-Y-H` (present in P10003 chain suffix 25..=28 outside unanchored 20-aa subfragment seq 3) does NOT match seq 3,
+    //   even though seq 3 has `has_3d = true`!
+    assert!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?
+            .contains(3)
+    );
+    assert!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-Y-H'")?)?
+            .is_empty()
+    );
+
+    // Verify page materialization biophysics equivalence between .p3d bridge and .pvpack
+    let all_bm = svc_with_p3d.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
+    let page_req = FilterPageRequest::new_interactive(0, Some(10));
+    let recs_p3d = svc_with_p3d.materialize_filter_page(&all_bm, page_req)?;
+    let recs_pvpack = svc_no_p3d.materialize_filter_page(&all_bm, page_req)?;
+    assert_eq!(recs_p3d.len(), 5);
+    assert_eq!(recs_pvpack.len(), 5);
+    for (r_p3d, r_pv) in recs_p3d.iter().zip(recs_pvpack.iter()) {
+        assert_eq!(r_p3d.seq_id, r_pv.seq_id);
+        assert_eq!(r_p3d.biophysics, r_pv.biophysics);
+    }
+
+    // Verify loading from the persisted .p3djoin sidecar on a fresh VaultService instance
+    let svc_reloaded =
+        VaultService::new(Arc::clone(&pvault_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+    let bm_reloaded = svc_reloaded
+        .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-W-H' AND has_3d = true")?)?;
+    assert_eq!(bm_reloaded.iter().collect::<Vec<_>>(), vec![2]);
+
+    // Verify CRC32C tamper/staleness detection: corrupting a byte in `.p3djoin` transparently rebuilds the index
+    let mut raw_sidecar = std::fs::read(&sidecar_path)?;
+    raw_sidecar[64] ^= 0xFF;
+    std::fs::write(&sidecar_path, &raw_sidecar)?;
+    let svc_tampered =
+        VaultService::new(Arc::clone(&pvault_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+    let bm_rebuilt = svc_tampered
+        .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-W-H' AND has_3d = true")?)?;
+    assert_eq!(bm_rebuilt.iter().collect::<Vec<_>>(), vec![2]);
+
+    Ok(())
+}

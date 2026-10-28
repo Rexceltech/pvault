@@ -1164,6 +1164,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "bytes",
+ "crc32c",
  "criterion",
  "flate2",
  "nonmax",

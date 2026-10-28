@@ -33,6 +33,7 @@ pvault-3d.workspace = true
 pvault-storage.workspace = true
 bytemuck.workspace = true
 bytes.workspace = true
+crc32c.workspace = true
 nonmax.workspace = true
 roaring.workspace = true
 anyhow.workspace = true

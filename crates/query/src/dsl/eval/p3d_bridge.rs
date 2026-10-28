@@ -9,7 +9,7 @@ use crate::backend::VaultStorage;
 use crate::dsl::ast::{FieldPredicate, NumericPredicate, Structure3dMetric};
 use crate::p3d::CrossTableJoinKey;
 use crate::reader::CentroidProfile;
-use crate::service::{ConformationFilter, VaultService};
+use crate::service::{ConformationFilter, P3dJoinEntry, VaultService};
 
 #[derive(Copy, Clone, Default)]
 enum CachedMetric<T: Copy> {
@@ -262,13 +262,13 @@ impl<'a> P3dPredicateSplit<'a> {
     fn matches_chain_run(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
-        matched_chains: &[(u32, P3dChainId)],
+        matched_chains: &[P3dJoinEntry],
         bitset: &mut Option<ChainPassBitset>,
     ) -> bool {
         if let Some(bs) = bitset.as_mut() {
             if matched_chains
                 .iter()
-                .any(|&(_, cid)| bs.test(p3d, self, cid))
+                .any(|e| bs.test(p3d, self, e.chain_id))
             {
                 return true;
             }
@@ -276,10 +276,10 @@ impl<'a> P3dPredicateSplit<'a> {
                 return false;
             }
         } else if matched_chains.len() == 1 {
-            return self.matches_single_chain(p3d, matched_chains[0].1);
+            return self.matches_single_chain(p3d, matched_chains[0].chain_id);
         } else if matched_chains
             .iter()
-            .any(|&(_, cid)| self.matches_single_chain(p3d, cid))
+            .any(|e| self.matches_single_chain(p3d, e.chain_id))
         {
             return true;
         } else if self.all_preds.len() <= 1 {
@@ -289,9 +289,9 @@ impl<'a> P3dPredicateSplit<'a> {
         // Multi-chain existential fallback: no single chain satisfied all predicates simultaneously,
         // so check whether for every predicate `p` there exists at least one chain in `matched_chains` satisfying `p`.
         self.all_preds.iter().all(|pred| {
-            matched_chains.iter().any(|&(_, cid)| {
+            matched_chains.iter().any(|e| {
                 let mut cache = ChainEvalCache::default();
-                matches_p3d_chain_predicate(p3d, cid, pred, &mut cache)
+                matches_p3d_chain_predicate(p3d, e.chain_id, pred, &mut cache)
             })
         })
     }
@@ -524,8 +524,9 @@ impl<S: VaultStorage> VaultService<S> {
                     && let Some(bs) = bitset.as_mut()
                 {
                     let mut last_matched: Option<u32> = None;
-                    let matched_iter = seq_to_chain.iter().filter_map(|&(raw_id, cid)| {
-                        if last_matched != Some(raw_id) && bs.test(p3d, &split, cid) {
+                    let matched_iter = seq_to_chain.iter().filter_map(|e| {
+                        let raw_id = e.pvault_seq_id;
+                        if last_matched != Some(raw_id) && bs.test(p3d, &split, e.chain_id) {
                             last_matched = Some(raw_id);
                             Some(raw_id)
                         } else {
@@ -538,10 +539,12 @@ impl<S: VaultStorage> VaultService<S> {
                 let mut matched_ids = Vec::new();
                 let mut cursor = 0usize;
                 while cursor < seq_to_chain.len() {
-                    let raw_id = seq_to_chain[cursor].0;
+                    let raw_id = seq_to_chain[cursor].pvault_seq_id;
                     let start = cursor;
                     cursor += 1;
-                    while cursor < seq_to_chain.len() && seq_to_chain[cursor].0 == raw_id {
+                    while cursor < seq_to_chain.len()
+                        && seq_to_chain[cursor].pvault_seq_id == raw_id
+                    {
                         cursor += 1;
                     }
                     let matched_chains = &seq_to_chain[start..cursor];
@@ -564,7 +567,9 @@ impl<S: VaultStorage> VaultService<S> {
                     let offset = gallop_find_seq_id(rem, raw_id);
                     cursor += offset;
                     let start = cursor;
-                    while cursor < seq_to_chain.len() && seq_to_chain[cursor].0 == raw_id {
+                    while cursor < seq_to_chain.len()
+                        && seq_to_chain[cursor].pvault_seq_id == raw_id
+                    {
                         cursor += 1;
                     }
                     let matched_chains = &seq_to_chain[start..cursor];
@@ -668,18 +673,18 @@ impl<S: VaultStorage> VaultService<S> {
 }
 
 #[inline]
-fn gallop_find_seq_id(rem: &[(u32, P3dChainId)], raw_id: u32) -> usize {
-    if rem[0].0 == raw_id {
+fn gallop_find_seq_id(rem: &[P3dJoinEntry], raw_id: u32) -> usize {
+    if rem[0].pvault_seq_id == raw_id {
         return 0;
     }
     let mut step = 1usize;
     let mut lo = 0usize;
-    while step < rem.len() && rem[step].0 < raw_id {
+    while step < rem.len() && rem[step].pvault_seq_id < raw_id {
         lo = step;
         step <<= 1;
     }
     let hi = step.min(rem.len());
-    lo + rem[lo..hi].partition_point(|&(sid, _)| sid < raw_id)
+    lo + rem[lo..hi].partition_point(|e| e.pvault_seq_id < raw_id)
 }
 
 #[inline]

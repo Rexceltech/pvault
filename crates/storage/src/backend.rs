@@ -44,6 +44,12 @@ pub trait VaultStorage: Send + Sync {
         None
     }
 
+    /// Optional local filesystem path of the primary index file (`.pvault` or `.p3d`) when backed by
+    /// `LocalMmapStorage` or `LocalP3dMmapStorage`, enabling companion sidecar path derivation (e.g. `.p3djoin`).
+    fn local_index_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Returns the [`crate::metadata::index::ColdPayloadSource`] for resolving external
     /// 128-sequence compressed header pages in `Monolithic` mode.
     fn cold_payload_source(&self) -> crate::metadata::index::ColdPayloadSource {
@@ -321,6 +327,7 @@ impl AsRef<[u8]> for MmapSliceOwner {
 /// Backend 1: Linux native `mmap` storage supporting both Monolithic `.pvault` + `.pvpack` pairs
 /// and Sharded `.pvault/` local directories.
 pub struct LocalMmapStorage {
+    index_path: std::path::PathBuf,
     index_mmap: Arc<Mmap>,
     index_byte_len: usize,
     /// In Monolithic mode, `delta_shards[0]` maps the companion `<stem>.pvpack` cold payload file.
@@ -459,6 +466,7 @@ impl LocalMmapStorage {
         let _ = arc_mmap.advise_range(Advice::WillNeed, 0, willneed_len);
 
         Ok(Self {
+            index_path: file_path.to_path_buf(),
             index_mmap: Arc::clone(&arc_mmap),
             index_byte_len,
             delta_shards: vec![Arc::clone(&pack_mmap)],
@@ -475,6 +483,11 @@ impl VaultStorage for LocalMmapStorage {
     #[inline]
     fn index_bytes(&self) -> &[u8] {
         &self.index_mmap[..self.index_byte_len]
+    }
+
+    #[inline]
+    fn local_index_path(&self) -> Option<&Path> {
+        Some(&self.index_path)
     }
 
     #[inline]

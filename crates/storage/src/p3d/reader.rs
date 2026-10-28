@@ -14,16 +14,77 @@ use core::num::NonZeroU32;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_codec::tables::StaticDecodeLutTables;
-use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_5bit, unpack_residues_5bit};
+use pvault_core::packed::{
+    packed_5bit_byte_len, unpack_3di_5bit, unpack_residue_at, unpack_residues_5bit,
+    unpack_residues_5bit_into,
+};
 use pvault_core::types::{
-    ByteExtent, ConformationStateRole, DatasetProvenance, P3dChainId, ProvenanceView, Residue,
-    SeqId, State3Di, StructureSource, TaxId,
+    ByteExtent, CentroidPos, ConformationStateRole, DatasetProvenance, P3dChainId, ProvenanceView,
+    Residue, SeqId, State3Di, StructureSource, TaxId,
 };
 use std::num::NonZeroU16;
 use std::path::Path;
 
 /// Maximum `.p3d` chain entries scanned linearly during substring search (`16,384`).
 pub const MAX_P3D_SEARCH_SCAN: usize = 16_384;
+
+/// Closed domain ADT representing an anchored 1D `Residue` slice within `.p3d` Section 3 (`State3DiArena`, `INV-P1-ADT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P3dResidueSlice<'a> {
+    /// Byte-aligned at bit offset 0 of the chain's packed residue region, eligible for direct
+    /// 5-byte SWAR `is_match_packed` and `unpack_residues_5bit_into`.
+    FullChainPacked { packed_5bit: &'a [u8], len: u16 },
+    /// Sub-domain slice within `0..chain_len`, unpacked into a pre-allocated `&mut Vec<Residue>`
+    /// scratch buffer in `O(slice_len)` bit-extractions without heap allocation.
+    SubChainWindow {
+        packed_5bit: &'a [u8],
+        chain_len: u16,
+        start_0based: u16,
+        slice_len: u16,
+    },
+}
+
+impl P3dResidueSlice<'_> {
+    /// Unpacks this residue slice into caller scratch buffer `out` with zero heap allocations after warmup.
+    #[inline]
+    pub fn unpack_into(self, out: &mut Vec<Residue>) -> bool {
+        match self {
+            Self::FullChainPacked { packed_5bit, len } => {
+                unpack_residues_5bit_into(packed_5bit, len as usize, out)
+            }
+            Self::SubChainWindow {
+                packed_5bit,
+                chain_len,
+                start_0based,
+                slice_len,
+            } => {
+                let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
+                if slice_len == 0 || end_0based > u32::from(chain_len) {
+                    return false;
+                }
+                let target_len = slice_len as usize;
+                out.clear();
+                out.reserve(target_len);
+                if start_0based.trailing_zeros() >= 3 {
+                    let byte_start = (usize::from(start_0based) >> 3) * 5;
+                    let byte_need = packed_5bit_byte_len(target_len);
+                    if let Some(aligned_sub) = packed_5bit.get(byte_start..byte_start + byte_need) {
+                        return unpack_residues_5bit_into(aligned_sub, target_len, out);
+                    }
+                }
+                for offset in 0..slice_len {
+                    let pos = start_0based.saturating_add(offset);
+                    let Some(res) = unpack_residue_at(packed_5bit, CentroidPos(pos)) else {
+                        out.clear();
+                        return false;
+                    };
+                    out.push(res);
+                }
+                true
+            }
+        }
+    }
+}
 
 #[inline]
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
@@ -599,20 +660,29 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit State3Di token in P3D State3DiArena"))
     }
 
-    /// Unpacks the mandatory 5-bit `Residue` sequence for `chain_id` from Section 3 (`State3DiArena`, zero I/O,
-    /// mandatory packed residue validation).
+    /// Returns `true` if Section 3 (`State3DiArena`) stores mandatory 5-bit packed `Residue` sequences
+    /// (`P3D_FLAG_HAS_PACKED_RESIDUES`).
     #[inline]
-    pub fn unpack_chain_residues(&self, chain_id: P3dChainId) -> anyhow::Result<Vec<Residue>> {
-        let view = self.index_view();
+    #[must_use]
+    pub fn has_packed_residues(&self) -> bool {
+        let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
+        (view.header().flags & P3D_FLAG_HAS_PACKED_RESIDUES) != 0
+    }
+
+    /// Returns the zero-copy 5-bit packed `Residue` byte slice and residue length (`span_len`) for `chain_id`
+    /// directly from Section 3 (`State3DiArena`, zero I/O, zero heap allocation).
+    #[inline]
+    pub fn chain_residues_packed(&self, chain_id: P3dChainId) -> anyhow::Result<(&[u8], u16)> {
+        let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
         if (view.header().flags & P3D_FLAG_HAS_PACKED_RESIDUES) == 0 {
             anyhow::bail!("P3D vault missing mandatory P3D_FLAG_HAS_PACKED_RESIDUES");
         }
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        let len = entry.span_len as usize;
-        if len == 0 {
-            return Ok(Vec::new());
+        let span_len = entry.span_len;
+        if span_len == 0 {
+            return Ok((&[], 0));
         }
         #[expect(
             clippy::cast_possible_truncation,
@@ -620,13 +690,71 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         )]
         let base_offset = entry.state3di_offset as usize;
         let s3di_byte_len = packed_5bit_byte_len(entry.state3di_len as usize);
-        let res_byte_len = packed_5bit_byte_len(len);
+        let res_byte_len = packed_5bit_byte_len(span_len as usize);
         let start = base_offset + s3di_byte_len;
         let slice = view
             .state3di_arena()
             .get(start..start + res_byte_len)
             .ok_or_else(|| anyhow::anyhow!("P3D packed Residue slice out of bounds"))?;
-        unpack_residues_5bit(slice, len)
+        Ok((slice, span_len))
+    }
+
+    /// Resolves a validated [`P3dResidueSlice`] (`FullChainPacked` or `SubChainWindow`) for `[start_0based .. start_0based + slice_len)`.
+    #[inline]
+    #[must_use]
+    pub fn resolve_residue_slice(
+        &self,
+        chain_id: P3dChainId,
+        start_0based: u16,
+        slice_len: u16,
+    ) -> Option<P3dResidueSlice<'_>> {
+        let (packed_5bit, chain_len) = self.chain_residues_packed(chain_id).ok()?;
+        let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
+        if slice_len == 0 || end_0based > u32::from(chain_len) {
+            return None;
+        }
+        if start_0based == 0 && slice_len == chain_len {
+            Some(P3dResidueSlice::FullChainPacked {
+                packed_5bit,
+                len: chain_len,
+            })
+        } else {
+            Some(P3dResidueSlice::SubChainWindow {
+                packed_5bit,
+                chain_len,
+                start_0based,
+                slice_len,
+            })
+        }
+    }
+
+    /// Unpacks a `[start_0based .. start_0based + slice_len)` sub-domain window of the 5-bit `Residue`
+    /// sequence for `chain_id` from Section 3 (`State3DiArena`, zero I/O) directly into caller buffer `out`
+    /// with zero heap allocations after warmup.
+    #[inline]
+    pub fn unpack_chain_residues_window(
+        &self,
+        chain_id: P3dChainId,
+        start_0based: u16,
+        slice_len: u16,
+        out: &mut Vec<Residue>,
+    ) -> anyhow::Result<bool> {
+        let _ = self.chain_residues_packed(chain_id)?;
+        let Some(slice) = self.resolve_residue_slice(chain_id, start_0based, slice_len) else {
+            return Ok(false);
+        };
+        Ok(slice.unpack_into(out))
+    }
+
+    /// Unpacks the mandatory 5-bit `Residue` sequence for `chain_id` from Section 3 (`State3DiArena`, zero I/O,
+    /// mandatory packed residue validation).
+    #[inline]
+    pub fn unpack_chain_residues(&self, chain_id: P3dChainId) -> anyhow::Result<Vec<Residue>> {
+        let (slice, span_len) = self.chain_residues_packed(chain_id)?;
+        if span_len == 0 {
+            return Ok(Vec::new());
+        }
+        unpack_residues_5bit(slice, span_len as usize)
             .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit Residue token in P3D State3DiArena"))
     }
 

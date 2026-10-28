@@ -441,6 +441,15 @@ impl<S: VaultStorage> VaultService<S> {
         let reader = self.reader();
         let view = reader.index_view();
         let meta = reader.metadata();
+        let p3d_bridge = self.structure_vault().and_then(|p3d| {
+            if p3d.has_packed_residues() {
+                Some((p3d.as_ref(), self.p3d_join_bitmaps()?))
+            } else {
+                None
+            }
+        });
+        let is_monotonic = raw_ids.windows(2).all(|w| w[0] <= w[1]);
+        let mut cursor_join_idx = 0usize;
         let mut records = Vec::with_capacity(raw_ids.len());
         let mut seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
@@ -463,13 +472,28 @@ impl<S: VaultStorage> VaultService<S> {
                 Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
                 None => (None, None),
             };
-            let biophysics = if reader
-                .decode_sequence_with_cluster_cache(
-                    seq_id,
-                    &mut seq_cluster_cache,
-                    &mut seq_scratch,
-                )
-                .is_ok()
+            let unpacked_via_p3d = p3d_bridge.is_some_and(|(p3d, join_idx)| {
+                if !join_idx.acc_matches.contains(raw_id) {
+                    return false;
+                }
+                let mut local_cursor = if is_monotonic { cursor_join_idx } else { 0 };
+                let res = join_idx
+                    .lookup_anchored_seq_entry_from(seq_id, &mut local_cursor)
+                    .and_then(|je| {
+                        p3d.resolve_residue_slice(je.chain_id, je.chain_start_0based, je.slice_len)
+                    })
+                    .is_some_and(|slice| slice.unpack_into(&mut seq_scratch));
+                cursor_join_idx = local_cursor;
+                res
+            });
+            let biophysics = if unpacked_via_p3d
+                || reader
+                    .decode_sequence_with_cluster_cache(
+                        seq_id,
+                        &mut seq_cluster_cache,
+                        &mut seq_scratch,
+                    )
+                    .is_ok()
             {
                 BiophysicsSummaryDto::from_residues(&seq_scratch)
             } else {

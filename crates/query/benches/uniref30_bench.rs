@@ -696,6 +696,44 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function(
+            "p3d_swissprot_c2h2_zinc_finger_3d_unconstrained_uniref30",
+            |b| {
+                common::ensure_rayon_pool();
+                let svc = common::uniref30_service_with_3d();
+                let c2h2_3d_unconstrained_spec = MetadataFilterSpec::parse_where(Some(
+                    "motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H' AND has_3d = true AND plddt >= 80",
+                ))
+                .expect("c2h2_3d_unconstrained_spec")
+                .with_page(FilterPageRequest::new_interactive(0, Some(10)));
+                let _ = svc
+                    .filter_metadata_with_summary(&c2h2_3d_unconstrained_spec)
+                    .expect("warm c2h2_3d_unconstrained_spec");
+                b.iter(|| {
+                    let rep = svc
+                        .filter_metadata_with_summary(black_box(&c2h2_3d_unconstrained_spec))
+                        .expect("c2h2_3d_unconstrained_u30");
+                    black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                });
+            },
+        );
+
+        c.bench_function("p3djoin_sidecar_load_uniref30", |b| {
+            common::ensure_rayon_pool();
+            let u30 = common::uniref30_reader();
+            let p3d = common::swissprot_p3d_reader();
+            // Ensure sidecar exists on disk
+            let warm_svc = common::uniref30_service_with_3d();
+            warm_svc.prewarm_p3d_join_index();
+            b.iter(|| {
+                let fresh_svc =
+                    pvault_query::service::VaultService::new(std::sync::Arc::clone(u30))
+                        .with_structure_vault(std::sync::Arc::clone(p3d));
+                fresh_svc.prewarm_p3d_join_index();
+                black_box(fresh_svc)
+            });
+        });
+
         let mut u30_exact_bio_group =
             c.benchmark_group("p3d_swissprot_exact_biophysics_3d_uniref30");
         MeasurementTier::LargeCorpus.configure_group(
