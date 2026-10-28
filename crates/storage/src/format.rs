@@ -8,15 +8,17 @@
 
 use crate::syncmer_index::SyncmerIndexView;
 use pvault_codec::tables::FrozenStaticCdfTables;
+use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
-    ClusterDeltaOffset, ClusterId, ClusterMemberRole, PROVENANCE_BLOCK_BYTES,
-    PROVENANCE_BLOCK_OFFSET, ProvenanceView, RawClusterBiophysZone, RawClusterMeta,
+    CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterDeltaOffset, ClusterId, ClusterMemberRole,
+    PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET, PVDOM_SIDECAR_MAGIC, PfamTier, ProvenanceView,
+    RawClusterBiophysZone, RawClusterMeta, RawDomSidecarDirectory, RawMemberDeltaEntry,
     RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys, RawSeqEntry, SEQ_CHECKPOINT_STRIDE,
-    SectionKind, SeqId, aligned_seq_biophys_byte_len, aligned_seq_entries_byte_len,
-    expected_biophys_index_byte_len, expected_seq_dir_byte_len,
+    SectionKind, SeqId, SidecarHeader, SidecarKind, aligned_seq_lens_byte_len,
+    expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len,
 };
 
-pub const PVAULT_MAGIC: [u8; 8] = *b"PVAULT11";
+pub const PVAULT_MAGIC: [u8; 8] = *b"PVAULT20";
 pub const PVPACK_MAGIC: [u8; 8] = *b"PVPACK10";
 pub const PAGE_ALIGN: usize = 4096;
 pub const CACHE_LINE_ALIGN: usize = 64;
@@ -58,9 +60,13 @@ pub struct RawHeader {
     pub topology_mode: u8,
     pub pad: [u8; 7],
     pub flags: u64,
+    pub dataset_uuid: [u8; 16],
     pub num_seqs: u64,
     pub num_clusters: u64,
+    pub num_multi_clusters: u64,
+    pub multi_member_seq_end: u64,
     pub total_residues: u64,
+    pub centroid_aa_bytes: u64,
     pub section_descriptors: [RawSectionDescriptor; SectionKind::COUNT],
     pub global_rans_cdfs: FrozenStaticCdfTables,
 }
@@ -238,10 +244,12 @@ pub fn validate_pvpack_envelope(
     Ok(ftr.payload_total_bytes)
 }
 
-/// Derives the companion cold payload path (`<stem>.pvpack`) for a monolithic `.pvault` path.
+/// Derives the companion cold payload path (`<stem>.pvpack` or `core.pvpack`) for a monolithic `.pvault` or `core.p1d` path.
 #[must_use]
 pub fn pvpack_companion_path(pvault_path: &std::path::Path) -> std::path::PathBuf {
-    if pvault_path.extension().and_then(|e| e.to_str()) == Some("pvault") {
+    if pvault_path.file_name().and_then(|n| n.to_str()) == Some("core.p1d") {
+        pvault_path.with_file_name("core.pvpack")
+    } else if pvault_path.extension().and_then(|e| e.to_str()) == Some("pvault") {
         pvault_path.with_extension("pvpack")
     } else {
         let mut s = pvault_path.as_os_str().to_os_string();
@@ -258,6 +266,228 @@ pub fn p3d_pack_companion_path(p3d_path: &std::path::Path) -> std::path::PathBuf
     std::path::PathBuf::from(s)
 }
 
+/// Derives the companion `.pdom` domain/tier sidecar path for a `.pvault` or `core.p1d` path.
+#[must_use]
+pub fn dom_sidecar_companion_path(pvault_path: &std::path::Path) -> std::path::PathBuf {
+    if pvault_path.file_name().and_then(|n| n.to_str()) == Some("core.p1d") {
+        pvault_path.with_file_name("dom.pdom")
+    } else if pvault_path.extension().and_then(|e| e.to_str()) == Some("pvault") {
+        pvault_path.with_extension("pdom")
+    } else {
+        let mut s = pvault_path.as_os_str().to_os_string();
+        s.push(".pdom");
+        std::path::PathBuf::from(s)
+    }
+}
+
+/// Computes the self-consistent CRC32C of [`SidecarHeader`] with `header_crc32c` zeroed.
+#[must_use]
+pub fn compute_sidecar_header_crc32c(hdr: &SidecarHeader) -> u32 {
+    let mut copy = *hdr;
+    copy.header_crc32c = 0;
+    crc32c::crc32c(bytemuck::bytes_of(&copy))
+}
+
+/// Validates a 64-byte [`SidecarHeader`] against the parent `core.p1d` [`RawHeader`].
+pub fn validate_sidecar_header<'a>(
+    raw: &'a [u8],
+    expected_magic: [u8; 8],
+    expected_kind: SidecarKind,
+    parent_header: &RawHeader,
+    policy: IntegrityPolicy,
+) -> anyhow::Result<(&'a SidecarHeader, &'a [u8])> {
+    if raw.len() < core::mem::size_of::<SidecarHeader>() {
+        anyhow::bail!("Sidecar buffer too small ({} bytes < 64 bytes)", raw.len());
+    }
+    let hdr: &'a SidecarHeader = bytemuck::try_from_bytes(&raw[..64])
+        .map_err(|e| anyhow::anyhow!("Unaligned SidecarHeader: {e}"))?;
+    if hdr.sidecar_magic != expected_magic {
+        anyhow::bail!(
+            "Sidecar magic mismatch: expected {:?}, got {:?}",
+            expected_magic,
+            hdr.sidecar_magic
+        );
+    }
+    if hdr.sidecar_kind != expected_kind as u16 {
+        anyhow::bail!(
+            "Sidecar kind mismatch: expected {}, got {}",
+            expected_kind as u16,
+            hdr.sidecar_kind
+        );
+    }
+    let actual_hdr_crc = compute_sidecar_header_crc32c(hdr);
+    if hdr.header_crc32c != actual_hdr_crc {
+        anyhow::bail!(
+            "Sidecar header CRC32C mismatch: expected 0x{:08x}, got 0x{actual_hdr_crc:08x}",
+            hdr.header_crc32c
+        );
+    }
+    if hdr.parent_dataset_uuid != parent_header.dataset_uuid {
+        anyhow::bail!("Sidecar parent_dataset_uuid mismatch against core.p1d RawHeader");
+    }
+    let expected_parent_crc = parent_header.descriptor(SectionKind::Header).crc32c;
+    if hdr.parent_p1d_crc32c != expected_parent_crc {
+        anyhow::bail!(
+            "Sidecar parent_p1d_crc32c mismatch: expected 0x{expected_parent_crc:08x}, got 0x{:08x}",
+            hdr.parent_p1d_crc32c
+        );
+    }
+    if u64::from(hdr.expected_num_seqs) != parent_header.num_seqs {
+        anyhow::bail!(
+            "Sidecar cardinality mismatch: expected seqs={}, got seqs={}",
+            parent_header.num_seqs,
+            hdr.expected_num_seqs,
+        );
+    }
+    let payload = &raw[64..];
+    if policy.should_verify_all() {
+        let actual_payload_crc = crc32c::crc32c(payload);
+        if hdr.payload_crc32c != actual_payload_crc {
+            anyhow::bail!(
+                "Sidecar payload CRC32C mismatch: expected 0x{:08x}, got 0x{actual_payload_crc:08x}",
+                hdr.payload_crc32c
+            );
+        }
+    }
+    Ok((hdr, payload))
+}
+
+/// Zero-copy view over a `.pdom` domain/tier sidecar (`SidecarHeader` + `RawDomSidecarDirectory` + `tier_masks`).
+#[derive(Copy, Clone, Debug)]
+pub struct DomainSidecarView<'a> {
+    header: &'a SidecarHeader,
+    dir: &'a RawDomSidecarDirectory,
+    tier_masks: &'a [u8],
+}
+
+impl<'a> DomainSidecarView<'a> {
+    /// Parses and validates a `.pdom` buffer against the parent `RawHeader`.
+    pub fn parse_and_validate(
+        raw: &'a [u8],
+        parent_header: &RawHeader,
+        policy: IntegrityPolicy,
+    ) -> anyhow::Result<Self> {
+        let (header, _payload) = validate_sidecar_header(
+            raw,
+            PVDOM_SIDECAR_MAGIC,
+            SidecarKind::DomainTable,
+            parent_header,
+            policy,
+        )?;
+        if raw.len() < 192 {
+            anyhow::bail!("Domain sidecar (.pdom) too small for RawDomSidecarDirectory");
+        }
+        let dir: &'a RawDomSidecarDirectory = bytemuck::try_from_bytes(&raw[64..192])
+            .map_err(|e| anyhow::anyhow!("Unaligned RawDomSidecarDirectory: {e}"))?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "64-bit offsets fit in 64-bit host usize"
+        )]
+        let start = dir.tier_mask_offset as usize;
+        let len = dir.num_seqs as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "num_seqs fits in 64-bit host usize"
+        )]
+        let expected_seqs = parent_header.num_seqs as usize;
+        if len != expected_seqs {
+            anyhow::bail!("Domain sidecar num_seqs {len} != parent num_seqs {expected_seqs}");
+        }
+        let tier_masks = raw.get(start..start.saturating_add(len)).ok_or_else(|| {
+            anyhow::anyhow!("Domain sidecar tier_masks out of bounds ({start}..+{len})")
+        })?;
+        Ok(Self {
+            header,
+            dir,
+            tier_masks,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> &'a SidecarHeader {
+        self.header
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn directory(&self) -> &'a RawDomSidecarDirectory {
+        self.dir
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn tier_masks(&self) -> &'a [u8] {
+        self.tier_masks
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_tier(&self, seq_id: SeqId, tier: PfamTier) -> bool {
+        self.tier_masks
+            .get(seq_id.get() as usize)
+            .is_some_and(|&m| tier.matches_mask(m))
+    }
+
+    /// Builds a `RoaringBitmap` of all `SeqId`s matching `tier`.
+    #[must_use]
+    pub fn tier_bitmap(&self, tier: PfamTier) -> roaring::RoaringBitmap {
+        let bit = tier.bit();
+        let mut bm = roaring::RoaringBitmap::new();
+        for (idx, &mask) in self.tier_masks.iter().enumerate() {
+            if (mask & bit) != 0 {
+                #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
+                bm.insert(idx as u32);
+            }
+        }
+        bm
+    }
+}
+
+/// Serializes a `.pdom` domain/tier sidecar buffer bound to `parent_header`.
+#[must_use]
+pub fn build_dom_sidecar_bytes(parent_header: &RawHeader, tier_masks: &[u8]) -> Vec<u8> {
+    #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
+    let num_seqs = tier_masks.len() as u32;
+    let dir = RawDomSidecarDirectory {
+        num_seqs,
+        flags: 0,
+        domain_bounds_offset: 0,
+        family_id_offset: 0,
+        tier_mask_offset: 192,
+        seed_bitmap_offset: 0,
+        rp15_bitmap_offset: 0,
+        rp35_bitmap_offset: 0,
+        seed_bitmap_len: 0,
+        rp15_bitmap_len: 0,
+        rp35_bitmap_len: 0,
+        reserved: [0; 15],
+    };
+    let payload_unaligned = 128 + tier_masks.len();
+    let payload_aligned = align_up(payload_unaligned, CACHE_LINE_ALIGN);
+    let mut out = vec![0u8; 64 + payload_aligned];
+    out[64..192].copy_from_slice(bytemuck::bytes_of(&dir));
+    out[192..192 + tier_masks.len()].copy_from_slice(tier_masks);
+    let payload_crc32c = crc32c::crc32c(&out[64..]);
+    #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
+    let expected_num_seqs = parent_header.num_seqs as u32;
+    let mut hdr = SidecarHeader {
+        sidecar_magic: PVDOM_SIDECAR_MAGIC,
+        sidecar_kind: SidecarKind::DomainTable as u16,
+        section_count: 1,
+        parent_p1d_crc32c: parent_header.descriptor(SectionKind::Header).crc32c,
+        parent_dataset_uuid: parent_header.dataset_uuid,
+        expected_num_seqs,
+        flags: 0,
+        payload_crc32c,
+        header_crc32c: 0,
+        reserved: [0; 16],
+    };
+    hdr.header_crc32c = compute_sidecar_header_crc32c(&hdr);
+    out[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+    out
+}
+
 /// Rounds `val` up to the next multiple of `align` (`align` must be a power of two).
 #[inline]
 #[must_use]
@@ -265,18 +495,25 @@ pub const fn align_up(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
-/// Zero-copy domain view over Section 2 (`[RawSeqEntry; N]` + `[ClusterDeltaOffset; ceil(N / 16)]`).
+/// Zero-copy domain view over Section 2 (`pad64([u16; num_seqs])` + `pad64([RawMemberDeltaEntry; num_non_centroids])` + `[ClusterDeltaOffset; ceil(num_non_centroids / 16)]`).
 #[derive(Copy, Clone, Debug)]
 pub struct SeqDirView<'a> {
-    entries: &'a [RawSeqEntry],
+    seq_lens: &'a [u16],
+    member_deltas: &'a [RawMemberDeltaEntry],
     checkpoints: &'a [ClusterDeltaOffset],
 }
 
 impl<'a> SeqDirView<'a> {
     #[inline]
     #[must_use]
-    pub const fn entries(self) -> &'a [RawSeqEntry] {
-        self.entries
+    pub const fn seq_lens(self) -> &'a [u16] {
+        self.seq_lens
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn member_deltas(self) -> &'a [RawMemberDeltaEntry] {
+        self.member_deltas
     }
 
     #[inline]
@@ -285,30 +522,64 @@ impl<'a> SeqDirView<'a> {
         self.checkpoints
     }
 
-    /// Resolves the intra-cluster byte offset for `seq_id` (belonging to a cluster starting at
-    /// `first_seq_id`) in **at most 15 `u16` additions (`< 4 ns`)**.
     #[inline]
     #[must_use]
-    pub fn delta_offset(self, seq_id: SeqId, first_seq_id: u32) -> Option<ClusterDeltaOffset> {
+    pub fn seq_len(self, seq_id: SeqId) -> Option<u16> {
+        self.seq_lens.get(seq_id.get() as usize).copied()
+    }
+
+    /// Resolves the `RawMemberDeltaEntry` for a non-centroid member `seq_id` belonging to `cluster_id`
+    /// (`first_seq_id < seq_id < multi_member_seq_end`) in $O(1)$ via `nc_idx = seq_id - cluster_id - 1`.
+    #[inline]
+    #[must_use]
+    pub fn member_delta(
+        self,
+        seq_id: SeqId,
+        cluster_id: ClusterId,
+        first_seq_id: u32,
+    ) -> Option<RawMemberDeltaEntry> {
         let raw_id = seq_id.get();
-        if raw_id < first_seq_id || (raw_id as usize) >= self.entries.len() {
+        if raw_id <= first_seq_id {
             return None;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "SEQ_CHECKPOINT_STRIDE is 16"
-        )]
-        let cp_mask = !((SEQ_CHECKPOINT_STRIDE as u32) - 1);
-        let cp_seq_id = raw_id & cp_mask;
-        let (mut offset, scan_start) = if cp_seq_id >= first_seq_id {
-            let cp_idx = (raw_id as usize) / SEQ_CHECKPOINT_STRIDE;
+        let nc_idx = raw_id.checked_sub(cluster_id.get().checked_add(1)?)? as usize;
+        self.member_deltas.get(nc_idx).copied()
+    }
+
+    /// Resolves the intra-cluster byte offset for `seq_id` (belonging to multi-member `cluster_id`
+    /// starting at `first_seq_id`) in **at most 15 `u16` additions (`< 4 ns`)**.
+    #[inline]
+    #[must_use]
+    pub fn delta_offset(
+        self,
+        seq_id: SeqId,
+        cluster_id: ClusterId,
+        first_seq_id: u32,
+    ) -> Option<ClusterDeltaOffset> {
+        let raw_id = seq_id.get();
+        if raw_id < first_seq_id || (raw_id as usize) >= self.seq_lens.len() {
+            return None;
+        }
+        if raw_id == first_seq_id {
+            return Some(ClusterDeltaOffset(0));
+        }
+        let c_raw = cluster_id.get();
+        let nc_idx = raw_id.checked_sub(c_raw.checked_add(1)?)? as usize;
+        let first_nc_idx = first_seq_id.checked_sub(c_raw)? as usize;
+        if nc_idx >= self.member_deltas.len() || first_nc_idx > nc_idx {
+            return None;
+        }
+        let cp_mask = !(SEQ_CHECKPOINT_STRIDE - 1);
+        let cp_nc_idx = nc_idx & cp_mask;
+        let (mut offset, scan_start) = if cp_nc_idx >= first_nc_idx {
+            let cp_idx = nc_idx / SEQ_CHECKPOINT_STRIDE;
             let base = self.checkpoints.get(cp_idx)?.as_u32();
-            (base, cp_seq_id as usize)
+            (base, cp_nc_idx)
         } else {
-            (0u32, first_seq_id as usize)
+            (0u32, first_nc_idx)
         };
 
-        for entry in &self.entries[scan_start..raw_id as usize] {
+        for entry in &self.member_deltas[scan_start..nc_idx] {
             offset = offset.saturating_add(u32::from(entry.local_delta_len));
         }
         Some(ClusterDeltaOffset(offset))
@@ -386,24 +657,29 @@ pub(crate) fn cast_validated_pod_section<'a, T: bytemuck::Pod>(
     Ok(slice)
 }
 
-/// Zero-copy domain view over Section 6 (`pad64([RawSeqBiophys; num_seqs])` + `[RawClusterBiophysZone; num_clusters]`).
+/// Zero-copy domain view over Section 6 (`SoaBiophysView` 14-column planar layout + `[RawClusterBiophysZone; num_multi_clusters]`).
 #[derive(Copy, Clone, Debug)]
 pub struct BiophysIndexView<'a> {
-    seq_biophys: &'a [RawSeqBiophys],
-    cluster_zones: &'a [RawClusterBiophysZone],
+    soa: Option<SoaBiophysView<'a>>,
 }
 
 impl<'a> BiophysIndexView<'a> {
     #[inline]
     #[must_use]
-    pub const fn seq_biophys(self) -> &'a [RawSeqBiophys] {
-        self.seq_biophys
+    pub const fn soa(self) -> Option<SoaBiophysView<'a>> {
+        self.soa
     }
 
     #[inline]
     #[must_use]
-    pub const fn cluster_zones(self) -> &'a [RawClusterBiophysZone] {
-        self.cluster_zones
+    pub fn raw_seq_biophys(self, seq_idx: usize) -> Option<RawSeqBiophys> {
+        Some(self.soa?.raw_seq_biophys(seq_idx))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn cluster_zones(self) -> &'a [RawClusterBiophysZone] {
+        self.soa.map_or(&[], |s| s.zones())
     }
 }
 
@@ -466,11 +742,36 @@ impl<'a> PinnedIndexView<'a> {
         }
         let _ = validate_section0_provenance_block(raw)?;
 
+        if header.num_multi_clusters > header.num_clusters {
+            anyhow::bail!(
+                "Invalid RawHeader: num_multi_clusters ({}) > num_clusters ({})",
+                header.num_multi_clusters,
+                header.num_clusters
+            );
+        }
+        if header.multi_member_seq_end > header.num_seqs
+            || header.multi_member_seq_end < header.num_multi_clusters
+        {
+            anyhow::bail!(
+                "Invalid RawHeader: multi_member_seq_end ({}) out of bounds for num_multi_clusters ({}) and num_seqs ({})",
+                header.multi_member_seq_end,
+                header.num_multi_clusters,
+                header.num_seqs
+            );
+        }
+        let expected_singletons = header.num_clusters - header.num_multi_clusters;
+        let actual_singletons = header.num_seqs - header.multi_member_seq_end;
+        if expected_singletons != actual_singletons {
+            anyhow::bail!(
+                "Invalid RawHeader singleton partition: num_clusters - num_multi_clusters ({expected_singletons}) != num_seqs - multi_member_seq_end ({actual_singletons})"
+            );
+        }
+
         let clusters: &'a [RawClusterMeta] = Self::cast_pod_section(
             raw,
             header,
             SectionKind::ClusterDir,
-            header.num_clusters,
+            header.num_multi_clusters,
             policy,
         )?;
         let seq_dir = Self::parse_seq_dir_section(raw, header, policy)?;
@@ -518,18 +819,33 @@ impl<'a> PinnedIndexView<'a> {
 
         let seq_bytes = slice_fast(SectionKind::SeqDir);
         let num_seqs = header.num_seqs as usize;
-        let entries_byte_len = num_seqs * core::mem::size_of::<RawSeqEntry>();
-        let cp_start = aligned_seq_entries_byte_len(num_seqs);
+        let num_non_centroids = (header.multi_member_seq_end - header.num_multi_clusters) as usize;
         let seq_dir = if seq_bytes.is_empty() {
             SeqDirView {
-                entries: &[],
+                seq_lens: &[],
+                member_deltas: &[],
                 checkpoints: &[],
             }
         } else {
-            let entry_bytes = &seq_bytes[..entries_byte_len];
+            let lens_byte_len = num_seqs * core::mem::size_of::<u16>();
+            let deltas_start = aligned_seq_lens_byte_len(num_seqs);
+            let deltas_byte_len = num_non_centroids * core::mem::size_of::<RawMemberDeltaEntry>();
+            let cp_start = deltas_start
+                + pvault_core::types::aligned_member_deltas_byte_len(num_non_centroids);
+            let lens_bytes = &seq_bytes[..lens_byte_len];
+            let delta_bytes = &seq_bytes[deltas_start..deltas_start + deltas_byte_len];
             let cp_bytes = &seq_bytes[cp_start..];
             SeqDirView {
-                entries: bytemuck::cast_slice(entry_bytes),
+                seq_lens: if lens_bytes.is_empty() {
+                    &[]
+                } else {
+                    bytemuck::cast_slice(lens_bytes)
+                },
+                member_deltas: if delta_bytes.is_empty() {
+                    &[]
+                } else {
+                    bytemuck::cast_slice(delta_bytes)
+                },
                 checkpoints: if cp_bytes.is_empty() {
                     &[]
                 } else {
@@ -544,26 +860,14 @@ impl<'a> PinnedIndexView<'a> {
 
         let biophys_bytes = slice_fast(SectionKind::BiophysIndex);
         let biophys_index = if biophys_bytes.is_empty() {
-            BiophysIndexView {
-                seq_biophys: &[],
-                cluster_zones: &[],
-            }
+            BiophysIndexView { soa: None }
         } else {
-            let members_byte_len = num_seqs * core::mem::size_of::<RawSeqBiophys>();
-            let zones_start = aligned_seq_biophys_byte_len(num_seqs);
-            let member_bytes = &biophys_bytes[..members_byte_len];
-            let zone_bytes = &biophys_bytes[zones_start..];
             BiophysIndexView {
-                seq_biophys: if member_bytes.is_empty() {
-                    &[]
-                } else {
-                    bytemuck::cast_slice(member_bytes)
-                },
-                cluster_zones: if zone_bytes.is_empty() {
-                    &[]
-                } else {
-                    bytemuck::cast_slice(zone_bytes)
-                },
+                soa: SoaBiophysView::from_bytes(
+                    biophys_bytes,
+                    num_seqs,
+                    header.num_multi_clusters as usize,
+                ),
             }
         };
 
@@ -586,26 +890,42 @@ impl<'a> PinnedIndexView<'a> {
     ) -> anyhow::Result<SeqDirView<'a>> {
         let bytes = Self::slice_section(raw, header, SectionKind::SeqDir, policy)?;
         let num_seqs = header.num_seqs as usize;
-        let expected_bytes = expected_seq_dir_byte_len(num_seqs);
+        let num_non_centroids = (header.multi_member_seq_end - header.num_multi_clusters) as usize;
+        let expected_bytes = expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids);
         if bytes.len() != expected_bytes {
             anyhow::bail!(
-                "Section 2 (Sequence Directory) byte length {} != expected {} for {num_seqs} sequences",
+                "Section 2 (Sequence Directory v2) byte length {} != expected {} for {num_seqs} sequences and {num_non_centroids} non-centroids",
                 bytes.len(),
                 expected_bytes
             );
         }
         if bytes.is_empty() {
             return Ok(SeqDirView {
-                entries: &[],
+                seq_lens: &[],
+                member_deltas: &[],
                 checkpoints: &[],
             });
         }
-        let entries_byte_len = num_seqs * core::mem::size_of::<RawSeqEntry>();
-        let cp_start = aligned_seq_entries_byte_len(num_seqs);
-        let entry_bytes = &bytes[..entries_byte_len];
+        let lens_byte_len = num_seqs * core::mem::size_of::<u16>();
+        let deltas_start = aligned_seq_lens_byte_len(num_seqs);
+        let deltas_byte_len = num_non_centroids * core::mem::size_of::<RawMemberDeltaEntry>();
+        let cp_start =
+            deltas_start + pvault_core::types::aligned_member_deltas_byte_len(num_non_centroids);
+        let lens_bytes = &bytes[..lens_byte_len];
+        let delta_bytes = &bytes[deltas_start..deltas_start + deltas_byte_len];
         let cp_bytes = &bytes[cp_start..];
-        let entries: &'a [RawSeqEntry] = bytemuck::try_cast_slice(entry_bytes)
-            .map_err(|e| anyhow::anyhow!("SeqDir entries slice cast error: {e}"))?;
+        let seq_lens: &'a [u16] = if lens_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(lens_bytes)
+                .map_err(|e| anyhow::anyhow!("SeqDir seq_lens slice cast error: {e}"))?
+        };
+        let member_deltas: &'a [RawMemberDeltaEntry] = if delta_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(delta_bytes)
+                .map_err(|e| anyhow::anyhow!("SeqDir member_deltas slice cast error: {e}"))?
+        };
         let checkpoints: &'a [ClusterDeltaOffset] = if cp_bytes.is_empty() {
             &[]
         } else {
@@ -613,7 +933,8 @@ impl<'a> PinnedIndexView<'a> {
                 .map_err(|e| anyhow::anyhow!("SeqDir checkpoints slice cast error: {e}"))?
         };
         Ok(SeqDirView {
-            entries,
+            seq_lens,
+            member_deltas,
             checkpoints,
         })
     }
@@ -625,48 +946,23 @@ impl<'a> PinnedIndexView<'a> {
     ) -> anyhow::Result<BiophysIndexView<'a>> {
         let bytes = Self::slice_section(raw, header, SectionKind::BiophysIndex, policy)?;
         let num_seqs = header.num_seqs as usize;
-        let num_clusters = header.num_clusters as usize;
-        let expected_bytes = expected_biophys_index_byte_len(num_seqs, num_clusters);
+        let num_multi_clusters = header.num_multi_clusters as usize;
+        let expected_bytes = expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters);
         if bytes.len() != expected_bytes {
             anyhow::bail!(
-                "Section 6 (BiophysIndex) byte length {} != expected {} for {num_seqs} sequences and {num_clusters} clusters",
+                "Section 6 (SoaBiophysIndex) byte length {} != expected {} for {num_seqs} sequences and {num_multi_clusters} multi-member clusters",
                 bytes.len(),
                 expected_bytes
             );
         }
         if bytes.is_empty() {
-            return Ok(BiophysIndexView {
-                seq_biophys: &[],
-                cluster_zones: &[],
-            });
+            return Ok(BiophysIndexView { soa: None });
         }
-        let members_byte_len = num_seqs * core::mem::size_of::<RawSeqBiophys>();
-        let zones_start = aligned_seq_biophys_byte_len(num_seqs);
-        let member_bytes = &bytes[..members_byte_len];
-        let zone_bytes = &bytes[zones_start..];
-        let seq_biophys: &'a [RawSeqBiophys] = if member_bytes.is_empty() {
-            &[]
-        } else {
-            bytemuck::try_cast_slice(member_bytes)
-                .map_err(|e| anyhow::anyhow!("BiophysIndex seq_biophys slice cast error: {e}"))?
-        };
-        let cluster_zones: &'a [RawClusterBiophysZone] = if zone_bytes.is_empty() {
-            &[]
-        } else {
-            bytemuck::try_cast_slice(zone_bytes)
-                .map_err(|e| anyhow::anyhow!("BiophysIndex cluster_zones slice cast error: {e}"))?
-        };
-        if seq_biophys.len() != num_seqs || cluster_zones.len() != num_clusters {
-            anyhow::bail!(
-                "Section 6 (BiophysIndex) cardinality mismatch: got ({}, {}), expected ({num_seqs}, {num_clusters})",
-                seq_biophys.len(),
-                cluster_zones.len()
-            );
-        }
-        Ok(BiophysIndexView {
-            seq_biophys,
-            cluster_zones,
-        })
+        let soa =
+            SoaBiophysView::from_bytes(bytes, num_seqs, num_multi_clusters).ok_or_else(|| {
+                anyhow::anyhow!("Invalid Section 6 (SoaBiophysView) header or column descriptors")
+            })?;
+        Ok(BiophysIndexView { soa: Some(soa) })
     }
 
     fn slice_section(
@@ -713,6 +1009,7 @@ impl<'a> PinnedIndexView<'a> {
         self.header
     }
 
+    /// Slice of multi-member cluster records (`0..num_multi_clusters`) in Section 1 (`ClusterDir`).
     #[inline]
     #[must_use]
     pub const fn clusters(&self) -> &'a [RawClusterMeta] {
@@ -727,8 +1024,8 @@ impl<'a> PinnedIndexView<'a> {
 
     #[inline]
     #[must_use]
-    pub const fn seqs(&self) -> &'a [RawSeqEntry] {
-        self.seq_dir.entries()
+    pub const fn seq_lens(&self) -> &'a [u16] {
+        self.seq_dir.seq_lens()
     }
 
     #[inline]
@@ -763,25 +1060,69 @@ impl<'a> PinnedIndexView<'a> {
         validate_section0_provenance_block(self.raw).ok().flatten()
     }
 
-    /// Zero-copy slice view of all `RawSeqEntry` records in Section 2 (`SeqDir`).
+    /// O(1) zero-allocation point lookup `SeqId -> RawSeqEntry` when `(cluster_id, first_seq_id)` are known.
     #[inline]
     #[must_use]
-    pub const fn seq_entries(&self) -> &'a [RawSeqEntry] {
-        self.seq_dir.entries()
+    pub fn seq_entry_in_cluster(
+        &self,
+        cluster_id: ClusterId,
+        first_seq_id: u32,
+        seq_id: SeqId,
+    ) -> Option<RawSeqEntry> {
+        let raw_id = seq_id.get();
+        let seq_len = self.seq_dir.seq_len(seq_id)?;
+        if raw_id == first_seq_id || u64::from(raw_id) >= self.header.multi_member_seq_end {
+            Some(RawSeqEntry {
+                seq_len,
+                local_delta_len: 0,
+                pct_id_to_centroid: 100,
+                cov_to_centroid: 100,
+            })
+        } else {
+            let d = self
+                .seq_dir
+                .member_delta(seq_id, cluster_id, first_seq_id)?;
+            Some(RawSeqEntry {
+                seq_len,
+                local_delta_len: d.local_delta_len,
+                pct_id_to_centroid: d.pct_id_to_centroid,
+                cov_to_centroid: d.cov_to_centroid,
+            })
+        }
     }
 
-    /// O(1) zero-allocation point lookup `SeqId -> &RawSeqEntry`.
+    /// Point lookup `SeqId -> RawSeqEntry` synthesizing centroid/singleton attributes seamlessly.
     #[inline]
     #[must_use]
-    pub fn seq_entry(&self, seq_id: SeqId) -> Option<&'a RawSeqEntry> {
-        self.seq_dir.entries().get(seq_id.get() as usize)
+    pub fn seq_entry(&self, seq_id: SeqId) -> Option<RawSeqEntry> {
+        let raw_id = seq_id.get();
+        let seq_len = self.seq_dir.seq_len(seq_id)?;
+        if u64::from(raw_id) >= self.header.multi_member_seq_end {
+            return Some(RawSeqEntry {
+                seq_len,
+                local_delta_len: 0,
+                pct_id_to_centroid: 100,
+                cov_to_centroid: 100,
+            });
+        }
+        let cid = self.cluster_id_for_seq(seq_id)?;
+        let meta = self.clusters.get(cid.get() as usize)?;
+        self.seq_entry_in_cluster(cid, meta.first_seq_id, seq_id)
     }
 
-    /// Resolves the owning `ClusterId` for `seq_id` in $O(\log C)$ via binary search over `clusters`.
+    /// Resolves the owning `ClusterId` for `seq_id` ($O(1)$ for Range B singletons, $O(\log C_{\text{multi}})$ for Range A).
     #[inline]
     #[must_use]
     pub fn cluster_id_for_seq(&self, seq_id: SeqId) -> Option<ClusterId> {
         let raw_id = seq_id.get();
+        if u64::from(raw_id) >= self.header.num_seqs {
+            return None;
+        }
+        if u64::from(raw_id) >= self.header.multi_member_seq_end {
+            let singleton_rank = u64::from(raw_id) - self.header.multi_member_seq_end;
+            let cid = (self.header.num_multi_clusters + singleton_rank) as u32;
+            return ClusterId::new(cid);
+        }
         let idx = self
             .clusters
             .partition_point(|c| c.first_seq_id <= raw_id)
@@ -794,38 +1135,39 @@ impl<'a> PinnedIndexView<'a> {
         }
     }
 
-    /// Resolves `(ClusterId, &RawClusterMeta)` for `seq_id` starting from `start_cluster_idx`,
+    /// Resolves `(ClusterId, RawClusterMeta)` for `seq_id` starting from `start_cluster_idx`,
     /// checking the current and immediately adjacent cluster in $O(1)$ before binary searching
-    /// the remaining prefix or suffix.
+    /// the remaining prefix or suffix (or resolving Range B singletons in $O(1)$).
     #[inline]
     #[must_use]
     pub fn cluster_id_for_seq_from(
         &self,
         seq_id: SeqId,
         start_cluster_idx: usize,
-    ) -> Option<(ClusterId, &'a RawClusterMeta)> {
+    ) -> Option<(ClusterId, RawClusterMeta)> {
+        let raw_id = seq_id.get();
+        if u64::from(raw_id) >= self.header.num_seqs {
+            return None;
+        }
+        if u64::from(raw_id) >= self.header.multi_member_seq_end {
+            let singleton_rank = u64::from(raw_id) - self.header.multi_member_seq_end;
+            let cid = ClusterId::new((self.header.num_multi_clusters + singleton_rank) as u32)?;
+            let meta = self.cluster_meta(cid)?;
+            return Some((cid, meta));
+        }
         if self.clusters.is_empty() {
             return None;
         }
-        let raw_id = seq_id.get();
         let cur_idx = start_cluster_idx.min(self.clusters.len() - 1);
-        let cur_meta = &self.clusters[cur_idx];
+        let cur_meta = self.clusters[cur_idx];
         if cur_meta.seq_id_range().contains(&raw_id) {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "clusters.len() is bounded by u32::MAX in Section 1"
-            )]
             let cid = ClusterId::new(cur_idx as u32)?;
             return Some((cid, cur_meta));
         }
         let idx = if raw_id > cur_meta.first_seq_id {
             let next_idx = cur_idx + 1;
-            let next_meta = self.clusters.get(next_idx)?;
+            let next_meta = *self.clusters.get(next_idx)?;
             if next_meta.seq_id_range().contains(&raw_id) {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "clusters.len() is bounded by u32::MAX in Section 1"
-                )]
                 let cid = ClusterId::new(next_idx as u32)?;
                 return Some((cid, next_meta));
             }
@@ -841,12 +1183,8 @@ impl<'a> PinnedIndexView<'a> {
                 .partition_point(|c| c.first_seq_id <= raw_id)
                 .checked_sub(1)?
         };
-        let meta = self.clusters.get(idx)?;
+        let meta = *self.clusters.get(idx)?;
         if meta.seq_id_range().contains(&raw_id) {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "clusters.len() is bounded by u32::MAX in Section 1"
-            )]
             let cid = ClusterId::new(idx as u32)?;
             Some((cid, meta))
         } else {
@@ -854,7 +1192,7 @@ impl<'a> PinnedIndexView<'a> {
         }
     }
 
-    /// Resolves a cluster member's `&RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
+    /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
     /// `DeltaRecord { offset, byte_len }`) in **at most 15 `u16` additions (`< 4 ns`)**.
     #[inline]
     #[must_use]
@@ -862,31 +1200,140 @@ impl<'a> PinnedIndexView<'a> {
         &self,
         cluster_meta: &RawClusterMeta,
         seq_id: SeqId,
-    ) -> Option<(&'a RawSeqEntry, ClusterMemberRole)> {
+    ) -> Option<(RawSeqEntry, ClusterMemberRole)> {
         let raw_id = seq_id.get();
         if !cluster_meta.seq_id_range().contains(&raw_id) {
             return None;
         }
-        let entry = self.seq_entry(seq_id)?;
-        let role = if raw_id == cluster_meta.first_seq_id {
-            ClusterMemberRole::Centroid
-        } else {
-            let offset = self
-                .seq_dir
-                .delta_offset(seq_id, cluster_meta.first_seq_id)?;
-            ClusterMemberRole::DeltaRecord {
-                offset,
-                byte_len: entry.local_delta_len,
-            }
+        if raw_id == cluster_meta.first_seq_id || cluster_meta.member_count <= 1 {
+            let seq_len = self.seq_dir.seq_len(seq_id)?;
+            return Some((
+                RawSeqEntry {
+                    seq_len,
+                    local_delta_len: 0,
+                    pct_id_to_centroid: 100,
+                    cov_to_centroid: 100,
+                },
+                ClusterMemberRole::Centroid,
+            ));
+        }
+        let cid = self.cluster_id_for_seq(SeqId::new(cluster_meta.first_seq_id)?)?;
+        let entry = self.seq_entry_in_cluster(cid, cluster_meta.first_seq_id, seq_id)?;
+        let offset = self
+            .seq_dir
+            .delta_offset(seq_id, cid, cluster_meta.first_seq_id)?;
+        let role = ClusterMemberRole::DeltaRecord {
+            offset,
+            byte_len: entry.local_delta_len,
         };
         Some((entry, role))
     }
 
-    /// O(1) zero-allocation cluster lookup `ClusterId -> &RawClusterMeta`.
+    /// Total number of clusters (`num_multi_clusters` + singletons) in the vault.
     #[inline]
     #[must_use]
-    pub fn cluster_meta(&self, cluster_id: ClusterId) -> Option<&'a RawClusterMeta> {
-        self.clusters.get(cluster_id.get() as usize)
+    pub const fn num_clusters(&self) -> usize {
+        self.header.num_clusters as usize
+    }
+
+    /// Number of multi-member clusters (`member_count >= 2`) in `ClusterDir`.
+    #[inline]
+    #[must_use]
+    pub const fn num_multi_clusters(&self) -> usize {
+        self.header.num_multi_clusters as usize
+    }
+
+    /// Resolves `cluster_id`'s `SeqId` range (`first_seq_id..first_seq_id + member_count`) in $O(1)$
+    /// without scanning checkpoints.
+    #[inline]
+    #[must_use]
+    pub fn cluster_seq_id_range(&self, cluster_id: ClusterId) -> core::ops::Range<u32> {
+        let c_idx = cluster_id.get() as usize;
+        if let Some(m) = self.clusters.get(c_idx) {
+            m.seq_id_range()
+        } else if (c_idx as u64) < self.header.num_clusters {
+            let singleton_rank = (c_idx as u64) - self.header.num_multi_clusters;
+            let seq_id_raw = (self.header.multi_member_seq_end + singleton_rank) as u32;
+            seq_id_raw..seq_id_raw.saturating_add(1)
+        } else {
+            0..0
+        }
+    }
+
+    /// Resolves `cluster_id`'s canonical sequence length in $O(1)$ without constructing full `RawClusterMeta`.
+    #[inline]
+    #[must_use]
+    pub fn cluster_centroid_len(&self, cluster_id: ClusterId) -> Option<u16> {
+        let c_idx = cluster_id.get() as usize;
+        if let Some(m) = self.clusters.get(c_idx) {
+            Some(m.centroid_len)
+        } else if (c_idx as u64) < self.header.num_clusters {
+            let singleton_rank = (c_idx as u64) - self.header.num_multi_clusters;
+            let seq_idx = (self.header.multi_member_seq_end + singleton_rank) as usize;
+            self.seq_dir.seq_lens().get(seq_idx).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Resolves `cluster_id`'s 5-bit packed AA byte offset in Sub-arena 3A in $O(1)$ via
+    /// `canonical_seq_checkpoints` (`64`-cluster stride).
+    #[inline]
+    #[must_use]
+    pub fn canonical_seq_offset(&self, cluster_id: ClusterId) -> Option<u64> {
+        let c_idx = cluster_id.get() as usize;
+        if let Some(m) = self.clusters.get(c_idx) {
+            return Some(m.centroid_data_offset);
+        }
+        if (c_idx as u64) >= self.header.num_clusters {
+            return None;
+        }
+        let cp_table_start = align_up(self.header.centroid_aa_bytes as usize, CACHE_LINE_ALIGN);
+        let num_seq_cps =
+            (self.header.num_clusters as usize).div_ceil(CANONICAL_SEQ_CHECKPOINT_STRIDE);
+        let cp_table_end = cp_table_start.checked_add(num_seq_cps * core::mem::size_of::<u64>())?;
+        let cp_bytes = self.centroid_arena.get(cp_table_start..cp_table_end)?;
+        let cp_slice: &[u64] = bytemuck::try_cast_slice(cp_bytes).ok()?;
+        let cp_idx = c_idx / CANONICAL_SEQ_CHECKPOINT_STRIDE;
+        let mut offset = *cp_slice.get(cp_idx)?;
+        let scan_start = cp_idx * CANONICAL_SEQ_CHECKPOINT_STRIDE;
+        for k in scan_start..c_idx {
+            let len = if let Some(m) = self.clusters.get(k) {
+                m.centroid_len as usize
+            } else {
+                let rank = (k as u64) - self.header.num_multi_clusters;
+                let s_idx = (self.header.multi_member_seq_end + rank) as usize;
+                (*self.seq_dir.seq_lens().get(s_idx)?) as usize
+            };
+            offset = offset.saturating_add(pvault_core::packed::packed_5bit_byte_len(len) as u64);
+        }
+        Some(offset)
+    }
+
+    /// O(1) zero-allocation cluster lookup `ClusterId -> RawClusterMeta` (synthesizing Range B singletons on the fly).
+    #[inline]
+    #[must_use]
+    pub fn cluster_meta(&self, cluster_id: ClusterId) -> Option<RawClusterMeta> {
+        let c_idx = cluster_id.get() as usize;
+        if let Some(&meta) = self.clusters.get(c_idx) {
+            return Some(meta);
+        }
+        if (c_idx as u64) >= self.header.num_clusters {
+            return None;
+        }
+        let singleton_rank = (c_idx as u64) - self.header.num_multi_clusters;
+        let seq_id_raw = (self.header.multi_member_seq_end + singleton_rank) as u32;
+        let centroid_len = *self.seq_dir.seq_lens().get(seq_id_raw as usize)?;
+        let centroid_data_offset = self.canonical_seq_offset(cluster_id)?;
+        Some(RawClusterMeta {
+            first_seq_id: seq_id_raw,
+            member_count: 1,
+            centroid_len,
+            delta_shard_id: pvault_core::types::ShardId::MONOLITHIC.get(),
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset,
+        })
     }
 
     /// Returns the contiguous 5-bit AA sub-arena prefix `[0..aa_arena_aligned_bytes)` of Section 3
@@ -894,14 +1341,10 @@ impl<'a> PinnedIndexView<'a> {
     #[inline]
     #[must_use]
     pub fn centroid_aa_arena(&self) -> &'a [u8] {
-        let Some(last) = self.clusters.last() else {
+        let aa_raw_end = self.header.centroid_aa_bytes as usize;
+        if aa_raw_end == 0 {
             return &[];
-        };
-        let Some(aa_raw_end) = (last.centroid_data_offset as usize).checked_add(
-            pvault_core::packed::packed_5bit_byte_len(last.centroid_len as usize),
-        ) else {
-            return &[];
-        };
+        }
         let aligned_end = align_up(aa_raw_end, CACHE_LINE_ALIGN).min(self.centroid_arena.len());
         &self.centroid_arena[..aligned_end]
     }
@@ -910,25 +1353,31 @@ impl<'a> PinnedIndexView<'a> {
     /// de-interleaved `ent_sub_arena` in Section 3 (`CentroidArena`)
     /// in $O(1)$ time via the 32-cluster stride checkpoint table.
     ///
-    /// Singleton clusters (`member_count <= 1`) store `0` entropy bytes on disk and return `Some(&[])`.
+    /// Singleton clusters (`member_count <= 1` or Range B `c_idx >= num_multi_clusters`) store `0`
+    /// entropy bytes on disk and return `Some(&[])`.
     #[inline]
     #[must_use]
     pub fn centroid_entropy_slice(&self, cluster_id: ClusterId) -> Option<&'a [u8]> {
         let c_idx = cluster_id.get() as usize;
-        let meta = self.clusters.get(c_idx)?;
+        if (c_idx as u64) >= self.header.num_clusters {
+            return None;
+        }
+        let Some(meta) = self.clusters.get(c_idx) else {
+            // Range B singleton
+            return Some(&[]);
+        };
         if meta.member_count <= 1 {
             return Some(&[]);
         }
-        let last = self.clusters.last()?;
-        let aa_raw_end = (last.centroid_data_offset as usize).checked_add(
-            pvault_core::packed::packed_5bit_byte_len(last.centroid_len as usize),
-        )?;
-        let cp_table_start = align_up(aa_raw_end, CACHE_LINE_ALIGN);
-        let num_cps = self.clusters.len().div_ceil(ENT_CHECKPOINT_STRIDE);
-        let cp_table_bytes = num_cps.checked_mul(core::mem::size_of::<u64>())?;
-        let cp_table_end = cp_table_start.checked_add(cp_table_bytes)?;
-        let ent_arena_start = align_up(cp_table_end, CACHE_LINE_ALIGN);
-        let cp_bytes = self.centroid_arena.get(cp_table_start..cp_table_end)?;
+        let seq_cp_start = align_up(self.header.centroid_aa_bytes as usize, CACHE_LINE_ALIGN);
+        let num_seq_cps =
+            (self.header.num_clusters as usize).div_ceil(CANONICAL_SEQ_CHECKPOINT_STRIDE);
+        let ent_cp_start = seq_cp_start.checked_add(num_seq_cps * core::mem::size_of::<u64>())?;
+        let num_ent_cps = self.clusters.len().div_ceil(ENT_CHECKPOINT_STRIDE);
+        let ent_cp_bytes_len = num_ent_cps.checked_mul(core::mem::size_of::<u64>())?;
+        let ent_cp_end = ent_cp_start.checked_add(ent_cp_bytes_len)?;
+        let ent_arena_start = align_up(ent_cp_end, CACHE_LINE_ALIGN);
+        let cp_bytes = self.centroid_arena.get(ent_cp_start..ent_cp_end)?;
         let cp_slice: &[u64] = bytemuck::try_cast_slice(cp_bytes).ok()?;
         let cp_idx = c_idx / ENT_CHECKPOINT_STRIDE;
         let mut ent_off = (*cp_slice.get(cp_idx)?) as usize;
@@ -953,11 +1402,13 @@ impl<'a> PinnedIndexView<'a> {
         cluster_id: ClusterId,
         out: &mut Vec<pvault_core::types::EntropyBin>,
     ) -> bool {
-        let Some(meta) = self.clusters.get(cluster_id.get() as usize) else {
+        let Some(len_u16) = self.cluster_centroid_len(cluster_id) else {
             return false;
         };
-        let len = meta.centroid_len as usize;
-        if meta.member_count <= 1 {
+        let len = len_u16 as usize;
+        let c_idx = cluster_id.get() as usize;
+        let is_singleton = self.clusters.get(c_idx).is_none_or(|m| m.member_count <= 1);
+        if is_singleton {
             out.clear();
             out.resize(len, pvault_core::types::EntropyBin::Conserved);
             return true;
@@ -976,8 +1427,8 @@ impl<'a> PinnedIndexView<'a> {
         &self,
         cluster_id: ClusterId,
     ) -> Option<Vec<pvault_core::types::EntropyBin>> {
-        let meta = self.clusters.get(cluster_id.get() as usize)?;
-        let mut out = Vec::with_capacity(meta.centroid_len as usize);
+        let len = self.cluster_centroid_len(cluster_id)? as usize;
+        let mut out = Vec::with_capacity(len);
         self.unpack_centroid_entropy_into(cluster_id, &mut out)
             .then_some(out)
     }
@@ -988,17 +1439,18 @@ impl<'a> PinnedIndexView<'a> {
     #[inline]
     #[must_use]
     pub fn cluster_conserved_pct(&self, cluster_id: ClusterId) -> Option<f32> {
-        let meta = self.clusters.get(cluster_id.get() as usize)?;
-        if meta.centroid_len == 0 {
+        let centroid_len = self.cluster_centroid_len(cluster_id)?;
+        if centroid_len == 0 {
             return Some(0.0);
         }
-        if meta.member_count <= 1 {
+        let c_idx = cluster_id.get() as usize;
+        if self.clusters.get(c_idx).is_none_or(|m| m.member_count <= 1) {
             return Some(100.0);
         }
         let slice = self.centroid_entropy_slice(cluster_id)?;
         let conserved =
-            pvault_core::packed::count_conserved_entropy_2bit(slice, meta.centroid_len as usize);
-        Some((100.0 * (conserved as f32)) / f32::from(meta.centroid_len))
+            pvault_core::packed::count_conserved_entropy_2bit(slice, centroid_len as usize);
+        Some((100.0 * (conserved as f32)) / f32::from(centroid_len))
     }
 
     #[inline]
@@ -1007,17 +1459,51 @@ impl<'a> PinnedIndexView<'a> {
         self.biophys_index
     }
 
-    /// Zero-copy slice view of all `RawSeqBiophys` records in Section 6 (`BiophysIndex`).
+    /// Returns the zero-copy 14-column planar [`SoaBiophysView`] in Section 6 (`BiophysIndex`).
     #[inline]
     #[must_use]
-    pub const fn seq_biophys(&self) -> &'a [RawSeqBiophys] {
-        self.biophys_index.seq_biophys()
+    pub const fn soa_biophys(&self) -> Option<SoaBiophysView<'a>> {
+        self.biophys_index.soa()
     }
 
-    /// Zero-copy slice view of all `RawClusterBiophysZone` records in Section 6 (`BiophysIndex`).
+    /// Reconstructs a `RawSeqBiophys` record for `seq_idx` from the planar `SoaBiophysView`.
     #[inline]
     #[must_use]
-    pub const fn cluster_biophys_zones(&self) -> &'a [RawClusterBiophysZone] {
+    pub fn seq_biophys_at(&self, seq_idx: usize) -> Option<RawSeqBiophys> {
+        self.biophys_index.raw_seq_biophys(seq_idx)
+    }
+
+    /// Reconstructs a `RawSeqBiophys` record for `seq_id` from the planar `SoaBiophysView`.
+    #[inline]
+    #[must_use]
+    pub fn seq_biophys(&self, seq_id: SeqId) -> Option<RawSeqBiophys> {
+        self.biophys_index.raw_seq_biophys(seq_id.get() as usize)
+    }
+
+    /// Zero-copy slice view of all `RawClusterBiophysZone` records (`0..num_multi_clusters`) in Section 6 (`BiophysIndex`).
+    #[inline]
+    #[must_use]
+    pub fn cluster_biophys_zones(&self) -> &'a [RawClusterBiophysZone] {
         self.biophys_index.cluster_zones()
+    }
+
+    /// Resolves or synthesizes the `RawClusterBiophysZone` for `cluster_id` (Range A multi-member or Range B singleton).
+    #[inline]
+    #[must_use]
+    pub fn cluster_biophys_zone(&self, cluster_id: ClusterId) -> Option<RawClusterBiophysZone> {
+        let c_idx = cluster_id.get() as usize;
+        let zones = self.biophys_index.cluster_zones();
+        if let Some(&zone) = zones.get(c_idx) {
+            return Some(zone);
+        }
+        if (c_idx as u64) >= self.header.num_clusters {
+            return None;
+        }
+        let singleton_rank = (c_idx as u64) - self.header.num_multi_clusters;
+        let seq_idx = (self.header.multi_member_seq_end + singleton_rank) as usize;
+        let seq_len = *self.seq_dir.seq_lens().get(seq_idx)?;
+        let soa = self.soa_biophys()?;
+        let raw = soa.raw_seq_biophys(seq_idx);
+        Some(soa.singleton_zone(seq_idx, seq_len, raw))
     }
 }

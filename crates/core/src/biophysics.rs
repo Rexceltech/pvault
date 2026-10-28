@@ -13,8 +13,11 @@
 //! - Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$)
 
 use crate::packed::packed_5bit_byte_len;
-use crate::simd::packed_8x_5bit_has_lane_eq;
-use crate::types::{RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, ZoneMatch};
+use crate::simd::{eval_u8_lut_mask64, eval_u8_range_mask64, packed_8x_5bit_has_lane_eq};
+use crate::types::{
+    BiophysicsColumnId, PVSOA_BIOPHYS_MAGIC, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry,
+    RawSoaBiophysHeader, Residue, ZoneMatch,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -1629,15 +1632,12 @@ impl CompiledBiophysPredicate {
         self.metric
     }
 
-    /// Returns `true` if this predicate requires `RawSeqEntry.seq_len` when evaluating individual
-    /// members (`MolecularWeightDa` or `CysPct`).
+    /// Returns `true` if this predicate requires `seq_len` when evaluating individual
+    /// members in `SoaBiophysView` (`MolecularWeightDa`).
     #[inline]
     #[must_use]
     pub const fn needs_seq_len(&self) -> bool {
-        matches!(
-            self.metric,
-            BiophysicsMetric::MolecularWeightDa | BiophysicsMetric::CysPct
-        )
+        matches!(self.metric, BiophysicsMetric::MolecularWeightDa)
     }
 
     /// Returns `true` if no representable quantized value can ever satisfy this predicate.
@@ -1788,6 +1788,348 @@ impl CompiledBiophysPredicate {
                 ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
             }
         }
+    }
+
+    /// Returns the [`BiophysicsColumnId`] backing this predicate (`None` for `MolecularWeightDa`,
+    /// which combines `seq_len` and `MeanResidueMass`).
+    #[inline]
+    #[must_use]
+    pub const fn column_id(&self) -> Option<BiophysicsColumnId> {
+        match self.metric {
+            BiophysicsMetric::IsoelectricPoint => Some(BiophysicsColumnId::IsoelectricPoint),
+            BiophysicsMetric::Gravy => Some(BiophysicsColumnId::Gravy),
+            BiophysicsMetric::NetChargePh74 => Some(BiophysicsColumnId::NetChargePh74),
+            BiophysicsMetric::ShannonEntropyBits => Some(BiophysicsColumnId::ShannonEntropyBits),
+            BiophysicsMetric::AliphaticIndex => Some(BiophysicsColumnId::AliphaticIndex),
+            BiophysicsMetric::CysCount => Some(BiophysicsColumnId::CysCount),
+            BiophysicsMetric::ProCount => Some(BiophysicsColumnId::ProCount),
+            BiophysicsMetric::TrpTyrCount => Some(BiophysicsColumnId::TrpTyrCount),
+            BiophysicsMetric::AromaticPct => Some(BiophysicsColumnId::AromaticPct),
+            BiophysicsMetric::FractionChargedResidues => {
+                Some(BiophysicsColumnId::FractionChargedResidues)
+            }
+            BiophysicsMetric::Uv280Extinction => Some(BiophysicsColumnId::Uv280Extinction),
+            BiophysicsMetric::MaxHydropathyWindow19 => {
+                Some(BiophysicsColumnId::MaxHydropathyWindow19)
+            }
+            BiophysicsMetric::CysPct => Some(BiophysicsColumnId::CysPct),
+            BiophysicsMetric::MolecularWeightDa => None,
+        }
+    }
+
+    /// Evaluates this predicate across a slice of up to 64 contiguous sequence entries starting at
+    /// `base_seq_idx` in `soa`, returning a `u64` bitmask (`bit k == 1` iff sequence `base_seq_idx + k` matches).
+    ///
+    /// Uses 32-wide AVX2 (`eval_u8_range_mask64`) for single-interval predicates over any of the 13
+    /// direct `1 B/seq` `SoA` columns (including precomputed `CysPct`), touching only `1 B/seq` instead of `12 B/seq`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_soa_chunk64(
+        &self,
+        soa: &SoaBiophysView<'_>,
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+    ) -> u64 {
+        let n = count.min(64);
+        if n == 0 {
+            return 0;
+        }
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        match &self.repr {
+            CompiledBiophysRepr::ByteLut {
+                lut,
+                single_interval,
+                ..
+            } => {
+                let Some(col_id) = self.column_id() else {
+                    return 0;
+                };
+                let full_col = soa.column(col_id);
+                if let Some((lo, hi)) = *single_interval {
+                    let simd_len = (full_col.len().saturating_sub(base_seq_idx))
+                        .min(n.next_multiple_of(32).min(64));
+                    eval_u8_range_mask64(&full_col[base_seq_idx..base_seq_idx + simd_len], lo, hi)
+                        & valid_mask
+                } else {
+                    let col_slice = &full_col[base_seq_idx..base_seq_idx + n];
+                    eval_u8_lut_mask64(col_slice, lut) & valid_mask
+                }
+            }
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                let mass_col = &soa.column(BiophysicsColumnId::MeanResidueMass)
+                    [base_seq_idx..base_seq_idx + n];
+                let len_slice = &seq_lens[base_seq_idx..base_seq_idx + n];
+                let mut mask = 0u64;
+                for i in 0..n {
+                    let mw_deca = member_mw_deca_da(len_slice[i], mass_col[i]);
+                    if ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+        }
+    }
+}
+
+/// Zero-copy Structure-of-Arrays (`SoA`) view over the 14 `1 B/seq` biophysical columns and
+/// multi-member cluster zone maps in `SectionKind::BiophysIndex` (`INV-P2-SOA-SIMD`).
+#[derive(Copy, Clone, Debug)]
+pub struct SoaBiophysView<'a> {
+    num_seqs: usize,
+    columns: [&'a [u8]; BiophysicsColumnId::COUNT],
+    zones: &'a [RawClusterBiophysZone],
+}
+
+impl<'a> SoaBiophysView<'a> {
+    /// Parses and validates a zero-copy [`SoaBiophysView`] from `section_bytes`.
+    #[must_use]
+    pub fn from_bytes(
+        section_bytes: &'a [u8],
+        expected_num_seqs: usize,
+        expected_num_multi_clusters: usize,
+    ) -> Option<Self> {
+        let hdr_size = core::mem::size_of::<RawSoaBiophysHeader>();
+        if section_bytes.len() < hdr_size {
+            return None;
+        }
+        let hdr: &RawSoaBiophysHeader =
+            bytemuck::try_from_bytes(&section_bytes[..hdr_size]).ok()?;
+        if hdr.magic != PVSOA_BIOPHYS_MAGIC {
+            return None;
+        }
+        if usize::try_from(hdr.num_seqs).ok()? != expected_num_seqs
+            || usize::try_from(hdr.num_multi_clusters).ok()? != expected_num_multi_clusters
+        {
+            return None;
+        }
+
+        let mut cols = [&[][..]; BiophysicsColumnId::COUNT];
+        for (i, desc) in hdr.columns.iter().enumerate() {
+            let start = usize::try_from(desc.offset).ok()?;
+            let len = usize::try_from(desc.byte_len).ok()?;
+            if len != expected_num_seqs || usize::from(desc.column_id) != i {
+                return None;
+            }
+            let end = start.checked_add(len)?;
+            cols[i] = section_bytes.get(start..end)?;
+        }
+
+        let zones_start = usize::try_from(hdr.zones_offset).ok()?;
+        let zones_byte_len = expected_num_multi_clusters
+            .checked_mul(core::mem::size_of::<RawClusterBiophysZone>())?;
+        let zones_end = zones_start.checked_add(zones_byte_len)?;
+        let zones_bytes = section_bytes.get(zones_start..zones_end)?;
+        let zones: &[RawClusterBiophysZone] = if zones_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(zones_bytes).ok()?
+        };
+
+        Some(Self {
+            num_seqs: expected_num_seqs,
+            columns: cols,
+            zones,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_seqs(&self) -> usize {
+        self.num_seqs
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn column(&self, id: BiophysicsColumnId) -> &'a [u8] {
+        self.columns[id.as_usize()]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn zones(&self) -> &'a [RawClusterBiophysZone] {
+        self.zones
+    }
+
+    /// Reconstructs the 12-byte [`RawSeqBiophys`] record for sequence `seq_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub const fn raw_seq_biophys(&self, seq_idx: usize) -> RawSeqBiophys {
+        RawSeqBiophys {
+            pi_q: self.columns[BiophysicsColumnId::IsoelectricPoint.as_usize()][seq_idx],
+            gravy_q: (self.columns[BiophysicsColumnId::Gravy.as_usize()][seq_idx] ^ 0x80)
+                .cast_signed(),
+            charge_q: (self.columns[BiophysicsColumnId::NetChargePh74.as_usize()][seq_idx] ^ 0x80)
+                .cast_signed(),
+            entropy_q: self.columns[BiophysicsColumnId::ShannonEntropyBits.as_usize()][seq_idx],
+            ai_q: self.columns[BiophysicsColumnId::AliphaticIndex.as_usize()][seq_idx],
+            cys: self.columns[BiophysicsColumnId::CysCount.as_usize()][seq_idx],
+            pro: self.columns[BiophysicsColumnId::ProCount.as_usize()][seq_idx],
+            trp_tyr: self.columns[BiophysicsColumnId::TrpTyrCount.as_usize()][seq_idx],
+            aromatic_pct_q: self.columns[BiophysicsColumnId::AromaticPct.as_usize()][seq_idx],
+            fcr_q: self.columns[BiophysicsColumnId::FractionChargedResidues.as_usize()][seq_idx],
+            a280_q: self.columns[BiophysicsColumnId::Uv280Extinction.as_usize()][seq_idx],
+            max_hydro_19_q: (self.columns[BiophysicsColumnId::MaxHydropathyWindow19.as_usize()]
+                [seq_idx]
+                ^ 0x80)
+                .cast_signed(),
+        }
+    }
+
+    /// Returns the quantized `mean_res_mass_q` for `seq_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub const fn mean_res_mass_q(&self, seq_idx: usize) -> u8 {
+        self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()][seq_idx]
+    }
+
+    /// Returns the quantized `cys_pct_q` for `seq_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub const fn cys_pct_q(&self, seq_idx: usize) -> u8 {
+        self.columns[BiophysicsColumnId::CysPct.as_usize()][seq_idx]
+    }
+
+    /// Synthesizes a 1-member `RawClusterBiophysZone` for a Range B singleton `seq_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn singleton_zone(
+        &self,
+        seq_idx: usize,
+        seq_len: u16,
+        raw: RawSeqBiophys,
+    ) -> RawClusterBiophysZone {
+        let mean_res_mass_q = self.mean_res_mass_q(seq_idx);
+        let cys_pct_q = self.cys_pct_q(seq_idx);
+        let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
+        RawClusterBiophysZone {
+            min: raw,
+            max: raw,
+            min_mw_deca_da: mw_deca,
+            max_mw_deca_da: mw_deca,
+            min_cys_pct_q: cys_pct_q,
+            max_cys_pct_q: cys_pct_q,
+            mean_res_mass_q,
+            reserved: 0,
+        }
+    }
+
+    /// Extracts the 14 `1 B/seq` planar column bytes for a sequence from its `RawSeqBiophys`,
+    /// `seq_len`, and cluster `mean_res_mass_q`.
+    #[inline]
+    #[must_use]
+    pub fn extract_column_values(
+        raw: &RawSeqBiophys,
+        seq_len: u16,
+        mean_res_mass_q: u8,
+    ) -> [u8; BiophysicsColumnId::COUNT] {
+        [
+            raw.pi_q,
+            i8_to_u8_biased(raw.gravy_q),
+            i8_to_u8_biased(raw.charge_q),
+            raw.entropy_q,
+            raw.ai_q,
+            raw.cys,
+            raw.pro,
+            raw.trp_tyr,
+            raw.aromatic_pct_q,
+            raw.fcr_q,
+            raw.a280_q,
+            i8_to_u8_biased(raw.max_hydro_19_q),
+            member_cys_pct_q(raw.cys, seq_len),
+            mean_res_mass_q,
+        ]
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s against a cluster's 32-byte
+    /// [`RawClusterBiophysZone`] in $O(1)$, short-circuiting on the first [`ZoneMatch::NoneMatch`].
+    #[inline]
+    #[must_use]
+    pub fn evaluate_zone_conjunction(
+        preds: &[CompiledBiophysPredicate],
+        zone: &RawClusterBiophysZone,
+    ) -> ZoneMatch {
+        let mut all_match = true;
+        for cp in preds {
+            match cp.evaluate_zone(zone) {
+                ZoneMatch::NoneMatch => return ZoneMatch::NoneMatch,
+                ZoneMatch::SomeMayMatch => all_match = false,
+                ZoneMatch::AllMatch => {}
+            }
+        }
+        if all_match {
+            ZoneMatch::AllMatch
+        } else {
+            ZoneMatch::SomeMayMatch
+        }
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s across up to 64 contiguous sequences
+    /// starting at `base_seq_idx` using AVX2 32-wide range comparisons, short-circuiting as soon as
+    /// the 64-sequence bitmask becomes `0`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+    ) -> u64 {
+        let n = count.min(64);
+        if n == 0 {
+            return 0;
+        }
+        let mut mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        for cp in preds {
+            mask &= cp.evaluate_soa_chunk64(self, seq_lens, base_seq_idx, n);
+            if mask == 0 {
+                return 0;
+            }
+        }
+        mask
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s for a single sequence `seq_idx`
+    /// touching only the referenced `1 B/seq` columns.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_member(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_idx: usize,
+        seq_len: u16,
+    ) -> bool {
+        for cp in preds {
+            let matched = match &cp.repr {
+                CompiledBiophysRepr::ByteLut {
+                    lut,
+                    single_interval,
+                    ..
+                } => {
+                    let Some(col_id) = cp.column_id() else {
+                        return false;
+                    };
+                    let val = self.columns[col_id.as_usize()][seq_idx];
+                    if let Some((lo, hi)) = *single_interval {
+                        val >= lo && val <= hi
+                    } else {
+                        (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
+                    }
+                }
+                CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                    let mass_q =
+                        self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()][seq_idx];
+                    let mw_deca = member_mw_deca_da(seq_len, mass_q);
+                    ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
+                }
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
     }
 }
 

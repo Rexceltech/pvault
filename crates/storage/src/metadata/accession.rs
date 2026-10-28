@@ -931,38 +931,12 @@ impl crate::metadata::MetadataIndex {
         filtered
     }
 
-    /// Computes the lexicographical accession rank (`0..num_seqs`) for `seq_id` in $O(\log(N/128))$
-    /// time with `0 B` of persistent RAM.
+    /// Computes the lexicographical accession rank (`0..num_seqs`) for `seq_id` in $O(1)$
+    /// time directly from `seq_to_acc_slot` (`INV-P2-PROSE-DESC`).
     #[must_use]
     pub fn accession_rank(&self, seq_id: pvault_core::types::SeqId) -> Option<u32> {
-        let n_buckets = self.bucket_count();
-        if n_buckets == 0 {
-            return None;
-        }
-        let (acc, target_raw) = (self.get_accession(seq_id).ok()?, seq_id.get());
-        for b_idx in self.find_candidate_bucket(&acc)..n_buckets {
-            let (mut found_rank, mut past_acc) = (None, false);
-            self.scan_bucket(
-                b_idx,
-                crate::metadata::ACC_BUCKET_SIZE,
-                |slot, acc_str, seq_id_raw| match acc_str.cmp(acc.as_str()) {
-                    std::cmp::Ordering::Equal if seq_id_raw == target_raw => {
-                        found_rank =
-                            u32::try_from(b_idx * crate::metadata::ACC_BUCKET_SIZE + slot).ok();
-                        false
-                    }
-                    std::cmp::Ordering::Less | std::cmp::Ordering::Equal => true,
-                    std::cmp::Ordering::Greater => {
-                        past_acc = true;
-                        false
-                    }
-                },
-            );
-            if found_rank.is_some() || past_acc {
-                return found_rank;
-            }
-        }
-        None
+        let (bucket_idx, slot_in_bucket) = self.seq_to_acc_slot_entry(seq_id.get() as usize)?;
+        u32::try_from(bucket_idx * crate::metadata::ACC_BUCKET_SIZE + slot_in_bucket).ok()
     }
 }
 

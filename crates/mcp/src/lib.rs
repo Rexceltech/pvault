@@ -140,6 +140,22 @@ impl<S: VaultStorage> McpServer<S> {
                 return Some((with_ext, svc.clone()));
             }
         }
+        if let Some((parent_vault, tier)) = VaultService::<S>::parse_pfam_tier_vault_alias(name) {
+            let base_svc = self
+                .named_vaults
+                .get(parent_vault)
+                .or_else(|| self.named_vaults.get("pfam_a"))
+                .cloned()
+                .or_else(|| {
+                    (self.default_vault_name == parent_vault
+                        || self.default_vault_name == "pfam_a"
+                        || self.reader.domain_sidecar().is_some())
+                    .then(|| self.service())
+                })?;
+            if let Ok(tiered) = base_svc.with_pfam_tier(tier) {
+                return Some((name.to_owned(), tiered));
+            }
+        }
         None
     }
 

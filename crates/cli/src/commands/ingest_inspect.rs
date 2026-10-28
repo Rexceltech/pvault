@@ -16,7 +16,7 @@ use std::io::Write;
 use std::time::Instant;
 
 pub(crate) fn cmd_ingest(args: &IngestArgs, compute_threads: usize) -> anyhow::Result<()> {
-    let source = IngestSource::resolve(
+    let source = IngestSource::resolve_multi(
         &args.input,
         args.format.into(),
         args.clusters_tsv.as_deref(),
@@ -25,7 +25,7 @@ pub(crate) fn cmd_ingest(args: &IngestArgs, compute_threads: usize) -> anyhow::R
     let fallback_name = args
         .output
         .file_name()
-        .or_else(|| args.input.file_name())
+        .or_else(|| args.input.first().and_then(|p| p.file_name()))
         .and_then(|s| s.to_str())
         .unwrap_or("vault.pvault");
     let mut prov = build_provenance_from_cli(&args.provenance, fallback_name)?;

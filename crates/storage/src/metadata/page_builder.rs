@@ -81,16 +81,6 @@ impl PagePrefixKind {
             _ => Self::None,
         }
     }
-
-    #[inline]
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::UniRef100 => "UniRef100_",
-            Self::UniRef90 => "UniRef90_",
-            Self::UniRef50 => "UniRef50_",
-        }
-    }
 }
 
 /// Pre-parsed taxonomy organism span inside a member description.
@@ -454,7 +444,7 @@ impl HeaderPageSpooler {
         spool_dir: Option<&Path>,
         cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {
-        if !accession.is_empty() || !description.is_empty() {
+        if !description.is_empty() {
             self.pending_page_non_empty = true;
         }
         self.desc_scratch.clear();
@@ -488,7 +478,7 @@ impl HeaderPageSpooler {
 
     #[inline]
     fn append_resolved_slot(&mut self, slot: &ResolvedPageSlotInput<'_>) {
-        if !slot.accession.is_empty() || !slot.description.is_empty() {
+        if !slot.description.is_empty() {
             self.pending_page_non_empty = true;
         }
         self.desc_scratch.clear();
@@ -598,7 +588,7 @@ impl HeaderPageSpooler {
         let mut desc_scratch = Vec::with_capacity(256);
         let mut non_empty = false;
         for slot in page_slots {
-            if !slot.accession.is_empty() || !slot.description.is_empty() {
+            if !slot.description.is_empty() {
                 non_empty = true;
             }
             desc_scratch.clear();
@@ -787,6 +777,18 @@ impl HeaderPageSpooler {
     ) -> anyhow::Result<()> {
         self.seal_current_page_with_pack(spool_dir, cold_pack.as_deref_mut())?;
         self.flush_queued_pages_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+
+        // Phase 2 (`INV-P2-PROSE-DESC`): When zero non-empty prose descriptions exist in the vault
+        // (e.g., `pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`, `pfam_a`), elide `page_offsets` entirely (`0` pages, `0 B`)!
+        if cold_pack.is_none() && self.page_arena_byte_len == 0 {
+            self.page_offsets_spool = None;
+            self.page_arena_spool = None;
+            self.page_offsets_mem.clear();
+            self.page_arena_mem.clear();
+            write_u32_io(out, 0u32)?;
+            write_u64_io(out, 0u64)?;
+            return Ok(());
+        }
 
         if cold_pack.is_some() {
             anyhow::ensure!(

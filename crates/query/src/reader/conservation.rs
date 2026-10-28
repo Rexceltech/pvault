@@ -339,14 +339,13 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
         }
 
         // Compute identity-bucket weighted effective MSA depth (Neff)
-        let seqs_dir = view.seqs();
         let mut bucket_counts = [0u32; IdentityBucket::COUNT];
         for &raw_id in &matched_ids {
             let pct_id = if raw_id == meta.first_seq_id {
                 100
             } else {
-                seqs_dir
-                    .get(raw_id as usize)
+                SeqId::new(raw_id)
+                    .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
                     .map_or(100, |e| e.pct_id_to_centroid)
             };
             let b = IdentityBucket::from_pct_id(pct_id).as_usize();
@@ -371,7 +370,7 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
                 || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
                 |(mut diff, mut counts), &raw_id| {
                     if let Some(seq_id) = SeqId::new(raw_id)
-                        && let Some((entry, role)) = view.resolve_cluster_member(meta, seq_id)
+                        && let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id)
                     {
                         match role {
                             ClusterMemberRole::Centroid => {

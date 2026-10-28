@@ -218,17 +218,16 @@ fn decode_winning_paired_rows<S: VaultStorage>(
             let mut concat_a3m = Vec::new();
 
             for (chain_idx, cand) in tuple.iter().enumerate() {
-                let meta: &RawClusterMeta =
-                    view.cluster_meta(cand.cluster_id).ok_or_else(|| {
-                        anyhow::anyhow!("ClusterId {} out of bounds", cand.cluster_id.get())
-                    })?;
+                let meta: RawClusterMeta = view.cluster_meta(cand.cluster_id).ok_or_else(|| {
+                    anyhow::anyhow!("ClusterId {} out of bounds", cand.cluster_id.get())
+                })?;
                 let (profile, q_to_c, block_bytes) = cluster_cache
                     .get(&(chain_idx, cand.cluster_id))
                     .ok_or_else(|| anyhow::anyhow!("Missing cached cluster state"))?;
 
                 let q_res = chains[chain_idx].residues;
                 let part_a3m = reader.project_member_to_query_a3m(
-                    meta,
+                    &meta,
                     cand.seq_id,
                     profile,
                     q_res,

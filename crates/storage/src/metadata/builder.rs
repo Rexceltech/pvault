@@ -516,6 +516,18 @@ impl StreamingMetadataBuilder {
         let offsets = std::mem::take(&mut self.accession_offsets);
         let sorted_indices = sort_accessions_radix_multikey(&arena, &offsets, self.num_seqs);
 
+        let mut seq_to_acc_slot = vec![0u32; self.num_seqs as usize];
+        for (sorted_rank, &seq_id) in sorted_indices.iter().enumerate() {
+            let bucket_idx = sorted_rank / ACC_BUCKET_SIZE;
+            let slot_in_bucket = sorted_rank % ACC_BUCKET_SIZE;
+            if let Ok(b_u32) = u32::try_from(bucket_idx)
+                && let Ok(s_u32) = u32::try_from(slot_in_bucket)
+                && let Some(slot_ref) = seq_to_acc_slot.get_mut(seq_id as usize)
+            {
+                *slot_ref = (b_u32 << 7) | (s_u32 & 0x7F);
+            }
+        }
+
         let encoded_buckets = Self::encode_bucket_batch(
             &arena,
             &offsets,
@@ -546,9 +558,14 @@ impl StreamingMetadataBuilder {
         for b in encoded_buckets {
             out.write_all(&b)?;
         }
+        write_pod_slice_io(out, &seq_to_acc_slot)?;
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass external K-way tournament merge over spooled front-coded accession runs and seq_to_acc_slot emission"
+    )]
     fn write_accession_external_merge<W: Write>(
         &mut self,
         species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
@@ -582,6 +599,8 @@ impl StreamingMetadataBuilder {
             reason = "MERGE_BATCH_SEQS is 262,144 (< u32::MAX)"
         )]
         let batch_indices: Vec<u32> = (0..(MERGE_BATCH_SEQS as u32)).collect();
+        let mut seq_to_acc_slot = vec![0u32; self.num_seqs as usize];
+        let mut sorted_rank = 0usize;
 
         let flush_batch = |batch_arena: &mut Vec<u8>,
                            batch_offsets: &mut Vec<u32>,
@@ -618,6 +637,16 @@ impl StreamingMetadataBuilder {
         };
 
         ExternalKWayMerger::<AccRunRecord>::merge_runs(run_files, 128 * 1024, |rec| {
+            let bucket_idx = sorted_rank / ACC_BUCKET_SIZE;
+            let slot_in_bucket = sorted_rank % ACC_BUCKET_SIZE;
+            if let Ok(b_u32) = u32::try_from(bucket_idx)
+                && let Ok(s_u32) = u32::try_from(slot_in_bucket)
+                && let Some(slot_ref) = seq_to_acc_slot.get_mut(rec.seq_id as usize)
+            {
+                *slot_ref = (b_u32 << 7) | (s_u32 & 0x7F);
+            }
+            sorted_rank += 1;
+
             batch_arena.extend_from_slice(&rec.acc);
             batch_offsets.push(u32::try_from(batch_arena.len())?);
             batch_seq_ids.push(rec.seq_id);
@@ -652,6 +681,7 @@ impl StreamingMetadataBuilder {
         let mut arena_reader = acc_arena_spool.into_reader()?;
         write_u64_io(out, acc_arena_bytes)?;
         std::io::copy(&mut arena_reader, out)?;
+        write_pod_slice_io(out, &seq_to_acc_slot)?;
         Ok(())
     }
 

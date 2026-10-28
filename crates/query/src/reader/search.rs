@@ -328,23 +328,28 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         clippy::cast_possible_truncation,
         reason = "64-bit centroid_data_offset maps into 64-bit slice"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "two-stage SyncmerIndex + QueryKmerScorer + SWAR DP pass-1 homolog search across Range A and Range B"
+    )]
     fn run_pass1(&self) -> Vec<TransitiveClusterHit> {
         let view = self.reader.index_view();
-        let clusters = view.clusters();
+        let total_clusters = view.num_clusters();
         let arena = view.centroid_arena();
         let candidate_seqs = self.params.candidate_seqs;
 
-        if self.query.len() < 5 || clusters.len() <= SHORTLIST_CAP {
-            return clusters
-                .par_iter()
-                .enumerate()
-                .map_init(AlignerScratch::new, |scratch, (c_idx, meta)| {
+        if self.query.len() < 5 || total_clusters <= SHORTLIST_CAP {
+            return (0..total_clusters)
+                .into_par_iter()
+                .map_init(AlignerScratch::new, |scratch, c_idx| {
+                    let cid = ClusterId::new(c_idx as u32)?;
+                    let meta = view.cluster_meta(cid)?;
                     if let Some(filter_bm) = candidate_seqs
                         && filter_bm.range_cardinality(meta.seq_id_range()) == 0
                     {
                         return None;
                     }
-                    self.align_pass1_candidate(c_idx, meta, scratch)
+                    self.align_pass1_candidate(c_idx, &meta, scratch)
                 })
                 .flatten()
                 .collect();
@@ -352,7 +357,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
         let scorer = QueryKmerScorer::new(self.query);
         let stage0_shortlist = view.syncmer_index().and_then(|syncmer_view| {
-            query_syncmer_shortlist(syncmer_view, self.query, clusters, candidate_seqs)
+            query_syncmer_shortlist(syncmer_view, self.query, &view, candidate_seqs)
         });
 
         let score_candidate = |c_idx: usize, meta: &RawClusterMeta, check_bm: bool| {
@@ -377,14 +382,46 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         {
             shortlist
                 .into_par_iter()
-                .filter_map(|c_idx| score_candidate(c_idx, clusters.get(c_idx)?, false))
+                .filter_map(|c_idx| {
+                    let cid = ClusterId::new(c_idx as u32)?;
+                    let meta = view.cluster_meta(cid)?;
+                    score_candidate(c_idx, &meta, false)
+                })
                 .collect()
         } else {
             self.reader.storage().advise_sequential_centroids(true);
-            let cands = clusters
-                .par_iter()
-                .enumerate()
-                .filter_map(|(c_idx, meta)| score_candidate(c_idx, meta, true))
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let chunk_len = total_clusters.div_ceil(target_chunks).clamp(256, 32_768);
+            let num_chunks = total_clusters.div_ceil(chunk_len);
+            let scorer_ref = &scorer;
+            let cands = (0..num_chunks)
+                .into_par_iter()
+                .flat_map_iter(|chunk_idx| {
+                    let start_c = chunk_idx * chunk_len;
+                    let end_c = (start_c + chunk_len).min(total_clusters);
+                    let mut running_off = ClusterId::new(start_c as u32)
+                        .and_then(|cid| view.canonical_seq_offset(cid))
+                        .unwrap_or(0) as usize;
+                    (start_c..end_c).filter_map(move |c_idx| {
+                        let cid = ClusterId::new(c_idx as u32)?;
+                        let len = view.cluster_centroid_len(cid)?;
+                        let off = running_off;
+                        let aa_bytes = packed_5bit_byte_len(len as usize);
+                        running_off += aa_bytes;
+                        if len < self.min_centroid_len || len > self.max_centroid_len {
+                            return None;
+                        }
+                        if let Some(filter_bm) = candidate_seqs
+                            && filter_bm.range_cardinality(view.cluster_seq_id_range(cid)) == 0
+                        {
+                            return None;
+                        }
+                        let slice = arena.get(off..off + aa_bytes)?;
+                        let outcome =
+                            scorer_ref.evaluate_packed_centroid(slice, len, self.params.min_pct_id);
+                        outcome.is_candidate().then_some((outcome.score(), c_idx))
+                    })
+                })
                 .collect();
             self.reader.storage().advise_sequential_centroids(false);
             cands
@@ -401,7 +438,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         candidates
             .into_par_iter()
             .map_init(AlignerScratch::new, |scratch, (_score, c_idx)| {
-                self.align_pass1_candidate(c_idx, &clusters[c_idx], scratch)
+                let cid = ClusterId::new(c_idx as u32)?;
+                let meta = view.cluster_meta(cid)?;
+                self.align_pass1_candidate(c_idx, &meta, scratch)
             })
             .flatten()
             .collect()
@@ -434,14 +473,12 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         hits: &[TransitiveClusterHit],
     ) -> Vec<(Vec<Residue>, SequenceDelta, u8)> {
         let view = self.reader.index_view();
-        let clusters = view.clusters();
         let arena = view.centroid_arena();
         let mut profile_scratch = AlignerScratch::new();
         let mut seed_centroids = Vec::with_capacity(hits.len().min(MAX_PASS1_PROFILE_SEEDS));
 
         for hit in hits.iter().take(MAX_PASS1_PROFILE_SEEDS) {
-            let c_idx = hit.cluster_id.get() as usize;
-            let Some(meta) = clusters.get(c_idx) else {
+            let Some(meta) = view.cluster_meta(hit.cluster_id) else {
                 continue;
             };
             let len = meta.centroid_len as usize;
@@ -479,7 +516,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         seed_centroids: &[(Vec<Residue>, SequenceDelta, u8)],
     ) -> Vec<usize> {
         let view = self.reader.index_view();
-        let clusters = view.clusters();
+        let total_clusters = view.num_clusters();
         let candidate_seqs = self.params.candidate_seqs;
 
         let mut seen_clusters = RoaringBitmap::new();
@@ -488,13 +525,16 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         }
 
         let mut pass2_shortlist = Vec::new();
-        if clusters.len() <= SHORTLIST_CAP {
-            for (c_idx, meta) in clusters.iter().enumerate() {
+        if total_clusters <= SHORTLIST_CAP {
+            for c_idx in 0..total_clusters {
                 if seen_clusters.contains(c_idx as u32) {
                     continue;
                 }
+                let Some(cid) = ClusterId::new(c_idx as u32) else {
+                    continue;
+                };
                 if let Some(filter_bm) = candidate_seqs
-                    && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+                    && filter_bm.range_cardinality(view.cluster_seq_id_range(cid)) == 0
                 {
                     continue;
                 }
@@ -504,7 +544,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             let mut union_bm = RoaringBitmap::new();
             for (seed_res, _, _) in seed_centroids.iter().take(MAX_PASS2_SYNCMER_SEEDS) {
                 if let Some(cands) =
-                    query_syncmer_shortlist(syncmer_view, seed_res, clusters, candidate_seqs)
+                    query_syncmer_shortlist(syncmer_view, seed_res, &view, candidate_seqs)
                 {
                     for c_idx in cands {
                         if !seen_clusters.contains(c_idx as u32) {
@@ -523,6 +563,10 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         pass2_shortlist
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_idx fits in u32 ClusterId"
+    )]
     fn run_pass2(&self, hits: &mut Vec<TransitiveClusterHit>) {
         let seed_centroids = self.collect_pass2_seed_centroids(hits);
         if seed_centroids.is_empty() {
@@ -538,18 +582,19 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             .map(|(res, delta, pct)| (res.as_slice(), delta, *pct))
             .collect();
         let pssm = QueryPssmProfile::from_pass1_centroids(self.query, &seed_refs);
-        let clusters = self.reader.index_view().clusters();
+        let view = self.reader.index_view();
 
         let pass2_hits: Vec<TransitiveClusterHit> = pass2_shortlist
             .into_par_iter()
             .map_init(AlignerScratch::new, |scratch, c_idx| {
-                let meta = clusters.get(c_idx)?;
+                let cid = ClusterId::new(c_idx as u32)?;
+                let meta = view.cluster_meta(cid)?;
                 if meta.centroid_len < self.min_centroid_len
                     || meta.centroid_len > self.max_centroid_len
                 {
                     return None;
                 }
-                if !self.unpack_target_residues(meta, scratch) {
+                if !self.unpack_target_residues(&meta, scratch) {
                     return None;
                 }
                 let ent_bins = self.unpack_centroid_entropy(c_idx, meta.centroid_len as usize);
@@ -562,7 +607,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                     ent_bins.as_deref(),
                     scratch,
                 )?;
-                self.finalize_hit(c_idx, meta, &aln)
+                self.finalize_hit(c_idx, &meta, &aln)
             })
             .flatten()
             .collect();
@@ -586,18 +631,22 @@ fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
 impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
     /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
     /// `PrositePattern` (`rayon` data-parallel, zero I/O).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "strict syncmer anchor prefilter + parallel 5-bit canonical sequence PROSITE motif scan across Range A and Range B"
+    )]
     fn scan_centroids_prosite(
         &self,
         pattern: &PrositePattern,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         let view = self.index_view();
-        let clusters = view.clusters();
-        if clusters.is_empty() {
+        let total_clusters = view.num_clusters();
+        if total_clusters == 0 {
             return RoaringBitmap::new();
         }
         let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-        let chunk_len = clusters.len().div_ceil(target_chunks).clamp(256, 32_768);
+        let chunk_len = total_clusters.div_ceil(target_chunks).clamp(256, 32_768);
         let arena = view.centroid_aa_arena();
         #[expect(
             clippy::cast_possible_truncation,
@@ -605,16 +654,10 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         )]
         let min_len_u16 = pattern.min_len().min(usize::from(u16::MAX)) as u16;
 
-        let test_centroid = |meta: &RawClusterMeta| -> bool {
-            let len = meta.centroid_len;
+        let test_centroid_at = |off: usize, len: u16| -> bool {
             if len < min_len_u16 {
                 return false;
             }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
-            )]
-            let off = meta.centroid_data_offset as usize;
             let aa_bytes = packed_5bit_byte_len(len as usize);
             let Some(slice) = arena.get(off..off + aa_bytes) else {
                 return false;
@@ -631,7 +674,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 syncmer_view,
                 strict_anchors,
                 pattern.min_len(),
-                clusters,
+                &view,
                 candidate_seqs,
             )
         {
@@ -643,10 +686,22 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 .map(|cid_chunk| {
                     let mut local_bm = RoaringBitmap::new();
                     for &c_idx in cid_chunk {
-                        let Some(meta) = clusters.get(c_idx) else {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "c_idx fits in u32 ClusterId"
+                        )]
+                        let Some(cid) = ClusterId::new(c_idx as u32) else {
                             continue;
                         };
-                        if test_centroid(meta) {
+                        let Some(meta) = view.cluster_meta(cid) else {
+                            continue;
+                        };
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+                        )]
+                        let off = meta.centroid_data_offset as usize;
+                        if test_centroid_at(off, meta.centroid_len) {
                             local_bm.insert_range(meta.seq_id_range());
                         }
                     }
@@ -662,24 +717,46 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             return out;
         }
 
-        // Full Scan Path: Partition `ClusterDir` into `target_chunks`
+        // Full Scan Path: Partition `0..total_clusters` into `target_chunks`
         // contiguous chunks (`8..=64` across active Rayon workers) and build disjoint `RoaringBitmap`s in parallel.
         self.storage().advise_sequential_centroids(true);
-        let mut out = clusters
-            .par_chunks(chunk_len)
-            .map(|cluster_chunk| {
+        let num_chunks = total_clusters.div_ceil(chunk_len);
+        let mut out = (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let start_c = chunk_idx * chunk_len;
+                let end_c = (start_c + chunk_len).min(total_clusters);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "start_c fits in u32 ClusterId and 64-bit offset maps into slice"
+                )]
+                let mut running_off = ClusterId::new(start_c as u32)
+                    .and_then(|cid| view.canonical_seq_offset(cid))
+                    .unwrap_or(0) as usize;
                 let mut local_bm = RoaringBitmap::new();
-                for meta in cluster_chunk {
-                    if meta.centroid_len < min_len_u16 {
+                for c_idx in start_c..end_c {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "c_idx fits in u32 ClusterId"
+                    )]
+                    let Some(cid) = ClusterId::new(c_idx as u32) else {
+                        continue;
+                    };
+                    let Some(len) = view.cluster_centroid_len(cid) else {
+                        continue;
+                    };
+                    let off = running_off;
+                    running_off += packed_5bit_byte_len(len as usize);
+                    if len < min_len_u16 {
                         continue;
                     }
-                    let seq_range = meta.seq_id_range();
+                    let seq_range = view.cluster_seq_id_range(cid);
                     if let Some(filter_bm) = candidate_seqs
                         && filter_bm.range_cardinality(seq_range.clone()) == 0
                     {
                         continue;
                     }
-                    if test_centroid(meta) {
+                    if test_centroid_at(off, len) {
                         local_bm.insert_range(seq_range);
                     }
                 }
@@ -732,7 +809,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
-            let Some((entry, role)) = view.resolve_cluster_member(meta, seq_id) else {
+            let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
                 continue;
             };
             let seq_slice: &[Residue] = match role {
@@ -869,10 +946,13 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             return Ok(candidates);
         }
 
-        let seq_dir = view.seqs();
         let mut refined = RoaringBitmap::new();
         for raw_id in candidates {
-            let Some(entry) = seq_dir.get(raw_id as usize) else {
+            let Some(seq_id) = SeqId::new(raw_id) else {
+                continue;
+            };
+            let Some(entry) = view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, seq_id)
+            else {
                 continue;
             };
             if !filter.pct_id.contains_raw(entry.pct_id_to_centroid)

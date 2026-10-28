@@ -1,14 +1,12 @@
 //! Front-Coded Accession Bucket Binary Search, Prefix/Stem Scans & Page Visitors (`pvault_storage::metadata::index::scans`).
 
-use super::{ColdPayloadSource, DecodedAccessionStemEntry, MetadataIndex, UniRef100PrefixPresence};
+use super::{DecodedAccessionStemEntry, MetadataIndex, UniRef100PrefixPresence};
 use crate::metadata::ACC_BUCKET_SIZE;
 use crate::metadata::accession::{
     RawAccessionSlotRef, cmp_stem_and_species_bytes, decode_accession_entry,
     decode_raw_accession_slot,
 };
-use crate::metadata::page_builder::decode_page_slots_accessions;
-use bytes::Bytes;
-use pvault_core::types::{ByteExtent, SeqId, ShardId};
+use pvault_core::types::SeqId;
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
 
@@ -417,8 +415,8 @@ impl MetadataIndex {
         }
     }
 
-    /// Decompresses the 128-sequence binary-encoded header page `page_idx` once and invokes
-    /// `visitor(SeqId, accession)` for every valid sequence in that page.
+    /// Visits every valid sequence in 128-sequence logical page `page_idx`, invoking
+    /// `visitor(SeqId, accession)` using `seq_to_acc_slot` + `acc_bucket_arena` (`INV-P2-PROSE-DESC`).
     pub fn for_each_accession_in_header_page<F>(&self, page_idx: usize, mut visitor: F)
     where
         F: FnMut(SeqId, &str),
@@ -429,80 +427,13 @@ impl MetadataIndex {
             return;
         }
         let end_seq = (start_seq + Self::SEQS_PER_HEADER_PAGE).min(total_seqs);
-        let slot_count = end_seq - start_seq;
-
-        let fetched_remote: Bytes;
-        let page: &[u8] = if self.data.page_arena_span.is_empty() {
-            let Some((pack_off, comp_len)) = self.page_external_pack_span(page_idx) else {
-                return;
-            };
-            if comp_len == 0 {
-                return;
+        for seq_idx in start_seq..end_seq {
+            if let Ok(seq_raw) = u32::try_from(seq_idx)
+                && let Some(seq_id) = SeqId::new(seq_raw)
+                && let Ok(acc) = self.get_accession(seq_id)
+            {
+                visitor(seq_id, &acc);
             }
-            match &self.data.cold_payload_source {
-                ColdPayloadSource::MappedPvpack(pack) => {
-                    let Some(end) = pack_off.checked_add(comp_len) else {
-                        return;
-                    };
-                    let Some(slice) = pack.get(pack_off..end) else {
-                        return;
-                    };
-                    slice
-                }
-                ColdPayloadSource::RemoteExtentFetcher(fetcher) => {
-                    let Ok(len_u32) = u32::try_from(comp_len) else {
-                        return;
-                    };
-                    let extent = ByteExtent::new(ShardId::MONOLITHIC, pack_off as u64, len_u32);
-                    let Ok(bytes) = fetcher(extent) else {
-                        return;
-                    };
-                    fetched_remote = bytes;
-                    &fetched_remote[..]
-                }
-                ColdPayloadSource::None => return,
-            }
-        } else {
-            let Some((start_u64, end_u64)) = self.page_offset_range(page_idx) else {
-                return;
-            };
-            if end_u64 <= start_u64 {
-                return;
-            }
-            let base = self.data.page_arena_span.start;
-            let (Ok(start_rel), Ok(end_rel)) =
-                (usize::try_from(start_u64), usize::try_from(end_u64))
-            else {
-                return;
-            };
-            let (Some(start), Some(end)) = (base.checked_add(start_rel), base.checked_add(end_rel))
-            else {
-                return;
-            };
-            if end > self.data.page_arena_span.end {
-                return;
-            }
-            let Some(slice) = self.data.raw_bytes.get(start..end) else {
-                return;
-            };
-            slice
-        };
-
-        let Ok(raw_cow) = self.data.page_codec.decompress(page, 64 * 1024) else {
-            return;
-        };
-        let raw_all = &self.data.raw_bytes[..];
-        let _ = decode_page_slots_accessions(
-            &raw_cow,
-            slot_count,
-            |i| self.data.species_dict.get(raw_all, i),
-            |slot, acc_str| {
-                if let Ok(seq_raw) = u32::try_from(start_seq + slot)
-                    && let Some(seq_id) = SeqId::new(seq_raw)
-                {
-                    visitor(seq_id, acc_str);
-                }
-            },
-        );
+        }
     }
 }

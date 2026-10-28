@@ -265,6 +265,34 @@ impl ClusterMemberRole {
     }
 }
 
+/// Computes the 64-byte aligned byte length of the `[u16; num_seqs]` sequence length array in Section 2 (`PVAULT20`).
+#[inline]
+#[must_use]
+pub const fn aligned_seq_lens_byte_len(num_seqs: usize) -> usize {
+    let bytes = num_seqs * core::mem::size_of::<u16>();
+    (bytes + 63) & !63
+}
+
+/// Computes the 64-byte aligned byte length of the `[RawMemberDeltaEntry; num_non_centroids]` array in Section 2 (`PVAULT20`).
+#[inline]
+#[must_use]
+pub const fn aligned_member_deltas_byte_len(num_non_centroids: usize) -> usize {
+    let bytes = num_non_centroids * core::mem::size_of::<RawMemberDeltaEntry>();
+    (bytes + 63) & !63
+}
+
+/// Computes the exact byte length of Section 2 (`PVAULT20`: `pad64([u16; num_seqs])` +
+/// `pad64([RawMemberDeltaEntry; num_non_centroids])` + `[ClusterDeltaOffset; num_non_centroids.div_ceil(16)]`).
+#[inline]
+#[must_use]
+pub const fn expected_seq_dir_v2_byte_len(num_seqs: usize, num_non_centroids: usize) -> usize {
+    let lens_bytes = aligned_seq_lens_byte_len(num_seqs);
+    let deltas_bytes = aligned_member_deltas_byte_len(num_non_centroids);
+    let cp_bytes = num_non_centroids.div_ceil(SEQ_CHECKPOINT_STRIDE)
+        * core::mem::size_of::<ClusterDeltaOffset>();
+    lens_bytes + deltas_bytes + cp_bytes
+}
+
 /// Computes the 4-byte aligned byte length of the `[RawSeqEntry; num_seqs]` prefix in Section 2.
 #[inline]
 #[must_use]
@@ -330,6 +358,344 @@ impl RawSeqEntry {
     pub const fn pct_id_to_bucket(pct_id: u8) -> usize {
         IdentityBucket::from_pct_id(pct_id).as_usize()
     }
+}
+
+/// Phase 2 (`PVAULT20`): Compact Non-Centroid Member Delta Directory Entry (`4 bytes`, `#[repr(C)]`, `align(2)`).
+///
+/// Stored only for non-centroid members in multi-member clusters (`Range A: 0..multi_member_seq_end`),
+/// while `seq_len: [u16; num_seqs]` is stored as a contiguous array for all `0..num_seqs` (`INV-P2-SINGLETON-SPLIT`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawMemberDeltaEntry {
+    /// Byte length of this member's rANS record (`> 0` for non-centroids).
+    pub local_delta_len: u16,
+    /// Quantized `0..=100` percentage sequence identity to the cluster centroid.
+    pub pct_id_to_centroid: u8,
+    /// Quantized `0..=100` coverage of the cluster centroid.
+    pub cov_to_centroid: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<RawMemberDeltaEntry>() == 4);
+const _: () = assert!(core::mem::align_of::<RawMemberDeltaEntry>() == 2);
+
+impl RawMemberDeltaEntry {
+    #[inline]
+    #[must_use]
+    pub const fn from_seq_entry(entry: RawSeqEntry) -> Self {
+        Self {
+            local_delta_len: entry.local_delta_len,
+            pct_id_to_centroid: entry.pct_id_to_centroid,
+            cov_to_centroid: entry.cov_to_centroid,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_seq_entry(self, seq_len: u16) -> RawSeqEntry {
+        RawSeqEntry {
+            local_delta_len: self.local_delta_len,
+            seq_len,
+            pct_id_to_centroid: self.pct_id_to_centroid,
+            cov_to_centroid: self.cov_to_centroid,
+        }
+    }
+}
+
+/// Canonical stride (`64` clusters) for `canonical_seq_checkpoints: [u64; num_clusters.div_ceil(64)]`
+/// inside `CanonicalSeqArena` (`INV-P2-5BIT-SEQ`).
+pub const CANONICAL_SEQ_CHECKPOINT_STRIDE: usize = 64;
+
+/// Orthogonal Sidecar Kind (`#[repr(u16)]`) for Phase 2 (`PVAULT20`) modular sidecars (`INV-P2-ENVELOPE`).
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SidecarKind {
+    /// `msa.pmsa`: Cluster MSA topology, entropy, and metadata (`PVMSA20\0`).
+    MsaTopology = 1,
+    /// `msa.pack`: Coalesced rANS member delta streams (`PVMSAPK2`).
+    MsaDeltaPack = 2,
+    /// `dom.pdom`: Domain boundaries, Pfam family IDs, and tier bitmaps (`PVDOM20\0`).
+    DomainTable = 3,
+    /// `desc.pdesc`: Prose-only block-Zstd descriptions (`PVDESC20`).
+    ProseDescriptions = 4,
+    /// `p3d.join`: Structural 1D <-> 3D join side-table (`PVP3DJN1`).
+    P3dJoinTable = 5,
+}
+
+impl SidecarKind {
+    #[inline]
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::MsaTopology),
+            2 => Some(Self::MsaDeltaPack),
+            3 => Some(Self::DomainTable),
+            4 => Some(Self::ProseDescriptions),
+            5 => Some(Self::P3dJoinTable),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn expected_magic(self) -> [u8; 8] {
+        match self {
+            Self::MsaTopology => *b"PVMSA20\0",
+            Self::MsaDeltaPack => *b"PVMSAPK2",
+            Self::DomainTable => *b"PVDOM20\0",
+            Self::ProseDescriptions => *b"PVDESC20",
+            Self::P3dJoinTable => *b"PVP3DJN1",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::MsaTopology => "msa.pmsa",
+            Self::MsaDeltaPack => "msa.pack",
+            Self::DomainTable => "dom.pdom",
+            Self::ProseDescriptions => "desc.pdesc",
+            Self::P3dJoinTable => "p3d.join",
+        }
+    }
+}
+
+/// Universal 64-byte (`1 CPU cache line`) envelope header prepended to every Phase 2 sidecar file (`INV-P2-ENVELOPE`).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SidecarHeader {
+    /// 8-byte sidecar magic (`PVMSA20\0`, `PVMSAPK2`, `PVDOM20\0`, `PVDESC20`, `PVP3DJN1`).
+    pub sidecar_magic: [u8; 8],
+    /// Numeric `SidecarKind` (`1..=5`).
+    pub sidecar_kind: u16,
+    /// Number of internal sub-sections in this sidecar.
+    pub section_count: u16,
+    /// `RawHeader.header_crc32c` of the parent `core.p1d` container.
+    pub parent_p1d_crc32c: u32,
+    /// 16-byte dataset UUID matching `RawHeader.dataset_uuid` in `core.p1d`.
+    pub parent_dataset_uuid: [u8; 16],
+    /// Expected sequence count (`RawHeader.num_seqs as u32`) in `core.p1d`.
+    pub expected_num_seqs: u32,
+    /// Sidecar feature flags (`0` by default).
+    pub flags: u32,
+    /// CRC32C of all bytes following this 64-byte `SidecarHeader`.
+    pub payload_crc32c: u32,
+    /// CRC32C of the first 64 bytes of `SidecarHeader` with `header_crc32c` zeroed.
+    pub header_crc32c: u32,
+    /// Reserved alignment padding (must be all `0`).
+    pub reserved: [u8; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<SidecarHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<SidecarHeader>() == 64);
+
+/// Identifies one of the 14 `1 B/seq` Structure-of-Arrays (`SoA`) biophysical columns in `PVAULT20` (`INV-P2-SOA-SIMD`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BiophysicsColumnId {
+    IsoelectricPoint = 0,
+    Gravy = 1,
+    NetChargePh74 = 2,
+    ShannonEntropyBits = 3,
+    AliphaticIndex = 4,
+    CysCount = 5,
+    ProCount = 6,
+    TrpTyrCount = 7,
+    AromaticPct = 8,
+    FractionChargedResidues = 9,
+    Uv280Extinction = 10,
+    MaxHydropathyWindow19 = 11,
+    CysPct = 12,
+    MeanResidueMass = 13,
+}
+
+impl BiophysicsColumnId {
+    pub const COUNT: usize = 14;
+    pub const ALL: [Self; 14] = [
+        Self::IsoelectricPoint,
+        Self::Gravy,
+        Self::NetChargePh74,
+        Self::ShannonEntropyBits,
+        Self::AliphaticIndex,
+        Self::CysCount,
+        Self::ProCount,
+        Self::TrpTyrCount,
+        Self::AromaticPct,
+        Self::FractionChargedResidues,
+        Self::Uv280Extinction,
+        Self::MaxHydropathyWindow19,
+        Self::CysPct,
+        Self::MeanResidueMass,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` if the on-disk `[u8; num_seqs]` column stores biased unsigned bytes (`i8 ^ 0x80`)
+    /// so unsigned/biased SIMD range comparisons operate directly without runtime sign-flipping.
+    #[inline]
+    #[must_use]
+    pub const fn is_biased_i8(self) -> bool {
+        matches!(
+            self,
+            Self::Gravy | Self::NetChargePh74 | Self::MaxHydropathyWindow19
+        )
+    }
+}
+
+/// 8-byte magic identifier for the Phase 2 `SoA` Biophysics Directory (`"PVSOA20\0"`).
+pub const PVSOA_BIOPHYS_MAGIC: [u8; 8] = *b"PVSOA20\0";
+
+/// 8-byte magic identifier for the Phase 2 Domain/Tier Sidecar (`"PVDOM20\0"`).
+pub const PVDOM_SIDECAR_MAGIC: [u8; 8] = *b"PVDOM20\0";
+
+/// Number of `1 B/seq` planar columns in `SoaBiophysView` (`14`).
+pub const BIOPHYS_SOA_COLUMN_COUNT: usize = BiophysicsColumnId::COUNT;
+
+/// 16-byte descriptor for a single `1 B/seq` column inside `SoaBiophysArena` (`INV-P2-SOA-SIMD`).
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawBiophysColumnDesc {
+    /// Byte offset relative to the start of `SectionKind::BiophysIndex` (64-byte aligned).
+    pub offset: u64,
+    /// Unpadded sequence byte length (`num_seqs`).
+    pub byte_len: u32,
+    /// Column ID (`BiophysicsColumnId as u8`).
+    pub column_id: u8,
+    /// `1` if biased (`i8 ^ 0x80`), `0` if native `u8`.
+    pub is_biased_i8: u8,
+    /// Reserved (must be `0`).
+    pub reserved: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<RawBiophysColumnDesc>() == 16);
+const _: () = assert!(core::mem::align_of::<RawBiophysColumnDesc>() == 8);
+
+/// 256-byte (`4 CPU cache lines`) header at the start of `SectionKind::BiophysIndex` in `PVAULT20`.
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawSoaBiophysHeader {
+    pub magic: [u8; 8],
+    pub num_seqs: u64,
+    pub num_multi_clusters: u64,
+    pub zones_offset: u64,
+    pub columns: [RawBiophysColumnDesc; BiophysicsColumnId::COUNT],
+}
+
+const _: () = assert!(core::mem::size_of::<RawSoaBiophysHeader>() == 256);
+const _: () = assert!(core::mem::align_of::<RawSoaBiophysHeader>() == 64);
+
+/// Pfam Representative Proteome / Seed tier bitmask flags stored in `dom.pdom` (`INV-P2-PFAM-TIERS`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PfamTier {
+    /// Curated `Pfam-A.seed` representative alignment (`bit 0 = 0x01`).
+    Seed = 1,
+    /// `Pfam-A.rp15` (15% co-membership threshold, `bit 1 = 0x02`).
+    Rp15 = 2,
+    /// `Pfam-A.rp35` (35% co-membership threshold, `bit 2 = 0x04`).
+    Rp35 = 4,
+}
+
+impl PfamTier {
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn matches_mask(self, mask: u8) -> bool {
+        (mask & (self as u8)) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_str_ignore_ascii_case(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("seed") || trimmed.eq_ignore_ascii_case("pfam_a_seed") {
+            Some(Self::Seed)
+        } else if trimmed.eq_ignore_ascii_case("rp15")
+            || trimmed.eq_ignore_ascii_case("pfam_a_rp15")
+        {
+            Some(Self::Rp15)
+        } else if trimmed.eq_ignore_ascii_case("rp35")
+            || trimmed.eq_ignore_ascii_case("pfam_a_rp35")
+        {
+            Some(Self::Rp35)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Seed => "seed",
+            Self::Rp15 => "rp15",
+            Self::Rp35 => "rp35",
+        }
+    }
+}
+
+/// 128-byte (`2 CPU cache lines`) internal directory header inside `dom.pdom` immediately following [`SidecarHeader`].
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawDomSidecarDirectory {
+    pub num_seqs: u32,
+    pub flags: u32,
+    pub domain_bounds_offset: u64,
+    pub family_id_offset: u64,
+    pub tier_mask_offset: u64,
+    pub seed_bitmap_offset: u64,
+    pub rp15_bitmap_offset: u64,
+    pub rp35_bitmap_offset: u64,
+    pub seed_bitmap_len: u32,
+    pub rp15_bitmap_len: u32,
+    pub rp35_bitmap_len: u32,
+    pub reserved: [u32; 15],
+}
+
+const _: () = assert!(core::mem::size_of::<RawDomSidecarDirectory>() == 128);
+const _: () = assert!(core::mem::align_of::<RawDomSidecarDirectory>() == 64);
+
+/// Computes the 64-byte aligned byte length of a single `[u8; num_seqs]` `SoA` biophysics column.
+#[inline]
+#[must_use]
+pub const fn aligned_soa_column_byte_len(num_seqs: usize) -> usize {
+    (num_seqs + (BIOPHYS_ZONES_ALIGN - 1)) & !(BIOPHYS_ZONES_ALIGN - 1)
+}
+
+/// Computes the exact byte length of the Phase 2 `SectionKind::BiophysIndex` (`RawSoaBiophysHeader`
+/// + `14 * pad64(num_seqs)` + `num_multi_clusters * 32B`).
+#[inline]
+#[must_use]
+pub const fn expected_soa_biophys_index_byte_len(
+    num_seqs: usize,
+    num_multi_clusters: usize,
+) -> usize {
+    let col_bytes = aligned_soa_column_byte_len(num_seqs);
+    let zones_bytes = num_multi_clusters * core::mem::size_of::<RawClusterBiophysZone>();
+    core::mem::size_of::<RawSoaBiophysHeader>()
+        + (BiophysicsColumnId::COUNT * col_bytes)
+        + zones_bytes
 }
 
 /// 64-byte cache-line alignment boundary between `[RawSeqBiophys; num_seqs]` and

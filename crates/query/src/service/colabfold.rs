@@ -434,15 +434,15 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         if let Some(bundle) = msa_bundle {
-            let clusters = self.reader.index_view().clusters();
+            let view = self.reader.index_view();
             for c_hit in &bundle.matched_clusters {
                 if direct_cids.len() >= max_direct_candidates {
                     break;
                 }
                 if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
-                    let c_len = clusters
-                        .get(c_hit.cluster_id.get() as usize)
-                        .map_or(query_len_u16, |m| m.centroid_len);
+                    let c_len = view
+                        .cluster_centroid_len(c_hit.cluster_id)
+                        .unwrap_or(query_len_u16);
                     for cid in p3d.resolve_matching_chain_ids_for_accession(&c_acc, c_len) {
                         if !direct_cids.contains(&cid) {
                             direct_cids.push(cid);

@@ -8,14 +8,14 @@ pub use parallel_encode::{
     EncodedCluster, EncodedMemberMetaRecord, hash_family_accession, partition_work_balanced_stripes,
 };
 
-use self::commit_pipe::{BackgroundCommitPipe, CommitBatchJob, CommitSinkState};
+use self::commit_pipe::{BackgroundCommitPipe, CommitBatchJob, CommitSinkState, SingletonSpool};
 use self::parallel_encode::encode_clusters_parallel;
 use self::sinks::{
     AssembledClusterSections, BiophysIndexSink, CentroidArenaSink, ClusterDirSink, SeqDirSink,
 };
 use crate::format::{
-    HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter, RawHeader, compute_header_crc32c,
-    pvpack_companion_path,
+    HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter, RawHeader, build_dom_sidecar_bytes,
+    compute_header_crc32c, dom_sidecar_companion_path, pvpack_companion_path,
 };
 use crate::metadata::{HeaderPageCodec, MetadataSectionOutput, StreamingMetadataBuilder};
 use crate::spool::{
@@ -27,7 +27,7 @@ use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance, DualBatchTrigger,
     PROVENANCE_BLOCK_OFFSET, RawClusterMeta, RawProvenanceBlock, RawSectionDescriptor, SectionKind,
-    ShardId, TopologyMode, expected_biophys_index_byte_len, expected_seq_dir_byte_len,
+    ShardId, TopologyMode, expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -57,9 +57,13 @@ struct MonolithicSectionDescriptor {
 struct PinnedIndexSections<'a> {
     tables: &'a FrozenStaticCdfTables,
     prov_block: &'a RawProvenanceBlock,
+    dataset_uuid: [u8; 16],
     num_seqs: u64,
     num_clusters: u64,
+    num_multi_clusters: u64,
+    multi_member_seq_end: u64,
     total_residues: u64,
+    centroid_aa_bytes: u64,
     cluster_dir: SectionPayload<'a>,
     seq_dir: SectionPayload<'a>,
     centroid_arena: SectionPayload<'a>,
@@ -72,12 +76,13 @@ struct PinnedIndexSections<'a> {
 struct FinalizeWriteContext<'a> {
     tables: &'a FrozenStaticCdfTables,
     prov_block: &'a RawProvenanceBlock,
+    dataset_uuid: [u8; 16],
     num_seqs: usize,
     metadata_section: &'a MetadataSectionOutput,
     spool_dir: Option<&'a Path>,
 }
 
-/// Builder / writer for 7-section `.pvault` v1.1 archives.
+/// Builder / writer for 7-section `.pvault` v2.0 archives (`core.p1d` + `.pvpack` + optional `.pdom`).
 pub struct VaultWriter {
     header_codec: HeaderPageCodec,
     spool_dir: Option<PathBuf>,
@@ -86,6 +91,7 @@ pub struct VaultWriter {
     encode_batch: DualBatchTrigger,
     encode_batch_max_seqs: usize,
     pending_clusters: Vec<IngestCluster>,
+    pending_tiers: Vec<Vec<u8>>,
     pending_seqs: usize,
     pending_residues: u64,
     pending_raw_bytes: u64,
@@ -115,6 +121,7 @@ impl VaultWriter {
             pending_clusters: Vec::with_capacity(
                 encode_batch.max_items.get().min(ENCODE_BATCH_CLUSTERS),
             ),
+            pending_tiers: Vec::new(),
             pending_seqs: 0,
             pending_residues: 0,
             pending_raw_bytes: 0,
@@ -126,6 +133,7 @@ impl VaultWriter {
                 assembled: AssembledClusterSections::new(),
                 family_map: HashMap::new(),
                 current_seq_id: 0,
+                singleton_spool: SingletonSpool::new(),
             }),
             commit_pipe: None,
             provenance: None,
@@ -269,6 +277,44 @@ impl VaultWriter {
         self.pending_seqs += cluster.members.len();
         self.pending_residues = self.pending_residues.saturating_add(cluster_residues);
         self.pending_raw_bytes = self.pending_raw_bytes.saturating_add(cluster_bytes);
+        if !self.pending_tiers.is_empty() {
+            self.pending_tiers.push(vec![0u8; cluster.members.len()]);
+        }
+        self.pending_clusters.push(cluster);
+
+        let ready_to_calibrate = self.tables.is_some()
+            || self.pending_clusters.len() >= CALIBRATION_MIN_CLUSTERS
+            || self.pending_seqs >= self.encode_batch_max_seqs
+            || self.pending_raw_bytes >= self.encode_batch.max_bytes.as_u64();
+        let ready_to_flush = self
+            .encode_batch
+            .should_flush(self.pending_raw_bytes, self.pending_clusters.len())
+            || self.pending_seqs >= self.encode_batch_max_seqs;
+
+        if ready_to_calibrate && ready_to_flush {
+            self.flush_pending_clusters()?;
+        }
+        Ok(())
+    }
+
+    /// Appends a cluster along with per-member `PfamTier` bitmasks (`[u8; cluster.members.len()]`)
+    /// so `VaultWriter::finish` emits a companion `.pdom` sidecar (`dom_sidecar_companion_path`).
+    pub fn add_cluster_with_tiers(
+        &mut self,
+        cluster: IngestCluster,
+        member_tiers: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        if self.pending_tiers.is_empty() && !self.pending_clusters.is_empty() {
+            for prev in &self.pending_clusters {
+                self.pending_tiers.push(vec![0u8; prev.members.len()]);
+            }
+        }
+        self.pending_tiers.push(member_tiers);
+        let cluster_bytes = cluster.estimated_byte_footprint();
+        let cluster_residues: u64 = cluster.members.iter().map(|m| u64::from(m.seq_len)).sum();
+        self.pending_seqs += cluster.members.len();
+        self.pending_residues = self.pending_residues.saturating_add(cluster_residues);
+        self.pending_raw_bytes = self.pending_raw_bytes.saturating_add(cluster_bytes);
         self.pending_clusters.push(cluster);
 
         let ready_to_calibrate = self.tables.is_some()
@@ -301,6 +347,16 @@ impl VaultWriter {
         &mut self,
         encoded_batch: Vec<EncodedCluster>,
     ) -> anyhow::Result<()> {
+        self.submit_encoded_batch_with_tiers(encoded_batch, Vec::new())
+    }
+
+    /// Merges biological digests, updates writer sequence/residue counters, and dispatches
+    /// `encoded_batch` along with optional `batch_tiers` to [`BackgroundCommitPipe`].
+    pub fn submit_encoded_batch_with_tiers(
+        &mut self,
+        encoded_batch: Vec<EncodedCluster>,
+        batch_tiers: Vec<Vec<u8>>,
+    ) -> anyhow::Result<()> {
         if encoded_batch.is_empty() {
             return Ok(());
         }
@@ -324,6 +380,7 @@ impl VaultWriter {
         if let Some(ref mut pipe) = self.commit_pipe {
             pipe.send_batch(CommitBatchJob {
                 encoded_batch,
+                batch_tiers,
                 batch_seqs,
             })?;
         }
@@ -341,11 +398,12 @@ impl VaultWriter {
             .tables
             .get_or_insert_with(|| Self::calibrate_tables(&self.pending_clusters));
         let encoded_batch = encode_clusters_parallel(&self.pending_clusters, &tables)?;
+        let batch_tiers = std::mem::take(&mut self.pending_tiers);
         self.pending_clusters.clear();
         self.pending_seqs = 0;
         self.pending_residues = 0;
         self.pending_raw_bytes = 0;
-        self.submit_encoded_batch(encoded_batch)
+        self.submit_encoded_batch_with_tiers(encoded_batch, batch_tiers)
     }
 
     fn build_provenance_block(&self) -> anyhow::Result<RawProvenanceBlock> {
@@ -381,9 +439,12 @@ impl VaultWriter {
         let mut state = if let Some(pipe) = self.commit_pipe.take() {
             pipe.join_state()?
         } else {
-            self.sink_state
+            let mut st = self
+                .sink_state
                 .take()
-                .ok_or_else(|| anyhow::anyhow!("VaultWriter already finished"))?
+                .ok_or_else(|| anyhow::anyhow!("VaultWriter already finished"))?;
+            st.flush_deferred_singletons()?;
+            st
         };
         if state.spool_dir.is_none()
             && let Some(ref dir) = self.spool_dir
@@ -396,6 +457,12 @@ impl VaultWriter {
             .tables
             .get_or_insert_with(FrozenStaticCdfTables::default_biological);
         let prov_block = self.build_provenance_block()?;
+        let bio_digest = self.bio_accumulator.finalize().map_or(
+            prov_block.biological_content_digest,
+            pvault_core::types::BiologicalContentDigest::to_bytes,
+        );
+        let mut dataset_uuid = [0u8; 16];
+        dataset_uuid.copy_from_slice(&bio_digest[..16]);
 
         let family_mapping_mode = state.assembled.computed_family_mapping_mode();
         let mut meta_builder = std::mem::replace(
@@ -410,6 +477,7 @@ impl VaultWriter {
         let ctx = FinalizeWriteContext {
             tables: &tables,
             prov_block: &prov_block,
+            dataset_uuid,
             num_seqs: state.current_seq_id as usize,
             metadata_section: &metadata_section,
             spool_dir: state.spool_dir.as_deref(),
@@ -439,20 +507,21 @@ impl VaultWriter {
     }
 
     fn compute_pinned_index_len(
-        num_clusters: usize,
+        num_multi_clusters: usize,
         num_seqs: usize,
+        num_non_centroids: usize,
         centroid_len: u64,
         metadata_len: usize,
         syncmer_len: u64,
     ) -> u64 {
         let mut len = HEADER_PAGE_BYTES as u64;
         for sec_bytes in [
-            (num_clusters * core::mem::size_of::<RawClusterMeta>()) as u64,
-            expected_seq_dir_byte_len(num_seqs) as u64,
+            (num_multi_clusters * core::mem::size_of::<RawClusterMeta>()) as u64,
+            expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids) as u64,
             centroid_len,
             metadata_len as u64,
             syncmer_len,
-            expected_biophys_index_byte_len(num_seqs, num_clusters) as u64,
+            expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters) as u64,
         ] {
             len = align_up_u64(len, PAGE_ALIGN as u64) + sec_bytes;
         }
@@ -462,7 +531,7 @@ impl VaultWriter {
     fn write_pinned_index_streaming(
         writer: &mut BufWriter<File>,
         sections: &PinnedIndexSections<'_>,
-    ) -> anyhow::Result<(u64, u32)> {
+    ) -> anyhow::Result<(u64, u32, RawHeader)> {
         let mut descriptors = [RawSectionDescriptor {
             shard_id: ShardId::MONOLITHIC.get(),
             pad: 0,
@@ -510,9 +579,13 @@ impl VaultWriter {
             topology_mode: TopologyMode::Monolithic.raw_code(),
             pad: [0; 7],
             flags: 0,
+            dataset_uuid: sections.dataset_uuid,
             num_seqs: sections.num_seqs,
             num_clusters: sections.num_clusters,
+            num_multi_clusters: sections.num_multi_clusters,
+            multi_member_seq_end: sections.multi_member_seq_end,
             total_residues: sections.total_residues,
+            centroid_aa_bytes: sections.centroid_aa_bytes,
             section_descriptors: descriptors,
             global_rans_cdfs: *sections.tables,
         };
@@ -541,7 +614,7 @@ impl VaultWriter {
 
         write_zero_padding(writer, usize::try_from(index_end - written)?)?;
 
-        Ok((index_end, header_crc))
+        Ok((index_end, header_crc, header))
     }
 
     fn resolve_index_payloads<'a>(
@@ -582,12 +655,22 @@ impl VaultWriter {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        reason = "cohesive monolithic container finalizer emitting core.p1d, .pvpack, and optional .pdom sidecar on 64-bit host"
+    )]
     fn write_monolithic(
         target_path: &Path,
         ctx: &FinalizeWriteContext<'_>,
         assembled: &mut AssembledClusterSections,
     ) -> anyhow::Result<()> {
-        let num_clusters = assembled.raw_clusters.len();
+        let num_multi_clusters = assembled.raw_clusters.len();
+        let num_clusters = assembled.total_clusters;
+        let multi_member_seq_end = assembled.multi_member_seq_end;
+        let num_non_centroids = (multi_member_seq_end - (num_multi_clusters as u64)) as usize;
+        let raw_aa_bytes = assembled.centroid_arena.raw_aa_byte_len();
+
         assembled.raw_clusters.finalize_section()?;
         assembled.seq_dir.finalize_section()?;
         assembled.centroid_arena.finalize_section()?;
@@ -595,8 +678,9 @@ impl VaultWriter {
         assembled.biophys_index.finalize_section()?;
 
         let index_total_bytes = Self::compute_pinned_index_len(
-            num_clusters,
+            num_multi_clusters,
             ctx.num_seqs,
+            num_non_centroids,
             assembled.centroid_arena.byte_len(),
             ctx.metadata_section.byte_len(),
             assembled.syncmer_index.byte_len(),
@@ -607,11 +691,11 @@ impl VaultWriter {
 
         let tmp_path = staging_path(target_path);
         let guard = StagingTargetGuard::new_file(tmp_path.clone());
-        let header_crc = {
+        let (header_crc, written_header) = {
             let file = File::create(&tmp_path)?;
             preallocate_file(&file, total_file_bytes);
             let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-            let (_, header_crc) = {
+            let (_, header_crc, written_header) = {
                 let (
                     cluster_dir,
                     seq_dir,
@@ -625,9 +709,13 @@ impl VaultWriter {
                     &PinnedIndexSections {
                         tables: ctx.tables,
                         prov_block: ctx.prov_block,
+                        dataset_uuid: ctx.dataset_uuid,
                         num_seqs: ctx.num_seqs as u64,
-                        num_clusters: num_clusters as u64,
+                        num_clusters,
+                        num_multi_clusters: num_multi_clusters as u64,
+                        multi_member_seq_end,
                         total_residues: assembled.total_residues,
+                        centroid_aa_bytes: raw_aa_bytes,
                         cluster_dir,
                         seq_dir,
                         centroid_arena,
@@ -652,7 +740,7 @@ impl VaultWriter {
                 magic: PVAULT_MAGIC,
                 index_total_bytes,
                 num_seqs: ctx.num_seqs as u64,
-                num_clusters: num_clusters as u64,
+                num_clusters,
                 total_residues: assembled.total_residues,
                 header_crc32c: header_crc,
                 footer_crc32c: 0,
@@ -662,7 +750,7 @@ impl VaultWriter {
             writer.write_all(bytemuck::bytes_of(&footer))?;
             writer.flush()?;
             writer.get_ref().sync_data()?;
-            header_crc
+            (header_crc, written_header)
         };
 
         let pack_path = pvpack_companion_path(target_path);
@@ -670,11 +758,22 @@ impl VaultWriter {
         assembled.delta_arena.finalize_to_path(
             &pack_path,
             ctx.num_seqs as u64,
-            num_clusters as u64,
+            num_clusters,
             assembled.total_residues,
             header_crc,
             bio_digest,
         )?;
+
+        if assembled.has_tier_masks {
+            let pdom_path = dom_sidecar_companion_path(target_path);
+            let pdom_tmp = staging_path(&pdom_path);
+            let pdom_guard = StagingTargetGuard::new_file(pdom_tmp.clone());
+            let pdom_bytes = build_dom_sidecar_bytes(&written_header, &assembled.tier_masks);
+            fs::write(&pdom_tmp, &pdom_bytes)?;
+            fs::rename(&pdom_tmp, &pdom_path)?;
+            crate::spool::sync_parent_dir(&pdom_path);
+            pdom_guard.disarm();
+        }
 
         fs::rename(&tmp_path, target_path)?;
         crate::spool::sync_parent_dir(target_path);

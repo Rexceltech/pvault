@@ -1,7 +1,7 @@
 //! Predicate Productions & Scalar Value Parsers (`pvault_query::dsl::parser::predicates`).
 
 use pvault_core::search::PrositePattern;
-use pvault_core::types::{ClusterId, Percentage, SeqId, StructureSource, TaxId};
+use pvault_core::types::{ClusterId, Percentage, PfamTier, SeqId, StructureSource, TaxId};
 
 use super::Parser;
 use super::lexer::{SpannedToken, Token};
@@ -595,6 +595,95 @@ impl<'a> Parser<'a> {
         })
     }
 
+    pub(super) fn parse_pfam_tier_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut polarity = PredicatePolarity::Positive;
+        if self.consume_ident_eq("NOT").is_some() {
+            polarity = PredicatePolarity::Negated;
+        }
+
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            if !matches!(
+                self.next(),
+                Some(SpannedToken {
+                    tok: Token::LParen,
+                    ..
+                })
+            ) {
+                anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
+            }
+            let mut tiers = Vec::new();
+            loop {
+                let item_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                    )
+                })?;
+                let raw = extract_string_token(field_name, item_sp)?;
+                self.bump_nodes(1, item_sp.offset)?;
+                let tier = parse_pfam_tier_str(&raw, item_sp.offset)?;
+                if !tiers.contains(&tier) {
+                    tiers.push(tier);
+                }
+                match self.peek() {
+                    Some(SpannedToken {
+                        tok: Token::Comma, ..
+                    }) => {
+                        self.next();
+                    }
+                    Some(SpannedToken {
+                        tok: Token::RParen, ..
+                    }) => {
+                        self.next();
+                        break;
+                    }
+                    Some(other) => anyhow::bail!(
+                        "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
+                        other.offset,
+                        other.tok
+                    ),
+                    None => anyhow::bail!(
+                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                    ),
+                }
+            }
+            return Ok(FieldPredicate::Tier { tiers, polarity });
+        }
+
+        if matches!(polarity, PredicatePolarity::Negated) {
+            anyhow::bail!("Expected 'IN' after 'NOT' for field '{field_name}'");
+        }
+
+        let op_sp = self
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Expected '=', '!=', or 'IN' after '{field_name}'"))?;
+        let Token::Op(op @ (CompOp::Eq | CompOp::Ne)) = op_sp.tok else {
+            anyhow::bail!(
+                "Field '{field_name}' only supports '=', '!=', or 'IN (...)' at byte offset {}",
+                op_sp.offset
+            );
+        };
+        let val_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected Pfam tier value ('seed', 'rp15', or 'rp35') after '{}' for '{field_name}'",
+                op.as_str()
+            )
+        })?;
+        let raw = extract_string_token(field_name, val_sp)?;
+        let tier = parse_pfam_tier_str(&raw, val_sp.offset)?;
+        let pol = if op == CompOp::Eq {
+            PredicatePolarity::Positive
+        } else {
+            PredicatePolarity::Negated
+        };
+        Ok(FieldPredicate::Tier {
+            tiers: vec![tier],
+            polarity: pol,
+        })
+    }
+
     pub(super) fn parse_motif_predicate(
         &mut self,
         field_name: &str,
@@ -758,6 +847,14 @@ fn parse_structure_source_str(raw: &str, offset: usize) -> anyhow::Result<Struct
             "Unknown structure source '{raw}' at byte offset {offset} (expected 'pdb', 'afdb'/'af3'/'boltz2', or 'esmatlas'/'esmfold')"
         ),
     }
+}
+
+fn parse_pfam_tier_str(raw: &str, offset: usize) -> anyhow::Result<PfamTier> {
+    PfamTier::from_str_ignore_ascii_case(raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unknown Pfam tier '{raw}' at byte offset {offset} (expected 'seed', 'rp15', or 'rp35')"
+        )
+    })
 }
 
 pub(super) fn parse_u32(field: &str, raw: &str, offset: usize) -> anyhow::Result<u32> {

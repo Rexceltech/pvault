@@ -6,9 +6,13 @@ use crate::metadata::{
 };
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool, SectionPayload, write_zero_padding};
 use crate::syncmer_index::SyncmerIndexSink;
+use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
-    ClusterDeltaOffset, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys, RawSeqEntry,
-    SEQ_CHECKPOINT_STRIDE, aligned_seq_biophys_byte_len, aligned_seq_entries_byte_len,
+    BIOPHYS_SOA_COLUMN_COUNT, CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterDeltaOffset,
+    PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawClusterBiophysZone, RawClusterMeta,
+    RawMemberDeltaEntry, RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader, SEQ_CHECKPOINT_STRIDE,
+    aligned_member_deltas_byte_len, aligned_seq_lens_byte_len, aligned_soa_column_byte_len,
+    expected_soa_biophys_index_byte_len,
 };
 use std::io::Write;
 use std::path::Path;
@@ -86,19 +90,24 @@ impl ClusterDirSink {
 
 /// Mutually exclusive state machine for Section 3 (`CentroidArena`) accumulation.
 ///
-/// De-interleaves 5-bit packed centroid amino acids (`aa_sub_arena`) from 2-bit packed Shannon
-/// entropy bins (`ent_sub_arena`) with a 32-cluster stride checkpoint table (`ent_checkpoints`).
+/// De-interleaves 5-bit packed centroid amino acids (`aa_sub_arena`, all `num_clusters` clusters)
+/// from 2-bit packed Shannon entropy bins (`ent_sub_arena`, strictly `num_multi_clusters` clusters)
+/// with 64-cluster canonical sequence checkpoints (`seq_checkpoints`) and 32-cluster entropy
+/// checkpoints (`ent_checkpoints`).
 enum CentroidBacking {
     InMemory(Vec<u8>),
     Spooled(CrcSpool),
 }
 
 pub(super) struct CentroidArenaSink {
+    raw_aa_bytes: u64,
     aa_total_bytes: u64,
     aa_backing: CentroidBacking,
+    seq_checkpoints: Vec<u64>,
     ent_total_bytes: u64,
     ent_checkpoints: Vec<u64>,
     cluster_count: usize,
+    multi_cluster_count: usize,
     ent_mem: Vec<u8>,
     ent_spool: Option<BufTempFile>,
     finalized: bool,
@@ -107,15 +116,22 @@ pub(super) struct CentroidArenaSink {
 impl CentroidArenaSink {
     pub(super) fn new() -> Self {
         Self {
+            raw_aa_bytes: 0,
             aa_total_bytes: 0,
             aa_backing: CentroidBacking::InMemory(Vec::new()),
+            seq_checkpoints: Vec::new(),
             ent_total_bytes: 0,
             ent_checkpoints: Vec::new(),
             cluster_count: 0,
+            multi_cluster_count: 0,
             ent_mem: Vec::new(),
             ent_spool: None,
             finalized: false,
         }
+    }
+
+    pub(super) const fn raw_aa_byte_len(&self) -> u64 {
+        self.raw_aa_bytes
     }
 
     pub(super) const fn byte_len(&self) -> u64 {
@@ -126,11 +142,21 @@ impl CentroidArenaSink {
         &mut self,
         aa_block: &[u8],
         ent_block: &[u8],
+        is_multi_member: bool,
         spool_dir: Option<&Path>,
         spool_threshold_bytes: usize,
     ) -> std::io::Result<u64> {
-        let offset = self.aa_total_bytes;
-        self.aa_total_bytes += aa_block.len() as u64;
+        let offset = self.raw_aa_bytes;
+        if self
+            .cluster_count
+            .is_multiple_of(CANONICAL_SEQ_CHECKPOINT_STRIDE)
+        {
+            self.seq_checkpoints.push(offset);
+        }
+        self.cluster_count += 1;
+        self.raw_aa_bytes += aa_block.len() as u64;
+        self.aa_total_bytes = self.raw_aa_bytes;
+
         if let CentroidBacking::InMemory(vec) = &self.aa_backing
             && let Some(dir) = spool_dir
             && vec.len() + aa_block.len() >= spool_threshold_bytes
@@ -151,28 +177,33 @@ impl CentroidArenaSink {
             }
         }
 
-        if self.cluster_count.is_multiple_of(ENT_CHECKPOINT_STRIDE) {
-            self.ent_checkpoints.push(self.ent_total_bytes);
-        }
-        self.cluster_count += 1;
-        self.ent_total_bytes += ent_block.len() as u64;
-
-        if self.ent_spool.is_none()
-            && let Some(dir) = spool_dir
-            && self.ent_mem.len() + ent_block.len() >= spool_threshold_bytes
-        {
-            let mut spool = BufTempFile::create(dir)?;
-            if !self.ent_mem.is_empty() {
-                spool.writer.write_all(&self.ent_mem)?;
-                self.ent_mem = Vec::new();
+        if is_multi_member {
+            if self
+                .multi_cluster_count
+                .is_multiple_of(ENT_CHECKPOINT_STRIDE)
+            {
+                self.ent_checkpoints.push(self.ent_total_bytes);
             }
-            self.ent_spool = Some(spool);
-        }
+            self.multi_cluster_count += 1;
+            self.ent_total_bytes += ent_block.len() as u64;
 
-        if let Some(spool) = &mut self.ent_spool {
-            spool.writer.write_all(ent_block)?;
-        } else {
-            self.ent_mem.extend_from_slice(ent_block);
+            if self.ent_spool.is_none()
+                && let Some(dir) = spool_dir
+                && self.ent_mem.len() + ent_block.len() >= spool_threshold_bytes
+            {
+                let mut spool = BufTempFile::create(dir)?;
+                if !self.ent_mem.is_empty() {
+                    spool.writer.write_all(&self.ent_mem)?;
+                    self.ent_mem = Vec::new();
+                }
+                self.ent_spool = Some(spool);
+            }
+
+            if let Some(spool) = &mut self.ent_spool {
+                spool.writer.write_all(ent_block)?;
+            } else {
+                self.ent_mem.extend_from_slice(ent_block);
+            }
         }
 
         Ok(offset)
@@ -197,11 +228,12 @@ impl CentroidArenaSink {
             return Ok(());
         }
 
-        let aa_raw_end = self.aa_total_bytes as usize;
+        let aa_raw_end = self.raw_aa_bytes as usize;
         let cp_table_start = align_up(aa_raw_end, CACHE_LINE_ALIGN);
         let pad1 = cp_table_start - aa_raw_end;
-        let cp_bytes: &[u8] = bytemuck::cast_slice(&self.ent_checkpoints);
-        let cp_table_end = cp_table_start + cp_bytes.len();
+        let seq_cp_bytes: &[u8] = bytemuck::cast_slice(&self.seq_checkpoints);
+        let ent_cp_bytes: &[u8] = bytemuck::cast_slice(&self.ent_checkpoints);
+        let cp_table_end = cp_table_start + seq_cp_bytes.len() + ent_cp_bytes.len();
         let ent_arena_start = align_up(cp_table_end, CACHE_LINE_ALIGN);
         let pad2 = ent_arena_start - cp_table_end;
         let total_unaligned = ent_arena_start + (self.ent_total_bytes as usize);
@@ -212,7 +244,8 @@ impl CentroidArenaSink {
             CentroidBacking::InMemory(vec) => {
                 vec.reserve(total_aligned.saturating_sub(vec.len()));
                 vec.resize(cp_table_start, 0);
-                vec.extend_from_slice(cp_bytes);
+                vec.extend_from_slice(seq_cp_bytes);
+                vec.extend_from_slice(ent_cp_bytes);
                 vec.resize(ent_arena_start, 0);
                 if let Some(ent_spool) = self.ent_spool.take() {
                     let mut reader = ent_spool.into_reader()?;
@@ -225,7 +258,8 @@ impl CentroidArenaSink {
             }
             CentroidBacking::Spooled(spool) => {
                 write_zero_padding(spool.writer_mut(), pad1)?;
-                spool.writer_mut().write_all(cp_bytes)?;
+                spool.writer_mut().write_all(seq_cp_bytes)?;
+                spool.writer_mut().write_all(ent_cp_bytes)?;
                 write_zero_padding(spool.writer_mut(), pad2)?;
                 if let Some(ent_spool) = self.ent_spool.take() {
                     let mut reader = ent_spool.into_reader()?;
@@ -239,6 +273,7 @@ impl CentroidArenaSink {
             }
         }
         self.aa_total_bytes = total_aligned as u64;
+        self.seq_checkpoints = Vec::new();
         self.ent_checkpoints = Vec::new();
         Ok(())
     }
@@ -258,21 +293,24 @@ impl CentroidArenaSink {
     }
 }
 
-/// Mutually exclusive state machine for Section 2 (`Sequence Directory`) storage (`[RawSeqEntry; N]`
-/// followed by `[ClusterDeltaOffset; ceil(N / 16)]`).
+/// Mutually exclusive state machine for Section 2 (`Sequence Directory v2`) storage:
+/// `pad64([u16; num_seqs])` + `pad64([RawMemberDeltaEntry; num_non_centroids])` + `[ClusterDeltaOffset; ceil(num_non_centroids / 16)]`.
 enum SeqDirBacking {
     InMemory {
-        entries: Vec<RawSeqEntry>,
+        seq_lens: Vec<u16>,
+        member_deltas: Vec<RawMemberDeltaEntry>,
         serialized: Vec<u8>,
     },
     Spooled {
-        spool: CrcSpool,
-        checkpoints_flushed: bool,
+        lens_spool: CrcSpool,
+        deltas_spool: Option<BufTempFile>,
+        finalized_to_spool: bool,
     },
 }
 
 pub(super) struct SeqDirSink {
     seq_count: usize,
+    non_centroid_count: usize,
     checkpoints: Vec<ClusterDeltaOffset>,
     backing: SeqDirBacking,
 }
@@ -281,9 +319,11 @@ impl SeqDirSink {
     pub(super) fn new() -> Self {
         Self {
             seq_count: 0,
+            non_centroid_count: 0,
             checkpoints: Vec::new(),
             backing: SeqDirBacking::InMemory {
-                entries: Vec::new(),
+                seq_lens: Vec::new(),
+                member_deltas: Vec::new(),
                 serialized: Vec::new(),
             },
         }
@@ -300,82 +340,146 @@ impl SeqDirSink {
             return Ok(());
         }
 
-        let rem = self.seq_count % SEQ_CHECKPOINT_STRIDE;
-        let first_idx = if rem == 0 {
-            0
-        } else {
-            SEQ_CHECKPOINT_STRIDE - rem
-        };
-        for &offset in local_delta_offsets
-            .iter()
-            .skip(first_idx)
-            .step_by(SEQ_CHECKPOINT_STRIDE)
-        {
-            self.checkpoints.push(offset);
-        }
         self.seq_count += cluster_entries.len();
 
-        if let SeqDirBacking::InMemory { entries, .. } = &self.backing
+        if let SeqDirBacking::InMemory {
+            seq_lens,
+            member_deltas,
+            ..
+        } = &self.backing
             && let Some(dir) = spool_dir
         {
-            let mut spool = CrcSpool::create(dir)?;
-            if !entries.is_empty() {
-                spool
+            let mut lens_spool = CrcSpool::create(dir)?;
+            if !seq_lens.is_empty() {
+                lens_spool
                     .writer_mut()
-                    .write_all(bytemuck::cast_slice(entries))?;
+                    .write_all(bytemuck::cast_slice(seq_lens))?;
+            }
+            let mut deltas_spool = BufTempFile::create(dir)?;
+            if !member_deltas.is_empty() {
+                deltas_spool
+                    .writer
+                    .write_all(bytemuck::cast_slice(member_deltas))?;
             }
             self.backing = SeqDirBacking::Spooled {
-                spool,
-                checkpoints_flushed: false,
+                lens_spool,
+                deltas_spool: Some(deltas_spool),
+                finalized_to_spool: false,
             };
         }
 
+        // First record seq_len for every member (including centroids and singletons).
         match &mut self.backing {
-            SeqDirBacking::InMemory { entries, .. } => {
-                entries.extend_from_slice(cluster_entries);
-                Ok(())
+            SeqDirBacking::InMemory { seq_lens, .. } => {
+                seq_lens.extend(cluster_entries.iter().map(|e| e.seq_len));
             }
-            SeqDirBacking::Spooled { spool, .. } => spool
-                .writer_mut()
-                .write_all(bytemuck::cast_slice(cluster_entries)),
+            SeqDirBacking::Spooled { lens_spool, .. } => {
+                for entry in cluster_entries {
+                    lens_spool
+                        .writer_mut()
+                        .write_all(bytemuck::bytes_of(&entry.seq_len))?;
+                }
+            }
         }
+
+        // Only non-centroid members (`cluster_entries[1..]`) emit `RawMemberDeltaEntry` and delta checkpoints!
+        if cluster_entries.len() > 1 {
+            for (entry, &offset) in cluster_entries[1..]
+                .iter()
+                .zip(local_delta_offsets[1..].iter())
+            {
+                if self
+                    .non_centroid_count
+                    .is_multiple_of(SEQ_CHECKPOINT_STRIDE)
+                {
+                    self.checkpoints.push(offset);
+                }
+                self.non_centroid_count += 1;
+                let delta_entry = RawMemberDeltaEntry {
+                    local_delta_len: entry.local_delta_len,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                    cov_to_centroid: entry.cov_to_centroid,
+                };
+                match &mut self.backing {
+                    SeqDirBacking::InMemory { member_deltas, .. } => {
+                        member_deltas.push(delta_entry);
+                    }
+                    SeqDirBacking::Spooled {
+                        deltas_spool: Some(ds),
+                        ..
+                    } => {
+                        ds.writer.write_all(bytemuck::bytes_of(&delta_entry))?;
+                    }
+                    SeqDirBacking::Spooled {
+                        deltas_spool: None, ..
+                    } => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn finalize_section(&mut self) -> std::io::Result<()> {
         let cp_bytes: &[u8] = bytemuck::cast_slice(&self.checkpoints);
-        let entries_bytes_len = self.seq_count * core::mem::size_of::<RawSeqEntry>();
-        let aligned_entries_len = aligned_seq_entries_byte_len(self.seq_count);
-        let pad_len = aligned_entries_len - entries_bytes_len;
+        let lens_bytes_len = self.seq_count * core::mem::size_of::<u16>();
+        let aligned_lens_len = aligned_seq_lens_byte_len(self.seq_count);
+        let pad_lens = aligned_lens_len - lens_bytes_len;
+
+        let deltas_bytes_len =
+            self.non_centroid_count * core::mem::size_of::<RawMemberDeltaEntry>();
+        let aligned_deltas_len = aligned_member_deltas_byte_len(self.non_centroid_count);
+        let pad_deltas = aligned_deltas_len - deltas_bytes_len;
+
         match &mut self.backing {
             SeqDirBacking::InMemory {
-                entries,
+                seq_lens,
+                member_deltas,
                 serialized,
             } => {
-                let entry_bytes: &[u8] = bytemuck::cast_slice(entries);
-                let expected = aligned_entries_len + cp_bytes.len();
+                let lens_bytes: &[u8] = bytemuck::cast_slice(seq_lens);
+                let delta_bytes: &[u8] = bytemuck::cast_slice(member_deltas);
+                let expected = if self.seq_count == 0 {
+                    0
+                } else {
+                    aligned_lens_len + aligned_deltas_len + cp_bytes.len()
+                };
                 if serialized.len() != expected {
                     serialized.clear();
                     serialized.reserve_exact(expected);
-                    serialized.extend_from_slice(entry_bytes);
-                    serialized.resize(aligned_entries_len, 0);
-                    serialized.extend_from_slice(cp_bytes);
+                    if expected > 0 {
+                        serialized.extend_from_slice(lens_bytes);
+                        serialized.resize(aligned_lens_len, 0);
+                        serialized.extend_from_slice(delta_bytes);
+                        serialized.resize(aligned_lens_len + aligned_deltas_len, 0);
+                        serialized.extend_from_slice(cp_bytes);
+                    }
                 }
                 Ok(())
             }
             SeqDirBacking::Spooled {
-                spool,
-                checkpoints_flushed,
+                lens_spool,
+                deltas_spool,
+                finalized_to_spool,
             } => {
-                if !*checkpoints_flushed {
-                    if pad_len > 0 {
-                        write_zero_padding(spool.writer_mut(), pad_len)?;
+                if !*finalized_to_spool {
+                    if self.seq_count > 0 {
+                        if pad_lens > 0 {
+                            write_zero_padding(lens_spool.writer_mut(), pad_lens)?;
+                        }
+                        if let Some(ds) = deltas_spool.take() {
+                            let mut reader = ds.into_reader()?;
+                            std::io::copy(&mut reader, lens_spool.writer_mut())?;
+                        }
+                        if pad_deltas > 0 {
+                            write_zero_padding(lens_spool.writer_mut(), pad_deltas)?;
+                        }
+                        if !cp_bytes.is_empty() {
+                            lens_spool.writer_mut().write_all(cp_bytes)?;
+                        }
                     }
-                    if !cp_bytes.is_empty() {
-                        spool.writer_mut().write_all(cp_bytes)?;
-                    }
-                    *checkpoints_flushed = true;
+                    *finalized_to_spool = true;
                 }
-                spool.flush_stats()?;
+                lens_spool.flush_stats()?;
                 Ok(())
             }
         }
@@ -384,8 +488,8 @@ impl SeqDirSink {
     pub(super) fn as_payload(&self) -> SectionPayload<'_> {
         match &self.backing {
             SeqDirBacking::InMemory { serialized, .. } => SectionPayload::Slice(serialized),
-            SeqDirBacking::Spooled { spool, .. } => {
-                let inner = spool.writer_ref();
+            SeqDirBacking::Spooled { lens_spool, .. } => {
+                let inner = lens_spool.writer_ref();
                 SectionPayload::Spool {
                     file: &inner.file,
                     byte_len: inner.byte_len,
@@ -396,24 +500,29 @@ impl SeqDirSink {
     }
 }
 
-/// Mutually exclusive state machine for Section 6 (`BiophysIndex`) storage (`pad64([RawSeqBiophys; num_seqs])`
-/// followed by `[RawClusterBiophysZone; num_clusters]`, `INV-BIOPHYS-INGEST-SPOOL`).
+/// Mutually exclusive state machine for Section 6 (`SoaBiophysIndex`) 14-column planar storage
+/// (`RawSoaBiophysHeader` + 14 `64B`-aligned `[u8; num_seqs]` columns + `[RawClusterBiophysZone; num_multi_clusters]`).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "BiophysIndexBacking is instantiated once inside VaultWriter and never copied or stored in arrays"
+)]
 enum BiophysIndexBacking {
     InMemory {
-        members: Vec<RawSeqBiophys>,
+        columns: [Vec<u8>; BIOPHYS_SOA_COLUMN_COUNT],
         zones: Vec<RawClusterBiophysZone>,
         serialized: Vec<u8>,
     },
     Spooled {
-        member_spool: CrcSpool,
+        col_spools: Option<[BufTempFile; BIOPHYS_SOA_COLUMN_COUNT]>,
         zone_spool: Option<BufTempFile>,
-        zones_flushed: bool,
+        final_spool: CrcSpool,
+        flushed: bool,
     },
 }
 
 pub(super) struct BiophysIndexSink {
     seq_count: usize,
-    cluster_count: usize,
+    multi_cluster_count: usize,
     backing: BiophysIndexBacking,
 }
 
@@ -421,9 +530,9 @@ impl BiophysIndexSink {
     pub(super) fn new() -> Self {
         Self {
             seq_count: 0,
-            cluster_count: 0,
+            multi_cluster_count: 0,
             backing: BiophysIndexBacking::InMemory {
-                members: Vec::new(),
+                columns: core::array::from_fn(|_| Vec::new()),
                 zones: Vec::new(),
                 serialized: Vec::new(),
             },
@@ -433,96 +542,166 @@ impl BiophysIndexSink {
     pub(super) fn append_cluster_biophys(
         &mut self,
         member_biophys: &[RawSeqBiophys],
-        zone: RawClusterBiophysZone,
+        member_seq_lens: &[u16],
+        mean_res_mass_q: u8,
+        zone: Option<RawClusterBiophysZone>,
         spool_dir: Option<&Path>,
     ) -> std::io::Result<()> {
+        debug_assert_eq!(member_biophys.len(), member_seq_lens.len());
         if member_biophys.is_empty() {
             return Ok(());
         }
         self.seq_count += member_biophys.len();
-        self.cluster_count += 1;
+        if zone.is_some() {
+            self.multi_cluster_count += 1;
+        }
 
-        if let BiophysIndexBacking::InMemory { members, zones, .. } = &self.backing
+        if let BiophysIndexBacking::InMemory { columns, zones, .. } = &self.backing
             && let Some(dir) = spool_dir
         {
-            let mut member_spool = CrcSpool::create(dir)?;
-            if !members.is_empty() {
-                member_spool
-                    .writer_mut()
-                    .write_all(bytemuck::cast_slice(members))?;
+            let mut col_vec = Vec::with_capacity(BIOPHYS_SOA_COLUMN_COUNT);
+            for col in columns {
+                let mut f = BufTempFile::create(dir)?;
+                if !col.is_empty() {
+                    f.writer.write_all(col)?;
+                }
+                col_vec.push(f);
             }
+            let Ok(col_spools) = col_vec.try_into() else {
+                unreachable!("BIOPHYS_SOA_COLUMN_COUNT elements pushed")
+            };
             let mut zone_spool = BufTempFile::create(dir)?;
             if !zones.is_empty() {
                 zone_spool.writer.write_all(bytemuck::cast_slice(zones))?;
             }
+            let final_spool = CrcSpool::create(dir)?;
             self.backing = BiophysIndexBacking::Spooled {
-                member_spool,
+                col_spools: Some(col_spools),
                 zone_spool: Some(zone_spool),
-                zones_flushed: false,
+                final_spool,
+                flushed: false,
             };
         }
 
         match &mut self.backing {
-            BiophysIndexBacking::InMemory { members, zones, .. } => {
-                members.extend_from_slice(member_biophys);
-                zones.push(zone);
+            BiophysIndexBacking::InMemory { columns, zones, .. } => {
+                for (b, &seq_len) in member_biophys.iter().zip(member_seq_lens.iter()) {
+                    let vals = SoaBiophysView::extract_column_values(b, seq_len, mean_res_mass_q);
+                    for (col_idx, &val) in vals.iter().enumerate() {
+                        columns[col_idx].push(val);
+                    }
+                }
+                if let Some(z) = zone {
+                    zones.push(z);
+                }
                 Ok(())
             }
             BiophysIndexBacking::Spooled {
-                member_spool,
+                col_spools,
                 zone_spool,
                 ..
             } => {
-                member_spool
-                    .writer_mut()
-                    .write_all(bytemuck::cast_slice(member_biophys))?;
-                if let Some(zs) = zone_spool {
-                    zs.writer.write_all(bytemuck::bytes_of(&zone))?;
+                if let Some(spools) = col_spools {
+                    for (b, &seq_len) in member_biophys.iter().zip(member_seq_lens.iter()) {
+                        let vals =
+                            SoaBiophysView::extract_column_values(b, seq_len, mean_res_mass_q);
+                        for (col_idx, &val) in vals.iter().enumerate() {
+                            spools[col_idx].writer.write_all(&[val])?;
+                        }
+                    }
+                }
+                if let (Some(z), Some(zs)) = (zone, zone_spool) {
+                    zs.writer.write_all(bytemuck::bytes_of(&z))?;
                 }
                 Ok(())
             }
         }
     }
 
+    fn build_soa_header(&self) -> RawSoaBiophysHeader {
+        let aligned_col = aligned_soa_column_byte_len(self.seq_count) as u64;
+        let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>() as u64;
+        let mut columns = [RawBiophysColumnDesc::default(); BIOPHYS_SOA_COLUMN_COUNT];
+        for (idx, desc) in columns.iter_mut().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "idx is 0..14 and seq_count fits in u32"
+            )]
+            {
+                desc.column_id = idx as u8;
+                desc.byte_len = self.seq_count as u32;
+            }
+            desc.is_biased_i8 =
+                u8::from(pvault_core::types::BiophysicsColumnId::ALL[idx].is_biased_i8());
+            desc.offset = hdr_len + (idx as u64) * aligned_col;
+        }
+        let zones_offset = hdr_len + (BIOPHYS_SOA_COLUMN_COUNT as u64) * aligned_col;
+        RawSoaBiophysHeader {
+            magic: PVSOA_BIOPHYS_MAGIC,
+            num_seqs: self.seq_count as u64,
+            num_multi_clusters: self.multi_cluster_count as u64,
+            zones_offset,
+            columns,
+        }
+    }
+
     pub(super) fn finalize_section(&mut self) -> std::io::Result<()> {
-        let members_bytes_len = self.seq_count * core::mem::size_of::<RawSeqBiophys>();
-        let aligned_members_len = aligned_seq_biophys_byte_len(self.seq_count);
-        let pad_len = aligned_members_len - members_bytes_len;
+        let expected =
+            expected_soa_biophys_index_byte_len(self.seq_count, self.multi_cluster_count);
+        let aligned_col = aligned_soa_column_byte_len(self.seq_count);
+        let col_pad = aligned_col.saturating_sub(self.seq_count);
+        let soa_hdr = self.build_soa_header();
 
         match &mut self.backing {
             BiophysIndexBacking::InMemory {
-                members,
+                columns,
                 zones,
                 serialized,
             } => {
-                let member_bytes: &[u8] = bytemuck::cast_slice(members);
-                let zone_bytes: &[u8] = bytemuck::cast_slice(zones);
-                let expected = aligned_members_len + zone_bytes.len();
                 if serialized.len() != expected {
                     serialized.clear();
                     serialized.reserve_exact(expected);
-                    serialized.extend_from_slice(member_bytes);
-                    serialized.resize(aligned_members_len, 0);
-                    serialized.extend_from_slice(zone_bytes);
+                    if expected > 0 {
+                        serialized.extend_from_slice(bytemuck::bytes_of(&soa_hdr));
+                        for col in columns.iter() {
+                            serialized.extend_from_slice(col);
+                            if col_pad > 0 {
+                                serialized.resize(serialized.len() + col_pad, 0);
+                            }
+                        }
+                        serialized.extend_from_slice(bytemuck::cast_slice(zones));
+                    }
                 }
                 Ok(())
             }
             BiophysIndexBacking::Spooled {
-                member_spool,
+                col_spools,
                 zone_spool,
-                zones_flushed,
+                final_spool,
+                flushed,
             } => {
-                if !*zones_flushed {
-                    if pad_len > 0 {
-                        write_zero_padding(member_spool.writer_mut(), pad_len)?;
+                if !*flushed {
+                    if expected > 0 {
+                        final_spool
+                            .writer_mut()
+                            .write_all(bytemuck::bytes_of(&soa_hdr))?;
+                        if let Some(spools) = col_spools.take() {
+                            for spool in spools {
+                                let mut reader = spool.into_reader()?;
+                                std::io::copy(&mut reader, final_spool.writer_mut())?;
+                                if col_pad > 0 {
+                                    write_zero_padding(final_spool.writer_mut(), col_pad)?;
+                                }
+                            }
+                        }
+                        if let Some(zs) = zone_spool.take() {
+                            let mut reader = zs.into_reader()?;
+                            std::io::copy(&mut reader, final_spool.writer_mut())?;
+                        }
                     }
-                    if let Some(zs) = zone_spool.take() {
-                        let mut reader = zs.into_reader()?;
-                        std::io::copy(&mut reader, member_spool.writer_mut())?;
-                    }
-                    *zones_flushed = true;
+                    *flushed = true;
                 }
-                member_spool.flush_stats()?;
+                final_spool.flush_stats()?;
                 Ok(())
             }
         }
@@ -531,8 +710,8 @@ impl BiophysIndexSink {
     pub(super) fn as_payload(&self) -> SectionPayload<'_> {
         match &self.backing {
             BiophysIndexBacking::InMemory { serialized, .. } => SectionPayload::Slice(serialized),
-            BiophysIndexBacking::Spooled { member_spool, .. } => {
-                let inner = member_spool.writer_ref();
+            BiophysIndexBacking::Spooled { final_spool, .. } => {
+                let inner = final_spool.writer_ref();
                 SectionPayload::Spool {
                     file: &inner.file,
                     byte_len: inner.byte_len,
@@ -555,6 +734,10 @@ pub(super) struct AssembledClusterSections {
     pub(super) all_families_match_centroid: bool,
     pub(super) delta_arena: ColdPackSink,
     pub(super) total_residues: u64,
+    pub(super) total_clusters: u64,
+    pub(super) multi_member_seq_end: u64,
+    pub(super) has_tier_masks: bool,
+    pub(super) tier_masks: Vec<u8>,
 }
 
 impl AssembledClusterSections {
@@ -571,11 +754,15 @@ impl AssembledClusterSections {
             all_families_match_centroid: true,
             delta_arena: ColdPackSink::new(),
             total_residues: 0,
+            total_clusters: 0,
+            multi_member_seq_end: 0,
+            has_tier_masks: false,
+            tier_masks: Vec::new(),
         }
     }
 
     pub(super) fn computed_family_mapping_mode(&self) -> FamilyMappingMode {
-        if self.raw_clusters.len() == 0 || !self.all_clusters_1to1_family {
+        if self.total_clusters == 0 || !self.all_clusters_1to1_family {
             FamilyMappingMode::GeneralDisjointBitmaps
         } else if self.all_families_match_centroid {
             FamilyMappingMode::IdentityClusterCentroid

@@ -267,7 +267,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
-            let Some((entry, role)) = view.resolve_cluster_member(meta, seq_id) else {
+            let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
                 continue;
             };
             match role {
@@ -463,7 +463,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
                 let Some(seq_id) = SeqId::new(raw_id) else {
                     continue;
                 };
-                let Some((entry, role)) = view.resolve_cluster_member(meta, seq_id) else {
+                let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
                     continue;
                 };
                 match role {

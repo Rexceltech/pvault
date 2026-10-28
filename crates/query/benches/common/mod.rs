@@ -276,16 +276,23 @@ pub fn search_homologs_kmer_prefiltered(
 ) -> (usize, Vec<TransitiveClusterHit>) {
     let scorer = QueryKmerScorer::new(query);
     let view = reader.index_view();
+    let num_clusters = view.header().num_clusters as usize;
     let clusters = view.clusters();
     let arena = view.centroid_arena();
 
     // Stage 1: Zero-allocation O(L_C) k-mer prefilter over 5-bit packed centroids
-    let mut candidates: Vec<(pvault_core::PrefilterScore, usize)> = clusters
-        .par_iter()
-        .enumerate()
-        .filter_map(|(c_idx, meta)| {
-            let len = meta.centroid_len;
-            let off = meta.centroid_data_offset as usize;
+    let mut candidates: Vec<(pvault_core::PrefilterScore, usize)> = (0..num_clusters)
+        .into_par_iter()
+        .filter_map(|c_idx| {
+            let (len, off) = if let Some(meta) = clusters.get(c_idx) {
+                (meta.centroid_len, meta.centroid_data_offset as usize)
+            } else {
+                let cid = ClusterId::new(c_idx as u32)?;
+                (
+                    view.cluster_centroid_len(cid)?,
+                    view.canonical_seq_offset(cid)? as usize,
+                )
+            };
             let aa_bytes = packed_5bit_byte_len(len as usize);
             let slice = arena.get(off..off + aa_bytes)?;
             let outcome = scorer.evaluate_packed_centroid(slice, len, min_pct_id);
@@ -304,7 +311,8 @@ pub fn search_homologs_kmer_prefiltered(
     let mut hits: Vec<TransitiveClusterHit> = candidates
         .par_iter()
         .map_init(AlignerScratch::new, |scratch, &(_, c_idx)| {
-            let meta = &clusters[c_idx];
+            let cid = ClusterId::new(c_idx as u32)?;
+            let meta = view.cluster_meta(cid)?;
             let len = meta.centroid_len as usize;
             let off = meta.centroid_data_offset as usize;
             let aa_bytes = packed_5bit_byte_len(len);
@@ -315,7 +323,7 @@ pub fn search_homologs_kmer_prefiltered(
             let (query_start, query_end, centroid_start, centroid_end) =
                 aln.alignment_span_1based();
             Some(TransitiveClusterHit {
-                cluster_id: ClusterId::new(c_idx as u32)?,
+                cluster_id: cid,
                 centroid_seq_id: SeqId::new(meta.first_seq_id)?,
                 alignment_score: aln.score,
                 bit_score: 0.0,

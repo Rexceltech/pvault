@@ -1270,6 +1270,123 @@ pub fn minmax_raw_seq_biophys(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawS
     (min_b, max_b)
 }
 
+// ============================================================================
+// Phase 2: 32-Wide AVX2 & 8-Wide SWAR Columnar Biophysics Range Kernels (`INV-P2-SOA-SIMD`)
+// ============================================================================
+
+/// Scalar reference implementation evaluating an inclusive unsigned byte interval `[lo, hi]`
+/// across up to 64 contiguous bytes of `col`, returning a `u64` bitmask where bit `k` is `1`
+/// iff `lo <= col[k] <= hi`.
+#[inline]
+#[must_use]
+pub const fn eval_u8_range_mask64_scalar(col: &[u8], lo: u8, hi: u8) -> u64 {
+    if lo > hi {
+        return 0;
+    }
+    let n = if col.len() < 64 { col.len() } else { 64 };
+    let mut mask = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        let b = col[i];
+        if b >= lo && b <= hi {
+            mask |= 1u64 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// Evaluates an inclusive unsigned byte interval `[lo, hi]` across up to 64 contiguous bytes of
+/// `col`, returning a `u64` bitmask (`bit k == 1` iff `lo <= col[k] <= hi`).
+///
+/// On `x86_64` with `avx2`, evaluates 32 bytes per instruction via biased signed comparison
+/// (`_mm256_xor_si256(v, 0x80)` + `_mm256_cmpgt_epi8` + `_mm256_movemask_epi8`).
+#[inline]
+#[must_use]
+#[cfg_attr(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm256_loadu_si256 supports arbitrary unaligned byte addresses"
+    )
+)]
+pub fn eval_u8_range_mask64(col: &[u8], lo: u8, hi: u8) -> u64 {
+    if lo > hi || col.is_empty() {
+        return 0;
+    }
+    let n = col.len().min(64);
+    let mut mask = 0u64;
+    let mut idx = 0usize;
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_min_epu8,
+            _mm256_movemask_epi8, _mm256_set1_epi8,
+        };
+        // SAFETY: `cfg(target_feature = "avx2")` guarantees AVX2 register broadcast intrinsics are available.
+        let (v_lo, v_hi) = unsafe {
+            (
+                _mm256_set1_epi8(lo.cast_signed()),
+                _mm256_set1_epi8(hi.cast_signed()),
+            )
+        };
+        let ptr = col.as_ptr();
+        if n == 64 {
+            // SAFETY: `n == 64 <= col.len()` guarantees two 32-byte readable spans at `ptr` and `ptr.add(32)`.
+            return unsafe {
+                let raw0 = _mm256_loadu_si256(ptr.cast::<__m256i>());
+                let raw1 = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+                let clamp0 = _mm256_min_epu8(_mm256_max_epu8(raw0, v_lo), v_hi);
+                let clamp1 = _mm256_min_epu8(_mm256_max_epu8(raw1, v_lo), v_hi);
+                let eq0 = _mm256_cmpeq_epi8(raw0, clamp0);
+                let eq1 = _mm256_cmpeq_epi8(raw1, clamp1);
+                let m0 = u64::from(_mm256_movemask_epi8(eq0).cast_unsigned());
+                let m1 = u64::from(_mm256_movemask_epi8(eq1).cast_unsigned());
+                m0 | (m1 << 32)
+            };
+        }
+        while idx + 32 <= n {
+            // SAFETY: `idx + 32 <= n <= col.len()` guarantees 32 readable bytes at `ptr.add(idx)`.
+            let chunk_mask = unsafe {
+                let raw = _mm256_loadu_si256(ptr.add(idx).cast::<__m256i>());
+                let clamped = _mm256_min_epu8(_mm256_max_epu8(raw, v_lo), v_hi);
+                let in_range = _mm256_cmpeq_epi8(raw, clamped);
+                _mm256_movemask_epi8(in_range).cast_unsigned()
+            };
+            mask |= u64::from(chunk_mask) << idx;
+            idx += 32;
+        }
+    }
+
+    while idx < n {
+        let b = col[idx];
+        if b >= lo && b <= hi {
+            mask |= 1u64 << idx;
+        }
+        idx += 1;
+    }
+    mask
+}
+
+/// Evaluates an arbitrary 256-bit lookup table `lut: &[u64; 4]` across up to 64 contiguous bytes
+/// of `col`, returning a `u64` bitmask (`bit k == 1` iff `(lut[col[k] >> 6] >> (col[k] & 63)) & 1 != 0`).
+#[inline]
+#[must_use]
+pub const fn eval_u8_lut_mask64(col: &[u8], lut: &[u64; 4]) -> u64 {
+    let n = if col.len() < 64 { col.len() } else { 64 };
+    let mut mask = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        let b = col[i];
+        if (lut[(b >> 6) as usize] & (1u64 << (b & 63))) != 0 {
+            mask |= 1u64 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

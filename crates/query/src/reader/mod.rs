@@ -22,7 +22,9 @@ pub use lookup::{
     ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,
     VaultLookupExt, evaluate_column_constraint, project_delta_columns,
 };
-pub use pvault_storage::reader::{AlignedA3mRow, CentroidProfile, ClusterSelector, VaultReader};
+pub use pvault_storage::reader::{
+    AlignedA3mRow, CentroidProfile, ClusterSelector, SoaBiophysScanConfig, VaultReader,
+};
 pub use search::{
     ClusterFacetFilter, HomologSearchParams, PrositeMemberHit, PrositeScanMode,
     TransitiveClusterHit, VaultSearchExt,

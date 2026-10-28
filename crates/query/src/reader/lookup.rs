@@ -446,7 +446,7 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
-            let Some((entry, role)) = view.resolve_cluster_member(meta, seq_id) else {
+            let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
                 continue;
             };
 
@@ -632,28 +632,28 @@ fn lookup_by_exact_residues<S: VaultStorage>(
     }
     let max_hits = limit.get() as usize;
     let view = reader.index_view();
-    let clusters = view.clusters();
+    let num_clusters = view.num_clusters();
     let arena = view.centroid_arena();
-    let seqs_dir = view.seqs();
     let packed_target = pack_residues_5bit(residues);
+    let aa_bytes = packed_5bit_byte_len(target_len as usize);
     let mut matched_ids: Vec<SeqId> = Vec::new();
 
     // Fast Pass 1: check exact centroid matches in pinned Section 3 CentroidArena (0 I/O)
-    for meta in clusters {
-        if meta.centroid_len == target_len {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "centroid_data_offset fits in 64-bit usize"
-            )]
-            let off = meta.centroid_data_offset as usize;
-            let aa_bytes = packed_5bit_byte_len(target_len as usize);
-            if arena.get(off..off + aa_bytes) == Some(packed_target.as_slice())
-                && let Some(sid) = SeqId::new(meta.first_seq_id)
-            {
-                matched_ids.push(sid);
-                if matched_ids.len() >= max_hits {
-                    break;
-                }
+    for c_idx in 0..num_clusters {
+        let Some(cid) = u32::try_from(c_idx).ok().and_then(ClusterId::new) else {
+            break;
+        };
+        if view.cluster_centroid_len(cid) == Some(target_len)
+            && let Some(off) = view.canonical_seq_offset(cid)
+            && let Ok(off_usize) = usize::try_from(off)
+            && arena.get(off_usize..off_usize + aa_bytes) == Some(packed_target.as_slice())
+            && let range = view.cluster_seq_id_range(cid)
+            && !range.is_empty()
+            && let Some(sid) = SeqId::new(range.start)
+        {
+            matched_ids.push(sid);
+            if matched_ids.len() >= max_hits {
+                break;
             }
         }
     }
@@ -668,15 +668,16 @@ fn lookup_by_exact_residues<S: VaultStorage>(
                 continue;
             };
             for raw_id in meta.seq_id_range() {
-                let Some(entry) = seqs_dir.get(raw_id as usize) else {
+                let Some(sid) = SeqId::new(raw_id) else {
+                    continue;
+                };
+                let Some(entry) = view.seq_entry_in_cluster(hit.cluster_id, meta.first_seq_id, sid)
+                else {
                     continue;
                 };
                 if entry.seq_len != target_len {
                     continue;
                 }
-                let Some(sid) = SeqId::new(raw_id) else {
-                    continue;
-                };
                 if matched_ids.contains(&sid) {
                     continue;
                 }
@@ -721,7 +722,7 @@ fn decode_lookup_record<S: VaultStorage>(
         .cluster_meta(cluster_id)
         .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
     let (entry, role) = view
-        .resolve_cluster_member(meta, seq_id)
+        .resolve_cluster_member(&meta, seq_id)
         .ok_or_else(|| anyhow::anyhow!("SeqId {} out of cluster bounds", seq_id.get()))?;
 
     let (profile, block_bytes) = match cluster_cache.entry(cluster_id) {

@@ -125,6 +125,9 @@ impl<S: VaultStorage> VaultService<S> {
     /// across the companion `.p3d` vault when `.pvault` stores domain slices.
     pub fn lookup(&self, query: LookupQuery<'_>) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
         let mut records = self.reader.lookup_sequences(query)?;
+        if let Some(ref mask) = self.universe_mask {
+            records.retain(|r| mask.contains(r.seq_id.get()));
+        }
 
         if records.is_empty()
             && let Some(ref p3d) = self.structure_vault
@@ -153,6 +156,13 @@ impl<S: VaultStorage> VaultService<S> {
                     .lookup_sequences(LookupQuery::AccessionStem { stem, limit })
                 {
                     for rec in found {
+                        if self
+                            .universe_mask
+                            .as_ref()
+                            .is_some_and(|m| !m.contains(rec.seq_id.get()))
+                        {
+                            continue;
+                        }
                         if !records.iter().any(|r| r.seq_id == rec.seq_id) {
                             records.push(rec);
                         }
@@ -578,6 +588,9 @@ impl<S: VaultStorage> VaultService<S> {
         vault_name: Option<&str>,
     ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
         let mut records = self.reader.lookup_sequences(query)?;
+        if let Some(ref mask) = self.universe_mask {
+            records.retain(|r| mask.contains(r.seq_id.get()));
+        }
 
         if records.is_empty()
             && let Some(ref p3d) = self.structure_vault
@@ -605,6 +618,13 @@ impl<S: VaultStorage> VaultService<S> {
                     .lookup_sequences(LookupQuery::AccessionStem { stem, limit })
                 {
                     for rec in found {
+                        if self
+                            .universe_mask
+                            .as_ref()
+                            .is_some_and(|m| !m.contains(rec.seq_id.get()))
+                        {
+                            continue;
+                        }
                         if !records.iter().any(|r| r.seq_id == rec.seq_id) {
                             records.push(rec);
                         }

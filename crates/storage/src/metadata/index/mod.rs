@@ -334,6 +334,8 @@ pub(super) struct MetadataIndexData {
     pub(super) acc_bucket_offsets_span: Range<usize>,
     pub(super) acc_bucket_offsets_count: usize,
     pub(super) acc_bucket_arena_span: Range<usize>,
+    pub(super) seq_to_acc_slot_span: Range<usize>,
+    pub(super) seq_to_acc_slot_count: usize,
     pub(super) species_dict: ZeroCopyStringTable,
     pub(super) seq_tax_u16_span: Range<usize>,
     pub(super) seq_tax_u16_count: usize,
@@ -414,6 +416,8 @@ impl MetadataIndex {
         let (acc_bucket_offsets_span, acc_bucket_offsets_count) =
             read_pod_span::<u64>(bytes, &mut cursor)?;
         let acc_bucket_arena_span = read_span_u64(bytes, &mut cursor)?;
+        let (seq_to_acc_slot_span, seq_to_acc_slot_count) =
+            read_pod_span::<u32>(bytes, &mut cursor)?;
         let species_dict = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
 
         let (seq_tax_u16_span, seq_tax_u16_count) = read_pod_span::<u16>(bytes, &mut cursor)?;
@@ -448,6 +452,8 @@ impl MetadataIndex {
                 acc_bucket_offsets_span,
                 acc_bucket_offsets_count,
                 acc_bucket_arena_span,
+                seq_to_acc_slot_span,
+                seq_to_acc_slot_count,
                 species_dict,
                 seq_tax_u16_span,
                 seq_tax_u16_count,
@@ -754,28 +760,93 @@ impl MetadataIndex {
         })
     }
 
-    /// Reconstructs the exact accession string for `seq_id` in $O(1)$ time directly from its
-    /// co-located 128-sequence header page without any inverse permutation table.
+    #[inline]
+    pub(in crate::metadata) fn seq_to_acc_slot_entry(
+        &self,
+        seq_idx: usize,
+    ) -> Option<(usize, usize)> {
+        if seq_idx >= self.data.seq_to_acc_slot_count {
+            return None;
+        }
+        let b = self
+            .data
+            .raw_bytes
+            .get(self.data.seq_to_acc_slot_span.start + seq_idx * 4..)?
+            .get(..4)?;
+        let packed = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let bucket_idx = (packed >> 7) as usize;
+        let slot_in_bucket = (packed & 0x7F) as usize;
+        Some((bucket_idx, slot_in_bucket))
+    }
+
+    /// Reconstructs the exact accession string for `seq_id` in $O(1)$ time (`< 500 ns`) directly
+    /// from `seq_to_acc_slot` and `acc_bucket_arena` without touching `HeaderPages` (`INV-P2-PROSE-DESC`).
     pub fn get_accession(&self, seq_id: SeqId) -> anyhow::Result<String> {
-        self.with_seq_page_line(seq_id, |acc, _| acc.to_string())
-    }
-
-    /// Decompresses the 128-sequence header page for `seq_id` and returns its description string
-    /// (expanding normalized `Tax=<Organism> TaxID=<id>` and `RepID=` sentinels when present).
-    pub fn get_description(&self, seq_id: SeqId) -> anyhow::Result<String> {
-        self.with_seq_page_line(seq_id, |acc, raw_desc| {
-            self.expand_seq_description(seq_id, acc, raw_desc)
-        })
-    }
-
-    /// Returns `(accession, description)` for `seq_id` with a single 128-sequence page decompression.
-    pub fn get_header(&self, seq_id: SeqId) -> anyhow::Result<(String, String)> {
-        self.with_seq_page_line(seq_id, |acc, raw_desc| {
-            (
-                acc.to_string(),
-                self.expand_seq_description(seq_id, acc, raw_desc),
+        let idx = seq_id.get() as usize;
+        if idx >= self.data.num_seqs as usize {
+            anyhow::bail!("SeqId {} out of bounds", seq_id.get());
+        }
+        let (bucket_idx, target_slot) = self
+            .seq_to_acc_slot_entry(idx)
+            .ok_or_else(|| anyhow::anyhow!("Missing seq_to_acc_slot for SeqId {}", seq_id.get()))?;
+        let mut resolved = None;
+        self.scan_bucket(bucket_idx, target_slot + 1, |slot, acc_str, _| {
+            if slot == target_slot {
+                resolved = Some(acc_str.to_string());
+                false
+            } else {
+                true
+            }
+        });
+        resolved.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Failed to decode accession slot {target_slot} in bucket {bucket_idx} for SeqId {}",
+                seq_id.get()
             )
         })
+    }
+
+    /// Decompresses the 128-sequence prose header page for `seq_id` and returns its description string
+    /// (returning `Ok(String::new())` in $O(1)$ when `page_dir_count == 0`, `INV-P2-PROSE-DESC`).
+    pub fn get_description(&self, seq_id: SeqId) -> anyhow::Result<String> {
+        let idx = seq_id.get() as usize;
+        if idx >= self.data.num_seqs as usize {
+            anyhow::bail!("SeqId {} out of bounds", seq_id.get());
+        }
+        if self.data.page_dir_count == 0 {
+            return Ok(String::new());
+        }
+        self.with_seq_page_line(seq_id, |_, raw_desc| {
+            if raw_desc.is_empty() {
+                return String::new();
+            }
+            let needs_acc = raw_desc
+                .as_bytes()
+                .iter()
+                .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE);
+            let acc_cow = if needs_acc {
+                self.get_accession(seq_id).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            self.expand_seq_description(seq_id, &acc_cow, raw_desc)
+        })
+    }
+
+    /// Returns `(accession, description)` for `seq_id` (`INV-P2-PROSE-DESC`).
+    pub fn get_header(&self, seq_id: SeqId) -> anyhow::Result<(String, String)> {
+        let acc = self.get_accession(seq_id)?;
+        if self.data.page_dir_count == 0 {
+            return Ok((acc, String::new()));
+        }
+        let desc = self.with_seq_page_line(seq_id, |_, raw_desc| {
+            if raw_desc.is_empty() {
+                String::new()
+            } else {
+                self.expand_seq_description(seq_id, &acc, raw_desc)
+            }
+        })?;
+        Ok((acc, desc))
     }
 
     #[inline]

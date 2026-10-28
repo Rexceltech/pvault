@@ -247,6 +247,7 @@ impl<'a> Parser<'a> {
                 let b = self.parse_bool_predicate(field_raw)?;
                 Ok(FieldPredicate::Has3d(ConformationFilter::from_bool(b)))
             }
+            "tier" | "pfam_tier" => self.parse_pfam_tier_predicate(field_raw),
 
             // Tier 1
             "cluster_size" | "member_count" | "members" => {
@@ -467,7 +468,7 @@ impl<'a> Parser<'a> {
                 })
             }
             _ => anyhow::bail!(
-                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, cluster_id, seq_id, accession, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
+                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, tier, cluster_id, seq_id, accession, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
             ),
         }
     }

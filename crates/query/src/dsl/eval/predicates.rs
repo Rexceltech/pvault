@@ -1,7 +1,7 @@
 //! Single-Predicate 4-Tier Domain Evaluators (`pvault_query::dsl::eval::predicates`).
 
 use core::num::NonZeroU32;
-use pvault_core::types::{ClusterId, FamilyId, LengthBucket, Percentage, SeqId, TaxId};
+use pvault_core::types::{ClusterId, FamilyId, LengthBucket, Percentage, PfamTier, SeqId, TaxId};
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
@@ -27,6 +27,9 @@ impl<S: VaultStorage> VaultService<S> {
             FieldPredicate::Accession(sp) => Ok(self.eval_accession_predicate(sp, candidates)),
             FieldPredicate::Has3d(conf_filter) => {
                 Ok(self.eval_has_3d_filter(candidates, *conf_filter))
+            }
+            FieldPredicate::Tier { tiers, polarity } => {
+                Ok(self.eval_pfam_tier_predicate(tiers, *polarity, candidates))
             }
 
             // Tier 1: ClusterDir & CentroidEntropyArena (`O(K_active_clusters)`)
@@ -72,6 +75,22 @@ impl<S: VaultStorage> VaultService<S> {
             (Some(c), PredicatePolarity::Negated) => c - &pos_bm,
             (None, PredicatePolarity::Negated) => self.full_universe_bitmap() - pos_bm,
         }
+    }
+
+    #[inline]
+    fn eval_pfam_tier_predicate(
+        &self,
+        tiers: &[PfamTier],
+        polarity: PredicatePolarity,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        let mut pos_bm = RoaringBitmap::new();
+        if let Some(dom) = self.reader().domain_sidecar() {
+            for &t in tiers {
+                pos_bm |= dom.tier_bitmap(t);
+            }
+        }
+        self.apply_polarity_bitmap(candidates, pos_bm, polarity)
     }
 
     #[inline]
@@ -189,7 +208,7 @@ impl<S: VaultStorage> VaultService<S> {
         let view = reader.index_view();
         let meta = reader.metadata();
         let total_fams =
-            u32::try_from(meta.family_count().max(view.clusters().len())).unwrap_or(u32::MAX);
+            u32::try_from(meta.family_count().max(view.num_clusters())).unwrap_or(u32::MAX);
         let fam_bm = match np {
             NumericPredicate::Compare {
                 op: CompOp::Eq,
@@ -294,7 +313,7 @@ impl<S: VaultStorage> VaultService<S> {
                     },
                 };
                 let mut u = RoaringBitmap::new();
-                let num_clusters = view.clusters().len();
+                let num_clusters = view.num_clusters();
                 for c_idx in 0..num_clusters {
                     if let Some(cid) = u32::try_from(c_idx).ok().and_then(ClusterId::new)
                         && let Some((fid, fname)) = reader.family_for_cluster(cid)

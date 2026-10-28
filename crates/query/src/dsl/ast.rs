@@ -5,7 +5,7 @@
 
 use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto};
 use pvault_core::search::PrositePattern;
-use pvault_core::types::{ClusterId, Percentage, SeqId, StructureSource, TaxId};
+use pvault_core::types::{ClusterId, Percentage, PfamTier, SeqId, StructureSource, TaxId};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -649,6 +649,10 @@ pub enum FieldPredicate {
     SeqId(NumericPredicate<SeqId>),
     Accession(StringMatchPredicate),
     Has3d(ConformationFilter),
+    Tier {
+        tiers: Vec<PfamTier>,
+        polarity: PredicatePolarity,
+    },
 
     // --- Tier 1: ClusterDir & CentroidEntropyArena ---
     ClusterSize(NumericPredicate<u32>),
@@ -701,7 +705,8 @@ impl FieldPredicate {
             | Self::ClusterId(_)
             | Self::SeqId(_)
             | Self::Accession(_)
-            | Self::Has3d(_) => EvalCostTier::Tier0IndexBitmap,
+            | Self::Has3d(_)
+            | Self::Tier { .. } => EvalCostTier::Tier0IndexBitmap,
             Self::ClusterSize(_) | Self::CentroidLen(_) | Self::ConservedPct(_) => {
                 EvalCostTier::Tier1ClusterDir
             }
@@ -756,6 +761,10 @@ impl FieldPredicate {
             Self::Species(sp) => Some(Self::Species(sp.invert())),
             Self::FamilyName(sp) => Some(Self::FamilyName(sp.invert())),
             Self::Accession(sp) => Some(Self::Accession(sp.invert())),
+            Self::Tier { tiers, polarity } => Some(Self::Tier {
+                tiers: tiers.clone(),
+                polarity: polarity.invert(),
+            }),
             Self::PrositeMotif {
                 pattern,
                 raw,

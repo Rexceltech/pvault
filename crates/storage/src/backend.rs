@@ -12,7 +12,7 @@
 
 use crate::format::{
     CACHE_LINE_ALIGN, IntegrityPolicy, PVAULT_MAGIC, PinnedIndexView, RawFooter, RawHeader,
-    pvpack_companion_path, validate_pvpack_envelope,
+    dom_sidecar_companion_path, pvpack_companion_path, validate_pvpack_envelope,
 };
 use crate::metadata::MetadataIndex;
 use bytes::Bytes;
@@ -47,6 +47,11 @@ pub trait VaultStorage: Send + Sync {
     /// Optional local filesystem path of the primary index file (`.pvault` or `.p3d`) when backed by
     /// `LocalMmapStorage` or `LocalP3dMmapStorage`, enabling companion sidecar path derivation (e.g. `.p3djoin`).
     fn local_index_path(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Optional zero-copy slice of the companion `.pdom` domain/tier sidecar when present on disk.
+    fn dom_sidecar_bytes(&self) -> Option<&[u8]> {
         None
     }
 
@@ -334,6 +339,7 @@ pub struct LocalMmapStorage {
     /// In Sharded mode, `delta_shards[s]` maps `deltas/shard_{s:04}.pack`.
     delta_shards: Vec<Arc<Mmap>>,
     external_page_pack: Option<Arc<Mmap>>,
+    dom_sidecar_mmap: Option<Arc<Mmap>>,
 }
 
 /// Maximum byte span pre-warmed via `MADV_WILLNEED` during `LocalMmapStorage::open` and `LocalP3dMmapStorage::open`.
@@ -347,9 +353,14 @@ pub(crate) const MAX_STARTUP_WILLNEED_BYTES: usize = 512 * 1024 * 1024;
     reason = "64-bit .pvault section offsets map directly into 64-bit virtual address space"
 )]
 impl LocalMmapStorage {
-    /// Opens a Monolithic `.pvault` file and its companion `.pvpack` using `mmap`.
+    /// Opens a Monolithic `.pvault` (or directory containing `core.p1d`) and its companion `.pvpack` using `mmap`.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        Self::open_monolithic(path)
+        let resolved = if path.is_dir() && path.join("core.p1d").is_file() {
+            path.join("core.p1d")
+        } else {
+            path.to_path_buf()
+        };
+        Self::open_monolithic(&resolved)
     }
 
     /// Applies section-aware `MADV_HUGEPAGE` and `MADV_RANDOM` hints across `.pvault` index sections.
@@ -465,12 +476,32 @@ impl LocalMmapStorage {
             .min(MAX_STARTUP_WILLNEED_BYTES);
         let _ = arc_mmap.advise_range(Advice::WillNeed, 0, willneed_len);
 
+        let dom_path = dom_sidecar_companion_path(file_path);
+        let dom_sidecar_mmap = if dom_path.is_file() {
+            let dom_file = File::open(&dom_path)?;
+            #[expect(
+                unsafe_code,
+                reason = "Mmap::map over immutable companion .pdom sidecar"
+            )]
+            // SAFETY: `.pdom` companion sidecars are immutable analytical snapshots written atomically via rename.
+            let m = Arc::new(unsafe { Mmap::map(&dom_file)? });
+            let _ = crate::format::DomainSidecarView::parse_and_validate(
+                &m,
+                view.header(),
+                IntegrityPolicy::HeaderOnlyFastOpen,
+            )?;
+            Some(m)
+        } else {
+            None
+        };
+
         Ok(Self {
             index_path: file_path.to_path_buf(),
             index_mmap: Arc::clone(&arc_mmap),
             index_byte_len,
             delta_shards: vec![Arc::clone(&pack_mmap)],
             external_page_pack: Some(pack_mmap),
+            dom_sidecar_mmap,
         })
     }
 }
@@ -488,6 +519,11 @@ impl VaultStorage for LocalMmapStorage {
     #[inline]
     fn local_index_path(&self) -> Option<&Path> {
         Some(&self.index_path)
+    }
+
+    #[inline]
+    fn dom_sidecar_bytes(&self) -> Option<&[u8]> {
+        self.dom_sidecar_mmap.as_deref().map(Mmap::as_ref)
     }
 
     #[inline]

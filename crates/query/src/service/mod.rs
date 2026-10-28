@@ -42,7 +42,7 @@ use crate::p3d::{CrossTableJoinKey, LocalP3dMmapStorage, StructureVaultReader};
 use crate::reader::{ClusterSelector, VaultConservationExt, VaultReader};
 use core::num::NonZeroU32;
 use pvault_core::types::{
-    ClusterId, DatasetProvenance, P3dChainId, SectionKind, SeqHash64, SeqId, TaxId,
+    ClusterId, DatasetProvenance, P3dChainId, PfamTier, SectionKind, SeqHash64, SeqId, TaxId,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -110,6 +110,8 @@ pub struct VaultService<S: VaultStorage> {
     env_vaults: Vec<Arc<VaultReader<S>>>,
     /// Lazily populated [`P3dJoinIndex`] for `.p3d <-> .pvault` cross-vault joins.
     p3d_join_cache: Arc<OnceLock<P3dJoinIndex>>,
+    /// Optional sequence universe restriction bitmap (used by virtual tier aliases such as `pfam_a_seed`).
+    pub(crate) universe_mask: Option<Arc<RoaringBitmap>>,
 }
 
 impl<S: VaultStorage> Clone for VaultService<S> {
@@ -119,6 +121,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             structure_vault: self.structure_vault.as_ref().map(Arc::clone),
             env_vaults: self.env_vaults.clone(),
             p3d_join_cache: Arc::clone(&self.p3d_join_cache),
+            universe_mask: self.universe_mask.as_ref().map(Arc::clone),
         }
     }
 }
@@ -132,6 +135,51 @@ impl<S: VaultStorage> VaultService<S> {
             structure_vault: None,
             env_vaults: Vec::new(),
             p3d_join_cache: Arc::new(OnceLock::new()),
+            universe_mask: None,
+        }
+    }
+
+    /// Restricts all queries on this [`VaultService`] to the sequence IDs in `mask`.
+    #[must_use]
+    pub fn with_universe_mask(mut self, mask: Arc<RoaringBitmap>) -> Self {
+        self.universe_mask = Some(mask);
+        self
+    }
+
+    /// Restricts all queries on this [`VaultService`] to a specific [`PfamTier`] (`seed`, `rp15`, or `rp35`)
+    /// using the companion `.pdom` domain sidecar.
+    pub fn with_pfam_tier(mut self, tier: PfamTier) -> anyhow::Result<Self> {
+        let dom = self.reader.domain_sidecar().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Vault does not have a companion .pdom domain sidecar required for tier '{}'",
+                tier.as_str()
+            )
+        })?;
+        let bm = dom.tier_bitmap(tier);
+        self.universe_mask = Some(Arc::new(bm));
+        Ok(self)
+    }
+
+    /// Parses a virtual Pfam tier vault alias (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`, with or without `.pvault`)
+    /// into its canonical parent vault name (`"pfam_a.pvault"`) and [`PfamTier`].
+    #[must_use]
+    pub fn parse_pfam_tier_vault_alias(raw_name: &str) -> Option<(&'static str, PfamTier)> {
+        let stem = raw_name
+            .trim()
+            .strip_suffix(".pvault")
+            .unwrap_or(raw_name.trim());
+        if stem.eq_ignore_ascii_case("pfam_a_seed") || stem.eq_ignore_ascii_case("pfam-a-seed") {
+            Some(("pfam_a.pvault", PfamTier::Seed))
+        } else if stem.eq_ignore_ascii_case("pfam_a_rp15")
+            || stem.eq_ignore_ascii_case("pfam-a-rp15")
+        {
+            Some(("pfam_a.pvault", PfamTier::Rp15))
+        } else if stem.eq_ignore_ascii_case("pfam_a_rp35")
+            || stem.eq_ignore_ascii_case("pfam-a-rp35")
+        {
+            Some(("pfam_a.pvault", PfamTier::Rp35))
+        } else {
+            None
         }
     }
 
@@ -230,13 +278,13 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Resolves a [`MetadataFilterSpec`] into an optional candidate `RoaringBitmap` for pre-search pruning.
     ///
-    /// Returns `Ok(None)` when `spec.expr` is [`FilterExpr::All`].
+    /// Returns `Ok(None)` when `spec.expr` is [`FilterExpr::All`] and no `universe_mask` is active.
     pub fn resolve_candidate_bitmap(
         &self,
         spec: &MetadataFilterSpec,
     ) -> anyhow::Result<Option<RoaringBitmap>> {
         if spec.expr.is_all() {
-            return Ok(None);
+            return Ok(self.universe_mask.as_deref().cloned());
         }
         let bm = self.evaluate_filter_expr(&spec.expr)?;
         Ok(Some(bm))

@@ -5,8 +5,8 @@ use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate};
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::PrositePattern;
 use pvault_core::types::{
-    ClusterId, ClusterMemberRole, LengthBucket, Percentage, RawClusterBiophysZone, RawClusterMeta,
-    RawSeqBiophys, RawSeqEntry, Residue, SeqId, ZoneMatch,
+    ClusterId, ClusterMemberRole, LengthBucket, Percentage, RawClusterMeta, RawSeqEntry, Residue,
+    SeqId,
 };
 use pvault_storage::format::PinnedIndexView;
 use rayon::prelude::*;
@@ -17,40 +17,8 @@ use crate::dsl::ast::{
     EvalCostTier, FieldPredicate, FilterExpr, MAX_EXACT_BIOPHYSICS_CANDIDATES, NumericPredicate,
     PredicatePolarity,
 };
-use crate::reader::{CentroidProfile, VaultSearchExt};
+use crate::reader::{CentroidProfile, SoaBiophysScanConfig, VaultSearchExt};
 use crate::service::{ConformationFilter, VaultService};
-
-#[inline]
-fn evaluate_biophys_zone_conjunction(
-    preds: &[CompiledBiophysPredicate],
-    zone: &RawClusterBiophysZone,
-) -> ZoneMatch {
-    let mut all_match = true;
-    for cp in preds {
-        match cp.evaluate_zone(zone) {
-            ZoneMatch::NoneMatch => return ZoneMatch::NoneMatch,
-            ZoneMatch::SomeMayMatch => all_match = false,
-            ZoneMatch::AllMatch => {}
-        }
-    }
-    if all_match {
-        ZoneMatch::AllMatch
-    } else {
-        ZoneMatch::SomeMayMatch
-    }
-}
-
-#[inline]
-fn evaluate_biophys_member_conjunction(
-    preds: &[CompiledBiophysPredicate],
-    bio: &RawSeqBiophys,
-    seq_len: u16,
-    mean_res_mass_q: u8,
-) -> bool {
-    preds
-        .iter()
-        .all(|cp| cp.evaluate_member(bio, seq_len, mean_res_mass_q))
-}
 
 /// Partitioned 5-pass execution plan for a flattened `FilterExpr::And` conjunction.
 struct FusedAndPlan<'a> {
@@ -74,7 +42,6 @@ struct FusedAndPlan<'a> {
 
     exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
     compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
-    exact_biophys_needs_seq_len: bool,
     exact_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
     tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
@@ -98,7 +65,6 @@ impl<'a> FusedAndPlan<'a> {
             tier3b_other_exprs: Vec::new(),
             exact_biophys_preds: Vec::new(),
             compiled_exact_biophys: Vec::new(),
-            exact_biophys_needs_seq_len: false,
             exact_motif_preds: Vec::new(),
             tier3a_other_exprs: Vec::new(),
         };
@@ -122,10 +88,6 @@ impl<'a> FusedAndPlan<'a> {
             .sort_by_key(|(m, _)| m.eval_priority());
         plan.compiled_exact_biophys =
             compile_biophys_and_motif_bounds(&plan.exact_biophys_preds, &plan.exact_motif_preds);
-        plan.exact_biophys_needs_seq_len = plan
-            .compiled_exact_biophys
-            .iter()
-            .any(CompiledBiophysPredicate::needs_seq_len);
         plan.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
         plan
     }
@@ -203,6 +165,38 @@ impl<'a> FusedAndPlan<'a> {
             && self.tier3b_other_exprs.is_empty()
             && (hoist_p3d_preds || self.p3d_preds.is_empty())
             && (self.has_cluster_pass1() || self.has_seq_dir_pass2())
+    }
+
+    #[inline]
+    fn only_centroids(&self) -> bool {
+        self.is_centroid_preds.contains(&true) && !self.is_centroid_preds.contains(&false)
+    }
+
+    #[inline]
+    const fn needs_member_deltas(&self) -> bool {
+        !self.is_centroid_preds.is_empty()
+            || !self.pct_id_preds.is_empty()
+            || !self.cov_preds.is_empty()
+    }
+
+    #[inline]
+    fn can_match_any_singleton(&self) -> bool {
+        let Some(p100) = Percentage::new(100) else {
+            return false;
+        };
+        self.cluster_size_preds.iter().all(|np| np.matches_ord(1))
+            && self
+                .conserved_pct_preds
+                .iter()
+                .all(|np| np.matches_f32(100.0))
+            && self.is_centroid_preds.iter().all(|&want| want)
+            && self.pct_id_preds.iter().all(|np| np.matches_ord(p100))
+            && self.cov_preds.iter().all(|np| np.matches_ord(p100))
+    }
+
+    #[inline]
+    const fn singleton_needs_pred(&self) -> bool {
+        !self.centroid_len_preds.is_empty() || !self.seq_len_preds.is_empty()
     }
 
     #[inline]
@@ -489,29 +483,20 @@ impl<S: VaultStorage> VaultService<S> {
 
         let next = if fuse_exact_biophys {
             let has_seq_pred = plan.has_seq_dir_pass2();
-            let needs_entries = has_seq_pred || plan.exact_biophys_needs_seq_len;
+            let cfg = SoaBiophysScanConfig {
+                compiled_biophys: &plan.compiled_exact_biophys,
+                has_cluster_pred: plan.has_cluster_pass1(),
+                has_seq_pred,
+                needs_member_deltas: plan.needs_member_deltas(),
+                only_centroids: plan.only_centroids(),
+                include_singletons: plan.can_match_any_singleton(),
+                singleton_needs_pred: plan.singleton_needs_pred(),
+            };
             reader.filter_by_cluster_zone_and_seq_predicate_opt(
                 running.as_ref(),
-                has_seq_pred,
-                needs_entries,
-                |cid, cmeta, zone| {
-                    if plan.has_cluster_pass1() && !plan.matches_cluster_pass1(&view, cid, cmeta) {
-                        return ZoneMatch::NoneMatch;
-                    }
-                    evaluate_biophys_zone_conjunction(&plan.compiled_exact_biophys, zone)
-                },
-                |_, entry, bio, zone, zone_all_match| {
-                    if has_seq_pred && !plan.matches_seq_dir_pass2(*entry) {
-                        return false;
-                    }
-                    zone_all_match
-                        || evaluate_biophys_member_conjunction(
-                            &plan.compiled_exact_biophys,
-                            bio,
-                            entry.seq_len,
-                            zone.mean_res_mass_q,
-                        )
-                },
+                cfg,
+                |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
+                |_, entry| plan.matches_seq_dir_pass2(*entry),
             )
         } else {
             reader.filter_by_cluster_and_seq_predicate_opt(
@@ -652,15 +637,16 @@ impl<S: VaultStorage> VaultService<S> {
 
         let view = reader.index_view();
         let arena = view.centroid_aa_arena();
-        reader.filter_by_cluster_predicate_opt(current.as_ref(), |_, cmeta| {
+        reader.filter_by_cluster_predicate_opt(current.as_ref(), |cid, cmeta| {
             let len = cmeta.centroid_len;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
-            )]
-            let off = cmeta.centroid_data_offset as usize;
+            let Some(off) = view.canonical_seq_offset(cid) else {
+                return false;
+            };
+            let Ok(off_usize) = usize::try_from(off) else {
+                return false;
+            };
             let aa_bytes = packed_5bit_byte_len(len as usize);
-            let Some(aa_slice) = arena.get(off..off + aa_bytes) else {
+            let Some(aa_slice) = arena.get(off_usize..off_usize + aa_bytes) else {
                 return false;
             };
             matches_packed_motifs(aa_slice, len, &unanchored)
@@ -683,23 +669,20 @@ impl<S: VaultStorage> VaultService<S> {
                 &owned_base
             }
         } else {
-            let needs_entries = compiled_biophys
-                .iter()
-                .any(CompiledBiophysPredicate::needs_seq_len);
+            let cfg = SoaBiophysScanConfig {
+                compiled_biophys,
+                has_cluster_pred: false,
+                has_seq_pred: false,
+                needs_member_deltas: false,
+                only_centroids: false,
+                include_singletons: true,
+                singleton_needs_pred: false,
+            };
             owned_base = reader.filter_by_cluster_zone_and_seq_predicate_opt(
                 candidates,
-                false,
-                needs_entries,
-                |_, _, zone| evaluate_biophys_zone_conjunction(compiled_biophys, zone),
-                |_, entry, bio, zone, zone_all_match| {
-                    zone_all_match
-                        || evaluate_biophys_member_conjunction(
-                            compiled_biophys,
-                            bio,
-                            entry.seq_len,
-                            zone.mean_res_mass_q,
-                        )
-                },
+                cfg,
+                |_, _| true,
+                |_, _| true,
             );
             if motif_preds.is_empty() || owned_base.is_empty() {
                 return Ok(owned_base);
@@ -823,7 +806,7 @@ impl<S: VaultStorage> VaultService<S> {
                     continue;
                 };
                 cursor_cluster_idx = cluster_id.get() as usize;
-                let Some((entry, role)) = view.resolve_cluster_member(cluster_meta, seq_id) else {
+                let Some((entry, role)) = view.resolve_cluster_member(&cluster_meta, seq_id) else {
                     continue;
                 };
                 if entry.seq_len < min_positive_len {
@@ -832,15 +815,18 @@ impl<S: VaultStorage> VaultService<S> {
                 match role {
                     ClusterMemberRole::Centroid => {
                         let len = cluster_meta.centroid_len;
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
-                        )]
-                        let off = cluster_meta.centroid_data_offset as usize;
+                        let Some(off) = view.canonical_seq_offset(cluster_id) else {
+                            continue;
+                        };
+                        let Ok(off_usize) = usize::try_from(off) else {
+                            continue;
+                        };
                         let aa_bytes = packed_5bit_byte_len(len as usize);
-                        arena.get(off..off + aa_bytes).is_some_and(|aa_slice| {
-                            matches_packed_motifs(aa_slice, len, motif_preds)
-                        })
+                        arena
+                            .get(off_usize..off_usize + aa_bytes)
+                            .is_some_and(|aa_slice| {
+                                matches_packed_motifs(aa_slice, len, motif_preds)
+                            })
                     }
                     ClusterMemberRole::DeltaRecord { .. } => {
                         let has_more_in_cluster = chunk.get(idx + 1).is_some_and(|&next_raw| {
@@ -848,8 +834,8 @@ impl<S: VaultStorage> VaultService<S> {
                         });
                         reader.decode_resolved_member_with_cluster_cache(
                             cluster_id,
-                            cluster_meta,
-                            entry,
+                            &cluster_meta,
+                            &entry,
                             role,
                             has_more_in_cluster,
                             &mut seq_cluster_cache,

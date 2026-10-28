@@ -102,6 +102,22 @@ pub(crate) fn open_vault_service(
     vault_path: &std::path::Path,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+    if !vault_path.exists()
+        && let Some(file_name) = vault_path.file_name().and_then(|s| s.to_str())
+        && let Some((parent_name, tier)) =
+            VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias(file_name)
+    {
+        let parent_path = vault_path.with_file_name(parent_name);
+        if parent_path.exists() {
+            let storage = LocalMmapStorage::open(&parent_path)?;
+            let reader = Arc::new(VaultReader::open(storage)?);
+            let mut service = VaultService::new(reader).with_pfam_tier(tier)?;
+            if let Some(p3d) = open_companion_p3d(&parent_path, explicit_p3d)? {
+                service = service.with_structure_vault(p3d);
+            }
+            return Ok(service);
+        }
+    }
     let storage = LocalMmapStorage::open(vault_path)?;
     let reader = Arc::new(VaultReader::open(storage)?);
     let mut service = VaultService::new(reader);

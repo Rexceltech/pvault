@@ -285,9 +285,9 @@ pub(crate) struct ProvenanceCliOpts {
 
 #[derive(Args, Debug)]
 pub(crate) struct IngestArgs {
-    /// Input file path (`.sto`/`.seed.gz`, `.a3m`/`.a3m.gz`, `.a3m.tar.gz`/`.tgz`, `.ffdata`/`.ffindex`, `.fasta`/`.fa`, or `*_db.tsv`)
-    #[arg(short, long)]
-    pub(crate) input: PathBuf,
+    /// Input file path(s) (`.sto`/`.seed.gz`, `.a3m`/`.a3m.gz`, `.a3m.tar.gz`/`.tgz`, `.ffdata`/`.ffindex`, `.fasta`/`.fa`, or `*_db.tsv`; comma-separated or repeated for multi-tier Pfam Stockholm)
+    #[arg(short, long, value_delimiter = ',', required = true)]
+    pub(crate) input: Vec<PathBuf>,
     /// Output `.pvault` file path
     #[arg(short, long)]
     pub(crate) output: PathBuf,

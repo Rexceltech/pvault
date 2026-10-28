@@ -461,14 +461,26 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             let seed_q_seq = seed_reader.decode_sequence(seq0).expect("decode seq0");
             let scorer = QueryKmerScorer::new(&seed_q_seq);
             let view = seed_reader.index_view();
+            let num_clusters = view.header().num_clusters as usize;
             let clusters = view.clusters();
             let arena = view.centroid_arena();
             b.iter(|| {
-                let count: usize = clusters
-                    .par_iter()
-                    .filter(|meta| {
-                        let len = meta.centroid_len;
-                        let off = meta.centroid_data_offset as usize;
+                let count: usize = (0..num_clusters)
+                    .into_par_iter()
+                    .filter(|&c_idx| {
+                        let Some((len, off)) = clusters
+                            .get(c_idx)
+                            .map(|m| (m.centroid_len, m.centroid_data_offset as usize))
+                            .or_else(|| {
+                                let cid = ClusterId::new(c_idx as u32)?;
+                                Some((
+                                    view.cluster_centroid_len(cid)?,
+                                    view.canonical_seq_offset(cid)? as usize,
+                                ))
+                            })
+                        else {
+                            return false;
+                        };
                         let aa_bytes = packed_5bit_byte_len(len as usize);
                         arena.get(off..off + aa_bytes).is_some_and(|slice| {
                             scorer
@@ -768,14 +780,26 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             let rp15_q_seq = rp15_reader.decode_sequence(seq0).expect("rp15 decode seq0");
             let scorer = QueryKmerScorer::new(&rp15_q_seq);
             let view = rp15_reader.index_view();
+            let num_clusters = view.header().num_clusters as usize;
             let clusters = view.clusters();
             let arena = view.centroid_arena();
             b.iter(|| {
-                let count: usize = clusters
-                    .par_iter()
-                    .filter(|meta| {
-                        let len = meta.centroid_len;
-                        let off = meta.centroid_data_offset as usize;
+                let count: usize = (0..num_clusters)
+                    .into_par_iter()
+                    .filter(|&c_idx| {
+                        let Some((len, off)) = clusters
+                            .get(c_idx)
+                            .map(|m| (m.centroid_len, m.centroid_data_offset as usize))
+                            .or_else(|| {
+                                let cid = ClusterId::new(c_idx as u32)?;
+                                Some((
+                                    view.cluster_centroid_len(cid)?,
+                                    view.canonical_seq_offset(cid)? as usize,
+                                ))
+                            })
+                        else {
+                            return false;
+                        };
                         let aa_bytes = packed_5bit_byte_len(len as usize);
                         arena.get(off..off + aa_bytes).is_some_and(|slice| {
                             scorer
@@ -842,14 +866,26 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             let rp35_q_seq = rp35_reader.decode_sequence(seq0).expect("rp35 decode seq0");
             let scorer = QueryKmerScorer::new(&rp35_q_seq);
             let view = rp35_reader.index_view();
+            let num_clusters = view.header().num_clusters as usize;
             let clusters = view.clusters();
             let arena = view.centroid_arena();
             b.iter(|| {
-                let count: usize = clusters
-                    .par_iter()
-                    .filter(|meta| {
-                        let len = meta.centroid_len;
-                        let off = meta.centroid_data_offset as usize;
+                let count: usize = (0..num_clusters)
+                    .into_par_iter()
+                    .filter(|&c_idx| {
+                        let Some((len, off)) = clusters
+                            .get(c_idx)
+                            .map(|m| (m.centroid_len, m.centroid_data_offset as usize))
+                            .or_else(|| {
+                                let cid = ClusterId::new(c_idx as u32)?;
+                                Some((
+                                    view.cluster_centroid_len(cid)?,
+                                    view.canonical_seq_offset(cid)? as usize,
+                                ))
+                            })
+                        else {
+                            return false;
+                        };
                         let aa_bytes = packed_5bit_byte_len(len as usize);
                         arena.get(off..off + aa_bytes).is_some_and(|slice| {
                             scorer

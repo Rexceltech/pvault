@@ -9,8 +9,8 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
-    CentroidPos, ClusterMemberRole, DeltaOp, IdentityBucket, MemberPos, Percentage, RawClusterMeta,
-    Residue, SeqId, SequenceDelta, TaxId,
+    CentroidPos, ClusterId, ClusterMemberRole, DeltaOp, IdentityBucket, MemberPos, Percentage,
+    RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
 use roaring::RoaringBitmap;
 
@@ -48,6 +48,7 @@ pub(super) fn collect_active_cluster_seq_ids(
 
 pub(super) fn stratify_and_partition_members<S: VaultStorage>(
     reader: &VaultReader<S>,
+    cluster_id: ClusterId,
     meta: &RawClusterMeta,
     active_ids: &[u32],
     max_bio_leaves: usize,
@@ -60,7 +61,7 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
         };
     }
 
-    let seq_dir = reader.index_view().seqs();
+    let view = reader.index_view();
     let meta_idx = reader.metadata();
     let mut tax_cache = SeqTaxRankCache::default();
 
@@ -69,8 +70,8 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
         let mut init_offsets = Vec::with_capacity(active_ids.len() + 1);
         init_offsets.push(0);
         for (i, &raw_id) in active_ids.iter().enumerate() {
-            let pct_id = seq_dir
-                .get(raw_id as usize)
+            let pct_id = SeqId::new(raw_id)
+                .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
                 .map_or(100, |e| e.pct_id_to_centroid);
             let tax_id_raw = SeqId::new(raw_id)
                 .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
@@ -91,8 +92,8 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
 
     let mut slots = Vec::with_capacity(active_ids.len());
     for &raw_id in active_ids {
-        let pct_id = seq_dir
-            .get(raw_id as usize)
+        let pct_id = SeqId::new(raw_id)
+            .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
             .map_or(100, |e| e.pct_id_to_centroid);
         let tax_id_raw = SeqId::new(raw_id)
             .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
@@ -230,10 +231,12 @@ fn resolve_leaf_headers_and_taxa(
 
 #[expect(
     clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
     reason = "total_leaves <= MaxTreeLeaves::MAX (512), pct_id/cov <= 100, and seq_len <= u16::MAX"
 )]
 pub(super) fn build_initial_leaf_nodes<S: VaultStorage>(
     reader: &VaultReader<S>,
+    cluster_id: ClusterId,
     meta: &RawClusterMeta,
     centroid_residues: &[Residue],
     partition: &SamplingPartition,
@@ -246,14 +249,13 @@ pub(super) fn build_initial_leaf_nodes<S: VaultStorage>(
     let max_nodes = (2 * total_leaves).saturating_sub(1).max(1);
     let mut nodes = Vec::with_capacity(max_nodes);
     let view = reader.index_view();
-    let seq_dir = view.seqs();
     let meta_idx = reader.metadata();
     let (mut resolved_headers, mut resolved_taxa) =
         resolve_leaf_headers_and_taxa(meta_idx, &partition.reps);
 
     for (i, rep) in partition.reps.iter().enumerate() {
         let sid = SeqId::new(rep.raw_seq_id);
-        let entry = seq_dir.get(rep.raw_seq_id as usize);
+        let entry = sid.and_then(|s| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, s));
         let (accession, description) = core::mem::take(&mut resolved_headers[i]);
         let tax_id = TaxId::new(rep.tax_id_raw).filter(|t| t.get() > 0);
         let taxon_label = core::mem::take(&mut resolved_taxa[i]);

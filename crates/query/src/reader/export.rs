@@ -167,7 +167,7 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         let profile = self.unpack_centroid_profile(query.cluster_id)?;
 
         let mut candidate_raw_ids =
-            select_filtered_member_ids(self, query.cluster_id, meta, query, subsampling)?;
+            select_filtered_member_ids(self, query.cluster_id, &meta, query, subsampling)?;
         if let MsaSubsamplingMode::SubCladeAfCluster {
             num_subclades,
             target_clade_idx,
@@ -176,13 +176,14 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         {
             let k = usize::from(num_subclades.get()).max(1);
             let idx = (usize::from(target_clade_idx)) % k;
-            let seqs_dir = view.seqs();
             candidate_raw_ids.sort_unstable_by_key(|&raw_id| {
                 let pct = if raw_id == meta.first_seq_id {
                     100
                 } else {
-                    seqs_dir
-                        .get(raw_id as usize)
+                    SeqId::new(raw_id)
+                        .and_then(|sid| {
+                            view.seq_entry_in_cluster(query.cluster_id, meta.first_seq_id, sid)
+                        })
                         .map_or(100, |e| e.pct_id_to_centroid)
                 };
                 let tax = SeqId::new(raw_id)
@@ -222,7 +223,7 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         };
 
         let ctx = ClusterBlockContext {
-            meta,
+            meta: &meta,
             profile: &profile,
             block_bytes: &block_bytes,
             candidate_raw_ids: &candidate_raw_ids,

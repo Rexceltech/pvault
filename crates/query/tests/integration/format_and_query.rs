@@ -328,7 +328,8 @@ fn test_checkpointed_seq_dir_and_spooled_equivalence() {
     );
 
     let reader = VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap();
-    assert_eq!(reader.index_view().seq_dir().entries().len(), 80);
+    assert_eq!(reader.index_view().seq_dir().seq_lens().len(), 80);
+    assert_eq!(reader.index_view().seq_dir().member_deltas().len(), 78);
     assert_eq!(reader.index_view().seq_dir().checkpoints().len(), 5);
     for c_idx in 0..2u32 {
         for m_idx in 0..40u32 {
@@ -539,4 +540,227 @@ fn assert_clade_profile_matches_brute_force(
             "Differential prefix-sum top residue count mismatch at col {c}"
         );
     }
+}
+
+#[test]
+fn test_phase2_invariants_singleton_split_soa_5bit_and_prose_desc() {
+    use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate};
+    use pvault_ingest::a3m_ingest::{IngestFormat, IngestSource, ingest_from_source};
+    use pvault_query::format::PVAULT_MAGIC;
+    use pvault_query::service::{FilterExpr, FilterPageRequest, MetadataFilterSpec, VaultService};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let a3m_no_desc = tmp.path().join("no_desc.a3m");
+    // 2 singletons with zero prose descriptions (NUL-delimited A3M blocks)
+    fs::write(
+        &a3m_no_desc,
+        b">SP_SINGLE_1\nACDEFGHIKLMNPQRSTVWY\n\0>SP_SINGLE_2\nMKTLLLTLVVVTIVCLDLGYT\n",
+    )
+    .unwrap();
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let source = IngestSource::resolve(&a3m_no_desc, IngestFormat::A3m, None, None).unwrap();
+    let count = ingest_from_source(&source, |c| writer.add_cluster(c)).unwrap();
+    assert_eq!(count, 2);
+
+    let vault_dir = tmp.path().join("no_desc_vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+    let core_p1d = vault_dir.join("core.p1d");
+    writer.finish(&core_p1d).unwrap();
+
+    // INV-P2-ENVELOPE: core.p1d exists in directory bundle, starts with PVAULT20, and dataset_uuid is non-zero
+    assert!(core_p1d.is_file());
+    assert!(vault_dir.join("core.pvpack").is_file());
+    let raw_p1d = fs::read(&core_p1d).unwrap();
+    assert_eq!(&raw_p1d[0..8], &PVAULT_MAGIC);
+
+    // LocalMmapStorage::open accepts either the directory bundle `vault_dir` or `core_p1d` directly
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_dir).unwrap()).unwrap());
+    let view = reader.index_view();
+    let hdr = *view.header();
+    assert_ne!(hdr.dataset_uuid, [0u8; 16]);
+    // INV-P2-SINGLETON-SPLIT: both clusters are singletons => num_multi_clusters == 0, multi_member_seq_end == 0
+    assert_eq!(hdr.num_clusters, 2);
+    assert_eq!(hdr.num_multi_clusters, 0);
+    assert_eq!(hdr.multi_member_seq_end, 0);
+    assert_eq!(hdr.num_seqs, 2);
+    assert_eq!(view.clusters().len(), 0);
+    assert_eq!(view.seq_dir().member_deltas().len(), 0);
+    // INV-P2-5BIT-SEQ: 0 bytes of entropy in CanonicalSeqArena for singletons
+    let expected_5bit_bytes = (20usize * 5).div_ceil(8) + (21usize * 5).div_ceil(8);
+    assert_eq!(hdr.centroid_aa_bytes as usize, expected_5bit_bytes);
+    // INV-P2-PROSE-DESC: 0 header page bytes emitted when descriptions are empty
+    assert!(reader.metadata().page_arena_relative_span().is_empty());
+    assert_eq!(
+        reader
+            .metadata()
+            .get_accession(SeqId::new(0).unwrap())
+            .unwrap(),
+        "SP_SINGLE_1"
+    );
+    assert_eq!(
+        reader
+            .metadata()
+            .get_accession(SeqId::new(1).unwrap())
+            .unwrap(),
+        "SP_SINGLE_2"
+    );
+    assert_eq!(
+        reader
+            .metadata()
+            .get_header(SeqId::new(0).unwrap())
+            .unwrap(),
+        ("SP_SINGLE_1".to_owned(), String::new())
+    );
+
+    // INV-P2-SOA-SIMD: SoaBiophysView evaluates 14-column planar u8 metrics
+    let soa = reader.soa_biophys().expect("Expected SoaBiophysView");
+    assert_eq!(soa.num_seqs(), 2);
+    assert_eq!(reader.cluster_biophys_zones().len(), 0); // 0 multi-clusters => 0 cluster biophys zones
+    let bq = CompiledBiophysPredicate::from_predicate(BiophysicsMetric::MolecularWeightDa, |mw| {
+        (1500.0..=3500.0).contains(&mw)
+    });
+    assert_eq!(
+        soa.evaluate_chunk64(core::slice::from_ref(&bq), view.seq_dir().seq_lens(), 0, 2),
+        0b11
+    );
+
+    let svc = VaultService::new(Arc::clone(&reader));
+    let spec = MetadataFilterSpec {
+        expr: FilterExpr::parse("cys <= 2 AND gravy >= -2.0").unwrap(),
+        page: FilterPageRequest::default(),
+    };
+    let bm2 = svc.resolve_candidate_bitmap(&spec).unwrap().unwrap();
+    assert!(bm2.contains(0));
+    assert!(bm2.contains(1));
+}
+
+#[test]
+fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
+    use pvault_core::types::PfamTier;
+    use pvault_ingest::a3m_ingest::{IngestFormat, IngestSource, ingest_from_source_into_writer};
+    use pvault_query::service::{FilterExpr, FilterPageRequest, MetadataFilterSpec, VaultService};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seed_path = tmp.path().join("Pfam-A.seed");
+    let rp15_path = tmp.path().join("Pfam-A.rp15");
+    let rp35_path = tmp.path().join("Pfam-A.rp35");
+
+    // Family PF00001 present across Seed, Rp15, and Rp35 with overlapping and distinct members;
+    // Family PF00002 has only 1 member in Rp35 AND appears BEFORE PF00001 in Rp35 (testing out-of-order family joining!).
+    fs::write(
+        &seed_path,
+        "# STOCKHOLM 1.0\n#=GF AC PF00001.24\nP11111/1-20 ACDEFGHIKLMNPQRSTVWY\nP22222/5-24 ACDEFGHIKLMNPQRSTVWF\n//\n",
+    )
+    .unwrap();
+    fs::write(
+        &rp15_path,
+        "# STOCKHOLM 1.0\n#=GF AC PF00001.24\nP11111/1-20 ACDEFGHIKLMNPQRSTVWY\nP33333/10-29 ACDEFGHIKLMNPQRSTVWW\n//\n",
+    )
+    .unwrap();
+    fs::write(
+        &rp35_path,
+        "# STOCKHOLM 1.0\n#=GF AC PF00002.10\nQ99999/1-16 MKTLLLTLVVVTIVCL\n//\n\
+         # STOCKHOLM 1.0\n#=GF AC PF00001.24\nP11111/1-20 ACDEFGHIKLMNPQRSTVWY\nP33333/10-29 ACDEFGHIKLMNPQRSTVWW\nP44444/2-21 ACDEFGHIKLMNPQRSTVWA\n//\n",
+    )
+    .unwrap();
+
+    let input_paths = [seed_path, rp15_path, rp35_path];
+    let source =
+        IngestSource::resolve_multi(&input_paths, IngestFormat::Stockholm, None, None).unwrap();
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let cluster_count = ingest_from_source_into_writer(&source, &mut writer).unwrap();
+    assert_eq!(cluster_count, 2);
+
+    let vault_dir = tmp.path().join("pfam_a.pvault");
+    writer.finish(&vault_dir).unwrap();
+
+    // Verify companion .pdom sidecar exists alongside the vault
+    let dom_path = pvault_query::format::dom_sidecar_companion_path(&vault_dir);
+    assert!(dom_path.is_file());
+
+    let shared_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_dir).unwrap()).unwrap());
+    let hdr = *shared_reader.index_view().header();
+    // PF00001 has 4 deduplicated members (multi-cluster 0, Range A: seq_ids 0..4)
+    // PF00002 has 1 member (singleton cluster 1, Range B: seq_id 4)
+    assert_eq!(hdr.num_clusters, 2);
+    assert_eq!(hdr.num_multi_clusters, 1);
+    assert_eq!(hdr.multi_member_seq_end, 4);
+    assert_eq!(hdr.num_seqs, 5);
+    // Stockholm without #=GS DE has 0 prose descriptions => 0 header page bytes
+    assert!(
+        shared_reader
+            .metadata()
+            .page_arena_relative_span()
+            .is_empty()
+    );
+
+    let base_svc = VaultService::new(Arc::clone(&shared_reader));
+    let eval_where = |clause: &str| {
+        base_svc
+            .resolve_candidate_bitmap(&MetadataFilterSpec {
+                expr: FilterExpr::parse(clause).unwrap(),
+                page: FilterPageRequest::default(),
+            })
+            .unwrap()
+            .unwrap()
+    };
+
+    // Check tier bitmasks via WHERE clause
+    let seed_bm = eval_where("tier = 'seed'");
+    assert_eq!(seed_bm.len(), 2); // P11111/1-20 and P22222/5-24
+
+    let rp15_bm = eval_where("tier = 'rp15'");
+    assert_eq!(rp15_bm.len(), 2); // P11111/1-20 and P33333/10-29
+
+    let rp35_bm = eval_where("tier = 'rp35'");
+    assert_eq!(rp35_bm.len(), 4); // P11111, P33333, P44444, and Q99999
+
+    let seed_or_rp15 = eval_where("tier IN ('seed', 'rp15')");
+    assert_eq!(seed_or_rp15.len(), 3); // P11111, P22222, P33333
+
+    let not_seed = eval_where("tier != 'seed'");
+    assert_eq!(not_seed.len(), 3); // P33333, P44444, Q99999
+
+    let dom_view = shared_reader.domain_sidecar().unwrap();
+    assert_eq!(dom_view.tier_bitmap(PfamTier::Seed).len(), 2);
+    assert_eq!(dom_view.tier_bitmap(PfamTier::Rp15).len(), 2);
+    assert_eq!(dom_view.tier_bitmap(PfamTier::Rp35).len(), 4);
+
+    // Verify VaultService virtual vault alias resolution (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`)
+    let (alias_parent, alias_tier) =
+        VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias("pfam_a_seed").unwrap();
+    assert_eq!(alias_parent, "pfam_a.pvault");
+    assert_eq!(alias_tier, PfamTier::Seed);
+    let seed_svc = base_svc.clone().with_pfam_tier(alias_tier).unwrap();
+    let seed_report = seed_svc
+        .filter_metadata_with_summary(&MetadataFilterSpec {
+            expr: FilterExpr::parse("len >= 10").unwrap(),
+            page: FilterPageRequest::default(),
+        })
+        .unwrap();
+    assert_eq!(seed_report.summary.matched_seq_count, 2);
+
+    // Verify Range B singleton cluster (ClusterId(1)) reconstructs and exports identically to multi-clusters
+    let cid_pf2 = shared_reader
+        .resolve_cluster(ClusterSelector::ByFamily("PF00002"))
+        .unwrap();
+    assert_eq!(cid_pf2, ClusterId::new(1).unwrap());
+    let rows_pf2 = shared_reader
+        .reconstruct_cluster_a3m(cid_pf2, 0, 0)
+        .unwrap();
+    assert_eq!(rows_pf2.len(), 1);
+    assert_eq!(rows_pf2[0].seq_id, SeqId::new(4).unwrap());
+    assert_eq!(rows_pf2[0].a3m_ascii, b"MKTLLLTLVVVTIVCL");
+
+    // Verify tampering with dom.pdom dataset_uuid or payload fails CRC32C/FK verification
+    drop(seed_svc);
+    drop(base_svc);
+    drop(shared_reader);
+    let mut dom_bytes = fs::read(&dom_path).unwrap();
+    dom_bytes[24] ^= 0xFF; // corrupt parent_dataset_uuid
+    fs::write(&dom_path, &dom_bytes).unwrap();
+    assert!(LocalMmapStorage::open(&vault_dir).is_err());
 }

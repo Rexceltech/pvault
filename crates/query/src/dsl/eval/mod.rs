@@ -128,36 +128,6 @@ fn pod_sort_key_for_seq(
     (u64::from(primary) << 32) | u64::from(raw_id)
 }
 
-#[inline]
-fn resolve_cluster_idx_monotonic(
-    clusters: &[RawClusterMeta],
-    cursor: &mut usize,
-    raw_id: u32,
-) -> usize {
-    if clusters.is_empty() {
-        return 0;
-    }
-    let idx = (*cursor).min(clusters.len() - 1);
-    let c = &clusters[idx];
-    if raw_id >= c.first_seq_id && raw_id < c.first_seq_id.saturating_add(c.member_count) {
-        return idx;
-    }
-    if idx + 1 < clusters.len() {
-        let next = &clusters[idx + 1];
-        if raw_id >= next.first_seq_id
-            && raw_id < next.first_seq_id.saturating_add(next.member_count)
-        {
-            *cursor = idx + 1;
-            return idx + 1;
-        }
-    }
-    let found = clusters
-        .partition_point(|cl| cl.first_seq_id <= raw_id)
-        .saturating_sub(1);
-    *cursor = found;
-    found
-}
-
 fn select_top_k_u64<I: IntoIterator<Item = u64>>(iter: I, k: usize) -> Vec<u64> {
     if k == 0 {
         return Vec::new();
@@ -187,6 +157,9 @@ fn select_top_k_u64<I: IntoIterator<Item = u64>>(iter: I, k: usize) -> Vec<u64> 
 impl<S: VaultStorage> VaultService<S> {
     #[inline]
     pub(super) fn full_universe_bitmap(&self) -> RoaringBitmap {
+        if let Some(ref mask) = self.universe_mask {
+            return (**mask).clone();
+        }
         let num_seqs = self.reader().metadata().num_seqs();
         let mut all = RoaringBitmap::new();
         all.insert_range(0..num_seqs);
@@ -196,14 +169,15 @@ impl<S: VaultStorage> VaultService<S> {
     /// Evaluates a [`FilterExpr`] with exact member semantics, returning the matching
     /// `RoaringBitmap` of sequence IDs.
     pub fn evaluate_filter_expr(&self, expr: &FilterExpr) -> anyhow::Result<RoaringBitmap> {
+        let base_cands = self.universe_mask.as_deref();
         if !expr_needs_ast_optimizer(expr) {
-            return self.eval_expr_with_candidates(expr, None);
+            return self.eval_expr_with_candidates(expr, base_cands);
         }
         let plan = optimize_filter_expr(expr);
         if plan.short_circuited_empty {
             return Ok(RoaringBitmap::new());
         }
-        self.eval_expr_with_candidates(&plan.expr, None)
+        self.eval_expr_with_candidates(&plan.expr, base_cands)
     }
 
     pub(crate) fn eval_expr_with_candidates(
@@ -231,14 +205,20 @@ impl<S: VaultStorage> VaultService<S> {
                     Some(c) => c & bm,
                     None => bm.clone(),
                 };
+                if let Some(ref umask) = self.universe_mask {
+                    out &= umask.as_ref();
+                }
                 Self::clamp_bitmap_to_vault(&mut out, num_seqs);
                 Ok(out)
             }
             FilterExpr::ClustersOf(inner) => {
                 // `clusters_of(inner)` evaluates `inner` across the full vault so any matching member
                 // expands its parent cluster, then intersects with `candidates` if present.
-                let seed = self.eval_expr_with_candidates(inner, None)?;
-                let expanded = self.expand_bitmap_to_clusters(&seed);
+                let seed = self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())?;
+                let mut expanded = self.expand_bitmap_to_clusters(&seed);
+                if let Some(ref umask) = self.universe_mask {
+                    expanded &= umask.as_ref();
+                }
                 Ok(match candidates {
                     Some(c) => c & &expanded,
                     None => expanded,
@@ -378,22 +358,22 @@ impl<S: VaultStorage> VaultService<S> {
                 let offset_usize = usize::try_from(page.offset).unwrap_or(0);
                 let reader = self.reader();
                 let view = reader.index_view();
-                let seq_entries = view.seq_entries();
-                let seq_biophys = view.seq_biophys();
-                let clusters = view.clusters();
-                let zones = view.cluster_biophys_zones();
 
                 let mut cluster_cursor = 0usize;
                 let key_iter = bitmap.iter().filter_map(|raw_id| {
-                    let idx = raw_id as usize;
-                    let entry = *seq_entries.get(idx)?;
-                    let biophys = seq_biophys.get(idx);
-                    let cluster_idx =
-                        resolve_cluster_idx_monotonic(clusters, &mut cluster_cursor, raw_id);
-                    let cluster = clusters.get(cluster_idx);
-                    let zone = zones.get(cluster_idx);
+                    let seq_id = SeqId::new(raw_id)?;
+                    let (cid, cmeta) = view.cluster_id_for_seq_from(seq_id, cluster_cursor)?;
+                    cluster_cursor = cid.get() as usize;
+                    let entry = view.seq_entry_in_cluster(cid, cmeta.first_seq_id, seq_id)?;
+                    let biophys = view.seq_biophys(seq_id);
+                    let zone = view.cluster_biophys_zone(cid);
                     Some(pod_sort_key_for_seq(
-                        sort, raw_id, entry, biophys, cluster, zone,
+                        sort,
+                        raw_id,
+                        entry,
+                        biophys.as_ref(),
+                        Some(&cmeta),
+                        zone.as_ref(),
                     ))
                 });
 

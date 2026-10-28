@@ -13,15 +13,14 @@
 //!   in parallel across Rayon workers using a thread-local `64 KB` (`[u8; 65_536]`) L1/L2-cache-resident
 //!   buffer to select the top `SYNCMER_SHORTLIST_GATE = 8,192` candidate clusters for Stage 1 (`QueryKmerScorer`).
 
-use crate::format::{CACHE_LINE_ALIGN, align_up};
+use crate::format::{CACHE_LINE_ALIGN, PinnedIndexView, align_up};
 use crate::spool::{BufTempFile, CrcSpool, SectionPayload, write_zero_padding};
 use pvault_core::search::{
     SYNCMER_BYPASS_QUERY_LEN, SyncmerBucketId, extract_open_syncmers_residues,
     homolog_centroid_len_bounds,
 };
 use pvault_core::types::{
-    PVSYNC_MAGIC, RawClusterMeta, RawSyncmerIndexHeader, RawSyncmerShardMeta,
-    SYNCMER_SHARD_CLUSTERS,
+    ClusterId, PVSYNC_MAGIC, RawSyncmerIndexHeader, RawSyncmerShardMeta, SYNCMER_SHARD_CLUSTERS,
 };
 use rayon::prelude::*;
 use std::io::{Read, Write};
@@ -912,16 +911,21 @@ pub(crate) enum ShardCandidateGate {
 }
 
 /// Evaluates in $O(\log C_{\text{roaring}})$ (`< 50 ns`) whether shard `shard_id` spanning
-/// `clusters[shard_base..shard_end]` intersects `candidate_seqs`, returning its exact
+/// `shard_base..shard_end` intersects `candidate_seqs`, returning its exact
 /// in-shard sequence cardinality (`ShardCandidateGate`).
 #[inline]
-fn evaluate_shard_candidate_gate(
-    clusters: &[RawClusterMeta],
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "cluster count is bounded by u32::MAX"
+)]
+fn evaluate_shard_candidate_gate<I: SyncmerClusterIndex + ?Sized>(
+    index: &I,
     shard_base: usize,
     shard_cluster_count: usize,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
 ) -> ShardCandidateGate {
-    if shard_base >= clusters.len() || shard_cluster_count == 0 {
+    let total_clusters = index.num_clusters();
+    if shard_base >= total_clusters || shard_cluster_count == 0 {
         return ShardCandidateGate::Empty;
     }
     let Some(filter_bm) = candidate_seqs else {
@@ -929,9 +933,15 @@ fn evaluate_shard_candidate_gate(
     };
     let shard_end = shard_base
         .saturating_add(shard_cluster_count)
-        .min(clusters.len());
-    let start_seq = clusters[shard_base].first_seq_id;
-    let end_seq = clusters[shard_end - 1].seq_id_range().end;
+        .min(total_clusters);
+    let Some(first_cid) = ClusterId::new(shard_base as u32) else {
+        return ShardCandidateGate::Empty;
+    };
+    let Some(last_cid) = ClusterId::new((shard_end - 1) as u32) else {
+        return ShardCandidateGate::Empty;
+    };
+    let start_seq = index.cluster_seq_id_range(first_cid).start;
+    let end_seq = index.cluster_seq_id_range(last_cid).end;
     if start_seq >= end_seq {
         return ShardCandidateGate::Empty;
     }
@@ -945,47 +955,84 @@ fn evaluate_shard_candidate_gate(
     }
 }
 
-/// Resolves the shard-local cluster `0..shard_clusters.len()` containing `raw_seq_id` starting
+/// Resolves the shard-local cluster `0..shard_len` containing `raw_seq_id` starting
 /// from the monotonic cursor `*cur_local` using L2-resident exponential (galloping) search.
 #[inline]
-fn advance_shard_cluster_gallop<'a>(
-    shard_clusters: &'a [RawClusterMeta],
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "cluster count is bounded by u32::MAX"
+)]
+fn advance_shard_cluster_gallop<I: SyncmerClusterIndex + ?Sized>(
+    index: &I,
+    shard_base: usize,
+    shard_len: usize,
     cur_local: &mut usize,
     raw_seq_id: u32,
-) -> Option<(usize, &'a RawClusterMeta)> {
-    if *cur_local >= shard_clusters.len() {
+) -> Option<(usize, core::ops::Range<u32>, u16)> {
+    if *cur_local >= shard_len {
         return None;
     }
-    let first_meta = &shard_clusters[*cur_local];
-    if raw_seq_id < first_meta.first_seq_id {
-        let idx = shard_clusters.partition_point(|m| m.first_seq_id <= raw_seq_id);
-        let local_cid = idx.checked_sub(1)?;
-        let meta = &shard_clusters[local_cid];
-        if raw_seq_id < meta.seq_id_range().end {
+    let range_at = |local_idx: usize| -> core::ops::Range<u32> {
+        ClusterId::new((shard_base + local_idx) as u32)
+            .map_or(0..0, |cid| index.cluster_seq_id_range(cid))
+    };
+    let len_at = |local_idx: usize| -> Option<u16> {
+        ClusterId::new((shard_base + local_idx) as u32)
+            .and_then(|cid| index.cluster_centroid_len(cid))
+    };
+
+    let first_range = range_at(*cur_local);
+    if raw_seq_id < first_range.start {
+        let mut l = 0usize;
+        let mut r = *cur_local;
+        while l < r {
+            let mid = l + (r - l) / 2;
+            if range_at(mid).start <= raw_seq_id {
+                l = mid + 1;
+            } else {
+                r = mid;
+            }
+        }
+        let local_cid = l.checked_sub(1)?;
+        let rng = range_at(local_cid);
+        if raw_seq_id < rng.end {
             *cur_local = local_cid + 1;
-            return Some((local_cid, meta));
+            return Some((local_cid, rng, len_at(local_cid)?));
         }
         return None;
     }
-    if raw_seq_id < first_meta.seq_id_range().end {
+    if raw_seq_id < first_range.end {
         let local_cid = *cur_local;
         *cur_local = local_cid + 1;
-        return Some((local_cid, first_meta));
+        return Some((local_cid, first_range, len_at(local_cid)?));
     }
 
     let mut lo = *cur_local;
     let mut step = 1usize;
-    let mut hi = (lo + step).min(shard_clusters.len());
-    while hi < shard_clusters.len() && shard_clusters[hi].first_seq_id <= raw_seq_id {
+    let mut hi = (lo + step).min(shard_len);
+    while hi < shard_len && range_at(hi).start <= raw_seq_id {
         lo = hi;
         step <<= 1;
-        hi = (lo + step).min(shard_clusters.len());
+        hi = (lo + step).min(shard_len);
     }
-    let rel = shard_clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
-    let local_cid = lo + rel;
-    let meta = &shard_clusters[local_cid];
+    let mut l = lo + 1;
+    let mut r = hi;
+    while l < r {
+        let mid = l + (r - l) / 2;
+        if range_at(mid).start <= raw_seq_id {
+            l = mid + 1;
+        } else {
+            r = mid;
+        }
+    }
+    let local_cid = l - 1;
+    let rng = range_at(local_cid);
     *cur_local = local_cid + 1;
-    (raw_seq_id < meta.seq_id_range().end).then_some((local_cid, meta))
+    if raw_seq_id < rng.end {
+        Some((local_cid, rng, len_at(local_cid)?))
+    } else {
+        None
+    }
 }
 
 /// Evaluates the shard intersection from the `candidate_seqs` side (`seq_count < active_cids.len()`)
@@ -994,9 +1041,10 @@ fn advance_shard_cluster_gallop<'a>(
     clippy::too_many_arguments,
     reason = "internal shard kernel passes borrowed shard slices and scalar bounds without wrapper overhead"
 )]
-fn collect_shard_hits_by_candidates(
-    shard_clusters: &[RawClusterMeta],
+fn collect_shard_hits_by_candidates<I: SyncmerClusterIndex + ?Sized>(
+    index: &I,
     shard_base: usize,
+    shard_len: usize,
     scores: &[PackedSyncmerScore],
     bm: &roaring::RoaringBitmap,
     start_seq: u32,
@@ -1016,19 +1064,19 @@ fn collect_shard_hits_by_candidates(
         if raw_seq_id >= end_seq {
             break;
         }
-        let Some((local_cid, meta)) =
-            advance_shard_cluster_gallop(shard_clusters, &mut cur_local, raw_seq_id)
+        let Some((local_cid, rng, centroid_len)) =
+            advance_shard_cluster_gallop(index, shard_base, shard_len, &mut cur_local, raw_seq_id)
         else {
             pending_seq = iter.next();
             continue;
         };
         let score = scores[local_cid];
         if score.meets_min_hits(min_syncmer_hits)
-            && (min_centroid_len..=max_centroid_len).contains(&meta.centroid_len)
+            && (min_centroid_len..=max_centroid_len).contains(&centroid_len)
         {
             out_hits.push((score.ranking_key(), shard_base + local_cid));
         }
-        let cluster_end_seq = meta.seq_id_range().end;
+        let cluster_end_seq = rng.end;
         if cluster_end_seq >= end_seq {
             break;
         }
@@ -1103,9 +1151,10 @@ fn accumulate_shard_runs(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
     reason = "internal shard worker passes thread-local scratch and scalar query bounds without wrapper overhead"
 )]
-fn evaluate_syncmer_shard(
+fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
     scores: &mut [PackedSyncmerScore],
     touched: &mut Vec<u16>,
     qualified: &mut Vec<u16>,
@@ -1113,7 +1162,7 @@ fn evaluate_syncmer_shard(
     shard_id: usize,
     shard_info: RawSyncmerShardMeta,
     shard_runs: &[ShardRunSlice<'_>],
-    clusters: &[RawClusterMeta],
+    index: &I,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
     min_syncmer_hits: u8,
     min_centroid_len: u16,
@@ -1127,7 +1176,7 @@ fn evaluate_syncmer_shard(
     }
     let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
     let shard_count = shard_info.cluster_count() as usize;
-    let gate = evaluate_shard_candidate_gate(clusters, shard_base, shard_count, candidate_seqs);
+    let gate = evaluate_shard_candidate_gate(index, shard_base, shard_count, candidate_seqs);
     if matches!(gate, ShardCandidateGate::Empty) {
         return;
     }
@@ -1149,10 +1198,14 @@ fn evaluate_syncmer_shard(
             && let Some(bm) = candidate_seqs
             && seq_count.get() < active_cids.len() as u64
         {
-            let shard_end = shard_base.saturating_add(shard_count).min(clusters.len());
+            let shard_len = shard_base
+                .saturating_add(shard_count)
+                .min(index.num_clusters())
+                .saturating_sub(shard_base);
             collect_shard_hits_by_candidates(
-                &clusters[shard_base..shard_end],
+                index,
                 shard_base,
+                shard_len,
                 scores,
                 bm,
                 start_seq,
@@ -1167,9 +1220,14 @@ fn evaluate_syncmer_shard(
                 let idx = local_cid as usize;
                 let score = scores[idx];
                 let c_idx = shard_base + idx;
-                if let Some(meta) = clusters.get(c_idx)
-                    && (min_centroid_len..=max_centroid_len).contains(&meta.centroid_len)
-                    && candidate_seqs.is_none_or(|bm| bm.range_cardinality(meta.seq_id_range()) > 0)
+                let Some(cid) = ClusterId::new(c_idx as u32) else {
+                    continue;
+                };
+                if let Some(c_len) = index.cluster_centroid_len(cid)
+                    && (min_centroid_len..=max_centroid_len).contains(&c_len)
+                    && candidate_seqs.is_none_or(|bm| {
+                        bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0
+                    })
                 {
                     out_hits.push((score.ranking_key(), c_idx));
                 }
@@ -1184,34 +1242,85 @@ fn evaluate_syncmer_shard(
     qualified.clear();
 }
 
-/// Executes Stage 0 (`SectionKind::SyncmerIndex`) candidate filtering, narrowing `0..clusters.len()`
-/// down to at most `SYNCMER_SHORTLIST_GATE` (`8,192`) candidate cluster indices using $O(M \times \text{num\_shards})$
-/// run pre-slicing and thread-local `64 KB` L1/L2 hit accumulation. Returns `None` if bypassed.
-#[must_use]
-pub fn query_syncmer_shortlist(
-    view: SyncmerIndexView<'_>,
-    query: &[pvault_core::types::Residue],
-    clusters: &[RawClusterMeta],
-    candidate_seqs: Option<&roaring::RoaringBitmap>,
-) -> Option<Vec<usize>> {
-    query_syncmer_shortlist_with_gate(
-        view,
-        query,
-        clusters,
-        candidate_seqs,
-        SYNCMER_SHORTLIST_GATE,
-    )
+/// Trait abstracting `PinnedIndexView` or raw `&[RawClusterMeta]` slices for `SyncmerIndex` Stage 0 prefiltering.
+pub trait SyncmerClusterIndex: Sync {
+    fn num_clusters(&self) -> usize;
+    fn cluster_centroid_len(&self, cid: ClusterId) -> Option<u16>;
+    fn cluster_seq_id_range(&self, cid: ClusterId) -> core::ops::Range<u32>;
+}
+
+impl SyncmerClusterIndex for PinnedIndexView<'_> {
+    #[inline]
+    fn num_clusters(&self) -> usize {
+        Self::num_clusters(self)
+    }
+
+    #[inline]
+    fn cluster_centroid_len(&self, cid: ClusterId) -> Option<u16> {
+        Self::cluster_centroid_len(self, cid)
+    }
+
+    #[inline]
+    fn cluster_seq_id_range(&self, cid: ClusterId) -> core::ops::Range<u32> {
+        Self::cluster_seq_id_range(self, cid)
+    }
+}
+
+impl SyncmerClusterIndex for [pvault_core::types::RawClusterMeta] {
+    #[inline]
+    fn num_clusters(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn cluster_centroid_len(&self, cid: ClusterId) -> Option<u16> {
+        self.get(cid.get() as usize).map(|m| m.centroid_len)
+    }
+
+    #[inline]
+    fn cluster_seq_id_range(&self, cid: ClusterId) -> core::ops::Range<u32> {
+        self.get(cid.get() as usize)
+            .map_or(0..0, pvault_core::types::RawClusterMeta::seq_id_range)
+    }
+}
+
+impl SyncmerClusterIndex for Vec<pvault_core::types::RawClusterMeta> {
+    #[inline]
+    fn num_clusters(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn cluster_centroid_len(&self, cid: ClusterId) -> Option<u16> {
+        self.as_slice().cluster_centroid_len(cid)
+    }
+
+    #[inline]
+    fn cluster_seq_id_range(&self, cid: ClusterId) -> core::ops::Range<u32> {
+        self.as_slice().cluster_seq_id_range(cid)
+    }
 }
 
 #[must_use]
-pub fn query_syncmer_shortlist_with_gate(
+pub fn query_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
     view: SyncmerIndexView<'_>,
     query: &[pvault_core::types::Residue],
-    clusters: &[RawClusterMeta],
+    index: &I,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    query_syncmer_shortlist_with_gate(view, query, index, candidate_seqs, SYNCMER_SHORTLIST_GATE)
+}
+
+#[must_use]
+pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    query: &[pvault_core::types::Residue],
+    index: &I,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
     shortlist_gate: usize,
 ) -> Option<Vec<usize>> {
-    if query.len() < SYNCMER_BYPASS_QUERY_LEN || clusters.len() <= shortlist_gate {
+    let total_clusters = index.num_clusters();
+    if query.len() < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= shortlist_gate {
         return None;
     }
     let mut query_buckets = Vec::with_capacity(query.len());
@@ -1220,13 +1329,13 @@ pub fn query_syncmer_shortlist_with_gate(
     if query_buckets.is_empty() || num_shards == 0 {
         return None;
     }
-    let presliced = preslice_bucket_runs_by_shard(view, &query_buckets, num_shards, clusters.len());
+    let presliced = preslice_bucket_runs_by_shard(view, &query_buckets, num_shards, total_clusters);
     if presliced.is_empty() {
         return Some(Vec::new());
     }
     let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query.len());
     let min_syncmer_hits: u8 =
-        if query_buckets.len() >= 12 && clusters.len() > SYNCMER_SHARD_CLUSTERS {
+        if query_buckets.len() >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS {
             2
         } else {
             1
@@ -1254,7 +1363,7 @@ pub fn query_syncmer_shortlist_with_gate(
                     shard_id,
                     shards_meta[shard_id],
                     presliced.shard_runs(shard_id),
-                    clusters,
+                    index,
                     candidate_seqs,
                     min_syncmer_hits,
                     min_centroid_len,
@@ -1321,11 +1430,15 @@ fn retain_sorted_u16_intersection(acc: &mut Vec<u16>, other: &[u16]) {
 /// (with zero upper centroid length bound and zero `SYNCMER_SHORTLIST_GATE` truncation), returning
 /// candidate cluster indices in strictly ascending order.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "data-parallel per-shard strict syncmer anchor intersection with zero heap allocation on empty shards"
+)]
 pub fn query_prosite_strict_anchor_clusters(
     view: SyncmerIndexView<'_>,
     strict_anchors: &[SyncmerBucketId],
     pattern_min_len: usize,
-    clusters: &[RawClusterMeta],
+    index: &PinnedIndexView<'_>,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
 ) -> Option<Vec<usize>> {
     let num_shards = view.shards().len();
@@ -1338,7 +1451,8 @@ pub fn query_prosite_strict_anchor_clusters(
             return Some(Vec::new());
         }
     }
-    let presliced = preslice_bucket_runs_by_shard(view, strict_anchors, num_shards, clusters.len());
+    let presliced =
+        preslice_bucket_runs_by_shard(view, strict_anchors, num_shards, index.num_clusters());
     if presliced.is_empty() {
         return Some(Vec::new());
     }
@@ -1402,7 +1516,7 @@ pub fn query_prosite_strict_anchor_clusters(
                 if active_local_ids.len() > 4
                     && matches!(
                         evaluate_shard_candidate_gate(
-                            clusters,
+                            index,
                             shard_base,
                             shard_info.cluster_count() as usize,
                             candidate_seqs,
@@ -1415,10 +1529,18 @@ pub fn query_prosite_strict_anchor_clusters(
 
                 for &local_cid in active_local_ids {
                     let c_idx = shard_base + (local_cid as usize);
-                    if let Some(meta) = clusters.get(c_idx)
-                        && meta.centroid_len >= min_len_u16
-                        && candidate_seqs
-                            .is_none_or(|bm| bm.range_cardinality(meta.seq_id_range()) > 0)
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "cluster count is bounded by u32::MAX"
+                    )]
+                    let Some(cid) = ClusterId::new(c_idx as u32) else {
+                        continue;
+                    };
+                    if let Some(c_len) = index.cluster_centroid_len(cid)
+                        && c_len >= min_len_u16
+                        && candidate_seqs.is_none_or(|bm| {
+                            bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0
+                        })
                     {
                         out_hits.push(c_idx);
                     }
@@ -1527,6 +1649,7 @@ mod tests {
         collect_shard_hits_by_candidates(
             &clusters,
             0,
+            clusters.len(),
             &scores,
             &bm,
             0,

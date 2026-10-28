@@ -50,8 +50,8 @@ pub use pvault_storage::spool::{
     BufferedFileStream, STREAM_BUF_CAPACITY, lookup_or_hash_input_artifact,
 };
 use pvault_storage::stockholm::{
-    IngestCluster, IngestMember, extract_tax_id, extract_uniprot_mnemonic_tax_id,
-    parse_stockholm_stream,
+    IngestCluster, IngestMember, detect_pfam_tier_from_path, extract_tax_id,
+    extract_uniprot_mnemonic_tax_id, parse_pfam_multi_tier_stockholm, parse_stockholm_stream,
 };
 use std::fs::File;
 use std::io::Read;
@@ -111,9 +111,68 @@ pub enum IngestSource<'a> {
     },
     /// Streaming single-pass `ColabFold` / `MMseqs2` flat TSV file (`*_db.tsv` or `.tsv.gz`).
     ColabFoldTsv { path: &'a Path },
+    /// Unified multi-tier Pfam (`Pfam-A.seed.gz` + optional `Pfam-A.rp15.gz` + optional `Pfam-A.rp35.gz`).
+    PfamMultiTier {
+        seed_path: PathBuf,
+        rp15_path: Option<PathBuf>,
+        rp35_path: Option<PathBuf>,
+    },
 }
 
 impl<'a> IngestSource<'a> {
+    /// Resolves and validates one or more ingestion input paths (`--input A,B,C`), mapping
+    /// multiple Pfam Stockholm tier files (`Pfam-A.seed.gz`, `Pfam-A.rp15.gz`, `Pfam-A.rp35.gz`)
+    /// into [`IngestSource::PfamMultiTier`].
+    pub fn resolve_multi(
+        inputs: &'a [PathBuf],
+        format: IngestFormat,
+        clusters_tsv: Option<&'a Path>,
+        ffindex: Option<&'a Path>,
+    ) -> anyhow::Result<Self> {
+        match inputs {
+            [] => anyhow::bail!("At least one --input path is required"),
+            [single] => Self::resolve(single, format, clusters_tsv, ffindex),
+            many => {
+                if clusters_tsv.is_some() || ffindex.is_some() {
+                    anyhow::bail!(
+                        "Multi-file Pfam tier ingestion does not accept --clusters-tsv or --ffindex"
+                    );
+                }
+                let mut seed_path: Option<PathBuf> = None;
+                let mut rp15_path: Option<PathBuf> = None;
+                let mut rp35_path: Option<PathBuf> = None;
+                for p in many {
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if name.contains("seed") {
+                        seed_path = Some(p.clone());
+                    } else if name.contains("rp15") {
+                        rp15_path = Some(p.clone());
+                    } else if name.contains("rp35") {
+                        rp35_path = Some(p.clone());
+                    } else if seed_path.is_none() {
+                        seed_path = Some(p.clone());
+                    } else if rp15_path.is_none() {
+                        rp15_path = Some(p.clone());
+                    } else if rp35_path.is_none() {
+                        rp35_path = Some(p.clone());
+                    }
+                }
+                let seed_path = seed_path.ok_or_else(|| {
+                    anyhow::anyhow!("Multi-tier Pfam ingestion requires a seed alignment path")
+                })?;
+                Ok(Self::PfamMultiTier {
+                    seed_path,
+                    rp15_path,
+                    rp35_path,
+                })
+            }
+        }
+    }
+
     /// Resolves and validates the ingestion source from CLI/API arguments and file suffixes.
     pub fn resolve(
         input: &'a Path,
@@ -194,6 +253,31 @@ impl<'a> IngestSource<'a> {
             return Ok(Self::MmseqsFfindexPair {
                 ffdata_path,
                 ffindex_path,
+            });
+        }
+        if input.is_dir() {
+            let seed_path = ["Pfam-A.seed.gz", "Pfam-A.seed"]
+                .into_iter()
+                .map(|n| input.join(n))
+                .find(|p| p.is_file())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Directory {} does not contain Pfam-A.seed.gz or Pfam-A.seed",
+                        input.display()
+                    )
+                })?;
+            let rp15_path = ["Pfam-A.rp15.gz", "Pfam-A.rp15"]
+                .into_iter()
+                .map(|n| input.join(n))
+                .find(|p| p.is_file());
+            let rp35_path = ["Pfam-A.rp35.gz", "Pfam-A.rp35"]
+                .into_iter()
+                .map(|n| input.join(n))
+                .find(|p| p.is_file());
+            return Ok(Self::PfamMultiTier {
+                seed_path,
+                rp15_path,
+                rp35_path,
             });
         }
 
@@ -344,6 +428,9 @@ pub fn resolve_source_input_lineage(source: &IngestSource<'_>) -> OwnedInputLine
         | IngestSource::A3mTarballFile { path } => {
             OwnedInputLineageTopology::SingleStream(lookup_or_hash_input_artifact(path))
         }
+        IngestSource::PfamMultiTier { seed_path, .. } => {
+            OwnedInputLineageTopology::SingleStream(lookup_or_hash_input_artifact(seed_path))
+        }
         IngestSource::MmseqsFfindexPair {
             ffdata_path,
             ffindex_path,
@@ -393,12 +480,41 @@ pub fn ingest_from_source_into_writer(
     source: &IngestSource<'_>,
     writer: &mut pvault_storage::writer::VaultWriter,
 ) -> anyhow::Result<usize> {
-    if let IngestSource::ColabFoldTsv { path } = source
-        && let Some(quartet) = quartet_types::resolve_colabfold_tsv_quartet(path)
-    {
-        return parse_colabfold_tsv_quartet_into_writer(&quartet, writer);
+    match source {
+        IngestSource::ColabFoldTsv { path } => {
+            if let Some(quartet) = quartet_types::resolve_colabfold_tsv_quartet(path) {
+                return parse_colabfold_tsv_quartet_into_writer(&quartet, writer);
+            }
+            ingest_from_source(source, |cluster| writer.add_cluster(cluster))
+        }
+        IngestSource::PfamMultiTier {
+            seed_path,
+            rp15_path,
+            rp35_path,
+        } => {
+            let seed_reader = open_buffered_stream(seed_path)?;
+            let rp15_reader = rp15_path.as_deref().map(open_buffered_stream).transpose()?;
+            let rp35_reader = rp35_path.as_deref().map(open_buffered_stream).transpose()?;
+            parse_pfam_multi_tier_stockholm(
+                seed_reader,
+                rp15_reader,
+                rp35_reader,
+                |cluster, tiers| writer.add_cluster_with_tiers(cluster, tiers),
+            )
+        }
+        IngestSource::StockholmFile { path } => {
+            if let Some(tier) = detect_pfam_tier_from_path(path) {
+                let reader = open_buffered_stream(path)?;
+                parse_stockholm_stream(reader, |cluster| {
+                    let tiers = vec![tier as u8; cluster.members.len()];
+                    writer.add_cluster_with_tiers(cluster, tiers)
+                })
+            } else {
+                ingest_from_source(source, |cluster| writer.add_cluster(cluster))
+            }
+        }
+        _ => ingest_from_source(source, |cluster| writer.add_cluster(cluster)),
     }
-    ingest_from_source(source, |cluster| writer.add_cluster(cluster))
 }
 
 /// Dispatches ingestion from a resolved `IngestSource` into `on_cluster` and returns
@@ -424,6 +540,22 @@ where
         IngestSource::StockholmFile { path } => {
             let reader = open_buffered_stream(path)?;
             parse_stockholm_stream(reader, on_cluster)
+        }
+        IngestSource::PfamMultiTier {
+            seed_path,
+            rp15_path,
+            rp35_path,
+        } => {
+            let seed_reader = open_buffered_stream(seed_path)?;
+            let rp15_reader = rp15_path.as_deref().map(open_buffered_stream).transpose()?;
+            let rp35_reader = rp35_path.as_deref().map(open_buffered_stream).transpose()?;
+            let mut f = on_cluster;
+            parse_pfam_multi_tier_stockholm(
+                seed_reader,
+                rp15_reader,
+                rp35_reader,
+                |cluster, _tiers| f(cluster),
+            )
         }
         IngestSource::A3mFile { path } => {
             let reader = open_buffered_stream(path)?;

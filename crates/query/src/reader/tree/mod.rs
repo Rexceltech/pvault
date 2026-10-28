@@ -417,7 +417,7 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
         let profile = self.unpack_centroid_profile(query.cluster_id)?;
         let c_len = profile.residues.len();
 
-        let active_ids = sampling::collect_active_cluster_seq_ids(meta, query.filtered_seqs);
+        let active_ids = sampling::collect_active_cluster_seq_ids(&meta, query.filtered_seqs);
         let total_active_seqs = u32::try_from(active_ids.len()).unwrap_or(u32::MAX);
         let pinned_clean = query.pinned_query.filter(|q| !q.is_empty());
         let max_total = query.max_leaves.as_usize();
@@ -427,7 +427,13 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
             max_total
         };
 
-        let partition = sampling::stratify_and_partition_members(self, meta, &active_ids, max_bio);
+        let partition = sampling::stratify_and_partition_members(
+            self,
+            query.cluster_id,
+            &meta,
+            &active_ids,
+            max_bio,
+        );
         let bio_count = partition.reps.len();
         let total_leaves = bio_count + usize::from(pinned_clean.is_some());
 
@@ -452,7 +458,7 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
 
         let aligned_matrix = sampling::decode_sampled_centroid_matrix(
             self,
-            meta,
+            &meta,
             &profile,
             &partition.reps,
             pinned_clean,
@@ -461,7 +467,8 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
 
         let mut nodes = sampling::build_initial_leaf_nodes(
             self,
-            meta,
+            query.cluster_id,
+            &meta,
             &profile.residues,
             &partition,
             pinned_clean,

@@ -562,7 +562,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             let decoded_cluster_rows = decode_projected_cluster_members(
                 self,
                 hit.cluster_id,
-                meta,
+                &meta,
                 q_res,
                 &selected_raw_ids,
                 query.header_format,
