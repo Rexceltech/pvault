@@ -19,13 +19,204 @@ use crate::metadata::page_builder::{
 use crate::metadata::{BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec};
 use bytes::Bytes;
 use core::cell::RefCell;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::ops::Range;
 use pvault_core::types::{ByteExtent, FamilyId, LengthBucket, SeqId, ShardId, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Niche-optimized 8-byte key for [`BoundedBitmapCache`] (`Option<BitmapCacheKey>` is 8 bytes).
+/// Packs a non-zero domain tag (`1 = Taxonomy`, `2 = Family`) in bits `32..64` and the `NonMaxU32`
+/// raw identifier (`0..u32::MAX`) in bits `0..32`.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BitmapCacheKey(NonZeroU64);
+
+const _: () = assert!(core::mem::size_of::<Option<BitmapCacheKey>>() == 8);
+
+impl BitmapCacheKey {
+    const DOMAIN_TAX: u64 = 1 << 32;
+    const DOMAIN_FAMILY: u64 = 2 << 32;
+
+    #[inline]
+    #[must_use]
+    pub const fn for_tax(tax_id: TaxId) -> Self {
+        let raw = Self::DOMAIN_TAX | (tax_id.get() as u64);
+        match NonZeroU64::new(raw) {
+            Some(nz) => Self(nz),
+            None => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn for_family(family_id: FamilyId) -> Self {
+        let raw = Self::DOMAIN_FAMILY | (family_id.get() as u64);
+        match NonZeroU64::new(raw) {
+            Some(nz) => Self(nz),
+            None => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn shard_index(self) -> usize {
+        ((self.0.get().wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 60) as usize
+    }
+}
+
+#[derive(Debug, Default)]
+struct BitmapCacheSet {
+    entries: [Option<(BitmapCacheKey, Arc<RoaringBitmap>)>; 4],
+    hand: u8,
+}
+
+impl BitmapCacheSet {
+    const fn new() -> Self {
+        Self {
+            entries: [None, None, None, None],
+            hand: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: BitmapCacheKey) -> Option<Arc<RoaringBitmap>> {
+        for slot in &self.entries {
+            if let Some((k, bm)) = slot
+                && *k == key
+            {
+                return Some(Arc::clone(bm));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, key: BitmapCacheKey, bm: Arc<RoaringBitmap>) {
+        for slot in &mut self.entries {
+            if let Some((k, existing)) = slot
+                && *k == key
+            {
+                *existing = bm;
+                return;
+            }
+        }
+        for slot in &mut self.entries {
+            if slot.is_none() {
+                *slot = Some((key, bm));
+                return;
+            }
+        }
+        let idx = (self.hand & 3) as usize;
+        self.entries[idx] = Some((key, bm));
+        self.hand = self.hand.wrapping_add(1) & 3;
+    }
+}
+
+/// Fixed-capacity (`64` entries across `16` 4-way associative shards), bounded-memory
+/// (`<= 256 KiB` serialized size per entry, `<= 16 MiB` total ceiling) concurrent cache
+/// for deserialized taxonomy and family `RoaringBitmap`s.
+#[derive(Debug)]
+pub(super) struct BoundedBitmapCache {
+    sets: [Mutex<BitmapCacheSet>; 16],
+}
+
+impl Default for BoundedBitmapCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoundedBitmapCache {
+    pub const MAX_CACHEABLE_SERIALIZED_BYTES: usize = 256 * 1024;
+
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            sets: [const { Mutex::new(BitmapCacheSet::new()) }; 16],
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: BitmapCacheKey) -> Option<Arc<RoaringBitmap>> {
+        let guard = self.sets[key.shard_index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(key)
+    }
+
+    #[inline]
+    pub fn insert(&self, key: BitmapCacheKey, bm: Arc<RoaringBitmap>) {
+        let mut guard = self.sets[key.shard_index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, bm);
+    }
+}
+
+/// Computes the exact cardinality (`u64`) of a standard serialized `RoaringBitmap` byte slice
+/// in $O(\text{containers})$ time with **zero heap allocations** by summing the 16-bit container
+/// descriptive header (`INV-ROARING-HEADER-CARDINALITY`).
+#[inline]
+#[must_use]
+pub(in crate::metadata) fn roaring_serialized_cardinality_header_only(bytes: &[u8]) -> Option<u64> {
+    const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
+    const SERIAL_COOKIE: u32 = 12347;
+
+    let cookie_bytes = bytes.get(0..4)?;
+    let cookie = u32::from_le_bytes([
+        cookie_bytes[0],
+        cookie_bytes[1],
+        cookie_bytes[2],
+        cookie_bytes[3],
+    ]);
+
+    let (num_containers, desc_hdr_start) = if cookie == SERIAL_COOKIE_NO_RUNCONTAINER {
+        let count_bytes = bytes.get(4..8)?;
+        let count = usize::try_from(u32::from_le_bytes([
+            count_bytes[0],
+            count_bytes[1],
+            count_bytes[2],
+            count_bytes[3],
+        ]))
+        .ok()?;
+        (count, 8usize)
+    } else if (cookie & 0xFFFF) == SERIAL_COOKIE {
+        let count = ((cookie >> 16) as usize).checked_add(1)?;
+        let run_bitset_bytes = count.checked_add(7)? / 8;
+        (count, 4usize.checked_add(run_bitset_bytes)?)
+    } else {
+        return None;
+    };
+
+    if num_containers == 0 {
+        return Some(0);
+    }
+
+    let desc_hdr_bytes = num_containers.checked_mul(4)?;
+    let desc_hdr_end = desc_hdr_start.checked_add(desc_hdr_bytes)?;
+    let desc_hdr = bytes.get(desc_hdr_start..desc_hdr_end)?;
+
+    let mut total_card = 0u64;
+    for chunk in desc_hdr.as_chunks::<4>().0 {
+        let card_minus_1 = u16::from_le_bytes([chunk[2], chunk[3]]);
+        total_card += u64::from(card_minus_1) + 1;
+    }
+    Some(total_card)
+}
+
+#[inline]
+#[must_use]
+pub(in crate::metadata) fn roaring_serialized_cardinality(bytes: &[u8]) -> Option<u64> {
+    roaring_serialized_cardinality_header_only(bytes).or_else(|| {
+        RoaringBitmap::deserialize_from(bytes)
+            .ok()
+            .map(|bm| bm.len())
+    })
+}
 
 /// Niche-optimized 8-byte sequential `TaxId` lookup cache for [`MetadataIndex::seq_tax_id_cached`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -107,6 +298,7 @@ pub(super) struct MetadataIndexData {
 pub struct MetadataIndex {
     pub(super) data: MetadataIndexData,
     length_bitmaps: [OnceLock<RoaringBitmap>; LengthBucket::COUNT],
+    hot_bitmaps: BoundedBitmapCache,
 }
 
 impl Clone for MetadataIndex {
@@ -120,6 +312,7 @@ impl Clone for MetadataIndex {
                 }
                 lock
             }),
+            hot_bitmaps: BoundedBitmapCache::new(),
         }
     }
 }
@@ -213,6 +406,7 @@ impl MetadataIndex {
                 cold_payload_source: ColdPayloadSource::None,
             },
             length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            hot_bitmaps: BoundedBitmapCache::new(),
         })
     }
 
@@ -819,20 +1013,39 @@ impl MetadataIndex {
         format!("TaxId:{raw}")
     }
 
-    fn deserialize_dir_bitmap(
-        &self,
-        dir_span: &Range<usize>,
-        dir_count: usize,
-        key: u32,
-    ) -> Option<RoaringBitmap> {
-        let (entry, _) = self.binary_search_bitmap_dir_with_rank(dir_span, dir_count, key)?;
+    #[inline]
+    fn bitmap_slice_for_entry(&self, entry: BitmapIndexEntryV2) -> Option<&[u8]> {
         let rel_offset = usize::try_from(entry.offset).ok()?;
         let start = self.data.bitmap_arena_span.start.checked_add(rel_offset)?;
         let end = start.checked_add(entry.byte_len as usize)?;
         if end > self.data.bitmap_arena_span.end {
             return None;
         }
-        RoaringBitmap::deserialize_from(self.data.raw_bytes.get(start..end)?).ok()
+        self.data.raw_bytes.get(start..end)
+    }
+
+    #[inline]
+    fn deserialize_entry_bitmap(&self, entry: BitmapIndexEntryV2) -> Option<RoaringBitmap> {
+        RoaringBitmap::deserialize_from(self.bitmap_slice_for_entry(entry)?).ok()
+    }
+
+    fn deserialize_dir_bitmap_arc_cached(
+        &self,
+        cache_key: BitmapCacheKey,
+        dir_span: &Range<usize>,
+        dir_count: usize,
+        key: u32,
+    ) -> Option<Arc<RoaringBitmap>> {
+        if let Some(cached) = self.hot_bitmaps.get(cache_key) {
+            return Some(cached);
+        }
+        let (entry, _) = self.binary_search_bitmap_dir_with_rank(dir_span, dir_count, key)?;
+        let raw_slice = self.bitmap_slice_for_entry(entry)?;
+        let bm = Arc::new(RoaringBitmap::deserialize_from(raw_slice).ok()?);
+        if raw_slice.len() <= BoundedBitmapCache::MAX_CACHEABLE_SERIALIZED_BYTES {
+            self.hot_bitmaps.insert(cache_key, Arc::clone(&bm));
+        }
+        Some(bm)
     }
 
     fn binary_search_bitmap_dir_with_rank(
@@ -867,13 +1080,53 @@ impl MetadataIndex {
         None
     }
 
-    /// Decodes the `RoaringBitmap` of `SeqId`s belonging to `tax_id` on demand in $O(\log K)$ time.
+    /// Returns a shared `Arc<RoaringBitmap>` of `SeqId`s belonging to `tax_id` in $O(1)$ time on cache
+    /// hit or $O(\log K)$ on first access, caching bitmaps `<= 256 KiB` in [`BoundedBitmapCache`].
     #[must_use]
-    pub fn bitmap_for_tax(&self, tax_id: TaxId) -> Option<RoaringBitmap> {
-        self.deserialize_dir_bitmap(
+    pub fn bitmap_for_tax_arc(&self, tax_id: TaxId) -> Option<Arc<RoaringBitmap>> {
+        self.deserialize_dir_bitmap_arc_cached(
+            BitmapCacheKey::for_tax(tax_id),
             &self.data.tax_dir_span,
             self.data.tax_dir_count,
             tax_id.get(),
+        )
+    }
+
+    /// Decodes the `RoaringBitmap` of `SeqId`s belonging to `tax_id` on demand in $O(\log K)$ time.
+    #[must_use]
+    pub fn bitmap_for_tax(&self, tax_id: TaxId) -> Option<RoaringBitmap> {
+        let arc = self.bitmap_for_tax_arc(tax_id)?;
+        Some(Arc::unwrap_or_clone(arc))
+    }
+
+    /// Decodes the `RoaringBitmap` for sorted `tax_dir` rank `rank_idx` in $O(1)$ directory lookup time
+    /// without running binary search or polluting [`BoundedBitmapCache`].
+    #[inline]
+    #[must_use]
+    pub fn bitmap_for_tax_rank(&self, rank_idx: usize) -> Option<RoaringBitmap> {
+        let entry = self.tax_dir_entry(rank_idx)?;
+        self.deserialize_entry_bitmap(entry)
+    }
+
+    /// Computes the exact sequence count (`u64`) for sorted `tax_dir` rank `rank_idx` directly from the
+    /// serialized Roaring container header in $O(\text{containers})$ time with **zero heap allocation**
+    /// (`INV-ROARING-HEADER-CARDINALITY`).
+    #[inline]
+    #[must_use]
+    pub fn tax_bitmap_cardinality_by_rank(&self, rank_idx: usize) -> Option<u64> {
+        let entry = self.tax_dir_entry(rank_idx)?;
+        roaring_serialized_cardinality(self.bitmap_slice_for_entry(entry)?)
+    }
+
+    /// Returns a shared `Arc<RoaringBitmap>` of `SeqId`s belonging to `family_id` when `family_dir`
+    /// is present (`GeneralDisjointBitmaps` mode), caching bitmaps `<= 256 KiB` in [`BoundedBitmapCache`].
+    #[must_use]
+    pub fn bitmap_for_family_arc(&self, family_id: FamilyId) -> Option<Arc<RoaringBitmap>> {
+        self.deserialize_dir_bitmap_arc_cached(
+            BitmapCacheKey::for_family(family_id),
+            &self.data.family_dir_span,
+            self.data.family_dir_count,
+            family_id.get(),
         )
     }
 
@@ -881,11 +1134,8 @@ impl MetadataIndex {
     /// when `family_dir` is present (`GeneralDisjointBitmaps` mode).
     #[must_use]
     pub fn bitmap_for_family(&self, family_id: FamilyId) -> Option<RoaringBitmap> {
-        self.deserialize_dir_bitmap(
-            &self.data.family_dir_span,
-            self.data.family_dir_count,
-            family_id.get(),
-        )
+        let arc = self.bitmap_for_family_arc(family_id)?;
+        Some(Arc::unwrap_or_clone(arc))
     }
 
     /// Resolves a family accession/name (e.g. `"PF00001"` or versioned `"PF00001.25"`) to its `FamilyId`
@@ -956,5 +1206,69 @@ impl MetadataIndex {
     #[must_use]
     pub const fn family_count(&self) -> usize {
         self.data.family_names.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bitmap_cache_key_niche_and_zero_id_support() {
+        assert_eq!(core::mem::size_of::<Option<BitmapCacheKey>>(), 8);
+        let tax0 = TaxId::new(0).expect("TaxId(0) is valid NonMaxU32");
+        let fam0 = FamilyId::new(0).expect("FamilyId(0) is valid NonMaxU32");
+        let kt0 = BitmapCacheKey::for_tax(tax0);
+        let kf0 = BitmapCacheKey::for_family(fam0);
+        assert_ne!(kt0, kf0);
+
+        let cache = BoundedBitmapCache::new();
+        let mut bm = RoaringBitmap::new();
+        bm.insert(42);
+        cache.insert(kt0, Arc::new(bm.clone()));
+        assert!(cache.get(kf0).is_none());
+        let hit = cache.get(kt0).expect("cached tax0");
+        assert_eq!(hit.as_ref(), &bm);
+    }
+
+    #[test]
+    fn test_roaring_serialized_cardinality_header_only_parity() -> anyhow::Result<()> {
+        let mut cases: Vec<RoaringBitmap> = Vec::new();
+        // 1. Empty bitmap
+        cases.push(RoaringBitmap::new());
+        // 2. Single array container
+        let mut arr_bm = RoaringBitmap::new();
+        arr_bm.insert(7);
+        arr_bm.insert(1024);
+        cases.push(arr_bm);
+        // 3. Dense bitset container (> 4,096 elements in chunk 0)
+        let mut bitset_bm = RoaringBitmap::new();
+        for i in 0..5000u32 {
+            bitset_bm.insert(i * 2);
+        }
+        cases.push(bitset_bm);
+        // 4. Multi-container mixed array + bitset across > 4 chunks (NO_OFFSET_THRESHOLD)
+        let mut multi_bm = RoaringBitmap::new();
+        multi_bm.insert_range(100..60_000);
+        for chunk in 1..10u32 {
+            multi_bm.insert(chunk * 65_536 + chunk);
+        }
+        cases.push(multi_bm);
+
+        let mut buf = Vec::new();
+        for bm in &cases {
+            buf.clear();
+            bm.serialize_into(&mut buf)?;
+            assert_eq!(
+                roaring_serialized_cardinality_header_only(&buf),
+                Some(bm.len()),
+                "Header cardinality mismatch for len={}",
+                bm.len()
+            );
+            assert_eq!(roaring_serialized_cardinality(&buf), Some(bm.len()));
+        }
+        assert_eq!(roaring_serialized_cardinality_header_only(&[]), None);
+        assert_eq!(roaring_serialized_cardinality_header_only(&[0, 1, 2]), None);
+        Ok(())
     }
 }

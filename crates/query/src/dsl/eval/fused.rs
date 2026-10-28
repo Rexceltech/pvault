@@ -445,21 +445,30 @@ impl<S: VaultStorage> VaultService<S> {
                 let meta = self.reader().metadata();
                 let min_b = LengthBucket::from_len(merged_min).as_usize();
                 let max_b = LengthBucket::from_len(merged_max).as_usize();
-                let mut bucket_union = RoaringBitmap::new();
-                for b_idx in min_b..=max_b {
-                    bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
-                }
-                let next = match running.take() {
-                    Some(mut cur) => {
-                        cur &= &bucket_union;
-                        cur
+                if let Some(cur) = running {
+                    // When a single LengthBucket covers `[merged_min..=merged_max]`, intersect `cur`
+                    // in-place in O(containers(cur)) with zero allocation. When spanning multiple
+                    // LengthBuckets (`min_b < max_b`), skip materializing a multi-hundred-million-bit
+                    // full-vault union because `cur` is already filtered by Tier-0 bitmaps and Pass 2
+                    // (`seq_len_preds`) checks `entry.seq_len` directly.
+                    if min_b == max_b {
+                        *cur &= meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
+                        if cur.is_empty() {
+                            return Ok(false);
+                        }
                     }
-                    None => bucket_union,
-                };
-                if next.is_empty() {
-                    return Ok(false);
+                } else {
+                    let mut bucket_union = meta
+                        .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
+                        .clone();
+                    for b_idx in (min_b + 1)..=max_b {
+                        bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+                    }
+                    if bucket_union.is_empty() {
+                        return Ok(false);
+                    }
+                    *running = Some(bucket_union);
                 }
-                *running = Some(next);
             }
         }
 

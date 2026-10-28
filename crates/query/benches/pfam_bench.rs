@@ -384,6 +384,26 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                 black_box(target.len())
             });
         });
+
+        c.bench_function("pfam_seed_open_syncmer_extract", |b| {
+            let fx = seed_single_thread_cluster_fixture();
+            let mut out = Vec::with_capacity(fx.profile.residues.len());
+            b.iter(|| {
+                pvault_core::search::extract_open_syncmers_residues(
+                    black_box(&fx.profile.residues),
+                    &mut out,
+                );
+                black_box(out.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_list_species_counts_top25", |b| {
+            let seed_meta = common::pfam_seed_reader().metadata();
+            b.iter(|| {
+                let counts = seed_meta.list_species_counts(black_box(25));
+                black_box(counts.len())
+            });
+        });
     }
 
     if common::pfam_rp15_vault_path().exists() {

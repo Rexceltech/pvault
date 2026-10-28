@@ -682,24 +682,157 @@ impl SyncmerIndexSink {
     }
 }
 
-/// Pre-slices the $M$ query syncmer buckets by `shard_id` in $O(M \times \text{num\_shards})$ time
-/// into a flat CSR table `(shard_run_offsets, shard_runs)`.
+/// Bounded integer IDF weight (`1..=8`) assigned to a query syncmer bucket based on its
+/// postings word length relative to the vault's cluster count (`INV-PACKED-SYNCMER-SCORE`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SyncmerHitWeight(std::num::NonZeroU8);
+
+impl SyncmerHitWeight {
+    pub const UNIT: Self = Self(std::num::NonZeroU8::MIN);
+
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ilog2 of a usize is at most 63, which fits in u8 before clamping to 1..=8"
+    )]
+    pub const fn from_postings_len(words_len: usize, num_clusters: usize) -> Self {
+        let df = if words_len == 0 { 1 } else { words_len };
+        let n = if num_clusters == 0 { 1 } else { num_clusters };
+        let ratio = n / df;
+        let clamped_ratio = if ratio == 0 { 1 } else { ratio };
+        let log_w = clamped_ratio.ilog2() as u8;
+        let raw = if log_w < 1 {
+            1
+        } else if log_w > 8 {
+            8
+        } else {
+            log_w
+        };
+        match std::num::NonZeroU8::new(raw) {
+            Some(nz) => Self(nz),
+            None => Self::UNIT,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+}
+
+/// Bit-packed 1-byte Stage-0 shard accumulator entry (`INV-PACKED-SYNCMER-SCORE`):
+/// - Bit 7 (`0x80`): `multi_hit_flag` (`true` iff `>= 2` distinct query syncmer buckets matched).
+/// - Bits `0..7` (`0x7F`): saturating 7-bit integer IDF score (`1..=127`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PackedSyncmerScore(u8);
+
+impl PackedSyncmerScore {
+    pub const EMPTY: Self = Self(0);
+    const MULTI_HIT_MASK: u8 = 0x80;
+    const SCORE_MASK: u8 = 0x7F;
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn record_hit(self, weight: SyncmerHitWeight) -> Self {
+        let w = weight.get();
+        if self.0 == 0 {
+            Self(w & Self::SCORE_MASK)
+        } else {
+            let prev_score = self.0 & Self::SCORE_MASK;
+            let next_score = prev_score.saturating_add(w);
+            let capped = if next_score > Self::SCORE_MASK {
+                Self::SCORE_MASK
+            } else {
+                next_score
+            };
+            Self(capped | Self::MULTI_HIT_MASK)
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn meets_min_hits(self, min_hits: u8) -> bool {
+        if min_hits >= 2 {
+            (self.0 & Self::MULTI_HIT_MASK) != 0
+        } else {
+            self.0 != 0
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn ranking_key(self) -> u8 {
+        self.0
+    }
+}
+
+/// Borrowed slice of sorted shard-local cluster IDs (`0..65,536`) paired with its bucket's
+/// integer IDF weight (`SyncmerHitWeight`).
+#[derive(Copy, Clone, Debug)]
+pub struct ShardRunSlice<'a> {
+    pub local_ids: &'a [u16],
+    pub weight: SyncmerHitWeight,
+}
+
+/// Cohesive CSR table of pre-sliced shard postings runs (`shard_offsets` + `runs`).
+#[derive(Debug, Default)]
+pub struct PreslicedShardRuns<'a> {
+    pub shard_offsets: Vec<u32>,
+    pub runs: Vec<ShardRunSlice<'a>>,
+}
+
+impl<'a> PreslicedShardRuns<'a> {
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn shard_runs(&self, shard_id: usize) -> &[ShardRunSlice<'a>] {
+        let start = self.shard_offsets.get(shard_id).copied().unwrap_or(0) as usize;
+        let end = self.shard_offsets.get(shard_id + 1).copied().unwrap_or(0) as usize;
+        self.runs.get(start..end).unwrap_or(&[])
+    }
+}
+
+/// Pre-slices the $M$ deduplicated query syncmer buckets by `shard_id` in $O(M \times \text{num\_shards})$
+/// time into a flat CSR [`PreslicedShardRuns`] table with integer IDF weights.
 fn preslice_bucket_runs_by_shard<'a>(
     view: SyncmerIndexView<'a>,
     query_buckets: &[SyncmerBucketId],
     num_shards: usize,
-) -> (Vec<u32>, Vec<&'a [u16]>) {
-    let bucket_slices: Vec<&'a [u16]> = query_buckets
+    num_clusters: usize,
+) -> PreslicedShardRuns<'a> {
+    let bucket_slices: Vec<(&'a [u16], SyncmerHitWeight)> = query_buckets
         .iter()
-        .map(|&b| view.bucket_words(b))
-        .filter(|s| !s.is_empty())
+        .filter_map(|&b| {
+            let words = view.bucket_words(b);
+            (!words.is_empty()).then(|| {
+                (
+                    words,
+                    SyncmerHitWeight::from_postings_len(words.len(), num_clusters),
+                )
+            })
+        })
         .collect();
     if bucket_slices.is_empty() {
-        return (Vec::new(), Vec::new());
+        return PreslicedShardRuns::default();
     }
 
-    let mut shard_run_counts = vec![0u32; num_shards + 1];
-    for &words in &bucket_slices {
+    let mut shard_offsets = vec![0u32; num_shards + 1];
+    for &(words, _) in &bucket_slices {
         let mut pos = 0usize;
         while pos + 2 <= words.len() {
             let (shard_id, count) = (words[pos] as usize, (words[pos + 1] as usize) + 1);
@@ -709,23 +842,29 @@ fn preslice_bucket_runs_by_shard<'a>(
                 break;
             }
             if shard_id < num_shards {
-                shard_run_counts[shard_id + 1] += 1;
+                shard_offsets[shard_id + 1] += 1;
             }
             pos = next_pos;
         }
     }
 
     let mut total_runs = 0u32;
-    for slot in &mut shard_run_counts {
+    for slot in &mut shard_offsets {
         total_runs += *slot;
         *slot = total_runs;
     }
     if total_runs == 0 {
-        return (Vec::new(), Vec::new());
+        return PreslicedShardRuns::default();
     }
 
-    let mut shard_runs: Vec<&'a [u16]> = vec![&[]; total_runs as usize];
-    for &words in &bucket_slices {
+    let mut runs: Vec<ShardRunSlice<'a>> = vec![
+        ShardRunSlice {
+            local_ids: &[],
+            weight: SyncmerHitWeight::UNIT,
+        };
+        total_runs as usize
+    ];
+    for &(words, weight) in &bucket_slices {
         let mut pos = 0usize;
         while pos + 2 <= words.len() {
             let shard_id = words[pos] as usize;
@@ -736,16 +875,48 @@ fn preslice_bucket_runs_by_shard<'a>(
                 break;
             }
             if shard_id < num_shards {
-                let dst = shard_run_counts[shard_id] as usize;
-                shard_runs[dst] = &words[pos..next_pos];
-                shard_run_counts[shard_id] += 1;
+                let dst = shard_offsets[shard_id] as usize;
+                runs[dst] = ShardRunSlice {
+                    local_ids: &words[pos..next_pos],
+                    weight,
+                };
+                shard_offsets[shard_id] += 1;
             }
             pos = next_pos;
         }
     }
-    shard_run_counts.copy_within(0..num_shards, 1);
-    shard_run_counts[0] = 0;
-    (shard_run_counts, shard_runs)
+    shard_offsets.copy_within(0..num_shards, 1);
+    shard_offsets[0] = 0;
+    PreslicedShardRuns {
+        shard_offsets,
+        runs,
+    }
+}
+
+/// Checks in $O(\log C_{\text{roaring}})$ (`< 50 ns`) whether shard `shard_id` spanning
+/// `clusters[shard_base..shard_end]` has at least one sequence in `candidate_seqs`
+/// (`INV-SHARD-SEQ-RANGE-MONOTONIC`).
+#[inline]
+fn shard_passes_candidate_gate(
+    clusters: &[RawClusterMeta],
+    shard_base: usize,
+    shard_cluster_count: usize,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> bool {
+    if shard_base >= clusters.len() || shard_cluster_count == 0 {
+        return false;
+    }
+    if let Some(filter_bm) = candidate_seqs {
+        let shard_end = shard_base
+            .saturating_add(shard_cluster_count)
+            .min(clusters.len());
+        let start_seq = clusters[shard_base].first_seq_id;
+        let end_seq = clusters[shard_end - 1].seq_id_range().end;
+        if start_seq >= end_seq || filter_bm.range_cardinality(start_seq..end_seq) == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Executes Stage 0 (`SectionKind::SyncmerIndex`) candidate filtering, narrowing `0..clusters.len()`
@@ -784,9 +955,8 @@ pub fn query_syncmer_shortlist_with_gate(
     if query_buckets.is_empty() || num_shards == 0 {
         return None;
     }
-    let (shard_run_counts, shard_runs) =
-        preslice_bucket_runs_by_shard(view, &query_buckets, num_shards);
-    if shard_runs.is_empty() {
+    let presliced = preslice_bucket_runs_by_shard(view, &query_buckets, num_shards, clusters.len());
+    if presliced.is_empty() {
         return Some(Vec::new());
     }
     let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query.len());
@@ -798,59 +968,65 @@ pub fn query_syncmer_shortlist_with_gate(
         };
     let shards_meta = view.shards();
 
-    // Step 2: Data-parallel per-shard hit accumulation in thread-local 64 KB L1/L2 buffers
+    // Step 2: Data-parallel per-shard IDF-weighted hit accumulation in thread-local 64 KB L1/L2 buffers
     let mut scored_candidates: Vec<(u8, usize)> = (0..num_shards)
         .into_par_iter()
         .map_init(
-            || (vec![0u8; SYNCMER_SHARD_CLUSTERS], Vec::with_capacity(1024)),
-            |(counts, touched), shard_id| {
+            || {
+                (
+                    vec![PackedSyncmerScore::EMPTY; SYNCMER_SHARD_CLUSTERS],
+                    Vec::with_capacity(1024),
+                )
+            },
+            |(scores, touched), shard_id| {
                 let shard_info = &shards_meta[shard_id];
                 if shard_info.max_centroid_len < min_centroid_len
                     || shard_info.min_centroid_len > max_centroid_len
                 {
                     return Vec::new();
                 }
-
-                let run_start = shard_run_counts[shard_id] as usize;
-                let run_end = shard_run_counts[shard_id + 1] as usize;
-                if run_start == run_end {
+                let shard_runs = presliced.shard_runs(shard_id);
+                let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
+                if shard_runs.is_empty()
+                    || !shard_passes_candidate_gate(
+                        clusters,
+                        shard_base,
+                        shard_info.cluster_count() as usize,
+                        candidate_seqs,
+                    )
+                {
                     return Vec::new();
                 }
 
-                let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
-                for &local_ids in &shard_runs[run_start..run_end] {
-                    for &local_cid in local_ids {
+                for run in shard_runs {
+                    for &local_cid in run.local_ids {
                         let idx = local_cid as usize;
-                        let prev = counts[idx];
-                        if prev == 0 {
+                        let prev = scores[idx];
+                        if prev.is_empty() {
                             touched.push(local_cid);
                         }
-                        counts[idx] = prev.saturating_add(1);
+                        scores[idx] = prev.record_hit(run.weight);
                     }
                 }
 
                 let mut shard_hits = Vec::with_capacity(touched.len().min(256));
                 for &local_cid in touched.iter() {
                     let idx = local_cid as usize;
-                    let hit_count = counts[idx];
-                    counts[idx] = 0;
-                    if hit_count < min_syncmer_hits {
+                    let score = scores[idx];
+                    scores[idx] = PackedSyncmerScore::EMPTY;
+                    let c_idx = shard_base + idx;
+                    if !score.meets_min_hits(min_syncmer_hits) {
                         continue;
                     }
-                    let c_idx = shard_base + idx;
                     let Some(meta) = clusters.get(c_idx) else {
                         continue;
                     };
-                    if meta.centroid_len < min_centroid_len || meta.centroid_len > max_centroid_len
+                    if (min_centroid_len..=max_centroid_len).contains(&meta.centroid_len)
+                        && candidate_seqs
+                            .is_none_or(|bm| bm.range_cardinality(meta.seq_id_range()) > 0)
                     {
-                        continue;
+                        shard_hits.push((score.ranking_key(), c_idx));
                     }
-                    if let Some(filter_bm) = candidate_seqs
-                        && filter_bm.range_cardinality(meta.seq_id_range()) == 0
-                    {
-                        continue;
-                    }
-                    shard_hits.push((hit_count, c_idx));
                 }
                 touched.clear();
                 shard_hits
@@ -901,9 +1077,8 @@ pub fn query_prosite_strict_anchor_clusters(
             return Some(Vec::new());
         }
     }
-    let (shard_run_counts, shard_runs) =
-        preslice_bucket_runs_by_shard(view, strict_anchors, num_shards);
-    if shard_runs.is_empty() {
+    let presliced = preslice_bucket_runs_by_shard(view, strict_anchors, num_shards, clusters.len());
+    if presliced.is_empty() {
         return Some(Vec::new());
     }
 
@@ -921,17 +1096,25 @@ pub fn query_prosite_strict_anchor_clusters(
                 if shard_info.max_centroid_len < min_len_u16 {
                     return Vec::new();
                 }
-                let run_start = shard_run_counts[shard_id] as usize;
-                let run_end = shard_run_counts[shard_id + 1] as usize;
+                let shard_runs = presliced.shard_runs(shard_id);
                 // Because `strict_anchors` is deduplicated and each bucket has at most 1 run per shard,
                 // a shard can contain a matching centroid if and only if all `req_runs` buckets appear!
-                if run_end - run_start < req_runs {
+                if shard_runs.len() < req_runs {
                     return Vec::new();
                 }
 
                 let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
+                if !shard_passes_candidate_gate(
+                    clusters,
+                    shard_base,
+                    shard_info.cluster_count() as usize,
+                    candidate_seqs,
+                ) {
+                    return Vec::new();
+                }
+
                 if req_runs == 1 {
-                    let local_ids = shard_runs[run_start];
+                    let local_ids = shard_runs[0].local_ids;
                     let mut shard_hits = Vec::with_capacity(local_ids.len());
                     for &local_cid in local_ids {
                         let c_idx = shard_base + (local_cid as usize);
@@ -951,8 +1134,8 @@ pub fn query_prosite_strict_anchor_clusters(
                     return shard_hits;
                 }
 
-                for &local_ids in &shard_runs[run_start..run_end] {
-                    for &local_cid in local_ids {
+                for run in shard_runs {
+                    for &local_cid in run.local_ids {
                         let idx = local_cid as usize;
                         let prev = counts[idx];
                         if prev == 0 {
@@ -993,4 +1176,72 @@ pub fn query_prosite_strict_anchor_clusters(
         .collect();
 
     Some(candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_packed_syncmer_score_multi_hit_and_saturation() {
+        assert_eq!(core::mem::size_of::<Option<SyncmerHitWeight>>(), 1);
+        let w_max = SyncmerHitWeight::from_postings_len(1, 1_000_000);
+        assert_eq!(w_max.get(), 8);
+        let w_min = SyncmerHitWeight::from_postings_len(1_000_000, 1_000);
+        assert_eq!(w_min.get(), 1);
+
+        let mut score = PackedSyncmerScore::EMPTY;
+        assert!(score.is_empty());
+        assert!(!score.meets_min_hits(1));
+        assert!(!score.meets_min_hits(2));
+
+        // Single rare bucket hit (weight = 8) must NOT satisfy min_hits = 2!
+        score = score.record_hit(w_max);
+        assert!(!score.is_empty());
+        assert!(score.meets_min_hits(1));
+        assert!(!score.meets_min_hits(2));
+        assert_eq!(score.ranking_key(), 8);
+
+        // Second distinct bucket hit sets bit 7 (0x80) and satisfies min_hits = 2
+        score = score.record_hit(w_min);
+        assert!(score.meets_min_hits(2));
+        assert_eq!(score.ranking_key(), 0x80 | 9);
+
+        // Saturate 7-bit score without overflowing or clearing bit 7
+        for _ in 0..32 {
+            score = score.record_hit(w_max);
+        }
+        assert!(score.meets_min_hits(2));
+        assert_eq!(score.ranking_key(), 0xFF);
+    }
+
+    #[test]
+    fn test_shard_passes_candidate_gate() {
+        let clusters = [
+            RawClusterMeta {
+                first_seq_id: 0,
+                member_count: 10,
+                centroid_len: 50,
+                delta_shard_id: 0,
+                delta_block_len: 0,
+                delta_block_offset: 0,
+                centroid_data_offset: 0,
+            },
+            RawClusterMeta {
+                first_seq_id: 10,
+                member_count: 15,
+                centroid_len: 50,
+                delta_shard_id: 0,
+                delta_block_len: 0,
+                delta_block_offset: 0,
+                centroid_data_offset: 0,
+            },
+        ];
+        let mut bm = roaring::RoaringBitmap::new();
+        bm.insert(20);
+        assert!(shard_passes_candidate_gate(&clusters, 0, 2, None));
+        assert!(shard_passes_candidate_gate(&clusters, 0, 2, Some(&bm)));
+        assert!(!shard_passes_candidate_gate(&clusters, 0, 1, Some(&bm)));
+        assert!(shard_passes_candidate_gate(&clusters, 1, 1, Some(&bm)));
+    }
 }

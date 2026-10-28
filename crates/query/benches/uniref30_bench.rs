@@ -530,6 +530,55 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
+    u30_scans.bench_function("uniref30_homology_search_tax9606_syncmer_dp", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let seq0 = SeqId::new(0).expect("SeqId(0)");
+        let q_seq = reader.decode_sequence(seq0).expect("u30 decode seq0");
+        let tax9606 = pvault_core::types::TaxId::new(9606).expect("TaxId(9606)");
+        let tax_bm = reader
+            .metadata()
+            .bitmap_for_tax(tax9606)
+            .expect("tax 9606 bitmap");
+        b.iter(|| {
+            let hits =
+                reader.search_homologous_clusters(black_box(&q_seq), 60, Some(black_box(&tax_bm)));
+            black_box(hits.len())
+        });
+    });
+    u30_scans.bench_function("uniref30_motif_scan_tax9606_syncmer_anchored", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let anchored_pattern = PrositePattern::compile("G-K-S-T-L-L-K-L-I-M")
+            .expect("compile anchored PROSITE pattern");
+        let tax9606 = pvault_core::types::TaxId::new(9606).expect("TaxId(9606)");
+        let tax_bm = reader
+            .metadata()
+            .bitmap_for_tax(tax9606)
+            .expect("tax 9606 bitmap");
+        b.iter(|| {
+            let hits = reader
+                .scan_centroids_prosite(black_box(&anchored_pattern), Some(black_box(&tax_bm)));
+            black_box(hits.len())
+        });
+    });
+    u30_scans.bench_function("uniref30_where_tax9606_disulfide_poor_eval", |b| {
+        common::ensure_rayon_pool();
+        let svc = common::uniref30_service_plain();
+        let spec =
+            MetadataFilterSpec::parse_where(Some("tax_id = 9606 AND len = 100..600 AND cys <= 2"))
+                .expect("u30_tax9606_disulfide_poor_spec")
+                .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        let _ = svc
+            .evaluate_filter_expr(&spec.expr)
+            .expect("warm u30 tax9606 evaluate_filter_expr");
+        b.iter(|| {
+            let hits = svc
+                .evaluate_filter_expr(black_box(&spec.expr))
+                .expect("u30 tax9606 evaluate_filter_expr");
+            black_box(hits.len())
+        });
+    });
     u30_scans.finish();
 
     let mut u30_centroid_bio_group = c.benchmark_group("uniref30_where_centroid_biophysics_345m");

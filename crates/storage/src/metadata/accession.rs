@@ -729,7 +729,7 @@ impl crate::metadata::MetadataIndex {
                     .is_some_and(contains_ci)
                 || crate::metadata::decode_synthetic_mnemonic_tax_id(tax_id)
                     .is_some_and(|m| contains_ci(&m));
-            if matches_label && let Some(bm) = self.bitmap_for_tax(tax_id) {
+            if matches_label && let Some(bm) = self.bitmap_for_tax_rank(rank_idx) {
                 union_bm |= bm;
             }
         }
@@ -742,7 +742,7 @@ impl crate::metadata::MetadataIndex {
         &self,
         limit: usize,
     ) -> Vec<(pvault_core::types::TaxId, String, u64)> {
-        let mut out = Vec::with_capacity(self.tax_dir_count());
+        let mut ranked = Vec::with_capacity(self.tax_dir_count());
         for rank_idx in 0..self.tax_dir_count() {
             let Some(entry) = self.tax_dir_entry(rank_idx) else {
                 continue;
@@ -750,16 +750,24 @@ impl crate::metadata::MetadataIndex {
             let Some(tax_id) = pvault_core::types::TaxId::new(entry.key_id) else {
                 continue;
             };
-            let count = self.bitmap_for_tax(tax_id).map_or(0, |bm| bm.len());
+            let count = self.tax_bitmap_cardinality_by_rank(rank_idx).unwrap_or(0);
             if count > 0 {
-                out.push((tax_id, self.taxon_display_label(tax_id), count));
+                ranked.push((tax_id, count));
             }
         }
-        out.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.get().cmp(&b.0.get())));
-        if limit > 0 && out.len() > limit {
-            out.truncate(limit);
+        let cmp_tax_count = |a: &(pvault_core::types::TaxId, u64),
+                             b: &(pvault_core::types::TaxId, u64)| {
+            b.1.cmp(&a.1).then_with(|| a.0.get().cmp(&b.0.get()))
+        };
+        if limit > 0 && ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit - 1, cmp_tax_count);
+            ranked.truncate(limit);
         }
-        out
+        ranked.sort_unstable_by(cmp_tax_count);
+        ranked
+            .into_iter()
+            .map(|(tax_id, count)| (tax_id, self.taxon_display_label(tax_id), count))
+            .collect()
     }
 
     /// Computes taxonomic distribution `(TaxId, display_label, member_count)` for an arbitrary
@@ -825,13 +833,7 @@ impl crate::metadata::MetadataIndex {
         } else {
             let mut acc = Vec::with_capacity(tax_dir_count);
             for rank_idx in 0..tax_dir_count {
-                let Some(entry) = self.tax_dir_entry(rank_idx) else {
-                    continue;
-                };
-                let Some(tid) = pvault_core::types::TaxId::new(entry.key_id) else {
-                    continue;
-                };
-                if let Some(bm) = self.bitmap_for_tax(tid) {
+                if let Some(bm) = self.bitmap_for_tax_rank(rank_idx) {
                     let cnt = u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX);
                     if cnt > 0 {
                         acc.push((rank_idx, cnt));

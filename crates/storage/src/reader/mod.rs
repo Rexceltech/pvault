@@ -225,6 +225,23 @@ impl<S: VaultStorage> VaultReader<S> {
         }
     }
 
+    /// Returns a shared `Arc<RoaringBitmap>` of `SeqId`s belonging to `family_id`, avoiding deep
+    /// container clones on cache hits in `GeneralDisjointBitmaps` mode.
+    #[must_use]
+    pub fn bitmap_for_family_arc(
+        &self,
+        family_id: FamilyId,
+    ) -> Option<std::sync::Arc<RoaringBitmap>> {
+        match self.metadata.family_mapping_mode() {
+            FamilyMappingMode::IdentityClusterCentroid | FamilyMappingMode::ExplicitFamilyNames => {
+                self.bitmap_for_family(family_id).map(std::sync::Arc::new)
+            }
+            FamilyMappingMode::GeneralDisjointBitmaps => {
+                self.metadata.bitmap_for_family_arc(family_id)
+            }
+        }
+    }
+
     /// Resolves `(FamilyId, family_name)` for `cluster_id` in $O(1)$ time.
     #[must_use]
     pub fn family_for_cluster(&self, cluster_id: ClusterId) -> Option<(FamilyId, Cow<'_, str>)> {
@@ -248,7 +265,7 @@ impl<S: VaultStorage> VaultReader<S> {
                 if let Some(cand) = FamilyId::new(cluster_id.get())
                     && self
                         .metadata
-                        .bitmap_for_family(cand)
+                        .bitmap_for_family_arc(cand)
                         .is_some_and(|bm| bm.contains(meta.first_seq_id))
                     && let Some(name) = self.metadata.family_name(cand)
                 {
@@ -305,7 +322,7 @@ impl<S: VaultStorage> VaultReader<S> {
                         Ok(cid)
                     }
                     FamilyMappingMode::GeneralDisjointBitmaps => {
-                        let bm = self.bitmap_for_family(fam_id).ok_or_else(|| {
+                        let bm = self.metadata.bitmap_for_family_arc(fam_id).ok_or_else(|| {
                             anyhow::anyhow!("Empty family bitmap for '{family_name}'")
                         })?;
                         let first_raw = bm.min().ok_or_else(|| {
@@ -348,7 +365,7 @@ impl<S: VaultStorage> VaultReader<S> {
         };
 
         if let Some(t) = tax_id {
-            if let Some(bm) = self.metadata.bitmap_for_tax(t) {
+            if let Some(bm) = self.metadata.bitmap_for_tax_arc(t) {
                 intersect(&bm);
             } else {
                 return RoaringBitmap::new();

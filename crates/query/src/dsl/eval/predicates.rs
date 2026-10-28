@@ -85,7 +85,15 @@ impl<S: VaultStorage> VaultService<S> {
             NumericPredicate::Compare {
                 op: CompOp::Eq,
                 val,
-            } => meta.bitmap_for_tax(*val).unwrap_or_default(),
+            } => {
+                let Some(bm) = meta.bitmap_for_tax_arc(*val) else {
+                    return RoaringBitmap::new();
+                };
+                return match candidates {
+                    Some(c) => c & bm.as_ref(),
+                    None => std::sync::Arc::unwrap_or_clone(bm),
+                };
+            }
             NumericPredicate::Compare {
                 op: CompOp::Ne,
                 val,
@@ -93,8 +101,8 @@ impl<S: VaultStorage> VaultService<S> {
                 let mut base = candidates
                     .cloned()
                     .unwrap_or_else(|| self.full_universe_bitmap());
-                if let Some(ex) = meta.bitmap_for_tax(*val) {
-                    base -= ex;
+                if let Some(ex) = meta.bitmap_for_tax_arc(*val) {
+                    base -= ex.as_ref();
                 }
                 return base;
             }
@@ -104,8 +112,8 @@ impl<S: VaultStorage> VaultService<S> {
             } => {
                 let mut u = RoaringBitmap::new();
                 for &tid in values {
-                    if let Some(b) = meta.bitmap_for_tax(tid) {
-                        u |= b;
+                    if let Some(b) = meta.bitmap_for_tax_arc(tid) {
+                        u |= b.as_ref();
                     }
                 }
                 u
@@ -118,8 +126,8 @@ impl<S: VaultStorage> VaultService<S> {
                     .cloned()
                     .unwrap_or_else(|| self.full_universe_bitmap());
                 for &tid in values {
-                    if let Some(ex) = meta.bitmap_for_tax(tid) {
-                        base -= ex;
+                    if let Some(ex) = meta.bitmap_for_tax_arc(tid) {
+                        base -= ex.as_ref();
                     }
                 }
                 return base;
@@ -129,7 +137,7 @@ impl<S: VaultStorage> VaultService<S> {
                 for idx in 0..meta.tax_count() {
                     if let Some((tid, _)) = meta.tax_entry_by_index(idx)
                         && np.matches_ord(tid)
-                        && let Some(b) = meta.bitmap_for_tax(tid)
+                        && let Some(b) = meta.bitmap_for_tax_rank(idx)
                     {
                         u |= b;
                     }
@@ -186,9 +194,17 @@ impl<S: VaultStorage> VaultService<S> {
             NumericPredicate::Compare {
                 op: CompOp::Eq,
                 val,
-            } => FamilyId::new(*val)
-                .and_then(|fid| reader.bitmap_for_family(fid))
-                .unwrap_or_default(),
+            } => {
+                let Some(bm) =
+                    FamilyId::new(*val).and_then(|fid| reader.bitmap_for_family_arc(fid))
+                else {
+                    return RoaringBitmap::new();
+                };
+                return match candidates {
+                    Some(c) => c & bm.as_ref(),
+                    None => std::sync::Arc::unwrap_or_clone(bm),
+                };
+            }
             NumericPredicate::Compare {
                 op: CompOp::Ne,
                 val,
@@ -197,9 +213,9 @@ impl<S: VaultStorage> VaultService<S> {
                     .cloned()
                     .unwrap_or_else(|| self.full_universe_bitmap());
                 if let Some(fid) = FamilyId::new(*val)
-                    && let Some(ex) = reader.bitmap_for_family(fid)
+                    && let Some(ex) = reader.bitmap_for_family_arc(fid)
                 {
-                    base -= ex;
+                    base -= ex.as_ref();
                 }
                 return base;
             }
@@ -208,9 +224,9 @@ impl<S: VaultStorage> VaultService<S> {
                 for raw_f in 0..total_fams {
                     if np.matches_ord(raw_f)
                         && let Some(fid) = FamilyId::new(raw_f)
-                        && let Some(b) = reader.bitmap_for_family(fid)
+                        && let Some(b) = reader.bitmap_for_family_arc(fid)
                     {
-                        u |= b;
+                        u |= b.as_ref();
                     }
                 }
                 u
@@ -234,17 +250,27 @@ impl<S: VaultStorage> VaultService<S> {
             StringMatchPredicate::Exact { pattern, polarity } => {
                 let bm = reader
                     .resolve_family_name(pattern)
-                    .and_then(|fid| reader.bitmap_for_family(fid))
-                    .unwrap_or_default();
-                (bm, *polarity)
+                    .and_then(|fid| reader.bitmap_for_family_arc(fid));
+                if *polarity == PredicatePolarity::Positive
+                    && let Some(c) = candidates
+                {
+                    return match bm {
+                        Some(b) => c & b.as_ref(),
+                        None => RoaringBitmap::new(),
+                    };
+                }
+                (
+                    bm.map_or_else(RoaringBitmap::new, std::sync::Arc::unwrap_or_clone),
+                    *polarity,
+                )
             }
             StringMatchPredicate::InSet { values, polarity } => {
                 let mut u = RoaringBitmap::new();
                 for v in values {
                     if let Some(fid) = reader.resolve_family_name(v)
-                        && let Some(b) = reader.bitmap_for_family(fid)
+                        && let Some(b) = reader.bitmap_for_family_arc(fid)
                     {
-                        u |= b;
+                        u |= b.as_ref();
                     }
                 }
                 (u, *polarity)
@@ -273,9 +299,9 @@ impl<S: VaultStorage> VaultService<S> {
                     if let Some(cid) = u32::try_from(c_idx).ok().and_then(ClusterId::new)
                         && let Some((fid, fname)) = reader.family_for_cluster(cid)
                         && positive_sp.matches_str(&fname)
-                        && let Some(b) = reader.bitmap_for_family(fid)
+                        && let Some(b) = reader.bitmap_for_family_arc(fid)
                     {
-                        u |= b;
+                        u |= b.as_ref();
                     }
                 }
                 (u, *polarity)
