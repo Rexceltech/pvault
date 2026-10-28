@@ -85,9 +85,9 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         let mut pos_bm = RoaringBitmap::new();
-        if let Some(dom) = self.reader().domain_sidecar() {
-            for &t in tiers {
-                pos_bm |= dom.tier_bitmap(t);
+        for &t in tiers {
+            if let Some(bm) = self.reader().pfam_tier_bitmap(t) {
+                pos_bm |= bm.as_ref();
             }
         }
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)

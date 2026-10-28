@@ -525,6 +525,13 @@ impl MetadataIndex {
         self.data.page_arena_span.clone()
     }
 
+    /// Returns the number of entries in `page_offsets` (`0` when all prose descriptions are empty and `page_offsets` was elided).
+    #[inline]
+    #[must_use]
+    pub const fn header_page_dir_count(&self) -> usize {
+        self.data.page_dir_count
+    }
+
     /// Returns the number of front-coded accession buckets in `acc_bucket_arena`.
     #[inline]
     #[must_use]
@@ -671,6 +678,9 @@ impl MetadataIndex {
         let idx = seq_id.get() as usize;
         if idx >= self.data.num_seqs as usize {
             anyhow::bail!("SeqId {} out of bounds", seq_id.get());
+        }
+        if self.data.page_dir_count == 0 {
+            return Ok(f("", ""));
         }
         let (page_idx, line_idx) = (
             idx / Self::SEQS_PER_HEADER_PAGE,

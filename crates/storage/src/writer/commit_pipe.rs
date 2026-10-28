@@ -293,16 +293,21 @@ impl CommitSinkState {
                 spool_dir,
             )?;
 
-            if self.assembled.has_tier_masks {
-                for m_idx in 0..encoded.member_meta.len() {
+            for (m_idx, m) in encoded.member_meta.iter().enumerate() {
+                let (acc, desc) = encoded.member_acc_desc(m);
+                if self.assembled.has_tier_masks {
                     self.assembled
                         .tier_masks
                         .push(cluster_tiers.get(m_idx).copied().unwrap_or(0));
+                    self.assembled.domain_bounds.push(extract_domain_bounds(
+                        acc,
+                        m.pre.range,
+                        m.seq_len,
+                    ));
+                    self.assembled
+                        .dom_family_ids
+                        .push(fam_id.map_or(0, FamilyId::get));
                 }
-            }
-
-            for m in &encoded.member_meta {
-                let (acc, desc) = encoded.member_acc_desc(m);
                 let slot_input = self.assembled.meta_builder.stage_sequence_for_page_batch(
                     acc, &m.pre, desc, m.tax_id, fam_id, m.seq_len,
                 )?;
@@ -429,11 +434,18 @@ impl CommitSinkState {
                     spool_dir,
                 )?;
 
+                let pre = PreDecomposedMemberMeta::from_member(&rec.acc, &rec.desc, rec.tax_id);
                 if self.assembled.has_tier_masks {
                     self.assembled.tier_masks.push(rec.tier_mask);
+                    self.assembled.domain_bounds.push(extract_domain_bounds(
+                        &rec.acc,
+                        pre.range,
+                        rec.centroid_len,
+                    ));
+                    self.assembled
+                        .dom_family_ids
+                        .push(fam_id.map_or(0, FamilyId::get));
                 }
-
-                let pre = PreDecomposedMemberMeta::from_member(&rec.acc, &rec.desc, rec.tax_id);
                 batch_fam_ids.push(fam_id);
                 batch_pre.push(pre);
                 batch_records.push(rec);
@@ -531,4 +543,24 @@ impl Drop for BackgroundCommitPipe {
             let _ = handle.join();
         }
     }
+}
+
+#[inline]
+fn extract_domain_bounds(
+    acc: &str,
+    range: Option<crate::metadata::accession::AccessionRange>,
+    seq_len: u16,
+) -> [u16; 2] {
+    if let Some(r) = range {
+        return [r.start.max(1), r.end().max(1)];
+    }
+    if let Some((_, rng)) = acc.rsplit_once('/')
+        && let Some((s_str, e_str)) = rng.split_once('-')
+        && let (Ok(s), Ok(e)) = (s_str.parse::<u16>(), e_str.parse::<u16>())
+        && s >= 1
+        && e >= s
+    {
+        return [s, e];
+    }
+    [1, seq_len.max(1)]
 }

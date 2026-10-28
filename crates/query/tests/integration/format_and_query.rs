@@ -589,8 +589,9 @@ fn test_phase2_invariants_singleton_split_soa_5bit_and_prose_desc() {
     // INV-P2-5BIT-SEQ: 0 bytes of entropy in CanonicalSeqArena for singletons
     let expected_5bit_bytes = (20usize * 5).div_ceil(8) + (21usize * 5).div_ceil(8);
     assert_eq!(hdr.centroid_aa_bytes as usize, expected_5bit_bytes);
-    // INV-P2-PROSE-DESC: 0 header page bytes emitted when descriptions are empty
+    // INV-P2-PROSE-DESC: 0 header page bytes and 0 page_offsets emitted when descriptions are empty
     assert!(reader.metadata().page_arena_relative_span().is_empty());
+    assert_eq!(reader.metadata().header_page_dir_count(), 0);
     assert_eq!(
         reader
             .metadata()
@@ -636,6 +637,10 @@ fn test_phase2_invariants_singleton_split_soa_5bit_and_prose_desc() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end integration test for unified multi-tier Pfam Stockholm ingest and .pdom sidecar"
+)]
 fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
     use pvault_core::types::PfamTier;
     use pvault_ingest::a3m_ingest::{IngestFormat, IngestSource, ingest_from_source_into_writer};
@@ -689,12 +694,28 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
     assert_eq!(hdr.num_multi_clusters, 1);
     assert_eq!(hdr.multi_member_seq_end, 4);
     assert_eq!(hdr.num_seqs, 5);
-    // Stockholm without #=GS DE has 0 prose descriptions => 0 header page bytes
+    // Stockholm without #=GS DE has 0 prose descriptions => 0 header page bytes and 0 page_offsets
     assert!(
         shared_reader
             .metadata()
             .page_arena_relative_span()
             .is_empty()
+    );
+    assert_eq!(shared_reader.metadata().header_page_dir_count(), 0);
+    let dom = shared_reader
+        .domain_sidecar()
+        .expect("Expected .pdom sidecar");
+    assert_eq!(dom.domain_bounds().len(), 5);
+    assert_eq!(dom.family_ids().len(), 5);
+    assert_eq!(
+        dom.domain_bounds_for_seq(SeqId::new(0).unwrap())
+            .map(|(s, e)| (s.get(), e.get())),
+        Some((1, 20))
+    );
+    assert_eq!(
+        dom.domain_bounds_for_seq(SeqId::new(4).unwrap())
+            .map(|(s, e)| (s.get(), e.get())),
+        Some((1, 16))
     );
 
     let base_svc = VaultService::new(Arc::clone(&shared_reader));

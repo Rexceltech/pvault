@@ -349,6 +349,7 @@ pub struct HeaderPageSpooler {
     pending_page_buf: Vec<u8>,
     pending_page_count: usize,
     pending_page_non_empty: bool,
+    has_non_empty_pages: bool,
     prev_stem_buf: Vec<u8>,
     desc_scratch: Vec<u8>,
     queued_pages: Vec<RawHeaderPage>,
@@ -368,6 +369,7 @@ impl HeaderPageSpooler {
             pending_page_buf: Vec::with_capacity(4096),
             pending_page_count: 0,
             pending_page_non_empty: false,
+            has_non_empty_pages: false,
             prev_stem_buf: Vec::with_capacity(64),
             desc_scratch: Vec::with_capacity(256),
             queued_pages: Vec::with_capacity(PARALLEL_PAGE_BATCH_LIMIT),
@@ -710,6 +712,7 @@ impl HeaderPageSpooler {
         if let Some(pack) = cold_pack {
             for comp_opt in compressed_batch {
                 let entry: u64 = if let Some(ref comp) = comp_opt {
+                    self.has_non_empty_pages = true;
                     let (pack_off, byte_len) = pack.append_aligned(comp, 1, spool_dir)?;
                     if pack_off >= (1u64 << 44) || byte_len >= (1u32 << 20) {
                         anyhow::bail!(
@@ -733,6 +736,7 @@ impl HeaderPageSpooler {
         for comp_opt in compressed_batch {
             let offset = self.page_arena_byte_len;
             if let Some(ref comp) = comp_opt {
+                self.has_non_empty_pages = true;
                 let byte_len = u64::try_from(comp.len())?;
                 self.page_arena_byte_len = self
                     .page_arena_byte_len
@@ -780,7 +784,7 @@ impl HeaderPageSpooler {
 
         // Phase 2 (`INV-P2-PROSE-DESC`): When zero non-empty prose descriptions exist in the vault
         // (e.g., `pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`, `pfam_a`), elide `page_offsets` entirely (`0` pages, `0 B`)!
-        if cold_pack.is_none() && self.page_arena_byte_len == 0 {
+        if !self.has_non_empty_pages {
             self.page_offsets_spool = None;
             self.page_arena_spool = None;
             self.page_offsets_mem.clear();

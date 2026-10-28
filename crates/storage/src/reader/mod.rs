@@ -14,14 +14,14 @@ use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
     ByteExtent, ClusterId, ClusterMemberRole, DatasetProvenance, EntropyBin, FamilyId,
-    LengthBucket, ProvenanceView, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys,
+    LengthBucket, PfamTier, ProvenanceView, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys,
     RawSeqEntry, Residue, SeqId, SequenceDelta, TaxId, ZoneMatch,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
 use std::num::NonZeroU32;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Closed selector addressing a cluster either by its 0-based `ClusterId` or its family accession.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -82,6 +82,7 @@ pub struct VaultReader<S: VaultStorage> {
     decode_luts: Box<StaticDecodeLutTables>,
     cluster_to_family: OnceLock<Box<[Option<FamilyId>]>>,
     cluster_stride_first_seq: OnceLock<Box<[u32]>>,
+    dom_tier_bitmaps: [OnceLock<Arc<RoaringBitmap>>; 3],
 }
 
 const CLUSTER_STRIDE_STEP: usize = 16;
@@ -126,6 +127,7 @@ impl<S: VaultStorage> VaultReader<S> {
             decode_luts,
             cluster_to_family: OnceLock::new(),
             cluster_stride_first_seq: OnceLock::new(),
+            dom_tier_bitmaps: core::array::from_fn(|_| OnceLock::new()),
         })
     }
 
@@ -179,6 +181,21 @@ impl<S: VaultStorage> VaultReader<S> {
             IntegrityPolicy::HeaderOnlyFastOpen,
         )
         .ok()
+    }
+
+    /// Returns the cached precomputed `Arc<RoaringBitmap>` for `tier` from the companion `.pdom` sidecar in $O(1)$ (`INV-P2-PFAM-TIERS`).
+    #[inline]
+    #[must_use]
+    pub fn pfam_tier_bitmap(&self, tier: PfamTier) -> Option<Arc<RoaringBitmap>> {
+        let dom = self.domain_sidecar()?;
+        let slot_idx = match tier {
+            PfamTier::Seed => 0,
+            PfamTier::Rp15 => 1,
+            PfamTier::Rp35 => 2,
+        };
+        Some(Arc::clone(
+            self.dom_tier_bitmaps[slot_idx].get_or_init(|| Arc::new(dom.tier_bitmap(tier))),
+        ))
     }
 
     #[inline]

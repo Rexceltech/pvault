@@ -737,6 +737,8 @@ pub(super) struct AssembledClusterSections {
     pub(super) total_clusters: u64,
     pub(super) multi_member_seq_end: u64,
     pub(super) has_tier_masks: bool,
+    pub(super) domain_bounds: Vec<[u16; 2]>,
+    pub(super) dom_family_ids: Vec<u32>,
     pub(super) tier_masks: Vec<u8>,
 }
 
@@ -757,6 +759,8 @@ impl AssembledClusterSections {
             total_clusters: 0,
             multi_member_seq_end: 0,
             has_tier_masks: false,
+            domain_bounds: Vec::new(),
+            dom_family_ids: Vec::new(),
             tier_masks: Vec::new(),
         }
     }

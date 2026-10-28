@@ -10,13 +10,14 @@ use crate::syncmer_index::SyncmerIndexView;
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
-    CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterDeltaOffset, ClusterId, ClusterMemberRole,
+    CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterDeltaOffset, ClusterId, ClusterMemberRole, FamilyId,
     PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET, PVDOM_SIDECAR_MAGIC, PfamTier, ProvenanceView,
     RawClusterBiophysZone, RawClusterMeta, RawDomSidecarDirectory, RawMemberDeltaEntry,
     RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys, RawSeqEntry, SEQ_CHECKPOINT_STRIDE,
     SectionKind, SeqId, SidecarHeader, SidecarKind, aligned_seq_lens_byte_len,
     expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len,
 };
+use std::num::NonZeroU16;
 
 pub const PVAULT_MAGIC: [u8; 8] = *b"PVAULT20";
 pub const PVPACK_MAGIC: [u8; 8] = *b"PVPACK10";
@@ -352,12 +353,17 @@ pub fn validate_sidecar_header<'a>(
     Ok((hdr, payload))
 }
 
-/// Zero-copy view over a `.pdom` domain/tier sidecar (`SidecarHeader` + `RawDomSidecarDirectory` + `tier_masks`).
+/// Zero-copy view over a `.pdom` domain/tier sidecar (`SidecarHeader` + `RawDomSidecarDirectory` + `domain_bounds` + `family_ids` + `tier_masks` + precomputed tier `RoaringBitmap`s).
 #[derive(Copy, Clone, Debug)]
 pub struct DomainSidecarView<'a> {
     header: &'a SidecarHeader,
     dir: &'a RawDomSidecarDirectory,
+    domain_bounds: &'a [[u16; 2]],
+    family_ids: &'a [u32],
     tier_masks: &'a [u8],
+    seed_bitmap_bytes: &'a [u8],
+    rp15_bitmap_bytes: &'a [u8],
+    rp35_bitmap_bytes: &'a [u8],
 }
 
 impl<'a> DomainSidecarView<'a> {
@@ -379,11 +385,6 @@ impl<'a> DomainSidecarView<'a> {
         }
         let dir: &'a RawDomSidecarDirectory = bytemuck::try_from_bytes(&raw[64..192])
             .map_err(|e| anyhow::anyhow!("Unaligned RawDomSidecarDirectory: {e}"))?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "64-bit offsets fit in 64-bit host usize"
-        )]
-        let start = dir.tier_mask_offset as usize;
         let len = dir.num_seqs as usize;
         #[expect(
             clippy::cast_possible_truncation,
@@ -393,13 +394,51 @@ impl<'a> DomainSidecarView<'a> {
         if len != expected_seqs {
             anyhow::bail!("Domain sidecar num_seqs {len} != parent num_seqs {expected_seqs}");
         }
-        let tier_masks = raw.get(start..start.saturating_add(len)).ok_or_else(|| {
-            anyhow::anyhow!("Domain sidecar tier_masks out of bounds ({start}..+{len})")
-        })?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "64-bit offsets fit in 64-bit host usize"
+        )]
+        let (bounds_off, fam_off, mask_off, seed_off, rp15_off, rp35_off) = (
+            dir.domain_bounds_offset as usize,
+            dir.family_id_offset as usize,
+            dir.tier_mask_offset as usize,
+            dir.seed_bitmap_offset as usize,
+            dir.rp15_bitmap_offset as usize,
+            dir.rp35_bitmap_offset as usize,
+        );
+        let bounds_bytes = raw
+            .get(bounds_off..bounds_off.saturating_add(len * 4))
+            .ok_or_else(|| anyhow::anyhow!("Domain sidecar domain_bounds out of bounds"))?;
+        let domain_bounds: &'a [[u16; 2]] = bytemuck::try_cast_slice(bounds_bytes)
+            .map_err(|e| anyhow::anyhow!("Unaligned domain_bounds slice: {e}"))?;
+        let fam_bytes = raw
+            .get(fam_off..fam_off.saturating_add(len * 4))
+            .ok_or_else(|| anyhow::anyhow!("Domain sidecar family_ids out of bounds"))?;
+        let family_ids: &'a [u32] = bytemuck::try_cast_slice(fam_bytes)
+            .map_err(|e| anyhow::anyhow!("Unaligned family_ids slice: {e}"))?;
+        let tier_masks = raw
+            .get(mask_off..mask_off.saturating_add(len))
+            .ok_or_else(|| {
+                anyhow::anyhow!("Domain sidecar tier_masks out of bounds ({mask_off}..+{len})")
+            })?;
+        let seed_bitmap_bytes = raw
+            .get(seed_off..seed_off.saturating_add(dir.seed_bitmap_len as usize))
+            .ok_or_else(|| anyhow::anyhow!("Domain sidecar seed_bitmap out of bounds"))?;
+        let rp15_bitmap_bytes = raw
+            .get(rp15_off..rp15_off.saturating_add(dir.rp15_bitmap_len as usize))
+            .ok_or_else(|| anyhow::anyhow!("Domain sidecar rp15_bitmap out of bounds"))?;
+        let rp35_bitmap_bytes = raw
+            .get(rp35_off..rp35_off.saturating_add(dir.rp35_bitmap_len as usize))
+            .ok_or_else(|| anyhow::anyhow!("Domain sidecar rp35_bitmap out of bounds"))?;
         Ok(Self {
             header,
             dir,
+            domain_bounds,
+            family_ids,
             tier_masks,
+            seed_bitmap_bytes,
+            rp15_bitmap_bytes,
+            rp35_bitmap_bytes,
         })
     }
 
@@ -417,8 +456,36 @@ impl<'a> DomainSidecarView<'a> {
 
     #[inline]
     #[must_use]
+    pub const fn domain_bounds(&self) -> &'a [[u16; 2]] {
+        self.domain_bounds
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn family_ids(&self) -> &'a [u32] {
+        self.family_ids
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn tier_masks(&self) -> &'a [u8] {
         self.tier_masks
+    }
+
+    /// Returns the 1-based inclusive `(start, end)` domain residue bounds for `seq_id` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn domain_bounds_for_seq(&self, seq_id: SeqId) -> Option<(NonZeroU16, NonZeroU16)> {
+        let &[s, e] = self.domain_bounds.get(seq_id.get() as usize)?;
+        Some((NonZeroU16::new(s)?, NonZeroU16::new(e)?))
+    }
+
+    /// Returns the `FamilyId` for `seq_id` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn family_id_for_seq(&self, seq_id: SeqId) -> Option<FamilyId> {
+        let &raw = self.family_ids.get(seq_id.get() as usize)?;
+        FamilyId::new(raw)
     }
 
     #[inline]
@@ -429,52 +496,98 @@ impl<'a> DomainSidecarView<'a> {
             .is_some_and(|&m| tier.matches_mask(m))
     }
 
-    /// Builds a `RoaringBitmap` of all `SeqId`s matching `tier`.
+    /// Deserializes the precomputed `RoaringBitmap` of all `SeqId`s matching `tier` (`INV-P2-PFAM-TIERS`).
     #[must_use]
     pub fn tier_bitmap(&self, tier: PfamTier) -> roaring::RoaringBitmap {
-        let bit = tier.bit();
-        let mut bm = roaring::RoaringBitmap::new();
-        for (idx, &mask) in self.tier_masks.iter().enumerate() {
-            if (mask & bit) != 0 {
-                #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
-                bm.insert(idx as u32);
-            }
-        }
-        bm
+        let bytes = match tier {
+            PfamTier::Seed => self.seed_bitmap_bytes,
+            PfamTier::Rp15 => self.rp15_bitmap_bytes,
+            PfamTier::Rp35 => self.rp35_bitmap_bytes,
+        };
+        roaring::RoaringBitmap::deserialize_from(bytes).unwrap_or_default()
     }
 }
 
-/// Serializes a `.pdom` domain/tier sidecar buffer bound to `parent_header`.
+/// Serializes a `.pdom` domain/tier sidecar buffer bound to `parent_header` (`INV-P2-SIDECAR-DOM`, `INV-P2-PFAM-TIERS`).
 #[must_use]
-pub fn build_dom_sidecar_bytes(parent_header: &RawHeader, tier_masks: &[u8]) -> Vec<u8> {
+pub fn build_dom_sidecar_bytes(
+    parent_header: &RawHeader,
+    domain_bounds: &[[u16; 2]],
+    family_ids: &[u32],
+    tier_masks: &[u8],
+) -> Vec<u8> {
+    debug_assert_eq!(domain_bounds.len(), tier_masks.len());
+    debug_assert_eq!(family_ids.len(), tier_masks.len());
+    let n = tier_masks.len();
     #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
-    let num_seqs = tier_masks.len() as u32;
+    let num_seqs = n as u32;
+
+    let mut seed_bm = roaring::RoaringBitmap::new();
+    let mut rp15_bm = roaring::RoaringBitmap::new();
+    let mut rp35_bm = roaring::RoaringBitmap::new();
+    for (idx, &mask) in tier_masks.iter().enumerate() {
+        #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
+        let seq_id = idx as u32;
+        if PfamTier::Seed.matches_mask(mask) {
+            seed_bm.insert(seq_id);
+        }
+        if PfamTier::Rp15.matches_mask(mask) {
+            rp15_bm.insert(seq_id);
+        }
+        if PfamTier::Rp35.matches_mask(mask) {
+            rp35_bm.insert(seq_id);
+        }
+    }
+    let mut seed_bytes = Vec::with_capacity(seed_bm.serialized_size());
+    let _ = seed_bm.serialize_into(&mut seed_bytes);
+    let mut rp15_bytes = Vec::with_capacity(rp15_bm.serialized_size());
+    let _ = rp15_bm.serialize_into(&mut rp15_bytes);
+    let mut rp35_bytes = Vec::with_capacity(rp35_bm.serialized_size());
+    let _ = rp35_bm.serialize_into(&mut rp35_bytes);
+
+    let bounds_off = 192usize;
+    let fam_off = align_up(bounds_off + n * 4, CACHE_LINE_ALIGN);
+    let mask_off = align_up(fam_off + n * 4, CACHE_LINE_ALIGN);
+    let seed_off = align_up(mask_off + n, CACHE_LINE_ALIGN);
+    let rp15_off = align_up(seed_off + seed_bytes.len(), 8);
+    let rp35_off = align_up(rp15_off + rp15_bytes.len(), 8);
+    let total_end = align_up(rp35_off + rp35_bytes.len(), CACHE_LINE_ALIGN);
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "serialized RoaringBitmap lengths fit in u32"
+    )]
     let dir = RawDomSidecarDirectory {
         num_seqs,
         flags: 0,
-        domain_bounds_offset: 0,
-        family_id_offset: 0,
-        tier_mask_offset: 192,
-        seed_bitmap_offset: 0,
-        rp15_bitmap_offset: 0,
-        rp35_bitmap_offset: 0,
-        seed_bitmap_len: 0,
-        rp15_bitmap_len: 0,
-        rp35_bitmap_len: 0,
+        domain_bounds_offset: bounds_off as u64,
+        family_id_offset: fam_off as u64,
+        tier_mask_offset: mask_off as u64,
+        seed_bitmap_offset: seed_off as u64,
+        rp15_bitmap_offset: rp15_off as u64,
+        rp35_bitmap_offset: rp35_off as u64,
+        seed_bitmap_len: seed_bytes.len() as u32,
+        rp15_bitmap_len: rp15_bytes.len() as u32,
+        rp35_bitmap_len: rp35_bytes.len() as u32,
         reserved: [0; 15],
     };
-    let payload_unaligned = 128 + tier_masks.len();
-    let payload_aligned = align_up(payload_unaligned, CACHE_LINE_ALIGN);
-    let mut out = vec![0u8; 64 + payload_aligned];
+
+    let mut out = vec![0u8; total_end];
     out[64..192].copy_from_slice(bytemuck::bytes_of(&dir));
-    out[192..192 + tier_masks.len()].copy_from_slice(tier_masks);
+    out[bounds_off..bounds_off + n * 4].copy_from_slice(bytemuck::cast_slice(domain_bounds));
+    out[fam_off..fam_off + n * 4].copy_from_slice(bytemuck::cast_slice(family_ids));
+    out[mask_off..mask_off + n].copy_from_slice(tier_masks);
+    out[seed_off..seed_off + seed_bytes.len()].copy_from_slice(&seed_bytes);
+    out[rp15_off..rp15_off + rp15_bytes.len()].copy_from_slice(&rp15_bytes);
+    out[rp35_off..rp35_off + rp35_bytes.len()].copy_from_slice(&rp35_bytes);
+
     let payload_crc32c = crc32c::crc32c(&out[64..]);
     #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
     let expected_num_seqs = parent_header.num_seqs as u32;
     let mut hdr = SidecarHeader {
         sidecar_magic: PVDOM_SIDECAR_MAGIC,
         sidecar_kind: SidecarKind::DomainTable as u16,
-        section_count: 1,
+        section_count: 6,
         parent_p1d_crc32c: parent_header.descriptor(SectionKind::Header).crc32c,
         parent_dataset_uuid: parent_header.dataset_uuid,
         expected_num_seqs,

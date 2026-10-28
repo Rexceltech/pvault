@@ -149,14 +149,13 @@ impl<S: VaultStorage> VaultService<S> {
     /// Restricts all queries on this [`VaultService`] to a specific [`PfamTier`] (`seed`, `rp15`, or `rp35`)
     /// using the companion `.pdom` domain sidecar.
     pub fn with_pfam_tier(mut self, tier: PfamTier) -> anyhow::Result<Self> {
-        let dom = self.reader.domain_sidecar().ok_or_else(|| {
+        let bm = self.reader.pfam_tier_bitmap(tier).ok_or_else(|| {
             anyhow::anyhow!(
                 "Vault does not have a companion .pdom domain sidecar required for tier '{}'",
                 tier.as_str()
             )
         })?;
-        let bm = dom.tier_bitmap(tier);
-        self.universe_mask = Some(Arc::new(bm));
+        self.universe_mask = Some(bm);
         Ok(self)
     }
 

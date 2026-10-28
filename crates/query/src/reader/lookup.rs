@@ -506,6 +506,7 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
         let hits = self.metadata().lookup_accession_stem(&base_stem, limit);
         let view = self.index_view();
 
+        let dom = self.domain_sidecar();
         let mut bricks = Vec::with_capacity(hits.len());
         let mut first_tax: Option<TaxId> = None;
 
@@ -519,20 +520,38 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
             if first_tax.is_none() {
                 first_tax = self.metadata().seq_tax_id(seq_id);
             }
-            let (family_id, family_name) = match self.family_for_cluster(cluster_id) {
-                Some((fid, fname)) => (fid, fname.into_owned()),
-                None => (
-                    FamilyId::new(cluster_id.get().saturating_add(1)).unwrap_or(FamilyId::MIN),
-                    format!("Cluster {}", cluster_id.get()),
-                ),
+            let (family_id, family_name) = if let Some(fid) =
+                dom.and_then(|d| d.family_id_for_seq(seq_id))
+                && let Some(fname) = self.metadata().family_name(fid)
+            {
+                (fid, fname.to_string())
+            } else {
+                match self.family_for_cluster(cluster_id) {
+                    Some((fid, fname)) => (fid, fname.into_owned()),
+                    None => (
+                        FamilyId::new(cluster_id.get().saturating_add(1)).unwrap_or(FamilyId::MIN),
+                        format!("Cluster {}", cluster_id.get()),
+                    ),
+                }
             };
-            let residue_span = parse_accession_residue_span(&accession).or_else(|| {
-                let len = NonZeroU16::new(entry.seq_len.max(1))?;
-                Some(ResidueSpan {
-                    start: MemberPos(0),
-                    len,
+            let residue_span = dom
+                .and_then(|d| d.domain_bounds_for_seq(seq_id))
+                .and_then(|(s, e)| {
+                    let s0 = s.get().checked_sub(1)?;
+                    let len = NonZeroU16::new(e.get().checked_sub(s0)?)?;
+                    Some(ResidueSpan {
+                        start: MemberPos(s0),
+                        len,
+                    })
                 })
-            });
+                .or_else(|| parse_accession_residue_span(&accession))
+                .or_else(|| {
+                    let len = NonZeroU16::new(entry.seq_len.max(1))?;
+                    Some(ResidueSpan {
+                        start: MemberPos(0),
+                        len,
+                    })
+                });
             bricks.push(DomainBrick {
                 vault: None,
                 seq_id,

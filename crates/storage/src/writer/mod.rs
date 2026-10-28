@@ -768,7 +768,12 @@ impl VaultWriter {
             let pdom_path = dom_sidecar_companion_path(target_path);
             let pdom_tmp = staging_path(&pdom_path);
             let pdom_guard = StagingTargetGuard::new_file(pdom_tmp.clone());
-            let pdom_bytes = build_dom_sidecar_bytes(&written_header, &assembled.tier_masks);
+            let pdom_bytes = build_dom_sidecar_bytes(
+                &written_header,
+                &assembled.domain_bounds,
+                &assembled.dom_family_ids,
+                &assembled.tier_masks,
+            );
             fs::write(&pdom_tmp, &pdom_bytes)?;
             fs::rename(&pdom_tmp, &pdom_path)?;
             crate::spool::sync_parent_dir(&pdom_path);
