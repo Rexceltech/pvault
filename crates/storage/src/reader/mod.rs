@@ -575,6 +575,47 @@ impl<S: VaultStorage> VaultReader<S> {
         count + singleton_count
     }
 
+    /// Visits each matched Range A multi-member cluster (`0..num_multi_clusters`) containing at least
+    /// one sequence from `seed_members` in ascending `ClusterId` order, passing `(raw_cid, meta)` to `f`.
+    ///
+    /// Stops early if `f` returns `core::ops::ControlFlow::Break(())`.
+    pub fn try_for_each_matched_multi_cluster<F>(&self, seed_members: &RoaringBitmap, mut f: F)
+    where
+        F: FnMut(u32, RawClusterMeta) -> core::ops::ControlFlow<()>,
+    {
+        if seed_members.is_empty() {
+            return;
+        }
+        let view = self.index_view();
+        let clusters = view.clusters();
+        let multi_end = view.header().multi_member_seq_end;
+        let stride = self.cluster_stride_first_seq(clusters);
+        let mut cur_c = 0usize;
+        let mut iter = seed_members.iter();
+        while let Some(raw_seq_id) = iter.next() {
+            if u64::from(raw_seq_id) >= multi_end {
+                break;
+            }
+            if let Some((c, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ClusterDir count is bounded by u32::MAX"
+                )]
+                let raw_cid = c as u32;
+                if f(raw_cid, *meta).is_break() {
+                    break;
+                }
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let Ok(next_u32) = u32::try_from(next_seq) else {
+                    break;
+                };
+                iter.advance_to(next_u32);
+            }
+        }
+    }
+
     /// Resolves the set of unique `ClusterId`s (as a `RoaringBitmap` of 0-based cluster indices)
     /// containing at least one sequence from `seed_members`.
     ///

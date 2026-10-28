@@ -116,17 +116,23 @@ impl FilterSortOrder {
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "seq_id_asc" | "id_asc" | "seq_id" | "default" => Some(Self::SeqIdAsc),
-            "seq_id_desc" | "id_desc" => Some(Self::SeqIdDesc),
-            "seq_len_asc" | "len_asc" | "length_asc" => Some(Self::SeqLenAsc),
-            "seq_len_desc" | "len_desc" | "length_desc" => Some(Self::SeqLenDesc),
+            "" | "seq_id_asc" | "id_asc" | "seq_id" | "cluster_id_asc" | "default" => {
+                Some(Self::SeqIdAsc)
+            }
+            "seq_id_desc" | "id_desc" | "cluster_id_desc" => Some(Self::SeqIdDesc),
+            "seq_len_asc" | "len_asc" | "length_asc" | "centroid_len_asc" => Some(Self::SeqLenAsc),
+            "seq_len_desc" | "len_desc" | "length_desc" | "centroid_len_desc" => {
+                Some(Self::SeqLenDesc)
+            }
             "pct_id_desc" | "pct_id" | "id_pct_desc" => Some(Self::PctIdDesc),
             "pct_id_asc" | "id_pct_asc" => Some(Self::PctIdAsc),
             "cov_desc" | "cov" | "coverage_desc" => Some(Self::CovDesc),
-            "cluster_size_desc" | "members_desc" | "member_count_desc" => {
+            "cluster_size_desc" | "members_desc" | "member_count_desc" | "matched_members_desc" => {
                 Some(Self::ClusterSizeDesc)
             }
-            "cluster_size_asc" | "members_asc" | "member_count_asc" => Some(Self::ClusterSizeAsc),
+            "cluster_size_asc" | "members_asc" | "member_count_asc" | "matched_members_asc" => {
+                Some(Self::ClusterSizeAsc)
+            }
             "gravy_asc" | "soluble" => Some(Self::GravyAsc),
             "gravy_desc" | "hydrophobic" => Some(Self::GravyDesc),
             "pi_asc" => Some(Self::PiAsc),
@@ -1019,4 +1025,80 @@ pub struct FilteredSeqRecordDto {
     pub cov_to_centroid: u8,
     pub has_3d: bool,
     pub biophysics: BiophysicsSummaryDto,
+}
+
+/// Closed 6-variant sort order for cluster-grouped `WHERE` filter results
+/// (`Option<FilterClusterSortOrder>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterClusterSortOrder {
+    /// Ascending `ClusterId` order (`0..num_clusters`, supports $O(\text{offset} + \text{limit})$ early exit).
+    #[default]
+    #[serde(alias = "id_asc", alias = "seq_id_asc", alias = "default")]
+    ClusterIdAsc = 1,
+    /// Highest count of matched sequences in the cluster first (`matched_member_count` Desc, then `ClusterId` Asc).
+    MatchedMembersDesc = 2,
+    /// Lowest count of matched sequences in the cluster first (`matched_member_count` Asc, then `ClusterId` Asc).
+    MatchedMembersAsc = 3,
+    /// Largest total cluster member count first (`member_count` Desc, then `ClusterId` Asc).
+    #[serde(alias = "cluster_size_desc")]
+    MembersDesc = 4,
+    /// Longest centroid sequence length first (`centroid_len` Desc, then `ClusterId` Asc).
+    #[serde(alias = "seq_len_desc", alias = "len_desc")]
+    CentroidLenDesc = 5,
+    /// Shortest centroid sequence length first (`centroid_len` Asc, then `ClusterId` Asc).
+    #[serde(alias = "seq_len_asc", alias = "len_asc")]
+    CentroidLenAsc = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterClusterSortOrder>>() == 1);
+
+impl FilterClusterSortOrder {
+    /// Parses a wire/CLI cluster sort identifier (case-insensitive).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "cluster_id_asc" | "id_asc" | "seq_id_asc" | "default" => Some(Self::ClusterIdAsc),
+            "matched_members_desc" | "matched_desc" => Some(Self::MatchedMembersDesc),
+            "matched_members_asc" | "matched_asc" => Some(Self::MatchedMembersAsc),
+            "members_desc" | "cluster_size_desc" | "member_count_desc" => Some(Self::MembersDesc),
+            "centroid_len_desc" | "len_desc" | "seq_len_desc" | "length_desc" => {
+                Some(Self::CentroidLenDesc)
+            }
+            "centroid_len_asc" | "len_asc" | "seq_len_asc" | "length_asc" => {
+                Some(Self::CentroidLenAsc)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical wire string identifier for this cluster sort order.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClusterIdAsc => "cluster_id_asc",
+            Self::MatchedMembersDesc => "matched_members_desc",
+            Self::MatchedMembersAsc => "matched_members_asc",
+            Self::MembersDesc => "members_desc",
+            Self::CentroidLenDesc => "len_desc",
+            Self::CentroidLenAsc => "len_asc",
+        }
+    }
+}
+
+/// Paginated cluster record materialized for `WHERE` filter queries with $\ge 1$ matching member sequence (`INV-WHERE-CLUSTER-PROJECTION-2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilteredClusterRecordDto {
+    pub cluster_id: u32,
+    pub family_id: Option<u32>,
+    pub family_name: Option<String>,
+    pub centroid_seq_id: u32,
+    pub centroid_accession: String,
+    pub centroid_description: String,
+    pub centroid_len: u16,
+    pub member_count: u32,
+    pub matched_member_count: u32,
+    pub has_3d: bool,
 }

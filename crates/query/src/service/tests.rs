@@ -1396,3 +1396,109 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
 
     Ok(())
 }
+
+#[test]
+fn test_inspect_cluster_ranks_high_occupancy_conserved_columns_above_gapped_columns()
+-> anyhow::Result<()> {
+    // Use A3M stream where row 0 is explicitly the centroid (length 12):
+    // Col 1 (0-based 0): all 3 members have 'W' -> occupancy = 3/3 (1.0), conservation = 1.0, H = 0.000
+    // Col 2 (0-based 1): only centroid has 'A', 2 other members have '-' -> occupancy = 1/3 (0.333), conservation = 0.333, H = 0.000
+    // Col 3 (0-based 2): 2 members have 'C', 1 has 'S' -> occupancy = 3/3 (1.0), conservation = 0.667, H > 0.0
+    let a3m = concat!(
+        "#GapVsCoreFam\n",
+        ">SEQ1\n",
+        "WACDEFGHIKLM\n",
+        ">SEQ2\n",
+        "W-CDEFGHIKLM\n",
+        ">SEQ3\n",
+        "W-SDEFGHIKLM\n",
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    pvault_ingest::parse_a3m_stream(Cursor::new(a3m.as_bytes()), "GapVsCoreFam", |c| {
+        writer.add_cluster(c)
+    })?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("gap_vs_core.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+    let inspect = service.inspect_cluster(ClusterSelector::ById(ClusterId::new(0).unwrap()), 12)?;
+    assert_eq!(inspect.most_conserved_columns.len(), 12);
+
+    // Every 100%-occupied, 100%-conserved column (cols 1, 4..=12) comes first,
+    // followed by col 3 (conservation = 0.667, occupancy = 1.0),
+    // and the gapped col 2 (conservation = 0.333, occupancy = 0.333, H = 0.000) ranks LAST!
+    assert_eq!(inspect.most_conserved_columns[0].col_1based, 1);
+    assert_eq!(inspect.most_conserved_columns[0].dominant_residue, "W");
+    assert!((inspect.most_conserved_columns[0].conservation - 1.0).abs() < 1e-3);
+    assert!((inspect.most_conserved_columns[0].occupancy - 1.0).abs() < 1e-3);
+
+    let last = inspect.most_conserved_columns.last().unwrap();
+    assert_eq!(last.col_1based, 2);
+    assert!((last.conservation - 0.333).abs() < 1e-2);
+    assert!((last.occupancy - 0.333).abs() < 1e-2);
+
+    let second_last = &inspect.most_conserved_columns[inspect.most_conserved_columns.len() - 2];
+    assert_eq!(second_last.col_1based, 3);
+    assert!((second_last.conservation - 0.667).abs() < 1e-2);
+    assert!((second_last.occupancy - 1.0).abs() < 1e-3);
+
+    Ok(())
+}
+
+#[test]
+fn test_materialize_filtered_cluster_page_range_a_and_range_b_singletons() -> anyhow::Result<()> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID MultiFamA\n",
+        "#=GF AC PF00101.1\n",
+        "#=GS M1_HUMAN/1-12 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS M2_HUMAN/1-12 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS M3_MOUSE/1-12 DE Tax=Mus musculus TaxID=10090\n",
+        "M1_HUMAN/1-12 ACDEFGHIKLMN\n",
+        "M2_HUMAN/1-12 ACDEFGHIKLMN\n",
+        "M3_MOUSE/1-12 ACDEFGHIKLMQ\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SingleFamB\n",
+        "#=GF AC PF00102.1\n",
+        "#=GS S1_HUMAN/1-10 DE Tax=Homo sapiens TaxID=9606\n",
+        "S1_HUMAN/1-10 MNPQRSTVWY\n",
+        "//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("cluster_page.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+
+    let expr = FilterExpr::parse("tax_id = 9606")?;
+    let bm = service.evaluate_filter_expr(&expr)?;
+    assert_eq!(bm.len(), 3);
+
+    let clusters_by_matched = service.materialize_filtered_cluster_page(
+        &bm,
+        0,
+        10,
+        FilterClusterSortOrder::MatchedMembersDesc,
+    );
+    assert_eq!(clusters_by_matched.len(), 2);
+    assert_eq!(clusters_by_matched[0].cluster_id, 0);
+    assert_eq!(clusters_by_matched[0].matched_member_count, 2);
+    assert_eq!(clusters_by_matched[0].member_count, 3);
+    assert_eq!(clusters_by_matched[1].cluster_id, 1);
+    assert_eq!(clusters_by_matched[1].matched_member_count, 1);
+    assert_eq!(clusters_by_matched[1].member_count, 1);
+
+    let clusters_by_id =
+        service.materialize_filtered_cluster_page(&bm, 1, 1, FilterClusterSortOrder::ClusterIdAsc);
+    assert_eq!(clusters_by_id.len(), 1);
+    assert_eq!(clusters_by_id[0].cluster_id, 1);
+    assert_eq!(clusters_by_id[0].centroid_accession, "S1_HUMAN/1-10");
+
+    Ok(())
+}
