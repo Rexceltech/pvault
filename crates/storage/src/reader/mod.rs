@@ -61,7 +61,7 @@ pub struct VaultReader<S: VaultStorage> {
     cluster_stride_first_seq: OnceLock<Box<[u32]>>,
 }
 
-const CLUSTER_STRIDE_STEP: usize = 64;
+const CLUSTER_STRIDE_STEP: usize = 16;
 
 impl<S: VaultStorage> VaultReader<S> {
     /// Initializes a `VaultReader` over `storage`, validating the pinned index header and Section 4
@@ -276,9 +276,8 @@ impl<S: VaultStorage> VaultReader<S> {
                     let view = self.index_view();
                     let num_clusters = view.clusters().len();
                     let mut map = vec![None; num_clusters].into_boxed_slice();
-                    for f_idx in 0..self.metadata.family_count() {
-                        if let Some(fid) = u32::try_from(f_idx).ok().and_then(FamilyId::new)
-                            && let Some(bm) = self.metadata.bitmap_for_family(fid)
+                    for rank_idx in 0..self.metadata.family_dir_count() {
+                        if let Some((fid, bm)) = self.metadata.bitmap_for_family_rank(rank_idx)
                             && let Some(first_raw) = bm.min()
                             && let Some(seq_id) = SeqId::new(first_raw)
                             && let Some(cid) = view.cluster_id_for_seq(seq_id)
@@ -404,7 +403,7 @@ impl<S: VaultStorage> VaultReader<S> {
         }
         let clusters = self.index_view().clusters();
         let stride = self.cluster_stride_first_seq(clusters);
-        if seed_members.len() >= 65_536 && clusters.len() >= 4_096 {
+        if seed_members.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = clusters
                 .len()
@@ -420,15 +419,18 @@ impl<S: VaultStorage> VaultReader<S> {
                     else {
                         return 0u64;
                     };
+                    let chunk_start_seq = first_meta.first_seq_id;
+                    let chunk_end_seq =
+                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                    if !chunk_has_candidates(seed_members, chunk_start_seq, chunk_end_seq) {
+                        return 0u64;
+                    }
                     let base_c = chunk_idx * chunk_len;
                     let stride_start = base_c / CLUSTER_STRIDE_STEP;
                     let stride_end = (stride_start
                         + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
                     .min(stride.len());
                     let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
-                    let chunk_start_seq = first_meta.first_seq_id;
-                    let chunk_end_seq =
-                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
                     let mut count = 0u64;
                     let mut cur_rel_c = 0usize;
                     let mut iter = seed_members.iter();
@@ -647,7 +649,7 @@ impl<S: VaultStorage> VaultReader<S> {
         };
 
         let stride = self.cluster_stride_first_seq(clusters);
-        if base_bm.len() >= 65_536 && clusters.len() >= 4_096 {
+        if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = clusters
                 .len()
@@ -663,15 +665,18 @@ impl<S: VaultStorage> VaultReader<S> {
                     else {
                         return RoaringBitmap::new();
                     };
+                    let chunk_start_seq = first_meta.first_seq_id;
+                    let chunk_end_seq =
+                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                    if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
+                        return RoaringBitmap::new();
+                    }
                     let base_c = chunk_idx * chunk_len;
                     let stride_start = base_c / CLUSTER_STRIDE_STEP;
                     let stride_end = (stride_start
                         + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
                     .min(stride.len());
                     let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
-                    let chunk_start_seq = first_meta.first_seq_id;
-                    let chunk_end_seq =
-                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
                     filter_cluster_slice_gallop(
                         cluster_chunk,
                         base_c,
@@ -750,7 +755,7 @@ impl<S: VaultStorage> VaultReader<S> {
         };
 
         let stride = self.cluster_stride_first_seq(clusters);
-        if base_bm.len() >= 65_536 && clusters.len() >= 4_096 {
+        if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = clusters
                 .len()
@@ -766,15 +771,18 @@ impl<S: VaultStorage> VaultReader<S> {
                     else {
                         return RoaringBitmap::new();
                     };
+                    let chunk_start_seq = first_meta.first_seq_id;
+                    let chunk_end_seq =
+                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                    if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
+                        return RoaringBitmap::new();
+                    }
                     let base_c = chunk_idx * chunk_len;
                     let stride_start = base_c / CLUSTER_STRIDE_STEP;
                     let stride_end = (stride_start
                         + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
                     .min(stride.len());
                     let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
-                    let chunk_start_seq = first_meta.first_seq_id;
-                    let chunk_end_seq =
-                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
                     filter_cluster_and_seq_slice_gallop(
                         cluster_chunk,
                         base_c,
@@ -883,7 +891,7 @@ impl<S: VaultStorage> VaultReader<S> {
         };
 
         let stride = self.cluster_stride_first_seq(clusters);
-        if base_bm.len() >= 65_536 && clusters.len() >= 4_096 {
+        if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = clusters
                 .len()
@@ -900,15 +908,18 @@ impl<S: VaultStorage> VaultReader<S> {
                     else {
                         return RoaringBitmap::new();
                     };
+                    let chunk_start_seq = first_meta.first_seq_id;
+                    let chunk_end_seq =
+                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                    if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
+                        return RoaringBitmap::new();
+                    }
                     let base_c = chunk_idx * chunk_len;
                     let stride_start = base_c / CLUSTER_STRIDE_STEP;
                     let stride_end = (stride_start
                         + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
                     .min(stride.len());
                     let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
-                    let chunk_start_seq = first_meta.first_seq_id;
-                    let chunk_end_seq =
-                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
                     filter_cluster_zone_and_seq_slice_gallop(
                         cluster_chunk,
                         zone_chunk,
@@ -988,7 +999,7 @@ impl<S: VaultStorage> VaultReader<S> {
             return filter_seq_slice_full(entries, 0, &pred);
         };
 
-        if base_bm.len() >= 65_536 && num_seqs >= 65_536 {
+        if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && num_seqs >= 65_536 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let blocks_per_chunk = num_seqs.div_ceil(65_536).div_ceil(target_chunks).max(1);
             let chunk_len = blocks_per_chunk * 65_536;
@@ -1001,11 +1012,15 @@ impl<S: VaultStorage> VaultReader<S> {
                     let Ok(chunk_start_seq) = u32::try_from(start_idx) else {
                         return RoaringBitmap::new();
                     };
+                    let chunk_end_seq = end_idx as u64;
+                    if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
+                        return RoaringBitmap::new();
+                    }
                     filter_seq_slice_candidates(
                         entries,
                         base_bm,
                         chunk_start_seq,
-                        end_idx as u64,
+                        chunk_end_seq,
                         &pred,
                     )
                 })
@@ -1680,11 +1695,7 @@ where
                 }
             }
         } else {
-            let Ok(next_u32) = u32::try_from(next_seq) else {
-                break;
-            };
-            iter.advance_to(next_u32);
-            pending_seq = iter.next();
+            pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
         }
     }
     if run_start < run_end {
@@ -1693,11 +1704,45 @@ where
     local_bm
 }
 
+const PARALLEL_CANDIDATE_GALLOP_MIN_SEQS: u64 = 4_096;
+
+#[inline]
+fn advance_iter_past_cluster(iter: &mut roaring::bitmap::Iter<'_>, next_seq: u64) -> Option<u32> {
+    let next_cand = iter.next()?;
+    if u64::from(next_cand) >= next_seq {
+        return Some(next_cand);
+    }
+    let next_u32 = u32::try_from(next_seq).ok()?;
+    iter.advance_to(next_u32);
+    iter.next()
+}
+
+#[inline]
+fn chunk_has_candidates(base_bm: &RoaringBitmap, chunk_start_seq: u32, chunk_end_seq: u64) -> bool {
+    let end_u32 = u32::try_from(chunk_end_seq).unwrap_or(u32::MAX);
+    chunk_start_seq < end_u32 && base_bm.range_cardinality(chunk_start_seq..end_u32) > 0
+}
+
 const DUMMY_SEQ_ENTRY: RawSeqEntry = RawSeqEntry {
     local_delta_len: 0,
     seq_len: 0,
     pct_id_to_centroid: 100,
     cov_to_centroid: 100,
+};
+
+const DUMMY_SEQ_BIOPHYS: RawSeqBiophys = RawSeqBiophys {
+    pi_q: 0,
+    gravy_q: 0,
+    charge_q: 0,
+    entropy_q: 0,
+    ai_q: 0,
+    cys: 0,
+    pro: 0,
+    trp_tyr: 0,
+    aromatic_pct_q: 0,
+    fcr_q: 0,
+    a280_q: 0,
+    max_hydro_19_q: 0,
 };
 
 #[inline]
@@ -1765,8 +1810,33 @@ where
                     range.end,
                 );
             }
-            ZoneMatch::AllMatch | ZoneMatch::SomeMayMatch => {
-                let zone_all_match = zmatch == ZoneMatch::AllMatch;
+            ZoneMatch::AllMatch => {
+                let range = cmeta.seq_id_range();
+                let start_idx = range.start as usize;
+                let end_idx = (range.end as usize).min(entries.len());
+                if start_idx < end_idx {
+                    for (seq_rel, entry) in entries[start_idx..end_idx].iter().enumerate() {
+                        let abs_idx = start_idx + seq_rel;
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "SeqDir count is bounded by u32::MAX"
+                        )]
+                        let raw_id = abs_idx as u32;
+                        if let Some(seq_id) = SeqId::new(raw_id)
+                            && seq_pred(seq_id, entry, &DUMMY_SEQ_BIOPHYS, zone, true)
+                        {
+                            extend_or_flush_run(
+                                &mut local_bm,
+                                &mut run_start,
+                                &mut run_end,
+                                raw_id,
+                                raw_id.saturating_add(1),
+                            );
+                        }
+                    }
+                }
+            }
+            ZoneMatch::SomeMayMatch => {
                 let range = cmeta.seq_id_range();
                 let start_idx = range.start as usize;
                 let end_idx = (range.end as usize).min(seq_biophys.len());
@@ -1784,7 +1854,7 @@ where
                             &DUMMY_SEQ_ENTRY
                         };
                         if let Some(seq_id) = SeqId::new(raw_id)
-                            && seq_pred(seq_id, entry, bio, zone, zone_all_match)
+                            && seq_pred(seq_id, entry, bio, zone, false)
                         {
                             extend_or_flush_run(
                                 &mut local_bm,
@@ -1861,57 +1931,43 @@ where
 
         match zmatch {
             ZoneMatch::NoneMatch => {
-                let Ok(next_u32) = u32::try_from(next_seq) else {
-                    break;
-                };
-                iter.advance_to(next_u32);
-                pending_seq = iter.next();
-            }
-            ZoneMatch::AllMatch if !has_seq_pred => {
-                let member_limit = next_seq.min(chunk_end_seq);
-                let mut cur_seq = raw_seq_id;
-                loop {
-                    extend_or_flush_run(
-                        &mut local_bm,
-                        &mut run_start,
-                        &mut run_end,
-                        cur_seq,
-                        cur_seq.saturating_add(1),
-                    );
-                    match iter.next() {
-                        Some(next_cand) if u64::from(next_cand) < member_limit => {
-                            cur_seq = next_cand;
-                        }
-                        other => {
-                            pending_seq = other;
-                            break;
-                        }
-                    }
-                }
+                pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
             }
             ZoneMatch::AllMatch | ZoneMatch::SomeMayMatch => {
                 let zone_all_match = zmatch == ZoneMatch::AllMatch;
                 let member_limit = next_seq.min(chunk_end_seq);
                 let mut cur_seq = raw_seq_id;
                 loop {
-                    let abs_idx = cur_seq as usize;
-                    if let Some(seq_id) = SeqId::new(cur_seq)
-                        && let Some(bio) = seq_biophys.get(abs_idx)
-                    {
-                        let entry = if needs_entries {
-                            entries.get(abs_idx).unwrap_or(&DUMMY_SEQ_ENTRY)
+                    let matched = if zone_all_match && !has_seq_pred {
+                        true
+                    } else {
+                        let abs_idx = cur_seq as usize;
+                        let maybe_bio = if zone_all_match {
+                            Some(&DUMMY_SEQ_BIOPHYS)
                         } else {
-                            &DUMMY_SEQ_ENTRY
+                            seq_biophys.get(abs_idx)
                         };
-                        if seq_pred(seq_id, entry, bio, zone, zone_all_match) {
-                            extend_or_flush_run(
-                                &mut local_bm,
-                                &mut run_start,
-                                &mut run_end,
-                                cur_seq,
-                                cur_seq.saturating_add(1),
-                            );
+                        if let Some(seq_id) = SeqId::new(cur_seq)
+                            && let Some(bio) = maybe_bio
+                        {
+                            let entry = if needs_entries {
+                                entries.get(abs_idx).unwrap_or(&DUMMY_SEQ_ENTRY)
+                            } else {
+                                &DUMMY_SEQ_ENTRY
+                            };
+                            seq_pred(seq_id, entry, bio, zone, zone_all_match)
+                        } else {
+                            false
                         }
+                    };
+                    if matched {
+                        extend_or_flush_run(
+                            &mut local_bm,
+                            &mut run_start,
+                            &mut run_end,
+                            cur_seq,
+                            cur_seq.saturating_add(1),
+                        );
                     }
                     match iter.next() {
                         Some(next_cand) if u64::from(next_cand) < member_limit => {

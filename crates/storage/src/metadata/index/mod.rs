@@ -157,12 +157,40 @@ impl BoundedBitmapCache {
     }
 }
 
-/// Computes the exact cardinality (`u64`) of a standard serialized `RoaringBitmap` byte slice
-/// in $O(\text{containers})$ time with **zero heap allocations** by summing the 16-bit container
-/// descriptive header (`INV-ROARING-HEADER-CARDINALITY`).
+/// High-16-bit container key range (`(seq_id >> 16) as u16`) for zero-allocation Roaring
+/// descriptive header pre-gating (`INV-ROARING-HEADER-KEY-MONOTONIC`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RoaringKeyRange {
+    pub min_key: u16,
+    pub max_key: u16,
+}
+
+impl RoaringKeyRange {
+    #[inline]
+    #[must_use]
+    pub fn from_bitmap(bm: &RoaringBitmap) -> Option<Self> {
+        let min_seq = bm.min()?;
+        let max_seq = bm.max()?;
+        Some(Self {
+            min_key: (min_seq >> 16) as u16,
+            max_key: (max_seq >> 16) as u16,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_seq_id(raw_seq_id: u32) -> Self {
+        let key = (raw_seq_id >> 16) as u16;
+        Self {
+            min_key: key,
+            max_key: key,
+        }
+    }
+}
+
 #[inline]
 #[must_use]
-pub(in crate::metadata) fn roaring_serialized_cardinality_header_only(bytes: &[u8]) -> Option<u64> {
+fn roaring_serialized_descriptive_header(bytes: &[u8]) -> Option<&[u8]> {
     const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
     const SERIAL_COOKIE: u32 = 12347;
 
@@ -192,14 +220,18 @@ pub(in crate::metadata) fn roaring_serialized_cardinality_header_only(bytes: &[u
         return None;
     };
 
-    if num_containers == 0 {
-        return Some(0);
-    }
-
     let desc_hdr_bytes = num_containers.checked_mul(4)?;
     let desc_hdr_end = desc_hdr_start.checked_add(desc_hdr_bytes)?;
-    let desc_hdr = bytes.get(desc_hdr_start..desc_hdr_end)?;
+    bytes.get(desc_hdr_start..desc_hdr_end)
+}
 
+/// Computes the exact cardinality (`u64`) of a standard serialized `RoaringBitmap` byte slice
+/// in $O(\text{containers})$ time with **zero heap allocations** by summing the 16-bit container
+/// descriptive header (`INV-ROARING-HEADER-CARDINALITY`).
+#[inline]
+#[must_use]
+pub(in crate::metadata) fn roaring_serialized_cardinality_header_only(bytes: &[u8]) -> Option<u64> {
+    let desc_hdr = roaring_serialized_descriptive_header(bytes)?;
     let mut total_card = 0u64;
     for chunk in desc_hdr.as_chunks::<4>().0 {
         let card_minus_1 = u16::from_le_bytes([chunk[2], chunk[3]]);
@@ -216,6 +248,37 @@ pub(in crate::metadata) fn roaring_serialized_cardinality(bytes: &[u8]) -> Optio
             .ok()
             .map(|bm| bm.len())
     })
+}
+
+/// Checks in $O(\log C_{\text{containers}})$ time with **zero heap allocations** whether a
+/// serialized `RoaringBitmap` slice contains at least one container whose 16-bit key falls in
+/// `key_range.min_key..=key_range.max_key` (`INV-ROARING-HEADER-KEY-MONOTONIC`).
+///
+/// Conservatively returns `true` if `bytes` uses a non-standard header encoding so callers
+/// fall back to `RoaringBitmap::deserialize_from` with zero false negatives.
+#[inline]
+#[must_use]
+pub(in crate::metadata) fn roaring_serialized_has_key_in_range(
+    bytes: &[u8],
+    key_range: RoaringKeyRange,
+) -> bool {
+    let Some(desc_hdr) = roaring_serialized_descriptive_header(bytes) else {
+        return true;
+    };
+    let chunks = desc_hdr.as_chunks::<4>().0;
+    let (Some(first), Some(last)) = (chunks.first(), chunks.last()) else {
+        return false;
+    };
+    if key_range.min_key > key_range.max_key {
+        return false;
+    }
+    let first_key = u16::from_le_bytes([first[0], first[1]]);
+    let last_key = u16::from_le_bytes([last[0], last[1]]);
+    if key_range.max_key < first_key || key_range.min_key > last_key {
+        return false;
+    }
+    let idx = chunks.partition_point(|c| u16::from_le_bytes([c[0], c[1]]) < key_range.min_key);
+    idx < chunks.len() && u16::from_le_bytes([chunks[idx][0], chunks[idx][1]]) <= key_range.max_key
 }
 
 /// Niche-optimized 8-byte sequential `TaxId` lookup cache for [`MetadataIndex::seq_tax_id_cached`].
@@ -1118,6 +1181,78 @@ impl MetadataIndex {
         roaring_serialized_cardinality(self.bitmap_slice_for_entry(entry)?)
     }
 
+    /// Checks in $O(\log C_{\text{containers}})$ time with **zero heap allocation** whether the
+    /// serialized `RoaringBitmap` at sorted `tax_dir` rank `rank_idx` contains any container in
+    /// `key_range` (`INV-ROARING-HEADER-KEY-MONOTONIC`).
+    #[inline]
+    #[must_use]
+    pub fn tax_bitmap_has_key_range_by_rank(
+        &self,
+        rank_idx: usize,
+        key_range: RoaringKeyRange,
+    ) -> bool {
+        let Some(entry) = self.tax_dir_entry(rank_idx) else {
+            return false;
+        };
+        let Some(slice) = self.bitmap_slice_for_entry(entry) else {
+            return false;
+        };
+        roaring_serialized_has_key_in_range(slice, key_range)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn family_dir_count(&self) -> usize {
+        self.data.family_dir_count
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn family_dir_entry(&self, idx: usize) -> Option<BitmapIndexEntryV2> {
+        if idx >= self.data.family_dir_count {
+            return None;
+        }
+        let b = self
+            .data
+            .raw_bytes
+            .get(self.data.family_dir_span.start + idx * 16..)?
+            .get(..16)?;
+        Some(BitmapIndexEntryV2 {
+            offset: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            key_id: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            byte_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        })
+    }
+
+    /// Checks in $O(\log C_{\text{containers}})$ time with **zero heap allocation** whether the
+    /// serialized `RoaringBitmap` at sorted `family_dir` rank `rank_idx` contains any container in
+    /// `key_range` (`INV-ROARING-HEADER-KEY-MONOTONIC`).
+    #[inline]
+    #[must_use]
+    pub fn family_bitmap_has_key_range_by_rank(
+        &self,
+        rank_idx: usize,
+        key_range: RoaringKeyRange,
+    ) -> bool {
+        let Some(entry) = self.family_dir_entry(rank_idx) else {
+            return false;
+        };
+        let Some(slice) = self.bitmap_slice_for_entry(entry) else {
+            return false;
+        };
+        roaring_serialized_has_key_in_range(slice, key_range)
+    }
+
+    /// Decodes `(FamilyId, RoaringBitmap)` for sorted `family_dir` rank `rank_idx` in $O(1)$
+    /// directory lookup time without binary search or polluting [`BoundedBitmapCache`].
+    #[inline]
+    #[must_use]
+    pub fn bitmap_for_family_rank(&self, rank_idx: usize) -> Option<(FamilyId, RoaringBitmap)> {
+        let entry = self.family_dir_entry(rank_idx)?;
+        let fid = FamilyId::new(entry.key_id)?;
+        let bm = self.deserialize_entry_bitmap(entry)?;
+        Some((fid, bm))
+    }
+
     /// Returns a shared `Arc<RoaringBitmap>` of `SeqId`s belonging to `family_id` when `family_dir`
     /// is present (`GeneralDisjointBitmaps` mode), caching bitmaps `<= 256 KiB` in [`BoundedBitmapCache`].
     #[must_use]
@@ -1269,6 +1404,76 @@ mod tests {
         }
         assert_eq!(roaring_serialized_cardinality_header_only(&[]), None);
         assert_eq!(roaring_serialized_cardinality_header_only(&[0, 1, 2]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_roaring_serialized_has_key_in_range() -> anyhow::Result<()> {
+        let mut bm = RoaringBitmap::new();
+        // Insert elements in container keys 2, 5, and 12
+        bm.insert(2 * 65_536 + 10);
+        bm.insert(5 * 65_536 + 999);
+        bm.insert(12 * 65_536 + 42);
+        let mut buf = Vec::new();
+        bm.serialize_into(&mut buf)?;
+
+        assert!(!roaring_serialized_has_key_in_range(
+            &buf,
+            RoaringKeyRange {
+                min_key: 0,
+                max_key: 1
+            }
+        ));
+        assert!(roaring_serialized_has_key_in_range(
+            &buf,
+            RoaringKeyRange {
+                min_key: 1,
+                max_key: 2
+            }
+        ));
+        assert!(!roaring_serialized_has_key_in_range(
+            &buf,
+            RoaringKeyRange {
+                min_key: 3,
+                max_key: 4
+            }
+        ));
+        assert!(roaring_serialized_has_key_in_range(
+            &buf,
+            RoaringKeyRange {
+                min_key: 4,
+                max_key: 6
+            }
+        ));
+        assert!(!roaring_serialized_has_key_in_range(
+            &buf,
+            RoaringKeyRange {
+                min_key: 6,
+                max_key: 11
+            }
+        ));
+        assert!(roaring_serialized_has_key_in_range(
+            &buf,
+            RoaringKeyRange {
+                min_key: 12,
+                max_key: 12
+            }
+        ));
+        assert!(!roaring_serialized_has_key_in_range(
+            &buf,
+            RoaringKeyRange {
+                min_key: 13,
+                max_key: 20
+            }
+        ));
+        // Unrecognized header conservatively returns true
+        assert!(roaring_serialized_has_key_in_range(
+            &[0, 1],
+            RoaringKeyRange {
+                min_key: 0,
+                max_key: 0
+            }
+        ));
         Ok(())
     }
 }

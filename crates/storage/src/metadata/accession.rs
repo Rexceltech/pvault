@@ -831,8 +831,13 @@ impl crate::metadata::MetadataIndex {
                 })
             }
         } else {
+            let key_range = crate::metadata::index::RoaringKeyRange::from_bitmap(members);
             let mut acc = Vec::with_capacity(tax_dir_count);
             for rank_idx in 0..tax_dir_count {
+                if key_range.is_some_and(|kr| !self.tax_bitmap_has_key_range_by_rank(rank_idx, kr))
+                {
+                    continue;
+                }
                 if let Some(bm) = self.bitmap_for_tax_rank(rank_idx) {
                     let cnt = u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX);
                     if cnt > 0 {
