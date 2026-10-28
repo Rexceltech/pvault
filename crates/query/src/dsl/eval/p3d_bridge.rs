@@ -1,7 +1,7 @@
 //! Cross-Vault `.p3d` Structure Predicate & Cached Join Evaluators (`pvault_query::dsl::eval::p3d_bridge`).
 
 use bytes::Bytes;
-use pvault_core::types::{ClusterId, P3dChainId, RawP3dChainEntry, Residue, SeqHash64, SeqId};
+use pvault_core::types::{ClusterId, P3dChainId, Residue, SeqHash64, SeqId, SoaStructure3dView};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -21,7 +21,6 @@ enum CachedMetric<T: Copy> {
 
 #[derive(Copy, Clone, Default)]
 struct ChainEvalCache {
-    ss_pcts: CachedMetric<(f32, f32, f32)>,
     hinge_residues: CachedMetric<u32>,
     hinge_rmsd: CachedMetric<f32>,
 }
@@ -79,63 +78,43 @@ impl<'a> P3dCandidateScope<'a> {
     }
 }
 
-/// Hot `.p3d` index directory footprint inspected by a set of hot chain predicates.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum HotDirFootprint {
-    /// Only `.p3d` Section 1 (`ChainDir`) is inspected (`Conformations`, `Resolution`).
-    ChainDirOnly,
-    /// Both `.p3d` Section 1 (`ChainDir`) and Section 2 (`ConformationDir`) are inspected (`StructureSource`, `Plddt`).
-    ChainAndConformationDirs,
-}
-
-impl HotDirFootprint {
-    #[inline]
-    const fn touched_dirs(self) -> u64 {
-        match self {
-            Self::ChainDirOnly => 1,
-            Self::ChainAndConformationDirs => 2,
-        }
-    }
-}
-
-/// Partition of `.p3d` predicates into hot-mmap predicates (`ChainDir` / `ConformationDir`, plus
-/// Priority-0 `conf_count < 2` checks for `HingeResidues` / `HingeRmsd`) and cold/arena per-chain
-/// predicates (`Structure3diMotif`, `HelixPct`, `SheetPct`, `CoilPct`, `HingeResidues`, `HingeRmsd`).
+/// Partition of `.p3d` predicates into hot-mmap `SoaStructure3dArena` predicates (`StructureSource`,
+/// `Plddt`, `Conformations`, `Resolution`, `HelixPct`, `SheetPct`, `CoilPct`, plus Priority-0
+/// `conf_count < 2` checks for `HingeResidues` / `HingeRmsd`) and cold/arena per-chain predicates
+/// (`Structure3diMotif`, `HingeResidues`, `HingeRmsd`).
+#[expect(
+    clippy::struct_field_names,
+    reason = "Explicit `_preds` suffix clarifies hot vs cold predicate slices"
+)]
 struct P3dPredicateSplit<'a> {
     all_preds: &'a [&'a FieldPredicate],
     hot_preds: Vec<&'a FieldPredicate>,
     cold_ss_preds: Vec<&'a FieldPredicate>,
-    footprint: HotDirFootprint,
 }
 
 impl<'a> P3dPredicateSplit<'a> {
     fn from_slice(all_preds: &'a [&'a FieldPredicate]) -> Self {
         let mut hot_preds = Vec::with_capacity(all_preds.len());
         let mut cold_ss_preds = Vec::new();
-        let mut touches_conf_dir = false;
 
         for &pred in all_preds {
             match pred {
                 FieldPredicate::StructureSource { .. } => {
-                    touches_conf_dir = true;
                     hot_preds.push(pred);
                 }
                 FieldPredicate::Structure3diMotif { .. } => {
                     cold_ss_preds.push(pred);
                 }
                 FieldPredicate::Structure3d { metric, .. } => match metric {
-                    Structure3dMetric::Conformations | Structure3dMetric::Resolution => {
-                        hot_preds.push(pred);
-                    }
-                    Structure3dMetric::Plddt => {
-                        touches_conf_dir = true;
-                        hot_preds.push(pred);
-                    }
-                    Structure3dMetric::HelixPct
+                    Structure3dMetric::Conformations
+                    | Structure3dMetric::Resolution
+                    | Structure3dMetric::Plddt
+                    | Structure3dMetric::HelixPct
                     | Structure3dMetric::SheetPct
-                    | Structure3dMetric::CoilPct
-                    | Structure3dMetric::HingeResidues
-                    | Structure3dMetric::HingeRmsd => {
+                    | Structure3dMetric::CoilPct => {
+                        hot_preds.push(pred);
+                    }
+                    Structure3dMetric::HingeResidues | Structure3dMetric::HingeRmsd => {
                         cold_ss_preds.push(pred);
                     }
                 },
@@ -143,17 +122,10 @@ impl<'a> P3dPredicateSplit<'a> {
             }
         }
 
-        let footprint = if touches_conf_dir {
-            HotDirFootprint::ChainAndConformationDirs
-        } else {
-            HotDirFootprint::ChainDirOnly
-        };
-
         Self {
             all_preds,
             hot_preds,
             cold_ss_preds,
-            footprint,
         }
     }
 
@@ -176,7 +148,6 @@ impl<'a> P3dPredicateSplit<'a> {
         }
         let m = u64::try_from(join_idx.seq_to_chain.len()).unwrap_or(u64::MAX);
         let a = join_idx.acc_matches.len().max(1);
-        let c_dirs = self.footprint.touched_dirs();
         let gallop_steps = match scope {
             P3dCandidateScope::AllAccMatches => 0,
             P3dCandidateScope::ConstrainedSubset { .. } => {
@@ -185,31 +156,34 @@ impl<'a> P3dPredicateSplit<'a> {
         };
         let c_ondemand = k
             .saturating_mul(gallop_steps)
-            .saturating_add(k.saturating_mul(RANDOM_VS_SEQ_WEIGHT * c_dirs * m) / a);
-        let c_linear = (num_chains.saturating_mul(c_dirs)).div_ceil(2);
+            .saturating_add(k.saturating_mul(RANDOM_VS_SEQ_WEIGHT * m) / a);
+        let c_linear = num_chains.div_ceil(2);
         c_ondemand >= c_linear
     }
 
-    /// Evaluates hot directory predicates (`hot_preds`) plus Priority-0 `conf_count < 2`
-    /// short-circuits for `HingeResidues` / `HingeRmsd` without unpacking cold `.p3d.pack` arenas.
+    /// Evaluates hot `SoaStructure3dArena` predicates (`hot_preds`) plus Priority-0 `conf_count < 2`
+    /// short-circuits for `HingeResidues` / `HingeRmsd` without touching `ChainJoinDir`, `ConformationDir`,
+    /// or cold `.p3d.pack` arenas.
     #[inline]
     fn matches_hot_and_hinge_short_circuit(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
     ) -> bool {
-        let Some(chain) = p3d.index_view().chain_entry(cid) else {
+        let c_idx = cid.get() as usize;
+        if c_idx >= soa.num_chains() {
             return false;
-        };
+        }
         let mut cache = ChainEvalCache::default();
         if !self
             .hot_preds
             .iter()
-            .all(|pred| matches_p3d_chain_predicate_with_entry(p3d, cid, chain, pred, &mut cache))
+            .all(|pred| matches_p3d_chain_predicate(p3d, soa, cid, pred, &mut cache))
         {
             return false;
         }
-        if !self.cold_ss_preds.is_empty() && chain.conf_count < 2 {
+        if !self.cold_ss_preds.is_empty() && soa.conf_count(c_idx) < 2 {
             for &pred in &self.cold_ss_preds {
                 if let FieldPredicate::Structure3d {
                     metric: Structure3dMetric::HingeResidues | Structure3dMetric::HingeRmsd,
@@ -229,18 +203,16 @@ impl<'a> P3dPredicateSplit<'a> {
     fn matches_cold_only(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
     ) -> bool {
         if self.cold_ss_preds.is_empty() {
             return true;
         }
-        let Some(chain) = p3d.index_view().chain_entry(cid) else {
-            return false;
-        };
         let mut cache = ChainEvalCache::default();
         self.cold_ss_preds
             .iter()
-            .all(|pred| matches_p3d_chain_predicate_with_entry(p3d, cid, chain, pred, &mut cache))
+            .all(|pred| matches_p3d_chain_predicate(p3d, soa, cid, pred, &mut cache))
     }
 
     /// Evaluates a single `P3dChainId` against all `hot_preds` (plus Priority-0 `conf_count < 2`
@@ -250,9 +222,11 @@ impl<'a> P3dPredicateSplit<'a> {
     fn matches_single_chain(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
     ) -> bool {
-        self.matches_hot_and_hinge_short_circuit(p3d, cid) && self.matches_cold_only(p3d, cid)
+        self.matches_hot_and_hinge_short_circuit(p3d, soa, cid)
+            && self.matches_cold_only(p3d, soa, cid)
     }
 
     /// Evaluates `matched_chains` for a single sequence while preserving exact `INV-FUSION-SEMANTIC-EQUIVALENCE`
@@ -262,13 +236,14 @@ impl<'a> P3dPredicateSplit<'a> {
     fn matches_chain_run(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        soa: &SoaStructure3dView<'_>,
         matched_chains: &[P3dJoinEntry],
         bitset: &mut Option<ChainPassBitset>,
     ) -> bool {
         if let Some(bs) = bitset.as_mut() {
             if matched_chains
                 .iter()
-                .any(|e| bs.test(p3d, self, e.chain_id))
+                .any(|e| bs.test(p3d, soa, self, e.chain_id))
             {
                 return true;
             }
@@ -276,10 +251,10 @@ impl<'a> P3dPredicateSplit<'a> {
                 return false;
             }
         } else if matched_chains.len() == 1 {
-            return self.matches_single_chain(p3d, matched_chains[0].chain_id);
+            return self.matches_single_chain(p3d, soa, matched_chains[0].chain_id);
         } else if matched_chains
             .iter()
-            .any(|e| self.matches_single_chain(p3d, e.chain_id))
+            .any(|e| self.matches_single_chain(p3d, soa, e.chain_id))
         {
             return true;
         } else if self.all_preds.len() <= 1 {
@@ -291,7 +266,7 @@ impl<'a> P3dPredicateSplit<'a> {
         self.all_preds.iter().all(|pred| {
             matched_chains.iter().any(|e| {
                 let mut cache = ChainEvalCache::default();
-                matches_p3d_chain_predicate(p3d, e.chain_id, pred, &mut cache)
+                matches_p3d_chain_predicate(p3d, soa, e.chain_id, pred, &mut cache)
             })
         })
     }
@@ -310,11 +285,11 @@ struct ChainPassBitset {
 impl ChainPassBitset {
     fn from_split(
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        soa: &SoaStructure3dView<'_>,
         split: &P3dPredicateSplit<'_>,
         eager_cold: bool,
     ) -> Self {
-        let p3d_view = p3d.index_view();
-        let num_chains = usize::try_from(p3d_view.header().num_chains).unwrap_or(0);
+        let num_chains = soa.num_chains();
         let word_len = num_chains.div_ceil(64);
         let mut words = vec![0u64; word_len];
         let eval_cold_now = eager_cold && !split.cold_ss_preds.is_empty();
@@ -333,7 +308,7 @@ impl ChainPassBitset {
                     break;
                 };
                 if let Some(cid) = P3dChainId::new(cid_u32)
-                    && split.matches_hot_and_hinge_short_circuit(p3d, cid)
+                    && split.matches_hot_and_hinge_short_circuit(p3d, soa, cid)
                 {
                     w |= 1u64 << (raw_cid - base_cid);
                 }
@@ -346,7 +321,7 @@ impl ChainPassBitset {
                     let raw_cid = base_cid + bit;
                     if let Ok(cid_u32) = u32::try_from(raw_cid)
                         && let Some(cid) = P3dChainId::new(cid_u32)
-                        && !split.matches_cold_only(p3d, cid)
+                        && !split.matches_cold_only(p3d, soa, cid)
                     {
                         w &= !(1u64 << bit);
                     }
@@ -382,6 +357,7 @@ impl ChainPassBitset {
     fn test(
         &mut self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        soa: &SoaStructure3dView<'_>,
         split: &P3dPredicateSplit<'_>,
         cid: P3dChainId,
     ) -> bool {
@@ -402,9 +378,9 @@ impl ChainPassBitset {
         }
         self.cold_evaluated[word_idx] |= bit_mask;
         let matched = if self.lazy_hot {
-            split.matches_single_chain(p3d, cid)
+            split.matches_single_chain(p3d, soa, cid)
         } else {
-            split.matches_cold_only(p3d, cid)
+            split.matches_cold_only(p3d, soa, cid)
         };
         if matched {
             true
@@ -502,15 +478,17 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(scope) = P3dCandidateScope::resolve(base, join_idx) else {
             return RoaringBitmap::new();
         };
-        let num_chains = p3d.index_view().header().num_chains;
+        let p3d_view = p3d.index_view();
+        let num_chains = p3d_view.header().num_chains;
         if num_chains == 0 {
             return RoaringBitmap::new();
         }
+        let soa = p3d_view.soa_3d();
         let split = P3dPredicateSplit::from_slice(p3d_preds);
         let eager_cold = matches!(scope, P3dCandidateScope::AllAccMatches)
             || scope.candidate_count(join_idx) >= 32_768;
         let mut bitset = if split.should_pre_evaluate_bitset(num_chains, join_idx, &scope) {
-            Some(ChainPassBitset::from_split(p3d, &split, eager_cold))
+            Some(ChainPassBitset::from_split(p3d, &soa, &split, eager_cold))
         } else if !split.cold_ss_preds.is_empty() {
             Some(ChainPassBitset::from_lazy_all(num_chains))
         } else {
@@ -526,7 +504,7 @@ impl<S: VaultStorage> VaultService<S> {
                     let mut last_matched: Option<u32> = None;
                     let matched_iter = seq_to_chain.iter().filter_map(|e| {
                         let raw_id = e.pvault_seq_id;
-                        if last_matched != Some(raw_id) && bs.test(p3d, &split, e.chain_id) {
+                        if last_matched != Some(raw_id) && bs.test(p3d, &soa, &split, e.chain_id) {
                             last_matched = Some(raw_id);
                             Some(raw_id)
                         } else {
@@ -548,7 +526,7 @@ impl<S: VaultStorage> VaultService<S> {
                         cursor += 1;
                     }
                     let matched_chains = &seq_to_chain[start..cursor];
-                    if split.matches_chain_run(p3d, matched_chains, &mut bitset) {
+                    if split.matches_chain_run(p3d, &soa, matched_chains, &mut bitset) {
                         matched_ids.push(raw_id);
                     }
                 }
@@ -574,7 +552,7 @@ impl<S: VaultStorage> VaultService<S> {
                     }
                     let matched_chains = &seq_to_chain[start..cursor];
                     if !matched_chains.is_empty()
-                        && split.matches_chain_run(p3d, matched_chains, &mut bitset)
+                        && split.matches_chain_run(p3d, &soa, matched_chains, &mut bitset)
                     {
                         refined.insert(raw_id);
                     }
@@ -595,7 +573,8 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(p3d) = self.structure_vault() else {
             return RoaringBitmap::new();
         };
-        let num_chains = p3d.index_view().header().num_chains;
+        let p3d_view = p3d.index_view();
+        let num_chains = p3d_view.header().num_chains;
         let is_large_proteome_p3d = num_chains > 256;
         let cached_p3d = self.p3d_join_bitmaps();
 
@@ -613,6 +592,7 @@ impl<S: VaultStorage> VaultService<S> {
             &owned_universe
         };
 
+        let soa = p3d_view.soa_3d();
         let split = P3dPredicateSplit::from_slice(p3d_preds);
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::new();
@@ -648,10 +628,10 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             let matched = if chain_ids.len() == 1 {
-                split.matches_single_chain(p3d, chain_ids[0])
+                split.matches_single_chain(p3d, &soa, chain_ids[0])
             } else if chain_ids
                 .iter()
-                .any(|&cid| split.matches_single_chain(p3d, cid))
+                .any(|&cid| split.matches_single_chain(p3d, &soa, cid))
             {
                 true
             } else if p3d_preds.len() <= 1 {
@@ -660,7 +640,7 @@ impl<S: VaultStorage> VaultService<S> {
                 p3d_preds.iter().all(|pred| {
                     chain_ids.iter().any(|&cid| {
                         let mut cache = ChainEvalCache::default();
-                        matches_p3d_chain_predicate(p3d, cid, pred, &mut cache)
+                        matches_p3d_chain_predicate(p3d, &soa, cid, pred, &mut cache)
                     })
                 })
             };
@@ -690,31 +670,18 @@ fn gallop_find_seq_id(rem: &[P3dJoinEntry], raw_id: u32) -> usize {
 #[inline]
 fn matches_p3d_chain_predicate(
     p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    soa: &SoaStructure3dView<'_>,
     cid: P3dChainId,
     pred: &FieldPredicate,
     cache: &mut ChainEvalCache,
 ) -> bool {
-    let Some(chain) = p3d.index_view().chain_entry(cid) else {
+    let c_idx = cid.get() as usize;
+    if c_idx >= soa.num_chains() {
         return false;
-    };
-    matches_p3d_chain_predicate_with_entry(p3d, cid, chain, pred, cache)
-}
-
-#[inline]
-fn matches_p3d_chain_predicate_with_entry(
-    p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
-    cid: P3dChainId,
-    chain: &RawP3dChainEntry,
-    pred: &FieldPredicate,
-    cache: &mut ChainEvalCache,
-) -> bool {
-    let p3d_view = p3d.index_view();
+    }
     match pred {
         FieldPredicate::StructureSource { sources, polarity } => {
-            let Some(state0) = p3d_view.confs().get(chain.first_conf_id as usize) else {
-                return false;
-            };
-            let Some(src) = state0.source() else {
+            let Some(src) = soa.source(c_idx) else {
                 return false;
             };
             polarity.apply(sources.contains(&src))
@@ -730,7 +697,7 @@ fn matches_p3d_chain_predicate_with_entry(
         FieldPredicate::Structure3d {
             metric,
             pred: num_pred,
-        } => matches_p3d_metric(p3d, cid, chain, *metric, num_pred, cache),
+        } => matches_p3d_metric(p3d, soa, cid, *metric, num_pred, cache),
         _ => false,
     }
 }
@@ -738,29 +705,33 @@ fn matches_p3d_chain_predicate_with_entry(
 #[inline]
 fn matches_p3d_metric(
     p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    soa: &SoaStructure3dView<'_>,
     cid: P3dChainId,
-    chain: &RawP3dChainEntry,
     metric: Structure3dMetric,
     num_pred: &NumericPredicate<f32>,
     cache: &mut ChainEvalCache,
 ) -> bool {
+    let c_idx = cid.get() as usize;
     match metric {
-        Structure3dMetric::Conformations => num_pred.matches_f32(f32::from(chain.conf_count)),
+        Structure3dMetric::Conformations => num_pred.matches_f32(f32::from(soa.conf_count(c_idx))),
         Structure3dMetric::Resolution => {
-            if chain.resolution_hundredths == 0 {
+            let res_h = soa.resolution_hundredths_at(c_idx);
+            if res_h == 0 {
                 return false;
             }
-            let res_a = f32::from(chain.resolution_hundredths) / 100.0;
+            let res_a = f32::from(res_h) / 100.0;
             num_pred.matches_f32(res_a)
         }
-        Structure3dMetric::Plddt => {
-            let Some(state0) = p3d.index_view().confs().get(chain.first_conf_id as usize) else {
-                return false;
-            };
-            num_pred.matches_f32(f32::from(state0.mean_plddt))
+        Structure3dMetric::Plddt => num_pred.matches_f32(f32::from(soa.mean_plddt_q(c_idx))),
+        Structure3dMetric::HelixPct => {
+            num_pred.matches_f32(f32::from(soa.helix_pct_q(c_idx)) * 0.5)
         }
+        Structure3dMetric::SheetPct => {
+            num_pred.matches_f32(f32::from(soa.sheet_pct_q(c_idx)) * 0.5)
+        }
+        Structure3dMetric::CoilPct => num_pred.matches_f32(f32::from(soa.coil_pct_q(c_idx)) * 0.5),
         Structure3dMetric::HingeResidues => {
-            if chain.conf_count < 2 {
+            if soa.conf_count(c_idx) < 2 {
                 return num_pred.matches_f32(0.0);
             }
             let count = match cache.hinge_residues {
@@ -782,30 +753,8 @@ fn matches_p3d_metric(
             )]
             num_pred.matches_f32(count as f32)
         }
-        Structure3dMetric::HelixPct | Structure3dMetric::SheetPct | Structure3dMetric::CoilPct => {
-            let (h, s, c) = match cache.ss_pcts {
-                CachedMetric::Present(pcts) => pcts,
-                CachedMetric::Missing => return false,
-                CachedMetric::Uncomputed => {
-                    if let Some(pcts) = p3d.chain_secondary_structure_pcts(cid) {
-                        cache.ss_pcts = CachedMetric::Present(pcts);
-                        pcts
-                    } else {
-                        cache.ss_pcts = CachedMetric::Missing;
-                        return false;
-                    }
-                }
-            };
-            let val = match metric {
-                Structure3dMetric::HelixPct => h,
-                Structure3dMetric::SheetPct => s,
-                Structure3dMetric::CoilPct => c,
-                _ => unreachable!(),
-            };
-            num_pred.matches_f32(val)
-        }
         Structure3dMetric::HingeRmsd => {
-            if chain.conf_count < 2 {
+            if soa.conf_count(c_idx) < 2 {
                 return num_pred.matches_f32(0.0);
             }
             let rmsd = match cache.hinge_rmsd {

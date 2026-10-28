@@ -273,7 +273,16 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
     if common::pfam_seed_vault_path().exists() {
         c.bench_function("p3d_swissprot_export_pdb_domain_with_provenance", |b| {
             let seed_svc = common::pfam_seed_service_with_3d();
-            let ecoli_seq_id = SeqId::new(86852).expect("seq 86852");
+            let has_3d_bm = seed_svc
+                .evaluate_filter_expr(
+                    &pvault_query::dsl::FilterExpr::parse("has_3d = true").expect("parse has_3d"),
+                )
+                .expect("eval has_3d");
+            let ecoli_seq_id = has_3d_bm
+                .iter()
+                .filter_map(SeqId::new)
+                .find(|&sid| seed_svc.export_sequence_pdb(sid, 0).is_ok())
+                .expect("at least one 3D sequence in pfam_a");
             b.iter(|| {
                 let pdb = seed_svc
                     .export_sequence_pdb(black_box(ecoli_seq_id), 0)

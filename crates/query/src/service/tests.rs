@@ -1227,3 +1227,172 @@ fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Resu
 
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies Phase 3 Gene/PE/Reviewed indexing, Zipf top-K taxonomy summary, and unified .p3d.p1d + columnar PVAULT32 sidecar invariants"
+)]
+fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::Result<()> {
+    use crate::p3d::{
+        CrossTableJoinKey, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use core::num::NonZeroU16;
+    use pvault_core::types::{
+        ExperimentalResolution, PV3D_SIDECAR_MAGIC, Residue, ResidueSpan, SidecarKind,
+        StructureSource,
+    };
+
+    // Build a Stockholm alignment with:
+    // - Seq 0: `sp|P04637|P53_HUMAN` with `GN=TP53 PE=1 SV=4` (reviewed=true, gene=TP53, pe=1, tax=9606)
+    // - Seq 1: `sp|P38398|BRCA1_HUMAN` with `GN=BRCA1 PE=1 SV=2` (reviewed=true, gene=BRCA1, pe=1, tax=9606)
+    // - Seq 2: `tr|Q99999|Q99999_HUMAN` with `GN=BRCA2 PE=2 SV=1` (reviewed=false, gene=BRCA2, pe=2, tax=9606)
+    // - Seq 3: `UniRef100_P24941` with `RepID=CDK2_HUMAN PE=3` (reviewed=false, gene=CDK2, pe=3, tax=9606)
+    // - Seq 4: `EGFR_MOUSE/1-20` with `PE=4` (reviewed=false, gene=EGFR from mnemonic, pe=4, tax=10090)
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Phase3GenePeFam\n",
+        "#=GF AC PF54321.1\n",
+        "#=GS sp|P04637|P53_HUMAN DE Cellular tumor antigen p53 OS=Homo sapiens OX=9606 GN=TP53 PE=1 SV=4\n",
+        "#=GS sp|P38398|BRCA1_HUMAN DE Breast cancer type 1 susceptibility protein OS=Homo sapiens OX=9606 GN=BRCA1 PE=1 SV=2\n",
+        "#=GS tr|Q99999|Q99999_HUMAN DE BRCA2 isoform OS=Homo sapiens OX=9606 GN=BRCA2 PE=2 SV=1\n",
+        "#=GS UniRef100_P24941 DE Cluster: Cyclin-dependent kinase 2 n=5 Tax=Homo sapiens TaxID=9606 RepID=CDK2_HUMAN PE=3\n",
+        "#=GS EGFR_MOUSE/1-20 DE Epidermal growth factor receptor TaxID=10090 PE=4\n",
+        "sp|P04637|P53_HUMAN     ACDEFGHIKLMNPQRSTVWY\n",
+        "sp|P38398|BRCA1_HUMAN   ACDEFGHIKLMNPQRSTVWY\n",
+        "tr|Q99999|Q99999_HUMAN  ACDEFGHIKLMNPQRSTVWY\n",
+        "UniRef100_P24941        ACDEFGHIKLMNPQRSTVWY\n",
+        "EGFR_MOUSE/1-20         ACDEFGHIKLMNPQRSTVWY\n",
+        "//\n",
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("phase3_gene_pe.pvault");
+    let p3d_path = tmp.path().join("phase3_structures.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let service = VaultService::new(Arc::clone(&pvault_reader));
+
+    // 1. Verify exact, IN-list, and prefix GeneSymbol queries (`INV-P3-GENE-PE-INDEX`)
+    let tp53_bm = service.evaluate_filter_expr(&FilterExpr::parse("gene = 'TP53'")?)?;
+    assert_eq!(tp53_bm.iter().collect::<Vec<_>>(), vec![0]);
+
+    let tp53_lower_bm = service.evaluate_filter_expr(&FilterExpr::parse("gene = 'tp53'")?)?;
+    assert_eq!(tp53_lower_bm, tp53_bm);
+
+    let brca_prefix_bm = service.evaluate_filter_expr(&FilterExpr::parse("gene = 'BRCA*'")?)?;
+    assert_eq!(brca_prefix_bm.iter().collect::<Vec<_>>(), vec![1, 2]);
+
+    let multi_gene_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse("gene = ('CDK2', 'EGFR')")?)?;
+    assert_eq!(multi_gene_bm.iter().collect::<Vec<_>>(), vec![3, 4]);
+
+    // 2. Verify ProteinExistence (`pe`) and `reviewed` bitmap queries
+    let pe1_bm = service.evaluate_filter_expr(&FilterExpr::parse("pe = 1")?)?;
+    assert_eq!(pe1_bm.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    let pe_le2_bm = service.evaluate_filter_expr(&FilterExpr::parse("pe <= 2")?)?;
+    assert_eq!(pe_le2_bm.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+
+    let pe_range_bm = service.evaluate_filter_expr(&FilterExpr::parse("pe = 2..3")?)?;
+    assert_eq!(pe_range_bm.iter().collect::<Vec<_>>(), vec![2, 3]);
+
+    let reviewed_true_bm = service.evaluate_filter_expr(&FilterExpr::parse("reviewed = true")?)?;
+    assert_eq!(reviewed_true_bm.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    let reviewed_false_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse("reviewed = false")?)?;
+    assert_eq!(reviewed_false_bm.iter().collect::<Vec<_>>(), vec![2, 3, 4]);
+
+    // 3. Verify unified .p3d.p1d + columnar PVAULT32 sidecar (`INV-P3-UNIFIED-PK`, `INV-P3-SOA-3D`, `INV-P3-3DI-ARENA`, `INV-P3-SECONDARY-ACC`)
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).unwrap())
+        .collect();
+    let ens = build_test_ensemble(&residues, 0.15)?;
+    let span = ResidueSpan::new(
+        MemberPos(0),
+        NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),
+    );
+    let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&residues)?);
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    // Add two chains sharing the same secondary accession `P53_HUMAN` to verify `resolve_all_family_names` (`INV-P3-SECONDARY-ACC`)
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "P04637-1".to_owned(),
+        secondary_accession: Some("P53_HUMAN".to_owned()),
+        description: "Cellular tumor antigen p53 isoform 1 GN=TP53 PE=1".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: residues.clone(),
+        span,
+        resolution: ExperimentalResolution::from_hundredths(175),
+        source: StructureSource::Experimental,
+        mean_plddt: 94,
+        states_3di: states_3di.clone(),
+        state0_frame: ens.state0.clone(),
+        variants: Vec::new(),
+    })?;
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "P04637-2".to_owned(),
+        secondary_accession: Some("P53_HUMAN".to_owned()),
+        description: "Cellular tumor antigen p53 isoform 2 GN=TP53 PE=1".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues,
+        span,
+        resolution: ExperimentalResolution::from_hundredths(220),
+        source: StructureSource::Af3OrBoltz2,
+        mean_plddt: 88,
+        states_3di,
+        state0_frame: ens.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let companion_p1d_path = crate::format::p3d_p1d_companion_path(&p3d_path);
+    assert!(
+        companion_p1d_path.exists(),
+        "Expected companion .p3d.p1d core to exist"
+    );
+
+    let p3d_reader = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+    p3d_reader.verify_checksums()?;
+
+    let p3d_view = p3d_reader.index_view();
+    assert_eq!(p3d_view.sidecar_header().sidecar_magic, PV3D_SIDECAR_MAGIC);
+    assert_eq!(
+        p3d_view.sidecar_header().sidecar_kind,
+        SidecarKind::Structure3d.as_u16()
+    );
+    assert_eq!(p3d_view.soa_3d().num_chains(), 2);
+    assert_eq!(p3d_view.soa_3d().mean_plddt_q(0), 94);
+    assert_eq!(p3d_view.soa_3d().mean_plddt_q(1), 88);
+    assert_eq!(p3d_view.soa_3d().resolution_hundredths_at(0), 175);
+    assert_eq!(p3d_view.soa_3d().resolution_hundredths_at(1), 220);
+
+    // Both chains sharing secondary_accession `P53_HUMAN` are resolved (`INV-P3-SECONDARY-ACC`)
+    let joined_p53 = p3d_reader.resolve_join(CrossTableJoinKey::ByAccession("P53_HUMAN"));
+    assert_eq!(joined_p53.len(), 2);
+
+    // Companion .p3d.p1d also indexes gene=TP53 and pe=1 on the 3D chains!
+    assert_eq!(
+        p3d_reader
+            .metadata()
+            .bitmap_for_gene("TP53", None)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        p3d_reader
+            .metadata()
+            .bitmap_for_pe(pvault_core::types::ProteinExistence::ProteinLevel)
+            .len(),
+        2
+    );
+
+    Ok(())
+}

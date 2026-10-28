@@ -335,6 +335,53 @@ impl ExternalRunItem for FamilySeqInterval {
     }
 }
 
+/// 24-byte `#[repr(C)]` `bytemuck::Pod` half-open `SeqId` interval `[start..end)` tagged with
+/// a 16-byte NUL-padded uppercase ASCII `gene_bytes` key (`INV-P3-GENE-PE-INDEX`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GeneSeqInterval {
+    pub gene_bytes: [u8; 16],
+    pub start: u32,
+    pub end: u32,
+}
+
+impl GeneSeqInterval {
+    #[inline]
+    #[must_use]
+    pub fn gene_str(&self) -> &str {
+        let len = self
+            .gene_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.gene_bytes.len());
+        core::str::from_utf8(&self.gene_bytes[..len]).unwrap_or("")
+    }
+}
+
+impl ExternalRunItem for GeneSeqInterval {
+    fn read_from<R: Read>(reader: &mut R) -> std::io::Result<Option<Self>> {
+        let mut item = Self {
+            gene_bytes: [0u8; 16],
+            start: 0,
+            end: 0,
+        };
+        match reader.read_exact(bytemuck::bytes_of_mut(&mut item)) {
+            Ok(()) => Ok(Some(item)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(bytemuck::bytes_of(self))
+    }
+
+    #[inline]
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp(other)
+    }
+}
+
 /// 16-bit 2-byte big-endian radix prefix bucket key (`(b0 << 8) | b1`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

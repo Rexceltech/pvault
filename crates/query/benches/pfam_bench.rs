@@ -659,6 +659,25 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("pfam_where_gene_pe_reviewed_page50", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let gene_spec = MetadataFilterSpec::parse_where(Some(
+                "gene = ('P53', 'BRCA1', 'EGFR', 'DNAK', 'CH60') AND len = 50..800",
+            ))
+            .expect("parse gene where")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            let _ = seed_svc
+                .filter_metadata_with_summary(&gene_spec)
+                .expect("warm gene_spec");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&gene_spec))
+                    .expect("gene filter");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+
         if common::swissprot_p3d_path().exists() {
             c.bench_function("p3d_swissprot_cached_join_filter_pfam_seed", |b| {
                 common::ensure_rayon_pool();
@@ -691,6 +710,25 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     let rep = seed_svc
                         .filter_metadata_with_summary(black_box(&high_conf_3d_spec))
                         .expect("filter_metadata_with_summary high_conf_3d");
+                    black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                });
+            });
+
+            c.bench_function("p3d_swissprot_helix_pct_soa_filter_pfam_seed", |b| {
+                common::ensure_rayon_pool();
+                let seed_svc = common::pfam_seed_service_with_3d();
+                let helix_3d_spec = MetadataFilterSpec::parse_where(Some(
+                    "has_3d = true AND plddt >= 85 AND helix_pct >= 40.0",
+                ))
+                .expect("helix_3d_spec")
+                .with_page(FilterPageRequest::new_interactive(0, Some(10)));
+                let _ = seed_svc
+                    .filter_metadata_with_summary(&helix_3d_spec)
+                    .expect("warm helix_3d_spec");
+                b.iter(|| {
+                    let rep = seed_svc
+                        .filter_metadata_with_summary(black_box(&helix_3d_spec))
+                        .expect("filter_metadata_with_summary helix_3d");
                     black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
                 });
             });

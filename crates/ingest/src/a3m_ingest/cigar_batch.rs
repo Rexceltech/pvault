@@ -25,7 +25,7 @@ use pvault_core::packed::{
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
     BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, DeltaOp, EntropyBin,
-    RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
+    ProteinExistence, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::stockholm::IngestCluster;
@@ -737,13 +737,19 @@ fn encode_cluster_from_cigar_slice_directly(
         });
 
         cluster_residues += u64::from(stats.seq_len);
-        let m_pre = m_view.pre_meta.unwrap_or_else(|| {
+        let mut m_pre = m_view.pre_meta.unwrap_or_else(|| {
             PreDecomposedMemberMeta::from_member(
                 m_view.accession,
                 m_view.description,
                 m_view.tax_id,
             )
         });
+        if m_pre.gene_symbol.is_none() {
+            m_pre.gene_symbol = c_pre.gene_symbol;
+        }
+        if m_pre.pe == ProteinExistence::Unknown {
+            m_pre.pe = c_pre.pe;
+        }
         let m_acc_bytes = m_view.accession.as_bytes();
         let m_desc_bytes = m_view.description.as_bytes();
         let m_acc_len = u16::try_from(m_acc_bytes.len()).unwrap_or(u16::MAX);

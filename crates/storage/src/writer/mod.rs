@@ -256,6 +256,16 @@ impl VaultWriter {
         self
     }
 
+    /// Forces 1-to-1 per-sequence explicit family name storage (`FamilyMappingMode::ExplicitFamilyNames`)
+    /// so every singleton cluster `k` maps directly to `FamilyId(k)` in `family_names` CSR (`INV-P3-SECONDARY-ACC`).
+    #[must_use]
+    pub fn with_per_seq_explicit_family_names(mut self, enabled: bool) -> Self {
+        if let Some(ref mut st) = self.sink_state {
+            st.assembled.force_per_seq_explicit_family_names = enabled;
+        }
+        self
+    }
+
     /// Overrides the encode batch trigger thresholds, allowing unit/integration tests to trigger
     /// `FrozenStaticCdfTables` calibration and fused Pass 3 encoding on smaller synthetic datasets.
     #[must_use]
@@ -424,6 +434,13 @@ impl VaultWriter {
     /// Flushes any remaining clusters, joins the background commit sink, builds Section 4 metadata,
     /// and writes the `.pvault` container atomically to `target_path`.
     pub fn finish(&mut self, target_path: &Path) -> anyhow::Result<()> {
+        self.finish_returning_header(target_path).map(|_| ())
+    }
+
+    pub(crate) fn finish_returning_header(
+        &mut self,
+        target_path: &Path,
+    ) -> anyhow::Result<RawHeader> {
         if self.spool_dir.is_none()
             && let Some(parent) = target_path.parent()
             && !parent.as_os_str().is_empty()
@@ -664,7 +681,7 @@ impl VaultWriter {
         target_path: &Path,
         ctx: &FinalizeWriteContext<'_>,
         assembled: &mut AssembledClusterSections,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RawHeader> {
         let num_multi_clusters = assembled.raw_clusters.len();
         let num_clusters = assembled.total_clusters;
         let multi_member_seq_end = assembled.multi_member_seq_end;
@@ -783,6 +800,6 @@ impl VaultWriter {
         fs::rename(&tmp_path, target_path)?;
         crate::spool::sync_parent_dir(target_path);
         guard.disarm();
-        Ok(())
+        Ok(written_header)
     }
 }

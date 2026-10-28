@@ -7,9 +7,10 @@ use super::format::{
     AccessionDomainQuery, ChainLookupQuery, CrossTableJoinKey, P3D_FLAG_HAS_PACKED_RESIDUES,
     P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
 };
-use crate::backend::VaultStorage;
-use crate::format::IntegrityPolicy;
+use crate::backend::{LocalMmapStorage, VaultStorage};
+use crate::format::{IntegrityPolicy, p3d_p1d_companion_path};
 use crate::metadata::MetadataIndex;
+use crate::reader::VaultReader;
 use core::num::NonZeroU32;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::AnchoredTorsionFrame;
@@ -19,11 +20,12 @@ use pvault_core::packed::{
     unpack_residues_5bit_into,
 };
 use pvault_core::types::{
-    ByteExtent, CentroidPos, ConformationStateRole, DatasetProvenance, P3dChainId, ProvenanceView,
-    Residue, SeqId, State3Di, StructureSource, TaxId,
+    ByteExtent, CentroidPos, ClusterId, ConformationStateRole, DatasetProvenance, P3dChainId,
+    ProvenanceView, Residue, SectionKind, SeqId, State3Di, StructureSource, TaxId,
 };
 use std::num::NonZeroU16;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Maximum `.p3d` chain entries scanned linearly during substring search (`16,384`).
 pub const MAX_P3D_SEARCH_SCAN: usize = 16_384;
@@ -103,7 +105,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
 /// Zero-copy query and cross-table join engine over an orthogonal `.p3d` Structural Vault.
 pub struct StructureVaultReader<S: VaultStorage = LocalP3dMmapStorage> {
     storage: S,
-    metadata: MetadataIndex,
+    companion_p1d: Arc<VaultReader<LocalMmapStorage>>,
     decode_luts: Box<StaticDecodeLutTables>,
 }
 
@@ -117,8 +119,8 @@ impl StructureVaultReader<LocalP3dMmapStorage> {
 
 impl<S: VaultStorage> StructureVaultReader<S> {
     /// Initializes a `StructureVaultReader` over `storage`, validating the pinned `.p3d` header,
-    /// section bounds, and Section 4 (`ChainMetadataArena`) header (fail-fast) and building
-    /// L2-resident 12-bit rANS decode LUTs.
+    /// section bounds, Section 4 (`SoaStructure3dArena`), and the companion `.p3d.p1d` 1D core (`INV-P3-UNIFIED-PK`),
+    /// and building L2-resident 12-bit rANS decode LUTs.
     pub fn open(storage: S) -> anyhow::Result<Self> {
         let view = P3dPinnedIndexView::parse_and_validate(
             storage.index_bytes(),
@@ -126,33 +128,58 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         )?;
         let expected_chains = view.header().num_chains;
         let decode_luts = view.header().global_rans_cdfs.build_decode_luts();
-        let meta_bytes = storage.metadata_arena_bytes();
-        if meta_bytes.is_empty() && expected_chains > 0 {
+        let local_path = storage.local_index_path().ok_or_else(|| {
+            anyhow::anyhow!(
+                "StructureVaultReader requires local_index_path for companion .p3d.p1d core"
+            )
+        })?;
+        let p1d_path = p3d_p1d_companion_path(local_path);
+        let p1d_storage = LocalMmapStorage::open(&p1d_path).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to open companion 1D core {} for {}: {e}",
+                p1d_path.display(),
+                local_path.display()
+            )
+        })?;
+        let companion_p1d = Arc::new(VaultReader::open(p1d_storage)?);
+
+        let sidecar_hdr = view.sidecar_header();
+        let p1d_hdr = companion_p1d.index_view().header();
+        let expected_p1d_crc = p1d_hdr.descriptor(SectionKind::Header).crc32c;
+        if sidecar_hdr.parent_p1d_crc32c != expected_p1d_crc {
             anyhow::bail!(
-                "Corrupt .p3d vault: ChainMetadataArena (Section 4) is empty for non-empty vault with {expected_chains} chains"
+                "P3D sidecar parent_p1d_crc32c ({:#010x}) does not match companion .p1d Header CRC32C ({expected_p1d_crc:#010x})",
+                sidecar_hdr.parent_p1d_crc32c
             );
         }
-        let metadata = MetadataIndex::from_owned_bytes(meta_bytes)?
-            .with_external_page_pack(storage.external_page_pack_bytes());
-        if u64::from(metadata.num_seqs()) != expected_chains {
+        if sidecar_hdr.parent_dataset_uuid != p1d_hdr.dataset_uuid {
             anyhow::bail!(
-                "Corrupt .p3d vault: ChainMetadataArena num_seqs ({}) does not match header.num_chains ({expected_chains})",
-                metadata.num_seqs()
+                "P3D sidecar parent_dataset_uuid does not match companion .p1d dataset_uuid"
             );
         }
+        if u64::from(sidecar_hdr.expected_num_seqs) != p1d_hdr.num_seqs
+            || p1d_hdr.num_seqs != expected_chains
+        {
+            anyhow::bail!(
+                "P3D sidecar chain count ({expected_chains}) does not match companion .p1d num_seqs ({})",
+                p1d_hdr.num_seqs
+            );
+        }
+
         Ok(Self {
             storage,
-            metadata,
+            companion_p1d,
             decode_luts,
         })
     }
 
-    /// Explicitly verifies all `.p3d` section CRC32C checksums across the pinned index.
+    /// Explicitly verifies all `.p3d` and companion `.p3d.p1d` section CRC32C checksums.
     pub fn verify_checksums(&self) -> anyhow::Result<()> {
         let _view = P3dPinnedIndexView::parse_and_validate(
             self.storage.index_bytes(),
             IntegrityPolicy::VerifyAllCrc32c,
         )?;
+        self.companion_p1d.verify_checksums()?;
         Ok(())
     }
 
@@ -161,14 +188,20 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         &self.storage
     }
 
+    /// Returns the companion 1D protein core (`<p3d_path>.p1d`) backing 1D sequence and metadata operations.
+    #[inline]
+    pub const fn companion_p1d(&self) -> &Arc<VaultReader<LocalMmapStorage>> {
+        &self.companion_p1d
+    }
+
     #[inline]
     pub fn index_view(&self) -> P3dPinnedIndexView<'_> {
         P3dPinnedIndexView::from_validated(self.storage.index_bytes())
     }
 
     #[inline]
-    pub const fn metadata(&self) -> &MetadataIndex {
-        &self.metadata
+    pub fn metadata(&self) -> &MetadataIndex {
+        self.companion_p1d.metadata()
     }
 
     #[inline]
@@ -268,7 +301,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     #[inline]
     #[must_use]
     pub fn secondary_accession(&self, chain_id: P3dChainId) -> Option<&str> {
-        self.metadata
+        self.metadata()
             .family_name_by_index(chain_id.get() as usize)
             .filter(|s| !s.is_empty())
     }
@@ -300,7 +333,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 }
                 if candidates.is_empty() && !pa.stem_without_range.is_empty() {
                     for (sid, _) in self
-                        .metadata
+                        .metadata()
                         .scan_accession_prefix(pa.stem_without_range, NonZeroU32::MIN)
                     {
                         if let Some(cid) = P3dChainId::new(sid.get())
@@ -355,22 +388,24 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         pre_header: Option<(String, String)>,
     ) -> Option<P3dChainSearchHitDto> {
         let view = self.index_view();
+        let c_idx = cid.get() as usize;
         let entry = view.chain_entry(cid)?;
-        let conf0 = view.confs().get(entry.conf_id_range().start as usize)?;
+        let soa = view.soa_3d();
+        let mean_plddt = soa.mean_plddt_q(c_idx);
         if let Some(min_p) = min_plddt
-            && conf0.mean_plddt < min_p
+            && mean_plddt < min_p
         {
             return None;
         }
         let sid = SeqId::new(cid.get())?;
         let (accession, description) = pre_header.unwrap_or_else(|| {
-            self.metadata
+            self.metadata()
                 .get_header(sid)
                 .unwrap_or_else(|_| (format!("chain_{}", cid.get()), String::new()))
         });
         let secondary_accession = self.secondary_accession(cid).map(str::to_owned);
-        let tax_id = self.metadata.seq_tax_id(sid).map(TaxId::get);
-        let source = match conf0.source() {
+        let tax_id = self.metadata().seq_tax_id(sid).map(TaxId::get);
+        let source = match soa.source(c_idx) {
             Some(StructureSource::Experimental) => "pdb",
             Some(StructureSource::Af3OrBoltz2) => "af2",
             Some(StructureSource::EsmFold) => "esmfold",
@@ -384,8 +419,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             description,
             tax_id,
             span_len: entry.span_len,
-            conf_count: entry.conf_count,
-            mean_plddt: conf0.mean_plddt,
+            conf_count: soa.conf_count(c_idx),
+            mean_plddt,
             source,
         })
     }
@@ -404,7 +439,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let q_upper = q_trim.to_ascii_uppercase();
         let view = self.index_view();
         let chains = view.chains();
-        let confs = view.confs();
+        let soa = view.soa_3d();
         let mut out = Vec::with_capacity(cap.min(chains.len()));
         let mut seen = std::collections::HashSet::with_capacity(cap);
 
@@ -426,7 +461,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 }
             }
             if let Some(lim) = NonZeroU32::new(u32::try_from(cap).unwrap_or(25)) {
-                for (sid, _) in self.metadata.scan_accession_prefix(&q_upper, lim) {
+                for (sid, _) in self.metadata().scan_accession_prefix(&q_upper, lim) {
                     if let Some(cid) = P3dChainId::new(sid.get())
                         && seen.insert(cid)
                         && let Some(hit) = self.build_chain_search_hit(cid, min_plddt)
@@ -444,7 +479,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         }
 
         let scan_end = chains.len().min(MAX_P3D_SEARCH_SCAN);
-        for (idx, entry) in chains.iter().enumerate().take(scan_end) {
+        for (idx, _entry) in chains.iter().enumerate().take(scan_end) {
             if out.len() >= cap {
                 break;
             }
@@ -454,13 +489,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             if seen.contains(&cid) {
                 continue;
             }
-            if let Some(min_p) = min_plddt {
-                let Some(conf0) = confs.get(entry.conf_id_range().start as usize) else {
-                    continue;
-                };
-                if conf0.mean_plddt < min_p {
-                    continue;
-                }
+            if let Some(min_p) = min_plddt
+                && soa.mean_plddt_q(idx) < min_p
+            {
+                continue;
             }
             let mut cached_header: Option<(String, String)> = None;
             if !q_trim.is_empty() {
@@ -471,7 +503,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     continue;
                 };
                 if !sec_match {
-                    let Ok((acc, desc)) = self.metadata.get_header(sid) else {
+                    let Ok((acc, desc)) = self.metadata().get_header(sid) else {
                         continue;
                     };
                     if !contains_ascii_case_insensitive(&acc, q_trim)
@@ -541,12 +573,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 {
                     out.push(cid);
                 }
-                // Also check secondary UniProt entry code (`CH60_ECOLI`) indexed via `ExplicitFamilyNames` (`O(log N)`)
-                if let Some(fam_id) = self.metadata().resolve_family_name(acc)
-                    && let Some(cid) = P3dChainId::new(fam_id.get())
-                    && !out.contains(&cid)
-                {
-                    out.push(cid);
+                // Also check all secondary UniProt entry codes (`CH60_ECOLI`) indexed via `ExplicitFamilyNames` (`O(log N)`)
+                for fam_id in self.metadata().resolve_all_family_names(acc) {
+                    if let Some(cid) = P3dChainId::new(fam_id.get())
+                        && !out.contains(&cid)
+                    {
+                        out.push(cid);
+                    }
                 }
                 out
             }
@@ -629,22 +662,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     #[inline]
     pub fn chain_3di_packed(&self, chain_id: P3dChainId) -> anyhow::Result<(&[u8], usize)> {
         let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
+        let c_idx = chain_id.get() as usize;
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        let len = entry.state3di_len as usize;
+        let len = entry.span_len as usize;
         if len == 0 {
             return Ok((&[], 0));
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "64-bit state3di_offset maps directly into 64-bit State3DiArena slice"
-        )]
-        let offset = entry.state3di_offset as usize;
-        let byte_len = packed_5bit_byte_len(len);
         let slice = view
-            .state3di_arena()
-            .get(offset..offset + byte_len)
+            .state3di_slice_for_chain(c_idx)
             .ok_or_else(|| anyhow::anyhow!("P3D State3Di slice out of bounds"))?;
         Ok((slice, len))
     }
@@ -656,11 +683,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        unpack_3di_5bit(slice, len)
-            .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit State3Di token in P3D State3DiArena"))
+        let states = unpack_3di_5bit(slice, len)
+            .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit State3Di token in P3D State3DiArena"))?;
+        if states.iter().all(|&s| s == State3Di::Unknown) {
+            return Ok(Vec::new());
+        }
+        Ok(states)
     }
 
-    /// Returns `true` if Section 3 (`State3DiArena`) stores mandatory 5-bit packed `Residue` sequences
+    /// Returns `true` if the companion `.p3d.p1d` core stores mandatory 5-bit packed `Residue` sequences
     /// (`P3D_FLAG_HAS_PACKED_RESIDUES`).
     #[inline]
     #[must_use]
@@ -670,7 +701,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 
     /// Returns the zero-copy 5-bit packed `Residue` byte slice and residue length (`span_len`) for `chain_id`
-    /// directly from Section 3 (`State3DiArena`, zero I/O, zero heap allocation).
+    /// directly from the companion `.p3d.p1d` `CentroidAaArena` (zero I/O, zero heap allocation, `INV-P3-UNIFIED-PK`).
     #[inline]
     pub fn chain_residues_packed(&self, chain_id: P3dChainId) -> anyhow::Result<(&[u8], u16)> {
         let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
@@ -684,18 +715,25 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         if span_len == 0 {
             return Ok((&[], 0));
         }
+        let cid = ClusterId::new(chain_id.get()).ok_or_else(|| {
+            anyhow::anyhow!("Invalid ClusterId for P3dChainId {}", chain_id.get())
+        })?;
+        let p1d_view = self.companion_p1d.index_view();
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "64-bit state3di_offset maps directly into 64-bit State3DiArena slice"
+            reason = "64-bit canonical_seq_offset maps directly into 64-bit CentroidAaArena slice"
         )]
-        let base_offset = entry.state3di_offset as usize;
-        let s3di_byte_len = packed_5bit_byte_len(entry.state3di_len as usize);
+        let start = p1d_view.canonical_seq_offset(cid).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Missing canonical_seq_offset in companion .p1d for chain {}",
+                chain_id.get()
+            )
+        })? as usize;
         let res_byte_len = packed_5bit_byte_len(span_len as usize);
-        let start = base_offset + s3di_byte_len;
-        let slice = view
-            .state3di_arena()
+        let slice = p1d_view
+            .centroid_aa_arena()
             .get(start..start + res_byte_len)
-            .ok_or_else(|| anyhow::anyhow!("P3D packed Residue slice out of bounds"))?;
+            .ok_or_else(|| anyhow::anyhow!("Companion .p1d packed Residue slice out of bounds"))?;
         Ok((slice, span_len))
     }
 
@@ -760,8 +798,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
     /// Decodes the complete [`ResolvedP3dChain`] (`State 0` `AnchoredTorsionFrame`, `States 1..M`
     /// `ConformationDelta`s, `State3Di` tokens, `Residue` sequence, and `ConformationStateRole`s) for `chain_id`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Coalesced conformation extent fetch + State0/variant decode + companion .p1d metadata assembly"
+    )]
     pub fn load_chain(&self, chain_id: P3dChainId) -> anyhow::Result<ResolvedP3dChain> {
         let view = self.index_view();
+        let c_idx = chain_id.get() as usize;
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
@@ -771,9 +814,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let span = entry
             .residue_span()
             .ok_or_else(|| anyhow::anyhow!("Invalid ResidueSpan in RawP3dChainEntry"))?;
-        let resolution = entry.resolution();
+        let soa = view.soa_3d();
+        let resolution = soa.resolution(c_idx);
 
-        let conf_range = entry.conf_id_range();
+        let conf_range = entry.conf_id_range(soa.conf_count(c_idx));
         let conf_slice = view
             .confs()
             .get(conf_range.start as usize..conf_range.end as usize)

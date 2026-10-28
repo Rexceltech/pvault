@@ -267,6 +267,14 @@ pub fn p3d_pack_companion_path(p3d_path: &std::path::Path) -> std::path::PathBuf
     std::path::PathBuf::from(s)
 }
 
+/// Derives the companion Phase 3 1D protein core path (`<path>.p1d`, e.g., `afdb.p3d.p1d`) for a `.p3d` path (`INV-P3-UNIFIED-PK`).
+#[must_use]
+pub fn p3d_p1d_companion_path(p3d_path: &std::path::Path) -> std::path::PathBuf {
+    let mut s = p3d_path.as_os_str().to_os_string();
+    s.push(".p1d");
+    std::path::PathBuf::from(s)
+}
+
 /// Derives the companion `.pdom` domain/tier sidecar path for a `.pvault` or `core.p1d` path.
 #[must_use]
 pub fn dom_sidecar_companion_path(pvault_path: &std::path::Path) -> std::path::PathBuf {

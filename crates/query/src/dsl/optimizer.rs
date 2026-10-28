@@ -746,6 +746,7 @@ fn optimize_and(
     let mut family_id_iv = DiscreteInterval::full(0u32, u32::MAX - 1);
 
     let mut is_centroid_val: Option<bool> = None;
+    let mut reviewed_val: Option<bool> = None;
     let mut has_3d_val: Option<ConformationFilter> = None;
     let mut has_p3d_pred = false;
 
@@ -843,6 +844,18 @@ fn optimize_and(
                     continue;
                 }
                 is_centroid_val = Some(*want);
+                kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::Reviewed(want) => {
+                if let Some(prev) = reviewed_val {
+                    if prev != *want {
+                        bump_rewrite(rewrites);
+                        return FilterExpr::Empty;
+                    }
+                    bump_rewrite(rewrites);
+                    continue;
+                }
+                reviewed_val = Some(*want);
                 kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::Has3d(cf) => {

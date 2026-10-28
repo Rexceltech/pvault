@@ -288,8 +288,11 @@ impl<S: VaultStorage> VaultService<S> {
             return self.eval_expr_with_candidates(flat[0], candidates);
         }
 
+        if candidates.is_some_and(RoaringBitmap::is_empty) {
+            return Ok(RoaringBitmap::new());
+        }
         let plan = FusedAndPlan::from_flat_conjuncts(flat);
-        let mut running: Option<RoaringBitmap> = candidates.cloned();
+        let mut running: Option<RoaringBitmap> = None;
 
         // Pass 3B (Hoisted when P3dJoinIndex + ChainPassBitset is active on large .p3d vaults):
         // Evaluates 550K chains in ~1-3 ms and prunes the candidate set before Pass 1 / Pass 2 scans.
@@ -299,19 +302,26 @@ impl<S: VaultStorage> VaultService<S> {
                 .is_some_and(|p3d| p3d.index_view().header().num_chains > 256);
 
         // Pass 0: Tier-0 Bitmaps & Hoisted Coarse LengthBucket Unions
-        if !self.run_fused_pass0(&plan, &mut running, hoist_p3d_preds)? {
+        if !self.run_fused_pass0(&plan, &mut running, candidates, hoist_p3d_preds)? {
             return Ok(RoaringBitmap::new());
         }
 
         if hoist_p3d_preds {
-            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+            let cand = running.as_ref().or(candidates);
+            if cand.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(RoaringBitmap::new());
             }
-            let next = self.eval_fused_p3d_predicates(running.as_ref(), &plan.p3d_preds);
+            let next = self.eval_fused_p3d_predicates(cand, &plan.p3d_preds);
             if next.is_empty() {
                 return Ok(next);
             }
             running = Some(next);
+        }
+
+        if running.is_none()
+            && let Some(init) = candidates
+        {
+            running = Some(init.clone());
         }
 
         let fuse_exact_biophys = plan.can_fuse_exact_biophys_with_pass1_or_pass2(hoist_p3d_preds);
@@ -391,10 +401,12 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
         hoist_p3d_preds: bool,
     ) -> anyhow::Result<bool> {
         for expr in &plan.tier0_exprs {
-            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            let cand = running.as_ref().or(initial_candidates);
+            let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {
                 return Ok(false);
             }
@@ -405,8 +417,8 @@ impl<S: VaultStorage> VaultService<S> {
             && !hoist_p3d_preds
             && (plan.p3d_preds.is_empty() || plan.has_pass1_or_pass2())
         {
-            let next =
-                self.eval_has_3d_filter(running.as_ref(), ConformationFilter::With3dEnsemble);
+            let cand = running.as_ref().or(initial_candidates);
+            let next = self.eval_has_3d_filter(cand, ConformationFilter::With3dEnsemble);
             if next.is_empty() {
                 return Ok(false);
             }
@@ -417,9 +429,10 @@ impl<S: VaultStorage> VaultService<S> {
         // either restrict to `.p3d` chains (`hoist_p3d_preds` or `has_3d_with_ensemble`) or
         // immediately run a pipelined cluster/zone + SeqDir scan that checks `entry.seq_len` directly
         // without allocating a multi-hundred-million-bit intermediate bitmap.
+        let has_prior_candidates = running.is_some() || initial_candidates.is_some();
         let skip_full_vault_len_bucket_union = hoist_p3d_preds
             || plan.has_3d_with_ensemble
-            || (running.is_none()
+            || (!has_prior_candidates
                 && plan.p3d_preds.is_empty()
                 && plan.tier1_other_exprs.is_empty()
                 && (plan.can_fuse_exact_biophys_with_pass1_or_pass2(false)
@@ -450,6 +463,17 @@ impl<S: VaultStorage> VaultService<S> {
                         if cur.is_empty() {
                             return Ok(false);
                         }
+                    }
+                } else if let Some(init) = initial_candidates {
+                    if min_b == max_b {
+                        let mut intersected = meta
+                            .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
+                            .clone();
+                        intersected &= init;
+                        if intersected.is_empty() {
+                            return Ok(false);
+                        }
+                        *running = Some(intersected);
                     }
                 } else {
                     let mut bucket_union = meta

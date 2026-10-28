@@ -16,7 +16,7 @@ use crate::metadata::io::{
 };
 use crate::metadata::{HeaderPageCodec, MetadataIndex};
 use crate::spool::{BufTempFile, ColdPackSink};
-use pvault_core::types::TaxId;
+use pvault_core::types::{GeneSymbol, ProteinExistence, TaxId};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::Write;
@@ -131,16 +131,25 @@ pub struct PreDecomposedMemberMeta {
     pub species_mnemonic: Option<SpeciesMnemonic>,
     pub range: Option<AccessionRange>,
     pub desc: PreDecomposedDescMeta,
+    pub pe: ProteinExistence,
+    pub reviewed: bool,
+    pub gene_symbol: Option<GeneSymbol>,
 }
 
 impl PreDecomposedMemberMeta {
-    /// Fixed binary wire size (`28` bytes) inside a Pass 2 `UnifiedSpoolRecord`.
-    pub const WIRE_BYTES: usize = 28;
+    /// Fixed binary wire size (`45` bytes) inside a Pass 2 `UnifiedSpoolRecord`.
+    pub const WIRE_BYTES: usize = 45;
 
     /// Pre-parses `accession` (without description context; falls back to on-demand description parsing).
     #[must_use]
     pub fn from_accession(accession: &str) -> Self {
-        Self::from_member_inner(accession, PreDecomposedDescMeta::Fallback)
+        Self::from_member_inner(
+            accession,
+            PreDecomposedDescMeta::Fallback,
+            ProteinExistence::Unknown,
+            ProteinExistence::is_reviewed_accession(accession),
+            GeneSymbol::extract_from_header(accession, ""),
+        )
     }
 
     /// Pre-parses both `accession` and `description` on a Rayon worker thread so the main-thread
@@ -148,10 +157,19 @@ impl PreDecomposedMemberMeta {
     #[must_use]
     pub fn from_member(accession: &str, description: &str, tax_id: Option<TaxId>) -> Self {
         let desc = parse_pre_decomposed_desc(accession, description, tax_id);
-        Self::from_member_inner(accession, desc)
+        let pe = ProteinExistence::extract_from_description(description);
+        let reviewed = ProteinExistence::is_reviewed_accession(accession);
+        let gene_symbol = GeneSymbol::extract_from_header(accession, description);
+        Self::from_member_inner(accession, desc, pe, reviewed, gene_symbol)
     }
 
-    fn from_member_inner(accession: &str, desc: PreDecomposedDescMeta) -> Self {
+    fn from_member_inner(
+        accession: &str,
+        desc: PreDecomposedDescMeta,
+        pe: ProteinExistence,
+        reviewed: bool,
+        gene_symbol: Option<GeneSymbol>,
+    ) -> Self {
         let (prefix_kind, rest) = PagePrefixKind::split_prefix(accession);
         let prefix_len = accession.len() - rest.len();
         let dec = decompose_accession(rest);
@@ -176,10 +194,13 @@ impl PreDecomposedMemberMeta {
             species_mnemonic,
             range: dec.range,
             desc,
+            pe,
+            reviewed,
+            gene_symbol,
         }
     }
 
-    /// Serializes `self` into a 28-byte fixed-stride binary wire record.
+    /// Serializes `self` into a 45-byte fixed-stride binary wire record.
     #[inline]
     #[must_use]
     pub fn to_wire_bytes(&self) -> [u8; Self::WIRE_BYTES] {
@@ -231,14 +252,23 @@ impl PreDecomposedMemberMeta {
         };
         flags |= (desc_tag & 0x03) << 3;
         out[0] = flags;
+        out[3] = (self.pe.as_u8() & 0x07) | (u8::from(self.reviewed) << 3);
         out[4..6].copy_from_slice(&self.stem_start.to_le_bytes());
         out[6..8].copy_from_slice(&self.stem_end.to_le_bytes());
         out[8..10].copy_from_slice(&self.species_start.to_le_bytes());
         out[10..12].copy_from_slice(&self.species_end.to_le_bytes());
+        if let Some(sym) = self.gene_symbol {
+            let gb = sym.as_bytes();
+            #[expect(clippy::cast_possible_truncation, reason = "gb.len() <= 16")]
+            {
+                out[28] = gb.len() as u8;
+            }
+            out[29..29 + gb.len()].copy_from_slice(gb);
+        }
         out
     }
 
-    /// Reconstructs `Self` from a 28-byte binary wire record and the borrowed `accession` slice
+    /// Reconstructs `Self` from a 45-byte binary wire record and the borrowed `accession` slice
     /// with zero substring scanning.
     #[inline]
     #[must_use]
@@ -249,6 +279,16 @@ impl PreDecomposedMemberMeta {
         let desc_tag = (flags >> 3) & 0x03;
         let tax_span_tag = (flags >> 5) & 0x03;
         let has_rep_match = (flags & 0x80) != 0;
+        let pe = ProteinExistence::from_u8(wire[3] & 0x07).unwrap_or(ProteinExistence::Unknown);
+        let reviewed = (wire[3] & 0x08) != 0;
+        let gene_len = (wire[28] as usize).min(GeneSymbol::MAX_LEN);
+        let gene_symbol = if gene_len > 0 {
+            core::str::from_utf8(&wire[29..29 + gene_len])
+                .ok()
+                .and_then(GeneSymbol::from_ascii_token)
+        } else {
+            None
+        };
 
         let stem_start = u16::from_le_bytes([wire[4], wire[5]]);
         let stem_end = u16::from_le_bytes([wire[6], wire[7]]);
@@ -312,6 +352,9 @@ impl PreDecomposedMemberMeta {
             species_mnemonic,
             range,
             desc,
+            pe,
+            reviewed,
+            gene_symbol,
         }
     }
 

@@ -21,7 +21,9 @@ use bytes::Bytes;
 use core::cell::RefCell;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::ops::Range;
-use pvault_core::types::{ByteExtent, FamilyId, LengthBucket, SeqId, ShardId, TaxId};
+use pvault_core::types::{
+    ByteExtent, FamilyId, GeneSymbol, LengthBucket, ProteinExistence, SeqId, ShardId, TaxId,
+};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -348,6 +350,12 @@ pub(super) struct MetadataIndexData {
     pub(super) bitmap_arena_span: Range<usize>,
     pub(super) tax_organism_names: ZeroCopyStringTable,
     pub(super) length_bitmap_spans: [Range<usize>; LengthBucket::COUNT],
+    pub(super) pe_bitmap_spans: [Range<usize>; ProteinExistence::COUNT],
+    pub(super) reviewed_bitmap_span: Range<usize>,
+    pub(super) gene_names: ZeroCopyStringTable,
+    pub(super) gene_bitmap_offsets_span: Range<usize>,
+    pub(super) gene_bitmap_offsets_count: usize,
+    pub(super) gene_bitmap_arena_span: Range<usize>,
     pub(super) family_names: ZeroCopyStringTable,
     pub(super) family_name_order_span: Range<usize>,
     pub(super) family_name_order_count: usize,
@@ -359,15 +367,45 @@ pub(super) struct MetadataIndexData {
 
 /// Zero-copy view over Section 4 (`Metadata & Bitmap Index Arena`) that opens in `< 5 µs`
 /// without copying byte arenas, scanning UTF-8 strings, or allocating inverse permutation tables.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MetadataIndex {
     pub(super) data: MetadataIndexData,
     length_bitmaps: [OnceLock<RoaringBitmap>; LengthBucket::COUNT],
+    pe_bitmaps: [OnceLock<RoaringBitmap>; ProteinExistence::COUNT],
+    reviewed_bitmap: OnceLock<RoaringBitmap>,
+    tax_desc_cardinality_order: OnceLock<Arc<[(u32, u32)]>>,
+    top_tax_bitmaps: OnceLock<Arc<[OnceLock<RoaringBitmap>]>>,
     hot_bitmaps: BoundedBitmapCache,
+}
+
+impl Default for MetadataIndex {
+    fn default() -> Self {
+        Self {
+            data: MetadataIndexData::default(),
+            length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            pe_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            reviewed_bitmap: OnceLock::new(),
+            tax_desc_cardinality_order: OnceLock::new(),
+            top_tax_bitmaps: OnceLock::new(),
+            hot_bitmaps: BoundedBitmapCache::new(),
+        }
+    }
 }
 
 impl Clone for MetadataIndex {
     fn clone(&self) -> Self {
+        let tax_desc_cardinality_order = OnceLock::new();
+        if let Some(order) = self.tax_desc_cardinality_order.get() {
+            let _ = tax_desc_cardinality_order.set(Arc::clone(order));
+        }
+        let top_tax_bitmaps = OnceLock::new();
+        if let Some(top) = self.top_tax_bitmaps.get() {
+            let _ = top_tax_bitmaps.set(Arc::clone(top));
+        }
+        let reviewed_bitmap = OnceLock::new();
+        if let Some(bm) = self.reviewed_bitmap.get() {
+            let _ = reviewed_bitmap.set(bm.clone());
+        }
         Self {
             data: self.data.clone(),
             length_bitmaps: core::array::from_fn(|i| {
@@ -377,6 +415,16 @@ impl Clone for MetadataIndex {
                 }
                 lock
             }),
+            pe_bitmaps: core::array::from_fn(|i| {
+                let lock = OnceLock::new();
+                if let Some(bm) = self.pe_bitmaps[i].get() {
+                    let _ = lock.set(bm.clone());
+                }
+                lock
+            }),
+            reviewed_bitmap,
+            tax_desc_cardinality_order,
+            top_tax_bitmaps,
             hot_bitmaps: BoundedBitmapCache::new(),
         }
     }
@@ -384,6 +432,7 @@ impl Clone for MetadataIndex {
 
 impl MetadataIndex {
     pub const SEQS_PER_HEADER_PAGE: usize = 128;
+    pub(in crate::metadata) const CACHED_TOP_TAX_BITMAPS: usize = 256;
 
     /// Deserializes `MetadataIndex` from a Section 4 byte slice.
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
@@ -435,6 +484,17 @@ impl MetadataIndex {
             *slot = read_span(bytes, &mut cursor)?;
         }
 
+        let mut pe_bitmap_spans: [Range<usize>; ProteinExistence::COUNT] =
+            core::array::from_fn(|_| 0..0);
+        for slot in &mut pe_bitmap_spans {
+            *slot = read_span(bytes, &mut cursor)?;
+        }
+        let reviewed_bitmap_span = read_span(bytes, &mut cursor)?;
+        let gene_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
+        let (gene_bitmap_offsets_span, gene_bitmap_offsets_count) =
+            read_pod_span::<u64>(bytes, &mut cursor)?;
+        let gene_bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
+
         let family_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
         let (family_name_order_span, family_name_order_count) =
             read_pod_span::<u32>(bytes, &mut cursor)?;
@@ -466,6 +526,12 @@ impl MetadataIndex {
                 bitmap_arena_span,
                 tax_organism_names,
                 length_bitmap_spans,
+                pe_bitmap_spans,
+                reviewed_bitmap_span,
+                gene_names,
+                gene_bitmap_offsets_span,
+                gene_bitmap_offsets_count,
+                gene_bitmap_arena_span,
                 family_names,
                 family_name_order_span,
                 family_name_order_count,
@@ -475,6 +541,10 @@ impl MetadataIndex {
                 cold_payload_source: ColdPayloadSource::None,
             },
             length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            pe_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            reviewed_bitmap: OnceLock::new(),
+            tax_desc_cardinality_order: OnceLock::new(),
+            top_tax_bitmaps: OnceLock::new(),
             hot_bitmaps: BoundedBitmapCache::new(),
         })
     }
@@ -1281,6 +1351,43 @@ impl MetadataIndex {
         roaring_serialized_has_key_in_range(slice, key_range)
     }
 
+    /// Returns `(total_vault_cardinality, rank_idx_u32)` pairs sorted in descending order of
+    /// `total_vault_cardinality` (with ascending `rank_idx` tie-breaker) for Zipf branch-and-bound
+    /// top-$K$ taxonomy counting (`INV-P3-SUMMARY-AND-FUSED-EVAL`).
+    #[inline]
+    pub(in crate::metadata) fn tax_desc_cardinality_order(&self) -> &[(u32, u32)] {
+        self.tax_desc_cardinality_order.get_or_init(|| {
+            let n = self.tax_dir_count();
+            let mut pairs: Vec<(u32, u32)> = (0..n)
+                .filter_map(|rank_idx| {
+                    let card = u32::try_from(self.tax_bitmap_cardinality_by_rank(rank_idx)?)
+                        .unwrap_or(u32::MAX);
+                    let rank_u32 = u32::try_from(rank_idx).ok()?;
+                    (card > 0).then_some((card, rank_u32))
+                })
+                .collect();
+            pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            Arc::from(pairs)
+        })
+    }
+
+    /// Returns a cached reference to the deserialized `RoaringBitmap` for the `desc_pos`-th largest
+    /// taxon (`desc_pos < CACHED_TOP_TAX_BITMAPS`) without per-query allocation or deserialization.
+    #[inline]
+    pub(in crate::metadata) fn top_tax_bitmap_at_desc_pos(
+        &self,
+        desc_pos: usize,
+        rank_idx: usize,
+    ) -> Option<&RoaringBitmap> {
+        let slots = self.top_tax_bitmaps.get_or_init(|| {
+            let cap = self.tax_dir_count().min(Self::CACHED_TOP_TAX_BITMAPS);
+            let vec: Vec<OnceLock<RoaringBitmap>> = (0..cap).map(|_| OnceLock::new()).collect();
+            Arc::from(vec)
+        });
+        let slot = slots.get(desc_pos)?;
+        Some(slot.get_or_init(|| self.bitmap_for_tax_rank(rank_idx).unwrap_or_default()))
+    }
+
     #[inline]
     #[must_use]
     pub const fn family_dir_count(&self) -> usize {
@@ -1388,6 +1495,49 @@ impl MetadataIndex {
         first_stem_match
     }
 
+    /// Resolves all `FamilyId`s matching a secondary accession or family name (exact or stem match)
+    /// in $O(\log N + k)$ time over `family_name_order` (`INV-P3-SECONDARY-ACC`).
+    #[must_use]
+    pub fn resolve_all_family_names(&self, name: &str) -> Vec<FamilyId> {
+        let mut out = Vec::new();
+        if self.data.family_name_order_count == 0 {
+            return out;
+        }
+        let (query_stem, raw_all) = (family_stem(name), &self.data.raw_bytes[..]);
+        let (mut left, mut right) = (0usize, self.data.family_name_order_count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let Some(fam_idx) = self.family_order_entry(mid) else {
+                break;
+            };
+            let Some(cand_name) = self.data.family_names.get(raw_all, fam_idx as usize) else {
+                break;
+            };
+            if cmp_ascii_case_insensitive(family_stem(cand_name), query_stem).is_lt() {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        for pos in left..self.data.family_name_order_count {
+            let Some(fam_idx) = self.family_order_entry(pos) else {
+                break;
+            };
+            let Some(cand_name) = self.data.family_names.get(raw_all, fam_idx as usize) else {
+                break;
+            };
+            if !family_stem(cand_name).eq_ignore_ascii_case(query_stem) {
+                break;
+            }
+            if let Some(fid) = FamilyId::new(fam_idx) {
+                out.push(fid);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Returns the `RoaringBitmap` for a `LengthBucket` (lazily deserialized on first access).
     #[inline]
     #[must_use]
@@ -1401,6 +1551,154 @@ impl MetadataIndex {
                 .and_then(|s| RoaringBitmap::deserialize_from(s).ok())
                 .unwrap_or_default()
         })
+    }
+
+    /// Returns the `RoaringBitmap` for a [`ProteinExistence`] level (`0..=5`, lazily deserialized on first access).
+    #[inline]
+    #[must_use]
+    pub fn bitmap_for_pe(&self, pe: ProteinExistence) -> &RoaringBitmap {
+        let idx = pe.as_usize();
+        self.pe_bitmaps[idx].get_or_init(|| {
+            self.data
+                .raw_bytes
+                .get(self.data.pe_bitmap_spans[idx].clone())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| RoaringBitmap::deserialize_from(s).ok())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Returns the `RoaringBitmap` of reviewed/seed sequences (lazily deserialized on first access).
+    #[inline]
+    #[must_use]
+    pub fn bitmap_for_reviewed(&self) -> &RoaringBitmap {
+        self.reviewed_bitmap.get_or_init(|| {
+            self.data
+                .raw_bytes
+                .get(self.data.reviewed_bitmap_span.clone())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| RoaringBitmap::deserialize_from(s).ok())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Returns the total number of distinct indexed gene symbols in `gene_names`.
+    #[inline]
+    #[must_use]
+    pub const fn gene_count(&self) -> usize {
+        self.data.gene_names.len()
+    }
+
+    /// Returns the sorted gene symbol at `idx` in $O(1)$ zero-copy time.
+    #[inline]
+    #[must_use]
+    pub fn gene_name_at(&self, idx: usize) -> Option<&str> {
+        self.data.gene_names.get(&self.data.raw_bytes[..], idx)
+    }
+
+    #[inline]
+    fn gene_bitmap_slice_at(&self, idx: usize) -> Option<&[u8]> {
+        if idx + 1 >= self.data.gene_bitmap_offsets_count {
+            return None;
+        }
+        let pos = self.data.gene_bitmap_offsets_span.start + idx * 8;
+        let b = self.data.raw_bytes.get(pos..pos + 16)?;
+        let start_u64 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let end_u64 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        if end_u64 <= start_u64 {
+            return None;
+        }
+        let base = self.data.gene_bitmap_arena_span.start;
+        let start = base.checked_add(usize::try_from(start_u64).ok()?)?;
+        let end = base.checked_add(usize::try_from(end_u64).ok()?)?;
+        if end > self.data.gene_bitmap_arena_span.end {
+            return None;
+        }
+        self.data.raw_bytes.get(start..end)
+    }
+
+    /// Resolves an exact gene symbol (case-insensitive, e.g. `"TP53"` or `"dnaK"`) in $O(\log G)$
+    /// zero-allocation binary search time over `gene_names` and decodes its `RoaringBitmap`
+    /// (`INV-P3-GENE-PE-INDEX`).
+    #[must_use]
+    pub fn bitmap_for_gene(
+        &self,
+        symbol: &str,
+        key_range: Option<RoaringKeyRange>,
+    ) -> Option<RoaringBitmap> {
+        let query = GeneSymbol::from_ascii_token(symbol.trim())?;
+        let query_str = query.as_str();
+        let raw_all = &self.data.raw_bytes[..];
+        let count = self.data.gene_names.len();
+        let (mut left, mut right) = (0usize, count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let cand = self.data.gene_names.get(raw_all, mid)?;
+            match cand.as_bytes().cmp(query_str.as_bytes()) {
+                std::cmp::Ordering::Less => left = mid + 1,
+                std::cmp::Ordering::Greater => right = mid,
+                std::cmp::Ordering::Equal => {
+                    let slice = self.gene_bitmap_slice_at(mid)?;
+                    if let Some(kr) = key_range
+                        && !roaring_serialized_has_key_in_range(slice, kr)
+                    {
+                        return Some(RoaringBitmap::new());
+                    }
+                    return RoaringBitmap::deserialize_from(slice).ok();
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves a gene symbol prefix (case-insensitive, e.g. `"BRCA"` for `gene = 'BRCA*'`) in
+    /// $O(\log G + k)$ time via contiguous range scan over sorted `gene_names`, pre-gating each
+    /// matching gene's serialized Roaring header against `key_range` when provided (`INV-P3-GENE-PE-INDEX`).
+    #[must_use]
+    pub fn bitmap_for_gene_prefix(
+        &self,
+        prefix: &str,
+        key_range: Option<RoaringKeyRange>,
+    ) -> RoaringBitmap {
+        let Some(query) = GeneSymbol::from_ascii_token(prefix.trim()) else {
+            return RoaringBitmap::new();
+        };
+        let prefix_bytes = query.as_bytes();
+        let raw_all = &self.data.raw_bytes[..];
+        let count = self.data.gene_names.len();
+        let (mut left, mut right) = (0usize, count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let Some(cand) = self.data.gene_names.get(raw_all, mid) else {
+                break;
+            };
+            if cand.as_bytes() < prefix_bytes {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        let mut union = RoaringBitmap::new();
+        for idx in left..count {
+            let Some(cand) = self.data.gene_names.get(raw_all, idx) else {
+                break;
+            };
+            if !cand.as_bytes().starts_with(prefix_bytes) {
+                break;
+            }
+            let Some(slice) = self.gene_bitmap_slice_at(idx) else {
+                continue;
+            };
+            if let Some(kr) = key_range
+                && !roaring_serialized_has_key_in_range(slice, kr)
+            {
+                continue;
+            }
+            if let Ok(bm) = RoaringBitmap::deserialize_from(slice) {
+                union |= bm;
+            }
+        }
+        union
     }
 
     /// Returns the family name for a `FamilyId` in $O(1)$ zero-copy time.

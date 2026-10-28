@@ -8,8 +8,8 @@ use pvault_core::delta::decode_sequence_into;
 use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
 use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
 use pvault_core::types::{
-    BiologicalContentAccumulator, ClusterDeltaOffset, RawClusterBiophysZone, RawSeqBiophys,
-    RawSeqEntry, Residue, SeqHash64, TaxId,
+    BiologicalContentAccumulator, ClusterDeltaOffset, ProteinExistence, RawClusterBiophysZone,
+    RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use rayon::prelude::*;
 use std::hash::{Hash, Hasher};
@@ -160,6 +160,10 @@ fn append_member_header_and_digest(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single-pass cluster centroid/member rANS + biophysics + Gene/PE metadata encoding"
+)]
 fn encode_single_cluster(
     cluster: &IngestCluster,
     tables: &FrozenStaticCdfTables,
@@ -195,12 +199,12 @@ fn encode_single_cluster(
     let family_acc_len = u16::try_from(family_acc_bytes.len()).unwrap_or(u16::MAX);
     header_arena.extend_from_slice(&family_acc_bytes[..usize::from(family_acc_len)]);
 
-    let mut member_meta = Vec::with_capacity(cluster.members.len());
+    let mut member_meta: Vec<EncodedMemberMetaRecord> = Vec::with_capacity(cluster.members.len());
     let mut cluster_residues = 0u64;
 
     for (m_idx, member) in cluster.members.iter().enumerate() {
         cluster_residues += u64::from(member.seq_len);
-        let meta_rec = append_member_header_and_digest(
+        let mut meta_rec = append_member_header_and_digest(
             cluster,
             member,
             m_idx,
@@ -208,6 +212,16 @@ fn encode_single_cluster(
             &mut header_arena,
             &mut cluster_bio_digest,
         )?;
+        if m_idx > 0
+            && let Some(cent) = member_meta.first()
+        {
+            if meta_rec.pre.gene_symbol.is_none() {
+                meta_rec.pre.gene_symbol = cent.pre.gene_symbol;
+            }
+            if meta_rec.pre.pe == ProteinExistence::Unknown {
+                meta_rec.pre.pe = cent.pre.pe;
+            }
+        }
         member_meta.push(meta_rec);
 
         let (local_delta_offset, local_delta_len, bio_rec) = if m_idx == 0 {

@@ -752,6 +752,7 @@ fn load_domain_atoms(
 /// Streams candidate domain pairs in bounded chunks (`DOMAIN_PAIR_CHUNK_SIZE = 2,048`) with sorted
 /// `.p3d.pack` `ByteExtent` prefetching (`INV-3DI-TRAIN-MEM-6`), returning up to `MAX_TRAINING_PAIRS`
 /// homologous 18D descriptor pairs.
+#[must_use]
 pub fn extract_homologous_descriptor_corpus(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     candidate_pairs: &[CandidateDomainPair],

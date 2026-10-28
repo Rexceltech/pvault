@@ -471,6 +471,17 @@ impl<'a> Parser<'a> {
                 })
             }
             Token::Op(op @ (CompOp::Eq | CompOp::Ne)) => {
+                let pol = if op == CompOp::Eq {
+                    PredicatePolarity::Positive
+                } else {
+                    PredicatePolarity::Negated
+                };
+                if self
+                    .peek()
+                    .is_some_and(|sp| matches!(sp.tok, Token::LParen))
+                {
+                    return self.parse_string_in_set(field_name, op_sp.offset, pol);
+                }
                 let val_sp = self.next().ok_or_else(|| {
                     anyhow::anyhow!(
                         "Expected string value after '{}' for '{field_name}'",
@@ -478,11 +489,6 @@ impl<'a> Parser<'a> {
                     )
                 })?;
                 let s = extract_string_token(field_name, val_sp)?;
-                let pol = if op == CompOp::Eq {
-                    PredicatePolarity::Positive
-                } else {
-                    PredicatePolarity::Negated
-                };
                 if s.contains('%') || s.contains('*') {
                     let norm = s.replace('*', "%");
                     return Ok(classify_like_pattern(&norm, pol));
@@ -871,6 +877,20 @@ pub(super) fn parse_u16(field: &str, raw: &str, offset: usize) -> anyhow::Result
             "Invalid 16-bit integer '{raw}' (0..=65535) for field '{field}' at byte offset {offset}"
         )
     })
+}
+
+pub(super) fn parse_pe_u8(field: &str, raw: &str, offset: usize) -> anyhow::Result<u8> {
+    let n = raw.parse::<u8>().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid protein existence level '{raw}' (expected 0..=5) for field '{field}' at byte offset {offset}"
+        )
+    })?;
+    if n > 5 {
+        anyhow::bail!(
+            "Protein existence level '{raw}' out of range (expected 0..=5) for field '{field}' at byte offset {offset}"
+        );
+    }
+    Ok(n)
 }
 
 pub(super) fn parse_tax_id(field: &str, raw: &str, offset: usize) -> anyhow::Result<TaxId> {

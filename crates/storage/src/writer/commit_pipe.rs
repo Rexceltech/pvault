@@ -186,6 +186,12 @@ impl CommitSinkState {
         precomputed_hash: u64,
         cluster_idx: u32,
     ) -> anyhow::Result<Option<FamilyId>> {
+        let spool_dir = self.spool_dir.as_deref();
+        if self.assembled.force_per_seq_explicit_family_names {
+            let next_idx = self.assembled.family_names.push(family_acc, spool_dir)?;
+            let id = FamilyId::new(next_idx).ok_or_else(|| anyhow::anyhow!("FamilyId overflow"))?;
+            return Ok(Some(id));
+        }
         if family_acc.is_empty() {
             self.assembled.all_clusters_1to1_family = false;
             self.assembled.all_families_match_centroid = false;
@@ -194,7 +200,6 @@ impl CommitSinkState {
         if first_member_acc != family_acc {
             self.assembled.all_families_match_centroid = false;
         }
-        let spool_dir = self.spool_dir.as_deref();
         if let Some(&id) = self.family_map.get(&precomputed_hash)
             && self
                 .assembled
@@ -295,22 +300,24 @@ impl CommitSinkState {
 
             for (m_idx, m) in encoded.member_meta.iter().enumerate() {
                 let (acc, desc) = encoded.member_acc_desc(m);
+                let mut pre = m.pre;
                 if self.assembled.has_tier_masks {
+                    let t_mask = cluster_tiers.get(m_idx).copied().unwrap_or(0);
+                    if (t_mask & 0x01) != 0 {
+                        pre.reviewed = true;
+                    }
+                    self.assembled.tier_masks.push(t_mask);
                     self.assembled
-                        .tier_masks
-                        .push(cluster_tiers.get(m_idx).copied().unwrap_or(0));
-                    self.assembled.domain_bounds.push(extract_domain_bounds(
-                        acc,
-                        m.pre.range,
-                        m.seq_len,
-                    ));
+                        .domain_bounds
+                        .push(extract_domain_bounds(acc, pre.range, m.seq_len));
                     self.assembled
                         .dom_family_ids
                         .push(fam_id.map_or(0, FamilyId::get));
                 }
-                let slot_input = self.assembled.meta_builder.stage_sequence_for_page_batch(
-                    acc, &m.pre, desc, m.tax_id, fam_id, m.seq_len,
-                )?;
+                let slot_input = self
+                    .assembled
+                    .meta_builder
+                    .stage_sequence_for_page_batch(acc, &pre, desc, m.tax_id, fam_id, m.seq_len)?;
                 resolved_page_inputs.push(slot_input);
             }
 
@@ -434,8 +441,15 @@ impl CommitSinkState {
                     spool_dir,
                 )?;
 
-                let pre = PreDecomposedMemberMeta::from_member(&rec.acc, &rec.desc, rec.tax_id);
+                let mut pre = PreDecomposedMemberMeta::from_member(&rec.acc, &rec.desc, rec.tax_id);
+                if pre.gene_symbol.is_none() && !rec.family_acc.is_empty() {
+                    pre.gene_symbol =
+                        pvault_core::types::GeneSymbol::extract_from_header(&rec.family_acc, "");
+                }
                 if self.assembled.has_tier_masks {
+                    if (rec.tier_mask & 0x01) != 0 {
+                        pre.reviewed = true;
+                    }
                     self.assembled.tier_masks.push(rec.tier_mask);
                     self.assembled.domain_bounds.push(extract_domain_bounds(
                         &rec.acc,

@@ -419,6 +419,8 @@ pub enum SidecarKind {
     ProseDescriptions = 4,
     /// `p3d.join`: Structural 1D <-> 3D join side-table (`PVP3DJN1`).
     P3dJoinTable = 5,
+    /// `3d.p3d`: Phase 3 Columnar 3D Structural Sidecar (`PV3DSID2`).
+    Structure3d = 6,
 }
 
 impl SidecarKind {
@@ -437,6 +439,7 @@ impl SidecarKind {
             3 => Some(Self::DomainTable),
             4 => Some(Self::ProseDescriptions),
             5 => Some(Self::P3dJoinTable),
+            6 => Some(Self::Structure3d),
             _ => None,
         }
     }
@@ -450,6 +453,7 @@ impl SidecarKind {
             Self::DomainTable => *b"PVDOM20\0",
             Self::ProseDescriptions => *b"PVDESC20",
             Self::P3dJoinTable => *b"PVP3DJN1",
+            Self::Structure3d => *b"PV3DSID2",
         }
     }
 
@@ -462,6 +466,7 @@ impl SidecarKind {
             Self::DomainTable => "dom.pdom",
             Self::ProseDescriptions => "desc.pdesc",
             Self::P3dJoinTable => "p3d.join",
+            Self::Structure3d => "3d.p3d",
         }
     }
 }

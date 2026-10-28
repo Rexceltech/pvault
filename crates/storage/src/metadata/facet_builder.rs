@@ -4,10 +4,10 @@ use crate::metadata::builder::{CsrStringSpool, ExternalRunBudget};
 use crate::metadata::io::{
     write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
 };
-use crate::metadata::merge::{ExternalKWayMerger, FamilySeqInterval, TaxSeqPair};
+use crate::metadata::merge::{ExternalKWayMerger, FamilySeqInterval, GeneSeqInterval, TaxSeqPair};
 use crate::metadata::{BitmapIndexEntryV2, FamilyMappingMode};
 use crate::spool::BufTempFile;
-use pvault_core::types::{FamilyId, TaxId};
+use pvault_core::types::{FamilyId, GeneSymbol, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
@@ -27,6 +27,8 @@ pub struct FacetSpooler {
     pub(crate) tax_runs: Vec<File>,
     family_intervals_buf: Vec<FamilySeqInterval>,
     pub(crate) family_runs: Vec<File>,
+    gene_intervals_buf: Vec<GeneSeqInterval>,
+    pub(crate) gene_runs: Vec<File>,
 }
 
 impl Default for FacetSpooler {
@@ -48,6 +50,8 @@ impl FacetSpooler {
             tax_runs: Vec::new(),
             family_intervals_buf: Vec::new(),
             family_runs: Vec::new(),
+            gene_intervals_buf: Vec::new(),
+            gene_runs: Vec::new(),
         }
     }
 
@@ -56,6 +60,7 @@ impl FacetSpooler {
         seq_id_u32: u32,
         tax_id: Option<TaxId>,
         family_id: Option<FamilyId>,
+        gene_symbol: Option<GeneSymbol>,
         spool_dir: Option<&Path>,
         run_budget: ExternalRunBudget,
     ) -> anyhow::Result<()> {
@@ -94,6 +99,29 @@ impl FacetSpooler {
                     && self.family_intervals_buf.len() >= run_budget.tax_run_pairs.get() as usize
                 {
                     self.flush_family_run(spool_dir, run_budget)?;
+                }
+            }
+        }
+
+        if let Some(sym) = gene_symbol {
+            let mut gene_bytes = [0u8; 16];
+            let sb = sym.as_bytes();
+            gene_bytes[..sb.len()].copy_from_slice(sb);
+            if let Some(last) = self.gene_intervals_buf.last_mut()
+                && last.gene_bytes == gene_bytes
+                && last.end == seq_id_u32
+            {
+                last.end = seq_id_u32 + 1;
+            } else {
+                self.gene_intervals_buf.push(GeneSeqInterval {
+                    gene_bytes,
+                    start: seq_id_u32,
+                    end: seq_id_u32 + 1,
+                });
+                if spool_dir.is_some()
+                    && self.gene_intervals_buf.len() >= run_budget.tax_run_pairs.get() as usize
+                {
+                    self.flush_gene_run(spool_dir, run_budget)?;
                 }
             }
         }
@@ -182,6 +210,43 @@ impl FacetSpooler {
                 dir,
                 |cur, next| {
                     if cur.family_id == next.family_id && cur.end >= next.start {
+                        cur.end = cur.end.max(next.end);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn flush_gene_run(
+        &mut self,
+        spool_dir: Option<&Path>,
+        run_budget: ExternalRunBudget,
+    ) -> anyhow::Result<()> {
+        if self.gene_intervals_buf.is_empty() {
+            return Ok(());
+        }
+        let Some(dir) = spool_dir else {
+            return Ok(());
+        };
+        self.gene_intervals_buf.par_sort_unstable();
+        let mut run_file = BufTempFile::create(dir)?;
+        run_file
+            .writer
+            .write_all(bytemuck::cast_slice(&self.gene_intervals_buf))?;
+        self.gene_runs.push(run_file.into_file()?);
+        self.gene_intervals_buf.clear();
+
+        let cap = usize::from(run_budget.max_open_runs_per_kind.get()).max(2);
+        if self.gene_runs.len() >= cap {
+            ExternalKWayMerger::<GeneSeqInterval>::compact_runs_in_place(
+                &mut self.gene_runs,
+                dir,
+                |cur, next| {
+                    if cur.gene_bytes == next.gene_bytes && cur.end >= next.start {
                         cur.end = cur.end.max(next.end);
                         true
                     } else {
@@ -447,6 +512,106 @@ impl FacetSpooler {
         self.tax_organisms.clear();
         tax_org_spool.write_v2_csr_into(out)?;
 
+        Ok(())
+    }
+
+    fn emit_gene_bitmaps<F>(
+        &mut self,
+        spool_dir: Option<&Path>,
+        run_budget: ExternalRunBudget,
+        mut emit: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut([u8; 16], &RoaringBitmap) -> anyhow::Result<()>,
+    {
+        let mut reusable_bm = RoaringBitmap::new();
+        if self.gene_runs.is_empty() {
+            let mut intervals = std::mem::take(&mut self.gene_intervals_buf);
+            intervals.par_sort_unstable();
+            let mut cur_gene: Option<[u8; 16]> = None;
+            for item in intervals {
+                if cur_gene != Some(item.gene_bytes) {
+                    if let Some(prev_key) = cur_gene {
+                        emit(prev_key, &reusable_bm)?;
+                        reusable_bm.clear();
+                    }
+                    cur_gene = Some(item.gene_bytes);
+                }
+                reusable_bm.insert_range(item.start..item.end);
+            }
+            if let Some(last_key) = cur_gene {
+                emit(last_key, &reusable_bm)?;
+            }
+        } else {
+            if !self.gene_intervals_buf.is_empty() {
+                self.flush_gene_run(spool_dir, run_budget)?;
+            }
+            self.gene_intervals_buf = Vec::new();
+            let run_files = std::mem::take(&mut self.gene_runs);
+            let mut cur_gene: Option<[u8; 16]> = None;
+            ExternalKWayMerger::<GeneSeqInterval>::merge_runs(run_files, 128 * 1024, |item| {
+                if cur_gene != Some(item.gene_bytes) {
+                    if let Some(prev_key) = cur_gene {
+                        emit(prev_key, &reusable_bm)?;
+                        reusable_bm.clear();
+                    }
+                    cur_gene = Some(item.gene_bytes);
+                }
+                reusable_bm.insert_range(item.start..item.end);
+                Ok(())
+            })?;
+            if let Some(last_key) = cur_gene {
+                emit(last_key, &reusable_bm)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_gene_index_section<W: Write>(
+        &mut self,
+        spool_dir: Option<&Path>,
+        run_budget: ExternalRunBudget,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        let mut gene_names = CsrStringSpool::new();
+        let mut gene_bitmap_offsets = vec![0u64];
+        let mut gene_bitmap_arena_mem = Vec::new();
+        let mut gene_bitmap_arena_spool = match spool_dir {
+            Some(dir) => Some(BufTempFile::create(dir)?),
+            None => None,
+        };
+        let mut arena_offset = 0u64;
+
+        self.emit_gene_bitmaps(spool_dir, run_budget, |gene_bytes, bm| {
+            let len = gene_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(gene_bytes.len());
+            let gene_str = core::str::from_utf8(&gene_bytes[..len]).unwrap_or("");
+            let _ = gene_names.push(gene_str, spool_dir)?;
+            let byte_len = u64::try_from(bm.serialized_size())?;
+            arena_offset = arena_offset
+                .checked_add(byte_len)
+                .ok_or_else(|| anyhow::anyhow!("gene_bitmap_arena overflow"))?;
+            if let Some(spool) = &mut gene_bitmap_arena_spool {
+                bm.serialize_into(&mut spool.writer)?;
+            } else {
+                bm.serialize_into(&mut gene_bitmap_arena_mem)?;
+            }
+            gene_bitmap_offsets.push(arena_offset);
+            Ok(())
+        })?;
+
+        gene_names.write_v2_csr_into(out)?;
+        write_pod_slice_io(out, &gene_bitmap_offsets)?;
+        drop(gene_bitmap_offsets);
+        if let Some(spool) = gene_bitmap_arena_spool {
+            let mut reader = spool.into_reader()?;
+            write_u64_io(out, arena_offset)?;
+            std::io::copy(&mut reader, out)?;
+        } else {
+            write_byte_slice_u64_io(out, &gene_bitmap_arena_mem)?;
+        }
         Ok(())
     }
 }

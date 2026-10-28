@@ -500,6 +500,34 @@ impl<S: VaultStorage> VaultService<S> {
         records
     }
 
+    #[inline]
+    fn compute_length_bucket_histogram(
+        &self,
+        bitmap: &RoaringBitmap,
+    ) -> [u32; LengthBucket::COUNT] {
+        let mut counts = [0u32; LengthBucket::COUNT];
+        if bitmap.is_empty() {
+            return counts;
+        }
+        let reader = self.reader();
+        if bitmap.len() <= 32_768 {
+            let seq_lens = reader.index_view().seq_dir().seq_lens();
+            for raw_seq_id in bitmap {
+                if let Some(&len) = seq_lens.get(raw_seq_id as usize) {
+                    let b_idx = LengthBucket::from_len(len).as_usize();
+                    counts[b_idx] = counts[b_idx].saturating_add(1);
+                }
+            }
+            return counts;
+        }
+        let meta_index = reader.metadata();
+        counts.par_iter_mut().enumerate().for_each(|(b_idx, slot)| {
+            let bucket_bm = meta_index.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+            *slot = u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
+        });
+        counts
+    }
+
     /// Computes a [`MetadataFilterReport`] (including `matched_seq_count`, `matched_cluster_count`,
     /// `length_bucket_histogram`, `top_tax_ids`, and paginated `records`) from a pre-evaluated `RoaringBitmap`.
     pub fn build_filter_report_from_bitmap(
@@ -522,16 +550,7 @@ impl<S: VaultStorage> VaultService<S> {
                     },
                     || {
                         rayon::join(
-                            || {
-                                let mut counts = [0u32; LengthBucket::COUNT];
-                                counts.par_iter_mut().enumerate().for_each(|(b_idx, slot)| {
-                                    let bucket_bm = meta_index
-                                        .bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
-                                    *slot = u32::try_from(bitmap.intersection_len(bucket_bm))
-                                        .unwrap_or(u32::MAX);
-                                });
-                                counts
-                            },
+                            || self.compute_length_bucket_histogram(&bitmap),
                             || meta_index.list_tax_counts_for_bitmap(&bitmap, 5),
                         )
                     },
@@ -539,12 +558,7 @@ impl<S: VaultStorage> VaultService<S> {
                 (cluster_cnt, buckets, tax_pairs, records_res?)
             } else {
                 let cluster_cnt = reader.count_clusters_for_bitmap(&bitmap);
-                let mut buckets = [0u32; LengthBucket::COUNT];
-                for (b_idx, bucket) in LengthBucket::ALL.iter().enumerate() {
-                    let bucket_bm = meta_index.bitmap_for_length_bucket(*bucket);
-                    buckets[b_idx] =
-                        u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
-                }
+                let buckets = self.compute_length_bucket_histogram(&bitmap);
                 let tax_pairs = meta_index.list_tax_counts_for_bitmap(&bitmap, 5);
                 let records = self.materialize_filter_page(&bitmap, page)?;
                 (cluster_cnt, buckets, tax_pairs, records)

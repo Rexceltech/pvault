@@ -10,8 +10,8 @@ mod predicates;
 
 use lexer::{SpannedToken, Token, tokenize};
 use predicates::{
-    parse_cluster_id, parse_f32, parse_non_negative_f32, parse_pct_f32, parse_percentage,
-    parse_positive_f32, parse_seq_id, parse_tax_id, parse_u16, parse_u32,
+    parse_cluster_id, parse_f32, parse_non_negative_f32, parse_pct_f32, parse_pe_u8,
+    parse_percentage, parse_positive_f32, parse_seq_id, parse_tax_id, parse_u16, parse_u32,
 };
 use pvault_core::biophysics::BiophysicsMetric;
 
@@ -243,6 +243,18 @@ impl<'a> Parser<'a> {
                 let sp = self.parse_string_predicate(field_raw, false)?;
                 Ok(FieldPredicate::Accession(sp))
             }
+            "gene" | "gene_name" | "gn" => {
+                let sp = self.parse_string_predicate(field_raw, false)?;
+                Ok(FieldPredicate::Gene(sp))
+            }
+            "pe" | "protein_existence" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_pe_u8)?;
+                Ok(FieldPredicate::Pe(np))
+            }
+            "reviewed" | "swissprot" | "is_reviewed" => {
+                let b = self.parse_bool_predicate(field_raw)?;
+                Ok(FieldPredicate::Reviewed(b))
+            }
             "has_3d" | "has3d" => {
                 let b = self.parse_bool_predicate(field_raw)?;
                 Ok(FieldPredicate::Has3d(ConformationFilter::from_bool(b)))
@@ -468,7 +480,7 @@ impl<'a> Parser<'a> {
                 })
             }
             _ => anyhow::bail!(
-                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, tier, cluster_id, seq_id, accession, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
+                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, tier, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
             ),
         }
     }

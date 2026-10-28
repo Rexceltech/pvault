@@ -541,6 +541,292 @@ impl Percentage {
     }
 }
 
+/// Closed 6-state `UniProt` Protein Existence (`PE=1..5`) classification (`0` = unannotated/unknown)
+/// for Section 4 (`core.p1d`) Tier-0 `RoaringBitmap` indexing (`INV-P3-GENE-PE-INDEX`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum ProteinExistence {
+    /// `PE` tag absent or unannotated (`0`).
+    #[default]
+    Unknown = 0,
+    /// `PE=1`: Experimental evidence at protein level.
+    ProteinLevel = 1,
+    /// `PE=2`: Experimental evidence at transcript level.
+    TranscriptLevel = 2,
+    /// `PE=3`: Protein inferred from homology.
+    Homology = 3,
+    /// `PE=4`: Protein predicted.
+    Predicted = 4,
+    /// `PE=5`: Protein uncertain.
+    Uncertain = 5,
+}
+
+impl ProteinExistence {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; 6] = [
+        Self::Unknown,
+        Self::ProteinLevel,
+        Self::TranscriptLevel,
+        Self::Homology,
+        Self::Predicted,
+        Self::Uncertain,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::ProteinLevel),
+            2 => Some(Self::TranscriptLevel),
+            3 => Some(Self::Homology),
+            4 => Some(Self::Predicted),
+            5 => Some(Self::Uncertain),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    /// Extracts `PE=1..5` from a FASTA/`UniProt` description string in $O(|D|)$ time with zero allocations.
+    #[inline]
+    #[must_use]
+    pub fn extract_from_description(description: &str) -> Self {
+        let bytes = description.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel) = description[search_from..].find("PE=") {
+            let pos = search_from + rel;
+            let valid_boundary = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+            let val_idx = pos + 3;
+            if valid_boundary && let Some(&d) = bytes.get(val_idx) {
+                let next_ok = bytes
+                    .get(val_idx + 1)
+                    .is_none_or(|b| b.is_ascii_whitespace() || *b == b';');
+                if next_ok
+                    && let Some(pe) = Self::from_u8(d.wrapping_sub(b'0'))
+                    && pe != Self::Unknown
+                {
+                    return pe;
+                }
+            }
+            search_from = (pos + 3).min(description.len());
+        }
+        Self::Unknown
+    }
+
+    /// Returns `true` when `accession` carries an explicit Swiss-Prot reviewed prefix (`sp|`).
+    #[inline]
+    #[must_use]
+    pub fn is_reviewed_accession(accession: &str) -> bool {
+        let trimmed = accession.trim();
+        let stripped = trimmed
+            .strip_prefix("UniRef100_")
+            .or_else(|| trimmed.strip_prefix("UniRef90_"))
+            .or_else(|| trimmed.strip_prefix("UniRef50_"))
+            .unwrap_or(trimmed);
+        stripped.starts_with("sp|")
+    }
+}
+
+/// Stack-allocated, uppercase-normalized ASCII gene symbol (`1..=16` bytes, zero heap allocation)
+/// for Section 4 (`core.p1d`) Tier-0 `GeneIndex` (`INV-P3-GENE-PE-INDEX`).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct GeneSymbol {
+    bytes: [u8; Self::MAX_LEN],
+    len: core::num::NonZeroU8,
+}
+
+impl core::fmt::Debug for GeneSymbol {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "GeneSymbol({:?})", self.as_str())
+    }
+}
+
+impl core::fmt::Display for GeneSymbol {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl GeneSymbol {
+    pub const MAX_LEN: usize = 16;
+
+    /// Parses and normalizes a raw gene token into an uppercase ASCII [`GeneSymbol`].
+    #[inline]
+    #[must_use]
+    pub fn from_ascii_token(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let token = trimmed
+            .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == ',' || c == '{')
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| c == '.' || c == '\'' || c == '"');
+        if token.is_empty() || token.len() > Self::MAX_LEN {
+            return None;
+        }
+        let mut bytes = [0u8; Self::MAX_LEN];
+        let mut has_alpha = false;
+        for (i, b) in token.bytes().enumerate() {
+            if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'/' || b == b'.') {
+                return None;
+            }
+            if b.is_ascii_alphabetic() {
+                has_alpha = true;
+            }
+            bytes[i] = b.to_ascii_uppercase();
+        }
+        if !has_alpha {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "token.len() <= Self::MAX_LEN (16)"
+        )]
+        let len = core::num::NonZeroU8::new(token.len() as u8)?;
+        let sym = Self { bytes, len };
+        match sym.as_str() {
+            "NONE" | "UNKNOWN" | "HYPOTHETICAL" | "PUTATIVE" | "UNCHARACTERIZED" | "FRAGMENT"
+            | "ORF" | "NULL" | "NA" => None,
+            _ => Some(sym),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len.get() as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len.get() as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+
+    /// Returns `true` when `entry` matches an uncurated 6- or 10-character `UniProt`/`TrEMBL` accession stem
+    /// (`[A-Z][0-9][A-Z0-9]{3}[0-9]` or 10-char `[A-Z][0-9]...[0-9]`) or synthetic archive prefix
+    /// (`UPI0`, `MGYP`), rather than a curated Swiss-Prot gene/protein mnemonic (`P53`, `EGFR`, `DNAA`).
+    #[inline]
+    #[must_use]
+    pub fn is_uniprot_accession_stem(entry: &str) -> bool {
+        let b = entry.as_bytes();
+        if (b.len() == 6 || b.len() == 10)
+            && b[0].is_ascii_alphabetic()
+            && b[1].is_ascii_digit()
+            && b[5].is_ascii_digit()
+            && b[b.len() - 1].is_ascii_digit()
+            && b.iter().all(u8::is_ascii_alphanumeric)
+        {
+            return true;
+        }
+        if b.len() >= 4 {
+            let p4 = [
+                b[0].to_ascii_uppercase(),
+                b[1].to_ascii_uppercase(),
+                b[2].to_ascii_uppercase(),
+                b[3].to_ascii_uppercase(),
+            ];
+            if &p4 == b"UPI0" || &p4 == b"MGYP" {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn from_uniprot_entry_name(entry_name: &str) -> Option<Self> {
+        let base = entry_name.split('/').next().unwrap_or(entry_name);
+        let base = base.split('.').next().unwrap_or(base);
+        let last_seg = base.rsplit('|').next().unwrap_or(base);
+        let (entry, species) = last_seg.rsplit_once('_')?;
+        if entry.is_empty()
+            || entry.len() > 5
+            || species.is_empty()
+            || species.len() > 5
+            || !species.bytes().all(|b| b.is_ascii_alphanumeric())
+            || Self::is_uniprot_accession_stem(entry)
+        {
+            return None;
+        }
+        Self::from_ascii_token(entry)
+    }
+
+    /// Deterministically extracts a [`GeneSymbol`] from `(accession, description)` with zero heap allocations:
+    /// 1. Explicit `GN=<symbol>` in `description` (Swiss-Prot / `TrEMBL` / AFDB headers).
+    /// 2. Explicit `RepID=<entry>_<SPECIES>` in `description` (`UniRef` headers) when `<entry>` is a curated mnemonic (`1..=5` chars, not a raw accession ID).
+    /// 3. Curated `<ENTRY>_<SPECIES>` in `accession` (`sp|P04637|P53_HUMAN`, `P53_HUMAN/1-393`).
+    #[inline]
+    #[must_use]
+    pub fn extract_from_header(accession: &str, description: &str) -> Option<Self> {
+        let bytes = description.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel) = description[search_from..].find("GN=") {
+            let pos = search_from + rel;
+            if pos == 0 || bytes[pos - 1].is_ascii_whitespace() {
+                let start = pos + 3;
+                if let Some(sym) = Self::from_ascii_token(&description[start..]) {
+                    return Some(sym);
+                }
+            }
+            search_from = (pos + 3).min(description.len());
+        }
+
+        let mut rep_search = 0usize;
+        while let Some(rel) = description[rep_search..].find("RepID=") {
+            let pos = rep_search + rel;
+            if pos == 0 || bytes[pos - 1].is_ascii_whitespace() {
+                let start = pos + 6;
+                let tok_len = description[start..]
+                    .bytes()
+                    .take_while(|b| !b.is_ascii_whitespace())
+                    .count();
+                if let Some(sym) =
+                    Self::from_uniprot_entry_name(&description[start..start + tok_len])
+                {
+                    return Some(sym);
+                }
+            }
+            rep_search = (pos + 6).min(description.len());
+        }
+
+        let stripped = accession
+            .trim()
+            .strip_prefix("UniRef100_")
+            .or_else(|| accession.trim().strip_prefix("UniRef90_"))
+            .or_else(|| accession.trim().strip_prefix("UniRef50_"))
+            .unwrap_or_else(|| accession.trim());
+        Self::from_uniprot_entry_name(stripped)
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ProteinExistence>>() == 1);
+const _: () = assert!(core::mem::size_of::<GeneSymbol>() == 17);
+const _: () = assert!(core::mem::size_of::<Option<GeneSymbol>>() == 17);
+
 const _: () = assert!(core::mem::size_of::<Option<SeqId>>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<ClusterId>>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<ConfId>>() == 4);

@@ -722,6 +722,10 @@ impl BiophysIndexSink {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Internal writer state flags tracking 1:1 family/centroid elision invariants"
+)]
 pub(super) struct AssembledClusterSections {
     pub(super) raw_clusters: ClusterDirSink,
     pub(super) seq_dir: SeqDirSink,
@@ -732,6 +736,7 @@ pub(super) struct AssembledClusterSections {
     pub(super) family_names: CsrStringSpool,
     pub(super) all_clusters_1to1_family: bool,
     pub(super) all_families_match_centroid: bool,
+    pub(super) force_per_seq_explicit_family_names: bool,
     pub(super) delta_arena: ColdPackSink,
     pub(super) total_residues: u64,
     pub(super) total_clusters: u64,
@@ -754,6 +759,7 @@ impl AssembledClusterSections {
             family_names: CsrStringSpool::new(),
             all_clusters_1to1_family: true,
             all_families_match_centroid: true,
+            force_per_seq_explicit_family_names: false,
             delta_arena: ColdPackSink::new(),
             total_residues: 0,
             total_clusters: 0,
@@ -766,7 +772,9 @@ impl AssembledClusterSections {
     }
 
     pub(super) fn computed_family_mapping_mode(&self) -> FamilyMappingMode {
-        if self.total_clusters == 0 || !self.all_clusters_1to1_family {
+        if self.force_per_seq_explicit_family_names {
+            FamilyMappingMode::ExplicitFamilyNames
+        } else if self.total_clusters == 0 || !self.all_clusters_1to1_family {
             FamilyMappingMode::GeneralDisjointBitmaps
         } else if self.all_families_match_centroid {
             FamilyMappingMode::IdentityClusterCentroid

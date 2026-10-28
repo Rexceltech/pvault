@@ -14,7 +14,7 @@ use crate::metadata::page_builder::{
 };
 use crate::metadata::{ACC_BUCKET_SIZE, FamilyMappingMode, HeaderPageCodec, MetadataSectionOutput};
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool};
-use pvault_core::types::{FamilyId, LengthBucket, TaxId};
+use pvault_core::types::{FamilyId, LengthBucket, ProteinExistence, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
@@ -78,6 +78,8 @@ pub struct StreamingMetadataBuilder {
     species_map: HashMap<SpeciesMnemonic, NonZeroU16>,
     pub(crate) facets: FacetSpooler,
     length_bitmaps: [RoaringBitmap; LengthBucket::COUNT],
+    pe_bitmaps: [RoaringBitmap; ProteinExistence::COUNT],
+    reviewed_bitmap: RoaringBitmap,
     pages: HeaderPageSpooler,
 }
 
@@ -98,6 +100,8 @@ impl StreamingMetadataBuilder {
             species_map: HashMap::new(),
             facets: FacetSpooler::new(),
             length_bitmaps: core::array::from_fn(|_| RoaringBitmap::new()),
+            pe_bitmaps: core::array::from_fn(|_| RoaringBitmap::new()),
+            reviewed_bitmap: RoaringBitmap::new(),
             pages: HeaderPageSpooler::new(page_codec),
         }
     }
@@ -206,7 +210,7 @@ impl StreamingMetadataBuilder {
         seq_len: u16,
         cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {
-        let meta = PreDecomposedMemberMeta::from_accession(accession);
+        let meta = PreDecomposedMemberMeta::from_member(accession, description, tax_id);
         self.push_sequence_pre_decomposed_with_pack(
             accession,
             &meta,
@@ -276,12 +280,17 @@ impl StreamingMetadataBuilder {
             seq_id_u32,
             tax_id,
             family_id,
+            meta.gene_symbol,
             spool_dir,
             self.run_budget,
         )?;
 
         let len_bucket = LengthBucket::from_len(seq_len);
         let _ = self.length_bitmaps[len_bucket.as_usize()].try_push(seq_id_u32);
+        let _ = self.pe_bitmaps[meta.pe.as_usize()].try_push(seq_id_u32);
+        if meta.reviewed {
+            let _ = self.reviewed_bitmap.try_push(seq_id_u32);
+        }
 
         self.pages.push_pre_decomposed_header_with_pack(
             accession,
@@ -339,12 +348,17 @@ impl StreamingMetadataBuilder {
             seq_id_u32,
             tax_id,
             family_id,
+            meta.gene_symbol,
             spool_dir,
             self.run_budget,
         )?;
 
         let len_bucket = LengthBucket::from_len(seq_len);
         let _ = self.length_bitmaps[len_bucket.as_usize()].try_push(seq_id_u32);
+        let _ = self.pe_bitmaps[meta.pe.as_usize()].try_push(seq_id_u32);
+        if meta.reviewed {
+            let _ = self.reviewed_bitmap.try_push(seq_id_u32);
+        }
 
         let tax_canonical_match = resolve_tax_canonical_match(
             description,
@@ -725,10 +739,16 @@ impl StreamingMetadataBuilder {
             out,
         )?;
 
-        // 4. Length bitmaps (5 buckets)
+        // 4. Length bitmaps (5 buckets) + PE bitmaps (6 buckets: PE=0..=5) + reviewed bitmap + GeneIndex
         for bm in &self.length_bitmaps {
             write_bitmap_io(out, bm)?;
         }
+        for bm in &self.pe_bitmaps {
+            write_bitmap_io(out, bm)?;
+        }
+        write_bitmap_io(out, &self.reviewed_bitmap)?;
+        self.facets
+            .write_gene_index_section(spool_dir, self.run_budget, out)?;
 
         // 5. Family names CSR string table + sorted `family_name_order` (`[u32]`)
         //    In `IdentityClusterCentroid` mode, elide `family_names` completely (`0` strings, `-2.60 GiB` on UniRef30).

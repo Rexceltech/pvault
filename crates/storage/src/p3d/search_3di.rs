@@ -7,6 +7,7 @@ use super::format::{
 };
 use super::reader::StructureVaultReader;
 use crate::backend::VaultStorage;
+use crate::format::PinnedIndexView;
 use core::num::NonZeroU32;
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, FoldSimilarityClass, LddtInclusionRadius,
@@ -19,8 +20,8 @@ use pvault_core::search::{
     compute_karlin_altschul_stats, homolog_centroid_len_bounds, score_joint_1d_3di_scratch_targets,
 };
 use pvault_core::types::{
-    ByteExtent, P3dChainId, RawConformationEntry, RawP3dChainEntry, Residue, SeqHash64, SeqId,
-    State3Di, StructureSource, TaxId,
+    ByteExtent, ClusterId, P3dChainId, RawConformationEntry, Residue, SeqHash64, SeqId, State3Di,
+    StructureSource, TaxId,
 };
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -54,29 +55,30 @@ fn format_structure_source_label(conf: Option<&RawConformationEntry>) -> String 
 }
 
 fn unpack_candidate_into_scratch(
-    chains: &[RawP3dChainEntry],
-    arena: &[u8],
+    view: &P3dPinnedIndexView<'_>,
+    p1d_view: &PinnedIndexView<'_>,
     c_idx: usize,
     use_1d: bool,
     scratch: &mut AlignerScratch,
 ) -> Option<()> {
-    let entry = &chains[c_idx];
-    let len = entry.state3di_len as usize;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "64-bit state3di_offset maps into 64-bit State3DiArena slice"
-    )]
-    let off = entry.state3di_offset as usize;
-    let s3di_bytes = packed_5bit_byte_len(len);
-    let s3di_slice = arena.get(off..off + s3di_bytes)?;
+    let entry = view.chains().get(c_idx)?;
+    let len = entry.span_len as usize;
+    let s3di_slice = view.state3di_slice_for_chain(c_idx)?;
     if !unpack_3di_5bit_into(s3di_slice, len, &mut scratch.target_3di) {
         return None;
     }
     if use_1d {
-        let aa_len = entry.span_len as usize;
-        let aa_bytes = packed_5bit_byte_len(aa_len);
-        let aa_slice = arena.get(off + s3di_bytes..off + s3di_bytes + aa_bytes)?;
-        if !unpack_residues_5bit_into(aa_slice, aa_len, &mut scratch.target_aa) {
+        let cid = ClusterId::new(u32::try_from(c_idx).ok()?)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "64-bit canonical_seq_offset maps into 64-bit CentroidAaArena slice"
+        )]
+        let aa_off = p1d_view.canonical_seq_offset(cid)? as usize;
+        let aa_bytes = packed_5bit_byte_len(len);
+        let aa_slice = p1d_view
+            .centroid_aa_arena()
+            .get(aa_off..aa_off + aa_bytes)?;
+        if !unpack_residues_5bit_into(aa_slice, len, &mut scratch.target_aa) {
             return None;
         }
     } else {
@@ -169,10 +171,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     fn stage1_prefilter_3di_candidates(
         &self,
         view: &P3dPinnedIndexView<'_>,
+        p1d_view: &PinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
     ) -> Vec<(PrefilterScore, usize)> {
         let chains = view.chains();
-        let arena = view.state3di_arena();
         let query_len = prep.query_3di.len();
         let scorer_3di = prep
             .has_real_query_3di
@@ -188,7 +190,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             chains
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.state3di_len > 0)
+                .filter(|(_, e)| e.span_len > 0)
                 .map(|(idx, _)| (PrefilterScore::default(), idx))
                 .collect()
         } else {
@@ -196,28 +198,29 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 .par_iter()
                 .enumerate()
                 .filter_map(|(c_idx, entry)| {
-                    let len = entry.state3di_len;
+                    let len = entry.span_len;
                     if len < min_len || len > max_len {
                         return None;
                     }
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "64-bit state3di_offset maps into 64-bit State3DiArena slice"
-                    )]
-                    let off = entry.state3di_offset as usize;
-                    let s3di_bytes = packed_5bit_byte_len(len as usize);
-                    let s3di_slice = arena.get(off..off + s3di_bytes)?;
+                    let s3di_slice = view.state3di_slice_for_chain(c_idx)?;
                     let s3di_score = scorer_3di
                         .as_ref()
                         .map_or_else(PrefilterScore::default, |s3| {
                             s3.score_packed_3di(s3di_slice, len)
                         });
                     let s1d_score = if let Some(ref s1d) = scorer_1d {
-                        let aa_bytes = packed_5bit_byte_len(entry.span_len as usize);
-                        arena
-                            .get(off + s3di_bytes..off + s3di_bytes + aa_bytes)
+                        let cid = ClusterId::new(u32::try_from(c_idx).ok()?)?;
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "64-bit canonical_seq_offset maps into 64-bit CentroidAaArena slice"
+                        )]
+                        let aa_off = p1d_view.canonical_seq_offset(cid)? as usize;
+                        let aa_bytes = packed_5bit_byte_len(len as usize);
+                        p1d_view
+                            .centroid_aa_arena()
+                            .get(aa_off..aa_off + aa_bytes)
                             .map_or_else(PrefilterScore::default, |aa_slice| {
-                                s1d.score_packed_centroid(aa_slice, entry.span_len)
+                                s1d.score_packed_centroid(aa_slice, len)
                             })
                     } else {
                         PrefilterScore::default()
@@ -258,20 +261,18 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
     fn stage2_align_shortlisted_candidates(
         view: &P3dPinnedIndexView<'_>,
+        p1d_view: &PinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
         candidates: Vec<(PrefilterScore, usize)>,
         min_pct_id_3di: u8,
         limit: NonZeroU32,
     ) -> Vec<(usize, Joint3DiAlignment)> {
-        let chains = view.chains();
-        let arena = view.state3di_arena();
-
         // Stage 2: Parallel score-only joint 1D + 3Di affine-gap DP over shortlisted candidates
         // (zero Section 5 I/O, zero `scratch.trace` writes, and zero per-candidate heap allocations)
         let mut scored_candidates: Vec<(usize, JointDpScore)> = candidates
             .into_par_iter()
             .map_init(AlignerScratch::new, |scratch, (_score, c_idx)| {
-                unpack_candidate_into_scratch(chains, arena, c_idx, prep.use_1d, scratch)?;
+                unpack_candidate_into_scratch(view, p1d_view, c_idx, prep.use_1d, scratch)?;
                 let dp_score = score_joint_1d_3di_scratch_targets(
                     &prep.query_aa,
                     &prep.query_3di,
@@ -297,7 +298,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             if stage2_hits.len() >= cap {
                 break;
             }
-            if unpack_candidate_into_scratch(chains, arena, c_idx, prep.use_1d, &mut trace_scratch)
+            if unpack_candidate_into_scratch(view, p1d_view, c_idx, prep.use_1d, &mut trace_scratch)
                 .is_none()
             {
                 continue;
@@ -512,9 +513,11 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             return Ok(Vec::new());
         };
 
-        let candidates = self.stage1_prefilter_3di_candidates(&view, &prep);
+        let p1d_view = self.companion_p1d().index_view();
+        let candidates = self.stage1_prefilter_3di_candidates(&view, &p1d_view, &prep);
         let stage2_hits = Self::stage2_align_shortlisted_candidates(
             &view,
+            &p1d_view,
             &prep,
             candidates,
             min_pct_id_3di,

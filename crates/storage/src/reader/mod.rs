@@ -528,7 +528,8 @@ impl<S: VaultStorage> VaultReader<S> {
                     let mut cur_rel_c = 0usize;
                     let mut iter = seed_members.iter();
                     iter.advance_to(chunk_start_seq);
-                    while let Some(raw_seq_id) = iter.next() {
+                    let mut pending_seq = iter.next();
+                    while let Some(raw_seq_id) = pending_seq {
                         if u64::from(raw_seq_id) >= chunk_end_seq {
                             break;
                         }
@@ -541,10 +542,10 @@ impl<S: VaultStorage> VaultReader<S> {
                             count += 1;
                             let next_seq =
                                 u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                            let Ok(next_u32) = u32::try_from(next_seq) else {
-                                break;
-                            };
-                            iter.advance_to(next_u32);
+                            pending_seq =
+                                advance_iter_past_cluster_from(&mut iter, raw_seq_id, next_seq);
+                        } else {
+                            break;
                         }
                     }
                     count
@@ -556,7 +557,8 @@ impl<S: VaultStorage> VaultReader<S> {
         let mut count = 0u64;
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
-        while let Some(raw_seq_id) = iter.next() {
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
             if u64::from(raw_seq_id) >= multi_end {
                 break;
             }
@@ -565,10 +567,9 @@ impl<S: VaultStorage> VaultReader<S> {
             {
                 count += 1;
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                let Ok(next_u32) = u32::try_from(next_seq) else {
-                    break;
-                };
-                iter.advance_to(next_u32);
+                pending_seq = advance_iter_past_cluster_from(&mut iter, raw_seq_id, next_seq);
+            } else {
+                break;
             }
         }
         count + singleton_count
@@ -593,7 +594,8 @@ impl<S: VaultStorage> VaultReader<S> {
         let mut cluster_bitmap = RoaringBitmap::new();
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
-        while let Some(raw_seq_id) = iter.next() {
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
             if u64::from(raw_seq_id) >= multi_end {
                 break;
             }
@@ -606,10 +608,9 @@ impl<S: VaultStorage> VaultReader<S> {
                 )]
                 cluster_bitmap.insert(c as u32);
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                let Ok(next_u32) = u32::try_from(next_seq) else {
-                    break;
-                };
-                iter.advance_to(next_u32);
+                pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
+            } else {
+                break;
             }
         }
         if multi_end < num_seqs {
@@ -660,7 +661,8 @@ impl<S: VaultStorage> VaultReader<S> {
         let mut expanded = RoaringBitmap::new();
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
-        while let Some(raw_seq_id) = iter.next() {
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
             if u64::from(raw_seq_id) >= multi_end {
                 break;
             }
@@ -669,10 +671,9 @@ impl<S: VaultStorage> VaultReader<S> {
             {
                 expanded.insert_range(meta.seq_id_range());
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                let Ok(next_u32) = u32::try_from(next_seq) else {
-                    break;
-                };
-                iter.advance_to(next_u32);
+                pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
+            } else {
+                break;
             }
         }
         if multi_end < num_seqs
@@ -2511,13 +2512,24 @@ const PARALLEL_CANDIDATE_GALLOP_MIN_SEQS: u64 = 4_096;
 
 #[inline]
 fn advance_iter_past_cluster(iter: &mut roaring::bitmap::Iter<'_>, next_seq: u64) -> Option<u32> {
-    let next_cand = iter.next()?;
-    if u64::from(next_cand) >= next_seq {
-        return Some(next_cand);
+    for _ in 0..4 {
+        let next_cand = iter.next()?;
+        if u64::from(next_cand) >= next_seq {
+            return Some(next_cand);
+        }
     }
     let next_u32 = u32::try_from(next_seq).ok()?;
     iter.advance_to(next_u32);
     iter.next()
+}
+
+#[inline]
+fn advance_iter_past_cluster_from(
+    iter: &mut roaring::bitmap::Iter<'_>,
+    _cur_seq: u32,
+    next_seq: u64,
+) -> Option<u32> {
+    advance_iter_past_cluster(iter, next_seq)
 }
 
 #[inline]
@@ -2954,7 +2966,8 @@ where
     if chunk_start_seq > 0 {
         iter.advance_to(chunk_start_seq);
     }
-    while let Some(raw_seq_id) = iter.next() {
+    let mut pending_seq = iter.next();
+    while let Some(raw_seq_id) = pending_seq {
         if u64::from(raw_seq_id) >= chunk_end_seq {
             break;
         }
@@ -2982,10 +2995,9 @@ where
                 }
             }
             let next_seq = u64::from(cmeta.first_seq_id) + u64::from(cmeta.member_count);
-            let Ok(next_u32) = u32::try_from(next_seq) else {
-                break;
-            };
-            iter.advance_to(next_u32);
+            pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
+        } else {
+            break;
         }
     }
     if run_start < run_end {

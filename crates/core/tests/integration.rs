@@ -24,10 +24,11 @@ use pvault_core::search::{
 use pvault_core::simd::{max_u16_64, max_u16_64_scalar, visit_packed_residues_5bit};
 use pvault_core::types::{
     ByteExtent, CentroidPos, ClusterId, ConfId, ConformationStateRole, EntropyBin,
-    ExperimentalResolution, FamilyId, IdentityBucket, LengthBucket, P3dChainId, P3dSectionKind,
-    QueryPos, RamachandranClass, RawClusterMeta, RawConformationEntry, RawP3dChainEntry,
-    RawSectionDescriptor, RawSeqEntry, Residue, ResidueSpan, SecondaryStructure, SectionKind,
-    SeqHash64, SeqId, ShardId, State3Di, StructureSource, SubRank, TaxId,
+    ExperimentalResolution, FamilyId, GeneSymbol, IdentityBucket, LengthBucket, P3dChainId,
+    P3dSectionKind, ProteinExistence, QueryPos, RamachandranClass, RawClusterMeta,
+    RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, RawSeqEntry, Residue,
+    ResidueSpan, SecondaryStructure, SectionKind, SeqHash64, SeqId, ShardId, State3Di,
+    StructureSource, SubRank, TaxId,
 };
 
 #[test]
@@ -65,8 +66,10 @@ fn test_niche_and_pod_sizes() {
     assert_eq!(core::mem::align_of::<RawSeqEntry>(), 2);
     assert_eq!(core::mem::size_of::<RawConformationEntry>(), 32);
     assert_eq!(core::mem::align_of::<RawConformationEntry>(), 32);
-    assert_eq!(core::mem::size_of::<RawP3dChainEntry>(), 32);
-    assert_eq!(core::mem::align_of::<RawP3dChainEntry>(), 32);
+    assert_eq!(core::mem::size_of::<RawP3dChainEntry>(), 16);
+    assert_eq!(core::mem::align_of::<RawP3dChainEntry>(), 16);
+    assert_eq!(core::mem::size_of::<Option<ProteinExistence>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<GeneSymbol>>(), 17);
 
     let seq = [Residue::M, Residue::K, Residue::T, Residue::I, Residue::I];
     let h1 = SeqHash64::compute(&seq);

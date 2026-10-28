@@ -742,37 +742,170 @@ impl crate::metadata::MetadataIndex {
         &self,
         limit: usize,
     ) -> Vec<(pvault_core::types::TaxId, String, u64)> {
-        let mut ranked = Vec::with_capacity(self.tax_dir_count());
-        for rank_idx in 0..self.tax_dir_count() {
-            let Some(entry) = self.tax_dir_entry(rank_idx) else {
-                continue;
+        let desc_ranks = self.tax_desc_cardinality_order();
+        let take_n = if limit > 0 {
+            limit.min(desc_ranks.len())
+        } else {
+            desc_ranks.len()
+        };
+        desc_ranks[..take_n]
+            .iter()
+            .filter_map(|&(card, rank_u32)| {
+                let entry = self.tax_dir_entry(rank_u32 as usize)?;
+                let tax_id = pvault_core::types::TaxId::new(entry.key_id)?;
+                Some((tax_id, self.taxon_display_label(tax_id), u64::from(card)))
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn probe_tax_desc_entry(
+        &self,
+        desc_pos: usize,
+        rank_idx: usize,
+        members: &roaring::RoaringBitmap,
+        key_range: Option<crate::metadata::index::RoaringKeyRange>,
+    ) -> u32 {
+        if key_range.is_some_and(|kr| !self.tax_bitmap_has_key_range_by_rank(rank_idx, kr)) {
+            return 0;
+        }
+        if desc_pos < Self::CACHED_TOP_TAX_BITMAPS {
+            let Some(bm) = self.top_tax_bitmap_at_desc_pos(desc_pos, rank_idx) else {
+                return 0;
             };
-            let Some(tax_id) = pvault_core::types::TaxId::new(entry.key_id) else {
-                continue;
+            u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX)
+        } else {
+            let Some(bm) = self.bitmap_for_tax_rank(rank_idx) else {
+                return 0;
             };
-            let count = self.tax_bitmap_cardinality_by_rank(rank_idx).unwrap_or(0);
-            if count > 0 {
-                ranked.push((tax_id, count));
+            u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX)
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Sequential + parallel two-phase Zipf branch-and-bound top-K probe kept cohesive for locality"
+    )]
+    fn try_top_k_tax_counts_branch_and_bound(
+        &self,
+        members: &roaring::RoaringBitmap,
+        limit: usize,
+        allow_fallback: bool,
+    ) -> Option<Vec<(usize, u32)>> {
+        if limit == 0 {
+            return None;
+        }
+        let desc_ranks = self.tax_desc_cardinality_order();
+        if desc_ranks.is_empty() {
+            return Some(Vec::new());
+        }
+        let key_range = crate::metadata::index::RoaringKeyRange::from_bitmap(members);
+        let cmp_rank_count =
+            |a: &(usize, u32), b: &(usize, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+
+        if members.len() >= 65_536 && desc_ranks.len() > limit {
+            use rayon::prelude::*;
+            let init_batch = (limit * 4).clamp(16, 32).min(desc_ranks.len());
+            let mut top_k: Vec<(usize, u32)> = (0..init_batch)
+                .into_par_iter()
+                .filter_map(|desc_pos| {
+                    let (_, rank_u32) = desc_ranks[desc_pos];
+                    let rank_idx = rank_u32 as usize;
+                    let cnt = self.probe_tax_desc_entry(desc_pos, rank_idx, members, key_range);
+                    (cnt > 0).then_some((rank_idx, cnt))
+                })
+                .collect();
+            top_k.sort_unstable_by(cmp_rank_count);
+            if top_k.len() > limit {
+                top_k.truncate(limit);
+            }
+            if init_batch >= desc_ranks.len() {
+                return Some(top_k);
+            }
+            if top_k.len() < limit {
+                if allow_fallback {
+                    return None;
+                }
+            } else {
+                let (kth_rank, kth_count) = top_k[limit - 1];
+                let cutoff = init_batch
+                    + desc_ranks[init_batch..].partition_point(|&(tc, _)| tc >= kth_count);
+                if cutoff <= init_batch {
+                    return Some(top_k);
+                }
+                if allow_fallback && cutoff > Self::CACHED_TOP_TAX_BITMAPS {
+                    return None;
+                }
+                let extra: Vec<(usize, u32)> = (init_batch..cutoff)
+                    .into_par_iter()
+                    .filter_map(|desc_pos| {
+                        let (total_card, rank_u32) = desc_ranks[desc_pos];
+                        let rank_idx = rank_u32 as usize;
+                        if total_card < kth_count
+                            || (total_card == kth_count && rank_idx > kth_rank)
+                        {
+                            return None;
+                        }
+                        let cnt = self.probe_tax_desc_entry(desc_pos, rank_idx, members, key_range);
+                        if cnt > kth_count || (cnt == kth_count && rank_idx < kth_rank) {
+                            Some((rank_idx, cnt))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !extra.is_empty() {
+                    top_k.extend(extra);
+                    top_k.sort_unstable_by(cmp_rank_count);
+                    top_k.truncate(limit);
+                }
+                return Some(top_k);
             }
         }
-        let cmp_tax_count = |a: &(pvault_core::types::TaxId, u64),
-                             b: &(pvault_core::types::TaxId, u64)| {
-            b.1.cmp(&a.1).then_with(|| a.0.get().cmp(&b.0.get()))
-        };
-        if limit > 0 && ranked.len() > limit {
-            ranked.select_nth_unstable_by(limit - 1, cmp_tax_count);
-            ranked.truncate(limit);
+
+        let mut top_k: Vec<(usize, u32)> = Vec::with_capacity(limit + 1);
+        let early_check_pos = 16usize.max(limit * 2);
+        let hard_probe_cap = Self::CACHED_TOP_TAX_BITMAPS;
+        let mut checked_cutoff = false;
+
+        for (desc_pos, &(total_card, rank_u32)) in desc_ranks.iter().enumerate() {
+            let rank_idx = rank_u32 as usize;
+            if top_k.len() == limit {
+                let (kth_rank, kth_count) = top_k[limit - 1];
+                if total_card < kth_count {
+                    return Some(top_k);
+                }
+                if allow_fallback && desc_pos >= early_check_pos && !checked_cutoff {
+                    checked_cutoff = true;
+                    let cutoff = desc_pos
+                        + desc_ranks[desc_pos..].partition_point(|&(tc, _)| tc >= kth_count);
+                    if cutoff > hard_probe_cap {
+                        return None;
+                    }
+                }
+                if total_card == kth_count && rank_idx > kth_rank {
+                    continue;
+                }
+            } else if allow_fallback && desc_pos >= 64usize.max(limit * 4) {
+                return None;
+            }
+
+            let cnt = self.probe_tax_desc_entry(desc_pos, rank_idx, members, key_range);
+            if cnt > 0 {
+                let candidate = (rank_idx, cnt);
+                if top_k.len() < limit || cmp_rank_count(&candidate, &top_k[limit - 1]).is_lt() {
+                    let pos = top_k.partition_point(|x| cmp_rank_count(x, &candidate).is_le());
+                    top_k.insert(pos, candidate);
+                    top_k.truncate(limit);
+                }
+            }
         }
-        ranked.sort_unstable_by(cmp_tax_count);
-        ranked
-            .into_iter()
-            .map(|(tax_id, count)| (tax_id, self.taxon_display_label(tax_id), count))
-            .collect()
+        Some(top_k)
     }
 
     /// Computes taxonomic distribution `(TaxId, display_label, member_count)` for an arbitrary
     /// `RoaringBitmap` of cluster/filtered members in $O(\min(|C|, K_{\text{taxa}}))$ time
-    /// (`INV-TAX-HIST-TOPK`).
+    /// (`INV-TAX-HIST-TOPK` & `INV-P3-SUMMARY-AND-FUSED-EVAL`).
     #[must_use]
     pub fn list_tax_counts_for_bitmap(
         &self,
@@ -787,7 +920,25 @@ impl crate::metadata::MetadataIndex {
             return Vec::new();
         }
 
-        let mut ranked_counts: Vec<(usize, u32)> = if self.has_seq_tax_sidecar() {
+        let has_sidecar = self.has_seq_tax_sidecar();
+        if limit > 0
+            && limit <= Self::CACHED_TOP_TAX_BITMAPS
+            && (!has_sidecar || members.len() >= 1_048_576)
+            && let Some(top_k) =
+                self.try_top_k_tax_counts_branch_and_bound(members, limit, has_sidecar)
+        {
+            let mut out = Vec::with_capacity(top_k.len());
+            for (rank_idx, cnt) in top_k {
+                if let Some(entry) = self.tax_dir_entry(rank_idx)
+                    && let Some(tid) = pvault_core::types::TaxId::new(entry.key_id)
+                {
+                    out.push((tid, self.taxon_display_label(tid), cnt));
+                }
+            }
+            return out;
+        }
+
+        let mut ranked_counts: Vec<(usize, u32)> = if has_sidecar {
             if members.len() <= 4_096 {
                 let mut map: std::collections::HashMap<usize, u32> =
                     std::collections::HashMap::with_capacity(

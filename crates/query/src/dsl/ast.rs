@@ -648,6 +648,9 @@ pub enum FieldPredicate {
     ClusterId(NumericPredicate<ClusterId>),
     SeqId(NumericPredicate<SeqId>),
     Accession(StringMatchPredicate),
+    Gene(StringMatchPredicate),
+    Pe(NumericPredicate<u8>),
+    Reviewed(bool),
     Has3d(ConformationFilter),
     Tier {
         tiers: Vec<PfamTier>,
@@ -705,6 +708,9 @@ impl FieldPredicate {
             | Self::ClusterId(_)
             | Self::SeqId(_)
             | Self::Accession(_)
+            | Self::Gene(_)
+            | Self::Pe(_)
+            | Self::Reviewed(_)
             | Self::Has3d(_)
             | Self::Tier { .. } => EvalCostTier::Tier0IndexBitmap,
             Self::ClusterSize(_) | Self::CentroidLen(_) | Self::ConservedPct(_) => {
@@ -751,6 +757,7 @@ impl FieldPredicate {
             Self::ClusterId(np) => Some(Self::ClusterId(np.invert_ord())),
             Self::SeqId(np) => Some(Self::SeqId(np.invert_ord())),
             Self::IsCentroid(want) => Some(Self::IsCentroid(!want)),
+            Self::Reviewed(want) => Some(Self::Reviewed(!want)),
             Self::Has3d(cf) => {
                 let inv = match cf {
                     ConformationFilter::With3dEnsemble => ConformationFilter::Without3dEnsemble,
@@ -761,6 +768,7 @@ impl FieldPredicate {
             Self::Species(sp) => Some(Self::Species(sp.invert())),
             Self::FamilyName(sp) => Some(Self::FamilyName(sp.invert())),
             Self::Accession(sp) => Some(Self::Accession(sp.invert())),
+            Self::Gene(sp) => Some(Self::Gene(sp.invert())),
             Self::Tier { tiers, polarity } => Some(Self::Tier {
                 tiers: tiers.clone(),
                 polarity: polarity.invert(),

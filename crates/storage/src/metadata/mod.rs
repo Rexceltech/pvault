@@ -23,8 +23,8 @@ pub use crate::spool::CrcFileWriter;
 pub use builder::{ExternalRunBudget, StreamingMetadataBuilder};
 pub use csr::{CsrStringSpool, ZeroCopyStringTable};
 pub use index::{
-    DecodedAccessionStemEntry, MetadataIndex, SeqTaxRankCache, SortedStemJoinCursor,
-    SpeciesNamespacePresence, UniRef100PrefixPresence,
+    DecodedAccessionStemEntry, MetadataIndex, RoaringKeyRange, SeqTaxRankCache,
+    SortedStemJoinCursor, SpeciesNamespacePresence, UniRef100PrefixPresence,
 };
 pub use merge::{
     ExternalKWayMerger, ExternalRunItem, RadixBucket16, sort_accessions_radix_multikey,

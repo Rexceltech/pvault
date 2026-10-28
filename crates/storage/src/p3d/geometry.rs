@@ -213,15 +213,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 
     /// Computes `(helix_pct, sheet_pct, coil_pct)` in `[0.0, 100.0]` for `chain_id`'s State 0
-    /// reference torsion frame with zero heap allocation.
+    /// reference torsion frame in $O(1)$ zero-I/O time from Section 4 (`SoaStructure3dArena`, `INV-P3-SOA-3D`).
     #[must_use]
     pub fn chain_secondary_structure_pcts(&self, chain_id: P3dChainId) -> Option<(f32, f32, f32)> {
         let view = self.index_view();
-        let entry = view.chain_entry(chain_id)?;
-        let state0_conf = view.confs().get(entry.first_conf_id as usize)?;
-        let extent = state0_conf.frame_extent()?;
-        let bytes = self.storage().fetch_extent(extent).ok()?;
-        AnchoredTorsionFrame::secondary_structure_pcts_from_bytes(&bytes)
+        let _entry = view.chain_entry(chain_id)?;
+        Some(
+            view.soa_3d()
+                .secondary_structure_pcts(chain_id.get() as usize),
+        )
     }
 
     /// Returns the number of active hinge residues between `State 0` and `State 1` for `chain_id`
@@ -233,7 +233,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        if entry.conf_count < 2 {
+        if view.soa_3d().conf_count(chain_id.get() as usize) < 2 {
             return Ok(0);
         }
         let state1_idx = (entry.first_conf_id as usize).saturating_add(1);
@@ -256,7 +256,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        if entry.conf_count < 2 {
+        if view.soa_3d().conf_count(chain_id.get() as usize) < 2 {
             return Ok(0.0);
         }
         let conf_start = entry.first_conf_id as usize;

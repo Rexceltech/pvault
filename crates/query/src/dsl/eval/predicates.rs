@@ -1,7 +1,10 @@
 //! Single-Predicate 4-Tier Domain Evaluators (`pvault_query::dsl::eval::predicates`).
 
 use core::num::NonZeroU32;
-use pvault_core::types::{ClusterId, FamilyId, LengthBucket, Percentage, PfamTier, SeqId, TaxId};
+use pvault_core::types::{
+    ClusterId, FamilyId, LengthBucket, Percentage, PfamTier, ProteinExistence, SeqId, TaxId,
+};
+use pvault_storage::metadata::RoaringKeyRange;
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
@@ -25,6 +28,9 @@ impl<S: VaultStorage> VaultService<S> {
             FieldPredicate::ClusterId(np) => Ok(self.eval_cluster_id_predicate(np, candidates)),
             FieldPredicate::SeqId(np) => Ok(self.eval_seq_id_predicate(np, candidates)),
             FieldPredicate::Accession(sp) => Ok(self.eval_accession_predicate(sp, candidates)),
+            FieldPredicate::Gene(sp) => Ok(self.eval_gene_predicate(sp, candidates)),
+            FieldPredicate::Pe(np) => Ok(self.eval_pe_predicate(np, candidates)),
+            FieldPredicate::Reviewed(want) => Ok(self.eval_reviewed_predicate(*want, candidates)),
             FieldPredicate::Has3d(conf_filter) => {
                 Ok(self.eval_has_3d_filter(candidates, *conf_filter))
             }
@@ -90,6 +96,113 @@ impl<S: VaultStorage> VaultService<S> {
                 pos_bm |= bm.as_ref();
             }
         }
+        self.apply_polarity_bitmap(candidates, pos_bm, polarity)
+    }
+
+    #[inline]
+    fn eval_reviewed_predicate(
+        &self,
+        want_reviewed: bool,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        let rev_bm = self.reader().metadata().bitmap_for_reviewed();
+        match (candidates, want_reviewed) {
+            (Some(c), true) => c & rev_bm,
+            (None, true) => rev_bm.clone(),
+            (Some(c), false) => c - rev_bm,
+            (None, false) => self.full_universe_bitmap() - rev_bm,
+        }
+    }
+
+    #[inline]
+    fn eval_pe_predicate(
+        &self,
+        np: &NumericPredicate<u8>,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        let meta = self.reader().metadata();
+        let positive_np = match np {
+            NumericPredicate::Compare {
+                op: CompOp::Lt | CompOp::Le,
+                val,
+            } => NumericPredicate::Between {
+                min: 1,
+                max: if matches!(np, NumericPredicate::Compare { op: CompOp::Lt, .. }) {
+                    val.saturating_sub(1)
+                } else {
+                    *val
+                },
+                polarity: PredicatePolarity::Positive,
+            },
+            other => other.clone(),
+        };
+        let mut pos_bm = RoaringBitmap::new();
+        for pe in ProteinExistence::ALL {
+            if positive_np.matches_ord(pe.as_u8()) {
+                pos_bm |= meta.bitmap_for_pe(pe);
+            }
+        }
+        match candidates {
+            Some(c) => c & &pos_bm,
+            None => pos_bm,
+        }
+    }
+
+    #[inline]
+    fn eval_gene_predicate(
+        &self,
+        sp: &StringMatchPredicate,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        let meta = self.reader().metadata();
+        let key_range = candidates.and_then(RoaringKeyRange::from_bitmap);
+        let (pos_bm, polarity) = match sp {
+            StringMatchPredicate::Exact { pattern, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let bm = meta.bitmap_for_gene(pattern, kr).unwrap_or_default();
+                (bm, *polarity)
+            }
+            StringMatchPredicate::Prefix { prefix, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let bm = meta.bitmap_for_gene_prefix(prefix, kr);
+                (bm, *polarity)
+            }
+            StringMatchPredicate::InSet { values, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let mut u = RoaringBitmap::new();
+                for v in values {
+                    if let Some(bm) = meta.bitmap_for_gene(v, kr) {
+                        u |= bm;
+                    }
+                }
+                (u, *polarity)
+            }
+            StringMatchPredicate::Contains { needle, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let pos_sp = StringMatchPredicate::Contains {
+                    needle: needle.clone(),
+                    polarity: PredicatePolarity::Positive,
+                };
+                let mut u = RoaringBitmap::new();
+                for idx in 0..meta.gene_count() {
+                    if let Some(gname) = meta.gene_name_at(idx)
+                        && pos_sp.matches_str(gname)
+                        && let Some(bm) = meta.bitmap_for_gene(gname, kr)
+                    {
+                        u |= bm;
+                    }
+                }
+                (u, *polarity)
+            }
+        };
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)
     }
 

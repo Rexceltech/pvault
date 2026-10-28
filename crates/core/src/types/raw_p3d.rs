@@ -202,19 +202,19 @@ pub enum ConformationStateRole {
     },
 }
 
-/// Identifies one of the 6 canonical sections in an orthogonal `.p3d` Structural Vault.
+/// Identifies one of the 6 canonical sections in an orthogonal `.p3d` Structural Vault (`PVAULT32`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum P3dSectionKind {
-    /// Section 0: Fixed 32 KiB `.p3d` Header & Global rANS Torsion CDF Tables.
+    /// Section 0: Fixed 32 KiB `.p3d` Header (`SidecarHeader` + `RawP3dHeader` + `RawProvenanceBlock`).
     Header = 0,
-    /// Section 1: Sorted Chain Join Directory (`[RawP3dChainEntry]`, 32B/entry).
+    /// Section 1: Sorted Chain Join Directory (`[RawP3dChainEntry]`, 16B/entry).
     ChainJoinDir = 1,
     /// Section 2: 3D Conformation Directory (`[RawConformationEntry]`, 32B/entry).
     ConformationDir = 2,
-    /// Section 3: 64-byte-aligned 5-bit `State3Di` Structural Alphabet Arena.
+    /// Section 3: 64-byte-aligned 5-bit `State3Di` Structural Alphabet Arena (`state3di_checkpoints` + `packed_3di`).
     State3DiArena = 3,
-    /// Section 4: Hybrid Chain Metadata & Inverted Bitmap Index (`MetadataIndex`).
+    /// Section 4: Columnar 3D Structural Metadata Arena (`SoaStructure3dView`, `PV3DSOA2`).
     ChainMetadataArena = 4,
     /// Section 5: 3D Conformation Frame Arena (`AnchoredTorsionFrame` State 0 + rANS `ConformationDelta`).
     ConformationArena = 5,
@@ -251,31 +251,31 @@ impl P3dSectionKind {
     }
 }
 
-/// `.p3d` Section 1: Sorted Chain Join Directory Entry (`32 bytes`, 2 per 64B CPU cache line).
+/// 8-byte sidecar magic for the Phase 3 Columnar 3D Structural Sidecar (`"PV3DSID2"`).
+pub const PV3D_SIDECAR_MAGIC: [u8; 8] = *b"PV3DSID2";
+
+/// 8-byte magic identifier for the Phase 3 `SoaStructure3dView` header (`"PV3DSOA2"`).
+pub const PV3D_SOA_MAGIC: [u8; 8] = *b"PV3DSOA2";
+
+/// Canonical stride (`64` chains) for `state3di_checkpoints: [u64; num_chains.div_ceil(64)]`
+/// inside `State3DiArena` (`INV-P3-3DI-ARENA`).
+pub const STATE3DI_CHECKPOINT_STRIDE: usize = 64;
+
+/// `.p3d` Section 1: Sorted Chain Join Directory Entry (`16 bytes`, 4 per 64B CPU cache line, `INV-P3-SOA-3D`).
 ///
 /// Sorted deterministically by `(seq_hash64, span_start, span_len)` so content-addressed cross-table
 /// joins from `.pvault` to `.p3d` execute in $O(\log N_{\text{chains}})$ binary search with zero heap allocations.
-#[repr(C, align(32))]
+#[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawP3dChainEntry {
     /// 64-bit content-addressed hash (`SeqHash64`) of the chain's ungapped `Residue` sequence.
     pub seq_hash64: u64,
     /// Contiguous starting `ConfId` in `.p3d` Section 2 (`ConformationDir`); `first_conf_id` is always `State 0`.
     pub first_conf_id: u32,
-    /// Number of conformations (`State 0` + `States 1..M`) attached to this chain (`>= 1`).
-    pub conf_count: u16,
     /// 0-based starting residue coordinate on the full sequence (`ResidueSpan.start`).
     pub span_start: u16,
     /// Non-zero residue count modeled by this structural chain (`ResidueSpan.len`).
     pub span_len: u16,
-    /// Experimental resolution in hundredths of an Angstrom (`0` if predicted / non-crystallographic).
-    pub resolution_hundredths: u16,
-    /// Number of `State3Di` tokens packed at `state3di_offset` in Section 3 (`State3DiArena`).
-    pub state3di_len: u16,
-    /// Explicit zero padding for 32-byte alignment.
-    pub pad: u16,
-    /// Byte offset into `.p3d` Section 3 (`State3DiArena`) for this chain's 5-bit packed `State3Di` slice.
-    pub state3di_offset: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<SectionKind>>() == 1);
@@ -290,8 +290,8 @@ const _: () = assert!(core::mem::size_of::<Option<P3dChainId>>() == 4);
 const _: () = assert!(core::mem::size_of::<ConformationStateRole>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<ConformationStateRole>>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<P3dSectionKind>>() == 1);
-const _: () = assert!(core::mem::size_of::<RawP3dChainEntry>() == 32);
-const _: () = assert!(core::mem::align_of::<RawP3dChainEntry>() == 32);
+const _: () = assert!(core::mem::size_of::<RawP3dChainEntry>() == 16);
+const _: () = assert!(core::mem::align_of::<RawP3dChainEntry>() == 16);
 
 impl RawP3dChainEntry {
     #[inline]
@@ -314,14 +314,247 @@ impl RawP3dChainEntry {
 
     #[inline]
     #[must_use]
-    pub const fn resolution(&self) -> Option<ExperimentalResolution> {
-        ExperimentalResolution::from_hundredths(self.resolution_hundredths)
+    pub const fn conf_id_range(&self, conf_count: u16) -> Range<u32> {
+        self.first_conf_id..(self.first_conf_id.saturating_add(conf_count as u32))
+    }
+}
+
+/// Identifies one of the 6 `1 B/chain` Structure-of-Arrays (`SoA`) 3D structural columns in `PVAULT32` (`INV-P3-SOA-3D`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Structure3dColumnId {
+    /// State 0 mean pLDDT confidence score (`0..=100`).
+    MeanPlddt = 0,
+    /// State 0 minimum residue pLDDT confidence score (`0..=100`).
+    MinPlddt = 1,
+    /// `StructureSource` (`0 = Experimental`, `1 = PredictedAf3Boltz2`, `2 = PredictedEsmFold`).
+    SourceKind = 2,
+    /// State 0 quantized $\alpha$-helix percentage (`round(helix_pct * 2.0)` in `0..=200`, `0.5%` steps).
+    HelixPct = 3,
+    /// State 0 quantized $\beta$-sheet percentage (`round(sheet_pct * 2.0)` in `0..=200`, `0.5%` steps).
+    SheetPct = 4,
+    /// State 0 quantized loop/coil percentage (`round(coil_pct * 2.0)` in `0..=200`, `0.5%` steps).
+    CoilPct = 5,
+}
+
+impl Structure3dColumnId {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; 6] = [
+        Self::MeanPlddt,
+        Self::MinPlddt,
+        Self::SourceKind,
+        Self::HelixPct,
+        Self::SheetPct,
+        Self::CoilPct,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
     }
 
     #[inline]
     #[must_use]
-    pub const fn conf_id_range(&self) -> Range<u32> {
-        self.first_conf_id..(self.first_conf_id.saturating_add(self.conf_count as u32))
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// 64-byte (`1 CPU cache line`) header at the start of `.p3d` Section 4 (`ChainMetadataArena`) in `PVAULT32` (`INV-P3-SOA-3D`).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawSoaStructure3dHeader {
+    pub magic: [u8; 8],
+    pub num_chains: u64,
+    pub u8_col_offsets: [u32; Structure3dColumnId::COUNT],
+    pub resolution_offset: u32,
+    pub conf_count_offset: u32,
+    pub reserved: [u8; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<RawSoaStructure3dHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RawSoaStructure3dHeader>() == 64);
+
+/// Computes the 64-byte aligned byte length of a `[u8; num_chains]` column in `SoaStructure3dView`.
+#[inline]
+#[must_use]
+pub const fn aligned_p3d_u8_col_byte_len(num_chains: usize) -> usize {
+    (num_chains + 63) & !63
+}
+
+/// Computes the 64-byte aligned byte length of a `[u16; num_chains]` column in `SoaStructure3dView`.
+#[inline]
+#[must_use]
+pub const fn aligned_p3d_u16_col_byte_len(num_chains: usize) -> usize {
+    let bytes = num_chains * core::mem::size_of::<u16>();
+    (bytes + 63) & !63
+}
+
+/// Computes the exact byte length of `.p3d` Section 4 (`RawSoaStructure3dHeader` +
+/// `6 * pad64([u8; num_chains])` + `2 * pad64([u16; num_chains])`).
+#[inline]
+#[must_use]
+pub const fn expected_soa_structure3d_byte_len(num_chains: usize) -> usize {
+    let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
+    let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
+    core::mem::size_of::<RawSoaStructure3dHeader>()
+        + (Structure3dColumnId::COUNT * u8_col_bytes)
+        + (2 * u16_col_bytes)
+}
+
+/// Zero-copy Structure-of-Arrays (`SoA`) view over the 8 structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
+#[derive(Copy, Clone, Debug)]
+pub struct SoaStructure3dView<'a> {
+    num_chains: usize,
+    u8_columns: [&'a [u8]; Structure3dColumnId::COUNT],
+    resolution_hundredths: &'a [u16],
+    conf_counts: &'a [u16],
+}
+
+impl<'a> SoaStructure3dView<'a> {
+    /// Parses and validates a zero-copy [`SoaStructure3dView`] from `section_bytes`.
+    #[must_use]
+    pub fn from_bytes(section_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
+        if section_bytes.len() < hdr_size {
+            return None;
+        }
+        let hdr: &RawSoaStructure3dHeader =
+            bytemuck::try_from_bytes(&section_bytes[..hdr_size]).ok()?;
+        if hdr.magic != PV3D_SOA_MAGIC {
+            return None;
+        }
+        if usize::try_from(hdr.num_chains).ok()? != expected_num_chains {
+            return None;
+        }
+
+        let mut u8_columns = [&[][..]; Structure3dColumnId::COUNT];
+        for (i, &off) in hdr.u8_col_offsets.iter().enumerate() {
+            let start = off as usize;
+            let end = start.checked_add(expected_num_chains)?;
+            u8_columns[i] = section_bytes.get(start..end)?;
+        }
+
+        let u16_byte_len = expected_num_chains.checked_mul(core::mem::size_of::<u16>())?;
+        let res_start = hdr.resolution_offset as usize;
+        let res_end = res_start.checked_add(u16_byte_len)?;
+        let res_bytes = section_bytes.get(res_start..res_end)?;
+        let resolution_hundredths: &[u16] = if res_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(res_bytes).ok()?
+        };
+
+        let conf_start = hdr.conf_count_offset as usize;
+        let conf_end = conf_start.checked_add(u16_byte_len)?;
+        let conf_bytes = section_bytes.get(conf_start..conf_end)?;
+        let conf_counts: &[u16] = if conf_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(conf_bytes).ok()?
+        };
+
+        Some(Self {
+            num_chains: expected_num_chains,
+            u8_columns,
+            resolution_hundredths,
+            conf_counts,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_chains(&self) -> usize {
+        self.num_chains
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn u8_column(&self, id: Structure3dColumnId) -> &'a [u8] {
+        self.u8_columns[id.as_usize()]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolution_hundredths(&self) -> &'a [u16] {
+        self.resolution_hundredths
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn conf_counts(&self) -> &'a [u16] {
+        self.conf_counts
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn mean_plddt_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::MeanPlddt.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn min_plddt_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::MinPlddt.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn source_kind(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::SourceKind.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn source(&self, chain_idx: usize) -> Option<StructureSource> {
+        StructureSource::from_u8(self.source_kind(chain_idx))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn helix_pct_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::HelixPct.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn sheet_pct_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::SheetPct.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn coil_pct_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::CoilPct.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn secondary_structure_pcts(&self, chain_idx: usize) -> (f32, f32, f32) {
+        (
+            f32::from(self.helix_pct_q(chain_idx)) * 0.5,
+            f32::from(self.sheet_pct_q(chain_idx)) * 0.5,
+            f32::from(self.coil_pct_q(chain_idx)) * 0.5,
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolution_hundredths_at(&self, chain_idx: usize) -> u16 {
+        self.resolution_hundredths[chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolution(&self, chain_idx: usize) -> Option<ExperimentalResolution> {
+        ExperimentalResolution::from_hundredths(self.resolution_hundredths[chain_idx])
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn conf_count(&self, chain_idx: usize) -> u16 {
+        self.conf_counts[chain_idx]
     }
 }
 

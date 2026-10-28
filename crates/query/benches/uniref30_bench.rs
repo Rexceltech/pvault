@@ -579,6 +579,24 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
+    u30_scans.bench_function("uniref30_where_gene_tp53_dnak_page50", |b| {
+        common::ensure_rayon_pool();
+        let svc = common::uniref30_service_plain();
+        let spec = MetadataFilterSpec::parse_where(Some(
+            "gene = ('P53', 'DNAK', 'GROL', 'RECA') AND len = 100..600",
+        ))
+        .expect("u30_gene_spec")
+        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        let _ = svc
+            .filter_metadata_with_summary(&spec)
+            .expect("warm u30 gene filter_metadata_with_summary");
+        b.iter(|| {
+            let rep = svc
+                .filter_metadata_with_summary(black_box(&spec))
+                .expect("u30 gene filter_metadata_with_summary");
+            black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+        });
+    });
     u30_scans.finish();
 
     let mut u30_centroid_bio_group = c.benchmark_group("uniref30_where_centroid_biophysics_345m");
@@ -726,6 +744,25 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("p3d_swissprot_helix_pct_soa_filter_uniref30", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_with_3d();
+            let helix_3d_spec = MetadataFilterSpec::parse_where(Some(
+                "has_3d = true AND plddt >= 85 AND helix_pct >= 40.0",
+            ))
+            .expect("helix_3d_spec")
+            .with_page(FilterPageRequest::new_interactive(0, Some(10)));
+            let _ = svc
+                .filter_metadata_with_summary(&helix_3d_spec)
+                .expect("warm helix_3d_spec");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&helix_3d_spec))
+                    .expect("uniref30 filter_metadata_with_summary helix_3d");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+
         c.bench_function("p3d_swissprot_c2h2_zinc_finger_3d_biophys_uniref30", |b| {
             common::ensure_rayon_pool();
             let svc = common::uniref30_service_with_3d();
@@ -782,6 +819,31 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 black_box(fresh_svc)
             });
         });
+
+        let mut u30_gene_pe_group = c.benchmark_group("uniref30_where_gene_pe_345m");
+        MeasurementTier::LargeCorpus.configure_group(
+            &mut u30_gene_pe_group,
+            Some(Throughput::Elements(345_238_555)),
+        );
+        u30_gene_pe_group.bench_function("page50_with_summary", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let gene_pe_spec = MetadataFilterSpec::parse_where(Some(
+                "gene = ('DNAK', 'GROL', 'TUFA', 'RPB1', 'ATPA') AND pe <= 2 AND len = 100..800",
+            ))
+            .expect("u30_gene_pe_spec")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            let _ = svc
+                .filter_metadata_with_summary(&gene_pe_spec)
+                .expect("warm u30_gene_pe_spec");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&gene_pe_spec))
+                    .expect("u30_gene_pe_spec");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+        u30_gene_pe_group.finish();
 
         let mut u30_exact_bio_group =
             c.benchmark_group("p3d_swissprot_exact_biophysics_3d_uniref30");

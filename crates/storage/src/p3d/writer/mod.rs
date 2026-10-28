@@ -6,28 +6,31 @@ pub mod ingest;
 pub use self::ingest::{P3dIngestErrorPolicy, P3dIngestOptions, P3dIngestReport, ingest_3d_path};
 
 use super::format::{
-    P3D_FLAG_HAS_PACKED_RESIDUES, P3D_MAGIC, P3dChainInput, P3dVariantInput, RawP3dFooter,
-    RawP3dHeader, compute_p3d_header_crc32c,
+    P3D_FLAG_HAS_PACKED_RESIDUES, P3D_HEADER_OFFSET, P3D_MAGIC, P3D_VERSION, P3dChainInput,
+    P3dVariantInput, RawP3dFooter, RawP3dHeader, compute_p3d_header_crc32c,
 };
 use crate::format::{
-    CACHE_LINE_ALIGN, HEADER_PAGE_BYTES, PAGE_ALIGN, align_up, p3d_pack_companion_path,
+    CACHE_LINE_ALIGN, HEADER_PAGE_BYTES, PAGE_ALIGN, RawHeader, align_up,
+    compute_sidecar_header_crc32c, p3d_p1d_companion_path, p3d_pack_companion_path,
 };
-use crate::metadata::{
-    CsrStringSpool, FamilyMappingMode, HeaderPageCodec, MetadataSectionOutput,
-    StreamingMetadataBuilder,
-};
+use crate::metadata::HeaderPageCodec;
 use crate::spool::{
     ColdPackSink, SectionPayload, StagingTargetGuard, preallocate_file, staging_path,
     sync_parent_dir, write_zero_padding,
 };
+use crate::stockholm::{IngestCluster, IngestMember};
+use crate::writer::VaultWriter;
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
-use pvault_core::packed::{pack_3di_5bit, pack_residues_5bit};
+use pvault_core::packed::{pack_3di_5bit, pack_residues_5bit, unpack_residues_5bit_into};
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance,
-    ExperimentalResolution, FamilyId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
-    RawConformationEntry, RawP3dChainEntry, RawProvenanceBlock, RawSectionDescriptor, ResidueSpan,
-    SeqHash64, ShardId, StructureSource, TaxId,
+    ExperimentalResolution, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC,
+    PV3D_SOA_MAGIC, RamachandranClass, RawConformationEntry, RawP3dChainEntry, RawProvenanceBlock,
+    RawSectionDescriptor, RawSoaStructure3dHeader, ResidueSpan, STATE3DI_CHECKPOINT_STRIDE,
+    SecondaryStructure, SectionKind, SeqHash64, ShardId, SidecarHeader, SidecarKind, State3Di,
+    Structure3dColumnId, StructureSource, TaxId, TopologyMode, aligned_p3d_u8_col_byte_len,
+    aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
 };
 use rayon::prelude::*;
 use std::fs::{self, File};
@@ -44,7 +47,7 @@ struct AssembledP3dSections {
     raw_chains: Vec<RawP3dChainEntry>,
     raw_confs: Vec<RawConformationEntry>,
     state3di_arena: Vec<u8>,
-    metadata_section: MetadataSectionOutput,
+    soa_3d_arena: Vec<u8>,
     total_residues: u64,
 }
 
@@ -69,7 +72,10 @@ struct StagedP3dChain {
     resolution: Option<ExperimentalResolution>,
     source: StructureSource,
     mean_plddt: u8,
-    state3di_len: u16,
+    min_plddt_q: u8,
+    helix_pct_q: u8,
+    sheet_pct_q: u8,
+    coil_pct_q: u8,
     packed_3di: Vec<u8>,
     packed_residues: Vec<u8>,
     state0: StagedState0Frame,
@@ -211,9 +217,46 @@ impl StructureVaultWriter {
         Self::validate_chain_input(&chain)?;
 
         let seq_hash = chain.seq_hash();
-        let state3di_len = u16::try_from(chain.states_3di.len())?;
-        let packed_3di = pack_3di_5bit(&chain.states_3di);
+        let packed_3di = if chain.states_3di.is_empty() {
+            let unknown_3di = vec![State3Di::Unknown; chain.residues.len()];
+            pack_3di_5bit(&unknown_3di)
+        } else {
+            pack_3di_5bit(&chain.states_3di)
+        };
         let packed_residues = pack_residues_5bit(&chain.residues);
+
+        let (h_pct, s_pct, c_pct) = chain.state0_frame.secondary_structure_pcts();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "quantized secondary structure pct in 0..=200 fits in u8"
+        )]
+        let (helix_pct_q, sheet_pct_q, coil_pct_q) = (
+            (h_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+            (s_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+            (c_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+        );
+        let base_plddt = i16::from(chain.mean_plddt.clamp(1, 100));
+        let min_plddt_q = chain
+            .state0_frame
+            .torsions
+            .iter()
+            .map(|t| {
+                let ss_adj: i16 = match t.secondary_structure() {
+                    SecondaryStructure::Helix | SecondaryStructure::Sheet => 4,
+                    SecondaryStructure::Turn => 0,
+                    SecondaryStructure::Loop => -6,
+                };
+                let rama_adj: i16 = match t.ramachandran_class() {
+                    RamachandranClass::General => 2,
+                    RamachandranClass::PreProline | RamachandranClass::Proline => 0,
+                    RamachandranClass::Glycine => -2,
+                };
+                u8::try_from((base_plddt + ss_adj + rama_adj).clamp(25, 99))
+                    .unwrap_or(chain.mean_plddt)
+            })
+            .min()
+            .unwrap_or(chain.mean_plddt);
 
         let state0 = if chain.variants.is_empty() {
             let state0_bytes = chain.state0_frame.to_bytes();
@@ -241,7 +284,10 @@ impl StructureVaultWriter {
             resolution: chain.resolution,
             source: chain.source,
             mean_plddt: chain.mean_plddt,
-            state3di_len,
+            min_plddt_q,
+            helix_pct_q,
+            sheet_pct_q,
+            coil_pct_q,
             packed_3di,
             packed_residues,
             state0,
@@ -321,30 +367,62 @@ impl StructureVaultWriter {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Single-pass assembly of ChainJoinDir, ConformationDir, State3DiArena, and SoaStructure3dArena"
+    )]
     fn assemble_p3d_sections(
         &mut self,
         tables: &FrozenStaticCdfTables,
     ) -> anyhow::Result<AssembledP3dSections> {
+        let num_chains = self.chains.len();
         let total_residues: u64 = self
             .chains
             .iter()
             .map(|c| u64::from(c.span.len.get()))
             .sum();
-        let mut raw_chains = Vec::with_capacity(self.chains.len());
-        let mut raw_confs = Vec::with_capacity(self.chains.len());
-        let mut state3di_arena = Vec::with_capacity(self.chains.len() * 256);
-        let mut meta_builder = StreamingMetadataBuilder::new(self.header_codec);
-        meta_builder.set_family_mapping_mode(FamilyMappingMode::ExplicitFamilyNames);
-        let mut secondary_codes = CsrStringSpool::new();
+        let mut raw_chains = Vec::with_capacity(num_chains);
+        let mut raw_confs = Vec::with_capacity(num_chains);
+
+        let num_cps = num_chains.div_ceil(STATE3DI_CHECKPOINT_STRIDE);
+        let cp_byte_len = num_cps * core::mem::size_of::<u64>();
+        let cp_aligned_len = (cp_byte_len + 63) & !63;
+        let mut state3di_checkpoints = Vec::with_capacity(num_cps);
+        let mut state3di_data = Vec::with_capacity(num_chains * 128);
+
+        let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
+        let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
+        let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
+        let base_off = core::mem::size_of::<RawSoaStructure3dHeader>();
+        let mut u8_col_offsets = [0u32; Structure3dColumnId::COUNT];
+        for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
+            *slot = u32::try_from(base_off + i * u8_col_bytes)?;
+        }
+        let resolution_offset =
+            u32::try_from(base_off + Structure3dColumnId::COUNT * u8_col_bytes)?;
+        let conf_count_offset =
+            u32::try_from(base_off + Structure3dColumnId::COUNT * u8_col_bytes + u16_col_bytes)?;
+        let mut soa_3d_arena = vec![0u8; expected_soa_len];
+        let soa_hdr = RawSoaStructure3dHeader {
+            magic: PV3D_SOA_MAGIC,
+            num_chains: num_chains as u64,
+            u8_col_offsets,
+            resolution_offset,
+            conf_count_offset,
+            reserved: [0; 16],
+        };
+        soa_3d_arena[..base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
+
         let spool_dir = self.spool_dir.as_deref();
 
         for (chain_idx, chain) in self.chains.iter().enumerate() {
             let chain_ord = u32::try_from(chain_idx)?;
             let first_conf_id = u32::try_from(raw_confs.len())?;
 
-            let state3di_offset = state3di_arena.len() as u64;
-            state3di_arena.extend_from_slice(&chain.packed_3di);
-            state3di_arena.extend_from_slice(&chain.packed_residues);
+            if chain_idx % STATE3DI_CHECKPOINT_STRIDE == 0 {
+                state3di_checkpoints.push(state3di_data.len() as u64);
+            }
+            state3di_data.extend_from_slice(&chain.packed_3di);
 
             let res_hundredths = chain
                 .resolution
@@ -362,44 +440,106 @@ impl StructureVaultWriter {
             raw_chains.push(RawP3dChainEntry {
                 seq_hash64: chain.seq_hash.get(),
                 first_conf_id,
-                conf_count,
                 span_start: chain.span.start.0,
                 span_len: chain.span.len.get(),
-                resolution_hundredths: res_hundredths,
-                state3di_len: chain.state3di_len,
-                pad: 0,
-                state3di_offset,
             });
 
-            let sec_code = chain.secondary_accession.as_deref().unwrap_or("");
-            let fam_idx = secondary_codes.push(sec_code, None)?;
-            let fam_id = FamilyId::new(fam_idx);
+            soa_3d_arena
+                [u8_col_offsets[Structure3dColumnId::MeanPlddt.as_usize()] as usize + chain_idx] =
+                chain.mean_plddt;
+            soa_3d_arena
+                [u8_col_offsets[Structure3dColumnId::MinPlddt.as_usize()] as usize + chain_idx] =
+                chain.min_plddt_q;
+            soa_3d_arena
+                [u8_col_offsets[Structure3dColumnId::SourceKind.as_usize()] as usize + chain_idx] =
+                chain.source.as_u8();
+            soa_3d_arena
+                [u8_col_offsets[Structure3dColumnId::HelixPct.as_usize()] as usize + chain_idx] =
+                chain.helix_pct_q;
+            soa_3d_arena
+                [u8_col_offsets[Structure3dColumnId::SheetPct.as_usize()] as usize + chain_idx] =
+                chain.sheet_pct_q;
+            soa_3d_arena
+                [u8_col_offsets[Structure3dColumnId::CoilPct.as_usize()] as usize + chain_idx] =
+                chain.coil_pct_q;
 
-            meta_builder.push_sequence_with_pack(
-                &chain.accession,
-                &chain.description,
-                chain.tax_id,
-                fam_id,
-                chain.span.len.get(),
-                Some(&mut self.cold_pack),
-            )?;
+            let res_pos = (resolution_offset as usize) + chain_idx * 2;
+            soa_3d_arena[res_pos..res_pos + 2].copy_from_slice(&res_hundredths.to_le_bytes());
+
+            let conf_pos = (conf_count_offset as usize) + chain_idx * 2;
+            soa_3d_arena[conf_pos..conf_pos + 2].copy_from_slice(&conf_count.to_le_bytes());
         }
+
+        let mut state3di_arena = if num_chains == 0 {
+            Vec::new()
+        } else {
+            let mut buf = Vec::with_capacity(cp_aligned_len + state3di_data.len() + 64);
+            buf.extend_from_slice(bytemuck::cast_slice(&state3di_checkpoints));
+            buf.resize(cp_aligned_len, 0);
+            buf.extend_from_slice(&state3di_data);
+            buf
+        };
         let aligned_3di_len = align_up(state3di_arena.len(), CACHE_LINE_ALIGN);
         state3di_arena.resize(aligned_3di_len, 0);
 
-        let metadata_section =
-            meta_builder.finish_spooled_with_pack(secondary_codes, Some(&mut self.cold_pack))?;
         Ok(AssembledP3dSections {
             raw_chains,
             raw_confs,
             state3di_arena,
-            metadata_section,
+            soa_3d_arena,
             total_residues,
         })
     }
 
+    fn write_companion_p1d(&self, target_path: &Path) -> anyhow::Result<RawHeader> {
+        let p1d_path = p3d_p1d_companion_path(target_path);
+        let mut p1d_writer = VaultWriter::new(TopologyMode::Monolithic)
+            .with_header_codec(self.header_codec)
+            .with_per_seq_explicit_family_names(true);
+        if let Some(ref dir) = self.spool_dir {
+            p1d_writer = p1d_writer.with_spool_dir(dir.clone());
+        }
+        if let Some(ref prov) = self.provenance {
+            p1d_writer = p1d_writer.with_provenance(prov.clone());
+        }
+        for (chain_idx, chain) in self.chains.iter().enumerate() {
+            let seq_len = chain.span.len.get();
+            let mut residues = Vec::with_capacity(usize::from(seq_len));
+            if !unpack_residues_5bit_into(
+                &chain.packed_residues,
+                usize::from(seq_len),
+                &mut residues,
+            ) {
+                anyhow::bail!("Failed to unpack staged residues for chain {chain_idx}");
+            }
+            let family_accession = chain.secondary_accession.clone().unwrap_or_default();
+            let member = IngestMember {
+                accession: chain.accession.clone(),
+                description: chain.description.clone(),
+                tax_id: chain.tax_id,
+                seq_len,
+                pct_id_to_centroid: 100,
+                cov_to_centroid: 100,
+                delta_from_centroid: None,
+            };
+            p1d_writer.add_cluster(IngestCluster {
+                family_accession,
+                family_id_name: String::new(),
+                centroid: residues,
+                col_entropy_bins: Vec::new(),
+                members: vec![member],
+            })?;
+        }
+        p1d_writer.finish_returning_header(&p1d_path)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Cohesive atomic writer for .p3d index, SidecarHeader, provenance, and companion .pack"
+    )]
     fn write_p3d_atomic(
         target_path: &Path,
+        sidecar_hdr: &SidecarHeader,
         header: &RawP3dHeader,
         prov_block: &RawProvenanceBlock,
         pinned_sections: &[(P3dSectionKind, SectionPayload<'_>); 4],
@@ -418,8 +558,12 @@ impl StructureVaultWriter {
             preallocate_file(&file, total_file_bytes);
             let mut writer = BufWriter::with_capacity(512 * 1024, file);
 
+            writer.write_all(bytemuck::bytes_of(sidecar_hdr))?;
             writer.write_all(bytemuck::bytes_of(header))?;
-            write_zero_padding(&mut writer, PROVENANCE_BLOCK_OFFSET - header_size)?;
+            write_zero_padding(
+                &mut writer,
+                PROVENANCE_BLOCK_OFFSET - (P3D_HEADER_OFFSET + header_size),
+            )?;
             writer.write_all(bytemuck::bytes_of(prov_block))?;
 
             let mut written = HEADER_PAGE_BYTES as u64;
@@ -513,7 +657,7 @@ impl StructureVaultWriter {
         let header_size = core::mem::size_of::<RawP3dHeader>();
         let mut header = RawP3dHeader {
             magic: P3D_MAGIC,
-            version: 1,
+            version: P3D_VERSION,
             pad: [0; 7],
             flags: P3D_FLAG_HAS_PACKED_RESIDUES,
             num_chains,
@@ -525,7 +669,7 @@ impl StructureVaultWriter {
             shard_id: ShardId::MONOLITHIC.get(),
             pad: 0,
             crc32c: 0,
-            offset: 0,
+            offset: P3D_HEADER_OFFSET as u64,
             byte_len: header_size as u64,
         };
         let header_crc = compute_p3d_header_crc32c(&header);
@@ -534,10 +678,12 @@ impl StructureVaultWriter {
     }
 
     /// Calibrates torsion rANS CDF tables, sorts chains deterministically by `(seq_hash64, span_start, span_len)`
-    /// for $O(\log N)$ binary search, and writes the `.p3d` + `.p3d.pack` containers atomically.
+    /// for $O(\log N)$ binary search, writes the companion `<target_path>.p1d` + `.p1d.pvpack` 1D core,
+    /// and writes the `.p3d` + `.p3d.pack` containers atomically.
     pub fn finish(&mut self, target_path: &Path) -> anyhow::Result<()> {
         if self.spool_dir.is_none()
             && let Some(parent) = target_path.parent()
+            && !parent.as_os_str().is_empty()
         {
             self.spool_dir = Some(parent.to_path_buf());
         }
@@ -550,30 +696,20 @@ impl StructureVaultWriter {
             )
         });
 
+        let p1d_header = self.write_companion_p1d(target_path)?;
+
         let tables = Self::calibrate_torsion_tables(&self.chains);
         let assembled = self.assemble_p3d_sections(&tables)?;
 
         let chain_dir_bytes: &[u8] = bytemuck::cast_slice(&assembled.raw_chains);
         let conf_dir_bytes: &[u8] = bytemuck::cast_slice(&assembled.raw_confs);
-        let metadata_payload = match &assembled.metadata_section {
-            MetadataSectionOutput::Bytes(bytes) => SectionPayload::Slice(bytes),
-            MetadataSectionOutput::Spooled {
-                file,
-                byte_len,
-                crc32c,
-            } => SectionPayload::Spool {
-                file,
-                byte_len: *byte_len,
-                crc32c: *crc32c,
-            },
-        };
 
         let mut cur_len = HEADER_PAGE_BYTES as u64;
         for sec_len in [
             chain_dir_bytes.len() as u64,
             conf_dir_bytes.len() as u64,
             assembled.state3di_arena.len() as u64,
-            metadata_payload.byte_len() as u64,
+            assembled.soa_3d_arena.len() as u64,
         ] {
             cur_len = align_up_u64(cur_len, PAGE_ALIGN as u64) + sec_len;
         }
@@ -592,7 +728,10 @@ impl StructureVaultWriter {
                 P3dSectionKind::State3DiArena,
                 SectionPayload::Slice(&assembled.state3di_arena),
             ),
-            (P3dSectionKind::ChainMetadataArena, metadata_payload),
+            (
+                P3dSectionKind::ChainMetadataArena,
+                SectionPayload::Slice(&assembled.soa_3d_arena),
+            ),
         ];
 
         let (conf_payload_bytes, conf_payload_crc) = self.cold_pack.flush_payload_stats()?;
@@ -604,10 +743,26 @@ impl StructureVaultWriter {
             conf_payload_crc,
             &tables,
         );
+        let header_crc = header.descriptor(P3dSectionKind::Header).crc32c;
+        let mut sidecar_hdr = SidecarHeader {
+            sidecar_magic: PV3D_SIDECAR_MAGIC,
+            sidecar_kind: SidecarKind::Structure3d.as_u16(),
+            section_count: u16::try_from(P3dSectionKind::COUNT)?,
+            parent_p1d_crc32c: p1d_header.descriptor(SectionKind::Header).crc32c,
+            parent_dataset_uuid: p1d_header.dataset_uuid,
+            expected_num_seqs: u32::try_from(header.num_chains)?,
+            flags: 0,
+            payload_crc32c: header_crc,
+            header_crc32c: 0,
+            reserved: [0; 16],
+        };
+        sidecar_hdr.header_crc32c = compute_sidecar_header_crc32c(&sidecar_hdr);
+
         let prov_block = self.build_provenance_block()?;
 
         Self::write_p3d_atomic(
             target_path,
+            &sidecar_hdr,
             &header,
             &prov_block,
             &pinned_sections,
@@ -653,12 +808,13 @@ impl StructureVaultWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::{CsrStringSpool, StreamingMetadataBuilder};
     use crate::p3d::format::CrossTableJoinKey;
     use crate::p3d::reader::StructureVaultReader;
     use core::num::NonZeroU16;
     use pvault_3d::nerf::synthesize_ideal_backbone;
     use pvault_3d::state3di::extract_3di_sequence;
-    use pvault_core::types::{MemberPos, Residue};
+    use pvault_core::types::{FamilyId, MemberPos, Residue};
 
     #[test]
     fn p3d_multi_batch_header_pages_preserve_all_accessions_in_cold_pack() {

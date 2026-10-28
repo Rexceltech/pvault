@@ -3,7 +3,6 @@
 use super::format::{P3D_MAGIC, P3dPinnedIndexView, RawP3dFooter};
 use crate::backend::{MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage};
 use crate::format::{IntegrityPolicy, p3d_pack_companion_path, validate_pvpack_envelope};
-use crate::metadata::MetadataIndex;
 use bytes::Bytes;
 use memmap2::{Advice, Mmap};
 use pvault_core::types::{ByteExtent, P3dSectionKind};
@@ -94,11 +93,8 @@ impl LocalP3dMmapStorage {
         )?;
         MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
 
-        let hot_dir_bytes = header.descriptor(P3dSectionKind::ChainMetadataArena).offset as usize;
-        let willneed_len = hot_dir_bytes
-            .min(index_byte_len)
-            .min(MAX_STARTUP_WILLNEED_BYTES);
-        let _ = mmap.advise_range(Advice::WillNeed, 0, willneed_len);
+        let hot_dir_bytes = index_byte_len.min(MAX_STARTUP_WILLNEED_BYTES);
+        let _ = mmap.advise_range(Advice::WillNeed, 0, hot_dir_bytes);
 
         Ok(Self {
             index_path: file_path.to_path_buf(),
@@ -118,6 +114,7 @@ impl LocalP3dMmapStorage {
             P3dSectionKind::ChainJoinDir,
             P3dSectionKind::ConformationDir,
             P3dSectionKind::State3DiArena,
+            P3dSectionKind::ChainMetadataArena,
         ] {
             let desc = header.descriptor(kind);
             MmapSliceOwner::advise_hugepage_span(
@@ -125,28 +122,6 @@ impl LocalP3dMmapStorage {
                 desc.offset as usize,
                 desc.byte_len as usize,
             );
-        }
-
-        let meta_desc = header.descriptor(P3dSectionKind::ChainMetadataArena);
-        let meta_off = meta_desc.offset as usize;
-        let meta_len = meta_desc.byte_len as usize;
-        if meta_len > 0
-            && meta_off.saturating_add(meta_len) <= mmap.len()
-            && let Ok(meta_idx) = MetadataIndex::from_owned_bytes(MmapSliceOwner::slice_bytes(
-                mmap, meta_off, meta_len,
-            ))
-        {
-            let page_span = meta_idx.page_arena_relative_span();
-            if page_span.start > 0 {
-                MmapSliceOwner::advise_hugepage_span(mmap, meta_off, page_span.start);
-            }
-            if page_span.end > page_span.start {
-                MmapSliceOwner::advise_random_span(
-                    mmap,
-                    meta_off.saturating_add(page_span.start),
-                    page_span.len(),
-                );
-            }
         }
     }
 }
