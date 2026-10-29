@@ -1414,6 +1414,143 @@ pub fn eval_u8_range_mask64(col: &[u8], lo: u8, hi: u8) -> u64 {
     mask
 }
 
+/// Scalar reference implementation for [`eval_u16_range_mask64`].
+#[inline]
+#[must_use]
+pub const fn eval_u16_range_mask64_scalar(slice: &[u16], lo: u16, hi: u16) -> u64 {
+    if lo > hi {
+        return 0;
+    }
+    let n = if slice.len() < 64 { slice.len() } else { 64 };
+    let span = hi.wrapping_sub(lo);
+    let mut mask = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        if slice[i].wrapping_sub(lo) <= span {
+            mask |= 1u64 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// Evaluates a closed `u16` interval `[lo, hi]` across up to 64 contiguous elements of `slice`,
+/// returning a `u64` bitmask (`bit k == 1` iff `lo <= slice[k] <= hi`, `INV-SIMD-U16-RANGE-MASK64`).
+///
+/// - On `x86_64` with `avx2`, evaluates 32 `u16` lanes per iteration via unsigned clamping
+///   (`_mm256_min_epu16(_mm256_max_epu16(v, v_lo), v_hi)` + `_mm256_cmpeq_epi16` + `_mm256_packs_epi16` +
+///   `_mm256_permute4x64_epi64::<0xD8>` + `_mm256_movemask_epi8`), with a dedicated 64-element fast path.
+/// - On `wasm32` with `simd128`, evaluates 16 `u16` lanes per iteration via `u16x8_max` + `u16x8_min` +
+///   `u16x8_eq` + `i8x16_narrow_i16x8` + `i8x16_bitmask`.
+#[inline]
+#[must_use]
+#[cfg_attr(
+    any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ),
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm256_loadu_si256 and v128_load support arbitrary unaligned byte addresses"
+    )
+)]
+pub fn eval_u16_range_mask64(slice: &[u16], lo: u16, hi: u16) -> u64 {
+    if lo > hi || slice.is_empty() {
+        return 0;
+    }
+    let n = slice.len().min(64);
+    let mut mask = 0u64;
+    let mut idx = 0usize;
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi16, _mm256_loadu_si256, _mm256_max_epu16, _mm256_min_epu16,
+            _mm256_movemask_epi8, _mm256_packs_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16,
+        };
+        // SAFETY: `cfg(target_feature = "avx2")` guarantees AVX2 register broadcast intrinsics are available.
+        let (v_lo, v_hi) = unsafe {
+            (
+                _mm256_set1_epi16(lo.cast_signed()),
+                _mm256_set1_epi16(hi.cast_signed()),
+            )
+        };
+        let ptr = slice.as_ptr();
+        if n == 64 {
+            // SAFETY: `n == 64 <= slice.len()` guarantees 64 `u16`s (`128` bytes = 4 `__m256i` vectors)
+            // are readable starting at `ptr`.
+            return unsafe {
+                let raw0 = _mm256_loadu_si256(ptr.cast::<__m256i>());
+                let raw1 = _mm256_loadu_si256(ptr.add(16).cast::<__m256i>());
+                let raw2 = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+                let raw3 = _mm256_loadu_si256(ptr.add(48).cast::<__m256i>());
+
+                let eq0 =
+                    _mm256_cmpeq_epi16(_mm256_min_epu16(_mm256_max_epu16(raw0, v_lo), v_hi), raw0);
+                let eq1 =
+                    _mm256_cmpeq_epi16(_mm256_min_epu16(_mm256_max_epu16(raw1, v_lo), v_hi), raw1);
+                let eq2 =
+                    _mm256_cmpeq_epi16(_mm256_min_epu16(_mm256_max_epu16(raw2, v_lo), v_hi), raw2);
+                let eq3 =
+                    _mm256_cmpeq_epi16(_mm256_min_epu16(_mm256_max_epu16(raw3, v_lo), v_hi), raw3);
+
+                let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq0, eq1));
+                let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq2, eq3));
+                let m0 = u64::from(_mm256_movemask_epi8(p01).cast_unsigned());
+                let m1 = u64::from(_mm256_movemask_epi8(p23).cast_unsigned());
+                m0 | (m1 << 32)
+            };
+        }
+        while idx + 32 <= n {
+            // SAFETY: `idx + 32 <= n <= slice.len()` guarantees 32 readable `u16`s (`64` bytes) at `ptr.add(idx)`.
+            let chunk_mask = unsafe {
+                let raw0 = _mm256_loadu_si256(ptr.add(idx).cast::<__m256i>());
+                let raw1 = _mm256_loadu_si256(ptr.add(idx + 16).cast::<__m256i>());
+                let eq0 =
+                    _mm256_cmpeq_epi16(_mm256_min_epu16(_mm256_max_epu16(raw0, v_lo), v_hi), raw0);
+                let eq1 =
+                    _mm256_cmpeq_epi16(_mm256_min_epu16(_mm256_max_epu16(raw1, v_lo), v_hi), raw1);
+                let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq0, eq1));
+                _mm256_movemask_epi8(p01).cast_unsigned()
+            };
+            mask |= u64::from(chunk_mask) << idx;
+            idx += 32;
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            i8x16_bitmask, i8x16_narrow_i16x8, u16x8_eq, u16x8_max, u16x8_min, u16x8_splat, v128,
+            v128_load,
+        };
+        let v_lo = u16x8_splat(lo);
+        let v_hi = u16x8_splat(hi);
+        let ptr = slice.as_ptr();
+        while idx + 16 <= n {
+            // SAFETY: `idx + 16 <= n <= slice.len()` guarantees 16 readable `u16`s (`32` bytes) at `ptr.add(idx)`.
+            let chunk_mask = unsafe {
+                let raw0 = v128_load(ptr.add(idx).cast::<v128>());
+                let raw1 = v128_load(ptr.add(idx + 8).cast::<v128>());
+                let eq0 = u16x8_eq(u16x8_min(u16x8_max(raw0, v_lo), v_hi), raw0);
+                let eq1 = u16x8_eq(u16x8_min(u16x8_max(raw1, v_lo), v_hi), raw1);
+                i8x16_bitmask(i8x16_narrow_i16x8(eq0, eq1))
+            };
+            mask |= u64::from(chunk_mask) << idx;
+            idx += 16;
+        }
+    }
+
+    let span = hi.wrapping_sub(lo);
+    while idx < n {
+        if slice[idx].wrapping_sub(lo) <= span {
+            mask |= 1u64 << idx;
+        }
+        idx += 1;
+    }
+    mask
+}
+
 /// Evaluates an arbitrary 256-bit lookup table `lut: &[u64; 4]` across up to 64 contiguous bytes
 /// of `col`, returning a `u64` bitmask (`bit k == 1` iff `(lut[col[k] >> 6] >> (col[k] & 63)) & 1 != 0`).
 #[inline]
@@ -2067,6 +2204,41 @@ mod tests {
                 buf[pos] = Residue::W.as_u8();
                 assert_eq!(find_teddy_pair_candidates(&buf, &masks0), Some(pos));
                 buf[pos] = Residue::A.as_u8();
+            }
+        }
+    }
+
+    #[test]
+    fn eval_u16_range_mask64_matches_scalar_across_all_lengths_and_boundaries() {
+        let mut buf = [0u16; 70];
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = match i % 7 {
+                0 => 0,
+                1 => 1,
+                2 => 80 + u16::try_from(i).expect("fits"),
+                3 => 350,
+                4 => 32_767,
+                5 => 32_768,
+                _ => 65_535,
+            };
+        }
+        let intervals = [
+            (0u16, 0u16),
+            (0, 1),
+            (80, 350),
+            (100, 99), // inverted lo > hi
+            (32_767, 32_768),
+            (32_768, 65_535),
+            (0, 65_535),
+        ];
+        for &(lo, hi) in &intervals {
+            for len in 0..=70 {
+                let slice = &buf[..len];
+                assert_eq!(
+                    eval_u16_range_mask64(slice, lo, hi),
+                    eval_u16_range_mask64_scalar(slice, lo, hi),
+                    "mismatch at len={len}, lo={lo}, hi={hi}"
+                );
             }
         }
     }

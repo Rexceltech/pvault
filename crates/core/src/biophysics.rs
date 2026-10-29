@@ -13,6 +13,7 @@
 //! - Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$)
 
 use crate::packed::packed_5bit_byte_len;
+pub use crate::simd::eval_u16_range_mask64;
 use crate::simd::{eval_u8_lut_mask64, eval_u8_range_mask64, packed_8x_5bit_has_lane_eq};
 use crate::types::{
     BiophysicsColumnId, PVSOA_BIOPHYS_MAGIC, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry,
@@ -1463,13 +1464,15 @@ const fn i8_to_u8_biased(v: i8) -> u8 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CompiledBiophysRepr {
-    /// 256-bit lookup table over quantized byte index `0..=255`, paired with the valid domain mask,
-    /// optional closed contiguous interval `(p_lo, p_hi)`, and total active quantized bins (`0..=256`).
+    /// 256-bit lookup table over quantized byte index `0..=255`, paired with the pre-resolved
+    /// `SoA` column ID, valid domain mask, optional closed contiguous interval `(p_lo, p_hi)`,
+    /// and total active quantized bins (`0..=256`).
     ByteLut {
         lut: [u64; 4],
         domain_mask: [u64; 4],
         single_interval: Option<(u8, u8)>,
         active_bins: u16,
+        col_id: BiophysicsColumnId,
     },
     /// Sorted, non-overlapping inclusive intervals `(lo, hi)` of deca-Daltons (`0..=65535`) for `MolecularWeightDa`.
     MwDecaIntervals(Vec<(u16, u16)>),
@@ -1555,6 +1558,25 @@ impl CompiledBiophysPredicate {
         )]
         let active_bins = total_ones as u16;
 
+        let col_id = match metric {
+            BiophysicsMetric::IsoelectricPoint => BiophysicsColumnId::IsoelectricPoint,
+            BiophysicsMetric::Gravy => BiophysicsColumnId::Gravy,
+            BiophysicsMetric::NetChargePh74 => BiophysicsColumnId::NetChargePh74,
+            BiophysicsMetric::ShannonEntropyBits => BiophysicsColumnId::ShannonEntropyBits,
+            BiophysicsMetric::AliphaticIndex => BiophysicsColumnId::AliphaticIndex,
+            BiophysicsMetric::CysCount => BiophysicsColumnId::CysCount,
+            BiophysicsMetric::ProCount => BiophysicsColumnId::ProCount,
+            BiophysicsMetric::TrpTyrCount => BiophysicsColumnId::TrpTyrCount,
+            BiophysicsMetric::AromaticPct => BiophysicsColumnId::AromaticPct,
+            BiophysicsMetric::FractionChargedResidues => {
+                BiophysicsColumnId::FractionChargedResidues
+            }
+            BiophysicsMetric::Uv280Extinction => BiophysicsColumnId::Uv280Extinction,
+            BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
+            BiophysicsMetric::CysPct => BiophysicsColumnId::CysPct,
+            BiophysicsMetric::MolecularWeightDa => unreachable!(),
+        };
+
         Self {
             metric,
             repr: CompiledBiophysRepr::ByteLut {
@@ -1562,6 +1584,7 @@ impl CompiledBiophysPredicate {
                 domain_mask,
                 single_interval,
                 active_bins,
+                col_id,
             },
         }
     }
@@ -1877,12 +1900,10 @@ impl CompiledBiophysPredicate {
             CompiledBiophysRepr::ByteLut {
                 lut,
                 single_interval,
+                col_id,
                 ..
             } => {
-                let Some(col_id) = self.column_id() else {
-                    return 0;
-                };
-                let full_col = soa.column(col_id);
+                let full_col = soa.column(*col_id);
                 if let Some((lo, hi)) = *single_interval {
                     let simd_len = (full_col.len().saturating_sub(base_seq_idx))
                         .min(n.next_multiple_of(32).min(64));
@@ -1908,27 +1929,6 @@ impl CompiledBiophysPredicate {
             }
         }
     }
-}
-
-/// Evaluates a closed `u16` interval `[lo, hi]` across up to 64 contiguous elements of `slice`,
-/// returning a `u64` bitmask (`bit k == 1` iff `lo <= slice[k] && slice[k] <= hi`).
-#[inline]
-#[must_use]
-pub const fn eval_u16_range_mask64(slice: &[u16], lo: u16, hi: u16) -> u64 {
-    if lo > hi {
-        return 0;
-    }
-    let n = if slice.len() < 64 { slice.len() } else { 64 };
-    let span = hi.wrapping_sub(lo);
-    let mut mask = 0u64;
-    let mut i = 0usize;
-    while i < n {
-        if slice[i].wrapping_sub(lo) <= span {
-            mask |= 1u64 << i;
-        }
-        i += 1;
-    }
-    mask
 }
 
 /// Zero-copy Structure-of-Arrays (`SoA`) view over the 14 `1 B/seq` biophysical columns and
@@ -2191,7 +2191,7 @@ impl<'a> SoaBiophysView<'a> {
     }
 
     /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s for a single sequence `seq_idx`
-    /// touching only the referenced `1 B/seq` columns.
+    /// touching only the referenced `1 B/seq` columns (`INV-CENTROID-ZONE-SHORTCIRCUIT`).
     #[inline]
     #[must_use]
     pub fn evaluate_member(
@@ -2205,21 +2205,24 @@ impl<'a> SoaBiophysView<'a> {
                 CompiledBiophysRepr::ByteLut {
                     lut,
                     single_interval,
+                    col_id,
                     ..
                 } => {
-                    let Some(col_id) = cp.column_id() else {
+                    let Some(&val) = self.columns[col_id.as_usize()].get(seq_idx) else {
                         return false;
                     };
-                    let val = self.columns[col_id.as_usize()][seq_idx];
                     if let Some((lo, hi)) = *single_interval {
-                        val >= lo && val <= hi
+                        val.wrapping_sub(lo) <= hi.wrapping_sub(lo)
                     } else {
                         (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
                     }
                 }
                 CompiledBiophysRepr::MwDecaIntervals(ivs) => {
-                    let mass_q =
-                        self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()][seq_idx];
+                    let Some(&mass_q) =
+                        self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()].get(seq_idx)
+                    else {
+                        return false;
+                    };
                     let mw_deca = member_mw_deca_da(seq_len, mass_q);
                     ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
                 }

@@ -12,10 +12,11 @@
 use crate::backend::VaultStorage;
 use crate::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use crate::reader::VaultReader;
+use memmap2::Mmap;
 use pvault_core::types::{P3dChainId, P3dSectionKind, SectionKind};
 use roaring::RoaringBitmap;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -238,7 +239,8 @@ fn decode_and_validate_p3djoin_entries(
     Some(entries.into_boxed_slice())
 }
 
-/// Attempts to load and validate a cached [`super::P3dJoinIndex`] from `<vault>.p3djoin`.
+/// Attempts to load and validate a cached [`super::P3dJoinIndex`] from `<vault>.p3djoin`
+/// (`INV-P3DJOIN-MMAP-AND-UNCHECKED-ROARING`).
 /// Returns `None` if the sidecar does not exist, fails CRC32C validation, or does not match `stamp`.
 #[must_use]
 pub fn try_load_p3djoin_sidecar(
@@ -246,13 +248,18 @@ pub fn try_load_p3djoin_sidecar(
     stamp: &P3dJoinParentStamp,
     chain_lengths: &RoaringBitmap,
 ) -> Option<super::P3dJoinIndex> {
-    let mut file = File::open(sidecar_path).ok()?;
+    let file = File::open(sidecar_path).ok()?;
     let file_len = file.metadata().ok()?.len();
     if !(64..=MAX_SIDECAR_FILE_BYTES).contains(&file_len) {
         return None;
     }
-    let mut buf = Vec::with_capacity(usize::try_from(file_len).ok()?);
-    file.read_to_end(&mut buf).ok()?;
+    #[expect(
+        unsafe_code,
+        reason = "Mmap::map over immutable .p3djoin sidecar written atomically via .tmp.<pid>.<nonce> rename"
+    )]
+    // SAFETY: `.p3djoin` sidecars are immutable snapshots persisted atomically via `.tmp.<pid>.<nonce>`
+    // + `std::fs::rename` (`try_save_p3djoin_sidecar`), never modified or truncated in-place.
+    let buf = unsafe { Mmap::map(&file).ok()? };
     if buf.len() < 64 {
         return None;
     }
@@ -288,7 +295,7 @@ pub fn try_load_p3djoin_sidecar(
         return None;
     }
 
-    let acc_matches = RoaringBitmap::deserialize_from(bitmap_bytes).ok()?;
+    let acc_matches = RoaringBitmap::deserialize_unchecked_from(bitmap_bytes).ok()?;
     let seq_to_chain =
         decode_and_validate_p3djoin_entries(entries_bytes, hdr.entries_crc32c, stamp)?;
     let has_multi_chain_seqs = (seq_to_chain.len() as u64) > acc_matches.len();

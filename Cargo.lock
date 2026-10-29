@@ -1167,6 +1167,7 @@ dependencies = [
  "crc32c",
  "criterion",
  "flate2",
+ "memmap2",
  "nonmax",
  "object_store",
  "pvault-3d",

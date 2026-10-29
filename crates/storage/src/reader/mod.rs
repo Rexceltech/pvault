@@ -2998,9 +2998,10 @@ where
         if cfg.has_seq_pred() && !seq_pred(seq_id, &singleton_seq_entry(cmeta.centroid_len)) {
             continue;
         }
-        if ctx
-            .soa
-            .evaluate_member(cfg.compiled_biophys, abs_idx, cmeta.centroid_len)
+        if cfg.compiled_biophys.is_empty()
+            || ctx
+                .soa
+                .evaluate_member(cfg.compiled_biophys, abs_idx, cmeta.centroid_len)
         {
             acc.push_id(raw_id);
         }
@@ -3172,6 +3173,72 @@ struct GallopClusterMatchParams {
     first_cand: u32,
 }
 
+/// Lazily-populated 64-sequence aligned SIMD evaluation cache for [`evaluate_gallop_cluster_candidates`]
+/// (`INV-GALLOP-CHUNK64-WINDOW-CACHE`).
+///
+/// Avoids computing a 64-sequence SIMD bitmask on sparse 64-sequence blocks (`< 8` candidates),
+/// while amortizing `SoaBiophysView::evaluate_chunk64` and `eval_u16_range_mask64` across all
+/// remaining candidates whenever a 64-sequence window contains a dense candidate cluster (`>= 8` hits).
+#[derive(Copy, Clone)]
+struct GallopChunk64Cache {
+    seen_block_base: usize,
+    seen_hits: u8,
+    cached_block_base: usize,
+    cached_mask: u64,
+}
+
+const GALLOP_CHUNK64_MIN_HITS: u8 = 8;
+const GALLOP_CHUNK64_MIN_CLUSTER_MEMBERS: u32 = 32;
+
+impl GallopChunk64Cache {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            seen_block_base: usize::MAX,
+            seen_hits: 0,
+            cached_block_base: usize::MAX,
+            cached_mask: 0,
+        }
+    }
+
+    #[inline]
+    fn matches_biophys(
+        &mut self,
+        ctx: ClusterZoneScanCtx<'_>,
+        abs_idx: usize,
+        seq_len: u16,
+    ) -> bool {
+        let cfg = ctx.cfg;
+        let block_base = abs_idx & !63;
+        let bit = 1u64 << (abs_idx & 63);
+        if self.cached_block_base == block_base {
+            return (self.cached_mask & bit) != 0;
+        }
+        if self.seen_block_base == block_base {
+            self.seen_hits = self.seen_hits.saturating_add(1);
+            if self.seen_hits >= GALLOP_CHUNK64_MIN_HITS {
+                let n = ctx.seq_lens.len().saturating_sub(block_base).min(64);
+                let mask =
+                    ctx.soa
+                        .evaluate_chunk64(cfg.compiled_biophys, ctx.seq_lens, block_base, n);
+                self.cached_block_base = block_base;
+                self.cached_mask = mask;
+                return (mask & bit) != 0;
+            }
+        } else {
+            self.seen_block_base = block_base;
+            self.seen_hits = 1;
+        }
+        ctx.soa
+            .evaluate_member(cfg.compiled_biophys, abs_idx, seq_len)
+    }
+}
+
+struct GallopScanState {
+    acc: RoaringRunAccumulator,
+    chunk_cache: GallopChunk64Cache,
+}
+
 #[inline]
 fn evaluate_gallop_cluster_candidates<FS>(
     params: GallopClusterMatchParams,
@@ -3179,22 +3246,47 @@ fn evaluate_gallop_cluster_candidates<FS>(
     iter: &mut roaring::bitmap::Iter<'_>,
     ctx: ClusterZoneScanCtx<'_>,
     seq_pred: &FS,
-    acc: &mut RoaringRunAccumulator,
+    state: &mut GallopScanState,
 ) -> Option<u32>
 where
     FS: Fn(SeqId, &RawSeqEntry) -> bool,
 {
     let cfg = ctx.cfg;
-    let only_centroids = cfg.only_centroids();
+    if cfg.only_centroids() {
+        if params.first_cand == cmeta.first_seq_id {
+            let abs_idx = params.first_cand as usize;
+            if let Some(seq_id) = SeqId::new(params.first_cand)
+                && cfg.matches_seq_len(cmeta.centroid_len)
+                && (!cfg.has_seq_pred()
+                    || seq_pred(seq_id, &singleton_seq_entry(cmeta.centroid_len)))
+                && (params.zone_all_match
+                    || ctx
+                        .soa
+                        .evaluate_member(cfg.compiled_biophys, abs_idx, cmeta.centroid_len))
+            {
+                state.acc.push_id(params.first_cand);
+            }
+        }
+        return advance_iter_past_cluster_from(iter, params.first_cand, params.member_limit);
+    }
+
     let has_seq_pred = cfg.has_seq_pred();
     let needs_deltas = cfg.needs_member_deltas();
+    let use_chunk64_cache =
+        !params.zone_all_match && cmeta.member_count >= GALLOP_CHUNK64_MIN_CLUSTER_MEMBERS;
     let mut cur_seq = params.first_cand;
     loop {
         let abs_idx = cur_seq as usize;
-        if (!only_centroids || cur_seq == cmeta.first_seq_id)
-            && let Some(seq_id) = SeqId::new(cur_seq)
-            && let Some(&seq_len) = ctx.seq_lens.get(abs_idx)
+        if let Some(&seq_len) = ctx.seq_lens.get(abs_idx)
             && cfg.matches_seq_len(seq_len)
+            && (params.zone_all_match
+                || if use_chunk64_cache {
+                    state.chunk_cache.matches_biophys(ctx, abs_idx, seq_len)
+                } else {
+                    ctx.soa
+                        .evaluate_member(cfg.compiled_biophys, abs_idx, seq_len)
+                })
+            && let Some(seq_id) = SeqId::new(cur_seq)
         {
             let pass_seq = if has_seq_pred {
                 let entry = if needs_deltas {
@@ -3211,13 +3303,8 @@ where
             } else {
                 true
             };
-            if pass_seq
-                && (params.zone_all_match
-                    || ctx
-                        .soa
-                        .evaluate_member(cfg.compiled_biophys, abs_idx, seq_len))
-            {
-                acc.push_id(cur_seq);
+            if pass_seq {
+                state.acc.push_id(cur_seq);
             }
         }
         match iter.next() {
@@ -3242,7 +3329,10 @@ where
     FS: Fn(SeqId, &RawSeqEntry) -> bool,
 {
     let cfg = ctx.cfg;
-    let mut acc = RoaringRunAccumulator::new();
+    let mut state = GallopScanState {
+        acc: RoaringRunAccumulator::new(),
+        chunk_cache: GallopChunk64Cache::new(),
+    };
     let mut cur_rel_c = 0usize;
     let mut iter = base.iter();
     if slice.chunk_start_seq > 0 {
@@ -3288,7 +3378,7 @@ where
                 let member_limit = next_seq.min(slice.chunk_end_seq);
                 let mut cur_seq = raw_seq_id;
                 loop {
-                    acc.push_id(cur_seq);
+                    state.acc.push_id(cur_seq);
                     match iter.next() {
                         Some(next_cand) if u64::from(next_cand) < member_limit => {
                             cur_seq = next_cand;
@@ -3312,12 +3402,12 @@ where
                     &mut iter,
                     ctx,
                     seq_pred,
-                    &mut acc,
+                    &mut state,
                 );
             }
         }
     }
-    acc.finish()
+    state.acc.finish()
 }
 
 #[inline]
