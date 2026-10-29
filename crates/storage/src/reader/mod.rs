@@ -1,6 +1,6 @@
 //! Zero-Copy Storage Reader & Cluster Delta Reconstruction Engine (`pvault_storage::reader`).
 
-use crate::backend::VaultStorage;
+use crate::backend::{ScopedSequentialGuard, VaultStorage};
 use crate::format::{DomainSidecarView, IntegrityPolicy, PinnedIndexView};
 use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::delta_codec::{
@@ -13,9 +13,9 @@ use pvault_core::delta::{compose_delta, transcode_to_a3m};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
-    ByteExtent, ClusterId, ClusterMemberRole, DatasetProvenance, EntropyBin, FamilyId,
-    LengthBucket, PfamTier, ProvenanceView, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys,
-    RawSeqEntry, Residue, SeqId, SequenceDelta, TaxId, ZoneMatch,
+    BiophysColumnMask, ByteExtent, ClusterId, ClusterMemberRole, DatasetProvenance, EntropyBin,
+    FamilyId, LengthBucket, PfamTier, ProvenanceView, RawClusterBiophysZone, RawClusterMeta,
+    RawSeqBiophys, RawSeqEntry, Residue, SeqId, SequenceDelta, TaxId, ZoneMatch,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -201,6 +201,37 @@ impl<S: VaultStorage> VaultReader<S> {
     #[inline]
     pub const fn storage(&self) -> &S {
         &self.storage
+    }
+
+    /// Acquires an RAII guard that promotes Section 3 `centroid_aa_arena` to `MADV_SEQUENTIAL`
+    /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-RAII-DROP-2`).
+    #[inline]
+    pub fn scoped_sequential_centroids(&self) -> ScopedSequentialGuard<'_> {
+        ScopedSequentialGuard::centroids(&self.storage)
+    }
+
+    /// Acquires an RAII guard that promotes Section 3 `centroid_entropy_arena` to `MADV_SEQUENTIAL`
+    /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-RAII-DROP-2`).
+    #[inline]
+    pub fn scoped_sequential_centroid_entropy(&self) -> ScopedSequentialGuard<'_> {
+        ScopedSequentialGuard::centroid_entropy(&self.storage)
+    }
+
+    /// Acquires an RAII guard that promotes Section 2 `member_deltas` to `MADV_SEQUENTIAL`
+    /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-RAII-DROP-2`).
+    #[inline]
+    pub fn scoped_sequential_member_deltas(&self) -> ScopedSequentialGuard<'_> {
+        ScopedSequentialGuard::member_deltas(&self.storage)
+    }
+
+    /// Acquires an RAII guard that promotes the selected Section 7 `BiophysIndex` columns in `mask`
+    /// to `MADV_SEQUENTIAL` and restores `MADV_RANDOM` on drop (`INV-MADVISE-BIOPHYS-MASK-4`).
+    #[inline]
+    pub fn scoped_sequential_biophys_columns(
+        &self,
+        mask: BiophysColumnMask,
+    ) -> ScopedSequentialGuard<'_> {
+        ScopedSequentialGuard::biophys_columns(&self.storage, mask)
     }
 
     #[inline]
@@ -992,6 +1023,7 @@ impl<S: VaultStorage> VaultReader<S> {
         let num_multi = view.header().num_multi_clusters as usize;
 
         let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
+            let _deltas_guard = self.scoped_sequential_member_deltas();
             let mut bm = if clusters.len() >= 4_096 {
                 let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
                 let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
@@ -1136,6 +1168,14 @@ impl<S: VaultStorage> VaultReader<S> {
         let num_multi = view.header().num_multi_clusters as usize;
 
         let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
+            let _biophys_guard =
+                (!cfg.only_centroids && !cfg.compiled_biophys.is_empty()).then(|| {
+                    self.scoped_sequential_biophys_columns(CompiledBiophysPredicate::column_mask(
+                        cfg.compiled_biophys,
+                    ))
+                });
+            let _deltas_guard = (!cfg.only_centroids && cfg.needs_member_deltas)
+                .then(|| self.scoped_sequential_member_deltas());
             let mut bm = if clusters.len() >= 4_096 {
                 let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
                 let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);

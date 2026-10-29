@@ -6,7 +6,7 @@ use super::format::{
     ResolvedP3dChain,
 };
 use super::reader::StructureVaultReader;
-use crate::backend::VaultStorage;
+use crate::backend::{ScopedSequentialGuard, VaultStorage};
 use crate::format::PinnedIndexView;
 use core::num::NonZeroU32;
 use pvault_3d::nerf::{
@@ -180,7 +180,6 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let scorer_1d = prep.use_1d.then(|| QueryKmerScorer::new(&prep.query_aa));
         let (min_len, max_len) = homolog_centroid_len_bounds(query_len);
 
-        self.storage().advise_sequential_centroids(true);
         let scorer_3di_is_short_bypass = scorer_3di
             .as_ref()
             .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
@@ -195,6 +194,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 .map(|(idx, _)| (PrefilterScore::default(), idx))
                 .collect()
         } else {
+            let _state3di_seq_guard = ScopedSequentialGuard::centroids(self.storage());
+            let _p1d_aa_seq_guard = prep
+                .use_1d
+                .then(|| self.companion_p1d().scoped_sequential_centroids());
             chains
                 .par_chunks(STATE3DI_CHECKPOINT_STRIDE)
                 .enumerate()
@@ -268,7 +271,6 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 })
                 .collect()
         };
-        self.storage().advise_sequential_centroids(false);
 
         if candidates.len() > SHORTLIST_CAP {
             candidates.select_nth_unstable_by(SHORTLIST_CAP, |a, b| {

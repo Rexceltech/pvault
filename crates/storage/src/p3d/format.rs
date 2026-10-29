@@ -904,6 +904,24 @@ impl<'a> P3dPinnedIndexView<'a> {
         self.state3di_data
     }
 
+    /// Returns the relative byte spans (`checkpoints_span`, `state3di_data_span`) inside
+    /// `P3dSectionKind::State3DiArena` (`INV-MADVISE-SUBSPAN-LAYOUT-2`).
+    #[inline]
+    #[must_use]
+    pub fn state3di_arena_relative_spans(
+        &self,
+    ) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
+        let sec_len = self.state3di_arena.len();
+        let num_chains = usize::try_from(self.header.num_chains).unwrap_or(0);
+        if sec_len == 0 || num_chains == 0 {
+            return (0..0, 0..0);
+        }
+        let num_cps = num_chains.div_ceil(STATE3DI_CHECKPOINT_STRIDE);
+        let cp_byte_len = num_cps.saturating_mul(core::mem::size_of::<u64>());
+        let cp_aligned_len = ((cp_byte_len + 63) & !63).min(sec_len);
+        (0..cp_aligned_len, cp_aligned_len..sec_len)
+    }
+
     #[inline]
     #[must_use]
     pub const fn metadata_arena(&self) -> &'a [u8] {

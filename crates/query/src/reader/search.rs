@@ -389,12 +389,12 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 })
                 .collect()
         } else {
-            self.reader.storage().advise_sequential_centroids(true);
+            let _seq_guard = self.reader.scoped_sequential_centroids();
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = total_clusters.div_ceil(target_chunks).clamp(256, 32_768);
             let num_chunks = total_clusters.div_ceil(chunk_len);
             let scorer_ref = &scorer;
-            let cands = (0..num_chunks)
+            (0..num_chunks)
                 .into_par_iter()
                 .flat_map_iter(|chunk_idx| {
                     let start_c = chunk_idx * chunk_len;
@@ -422,9 +422,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                         outcome.is_candidate().then_some((outcome.score(), c_idx))
                     })
                 })
-                .collect();
-            self.reader.storage().advise_sequential_centroids(false);
-            cands
+                .collect()
         };
 
         if candidates.len() > SHORTLIST_CAP {
@@ -719,54 +717,55 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
 
         // Full Scan Path: Partition `0..total_clusters` into `target_chunks`
         // contiguous chunks (`8..=64` across active Rayon workers) and build disjoint `RoaringBitmap`s in parallel.
-        self.storage().advise_sequential_centroids(true);
-        let num_chunks = total_clusters.div_ceil(chunk_len);
-        let mut out = (0..num_chunks)
-            .into_par_iter()
-            .map(|chunk_idx| {
-                let start_c = chunk_idx * chunk_len;
-                let end_c = (start_c + chunk_len).min(total_clusters);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "start_c fits in u32 ClusterId and 64-bit offset maps into slice"
-                )]
-                let mut running_off = ClusterId::new(start_c as u32)
-                    .and_then(|cid| view.canonical_seq_offset(cid))
-                    .unwrap_or(0) as usize;
-                let mut local_bm = RoaringBitmap::new();
-                for c_idx in start_c..end_c {
+        let mut out = {
+            let _seq_guard = self.scoped_sequential_centroids();
+            let num_chunks = total_clusters.div_ceil(chunk_len);
+            (0..num_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let start_c = chunk_idx * chunk_len;
+                    let end_c = (start_c + chunk_len).min(total_clusters);
                     #[expect(
                         clippy::cast_possible_truncation,
-                        reason = "c_idx fits in u32 ClusterId"
+                        reason = "start_c fits in u32 ClusterId and 64-bit offset maps into slice"
                     )]
-                    let Some(cid) = ClusterId::new(c_idx as u32) else {
-                        continue;
-                    };
-                    let Some(len) = view.cluster_centroid_len(cid) else {
-                        continue;
-                    };
-                    let off = running_off;
-                    running_off += packed_5bit_byte_len(len as usize);
-                    if len < min_len_u16 {
-                        continue;
+                    let mut running_off = ClusterId::new(start_c as u32)
+                        .and_then(|cid| view.canonical_seq_offset(cid))
+                        .unwrap_or(0) as usize;
+                    let mut local_bm = RoaringBitmap::new();
+                    for c_idx in start_c..end_c {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "c_idx fits in u32 ClusterId"
+                        )]
+                        let Some(cid) = ClusterId::new(c_idx as u32) else {
+                            continue;
+                        };
+                        let Some(len) = view.cluster_centroid_len(cid) else {
+                            continue;
+                        };
+                        let off = running_off;
+                        running_off += packed_5bit_byte_len(len as usize);
+                        if len < min_len_u16 {
+                            continue;
+                        }
+                        let seq_range = view.cluster_seq_id_range(cid);
+                        if let Some(filter_bm) = candidate_seqs
+                            && filter_bm.range_cardinality(seq_range.clone()) == 0
+                        {
+                            continue;
+                        }
+                        if test_centroid_at(off, len) {
+                            local_bm.insert_range(seq_range);
+                        }
                     }
-                    let seq_range = view.cluster_seq_id_range(cid);
-                    if let Some(filter_bm) = candidate_seqs
-                        && filter_bm.range_cardinality(seq_range.clone()) == 0
-                    {
-                        continue;
-                    }
-                    if test_centroid_at(off, len) {
-                        local_bm.insert_range(seq_range);
-                    }
-                }
-                local_bm
-            })
-            .reduce(RoaringBitmap::new, |mut a, b| {
-                a |= b;
-                a
-            });
-        self.storage().advise_sequential_centroids(false);
+                    local_bm
+                })
+                .reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    a
+                })
+        };
 
         if let Some(filter_bm) = candidate_seqs {
             out &= filter_bm;

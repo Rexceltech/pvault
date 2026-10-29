@@ -16,15 +16,110 @@ use crate::format::{
 };
 use crate::metadata::MetadataIndex;
 use bytes::Bytes;
+use core::ops::Range;
 use memmap2::{Advice, Mmap};
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
-use pvault_core::types::{ByteExtent, SectionKind, ShardId};
+use pvault_core::types::{BiophysColumnMask, BiophysicsColumnId, ByteExtent, SectionKind, ShardId};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Explicit kernel page-cache readahead hint for dynamic scan-scope transitions (`INV-MADVISE-ADT-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AccessPatternHint {
+    /// Promote the target sub-span to `MADV_SEQUENTIAL` (aggressive speculative readahead + drop-behind)
+    /// for the duration of an unindexed full-vault scan.
+    Sequential,
+    /// Restore the target sub-span to `MADV_RANDOM` (zero speculative readahead) after the scan finishes.
+    RestoreRandom,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SequentialTarget {
+    Centroids,
+    CentroidEntropy,
+    MemberDeltas,
+    BiophysColumns(BiophysColumnMask),
+}
+
+/// Zero-allocation RAII guard that promotes a `VaultStorage` sub-span to `MADV_SEQUENTIAL`
+/// on construction and deterministically restores `MADV_RANDOM` on `Drop` (`INV-MADVISE-RAII-DROP-2`).
+#[must_use = "if unused, the sequential madvise hint is immediately restored to MADV_RANDOM"]
+pub struct ScopedSequentialGuard<'a> {
+    storage: &'a dyn VaultStorage,
+    target: SequentialTarget,
+}
+
+impl<'a> ScopedSequentialGuard<'a> {
+    /// Promotes Section 3 `centroid_aa_arena` (or `.p3d` `State3DiArena::state3di_data`) to `MADV_SEQUENTIAL`
+    /// and restores `MADV_RANDOM` on drop.
+    #[inline]
+    pub fn centroids(storage: &'a dyn VaultStorage) -> Self {
+        storage.advise_centroids_access(AccessPatternHint::Sequential);
+        Self {
+            storage,
+            target: SequentialTarget::Centroids,
+        }
+    }
+
+    /// Promotes Section 3 `centroid_entropy_arena` to `MADV_SEQUENTIAL` and restores `MADV_RANDOM` on drop.
+    #[inline]
+    pub fn centroid_entropy(storage: &'a dyn VaultStorage) -> Self {
+        storage.advise_centroid_entropy_access(AccessPatternHint::Sequential);
+        Self {
+            storage,
+            target: SequentialTarget::CentroidEntropy,
+        }
+    }
+
+    /// Promotes Section 2 `member_deltas` to `MADV_SEQUENTIAL` and restores `MADV_RANDOM` on drop.
+    #[inline]
+    pub fn member_deltas(storage: &'a dyn VaultStorage) -> Self {
+        storage.advise_member_deltas_access(AccessPatternHint::Sequential);
+        Self {
+            storage,
+            target: SequentialTarget::MemberDeltas,
+        }
+    }
+
+    /// Promotes the referenced Section 7 `BiophysIndex` columns in `mask` to `MADV_SEQUENTIAL`
+    /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-BIOPHYS-MASK-4`).
+    #[inline]
+    pub fn biophys_columns(storage: &'a dyn VaultStorage, mask: BiophysColumnMask) -> Self {
+        storage.advise_biophys_columns_access(mask, AccessPatternHint::Sequential);
+        Self {
+            storage,
+            target: SequentialTarget::BiophysColumns(mask),
+        }
+    }
+}
+
+impl Drop for ScopedSequentialGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        match self.target {
+            SequentialTarget::Centroids => {
+                self.storage
+                    .advise_centroids_access(AccessPatternHint::RestoreRandom);
+            }
+            SequentialTarget::CentroidEntropy => {
+                self.storage
+                    .advise_centroid_entropy_access(AccessPatternHint::RestoreRandom);
+            }
+            SequentialTarget::MemberDeltas => {
+                self.storage
+                    .advise_member_deltas_access(AccessPatternHint::RestoreRandom);
+            }
+            SequentialTarget::BiophysColumns(mask) => {
+                self.storage
+                    .advise_biophys_columns_access(mask, AccessPatternHint::RestoreRandom);
+            }
+        }
+    }
+}
 
 /// Unified synchronous storage abstraction for `.pvault` v1.1 containers.
 pub trait VaultStorage: Send + Sync {
@@ -77,9 +172,35 @@ pub trait VaultStorage: Send + Sync {
     /// Batch-fetch multiple extents (coalesces adjacent S3 ranges within 64KB; triggers `madvise` on `mmap`).
     fn fetch_extents(&self, extents: &[ByteExtent]) -> anyhow::Result<Vec<Bytes>>;
 
+    /// Advises the OS kernel that Section 3 `centroid_aa_arena` (or `.p3d` `State3DiArena::state3di_data`)
+    /// will be scanned sequentially (`AccessPatternHint::Sequential`) or restored to random access
+    /// (`AccessPatternHint::RestoreRandom`).
+    fn advise_centroids_access(&self, _hint: AccessPatternHint) {}
+
+    /// Advises the OS kernel that Section 3 `centroid_entropy_arena` will be scanned sequentially
+    /// (`AccessPatternHint::Sequential`) or restored to random access (`AccessPatternHint::RestoreRandom`).
+    fn advise_centroid_entropy_access(&self, _hint: AccessPatternHint) {}
+
+    /// Advises the OS kernel that Section 2 `member_deltas` will be scanned sequentially
+    /// (`AccessPatternHint::Sequential`) or restored to random access (`AccessPatternHint::RestoreRandom`).
+    fn advise_member_deltas_access(&self, _hint: AccessPatternHint) {}
+
+    /// Advises the OS kernel that the selected Section 7 `BiophysIndex` columns in `mask` will be
+    /// scanned sequentially (`AccessPatternHint::Sequential`) or restored to random access
+    /// (`AccessPatternHint::RestoreRandom`) (`INV-MADVISE-BIOPHYS-MASK-4`).
+    fn advise_biophys_columns_access(&self, _mask: BiophysColumnMask, _hint: AccessPatternHint) {}
+
     /// Advises the OS kernel that Section 3 (`CentroidArena` / `State3DiArena`) will be scanned
-    /// sequentially (`enable = true` -> `MADV_SEQUENTIAL`) or restored to normal (`enable = false` -> `MADV_NORMAL`).
-    fn advise_sequential_centroids(&self, _enable: bool) {}
+    /// sequentially (`enable = true` -> `MADV_SEQUENTIAL`) or restored to random (`enable = false` -> `MADV_RANDOM`).
+    #[inline]
+    fn advise_sequential_centroids(&self, enable: bool) {
+        let hint = if enable {
+            AccessPatternHint::Sequential
+        } else {
+            AccessPatternHint::RestoreRandom
+        };
+        self.advise_centroids_access(hint);
+    }
 
     /// Demotes cold payload pages in Section 5 (`DeltaArena` / `ConformationArena`) via `MADV_COLD`
     /// after bulk multi-cluster/archive exports so one-shot payload reads do not evict hot index pages.
@@ -261,12 +382,79 @@ impl MmapSliceOwner {
     /// Minimum byte span (`2 MiB`) eligible for `MADV_HUGEPAGE` 2 MiB PMD promotion.
     pub(crate) const MIN_HUGEPAGE_SPAN_BYTES: usize = 2 * 1024 * 1024;
 
+    /// OS virtual memory base page size (`4096 B`) used for page-safe interior rounding (`INV-MADVISE-PAGE-SAFE-1`).
+    pub(crate) const PAGE_ALIGN_BYTES: usize = 4096;
+
+    /// Computes the page-aligned interior byte range `(page_start, page_len)` within `[abs_start..abs_end)`
+    /// by rounding `abs_start` up to `4096 B` and `abs_end` down to `4096 B` (`INV-MADVISE-PAGE-SAFE-1`).
+    ///
+    /// Guarantees that `MADV_RANDOM` and `MADV_SEQUENTIAL` hints never bleed across a shared 4 KiB OS page
+    /// into an adjacent `MADV_HUGEPAGE` directory or checkpoint table. Returns `None` if `[abs_start..abs_end)`
+    /// does not contain at least one complete 4 KiB page (`page_start >= page_end`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn page_safe_interior_range(
+        abs_start: usize,
+        abs_end: usize,
+    ) -> Option<(usize, usize)> {
+        let page_mask = Self::PAGE_ALIGN_BYTES - 1;
+        let page_start = abs_start.saturating_add(page_mask) & !page_mask;
+        let page_end = abs_end & !page_mask;
+        if page_start < page_end {
+            Some((page_start, page_end - page_start))
+        } else {
+            None
+        }
+    }
+
     /// Advises the kernel that `[offset..offset + len)` is accessed randomly (`MADV_RANDOM`),
     /// disabling the 32-page (`128 KiB`) speculative readahead window.
     #[inline]
     pub(crate) fn advise_random_span(mmap: &Mmap, offset: usize, len: usize) {
         if len > 0 && offset.saturating_add(len) <= mmap.len() {
             let _ = mmap.advise_range(Advice::Random, offset, len);
+        }
+    }
+
+    /// Applies an [`AccessPatternHint`] (`MADV_SEQUENTIAL` or `MADV_RANDOM`) strictly to the
+    /// page-aligned interior (`4096 B` boundaries) of `[abs_start..abs_end)` so boundary pages
+    /// shared with adjacent `MADV_HUGEPAGE` directories or checkpoint tables are never clobbered
+    /// (`INV-MADVISE-PAGE-SAFE-1`).
+    #[inline]
+    pub(crate) fn advise_access_pattern_interior_page_safe(
+        mmap: &Mmap,
+        abs_start: usize,
+        abs_end: usize,
+        hint: AccessPatternHint,
+    ) {
+        if let Some((page_start, page_len)) = Self::page_safe_interior_range(abs_start, abs_end)
+            && page_start.saturating_add(page_len) <= mmap.len()
+        {
+            let advice = match hint {
+                AccessPatternHint::Sequential => Advice::Sequential,
+                AccessPatternHint::RestoreRandom => Advice::Random,
+            };
+            let _ = mmap.advise_range(advice, page_start, page_len);
+        }
+    }
+
+    /// Issues `MADV_WILLNEED` for `[offset..offset + len)` up to the remaining `*budget_rem` bytes,
+    /// decrementing `*budget_rem` by the prefetched byte length (`INV-MADVISE-STARTUP-BUDGET-3`).
+    #[inline]
+    pub(crate) fn advise_willneed_with_budget(
+        mmap: &Mmap,
+        offset: usize,
+        len: usize,
+        budget_rem: &mut usize,
+    ) {
+        if len == 0 || *budget_rem == 0 || offset >= mmap.len() {
+            return;
+        }
+        let avail = mmap.len().saturating_sub(offset);
+        let clamped_len = len.min(avail).min(*budget_rem);
+        if clamped_len > 0 {
+            let _ = mmap.advise_range(Advice::WillNeed, offset, clamped_len);
+            *budget_rem -= clamped_len;
         }
     }
 
@@ -280,20 +468,6 @@ impl MmapSliceOwner {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (mmap, offset, len);
-    }
-
-    /// Advises the kernel that `[offset..offset + len)` will be scanned sequentially (`MADV_SEQUENTIAL`)
-    /// or restored to normal (`MADV_NORMAL`).
-    #[inline]
-    pub(crate) fn advise_sequential_span(mmap: &Mmap, offset: usize, len: usize, enable: bool) {
-        if len > 0 && offset.saturating_add(len) <= mmap.len() {
-            let advice = if enable {
-                Advice::Sequential
-            } else {
-                Advice::Normal
-            };
-            let _ = mmap.advise_range(advice, offset, len);
-        }
     }
 
     /// Advises the Linux kernel to demote `[offset..offset + len)` to the inactive LRU list
@@ -343,9 +517,9 @@ pub struct LocalMmapStorage {
 }
 
 /// Maximum byte span pre-warmed via `MADV_WILLNEED` during `LocalMmapStorage::open` and `LocalP3dMmapStorage::open`.
-/// Pre-warms 100% of `Sections 0..=3` for `Pfam-A.{seed, rp15, rp35}` (`19..281 MiB`) while preventing
-/// multi-tens-of-gigabytes vaults (`uniref30_2302` at `12.16 GiB` `Sections 0..=3`) from triggering a
-/// startup `NVMe` readahead/eviction storm inside bounded Kubernetes cgroups.
+/// Pre-warms compact lookup directories across `Pfam-A` and `UniRef30`/`ColabFold` while preventing
+/// multi-tens-of-gigabytes random-access payload arenas from triggering a startup `NVMe` readahead/eviction
+/// storm inside bounded Kubernetes cgroups (`INV-MADVISE-STARTUP-BUDGET-3`).
 pub(crate) const MAX_STARTUP_WILLNEED_BYTES: usize = 512 * 1024 * 1024;
 
 #[expect(
@@ -363,42 +537,165 @@ impl LocalMmapStorage {
         Self::open_monolithic(&resolved)
     }
 
-    /// Applies section-aware `MADV_HUGEPAGE` and `MADV_RANDOM` hints across `.pvault` index sections.
+    /// Applies sub-section-aware `MADV_HUGEPAGE`, page-safe interior `MADV_RANDOM`, and budget-bounded
+    /// `MADV_WILLNEED` hints across `.pvault` (`PVAULT20`) index sections (`INV-MADVISE-SUBSPAN-LAYOUT-2`,
+    /// `INV-MADVISE-STARTUP-BUDGET-3`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Sequential per-section madvise layout and prioritized WILLNEED budget orchestration"
+    )]
     fn apply_index_section_madvise(mmap: &Arc<Mmap>, view: &PinnedIndexView<'_>) {
         let header = view.header();
-        for kind in [
-            SectionKind::ClusterDir,
-            SectionKind::SeqDir,
-            SectionKind::CentroidArena,
-            SectionKind::SyncmerIndex,
-            SectionKind::BiophysIndex,
-        ] {
-            let desc = header.descriptor(kind);
-            MmapSliceOwner::advise_hugepage_span(
+
+        // 1. Section 1 (ClusterDir): hot contiguous 32B-strided directory -> MADV_HUGEPAGE.
+        let cluster_desc = header.descriptor(SectionKind::ClusterDir);
+        let cluster_off = cluster_desc.offset as usize;
+        let cluster_len = cluster_desc.byte_len as usize;
+        MmapSliceOwner::advise_hugepage_span(mmap, cluster_off, cluster_len);
+
+        // 2. Section 2 (SeqDir): partition into `seq_lens` (MADV_HUGEPAGE) and
+        // `member_deltas + member_delta_checkpoints` (page-safe interior MADV_RANDOM).
+        let seq_dir_off = header.descriptor(SectionKind::SeqDir).offset as usize;
+        let (seq_lens_span, _, deltas_and_ckpt_span) = view.seq_dir_relative_spans();
+        MmapSliceOwner::advise_hugepage_span(
+            mmap,
+            seq_dir_off.saturating_add(seq_lens_span.start),
+            seq_lens_span.len(),
+        );
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
+            mmap,
+            seq_dir_off.saturating_add(deltas_and_ckpt_span.start),
+            seq_dir_off.saturating_add(deltas_and_ckpt_span.end),
+            AccessPatternHint::RestoreRandom,
+        );
+
+        // 3. Section 3 (CentroidArena): partition into `centroid_aa_arena` (MADV_RANDOM),
+        // `checkpoints` (MADV_HUGEPAGE), and `centroid_entropy_arena` (MADV_RANDOM).
+        let centroid_off = header.descriptor(SectionKind::CentroidArena).offset as usize;
+        let (aa_span, ckpt_span, entropy_span) = view.centroid_arena_relative_spans();
+        for rnd_span in [aa_span, entropy_span] {
+            MmapSliceOwner::advise_access_pattern_interior_page_safe(
                 mmap,
-                desc.offset as usize,
-                desc.byte_len as usize,
+                centroid_off.saturating_add(rnd_span.start),
+                centroid_off.saturating_add(rnd_span.end),
+                AccessPatternHint::RestoreRandom,
             );
         }
+        MmapSliceOwner::advise_hugepage_span(
+            mmap,
+            centroid_off.saturating_add(ckpt_span.start),
+            ckpt_span.len(),
+        );
 
+        // 4. Section 4 (MetadataArena): partition into 4 directory/planar spans (MADV_HUGEPAGE)
+        // and 4 sparse random-access arenas (page-safe interior MADV_RANDOM).
         let meta_desc = header.descriptor(SectionKind::MetadataArena);
         let meta_off = meta_desc.offset as usize;
         let meta_len = meta_desc.byte_len as usize;
-        if meta_len > 0
-            && meta_off.saturating_add(meta_len) <= mmap.len()
-            && let Ok(meta_idx) = MetadataIndex::from_owned_bytes(MmapSliceOwner::slice_bytes(
-                mmap, meta_off, meta_len,
-            ))
-        {
-            let page_span = meta_idx.page_arena_relative_span();
-            if page_span.start > 0 {
-                MmapSliceOwner::advise_hugepage_span(mmap, meta_off, page_span.start);
-            }
-            if page_span.end > page_span.start {
-                MmapSliceOwner::advise_random_span(
+        let parsed_meta_spans = (meta_len > 0 && meta_off.saturating_add(meta_len) <= mmap.len())
+            .then(|| {
+                MetadataIndex::from_owned_bytes(MmapSliceOwner::slice_bytes(
+                    mmap, meta_off, meta_len,
+                ))
+                .ok()
+                .map(|idx| idx.madvise_relative_spans())
+            })
+            .flatten();
+        if let Some(ref meta_spans) = parsed_meta_spans {
+            for hp_span in &meta_spans.hugepage_spans {
+                MmapSliceOwner::advise_hugepage_span(
                     mmap,
-                    meta_off.saturating_add(page_span.start),
-                    page_span.len(),
+                    meta_off.saturating_add(hp_span.start),
+                    hp_span.len(),
+                );
+            }
+            for rnd_span in &meta_spans.random_spans {
+                MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                    mmap,
+                    meta_off.saturating_add(rnd_span.start),
+                    meta_off.saturating_add(rnd_span.end),
+                    AccessPatternHint::RestoreRandom,
+                );
+            }
+        }
+
+        // 5. Section 6 (SyncmerIndex): partition into 16 MiB directory prefix (MADV_HUGEPAGE)
+        // and postings CSR arena (page-safe interior MADV_RANDOM).
+        let syncmer_desc = header.descriptor(SectionKind::SyncmerIndex);
+        let syncmer_off = syncmer_desc.offset as usize;
+        let syncmer_spans = view.syncmer_index().map(|sv| sv.relative_spans());
+        if let Some((ref dir_span, ref postings_span)) = syncmer_spans {
+            MmapSliceOwner::advise_hugepage_span(
+                mmap,
+                syncmer_off.saturating_add(dir_span.start),
+                dir_span.len(),
+            );
+            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                mmap,
+                syncmer_off.saturating_add(postings_span.start),
+                syncmer_off.saturating_add(postings_span.end),
+                AccessPatternHint::RestoreRandom,
+            );
+        }
+
+        // 6. Section 7 (BiophysIndex): partition into 12 per-sequence SoA columns (MADV_RANDOM)
+        // and 32B-strided cluster `zones` (MADV_HUGEPAGE).
+        let biophys_desc = header.descriptor(SectionKind::BiophysIndex);
+        let biophys_off = biophys_desc.offset as usize;
+        let biophys_zones_span = if let Some(bv) = view.soa_biophys() {
+            let cols_span = bv.all_columns_relative_span();
+            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                mmap,
+                biophys_off.saturating_add(cols_span.start),
+                biophys_off.saturating_add(cols_span.end),
+                AccessPatternHint::RestoreRandom,
+            );
+            let zones_span = bv.zones_relative_span();
+            MmapSliceOwner::advise_hugepage_span(
+                mmap,
+                biophys_off.saturating_add(zones_span.start),
+                zones_span.len(),
+            );
+            Some(zones_span)
+        } else {
+            None
+        };
+
+        // 7. Prioritized, budget-bounded (`MAX_STARTUP_WILLNEED_BYTES = 512 MiB`) startup MADV_WILLNEED
+        // strictly across compact lookup directories and checkpoint tables (`INV-MADVISE-STARTUP-BUDGET-3`).
+        let mut budget_rem = MAX_STARTUP_WILLNEED_BYTES;
+        let hdr_desc = header.descriptor(SectionKind::Header);
+        let priority_spans = [
+            (hdr_desc.offset as usize, hdr_desc.byte_len as usize),
+            syncmer_spans.as_ref().map_or((0, 0), |(dir_span, _)| {
+                (syncmer_off.saturating_add(dir_span.start), dir_span.len())
+            }),
+            (cluster_off, cluster_len),
+            biophys_zones_span.as_ref().map_or((0, 0), |zones_span| {
+                (
+                    biophys_off.saturating_add(zones_span.start),
+                    zones_span.len(),
+                )
+            }),
+            (
+                seq_dir_off.saturating_add(seq_lens_span.start),
+                seq_lens_span.len(),
+            ),
+            (
+                centroid_off.saturating_add(ckpt_span.start),
+                ckpt_span.len(),
+            ),
+        ];
+        for (off, len) in priority_spans {
+            MmapSliceOwner::advise_willneed_with_budget(mmap, off, len, &mut budget_rem);
+        }
+        if let Some(ref meta_spans) = parsed_meta_spans {
+            for dir_span in &meta_spans.willneed_dir_spans {
+                MmapSliceOwner::advise_willneed_with_budget(
+                    mmap,
+                    meta_off.saturating_add(dir_span.start),
+                    dir_span.len(),
+                    &mut budget_rem,
                 );
             }
         }
@@ -469,12 +766,6 @@ impl LocalMmapStorage {
             expected_bio_digest,
         )?;
         MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
-
-        let hot_dir_bytes = view.header().descriptor(SectionKind::MetadataArena).offset as usize;
-        let willneed_len = hot_dir_bytes
-            .min(index_byte_len)
-            .min(MAX_STARTUP_WILLNEED_BYTES);
-        let _ = arc_mmap.advise_range(Advice::WillNeed, 0, willneed_len);
 
         let dom_path = dom_sidecar_companion_path(file_path);
         let dom_sidecar_mmap = if dom_path.is_file() {
@@ -590,15 +881,101 @@ impl VaultStorage for LocalMmapStorage {
     }
 
     #[inline]
-    fn advise_sequential_centroids(&self, enable: bool) {
+    fn advise_centroids_access(&self, hint: AccessPatternHint) {
         let view = PinnedIndexView::from_validated(self.index_bytes());
         let desc = view.header().descriptor(SectionKind::CentroidArena);
-        MmapSliceOwner::advise_sequential_span(
+        let centroid_off = desc.offset as usize;
+        let (aa_span, _, _) = view.centroid_arena_relative_spans();
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
             &self.index_mmap,
-            desc.offset as usize,
-            view.centroid_aa_arena().len(),
-            enable,
+            centroid_off.saturating_add(aa_span.start),
+            centroid_off.saturating_add(aa_span.end),
+            hint,
         );
+    }
+
+    #[inline]
+    fn advise_centroid_entropy_access(&self, hint: AccessPatternHint) {
+        let view = PinnedIndexView::from_validated(self.index_bytes());
+        let desc = view.header().descriptor(SectionKind::CentroidArena);
+        let centroid_off = desc.offset as usize;
+        let (_, _, entropy_span) = view.centroid_arena_relative_spans();
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
+            &self.index_mmap,
+            centroid_off.saturating_add(entropy_span.start),
+            centroid_off.saturating_add(entropy_span.end),
+            hint,
+        );
+    }
+
+    #[inline]
+    fn advise_member_deltas_access(&self, hint: AccessPatternHint) {
+        let view = PinnedIndexView::from_validated(self.index_bytes());
+        let desc = view.header().descriptor(SectionKind::SeqDir);
+        let seq_dir_off = desc.offset as usize;
+        let (_, deltas_only_span, _) = view.seq_dir_relative_spans();
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
+            &self.index_mmap,
+            seq_dir_off.saturating_add(deltas_only_span.start),
+            seq_dir_off.saturating_add(deltas_only_span.end),
+            hint,
+        );
+    }
+
+    #[inline]
+    fn advise_biophys_columns_access(&self, mask: BiophysColumnMask, hint: AccessPatternHint) {
+        if mask.is_empty() {
+            return;
+        }
+        let view = PinnedIndexView::from_validated(self.index_bytes());
+        let Some(biophys_view) = view.soa_biophys() else {
+            return;
+        };
+        let biophys_off = view.header().descriptor(SectionKind::BiophysIndex).offset as usize;
+        let mut run_range: Option<Range<usize>> = None;
+        for col_id in BiophysicsColumnId::ALL {
+            if !mask.contains(col_id) {
+                if let Some(r) = run_range.take() {
+                    MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                        &self.index_mmap,
+                        biophys_off.saturating_add(r.start),
+                        biophys_off.saturating_add(r.end),
+                        hint,
+                    );
+                }
+                continue;
+            }
+            let col_span = biophys_view.column_relative_span(col_id);
+            if col_span.is_empty() {
+                continue;
+            }
+            match &mut run_range {
+                Some(r) if r.end == col_span.start => {
+                    r.end = col_span.end;
+                }
+                Some(r) => {
+                    let prev = r.clone();
+                    *r = col_span;
+                    MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                        &self.index_mmap,
+                        biophys_off.saturating_add(prev.start),
+                        biophys_off.saturating_add(prev.end),
+                        hint,
+                    );
+                }
+                None => {
+                    run_range = Some(col_span);
+                }
+            }
+        }
+        if let Some(r) = run_range {
+            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                &self.index_mmap,
+                biophys_off.saturating_add(r.start),
+                biophys_off.saturating_add(r.end),
+                hint,
+            );
+        }
     }
 
     #[inline]
@@ -945,5 +1322,270 @@ where
             .enable_all()
             .build()?;
         Ok(rt.block_on(fut)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate};
+
+    #[derive(Default)]
+    struct MockMadviseStorage {
+        events: Mutex<Vec<(&'static str, AccessPatternHint, u16)>>,
+    }
+
+    impl MockMadviseStorage {
+        fn take_events(&self) -> Vec<(&'static str, AccessPatternHint, u16)> {
+            std::mem::take(
+                &mut *self
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
+    impl VaultStorage for MockMadviseStorage {
+        fn index_bytes(&self) -> &[u8] {
+            &[]
+        }
+
+        fn fetch_extent(&self, _extent: ByteExtent) -> anyhow::Result<Bytes> {
+            Ok(Bytes::new())
+        }
+
+        fn fetch_extents(&self, _extents: &[ByteExtent]) -> anyhow::Result<Vec<Bytes>> {
+            Ok(Vec::new())
+        }
+
+        fn advise_centroids_access(&self, hint: AccessPatternHint) {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("centroids", hint, 0));
+        }
+
+        fn advise_centroid_entropy_access(&self, hint: AccessPatternHint) {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("centroid_entropy", hint, 0));
+        }
+
+        fn advise_member_deltas_access(&self, hint: AccessPatternHint) {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("member_deltas", hint, 0));
+        }
+
+        fn advise_biophys_columns_access(&self, mask: BiophysColumnMask, hint: AccessPatternHint) {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("biophys_columns", hint, mask.raw_bits()));
+        }
+    }
+
+    #[test]
+    fn test_page_safe_interior_range_invariants() {
+        // Exact 4 KiB page boundaries are preserved unchanged.
+        assert_eq!(
+            MmapSliceOwner::page_safe_interior_range(4096, 12288),
+            Some((4096, 8192))
+        );
+        // 64B-aligned boundaries inside shared 4 KiB pages round inward (`abs_start` up, `abs_end` down).
+        assert_eq!(
+            MmapSliceOwner::page_safe_interior_range(4160, 12352),
+            Some((8192, 4096))
+        );
+        // Sub-spans smaller than one full interior 4 KiB page return `None` so boundary pages are never clobbered.
+        assert_eq!(MmapSliceOwner::page_safe_interior_range(4160, 8191), None);
+        assert_eq!(MmapSliceOwner::page_safe_interior_range(4096, 4096), None);
+        assert_eq!(MmapSliceOwner::page_safe_interior_range(5000, 4096), None);
+    }
+
+    #[test]
+    fn test_scoped_sequential_guard_restores_random_on_drop_and_unwind() {
+        let storage = MockMadviseStorage::default();
+        {
+            let _g1 = ScopedSequentialGuard::centroids(&storage);
+            let _g2 = ScopedSequentialGuard::centroid_entropy(&storage);
+            let _g3 = ScopedSequentialGuard::member_deltas(&storage);
+            let mask = BiophysColumnMask::EMPTY
+                .with(BiophysicsColumnId::MeanResidueMass)
+                .with(BiophysicsColumnId::IsoelectricPoint);
+            let _g4 = ScopedSequentialGuard::biophys_columns(&storage, mask);
+        }
+        let expected_mask =
+            BiophysicsColumnId::MeanResidueMass.bit() | BiophysicsColumnId::IsoelectricPoint.bit();
+        let events = storage.take_events();
+        assert_eq!(
+            events,
+            vec![
+                ("centroids", AccessPatternHint::Sequential, 0),
+                ("centroid_entropy", AccessPatternHint::Sequential, 0),
+                ("member_deltas", AccessPatternHint::Sequential, 0),
+                (
+                    "biophys_columns",
+                    AccessPatternHint::Sequential,
+                    expected_mask
+                ),
+                (
+                    "biophys_columns",
+                    AccessPatternHint::RestoreRandom,
+                    expected_mask
+                ),
+                ("member_deltas", AccessPatternHint::RestoreRandom, 0),
+                ("centroid_entropy", AccessPatternHint::RestoreRandom, 0),
+                ("centroids", AccessPatternHint::RestoreRandom, 0),
+            ]
+        );
+
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ScopedSequentialGuard::centroids(&storage);
+            panic!("simulated query panic");
+        }));
+        assert!(unwind_res.is_err());
+        assert_eq!(
+            storage.take_events(),
+            vec![
+                ("centroids", AccessPatternHint::Sequential, 0),
+                ("centroids", AccessPatternHint::RestoreRandom, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_biophys_column_mask_from_compiled_predicates() {
+        let preds = [
+            CompiledBiophysPredicate::from_mw_deca_intervals(vec![(1000, 4000)]),
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::Gravy, |v| v >= 0.1),
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::IsoelectricPoint, |v| {
+                v <= 7.5
+            }),
+        ];
+        let mask = CompiledBiophysPredicate::column_mask(&preds);
+        assert!(mask.contains(BiophysicsColumnId::MeanResidueMass));
+        assert!(mask.contains(BiophysicsColumnId::Gravy));
+        assert!(mask.contains(BiophysicsColumnId::IsoelectricPoint));
+        assert!(!mask.contains(BiophysicsColumnId::CysCount));
+        assert!(!mask.contains(BiophysicsColumnId::AliphaticIndex));
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "synthetic test vault section byte lengths fit in usize"
+    )]
+    fn test_subspan_layout_invariants_on_vault() -> anyhow::Result<()> {
+        use crate::stockholm::parse_stockholm_stream;
+        use crate::writer::VaultWriter;
+        use pvault_core::types::TopologyMode;
+
+        let sto = b"# STOCKHOLM 1.0\n\
+            #=GF ID TestFam1\n\
+            #=GF AC PF00001.1\n\
+            #=GS SEQ1_HUMAN/1-20 OS Homo sapiens\n\
+            #=GS SEQ1_HUMAN/1-20 OX 9606\n\
+            #=GS SEQ2_MOUSE/1-20 OS Mus musculus\n\
+            #=GS SEQ2_MOUSE/1-20 OX 10090\n\
+            SEQ1_HUMAN/1-20 ACDEFGHIKLMNPQRSTVWY\n\
+            SEQ2_MOUSE/1-20 ACDEFGHIKLMNPQRSTVWF\n\
+            //\n";
+        let mut cursor = std::io::Cursor::new(&sto[..]);
+        let dir = tempfile::tempdir()?;
+        let vault_path = dir.path().join("test_madvise.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(&mut cursor, |c| writer.add_cluster(c))?;
+        writer.finish(&vault_path)?;
+
+        let storage = LocalMmapStorage::open(&vault_path)?;
+        let view = PinnedIndexView::from_validated(storage.index_bytes());
+        let header = view.header();
+
+        let seq_dir_len = header.descriptor(SectionKind::SeqDir).byte_len as usize;
+        let (seq_lens_span, deltas_only_span, deltas_and_ckpt_span) = view.seq_dir_relative_spans();
+        assert_eq!(seq_lens_span.start, 0);
+        assert!(seq_lens_span.end <= deltas_only_span.start);
+        assert_eq!(deltas_only_span.start, deltas_and_ckpt_span.start);
+        assert!(deltas_only_span.end <= deltas_and_ckpt_span.end);
+        assert!(deltas_and_ckpt_span.end <= seq_dir_len);
+
+        let centroid_len = header.descriptor(SectionKind::CentroidArena).byte_len as usize;
+        let (aa_span, ckpt_span, entropy_span) = view.centroid_arena_relative_spans();
+        assert_eq!(aa_span.start, 0);
+        assert!(aa_span.end <= ckpt_span.start);
+        assert!(ckpt_span.end <= entropy_span.start);
+        assert!(entropy_span.end <= centroid_len);
+
+        let meta_idx = MetadataIndex::from_owned_bytes(storage.metadata_arena_bytes())?;
+        let meta_spans = meta_idx.madvise_relative_spans();
+        assert_eq!(meta_spans.hugepage_spans[0].start, 0);
+        assert_eq!(
+            meta_spans.hugepage_spans[0].end,
+            meta_spans.random_spans[0].start
+        );
+        assert_eq!(
+            meta_spans.random_spans[0].end,
+            meta_spans.hugepage_spans[1].start
+        );
+        assert_eq!(
+            meta_spans.hugepage_spans[1].end,
+            meta_spans.random_spans[1].start
+        );
+        assert_eq!(
+            meta_spans.random_spans[1].end,
+            meta_spans.hugepage_spans[2].start
+        );
+        assert_eq!(
+            meta_spans.hugepage_spans[2].end,
+            meta_spans.random_spans[2].start
+        );
+        assert_eq!(
+            meta_spans.random_spans[2].end,
+            meta_spans.hugepage_spans[3].start
+        );
+        assert_eq!(
+            meta_spans.hugepage_spans[3].end,
+            meta_spans.random_spans[3].start
+        );
+        assert!(meta_spans.willneed_dir_spans[1].end <= meta_spans.willneed_dir_spans[2].start);
+
+        let syncmer_view = view
+            .syncmer_index()
+            .ok_or_else(|| anyhow::anyhow!("missing SyncmerIndex"))?;
+        let (s_dir, s_postings) = syncmer_view.relative_spans();
+        assert_eq!(s_dir.start, 0);
+        assert_eq!(s_dir.end, s_postings.start);
+        assert!(s_postings.end <= header.descriptor(SectionKind::SyncmerIndex).byte_len as usize);
+
+        let biophys_view = view
+            .soa_biophys()
+            .ok_or_else(|| anyhow::anyhow!("missing BiophysIndex"))?;
+        let all_cols = biophys_view.all_columns_relative_span();
+        let zones = biophys_view.zones_relative_span();
+        assert!(all_cols.end <= zones.start);
+        assert!(zones.end <= header.descriptor(SectionKind::BiophysIndex).byte_len as usize);
+        for col in BiophysicsColumnId::ALL {
+            let cs = biophys_view.column_relative_span(col);
+            assert!(cs.start >= all_cols.start && cs.end <= all_cols.end);
+        }
+
+        // Exercise dynamic madvise transitions on real LocalMmapStorage.
+        storage.advise_centroids_access(AccessPatternHint::Sequential);
+        storage.advise_centroids_access(AccessPatternHint::RestoreRandom);
+        storage.advise_centroid_entropy_access(AccessPatternHint::Sequential);
+        storage.advise_centroid_entropy_access(AccessPatternHint::RestoreRandom);
+        storage.advise_member_deltas_access(AccessPatternHint::Sequential);
+        storage.advise_member_deltas_access(AccessPatternHint::RestoreRandom);
+        let mask = BiophysColumnMask::EMPTY
+            .with(BiophysicsColumnId::IsoelectricPoint)
+            .with(BiophysicsColumnId::Gravy)
+            .with(BiophysicsColumnId::MeanResidueMass);
+        storage.advise_biophys_columns_access(mask, AccessPatternHint::Sequential);
+        storage.advise_biophys_columns_access(mask, AccessPatternHint::RestoreRandom);
+        Ok(())
     }
 }

@@ -1,10 +1,10 @@
 //! Memory-Mapped Storage Backend for `.p3d` Structural Vaults (`pvault_storage::p3d::backend`).
 
 use super::format::{P3D_MAGIC, P3dPinnedIndexView, RawP3dFooter};
-use crate::backend::{MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage};
+use crate::backend::{AccessPatternHint, MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage};
 use crate::format::{IntegrityPolicy, p3d_pack_companion_path, validate_pvpack_envelope};
 use bytes::Bytes;
-use memmap2::{Advice, Mmap};
+use memmap2::Mmap;
 use pvault_core::types::{ByteExtent, P3dSectionKind};
 use std::fs::File;
 use std::path::Path;
@@ -93,9 +93,6 @@ impl LocalP3dMmapStorage {
         )?;
         MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
 
-        let hot_dir_bytes = index_byte_len.min(MAX_STARTUP_WILLNEED_BYTES);
-        let _ = mmap.advise_range(Advice::WillNeed, 0, hot_dir_bytes);
-
         Ok(Self {
             index_path: file_path.to_path_buf(),
             mmap,
@@ -113,7 +110,6 @@ impl LocalP3dMmapStorage {
         for kind in [
             P3dSectionKind::ChainJoinDir,
             P3dSectionKind::ConformationDir,
-            P3dSectionKind::State3DiArena,
             P3dSectionKind::ChainMetadataArena,
         ] {
             let desc = header.descriptor(kind);
@@ -123,6 +119,49 @@ impl LocalP3dMmapStorage {
                 desc.byte_len as usize,
             );
         }
+
+        let state_desc = header.descriptor(P3dSectionKind::State3DiArena);
+        let state_off = state_desc.offset as usize;
+        let (ckpt_span, data_span) = view.state3di_arena_relative_spans();
+        MmapSliceOwner::advise_hugepage_span(
+            mmap,
+            state_off.saturating_add(ckpt_span.start),
+            ckpt_span.len(),
+        );
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
+            mmap,
+            state_off.saturating_add(data_span.start),
+            state_off.saturating_add(data_span.end),
+            AccessPatternHint::RestoreRandom,
+        );
+
+        let mut budget_rem = MAX_STARTUP_WILLNEED_BYTES;
+        for kind in [
+            P3dSectionKind::Header,
+            P3dSectionKind::ChainJoinDir,
+            P3dSectionKind::ConformationDir,
+        ] {
+            let desc = header.descriptor(kind);
+            MmapSliceOwner::advise_willneed_with_budget(
+                mmap,
+                desc.offset as usize,
+                desc.byte_len as usize,
+                &mut budget_rem,
+            );
+        }
+        MmapSliceOwner::advise_willneed_with_budget(
+            mmap,
+            state_off.saturating_add(ckpt_span.start),
+            ckpt_span.len(),
+            &mut budget_rem,
+        );
+        let chain_meta_desc = header.descriptor(P3dSectionKind::ChainMetadataArena);
+        MmapSliceOwner::advise_willneed_with_budget(
+            mmap,
+            chain_meta_desc.offset as usize,
+            chain_meta_desc.byte_len as usize,
+            &mut budget_rem,
+        );
     }
 }
 
@@ -176,14 +215,16 @@ impl VaultStorage for LocalP3dMmapStorage {
     }
 
     #[inline]
-    fn advise_sequential_centroids(&self, enable: bool) {
+    fn advise_centroids_access(&self, hint: AccessPatternHint) {
         let view = P3dPinnedIndexView::from_validated(self.index_bytes());
         let desc = view.header().descriptor(P3dSectionKind::State3DiArena);
-        MmapSliceOwner::advise_sequential_span(
+        let state_off = desc.offset as usize;
+        let (_, data_span) = view.state3di_arena_relative_spans();
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
             &self.mmap,
-            desc.offset as usize,
-            desc.byte_len as usize,
-            enable,
+            state_off.saturating_add(data_span.start),
+            state_off.saturating_add(data_span.end),
+            hint,
         );
     }
 

@@ -195,6 +195,16 @@ impl<'a> SyncmerIndexView<'a> {
         self.shards
     }
 
+    /// Returns the relative byte spans (`directory_span`, `postings_span`) inside
+    /// `SectionKind::SyncmerIndex` (`INV-MADVISE-SUBSPAN-LAYOUT-2`).
+    #[inline]
+    #[must_use]
+    pub fn relative_spans(&self) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
+        let post_start = self.header.postings_offset as usize;
+        let post_end = post_start.saturating_add(self.header.postings_byte_len as usize);
+        (0..post_start, post_start..post_end)
+    }
+
     /// Returns the `u16` postings stream `[shard_id: u16, count: u16, local_ids: [u16; count]]*`
     /// for `bucket` in $O(1)$ time.
     #[inline]

@@ -504,6 +504,8 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let reader = self.reader();
         let view = reader.index_view();
+        let _ent_guard = (running.is_none() && !plan.conserved_pct_preds.is_empty())
+            .then(|| reader.scoped_sequential_centroid_entropy());
 
         let next = if fuse_exact_biophys {
             let has_seq_pred = plan.has_seq_dir_pass2();
@@ -555,6 +557,8 @@ impl<S: VaultStorage> VaultService<S> {
             }
             let reader = self.reader();
             let view = reader.index_view();
+            let _ent_guard = (running.is_none() && !plan.conserved_pct_preds.is_empty())
+                .then(|| reader.scoped_sequential_centroid_entropy());
             let next = reader.filter_by_cluster_predicate_opt(running.as_ref(), |cid, cmeta| {
                 plan.matches_cluster_pass1(&view, cid, cmeta)
             });
@@ -661,6 +665,9 @@ impl<S: VaultStorage> VaultService<S> {
 
         let view = reader.index_view();
         let arena = view.centroid_aa_arena();
+        let _seq_guard = current
+            .is_none()
+            .then(|| reader.scoped_sequential_centroids());
         reader.filter_by_cluster_predicate_opt(current.as_ref(), |cid, cmeta| {
             let len = cmeta.centroid_len;
             let Some(off) = view.canonical_seq_offset(cid) else {

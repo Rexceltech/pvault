@@ -605,6 +605,9 @@ impl<S: VaultStorage> VaultService<S> {
                     np.matches_ord(cmeta.centroid_len)
                 }),
             FieldPredicate::ConservedPct(np) => {
+                let _ent_guard = candidates
+                    .is_none()
+                    .then(|| reader.scoped_sequential_centroid_entropy());
                 reader.filter_by_cluster_predicate_opt(candidates, |cid, _| {
                     view.cluster_conserved_pct(cid)
                         .is_some_and(|pct| np.matches_f32(pct))

@@ -1790,6 +1790,43 @@ impl CompiledBiophysPredicate {
         }
     }
 
+    /// Returns the [`BiophysicsColumnId`] backing this predicate in `SoaBiophysView`
+    /// (`MeanResidueMass` for `MolecularWeightDa`, which combines `seq_len` and `MeanResidueMass`).
+    #[inline]
+    #[must_use]
+    pub const fn soa_column_id(&self) -> BiophysicsColumnId {
+        match self.metric {
+            BiophysicsMetric::IsoelectricPoint => BiophysicsColumnId::IsoelectricPoint,
+            BiophysicsMetric::Gravy => BiophysicsColumnId::Gravy,
+            BiophysicsMetric::NetChargePh74 => BiophysicsColumnId::NetChargePh74,
+            BiophysicsMetric::ShannonEntropyBits => BiophysicsColumnId::ShannonEntropyBits,
+            BiophysicsMetric::AliphaticIndex => BiophysicsColumnId::AliphaticIndex,
+            BiophysicsMetric::CysCount => BiophysicsColumnId::CysCount,
+            BiophysicsMetric::ProCount => BiophysicsColumnId::ProCount,
+            BiophysicsMetric::TrpTyrCount => BiophysicsColumnId::TrpTyrCount,
+            BiophysicsMetric::AromaticPct => BiophysicsColumnId::AromaticPct,
+            BiophysicsMetric::FractionChargedResidues => {
+                BiophysicsColumnId::FractionChargedResidues
+            }
+            BiophysicsMetric::Uv280Extinction => BiophysicsColumnId::Uv280Extinction,
+            BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
+            BiophysicsMetric::CysPct => BiophysicsColumnId::CysPct,
+            BiophysicsMetric::MolecularWeightDa => BiophysicsColumnId::MeanResidueMass,
+        }
+    }
+
+    /// Computes the deduplicated [` crate::types::BiophysColumnMask`] of all `SoaBiophysView`
+    /// columns referenced by `preds` in $O(|preds|)$ with zero heap allocation (`INV-MADVISE-ADT-5`).
+    #[inline]
+    #[must_use]
+    pub fn column_mask(preds: &[Self]) -> crate::types::BiophysColumnMask {
+        let mut mask = crate::types::BiophysColumnMask::EMPTY;
+        for p in preds {
+            mask.insert(p.soa_column_id());
+        }
+        mask
+    }
+
     /// Returns the [`BiophysicsColumnId`] backing this predicate (`None` for `MolecularWeightDa`,
     /// which combines `seq_len` and `MeanResidueMass`).
     #[inline]
@@ -1877,6 +1914,7 @@ impl CompiledBiophysPredicate {
 /// multi-member cluster zone maps in `SectionKind::BiophysIndex` (`INV-P2-SOA-SIMD`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaBiophysView<'a> {
+    header: &'a RawSoaBiophysHeader,
     num_seqs: usize,
     columns: [&'a [u8]; BiophysicsColumnId::COUNT],
     zones: &'a [RawClusterBiophysZone],
@@ -1928,10 +1966,50 @@ impl<'a> SoaBiophysView<'a> {
         };
 
         Some(Self {
+            header: hdr,
             num_seqs: expected_num_seqs,
             columns: cols,
             zones,
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> &'a RawSoaBiophysHeader {
+        self.header
+    }
+
+    /// Returns the relative byte span (`start..end`) of `col_id` inside `SectionKind::BiophysIndex`.
+    #[inline]
+    #[must_use]
+    pub fn column_relative_span(&self, col_id: BiophysicsColumnId) -> core::ops::Range<usize> {
+        let desc = &self.header.columns[col_id.as_usize()];
+        let start = usize::try_from(desc.offset).unwrap_or(0);
+        let len = usize::try_from(desc.byte_len).unwrap_or(0);
+        start..start.saturating_add(len)
+    }
+
+    /// Returns the relative byte span (`start..end`) of the contiguous planar columns region
+    /// (`256..zones_offset`) inside `SectionKind::BiophysIndex`.
+    #[inline]
+    #[must_use]
+    pub fn all_columns_relative_span(&self) -> core::ops::Range<usize> {
+        let start = core::mem::size_of::<RawSoaBiophysHeader>();
+        let end = usize::try_from(self.header.zones_offset).unwrap_or(start);
+        start..end.max(start)
+    }
+
+    /// Returns the relative byte span (`start..end`) of the `RawClusterBiophysZone` table inside
+    /// `SectionKind::BiophysIndex`.
+    #[inline]
+    #[must_use]
+    pub fn zones_relative_span(&self) -> core::ops::Range<usize> {
+        let start = usize::try_from(self.header.zones_offset).unwrap_or(0);
+        let byte_len = self
+            .zones
+            .len()
+            .saturating_mul(core::mem::size_of::<RawClusterBiophysZone>());
+        start..start.saturating_add(byte_len)
     }
 
     #[inline]

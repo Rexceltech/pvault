@@ -561,6 +561,50 @@ impl BiophysicsColumnId {
             Self::Gravy | Self::NetChargePh74 | Self::MaxHydropathyWindow19
         )
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+}
+
+/// Zero-allocation 16-bit bitmask over [`BiophysicsColumnId`] (`INV-MADVISE-ADT-5`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BiophysColumnMask(u16);
+
+impl BiophysColumnMask {
+    pub const EMPTY: Self = Self(0);
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with(self, col: BiophysicsColumnId) -> Self {
+        Self(self.0 | col.bit())
+    }
+
+    #[inline]
+    pub const fn insert(&mut self, col: BiophysicsColumnId) {
+        self.0 |= col.bit();
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, col: BiophysicsColumnId) -> bool {
+        (self.0 & col.bit()) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn raw_bits(self) -> u16 {
+        self.0
+    }
 }
 
 /// 8-byte magic identifier for the Phase 2 `SoA` Biophysics Directory (`"PVSOA20\0"`).

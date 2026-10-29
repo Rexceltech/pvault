@@ -1470,6 +1470,71 @@ impl<'a> PinnedIndexView<'a> {
         &self.centroid_arena[..aligned_end]
     }
 
+    /// Returns the relative byte spans (`seq_lens_span`, `member_deltas_only_span`, `member_deltas_and_checkpoints_span`)
+    /// inside Section 2 (`SeqDir`, `INV-MADVISE-SUBSPAN-LAYOUT-2`).
+    #[inline]
+    #[must_use]
+    pub fn seq_dir_relative_spans(
+        &self,
+    ) -> (
+        core::ops::Range<usize>,
+        core::ops::Range<usize>,
+        core::ops::Range<usize>,
+    ) {
+        let sec_len = self.header.descriptor(SectionKind::SeqDir).byte_len as usize;
+        if sec_len == 0 {
+            return (0..0, 0..0, 0..0);
+        }
+        let num_seqs = self.header.num_seqs as usize;
+        let num_non_centroids =
+            (self.header.multi_member_seq_end - self.header.num_multi_clusters) as usize;
+        let deltas_start = aligned_seq_lens_byte_len(num_seqs).min(sec_len);
+        let deltas_end = deltas_start
+            .saturating_add(pvault_core::types::aligned_member_deltas_byte_len(
+                num_non_centroids,
+            ))
+            .min(sec_len);
+        (
+            0..deltas_start,
+            deltas_start..deltas_end,
+            deltas_start..sec_len,
+        )
+    }
+
+    /// Returns the relative byte spans (`aa_arena_span`, `checkpoints_span`, `entropy_arena_span`)
+    /// inside Section 3 (`CentroidArena`, `INV-MADVISE-SUBSPAN-LAYOUT-2`).
+    #[inline]
+    #[must_use]
+    pub fn centroid_arena_relative_spans(
+        &self,
+    ) -> (
+        core::ops::Range<usize>,
+        core::ops::Range<usize>,
+        core::ops::Range<usize>,
+    ) {
+        let sec_len = self.centroid_arena.len();
+        if sec_len == 0 {
+            return (0..0, 0..0, 0..0);
+        }
+        let seq_cp_start =
+            align_up(self.header.centroid_aa_bytes as usize, CACHE_LINE_ALIGN).min(sec_len);
+        let num_seq_cps =
+            (self.header.num_clusters as usize).div_ceil(CANONICAL_SEQ_CHECKPOINT_STRIDE);
+        let ent_cp_start = seq_cp_start
+            .saturating_add(num_seq_cps.saturating_mul(core::mem::size_of::<u64>()))
+            .min(sec_len);
+        let num_ent_cps = self.clusters.len().div_ceil(ENT_CHECKPOINT_STRIDE);
+        let ent_cp_end = ent_cp_start
+            .saturating_add(num_ent_cps.saturating_mul(core::mem::size_of::<u64>()))
+            .min(sec_len);
+        let ent_arena_start = align_up(ent_cp_end, CACHE_LINE_ALIGN).min(sec_len);
+        (
+            0..seq_cp_start,
+            seq_cp_start..ent_arena_start,
+            ent_arena_start..sec_len,
+        )
+    }
+
     /// Resolves cluster `cluster_id`'s 2-bit packed Shannon entropy bin slice from the
     /// de-interleaved `ent_sub_arena` in Section 3 (`CentroidArena`)
     /// in $O(1)$ time via the 32-cluster stride checkpoint table.
