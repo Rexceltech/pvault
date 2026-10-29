@@ -350,71 +350,76 @@ impl<S: VaultStorage> VaultService<S> {
         let mut cursor_join_idx = 0usize;
         let mut records = Vec::with_capacity(raw_ids.len());
         let mut seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
-        let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
 
-        for &raw_id in raw_ids {
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            let Some(entry) = view.seq_entry(seq_id) else {
-                continue;
-            };
-            let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
-                continue;
-            };
-            let (accession, description) = meta
-                .get_header(seq_id)
-                .unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()));
-            let tax_id = meta.seq_tax_id(seq_id).map(TaxId::get);
-            let (family_id, family_name) = match reader.family_for_cluster(cluster_id) {
-                Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
-                None => (None, None),
-            };
-            let unpacked_via_p3d = p3d_bridge.is_some_and(|(p3d, join_idx)| {
-                if !join_idx.acc_matches.contains(raw_id) {
-                    return false;
-                }
-                let mut local_cursor = if is_monotonic { cursor_join_idx } else { 0 };
-                let res = join_idx
-                    .lookup_anchored_seq_entry_from(seq_id, &mut local_cursor)
-                    .and_then(|je| {
-                        p3d.resolve_residue_slice(je.chain_id, je.chain_start_0based, je.slice_len)
-                    })
-                    .is_some_and(|slice| slice.unpack_into(&mut seq_scratch));
-                cursor_join_idx = local_cursor;
-                res
-            });
-            let biophysics = if unpacked_via_p3d
-                || reader
-                    .decode_sequence_with_cluster_cache(
-                        seq_id,
-                        &mut seq_cluster_cache,
-                        &mut seq_scratch,
-                    )
-                    .is_ok()
-            {
-                BiophysicsSummaryDto::from_residues(&seq_scratch)
-            } else {
-                BiophysicsSummaryDto::default()
-            };
-            let has_3d = self.has_3d_for_seq(seq_id);
+        with_tls_page_seq_scratch(|seq_scratch| {
+            for &raw_id in raw_ids {
+                let Some(seq_id) = SeqId::new(raw_id) else {
+                    continue;
+                };
+                let Some(entry) = view.seq_entry(seq_id) else {
+                    continue;
+                };
+                let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
+                    continue;
+                };
+                let (accession, description) = meta
+                    .get_header(seq_id)
+                    .unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()));
+                let tax_id = meta.seq_tax_id(seq_id).map(TaxId::get);
+                let (family_id, family_name) = match reader.family_for_cluster(cluster_id) {
+                    Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
+                    None => (None, None),
+                };
+                let unpacked_via_p3d = p3d_bridge.is_some_and(|(p3d, join_idx)| {
+                    if !join_idx.acc_matches.contains(raw_id) {
+                        return false;
+                    }
+                    let mut local_cursor = if is_monotonic { cursor_join_idx } else { 0 };
+                    let res = join_idx
+                        .lookup_anchored_seq_entry_from(seq_id, &mut local_cursor)
+                        .and_then(|je| {
+                            p3d.resolve_residue_slice(
+                                je.chain_id,
+                                je.chain_start_0based,
+                                je.slice_len,
+                            )
+                        })
+                        .is_some_and(|slice| slice.unpack_into(seq_scratch));
+                    cursor_join_idx = local_cursor;
+                    res
+                });
+                let biophysics = if unpacked_via_p3d
+                    || reader
+                        .decode_sequence_with_cluster_cache(
+                            seq_id,
+                            &mut seq_cluster_cache,
+                            seq_scratch,
+                        )
+                        .is_ok()
+                {
+                    BiophysicsSummaryDto::from_residues(seq_scratch)
+                } else {
+                    BiophysicsSummaryDto::default()
+                };
+                let has_3d = self.has_3d_for_seq(seq_id);
 
-            records.push(FilteredSeqRecordDto {
-                seq_id: raw_id,
-                cluster_id: cluster_id.get(),
-                is_centroid: entry.local_delta_len == 0,
-                accession,
-                description,
-                tax_id,
-                family_id,
-                family_name,
-                seq_len: entry.seq_len,
-                pct_id_to_centroid: entry.pct_id_to_centroid,
-                cov_to_centroid: entry.cov_to_centroid,
-                has_3d,
-                biophysics,
-            });
-        }
+                records.push(FilteredSeqRecordDto {
+                    seq_id: raw_id,
+                    cluster_id: cluster_id.get(),
+                    is_centroid: entry.local_delta_len == 0,
+                    accession,
+                    description,
+                    tax_id,
+                    family_id,
+                    family_name,
+                    seq_len: entry.seq_len,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                    cov_to_centroid: entry.cov_to_centroid,
+                    has_3d,
+                    biophysics,
+                });
+            }
+        });
         records
     }
 
@@ -508,4 +513,57 @@ impl<S: VaultStorage> VaultService<S> {
 
         Ok(MetadataFilterReport { bitmap, summary })
     }
+}
+
+const MAX_RETAINED_PAGE_SEQ_SCRATCH_CAP: usize = 65_536;
+
+std::thread_local! {
+    static TLS_PAGE_SEQ_SCRATCH: std::cell::RefCell<Option<Vec<Residue>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct TlsPageSeqScratchGuard {
+    scratch: Option<Vec<Residue>>,
+}
+
+impl TlsPageSeqScratchGuard {
+    #[inline]
+    fn acquire() -> Self {
+        let mut scratch = TLS_PAGE_SEQ_SCRATCH
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(|| Vec::with_capacity(512));
+        scratch.clear();
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut Vec<Residue> {
+        self.scratch.get_or_insert_with(|| Vec::with_capacity(512))
+    }
+}
+
+impl Drop for TlsPageSeqScratchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.clear();
+            if scratch.capacity() > MAX_RETAINED_PAGE_SEQ_SCRATCH_CAP {
+                scratch.shrink_to(MAX_RETAINED_PAGE_SEQ_SCRATCH_CAP);
+            }
+            TLS_PAGE_SEQ_SCRATCH.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(scratch);
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+fn with_tls_page_seq_scratch<R>(f: impl FnOnce(&mut Vec<Residue>) -> R) -> R {
+    let mut guard = TlsPageSeqScratchGuard::acquire();
+    f(guard.get_mut())
 }

@@ -499,7 +499,7 @@ pub fn ingest_from_source_into_writer(
                 seed_reader,
                 rp15_reader,
                 rp35_reader,
-                |cluster, tiers| writer.add_cluster_with_tiers(cluster, tiers),
+                |cluster, tiers| writer.add_cluster_with_tiers(cluster, &tiers),
             )
         }
         IngestSource::StockholmFile { path } => {
@@ -507,7 +507,7 @@ pub fn ingest_from_source_into_writer(
                 let reader = open_buffered_stream(path)?;
                 parse_stockholm_stream(reader, |cluster| {
                     let tiers = vec![tier as u8; cluster.members.len()];
-                    writer.add_cluster_with_tiers(cluster, tiers)
+                    writer.add_cluster_with_tiers(cluster, &tiers)
                 })
             } else {
                 ingest_from_source(source, |cluster| writer.add_cluster(cluster))

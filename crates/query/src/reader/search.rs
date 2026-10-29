@@ -12,7 +12,7 @@ use pvault_core::search::{
     MotifSpan, PrositePattern, QueryKmerScorer, QueryPssmProfile, ScoringMode,
     align_pssm_to_scratch_target_with_options, align_query_to_centroid_with_options,
     align_query_to_scratch_target_with_options, compute_karlin_altschul_stats,
-    homolog_centroid_len_bounds,
+    homolog_centroid_len_bounds, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, EditZoneMask, EntropyBin, LengthBucket, MemberPos,
@@ -339,7 +339,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         if self.query.len() < 5 || total_clusters <= SHORTLIST_CAP {
             return (0..total_clusters)
                 .into_par_iter()
-                .map_init(AlignerScratch::new, |scratch, c_idx| {
+                .filter_map(|c_idx| {
                     let cid = ClusterId::new(c_idx as u32)?;
                     let meta = view.cluster_meta(cid)?;
                     if let Some(filter_bm) = candidate_seqs
@@ -347,9 +347,10 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                     {
                         return None;
                     }
-                    self.align_pass1_candidate(c_idx, &meta, scratch)
+                    with_tls_aligner_scratch(|scratch| {
+                        self.align_pass1_candidate(c_idx, &meta, scratch)
+                    })
                 })
-                .flatten()
                 .collect();
         }
 
@@ -456,12 +457,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
         candidates
             .into_par_iter()
-            .map_init(AlignerScratch::new, |scratch, c_idx| {
+            .filter_map(|c_idx| {
                 let cid = ClusterId::new(c_idx as u32)?;
                 let meta = view.cluster_meta(cid)?;
-                self.align_pass1_candidate(c_idx, &meta, scratch)
+                with_tls_aligner_scratch(|scratch| {
+                    self.align_pass1_candidate(c_idx, &meta, scratch)
+                })
             })
-            .flatten()
             .collect()
     }
 
@@ -493,36 +495,37 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     ) -> Vec<(Vec<Residue>, SequenceDelta, u8)> {
         let view = self.reader.index_view();
         let arena = view.centroid_arena();
-        let mut profile_scratch = AlignerScratch::new();
-        let mut seed_centroids = Vec::with_capacity(hits.len().min(MAX_PASS1_PROFILE_SEEDS));
+        with_tls_aligner_scratch(|profile_scratch| {
+            let mut seed_centroids = Vec::with_capacity(hits.len().min(MAX_PASS1_PROFILE_SEEDS));
 
-        for hit in hits.iter().take(MAX_PASS1_PROFILE_SEEDS) {
-            let Some(meta) = view.cluster_meta(hit.cluster_id) else {
-                continue;
-            };
-            let len = meta.centroid_len as usize;
-            let off = meta.centroid_data_offset as usize;
-            let aa_bytes = packed_5bit_byte_len(len);
-            let Some(slice) = arena.get(off..off + aa_bytes) else {
-                continue;
-            };
-            let mut centroid_aa = Vec::with_capacity(len);
-            if !unpack_residues_5bit_into(slice, len, &mut centroid_aa) {
-                continue;
+            for hit in hits.iter().take(MAX_PASS1_PROFILE_SEEDS) {
+                let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+                    continue;
+                };
+                let len = meta.centroid_len as usize;
+                let off = meta.centroid_data_offset as usize;
+                let aa_bytes = packed_5bit_byte_len(len);
+                let Some(slice) = arena.get(off..off + aa_bytes) else {
+                    continue;
+                };
+                let mut centroid_aa = Vec::with_capacity(len);
+                if !unpack_residues_5bit_into(slice, len, &mut centroid_aa) {
+                    continue;
+                }
+                if let Some(aln) = align_query_to_centroid_with_options(
+                    self.query,
+                    &centroid_aa,
+                    0,
+                    self.params.comp_bias,
+                    self.params.scoring_mode,
+                    None,
+                    profile_scratch,
+                ) {
+                    seed_centroids.push((centroid_aa, aln.query_to_centroid, hit.pct_id_aligned));
+                }
             }
-            if let Some(aln) = align_query_to_centroid_with_options(
-                self.query,
-                &centroid_aa,
-                0,
-                self.params.comp_bias,
-                self.params.scoring_mode,
-                None,
-                &mut profile_scratch,
-            ) {
-                seed_centroids.push((centroid_aa, aln.query_to_centroid, hit.pct_id_aligned));
-            }
-        }
-        seed_centroids
+            seed_centroids
+        })
     }
 
     #[expect(
@@ -605,7 +608,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
         let pass2_hits: Vec<TransitiveClusterHit> = pass2_shortlist
             .into_par_iter()
-            .map_init(AlignerScratch::new, |scratch, c_idx| {
+            .filter_map(|c_idx| {
                 let cid = ClusterId::new(c_idx as u32)?;
                 let meta = view.cluster_meta(cid)?;
                 if meta.centroid_len < self.min_centroid_len
@@ -613,22 +616,23 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 {
                     return None;
                 }
-                if !self.unpack_target_residues(&meta, scratch) {
-                    return None;
-                }
-                let ent_bins = self.unpack_centroid_entropy(c_idx, meta.centroid_len as usize);
-                let aln = align_pssm_to_scratch_target_with_options(
-                    self.query,
-                    &pssm,
-                    self.params.min_pct_id,
-                    self.params.comp_bias,
-                    self.params.scoring_mode,
-                    ent_bins.as_deref(),
-                    scratch,
-                )?;
-                self.finalize_hit(c_idx, &meta, &aln)
+                with_tls_aligner_scratch(|scratch| {
+                    if !self.unpack_target_residues(&meta, scratch) {
+                        return None;
+                    }
+                    let ent_bins = self.unpack_centroid_entropy(c_idx, meta.centroid_len as usize);
+                    let aln = align_pssm_to_scratch_target_with_options(
+                        self.query,
+                        &pssm,
+                        self.params.min_pct_id,
+                        self.params.comp_bias,
+                        self.params.scoring_mode,
+                        ent_bins.as_deref(),
+                        scratch,
+                    )?;
+                    self.finalize_hit(c_idx, &meta, &aln)
+                })
             })
-            .flatten()
             .collect();
 
         if !pass2_hits.is_empty() {

@@ -4,14 +4,15 @@ use crate::backend::{ScopedSequentialGuard, VaultStorage};
 use crate::format::{DomainSidecarView, IntegrityPolicy, PinnedIndexView};
 use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::delta_codec::{
-    DeltaDecodeContext, decode_delta_record_with_lut, decode_record_to_a3m_with_lut_into,
+    DeltaDecodeContext, decode_record_to_a3m_with_lut_into,
     decode_record_to_aa_composition_with_lut, decode_record_to_sequence_with_lut_into,
+    decode_record_to_transitive_query_a3m_with_lut_into,
 };
 use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::biophysics::{
     AaComposition, CompiledBiophysPredicate, SoaBiophysView, eval_u16_range_mask64,
 };
-use pvault_core::delta::{compose_delta, transcode_to_a3m};
+use pvault_core::delta::transcode_to_a3m;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
@@ -1838,9 +1839,9 @@ impl<S: VaultStorage> VaultReader<S> {
     }
 
     /// Single-member transitive MSA projection:
-    /// Resolves `seq_id` inside `meta`, decodes `Delta(C_k -> S_i)` from `block_bytes` (or reuses
-    /// `q_to_c` when `seq_id` is the centroid), composes `Delta(Q -> C_k) o Delta(C_k -> S_i)`,
-    /// and transcodes the resulting `Delta(Q -> S_i)` into `.a3m` ASCII bytes.
+    /// Resolves `seq_id` inside `meta`, streams `Delta(C_k -> S_i)` from `block_bytes` (or reuses
+    /// `q_to_c` when `seq_id` is the centroid), and fuses `Delta(Q -> C_k) o Delta(C_k -> S_i)`
+    /// directly into `.a3m` ASCII bytes in a single pass with zero intermediate `SequenceDelta` allocations.
     pub fn project_member_to_query_a3m(
         &self,
         meta: &RawClusterMeta,
@@ -1864,9 +1865,15 @@ impl<S: VaultStorage> VaultReader<S> {
             &profile.entropy_bins,
             entry.pct_id_to_centroid,
         );
-        let c_to_m = decode_delta_record_with_lut(&ctx, rec)?;
-        let q_to_m = compose_delta(query, &profile.residues, q_to_c, &c_to_m)?;
-        transcode_to_a3m(query, &q_to_m)
+        let mut out = Vec::with_capacity(query.len().max(entry.seq_len as usize) + 8);
+        decode_record_to_transitive_query_a3m_with_lut_into(
+            &ctx,
+            rec,
+            query.len(),
+            q_to_c,
+            &mut out,
+        )?;
+        Ok(out)
     }
 
     /// Transitive MSA Projection:

@@ -960,33 +960,12 @@ impl crate::metadata::MetadataIndex {
             } else if members.len() >= 262_144 {
                 self.accumulate_seq_tax_counts_parallel(members, tax_dir_count)
             } else {
-                thread_local! {
-                    static TLS_TAX_ACCUM: std::cell::RefCell<(Vec<u32>, Vec<u32>)> =
-                        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-                }
-                TLS_TAX_ACCUM.with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    let (counts, touched_ranks) = &mut *guard;
-                    if counts.len() < tax_dir_count {
-                        counts.resize(tax_dir_count, 0);
-                    }
-                    touched_ranks.clear();
-                    self.accumulate_seq_tax_counts(
-                        members,
-                        &mut counts[..tax_dir_count],
-                        touched_ranks,
-                    );
-                    let mut pairs = Vec::with_capacity(touched_ranks.len());
-                    for rank_u32 in touched_ranks.drain(..) {
-                        let rank_idx = rank_u32 as usize;
-                        let cnt = counts[rank_idx];
-                        counts[rank_idx] = 0;
-                        if cnt > 0 {
-                            pairs.push((rank_idx, cnt));
-                        }
-                    }
-                    pairs
-                })
+                crate::metadata::index::collect_sparse_tax_counts_with_tls(
+                    tax_dir_count,
+                    |counts, touched_ranks| {
+                        self.accumulate_seq_tax_counts(members, counts, touched_ranks);
+                    },
+                )
             }
         } else {
             let key_range = crate::metadata::index::RoaringKeyRange::from_bitmap(members);

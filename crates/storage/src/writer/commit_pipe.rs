@@ -1,7 +1,7 @@
 //! Background Commit Pipe & Spooled Section Sink Coordinator (`pvault_storage::writer::commit_pipe`).
 
-use super::EncodedCluster;
 use super::sinks::AssembledClusterSections;
+use super::{BatchTierMasks, EncodedCluster};
 use crate::metadata::PreDecomposedMemberMeta;
 use crate::metadata::page_builder::ResolvedPageSlotInput;
 use crate::spool::BufTempFile;
@@ -20,7 +20,7 @@ const SINGLETON_FLUSH_BATCH_SIZE: usize = 65_536;
 
 pub(super) struct CommitBatchJob {
     pub(super) encoded_batch: Vec<EncodedCluster>,
-    pub(super) batch_tiers: Vec<Vec<u8>>,
+    pub(super) batch_tiers: BatchTierMasks,
     pub(super) batch_seqs: usize,
 }
 
@@ -350,7 +350,7 @@ impl CommitSinkState {
         let mut seq_lens_scratch = Vec::new();
 
         for (c_pos, encoded) in job.encoded_batch.iter().enumerate() {
-            let cluster_tiers = job.batch_tiers.get(c_pos).map_or(&[][..], Vec::as_slice);
+            let cluster_tiers = job.batch_tiers.cluster_tiers(c_pos);
             if encoded.member_meta.len() == 1 {
                 let t_mask = cluster_tiers.first().copied().unwrap_or(0);
                 if self

@@ -195,19 +195,44 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let bs = ChainPassBitset::from_split(p3d, &soa, &split, true);
         let mut matched = RoaringBitmap::new();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
         for (w_idx, &w) in bs.words.iter().enumerate() {
             if w == 0 {
+                if run_start < run_end {
+                    flush_contiguous_seq_run(&mut matched, run_start, run_end);
+                    run_start = 0;
+                    run_end = 0;
+                }
                 continue;
             }
             let base_cid = w_idx * 64;
             let mut rem = w;
             while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                if let Ok(raw_id) = u32::try_from(base_cid + bit) {
-                    matched.insert(raw_id);
+                let bit = rem.trailing_zeros();
+                let ones = (rem >> bit).trailing_ones();
+                if bit + ones >= 64 {
+                    rem = 0;
+                } else {
+                    rem &= !(((1u64 << ones) - 1) << bit);
+                }
+                let Ok(start_id) = u32::try_from(base_cid + bit as usize) else {
+                    break;
+                };
+                let end_id = start_id.saturating_add(ones);
+                if run_start < run_end && start_id == run_end {
+                    run_end = end_id;
+                } else {
+                    if run_start < run_end {
+                        flush_contiguous_seq_run(&mut matched, run_start, run_end);
+                    }
+                    run_start = start_id;
+                    run_end = end_id;
                 }
             }
+        }
+        if run_start < run_end {
+            flush_contiguous_seq_run(&mut matched, run_start, run_end);
         }
         if let Some(base) = candidates {
             base & &matched

@@ -196,6 +196,76 @@ impl CentroidAlignment {
     }
 }
 
+const MAX_TLS_ROW_CAP: usize = 8_192;
+const MAX_TLS_TRACE_CAP: usize = 262_144;
+
+thread_local! {
+    static TLS_ALIGNER_SCRATCH: std::cell::Cell<Option<AlignerScratch>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct TlsAlignerScratchGuard {
+    scratch: Option<AlignerScratch>,
+}
+
+impl TlsAlignerScratchGuard {
+    #[inline]
+    fn checkout() -> Self {
+        let scratch = TLS_ALIGNER_SCRATCH
+            .with(std::cell::Cell::take)
+            .unwrap_or_default();
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+}
+
+impl Drop for TlsAlignerScratchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.reset_and_trim_high_water();
+            TLS_ALIGNER_SCRATCH.with(|cell| {
+                if let Some(existing) = cell.take() {
+                    cell.set(Some(existing));
+                } else {
+                    cell.set(Some(scratch));
+                }
+            });
+        }
+    }
+}
+
+/// Executes `f` with a thread-local [`AlignerScratch`] checked out via an RAII take-and-restore
+/// guard (`INV-TLS-BOUNDED-GUARD`).
+///
+/// Re-entrant calls on the same thread (e.g., via nested Rayon work-stealing) safely fall back
+/// to a fresh [`AlignerScratch`] without panicking, and outlier buffer capacities exceeding the
+/// thread-local high-water mark are shrunk automatically on return.
+#[inline]
+pub fn with_tls_aligner_scratch<R, F>(f: F) -> R
+where
+    F: FnOnce(&mut AlignerScratch) -> R,
+{
+    let mut guard = TlsAlignerScratchGuard::checkout();
+    let mut fallback;
+    let scratch_ref = if let Some(ref mut s) = guard.scratch {
+        s
+    } else {
+        fallback = AlignerScratch::new();
+        &mut fallback
+    };
+    f(scratch_ref)
+}
+
+#[inline]
+fn clear_and_trim_vec<T>(vec: &mut Vec<T>, max_cap: usize) {
+    vec.clear();
+    if vec.capacity() > max_cap {
+        vec.shrink_to(max_cap);
+    }
+}
+
 impl AlignerScratch {
     #[inline]
     #[must_use]
@@ -226,6 +296,20 @@ impl AlignerScratch {
             target_aa: Vec::with_capacity(max_centroid_len),
             target_3di: Vec::with_capacity(max_centroid_len),
         }
+    }
+
+    /// Clears all internal DP and target residue vectors, shrinking any buffer whose capacity
+    /// exceeds the thread-local high-water bound (`INV-TLS-BOUNDED-GUARD`).
+    #[inline]
+    pub fn reset_and_trim_high_water(&mut self) {
+        clear_and_trim_vec(&mut self.h_packed, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.f_packed, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.h_row, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.f_row, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.trace, MAX_TLS_TRACE_CAP);
+        clear_and_trim_vec(&mut self.comp_bias, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.target_aa, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.target_3di, MAX_TLS_ROW_CAP);
     }
 }
 

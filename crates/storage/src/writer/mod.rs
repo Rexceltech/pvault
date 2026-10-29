@@ -5,7 +5,8 @@ mod parallel_encode;
 pub mod sinks;
 
 pub use parallel_encode::{
-    EncodedCluster, EncodedMemberMetaRecord, hash_family_accession, partition_work_balanced_stripes,
+    BatchTierMasks, EncodedCluster, EncodedMemberMetaRecord, WorkBalancedStripes,
+    hash_family_accession, partition_work_balanced_stripes,
 };
 
 use self::commit_pipe::{BackgroundCommitPipe, CommitBatchJob, CommitSinkState, SingletonSpool};
@@ -91,7 +92,7 @@ pub struct VaultWriter {
     encode_batch: DualBatchTrigger,
     encode_batch_max_seqs: usize,
     pending_clusters: Vec<IngestCluster>,
-    pending_tiers: Vec<Vec<u8>>,
+    pending_tiers: BatchTierMasks,
     pending_seqs: usize,
     pending_residues: u64,
     pending_raw_bytes: u64,
@@ -121,7 +122,7 @@ impl VaultWriter {
             pending_clusters: Vec::with_capacity(
                 encode_batch.max_items.get().min(ENCODE_BATCH_CLUSTERS),
             ),
-            pending_tiers: Vec::new(),
+            pending_tiers: BatchTierMasks::new(),
             pending_seqs: 0,
             pending_residues: 0,
             pending_raw_bytes: 0,
@@ -301,7 +302,7 @@ impl VaultWriter {
         self.pending_residues = self.pending_residues.saturating_add(cluster_residues);
         self.pending_raw_bytes = self.pending_raw_bytes.saturating_add(cluster_bytes);
         if !self.pending_tiers.is_empty() {
-            self.pending_tiers.push(vec![0u8; cluster.members.len()]);
+            self.pending_tiers.push_zero_tiers(cluster.members.len());
         }
         self.pending_clusters.push(cluster);
 
@@ -325,14 +326,14 @@ impl VaultWriter {
     pub fn add_cluster_with_tiers(
         &mut self,
         cluster: IngestCluster,
-        member_tiers: Vec<u8>,
+        member_tiers: &[u8],
     ) -> anyhow::Result<()> {
         if self.pending_tiers.is_empty() && !self.pending_clusters.is_empty() {
             for prev in &self.pending_clusters {
-                self.pending_tiers.push(vec![0u8; prev.members.len()]);
+                self.pending_tiers.push_zero_tiers(prev.members.len());
             }
         }
-        self.pending_tiers.push(member_tiers);
+        self.pending_tiers.push_cluster_tiers(member_tiers);
         let cluster_bytes = cluster.estimated_byte_footprint();
         let cluster_residues: u64 = cluster.members.iter().map(|m| u64::from(m.seq_len)).sum();
         self.pending_seqs += cluster.members.len();
@@ -370,7 +371,7 @@ impl VaultWriter {
         &mut self,
         encoded_batch: Vec<EncodedCluster>,
     ) -> anyhow::Result<()> {
-        self.submit_encoded_batch_with_tiers(encoded_batch, Vec::new())
+        self.submit_encoded_batch_with_tiers(encoded_batch, BatchTierMasks::new())
     }
 
     /// Merges biological digests, updates writer sequence/residue counters, and dispatches
@@ -378,7 +379,7 @@ impl VaultWriter {
     pub fn submit_encoded_batch_with_tiers(
         &mut self,
         encoded_batch: Vec<EncodedCluster>,
-        batch_tiers: Vec<Vec<u8>>,
+        batch_tiers: BatchTierMasks,
     ) -> anyhow::Result<()> {
         if encoded_batch.is_empty() {
             return Ok(());

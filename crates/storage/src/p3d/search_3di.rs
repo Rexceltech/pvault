@@ -18,6 +18,7 @@ use pvault_core::search::{
     AlignerScratch, Joint3DiAlignment, JointDpScore, PrefilterScore, Query3DiScorer,
     QueryKmerScorer, align_joint_1d_3di_into_scratch, align_joint_1d_3di_scratch_targets,
     compute_karlin_altschul_stats, homolog_centroid_len_bounds, score_joint_1d_3di_scratch_targets,
+    with_tls_aligner_scratch,
 };
 use pvault_core::simd::prefetch_read_l1;
 use pvault_core::types::{
@@ -302,21 +303,22 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         // (zero Section 5 I/O, zero `scratch.trace` writes, and zero per-candidate heap allocations)
         let mut scored_candidates: Vec<(usize, JointDpScore)> = candidates
             .into_par_iter()
-            .map_init(AlignerScratch::new, |scratch, c_idx| {
-                unpack_candidate_into_scratch(view, p1d_view, c_idx, prep.use_1d, scratch)?;
-                let dp_score = score_joint_1d_3di_scratch_targets(
-                    &prep.query_aa,
-                    &prep.query_3di,
-                    prep.w_1d,
-                    prep.w_3di,
-                    scratch,
-                )?;
-                if dp_score.0 <= 0 && min_pct_id_3di > 0 {
-                    return None;
-                }
-                Some((c_idx, dp_score))
+            .filter_map(|c_idx| {
+                with_tls_aligner_scratch(|scratch| {
+                    unpack_candidate_into_scratch(view, p1d_view, c_idx, prep.use_1d, scratch)?;
+                    let dp_score = score_joint_1d_3di_scratch_targets(
+                        &prep.query_aa,
+                        &prep.query_3di,
+                        prep.w_1d,
+                        prep.w_3di,
+                        scratch,
+                    )?;
+                    if dp_score.0 <= 0 && min_pct_id_3di > 0 {
+                        return None;
+                    }
+                    Some((c_idx, dp_score))
+                })
             })
-            .flatten()
             .collect();
 
         scored_candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -324,34 +326,35 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let cap = (limit.get().clamp(1, 64)) as usize;
         let mut stage2_hits: Vec<(usize, Joint3DiAlignment)> =
             Vec::with_capacity(cap.min(scored_candidates.len()));
-        let mut trace_scratch = AlignerScratch::new();
-        for (c_idx, _dp_score) in scored_candidates {
-            if stage2_hits.len() >= cap {
-                break;
+        with_tls_aligner_scratch(|trace_scratch| {
+            for (c_idx, _dp_score) in scored_candidates {
+                if stage2_hits.len() >= cap {
+                    break;
+                }
+                if unpack_candidate_into_scratch(view, p1d_view, c_idx, prep.use_1d, trace_scratch)
+                    .is_none()
+                {
+                    continue;
+                }
+                let aln = align_joint_1d_3di_scratch_targets(
+                    &prep.query_aa,
+                    &prep.query_3di,
+                    prep.w_1d,
+                    prep.w_3di,
+                    trace_scratch,
+                );
+                if min_pct_id_3di > 0
+                    && aln.pct_id_3di < min_pct_id_3di
+                    && aln.pct_id_1d < min_pct_id_3di
+                {
+                    continue;
+                }
+                if aln.score <= 0 && min_pct_id_3di > 0 {
+                    continue;
+                }
+                stage2_hits.push((c_idx, aln));
             }
-            if unpack_candidate_into_scratch(view, p1d_view, c_idx, prep.use_1d, &mut trace_scratch)
-                .is_none()
-            {
-                continue;
-            }
-            let aln = align_joint_1d_3di_scratch_targets(
-                &prep.query_aa,
-                &prep.query_3di,
-                prep.w_1d,
-                prep.w_3di,
-                &mut trace_scratch,
-            );
-            if min_pct_id_3di > 0
-                && aln.pct_id_3di < min_pct_id_3di
-                && aln.pct_id_1d < min_pct_id_3di
-            {
-                continue;
-            }
-            if aln.score <= 0 && min_pct_id_3di > 0 {
-                continue;
-            }
-            stage2_hits.push((c_idx, aln));
-        }
+        });
         stage2_hits
     }
 
@@ -581,79 +584,80 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let db_total_residues = view.header().num_chains.max(1).saturating_mul(300);
         let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
         let dummy_query_3di = vec![State3Di::Unknown; query_residues.len()];
-        let mut scratch = AlignerScratch::new();
         let mut out = Vec::with_capacity(candidate_cids.len());
 
-        for &cid in candidate_cids {
-            let chain_ord = cid.get();
-            let Some(entry) = chains.get(chain_ord as usize) else {
-                continue;
-            };
-            let Ok(target_3di) = self.unpack_chain_3di(cid) else {
-                continue;
-            };
-            if target_3di.is_empty() {
-                continue;
-            }
-            let target_aa = self.unpack_chain_residues(cid).unwrap_or_default();
-            let (w_1d, w_3di) = if target_aa.is_empty() {
-                (0i32, 2i32)
-            } else {
-                (2i32, 0i32)
-            };
-            let aln = align_joint_1d_3di_into_scratch(
-                query_residues,
-                &dummy_query_3di,
-                &target_aa,
-                &target_3di,
-                w_1d,
-                w_3di,
-                &mut scratch,
-            );
-            let norm_score = (aln.score / 2).max(1);
-            let ka = compute_karlin_altschul_stats(
-                norm_score,
-                query_len_u16,
-                entry.span_len,
-                db_total_residues,
-            );
-            let state0_conf = confs.get(entry.first_conf_id as usize);
-            let mean_plddt = state0_conf.map_or(0, |c| c.mean_plddt);
-            let (source_label, license_label) =
-                format_structure_source_and_license(&soa, chain_ord as usize, state0_conf);
-            let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
-            let est_tm = estimate_alignment_tm_score(eff_pct, aln.cov_query, aln.cov_target);
-            let fold_class = FoldSimilarityClass::from_tm_score(est_tm);
-            let (accession, description, tax_id) = self.resolve_chain_header_and_tax(chain_ord);
+        with_tls_aligner_scratch(|scratch| {
+            for &cid in candidate_cids {
+                let chain_ord = cid.get();
+                let Some(entry) = chains.get(chain_ord as usize) else {
+                    continue;
+                };
+                let Ok(target_3di) = self.unpack_chain_3di(cid) else {
+                    continue;
+                };
+                if target_3di.is_empty() {
+                    continue;
+                }
+                let target_aa = self.unpack_chain_residues(cid).unwrap_or_default();
+                let (w_1d, w_3di) = if target_aa.is_empty() {
+                    (0i32, 2i32)
+                } else {
+                    (2i32, 0i32)
+                };
+                let aln = align_joint_1d_3di_into_scratch(
+                    query_residues,
+                    &dummy_query_3di,
+                    &target_aa,
+                    &target_3di,
+                    w_1d,
+                    w_3di,
+                    scratch,
+                );
+                let norm_score = (aln.score / 2).max(1);
+                let ka = compute_karlin_altschul_stats(
+                    norm_score,
+                    query_len_u16,
+                    entry.span_len,
+                    db_total_residues,
+                );
+                let state0_conf = confs.get(entry.first_conf_id as usize);
+                let mean_plddt = state0_conf.map_or(0, |c| c.mean_plddt);
+                let (source_label, license_label) =
+                    format_structure_source_and_license(&soa, chain_ord as usize, state0_conf);
+                let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
+                let est_tm = estimate_alignment_tm_score(eff_pct, aln.cov_query, aln.cov_target);
+                let fold_class = FoldSimilarityClass::from_tm_score(est_tm);
+                let (accession, description, tax_id) = self.resolve_chain_header_and_tax(chain_ord);
 
-            out.push(P3dStructuralSearchHitDto {
-                chain_id: chain_ord,
-                accession,
-                secondary_accession: self.secondary_accession(cid).map(str::to_owned),
-                description,
-                tax_id,
-                span_len: entry.span_len,
-                mean_plddt,
-                source: source_label,
-                license: license_label,
-                alignment_score: aln.score,
-                bit_score: ka.bit_score,
-                e_value: ka.e_value,
-                pct_id_1d: aln.pct_id_1d,
-                pct_id_3di: aln.pct_id_3di,
-                cov_query: aln.cov_query,
-                cov_target: aln.cov_target,
-                query_start: aln.query_start,
-                query_end: aln.query_end,
-                target_start: aln.target_start,
-                target_end: aln.target_end,
-                cigar: aln.cigar,
-                tm_score: est_tm,
-                superposed_rmsd_angstroms: None,
-                lddt: None,
-                fold_similarity_class: fold_class.as_str().to_owned(),
-            });
-        }
+                out.push(P3dStructuralSearchHitDto {
+                    chain_id: chain_ord,
+                    accession,
+                    secondary_accession: self.secondary_accession(cid).map(str::to_owned),
+                    description,
+                    tax_id,
+                    span_len: entry.span_len,
+                    mean_plddt,
+                    source: source_label,
+                    license: license_label,
+                    alignment_score: aln.score,
+                    bit_score: ka.bit_score,
+                    e_value: ka.e_value,
+                    pct_id_1d: aln.pct_id_1d,
+                    pct_id_3di: aln.pct_id_3di,
+                    cov_query: aln.cov_query,
+                    cov_target: aln.cov_target,
+                    query_start: aln.query_start,
+                    query_end: aln.query_end,
+                    target_start: aln.target_start,
+                    target_end: aln.target_end,
+                    cigar: aln.cigar,
+                    tm_score: est_tm,
+                    superposed_rmsd_angstroms: None,
+                    lddt: None,
+                    fold_similarity_class: fold_class.as_str().to_owned(),
+                });
+            }
+        });
         out
     }
 }

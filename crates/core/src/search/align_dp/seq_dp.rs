@@ -5,7 +5,7 @@ use super::{
     Pass1RowQuery, Pass1RowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery,
     TraceRowState, empty_centroid_alignment, init_trace_first_row, pack_dp_score_only,
     step_pass1_row_entropy_weighted, step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted,
-    step_trace_row_uniform_gaps, traceback_affine_dp, unpack_dp_stats,
+    step_trace_row_uniform_gaps, traceback_affine_dp, unpack_dp_stats, with_tls_aligner_scratch,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
@@ -124,8 +124,9 @@ pub fn align_query_to_centroid(query: &[Residue], centroid: &[Residue]) -> Centr
     if query_len == 0 || centroid_len == 0 {
         return empty_centroid_alignment(query, centroid);
     }
-    let mut scratch = AlignerScratch::new();
-    align_with_trace_into_scratch_with_options(query, centroid, None, &mut scratch)
+    with_tls_aligner_scratch(|scratch| {
+        align_with_trace_into_scratch_with_options(query, centroid, None, scratch)
+    })
 }
 
 #[inline]

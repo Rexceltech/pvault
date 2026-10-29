@@ -261,54 +261,60 @@ impl<S: VaultStorage> VaultService<S> {
             min_positive_len,
             motif_preds,
         };
-        let mut scratch = MemberMotifChunkScratch::new();
 
-        while let Some(raw_id) = iter.next() {
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            if prefer_p3d_first
-                && let Some(p3d_hit) = try_eval_p3d_motif_fast_path(
-                    p3d_bridge.as_ref(),
-                    all_in_p3d,
-                    seq_id,
-                    min_positive_len,
-                    motif_preds,
-                    &mut scratch.cursor_join_idx,
-                    &mut scratch.seq_scratch,
-                )
-            {
-                if p3d_hit {
+        with_tls_motif_chunk_scratch(|scratch| {
+            while let Some(raw_id) = iter.next() {
+                let Some(seq_id) = SeqId::new(raw_id) else {
+                    continue;
+                };
+                if prefer_p3d_first
+                    && let Some(p3d_hit) = try_eval_p3d_motif_fast_path(
+                        p3d_bridge.as_ref(),
+                        all_in_p3d,
+                        seq_id,
+                        min_positive_len,
+                        motif_preds,
+                        &mut scratch.cursor_join_idx,
+                        &mut scratch.seq_scratch,
+                    )
+                {
+                    if p3d_hit {
+                        append_run_id(&mut out, &mut run_start, &mut run_end, raw_id);
+                    }
+                    continue;
+                }
+                let matched = if u64::from(raw_id) >= multi_end {
+                    view.resolve_singleton_len_and_offset_from(
+                        seq_id,
+                        &mut scratch.singleton_offset_cursor,
+                    )
+                    .is_some_and(|(seq_len, centroid_offset)| {
+                        seq_len >= min_positive_len
+                            && evaluate_centroid_motif_hit(
+                                arena,
+                                centroid_offset,
+                                seq_len,
+                                motif_preds,
+                            )
+                    })
+                } else {
+                    scratch.eval_range_a_member(
+                        reader,
+                        &view,
+                        &range_a_ctx,
+                        seq_id,
+                        iter.peek().copied(),
+                    )?
+                };
+                if matched {
                     append_run_id(&mut out, &mut run_start, &mut run_end, raw_id);
                 }
-                continue;
             }
-            let matched = if u64::from(raw_id) >= multi_end {
-                view.resolve_singleton_len_and_offset_from(
-                    seq_id,
-                    &mut scratch.singleton_offset_cursor,
-                )
-                .is_some_and(|(seq_len, centroid_offset)| {
-                    seq_len >= min_positive_len
-                        && evaluate_centroid_motif_hit(arena, centroid_offset, seq_len, motif_preds)
-                })
-            } else {
-                scratch.eval_range_a_member(
-                    reader,
-                    &view,
-                    &range_a_ctx,
-                    seq_id,
-                    iter.peek().copied(),
-                )?
-            };
-            if matched {
-                append_run_id(&mut out, &mut run_start, &mut run_end, raw_id);
+            if run_start < run_end {
+                flush_run_ids(&mut out, run_start, run_end);
             }
-        }
-        if run_start < run_end {
-            flush_run_ids(&mut out, run_start, run_end);
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 }
 
@@ -344,6 +350,20 @@ impl CentroidZoneCache {
     }
 
     #[inline]
+    fn reset_and_trim_high_water(&mut self) {
+        self.cluster_id = None;
+        self.centroid_all_ok = false;
+        self.pred_offsets.clear();
+        if self.pred_offsets.capacity() > 1024 {
+            self.pred_offsets.shrink_to(1024);
+        }
+        self.span_masks.clear();
+        if self.span_masks.capacity() > 4096 {
+            self.span_masks.shrink_to(4096);
+        }
+    }
+
+    #[inline]
     fn span_masks_for_pred(&self, pred_idx: usize) -> &[EditZoneMask] {
         let Some(&start) = self.pred_offsets.get(pred_idx) else {
             return &[];
@@ -355,6 +375,57 @@ impl CentroidZoneCache {
             .get(start as usize..end as usize)
             .unwrap_or(&[])
     }
+}
+
+const MAX_RETAINED_MOTIF_RESIDUE_CAP: usize = 65_536;
+
+std::thread_local! {
+    static TLS_MOTIF_CHUNK_SCRATCH: std::cell::RefCell<Option<MemberMotifChunkScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct TlsMotifChunkScratchGuard {
+    scratch: Option<MemberMotifChunkScratch>,
+}
+
+impl TlsMotifChunkScratchGuard {
+    #[inline]
+    fn acquire() -> Self {
+        let mut scratch = TLS_MOTIF_CHUNK_SCRATCH
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(MemberMotifChunkScratch::new);
+        scratch.reset_and_trim_high_water();
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut MemberMotifChunkScratch {
+        self.scratch
+            .get_or_insert_with(MemberMotifChunkScratch::new)
+    }
+}
+
+impl Drop for TlsMotifChunkScratchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.reset_and_trim_high_water();
+            TLS_MOTIF_CHUNK_SCRATCH.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(scratch);
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+fn with_tls_motif_chunk_scratch<R>(f: impl FnOnce(&mut MemberMotifChunkScratch) -> R) -> R {
+    let mut guard = TlsMotifChunkScratchGuard::acquire();
+    f(guard.get_mut())
 }
 
 struct MemberMotifChunkScratch {
@@ -377,6 +448,24 @@ impl MemberMotifChunkScratch {
             centroid_zone_cache: CentroidZoneCache::new(),
             centroid_aa_scratch: Vec::with_capacity(512),
             seq_scratch: Vec::with_capacity(512),
+        }
+    }
+
+    #[inline]
+    fn reset_and_trim_high_water(&mut self) {
+        self.cursor_join_idx = 0;
+        self.cursor_cluster_idx = 0;
+        self.singleton_offset_cursor = None;
+        self.seq_cluster_cache = None;
+        self.centroid_zone_cache.reset_and_trim_high_water();
+        self.centroid_aa_scratch.clear();
+        if self.centroid_aa_scratch.capacity() > MAX_RETAINED_MOTIF_RESIDUE_CAP {
+            self.centroid_aa_scratch
+                .shrink_to(MAX_RETAINED_MOTIF_RESIDUE_CAP);
+        }
+        self.seq_scratch.clear();
+        if self.seq_scratch.capacity() > MAX_RETAINED_MOTIF_RESIDUE_CAP {
+            self.seq_scratch.shrink_to(MAX_RETAINED_MOTIF_RESIDUE_CAP);
         }
     }
 

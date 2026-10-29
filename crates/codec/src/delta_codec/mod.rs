@@ -17,7 +17,7 @@ pub use visitors::{
     decode_record_to_aa_composition_with_lut,
     decode_record_to_centroid_columns_prefix_with_lut_into,
     decode_record_to_centroid_columns_with_lut_into, decode_record_to_sequence_into,
-    decode_record_to_sequence_with_lut_into,
+    decode_record_to_sequence_with_lut_into, decode_record_to_transitive_query_a3m_with_lut_into,
 };
 
 use crate::rans::{RANS_L, RansDecoder, RansEncoder};

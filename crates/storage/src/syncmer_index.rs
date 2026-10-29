@@ -1290,23 +1290,81 @@ fn advance_shard_cluster_gallop<I: SyncmerClusterIndex + ?Sized>(
     }
 }
 
-struct SyncmerShardWorkerState {
+struct SyncmerThreadScratch {
     scores: Vec<PackedSyncmerScore>,
     touched: Vec<u16>,
     qualified: Vec<u16>,
-    out_hits: pvault_core::sort::TopKU64Selector,
 }
 
-impl SyncmerShardWorkerState {
+impl SyncmerThreadScratch {
     #[inline]
-    fn new(shortlist_gate: usize) -> Self {
+    fn new() -> Self {
         Self {
             scores: vec![PackedSyncmerScore::EMPTY; SYNCMER_SHARD_CLUSTERS],
             touched: Vec::with_capacity(1024),
             qualified: Vec::with_capacity(128),
-            out_hits: pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
         }
     }
+
+    #[inline]
+    fn clear_and_trim_high_water(&mut self) {
+        for &local_cid in &self.touched {
+            self.scores[local_cid as usize] = PackedSyncmerScore::EMPTY;
+        }
+        self.touched.clear();
+        if self.touched.capacity() > SYNCMER_SHARD_CLUSTERS {
+            self.touched.shrink_to(1024);
+        }
+        self.qualified.clear();
+        if self.qualified.capacity() > SYNCMER_SHARD_CLUSTERS {
+            self.qualified.shrink_to(128);
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SYNCMER_SCRATCH: std::cell::Cell<Option<SyncmerThreadScratch>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct TlsSyncmerScratchGuard {
+    scratch: Option<SyncmerThreadScratch>,
+}
+
+impl TlsSyncmerScratchGuard {
+    #[inline]
+    fn acquire() -> Self {
+        let scratch = TLS_SYNCMER_SCRATCH
+            .with(std::cell::Cell::take)
+            .unwrap_or_else(SyncmerThreadScratch::new);
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut SyncmerThreadScratch {
+        match self.scratch.as_mut() {
+            Some(s) => s,
+            None => unreachable!("TlsSyncmerScratchGuard always holds Some until Drop"),
+        }
+    }
+}
+
+impl Drop for TlsSyncmerScratchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.clear_and_trim_high_water();
+            TLS_SYNCMER_SCRATCH.with(|cell| cell.set(Some(scratch)));
+        }
+    }
+}
+
+#[inline]
+fn with_tls_syncmer_scratch<R, F: FnOnce(&mut SyncmerThreadScratch) -> R>(f: F) -> R {
+    let mut guard = TlsSyncmerScratchGuard::acquire();
+    f(guard.get_mut())
 }
 
 struct SyncmerShardQueryCtx<'a, I: SyncmerClusterIndex + ?Sized> {
@@ -1440,7 +1498,8 @@ fn accumulate_shard_runs(
     reason = "c_idx = shard_base + idx is bounded by total cluster count <= u32::MAX"
 )]
 fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
-    state: &mut SyncmerShardWorkerState,
+    state: &mut SyncmerThreadScratch,
+    out_hits: &mut pvault_core::sort::TopKU64Selector,
     ctx: &SyncmerShardQueryCtx<'_, I>,
     shard_id: usize,
     shard_info: RawSyncmerShardMeta,
@@ -1494,7 +1553,7 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
                 &state.scores,
                 bm,
                 (start_seq, end_seq),
-                &mut state.out_hits,
+                out_hits,
             );
         } else {
             for &local_cid in active_cids {
@@ -1503,7 +1562,7 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
                 let c_idx = shard_base + idx;
                 let primary = u32::from(!score.ranking_key());
                 let key = (u64::from(primary) << 32) | u64::from(c_idx as u32);
-                if key >= state.out_hits.threshold() {
+                if key >= out_hits.threshold() {
                     continue;
                 }
                 let Some(cid) = ClusterId::new(c_idx as u32) else {
@@ -1515,7 +1574,7 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
                         bm.range_cardinality(ctx.index.cluster_seq_id_range(cid)) > 0
                     })
                 {
-                    state.out_hits.push_raw_u64(key);
+                    out_hits.push_raw_u64(key);
                 }
             }
         }
@@ -1639,19 +1698,21 @@ pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
         .into_par_iter()
         .with_min_len(16)
         .fold(
-            || SyncmerShardWorkerState::new(shortlist_gate),
-            |mut state, shard_id| {
-                evaluate_syncmer_shard(
-                    &mut state,
-                    &query_ctx,
-                    shard_id,
-                    shards_meta[shard_id],
-                    presliced.shard_runs(shard_id),
-                );
-                state
+            || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
+            |mut out_hits, shard_id| {
+                with_tls_syncmer_scratch(|state| {
+                    evaluate_syncmer_shard(
+                        state,
+                        &mut out_hits,
+                        &query_ctx,
+                        shard_id,
+                        shards_meta[shard_id],
+                        presliced.shard_runs(shard_id),
+                    );
+                });
+                out_hits
             },
         )
-        .map(|state| state.out_hits)
         .reduce(
             || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
             pvault_core::sort::TopKU64Selector::merge,
@@ -1689,6 +1750,96 @@ fn retain_sorted_u16_intersection(acc: &mut Vec<u16>, other: &[u16]) {
     });
 }
 
+struct PrositeStrictAnchorShardCtx<'a> {
+    index: &'a PinnedIndexView<'a>,
+    candidate_seqs: Option<&'a roaring::RoaringBitmap>,
+    req_runs: usize,
+    min_len_u16: u16,
+}
+
+fn evaluate_prosite_strict_anchor_shard(
+    ctx: &PrositeStrictAnchorShardCtx<'_>,
+    shard_id: usize,
+    shard_info: RawSyncmerShardMeta,
+    shard_runs: &[ShardRunSlice<'_>],
+    scratch_ids: &mut Vec<u16>,
+    out_hits: &mut Vec<usize>,
+) {
+    if shard_info.max_centroid_len < ctx.min_len_u16 || shard_runs.len() < ctx.req_runs {
+        return;
+    }
+
+    let active_local_ids: &[u16] = if ctx.req_runs == 1 {
+        shard_runs[0].local_ids
+    } else {
+        let mut min_idx = 0usize;
+        let mut second_idx = 1usize;
+        if shard_runs[1].local_ids.len() < shard_runs[0].local_ids.len() {
+            min_idx = 1;
+            second_idx = 0;
+        }
+        for (idx, r) in shard_runs.iter().enumerate().skip(2) {
+            if r.local_ids.len() < shard_runs[min_idx].local_ids.len() {
+                second_idx = min_idx;
+                min_idx = idx;
+            } else if r.local_ids.len() < shard_runs[second_idx].local_ids.len() {
+                second_idx = idx;
+            }
+        }
+        intersect_sorted_u16_slices(
+            shard_runs[min_idx].local_ids,
+            shard_runs[second_idx].local_ids,
+            scratch_ids,
+        );
+        for (idx, r) in shard_runs.iter().enumerate() {
+            if scratch_ids.is_empty() {
+                break;
+            }
+            if idx != min_idx && idx != second_idx {
+                retain_sorted_u16_intersection(scratch_ids, r.local_ids);
+            }
+        }
+        scratch_ids.as_slice()
+    };
+    if active_local_ids.is_empty() {
+        return;
+    }
+
+    let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
+    if active_local_ids.len() > 4
+        && matches!(
+            evaluate_shard_candidate_gate(
+                ctx.index,
+                shard_base,
+                shard_info.cluster_count() as usize,
+                ctx.candidate_seqs,
+            ),
+            ShardCandidateGate::Empty
+        )
+    {
+        return;
+    }
+
+    for &local_cid in active_local_ids {
+        let c_idx = shard_base + (local_cid as usize);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cluster count is bounded by u32::MAX"
+        )]
+        let Some(cid) = ClusterId::new(c_idx as u32) else {
+            continue;
+        };
+        if let Some(c_len) = ctx.index.cluster_centroid_len(cid)
+            && c_len >= ctx.min_len_u16
+            && ctx
+                .candidate_seqs
+                .is_none_or(|bm| bm.range_cardinality(ctx.index.cluster_seq_id_range(cid)) > 0)
+        {
+            out_hits.push(c_idx);
+        }
+    }
+}
+
 /// Exact context-free `SyncmerIndex` intersection prefilter for PROSITE patterns that contain
 /// `>= 1` strictly context-free (`t = 2`) Open Syncmer anchors.
 ///
@@ -1696,10 +1847,6 @@ fn retain_sorted_u16_intersection(acc: &mut Vec<u16>, other: &[u16]) {
 /// (with zero upper centroid length bound and zero `SYNCMER_SHORTLIST_GATE` truncation), returning
 /// candidate cluster indices in strictly ascending order.
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "data-parallel per-shard strict syncmer anchor intersection with zero heap allocation on empty shards"
-)]
 pub fn query_prosite_strict_anchor_clusters(
     view: SyncmerIndexView<'_>,
     strict_anchors: &[SyncmerBucketId],
@@ -1711,7 +1858,6 @@ pub fn query_prosite_strict_anchor_clusters(
     if strict_anchors.is_empty() || num_shards == 0 {
         return None;
     }
-    // Check if any required anchor bucket is completely empty across the entire vault
     for &b in strict_anchors {
         if view.bucket_words(b).is_empty() {
             return Some(Vec::new());
@@ -1723,98 +1869,33 @@ pub fn query_prosite_strict_anchor_clusters(
         return Some(Vec::new());
     }
 
-    let req_runs = strict_anchors.len();
-    let min_len_u16 = u16::try_from(pattern_min_len).unwrap_or(u16::MAX);
+    let shard_ctx = PrositeStrictAnchorShardCtx {
+        index,
+        candidate_seqs,
+        req_runs: strict_anchors.len(),
+        min_len_u16: u16::try_from(pattern_min_len).unwrap_or(u16::MAX),
+    };
     let shards_meta = view.shards();
 
     let candidates: Vec<usize> = (0..num_shards)
         .into_par_iter()
         .with_min_len(16)
         .fold(
-            || (Vec::with_capacity(128), Vec::with_capacity(256)),
-            |(mut scratch_ids, mut out_hits), shard_id| {
-                let shard_info = &shards_meta[shard_id];
-                if shard_info.max_centroid_len < min_len_u16 {
-                    return (scratch_ids, out_hits);
-                }
-                let shard_runs = presliced.shard_runs(shard_id);
-                if shard_runs.len() < req_runs {
-                    return (scratch_ids, out_hits);
-                }
-
-                let active_local_ids: &[u16] = if req_runs == 1 {
-                    shard_runs[0].local_ids
-                } else {
-                    let mut min_idx = 0usize;
-                    let mut second_idx = 1usize;
-                    if shard_runs[1].local_ids.len() < shard_runs[0].local_ids.len() {
-                        min_idx = 1;
-                        second_idx = 0;
-                    }
-                    for (idx, r) in shard_runs.iter().enumerate().skip(2) {
-                        if r.local_ids.len() < shard_runs[min_idx].local_ids.len() {
-                            second_idx = min_idx;
-                            min_idx = idx;
-                        } else if r.local_ids.len() < shard_runs[second_idx].local_ids.len() {
-                            second_idx = idx;
-                        }
-                    }
-                    intersect_sorted_u16_slices(
-                        shard_runs[min_idx].local_ids,
-                        shard_runs[second_idx].local_ids,
-                        &mut scratch_ids,
+            || Vec::with_capacity(256),
+            |mut out_hits, shard_id| {
+                with_tls_syncmer_scratch(|state| {
+                    evaluate_prosite_strict_anchor_shard(
+                        &shard_ctx,
+                        shard_id,
+                        shards_meta[shard_id],
+                        presliced.shard_runs(shard_id),
+                        &mut state.qualified,
+                        &mut out_hits,
                     );
-                    for (idx, r) in shard_runs.iter().enumerate() {
-                        if scratch_ids.is_empty() {
-                            break;
-                        }
-                        if idx != min_idx && idx != second_idx {
-                            retain_sorted_u16_intersection(&mut scratch_ids, r.local_ids);
-                        }
-                    }
-                    scratch_ids.as_slice()
-                };
-                if active_local_ids.is_empty() {
-                    return (scratch_ids, out_hits);
-                }
-
-                let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
-                if active_local_ids.len() > 4
-                    && matches!(
-                        evaluate_shard_candidate_gate(
-                            index,
-                            shard_base,
-                            shard_info.cluster_count() as usize,
-                            candidate_seqs,
-                        ),
-                        ShardCandidateGate::Empty
-                    )
-                {
-                    return (scratch_ids, out_hits);
-                }
-
-                for &local_cid in active_local_ids {
-                    let c_idx = shard_base + (local_cid as usize);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "cluster count is bounded by u32::MAX"
-                    )]
-                    let Some(cid) = ClusterId::new(c_idx as u32) else {
-                        continue;
-                    };
-                    if let Some(c_len) = index.cluster_centroid_len(cid)
-                        && c_len >= min_len_u16
-                        && candidate_seqs.is_none_or(|bm| {
-                            bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0
-                        })
-                    {
-                        out_hits.push(c_idx);
-                    }
-                }
-                (scratch_ids, out_hits)
+                });
+                out_hits
             },
         )
-        .map(|(_, out_hits)| out_hits)
         .reduce(Vec::new, |mut a, mut b| {
             a.append(&mut b);
             a

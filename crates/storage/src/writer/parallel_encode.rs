@@ -79,12 +79,100 @@ impl EncodedCluster {
     }
 }
 
+/// Flat 1D CSR representation of per-cluster member `PfamTier` bitmasks across an encode batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchTierMasks {
+    cluster_offsets: Vec<u32>,
+    tier_arena: Vec<u8>,
+}
+
+impl BatchTierMasks {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cluster_offsets: Vec::new(),
+            tier_arena: Vec::new(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tier_arena.is_empty()
+    }
+
+    #[inline]
+    pub fn push_cluster_tiers(&mut self, tiers: &[u8]) {
+        if self.cluster_offsets.is_empty() {
+            self.cluster_offsets.push(0);
+        }
+        self.tier_arena.extend_from_slice(tiers);
+        let end = u32::try_from(self.tier_arena.len()).unwrap_or(u32::MAX);
+        self.cluster_offsets.push(end);
+    }
+
+    #[inline]
+    pub fn push_zero_tiers(&mut self, member_count: usize) {
+        if self.cluster_offsets.is_empty() {
+            self.cluster_offsets.push(0);
+        }
+        self.tier_arena
+            .resize(self.tier_arena.len() + member_count, 0);
+        let end = u32::try_from(self.tier_arena.len()).unwrap_or(u32::MAX);
+        self.cluster_offsets.push(end);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn cluster_tiers(&self, cluster_idx: usize) -> &[u8] {
+        let Some(&start) = self.cluster_offsets.get(cluster_idx) else {
+            return &[];
+        };
+        let Some(&end) = self.cluster_offsets.get(cluster_idx + 1) else {
+            return &[];
+        };
+        self.tier_arena
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
+    }
+}
+
+/// Flat 1D CSR representation of Longest-Processing-Time-First (LPT) work-balanced stripes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkBalancedStripes {
+    offsets: Vec<u32>,
+    cluster_indices: Vec<u32>,
+}
+
+impl WorkBalancedStripes {
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cluster_indices.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn stripe(&self, stripe_idx: usize) -> Option<&[u32]> {
+        let start = *self.offsets.get(stripe_idx)? as usize;
+        let end = *self.offsets.get(stripe_idx + 1)? as usize;
+        self.cluster_indices.get(start..end)
+    }
+}
+
 /// Partitions `(orig_idx, work_weight)` items into deterministic Longest-Processing-Time-First (LPT)
-/// stripes for dynamic work-stealing execution.
+/// stripes in a flat 1D CSR [`WorkBalancedStripes`] arena (`2` heap allocations total).
 ///
 /// - Items are sorted in strict descending `work_weight` order (with `orig_idx` tie-breaking).
 /// - All heavy items (`weight >= heavy_singleton_threshold`) are placed at the very front of the
-///   returned slice (`0..H`) as 1-item singleton stripes so all Rayon worker threads immediately
+///   returned CSR (`0..H`) as 1-item singleton stripes so all Rayon worker threads immediately
 ///   pull the heaviest clusters at $t = 0$.
 /// - All remaining light items (`weight < heavy_singleton_threshold`) are grouped in descending
 ///   LPT order into fine-grained stealable micro-batches of at most `16` clusters (`H..M`),
@@ -93,23 +181,35 @@ impl EncodedCluster {
 pub fn partition_work_balanced_stripes(
     mut order: Vec<(usize, u64)>,
     heavy_singleton_threshold: u64,
-) -> Vec<Vec<usize>> {
+) -> WorkBalancedStripes {
     if order.is_empty() {
-        return Vec::new();
+        return WorkBalancedStripes::default();
     }
     order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let split_idx = order.partition_point(|&(_, weight)| weight >= heavy_singleton_threshold);
     let (heavy_slice, light_slice) = order.split_at(split_idx);
 
     let num_light_batches = light_slice.len().div_ceil(LIGHT_MICRO_BATCH_CLUSTERS);
-    let mut out: Vec<Vec<usize>> = Vec::with_capacity(heavy_slice.len() + num_light_batches);
+    let total_stripes = heavy_slice.len() + num_light_batches;
+    let mut offsets = Vec::with_capacity(total_stripes + 1);
+    let mut cluster_indices = Vec::with_capacity(order.len());
+    offsets.push(0);
+
     for &(orig_idx, _) in heavy_slice {
-        out.push(vec![orig_idx]);
+        cluster_indices.push(u32::try_from(orig_idx).unwrap_or(u32::MAX));
+        offsets.push(u32::try_from(cluster_indices.len()).unwrap_or(u32::MAX));
     }
     for chunk in light_slice.chunks(LIGHT_MICRO_BATCH_CLUSTERS) {
-        out.push(chunk.iter().map(|&(orig_idx, _)| orig_idx).collect());
+        for &(orig_idx, _) in chunk {
+            cluster_indices.push(u32::try_from(orig_idx).unwrap_or(u32::MAX));
+        }
+        offsets.push(u32::try_from(cluster_indices.len()).unwrap_or(u32::MAX));
     }
-    out
+
+    WorkBalancedStripes {
+        offsets,
+        cluster_indices,
+    }
 }
 
 #[inline]
@@ -343,10 +443,11 @@ pub(super) fn encode_clusters_parallel(
             let mut out = Vec::new();
             loop {
                 let s_idx = next_stripe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(stripe) = stripes.get(s_idx) else {
+                let Some(stripe) = stripes.stripe(s_idx) else {
                     break;
                 };
-                for &orig_idx in stripe {
+                for &orig_idx_u32 in stripe {
+                    let orig_idx = orig_idx_u32 as usize;
                     let enc = encode_single_cluster(
                         &clusters[orig_idx],
                         tables,
@@ -394,23 +495,27 @@ mod tests {
         assert_eq!(stripes.len(), 10 + expected_light_batches);
 
         // Verify strict front-loaded descending LPT order for heavy singletons (0..10)
-        for (rank, stripe) in stripes[..10].iter().enumerate() {
-            assert_eq!(stripe, &[9 - rank]);
+        for rank in 0..10 {
+            let stripe = stripes.stripe(rank).unwrap();
+            assert_eq!(stripe, &[u32::try_from(9 - rank).unwrap()]);
         }
         // Verify light micro-batches are bounded by LIGHT_MICRO_BATCH_CLUSTERS (16)
-        for stripe in &stripes[10..] {
+        for s_idx in 10..stripes.len() {
+            let stripe = stripes.stripe(s_idx).unwrap();
             assert!(!stripe.is_empty());
             assert!(stripe.len() <= LIGHT_MICRO_BATCH_CLUSTERS);
         }
 
         let mut seen = vec![false; n];
         let mut singleton_heavy_count = 0usize;
-        for stripe in &stripes {
+        for s_idx in 0..stripes.len() {
+            let stripe = stripes.stripe(s_idx).unwrap();
             assert!(!stripe.is_empty());
             if stripe.len() == 1 && stripe[0] < 10 {
                 singleton_heavy_count += 1;
             }
-            for &idx in stripe {
+            for &idx_u32 in stripe {
+                let idx = idx_u32 as usize;
                 assert!(!seen[idx], "duplicate index {idx}");
                 seen[idx] = true;
             }

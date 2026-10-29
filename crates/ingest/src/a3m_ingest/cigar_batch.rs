@@ -507,10 +507,11 @@ where
             let mut out = Vec::new();
             loop {
                 let s_idx = next_stripe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(stripe) = stripes.get(s_idx) else {
+                let Some(stripe) = stripes.stripe(s_idx) else {
                     break;
                 };
-                for &c_idx in stripe {
+                for &c_idx_u32 in stripe {
+                    let c_idx = c_idx_u32 as usize;
                     let cid = batch.cluster_cids[c_idx];
                     let s = batch.cluster_offsets[c_idx] as usize;
                     let e = batch.cluster_offsets[c_idx + 1] as usize;

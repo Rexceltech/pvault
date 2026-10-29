@@ -840,6 +840,258 @@ pub fn decode_record_to_aa_composition_with_lut(
     Ok(visitor.comp)
 }
 
+// ============================================================================
+// Visitor 8: Single-Pass Fused Transitive Query `.a3m` Projector (`TransitiveA3mDecodeVisitor`)
+// ============================================================================
+
+#[derive(Copy, Clone, Debug)]
+enum QcRunKind {
+    MatchOrSub { rem: usize },
+    Insert { rem: usize },
+}
+
+struct TransitiveA3mDecodeVisitor<'a> {
+    query_len: usize,
+    c_len: usize,
+    q_pos: usize,
+    qc_ops: &'a [DeltaOp],
+    qc_op_idx: usize,
+    qc_sub_idx: usize,
+    out: &'a mut Vec<u8>,
+}
+
+impl TransitiveA3mDecodeVisitor<'_> {
+    #[inline]
+    fn drain_qc_deletes(&mut self) -> anyhow::Result<()> {
+        while let Some(DeltaOp::Delete { len }) = self.qc_ops.get(self.qc_op_idx) {
+            let del_len = (len.get() as usize) - self.qc_sub_idx;
+            self.qc_op_idx += 1;
+            self.qc_sub_idx = 0;
+            let q_end = self.q_pos + del_len;
+            if q_end > self.query_len {
+                anyhow::bail!(
+                    "q_to_c Delete exceeds query length {} at {}",
+                    self.query_len,
+                    self.q_pos
+                );
+            }
+            self.q_pos = q_end;
+            self.out.resize(self.out.len() + del_len, b'-');
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn peek_qc_centroid_run(&self, c_pos: usize, c_len: usize) -> anyhow::Result<QcRunKind> {
+        match self.qc_ops.get(self.qc_op_idx) {
+            Some(DeltaOp::Match { len }) => Ok(QcRunKind::MatchOrSub {
+                rem: (len.get() as usize) - self.qc_sub_idx,
+            }),
+            Some(DeltaOp::Substitute { ranks }) => Ok(QcRunKind::MatchOrSub {
+                rem: ranks.len() - self.qc_sub_idx,
+            }),
+            Some(DeltaOp::Insert { residues }) => Ok(QcRunKind::Insert {
+                rem: residues.len() - self.qc_sub_idx,
+            }),
+            Some(DeltaOp::Delete { .. }) => unreachable!("handled by drain_qc_deletes"),
+            None => anyhow::bail!("q_to_c ended after {c_pos} centroid residues, expected {c_len}"),
+        }
+    }
+
+    #[inline]
+    fn advance_qc_by(&mut self, step: usize) {
+        if let Some(op) = self.qc_ops.get(self.qc_op_idx) {
+            let len = match op {
+                DeltaOp::Match { len } | DeltaOp::Delete { len } => len.get() as usize,
+                DeltaOp::Substitute { ranks } => ranks.len(),
+                DeltaOp::Insert { residues } => residues.len(),
+            };
+            self.qc_sub_idx += step;
+            if self.qc_sub_idx >= len {
+                self.qc_op_idx += 1;
+                self.qc_sub_idx = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_query_pos(&mut self, step: usize) -> anyhow::Result<()> {
+        let q_end = self.q_pos + step;
+        if q_end > self.query_len {
+            anyhow::bail!(
+                "q_to_c Match/Sub exceeds query length {} at {}",
+                self.query_len,
+                self.q_pos
+            );
+        }
+        self.q_pos = q_end;
+        Ok(())
+    }
+
+    #[inline]
+    fn consume_deleted_centroid_span(
+        &mut self,
+        mut c_pos: usize,
+        run_len: usize,
+        c_len: usize,
+    ) -> anyhow::Result<()> {
+        if c_pos.saturating_add(run_len) > c_len {
+            anyhow::bail!("Delete out of bounds in TransitiveA3mDecodeVisitor");
+        }
+        let mut rem = run_len;
+        while rem > 0 {
+            self.drain_qc_deletes()?;
+            let qc_run = self.peek_qc_centroid_run(c_pos, c_len)?;
+            let step = match qc_run {
+                QcRunKind::MatchOrSub { rem: qc_rem } => {
+                    let s = rem.min(qc_rem);
+                    self.advance_query_pos(s)?;
+                    self.out.resize(self.out.len() + s, b'-');
+                    s
+                }
+                QcRunKind::Insert { rem: qc_rem } => rem.min(qc_rem),
+            };
+            self.advance_qc_by(step);
+            c_pos += step;
+            rem -= step;
+        }
+        Ok(())
+    }
+}
+
+impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        self.c_len = c_len;
+        if start_pos > c_len {
+            anyhow::bail!("start_pos {start_pos} exceeds centroid len {c_len}");
+        }
+        if self.q_pos > 0 {
+            self.out.resize(self.out.len() + self.q_pos, b'-');
+        }
+        if start_pos > 0 {
+            self.consume_deleted_centroid_span(0, start_pos, c_len)?;
+        }
+        if op_count == 0 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        mut c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let c_len = centroid.len();
+        if c_pos.saturating_add(run_len) > c_len {
+            anyhow::bail!("Match out of bounds in TransitiveA3mDecodeVisitor");
+        }
+        let mut rem = run_len;
+        while rem > 0 {
+            self.drain_qc_deletes()?;
+            let qc_run = self.peek_qc_centroid_run(c_pos, c_len)?;
+            let step = match qc_run {
+                QcRunKind::MatchOrSub { rem: qc_rem } => {
+                    let s = rem.min(qc_rem);
+                    self.advance_query_pos(s)?;
+                    pvault_core::simd::extend_residues_ascii_upper(
+                        self.out,
+                        &centroid[c_pos..c_pos + s],
+                    );
+                    s
+                }
+                QcRunKind::Insert { rem: qc_rem } => {
+                    let s = rem.min(qc_rem);
+                    for &aa in &centroid[c_pos..c_pos + s] {
+                        self.out.push(aa.to_ascii_lower());
+                    }
+                    s
+                }
+            };
+            self.advance_qc_by(step);
+            c_pos += step;
+            rem -= step;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        self.drain_qc_deletes()?;
+        let qc_run = self.peek_qc_centroid_run(col, self.c_len)?;
+        match qc_run {
+            QcRunKind::MatchOrSub { .. } => {
+                self.advance_query_pos(1)?;
+                self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
+            }
+            QcRunKind::Insert { .. } => {
+                self.out
+                    .push(decode_sub_rank(ref_aa, rank).to_ascii_lower());
+            }
+        }
+        self.advance_qc_by(1);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
+        self.out.push(ins_aa.to_ascii_lower());
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, c_pos: usize, run_len: usize, c_len: usize) -> anyhow::Result<()> {
+        self.consume_deleted_centroid_span(c_pos, run_len, c_len)
+    }
+
+    #[inline]
+    fn on_finish(&mut self, final_c_pos: usize, c_len: usize) -> anyhow::Result<()> {
+        if final_c_pos < c_len {
+            self.consume_deleted_centroid_span(final_c_pos, c_len - final_c_pos, c_len)?;
+        }
+        self.drain_qc_deletes()?;
+        if self.qc_op_idx < self.qc_ops.len() {
+            anyhow::bail!("Unexpected extra centroid-producing op in q_to_c after centroid end");
+        }
+        if self.q_pos < self.query_len {
+            let rem = self.query_len - self.q_pos;
+            self.q_pos = self.query_len;
+            self.out.resize(self.out.len() + rem, b'-');
+        }
+        Ok(())
+    }
+}
+
+/// Single-pass zero-intermediate-allocation transitive `.a3m` projector using precomputed $O(1)$ 12-bit rANS LUTs.
+pub fn decode_record_to_transitive_query_a3m_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    query_len: usize,
+    q_to_c: &SequenceDelta,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let q_start = (q_to_c.start_pos.0 as usize).min(query_len);
+    let mut visitor = TransitiveA3mDecodeVisitor {
+        query_len,
+        c_len: ctx.centroid.len(),
+        q_pos: q_start,
+        qc_ops: &q_to_c.ops,
+        qc_op_idx: 0,
+        qc_sub_idx: 0,
+        out,
+    };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,6 +1251,93 @@ mod tests {
                 // Straddling inside the OP_SUB run (cols 1..7) stops before the Insert at c_pos == 7
                 assert!(!out.iter().any(u8::is_ascii_lowercase));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transitive_query_a3m_visitor_matches_compose_delta_plus_transcode_to_a3m()
+    -> anyhow::Result<()> {
+        use Residue::{A, C, D, E, F, G, H, I, K, L, M, N, P, Q, R, S, T, V, W, Y};
+        let tables = FrozenStaticCdfTables::default_biological_ref();
+        let luts = FrozenStaticCdfTables::default_decode_luts();
+        let query = [M, A, C, D, E, F, G, H, I, K, L, N, P, Q, R];
+        let centroid = [A, C, W, Y, E, F, G, H, I, K, L, M];
+        let bins = [EntropyBin::Low; 12];
+        let nz = |v: u16| NonZeroU16::new(v).ok_or_else(|| anyhow::anyhow!("nz"));
+
+        let q_to_c = SequenceDelta {
+            start_pos: CentroidPos(1),
+            ops: vec![
+                DeltaOp::Match { len: nz(2)? },
+                DeltaOp::Delete { len: nz(1)? },
+                DeltaOp::Insert {
+                    residues: vec![W, Y],
+                },
+                DeltaOp::Substitute {
+                    ranks: vec![SubRank::R0, SubRank::R1],
+                },
+                DeltaOp::Match { len: nz(4)? },
+                DeltaOp::Delete { len: nz(2)? },
+                DeltaOp::Substitute {
+                    ranks: vec![SubRank::R2, SubRank::R3],
+                },
+                DeltaOp::Delete { len: nz(1)? },
+            ],
+        };
+
+        let member_deltas = [
+            SequenceDelta {
+                start_pos: CentroidPos(0),
+                ops: vec![
+                    DeltaOp::Insert {
+                        residues: vec![S, T],
+                    },
+                    DeltaOp::Match { len: nz(5)? },
+                    DeltaOp::Substitute {
+                        ranks: vec![SubRank::R0, SubRank::R2],
+                    },
+                    DeltaOp::Delete { len: nz(2)? },
+                    DeltaOp::Insert { residues: vec![V] },
+                    DeltaOp::Match { len: nz(3)? },
+                    DeltaOp::Insert { residues: vec![R] },
+                ],
+            },
+            SequenceDelta {
+                start_pos: CentroidPos(3),
+                ops: vec![
+                    DeltaOp::Insert { residues: vec![Q] },
+                    DeltaOp::Substitute {
+                        ranks: vec![SubRank::R1, SubRank::R3, SubRank::R4],
+                    },
+                    DeltaOp::Delete { len: nz(3)? },
+                    DeltaOp::Match { len: nz(2)? },
+                ],
+            },
+            SequenceDelta {
+                start_pos: CentroidPos(2),
+                ops: Vec::new(),
+            },
+        ];
+
+        let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 80);
+        for c_to_m in &member_deltas {
+            let record = encode_delta_record(tables, &centroid, &bins, 80, c_to_m);
+            let decoded_c_to_m = decode_delta_record_with_lut(&ctx, &record)?;
+            let composed =
+                pvault_core::delta::compose_delta(&query, &centroid, &q_to_c, &decoded_c_to_m)?;
+            let mut expected = Vec::new();
+            pvault_core::delta::transcode_to_a3m_into(&query, &composed, &mut expected)?;
+
+            let mut actual = Vec::new();
+            decode_record_to_transitive_query_a3m_with_lut_into(
+                &ctx,
+                &record,
+                query.len(),
+                &q_to_c,
+                &mut actual,
+            )?;
+            assert_eq!(actual, expected);
         }
         Ok(())
     }

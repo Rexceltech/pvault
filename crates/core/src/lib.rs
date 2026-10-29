@@ -27,4 +27,5 @@ pub use search::{
     align_query_to_centroid_with_options, align_query_to_centroid_with_threshold,
     compute_karlin_altschul_stats, compute_local_composition_bias,
     extract_open_syncmers_packed_5bit, extract_open_syncmers_residues, homolog_centroid_len_bounds,
+    with_tls_aligner_scratch,
 };

@@ -333,6 +333,45 @@ impl<'a> P3dPredicateSplit<'a> {
     }
 }
 
+const MAX_RETAINED_CHAIN_BITSET_WORDS: usize = 16_384;
+
+std::thread_local! {
+    static TLS_CHAIN_BITSET_WORDS: std::cell::RefCell<[Option<Vec<u64>>; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+}
+
+#[inline]
+fn acquire_tls_bitset_words(word_len: usize, fill: u64) -> Vec<u64> {
+    let mut words = TLS_CHAIN_BITSET_WORDS
+        .with(|cell| {
+            let mut slots = cell.borrow_mut();
+            slots[0].take().or_else(|| slots[1].take())
+        })
+        .unwrap_or_else(|| Vec::with_capacity(word_len));
+    words.clear();
+    words.resize(word_len, fill);
+    words
+}
+
+#[inline]
+fn release_tls_bitset_words(mut words: Vec<u64>) {
+    if words.capacity() == 0 {
+        return;
+    }
+    words.clear();
+    if words.capacity() > MAX_RETAINED_CHAIN_BITSET_WORDS {
+        words.shrink_to(MAX_RETAINED_CHAIN_BITSET_WORDS);
+    }
+    TLS_CHAIN_BITSET_WORDS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots[0].is_none() {
+            slots[0] = Some(words);
+        } else if slots[1].is_none() {
+            slots[1] = Some(words);
+        }
+    });
+}
+
 /// L1/L2-resident dense bitset (`68.8 KiB` for `550,122` chains, plus an optional `68.8 KiB`
 /// `cold_evaluated` memoization bitset when `cold_ss_preds` is non-empty or lazy evaluation is active)
 /// recording which `P3dChainId`s satisfy all `.p3d` predicates (`hot_preds` + `cold_ss_preds`)
@@ -341,6 +380,14 @@ pub(super) struct ChainPassBitset {
     pub(super) words: Vec<u64>,
     cold_evaluated: Vec<u64>,
     lazy_hot: bool,
+}
+
+impl Drop for ChainPassBitset {
+    #[inline]
+    fn drop(&mut self) {
+        release_tls_bitset_words(std::mem::take(&mut self.words));
+        release_tls_bitset_words(std::mem::take(&mut self.cold_evaluated));
+    }
 }
 
 impl ChainPassBitset {
@@ -352,12 +399,12 @@ impl ChainPassBitset {
     ) -> Self {
         let num_chains = soa.num_chains();
         let word_len = num_chains.div_ceil(64);
-        let mut words = vec![0u64; word_len];
+        let mut words = acquire_tls_bitset_words(word_len, 0);
         let eval_cold_now = eager_cold && !split.cold_ss_preds.is_empty();
         let cold_evaluated = if split.cold_ss_preds.is_empty() || eval_cold_now {
             Vec::new()
         } else {
-            vec![0u64; word_len]
+            acquire_tls_bitset_words(word_len, 0)
         };
 
         if split
@@ -410,8 +457,8 @@ impl ChainPassBitset {
         let n = usize::try_from(num_chains).unwrap_or(0);
         let word_len = n.div_ceil(64);
         Self {
-            words: vec![!0u64; word_len],
-            cold_evaluated: vec![0u64; word_len],
+            words: acquire_tls_bitset_words(word_len, !0u64),
+            cold_evaluated: acquire_tls_bitset_words(word_len, 0),
             lazy_hot: true,
         }
     }
