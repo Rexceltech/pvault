@@ -4,7 +4,7 @@ use pvault_core::types::LengthBucket;
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
-use crate::reader::SoaBiophysScanConfig;
+use crate::reader::{SoaBiophysScanConfig, SoaScanFlags};
 use crate::service::{ConformationFilter, VaultService};
 
 use super::plan::FusedAndPlan;
@@ -117,14 +117,25 @@ impl<S: VaultStorage> VaultService<S> {
 
         let next = if fuse_exact_biophys {
             let has_seq_pred = plan.has_seq_dir_pass2();
+            let flags = SoaScanFlags::empty()
+                .with_flag_if(SoaScanFlags::HAS_CLUSTER_PRED, plan.has_cluster_pass1())
+                .with_flag_if(SoaScanFlags::HAS_SEQ_PRED, has_seq_pred)
+                .with_flag_if(
+                    SoaScanFlags::NEEDS_MEMBER_DELTAS,
+                    plan.needs_member_deltas(),
+                )
+                .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, plan.only_centroids())
+                .with_flag_if(
+                    SoaScanFlags::INCLUDE_SINGLETONS,
+                    plan.can_match_any_singleton(),
+                )
+                .with_flag_if(
+                    SoaScanFlags::SINGLETON_NEEDS_PRED,
+                    plan.singleton_needs_pred(),
+                );
             let cfg = SoaBiophysScanConfig {
                 compiled_biophys: &plan.compiled_exact_biophys,
-                has_cluster_pred: plan.has_cluster_pass1(),
-                has_seq_pred,
-                needs_member_deltas: plan.needs_member_deltas(),
-                only_centroids: plan.only_centroids(),
-                include_singletons: plan.can_match_any_singleton(),
-                singleton_needs_pred: plan.singleton_needs_pred(),
+                flags,
             };
             reader.filter_by_cluster_zone_and_seq_predicate_opt(
                 running.as_ref(),

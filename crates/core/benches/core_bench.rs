@@ -12,14 +12,15 @@ use pvault_core::packed::{
     packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into,
 };
 use pvault_core::search::{
-    AlignerScratch, PrositePattern, QueryKmerScorer, align_query_to_centroid,
-    align_query_to_centroid_with_threshold,
+    AlignerScratch, CompositionBiasMode, PrositePattern, QueryKmerScorer, ScoringMode,
+    align_joint_1d_3di_into_scratch, align_query_to_centroid, align_query_to_centroid_with_options,
+    align_query_to_centroid_with_threshold, score_joint_1d_3di_into_scratch,
 };
 use pvault_core::simd::{
     count_pairwise_mismatches_and_shared, extend_residues_ascii_upper, first_mismatch_offset,
     max_u16_64, minmax_raw_seq_biophys,
 };
-use pvault_core::types::{EntropyBin, RawSeqBiophys, Residue, SequenceDelta};
+use pvault_core::types::{EntropyBin, RawSeqBiophys, Residue, SequenceDelta, State3Di};
 use std::hint::black_box;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -331,6 +332,8 @@ fn bench_search_and_alignment(c: &mut Criterion) {
         });
     });
 
+    register_entropy_and_joint_dp_benches(&mut group);
+
     group.bench_function("compose_delta_single_member", |b| {
         let fix = core_fixtures();
         b.iter(|| {
@@ -346,6 +349,61 @@ fn bench_search_and_alignment(c: &mut Criterion) {
     });
 
     group.finish();
+}
+
+fn register_entropy_and_joint_dp_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
+    group.bench_function("sw_dp_entropy_weighted_384aa", |b| {
+        let fix = core_fixtures();
+        let mut scratch = AlignerScratch::new();
+        b.iter(|| {
+            let aln = align_query_to_centroid_with_options(
+                black_box(&fix.homolog_query),
+                black_box(&fix.centroid_residues),
+                60,
+                CompositionBiasMode::LocalSlidingWindow20,
+                ScoringMode::EntropyWeightedCore,
+                Some(black_box(&fix.entropy_bins)),
+                &mut scratch,
+            )
+            .expect("entropy-weighted alignment");
+            black_box(aln.score)
+        });
+    });
+
+    group.bench_function("joint_1d_3di_score_and_trace_384aa", |b| {
+        let fix = core_fixtures();
+        let q_3di: Vec<State3Di> = (0..fix.homolog_query.len())
+            .map(|i| State3Di::ALL[i % 20])
+            .collect();
+        let t_3di: Vec<State3Di> = (0..fix.centroid_residues.len())
+            .map(|i| State3Di::ALL[i % 20])
+            .collect();
+        let mut scratch = AlignerScratch::new();
+        b.iter(|| {
+            let s = score_joint_1d_3di_into_scratch(
+                black_box(&fix.homolog_query),
+                black_box(&q_3di),
+                black_box(&fix.centroid_residues),
+                black_box(&t_3di),
+                1,
+                2,
+                &mut scratch,
+            )
+            .expect("joint score");
+            let aln = align_joint_1d_3di_into_scratch(
+                black_box(&fix.homolog_query),
+                black_box(&q_3di),
+                black_box(&fix.centroid_residues),
+                black_box(&t_3di),
+                1,
+                2,
+                &mut scratch,
+            );
+            black_box((s.0, aln.score))
+        });
+    });
 }
 
 fn bench_biophysics(c: &mut Criterion) {

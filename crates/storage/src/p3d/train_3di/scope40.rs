@@ -7,8 +7,8 @@ use crate::p3d::reader::StructureVaultReader;
 use pvault_3d::state3di::{extract_3di_sequence_with_weights, extract_legacy_grid_3di_sequence};
 use pvault_3d::state3di_weights::VqVaeEncoderWeights;
 use pvault_core::search::{
-    AlignerScratch, PrefilterScore, Query3DiScorer, QueryKmerScorer, homolog_centroid_len_bounds,
-    score_joint_1d_3di_with_scores_into_scratch,
+    AlignerScratch, JointScoringWeights, PrefilterScore, Query3DiScorer, QueryKmerScorer,
+    homolog_centroid_len_bounds, score_joint_1d_3di_with_scores_into_scratch,
 };
 use pvault_core::types::{ByteExtent, P3dChainId, Residue, SeqId, State3Di};
 use rayon::prelude::*;
@@ -314,6 +314,11 @@ fn evaluate_single_scope40_query(
     }
 
     // Stage 2: Score-only joint 1D + 3Di affine-gap DP
+    let weights = JointScoringWeights {
+        w_1d: 1,
+        w_3di: 2,
+        scores_3di,
+    };
     let mut ranked: Vec<(i32, usize)> = Vec::with_capacity(candidates.len());
     for (_, t_idx) in candidates {
         let t = &domains[t_idx];
@@ -322,9 +327,7 @@ fn evaluate_single_scope40_query(
             &q.states_3di,
             &t.residues,
             &t.states_3di,
-            1,
-            2,
-            scores_3di,
+            weights,
             scratch,
         ) {
             ranked.push((dp_score.0, t_idx));

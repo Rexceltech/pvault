@@ -2,10 +2,10 @@
 
 use super::{
     AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_OPEN, NEG_INF, NEG_INF_PACKED,
-    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, empty_centroid_alignment, init_trace_first_row,
-    pack_dp_score_only, step_pass1_row_entropy_weighted, step_pass1_row_uniform_gaps,
-    step_trace_row_entropy_weighted, step_trace_row_uniform_gaps, traceback_affine_dp,
-    unpack_dp_stats,
+    Pass1RowQuery, Pass1RowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery,
+    TraceRowState, empty_centroid_alignment, init_trace_first_row, pack_dp_score_only,
+    step_pass1_row_entropy_weighted, step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted,
+    step_trace_row_uniform_gaps, traceback_affine_dp, unpack_dp_stats,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
@@ -177,31 +177,22 @@ fn score_and_stats_pass1_with_options(
         }
         f_packed[0] = NEG_INF_PACKED;
 
+        let row_q = Pass1RowQuery {
+            scores_q,
+            q_aa,
+            q_bias,
+            is_last_q,
+            free_query_overhang,
+        };
+        let row_state = Pass1RowState {
+            prev_h_diag,
+            h_packed,
+            f_packed,
+        };
         if let Some(bins) = entropy_bins {
-            step_pass1_row_entropy_weighted(
-                centroid,
-                bins,
-                scores_q,
-                q_aa,
-                q_bias,
-                is_last_q,
-                free_query_overhang,
-                prev_h_diag,
-                h_packed,
-                f_packed,
-            );
+            step_pass1_row_entropy_weighted(centroid, bins, row_q, row_state);
         } else {
-            step_pass1_row_uniform_gaps(
-                centroid,
-                scores_q,
-                q_aa,
-                q_bias,
-                is_last_q,
-                free_query_overhang,
-                prev_h_diag,
-                h_packed,
-                f_packed,
-            );
+            step_pass1_row_uniform_gaps(centroid, row_q, row_state);
         }
     }
 
@@ -254,31 +245,22 @@ fn align_with_trace_into_scratch_with_options(
             TRACE_PRED_DELETE_FROM_QUERY
         };
 
+        let row_q = TraceRowQuery {
+            scores_q,
+            q_bias,
+            is_last_q,
+            free_query_overhang,
+        };
+        let row_state = TraceRowState {
+            prev_h_diag,
+            h_row,
+            f_row,
+            row_trace,
+        };
         if let Some(bins) = entropy_bins {
-            step_trace_row_entropy_weighted(
-                centroid,
-                bins,
-                scores_q,
-                q_bias,
-                is_last_q,
-                free_query_overhang,
-                prev_h_diag,
-                h_row,
-                f_row,
-                row_trace,
-            );
+            step_trace_row_entropy_weighted(centroid, bins, row_q, row_state);
         } else {
-            step_trace_row_uniform_gaps(
-                centroid,
-                scores_q,
-                q_bias,
-                is_last_q,
-                free_query_overhang,
-                prev_h_diag,
-                h_row,
-                f_row,
-                row_trace,
-            );
+            step_trace_row_uniform_gaps(centroid, row_q, row_state);
         }
     }
 

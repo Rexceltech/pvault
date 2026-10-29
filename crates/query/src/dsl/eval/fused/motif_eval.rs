@@ -10,7 +10,7 @@ use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
 use crate::dsl::ast::{MAX_EXACT_BIOPHYSICS_CANDIDATES, NumericPredicate, PredicatePolarity};
-use crate::reader::{CentroidProfile, SoaBiophysScanConfig, VaultSearchExt};
+use crate::reader::{CentroidProfile, SoaBiophysScanConfig, SoaScanFlags, VaultSearchExt};
 use crate::service::VaultService;
 
 use super::plan::compile_biophys_and_motif_bounds;
@@ -110,12 +110,7 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             let cfg = SoaBiophysScanConfig {
                 compiled_biophys,
-                has_cluster_pred: false,
-                has_seq_pred: false,
-                needs_member_deltas: false,
-                only_centroids: false,
-                include_singletons: true,
-                singleton_needs_pred: false,
+                flags: SoaScanFlags::INCLUDE_SINGLETONS,
             };
             owned_base = reader.filter_by_cluster_zone_and_seq_predicate_opt(
                 candidates,

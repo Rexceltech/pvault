@@ -282,50 +282,75 @@ pub(super) const fn pack_trace_byte(
     pred | ((ext_e as u8) << 2) | ((ext_f as u8) << 3)
 }
 
+/// Query row parameters for a Pass-1 packed `(score << 32) | (matches << 16) | aligned_cols`
+/// affine Gotoh DP sweep.
+#[derive(Copy, Clone)]
+pub(super) struct Pass1RowQuery<'a> {
+    pub(super) scores_q: &'a [i8; Residue::COUNT],
+    pub(super) q_aa: usize,
+    pub(super) q_bias: i8,
+    pub(super) is_last_q: bool,
+    pub(super) free_query_overhang: bool,
+}
+
+/// Mutable row scratch slices and initial upper-left diagonal value for a Pass-1 DP sweep.
+pub(super) struct Pass1RowState<'a> {
+    pub(super) prev_h_diag: i64,
+    pub(super) h_packed: &'a mut [i64],
+    pub(super) f_packed: &'a mut [i64],
+}
+
+/// Query row parameters for a Pass-2 full-traceback affine Gotoh DP sweep.
+#[derive(Copy, Clone)]
+pub(super) struct TraceRowQuery<'a> {
+    pub(super) scores_q: &'a [i8; Residue::COUNT],
+    pub(super) q_bias: i8,
+    pub(super) is_last_q: bool,
+    pub(super) free_query_overhang: bool,
+}
+
+/// Mutable row scratch slices and initial upper-left diagonal value for a Pass-2 DP sweep.
+pub(super) struct TraceRowState<'a> {
+    pub(super) prev_h_diag: i32,
+    pub(super) h_row: &'a mut [i32],
+    pub(super) f_row: &'a mut [i32],
+    pub(super) row_trace: &'a mut [u8],
+}
+
 /// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
 /// affine Gotoh DP cells when `entropy_bins` is `None`, hoisting all gap penalties out of the
 /// `0..(centroid.len() - 1)` main loop.
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Hot-path DP row kernel operates directly on borrowed scratch slices and pre-unpacked query parameters"
-)]
 pub(super) fn step_pass1_row_uniform_gaps(
     centroid: &[Residue],
-    scores_q: &[i8; Residue::COUNT],
-    q_aa: usize,
-    q_bias: i8,
-    is_last_q: bool,
-    free_query_overhang: bool,
-    mut prev_h_diag: i64,
-    h_packed: &mut [i64],
-    f_packed: &mut [i64],
+    q: Pass1RowQuery<'_>,
+    mut state: Pass1RowState<'_>,
 ) {
     let centroid_len = centroid.len();
-    let q_bias_i32 = i32::from(q_bias);
+    let q_bias_i32 = i32::from(q.q_bias);
     let mut sub_lut = [0i64; Residue::COUNT];
     for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
-        let adj_sub = i32::from(scores_q[aa_idx]) + q_bias_i32;
-        *slot = (i64::from(adj_sub) << 32) | (i64::from(q_aa == aa_idx) << 16) | 1;
+        let adj_sub = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
+        *slot = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == aa_idx) << 16) | 1;
     }
     let gap_open_packed = i64::from(GAP_OPEN) << 32;
-    let e_open_packed = if is_last_q && !free_query_overhang {
+    let e_open_packed = if q.is_last_q && !q.free_query_overhang {
         GAP_EXTEND_PACKED
     } else {
         gap_open_packed
     };
 
     let mut e_val = NEG_INF_PACKED;
-    let mut h_left = h_packed[0];
+    let mut h_left = state.h_packed[0];
     let inner_len = centroid_len.saturating_sub(1);
     for ((&c_res, h_slot), f_slot) in centroid[..inner_len]
         .iter()
-        .zip(&mut h_packed[1..=inner_len])
-        .zip(&mut f_packed[1..=inner_len])
+        .zip(&mut state.h_packed[1..=inner_len])
+        .zip(&mut state.f_packed[1..=inner_len])
     {
-        let diag = prev_h_diag + sub_lut[c_res.as_usize()];
+        let diag = state.prev_h_diag + sub_lut[c_res.as_usize()];
         let h_up = *h_slot;
-        prev_h_diag = h_up;
+        state.prev_h_diag = h_up;
 
         let f_from_m = h_up + gap_open_packed;
         let f_from_f = *f_slot + GAP_EXTEND_PACKED;
@@ -345,83 +370,66 @@ pub(super) fn step_pass1_row_uniform_gaps(
 
     let col = centroid_len;
     let c_aa = centroid[col - 1].as_usize();
-    let diag = prev_h_diag + sub_lut[c_aa];
-    let h_up = h_packed[col];
-    let (f_open_last, f_ext_last) = if free_query_overhang {
+    let diag = state.prev_h_diag + sub_lut[c_aa];
+    let h_up = state.h_packed[col];
+    let (f_open_last, f_ext_last) = if q.free_query_overhang {
         (0, 0)
     } else {
         (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
     };
     let f_from_m = h_up + f_open_last;
-    let f_from_f = f_packed[col] + f_ext_last;
+    let f_from_f = state.f_packed[col] + f_ext_last;
     let f_curr = select_ge_packed(f_from_f, f_from_m);
-    f_packed[col] = f_curr;
+    state.f_packed[col] = f_curr;
 
     let e_from_m = h_left + e_open_packed;
     let e_from_e = e_val + GAP_EXTEND_PACKED;
     let e_curr = select_ge_packed(e_from_e, e_from_m);
 
     let best_gap = select_ge_packed(f_curr, e_curr);
-    h_packed[col] = select_ge_packed(diag, best_gap);
+    state.h_packed[col] = select_ge_packed(diag, best_gap);
 }
 
 /// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
-/// affine Gotoh DP cells when per-column `entropy_bins` are active.
+/// affine Gotoh DP cells when per-column `entropy_bins` are active, peeling the terminal column
+/// `col = centroid_len` out of the `0..inner_len` main loop.
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Hot-path DP row kernel operates directly on borrowed scratch slices and pre-unpacked query parameters"
-)]
 pub(super) fn step_pass1_row_entropy_weighted(
     centroid: &[Residue],
     bins: &[EntropyBin],
-    scores_q: &[i8; Residue::COUNT],
-    q_aa: usize,
-    q_bias: i8,
-    is_last_q: bool,
-    free_query_overhang: bool,
-    mut prev_h_diag: i64,
-    h_packed: &mut [i64],
-    f_packed: &mut [i64],
+    q: Pass1RowQuery<'_>,
+    mut state: Pass1RowState<'_>,
 ) {
     let centroid_len = centroid.len();
+    let inner_len = centroid_len.saturating_sub(1);
+    let e_terminal_override = q.is_last_q && !q.free_query_overhang;
     let mut e_val = NEG_INF_PACKED;
-    let mut h_left = h_packed[0];
-    for (c_idx, ((&c_res, h_slot), f_slot)) in centroid
+    let mut h_left = state.h_packed[0];
+
+    for (c_idx, ((&c_res, h_slot), f_slot)) in centroid[..inner_len]
         .iter()
-        .zip(&mut h_packed[1..=centroid_len])
-        .zip(&mut f_packed[1..=centroid_len])
+        .zip(&mut state.h_packed[1..=inner_len])
+        .zip(&mut state.f_packed[1..=inner_len])
         .enumerate()
     {
-        let col = c_idx + 1;
-        let is_last_c = col == centroid_len;
         let c_bin = bins.get(c_idx).copied();
         let c_aa = c_res.as_usize();
         let (adj_sub, col_gap_open) =
-            entropy_adjusted_sub_and_gap(i32::from(scores_q[c_aa]), q_bias, c_bin);
+            entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
         let col_gap_open_packed = i64::from(col_gap_open) << 32;
-        let (f_open_packed, f_ext_packed) = if is_last_c {
-            if free_query_overhang {
-                (0, 0)
-            } else {
-                (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
-            }
-        } else {
-            (col_gap_open_packed, GAP_EXTEND_PACKED)
-        };
-        let e_open_packed = if is_last_q && !free_query_overhang {
+        let e_open_packed = if e_terminal_override {
             GAP_EXTEND_PACKED
         } else {
             col_gap_open_packed
         };
-        let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q_aa == c_aa) << 16) | 1;
-        let diag = prev_h_diag + sub_and_stats;
+        let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == c_aa) << 16) | 1;
+        let diag = state.prev_h_diag + sub_and_stats;
 
         let h_up = *h_slot;
-        prev_h_diag = h_up;
+        state.prev_h_diag = h_up;
 
-        let f_from_m = h_up + f_open_packed;
-        let f_from_f = *f_slot + f_ext_packed;
+        let f_from_m = h_up + col_gap_open_packed;
+        let f_from_f = *f_slot + GAP_EXTEND_PACKED;
         let f_curr = select_ge_packed(f_from_f, f_from_m);
         *f_slot = f_curr;
 
@@ -435,46 +443,71 @@ pub(super) fn step_pass1_row_entropy_weighted(
         *h_slot = h_curr;
         h_left = h_curr;
     }
+
+    let col = centroid_len;
+    let c_idx = col - 1;
+    let c_aa = centroid[c_idx].as_usize();
+    let (adj_sub, col_gap_open) = entropy_adjusted_sub_and_gap(
+        i32::from(q.scores_q[c_aa]),
+        q.q_bias,
+        bins.get(c_idx).copied(),
+    );
+    let col_gap_open_packed = i64::from(col_gap_open) << 32;
+    let (f_open_last, f_ext_last) = if q.free_query_overhang {
+        (0, 0)
+    } else {
+        (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
+    };
+    let e_open_last = if e_terminal_override {
+        GAP_EXTEND_PACKED
+    } else {
+        col_gap_open_packed
+    };
+    let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == c_aa) << 16) | 1;
+    let diag = state.prev_h_diag + sub_and_stats;
+    let h_up = state.h_packed[col];
+
+    let f_from_m = h_up + f_open_last;
+    let f_from_f = state.f_packed[col] + f_ext_last;
+    let f_curr = select_ge_packed(f_from_f, f_from_m);
+    state.f_packed[col] = f_curr;
+
+    let e_from_m = h_left + e_open_last;
+    let e_from_e = e_val + GAP_EXTEND_PACKED;
+    let e_curr = select_ge_packed(e_from_e, e_from_m);
+
+    let best_gap = select_ge_packed(f_curr, e_curr);
+    state.h_packed[col] = select_ge_packed(diag, best_gap);
 }
 
 /// Evaluates a single Pass-2 row of Gotoh DP cells and direction trace bytes when `entropy_bins`
 /// is `None`, hoisting `sub_lut` and `terminal_overhang_gap_params` out of the `0..(centroid.len() - 1)` loop.
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Hot-path DP trace row kernel operates directly on borrowed scratch slices and pre-unpacked query parameters"
-)]
 pub(super) fn step_trace_row_uniform_gaps(
     centroid: &[Residue],
-    scores_q: &[i8; Residue::COUNT],
-    q_bias: i8,
-    is_last_q: bool,
-    free_query_overhang: bool,
-    mut prev_h_diag: i32,
-    h_row: &mut [i32],
-    f_row: &mut [i32],
-    row_trace: &mut [u8],
+    q: TraceRowQuery<'_>,
+    mut state: TraceRowState<'_>,
 ) {
     let centroid_len = centroid.len();
-    let q_bias_i32 = i32::from(q_bias);
+    let q_bias_i32 = i32::from(q.q_bias);
     let mut sub_lut = [0i32; Residue::COUNT];
     for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
-        *slot = i32::from(scores_q[aa_idx]) + q_bias_i32;
+        *slot = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
     }
-    let e_open = if is_last_q && !free_query_overhang {
+    let e_open = if q.is_last_q && !q.free_query_overhang {
         GAP_EXTEND
     } else {
         GAP_OPEN
     };
 
     let mut e_val = NEG_INF;
-    let mut h_left = h_row[0];
+    let mut h_left = state.h_row[0];
     let inner_len = centroid_len.saturating_sub(1);
     for (((&c_res, h_slot), f_slot), t_slot) in centroid[..inner_len]
         .iter()
-        .zip(&mut h_row[1..=inner_len])
-        .zip(&mut f_row[1..=inner_len])
-        .zip(&mut row_trace[1..=inner_len])
+        .zip(&mut state.h_row[1..=inner_len])
+        .zip(&mut state.f_row[1..=inner_len])
+        .zip(&mut state.row_trace[1..=inner_len])
     {
         let sub_score = sub_lut[c_res.as_usize()];
         let h_up = *h_slot;
@@ -490,8 +523,8 @@ pub(super) fn step_trace_row_uniform_gaps(
         let e_curr = e_from_e.max(e_from_m);
         e_val = e_curr;
 
-        let diag = prev_h_diag + sub_score;
-        prev_h_diag = h_up;
+        let diag = state.prev_h_diag + sub_score;
+        state.prev_h_diag = h_up;
 
         let best_gap = f_curr.max(e_curr);
         let h_curr = diag.max(best_gap);
@@ -503,74 +536,66 @@ pub(super) fn step_trace_row_uniform_gaps(
 
     let col = centroid_len;
     let sub_score = sub_lut[centroid[col - 1].as_usize()];
-    let h_up = h_row[col];
-    let (f_open_last, f_ext_last) = if free_query_overhang {
+    let h_up = state.h_row[col];
+    let (f_open_last, f_ext_last) = if q.free_query_overhang {
         (0, 0)
     } else {
         (GAP_EXTEND, GAP_EXTEND)
     };
     let f_from_m = h_up + f_open_last;
-    let f_from_f = f_row[col] + f_ext_last;
+    let f_from_f = state.f_row[col] + f_ext_last;
     let ext_f = f_from_f >= f_from_m;
     let f_curr = f_from_f.max(f_from_m);
-    f_row[col] = f_curr;
+    state.f_row[col] = f_curr;
 
     let e_from_m = h_left + e_open;
     let e_from_e = e_val + GAP_EXTEND;
     let ext_e = e_from_e >= e_from_m;
     let e_curr = e_from_e.max(e_from_m);
 
-    let diag = prev_h_diag + sub_score;
+    let diag = state.prev_h_diag + sub_score;
     let best_gap = f_curr.max(e_curr);
-    h_row[col] = diag.max(best_gap);
+    state.h_row[col] = diag.max(best_gap);
 
-    row_trace[col] = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
+    state.row_trace[col] = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
 }
 
 /// Evaluates a single Pass-2 row of Gotoh DP cells and direction trace bytes when per-column
-/// `entropy_bins` are active.
+/// `entropy_bins` are active, peeling the terminal column `col = centroid_len` out of the
+/// `0..inner_len` main loop.
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Hot-path DP trace row kernel operates directly on borrowed scratch slices and pre-unpacked query parameters"
-)]
 pub(super) fn step_trace_row_entropy_weighted(
     centroid: &[Residue],
     bins: &[EntropyBin],
-    scores_q: &[i8; Residue::COUNT],
-    q_bias: i8,
-    is_last_q: bool,
-    free_query_overhang: bool,
-    mut prev_h_diag: i32,
-    h_row: &mut [i32],
-    f_row: &mut [i32],
-    row_trace: &mut [u8],
+    q: TraceRowQuery<'_>,
+    mut state: TraceRowState<'_>,
 ) {
     let centroid_len = centroid.len();
+    let inner_len = centroid_len.saturating_sub(1);
+    let e_terminal_override = q.is_last_q && !q.free_query_overhang;
     let mut e_val = NEG_INF;
-    let mut h_left = h_row[0];
-    for (c_idx, (((&c_res, h_slot), f_slot), t_slot)) in centroid
+    let mut h_left = state.h_row[0];
+
+    for (c_idx, (((&c_res, h_slot), f_slot), t_slot)) in centroid[..inner_len]
         .iter()
-        .zip(&mut h_row[1..=centroid_len])
-        .zip(&mut f_row[1..=centroid_len])
-        .zip(&mut row_trace[1..=centroid_len])
+        .zip(&mut state.h_row[1..=inner_len])
+        .zip(&mut state.f_row[1..=inner_len])
+        .zip(&mut state.row_trace[1..=inner_len])
         .enumerate()
     {
-        let col = c_idx + 1;
         let c_bin = bins.get(c_idx).copied();
         let c_aa = c_res.as_usize();
         let (sub_score, col_gap_open) =
-            entropy_adjusted_sub_and_gap(i32::from(scores_q[c_aa]), q_bias, c_bin);
-        let ((f_open, f_ext), e_open) = terminal_overhang_gap_params(
-            col_gap_open,
-            is_last_q,
-            col == centroid_len,
-            free_query_overhang,
-        );
+            entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
+        let e_open = if e_terminal_override {
+            GAP_EXTEND
+        } else {
+            col_gap_open
+        };
 
         let h_up = *h_slot;
-        let f_from_m = h_up + f_open;
-        let f_from_f = *f_slot + f_ext;
+        let f_from_m = h_up + col_gap_open;
+        let f_from_f = *f_slot + GAP_EXTEND;
         let ext_f = f_from_f >= f_from_m;
         let f_curr = f_from_f.max(f_from_m);
         *f_slot = f_curr;
@@ -581,8 +606,8 @@ pub(super) fn step_trace_row_entropy_weighted(
         let e_curr = e_from_e.max(e_from_m);
         e_val = e_curr;
 
-        let diag = prev_h_diag + sub_score;
-        prev_h_diag = h_up;
+        let diag = state.prev_h_diag + sub_score;
+        state.prev_h_diag = h_up;
 
         let best_gap = f_curr.max(e_curr);
         let h_curr = diag.max(best_gap);
@@ -591,6 +616,35 @@ pub(super) fn step_trace_row_entropy_weighted(
 
         *t_slot = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
     }
+
+    let col = centroid_len;
+    let c_idx = col - 1;
+    let c_aa = centroid[c_idx].as_usize();
+    let (sub_score, col_gap_open) = entropy_adjusted_sub_and_gap(
+        i32::from(q.scores_q[c_aa]),
+        q.q_bias,
+        bins.get(c_idx).copied(),
+    );
+    let ((f_open, f_ext), e_open) =
+        terminal_overhang_gap_params(col_gap_open, q.is_last_q, true, q.free_query_overhang);
+
+    let h_up = state.h_row[col];
+    let f_from_m = h_up + f_open;
+    let f_from_f = state.f_row[col] + f_ext;
+    let ext_f = f_from_f >= f_from_m;
+    let f_curr = f_from_f.max(f_from_m);
+    state.f_row[col] = f_curr;
+
+    let e_from_m = h_left + e_open;
+    let e_from_e = e_val + GAP_EXTEND;
+    let ext_e = e_from_e >= e_from_m;
+    let e_curr = e_from_e.max(e_from_m);
+
+    let diag = state.prev_h_diag + sub_score;
+    let best_gap = f_curr.max(e_curr);
+    state.h_row[col] = diag.max(best_gap);
+
+    state.row_trace[col] = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
 }
 
 #[inline]

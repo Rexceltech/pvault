@@ -376,6 +376,49 @@ pub fn compute_ca_lddt(
     }
 }
 
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "lDDT ratios are in [0.0, 1.0] and residue counts fit in f32/f64"
+)]
+fn finalize_lddt_report(
+    l_ref: usize,
+    query_to_target: &[u32],
+    accumulators: &[ResidueLddtAccumulator],
+) -> LddtReport {
+    let mut per_residue_lddt = Vec::with_capacity(l_ref);
+    let mut sum_lddt = 0.0f64;
+    let mut min_res = 1.0f32;
+    let mut a_pos = 0usize;
+
+    for &t_mapped in query_to_target {
+        let res_score = if t_mapped == u32::MAX {
+            0.0f32
+        } else {
+            let acc = accumulators[a_pos];
+            a_pos += 1;
+            if acc.total_checks == 0 {
+                1.0f32
+            } else {
+                (f64::from(acc.preserved) / f64::from(acc.total_checks)).clamp(0.0, 1.0) as f32
+            }
+        };
+        if res_score < min_res {
+            min_res = res_score;
+        }
+        sum_lddt += f64::from(res_score);
+        per_residue_lddt.push(res_score);
+    }
+
+    let global_lddt = (sum_lddt / (l_ref as f64)).clamp(0.0, 1.0) as f32;
+    LddtReport {
+        global_lddt,
+        min_residue_lddt: min_res,
+        per_residue_lddt,
+    }
+}
+
 /// Computes the full-chain reference normalized $C_\alpha$ lDDT (`Mariani et al., 2013`) over an
 /// arbitrary gapped sequence/structural alignment `aligned_pairs: &[(u16, u16)]` (`(query_idx, target_idx)`).
 ///
@@ -383,15 +426,6 @@ pub fn compute_ca_lddt(
 /// is counted in the denominator (`total_checks += 4`), while unaligned query residues and unaligned
 /// spatial partner residues contribute `0` preserved thresholds (`INV-LDDT-FULL-QUERY-DENOMINATOR`).
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "lDDT ratios are in [0.0, 1.0] and residue counts fit in f32/f64"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Full-chain reference normalized lDDT keeps contiguous SoA coordinate extraction and upper-triangle evaluation in-place"
-)]
 pub fn compute_ca_lddt_normalized(
     full_query: &[BackboneResidueAtoms],
     full_target: &[BackboneResidueAtoms],
@@ -430,18 +464,16 @@ pub fn compute_ca_lddt_normalized(
         };
     }
 
-    let mut aligned_q_idx = Vec::with_capacity(aligned_pairs.len().min(l_ref));
-    let mut aligned_ca_q = Vec::with_capacity(aligned_pairs.len().min(l_ref));
-    let mut aligned_ca_t = Vec::with_capacity(aligned_pairs.len().min(l_ref));
+    let max_ali = aligned_pairs.len().min(l_ref);
+    let mut aligned_ca_q = Vec::with_capacity(max_ali);
+    let mut aligned_ca_t = Vec::with_capacity(max_ali);
     let mut unaligned_ca_q = Vec::new();
     for (q_idx, &t_mapped) in query_to_target.iter().enumerate() {
         if t_mapped == u32::MAX {
             unaligned_ca_q.push(full_query[q_idx].ca);
         } else {
-            let t_idx = t_mapped as usize;
-            aligned_q_idx.push(q_idx);
             aligned_ca_q.push(full_query[q_idx].ca);
-            aligned_ca_t.push(full_target[t_idx].ca);
+            aligned_ca_t.push(full_target[t_mapped as usize].ca);
         }
     }
 
@@ -449,21 +481,18 @@ pub fn compute_ca_lddt_normalized(
     let r0_sq = r0 * r0;
     let max_d_b = r0 + 4.0;
     let max_d_b_sq = max_d_b * max_d_b;
-    let mut accumulators = vec![ResidueLddtAccumulator::default(); l_ref];
+    let n_aligned = aligned_ca_q.len();
+    let mut accumulators = vec![ResidueLddtAccumulator::default(); n_aligned];
 
-    // 1. Symmetric upper-triangle evaluation over aligned query residue pairs (a < b)
-    let n_aligned = aligned_q_idx.len();
     for a_idx in 0..n_aligned {
-        let qi = aligned_q_idx[a_idx];
         let ca_q_i = aligned_ca_q[a_idx];
         let ca_t_i = aligned_ca_t[a_idx];
 
         for b_idx in (a_idx + 1)..n_aligned {
             let d_q_sq = dist_sq(ca_q_i, aligned_ca_q[b_idx]);
             if d_q_sq <= r0_sq {
-                let qj = aligned_q_idx[b_idx];
-                accumulators[qi].total_checks += 4;
-                accumulators[qj].total_checks += 4;
+                accumulators[a_idx].total_checks += 4;
+                accumulators[b_idx].total_checks += 4;
 
                 let d_t_sq = dist_sq(ca_t_i, aligned_ca_t[b_idx]);
                 if d_t_sq >= max_d_b_sq {
@@ -479,45 +508,19 @@ pub fn compute_ca_lddt_normalized(
                 } else {
                     u32::from(diff < 4.0)
                 };
-                accumulators[qi].preserved += inc;
-                accumulators[qj].preserved += inc;
+                accumulators[a_idx].preserved += inc;
+                accumulators[b_idx].preserved += inc;
             }
         }
 
-        // 2. Unaligned spatial partners within r0 contribute to the reference denominator
-        // (total_checks += 4) with 0 preserved thresholds and zero sqrt() calls.
         for &ca_u in &unaligned_ca_q {
             if dist_sq(ca_q_i, ca_u) <= r0_sq {
-                accumulators[qi].total_checks += 4;
+                accumulators[a_idx].total_checks += 4;
             }
         }
     }
 
-    let mut per_residue_lddt = Vec::with_capacity(l_ref);
-    let mut sum_lddt = 0.0f64;
-    let mut min_res = 1.0f32;
-
-    for (q_idx, acc) in accumulators.into_iter().enumerate() {
-        let res_score = if query_to_target[q_idx] == u32::MAX {
-            0.0f32
-        } else if acc.total_checks == 0 {
-            1.0f32
-        } else {
-            (f64::from(acc.preserved) / f64::from(acc.total_checks)).clamp(0.0, 1.0) as f32
-        };
-        if res_score < min_res {
-            min_res = res_score;
-        }
-        sum_lddt += f64::from(res_score);
-        per_residue_lddt.push(res_score);
-    }
-
-    let global_lddt = (sum_lddt / (l_ref as f64)).clamp(0.0, 1.0) as f32;
-    LddtReport {
-        global_lddt,
-        min_residue_lddt: min_res,
-        per_residue_lddt,
-    }
+    finalize_lddt_report(l_ref, &query_to_target, &accumulators)
 }
 
 pub use compute_ca_lddt_normalized as compute_lddt_ca_normalized;

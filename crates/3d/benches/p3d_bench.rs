@@ -6,6 +6,7 @@
 )]
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt_normalized};
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, QuantizedResidueTorsion, dist_sq,
     synthesize_ideal_backbone,
@@ -132,6 +133,20 @@ fn bench_p3d(c: &mut Criterion) {
             )
             .expect("from_cartesian 393aa");
             black_box(frame.len())
+        });
+    });
+
+    group.bench_function("lddt_ca_normalized_393aa", |b| {
+        let fx = fixture_393aa();
+        let aligned_pairs: Vec<(u16, u16)> = (0..380u16).map(|i| (i, i)).collect();
+        b.iter(|| {
+            let rep = compute_ca_lddt_normalized(
+                black_box(&fx.atoms),
+                black_box(&fx.atoms),
+                black_box(&aligned_pairs),
+                LddtInclusionRadius::default(),
+            );
+            black_box(rep.global_lddt)
         });
     });
 

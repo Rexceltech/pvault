@@ -314,6 +314,128 @@ impl QuantizedResidueTorsion {
     }
 }
 
+/// Precomputed default Engh & Huber covalent bond geometries for closed-loop `NeRF` kinematics.
+#[derive(Clone, Copy, Debug)]
+struct DefaultNerfGeometries {
+    c_n: NerfBondGeometry,
+    n_ca: NerfBondGeometry,
+    ca_c: NerfBondGeometry,
+}
+
+impl DefaultNerfGeometries {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            c_n: NerfBondGeometry::from_bond(BOND_LEN_C_N, BOND_ANGLE_CA_C_N),
+            n_ca: NerfBondGeometry::from_bond(BOND_LEN_N_CA, BOND_ANGLE_C_N_CA),
+            ca_c: NerfBondGeometry::from_bond(BOND_LEN_CA_C, BOND_ANGLE_N_CA_C),
+        }
+    }
+}
+
+/// Decoder-synchronized backbone state within a 25-residue anchor block.
+#[derive(Clone, Copy, Debug)]
+struct ClosedLoopAnchorState {
+    n: [f32; 3],
+    ca: [f32; 3],
+    c: [f32; 3],
+    phi_rad: f32,
+}
+
+impl ClosedLoopAnchorState {
+    #[inline]
+    fn from_anchor(
+        anchor: &RigidAnchor,
+        atoms: &[BackboneResidueAtoms],
+        block_start: usize,
+    ) -> Self {
+        let phi_rad = if block_start > 0
+            && dist(atoms[block_start - 1].c, atoms[block_start].n)
+                <= MAX_PEPTIDE_BOND_GAP_ANGSTROMS
+        {
+            dihedral_angle(
+                atoms[block_start - 1].c,
+                atoms[block_start].n,
+                atoms[block_start].ca,
+                atoms[block_start].c,
+            )
+        } else {
+            -PI / 3.0
+        };
+        Self {
+            n: anchor.n,
+            ca: anchor.ca,
+            c: anchor.c,
+            phi_rad,
+        }
+    }
+
+    #[inline]
+    fn step_intra_block_residue(
+        &mut self,
+        curr_atom: &BackboneResidueAtoms,
+        next_atom: &BackboneResidueAtoms,
+        default_geoms: &DefaultNerfGeometries,
+        residual_pair: &mut [QuantizedBondAngleResiduals],
+    ) -> (f32, f32) {
+        let next_contiguous = dist(curr_atom.c, next_atom.n) <= MAX_PEPTIDE_BOND_GAP_ANGSTROMS;
+
+        let psi_rad = dihedral_angle(self.n, self.ca, self.c, next_atom.n);
+        let delta_c = if next_contiguous {
+            interior_bond_angle(self.ca, self.c, next_atom.n) - BOND_ANGLE_CA_C_N
+        } else {
+            0.0
+        };
+        let d_theta_c = quantize_bond_angle_residual(delta_c);
+        residual_pair[0].d_theta_c = d_theta_c;
+
+        let psi_q_rad = QuantizedAngle::from_radians(psi_rad).to_radians();
+        let geom_c_n = if d_theta_c == 0 {
+            default_geoms.c_n
+        } else {
+            NerfBondGeometry::from_bond(BOND_LEN_C_N, residual_pair[0].angle_ca_c_n())
+        };
+        let next_n = nerf_place_atom_precomputed(self.n, self.ca, self.c, geom_c_n, psi_q_rad);
+
+        let omega_rad = dihedral_angle(self.ca, self.c, next_n, next_atom.ca);
+        let delta_n_next = if next_contiguous {
+            interior_bond_angle(self.c, next_n, next_atom.ca) - BOND_ANGLE_C_N_CA
+        } else {
+            0.0
+        };
+        let d_theta_n_next = quantize_bond_angle_residual(delta_n_next);
+        residual_pair[1].d_theta_n = d_theta_n_next;
+
+        let omega_q_rad = QuantizedAngle::from_radians(omega_rad).to_radians();
+        let geom_n_ca = if d_theta_n_next == 0 {
+            default_geoms.n_ca
+        } else {
+            NerfBondGeometry::from_bond(BOND_LEN_N_CA, residual_pair[1].angle_c_n_ca())
+        };
+        let next_ca = nerf_place_atom_precomputed(self.ca, self.c, next_n, geom_n_ca, omega_q_rad);
+
+        let next_phi_rad = dihedral_angle(self.c, next_n, next_ca, next_atom.c);
+        let delta_ca_next = interior_bond_angle(next_n, next_ca, next_atom.c) - BOND_ANGLE_N_CA_C;
+        let d_theta_ca_next = quantize_bond_angle_residual(delta_ca_next);
+        residual_pair[1].d_theta_ca = d_theta_ca_next;
+
+        let next_phi_q_rad = QuantizedAngle::from_radians(next_phi_rad).to_radians();
+        let geom_ca_c = if d_theta_ca_next == 0 {
+            default_geoms.ca_c
+        } else {
+            NerfBondGeometry::from_bond(BOND_LEN_CA_C, residual_pair[1].angle_n_ca_c())
+        };
+        let next_c =
+            nerf_place_atom_precomputed(self.c, next_n, next_ca, geom_ca_c, next_phi_q_rad);
+
+        self.n = next_n;
+        self.ca = next_ca;
+        self.c = next_c;
+        self.phi_rad = next_phi_rad;
+        (psi_rad, omega_rad)
+    }
+}
+
 /// State 0 (Reference Conformation) anchored internal coordinate frame.
 /// - `torsions.len() == seq_len` (1-to-1 lockstep with sequence residue index `r in 0..seq_len`).
 /// - `anchors.len() == seq_len.div_ceil(ANCHOR_STRIDE)` (`K = 25 <= 32`).
@@ -510,10 +632,6 @@ impl AnchoredTorsionFrame {
 
     /// Inverse Kinematics: extracts an `AnchoredTorsionFrame` from a sequence and its Cartesian
     /// `BackboneResidueAtoms` array (`residues.len() == atoms.len()`).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Closed-loop decoder-synchronized NeRF inverse kinematics and chi slab assembly"
-    )]
     pub fn from_cartesian(
         seq: &[Residue],
         atoms: &[BackboneResidueAtoms],
@@ -540,153 +658,60 @@ impl AnchoredTorsionFrame {
         let mut chi_offsets = Vec::with_capacity(n);
         let mut chi_slab = Vec::new();
         let mut bond_residuals = vec![QuantizedBondAngleResiduals::ZERO; n];
-        let mut phi_rads = vec![-PI / 3.0; n];
-        let mut psi_rads = vec![-PI / 4.0; n];
-        let mut omega_rads = vec![PI; n];
+        let default_geoms = DefaultNerfGeometries::new();
 
-        let default_geom_c_n = NerfBondGeometry::from_bond(BOND_LEN_C_N, BOND_ANGLE_CA_C_N);
-        let default_geom_n_ca = NerfBondGeometry::from_bond(BOND_LEN_N_CA, BOND_ANGLE_C_N_CA);
-        let default_geom_ca_c = NerfBondGeometry::from_bond(BOND_LEN_CA_C, BOND_ANGLE_N_CA_C);
-
-        // Closed-loop (decoder-synchronized) NeRF extraction:
+        // Single-pass closed-loop (decoder-synchronized) NeRF extraction and torsion quantization:
         // Within each 25-residue anchor block, track the exact decoder backbone state `(curr_n, curr_ca, curr_c)`
-        // and steer each subsequent bond vector from the reconstructed atom directly toward `atoms[r + 1]`.
-        // This prevents tiny covalent bond-length variations (~0.01 Å) from converting into cumulative
-        // angular lever-arm drift across the 25-residue block.
+        // and carry `curr_phi_rad` in a scalar register so `(phi, psi, omega)` are quantized on the fly
+        // without allocating temporary `Vec<f32>` angle buffers.
         for (a_idx, anchor) in anchors.iter().enumerate() {
             let block_start = a_idx * ANCHOR_STRIDE;
             let block_end = ((a_idx + 1) * ANCHOR_STRIDE).min(n);
-            let mut curr_n = anchor.n;
-            let mut curr_ca = anchor.ca;
-            let mut curr_c = anchor.c;
-
-            if block_start > 0
-                && dist(atoms[block_start - 1].c, atoms[block_start].n)
-                    <= MAX_PEPTIDE_BOND_GAP_ANGSTROMS
-            {
-                phi_rads[block_start] = dihedral_angle(
-                    atoms[block_start - 1].c,
-                    atoms[block_start].n,
-                    atoms[block_start].ca,
-                    atoms[block_start].c,
-                );
-            }
+            let mut state = ClosedLoopAnchorState::from_anchor(anchor, atoms, block_start);
 
             for r in block_start..block_end {
-                if r + 1 < block_end {
-                    let next_contiguous =
-                        dist(atoms[r].c, atoms[r + 1].n) <= MAX_PEPTIDE_BOND_GAP_ANGSTROMS;
-
-                    let psi_rad = dihedral_angle(curr_n, curr_ca, curr_c, atoms[r + 1].n);
-                    let delta_c = if next_contiguous {
-                        interior_bond_angle(curr_ca, curr_c, atoms[r + 1].n) - BOND_ANGLE_CA_C_N
-                    } else {
-                        0.0
-                    };
-                    let d_theta_c = quantize_bond_angle_residual(delta_c);
-                    bond_residuals[r].d_theta_c = d_theta_c;
-                    psi_rads[r] = psi_rad;
-
-                    let psi_q_rad = QuantizedAngle::from_radians(psi_rad).to_radians();
-                    let geom_c_n = if d_theta_c == 0 {
-                        default_geom_c_n
-                    } else {
-                        NerfBondGeometry::from_bond(BOND_LEN_C_N, bond_residuals[r].angle_ca_c_n())
-                    };
-                    let next_n =
-                        nerf_place_atom_precomputed(curr_n, curr_ca, curr_c, geom_c_n, psi_q_rad);
-
-                    let omega_rad = dihedral_angle(curr_ca, curr_c, next_n, atoms[r + 1].ca);
-                    let delta_n_next = if next_contiguous {
-                        interior_bond_angle(curr_c, next_n, atoms[r + 1].ca) - BOND_ANGLE_C_N_CA
-                    } else {
-                        0.0
-                    };
-                    let d_theta_n_next = quantize_bond_angle_residual(delta_n_next);
-                    bond_residuals[r + 1].d_theta_n = d_theta_n_next;
-                    omega_rads[r] = omega_rad;
-
-                    let omega_q_rad = QuantizedAngle::from_radians(omega_rad).to_radians();
-                    let geom_n_ca = if d_theta_n_next == 0 {
-                        default_geom_n_ca
-                    } else {
-                        NerfBondGeometry::from_bond(
-                            BOND_LEN_N_CA,
-                            bond_residuals[r + 1].angle_c_n_ca(),
-                        )
-                    };
-                    let next_ca = nerf_place_atom_precomputed(
-                        curr_ca,
-                        curr_c,
-                        next_n,
-                        geom_n_ca,
-                        omega_q_rad,
-                    );
-
-                    let next_phi_rad = dihedral_angle(curr_c, next_n, next_ca, atoms[r + 1].c);
-                    let delta_ca_next =
-                        interior_bond_angle(next_n, next_ca, atoms[r + 1].c) - BOND_ANGLE_N_CA_C;
-                    let d_theta_ca_next = quantize_bond_angle_residual(delta_ca_next);
-                    bond_residuals[r + 1].d_theta_ca = d_theta_ca_next;
-                    phi_rads[r + 1] = next_phi_rad;
-
-                    let next_phi_q_rad = QuantizedAngle::from_radians(next_phi_rad).to_radians();
-                    let geom_ca_c = if d_theta_ca_next == 0 {
-                        default_geom_ca_c
-                    } else {
-                        NerfBondGeometry::from_bond(
-                            BOND_LEN_CA_C,
-                            bond_residuals[r + 1].angle_n_ca_c(),
-                        )
-                    };
-                    let next_c = nerf_place_atom_precomputed(
-                        curr_c,
-                        next_n,
-                        next_ca,
-                        geom_ca_c,
-                        next_phi_q_rad,
-                    );
-
-                    curr_n = next_n;
-                    curr_ca = next_ca;
-                    curr_c = next_c;
+                let phi_rad = state.phi_rad;
+                let (psi_rad, omega_rad) = if r + 1 < block_end {
+                    state.step_intra_block_residue(
+                        &atoms[r],
+                        &atoms[r + 1],
+                        &default_geoms,
+                        &mut bond_residuals[r..=r + 1],
+                    )
                 } else if r + 1 < n {
-                    psi_rads[r] =
-                        dihedral_angle(atoms[r].n, atoms[r].ca, atoms[r].c, atoms[r + 1].n);
-                    omega_rads[r] =
-                        dihedral_angle(atoms[r].ca, atoms[r].c, atoms[r + 1].n, atoms[r + 1].ca);
+                    (
+                        dihedral_angle(atoms[r].n, atoms[r].ca, atoms[r].c, atoms[r + 1].n),
+                        dihedral_angle(atoms[r].ca, atoms[r].c, atoms[r + 1].n, atoms[r + 1].ca),
+                    )
                 } else {
-                    psi_rads[r] = dihedral_angle(curr_n, curr_ca, curr_c, atoms[r].o) - PI;
+                    (
+                        dihedral_angle(state.n, state.ca, state.c, atoms[r].o) - PI,
+                        PI,
+                    )
+                };
+
+                let ss = classify_secondary_structure(phi_rad, psi_rad);
+                let rama_class = RamachandranClass::classify(seq[r], seq.get(r + 1).copied());
+                let chi_mask = ChiMask::for_residue(seq[r]);
+
+                chi_offsets.push(u32::try_from(chi_slab.len())?);
+                for c_idx in 0..chi_mask.count() {
+                    let rad = chi_radians_per_res
+                        .and_then(|v| v.get(r))
+                        .and_then(|v| v.get(c_idx))
+                        .copied()
+                        .unwrap_or(PI / 3.0);
+                    chi_slab.push(QuantizedAngle::from_radians(rad));
                 }
+
+                torsions.push(QuantizedResidueTorsion {
+                    phi: QuantizedAngle::from_radians(phi_rad),
+                    psi: QuantizedAngle::from_radians(psi_rad),
+                    omega: QuantizedAngle::from_radians(omega_rad),
+                    packed_meta: PackedTorsionMeta::new(ss, rama_class, chi_mask),
+                    rama_basin: quantize_rama_basin(phi_rad, psi_rad),
+                });
             }
-        }
-
-        for r in 0..n {
-            let phi_rad = phi_rads[r];
-            let psi_rad = psi_rads[r];
-            let omega_rad = omega_rads[r];
-
-            let ss = classify_secondary_structure(phi_rad, psi_rad);
-            let rama_class = RamachandranClass::classify(seq[r], seq.get(r + 1).copied());
-            let chi_mask = ChiMask::for_residue(seq[r]);
-
-            chi_offsets.push(u32::try_from(chi_slab.len())?);
-            for c_idx in 0..chi_mask.count() {
-                let rad = chi_radians_per_res
-                    .and_then(|v| v.get(r))
-                    .and_then(|v| v.get(c_idx))
-                    .copied()
-                    .unwrap_or(PI / 3.0);
-                chi_slab.push(QuantizedAngle::from_radians(rad));
-            }
-
-            torsions.push(QuantizedResidueTorsion {
-                phi: QuantizedAngle::from_radians(phi_rad),
-                psi: QuantizedAngle::from_radians(psi_rad),
-                omega: QuantizedAngle::from_radians(omega_rad),
-                packed_meta: PackedTorsionMeta::new(ss, rama_class, chi_mask),
-                rama_basin: quantize_rama_basin(phi_rad, psi_rad),
-            });
         }
 
         Ok(Self {
