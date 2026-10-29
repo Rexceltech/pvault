@@ -163,25 +163,41 @@ impl<S: VaultStorage> VaultService<S> {
         let _zones_guard = (!all_in_p3d && active_base.len() >= 4096).then(|| {
             pvault_storage::backend::ScopedSequentialGuard::member_edit_zones(reader.storage())
         });
-        if active_base.len() >= 256 {
-            let candidates: Vec<u32> = active_base.iter().collect();
+        let total_cands = usize::try_from(active_base.len()).unwrap_or(usize::MAX);
+        if total_cands >= 256 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-            let chunk_len = candidates.len().div_ceil(target_chunks).max(64);
-            return candidates
-                .par_chunks(chunk_len)
-                .map(|chunk| self.eval_exact_member_motif_chunk(chunk, motif_preds, all_in_p3d))
+            let chunk_len = total_cands.div_ceil(target_chunks).max(64);
+            let num_chunks = total_cands.div_ceil(chunk_len);
+            return (0..num_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let start_rank = chunk_idx * chunk_len;
+                    let count = (total_cands - start_rank).min(chunk_len);
+                    let Some(start_seq) = u32::try_from(start_rank)
+                        .ok()
+                        .and_then(|r| active_base.select(r))
+                    else {
+                        return Ok(RoaringBitmap::new());
+                    };
+                    let mut iter = active_base.iter();
+                    iter.advance_to(start_seq);
+                    self.eval_exact_member_motif_iter(
+                        iter.take(count).peekable(),
+                        motif_preds,
+                        all_in_p3d,
+                    )
+                })
                 .try_reduce(RoaringBitmap::new, |mut a, b| {
                     a |= b;
                     Ok(a)
                 });
         }
-        let candidates: Vec<u32> = active_base.iter().collect();
-        self.eval_exact_member_motif_chunk(&candidates, motif_preds, all_in_p3d)
+        self.eval_exact_member_motif_iter(active_base.iter().peekable(), motif_preds, all_in_p3d)
     }
 
-    fn eval_exact_member_motif_chunk(
+    fn eval_exact_member_motif_iter<I: Iterator<Item = u32>>(
         &self,
-        chunk: &[u32],
+        mut iter: std::iter::Peekable<I>,
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
         all_in_p3d: bool,
     ) -> anyhow::Result<RoaringBitmap> {
@@ -197,7 +213,7 @@ impl<S: VaultStorage> VaultService<S> {
         let prefer_p3d_first = p3d_bridge.is_some() && (all_in_p3d || view.num_clusters() > 65_536);
         let mut scratch = MemberMotifChunkScratch::new();
 
-        for (idx, &raw_id) in chunk.iter().enumerate() {
+        while let Some(raw_id) = iter.next() {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
@@ -257,8 +273,8 @@ impl<S: VaultStorage> VaultService<S> {
                         cluster_meta: &cluster_meta,
                         entry: &entry,
                         role,
-                        has_more_in_cluster: chunk
-                            .get(idx + 1)
+                        has_more_in_cluster: iter
+                            .peek()
                             .is_some_and(|&n| cluster_meta.seq_id_range().contains(&n)),
                     };
                     scratch.eval_delta_member(reader, &ctx, target)?
@@ -269,7 +285,7 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         if run_start < run_end {
-            out.insert_range(run_start..run_end);
+            flush_run_ids(&mut out, run_start, run_end);
         }
         Ok(out)
     }
@@ -437,12 +453,25 @@ fn min_positive_motif_len(motif_preds: &[(&PrositePattern, PredicatePolarity)]) 
 }
 
 #[inline]
+fn flush_run_ids(out: &mut RoaringBitmap, start: u32, end: u32) {
+    if end.saturating_sub(start) <= 8 {
+        for v in start..end {
+            if out.try_push(v).is_err() {
+                out.insert(v);
+            }
+        }
+    } else {
+        out.insert_range(start..end);
+    }
+}
+
+#[inline]
 fn append_run_id(out: &mut RoaringBitmap, run_start: &mut u32, run_end: &mut u32, raw_id: u32) {
     if *run_start < *run_end && raw_id == *run_end {
         *run_end = raw_id.saturating_add(1);
     } else {
         if *run_start < *run_end {
-            out.insert_range(*run_start..*run_end);
+            flush_run_ids(out, *run_start, *run_end);
         }
         *run_start = raw_id;
         *run_end = raw_id.saturating_add(1);

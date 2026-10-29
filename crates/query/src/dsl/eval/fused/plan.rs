@@ -279,7 +279,7 @@ pub(super) fn compile_biophys_and_motif_bounds(
 ) -> Vec<CompiledBiophysPredicate> {
     let mut compiled: Vec<CompiledBiophysPredicate> = biophys_preds
         .iter()
-        .map(|&(m, p)| CompiledBiophysPredicate::from_predicate(m, |v| p.matches_f32(v)))
+        .map(|&(m, p)| p.compile_biophys_predicate(m))
         .collect();
 
     let mut min_cys = 0u16;

@@ -124,27 +124,31 @@ impl<S: VaultStorage> VaultService<S> {
                 "Unresolved MCP handle '@{h}': handle references require a stateful MCP session"
             ),
             FilterExpr::Bitmap(bm) => {
-                let mut out = match candidates {
-                    Some(c) => c & bm,
-                    None => bm.clone(),
-                };
-                if let Some(ref umask) = self.universe_mask {
-                    out &= umask.as_ref();
+                if let Some(c) = candidates {
+                    let mut out = c & bm;
+                    Self::clamp_bitmap_to_vault(&mut out, num_seqs);
+                    Ok(out)
+                } else {
+                    let mut out = bm.clone();
+                    if let Some(ref umask) = self.universe_mask {
+                        out &= umask.as_ref();
+                    }
+                    Self::clamp_bitmap_to_vault(&mut out, num_seqs);
+                    Ok(out)
                 }
-                Self::clamp_bitmap_to_vault(&mut out, num_seqs);
-                Ok(out)
             }
             FilterExpr::ClustersOf(inner) => {
                 // `clusters_of(inner)` evaluates `inner` across the full vault so any matching member
                 // expands its parent cluster, then intersects with `candidates` if present.
                 let seed = self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())?;
                 let mut expanded = self.expand_bitmap_to_clusters(&seed);
-                if let Some(ref umask) = self.universe_mask {
-                    expanded &= umask.as_ref();
-                }
-                Ok(match candidates {
-                    Some(c) => c & &expanded,
-                    None => expanded,
+                Ok(if let Some(c) = candidates {
+                    c & &expanded
+                } else {
+                    if let Some(ref umask) = self.universe_mask {
+                        expanded &= umask.as_ref();
+                    }
+                    expanded
                 })
             }
             FilterExpr::Not(inner) => {
@@ -169,48 +173,55 @@ impl<S: VaultStorage> VaultService<S> {
                 Ok(base - matched_in_base)
             }
             FilterExpr::And(children) => self.eval_fused_and(children, candidates),
-            FilterExpr::Or(children) => {
-                if children.is_empty() {
-                    return Ok(RoaringBitmap::new());
-                }
-                if children.len() == 1 {
-                    return self.eval_expr_with_candidates(&children[0], candidates);
-                }
-                let mut sorted: Vec<&FilterExpr> = children.iter().collect();
-                sorted.sort_by_key(|c| (c.max_cost_tier(), c.contains_prosite_motif()));
-                let mut union_bm = RoaringBitmap::new();
-                let mut remaining: Option<RoaringBitmap> = None;
-
-                for (idx, child) in sorted.iter().enumerate() {
-                    let tier = child.max_cost_tier();
-                    if tier > super::ast::EvalCostTier::Tier0IndexBitmap
-                        && remaining.is_none()
-                        && !union_bm.is_empty()
-                    {
-                        let base = candidates
-                            .cloned()
-                            .unwrap_or_else(|| self.full_universe_bitmap());
-                        remaining = Some(base - &union_bm);
-                    }
-                    let branch_cands = remaining.as_ref().or(candidates);
-                    if branch_cands.is_some_and(RoaringBitmap::is_empty) {
-                        break;
-                    }
-                    let branch = self.eval_expr_with_candidates(child, branch_cands)?;
-                    if !branch.is_empty() {
-                        union_bm |= &branch;
-                        if idx + 1 < sorted.len()
-                            && let Some(rem) = &mut remaining
-                        {
-                            *rem -= &branch;
-                        }
-                    }
-                }
-                Self::clamp_bitmap_to_vault(&mut union_bm, num_seqs);
-                Ok(union_bm)
-            }
+            FilterExpr::Or(children) => self.eval_or_children(children, candidates, num_seqs),
             FilterExpr::Pred(pred) => self.eval_field_predicate(pred, candidates),
         }
+    }
+
+    fn eval_or_children(
+        &self,
+        children: &[FilterExpr],
+        candidates: Option<&RoaringBitmap>,
+        num_seqs: u32,
+    ) -> anyhow::Result<RoaringBitmap> {
+        if children.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        if children.len() == 1 {
+            return self.eval_expr_with_candidates(&children[0], candidates);
+        }
+        let mut sorted: Vec<&FilterExpr> = children.iter().collect();
+        sorted.sort_by_key(|c| (c.max_cost_tier(), c.contains_prosite_motif()));
+        let mut union_bm = RoaringBitmap::new();
+        let mut remaining: Option<RoaringBitmap> = None;
+
+        for (idx, child) in sorted.iter().enumerate() {
+            let tier = child.max_cost_tier();
+            if tier > super::ast::EvalCostTier::Tier0IndexBitmap
+                && remaining.is_none()
+                && !union_bm.is_empty()
+            {
+                remaining = Some(match candidates {
+                    Some(c) => c - &union_bm,
+                    None => self.full_universe_bitmap() - &union_bm,
+                });
+            }
+            let branch_cands = remaining.as_ref().or(candidates);
+            if branch_cands.is_some_and(RoaringBitmap::is_empty) {
+                break;
+            }
+            let branch = self.eval_expr_with_candidates(child, branch_cands)?;
+            if !branch.is_empty() {
+                union_bm |= &branch;
+                if idx + 1 < sorted.len()
+                    && let Some(rem) = &mut remaining
+                {
+                    *rem -= &branch;
+                }
+            }
+        }
+        Self::clamp_bitmap_to_vault(&mut union_bm, num_seqs);
+        Ok(union_bm)
     }
 
     /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`.

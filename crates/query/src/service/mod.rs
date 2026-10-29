@@ -121,6 +121,8 @@ pub struct VaultService<S: VaultStorage> {
     env_vaults: Vec<Arc<VaultReader<S>>>,
     /// Lazily populated [`P3dJoinIndex`] for `.p3d <-> .pvault` cross-vault joins.
     p3d_join_cache: Arc<OnceLock<P3dJoinIndex>>,
+    /// Lazily populated intersection of `universe_mask & p3d_join_cache.acc_matches` when `universe_mask` is active.
+    p3d_universe_acc_cache: Arc<OnceLock<RoaringBitmap>>,
     /// Optional sequence universe restriction bitmap (used by virtual tier aliases such as `pfam_a_seed`).
     pub(crate) universe_mask: Option<Arc<RoaringBitmap>>,
 }
@@ -132,6 +134,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             structure_vault: self.structure_vault.as_ref().map(Arc::clone),
             env_vaults: self.env_vaults.clone(),
             p3d_join_cache: Arc::clone(&self.p3d_join_cache),
+            p3d_universe_acc_cache: Arc::clone(&self.p3d_universe_acc_cache),
             universe_mask: self.universe_mask.as_ref().map(Arc::clone),
         }
     }
@@ -146,6 +149,7 @@ impl<S: VaultStorage> VaultService<S> {
             structure_vault: None,
             env_vaults: Vec::new(),
             p3d_join_cache: Arc::new(OnceLock::new()),
+            p3d_universe_acc_cache: Arc::new(OnceLock::new()),
             universe_mask: None,
         }
     }
@@ -154,6 +158,7 @@ impl<S: VaultStorage> VaultService<S> {
     #[must_use]
     pub fn with_universe_mask(mut self, mask: Arc<RoaringBitmap>) -> Self {
         self.universe_mask = Some(mask);
+        self.p3d_universe_acc_cache = Arc::new(OnceLock::new());
         self
     }
 
@@ -167,6 +172,7 @@ impl<S: VaultStorage> VaultService<S> {
             )
         })?;
         self.universe_mask = Some(bm);
+        self.p3d_universe_acc_cache = Arc::new(OnceLock::new());
         Ok(self)
     }
 
@@ -207,6 +213,7 @@ impl<S: VaultStorage> VaultService<S> {
         structure_vault: Arc<StructureVaultReader<LocalP3dMmapStorage>>,
     ) -> Self {
         self.structure_vault = Some(structure_vault);
+        self.p3d_universe_acc_cache = Arc::new(OnceLock::new());
         self
     }
 
@@ -248,6 +255,7 @@ impl<S: VaultStorage> VaultService<S> {
     #[must_use]
     pub fn with_shared_join_cache(mut self, cache: Arc<OnceLock<P3dJoinIndex>>) -> Self {
         self.p3d_join_cache = cache;
+        self.p3d_universe_acc_cache = Arc::new(OnceLock::new());
         self
     }
 
@@ -1003,10 +1011,28 @@ impl<S: VaultStorage> VaultService<S> {
         }))
     }
 
+    /// Returns `join_idx.acc_matches` restricted to `self.universe_mask` (if any), caching the
+    /// intersected bitmap in `self.p3d_universe_acc_cache` so repeated cross-vault `.p3d` queries
+    /// on virtual tier vaults (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`) avoid re-intersecting
+    /// the full-vault `acc_matches` on every query.
+    #[inline]
+    pub(crate) fn p3d_acc_matches_for_universe<'a>(
+        &'a self,
+        join_idx: &'a P3dJoinIndex,
+    ) -> &'a RoaringBitmap {
+        let Some(ref umask) = self.universe_mask else {
+            return &join_idx.acc_matches;
+        };
+        self.p3d_universe_acc_cache
+            .get_or_init(|| umask.as_ref() & &join_idx.acc_matches)
+    }
+
     /// Pre-warms the [`P3dJoinIndex`] cache for this service if a `.p3d` structure vault is attached.
     pub fn prewarm_p3d_join_index(&self) {
-        if !self.is_coindexed_p3d() {
-            let _ = self.p3d_join_bitmaps();
+        if !self.is_coindexed_p3d()
+            && let Some(join_idx) = self.p3d_join_bitmaps()
+        {
+            let _ = self.p3d_acc_matches_for_universe(join_idx);
         }
     }
 

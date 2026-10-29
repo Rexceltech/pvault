@@ -18,12 +18,13 @@ const PARALLEL_JOIN_PROJECTION_MIN_ENTRIES: usize = 65_536;
 
 impl<S: VaultStorage> VaultService<S> {
     fn eval_fused_p3d_predicates_cached_join(
+        &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
         join_idx: &crate::service::P3dJoinIndex,
         base: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
     ) -> RoaringBitmap {
-        let Some(scope) = P3dCandidateScope::resolve(base, join_idx) else {
+        let Some(scope) = P3dCandidateScope::resolve(self, base, join_idx) else {
             return RoaringBitmap::new();
         };
         let p3d_view = p3d.index_view();
@@ -72,12 +73,12 @@ impl<S: VaultStorage> VaultService<S> {
                         }
                     }
                     if run_start < run_end {
-                        out.insert_range(run_start..run_end);
+                        flush_contiguous_seq_run(&mut out, run_start, run_end);
                     }
                     out
                 }
             }
-            P3dCandidateScope::ConstrainedSubset { base: b, .. } => {
+            P3dCandidateScope::ConstrainedWith3d(ref candidates_with_3d) => {
                 let eager_cold = scope.candidate_count(join_idx) >= 32_768;
                 let mut bitset = if split.should_pre_evaluate_bitset(num_chains, join_idx, &scope) {
                     Some(ChainPassBitset::from_split(p3d, &soa, &split, eager_cold))
@@ -86,11 +87,12 @@ impl<S: VaultStorage> VaultService<S> {
                 } else {
                     None
                 };
-                let candidates_with_3d = b & &join_idx.acc_matches;
                 let mut cursor = 0usize;
                 let mut refined = RoaringBitmap::new();
+                let mut run_start = 0u32;
+                let mut run_end = 0u32;
 
-                for raw_id in candidates_with_3d {
+                for raw_id in candidates_with_3d.as_ref() {
                     let rem = &seq_to_chain[cursor..];
                     if rem.is_empty() {
                         break;
@@ -107,18 +109,22 @@ impl<S: VaultStorage> VaultService<S> {
                     if !matched_chains.is_empty()
                         && split.matches_chain_run(p3d, &soa, matched_chains, &mut bitset)
                     {
-                        refined.insert(raw_id);
+                        append_contiguous_seq_id(
+                            &mut refined,
+                            &mut run_start,
+                            &mut run_end,
+                            raw_id,
+                        );
                     }
+                }
+                if run_start < run_end {
+                    flush_contiguous_seq_run(&mut refined, run_start, run_end);
                 }
                 refined
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Dispatches between co-indexed 1:1 Identity Join Mode, cached .p3djoin, and small-vault fallback"
-    )]
     pub(in crate::dsl::eval) fn eval_fused_p3d_predicates(
         &self,
         candidates: Option<&RoaringBitmap>,
@@ -150,55 +156,73 @@ impl<S: VaultStorage> VaultService<S> {
                 RoaringBitmap::new()
             };
         };
-        let p3d_view = p3d.index_view();
-        let num_chains = p3d_view.header().num_chains;
         if self.is_coindexed_p3d() {
-            let soa = p3d_view.soa_3d();
-            let split = P3dPredicateSplit::from_slice(p3d_preds);
-            if let Some(base) = candidates
-                && base.len() < 4_096
-            {
-                let mut refined = RoaringBitmap::new();
-                for raw_id in base {
-                    if let Some(cid) = P3dChainId::new(raw_id)
-                        && split.matches_single_chain(p3d, &soa, cid)
-                    {
-                        refined.insert(raw_id);
-                    }
-                }
-                return refined;
-            }
-            let bs = ChainPassBitset::from_split(p3d, &soa, &split, true);
-            let mut matched = RoaringBitmap::new();
-            for (w_idx, &w) in bs.words.iter().enumerate() {
-                if w == 0 {
-                    continue;
-                }
-                let base_cid = w_idx * 64;
-                let mut rem = w;
-                while rem != 0 {
-                    let bit = rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    if let Ok(raw_id) = u32::try_from(base_cid + bit) {
-                        matched.insert(raw_id);
-                    }
-                }
-            }
-            return if let Some(base) = candidates {
-                base & &matched
-            } else {
-                matched
-            };
+            return Self::eval_coindexed_p3d_predicates(p3d, candidates, p3d_preds);
         }
-        let is_large_proteome_p3d = num_chains > 256;
+        let num_chains = p3d.index_view().header().num_chains;
         let cached_p3d = self.p3d_join_bitmaps();
 
-        if is_large_proteome_p3d && let Some(join_idx) = cached_p3d {
-            return Self::eval_fused_p3d_predicates_cached_join(
-                p3d, join_idx, candidates, p3d_preds,
-            );
+        if num_chains > 256
+            && let Some(join_idx) = cached_p3d
+        {
+            return self
+                .eval_fused_p3d_predicates_cached_join(p3d, join_idx, candidates, p3d_preds);
         }
 
+        self.eval_small_vault_p3d_fallback(p3d, cached_p3d, candidates, p3d_preds)
+    }
+
+    fn eval_coindexed_p3d_predicates(
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        candidates: Option<&RoaringBitmap>,
+        p3d_preds: &[&FieldPredicate],
+    ) -> RoaringBitmap {
+        let p3d_view = p3d.index_view();
+        let soa = p3d_view.soa_3d();
+        let split = P3dPredicateSplit::from_slice(p3d_preds);
+        if let Some(base) = candidates
+            && base.len() < 4_096
+        {
+            let mut refined = RoaringBitmap::new();
+            for raw_id in base {
+                if let Some(cid) = P3dChainId::new(raw_id)
+                    && split.matches_single_chain(p3d, &soa, cid)
+                {
+                    refined.insert(raw_id);
+                }
+            }
+            return refined;
+        }
+        let bs = ChainPassBitset::from_split(p3d, &soa, &split, true);
+        let mut matched = RoaringBitmap::new();
+        for (w_idx, &w) in bs.words.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let base_cid = w_idx * 64;
+            let mut rem = w;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                if let Ok(raw_id) = u32::try_from(base_cid + bit) {
+                    matched.insert(raw_id);
+                }
+            }
+        }
+        if let Some(base) = candidates {
+            base & &matched
+        } else {
+            matched
+        }
+    }
+
+    fn eval_small_vault_p3d_fallback(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        cached_p3d: Option<&crate::service::P3dJoinIndex>,
+        candidates: Option<&RoaringBitmap>,
+        p3d_preds: &[&FieldPredicate],
+    ) -> RoaringBitmap {
         let owned_universe;
         let base = if let Some(b) = candidates {
             b
@@ -207,6 +231,7 @@ impl<S: VaultStorage> VaultService<S> {
             &owned_universe
         };
 
+        let p3d_view = p3d.index_view();
         let soa = p3d_view.soa_3d();
         let split = P3dPredicateSplit::from_slice(p3d_preds);
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
@@ -277,6 +302,19 @@ fn partition_seq_to_chain_by_roaring_container(
 }
 
 #[inline]
+fn flush_contiguous_seq_run(out: &mut RoaringBitmap, start: u32, end: u32) {
+    if end.saturating_sub(start) <= 8 {
+        for v in start..end {
+            if out.try_push(v).is_err() {
+                out.insert(v);
+            }
+        }
+    } else {
+        out.insert_range(start..end);
+    }
+}
+
+#[inline]
 fn append_contiguous_seq_id(
     out: &mut RoaringBitmap,
     run_start: &mut u32,
@@ -287,7 +325,7 @@ fn append_contiguous_seq_id(
         *run_end = raw_id.saturating_add(1);
     } else {
         if *run_start < *run_end {
-            out.insert_range(*run_start..*run_end);
+            flush_contiguous_seq_run(out, *run_start, *run_end);
         }
         *run_start = raw_id;
         *run_end = raw_id.saturating_add(1);
@@ -311,7 +349,7 @@ fn project_seq_to_chain_slice_pre_evaluated(
         }
     }
     if run_start < run_end {
-        out.insert_range(run_start..run_end);
+        flush_contiguous_seq_run(&mut out, run_start, run_end);
     }
     out
 }

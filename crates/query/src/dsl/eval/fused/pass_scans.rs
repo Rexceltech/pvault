@@ -17,7 +17,27 @@ impl<S: VaultStorage> VaultService<S> {
         initial_candidates: Option<&RoaringBitmap>,
         hoist_p3d_preds: bool,
     ) -> anyhow::Result<bool> {
+        let num_seqs = self.reader().metadata().num_seqs();
         for expr in &plan.tier0_exprs {
+            if let Some(cur) = running.as_mut() {
+                if let crate::dsl::ast::FilterExpr::Bitmap(bm) = expr {
+                    *cur &= bm;
+                    Self::clamp_bitmap_to_vault(cur, num_seqs);
+                    if cur.is_empty() {
+                        return Ok(false);
+                    }
+                    continue;
+                } else if let crate::dsl::ast::FilterExpr::Not(inner) = expr
+                    && let crate::dsl::ast::FilterExpr::Bitmap(ex_bm) = inner.as_ref()
+                {
+                    *cur -= ex_bm;
+                    Self::clamp_bitmap_to_vault(cur, num_seqs);
+                    if cur.is_empty() {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+            }
             let cand = running.as_ref().or(initial_candidates);
             let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {
@@ -42,10 +62,10 @@ impl<S: VaultStorage> VaultService<S> {
         // either restrict to `.p3d` chains (`hoist_p3d_preds` or `has_3d_with_ensemble`) or
         // immediately run a pipelined cluster/zone + SeqDir scan that checks `entry.seq_len` directly
         // without allocating a multi-hundred-million-bit intermediate bitmap.
-        let has_prior_candidates = running.is_some() || initial_candidates.is_some();
+        let has_tier0_candidates = running.is_some();
         let skip_full_vault_len_bucket_union = hoist_p3d_preds
             || plan.has_3d_with_ensemble
-            || (!has_prior_candidates
+            || (!has_tier0_candidates
                 && plan.p3d_preds.is_empty()
                 && plan.tier1_other_exprs.is_empty()
                 && (plan.can_fuse_exact_biophys_with_pass1_or_pass2(false)
@@ -74,10 +94,8 @@ impl<S: VaultStorage> VaultService<S> {
                     }
                 } else if let Some(init) = initial_candidates {
                     if min_b == max_b {
-                        let mut intersected = meta
-                            .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
-                            .clone();
-                        intersected &= init;
+                        let intersected =
+                            init & meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
                         if intersected.is_empty() {
                             return Ok(false);
                         }
@@ -105,14 +123,16 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
         fuse_exact_biophys: bool,
     ) -> anyhow::Result<bool> {
-        if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+        let base_cands = running.as_ref().or(initial_candidates);
+        if base_cands.is_some_and(RoaringBitmap::is_empty) {
             return Ok(false);
         }
         let reader = self.reader();
         let view = reader.index_view();
-        let _ent_guard = (running.is_none() && !plan.conserved_pct_preds.is_empty())
+        let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
             .then(|| reader.scoped_sequential_centroid_entropy());
 
         let next = if fuse_exact_biophys {
@@ -138,14 +158,14 @@ impl<S: VaultStorage> VaultService<S> {
                 flags,
             };
             reader.filter_by_cluster_zone_and_seq_predicate_opt(
-                running.as_ref(),
+                base_cands,
                 cfg,
                 |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
                 |_, entry| plan.matches_seq_dir_pass2(*entry),
             )
         } else {
             reader.filter_by_cluster_and_seq_predicate_opt(
-                running.as_ref(),
+                base_cands,
                 |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
                 |_, entry| plan.matches_seq_dir_pass2(*entry),
             )
@@ -156,7 +176,8 @@ impl<S: VaultStorage> VaultService<S> {
         *running = Some(next);
 
         for expr in &plan.tier2_other_exprs {
-            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            let cand = running.as_ref().or(initial_candidates);
+            let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {
                 return Ok(false);
             }
@@ -169,16 +190,18 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<bool> {
         if plan.has_cluster_pass1() {
-            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+            let base_cands = running.as_ref().or(initial_candidates);
+            if base_cands.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
             }
             let reader = self.reader();
             let view = reader.index_view();
-            let _ent_guard = (running.is_none() && !plan.conserved_pct_preds.is_empty())
+            let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
                 .then(|| reader.scoped_sequential_centroid_entropy());
-            let next = reader.filter_by_cluster_predicate_opt(running.as_ref(), |cid, cmeta| {
+            let next = reader.filter_by_cluster_predicate_opt(base_cands, |cid, cmeta| {
                 plan.matches_cluster_pass1(&view, cid, cmeta)
             });
             if next.is_empty() {
@@ -188,7 +211,8 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         for expr in &plan.tier1_other_exprs {
-            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            let cand = running.as_ref().or(initial_candidates);
+            let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {
                 return Ok(false);
             }
@@ -201,14 +225,16 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<bool> {
         if plan.has_seq_dir_pass2() {
-            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+            let base_cands = running.as_ref().or(initial_candidates);
+            if base_cands.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
             }
             let out = self
                 .reader()
-                .filter_by_seq_entry_predicate(running.as_ref(), |_, entry| {
+                .filter_by_seq_entry_predicate(base_cands, |_, entry| {
                     plan.matches_seq_dir_pass2(*entry)
                 });
             if out.is_empty() {
@@ -218,7 +244,8 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         for expr in &plan.tier2_other_exprs {
-            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            let cand = running.as_ref().or(initial_candidates);
+            let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {
                 return Ok(false);
             }

@@ -60,51 +60,75 @@ impl<S: VaultStorage> VaultService<S> {
             running = Some(next);
         }
 
-        if running.is_none()
-            && let Some(init) = candidates
-        {
-            running = Some(init.clone());
-        }
-
         let fuse_exact_biophys = plan.can_fuse_exact_biophys_with_pass1_or_pass2(hoist_p3d_preds);
 
         if fuse_exact_biophys || plan.can_fuse_cluster_and_seq_dir() {
             // Pipelined Pass 1 -> ZoneMap -> Pass 2 -> MemberBiophys Operator Fusion
             // (`INV-FUSED-CLUSTER-SEQ-SCAN` & `INV-BIOPHYS-ZONE-PRUNING`):
-            if !self.run_fused_pass1_and_pass2_pipelined(&plan, &mut running, fuse_exact_biophys)? {
+            if !self.run_fused_pass1_and_pass2_pipelined(
+                &plan,
+                &mut running,
+                candidates,
+                fuse_exact_biophys,
+            )? {
                 return Ok(RoaringBitmap::new());
             }
         } else {
             // Pass 1: Fused Cluster-Level Pass (Tier-1 over surviving clusters)
-            if !self.run_fused_pass1_clusters(&plan, &mut running)? {
+            if !self.run_fused_pass1_clusters(&plan, &mut running, candidates)? {
                 return Ok(RoaringBitmap::new());
             }
 
             // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
-            if !self.run_fused_pass2_seq_dir(&plan, &mut running)? {
+            if !self.run_fused_pass2_seq_dir(&plan, &mut running, candidates)? {
                 return Ok(RoaringBitmap::new());
             }
         }
 
+        if !self.run_fused_pass3_remaining(
+            &plan,
+            &mut running,
+            candidates,
+            hoist_p3d_preds,
+            fuse_exact_biophys,
+        )? {
+            return Ok(RoaringBitmap::new());
+        }
+
+        Ok(running
+            .or_else(|| candidates.cloned())
+            .unwrap_or_else(|| self.full_universe_bitmap()))
+    }
+
+    fn run_fused_pass3_remaining(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        candidates: Option<&RoaringBitmap>,
+        hoist_p3d_preds: bool,
+        fuse_exact_biophys: bool,
+    ) -> anyhow::Result<bool> {
         // Pass 3B (Remaining): non-hoisted `p3d_preds` (small vaults <= 256 chains) & `tier3b_other_exprs`
         // (`has_3d = false`, `NOT (<p3d_pred>)`, Tier-3B `OR`s) after Pass 1 & Pass 2 have narrowed `running`.
         if !hoist_p3d_preds && !plan.p3d_preds.is_empty() {
-            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
-                return Ok(RoaringBitmap::new());
+            let cand = running.as_ref().or(candidates);
+            if cand.is_some_and(RoaringBitmap::is_empty) {
+                return Ok(false);
             }
-            let next = self.eval_fused_p3d_predicates(running.as_ref(), &plan.p3d_preds);
+            let next = self.eval_fused_p3d_predicates(cand, &plan.p3d_preds);
             if next.is_empty() {
-                return Ok(next);
+                return Ok(false);
             }
-            running = Some(next);
+            *running = Some(next);
         }
 
         for expr in &plan.tier3b_other_exprs {
-            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            let cand = running.as_ref().or(candidates);
+            let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {
-                return Ok(next);
+                return Ok(false);
             }
-            running = Some(next);
+            *running = Some(next);
         }
 
         // Pass 3A: Fused Tier-3A ExactMember Biophysics & PROSITE Motif Pass
@@ -114,28 +138,29 @@ impl<S: VaultStorage> VaultService<S> {
             &plan.compiled_exact_biophys
         };
         if !rem_compiled_biophys.is_empty() || !plan.exact_motif_preds.is_empty() {
-            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
-                return Ok(RoaringBitmap::new());
+            let cand = running.as_ref().or(candidates);
+            if cand.is_some_and(RoaringBitmap::is_empty) {
+                return Ok(false);
             }
             let next = self.eval_exact_member_biophysics_and_motifs(
-                running.as_ref(),
+                cand,
                 rem_compiled_biophys,
                 &plan.exact_motif_preds,
             )?;
             if next.is_empty() {
-                return Ok(next);
+                return Ok(false);
             }
-            running = Some(next);
+            *running = Some(next);
         }
 
         for expr in &plan.tier3a_other_exprs {
-            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            let cand = running.as_ref().or(candidates);
+            let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {
-                return Ok(next);
+                return Ok(false);
             }
-            running = Some(next);
+            *running = Some(next);
         }
-
-        Ok(running.unwrap_or_else(|| self.full_universe_bitmap()))
+        Ok(true)
     }
 }

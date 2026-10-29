@@ -3,7 +3,7 @@
 //! Enforces compile-time niche optimization (`size_of::<Option<T>>() == 1`) on closed domain enums
 //! and makes type-mismatched field comparisons unrepresentable after parsing.
 
-use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto};
+use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate};
 use pvault_core::search::PrositePattern;
 use pvault_core::types::{
     ClusterId, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
@@ -522,6 +522,207 @@ impl NumericPredicate<f32> {
             _ => None,
         }
     }
+
+    /// Compiles this `f32` predicate into a quantized [`CompiledBiophysPredicate`] for `metric`.
+    ///
+    /// For [`BiophysicsMetric::MolecularWeightDa`] (`u16` deca-Dalton units `0..=65535`), exploits
+    /// the strict monotonicity of `f32::from(q) * 10.0` via a 16-step binary search per interval
+    /// instead of scanning all $65,536$ values linearly, while preserving 100% bit-exact IEEE-754
+    /// equivalence with [`Self::matches_f32`].
+    #[must_use]
+    pub fn compile_biophys_predicate(&self, metric: BiophysicsMetric) -> CompiledBiophysPredicate {
+        if metric != BiophysicsMetric::MolecularWeightDa {
+            return CompiledBiophysPredicate::from_predicate(metric, |v| self.matches_f32(v));
+        }
+        let ivs = match self {
+            Self::Compare { op, val } => compile_mw_compare(*op, *val),
+            Self::Between { min, max, polarity } => {
+                let pos_iv: Vec<(u16, u16)> = if min.is_nan() || max.is_nan() {
+                    Vec::new()
+                } else {
+                    mw_deca_single_interval(|v| v >= *min - 1e-5, |v| v <= *max + 1e-5)
+                        .into_iter()
+                        .collect()
+                };
+                match polarity {
+                    PredicatePolarity::Positive => pos_iv,
+                    PredicatePolarity::Negated => complement_mw_intervals(&pos_iv),
+                }
+            }
+            Self::InSet { values, polarity } => compile_mw_in_set(values, *polarity),
+        };
+        CompiledBiophysPredicate::from_mw_deca_intervals(ivs)
+    }
+}
+
+fn compile_mw_compare(op: CompOp, val: f32) -> Vec<(u16, u16)> {
+    match op {
+        CompOp::Eq => {
+            if val.is_finite() {
+                mw_deca_single_interval(|v| v - val >= -1e-4, |v| v - val <= 1e-4)
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        CompOp::Ne => {
+            if val.is_nan() {
+                Vec::new()
+            } else if !val.is_finite() {
+                vec![(0, u16::MAX)]
+            } else {
+                let eq_iv = mw_deca_single_interval(|v| v - val >= -1e-4, |v| v - val <= 1e-4)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                complement_mw_intervals(&eq_iv)
+            }
+        }
+        CompOp::Lt => {
+            if val.is_nan() {
+                Vec::new()
+            } else {
+                mw_deca_single_interval(|_| true, |v| v < val)
+                    .into_iter()
+                    .collect()
+            }
+        }
+        CompOp::Le => {
+            if val.is_nan() {
+                Vec::new()
+            } else {
+                mw_deca_single_interval(|_| true, |v| v <= val + 1e-5)
+                    .into_iter()
+                    .collect()
+            }
+        }
+        CompOp::Gt => {
+            if val.is_nan() {
+                Vec::new()
+            } else {
+                mw_deca_single_interval(|v| v > val, |_| true)
+                    .into_iter()
+                    .collect()
+            }
+        }
+        CompOp::Ge => {
+            if val.is_nan() {
+                Vec::new()
+            } else {
+                mw_deca_single_interval(|v| v >= val - 1e-5, |_| true)
+                    .into_iter()
+                    .collect()
+            }
+        }
+    }
+}
+
+fn compile_mw_in_set(values: &[f32], polarity: PredicatePolarity) -> Vec<(u16, u16)> {
+    let mut pos_ivs = Vec::with_capacity(values.len());
+    for &x in values {
+        if x.is_finite()
+            && let Some(iv) = mw_deca_single_interval(|v| v - x >= -1e-4, |v| v - x <= 1e-4)
+        {
+            pos_ivs.push(iv);
+        }
+    }
+    pos_ivs.sort_unstable_by_key(|&(lo, _)| lo);
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(pos_ivs.len());
+    for (lo, hi) in pos_ivs {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    match polarity {
+        PredicatePolarity::Positive => merged,
+        PredicatePolarity::Negated => complement_mw_intervals(&merged),
+    }
+}
+
+/// Binary-searches the monotonic domain `q in 0..=65535` (`f32::from(q) * 10.0`) in $2 \times 16$
+/// steps to find the inclusive `(lo_q, hi_q)` interval where `lo_cond(da) && hi_cond(da)` holds.
+#[inline]
+fn mw_deca_single_interval<L, H>(lo_cond: L, hi_cond: H) -> Option<(u16, u16)>
+where
+    L: Fn(f32) -> bool,
+    H: Fn(f32) -> bool,
+{
+    if !lo_cond(f32::from(u16::MAX) * 10.0) {
+        return None;
+    }
+    let mut lo = 0u32;
+    let mut hi = u32::from(u16::MAX);
+    while lo < hi {
+        let mid = u32::midpoint(lo, hi);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "mid is bounded within 0..=65535"
+        )]
+        let mid_u16 = mid as u16;
+        if lo_cond(f32::from(mid_u16) * 10.0) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "lo is bounded within 0..=65535"
+    )]
+    let first_q = lo as u16;
+    if !hi_cond(f32::from(first_q) * 10.0) {
+        return None;
+    }
+
+    let mut r_lo = u32::from(first_q);
+    let mut r_hi = u32::from(u16::MAX);
+    while r_lo < r_hi {
+        let mid = (r_lo + r_hi).div_ceil(2);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "mid is bounded within 0..=65535"
+        )]
+        let mid_u16 = mid as u16;
+        if hi_cond(f32::from(mid_u16) * 10.0) {
+            r_lo = mid;
+        } else {
+            r_hi = mid - 1;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "r_lo is bounded within 0..=65535"
+    )]
+    let last_q = r_lo as u16;
+    Some((first_q, last_q))
+}
+
+/// Computes the exact complement of sorted, disjoint, coalesced `(lo, hi)` intervals in `0..=u16::MAX`.
+fn complement_mw_intervals(pos_ivs: &[(u16, u16)]) -> Vec<(u16, u16)> {
+    if pos_ivs.is_empty() {
+        return vec![(0, u16::MAX)];
+    }
+    let mut out = Vec::with_capacity(pos_ivs.len() + 1);
+    let mut next_lo = 0u32;
+    for &(lo, hi) in pos_ivs {
+        let lo_u32 = u32::from(lo);
+        if next_lo < lo_u32 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "next_lo and lo_u32 - 1 are bounded within 0..=65535"
+            )]
+            out.push((next_lo as u16, (lo_u32 - 1) as u16));
+        }
+        next_lo = u32::from(hi) + 1;
+    }
+    if let Ok(next_u16) = u16::try_from(next_lo) {
+        out.push((next_u16, u16::MAX));
+    }
+    out
 }
 
 /// Strongly-typed string matching predicate for `species`, `family`, and `accession`.
@@ -1104,4 +1305,73 @@ pub struct FilteredClusterRecordDto {
     pub member_count: u32,
     pub matched_member_count: u32,
     pub has_3d: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_biophys_predicate_mw_matches_exhaustive_65536_scan() {
+        let test_vals = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -10.0,
+            -1e-5,
+            0.0,
+            1e-5,
+            5.0,
+            10.0,
+            10.0 - 1e-4,
+            10.0 + 1e-4,
+            10_000.0,
+            40_000.0,
+            655_350.0,
+            655_350.0 + 1e-5,
+            700_000.0,
+        ];
+        let mut preds = Vec::new();
+        for &val in &test_vals {
+            for op in [
+                CompOp::Eq,
+                CompOp::Ne,
+                CompOp::Lt,
+                CompOp::Le,
+                CompOp::Gt,
+                CompOp::Ge,
+            ] {
+                preds.push(NumericPredicate::Compare { op, val });
+            }
+        }
+        for &min in &test_vals {
+            for &max in &test_vals {
+                for polarity in [PredicatePolarity::Positive, PredicatePolarity::Negated] {
+                    preds.push(NumericPredicate::Between { min, max, polarity });
+                }
+            }
+        }
+        for polarity in [PredicatePolarity::Positive, PredicatePolarity::Negated] {
+            preds.push(NumericPredicate::InSet {
+                values: vec![],
+                polarity,
+            });
+            preds.push(NumericPredicate::InSet {
+                values: vec![0.0, 10.0, 20.0, 10_000.0, 655_350.0, f32::NAN, -5.0],
+                polarity,
+            });
+        }
+
+        for np in &preds {
+            let fast = np.compile_biophys_predicate(BiophysicsMetric::MolecularWeightDa);
+            let reference = CompiledBiophysPredicate::from_predicate(
+                BiophysicsMetric::MolecularWeightDa,
+                |v| np.matches_f32(v),
+            );
+            assert_eq!(
+                fast, reference,
+                "Mismatch between binary-searched and exhaustive MolecularWeightDa compilation for {np:?}"
+            );
+        }
+    }
 }

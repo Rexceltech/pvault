@@ -846,8 +846,9 @@ impl<S: VaultStorage> VaultReader<S> {
     /// cluster represented in `seed_members` from `target` in place (`RM-42` cluster-level `NOT`).
     ///
     /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging, an
-    /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`), and batch
-    /// monotonic range subtraction (`*target -= excluded`).
+    /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`), coalesced
+    /// `[run_start..run_end)` range insertion, and a single linear container-level batch
+    /// subtraction (`*target -= excluded`).
     pub fn remove_clusters_containing(
         &self,
         target: &mut RoaringBitmap,
@@ -863,72 +864,54 @@ impl<S: VaultStorage> VaultReader<S> {
         let stride = self.cluster_stride_first_seq(clusters);
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
+        let mut excluded = RoaringBitmap::new();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
 
-        if clusters.len() <= 65_536 || seed_members.len() <= 256 {
-            while let Some(raw_seq_id) = iter.next() {
-                if u64::from(raw_seq_id) >= multi_end {
-                    target.remove(raw_seq_id);
-                    if target.is_empty() {
-                        break;
-                    }
-                    continue;
-                }
-                if let Some((_, meta)) =
-                    advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
-                {
-                    target.remove_range(meta.seq_id_range());
-                    if target.is_empty() {
-                        break;
-                    }
-                    let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                    let Ok(next_u32) = u32::try_from(next_seq) else {
-                        break;
-                    };
-                    iter.advance_to(next_u32);
-                }
+        while let Some(raw_seq_id) = iter.next() {
+            if u64::from(raw_seq_id) >= multi_end {
+                break;
             }
-        } else {
-            let mut excluded = RoaringBitmap::new();
-            while let Some(raw_seq_id) = iter.next() {
-                if u64::from(raw_seq_id) >= multi_end {
+            if let Some((_, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
+                let range = meta.seq_id_range();
+                extend_or_flush_run(
+                    &mut excluded,
+                    &mut run_start,
+                    &mut run_end,
+                    range.start,
+                    range.end,
+                );
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                let Ok(next_u32) = u32::try_from(next_seq) else {
+                    break;
+                };
+                iter.advance_to(next_u32);
+            }
+        }
+        if multi_end < num_seqs
+            && let Ok(start_u32) = u32::try_from(multi_end)
+        {
+            let mut s_iter = seed_members.iter();
+            s_iter.advance_to(start_u32);
+            for raw_seq_id in s_iter {
+                if u64::from(raw_seq_id) >= num_seqs {
                     break;
                 }
-                if let Some((_, meta)) =
-                    advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
-                {
-                    excluded.insert_range(meta.seq_id_range());
-                    let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                    let Ok(next_u32) = u32::try_from(next_seq) else {
-                        break;
-                    };
-                    iter.advance_to(next_u32);
-                }
+                extend_or_flush_run(
+                    &mut excluded,
+                    &mut run_start,
+                    &mut run_end,
+                    raw_seq_id,
+                    raw_seq_id.saturating_add(1),
+                );
             }
-            if multi_end < num_seqs
-                && let Ok(start_u32) = u32::try_from(multi_end)
-            {
-                let mut s_iter = seed_members.iter();
-                s_iter.advance_to(start_u32);
-                let mut run_start = 0u32;
-                let mut run_end = 0u32;
-                for raw_seq_id in s_iter {
-                    if u64::from(raw_seq_id) >= num_seqs {
-                        break;
-                    }
-                    extend_or_flush_run(
-                        &mut excluded,
-                        &mut run_start,
-                        &mut run_end,
-                        raw_seq_id,
-                        raw_seq_id.saturating_add(1),
-                    );
-                }
-                if run_start < run_end {
-                    excluded.insert_range(run_start..run_end);
-                }
-            }
-            *target -= excluded;
         }
+        if run_start < run_end {
+            excluded.insert_range(run_start..run_end);
+        }
+        *target -= excluded;
     }
 
     /// Filters `base` by a cluster-level predicate `pred(cluster_id, cluster_meta)` in a single
@@ -2267,9 +2250,20 @@ impl RoaringRunAccumulator {
     #[inline]
     fn finish(mut self) -> RoaringBitmap {
         if self.run_start < self.run_end {
-            self.bm.insert_range(self.run_start..self.run_end);
+            flush_monotonic_run(&mut self.bm, self.run_start, self.run_end);
         }
         self.bm
+    }
+}
+
+#[inline]
+fn flush_monotonic_run(bm: &mut RoaringBitmap, start: u32, end: u32) {
+    if start.saturating_add(1) == end {
+        if bm.try_push(start).is_err() {
+            bm.insert(start);
+        }
+    } else if start < end {
+        bm.insert_range(start..end);
     }
 }
 
@@ -2703,7 +2697,7 @@ fn extend_or_flush_run(
             *run_end = end;
         } else {
             if *run_start < *run_end {
-                bm.insert_range(*run_start..*run_end);
+                flush_monotonic_run(bm, *run_start, *run_end);
             }
             *run_start = start;
             *run_end = end;

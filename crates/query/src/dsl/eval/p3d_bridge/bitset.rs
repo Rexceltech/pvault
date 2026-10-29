@@ -258,9 +258,7 @@ impl<'a> P3dPredicateSplit<'a> {
         let a = join_idx.acc_matches.len().max(1);
         let gallop_steps = match scope {
             P3dCandidateScope::AllAccMatches => 0,
-            P3dCandidateScope::ConstrainedSubset { .. } => {
-                u64::from((m / k.max(1) + 2).ilog2()) + 1
-            }
+            P3dCandidateScope::ConstrainedWith3d(_) => u64::from((m / k.max(1) + 2).ilog2()) + 1,
         };
         let c_ondemand = k
             .saturating_mul(gallop_steps)

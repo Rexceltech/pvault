@@ -3,6 +3,8 @@
 mod bitset;
 mod join_eval;
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use pvault_core::types::{ClusterId, Residue, SeqHash64, SeqId};
 use roaring::RoaringBitmap;
@@ -16,41 +18,52 @@ use crate::service::{ConformationFilter, VaultService};
 pub(super) enum P3dCandidateScope<'a> {
     /// Candidate set covers every sequence in `join_idx.acc_matches` (`base` is `None` or a superset of `acc_matches`).
     AllAccMatches,
-    /// Candidate set is a non-empty proper subset of `join_idx.acc_matches` with known intersection cardinality.
-    ConstrainedSubset {
-        base: &'a RoaringBitmap,
-        intersection_len: u64,
-    },
+    /// Candidate set is a non-empty proper subset of `join_idx.acc_matches`, already intersected with `acc_matches`.
+    ConstrainedWith3d(Cow<'a, RoaringBitmap>),
 }
 
 impl<'a> P3dCandidateScope<'a> {
     #[inline]
-    pub(super) fn resolve(
+    pub(super) fn resolve<S: VaultStorage>(
+        svc: &'a VaultService<S>,
         base: Option<&'a RoaringBitmap>,
-        join_idx: &crate::service::P3dJoinIndex,
+        join_idx: &'a crate::service::P3dJoinIndex,
     ) -> Option<Self> {
         let acc_len = join_idx.acc_matches.len();
         if acc_len == 0 || join_idx.seq_to_chain.is_empty() {
             return None;
         }
-        match base {
-            None => Some(Self::AllAccMatches),
-            Some(b) => {
-                if b.is_empty() {
-                    return None;
-                }
-                let k = b.intersection_len(&join_idx.acc_matches);
-                if k == 0 {
-                    None
-                } else if k == acc_len {
-                    Some(Self::AllAccMatches)
-                } else {
-                    Some(Self::ConstrainedSubset {
-                        base: b,
-                        intersection_len: k,
-                    })
-                }
+        let is_universe_cands = match (base, svc.universe_mask.as_deref()) {
+            (None, _) => true,
+            (Some(b), Some(u)) => core::ptr::eq(b, u),
+            (Some(_), None) => false,
+        };
+        if is_universe_cands {
+            if svc.universe_mask.is_none() {
+                return Some(Self::AllAccMatches);
             }
+            let univ_acc = svc.p3d_acc_matches_for_universe(join_idx);
+            let k = univ_acc.len();
+            return if k == 0 {
+                None
+            } else if k == acc_len {
+                Some(Self::AllAccMatches)
+            } else {
+                Some(Self::ConstrainedWith3d(Cow::Borrowed(univ_acc)))
+            };
+        }
+        let b = base?;
+        if b.is_empty() {
+            return None;
+        }
+        let intersected = b & svc.p3d_acc_matches_for_universe(join_idx);
+        let k = intersected.len();
+        if k == 0 {
+            None
+        } else if k == acc_len {
+            Some(Self::AllAccMatches)
+        } else {
+            Some(Self::ConstrainedWith3d(Cow::Owned(intersected)))
         }
     }
 
@@ -58,9 +71,7 @@ impl<'a> P3dCandidateScope<'a> {
     pub(super) fn candidate_count(&self, join_idx: &crate::service::P3dJoinIndex) -> u64 {
         match self {
             Self::AllAccMatches => join_idx.acc_matches.len(),
-            Self::ConstrainedSubset {
-                intersection_len, ..
-            } => *intersection_len,
+            Self::ConstrainedWith3d(bm) => bm.len(),
         }
     }
 }
@@ -94,12 +105,19 @@ impl<S: VaultStorage> VaultService<S> {
         let cached_p3d = self.p3d_join_bitmaps();
 
         if is_large_proteome_p3d && let Some(join_idx) = cached_p3d {
+            let is_universe_cands = match (candidates, self.universe_mask.as_deref()) {
+                (None, _) => true,
+                (Some(c), Some(u)) => core::ptr::eq(c, u),
+                (Some(_), None) => false,
+            };
+            let univ_acc = self.p3d_acc_matches_for_universe(join_idx);
             return match (candidates, conf_filter) {
-                (Some(base), ConformationFilter::With3dEnsemble) => base & &join_idx.acc_matches,
-                (None, ConformationFilter::With3dEnsemble) => join_idx.acc_matches.clone(),
-                (Some(base), ConformationFilter::Without3dEnsemble) => base - &join_idx.acc_matches,
+                (_, ConformationFilter::With3dEnsemble) if is_universe_cands => univ_acc.clone(),
+                (Some(base), ConformationFilter::With3dEnsemble) => base & univ_acc,
+                (None, ConformationFilter::With3dEnsemble) => univ_acc.clone(),
+                (Some(base), ConformationFilter::Without3dEnsemble) => base - univ_acc,
                 (None, ConformationFilter::Without3dEnsemble) => {
-                    self.full_universe_bitmap() - &join_idx.acc_matches
+                    self.full_universe_bitmap() - univ_acc
                 }
             };
         }

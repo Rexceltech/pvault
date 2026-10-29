@@ -10,9 +10,7 @@
 //!   `motif <-> len/cys/trp_tyr/pro`, `is_centroid = true -> pct_id = 100 / cov = 100`, `hinge > 0 -> conformations >= 2`)
 //!   and static contradiction detection (`FilterExpr::Empty`).
 
-use pvault_core::biophysics::{
-    BiophysicsMetric, CompiledBiophysPredicate, inferred_len_bounds_for_mw,
-};
+use pvault_core::biophysics::{BiophysicsMetric, inferred_len_bounds_for_mw};
 use pvault_core::types::{ClusterId, Percentage, SeqId, TaxId};
 
 use super::ast::{
@@ -690,10 +688,567 @@ fn map_numeric_to_u32<T: Copy>(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Conjunction optimizer consolidates discrete interval merging and cross-tier domain propagation in one linear pass"
-)]
+struct AndConjunctionState {
+    seq_len_iv: DiscreteInterval<u16>,
+    seq_len_pred_count: usize,
+    centroid_len_iv: DiscreteInterval<u16>,
+    centroid_len_pred_count: usize,
+    cluster_size_iv: DiscreteInterval<u32>,
+    cluster_size_pred_count: usize,
+    cluster_id_iv: DiscreteInterval<u32>,
+    seq_id_iv: DiscreteInterval<u32>,
+    tax_id_iv: DiscreteInterval<u32>,
+    family_id_iv: DiscreteInterval<u32>,
+    is_centroid_val: Option<bool>,
+    reviewed_val: Option<bool>,
+    has_3d_val: Option<ConformationFilter>,
+    has_p3d_pred: bool,
+    implies_multi_conformation: bool,
+    max_cys_count: u16,
+    max_trp_tyr_count: u16,
+    max_pro_count: u16,
+    max_mw_inferred_len: Option<(u16, u16)>,
+    max_motif_min_len: u16,
+    max_conformations_allowed: f32,
+    kept_exprs: Vec<FilterExpr>,
+}
+
+impl AndConjunctionState {
+    fn new(cap: usize) -> Self {
+        Self {
+            seq_len_iv: DiscreteInterval::full(0u16, u16::MAX),
+            seq_len_pred_count: 0,
+            centroid_len_iv: DiscreteInterval::full(0u16, u16::MAX),
+            centroid_len_pred_count: 0,
+            cluster_size_iv: DiscreteInterval::full(1u32, u32::MAX),
+            cluster_size_pred_count: 0,
+            cluster_id_iv: DiscreteInterval::full(0u32, u32::MAX - 1),
+            seq_id_iv: DiscreteInterval::full(0u32, u32::MAX - 1),
+            tax_id_iv: DiscreteInterval::full(1u32, u32::MAX),
+            family_id_iv: DiscreteInterval::full(0u32, u32::MAX - 1),
+            is_centroid_val: None,
+            reviewed_val: None,
+            has_3d_val: None,
+            has_p3d_pred: false,
+            implies_multi_conformation: false,
+            max_cys_count: u16::MAX,
+            max_trp_tyr_count: u16::MAX,
+            max_pro_count: u16::MAX,
+            max_mw_inferred_len: None,
+            max_motif_min_len: 0,
+            max_conformations_allowed: f32::INFINITY,
+            kept_exprs: Vec::with_capacity(cap),
+        }
+    }
+
+    fn absorb_item(&mut self, item: FilterExpr, rewrites: &mut u16) -> bool {
+        let FilterExpr::Pred(pred) = item else {
+            if self.kept_exprs.contains(&item) {
+                bump_rewrite(rewrites);
+            } else {
+                self.kept_exprs.push(item);
+            }
+            return true;
+        };
+
+        match &pred {
+            FieldPredicate::SeqLen(np) => {
+                self.seq_len_pred_count += 1;
+                tighten_u16_interval(&mut self.seq_len_iv, np);
+                if self.seq_len_iv.is_contradictory() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::CentroidLen(np) => {
+                self.centroid_len_pred_count += 1;
+                tighten_u16_interval(&mut self.centroid_len_iv, np);
+                if self.centroid_len_iv.is_contradictory() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::ClusterSize(np) => {
+                self.cluster_size_pred_count += 1;
+                tighten_u32_interval(&mut self.cluster_size_iv, np);
+                if self.cluster_size_iv.is_contradictory() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::ClusterId(np) => {
+                let u32_np = map_numeric_to_u32(np, ClusterId::get);
+                tighten_u32_interval(&mut self.cluster_id_iv, &u32_np);
+                if self.cluster_id_iv.is_contradictory() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::SeqId(np) => {
+                let u32_np = map_numeric_to_u32(np, SeqId::get);
+                tighten_u32_interval(&mut self.seq_id_iv, &u32_np);
+                if self.seq_id_iv.is_contradictory() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::TaxId(np) => {
+                let u32_np = map_numeric_to_u32(np, TaxId::get);
+                tighten_u32_interval(&mut self.tax_id_iv, &u32_np);
+                if self.tax_id_iv.is_contradictory() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::FamilyId(np) => {
+                tighten_u32_interval(&mut self.family_id_iv, np);
+                if self.family_id_iv.is_contradictory() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            _ => return self.absorb_secondary_pred(pred, rewrites),
+        }
+        true
+    }
+
+    fn absorb_secondary_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
+        match &pred {
+            FieldPredicate::IsCentroid(want) => {
+                if let Some(prev) = self.is_centroid_val {
+                    bump_rewrite(rewrites);
+                    return prev == *want;
+                }
+                self.is_centroid_val = Some(*want);
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::Reviewed(want) => {
+                if let Some(prev) = self.reviewed_val {
+                    bump_rewrite(rewrites);
+                    return prev == *want;
+                }
+                self.reviewed_val = Some(*want);
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::Has3d(cf) => {
+                if let Some(prev) = self.has_3d_val {
+                    bump_rewrite(rewrites);
+                    return prev == *cf;
+                }
+                self.has_3d_val = Some(*cf);
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::ConservedPct(np) => match check_f32_domain_bounds(np, 0.0, 100.0) {
+                DomainVerdict::AlwaysFalse => {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
+                    self.kept_exprs.push(FilterExpr::Pred(pred));
+                }
+            },
+            FieldPredicate::Structure3d { metric, pred: np } => {
+                if self.absorb_structure_3d(*metric, np) == DomainVerdict::AlwaysFalse {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::StructureSource { sources, polarity } => {
+                self.has_p3d_pred = true;
+                if sources.is_empty() && *polarity == PredicatePolarity::Positive {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::StructureLicense { licenses, polarity } => {
+                if licenses.is_empty() && *polarity == PredicatePolarity::Positive {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::Structure3diMotif { .. } => {
+                self.has_p3d_pred = true;
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::Biophysics1d { metric, pred: np } => {
+                let verdict = self.absorb_biophysics_1d(*metric, np);
+                let compiled = np.compile_biophys_predicate(*metric);
+                if verdict == DomainVerdict::AlwaysFalse || compiled.is_always_false() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::PrositeMotif {
+                pattern,
+                polarity: PredicatePolarity::Positive,
+                ..
+            } => {
+                let bounds = pattern.composition_bounds();
+                self.max_motif_min_len = self.max_motif_min_len.max(bounds.min_len);
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            _ => {
+                let wrapped = FilterExpr::Pred(pred);
+                if self.kept_exprs.contains(&wrapped) {
+                    bump_rewrite(rewrites);
+                } else {
+                    self.kept_exprs.push(wrapped);
+                }
+            }
+        }
+        true
+    }
+
+    fn absorb_structure_3d(
+        &mut self,
+        metric: Structure3dMetric,
+        np: &NumericPredicate<f32>,
+    ) -> DomainVerdict {
+        self.has_p3d_pred = true;
+        match metric {
+            Structure3dMetric::Plddt
+            | Structure3dMetric::MinPlddt
+            | Structure3dMetric::HelixPct
+            | Structure3dMetric::SheetPct
+            | Structure3dMetric::CoilPct => check_f32_domain_bounds(np, 0.0, 100.0),
+            Structure3dMetric::Conformations => {
+                if let Some((lo, hi)) = np.positive_bounds_f32(1.0, 65535.0) {
+                    let lo_int = lo.ceil();
+                    let hi_int = if matches!(
+                        np,
+                        NumericPredicate::Compare {
+                            op: CompOp::Lt,
+                            val
+                        } if (*val - val.round()).abs() <= 1e-4
+                    ) {
+                        (hi - 1.0).floor()
+                    } else {
+                        hi.floor()
+                    };
+                    if lo_int > hi_int || hi_int < 1.0 {
+                        DomainVerdict::AlwaysFalse
+                    } else {
+                        self.max_conformations_allowed = self.max_conformations_allowed.min(hi_int);
+                        check_f32_domain_bounds(np, 1.0, 65535.0)
+                    }
+                } else {
+                    check_f32_domain_bounds(np, 1.0, 65535.0)
+                }
+            }
+            Structure3dMetric::Resolution => check_f32_domain_bounds(np, 0.01, 655.35),
+            Structure3dMetric::HingeResidues => {
+                if !np.matches_f32(0.0) {
+                    self.implies_multi_conformation = true;
+                }
+                check_f32_domain_bounds(np, 0.0, 65535.0)
+            }
+            Structure3dMetric::HingeRmsd => {
+                if !np.matches_f32(0.0) {
+                    self.implies_multi_conformation = true;
+                }
+                check_f32_domain_bounds(np, 0.0, 1000.0)
+            }
+        }
+    }
+
+    fn absorb_biophysics_1d(
+        &mut self,
+        metric: BiophysicsMetric,
+        np: &NumericPredicate<f32>,
+    ) -> DomainVerdict {
+        match metric {
+            BiophysicsMetric::IsoelectricPoint => check_f32_domain_bounds(np, 2.0, 14.0),
+            BiophysicsMetric::Gravy | BiophysicsMetric::MaxHydropathyWindow19 => {
+                check_f32_domain_bounds(np, -4.5, 4.5)
+            }
+            BiophysicsMetric::CysPct | BiophysicsMetric::AromaticPct => {
+                check_f32_domain_bounds(np, 0.0, 100.0)
+            }
+            BiophysicsMetric::ShannonEntropyBits => check_f32_domain_bounds(np, 0.0, 4.322),
+            BiophysicsMetric::AliphaticIndex => check_f32_domain_bounds(np, 0.0, 390.0),
+            BiophysicsMetric::CysCount => update_residue_count_bound(np, &mut self.max_cys_count),
+            BiophysicsMetric::TrpTyrCount => {
+                update_residue_count_bound(np, &mut self.max_trp_tyr_count)
+            }
+            BiophysicsMetric::ProCount => update_residue_count_bound(np, &mut self.max_pro_count),
+            BiophysicsMetric::MolecularWeightDa => {
+                if let Some((lo, hi)) = np.positive_bounds_f32(0.0, f32::MAX) {
+                    let (min_l, max_l) = inferred_len_bounds_for_mw(lo, hi);
+                    if min_l > max_l {
+                        DomainVerdict::AlwaysFalse
+                    } else {
+                        self.max_mw_inferred_len = Some(match self.max_mw_inferred_len {
+                            Some((prev_lo, prev_hi)) => (prev_lo.max(min_l), prev_hi.min(max_l)),
+                            None => (min_l, max_l),
+                        });
+                        check_f32_domain_bounds(np, 0.0, 12_500_000.0)
+                    }
+                } else {
+                    check_f32_domain_bounds(np, 0.0, 12_500_000.0)
+                }
+            }
+            BiophysicsMetric::NetChargePh74 => DomainVerdict::Keep,
+            BiophysicsMetric::Uv280Extinction => check_f32_domain_bounds(np, 0.0, 30.0),
+            BiophysicsMetric::FractionChargedResidues => check_f32_domain_bounds(np, 0.0, 1.0),
+        }
+    }
+
+    fn propagate_cross_tier_bounds(&mut self, rewrites: &mut u16) -> Option<(bool, bool)> {
+        if self.has_p3d_pred && self.has_3d_val == Some(ConformationFilter::Without3dEnsemble) {
+            bump_rewrite(rewrites);
+            return None;
+        }
+        if self.implies_multi_conformation && self.max_conformations_allowed < 2.0 - 1e-4 {
+            bump_rewrite(rewrites);
+            return None;
+        }
+
+        let mut filtered_kept = Vec::with_capacity(self.kept_exprs.len());
+        for item in self.kept_exprs.drain(..) {
+            if let FilterExpr::Pred(FieldPredicate::PrositeMotif {
+                ref pattern,
+                polarity,
+                ..
+            }) = item
+            {
+                let b = pattern.composition_bounds();
+                let impossible_by_counts = b.min_cys > self.max_cys_count
+                    || b.min_trp_tyr > self.max_trp_tyr_count
+                    || b.min_pro > self.max_pro_count;
+                let impossible_by_len = b.min_len > self.seq_len_iv.hi;
+                if impossible_by_counts || impossible_by_len {
+                    bump_rewrite(rewrites);
+                    match polarity {
+                        PredicatePolarity::Positive => return None,
+                        PredicatePolarity::Negated => continue,
+                    }
+                }
+            }
+            filtered_kept.push(item);
+        }
+        self.kept_exprs = filtered_kept;
+
+        let mut inject_centroid_len_bound = false;
+        let mut inject_seq_len_bound = false;
+
+        if let Some((mw_lo, mw_hi)) = self.max_mw_inferred_len {
+            if mw_lo > mw_hi {
+                bump_rewrite(rewrites);
+                return None;
+            }
+            inject_seq_len_bound |= self.seq_len_iv.tighten_lo(mw_lo);
+            inject_seq_len_bound |= self.seq_len_iv.tighten_hi(mw_hi);
+        }
+
+        if self.max_motif_min_len > 0 {
+            inject_seq_len_bound |= self.seq_len_iv.tighten_lo(self.max_motif_min_len);
+        }
+
+        if !self.propagate_centroid_equivalence(
+            rewrites,
+            &mut inject_seq_len_bound,
+            &mut inject_centroid_len_bound,
+        ) {
+            return None;
+        }
+
+        trim_u16_interval_exclusions(&mut self.seq_len_iv);
+        trim_u16_interval_exclusions(&mut self.centroid_len_iv);
+        trim_u32_interval_exclusions(&mut self.cluster_size_iv);
+
+        if self.seq_len_iv.is_contradictory()
+            || self.centroid_len_iv.is_contradictory()
+            || self.cluster_size_iv.is_contradictory()
+        {
+            bump_rewrite(rewrites);
+            return None;
+        }
+        Some((inject_seq_len_bound, inject_centroid_len_bound))
+    }
+
+    fn propagate_centroid_equivalence(
+        &mut self,
+        rewrites: &mut u16,
+        inject_seq_len_bound: &mut bool,
+        inject_centroid_len_bound: &mut bool,
+    ) -> bool {
+        if self.is_centroid_val != Some(true) {
+            return true;
+        }
+        let Some(p100) = Percentage::new(100) else {
+            return true;
+        };
+        let mut after_centroid_simp = Vec::with_capacity(self.kept_exprs.len());
+        for item in self.kept_exprs.drain(..) {
+            match &item {
+                FilterExpr::Pred(FieldPredicate::PctId(np) | FieldPredicate::Cov(np)) => {
+                    bump_rewrite(rewrites);
+                    if !np.matches_ord(p100) {
+                        return false;
+                    }
+                }
+                _ => after_centroid_simp.push(item),
+            }
+        }
+        self.kept_exprs = after_centroid_simp;
+
+        let unified_lo = self.seq_len_iv.lo.max(self.centroid_len_iv.lo);
+        let unified_hi = self.seq_len_iv.hi.min(self.centroid_len_iv.hi);
+        *inject_seq_len_bound |= self.seq_len_iv.tighten_lo(unified_lo);
+        *inject_seq_len_bound |= self.seq_len_iv.tighten_hi(unified_hi);
+        *inject_centroid_len_bound |= self.centroid_len_iv.tighten_lo(unified_lo);
+        *inject_centroid_len_bound |= self.centroid_len_iv.tighten_hi(unified_hi);
+
+        for &v in &self.centroid_len_iv.not_eq {
+            self.seq_len_iv.record_ne(v);
+        }
+        for &(lo, hi) in &self.centroid_len_iv.not_between {
+            self.seq_len_iv.record_not_between(lo, hi);
+        }
+        for &v in &self.seq_len_iv.not_eq {
+            self.centroid_len_iv.record_ne(v);
+        }
+        for &(lo, hi) in &self.seq_len_iv.not_between {
+            self.centroid_len_iv.record_not_between(lo, hi);
+        }
+        true
+    }
+
+    fn finalize_conjunction(
+        mut self,
+        inject_seq_len_bound: bool,
+        inject_centroid_len_bound: bool,
+        rewrites: &mut u16,
+        out_len_bounds: &mut Option<(u16, u16)>,
+    ) -> FilterExpr {
+        let can_replace_seq_len = self.seq_len_pred_count > 1
+            && self.seq_len_iv.not_eq.is_empty()
+            && self.seq_len_iv.not_between.is_empty()
+            && self.kept_exprs.iter().all(|e| match e {
+                FilterExpr::Pred(FieldPredicate::SeqLen(np)) => is_positive_interval_pred(np),
+                _ => true,
+            });
+
+        if can_replace_seq_len {
+            bump_rewrite(rewrites);
+            self.kept_exprs
+                .retain(|e| !matches!(e, FilterExpr::Pred(FieldPredicate::SeqLen(_))));
+            self.kept_exprs
+                .push(FilterExpr::Pred(FieldPredicate::SeqLen(
+                    interval_to_u16_pred(self.seq_len_iv.lo, self.seq_len_iv.hi),
+                )));
+        } else if inject_seq_len_bound && (self.seq_len_iv.lo > 0 || self.seq_len_iv.hi < u16::MAX)
+        {
+            bump_rewrite(rewrites);
+            self.kept_exprs
+                .push(FilterExpr::Pred(FieldPredicate::SeqLen(
+                    interval_to_u16_pred(self.seq_len_iv.lo, self.seq_len_iv.hi),
+                )));
+        }
+
+        let can_replace_centroid_len = self.centroid_len_pred_count > 1
+            && self.centroid_len_iv.not_eq.is_empty()
+            && self.centroid_len_iv.not_between.is_empty()
+            && self.kept_exprs.iter().all(|e| match e {
+                FilterExpr::Pred(FieldPredicate::CentroidLen(np)) => is_positive_interval_pred(np),
+                _ => true,
+            });
+
+        if can_replace_centroid_len {
+            bump_rewrite(rewrites);
+            self.kept_exprs
+                .retain(|e| !matches!(e, FilterExpr::Pred(FieldPredicate::CentroidLen(_))));
+            self.kept_exprs
+                .push(FilterExpr::Pred(FieldPredicate::CentroidLen(
+                    interval_to_u16_pred(self.centroid_len_iv.lo, self.centroid_len_iv.hi),
+                )));
+        } else if inject_centroid_len_bound
+            && (self.centroid_len_iv.lo > 0 || self.centroid_len_iv.hi < u16::MAX)
+        {
+            bump_rewrite(rewrites);
+            self.kept_exprs
+                .push(FilterExpr::Pred(FieldPredicate::CentroidLen(
+                    interval_to_u16_pred(self.centroid_len_iv.lo, self.centroid_len_iv.hi),
+                )));
+        }
+
+        let can_replace_cluster_size = self.cluster_size_pred_count > 1
+            && self.cluster_size_iv.not_eq.is_empty()
+            && self.cluster_size_iv.not_between.is_empty()
+            && self.kept_exprs.iter().all(|e| match e {
+                FilterExpr::Pred(FieldPredicate::ClusterSize(np)) => is_positive_interval_pred(np),
+                _ => true,
+            });
+
+        if can_replace_cluster_size {
+            bump_rewrite(rewrites);
+            self.kept_exprs
+                .retain(|e| !matches!(e, FilterExpr::Pred(FieldPredicate::ClusterSize(_))));
+            self.kept_exprs
+                .push(FilterExpr::Pred(FieldPredicate::ClusterSize(
+                    interval_to_u32_pred(self.cluster_size_iv.lo, self.cluster_size_iv.hi),
+                )));
+        }
+
+        if self.seq_len_iv.lo > 0 || self.seq_len_iv.hi < u16::MAX {
+            *out_len_bounds = Some((self.seq_len_iv.lo, self.seq_len_iv.hi));
+        } else if self.centroid_len_iv.lo > 0 || self.centroid_len_iv.hi < u16::MAX {
+            *out_len_bounds = Some((self.centroid_len_iv.lo, self.centroid_len_iv.hi));
+        }
+
+        match self.kept_exprs.len() {
+            0 => FilterExpr::All,
+            1 => self.kept_exprs.pop().unwrap_or(FilterExpr::All),
+            _ => FilterExpr::And(self.kept_exprs),
+        }
+    }
+}
+
+fn update_residue_count_bound(np: &NumericPredicate<f32>, max_bound: &mut u16) -> DomainVerdict {
+    if let Some((lo, hi)) = np.positive_bounds_f32(0.0, 65535.0) {
+        if lo.ceil() > hi.floor() {
+            DomainVerdict::AlwaysFalse
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "hi is clamped to [0.0, 65535.0]"
+            )]
+            let hi_u16 = hi.floor().clamp(0.0, 65535.0) as u16;
+            if hi_u16 < 255 {
+                *max_bound = (*max_bound).min(hi_u16);
+            }
+            check_f32_domain_bounds(np, 0.0, 65535.0)
+        }
+    } else {
+        check_f32_domain_bounds(np, 0.0, 65535.0)
+    }
+}
+
+fn is_positive_interval_pred<T>(np: &NumericPredicate<T>) -> bool {
+    matches!(
+        np,
+        NumericPredicate::Compare {
+            op: CompOp::Eq | CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge,
+            ..
+        } | NumericPredicate::Between {
+            polarity: PredicatePolarity::Positive,
+            ..
+        }
+    )
+}
+
 fn optimize_and(
     children: &[FilterExpr],
     rewrites: &mut u16,
@@ -731,580 +1286,25 @@ fn optimize_and(
         return FilterExpr::All;
     }
 
-    let mut seq_len_iv = DiscreteInterval::full(0u16, u16::MAX);
-    let mut seq_len_pred_count = 0usize;
-
-    let mut centroid_len_iv = DiscreteInterval::full(0u16, u16::MAX);
-    let mut centroid_len_pred_count = 0usize;
-
-    let mut cluster_size_iv = DiscreteInterval::full(1u32, u32::MAX);
-    let mut cluster_size_pred_count = 0usize;
-
-    let mut cluster_id_iv = DiscreteInterval::full(0u32, u32::MAX - 1);
-    let mut seq_id_iv = DiscreteInterval::full(0u32, u32::MAX - 1);
-    let mut tax_id_iv = DiscreteInterval::full(1u32, u32::MAX);
-    let mut family_id_iv = DiscreteInterval::full(0u32, u32::MAX - 1);
-
-    let mut is_centroid_val: Option<bool> = None;
-    let mut reviewed_val: Option<bool> = None;
-    let mut has_3d_val: Option<ConformationFilter> = None;
-    let mut has_p3d_pred = false;
-
-    // Upper bounds on integer-valued biophysical residue counts (`cys`, `trp_tyr`, `pro`).
-    let mut max_cys_count: u16 = u16::MAX;
-    let mut max_trp_tyr_count: u16 = u16::MAX;
-    let mut max_pro_count: u16 = u16::MAX;
-    let mut max_mw_inferred_len: Option<(u16, u16)> = None;
-    let mut max_motif_min_len: u16 = 0;
-    let mut implies_multi_conformation = false;
-    let mut max_conformations_allowed: f32 = f32::INFINITY;
-
-    let mut kept_exprs: Vec<FilterExpr> = Vec::with_capacity(flat.len() + 2);
-
+    let mut state = AndConjunctionState::new(flat.len() + 2);
     for item in flat {
-        let FilterExpr::Pred(pred) = item else {
-            if kept_exprs.contains(&item) {
-                bump_rewrite(rewrites);
-            } else {
-                kept_exprs.push(item);
-            }
-            continue;
-        };
-
-        match &pred {
-            FieldPredicate::SeqLen(np) => {
-                seq_len_pred_count += 1;
-                tighten_u16_interval(&mut seq_len_iv, np);
-                if seq_len_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::CentroidLen(np) => {
-                centroid_len_pred_count += 1;
-                tighten_u16_interval(&mut centroid_len_iv, np);
-                if centroid_len_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::ClusterSize(np) => {
-                cluster_size_pred_count += 1;
-                tighten_u32_interval(&mut cluster_size_iv, np);
-                if cluster_size_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::ClusterId(np) => {
-                let u32_np = map_numeric_to_u32(np, ClusterId::get);
-                tighten_u32_interval(&mut cluster_id_iv, &u32_np);
-                if cluster_id_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::SeqId(np) => {
-                let u32_np = map_numeric_to_u32(np, SeqId::get);
-                tighten_u32_interval(&mut seq_id_iv, &u32_np);
-                if seq_id_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::TaxId(np) => {
-                let u32_np = map_numeric_to_u32(np, TaxId::get);
-                tighten_u32_interval(&mut tax_id_iv, &u32_np);
-                if tax_id_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::FamilyId(np) => {
-                tighten_u32_interval(&mut family_id_iv, np);
-                if family_id_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::IsCentroid(want) => {
-                if let Some(prev) = is_centroid_val {
-                    if prev != *want {
-                        bump_rewrite(rewrites);
-                        return FilterExpr::Empty;
-                    }
-                    bump_rewrite(rewrites);
-                    continue;
-                }
-                is_centroid_val = Some(*want);
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::Reviewed(want) => {
-                if let Some(prev) = reviewed_val {
-                    if prev != *want {
-                        bump_rewrite(rewrites);
-                        return FilterExpr::Empty;
-                    }
-                    bump_rewrite(rewrites);
-                    continue;
-                }
-                reviewed_val = Some(*want);
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::Has3d(cf) => {
-                if let Some(prev) = has_3d_val {
-                    if prev != *cf {
-                        bump_rewrite(rewrites);
-                        return FilterExpr::Empty;
-                    }
-                    bump_rewrite(rewrites);
-                    continue;
-                }
-                has_3d_val = Some(*cf);
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::ConservedPct(np) => match check_f32_domain_bounds(np, 0.0, 100.0) {
-                DomainVerdict::AlwaysFalse => {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                // `ConservedPct` is partial (requires family association + conservation profile),
-                // so never elide `AlwaysTrue` to `All`.
-                DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
-                    kept_exprs.push(FilterExpr::Pred(pred));
-                }
-            },
-            FieldPredicate::Structure3d { metric, pred: np } => {
-                has_p3d_pred = true;
-                let verdict = match metric {
-                    Structure3dMetric::Plddt
-                    | Structure3dMetric::MinPlddt
-                    | Structure3dMetric::HelixPct
-                    | Structure3dMetric::SheetPct
-                    | Structure3dMetric::CoilPct => check_f32_domain_bounds(np, 0.0, 100.0),
-                    Structure3dMetric::Conformations => {
-                        if let Some((lo, hi)) = np.positive_bounds_f32(1.0, 65535.0) {
-                            let lo_int = lo.ceil();
-                            let hi_int = if matches!(
-                                np,
-                                NumericPredicate::Compare {
-                                    op: CompOp::Lt,
-                                    val
-                                } if (*val - val.round()).abs() <= 1e-4
-                            ) {
-                                (hi - 1.0).floor()
-                            } else {
-                                hi.floor()
-                            };
-                            if lo_int > hi_int || hi_int < 1.0 {
-                                DomainVerdict::AlwaysFalse
-                            } else {
-                                max_conformations_allowed = max_conformations_allowed.min(hi_int);
-                                check_f32_domain_bounds(np, 1.0, 65535.0)
-                            }
-                        } else {
-                            check_f32_domain_bounds(np, 1.0, 65535.0)
-                        }
-                    }
-                    Structure3dMetric::Resolution => check_f32_domain_bounds(np, 0.01, 655.35),
-                    Structure3dMetric::HingeResidues => {
-                        if !np.matches_f32(0.0) {
-                            implies_multi_conformation = true;
-                        }
-                        check_f32_domain_bounds(np, 0.0, 65535.0)
-                    }
-                    Structure3dMetric::HingeRmsd => {
-                        if !np.matches_f32(0.0) {
-                            implies_multi_conformation = true;
-                        }
-                        check_f32_domain_bounds(np, 0.0, 1000.0)
-                    }
-                };
-                match verdict {
-                    DomainVerdict::AlwaysFalse => {
-                        bump_rewrite(rewrites);
-                        return FilterExpr::Empty;
-                    }
-                    // Many `.p3d` metrics (e.g., `resolution` on computational models where
-                    // `resolution_hundredths == 0`, or `helix_pct` without SS arenas) are partial
-                    // even among chains in the `.p3d` vault, so keep in-domain predicates intact.
-                    DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
-                        kept_exprs.push(FilterExpr::Pred(pred));
-                    }
-                }
-            }
-            FieldPredicate::StructureSource { sources, polarity } => {
-                has_p3d_pred = true;
-                if sources.is_empty() && *polarity == PredicatePolarity::Positive {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::StructureLicense { licenses, polarity } => {
-                // Note: `license` can also evaluate against a standalone 1D `.pvault` file's
-                // header `LicensePolicy` when no `.p3d` vault is attached, so it does NOT set
-                // `has_p3d_pred = true` (`has_3d = false AND license = 'cc-by-4.0'` is satisfiable).
-                if licenses.is_empty() && *polarity == PredicatePolarity::Positive {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::Structure3diMotif { .. } => {
-                has_p3d_pred = true;
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::Biophysics1d { metric, pred: np } => {
-                let verdict = match metric {
-                    BiophysicsMetric::IsoelectricPoint => check_f32_domain_bounds(np, 2.0, 14.0),
-                    BiophysicsMetric::Gravy => check_f32_domain_bounds(np, -4.5, 4.5),
-                    BiophysicsMetric::CysPct | BiophysicsMetric::AromaticPct => {
-                        check_f32_domain_bounds(np, 0.0, 100.0)
-                    }
-                    BiophysicsMetric::ShannonEntropyBits => check_f32_domain_bounds(np, 0.0, 4.322),
-                    BiophysicsMetric::AliphaticIndex => check_f32_domain_bounds(np, 0.0, 390.0),
-                    BiophysicsMetric::CysCount => {
-                        if let Some((lo, hi)) = np.positive_bounds_f32(0.0, 65535.0) {
-                            if lo.ceil() > hi.floor() {
-                                DomainVerdict::AlwaysFalse
-                            } else {
-                                #[expect(
-                                    clippy::cast_possible_truncation,
-                                    clippy::cast_sign_loss,
-                                    reason = "hi is clamped to [0.0, 65535.0]"
-                                )]
-                                let hi_u16 = hi.floor().clamp(0.0, 65535.0) as u16;
-                                if hi_u16 < 255 {
-                                    max_cys_count = max_cys_count.min(hi_u16);
-                                }
-                                check_f32_domain_bounds(np, 0.0, 65535.0)
-                            }
-                        } else {
-                            check_f32_domain_bounds(np, 0.0, 65535.0)
-                        }
-                    }
-                    BiophysicsMetric::TrpTyrCount => {
-                        if let Some((lo, hi)) = np.positive_bounds_f32(0.0, 65535.0) {
-                            if lo.ceil() > hi.floor() {
-                                DomainVerdict::AlwaysFalse
-                            } else {
-                                #[expect(
-                                    clippy::cast_possible_truncation,
-                                    clippy::cast_sign_loss,
-                                    reason = "hi is clamped to [0.0, 65535.0]"
-                                )]
-                                let hi_u16 = hi.floor().clamp(0.0, 65535.0) as u16;
-                                if hi_u16 < 255 {
-                                    max_trp_tyr_count = max_trp_tyr_count.min(hi_u16);
-                                }
-                                check_f32_domain_bounds(np, 0.0, 65535.0)
-                            }
-                        } else {
-                            check_f32_domain_bounds(np, 0.0, 65535.0)
-                        }
-                    }
-                    BiophysicsMetric::MolecularWeightDa => {
-                        if let Some((lo, hi)) = np.positive_bounds_f32(0.0, f32::MAX) {
-                            let (min_l, max_l) = inferred_len_bounds_for_mw(lo, hi);
-                            if min_l > max_l {
-                                DomainVerdict::AlwaysFalse
-                            } else {
-                                max_mw_inferred_len = Some(match max_mw_inferred_len {
-                                    Some((prev_lo, prev_hi)) => {
-                                        (prev_lo.max(min_l), prev_hi.min(max_l))
-                                    }
-                                    None => (min_l, max_l),
-                                });
-                                check_f32_domain_bounds(np, 0.0, 12_500_000.0)
-                            }
-                        } else {
-                            check_f32_domain_bounds(np, 0.0, 12_500_000.0)
-                        }
-                    }
-                    BiophysicsMetric::NetChargePh74 => DomainVerdict::Keep,
-                    BiophysicsMetric::ProCount => {
-                        if let Some((lo, hi)) = np.positive_bounds_f32(0.0, 65535.0) {
-                            if lo.ceil() > hi.floor() {
-                                DomainVerdict::AlwaysFalse
-                            } else {
-                                #[expect(
-                                    clippy::cast_possible_truncation,
-                                    clippy::cast_sign_loss,
-                                    reason = "hi is clamped to [0.0, 65535.0]"
-                                )]
-                                let hi_u16 = hi.floor().clamp(0.0, 65535.0) as u16;
-                                if hi_u16 < 255 {
-                                    max_pro_count = max_pro_count.min(hi_u16);
-                                }
-                                check_f32_domain_bounds(np, 0.0, 65535.0)
-                            }
-                        } else {
-                            check_f32_domain_bounds(np, 0.0, 65535.0)
-                        }
-                    }
-                    BiophysicsMetric::Uv280Extinction => check_f32_domain_bounds(np, 0.0, 30.0),
-                    BiophysicsMetric::FractionChargedResidues => {
-                        check_f32_domain_bounds(np, 0.0, 1.0)
-                    }
-                    BiophysicsMetric::MaxHydropathyWindow19 => {
-                        check_f32_domain_bounds(np, -4.5, 4.5)
-                    }
-                };
-                let compiled =
-                    CompiledBiophysPredicate::from_predicate(*metric, |v| np.matches_f32(v));
-                if compiled.is_always_false() {
-                    bump_rewrite(rewrites);
-                    return FilterExpr::Empty;
-                }
-                match verdict {
-                    DomainVerdict::AlwaysFalse => {
-                        bump_rewrite(rewrites);
-                        return FilterExpr::Empty;
-                    }
-                    // Keep `AlwaysTrue` biophysical predicates intact so `ExactMember` mode still
-                    // enforces `EXACT_MEMBER_CANDIDATE_CEILING` when a biophysical predicate is present.
-                    DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
-                        kept_exprs.push(FilterExpr::Pred(pred));
-                    }
-                }
-            }
-            FieldPredicate::PrositeMotif {
-                pattern,
-                polarity: PredicatePolarity::Positive,
-                ..
-            } => {
-                let bounds = pattern.composition_bounds();
-                max_motif_min_len = max_motif_min_len.max(bounds.min_len);
-                kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            _ => {
-                let wrapped = FilterExpr::Pred(pred);
-                if kept_exprs.contains(&wrapped) {
-                    bump_rewrite(rewrites);
-                } else {
-                    kept_exprs.push(wrapped);
-                }
-            }
-        }
-    }
-
-    // Check cross-predicate contradictions and domain propagations (order-independent):
-    // 0. Any positive `.p3d` predicate requires a 3D structure and contradicts `has_3d = false`.
-    if has_p3d_pred && has_3d_val == Some(ConformationFilter::Without3dEnsemble) {
-        bump_rewrite(rewrites);
-        return FilterExpr::Empty;
-    }
-
-    // 1. Positive HingeResidues / HingeRmsd (> 0) implies Conformations >= 2.
-    if implies_multi_conformation && max_conformations_allowed < 2.0 - 1e-4 {
-        bump_rewrite(rewrites);
-        return FilterExpr::Empty;
-    }
-
-    // 2. Motif minimum amino acid counts vs upper bounds on CysCount / TrpTyrCount / ProCount,
-    // and elision of redundant negated motifs when upper bounds make a match impossible.
-    let mut filtered_kept = Vec::with_capacity(kept_exprs.len());
-    for item in kept_exprs {
-        if let FilterExpr::Pred(FieldPredicate::PrositeMotif {
-            ref pattern,
-            polarity,
-            ..
-        }) = item
-        {
-            let b = pattern.composition_bounds();
-            let impossible_by_counts = b.min_cys > max_cys_count
-                || b.min_trp_tyr > max_trp_tyr_count
-                || b.min_pro > max_pro_count;
-            let impossible_by_len = b.min_len > seq_len_iv.hi;
-            if impossible_by_counts || impossible_by_len {
-                bump_rewrite(rewrites);
-                match polarity {
-                    PredicatePolarity::Positive => return FilterExpr::Empty,
-                    PredicatePolarity::Negated => continue,
-                }
-            }
-        }
-        filtered_kept.push(item);
-    }
-    let mut kept_exprs = filtered_kept;
-
-    // 3. Apply inferred length bounds from `mw` and positive `motif` (`INV-OPT-DOMAIN-BOUNDS`).
-    let mut inject_centroid_len_bound = false;
-    let mut inject_seq_len_bound = false;
-
-    if let Some((mw_lo, mw_hi)) = max_mw_inferred_len {
-        if mw_lo > mw_hi {
-            bump_rewrite(rewrites);
+        if !state.absorb_item(item, rewrites) {
             return FilterExpr::Empty;
         }
-        inject_seq_len_bound |= seq_len_iv.tighten_lo(mw_lo);
-        inject_seq_len_bound |= seq_len_iv.tighten_hi(mw_hi);
     }
 
-    if max_motif_min_len > 0 {
-        inject_seq_len_bound |= seq_len_iv.tighten_lo(max_motif_min_len);
-    }
-
-    // 4. When `is_centroid = true`, `seq_len == centroid_len`, `pct_id == 100`, `cov == 100`.
-    if is_centroid_val == Some(true)
-        && let Some(p100) = Percentage::new(100)
-    {
-        let mut after_centroid_simp = Vec::with_capacity(kept_exprs.len());
-        for item in kept_exprs {
-            match &item {
-                FilterExpr::Pred(FieldPredicate::PctId(np) | FieldPredicate::Cov(np)) => {
-                    bump_rewrite(rewrites);
-                    if !np.matches_ord(p100) {
-                        return FilterExpr::Empty;
-                    }
-                    // Redundant on centroids (`pct_id` and `cov` are guaranteed 100), elide!
-                }
-                _ => after_centroid_simp.push(item),
-            }
-        }
-        kept_exprs = after_centroid_simp;
-
-        let unified_lo = seq_len_iv.lo.max(centroid_len_iv.lo);
-        let unified_hi = seq_len_iv.hi.min(centroid_len_iv.hi);
-        inject_seq_len_bound |= seq_len_iv.tighten_lo(unified_lo);
-        inject_seq_len_bound |= seq_len_iv.tighten_hi(unified_hi);
-        inject_centroid_len_bound |= centroid_len_iv.tighten_lo(unified_lo);
-        inject_centroid_len_bound |= centroid_len_iv.tighten_hi(unified_hi);
-
-        for &v in &centroid_len_iv.not_eq {
-            seq_len_iv.record_ne(v);
-        }
-        for &(lo, hi) in &centroid_len_iv.not_between {
-            seq_len_iv.record_not_between(lo, hi);
-        }
-        for &v in &seq_len_iv.not_eq {
-            centroid_len_iv.record_ne(v);
-        }
-        for &(lo, hi) in &seq_len_iv.not_between {
-            centroid_len_iv.record_not_between(lo, hi);
-        }
-    }
-
-    // Re-apply stored `!=` and `NOT BETWEEN` exclusions after all bounds and cross-field propagations.
-    trim_u16_interval_exclusions(&mut seq_len_iv);
-    trim_u16_interval_exclusions(&mut centroid_len_iv);
-    trim_u32_interval_exclusions(&mut cluster_size_iv);
-
-    if seq_len_iv.is_contradictory()
-        || centroid_len_iv.is_contradictory()
-        || cluster_size_iv.is_contradictory()
-    {
-        bump_rewrite(rewrites);
+    let Some((inject_seq_len_bound, inject_centroid_len_bound)) =
+        state.propagate_cross_tier_bounds(rewrites)
+    else {
         return FilterExpr::Empty;
-    }
+    };
 
-    // 5. Consolidate multiple positive `SeqLen`, `CentroidLen`, or `ClusterSize` predicates when possible,
-    // or inject tight inferred bounds (`INV-OPT-DOMAIN-BOUNDS`).
-    let can_replace_seq_len_with_single_iv = seq_len_pred_count > 1
-        && seq_len_iv.not_eq.is_empty()
-        && seq_len_iv.not_between.is_empty()
-        && kept_exprs.iter().all(|e| match e {
-            FilterExpr::Pred(FieldPredicate::SeqLen(np)) => matches!(
-                np,
-                NumericPredicate::Compare {
-                    op: CompOp::Eq | CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge,
-                    ..
-                } | NumericPredicate::Between {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                }
-            ),
-            _ => true,
-        });
-
-    if can_replace_seq_len_with_single_iv {
-        bump_rewrite(rewrites);
-        kept_exprs.retain(|e| !matches!(e, FilterExpr::Pred(FieldPredicate::SeqLen(_))));
-        kept_exprs.push(FilterExpr::Pred(FieldPredicate::SeqLen(
-            interval_to_u16_pred(seq_len_iv.lo, seq_len_iv.hi),
-        )));
-    } else if inject_seq_len_bound && (seq_len_iv.lo > 0 || seq_len_iv.hi < u16::MAX) {
-        bump_rewrite(rewrites);
-        kept_exprs.push(FilterExpr::Pred(FieldPredicate::SeqLen(
-            interval_to_u16_pred(seq_len_iv.lo, seq_len_iv.hi),
-        )));
-    }
-
-    let can_replace_centroid_len_with_single_iv = centroid_len_pred_count > 1
-        && centroid_len_iv.not_eq.is_empty()
-        && centroid_len_iv.not_between.is_empty()
-        && kept_exprs.iter().all(|e| match e {
-            FilterExpr::Pred(FieldPredicate::CentroidLen(np)) => matches!(
-                np,
-                NumericPredicate::Compare {
-                    op: CompOp::Eq | CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge,
-                    ..
-                } | NumericPredicate::Between {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                }
-            ),
-            _ => true,
-        });
-
-    if can_replace_centroid_len_with_single_iv {
-        bump_rewrite(rewrites);
-        kept_exprs.retain(|e| !matches!(e, FilterExpr::Pred(FieldPredicate::CentroidLen(_))));
-        kept_exprs.push(FilterExpr::Pred(FieldPredicate::CentroidLen(
-            interval_to_u16_pred(centroid_len_iv.lo, centroid_len_iv.hi),
-        )));
-    } else if inject_centroid_len_bound && (centroid_len_iv.lo > 0 || centroid_len_iv.hi < u16::MAX)
-    {
-        bump_rewrite(rewrites);
-        kept_exprs.push(FilterExpr::Pred(FieldPredicate::CentroidLen(
-            interval_to_u16_pred(centroid_len_iv.lo, centroid_len_iv.hi),
-        )));
-    }
-
-    let can_replace_cluster_size_with_single_iv = cluster_size_pred_count > 1
-        && cluster_size_iv.not_eq.is_empty()
-        && cluster_size_iv.not_between.is_empty()
-        && kept_exprs.iter().all(|e| match e {
-            FilterExpr::Pred(FieldPredicate::ClusterSize(np)) => matches!(
-                np,
-                NumericPredicate::Compare {
-                    op: CompOp::Eq | CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge,
-                    ..
-                } | NumericPredicate::Between {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                }
-            ),
-            _ => true,
-        });
-
-    if can_replace_cluster_size_with_single_iv {
-        bump_rewrite(rewrites);
-        kept_exprs.retain(|e| !matches!(e, FilterExpr::Pred(FieldPredicate::ClusterSize(_))));
-        kept_exprs.push(FilterExpr::Pred(FieldPredicate::ClusterSize(
-            interval_to_u32_pred(cluster_size_iv.lo, cluster_size_iv.hi),
-        )));
-    }
-
-    if seq_len_iv.lo > 0 || seq_len_iv.hi < u16::MAX {
-        *out_len_bounds = Some((seq_len_iv.lo, seq_len_iv.hi));
-    } else if centroid_len_iv.lo > 0 || centroid_len_iv.hi < u16::MAX {
-        *out_len_bounds = Some((centroid_len_iv.lo, centroid_len_iv.hi));
-    }
-
-    match kept_exprs.len() {
-        0 => FilterExpr::All,
-        1 => kept_exprs.pop().unwrap_or(FilterExpr::All),
-        _ => FilterExpr::And(kept_exprs),
-    }
+    state.finalize_conjunction(
+        inject_seq_len_bound,
+        inject_centroid_len_bound,
+        rewrites,
+        out_len_bounds,
+    )
 }
 
 fn interval_to_u16_pred(lo: u16, hi: u16) -> NumericPredicate<u16> {
