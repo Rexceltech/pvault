@@ -8,6 +8,7 @@ pub mod packed;
 pub mod search;
 pub mod sha256;
 pub mod simd;
+pub mod sort;
 pub mod types;
 
 pub use biophysics::{

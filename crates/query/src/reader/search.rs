@@ -9,7 +9,7 @@ use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_wi
 use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
-    MotifSpan, PrefilterScore, PrositePattern, QueryKmerScorer, QueryPssmProfile, ScoringMode,
+    MotifSpan, PrositePattern, QueryKmerScorer, QueryPssmProfile, ScoringMode,
     align_pssm_to_scratch_target_with_options, align_query_to_centroid_with_options,
     align_query_to_scratch_target_with_options, compute_karlin_altschul_stats,
     homolog_centroid_len_bounds,
@@ -375,19 +375,30 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             let aa_bytes = packed_5bit_byte_len(len as usize);
             let slice = arena.get(off..off + aa_bytes)?;
             let outcome = scorer.evaluate_packed_centroid(slice, len, self.params.min_pct_id);
-            outcome.is_candidate().then_some((outcome.score(), c_idx))
+            outcome
+                .is_candidate()
+                .then(|| outcome.score().pack_desc_u64(c_idx as u32))
         };
 
-        let mut candidates: Vec<(PrefilterScore, usize)> = if let Some(shortlist) = stage0_shortlist
-        {
+        let merged_sel = if let Some(shortlist) = stage0_shortlist {
             shortlist
                 .into_par_iter()
-                .filter_map(|c_idx| {
-                    let cid = ClusterId::new(c_idx as u32)?;
-                    let meta = view.cluster_meta(cid)?;
-                    score_candidate(c_idx, &meta, false)
-                })
-                .collect()
+                .fold(
+                    || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+                    |mut sel, c_idx| {
+                        if let Some(cid) = ClusterId::new(c_idx as u32)
+                            && let Some(meta) = view.cluster_meta(cid)
+                            && let Some(key) = score_candidate(c_idx, &meta, false)
+                        {
+                            sel.push_raw_u64(key);
+                        }
+                        sel
+                    },
+                )
+                .reduce(
+                    || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+                    pvault_core::sort::TopKU64Selector::merge,
+                )
         } else {
             let _seq_guard = self.reader.scoped_sequential_centroids();
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
@@ -396,46 +407,58 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             let scorer_ref = &scorer;
             (0..num_chunks)
                 .into_par_iter()
-                .flat_map_iter(|chunk_idx| {
-                    let start_c = chunk_idx * chunk_len;
-                    let end_c = (start_c + chunk_len).min(total_clusters);
-                    let mut running_off = ClusterId::new(start_c as u32)
-                        .and_then(|cid| view.canonical_seq_offset(cid))
-                        .unwrap_or(0) as usize;
-                    (start_c..end_c).filter_map(move |c_idx| {
-                        let cid = ClusterId::new(c_idx as u32)?;
-                        let len = view.cluster_centroid_len(cid)?;
-                        let off = running_off;
-                        let aa_bytes = packed_5bit_byte_len(len as usize);
-                        running_off += aa_bytes;
-                        if len < self.min_centroid_len || len > self.max_centroid_len {
-                            return None;
+                .fold(
+                    || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+                    |mut sel, chunk_idx| {
+                        let start_c = chunk_idx * chunk_len;
+                        let end_c = (start_c + chunk_len).min(total_clusters);
+                        let mut running_off = ClusterId::new(start_c as u32)
+                            .and_then(|cid| view.canonical_seq_offset(cid))
+                            .unwrap_or(0) as usize;
+                        for c_idx in start_c..end_c {
+                            let Some(cid) = ClusterId::new(c_idx as u32) else {
+                                continue;
+                            };
+                            let Some(len) = view.cluster_centroid_len(cid) else {
+                                continue;
+                            };
+                            let off = running_off;
+                            let aa_bytes = packed_5bit_byte_len(len as usize);
+                            running_off += aa_bytes;
+                            if len < self.min_centroid_len || len > self.max_centroid_len {
+                                continue;
+                            }
+                            if let Some(filter_bm) = candidate_seqs
+                                && filter_bm.range_cardinality(view.cluster_seq_id_range(cid)) == 0
+                            {
+                                continue;
+                            }
+                            let Some(slice) = arena.get(off..off + aa_bytes) else {
+                                continue;
+                            };
+                            let outcome = scorer_ref.evaluate_packed_centroid(
+                                slice,
+                                len,
+                                self.params.min_pct_id,
+                            );
+                            if outcome.is_candidate() {
+                                sel.push_raw_u64(outcome.score().pack_desc_u64(c_idx as u32));
+                            }
                         }
-                        if let Some(filter_bm) = candidate_seqs
-                            && filter_bm.range_cardinality(view.cluster_seq_id_range(cid)) == 0
-                        {
-                            return None;
-                        }
-                        let slice = arena.get(off..off + aa_bytes)?;
-                        let outcome =
-                            scorer_ref.evaluate_packed_centroid(slice, len, self.params.min_pct_id);
-                        outcome.is_candidate().then_some((outcome.score(), c_idx))
-                    })
-                })
-                .collect()
+                        sel
+                    },
+                )
+                .reduce(
+                    || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+                    pvault_core::sort::TopKU64Selector::merge,
+                )
         };
 
-        if candidates.len() > SHORTLIST_CAP {
-            candidates.select_nth_unstable_by(SHORTLIST_CAP, |a, b| {
-                b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-            });
-            candidates.truncate(SHORTLIST_CAP);
-        }
-        candidates.sort_unstable_by_key(|&(_, c_idx)| c_idx);
+        let candidates = merged_sel.into_id_sorted_usize_vec();
 
         candidates
             .into_par_iter()
-            .map_init(AlignerScratch::new, |scratch, (_score, c_idx)| {
+            .map_init(AlignerScratch::new, |scratch, c_idx| {
                 let cid = ClusterId::new(c_idx as u32)?;
                 let meta = view.cluster_meta(cid)?;
                 self.align_pass1_candidate(c_idx, &meta, scratch)
@@ -619,10 +642,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
 #[inline]
 fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
-    hits.sort_unstable_by(|a, b| {
-        b.alignment_score
-            .cmp(&a.alignment_score)
-            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+    pvault_core::sort::sort_by_u64_key_in_place(hits, |h| {
+        let score_desc = !(h.alignment_score.cast_unsigned() ^ 0x8000_0000);
+        (u64::from(score_desc) << 32) | u64::from(h.cluster_id.get())
     });
 }
 

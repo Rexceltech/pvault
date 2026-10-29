@@ -216,14 +216,18 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
 
         let cap_cols = max_active_cols.clamp(2, 128).min(c_len);
         // Rank columns by evolutionary co-variation potential: occupancy * min(entropy, 2.5)
-        let mut ranked_cols: Vec<usize> = (0..c_len).collect();
-        ranked_cols.sort_unstable_by(|&a, &b| {
-            let sa = clade.columns[a].occupancy * clade.columns[a].shannon_entropy_bits.min(2.5);
-            let sb = clade.columns[b].occupancy * clade.columns[b].shannon_entropy_bits.min(2.5);
-            sb.total_cmp(&sa).then_with(|| a.cmp(&b))
-        });
-        ranked_cols.truncate(cap_cols);
-        ranked_cols.sort_unstable();
+        let ranked_cols: Vec<usize> = if c_len <= cap_cols {
+            (0..c_len).collect()
+        } else {
+            let mut col_sel = pvault_core::sort::TopKU64Selector::with_capacity(cap_cols);
+            for (col_idx, col) in clade.columns.iter().enumerate() {
+                let s = (col.occupancy * col.shannon_entropy_bits.min(2.5)).max(0.0);
+                let s_bits = if s.is_finite() { s.to_bits() } else { 0 };
+                let idx_u32 = u32::try_from(col_idx).unwrap_or(u32::MAX);
+                col_sel.push(!s_bits, idx_u32);
+            }
+            col_sel.into_id_sorted_usize_vec()
+        };
         let m = ranked_cols.len();
 
         let view = self.index_view();
@@ -336,38 +340,76 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         }
         let mean_all = total_mi / ((m * m.saturating_sub(1)).max(1) as f64);
 
-        let mut couplings = Vec::with_capacity((m * (m - 1)) / 2);
+        let total_pairs = (m * m.saturating_sub(1)) / 2;
+        let effective_k = if top_k == 0 {
+            total_pairs
+        } else {
+            top_k.min(total_pairs)
+        };
+        if effective_k == 0 {
+            return Ok(ColumnEpistasisReport {
+                cluster_id,
+                evaluated_seqs: rows as u32,
+                active_columns: m as u16,
+                top_couplings: Vec::new(),
+            });
+        }
+
+        let buf_cap = effective_k
+            .saturating_mul(2)
+            .max(128)
+            .min(total_pairs.max(1));
+        let mut pair_buf: Vec<(u64, u32)> = Vec::with_capacity(buf_cap);
+        let mut threshold: (u64, u32) = (u64::MAX, u32::MAX);
+
         for a in 0..m {
             for b in (a + 1)..m {
-                let raw_mi = mi_matrix[a * m + b];
+                let raw_mi = mi_matrix[a * m + b].max(0.0);
                 let apc = if mean_all > 1e-12 {
                     (mean_col[a] * mean_col[b]) / mean_all
                 } else {
                     0.0
                 };
-                let mi_apc = (raw_mi - apc).max(0.0);
-                let col_i = ranked_cols[a];
-                let col_j = ranked_cols[b];
-                couplings.push(ColumnEpistasisCoupling {
-                    col_i: CentroidPos(col_i as u16),
-                    col_j: CentroidPos(col_j as u16),
-                    raw_mi_bits: raw_mi as f32,
-                    mi_apc_bits: mi_apc as f32,
-                    distance_angstroms: None,
-                });
+                let mi_apc_bits = ((raw_mi - apc).max(0.0)) as f32;
+                let raw_mi_bits = raw_mi as f32;
+                let score_rank =
+                    (u64::from(!mi_apc_bits.to_bits()) << 32) | u64::from(!raw_mi_bits.to_bits());
+                let ab_packed = ((a as u32) << 16) | (b as u32);
+                let key = (score_rank, ab_packed);
+                if key >= threshold {
+                    continue;
+                }
+                pair_buf.push(key);
+                if pair_buf.len() >= buf_cap && effective_k < total_pairs {
+                    pair_buf.select_nth_unstable(effective_k - 1);
+                    threshold = pair_buf[effective_k - 1];
+                    pair_buf.truncate(effective_k);
+                }
             }
         }
 
-        couplings.sort_unstable_by(|x, y| {
-            y.mi_apc_bits
-                .total_cmp(&x.mi_apc_bits)
-                .then_with(|| y.raw_mi_bits.total_cmp(&x.raw_mi_bits))
-                .then_with(|| x.col_i.0.cmp(&y.col_i.0))
-                .then_with(|| x.col_j.0.cmp(&y.col_j.0))
-        });
-        if top_k > 0 && couplings.len() > top_k {
-            couplings.truncate(top_k);
+        if pair_buf.len() > effective_k {
+            pair_buf.select_nth_unstable(effective_k - 1);
+            pair_buf.truncate(effective_k);
         }
+        pair_buf.sort_unstable();
+
+        let couplings: Vec<ColumnEpistasisCoupling> = pair_buf
+            .into_iter()
+            .map(|(score_rank, ab_packed)| {
+                let a = (ab_packed >> 16) as usize;
+                let b = (ab_packed & 0xFFFF) as usize;
+                let mi_apc_bits = f32::from_bits(!((score_rank >> 32) as u32));
+                let raw_mi_bits = f32::from_bits(!((score_rank & 0xFFFF_FFFF) as u32));
+                ColumnEpistasisCoupling {
+                    col_i: CentroidPos(ranked_cols[a] as u16),
+                    col_j: CentroidPos(ranked_cols[b] as u16),
+                    raw_mi_bits,
+                    mi_apc_bits,
+                    distance_angstroms: None,
+                }
+            })
+            .collect();
 
         Ok(ColumnEpistasisReport {
             cluster_id,

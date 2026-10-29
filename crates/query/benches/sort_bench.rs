@@ -2,6 +2,7 @@
     clippy::expect_used,
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
+    clippy::too_many_lines,
     reason = "Criterion sorting benchmark harness uses expect on local Pfam and UniRef30 vault data"
 )]
 
@@ -10,11 +11,20 @@ mod common;
 use common::MeasurementTier;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_core::types::{LengthBucket, TaxId};
-use pvault_query::dsl::{FilterPageRequest, FilterSortOrder};
+use pvault_query::dsl::{FilterClusterSortOrder, FilterPageRequest, FilterSortOrder};
 use pvault_query::service::{HomologClusterHitDto, HomologSortOrder};
 use roaring::RoaringBitmap;
 use std::hint::black_box;
 use std::sync::OnceLock;
+
+const BENCH_CLUSTER_SORT_ORDERS: &[FilterClusterSortOrder] = &[
+    FilterClusterSortOrder::ClusterIdAsc,
+    FilterClusterSortOrder::MatchedMembersDesc,
+    FilterClusterSortOrder::MatchedMembersAsc,
+    FilterClusterSortOrder::MembersDesc,
+    FilterClusterSortOrder::CentroidLenDesc,
+    FilterClusterSortOrder::CentroidLenAsc,
+];
 
 const BENCH_SORT_ORDERS: &[FilterSortOrder] = &[
     FilterSortOrder::SeqIdAsc,
@@ -197,6 +207,24 @@ fn bench_sort_single_thread(c: &mut Criterion) {
             });
         }
         full_group.finish();
+        let mut c_group = c.benchmark_group("pfam_seed_cluster_sort_top50");
+        MeasurementTier::StandardVault.configure_group(&mut c_group, None);
+        for &csort in BENCH_CLUSTER_SORT_ORDERS {
+            c_group.bench_function(csort.as_str(), |b| {
+                let fx = pfam_seed_sort_bitmaps();
+                let svc = common::pfam_seed_service_plain();
+                b.iter(|| {
+                    let recs = svc.materialize_filtered_cluster_page(
+                        black_box(&fx.full_bm),
+                        black_box(0),
+                        black_box(50),
+                        black_box(csort),
+                    );
+                    black_box(recs.len())
+                });
+            });
+        }
+        c_group.finish();
     }
 
     if common::uniref30_vault_path().exists() {
@@ -216,6 +244,25 @@ fn bench_sort_single_thread(c: &mut Criterion) {
             });
         }
         u30_filt_group.finish();
+
+        let mut u30_clust_group = c.benchmark_group("uniref30_filtered_cluster_sort_top50");
+        MeasurementTier::StandardVault.configure_group(&mut u30_clust_group, None);
+        for &csort in BENCH_CLUSTER_SORT_ORDERS {
+            u30_clust_group.bench_function(csort.as_str(), |b| {
+                let bm = uniref30_filtered_sort_bitmap();
+                let svc = common::uniref30_service_plain();
+                b.iter(|| {
+                    let recs = svc.materialize_filtered_cluster_page(
+                        black_box(bm),
+                        black_box(0),
+                        black_box(50),
+                        black_box(csort),
+                    );
+                    black_box(recs.len())
+                });
+            });
+        }
+        u30_clust_group.finish();
     }
 }
 

@@ -42,8 +42,10 @@ use crate::backend::VaultStorage;
 use crate::p3d::{CrossTableJoinKey, LocalP3dMmapStorage, StructureVaultReader};
 use crate::reader::{ClusterSelector, VaultConservationExt, VaultReader};
 use core::num::NonZeroU32;
+use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::{
-    ClusterId, DatasetProvenance, P3dChainId, PfamTier, SectionKind, SeqHash64, SeqId, TaxId,
+    ClusterId, DatasetProvenance, LengthBucket, P3dChainId, PfamTier, SectionKind, SeqHash64,
+    SeqId, TaxId,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -445,83 +447,78 @@ impl<S: VaultStorage> VaultService<S> {
         if window_k == 0 {
             return Vec::new();
         }
-        let cmp_fn = |a: &(u32, u32, u32), b: &(u32, u32, u32)| -> core::cmp::Ordering {
-            let primary = match sort {
-                FilterClusterSortOrder::ClusterIdAsc => a.0.cmp(&b.0),
-                FilterClusterSortOrder::MatchedMembersDesc
-                | FilterClusterSortOrder::MembersDesc
-                | FilterClusterSortOrder::CentroidLenDesc => b.2.cmp(&a.2),
-                FilterClusterSortOrder::MatchedMembersAsc
-                | FilterClusterSortOrder::CentroidLenAsc => a.2.cmp(&b.2),
-            };
-            primary.then_with(|| a.0.cmp(&b.0))
-        };
-        let compact_threshold = window_k.saturating_mul(2).max(64);
-        let mut candidates: Vec<(u32, u32, u32)> = Vec::with_capacity(compact_threshold);
+
+        let mut sel = TopKU64Selector::with_capacity(window_k);
         let mut range_a_count = 0usize;
-        let mut push_candidate = |item: (u32, u32, u32)| {
-            candidates.push(item);
-            if candidates.len() >= compact_threshold {
-                candidates.select_nth_unstable_by(window_k, cmp_fn);
-                candidates.truncate(window_k);
-            }
-        };
 
         self.reader
             .try_for_each_matched_multi_cluster(bitmap, |raw_cid, meta| {
                 range_a_count += 1;
-                let end = meta.first_seq_id.saturating_add(meta.member_count);
-                let matched_cnt = u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
-                    .unwrap_or(meta.member_count);
-                let metric = match sort {
+                let primary_rank = match sort {
                     FilterClusterSortOrder::ClusterIdAsc => raw_cid,
-                    FilterClusterSortOrder::MatchedMembersDesc
-                    | FilterClusterSortOrder::MatchedMembersAsc => matched_cnt,
-                    FilterClusterSortOrder::MembersDesc => meta.member_count,
-                    FilterClusterSortOrder::CentroidLenDesc
-                    | FilterClusterSortOrder::CentroidLenAsc => u32::from(meta.centroid_len),
+                    FilterClusterSortOrder::MembersDesc => !meta.member_count,
+                    FilterClusterSortOrder::CentroidLenDesc => u32::from(!meta.centroid_len),
+                    FilterClusterSortOrder::CentroidLenAsc => u32::from(meta.centroid_len),
+                    FilterClusterSortOrder::MatchedMembersDesc => {
+                        if !meta.member_count > sel.threshold_primary_u32() {
+                            return core::ops::ControlFlow::Continue(());
+                        }
+                        let end = meta.first_seq_id.saturating_add(meta.member_count);
+                        let matched_cnt =
+                            u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                                .unwrap_or(meta.member_count);
+                        !matched_cnt
+                    }
+                    FilterClusterSortOrder::MatchedMembersAsc => {
+                        let end = meta.first_seq_id.saturating_add(meta.member_count);
+                        u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                            .unwrap_or(meta.member_count)
+                    }
                 };
-                push_candidate((raw_cid, matched_cnt, metric));
+                sel.push(primary_rank, raw_cid);
+                if matches!(sort, FilterClusterSortOrder::ClusterIdAsc) && range_a_count >= window_k
+                {
+                    return core::ops::ControlFlow::Break(());
+                }
                 core::ops::ControlFlow::Continue(())
             });
 
-        self.append_ranked_singleton_candidates(
-            bitmap,
-            sort,
-            window_k,
-            range_a_count,
-            &mut push_candidate,
-        );
+        self.append_ranked_singleton_candidates(bitmap, sort, window_k, range_a_count, &mut sel);
 
-        if offset_usize >= candidates.len() {
+        let winning_cids = sel.into_page(offset_usize, clamped_limit);
+        if winning_cids.is_empty() {
             return Vec::new();
         }
-        let end_usize = window_k.min(candidates.len());
-        if end_usize < candidates.len() {
-            candidates.select_nth_unstable_by(end_usize, cmp_fn);
-        }
-        let window = &mut candidates[..end_usize];
-        if offset_usize > 0 && offset_usize < window.len() {
-            window.select_nth_unstable_by(offset_usize, cmp_fn);
-        }
-        let page_slice = &mut window[offset_usize..];
-        page_slice.sort_unstable_by(cmp_fn);
-        page_slice
-            .iter()
-            .map(|&(cid, m_cnt, _)| (cid, m_cnt))
+
+        let view = self.reader.index_view();
+        let num_multi = view.header().num_multi_clusters;
+        let clusters = view.clusters();
+
+        winning_cids
+            .into_iter()
+            .map(|raw_cid| {
+                let matched_cnt = if u64::from(raw_cid) < num_multi
+                    && let Some(meta) = clusters.get(raw_cid as usize)
+                {
+                    let end = meta.first_seq_id.saturating_add(meta.member_count);
+                    u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                        .unwrap_or(meta.member_count)
+                } else {
+                    1
+                };
+                (raw_cid, matched_cnt)
+            })
             .collect()
     }
 
-    fn append_ranked_singleton_candidates<F>(
+    fn append_ranked_singleton_candidates(
         &self,
         bitmap: &RoaringBitmap,
         sort: FilterClusterSortOrder,
         window_k: usize,
         range_a_len: usize,
-        mut push_candidate: F,
-    ) where
-        F: FnMut((u32, u32, u32)),
-    {
+        sel: &mut TopKU64Selector,
+    ) {
         let view = self.reader.index_view();
         let multi_end = view.header().multi_member_seq_end;
         let num_multi = view.header().num_multi_clusters;
@@ -529,21 +526,50 @@ impl<S: VaultStorage> VaultService<S> {
         if multi_end >= num_seqs {
             return;
         }
-        let max_singletons =
-            match sort {
-                FilterClusterSortOrder::MatchedMembersDesc
-                | FilterClusterSortOrder::MembersDesc => window_k.saturating_sub(range_a_len),
-                FilterClusterSortOrder::MatchedMembersAsc
-                | FilterClusterSortOrder::ClusterIdAsc => window_k,
-                FilterClusterSortOrder::CentroidLenDesc
-                | FilterClusterSortOrder::CentroidLenAsc => usize::MAX,
-            };
+        let max_singletons = match sort {
+            FilterClusterSortOrder::ClusterIdAsc
+            | FilterClusterSortOrder::MatchedMembersDesc
+            | FilterClusterSortOrder::MembersDesc => window_k.saturating_sub(range_a_len),
+            FilterClusterSortOrder::MatchedMembersAsc => window_k,
+            FilterClusterSortOrder::CentroidLenDesc | FilterClusterSortOrder::CentroidLenAsc => {
+                usize::MAX
+            }
+        };
         if max_singletons == 0 {
             return;
         }
         let Ok(start_u32) = u32::try_from(multi_end) else {
             return;
         };
+
+        let seq_lens = view.seq_lens();
+        let resolve_singleton_len = |raw_seq_id: u32| -> Option<u16> {
+            if let Some(&len) = seq_lens.get(raw_seq_id as usize) {
+                Some(len)
+            } else {
+                SeqId::new(raw_seq_id)
+                    .and_then(|sid| view.seq_entry(sid))
+                    .map(|e| e.seq_len)
+            }
+        };
+
+        if matches!(
+            sort,
+            FilterClusterSortOrder::CentroidLenDesc | FilterClusterSortOrder::CentroidLenAsc
+        ) && self.try_append_stratum_narrowed_singletons(
+            bitmap,
+            sort == FilterClusterSortOrder::CentroidLenDesc,
+            start_u32,
+            multi_end,
+            num_multi,
+            num_seqs,
+            window_k,
+            &resolve_singleton_len,
+            sel,
+        ) {
+            return;
+        }
+
         let mut s_iter = bitmap.iter();
         s_iter.advance_to(start_u32);
         for raw_seq_id in s_iter.take(max_singletons) {
@@ -553,22 +579,104 @@ impl<S: VaultStorage> VaultService<S> {
             let Ok(raw_cid) = u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end)) else {
                 break;
             };
-            let metric = match sort {
-                FilterClusterSortOrder::CentroidLenDesc
-                | FilterClusterSortOrder::CentroidLenAsc => {
-                    let Some(entry) = SeqId::new(raw_seq_id).and_then(|sid| view.seq_entry(sid))
-                    else {
+            let primary_rank = match sort {
+                FilterClusterSortOrder::CentroidLenDesc => {
+                    let Some(len) = resolve_singleton_len(raw_seq_id) else {
                         continue;
                     };
-                    u32::from(entry.seq_len)
+                    u32::from(!len)
+                }
+                FilterClusterSortOrder::CentroidLenAsc => {
+                    let Some(len) = resolve_singleton_len(raw_seq_id) else {
+                        continue;
+                    };
+                    u32::from(len)
                 }
                 FilterClusterSortOrder::ClusterIdAsc => raw_cid,
                 FilterClusterSortOrder::MatchedMembersDesc
-                | FilterClusterSortOrder::MatchedMembersAsc
-                | FilterClusterSortOrder::MembersDesc => 1,
+                | FilterClusterSortOrder::MembersDesc => !1u32,
+                FilterClusterSortOrder::MatchedMembersAsc => 1u32,
             };
-            push_candidate((raw_cid, 1, metric));
+            sel.push(primary_rank, raw_cid);
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threads Range B singleton bounds and length resolver without wrapper allocation"
+    )]
+    fn try_append_stratum_narrowed_singletons<F>(
+        &self,
+        bitmap: &RoaringBitmap,
+        desc: bool,
+        start_u32: u32,
+        multi_end: u64,
+        num_multi: u64,
+        num_seqs: u64,
+        window_k: usize,
+        resolve_singleton_len: &F,
+        sel: &mut TopKU64Selector,
+    ) -> bool
+    where
+        F: Fn(u32) -> Option<u16>,
+    {
+        if bitmap.range_cardinality(start_u32..u32::MAX) <= 32_768 {
+            return false;
+        }
+        let meta_idx = self.reader.metadata();
+        if LengthBucket::ALL
+            .iter()
+            .all(|&b| meta_idx.bitmap_for_length_bucket(b).is_empty())
+        {
+            return false;
+        }
+        let buckets_iter: [LengthBucket; LengthBucket::COUNT] = if desc {
+            let mut rev = LengthBucket::ALL;
+            rev.reverse();
+            rev
+        } else {
+            LengthBucket::ALL
+        };
+        let mut accumulated_singletons = 0usize;
+        for bucket in buckets_iter {
+            let best_possible_primary = if desc {
+                u32::from(!bucket.max_len())
+            } else {
+                u32::from(bucket.min_len())
+            };
+            if best_possible_primary > sel.threshold_primary_u32() {
+                break;
+            }
+            let stratum = bitmap & meta_idx.bitmap_for_length_bucket(bucket);
+            if stratum.is_empty() {
+                continue;
+            }
+            let mut s_iter = stratum.iter();
+            s_iter.advance_to(start_u32);
+            for raw_seq_id in s_iter {
+                if u64::from(raw_seq_id) >= num_seqs {
+                    break;
+                }
+                let Ok(raw_cid) = u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                else {
+                    break;
+                };
+                let Some(len) = resolve_singleton_len(raw_seq_id) else {
+                    continue;
+                };
+                let primary_rank = if desc {
+                    u32::from(!len)
+                } else {
+                    u32::from(len)
+                };
+                sel.push(primary_rank, raw_cid);
+                accumulated_singletons += 1;
+            }
+            if accumulated_singletons >= window_k {
+                break;
+            }
+        }
+        true
     }
 
     fn collect_pvault_matches_for_stem(

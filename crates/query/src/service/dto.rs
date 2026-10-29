@@ -502,52 +502,11 @@ impl HomologSortOrder {
 
     /// Sorts a slice of [`HomologClusterHitDto`] in place using a deterministic tie-breaker (`vault` Asc, `cluster_id` Asc).
     pub fn sort_clusters(self, clusters: &mut [HomologClusterHitDto]) {
-        const VISITED_BIT: u32 = 1u32 << 31;
-
-        if clusters.len() <= 1 {
-            return;
-        }
-        if clusters.len() <= 16 {
-            clusters.sort_by(|a, b| self.compare_cluster_hits(a, b));
-            return;
-        }
-
-        // Compact 16-byte `(numeric_rank_u64, original_index_u32)` key-index sort (`INV-SORT-HOMOLOG-6`):
-        // Avoids moving ~160-byte `HomologClusterHitDto` structs during O(N log N) comparisons.
-        let mut keys: Vec<(u64, u32)> = clusters
-            .iter()
-            .enumerate()
-            .map(|(idx, hit)| {
-                let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-                (self.numeric_rank_key(hit), idx_u32)
-            })
-            .collect();
-
-        keys.sort_unstable_by(|&(ka, ia), &(kb, ib)| {
-            ka.cmp(&kb).then_with(|| {
-                let a = &clusters[ia as usize];
-                let b = &clusters[ib as usize];
-                self.compare_cluster_hits_tie_break(a, b)
-            })
-        });
-
-        // Apply the sorted permutation in place in O(N) moves using the high bit of `keys[i].1` as a visited marker.
-        for i in 0..clusters.len() {
-            let target_raw = keys[i].1;
-            if (target_raw & VISITED_BIT) != 0 {
-                continue;
-            }
-            let mut cur = i;
-            let mut next = target_raw as usize;
-            keys[cur].1 |= VISITED_BIT;
-            while next != i {
-                clusters.swap(cur, next);
-                cur = next;
-                let next_raw = keys[cur].1;
-                keys[cur].1 |= VISITED_BIT;
-                next = (next_raw & !VISITED_BIT) as usize;
-            }
-        }
+        pvault_core::sort::sort_by_u64_key_with_tie_break_in_place(
+            clusters,
+            |hit| self.numeric_rank_key(hit),
+            |a, b| self.compare_cluster_hits_tie_break(a, b),
+        );
     }
 
     #[inline]
@@ -592,44 +551,6 @@ impl HomologSortOrder {
             | Self::CentroidLenDesc => core::cmp::Ordering::Equal,
         };
         secondary
-            .then_with(|| a.vault.cmp(&b.vault))
-            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
-    }
-
-    #[inline]
-    fn compare_cluster_hits(
-        self,
-        a: &HomologClusterHitDto,
-        b: &HomologClusterHitDto,
-    ) -> core::cmp::Ordering {
-        let primary = match self {
-            Self::ScoreDesc => a
-                .e_value
-                .total_cmp(&b.e_value)
-                .then_with(|| b.bit_score.total_cmp(&a.bit_score))
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
-            Self::PctIdDesc => b
-                .pct_id_to_query
-                .cmp(&a.pct_id_to_query)
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
-            Self::CovQueryDesc => b
-                .cov_query
-                .cmp(&a.cov_query)
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
-            Self::MemberCountDesc => b
-                .member_count
-                .cmp(&a.member_count)
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
-            Self::CentroidLenAsc => a
-                .centroid_len
-                .cmp(&b.centroid_len)
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
-            Self::CentroidLenDesc => b
-                .centroid_len
-                .cmp(&a.centroid_len)
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
-        };
-        primary
             .then_with(|| a.vault.cmp(&b.vault))
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
     }

@@ -62,17 +62,25 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
     }
 
     let view = reader.index_view();
+    let seq_dir = view.seq_dir();
     let meta_idx = reader.metadata();
     let mut tax_cache = SeqTaxRankCache::default();
+    let resolve_pct_id = |raw_id: u32| -> u8 {
+        if raw_id == meta.first_seq_id {
+            100
+        } else {
+            SeqId::new(raw_id)
+                .and_then(|sid| seq_dir.member_delta(sid, cluster_id, meta.first_seq_id))
+                .map_or(100, |d| d.pct_id_to_centroid)
+        }
+    };
 
     if active_ids.len() <= max_bio_leaves {
         let mut reps = Vec::with_capacity(active_ids.len());
         let mut init_offsets = Vec::with_capacity(active_ids.len() + 1);
         init_offsets.push(0);
         for (i, &raw_id) in active_ids.iter().enumerate() {
-            let pct_id = SeqId::new(raw_id)
-                .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
-                .map_or(100, |e| e.pct_id_to_centroid);
+            let pct_id = resolve_pct_id(raw_id);
             let tax_id_raw = SeqId::new(raw_id)
                 .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
                 .map_or(0, TaxId::get);
@@ -92,9 +100,7 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
 
     let mut slots = Vec::with_capacity(active_ids.len());
     for &raw_id in active_ids {
-        let pct_id = SeqId::new(raw_id)
-            .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
-            .map_or(100, |e| e.pct_id_to_centroid);
+        let pct_id = resolve_pct_id(raw_id);
         let tax_id_raw = SeqId::new(raw_id)
             .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
             .map_or(0, TaxId::get);
@@ -108,7 +114,7 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
         });
     }
 
-    slots.sort_unstable_by_key(|s| (s.group_key, s.pct_id, s.raw_seq_id));
+    slots.sort_unstable_by_key(|s| ((s.group_key << 8) | u64::from(s.pct_id), s.raw_seq_id));
 
     let reps = select_stratified_representatives(meta.first_seq_id, &slots, max_bio_leaves);
     let (init_offsets, init_seq_ids) = assign_slots_to_representatives(&slots, &reps);

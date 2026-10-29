@@ -1049,6 +1049,7 @@ fn advance_shard_cluster_gallop<I: SyncmerClusterIndex + ?Sized>(
 /// in $O(|S_{\text{shard}}| \log(\Delta c))$ time (`INV-SHARD-INVERTED-INTERSECTION-PARITY`).
 #[expect(
     clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
     reason = "internal shard kernel passes borrowed shard slices and scalar bounds without wrapper overhead"
 )]
 fn collect_shard_hits_by_candidates<I: SyncmerClusterIndex + ?Sized>(
@@ -1062,7 +1063,7 @@ fn collect_shard_hits_by_candidates<I: SyncmerClusterIndex + ?Sized>(
     min_syncmer_hits: u8,
     min_centroid_len: u16,
     max_centroid_len: u16,
-    out_hits: &mut Vec<(u8, usize)>,
+    out_hits: &mut pvault_core::sort::TopKU64Selector,
 ) {
     let mut cur_local = 0usize;
     let mut iter = bm.iter();
@@ -1084,7 +1085,10 @@ fn collect_shard_hits_by_candidates<I: SyncmerClusterIndex + ?Sized>(
         if score.meets_min_hits(min_syncmer_hits)
             && (min_centroid_len..=max_centroid_len).contains(&centroid_len)
         {
-            out_hits.push((score.ranking_key(), shard_base + local_cid));
+            out_hits.push(
+                u32::from(!score.ranking_key()),
+                (shard_base + local_cid) as u32,
+            );
         }
         let cluster_end_seq = rng.end;
         if cluster_end_seq >= end_seq {
@@ -1168,7 +1172,7 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
     scores: &mut [PackedSyncmerScore],
     touched: &mut Vec<u16>,
     qualified: &mut Vec<u16>,
-    out_hits: &mut Vec<(u8, usize)>,
+    out_hits: &mut pvault_core::sort::TopKU64Selector,
     shard_id: usize,
     shard_info: RawSyncmerShardMeta,
     shard_runs: &[ShardRunSlice<'_>],
@@ -1230,6 +1234,11 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
                 let idx = local_cid as usize;
                 let score = scores[idx];
                 let c_idx = shard_base + idx;
+                let primary = u32::from(!score.ranking_key());
+                let key = (u64::from(primary) << 32) | u64::from(c_idx as u32);
+                if key >= out_hits.threshold() {
+                    continue;
+                }
                 let Some(cid) = ClusterId::new(c_idx as u32) else {
                     continue;
                 };
@@ -1238,7 +1247,7 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
                     && candidate_seqs
                         .is_none_or(|bm| bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0)
                 {
-                    out_hits.push((score.ranking_key(), c_idx));
+                    out_hits.push_raw_u64(key);
                 }
             }
         }
@@ -1351,7 +1360,7 @@ pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
         };
     let shards_meta = view.shards();
 
-    let mut scored_candidates: Vec<(u8, usize)> = (0..num_shards)
+    let merged_selector = (0..num_shards)
         .into_par_iter()
         .with_min_len(16)
         .fold(
@@ -1360,7 +1369,7 @@ pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
                     vec![PackedSyncmerScore::EMPTY; SYNCMER_SHARD_CLUSTERS],
                     Vec::with_capacity(1024),
                     Vec::with_capacity(128),
-                    Vec::with_capacity(256),
+                    pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
                 )
             },
             |(mut scores, mut touched, mut qualified, mut out_hits), shard_id| {
@@ -1382,25 +1391,12 @@ pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
             },
         )
         .map(|(_, _, _, out_hits)| out_hits)
-        .reduce(Vec::new, |mut a, mut b| {
-            a.append(&mut b);
-            a
-        });
+        .reduce(
+            || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
+            pvault_core::sort::TopKU64Selector::merge,
+        );
 
-    if scored_candidates.is_empty() {
-        return Some(Vec::new());
-    }
-
-    if scored_candidates.len() > shortlist_gate {
-        scored_candidates.select_nth_unstable_by(shortlist_gate, |a, b| {
-            b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-        });
-        scored_candidates.truncate(shortlist_gate);
-    }
-
-    let mut out: Vec<usize> = scored_candidates.into_iter().map(|(_, cid)| cid).collect();
-    out.sort_unstable();
-    Some(out)
+    Some(merged_selector.into_id_sorted_usize_vec())
 }
 
 #[inline]
@@ -1655,7 +1651,7 @@ mod tests {
             scores[cid as usize] = scores[cid as usize].record_hit(w);
         }
 
-        let mut shard_hits = Vec::new();
+        let mut shard_hits = pvault_core::sort::TopKU64Selector::with_capacity(16);
         collect_shard_hits_by_candidates(
             &clusters,
             0,
@@ -1671,10 +1667,6 @@ mod tests {
         );
         // Only clusters 2 and 17 satisfy: in `bm`, >= 2 syncmer hits, and centroid_len in 50..=250
         // (cluster 3 has centroid_len=15 < 50). Each is emitted once despite cluster 2 having 2 seqs in `bm`.
-        let expected_key = PackedSyncmerScore::EMPTY
-            .record_hit(w)
-            .record_hit(w)
-            .ranking_key();
-        assert_eq!(shard_hits, vec![(expected_key, 2), (expected_key, 17)]);
+        assert_eq!(shard_hits.into_id_sorted_usize_vec(), vec![2, 17]);
     }
 }

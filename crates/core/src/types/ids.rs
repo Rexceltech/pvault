@@ -616,6 +616,32 @@ impl LengthBucket {
     pub const fn as_usize(self) -> usize {
         self as usize
     }
+
+    /// Inclusive minimum sequence length (`u16`) belonging to this bucket.
+    #[inline]
+    #[must_use]
+    pub const fn min_len(self) -> u16 {
+        match self {
+            Self::Tiny => 0,
+            Self::Short => 100,
+            Self::Medium => 250,
+            Self::Long => 500,
+            Self::Giant => 1000,
+        }
+    }
+
+    /// Inclusive maximum sequence length (`u16`) belonging to this bucket.
+    #[inline]
+    #[must_use]
+    pub const fn max_len(self) -> u16 {
+        match self {
+            Self::Tiny => 99,
+            Self::Short => 249,
+            Self::Medium => 499,
+            Self::Long => 999,
+            Self::Giant => u16::MAX,
+        }
+    }
 }
 
 /// Physical container topology mode (Monolithic `.pvault` hot index + `.pvpack` cold page pack).

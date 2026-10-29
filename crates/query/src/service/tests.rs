@@ -2060,3 +2060,149 @@ fn test_homolog_sort_clusters_permutation_parity_with_ties() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exhaustive bitwise parity test across all 6 FilterClusterSortOrder variants on Range A + Range B"
+)]
+fn test_all_6_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result<()> {
+    use crate::dsl::FilterClusterSortOrder;
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID MultiFamA\n",
+        "#=GF AC PF00301.1\n",
+        "#=GS A1_HUMAN/1-16 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A2_HUMAN/1-15 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A3_MOUSE/1-14 DE Tax=Mus musculus TaxID=10090\n",
+        "A1_HUMAN/1-16 ACDEFGHIKLMNPQRS\n",
+        "A2_HUMAN/1-15 ACDEFGHIKLMNPQR-\n",
+        "A3_MOUSE/1-14 ACDEFGHIKLMNPQ--\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID MultiFamB\n",
+        "#=GF AC PF00302.1\n",
+        "#=GS B1_HUMAN/1-12 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS B2_HUMAN/1-12 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS B3_HUMAN/1-12 DE Tax=Homo sapiens TaxID=9606\n",
+        "B1_HUMAN/1-12 WWWWWWWWWWWW\n",
+        "B2_HUMAN/1-12 DDDDDDDDDDDD\n",
+        "B3_HUMAN/1-12 EEEEEEEEEEEE\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SingleC\n",
+        "#=GF AC PF00303.1\n",
+        "#=GS S1_HUMAN/1-10 DE Tax=Homo sapiens TaxID=9606\n",
+        "S1_HUMAN/1-10 KKKKKKKKKK\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SingleD\n",
+        "#=GF AC PF00304.1\n",
+        "#=GS S2_HUMAN/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "S2_HUMAN/1-20 VVVVVVVVVVIIIIIIIIII\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SingleE\n",
+        "#=GF AC PF00305.1\n",
+        "#=GS S3_MOUSE/1-8 DE Tax=Mus musculus TaxID=10090\n",
+        "S3_MOUSE/1-8  GGGGGGGG\n",
+        "//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("cluster_sort_parity.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(Arc::clone(&reader));
+    let human_bm = service.evaluate_filter_expr(&FilterExpr::parse("tax_id = 9606")?)?;
+    let all_bm = service.evaluate_filter_expr(&FilterExpr::All)?;
+
+    let cluster_sorts = [
+        FilterClusterSortOrder::ClusterIdAsc,
+        FilterClusterSortOrder::MatchedMembersDesc,
+        FilterClusterSortOrder::MatchedMembersAsc,
+        FilterClusterSortOrder::MembersDesc,
+        FilterClusterSortOrder::CentroidLenDesc,
+        FilterClusterSortOrder::CentroidLenAsc,
+    ];
+
+    for bm in [&human_bm, &all_bm] {
+        let baseline_all = service.materialize_filtered_cluster_page(
+            bm,
+            0,
+            100,
+            FilterClusterSortOrder::ClusterIdAsc,
+        );
+        for csort in cluster_sorts {
+            let mut expected = baseline_all.clone();
+            expected.sort_by(|a, b| {
+                let primary = match csort {
+                    FilterClusterSortOrder::ClusterIdAsc => a.cluster_id.cmp(&b.cluster_id),
+                    FilterClusterSortOrder::MatchedMembersDesc => {
+                        b.matched_member_count.cmp(&a.matched_member_count)
+                    }
+                    FilterClusterSortOrder::MatchedMembersAsc => {
+                        a.matched_member_count.cmp(&b.matched_member_count)
+                    }
+                    FilterClusterSortOrder::MembersDesc => b.member_count.cmp(&a.member_count),
+                    FilterClusterSortOrder::CentroidLenDesc => b.centroid_len.cmp(&a.centroid_len),
+                    FilterClusterSortOrder::CentroidLenAsc => a.centroid_len.cmp(&b.centroid_len),
+                };
+                primary.then_with(|| a.cluster_id.cmp(&b.cluster_id))
+            });
+
+            for &(offset, limit) in &[(0u64, 10u16), (0, 2), (1, 2), (2, 5), (0, 0), (10, 3)] {
+                let actual = service.materialize_filtered_cluster_page(bm, offset, limit, csort);
+                let start = usize::try_from(offset).unwrap().min(expected.len());
+                let end = start.saturating_add(usize::from(limit)).min(expected.len());
+                let actual_pairs: Vec<(u32, u32)> = actual
+                    .iter()
+                    .map(|r| (r.cluster_id, r.matched_member_count))
+                    .collect();
+                let expected_pairs: Vec<(u32, u32)> = expected[start..end]
+                    .iter()
+                    .map(|r| (r.cluster_id, r.matched_member_count))
+                    .collect();
+                assert_eq!(
+                    actual_pairs, expected_pairs,
+                    "Cluster sort parity mismatch for csort={csort:?}, offset={offset}, limit={limit}"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_topk_u64_selector_merge_associativity_and_parity() {
+    use pvault_core::sort::TopKU64Selector;
+
+    let mut seq_sel = TopKU64Selector::with_capacity(16);
+    let mut part_a = TopKU64Selector::with_capacity(16);
+    let mut part_b = TopKU64Selector::with_capacity(16);
+    let mut part_c = TopKU64Selector::with_capacity(16);
+
+    for raw_id in 0..600_u32 {
+        let primary = ((raw_id.wrapping_mul(2_654_435_761)) >> 24) % 37;
+        seq_sel.push(primary, raw_id);
+        match raw_id % 3 {
+            0 => part_a.push(primary, raw_id),
+            1 => part_b.push(primary, raw_id),
+            _ => part_c.push(primary, raw_id),
+        }
+    }
+
+    let merged = part_a.merge(part_b).merge(part_c);
+    assert_eq!(
+        seq_sel.clone().into_page(0, 16),
+        merged.clone().into_page(0, 16)
+    );
+    assert_eq!(
+        seq_sel.into_id_sorted_usize_vec(),
+        merged.into_id_sorted_usize_vec()
+    );
+}

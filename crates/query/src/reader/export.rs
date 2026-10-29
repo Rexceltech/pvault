@@ -176,28 +176,48 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         {
             let k = usize::from(num_subclades.get()).max(1);
             let idx = (usize::from(target_clade_idx)) % k;
-            candidate_raw_ids.sort_unstable_by_key(|&raw_id| {
-                let pct = if raw_id == meta.first_seq_id {
-                    100
-                } else {
-                    SeqId::new(raw_id)
-                        .and_then(|sid| {
-                            view.seq_entry_in_cluster(query.cluster_id, meta.first_seq_id, sid)
-                        })
-                        .map_or(100, |e| e.pct_id_to_centroid)
-                };
-                let tax = SeqId::new(raw_id)
-                    .and_then(|sid| self.metadata().seq_tax_id(sid))
-                    .map_or(0, pvault_core::types::TaxId::get);
-                (std::cmp::Reverse(pct), tax, raw_id)
-            });
-            let total = candidate_raw_ids.len();
+            let meta_idx = self.metadata();
+            let mut tax_cache = crate::metadata::SeqTaxRankCache::default();
+            let seq_dir = view.seq_dir();
+            let mut had_centroid = false;
+
+            let mut keyed: Vec<(u64, u32)> = candidate_raw_ids
+                .iter()
+                .map(|&raw_id| {
+                    let pct = if raw_id == meta.first_seq_id {
+                        had_centroid = true;
+                        100
+                    } else {
+                        SeqId::new(raw_id)
+                            .and_then(|sid| {
+                                seq_dir.member_delta(sid, query.cluster_id, meta.first_seq_id)
+                            })
+                            .map_or(100, |d| d.pct_id_to_centroid)
+                    };
+                    let tax = SeqId::new(raw_id)
+                        .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
+                        .map_or(0, pvault_core::types::TaxId::get);
+                    let key_hi = (u64::from(!pct) << 32) | u64::from(tax);
+                    (key_hi, raw_id)
+                })
+                .collect();
+
+            let total = keyed.len();
             let chunk_size = total.div_ceil(k).max(1);
             let start = (idx * chunk_size).min(total.saturating_sub(1));
             let end = ((idx + 1) * chunk_size).min(total);
-            let mut slice: Vec<u32> = candidate_raw_ids[start..end].to_vec();
-            if !slice.contains(&meta.first_seq_id) && candidate_raw_ids.contains(&meta.first_seq_id)
-            {
+            if end < total {
+                keyed.select_nth_unstable(end);
+            }
+            let window = &mut keyed[..end];
+            if start > 0 && start < window.len() {
+                window.select_nth_unstable(start);
+            }
+            let clade_slice = &mut window[start..];
+            clade_slice.sort_unstable();
+
+            let mut slice: Vec<u32> = clade_slice.iter().map(|&(_, raw_id)| raw_id).collect();
+            if had_centroid && !slice.contains(&meta.first_seq_id) {
                 slice.insert(0, meta.first_seq_id);
             }
             if let Some(max_r) = query.max_rows {

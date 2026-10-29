@@ -332,6 +332,18 @@ pub struct PrefilterScore {
     pub exact_3mer_hits: u16,
 }
 
+impl PrefilterScore {
+    /// Packs `(best_diagonal_hits DESC, exact_3mer_hits DESC, c_idx ASC)` losslessly into a
+    /// single order-isomorphic `u64` key where smaller values rank better (`INV-SORT-CORE-1`).
+    #[inline]
+    #[must_use]
+    pub fn pack_desc_u64(self, c_idx: u32) -> u64 {
+        (u64::from(!self.best_diagonal_hits) << 48)
+            | (u64::from(!self.exact_3mer_hits) << 32)
+            | u64::from(c_idx)
+    }
+}
+
 /// Domain outcome of evaluating a centroid against `QueryKmerScorer` (eliminating boolean blindness).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PrefilterOutcome {
