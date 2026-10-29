@@ -31,18 +31,21 @@ impl MetadataIndex {
     }
 
     #[inline]
-    pub(super) fn bucket_first_acc_le(&self, bucket_idx: usize, target: &str) -> bool {
-        let Some(raw_bucket) = self.raw_bucket_slice(bucket_idx) else {
-            return false;
-        };
-        let Some(slot0) = RawAccessionSlotRef::decode_slot0(raw_bucket, self.use_u24_seq_id())
-        else {
-            return false;
-        };
+    pub(super) fn bucket_first_acc_cmp(
+        &self,
+        bucket_idx: usize,
+        target: &str,
+    ) -> Option<std::cmp::Ordering> {
+        let raw_bucket = self.raw_bucket_slice(bucket_idx)?;
+        let slot0 = RawAccessionSlotRef::decode_slot0(raw_bucket, self.use_u24_seq_id())?;
         let raw_all = &self.data.raw_bytes[..];
-        slot0
-            .cmp_full_accession(|idx| self.data.species_dict.get(raw_all, idx), target)
-            .is_le()
+        Some(slot0.cmp_full_accession(|idx| self.data.species_dict.get(raw_all, idx), target))
+    }
+
+    #[inline]
+    pub(super) fn bucket_first_acc_le(&self, bucket_idx: usize, target: &str) -> bool {
+        self.bucket_first_acc_cmp(bucket_idx, target)
+            .is_some_and(std::cmp::Ordering::is_le)
     }
 
     #[inline]
@@ -188,6 +191,21 @@ impl MetadataIndex {
         found
     }
 
+    /// Zero-allocation $O(\log B)$ binary search locating the earliest bucket that can contain
+    /// `target` even when duplicate accessions straddle 128-entry bucket boundaries.
+    #[inline]
+    pub(crate) fn find_first_candidate_bucket(&self, target: &str) -> usize {
+        let mut b_idx = self.find_candidate_bucket(target);
+        while b_idx > 0
+            && self
+                .bucket_first_acc_cmp(b_idx, target)
+                .is_some_and(std::cmp::Ordering::is_eq)
+        {
+            b_idx -= 1;
+        }
+        b_idx
+    }
+
     /// Multi-match exact accession lookup returning all `SeqId`s with exact `accession`
     /// across front-coded buckets (used by unified `.p3d` vaults where multiple datasets
     /// share the same primary accession).
@@ -198,7 +216,7 @@ impl MetadataIndex {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for b_idx in self.find_candidate_bucket(accession)..n_buckets {
+        for b_idx in self.find_first_candidate_bucket(accession)..n_buckets {
             let mut keep_going = true;
             self.scan_bucket(
                 b_idx,
@@ -233,7 +251,7 @@ impl MetadataIndex {
         if n_buckets == 0 {
             return bm;
         }
-        for b_idx in self.find_candidate_bucket(prefix)..n_buckets {
+        for b_idx in self.find_first_candidate_bucket(prefix)..n_buckets {
             let mut keep_going = true;
             self.scan_bucket(b_idx, ACC_BUCKET_SIZE, |_, acc_str, seq_id_raw| {
                 if acc_str < prefix {
@@ -262,7 +280,7 @@ impl MetadataIndex {
         }
         let max_matches = limit.get() as usize;
         let mut matches = Vec::with_capacity(max_matches.min(4096));
-        for b_idx in self.find_candidate_bucket(prefix)..n_buckets {
+        for b_idx in self.find_first_candidate_bucket(prefix)..n_buckets {
             let mut keep_going = true;
             self.scan_bucket(b_idx, ACC_BUCKET_SIZE, |_, acc_str, seq_id_raw| {
                 if acc_str < prefix {

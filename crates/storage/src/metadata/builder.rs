@@ -1116,4 +1116,37 @@ mod tests {
         assert!(idx.lookup_accession_stem("UniRef100_C5CXH", lim).is_empty());
         Ok(())
     }
+
+    #[test]
+    fn test_lookup_all_accessions_straddling_bucket_boundary() -> anyhow::Result<()> {
+        let mut b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        // Push 126 unique accessions (slots 0..=125 of bucket 0)
+        for i in 0..126_u32 {
+            b.push_sequence(&format!("A{i:05}"), "desc", None, None, 100)?;
+        }
+        // Push 5 duplicate accessions for "P00533" straddling the 128-entry bucket boundary
+        // (slots 126, 127 of bucket 0 and slots 0, 1, 2 of bucket 1)
+        for _ in 0..5 {
+            b.push_sequence("P00533", "EGFR", TaxId::new(9606), None, 300)?;
+        }
+        // Push 135 duplicate accessions for "P04637" spanning more than a full 128-entry bucket
+        for _ in 0..135 {
+            b.push_sequence("P04637", "TP53", TaxId::new(9606), None, 393)?;
+        }
+        for i in 0..20_u32 {
+            b.push_sequence(&format!("Z{i:05}"), "tail", None, None, 100)?;
+        }
+        let idx = MetadataIndex::from_bytes(&b.finish(CsrStringSpool::new())?)?;
+
+        let p00533_hits = idx.lookup_all_accessions("P00533");
+        assert_eq!(p00533_hits.len(), 5);
+        let expected_p00533: Vec<SeqId> = (126..131).filter_map(SeqId::new).collect();
+        assert_eq!(p00533_hits, expected_p00533);
+
+        let p04637_hits = idx.lookup_all_accessions("P04637");
+        assert_eq!(p04637_hits.len(), 135);
+        let expected_p04637: Vec<SeqId> = (131..266).filter_map(SeqId::new).collect();
+        assert_eq!(p04637_hits, expected_p04637);
+        Ok(())
+    }
 }
