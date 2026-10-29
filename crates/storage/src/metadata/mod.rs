@@ -29,7 +29,7 @@ pub use index::{
 pub use merge::{
     ExternalKWayMerger, ExternalRunItem, RadixBucket16, sort_accessions_radix_multikey,
 };
-pub use page_builder::PreDecomposedMemberMeta;
+pub use page_builder::{PreDecomposedHeaderInput, PreDecomposedMemberMeta};
 use pvault_core::types::TaxId;
 
 use std::fs::File;

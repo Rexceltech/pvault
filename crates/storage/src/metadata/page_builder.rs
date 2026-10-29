@@ -47,6 +47,15 @@ pub struct ResolvedPageSlotInput<'a> {
     pub meta: PreDecomposedMemberMeta,
 }
 
+/// Borrowed pre-decomposed sequence header input for single-sequence header page pushes.
+#[derive(Copy, Clone, Debug)]
+pub struct PreDecomposedHeaderInput<'a> {
+    pub accession: &'a str,
+    pub meta: &'a PreDecomposedMemberMeta,
+    pub description: &'a str,
+    pub tax_id: Option<TaxId>,
+}
+
 /// Closed 2-bit domain enum for common `UniRef` accession prefixes.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -393,7 +402,6 @@ pub struct HeaderPageSpooler {
     pending_page_count: usize,
     pending_page_non_empty: bool,
     has_non_empty_pages: bool,
-    prev_stem_buf: Vec<u8>,
     desc_scratch: Vec<u8>,
     queued_pages: Vec<RawHeaderPage>,
 }
@@ -413,7 +421,6 @@ impl HeaderPageSpooler {
             pending_page_count: 0,
             pending_page_non_empty: false,
             has_non_empty_pages: false,
-            prev_stem_buf: Vec::with_capacity(64),
             desc_scratch: Vec::with_capacity(256),
             queued_pages: Vec::with_capacity(PARALLEL_PAGE_BATCH_LIMIT),
         }
@@ -429,90 +436,57 @@ impl HeaderPageSpooler {
         accession: &str,
         description: &str,
         tax_id: Option<TaxId>,
-        species_id: Option<NonZeroU16>,
+        _species_id: Option<NonZeroU16>,
         tax_organisms: &mut HashMap<u32, String>,
         spool_dir: Option<&Path>,
     ) -> anyhow::Result<()> {
         let meta = PreDecomposedMemberMeta::from_member(accession, description, tax_id);
         self.push_pre_decomposed_header(
-            accession,
-            &meta,
-            description,
-            tax_id,
-            species_id,
+            PreDecomposedHeaderInput {
+                accession,
+                meta: &meta,
+                description,
+                tax_id,
+            },
             tax_organisms,
             spool_dir,
         )
     }
 
     /// Appends a pre-decomposed sequence's header into the active 128-sequence binary page buffer.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Pre-decomposed header push avoids intermediate struct allocation on hot ingest path"
-    )]
     pub fn push_pre_decomposed_header(
         &mut self,
-        accession: &str,
-        meta: &PreDecomposedMemberMeta,
-        description: &str,
-        tax_id: Option<TaxId>,
-        species_id: Option<NonZeroU16>,
+        input: PreDecomposedHeaderInput<'_>,
         tax_organisms: &mut HashMap<u32, String>,
         spool_dir: Option<&Path>,
     ) -> anyhow::Result<()> {
-        self.push_pre_decomposed_header_with_pack(
-            accession,
-            meta,
-            description,
-            tax_id,
-            species_id,
-            tax_organisms,
-            spool_dir,
-            None,
-        )
+        self.push_pre_decomposed_header_with_pack(input, tax_organisms, spool_dir, None)
     }
 
     /// Appends a pre-decomposed sequence's header into the active 128-sequence binary page buffer,
     /// flushing full page batches into `cold_pack` when `Some`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Pre-decomposed header push avoids intermediate struct allocation on hot ingest path"
-    )]
     pub fn push_pre_decomposed_header_with_pack(
         &mut self,
-        accession: &str,
-        meta: &PreDecomposedMemberMeta,
-        description: &str,
-        tax_id: Option<TaxId>,
-        species_id: Option<NonZeroU16>,
+        input: PreDecomposedHeaderInput<'_>,
         tax_organisms: &mut HashMap<u32, String>,
         spool_dir: Option<&Path>,
         cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {
-        if !description.is_empty() {
+        if !input.description.is_empty() {
             self.pending_page_non_empty = true;
         }
         self.desc_scratch.clear();
-        if !description.is_empty() {
+        if !input.description.is_empty() {
             append_pre_decomposed_description(
-                accession,
-                description,
-                tax_id,
-                meta.desc,
+                input.accession,
+                input.description,
+                input.tax_id,
+                input.meta.desc,
                 tax_organisms,
                 &mut self.desc_scratch,
             );
         }
-        encode_page_slot_parts(
-            meta.prefix_kind,
-            meta.stem_bytes(accession),
-            meta.species_str(accession),
-            species_id,
-            meta.range,
-            &self.desc_scratch,
-            &mut self.prev_stem_buf,
-            &mut self.pending_page_buf,
-        );
+        encode_page_slot_parts(&self.desc_scratch, &mut self.pending_page_buf);
         self.pending_page_count += 1;
 
         if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
@@ -536,16 +510,7 @@ impl HeaderPageSpooler {
                 &mut self.desc_scratch,
             );
         }
-        encode_page_slot_parts(
-            slot.meta.prefix_kind,
-            slot.meta.stem_bytes(slot.accession),
-            slot.meta.species_str(slot.accession),
-            slot.species_id,
-            slot.meta.range,
-            &self.desc_scratch,
-            &mut self.prev_stem_buf,
-            &mut self.pending_page_buf,
-        );
+        encode_page_slot_parts(&self.desc_scratch, &mut self.pending_page_buf);
         self.pending_page_count += 1;
     }
 
@@ -629,7 +594,6 @@ impl HeaderPageSpooler {
         codec: HeaderPageCodec,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let mut page_buf = Vec::with_capacity(4096);
-        let mut prev_stem_buf = Vec::with_capacity(64);
         let mut desc_scratch = Vec::with_capacity(256);
         let mut non_empty = false;
         for slot in page_slots {
@@ -646,16 +610,7 @@ impl HeaderPageSpooler {
                     &mut desc_scratch,
                 );
             }
-            encode_page_slot_parts(
-                slot.meta.prefix_kind,
-                slot.meta.stem_bytes(slot.accession),
-                slot.meta.species_str(slot.accession),
-                slot.species_id,
-                slot.meta.range,
-                &desc_scratch,
-                &mut prev_stem_buf,
-                &mut page_buf,
-            );
+            encode_page_slot_parts(&desc_scratch, &mut page_buf);
         }
         if non_empty {
             Ok(Some(codec.compress(&page_buf)?))
@@ -676,7 +631,6 @@ impl HeaderPageSpooler {
         let non_empty = self.pending_page_non_empty;
         self.pending_page_count = 0;
         self.pending_page_non_empty = false;
-        self.prev_stem_buf.clear();
 
         self.queued_pages.push(RawHeaderPage { bytes, non_empty });
         if self.queued_pages.len() >= PARALLEL_PAGE_BATCH_LIMIT {

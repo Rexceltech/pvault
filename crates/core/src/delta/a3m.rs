@@ -299,11 +299,15 @@ pub fn compose_delta(
     c_to_m: &SequenceDelta,
 ) -> anyhow::Result<SequenceDelta> {
     let q_start = (q_to_c.start_pos.0 as usize).min(query.len());
-    let mut q_pos = q_start;
-    let mut encoder = DeltaEncoder::with_leading_overhang(
-        CentroidPos(u16::try_from(q_start).unwrap_or(u16::MAX)),
-        q_to_c.ops.len() + c_to_m.ops.len(),
-    );
+    let mut composer = A3mRunComposer {
+        encoder: DeltaEncoder::with_leading_overhang(
+            CentroidPos(u16::try_from(q_start).unwrap_or(u16::MAX)),
+            q_to_c.ops.len() + c_to_m.ops.len(),
+        ),
+        query,
+        centroid,
+        q_pos: q_start,
+    };
 
     let mut qc_iter = OpCursor::new(&q_to_c.ops);
     let mut cm_iter = OpCursor::new(&c_to_m.ops);
@@ -312,33 +316,33 @@ pub fn compose_delta(
 
     loop {
         if c_pos >= cm_start {
-            cm_iter.drain_pending_inserts(&mut encoder)?;
+            cm_iter.drain_pending_inserts(&mut composer.encoder)?;
         }
 
         if let Some(del_len) = qc_iter.take_delete_run() {
-            let q_end = q_pos + del_len;
+            let q_end = composer.q_pos + del_len;
             if q_end > query.len() {
                 anyhow::bail!(
                     "q_to_c Delete exceeds query length {} at {}",
                     query.len(),
-                    q_pos
+                    composer.q_pos
                 );
             }
-            q_pos = q_end;
+            composer.q_pos = q_end;
             if let Some(nz) = NonZeroU16::new(u16::try_from(del_len).unwrap_or(u16::MAX)) {
-                encoder.emit_delete_run(nz);
+                composer.encoder.emit_delete_run(nz);
             }
             continue;
         }
 
         if c_pos >= centroid.len() {
-            cm_iter.drain_pending_inserts(&mut encoder)?;
+            cm_iter.drain_pending_inserts(&mut composer.encoder)?;
             break;
         }
 
         let qc_run = qc_iter.peek_qc_centroid_run(c_pos, centroid.len())?;
         if c_pos >= cm_start {
-            cm_iter.drain_pending_inserts(&mut encoder)?;
+            cm_iter.drain_pending_inserts(&mut composer.encoder)?;
         }
         let cm_run = cm_iter.peek_cm_centroid_run(c_pos, cm_start, centroid.len());
 
@@ -347,16 +351,7 @@ pub fn compose_delta(
             .min(cm_run.remaining())
             .min(centroid.len() - c_pos);
 
-        compose_centroid_run_segment(
-            &mut encoder,
-            query,
-            centroid,
-            &mut q_pos,
-            c_pos,
-            step,
-            qc_run,
-            cm_run,
-        )?;
+        composer.compose_centroid_run_segment(c_pos, step, qc_run, cm_run)?;
 
         qc_iter.advance_by(step);
         if c_pos >= cm_start {
@@ -365,107 +360,101 @@ pub fn compose_delta(
         c_pos += step;
     }
 
-    drain_trailing_composition(&mut qc_iter, &mut cm_iter, query, &mut q_pos, &mut encoder)?;
-    Ok(encoder.into_delta())
+    drain_trailing_composition(
+        &mut qc_iter,
+        &mut cm_iter,
+        query,
+        &mut composer.q_pos,
+        &mut composer.encoder,
+    )?;
+    Ok(composer.encoder.into_delta())
 }
 
-#[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal run-segment composition kernel operating over borrowed query/centroid slices and cursors"
-)]
-fn compose_centroid_run_segment(
-    encoder: &mut DeltaEncoder,
-    query: &[Residue],
-    centroid: &[Residue],
-    q_pos: &mut usize,
-    c_pos: usize,
-    step: usize,
-    qc_run: QcCentroidRun,
-    cm_run: CmCentroidRun<'_>,
-) -> anyhow::Result<()> {
-    match (qc_run, cm_run) {
-        (QcCentroidRun::Insert { .. }, CmCentroidRun::Deleted { .. }) => {}
-        (QcCentroidRun::Insert { .. }, CmCentroidRun::Match { .. }) => {
-            encoder.emit_insert_slice(&centroid[c_pos..c_pos + step])?;
-        }
-        (QcCentroidRun::Insert { .. }, CmCentroidRun::Sub { ranks }) => {
-            for i in 0..step {
-                let m_aa = decode_sub_rank(centroid[c_pos + i], ranks[i]);
-                encoder.emit_insert_one(m_aa)?;
-            }
-        }
-        (
-            QcCentroidRun::Match { .. } | QcCentroidRun::Sub { .. },
-            CmCentroidRun::Deleted { .. },
-        ) => {
-            let q_end = *q_pos + step;
-            if q_end > query.len() {
-                anyhow::bail!(
-                    "q_to_c Match/Sub exceeds query length {} at {}",
-                    query.len(),
-                    *q_pos
-                );
-            }
-            *q_pos = q_end;
-            if let Some(nz) = NonZeroU16::new(u16::try_from(step).unwrap_or(u16::MAX)) {
-                encoder.emit_delete_run(nz);
-            }
-        }
-        (QcCentroidRun::Match { .. }, CmCentroidRun::Match { .. }) => {
-            let q_end = *q_pos + step;
-            let q_slice = query.get(*q_pos..q_end).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "q_to_c Match/Sub exceeds query length {} at {}",
-                    query.len(),
-                    *q_pos
-                )
-            })?;
-            let c_slice = &centroid[c_pos..c_pos + step];
-            if q_slice == c_slice {
-                if let Some(nz) = NonZeroU16::new(u16::try_from(step).unwrap_or(u16::MAX)) {
-                    encoder.emit_match_run(nz)?;
-                }
-            } else {
-                for (&q_aa, &c_aa) in q_slice.iter().zip(c_slice.iter()) {
-                    encoder.emit_match_or_sub_one(q_aa, c_aa)?;
-                }
-            }
-            *q_pos = q_end;
-        }
-        (QcCentroidRun::Sub { .. }, CmCentroidRun::Match { .. }) => {
-            let q_end = *q_pos + step;
-            let q_slice = query.get(*q_pos..q_end).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "q_to_c Match/Sub exceeds query length {} at {}",
-                    query.len(),
-                    *q_pos
-                )
-            })?;
-            let c_slice = &centroid[c_pos..c_pos + step];
-            for (&q_aa, &c_aa) in q_slice.iter().zip(c_slice.iter()) {
-                encoder.emit_match_or_sub_one(q_aa, c_aa)?;
-            }
-            *q_pos = q_end;
-        }
-        (QcCentroidRun::Match { .. } | QcCentroidRun::Sub { .. }, CmCentroidRun::Sub { ranks }) => {
-            let q_end = *q_pos + step;
-            let q_slice = query.get(*q_pos..q_end).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "q_to_c Match/Sub exceeds query length {} at {}",
-                    query.len(),
-                    *q_pos
-                )
-            })?;
-            let c_slice = &centroid[c_pos..c_pos + step];
-            for i in 0..step {
-                let m_aa = decode_sub_rank(c_slice[i], ranks[i]);
-                encoder.emit_match_or_sub_one(q_slice[i], m_aa)?;
-            }
-            *q_pos = q_end;
-        }
+struct A3mRunComposer<'a> {
+    encoder: DeltaEncoder,
+    query: &'a [Residue],
+    centroid: &'a [Residue],
+    q_pos: usize,
+}
+
+impl<'a> A3mRunComposer<'a> {
+    #[inline]
+    fn advance_query_slice(&mut self, step: usize) -> anyhow::Result<&'a [Residue]> {
+        let q_end = self.q_pos + step;
+        let q_slice = self.query.get(self.q_pos..q_end).ok_or_else(|| {
+            anyhow::anyhow!(
+                "q_to_c Match/Sub exceeds query length {} at {}",
+                self.query.len(),
+                self.q_pos
+            )
+        })?;
+        self.q_pos = q_end;
+        Ok(q_slice)
     }
-    Ok(())
+
+    #[inline]
+    fn compose_centroid_run_segment(
+        &mut self,
+        c_pos: usize,
+        step: usize,
+        qc_run: QcCentroidRun,
+        cm_run: CmCentroidRun<'_>,
+    ) -> anyhow::Result<()> {
+        match (qc_run, cm_run) {
+            (QcCentroidRun::Insert { .. }, CmCentroidRun::Deleted { .. }) => {}
+            (QcCentroidRun::Insert { .. }, CmCentroidRun::Match { .. }) => {
+                self.encoder
+                    .emit_insert_slice(&self.centroid[c_pos..c_pos + step])?;
+            }
+            (QcCentroidRun::Insert { .. }, CmCentroidRun::Sub { ranks }) => {
+                for (i, &rank) in ranks.iter().enumerate().take(step) {
+                    let m_aa = decode_sub_rank(self.centroid[c_pos + i], rank);
+                    self.encoder.emit_insert_one(m_aa)?;
+                }
+            }
+            (
+                QcCentroidRun::Match { .. } | QcCentroidRun::Sub { .. },
+                CmCentroidRun::Deleted { .. },
+            ) => {
+                let _ = self.advance_query_slice(step)?;
+                if let Some(nz) = NonZeroU16::new(u16::try_from(step).unwrap_or(u16::MAX)) {
+                    self.encoder.emit_delete_run(nz);
+                }
+            }
+            (QcCentroidRun::Match { .. }, CmCentroidRun::Match { .. }) => {
+                let q_slice = self.advance_query_slice(step)?;
+                let c_slice = &self.centroid[c_pos..c_pos + step];
+                if q_slice == c_slice {
+                    if let Some(nz) = NonZeroU16::new(u16::try_from(step).unwrap_or(u16::MAX)) {
+                        self.encoder.emit_match_run(nz)?;
+                    }
+                } else {
+                    for (&q_aa, &c_aa) in q_slice.iter().zip(c_slice.iter()) {
+                        self.encoder.emit_match_or_sub_one(q_aa, c_aa)?;
+                    }
+                }
+            }
+            (QcCentroidRun::Sub { .. }, CmCentroidRun::Match { .. }) => {
+                let q_slice = self.advance_query_slice(step)?;
+                let c_slice = &self.centroid[c_pos..c_pos + step];
+                for (&q_aa, &c_aa) in q_slice.iter().zip(c_slice.iter()) {
+                    self.encoder.emit_match_or_sub_one(q_aa, c_aa)?;
+                }
+            }
+            (
+                QcCentroidRun::Match { .. } | QcCentroidRun::Sub { .. },
+                CmCentroidRun::Sub { ranks },
+            ) => {
+                let q_slice = self.advance_query_slice(step)?;
+                let c_slice = &self.centroid[c_pos..c_pos + step];
+                for i in 0..step {
+                    let m_aa = decode_sub_rank(c_slice[i], ranks[i]);
+                    self.encoder.emit_match_or_sub_one(q_slice[i], m_aa)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[inline]

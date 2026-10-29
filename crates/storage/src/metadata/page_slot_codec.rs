@@ -1,12 +1,10 @@
 //! Binary `PageSlot` Encoding/Decoding & Description Template Expansion (`pvault_storage::metadata::page_slot_codec`).
 
-use crate::metadata::accession::AccessionRange;
 use crate::metadata::page_builder::{
-    PagePrefixKind, PreDecomposedDescMeta, PreDecomposedRepId, PreDecomposedTaxSpan,
+    PreDecomposedDescMeta, PreDecomposedRepId, PreDecomposedTaxSpan,
 };
 use pvault_core::types::TaxId;
 use std::collections::HashMap;
-use std::num::NonZeroU16;
 
 /// Sentinel byte replacing `"<Organism> TaxID=<id>"` after `"Tax="` when `<Organism>` matches
 /// the canonical organism name registered for `<id>` in `tax_organism_names`.
@@ -32,20 +30,10 @@ pub const TAX_N1_ORGANISM_SENTINEL_STR: &str = "\x04";
 /// or `0xFF + u16_le` for a description of length `>= 255`.
 /// Zero accession bytes are written to `HeaderPages` (`desc.pdesc`).
 #[expect(
-    clippy::too_many_arguments,
     clippy::cast_possible_truncation,
-    reason = "Maintains signature compatibility with page_builder while encoding prose-only descriptions"
+    reason = "norm_desc.len() < 255 is checked by the preceding branch"
 )]
-pub(super) fn encode_page_slot_parts(
-    _prefix_kind: PagePrefixKind,
-    _stem: &[u8],
-    _species: Option<&str>,
-    _species_id: Option<NonZeroU16>,
-    _range: Option<AccessionRange>,
-    norm_desc: &[u8],
-    _prev_stem_buf: &mut Vec<u8>,
-    buf: &mut Vec<u8>,
-) {
+pub(super) fn encode_page_slot_parts(norm_desc: &[u8], buf: &mut Vec<u8>) {
     if norm_desc.is_empty() {
         buf.push(0);
     } else if norm_desc.len() >= 255 {

@@ -693,7 +693,7 @@ pub enum FieldPredicate {
         polarity: PredicatePolarity,
     },
     Structure3diMotif {
-        pattern: PrositePattern,
+        pattern: Box<PrositePattern>,
         raw: String,
         polarity: PredicatePolarity,
     },
@@ -708,7 +708,7 @@ pub enum FieldPredicate {
         pred: NumericPredicate<f32>,
     },
     PrositeMotif {
-        pattern: PrositePattern,
+        pattern: Box<PrositePattern>,
         raw: String,
         polarity: PredicatePolarity,
     },
@@ -809,10 +809,6 @@ impl FieldPredicate {
 
 /// Closed Recursive Algebraic Data Type representing a parsed `WHERE` boolean filter expression.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "FilterExpr nodes live in small parsed query ASTs (<= 64 nodes) and are not stored in bulk collections"
-)]
 pub enum FilterExpr {
     /// Unconstrained universe (`0..num_seqs`).
     #[default]

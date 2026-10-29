@@ -613,6 +613,15 @@ impl StagedCompanionP1d {
     }
 }
 
+struct P3dAtomicWritePlan<'a> {
+    sidecar_hdr: &'a SidecarHeader,
+    header: &'a RawP3dHeader,
+    prov_block: &'a RawProvenanceBlock,
+    pinned_sections: &'a [(P3dSectionKind, SectionPayload<'a>); 4],
+    index_total_bytes: u64,
+    total_residues: u64,
+}
+
 impl StructureVaultWriter {
     fn stage_companion_p1d(&mut self, target_path: &Path) -> anyhow::Result<StagedCompanionP1d> {
         let final_p1d = p3d_p1d_companion_path(target_path);
@@ -670,24 +679,16 @@ impl StructureVaultWriter {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Cohesive atomic writer for .p3d index, SidecarHeader, provenance, companion .p1d, and .pack"
-    )]
     fn write_p3d_atomic(
         target_path: &Path,
         staged_p1d: StagedCompanionP1d,
-        sidecar_hdr: &SidecarHeader,
-        header: &RawP3dHeader,
-        prov_block: &RawProvenanceBlock,
-        pinned_sections: &[(P3dSectionKind, SectionPayload<'_>); 4],
-        index_total_bytes: u64,
-        total_residues: u64,
+        plan: &P3dAtomicWritePlan<'_>,
         cold_pack: &mut ColdPackSink,
     ) -> anyhow::Result<()> {
         let header_size = core::mem::size_of::<RawP3dHeader>();
-        let total_file_bytes = index_total_bytes + (core::mem::size_of::<RawP3dFooter>() as u64);
-        let header_crc = header.descriptor(P3dSectionKind::Header).crc32c;
+        let total_file_bytes =
+            plan.index_total_bytes + (core::mem::size_of::<RawP3dFooter>() as u64);
+        let header_crc = plan.header.descriptor(P3dSectionKind::Header).crc32c;
 
         let tmp_path = staging_path(target_path);
         let guard = StagingTargetGuard::new_file(tmp_path.clone());
@@ -696,28 +697,31 @@ impl StructureVaultWriter {
             preallocate_file(&file, total_file_bytes);
             let mut writer = BufWriter::with_capacity(512 * 1024, file);
 
-            writer.write_all(bytemuck::bytes_of(sidecar_hdr))?;
-            writer.write_all(bytemuck::bytes_of(header))?;
+            writer.write_all(bytemuck::bytes_of(plan.sidecar_hdr))?;
+            writer.write_all(bytemuck::bytes_of(plan.header))?;
             write_zero_padding(
                 &mut writer,
                 PROVENANCE_BLOCK_OFFSET - (P3D_HEADER_OFFSET + header_size),
             )?;
-            writer.write_all(bytemuck::bytes_of(prov_block))?;
+            writer.write_all(bytemuck::bytes_of(plan.prov_block))?;
 
             let mut written = HEADER_PAGE_BYTES as u64;
-            for (_kind, payload) in pinned_sections {
+            for (_kind, payload) in plan.pinned_sections {
                 let offset = align_up_u64(written, PAGE_ALIGN as u64);
                 write_zero_padding(&mut writer, usize::try_from(offset - written)?)?;
                 payload.write_to(&mut writer)?;
                 written = offset + (payload.byte_len() as u64);
             }
-            write_zero_padding(&mut writer, usize::try_from(index_total_bytes - written)?)?;
+            write_zero_padding(
+                &mut writer,
+                usize::try_from(plan.index_total_bytes - written)?,
+            )?;
 
             let mut footer = RawP3dFooter {
                 magic: P3D_MAGIC,
-                index_total_bytes,
-                num_chains: header.num_chains,
-                num_conformations: header.num_conformations,
+                index_total_bytes: plan.index_total_bytes,
+                num_chains: plan.header.num_chains,
+                num_conformations: plan.header.num_conformations,
                 header_crc32c: header_crc,
                 footer_crc32c: 0,
                 reserved: [0; 24],
@@ -731,11 +735,11 @@ impl StructureVaultWriter {
         let pack_path = p3d_pack_companion_path(target_path);
         cold_pack.finalize_to_path(
             &pack_path,
-            header.num_chains,
-            header.num_conformations,
-            total_residues,
+            plan.header.num_chains,
+            plan.header.num_conformations,
+            plan.total_residues,
             header_crc,
-            prov_block.biological_content_digest,
+            plan.prov_block.biological_content_digest,
         )?;
 
         staged_p1d.commit()?;
@@ -904,12 +908,14 @@ impl StructureVaultWriter {
         Self::write_p3d_atomic(
             target_path,
             staged_p1d,
-            &sidecar_hdr,
-            &header,
-            &prov_block,
-            &pinned_sections,
-            index_total_bytes,
-            assembled.total_residues,
+            &P3dAtomicWritePlan {
+                sidecar_hdr: &sidecar_hdr,
+                header: &header,
+                prov_block: &prov_block,
+                pinned_sections: &pinned_sections,
+                index_total_bytes,
+                total_residues: assembled.total_residues,
+            },
             &mut self.cold_pack,
         )
     }

@@ -16,7 +16,9 @@ use super::{
     trim_ascii_slice,
 };
 use core::num::NonZeroU16;
-use pvault_codec::delta_codec::{DeltaEncodeScratch, encode_delta_ops_with_scratch};
+use pvault_codec::delta_codec::{
+    DeltaEncodeContext, DeltaEncodeScratch, encode_delta_ops_with_scratch,
+};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::delta::{decode_cigar_to_delta, decode_cigar_to_delta_into};
 use pvault_core::packed::{
@@ -806,10 +808,12 @@ fn encode_cluster_from_cigar_slice_directly(
         let rec_start = cluster_delta_buf.len();
         let ops_slice = &scratch.cluster_ops_arena[md.ops_start as usize..md.ops_end as usize];
         encode_delta_ops_with_scratch(
-            tables,
-            &scratch.centroid_seq,
-            &scratch.col_entropy_bins,
-            md.pct_id,
+            &DeltaEncodeContext {
+                tables,
+                centroid: &scratch.centroid_seq,
+                col_entropy_bins: &scratch.col_entropy_bins,
+                pct_id_to_centroid: md.pct_id,
+            },
             md.start_pos,
             ops_slice,
             &mut scratch.rans_scratch,

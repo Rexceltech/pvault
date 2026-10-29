@@ -369,12 +369,12 @@ impl ResolvedResidueStyle {
             ctx.seq_len,
             ss,
             ctx.mode,
-            active_res,
-            ctx.centroid_seq,
-            ctx.col_stats,
-            is_violated,
-            is_target_gap,
-            is_target_sub,
+            &ResidueColorContext {
+                active_res,
+                centroid_seq: ctx.centroid_seq,
+                col_stats: ctx.col_stats,
+                flags: ResidueTargetFlags::from_bools(is_violated, is_target_gap, is_target_sub),
+            },
         );
         Self {
             centroid_col,
@@ -740,6 +740,59 @@ fn resolve_active_residue(
     Residue::A
 }
 
+/// Packed 1-byte bitfield encoding per-residue target comparison and SDP violation flags.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResidueTargetFlags(u8);
+
+impl ResidueTargetFlags {
+    pub const NONE: Self = Self(0);
+    const VIOLATED: u8 = 1 << 0;
+    const TARGET_GAP: u8 = 1 << 1;
+    const TARGET_SUB: u8 = 1 << 2;
+
+    #[inline]
+    #[must_use]
+    pub const fn from_bools(is_violated: bool, is_target_gap: bool, is_target_sub: bool) -> Self {
+        let mut bits = 0u8;
+        if is_violated {
+            bits |= Self::VIOLATED;
+        }
+        if is_target_gap {
+            bits |= Self::TARGET_GAP;
+        }
+        if is_target_sub {
+            bits |= Self::TARGET_SUB;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_violated(self) -> bool {
+        (self.0 & Self::VIOLATED) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_target_gap(self) -> bool {
+        (self.0 & Self::TARGET_GAP) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_target_sub(self) -> bool {
+        (self.0 & Self::TARGET_SUB) != 0
+    }
+}
+
+#[derive(Copy, Clone)]
+struct ResidueColorContext<'a> {
+    active_res: Residue,
+    centroid_seq: &'a [Residue],
+    col_stats: Option<&'a [WireColumnStat]>,
+    flags: ResidueTargetFlags,
+}
+
 #[inline]
 #[must_use]
 pub fn resolve_residue_color_with_mode(
@@ -750,24 +803,25 @@ pub fn resolve_residue_color_with_mode(
     col_stats: Option<&[WireColumnStat]>,
     is_violated: bool,
 ) -> [f32; 4] {
-    resolve_residue_color_with_target(r, seq_len, ss, mode, col_stats, is_violated, false, false)
+    resolve_residue_color_with_target(
+        r,
+        seq_len,
+        ss,
+        mode,
+        col_stats,
+        ResidueTargetFlags::from_bools(is_violated, false, false),
+    )
 }
 
 #[inline]
 #[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Evaluates 13-mode color ramp alongside conserved violation, target deletion gap, and target substitution flags"
-)]
 pub fn resolve_residue_color_with_target(
     r: usize,
     seq_len: usize,
     ss: SecondaryStructure,
     mode: RibbonColorMode,
     col_stats: Option<&[WireColumnStat]>,
-    is_violated: bool,
-    is_target_gap: bool,
-    is_target_sub: bool,
+    flags: ResidueTargetFlags,
 ) -> [f32; 4] {
     let active_res = resolve_active_residue(&[], None, col_stats, r);
     resolve_residue_color_with_context(
@@ -775,44 +829,39 @@ pub fn resolve_residue_color_with_target(
         seq_len,
         ss,
         mode,
-        active_res,
-        &[],
-        col_stats,
-        is_violated,
-        is_target_gap,
-        is_target_sub,
+        &ResidueColorContext {
+            active_res,
+            centroid_seq: &[],
+            col_stats,
+            flags,
+        },
     )
 }
 
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Evaluates 13-mode color ramp with active sequence context, column stats, and target flags"
-)]
 fn resolve_residue_color_with_context(
     r: usize,
     seq_len: usize,
     ss: SecondaryStructure,
     mode: RibbonColorMode,
-    active_res: Residue,
-    centroid_seq: &[Residue],
-    col_stats: Option<&[WireColumnStat]>,
-    is_violated: bool,
-    is_target_gap: bool,
-    is_target_sub: bool,
+    ctx: &ResidueColorContext<'_>,
 ) -> [f32; 4] {
-    if is_violated {
+    if ctx.flags.is_violated() {
         return [1.0, 0.22, 0.18, 1.0];
     }
     if mode == RibbonColorMode::TargetSequenceMatch {
-        if is_target_gap {
+        if ctx.flags.is_target_gap() {
             return [0.32, 0.38, 0.48, 1.0];
         }
-        if is_target_sub {
+        if ctx.flags.is_target_sub() {
             return [0.96, 0.68, 0.16, 1.0];
         }
         return [0.12, 0.76, 0.70, 1.0];
     }
+    let active_res = ctx.active_res;
+    let centroid_seq = ctx.centroid_seq;
+    let col_stats = ctx.col_stats;
+    let is_target_gap = ctx.flags.is_target_gap();
     let res_idx = active_res.as_usize();
     let kd = if res_idx < 20 {
         KYTE_DOOLITTLE_HYDROPATHY[res_idx]

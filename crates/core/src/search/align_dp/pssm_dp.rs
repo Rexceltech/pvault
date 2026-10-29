@@ -140,60 +140,62 @@ impl QueryPssmProfile {
     }
 }
 
+/// Bundled scoring and threshold options for PSSM-to-centroid Gotoh dynamic programming.
+#[derive(Copy, Clone, Debug)]
+pub struct PssmAlignmentOptions<'a> {
+    pub min_pct_id: u8,
+    pub comp_bias: CompositionBiasMode,
+    pub scoring_mode: ScoringMode,
+    pub centroid_entropy_bins: Option<&'a [EntropyBin]>,
+}
+
 /// Aligns `query` using a precomputed `QueryPssmProfile` against `centroid` inside reusable `AlignerScratch`.
 #[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Hot-path DP alignment kernel parameterized over query, PSSM, centroid, threshold, bias, scoring mode, entropy bins, and scratch"
-)]
 pub fn align_pssm_to_centroid_with_options(
     query: &[Residue],
     pssm: &QueryPssmProfile,
     centroid: &[Residue],
-    min_pct_id: u8,
-    comp_bias: CompositionBiasMode,
-    scoring_mode: ScoringMode,
-    centroid_entropy_bins: Option<&[EntropyBin]>,
+    opts: PssmAlignmentOptions<'_>,
     scratch: &mut AlignerScratch,
 ) -> Option<CentroidAlignment> {
     if pssm.len() != query.len() {
         return align_query_to_centroid_with_options(
             query,
             centroid,
-            min_pct_id,
-            comp_bias,
-            scoring_mode,
-            centroid_entropy_bins,
+            opts.min_pct_id,
+            opts.comp_bias,
+            opts.scoring_mode,
+            opts.centroid_entropy_bins,
             scratch,
         );
     }
     let query_len = query.len();
     let centroid_len = centroid.len();
     if query_len == 0 || centroid_len == 0 {
-        if min_pct_id > 0 {
+        if opts.min_pct_id > 0 {
             return None;
         }
         return Some(empty_centroid_alignment(query, centroid));
     }
 
-    if comp_bias == CompositionBiasMode::LocalSlidingWindow20 {
+    if opts.comp_bias == CompositionBiasMode::LocalSlidingWindow20 {
         compute_local_composition_bias(query, &mut scratch.comp_bias);
     } else {
         scratch.comp_bias.clear();
     }
 
-    let entropy_bins = match scoring_mode {
-        ScoringMode::EntropyWeightedCore => centroid_entropy_bins,
+    let entropy_bins = match opts.scoring_mode {
+        ScoringMode::EntropyWeightedCore => opts.centroid_entropy_bins,
         ScoringMode::StandardBlosum62 => None,
     };
 
-    if min_pct_id > 0 && u16::try_from(query_len.min(centroid_len)).is_ok() {
+    if opts.min_pct_id > 0 && u16::try_from(query_len.min(centroid_len)).is_ok() {
         let end_stats =
             score_and_stats_pass1_pssm_with_options(query, pssm, centroid, entropy_bins, scratch);
         let pct_id = (usize::from(end_stats.matches) * 100)
             .checked_div(usize::from(end_stats.aligned_cols))
             .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
-        if pct_id < min_pct_id {
+        if pct_id < opts.min_pct_id {
             return None;
         }
     }
@@ -205,10 +207,10 @@ pub fn align_pssm_to_centroid_with_options(
         entropy_bins,
         scratch,
     );
-    if let Some(bins) = centroid_entropy_bins {
+    if let Some(bins) = opts.centroid_entropy_bins {
         aln.core_pct_id = aln.compute_core_pct_id(bins);
     }
-    (aln.pct_id >= min_pct_id).then_some(aln)
+    (aln.pct_id >= opts.min_pct_id).then_some(aln)
 }
 
 /// Aligns `query` using `pssm` against the unpacked centroid currently stored in `scratch.target_aa`
@@ -228,10 +230,12 @@ pub fn align_pssm_to_scratch_target_with_options(
         query,
         pssm,
         &target_aa,
-        min_pct_id,
-        comp_bias,
-        scoring_mode,
-        centroid_entropy_bins,
+        PssmAlignmentOptions {
+            min_pct_id,
+            comp_bias,
+            scoring_mode,
+            centroid_entropy_bins,
+        },
         scratch,
     );
     scratch.target_aa = target_aa;

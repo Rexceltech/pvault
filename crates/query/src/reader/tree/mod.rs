@@ -467,13 +467,15 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
 
         let mut nodes = sampling::build_initial_leaf_nodes(
             self,
-            query.cluster_id,
-            &meta,
-            &profile.residues,
-            &partition,
-            pinned_clean,
-            &aligned_matrix,
-            query.selected_col,
+            &sampling::LeafNodeBuildInput {
+                cluster_id: query.cluster_id,
+                meta: &meta,
+                centroid_residues: &profile.residues,
+                partition: &partition,
+                pinned_query: pinned_clean,
+                aligned_matrix: &aligned_matrix,
+                selected_col: query.selected_col,
+            },
         );
 
         let max_nodes = (2 * total_leaves).saturating_sub(1).max(1);

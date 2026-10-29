@@ -160,30 +160,29 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     /// Resolves `vault_name` (`None`, `"default"`, concrete vault, group name, `"all"`, or `"v1,v2"`)
-    /// into `(canonical_target_label, Vec<(concrete_vault_name, VaultService<S>)>)`.
-    #[expect(
-        clippy::type_complexity,
-        reason = "Returns target label paired with ordered concrete (vault_name, VaultService) pairs"
-    )]
+    /// into [`pvault_query::service::ResolvedVaultTargets`].
     pub fn resolve_vault_targets(
         &self,
         vault_name: Option<&str>,
-    ) -> anyhow::Result<(String, Vec<(String, VaultService<S>)>)> {
+    ) -> anyhow::Result<pvault_query::service::ResolvedVaultTargets<S>> {
         let effective = match vault_name.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("default") => self.default_vault_name.as_str(),
             Some(explicit) => explicit,
         };
 
         if effective == "default" && !self.named_vaults.contains_key("default") {
-            return Ok((
-                "default".to_owned(),
-                vec![("default".to_owned(), self.service())],
-            ));
+            return Ok(pvault_query::service::ResolvedVaultTargets {
+                target_label: "default".to_owned(),
+                targets: vec![("default".to_owned(), self.service())],
+            });
         }
 
         // 1. Concrete single vault match
         if let Some((canonical, svc)) = self.resolve_single_named_vault(effective) {
-            return Ok((canonical.clone(), vec![(canonical, svc)]));
+            return Ok(pvault_query::service::ResolvedVaultTargets {
+                target_label: canonical.clone(),
+                targets: vec![(canonical, svc)],
+            });
         }
 
         // 2. Configured group name match
@@ -195,7 +194,10 @@ impl<S: VaultStorage> McpServer<S> {
                 }
             }
             if !out.is_empty() {
-                return Ok((effective.to_owned(), out));
+                return Ok(pvault_query::service::ResolvedVaultTargets {
+                    target_label: effective.to_owned(),
+                    targets: out,
+                });
             }
         }
 
@@ -209,7 +211,10 @@ impl<S: VaultStorage> McpServer<S> {
                 .into_iter()
                 .filter_map(|k| self.named_vaults.get(k).cloned().map(|s| (k.clone(), s)))
                 .collect();
-            return Ok(("all".to_owned(), out));
+            return Ok(pvault_query::service::ResolvedVaultTargets {
+                target_label: "all".to_owned(),
+                targets: out,
+            });
         }
 
         // 4. Comma-separated ad-hoc list `"v1,v2"`
@@ -230,7 +235,10 @@ impl<S: VaultStorage> McpServer<S> {
                 }
             }
             if !out.is_empty() {
-                return Ok((effective.to_owned(), out));
+                return Ok(pvault_query::service::ResolvedVaultTargets {
+                    target_label: effective.to_owned(),
+                    targets: out,
+                });
             }
         }
 
@@ -244,7 +252,7 @@ impl<S: VaultStorage> McpServer<S> {
         &self,
         vault_name: Option<&str>,
     ) -> anyhow::Result<(String, VaultService<S>)> {
-        let (_label, mut targets) = self.resolve_vault_targets(vault_name)?;
+        let mut targets = self.resolve_vault_targets(vault_name)?.targets;
         if targets.is_empty() {
             anyhow::bail!("No target vault resolved");
         }

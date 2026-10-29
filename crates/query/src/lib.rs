@@ -22,4 +22,4 @@ pub use reader::{
     VaultConservationExt, VaultEpistasisExt, VaultExportExt, VaultLookupExt, VaultQueryExt,
     VaultSearchExt, VaultTreeExt, VaultViewportExt,
 };
-pub use service::VaultService;
+pub use service::{ColabFoldSynthesisOptions, ResolvedVaultTargets, VaultService};

@@ -247,31 +247,25 @@ impl<S: VaultStorage> VaultService<S> {
                     continue;
                 }
                 match role {
-                    ClusterMemberRole::Centroid => {
-                        let len = cluster_meta.centroid_len;
-                        let Some(off) = view.canonical_seq_offset(cluster_id) else {
-                            continue;
-                        };
-                        let Ok(off_usize) = usize::try_from(off) else {
-                            continue;
-                        };
-                        let aa_bytes = packed_5bit_byte_len(len as usize);
-                        arena
-                            .get(off_usize..off_usize + aa_bytes)
-                            .is_some_and(|aa_slice| {
-                                matches_packed_motifs(aa_slice, len, motif_preds)
-                            })
-                    }
+                    ClusterMemberRole::Centroid => matches_centroid_packed_motifs(
+                        &view,
+                        arena,
+                        cluster_id,
+                        cluster_meta.centroid_len,
+                        motif_preds,
+                    ),
                     ClusterMemberRole::DeltaRecord { .. } => {
                         let has_more_in_cluster = chunk.get(idx + 1).is_some_and(|&next_raw| {
                             cluster_meta.seq_id_range().contains(&next_raw)
                         });
                         reader.decode_resolved_member_with_cluster_cache(
-                            cluster_id,
-                            &cluster_meta,
-                            &entry,
-                            role,
-                            has_more_in_cluster,
+                            pvault_storage::reader::ResolvedMemberDecodeTarget {
+                                cluster_id,
+                                cluster_meta: &cluster_meta,
+                                entry: &entry,
+                                role,
+                                has_more_in_cluster,
+                            },
                             &mut seq_cluster_cache,
                             &mut seq_scratch,
                         )?;
@@ -299,6 +293,26 @@ impl<S: VaultStorage> VaultService<S> {
         }
         Ok(out)
     }
+}
+
+#[inline]
+fn matches_centroid_packed_motifs(
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    arena: &[u8],
+    cluster_id: ClusterId,
+    len: u16,
+    motif_preds: &[(&PrositePattern, PredicatePolarity)],
+) -> bool {
+    let Some(off) = view.canonical_seq_offset(cluster_id) else {
+        return false;
+    };
+    let Ok(off_usize) = usize::try_from(off) else {
+        return false;
+    };
+    let aa_bytes = packed_5bit_byte_len(len as usize);
+    arena
+        .get(off_usize..off_usize + aa_bytes)
+        .is_some_and(|aa_slice| matches_packed_motifs(aa_slice, len, motif_preds))
 }
 
 #[inline]

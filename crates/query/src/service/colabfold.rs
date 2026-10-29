@@ -52,6 +52,17 @@ pub struct ColabFoldArchiveBundle {
     pub tarball_gz: Bytes,
 }
 
+/// Cohesive domain options for `VaultService::synthesize_colabfold_with_options`.
+#[derive(Copy, Clone, Debug)]
+pub struct ColabFoldSynthesisOptions {
+    pub mode: ColabFoldSearchMode,
+    pub env_mode: ColabFoldEnvMode,
+    pub max_seqs: NonZeroU32,
+    pub pairing_strategy: ParalogPairingStrategy,
+    pub subsampling: MsaSubsamplingMode,
+    pub pass_mode: HomologSearchPassMode,
+}
+
 impl<S: VaultStorage> VaultService<S> {
     /// Synthesizes a complete `api.colabfold.com`-compatible `.tar.gz` bundle (`uniref.a3m`,
     /// optional `bfd.mgnify30.metaeuk30.smag30.a3m`, optional `pair.a3m`, `pdb70.m8`, and `alis_2302.sh`)
@@ -88,31 +99,31 @@ impl<S: VaultStorage> VaultService<S> {
         };
         self.synthesize_colabfold_with_options(
             fasta_q,
+            ColabFoldSynthesisOptions {
+                mode,
+                env_mode,
+                max_seqs,
+                pairing_strategy,
+                subsampling,
+                pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+            },
+        )
+    }
+
+    /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldSynthesisOptions`].
+    pub fn synthesize_colabfold_with_options(
+        &self,
+        fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<ColabFoldArchiveBundle> {
+        let ColabFoldSynthesisOptions {
             mode,
             env_mode,
             max_seqs,
             pairing_strategy,
             subsampling,
-            HomologSearchPassMode::TwoPassAdaptive,
-        )
-    }
-
-    /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldEnvMode`], [`MsaSubsamplingMode`],
-    /// and [`HomologSearchPassMode`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Canonical full-options entry point for ColabFold archive synthesis"
-    )]
-    pub fn synthesize_colabfold_with_options(
-        &self,
-        fasta_q: &str,
-        mode: ColabFoldSearchMode,
-        env_mode: ColabFoldEnvMode,
-        max_seqs: NonZeroU32,
-        pairing_strategy: ParalogPairingStrategy,
-        subsampling: MsaSubsamplingMode,
-        pass_mode: HomologSearchPassMode,
-    ) -> anyhow::Result<ColabFoldArchiveBundle> {
+            pass_mode,
+        } = opts;
         let parsed_chains = parse_colabfold_fasta(fasta_q)?;
         let num_chains = parsed_chains.len();
         let capped_max_seqs =

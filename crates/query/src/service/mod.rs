@@ -18,7 +18,7 @@ pub use crate::dsl::{
 };
 pub use crate::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 pub use crate::reader::PrositeScanMode;
-pub use colabfold::ColabFoldArchiveBundle;
+pub use colabfold::{ColabFoldArchiveBundle, ColabFoldSynthesisOptions};
 pub use discovery::{
     federated_lookup, federated_resolve_domain_architecture, federated_search_3di_by_query_str,
     federated_search_homologs, federated_search_prosite,
@@ -51,6 +51,12 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+
+/// Resolved single-vault or federated multi-vault service target list.
+pub struct ResolvedVaultTargets<S: VaultStorage> {
+    pub target_label: String,
+    pub targets: Vec<(String, VaultService<S>)>,
+}
 
 /// Precomputed cross-vault join index between a `.pvault` sequence vault and its companion `.p3d` structure vault.
 pub struct P3dJoinIndex {
@@ -560,9 +566,6 @@ impl<S: VaultStorage> VaultService<S> {
             bitmap,
             sort == FilterClusterSortOrder::CentroidLenDesc,
             start_u32,
-            multi_end,
-            num_multi,
-            num_seqs,
             window_k,
             &resolve_singleton_len,
             sel,
@@ -601,18 +604,11 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper threads Range B singleton bounds and length resolver without wrapper allocation"
-    )]
     fn try_append_stratum_narrowed_singletons<F>(
         &self,
         bitmap: &RoaringBitmap,
         desc: bool,
         start_u32: u32,
-        multi_end: u64,
-        num_multi: u64,
-        num_seqs: u64,
         window_k: usize,
         resolve_singleton_len: &F,
         sel: &mut TopKU64Selector,
@@ -623,6 +619,10 @@ impl<S: VaultStorage> VaultService<S> {
         if bitmap.range_cardinality(start_u32..u32::MAX) <= 32_768 {
             return false;
         }
+        let view = self.reader.index_view();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_multi = view.header().num_multi_clusters;
+        let num_seqs = view.header().num_seqs;
         let meta_idx = self.reader.metadata();
         if LengthBucket::ALL
             .iter()

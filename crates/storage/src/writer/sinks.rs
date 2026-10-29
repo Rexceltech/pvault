@@ -722,10 +722,23 @@ impl BiophysIndexSink {
     }
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Internal writer state flags tracking 1:1 family/centroid elision invariants"
-)]
+#[derive(Copy, Clone, Debug)]
+pub(super) struct FamilyElisionState {
+    pub(super) all_clusters_1to1_family: bool,
+    pub(super) all_families_match_centroid: bool,
+    pub(super) force_per_seq_explicit_family_names: bool,
+}
+
+impl FamilyElisionState {
+    pub(super) const fn new() -> Self {
+        Self {
+            all_clusters_1to1_family: true,
+            all_families_match_centroid: true,
+            force_per_seq_explicit_family_names: false,
+        }
+    }
+}
+
 pub(super) struct AssembledClusterSections {
     pub(super) raw_clusters: ClusterDirSink,
     pub(super) seq_dir: SeqDirSink,
@@ -734,9 +747,7 @@ pub(super) struct AssembledClusterSections {
     pub(super) syncmer_index: SyncmerIndexSink,
     pub(super) biophys_index: BiophysIndexSink,
     pub(super) family_names: CsrStringSpool,
-    pub(super) all_clusters_1to1_family: bool,
-    pub(super) all_families_match_centroid: bool,
-    pub(super) force_per_seq_explicit_family_names: bool,
+    pub(super) family_elision: FamilyElisionState,
     pub(super) delta_arena: ColdPackSink,
     pub(super) total_residues: u64,
     pub(super) total_clusters: u64,
@@ -757,9 +768,7 @@ impl AssembledClusterSections {
             syncmer_index: SyncmerIndexSink::new(),
             biophys_index: BiophysIndexSink::new(),
             family_names: CsrStringSpool::new(),
-            all_clusters_1to1_family: true,
-            all_families_match_centroid: true,
-            force_per_seq_explicit_family_names: false,
+            family_elision: FamilyElisionState::new(),
             delta_arena: ColdPackSink::new(),
             total_residues: 0,
             total_clusters: 0,
@@ -772,11 +781,11 @@ impl AssembledClusterSections {
     }
 
     pub(super) fn computed_family_mapping_mode(&self) -> FamilyMappingMode {
-        if self.force_per_seq_explicit_family_names {
+        if self.family_elision.force_per_seq_explicit_family_names {
             FamilyMappingMode::ExplicitFamilyNames
-        } else if self.total_clusters == 0 || !self.all_clusters_1to1_family {
+        } else if self.total_clusters == 0 || !self.family_elision.all_clusters_1to1_family {
             FamilyMappingMode::GeneralDisjointBitmaps
-        } else if self.all_families_match_centroid {
+        } else if self.family_elision.all_families_match_centroid {
             FamilyMappingMode::IdentityClusterCentroid
         } else {
             FamilyMappingMode::ExplicitFamilyNames

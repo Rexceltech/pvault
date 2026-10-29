@@ -640,39 +640,62 @@ impl ChainModelBuilder {
     }
 }
 
+/// Parsed single backbone atom record streamed from PDB or mmCIF input.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct ParsedBackboneAtom {
+    pub(super) res_seq: i32,
+    pub(super) ins_code: u8,
+    pub(super) residue: Residue,
+    pub(super) slot: BackboneAtomSlot,
+    pub(super) xyz: [f32; 3],
+    pub(super) b_factor: f32,
+}
+
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal streaming atom accumulator dispatch by chain_label and model_num"
-)]
 pub(super) fn push_builder_atom(
     builders: &mut Vec<ChainModelBuilder>,
     chain_str: &str,
     model_num: u16,
-    res_seq: i32,
-    ins_code: u8,
-    residue: Residue,
-    slot: BackboneAtomSlot,
-    xyz: [f32; 3],
-    b_factor: f32,
+    atom: ParsedBackboneAtom,
 ) {
     if let Some(last_b) = builders.last_mut()
         && last_b.chain_label == chain_str
         && last_b.model_num == model_num
     {
-        last_b.push_atom(res_seq, ins_code, residue, slot, xyz, b_factor);
+        last_b.push_atom(
+            atom.res_seq,
+            atom.ins_code,
+            atom.residue,
+            atom.slot,
+            atom.xyz,
+            atom.b_factor,
+        );
     } else if let Some(existing) = builders
         .iter_mut()
         .find(|b| b.chain_label == chain_str && b.model_num == model_num)
     {
-        existing.push_atom(res_seq, ins_code, residue, slot, xyz, b_factor);
+        existing.push_atom(
+            atom.res_seq,
+            atom.ins_code,
+            atom.residue,
+            atom.slot,
+            atom.xyz,
+            atom.b_factor,
+        );
     } else {
         let mut b = ChainModelBuilder {
             chain_label: chain_str.to_owned(),
             model_num,
             accumulators: Vec::with_capacity(256),
         };
-        b.push_atom(res_seq, ins_code, residue, slot, xyz, b_factor);
+        b.push_atom(
+            atom.res_seq,
+            atom.ins_code,
+            atom.residue,
+            atom.slot,
+            atom.xyz,
+            atom.b_factor,
+        );
         builders.push(b);
     }
 }

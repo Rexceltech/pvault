@@ -13,8 +13,9 @@ use pvault_mcp::McpServer;
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
 use pvault_query::reader::{HomologSearchParams, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
-    FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec, VaultService,
-    federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
+    ColabFoldSynthesisOptions, FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec,
+    VaultService, federated_search_3di_by_query_str, federated_search_homologs,
+    federated_search_prosite,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
@@ -283,17 +284,17 @@ fn run_search_sequence(
         min_pct_id: min_pct_id.get(),
         min_cov: args.min_cov.min(100),
         max_e_value: args.max_eval.and_then(EValueThreshold::new),
-        comp_bias: if args.no_comp_bias {
+        comp_bias: if args.scoring.no_comp_bias {
             CompositionBiasMode::Disabled
         } else {
             CompositionBiasMode::LocalSlidingWindow20
         },
-        scoring_mode: if args.entropy_weighted {
+        scoring_mode: if args.scoring.entropy_weighted {
             ScoringMode::EntropyWeightedCore
         } else {
             ScoringMode::StandardBlosum62
         },
-        pass_mode: if args.two_pass {
+        pass_mode: if args.scoring.two_pass {
             HomologSearchPassMode::TwoPassForced
         } else {
             HomologSearchPassMode::SinglePassFast
@@ -447,12 +448,14 @@ pub(crate) fn cmd_colabfold(
         })?;
     let bundle = service.synthesize_colabfold_with_options(
         &fasta_q,
-        cf_mode,
-        env_mode,
-        args.max_seqs,
-        args.pairing.into(),
-        subsampling,
-        pass_mode,
+        ColabFoldSynthesisOptions {
+            mode: cf_mode,
+            env_mode,
+            max_seqs: args.max_seqs,
+            pairing_strategy: args.pairing.into(),
+            subsampling,
+            pass_mode,
+        },
     )?;
 
     if args

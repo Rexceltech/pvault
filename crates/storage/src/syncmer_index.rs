@@ -1045,26 +1045,49 @@ fn advance_shard_cluster_gallop<I: SyncmerClusterIndex + ?Sized>(
     }
 }
 
+struct SyncmerShardWorkerState {
+    scores: Vec<PackedSyncmerScore>,
+    touched: Vec<u16>,
+    qualified: Vec<u16>,
+    out_hits: pvault_core::sort::TopKU64Selector,
+}
+
+impl SyncmerShardWorkerState {
+    #[inline]
+    fn new(shortlist_gate: usize) -> Self {
+        Self {
+            scores: vec![PackedSyncmerScore::EMPTY; SYNCMER_SHARD_CLUSTERS],
+            touched: Vec::with_capacity(1024),
+            qualified: Vec::with_capacity(128),
+            out_hits: pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
+        }
+    }
+}
+
+struct SyncmerShardQueryCtx<'a, I: SyncmerClusterIndex + ?Sized> {
+    index: &'a I,
+    candidate_seqs: Option<&'a roaring::RoaringBitmap>,
+    min_syncmer_hits: u8,
+    min_centroid_len: u16,
+    max_centroid_len: u16,
+}
+
 /// Evaluates the shard intersection from the `candidate_seqs` side (`seq_count < active_cids.len()`)
 /// in $O(|S_{\text{shard}}| \log(\Delta c))$ time (`INV-SHARD-INVERTED-INTERSECTION-PARITY`).
 #[expect(
-    clippy::too_many_arguments,
     clippy::cast_possible_truncation,
-    reason = "internal shard kernel passes borrowed shard slices and scalar bounds without wrapper overhead"
+    reason = "shard_base + local_cid is bounded by total cluster count <= u32::MAX"
 )]
 fn collect_shard_hits_by_candidates<I: SyncmerClusterIndex + ?Sized>(
-    index: &I,
+    ctx: &SyncmerShardQueryCtx<'_, I>,
     shard_base: usize,
     shard_len: usize,
     scores: &[PackedSyncmerScore],
     bm: &roaring::RoaringBitmap,
-    start_seq: u32,
-    end_seq: u32,
-    min_syncmer_hits: u8,
-    min_centroid_len: u16,
-    max_centroid_len: u16,
+    seq_bounds: (u32, u32),
     out_hits: &mut pvault_core::sort::TopKU64Selector,
 ) {
+    let (start_seq, end_seq) = seq_bounds;
     let mut cur_local = 0usize;
     let mut iter = bm.iter();
     if start_seq > 0 {
@@ -1075,15 +1098,19 @@ fn collect_shard_hits_by_candidates<I: SyncmerClusterIndex + ?Sized>(
         if raw_seq_id >= end_seq {
             break;
         }
-        let Some((local_cid, rng, centroid_len)) =
-            advance_shard_cluster_gallop(index, shard_base, shard_len, &mut cur_local, raw_seq_id)
-        else {
+        let Some((local_cid, rng, centroid_len)) = advance_shard_cluster_gallop(
+            ctx.index,
+            shard_base,
+            shard_len,
+            &mut cur_local,
+            raw_seq_id,
+        ) else {
             pending_seq = iter.next();
             continue;
         };
         let score = scores[local_cid];
-        if score.meets_min_hits(min_syncmer_hits)
-            && (min_centroid_len..=max_centroid_len).contains(&centroid_len)
+        if score.meets_min_hits(ctx.min_syncmer_hits)
+            && (ctx.min_centroid_len..=ctx.max_centroid_len).contains(&centroid_len)
         {
             out_hits.push(
                 u32::from(!score.ranking_key()),
@@ -1164,43 +1191,42 @@ fn accumulate_shard_runs(
 }
 
 #[expect(
-    clippy::too_many_arguments,
     clippy::cast_possible_truncation,
-    reason = "internal shard worker passes thread-local scratch and scalar query bounds without wrapper overhead"
+    reason = "c_idx = shard_base + idx is bounded by total cluster count <= u32::MAX"
 )]
 fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
-    scores: &mut [PackedSyncmerScore],
-    touched: &mut Vec<u16>,
-    qualified: &mut Vec<u16>,
-    out_hits: &mut pvault_core::sort::TopKU64Selector,
+    state: &mut SyncmerShardWorkerState,
+    ctx: &SyncmerShardQueryCtx<'_, I>,
     shard_id: usize,
     shard_info: RawSyncmerShardMeta,
     shard_runs: &[ShardRunSlice<'_>],
-    index: &I,
-    candidate_seqs: Option<&roaring::RoaringBitmap>,
-    min_syncmer_hits: u8,
-    min_centroid_len: u16,
-    max_centroid_len: u16,
 ) {
-    if shard_runs.len() < usize::from(min_syncmer_hits)
-        || shard_info.max_centroid_len < min_centroid_len
-        || shard_info.min_centroid_len > max_centroid_len
+    if shard_runs.len() < usize::from(ctx.min_syncmer_hits)
+        || shard_info.max_centroid_len < ctx.min_centroid_len
+        || shard_info.min_centroid_len > ctx.max_centroid_len
     {
         return;
     }
     let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
     let shard_count = shard_info.cluster_count() as usize;
-    let gate = evaluate_shard_candidate_gate(index, shard_base, shard_count, candidate_seqs);
+    let gate =
+        evaluate_shard_candidate_gate(ctx.index, shard_base, shard_count, ctx.candidate_seqs);
     if matches!(gate, ShardCandidateGate::Empty) {
         return;
     }
 
-    accumulate_shard_runs(scores, touched, qualified, shard_runs, min_syncmer_hits);
+    accumulate_shard_runs(
+        &mut state.scores,
+        &mut state.touched,
+        &mut state.qualified,
+        shard_runs,
+        ctx.min_syncmer_hits,
+    );
 
-    let active_cids: &[u16] = if min_syncmer_hits >= 2 {
-        qualified.as_slice()
+    let active_cids: &[u16] = if ctx.min_syncmer_hits >= 2 {
+        state.qualified.as_slice()
     } else {
-        touched.as_slice()
+        state.touched.as_slice()
     };
 
     if !active_cids.is_empty() {
@@ -1209,55 +1235,52 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
             start_seq,
             end_seq,
         } = gate
-            && let Some(bm) = candidate_seqs
+            && let Some(bm) = ctx.candidate_seqs
             && seq_count.get() < active_cids.len() as u64
         {
             let shard_len = shard_base
                 .saturating_add(shard_count)
-                .min(index.num_clusters())
+                .min(ctx.index.num_clusters())
                 .saturating_sub(shard_base);
             collect_shard_hits_by_candidates(
-                index,
+                ctx,
                 shard_base,
                 shard_len,
-                scores,
+                &state.scores,
                 bm,
-                start_seq,
-                end_seq,
-                min_syncmer_hits,
-                min_centroid_len,
-                max_centroid_len,
-                out_hits,
+                (start_seq, end_seq),
+                &mut state.out_hits,
             );
         } else {
             for &local_cid in active_cids {
                 let idx = local_cid as usize;
-                let score = scores[idx];
+                let score = state.scores[idx];
                 let c_idx = shard_base + idx;
                 let primary = u32::from(!score.ranking_key());
                 let key = (u64::from(primary) << 32) | u64::from(c_idx as u32);
-                if key >= out_hits.threshold() {
+                if key >= state.out_hits.threshold() {
                     continue;
                 }
                 let Some(cid) = ClusterId::new(c_idx as u32) else {
                     continue;
                 };
-                if let Some(c_len) = index.cluster_centroid_len(cid)
-                    && (min_centroid_len..=max_centroid_len).contains(&c_len)
-                    && candidate_seqs
-                        .is_none_or(|bm| bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0)
+                if let Some(c_len) = ctx.index.cluster_centroid_len(cid)
+                    && (ctx.min_centroid_len..=ctx.max_centroid_len).contains(&c_len)
+                    && ctx.candidate_seqs.is_none_or(|bm| {
+                        bm.range_cardinality(ctx.index.cluster_seq_id_range(cid)) > 0
+                    })
                 {
-                    out_hits.push_raw_u64(key);
+                    state.out_hits.push_raw_u64(key);
                 }
             }
         }
     }
 
-    for &local_cid in touched.iter() {
-        scores[local_cid as usize] = PackedSyncmerScore::EMPTY;
+    for &local_cid in &state.touched {
+        state.scores[local_cid as usize] = PackedSyncmerScore::EMPTY;
     }
-    touched.clear();
-    qualified.clear();
+    state.touched.clear();
+    state.qualified.clear();
 }
 
 /// Trait abstracting `PinnedIndexView` or raw `&[RawClusterMeta]` slices for `SyncmerIndex` Stage 0 prefiltering.
@@ -1359,38 +1382,31 @@ pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
             1
         };
     let shards_meta = view.shards();
+    let query_ctx = SyncmerShardQueryCtx {
+        index,
+        candidate_seqs,
+        min_syncmer_hits,
+        min_centroid_len,
+        max_centroid_len,
+    };
 
     let merged_selector = (0..num_shards)
         .into_par_iter()
         .with_min_len(16)
         .fold(
-            || {
-                (
-                    vec![PackedSyncmerScore::EMPTY; SYNCMER_SHARD_CLUSTERS],
-                    Vec::with_capacity(1024),
-                    Vec::with_capacity(128),
-                    pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
-                )
-            },
-            |(mut scores, mut touched, mut qualified, mut out_hits), shard_id| {
+            || SyncmerShardWorkerState::new(shortlist_gate),
+            |mut state, shard_id| {
                 evaluate_syncmer_shard(
-                    &mut scores,
-                    &mut touched,
-                    &mut qualified,
-                    &mut out_hits,
+                    &mut state,
+                    &query_ctx,
                     shard_id,
                     shards_meta[shard_id],
                     presliced.shard_runs(shard_id),
-                    index,
-                    candidate_seqs,
-                    min_syncmer_hits,
-                    min_centroid_len,
-                    max_centroid_len,
                 );
-                (scores, touched, qualified, out_hits)
+                state
             },
         )
-        .map(|(_, _, _, out_hits)| out_hits)
+        .map(|state| state.out_hits)
         .reduce(
             || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
             pvault_core::sort::TopKU64Selector::merge,
@@ -1652,17 +1668,20 @@ mod tests {
         }
 
         let mut shard_hits = pvault_core::sort::TopKU64Selector::with_capacity(16);
+        let ctx = SyncmerShardQueryCtx {
+            index: &clusters,
+            min_syncmer_hits: 2,
+            min_centroid_len: 50,
+            max_centroid_len: 250,
+            candidate_seqs: Some(&bm),
+        };
         collect_shard_hits_by_candidates(
-            &clusters,
+            &ctx,
             0,
             clusters.len(),
             &scores,
             &bm,
-            0,
-            320,
-            2,
-            50,
-            250,
+            (0, 320),
             &mut shard_hits,
         );
         // Only clusters 2 and 17 satisfy: in `bm`, >= 2 syncmer hits, and centroid_len in 50..=250

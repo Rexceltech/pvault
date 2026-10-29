@@ -188,18 +188,22 @@ impl CommitSinkState {
         cluster_idx: u32,
     ) -> anyhow::Result<Option<FamilyId>> {
         let spool_dir = self.spool_dir.as_deref();
-        if self.assembled.force_per_seq_explicit_family_names {
+        if self
+            .assembled
+            .family_elision
+            .force_per_seq_explicit_family_names
+        {
             let next_idx = self.assembled.family_names.push(family_acc, spool_dir)?;
             let id = FamilyId::new(next_idx).ok_or_else(|| anyhow::anyhow!("FamilyId overflow"))?;
             return Ok(Some(id));
         }
         if family_acc.is_empty() {
-            self.assembled.all_clusters_1to1_family = false;
-            self.assembled.all_families_match_centroid = false;
+            self.assembled.family_elision.all_clusters_1to1_family = false;
+            self.assembled.family_elision.all_families_match_centroid = false;
             return Ok(None);
         }
         if first_member_acc != family_acc {
-            self.assembled.all_families_match_centroid = false;
+            self.assembled.family_elision.all_families_match_centroid = false;
         }
         if let Some(&id) = self.family_map.get(&precomputed_hash)
             && self
@@ -207,13 +211,13 @@ impl CommitSinkState {
                 .family_names
                 .matches_at(id.get(), family_acc)?
         {
-            self.assembled.all_clusters_1to1_family = false;
+            self.assembled.family_elision.all_clusters_1to1_family = false;
             Ok(Some(id))
         } else {
             let next_idx = self.assembled.family_names.push(family_acc, spool_dir)?;
             let id = FamilyId::new(next_idx).ok_or_else(|| anyhow::anyhow!("FamilyId overflow"))?;
             if id.get() != cluster_idx {
-                self.assembled.all_clusters_1to1_family = false;
+                self.assembled.family_elision.all_clusters_1to1_family = false;
             }
             if self.family_map.len() >= MAX_FAMILY_MAP_ENTRIES {
                 self.family_map.clear();
@@ -328,7 +332,11 @@ impl CommitSinkState {
             let cluster_tiers = job.batch_tiers.get(c_pos).map_or(&[][..], Vec::as_slice);
             if encoded.member_meta.len() == 1 {
                 let t_mask = cluster_tiers.first().copied().unwrap_or(0);
-                if self.assembled.force_per_seq_explicit_family_names {
+                if self
+                    .assembled
+                    .family_elision
+                    .force_per_seq_explicit_family_names
+                {
                     let slot_input = self.commit_direct_singleton(encoded, t_mask)?;
                     resolved_page_inputs.push(slot_input);
                 } else {
@@ -337,7 +345,11 @@ impl CommitSinkState {
                 }
                 continue;
             }
-            if self.assembled.force_per_seq_explicit_family_names {
+            if self
+                .assembled
+                .family_elision
+                .force_per_seq_explicit_family_names
+            {
                 anyhow::bail!(
                     "Multi-member cluster (len={}) rejected in direct-singleton explicit family-name mode",
                     encoded.member_meta.len()

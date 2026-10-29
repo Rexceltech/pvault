@@ -922,10 +922,12 @@ mod tests {
             &query,
             &pssm,
             &remote_homolog,
-            20,
-            CompositionBiasMode::LocalSlidingWindow20,
-            ScoringMode::StandardBlosum62,
-            None,
+            PssmAlignmentOptions {
+                min_pct_id: 20,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+            },
             &mut scratch,
         )
         .expect("PSSM alignment should succeed");

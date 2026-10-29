@@ -346,32 +346,17 @@ impl DeltaEncodeScratch {
     }
 }
 
-/// Encodes a slice of `DeltaOp`s starting at `start_pos` into `out` using reusable `scratch` buffers
-/// (`0` heap allocations once `scratch` is warmed up).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "hot-path rANS encoder takes explicit biological context slices plus reusable scratch and output buffer"
-)]
-pub fn encode_delta_ops_with_scratch(
-    tables: &FrozenStaticCdfTables,
-    centroid: &[Residue],
-    col_entropy_bins: &[EntropyBin],
-    pct_id_to_centroid: u8,
-    start_pos: CentroidPos,
-    ops: &[DeltaOp],
-    scratch: &mut DeltaEncodeScratch,
-    out: &mut Vec<u8>,
-) {
-    let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
-    out.extend_from_slice(&start_pos.0.to_le_bytes());
-    out.extend_from_slice(&op_count.to_le_bytes());
+/// Borrowed biological context for encoding a sequence delta against its cluster centroid.
+#[derive(Copy, Clone, Debug)]
+pub struct DeltaEncodeContext<'a> {
+    pub tables: &'a FrozenStaticCdfTables,
+    pub centroid: &'a [Residue],
+    pub col_entropy_bins: &'a [EntropyBin],
+    pub pct_id_to_centroid: u8,
+}
 
-    if op_count == 0 {
-        return;
-    }
-
-    let id_bucket = RawSeqEntry::pct_id_to_bucket(pct_id_to_centroid);
-
+#[inline]
+fn populate_op_metas(start_pos: CentroidPos, ops: &[DeltaOp], scratch: &mut DeltaEncodeScratch) {
     scratch.metas.clear();
     scratch.overflow_rev.clear();
     scratch.words_rev.clear();
@@ -412,7 +397,31 @@ pub fn encode_delta_ops_with_scratch(
         }
         prev_op = op_tag;
     }
+}
 
+/// Encodes a slice of `DeltaOp`s starting at `start_pos` into `out` using reusable `scratch` buffers
+/// (`0` heap allocations once `scratch` is warmed up).
+pub fn encode_delta_ops_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    start_pos: CentroidPos,
+    ops: &[DeltaOp],
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) {
+    let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&start_pos.0.to_le_bytes());
+    out.extend_from_slice(&op_count.to_le_bytes());
+
+    if op_count == 0 {
+        return;
+    }
+
+    let id_bucket = RawSeqEntry::pct_id_to_bucket(ctx.pct_id_to_centroid);
+    populate_op_metas(start_pos, ops, scratch);
+
+    let tables = ctx.tables;
+    let centroid = ctx.centroid;
+    let col_entropy_bins = ctx.col_entropy_bins;
     let mut state = RANS_L;
     let words_rev = &mut scratch.words_rev;
 
@@ -488,10 +497,12 @@ pub fn encode_delta_record_with_scratch(
     out: &mut Vec<u8>,
 ) {
     encode_delta_ops_with_scratch(
-        tables,
-        centroid,
-        col_entropy_bins,
-        pct_id_to_centroid,
+        &DeltaEncodeContext {
+            tables,
+            centroid,
+            col_entropy_bins,
+            pct_id_to_centroid,
+        },
         delta.start_pos,
         &delta.ops,
         scratch,

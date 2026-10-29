@@ -184,16 +184,16 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 6: `pvault_lookup_accession`
     pub(crate) fn tool_lookup_accession(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: LookupAccessionParams = serde_json::from_value(args.clone())?;
-        let (target_label, targets) = self.resolve_vault_targets(params.vault.as_deref())?;
-        let is_federated = targets.len() > 1;
+        let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
+        let is_federated = resolved.targets.len() > 1;
         let capped_limit =
             NonZeroU32::new(params.limit.get().min(if is_federated { 8 } else { 25 }))
                 .unwrap_or(NonZeroU32::MIN);
 
         if is_federated {
             return Self::lookup_accession_federated(
-                &target_label,
-                &targets,
+                &resolved.target_label,
+                &resolved.targets,
                 &params,
                 capped_limit,
             );

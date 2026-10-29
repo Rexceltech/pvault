@@ -872,7 +872,7 @@ impl<'a> Parser<'a> {
                 )
             })?;
             Ok(FieldPredicate::Structure3diMotif {
-                pattern,
+                pattern: Box::new(pattern),
                 raw,
                 polarity,
             })
@@ -884,7 +884,7 @@ impl<'a> Parser<'a> {
                 )
             })?;
             Ok(FieldPredicate::PrositeMotif {
-                pattern,
+                pattern: Box::new(pattern),
                 raw,
                 polarity,
             })

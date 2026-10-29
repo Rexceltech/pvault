@@ -235,21 +235,33 @@ fn resolve_leaf_headers_and_taxa(
     (resolved_headers, resolved_taxa)
 }
 
+pub(super) struct LeafNodeBuildInput<'a> {
+    pub(super) cluster_id: ClusterId,
+    pub(super) meta: &'a RawClusterMeta,
+    pub(super) centroid_residues: &'a [Residue],
+    pub(super) partition: &'a SamplingPartition,
+    pub(super) pinned_query: Option<&'a [Residue]>,
+    pub(super) aligned_matrix: &'a [u8],
+    pub(super) selected_col: Option<CentroidPos>,
+}
+
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::too_many_arguments,
     reason = "total_leaves <= MaxTreeLeaves::MAX (512), pct_id/cov <= 100, and seq_len <= u16::MAX"
 )]
 pub(super) fn build_initial_leaf_nodes<S: VaultStorage>(
     reader: &VaultReader<S>,
-    cluster_id: ClusterId,
-    meta: &RawClusterMeta,
-    centroid_residues: &[Residue],
-    partition: &SamplingPartition,
-    pinned_query: Option<&[Residue]>,
-    aligned_matrix: &[u8],
-    selected_col: Option<CentroidPos>,
+    input: &LeafNodeBuildInput<'_>,
 ) -> Vec<TreeNode> {
+    let LeafNodeBuildInput {
+        cluster_id,
+        meta,
+        centroid_residues,
+        partition,
+        pinned_query,
+        aligned_matrix,
+        selected_col,
+    } = *input;
     let c_len = centroid_residues.len();
     let total_leaves = partition.reps.len() + usize::from(pinned_query.is_some());
     let max_nodes = (2 * total_leaves).saturating_sub(1).max(1);

@@ -10,7 +10,8 @@ use crate::metadata::merge::{
     AccRunRecord, ExternalKWayMerger, acc_slice_at, sort_accessions_radix_multikey,
 };
 use crate::metadata::page_builder::{
-    HeaderPageSpooler, PreDecomposedMemberMeta, ResolvedPageSlotInput, resolve_tax_canonical_match,
+    HeaderPageSpooler, PreDecomposedHeaderInput, PreDecomposedMemberMeta, ResolvedPageSlotInput,
+    resolve_tax_canonical_match,
 };
 use crate::metadata::{ACC_BUCKET_SIZE, FamilyMappingMode, HeaderPageCodec, MetadataSectionOutput};
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool};
@@ -212,10 +213,12 @@ impl StreamingMetadataBuilder {
     ) -> anyhow::Result<()> {
         let meta = PreDecomposedMemberMeta::from_member(accession, description, tax_id);
         self.push_sequence_pre_decomposed_with_pack(
-            accession,
-            &meta,
-            description,
-            tax_id,
+            PreDecomposedHeaderInput {
+                accession,
+                meta: &meta,
+                description,
+                tax_id,
+            },
             family_id,
             seq_len,
             cold_pack,
@@ -233,10 +236,12 @@ impl StreamingMetadataBuilder {
         seq_len: u16,
     ) -> anyhow::Result<()> {
         self.push_sequence_pre_decomposed_with_pack(
-            accession,
-            meta,
-            description,
-            tax_id,
+            PreDecomposedHeaderInput {
+                accession,
+                meta,
+                description,
+                tax_id,
+            },
             family_id,
             seq_len,
             None,
@@ -245,20 +250,19 @@ impl StreamingMetadataBuilder {
 
     /// Appends a pre-decomposed sequence's metadata with $O(1)$ bounded RAM,
     /// flushing full header page batches directly into `cold_pack` when `Some`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Threads optional ColdPackSink without allocating intermediate wrapper"
-    )]
     pub fn push_sequence_pre_decomposed_with_pack(
         &mut self,
-        accession: &str,
-        meta: &PreDecomposedMemberMeta,
-        description: &str,
-        tax_id: Option<TaxId>,
+        input: PreDecomposedHeaderInput<'_>,
         family_id: Option<FamilyId>,
         seq_len: u16,
         cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {
+        let PreDecomposedHeaderInput {
+            accession,
+            meta,
+            tax_id,
+            ..
+        } = input;
         let seq_id_u32 = self.num_seqs;
         self.num_seqs = self
             .num_seqs
@@ -269,7 +273,9 @@ impl StreamingMetadataBuilder {
         self.accession_offsets
             .push(u32::try_from(self.accession_arena.len())?);
 
-        let species_id = meta.species_mnemonic.and_then(|m| self.intern_species(m));
+        if let Some(m) = meta.species_mnemonic {
+            let _ = self.intern_species(m);
+        }
 
         if self.should_flush_accession_run() {
             self.flush_accession_run()?;
@@ -293,11 +299,7 @@ impl StreamingMetadataBuilder {
         }
 
         self.pages.push_pre_decomposed_header_with_pack(
-            accession,
-            meta,
-            description,
-            tax_id,
-            species_id,
+            input,
             &mut self.facets.tax_organisms,
             spool_dir,
             cold_pack,

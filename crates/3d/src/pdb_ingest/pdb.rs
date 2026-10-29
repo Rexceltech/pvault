@@ -2,8 +2,9 @@
 //! (`pvault_3d::pdb_ingest::pdb`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedStructureChain,
-    group_builders_into_chains, is_primary_altloc, parse_three_letter_residue, push_builder_atom,
+    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedBackboneAtom,
+    ParsedStructureChain, group_builders_into_chains, is_primary_altloc,
+    parse_three_letter_residue, push_builder_atom,
 };
 use pvault_core::types::{ExperimentalResolution, TaxId};
 
@@ -142,12 +143,14 @@ fn push_pdb_atom_line(line: &str, current_model_num: u16, builders: &mut Vec<Cha
         builders,
         chain_str,
         current_model_num,
-        res_seq,
-        ins_code,
-        residue,
-        slot,
-        [x, y, z],
-        b_factor,
+        ParsedBackboneAtom {
+            res_seq,
+            ins_code,
+            residue,
+            slot,
+            xyz: [x, y, z],
+            b_factor,
+        },
     );
 }
 

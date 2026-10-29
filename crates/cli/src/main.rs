@@ -571,11 +571,20 @@ pub(crate) struct MsaArgs {
     pub(crate) sdp: Option<String>,
 }
 
+#[derive(Args, Copy, Clone, Debug)]
+pub(crate) struct SearchScoringArgs {
+    /// Disable local sliding-window (`W=20`) amino acid compositional bias correction
+    #[arg(long)]
+    pub(crate) no_comp_bias: bool,
+    /// Use entropy-weighted structural core scoring from 2-bit `EntropyBin` profiles
+    #[arg(long)]
+    pub(crate) entropy_weighted: bool,
+    /// Enable two-pass profile-guided (PSSM) remote homolog expansion
+    #[arg(long)]
+    pub(crate) two_pass: bool,
+}
+
 #[derive(Args, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Clap CLI argument struct maps ergonomic boolean flags (--no-comp-bias, --entropy-weighted, --deep-members, --json) into domain enums before calling VaultService"
-)]
 pub(crate) struct SearchArgs {
     /// Path(s) to `.pvault` or `.p3d` file(s) (accepts comma-separated paths or repeated `--vault`)
     #[arg(short, long, value_delimiter = ',', required = true)]
@@ -591,15 +600,8 @@ pub(crate) struct SearchArgs {
     /// Maximum Karlin-Altschul E-value cutoff
     #[arg(long)]
     pub(crate) max_eval: Option<f64>,
-    /// Disable local sliding-window (`W=20`) amino acid compositional bias correction
-    #[arg(long)]
-    pub(crate) no_comp_bias: bool,
-    /// Use entropy-weighted structural core scoring from 2-bit `EntropyBin` profiles
-    #[arg(long)]
-    pub(crate) entropy_weighted: bool,
-    /// Enable two-pass profile-guided (PSSM) remote homolog expansion
-    #[arg(long)]
-    pub(crate) two_pass: bool,
+    #[command(flatten)]
+    pub(crate) scoring: SearchScoringArgs,
     /// Deep member-verified PROSITE motif scan across cluster members
     #[arg(long)]
     pub(crate) deep_members: bool,

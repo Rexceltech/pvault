@@ -65,7 +65,11 @@ impl<S: VaultStorage> VaultService<S> {
             }
             FieldPredicate::PrositeMotif {
                 pattern, polarity, ..
-            } => self.eval_fused_biophysics_and_motifs(candidates, &[], &[(pattern, *polarity)]),
+            } => self.eval_fused_biophysics_and_motifs(
+                candidates,
+                &[],
+                &[(pattern.as_ref(), *polarity)],
+            ),
         }
     }
 

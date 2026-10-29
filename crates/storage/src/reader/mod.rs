@@ -1158,13 +1158,15 @@ impl<S: VaultStorage> VaultReader<S> {
                         .min(stride.len());
                         let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
                         filter_cluster_and_seq_slice_gallop(
-                            cluster_chunk,
-                            base_c,
-                            chunk_stride,
+                            ClusterOnlyGallopSlice {
+                                cluster_slice: cluster_chunk,
+                                base_c,
+                                stride: chunk_stride,
+                                chunk_start_seq,
+                                chunk_end_seq,
+                            },
                             &view,
                             base_bm,
-                            chunk_start_seq,
-                            chunk_end_seq,
                             &cluster_pred,
                             &seq_pred,
                         )
@@ -1175,13 +1177,15 @@ impl<S: VaultStorage> VaultReader<S> {
                     })
             } else {
                 filter_cluster_and_seq_slice_gallop(
-                    clusters,
-                    0,
-                    stride,
+                    ClusterOnlyGallopSlice {
+                        cluster_slice: clusters,
+                        base_c: 0,
+                        stride,
+                        chunk_start_seq: 0,
+                        chunk_end_seq: multi_end,
+                    },
                     &view,
                     base_bm,
-                    0,
-                    multi_end,
                     &cluster_pred,
                     &seq_pred,
                 )
@@ -1204,7 +1208,6 @@ impl<S: VaultStorage> VaultReader<S> {
     /// (`INV-BIOPHYS-ZONE-PRUNING`, `INV-FUSED-CLUSTER-SEQ-SCAN`, & `INV-P2-SOA-SIMD`).
     #[expect(
         clippy::too_many_lines,
-        clippy::cast_possible_truncation,
         reason = "dispatches full-vault vs candidate-restricted parallel and sequential two-level zone + planar SoA member scans on 64-bit host"
     )]
     pub fn filter_by_cluster_zone_and_seq_predicate_opt<FC, FS>(
@@ -1233,7 +1236,6 @@ impl<S: VaultStorage> VaultReader<S> {
         }
         let num_seqs = seq_lens.len() as u64;
         let multi_end = view.header().multi_member_seq_end;
-        let num_multi = view.header().num_multi_clusters as usize;
 
         let ctx = ClusterZoneScanCtx {
             view: &view,
@@ -1283,16 +1285,7 @@ impl<S: VaultStorage> VaultReader<S> {
                 )
             };
             if cfg.include_singletons() && multi_end < num_seqs {
-                bm |= filter_singletons_zone_and_seq_full(
-                    seq_lens,
-                    &soa,
-                    multi_end as usize,
-                    num_seqs as usize,
-                    num_multi,
-                    cfg,
-                    &cluster_pred,
-                    &seq_pred,
-                );
+                bm |= filter_singletons_zone_and_seq_full(ctx, &cluster_pred, &seq_pred);
             }
             return bm;
         };
@@ -1361,17 +1354,7 @@ impl<S: VaultStorage> VaultReader<S> {
             filter_cluster_zone_and_seq_slice_gallop(slice, ctx, base_bm, &cluster_pred, &seq_pred)
         };
         if cfg.include_singletons() && multi_end < num_seqs {
-            bm |= filter_singletons_zone_and_seq_candidates(
-                seq_lens,
-                &soa,
-                base_bm,
-                multi_end,
-                num_seqs,
-                num_multi,
-                cfg,
-                &cluster_pred,
-                &seq_pred,
-            );
+            bm |= filter_singletons_zone_and_seq_candidates(ctx, base_bm, &cluster_pred, &seq_pred);
         }
         bm
     }
@@ -1481,22 +1464,19 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Decodes a pre-resolved cluster member `(cluster_id, cluster_meta, entry, role)` into reusable
     /// `out_residues`, reusing `CentroidProfile` allocations in place across cluster transitions.
     ///
-    /// When `has_more_in_cluster` is `false` and the cluster's delta block is not yet cached, fetches
+    /// When `target.has_more_in_cluster` is `false` and the cluster's delta block is not yet cached, fetches
     /// only the single member's record extent rather than the full cluster delta block.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Pre-resolved cluster member decode avoids duplicate ClusterDir binary searches and reuses caller scratch buffers"
-    )]
     pub fn decode_resolved_member_with_cluster_cache(
         &self,
-        cluster_id: ClusterId,
-        cluster_meta: &RawClusterMeta,
-        entry: &RawSeqEntry,
-        role: ClusterMemberRole,
-        has_more_in_cluster: bool,
+        target: ResolvedMemberDecodeTarget<'_>,
         current_cluster: &mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
         out_residues: &mut Vec<Residue>,
     ) -> anyhow::Result<()> {
+        let cluster_id = target.cluster_id;
+        let cluster_meta = target.cluster_meta;
+        let entry = target.entry;
+        let role = target.role;
+        let has_more_in_cluster = target.has_more_in_cluster;
         let view = self.index_view();
         if let Some((cid, profile, block_bytes)) = current_cluster {
             if *cid != cluster_id {
@@ -1575,11 +1555,13 @@ impl<S: VaultStorage> VaultReader<S> {
             .resolve_cluster_member(&cluster_meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
         self.decode_resolved_member_with_cluster_cache(
-            cluster_id,
-            &cluster_meta,
-            &entry,
-            role,
-            true,
+            ResolvedMemberDecodeTarget {
+                cluster_id,
+                cluster_meta: &cluster_meta,
+                entry: &entry,
+                role,
+                has_more_in_cluster: true,
+            },
             current_cluster,
             out_residues,
         )
@@ -2311,19 +2293,35 @@ struct ClusterGallopSlice<'a> {
     chunk_end_seq: u64,
 }
 
+/// Pre-resolved cluster member metadata and lookahead hint for [`VaultReader::decode_resolved_member_with_cluster_cache`].
+#[derive(Copy, Clone, Debug)]
+pub struct ResolvedMemberDecodeTarget<'a> {
+    pub cluster_id: ClusterId,
+    pub cluster_meta: &'a RawClusterMeta,
+    pub entry: &'a RawSeqEntry,
+    pub role: ClusterMemberRole,
+    pub has_more_in_cluster: bool,
+}
+
+/// Cluster slice and stride parameters for non-zone candidate-restricted galloping scans.
+#[derive(Copy, Clone)]
+struct ClusterOnlyGallopSlice<'a> {
+    cluster_slice: &'a [RawClusterMeta],
+    base_c: usize,
+    stride: &'a [u32],
+    chunk_start_seq: u32,
+    chunk_end_seq: u64,
+}
+
 #[inline]
 #[expect(
-    clippy::too_many_arguments,
-    reason = "internal singleton shard evaluates 64-wide AVX2 SoA chunks and optional length/cluster predicates"
+    clippy::cast_possible_truncation,
+    reason = "SeqDir and ClusterDir counts are bounded by u32::MAX on 64-bit host"
 )]
 fn filter_singletons_zone_and_seq_shard<FC, FS>(
-    seq_lens: &[u16],
-    soa: &SoaBiophysView<'_>,
+    ctx: ClusterZoneScanCtx<'_>,
     shard_start: usize,
     shard_end: usize,
-    multi_end: usize,
-    num_multi_clusters: usize,
-    cfg: SoaBiophysScanConfig<'_>,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -2331,6 +2329,11 @@ where
     FC: Fn(ClusterId, &RawClusterMeta) -> bool,
     FS: Fn(SeqId, &RawSeqEntry) -> bool,
 {
+    let seq_lens = ctx.seq_lens;
+    let soa = ctx.soa;
+    let cfg = ctx.cfg;
+    let multi_end = ctx.view.header().multi_member_seq_end as usize;
+    let num_multi_clusters = ctx.view.header().num_multi_clusters as usize;
     let mut acc = RoaringRunAccumulator::new();
     if cfg.singleton_needs_pred() {
         let mut cur = shard_start;
@@ -2343,15 +2346,7 @@ where
                 let abs_idx = cur + bit;
                 let rank = abs_idx - multi_end;
                 let seq_len = seq_lens[abs_idx];
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "SeqDir and ClusterDir counts are bounded by u32::MAX"
-                )]
                 let raw_seq_id = abs_idx as u32;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "ClusterDir count is bounded by u32::MAX"
-                )]
                 let (Some(cluster_id), Some(seq_id)) = (
                     ClusterId::new((num_multi_clusters + rank) as u32),
                     SeqId::new(raw_seq_id),
@@ -2378,16 +2373,11 @@ where
 
 #[inline]
 #[expect(
-    clippy::too_many_arguments,
-    reason = "internal singleton scan dispatches parallel 64-wide AVX2 SoA shards across Range B singletons"
+    clippy::cast_possible_truncation,
+    reason = "multi_member_seq_end fits in usize on 64-bit host"
 )]
 fn filter_singletons_zone_and_seq_full<FC, FS>(
-    seq_lens: &[u16],
-    soa: &SoaBiophysView<'_>,
-    multi_end: usize,
-    num_seqs: usize,
-    num_multi_clusters: usize,
-    cfg: SoaBiophysScanConfig<'_>,
+    ctx: ClusterZoneScanCtx<'_>,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -2395,6 +2385,8 @@ where
     FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
     FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
 {
+    let multi_end = ctx.view.header().multi_member_seq_end as usize;
+    let num_seqs = ctx.seq_lens.len();
     let num_singletons = num_seqs.saturating_sub(multi_end);
     if num_singletons >= 65_536 {
         let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
@@ -2407,50 +2399,25 @@ where
             .map(|c_idx| {
                 let s = multi_end + c_idx * chunk_len;
                 let e = (s + chunk_len).min(num_seqs);
-                filter_singletons_zone_and_seq_shard(
-                    seq_lens,
-                    soa,
-                    s,
-                    e,
-                    multi_end,
-                    num_multi_clusters,
-                    cfg,
-                    cluster_pred,
-                    seq_pred,
-                )
+                filter_singletons_zone_and_seq_shard(ctx, s, e, cluster_pred, seq_pred)
             })
             .reduce(RoaringBitmap::new, |mut a, b| {
                 a |= b;
                 a
             })
     } else {
-        filter_singletons_zone_and_seq_shard(
-            seq_lens,
-            soa,
-            multi_end,
-            num_seqs,
-            multi_end,
-            num_multi_clusters,
-            cfg,
-            cluster_pred,
-            seq_pred,
-        )
+        filter_singletons_zone_and_seq_shard(ctx, multi_end, num_seqs, cluster_pred, seq_pred)
     }
 }
 
 #[inline]
 #[expect(
-    clippy::too_many_arguments,
-    reason = "internal singleton candidate scan passes seq_lens, SoA view, base bitmap, bounds, and both predicates without wrapper allocation"
+    clippy::cast_possible_truncation,
+    reason = "ClusterDir count and 64-bit host sequence ranks fit in u32/usize"
 )]
 fn filter_singletons_zone_and_seq_candidates<FC, FS>(
-    seq_lens: &[u16],
-    soa: &SoaBiophysView<'_>,
+    ctx: ClusterZoneScanCtx<'_>,
     base: &RoaringBitmap,
-    multi_end: u64,
-    num_seqs: u64,
-    num_multi_clusters: usize,
-    cfg: SoaBiophysScanConfig<'_>,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -2458,6 +2425,12 @@ where
     FC: Fn(ClusterId, &RawClusterMeta) -> bool,
     FS: Fn(SeqId, &RawSeqEntry) -> bool,
 {
+    let seq_lens = ctx.seq_lens;
+    let soa = ctx.soa;
+    let cfg = ctx.cfg;
+    let multi_end = ctx.view.header().multi_member_seq_end;
+    let num_seqs = seq_lens.len() as u64;
+    let num_multi_clusters = ctx.view.header().num_multi_clusters as usize;
     let mut local_bm = RoaringBitmap::new();
     let Ok(start_u32) = u32::try_from(multi_end) else {
         return local_bm;
@@ -2475,15 +2448,7 @@ where
             continue;
         };
         if cfg.singleton_needs_pred() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "64-bit host usize can represent all sequence ranks"
-            )]
             let rank = (u64::from(raw_seq_id) - multi_end) as usize;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "ClusterDir count is bounded by u32::MAX"
-            )]
             let (Some(cluster_id), Some(seq_id)) = (
                 ClusterId::new((num_multi_clusters + rank) as u32),
                 SeqId::new(raw_seq_id),
@@ -2605,18 +2570,10 @@ where
 }
 
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal shard kernel passes cluster slice, stride slice, index view, and both predicates without wrapper allocation"
-)]
 fn filter_cluster_and_seq_slice_gallop<FC, FS>(
-    cluster_slice: &[RawClusterMeta],
-    base_c: usize,
-    stride: &[u32],
+    slice: ClusterOnlyGallopSlice<'_>,
     view: &PinnedIndexView<'_>,
     base: &RoaringBitmap,
-    chunk_start_seq: u32,
-    chunk_end_seq: u64,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -2624,6 +2581,11 @@ where
     FC: Fn(ClusterId, &RawClusterMeta) -> bool,
     FS: Fn(SeqId, &RawSeqEntry) -> bool,
 {
+    let cluster_slice = slice.cluster_slice;
+    let base_c = slice.base_c;
+    let stride = slice.stride;
+    let chunk_start_seq = slice.chunk_start_seq;
+    let chunk_end_seq = slice.chunk_end_seq;
     let mut local_bm = RoaringBitmap::new();
     let mut run_start = 0u32;
     let mut run_end = 0u32;

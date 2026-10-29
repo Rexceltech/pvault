@@ -261,7 +261,9 @@ impl VaultWriter {
     #[must_use]
     pub fn with_per_seq_explicit_family_names(mut self, enabled: bool) -> Self {
         if let Some(ref mut st) = self.sink_state {
-            st.assembled.force_per_seq_explicit_family_names = enabled;
+            st.assembled
+                .family_elision
+                .force_per_seq_explicit_family_names = enabled;
         }
         self
     }
@@ -282,11 +284,11 @@ impl VaultWriter {
     /// Appends a cluster to the writer, flushing any full batch in parallel across Rayon worker threads
     /// and propagating I/O or encoding errors immediately.
     pub fn add_cluster(&mut self, cluster: IngestCluster) -> anyhow::Result<()> {
-        if self
-            .sink_state
-            .as_ref()
-            .is_some_and(|st| st.assembled.force_per_seq_explicit_family_names)
-            && cluster.members.len() != 1
+        if self.sink_state.as_ref().is_some_and(|st| {
+            st.assembled
+                .family_elision
+                .force_per_seq_explicit_family_names
+        }) && cluster.members.len() != 1
         {
             anyhow::bail!(
                 "direct singleton fast path requires singleton-only clusters (got {} members)",

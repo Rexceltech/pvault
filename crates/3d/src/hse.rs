@@ -322,17 +322,7 @@ pub fn compute_spatial_conservation_and_hse(
         None
     };
 
-    build_spatial_summary_and_hotspots(
-        n,
-        &hse_up,
-        &hse_down,
-        &coord_8a,
-        &map_buf.entropies,
-        &map_buf.has_h,
-        &map_buf.weighted_h_sum,
-        &map_buf.weight_sum,
-        morans_i_8a,
-    )
+    build_spatial_summary_and_hotspots(n, &hse_up, &hse_down, &coord_8a, &map_buf, morans_i_8a)
 }
 
 struct EntropyMappingBuffer {
@@ -400,21 +390,18 @@ fn init_entropy_mapping(n: usize, col_entropies: Option<&[f32]>) -> EntropyMappi
     clippy::cast_precision_loss,
     reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
 )]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal flat-buffer aggregation step for compute_spatial_conservation_and_hse"
-)]
 fn build_spatial_summary_and_hotspots(
     n: usize,
     hse_up: &[u8],
     hse_down: &[u8],
     coord_8a: &[u8],
-    entropies: &[f32],
-    has_h: &[bool],
-    weighted_h_sum: &[f32],
-    weight_sum: &[f32],
+    map_buf: &EntropyMappingBuffer,
     morans_i_8a: Option<f32>,
 ) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+    let entropies = &map_buf.entropies;
+    let has_h = &map_buf.has_h;
+    let weighted_h_sum = &map_buf.weighted_h_sum;
+    let weight_sum = &map_buf.weight_sum;
     let spatial_tier = SpatialConservationTier::from_morans_i(morans_i_8a);
     let mut residues = Vec::with_capacity(n);
     let mut quadrant_counts = HotspotQuadrantCounts::default();

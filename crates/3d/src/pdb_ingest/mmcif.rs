@@ -2,8 +2,9 @@
 //! (`pvault_3d::pdb_ingest::mmcif`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedStructureChain,
-    group_builders_into_chains, is_primary_altloc, parse_three_letter_residue, push_builder_atom,
+    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedBackboneAtom,
+    ParsedStructureChain, group_builders_into_chains, is_primary_altloc,
+    parse_three_letter_residue, push_builder_atom,
 };
 use pvault_core::types::{ExperimentalResolution, StructureSource, TaxId};
 
@@ -237,12 +238,14 @@ fn push_mmcif_atom_row(
         builders,
         chain_str,
         model_num,
-        res_seq,
-        ins_code,
-        residue,
-        slot,
-        [x, y, z],
-        b_iso,
+        ParsedBackboneAtom {
+            res_seq,
+            ins_code,
+            residue,
+            slot,
+            xyz: [x, y, z],
+            b_factor: b_iso,
+        },
     );
 }
 
