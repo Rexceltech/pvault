@@ -19,6 +19,28 @@ use crate::service::VaultService;
 
 use super::plan::compile_biophys_and_motif_bounds;
 
+/// Policy governing whether exact PROSITE/ELM motif evaluation initializes a cold [`crate::service::P3dJoinIndex`]
+/// or reuses an already-populated cache (`INV-LAZY-P3D-JOIN-ON-1D-AND-CENTROID-MOTIFS`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MotifP3dBridgePolicy {
+    /// Zero delta candidates within budget (`delta_cands == 0 && total_cands <= MAX_EXACT_MOTIF_CANDIDATES`):
+    /// every candidate already resides uncompressed in 5-bit `CentroidAaArena`, so only use `p3d_join_cache.get()`
+    /// if already initialized.
+    ReuseWarmCacheOnly,
+    /// Delta candidates are present (`delta_cands > 0`): initialize `p3d_join_bitmaps()` so `.p3d`-backed
+    /// delta members bypass `.pvpack` decompression.
+    InitializeForDeltaMembers,
+    /// Every candidate in `active_base` is a verified subset of `p3d_join_bitmaps().acc_matches`.
+    AllCandidatesInP3d,
+}
+
+impl MotifP3dBridgePolicy {
+    #[inline]
+    const fn is_all_in_p3d(self) -> bool {
+        matches!(self, Self::AllCandidatesInP3d)
+    }
+}
+
 impl<S: VaultStorage> VaultService<S> {
     pub(in crate::dsl::eval) fn eval_fused_biophysics_and_motifs(
         &self,
@@ -100,16 +122,8 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             active_base.range_cardinality(0..multi_end_u32)
         };
-
-        let all_in_p3d = self
-            .structure_vault()
-            .is_some_and(|p3d| p3d.has_packed_residues())
-            && self.p3d_join_bitmaps().is_some_and(|j| {
-                active_base.len() <= j.acc_matches.len() && active_base.is_subset(&j.acc_matches)
-            });
-        if !all_in_p3d {
-            enforce_exact_motif_candidate_budget(active_base.len(), delta_cands)?;
-        }
+        let bridge_policy = self.resolve_motif_p3d_bridge_policy(active_base, delta_cands)?;
+        let all_in_p3d = bridge_policy.is_all_in_p3d();
 
         let _centroids_guard = (!all_in_p3d && active_base.len() >= 4096)
             .then(|| reader.scoped_sequential_centroids());
@@ -137,7 +151,7 @@ impl<S: VaultStorage> VaultService<S> {
                     self.eval_exact_member_motif_iter(
                         iter.take(count).peekable(),
                         rem_motifs,
-                        all_in_p3d,
+                        bridge_policy,
                     )
                 })
                 .try_reduce(RoaringBitmap::new, |mut a, b| {
@@ -145,7 +159,36 @@ impl<S: VaultStorage> VaultService<S> {
                     Ok(a)
                 });
         }
-        self.eval_exact_member_motif_iter(active_base.iter().peekable(), rem_motifs, all_in_p3d)
+        self.eval_exact_member_motif_iter(active_base.iter().peekable(), rem_motifs, bridge_policy)
+    }
+
+    fn resolve_motif_p3d_bridge_policy(
+        &self,
+        active_base: &RoaringBitmap,
+        delta_cands: u64,
+    ) -> anyhow::Result<MotifP3dBridgePolicy> {
+        let zero_delta_within_budget =
+            delta_cands == 0 && active_base.len() <= MAX_EXACT_MOTIF_CANDIDATES;
+        let all_in_p3d = self
+            .structure_vault()
+            .is_some_and(|p3d| p3d.has_packed_residues())
+            && if zero_delta_within_budget {
+                self.warm_p3d_join_bitmaps()
+            } else {
+                self.p3d_join_bitmaps()
+            }
+            .is_some_and(|j| {
+                active_base.len() <= j.acc_matches.len() && active_base.is_subset(&j.acc_matches)
+            });
+        if all_in_p3d {
+            return Ok(MotifP3dBridgePolicy::AllCandidatesInP3d);
+        }
+        enforce_exact_motif_candidate_budget(active_base.len(), delta_cands)?;
+        Ok(if zero_delta_within_budget {
+            MotifP3dBridgePolicy::ReuseWarmCacheOnly
+        } else {
+            MotifP3dBridgePolicy::InitializeForDeltaMembers
+        })
     }
 
     /// Stage 1 exact terminal-signature and centroid/singleton `SyncmerIndex` prefiltering (`INV-MOTIF-CANDIDATE-GUARD`).
@@ -242,7 +285,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         mut iter: std::iter::Peekable<I>,
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
-        all_in_p3d: bool,
+        bridge_policy: MotifP3dBridgePolicy,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         let mut out = RoaringBitmap::new();
@@ -251,9 +294,16 @@ impl<S: VaultStorage> VaultService<S> {
         let view = reader.index_view();
         let multi_end = view.header().multi_member_seq_end;
         let arena = view.centroid_aa_arena();
-        let p3d_bridge = self
-            .structure_vault()
-            .and_then(|p3d| Some((p3d.packed_residue_table()?, self.p3d_join_bitmaps()?)));
+        let all_in_p3d = bridge_policy.is_all_in_p3d();
+        let p3d_bridge = self.structure_vault().and_then(|p3d| {
+            let table = p3d.packed_residue_table()?;
+            let join_idx = match bridge_policy {
+                MotifP3dBridgePolicy::ReuseWarmCacheOnly => self.warm_p3d_join_bitmaps()?,
+                MotifP3dBridgePolicy::InitializeForDeltaMembers
+                | MotifP3dBridgePolicy::AllCandidatesInP3d => self.p3d_join_bitmaps()?,
+            };
+            Some((table, join_idx))
+        });
         let prefer_p3d_first = p3d_bridge.is_some() && (all_in_p3d || view.num_clusters() > 65_536);
         let range_a_ctx = RangeAMotifEvalCtx {
             p3d_bridge: p3d_bridge.as_ref(),

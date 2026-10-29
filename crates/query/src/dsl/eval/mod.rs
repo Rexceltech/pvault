@@ -341,7 +341,7 @@ impl<S: VaultStorage> VaultService<S> {
         let meta = reader.metadata();
         let p3d_bridge = self.structure_vault().and_then(|p3d| {
             if p3d.has_packed_residues() {
-                Some((p3d.as_ref(), self.p3d_join_bitmaps()?))
+                Some((p3d.as_ref(), self.warm_p3d_join_bitmaps()?))
             } else {
                 None
             }

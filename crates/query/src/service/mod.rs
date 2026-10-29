@@ -58,6 +58,10 @@ pub struct ResolvedVaultTargets<S: VaultStorage> {
     pub targets: Vec<(String, VaultService<S>)>,
 }
 
+/// Maximum `.p3d` chain count for which `P3dJoinIndex::chain_lengths` and the small-vault
+/// sequence-hash fallback are active (`INV-P3D-JOIN-CHAIN-LENGTHS-SMALL-ONLY`).
+pub(crate) const SMALL_P3D_VAULT_CHAIN_CAP: usize = 256;
+
 /// Precomputed cross-vault join index between a `.pvault` sequence vault and its companion `.p3d` structure vault.
 pub struct P3dJoinIndex {
     /// Bitmap of `.pvault` `SeqId`s that have a matching `.p3d` structure chain.
@@ -898,9 +902,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let mut acc_matches = RoaringBitmap::new();
         acc_matches.extend(matched_pairs.iter().map(|e| e.pvault_seq_id));
-        let has_multi_chain_seqs = matched_pairs
-            .windows(2)
-            .any(|w| w[0].pvault_seq_id == w[1].pvault_seq_id);
+        let has_multi_chain_seqs = (matched_pairs.len() as u64) > acc_matches.len();
         P3dJoinIndex {
             acc_matches,
             chain_lengths,
@@ -981,6 +983,11 @@ impl<S: VaultStorage> VaultService<S> {
             && u64::from(p3d_sidecar.expected_num_seqs) == p1d_hdr.num_seqs
     }
 
+    #[inline]
+    pub(crate) fn warm_p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
+        self.p3d_join_cache.get()
+    }
+
     pub(crate) fn p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
         if self.is_coindexed_p3d() {
             return None;
@@ -989,7 +996,9 @@ impl<S: VaultStorage> VaultService<S> {
         Some(self.p3d_join_cache.get_or_init(|| {
             let chains = p3d.index_view().chains();
             let mut chain_lengths = RoaringBitmap::new();
-            chain_lengths.extend(chains.iter().map(|c| u32::from(c.span_len)));
+            if chains.len() <= SMALL_P3D_VAULT_CHAIN_CAP {
+                chain_lengths.extend(chains.iter().map(|c| u32::from(c.span_len)));
+            }
 
             let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
             let sidecar_path = self

@@ -177,6 +177,67 @@ pub fn p3djoin_companion_path(pvault_path: &Path) -> PathBuf {
 /// Maximum `.p3djoin` sidecar file size accepted on load (`512 MiB`).
 const MAX_SIDECAR_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Maximum `.p3djoin` entry count for which `try_load_p3djoin_sidecar` executes a full
+/// $O(N_{\text{entries}})$ `entries_crc32c` and per-entry monotonicity pass (`INV-P3DJOIN-SIDECAR-FAST-OPEN`).
+/// Sidecars above this threshold validate header CRC32C, parent stamps, `bitmap_crc32c`, `NonMaxU32`
+/// `chain_id` niches, and $O(1)$ first/last boundary ordering and bounds.
+pub const MAX_FULL_VALIDATE_P3DJOIN_ENTRIES: usize = 1_024;
+
+#[inline]
+fn entry_within_parent_bounds(entry: P3dJoinEntry, stamp: &P3dJoinParentStamp) -> bool {
+    u64::from(entry.pvault_seq_id) < stamp.pvault_num_seqs
+        && u64::from(entry.chain_id.get()) < stamp.p3d_num_chains
+}
+
+fn decode_and_validate_p3djoin_entries(
+    entries_bytes: &[u8],
+    expected_entries_crc32c: u32,
+    stamp: &P3dJoinParentStamp,
+) -> Option<Box<[P3dJoinEntry]>> {
+    let (chunks, rem) = entries_bytes.as_chunks::<12>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let entries_count = chunks.len();
+    if entries_count <= MAX_FULL_VALIDATE_P3DJOIN_ENTRIES {
+        if crc32c::crc32c(entries_bytes) != expected_entries_crc32c {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(entries_count);
+        let mut prev_key: Option<(u32, u32)> = None;
+        for &chunk in chunks {
+            let entry = P3dJoinEntry::from_le_bytes(chunk)?;
+            if !entry_within_parent_bounds(entry, stamp) {
+                return None;
+            }
+            let key = (entry.pvault_seq_id, entry.chain_id.get());
+            if let Some(prev) = prev_key
+                && key <= prev
+            {
+                return None;
+            }
+            prev_key = Some(key);
+            entries.push(entry);
+        }
+        return Some(entries.into_boxed_slice());
+    }
+
+    let first = P3dJoinEntry::from_le_bytes(chunks[0])?;
+    let last = P3dJoinEntry::from_le_bytes(chunks[entries_count - 1])?;
+    if !entry_within_parent_bounds(first, stamp) || !entry_within_parent_bounds(last, stamp) {
+        return None;
+    }
+    if (first.pvault_seq_id, first.chain_id.get()) >= (last.pvault_seq_id, last.chain_id.get()) {
+        return None;
+    }
+
+    let mut entries = Vec::with_capacity(entries_count);
+    for &chunk in chunks {
+        entries.push(P3dJoinEntry::from_le_bytes(chunk)?);
+    }
+    Some(entries.into_boxed_slice())
+}
+
 /// Attempts to load and validate a cached [`super::P3dJoinIndex`] from `<vault>.p3djoin`.
 /// Returns `None` if the sidecar does not exist, fails CRC32C validation, or does not match `stamp`.
 #[must_use]
@@ -223,38 +284,18 @@ pub fn try_load_p3djoin_sidecar(
 
     let entries_bytes = &buf[64..entries_end];
     let bitmap_bytes = &buf[entries_end..];
-    if crc32c::crc32c(entries_bytes) != hdr.entries_crc32c
-        || crc32c::crc32c(bitmap_bytes) != hdr.bitmap_crc32c
-    {
+    if crc32c::crc32c(bitmap_bytes) != hdr.bitmap_crc32c {
         return None;
     }
 
     let acc_matches = RoaringBitmap::deserialize_from(bitmap_bytes).ok()?;
-    let mut entries = Vec::with_capacity(entries_count);
-    let (chunks, rem) = entries_bytes.as_chunks::<12>();
-    if !rem.is_empty() {
-        return None;
-    }
-    let mut prev_key: Option<(u32, u32)> = None;
-    for &chunk in chunks {
-        let entry = P3dJoinEntry::from_le_bytes(chunk)?;
-        let key = (entry.pvault_seq_id, entry.chain_id.get());
-        if let Some(prev) = prev_key
-            && key <= prev
-        {
-            return None;
-        }
-        prev_key = Some(key);
-        entries.push(entry);
-    }
-
-    let has_multi_chain_seqs = entries
-        .windows(2)
-        .any(|w| w[0].pvault_seq_id == w[1].pvault_seq_id);
+    let seq_to_chain =
+        decode_and_validate_p3djoin_entries(entries_bytes, hdr.entries_crc32c, stamp)?;
+    let has_multi_chain_seqs = (seq_to_chain.len() as u64) > acc_matches.len();
     Some(super::P3dJoinIndex {
         acc_matches,
         chain_lengths: chain_lengths.clone(),
-        seq_to_chain: entries.into_boxed_slice(),
+        seq_to_chain,
         has_multi_chain_seqs,
     })
 }
@@ -316,5 +357,101 @@ pub fn try_save_p3djoin_sidecar(
 
     if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_stamp(pvault_num_seqs: u64, p3d_num_chains: u64) -> P3dJoinParentStamp {
+        P3dJoinParentStamp {
+            pvault_header_crc32c: 0x1111_2222,
+            pvault_metadata_crc32c: 0x3333_4444,
+            p3d_header_crc32c: 0x5555_6666,
+            p3d_metadata_crc32c: 0x7777_8888,
+            pvault_num_seqs,
+            p3d_num_chains,
+        }
+    }
+
+    #[test]
+    fn test_p3djoin_sidecar_fast_open_large_roundtrip_and_multi_chain_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sidecar = dir.path().join("test_large.p3djoin");
+        let num_entries =
+            u32::try_from(MAX_FULL_VALIDATE_P3DJOIN_ENTRIES + 16).expect("fits in u32");
+        let stamp = dummy_stamp(u64::from(num_entries) + 100, u64::from(num_entries) + 100);
+
+        let mut acc_matches = RoaringBitmap::new();
+        let mut seq_to_chain = Vec::with_capacity(num_entries as usize + 1);
+        for i in 0..num_entries {
+            acc_matches.insert(i);
+            seq_to_chain.push(P3dJoinEntry::anchored(
+                i,
+                P3dChainId::new(i).expect("valid non-max"),
+                0,
+                120,
+            ));
+        }
+
+        let idx_1to1 = super::super::P3dJoinIndex {
+            acc_matches: acc_matches.clone(),
+            chain_lengths: RoaringBitmap::new(),
+            seq_to_chain: seq_to_chain.clone().into_boxed_slice(),
+            has_multi_chain_seqs: false,
+        };
+        try_save_p3djoin_sidecar(&sidecar, &stamp, &idx_1to1);
+
+        let loaded_1to1 =
+            try_load_p3djoin_sidecar(&sidecar, &stamp, &RoaringBitmap::new()).expect("load 1:1");
+        assert!(!loaded_1to1.has_multi_chain_seqs);
+        assert_eq!(loaded_1to1.seq_to_chain.len(), seq_to_chain.len());
+
+        // Add a second chain for the last sequence (`1:N` homodimer/multi-chain)
+        seq_to_chain.push(P3dJoinEntry::anchored(
+            num_entries - 1,
+            P3dChainId::new(num_entries).expect("valid non-max"),
+            0,
+            120,
+        ));
+        let idx_multi = super::super::P3dJoinIndex {
+            acc_matches,
+            chain_lengths: RoaringBitmap::new(),
+            seq_to_chain: seq_to_chain.into_boxed_slice(),
+            has_multi_chain_seqs: true,
+        };
+        try_save_p3djoin_sidecar(&sidecar, &stamp, &idx_multi);
+
+        let loaded_multi =
+            try_load_p3djoin_sidecar(&sidecar, &stamp, &RoaringBitmap::new()).expect("load 1:N");
+        assert!(loaded_multi.has_multi_chain_seqs);
+    }
+
+    #[test]
+    fn test_p3djoin_sidecar_fast_open_rejects_boundary_violations() {
+        let num_entries =
+            u32::try_from(MAX_FULL_VALIDATE_P3DJOIN_ENTRIES + 8).expect("fits in u32");
+        let stamp = dummy_stamp(u64::from(num_entries), u64::from(num_entries));
+
+        let mut entries = Vec::with_capacity(num_entries as usize);
+        for i in 0..num_entries {
+            entries.push(P3dJoinEntry::anchored(
+                i,
+                P3dChainId::new(i).expect("valid"),
+                0,
+                100,
+            ));
+        }
+        // Corrupt the last entry so first_key >= last_key
+        entries[num_entries as usize - 1] =
+            P3dJoinEntry::anchored(0, P3dChainId::new(0).expect("valid"), 0, 100);
+
+        let mut raw = Vec::with_capacity(entries.len() * 12);
+        for e in &entries {
+            raw.extend_from_slice(&e.to_le_bytes());
+        }
+        let crc = crc32c::crc32c(&raw);
+        assert!(decode_and_validate_p3djoin_entries(&raw, crc, &stamp).is_none());
     }
 }
