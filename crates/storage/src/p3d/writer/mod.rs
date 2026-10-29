@@ -22,15 +22,15 @@ use crate::stockholm::{IngestCluster, IngestMember};
 use crate::writer::VaultWriter;
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
-use pvault_core::packed::{pack_3di_5bit, pack_residues_5bit, unpack_residues_5bit_into};
+use pvault_core::packed::pack_3di_5bit;
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance,
     ExperimentalResolution, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC,
     PV3D_SOA_MAGIC, RamachandranClass, RawConformationEntry, RawP3dChainEntry, RawProvenanceBlock,
-    RawSectionDescriptor, RawSoaStructure3dHeader, ResidueSpan, STATE3DI_CHECKPOINT_STRIDE,
-    SecondaryStructure, SectionKind, SeqHash64, ShardId, SidecarHeader, SidecarKind, State3Di,
-    Structure3dColumnId, StructureSource, TaxId, TopologyMode, aligned_p3d_u8_col_byte_len,
-    aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
+    RawSectionDescriptor, RawSoaStructure3dHeader, Residue, ResidueSpan,
+    STATE3DI_CHECKPOINT_STRIDE, SecondaryStructure, SectionKind, SeqHash64, ShardId, SidecarHeader,
+    SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
+    aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
 };
 use rayon::prelude::*;
 use std::fs::{self, File};
@@ -77,8 +77,30 @@ struct StagedP3dChain {
     sheet_pct_q: u8,
     coil_pct_q: u8,
     packed_3di: Vec<u8>,
-    packed_residues: Vec<u8>,
+    residues: Vec<Residue>,
     state0: StagedState0Frame,
+}
+
+/// Pre-encoded 3D chain payload produced on Rayon worker threads during batch ingestion.
+pub(super) struct PreparedP3dChain {
+    pub(super) accession: String,
+    pub(super) secondary_accession: Option<String>,
+    pub(super) description: String,
+    pub(super) tax_id: Option<TaxId>,
+    pub(super) seq_hash: SeqHash64,
+    pub(super) span: ResidueSpan,
+    pub(super) resolution: Option<ExperimentalResolution>,
+    pub(super) source: StructureSource,
+    pub(super) mean_plddt: u8,
+    pub(super) min_plddt_q: u8,
+    pub(super) helix_pct_q: u8,
+    pub(super) sheet_pct_q: u8,
+    pub(super) coil_pct_q: u8,
+    pub(super) packed_3di: Vec<u8>,
+    pub(super) residues: Vec<Residue>,
+    pub(super) state0_bytes_if_no_variants: Option<Vec<u8>>,
+    pub(super) state0_with_variants: Option<(AnchoredTorsionFrame, Vec<P3dVariantInput>)>,
+    pub(super) num_conformations: u64,
 }
 
 /// Atomic builder/writer for `.p3d` Orthogonal 3D Structural Vault containers.
@@ -213,7 +235,7 @@ impl StructureVaultWriter {
         Ok(())
     }
 
-    pub fn add_chain(&mut self, chain: P3dChainInput) -> anyhow::Result<()> {
+    pub(super) fn prepare_chain_input(chain: P3dChainInput) -> anyhow::Result<PreparedP3dChain> {
         Self::validate_chain_input(&chain)?;
 
         let seq_hash = chain.seq_hash();
@@ -223,7 +245,6 @@ impl StructureVaultWriter {
         } else {
             pack_3di_5bit(&chain.states_3di)
         };
-        let packed_residues = pack_residues_5bit(&chain.residues);
 
         let (h_pct, s_pct, c_pct) = chain.state0_frame.secondary_structure_pcts();
         #[expect(
@@ -258,23 +279,14 @@ impl StructureVaultWriter {
             .min()
             .unwrap_or(chain.mean_plddt);
 
-        let state0 = if chain.variants.is_empty() {
-            let state0_bytes = chain.state0_frame.to_bytes();
-            let (pack_offset, byte_len) =
-                self.cold_pack
-                    .append_aligned(&state0_bytes, 1, self.spool_dir.as_deref())?;
-            StagedState0Frame::PreSpooled {
-                pack_offset,
-                byte_len,
-            }
+        let num_conformations = 1 + (chain.variants.len() as u64);
+        let (state0_bytes_if_no_variants, state0_with_variants) = if chain.variants.is_empty() {
+            (Some(chain.state0_frame.to_bytes()), None)
         } else {
-            StagedState0Frame::WithVariants {
-                state0_frame: chain.state0_frame,
-                variants: chain.variants,
-            }
+            (None, Some((chain.state0_frame, chain.variants)))
         };
 
-        self.chains.push(StagedP3dChain {
+        Ok(PreparedP3dChain {
             accession: chain.accession,
             secondary_accession: chain.secondary_accession,
             description: chain.description,
@@ -289,10 +301,58 @@ impl StructureVaultWriter {
             sheet_pct_q,
             coil_pct_q,
             packed_3di,
-            packed_residues,
+            residues: chain.residues,
+            state0_bytes_if_no_variants,
+            state0_with_variants,
+            num_conformations,
+        })
+    }
+
+    pub(super) fn add_prepared_chain(&mut self, prepared: PreparedP3dChain) -> anyhow::Result<()> {
+        let state0 = if let Some(ref state0_bytes) = prepared.state0_bytes_if_no_variants {
+            let (pack_offset, byte_len) =
+                self.cold_pack
+                    .append_aligned(state0_bytes, 1, self.spool_dir.as_deref())?;
+            StagedState0Frame::PreSpooled {
+                pack_offset,
+                byte_len,
+            }
+        } else if let Some((state0_frame, variants)) = prepared.state0_with_variants {
+            StagedState0Frame::WithVariants {
+                state0_frame,
+                variants,
+            }
+        } else {
+            anyhow::bail!(
+                "PreparedP3dChain '{}' missing state0 payload",
+                prepared.accession
+            );
+        };
+
+        self.chains.push(StagedP3dChain {
+            accession: prepared.accession,
+            secondary_accession: prepared.secondary_accession,
+            description: prepared.description,
+            tax_id: prepared.tax_id,
+            seq_hash: prepared.seq_hash,
+            span: prepared.span,
+            resolution: prepared.resolution,
+            source: prepared.source,
+            mean_plddt: prepared.mean_plddt,
+            min_plddt_q: prepared.min_plddt_q,
+            helix_pct_q: prepared.helix_pct_q,
+            sheet_pct_q: prepared.sheet_pct_q,
+            coil_pct_q: prepared.coil_pct_q,
+            packed_3di: prepared.packed_3di,
+            residues: prepared.residues,
             state0,
         });
         Ok(())
+    }
+
+    pub fn add_chain(&mut self, chain: P3dChainInput) -> anyhow::Result<()> {
+        let prepared = Self::prepare_chain_input(chain)?;
+        self.add_prepared_chain(prepared)
     }
 
     fn append_chain_conformations(
@@ -515,7 +575,7 @@ impl StagedCompanionP1d {
 }
 
 impl StructureVaultWriter {
-    fn stage_companion_p1d(&self, target_path: &Path) -> anyhow::Result<StagedCompanionP1d> {
+    fn stage_companion_p1d(&mut self, target_path: &Path) -> anyhow::Result<StagedCompanionP1d> {
         let final_p1d = p3d_p1d_companion_path(target_path);
         let final_pvpack = crate::format::pvpack_companion_path(&final_p1d);
         let tmp_p1d = staging_path(&final_p1d);
@@ -532,15 +592,14 @@ impl StructureVaultWriter {
         if let Some(ref prov) = self.provenance {
             p1d_writer = p1d_writer.with_provenance(prov.clone());
         }
-        for (chain_idx, chain) in self.chains.iter().enumerate() {
+        for (chain_idx, chain) in self.chains.iter_mut().enumerate() {
             let seq_len = chain.span.len.get();
-            let mut residues = Vec::with_capacity(usize::from(seq_len));
-            if !unpack_residues_5bit_into(
-                &chain.packed_residues,
-                usize::from(seq_len),
-                &mut residues,
-            ) {
-                anyhow::bail!("Failed to unpack staged residues for chain {chain_idx}");
+            let residues = std::mem::take(&mut chain.residues);
+            if residues.len() != usize::from(seq_len) {
+                anyhow::bail!(
+                    "Staged residues len ({}) != span len ({seq_len}) for chain {chain_idx}",
+                    residues.len()
+                );
             }
             let family_accession = chain.secondary_accession.clone().unwrap_or_default();
             let member = IngestMember {
@@ -938,6 +997,48 @@ mod tests {
         assert!(
             mixed_res.is_err(),
             "Expected HeaderPageSpooler to reject mixed non-pack and cold_pack flushes"
+        );
+    }
+
+    #[test]
+    fn direct_singleton_fast_path_rejects_multi_member_clusters_and_extracts_gene_symbol() {
+        let residues: Vec<Residue> = b"ACDEF"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut writer =
+            VaultWriter::new(TopologyMode::Monolithic).with_per_seq_explicit_family_names(true);
+
+        // Multi-member cluster must be rejected on the direct singleton fast path.
+        let multi_res = writer.add_cluster(IngestCluster {
+            family_accession: "FAM_MULTI".to_owned(),
+            family_id_name: String::new(),
+            centroid: residues.clone(),
+            col_entropy_bins: Vec::new(),
+            members: vec![
+                IngestMember {
+                    accession: "SEQ_1".to_owned(),
+                    description: "first".to_owned(),
+                    tax_id: TaxId::new(9606),
+                    seq_len: 5,
+                    pct_id_to_centroid: 100,
+                    cov_to_centroid: 100,
+                    delta_from_centroid: None,
+                },
+                IngestMember {
+                    accession: "SEQ_2".to_owned(),
+                    description: "second".to_owned(),
+                    tax_id: TaxId::new(9606),
+                    seq_len: 5,
+                    pct_id_to_centroid: 100,
+                    cov_to_centroid: 100,
+                    delta_from_centroid: None,
+                },
+            ],
+        });
+        assert!(
+            multi_res.is_err(),
+            "Expected direct singleton fast path to reject multi-member cluster"
         );
     }
 }

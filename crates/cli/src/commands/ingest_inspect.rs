@@ -2,9 +2,9 @@
 
 use super::{build_provenance_from_cli, open_vault_service, read_proc_status_mib};
 use crate::{ExportPdbArgs, Ingest3dArgs, IngestArgs, InspectArgs, InspectScope, Train3diArgs};
-use pvault_core::types::{ClusterId, P3dChainId, P3dSectionKind, Residue, SeqId, TopologyMode};
+use pvault_core::types::{ClusterId, P3dSectionKind, Residue, SeqId, TopologyMode};
 use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
-use pvault_query::reader::{ClusterSelector, LookupQuery, VaultConservationExt, VaultEpistasisExt};
+use pvault_query::reader::{ClusterSelector, VaultConservationExt, VaultEpistasisExt};
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
@@ -142,40 +142,15 @@ pub(crate) fn cmd_export_pdb(
     explicit_p3d: Option<&std::path::Path>,
     state_idx: u16,
 ) -> anyhow::Result<()> {
-    let is_standalone_p3d = args
-        .vault
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"));
-
-    let pdb_text = if is_standalone_p3d {
-        let p3d = StructureVaultReader::open_path(&args.vault)?;
-        let selector_owned;
-        let selector = if let Some(raw_sid) = args.target.seq_id {
-            let cid = P3dChainId::new(raw_sid)
-                .ok_or_else(|| anyhow::anyhow!("Invalid chain/seq_id {raw_sid}"))?;
-            selector_owned = format!("chain_{}", cid.get());
-            selector_owned.as_str()
-        } else if let Some(ref acc_query) = args.target.accession {
-            acc_query.as_str()
-        } else {
-            anyhow::bail!("One of --seq-id or --accession is required");
-        };
-        p3d.export_chain_pdb(selector, state_idx)?
-    } else {
-        let service = open_vault_service(&args.vault, explicit_p3d)?;
-        let seq_id = if let Some(raw_sid) = args.target.seq_id {
-            SeqId::new(raw_sid).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_sid}"))?
-        } else if let Some(ref acc) = args.target.accession {
-            let recs = service.lookup(LookupQuery::ExactAccession(acc))?;
-            let rec = recs.first().ok_or_else(|| {
-                anyhow::anyhow!("Accession '{acc}' not found in {}", args.vault.display())
-            })?;
-            SeqId::new(rec.seq_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {}", rec.seq_id))?
-        } else {
-            anyhow::bail!("One of --seq-id or --accession is required");
-        };
+    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let pdb_text = if let Some(raw_sid) = args.target.seq_id {
+        let seq_id =
+            SeqId::new(raw_sid).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_sid}"))?;
         service.export_sequence_pdb(seq_id, state_idx)?
+    } else if let Some(ref acc) = args.target.accession {
+        service.export_pdb_by_accession(acc, state_idx)?
+    } else {
+        anyhow::bail!("One of --seq-id or --accession is required");
     };
 
     if args.output.as_os_str() == "-" {

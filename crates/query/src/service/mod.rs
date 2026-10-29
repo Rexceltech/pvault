@@ -59,6 +59,8 @@ pub struct P3dJoinIndex {
     /// Sorted `P3dJoinEntry` records (`(pvault_seq_id, chain_id)`) enabling $O(1)$ / L1-gallop `.p3d`
     /// chain and 1D coordinate window resolution without decompressing Cold Header Pages or `.pvpack` deltas.
     pub seq_to_chain: Box<[P3dJoinEntry]>,
+    /// True if any `pvault_seq_id` in `seq_to_chain` maps to two or more `.p3d` chains (`run_len > 1`).
+    pub has_multi_chain_seqs: bool,
 }
 
 impl P3dJoinIndex {
@@ -780,10 +782,14 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let mut acc_matches = RoaringBitmap::new();
         acc_matches.extend(matched_pairs.iter().map(|e| e.pvault_seq_id));
+        let has_multi_chain_seqs = matched_pairs
+            .windows(2)
+            .any(|w| w[0].pvault_seq_id == w[1].pvault_seq_id);
         P3dJoinIndex {
             acc_matches,
             chain_lengths,
             seq_to_chain: matched_pairs.into_boxed_slice(),
+            has_multi_chain_seqs,
         }
     }
 

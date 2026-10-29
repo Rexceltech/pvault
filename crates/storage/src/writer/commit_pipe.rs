@@ -3,6 +3,7 @@
 use super::EncodedCluster;
 use super::sinks::AssembledClusterSections;
 use crate::metadata::PreDecomposedMemberMeta;
+use crate::metadata::page_builder::ResolvedPageSlotInput;
 use crate::spool::BufTempFile;
 use pvault_core::search::SyncmerBucketId;
 use pvault_core::types::{
@@ -222,6 +223,93 @@ impl CommitSinkState {
         }
     }
 
+    fn commit_direct_singleton<'a>(
+        &mut self,
+        encoded: &'a EncodedCluster,
+        tier_mask: u8,
+    ) -> anyhow::Result<ResolvedPageSlotInput<'a>> {
+        let m = &encoded.member_meta[0];
+        let (acc, desc) = encoded.member_acc_desc(m);
+        let family_acc = encoded.family_accession();
+        let cluster_idx = u32::try_from(self.assembled.total_clusters)?;
+        let first_seq_id = self.current_seq_id;
+        let centroid_len = encoded.centroid_len;
+
+        let fam_id =
+            self.resolve_family_id_by_parts(family_acc, acc, encoded.family_hash, cluster_idx)?;
+        let spool_dir = self.spool_dir.as_deref();
+
+        self.assembled.centroid_arena.append(
+            &encoded.packed_centroid_aa,
+            &[],
+            false,
+            spool_dir,
+            self.centroid_spool_threshold_bytes,
+        )?;
+
+        self.assembled.total_residues = self
+            .assembled
+            .total_residues
+            .saturating_add(u64::from(centroid_len));
+
+        let single_entry = RawSeqEntry {
+            local_delta_len: 0,
+            seq_len: centroid_len,
+            pct_id_to_centroid: 100,
+            cov_to_centroid: 100,
+        };
+        self.assembled.seq_dir.append_cluster_entries(
+            &[single_entry],
+            &[ClusterDeltaOffset::ZERO],
+            spool_dir,
+        )?;
+
+        self.assembled.syncmer_index.append_cluster(
+            first_seq_id,
+            centroid_len,
+            &encoded.syncmer_buckets,
+            spool_dir,
+        )?;
+
+        self.assembled.biophys_index.append_cluster_biophys(
+            &encoded.member_biophys[..1],
+            &[centroid_len],
+            encoded.cluster_biophys_zone.mean_res_mass_q,
+            None,
+            spool_dir,
+        )?;
+
+        let mut pre = m.pre;
+        if pre.gene_symbol.is_none() && !family_acc.is_empty() {
+            pre.gene_symbol = pvault_core::types::GeneSymbol::extract_from_header(family_acc, "");
+        }
+        if self.assembled.has_tier_masks {
+            if (tier_mask & 0x01) != 0 {
+                pre.reviewed = true;
+            }
+            self.assembled.tier_masks.push(tier_mask);
+            self.assembled
+                .domain_bounds
+                .push(extract_domain_bounds(acc, pre.range, centroid_len));
+            self.assembled
+                .dom_family_ids
+                .push(fam_id.map_or(0, FamilyId::get));
+        }
+
+        let slot_input = self.assembled.meta_builder.stage_sequence_for_page_batch(
+            acc,
+            &pre,
+            desc,
+            m.tax_id,
+            fam_id,
+            centroid_len,
+        )?;
+
+        self.current_seq_id += 1;
+        self.assembled.total_clusters += 1;
+        Ok(slot_input)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "cohesive batch commit pipeline partitioning multi-member clusters into Range A and deferring singletons to SingletonSpool"
@@ -240,9 +328,20 @@ impl CommitSinkState {
             let cluster_tiers = job.batch_tiers.get(c_pos).map_or(&[][..], Vec::as_slice);
             if encoded.member_meta.len() == 1 {
                 let t_mask = cluster_tiers.first().copied().unwrap_or(0);
-                self.singleton_spool
-                    .push(encoded, t_mask, self.spool_dir.as_deref())?;
+                if self.assembled.force_per_seq_explicit_family_names {
+                    let slot_input = self.commit_direct_singleton(encoded, t_mask)?;
+                    resolved_page_inputs.push(slot_input);
+                } else {
+                    self.singleton_spool
+                        .push(encoded, t_mask, self.spool_dir.as_deref())?;
+                }
                 continue;
+            }
+            if self.assembled.force_per_seq_explicit_family_names {
+                anyhow::bail!(
+                    "Multi-member cluster (len={}) rejected in direct-singleton explicit family-name mode",
+                    encoded.member_meta.len()
+                );
             }
 
             let cluster_idx = u32::try_from(self.assembled.raw_clusters.len())?;

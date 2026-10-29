@@ -1,6 +1,6 @@
 //! Search, 3D Geometry, `ColabFold`, and MCP Server Subcommand Handlers (`crates/cli/src/commands_search.rs`).
 
-use crate::commands::{open_companion_p3d, open_vault_service, open_vault_services};
+use crate::commands::{open_vault_service, open_vault_services};
 use crate::{
     CliColabFoldMode, CliOutputFormat, CliSearchMode, ColabfoldArgs, Measure3dArgs, SearchArgs,
     ServeMcpArgs,
@@ -24,14 +24,6 @@ use std::sync::Arc;
 impl SearchArgs {
     fn wants_json(&self) -> bool {
         self.json || matches!(self.format, Some(CliOutputFormat::Json))
-    }
-
-    fn is_standalone_p3d(&self) -> bool {
-        self.vault.len() == 1
-            && self.vault[0]
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
     }
 }
 
@@ -98,46 +90,17 @@ fn run_search_3di(
     min_pct_id_3di: Percentage,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let hits = if args.is_standalone_p3d() {
-        let p3d = pvault_storage::p3d::StructureVaultReader::open_path(&args.vault[0])?;
-        let trimmed = query.trim();
-        if let Some(sel) = pvault_storage::p3d::P3dChainSelector::parse(trimmed)
-            && p3d.resolve_and_load_chain_by_p3d_selector(sel).is_ok()
-        {
-            p3d.search_3di_homologs(
-                pvault_storage::p3d::P3dStructuralQueryInput::ByChainSelector(sel),
-                min_pct_id_3di.get(),
-                args.limit,
-            )?
-        } else {
-            let residues: Vec<pvault_core::types::Residue> = trimmed
-                .bytes()
-                .filter_map(pvault_core::types::Residue::from_ascii)
-                .collect();
-            if residues.is_empty() {
-                anyhow::bail!("Query '{trimmed}' did not match any .p3d chain or valid sequence");
-            }
-            p3d.search_3di_homologs(
-                pvault_storage::p3d::P3dStructuralQueryInput::BySequenceOnly {
-                    residues: &residues,
-                },
-                min_pct_id_3di.get(),
-                args.limit,
-            )?
-        }
+    let services = open_vault_services(&args.vault, explicit_p3d)?;
+    let hits = if services.len() == 1 {
+        services[0]
+            .1
+            .search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?
     } else {
-        let services = open_vault_services(&args.vault, explicit_p3d)?;
-        if services.len() == 1 {
-            services[0]
-                .1
-                .search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?
-        } else {
-            let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-                .iter()
-                .map(|(n, s)| (n.as_str(), s.clone()))
-                .collect();
-            federated_search_3di_by_query_str(&refs, query, min_pct_id_3di.get(), args.limit)?
-        }
+        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.clone()))
+            .collect();
+        federated_search_3di_by_query_str(&refs, query, min_pct_id_3di.get(), args.limit)?
     };
 
     write_3di_search_results(args, &hits, out)
@@ -394,36 +357,15 @@ pub(crate) fn cmd_measure_3d(
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let pairs = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs(&args.pairs)?;
-    let is_standalone_p3d = args
-        .vault
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"));
-
     let target = args.target.to_measure_3d_target()?;
-    let report = if is_standalone_p3d {
-        let p3d = pvault_storage::p3d::StructureVaultReader::open_path(&args.vault)?;
-        let selector = match target {
-            pvault_query::service::Measure3dTarget::BySeqId(sid) => {
-                let cid = pvault_core::types::P3dChainId::new(sid.get())
-                    .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", sid.get()))?;
-                pvault_storage::p3d::P3dChainSelector::ByChainId(cid)
-            }
-            pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
-                pvault_storage::p3d::P3dChainSelector::ByAccession(acc.as_str())
-            }
-        };
-        p3d.measure_chain_geometry_by_selector(selector, &pairs, args.hinge_rad)?
-    } else {
-        let service = open_vault_service(&args.vault, explicit_p3d)?;
-        match target {
-            pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
-                let query = Geometry3dQuery::new(seq_id, pairs, args.hinge_rad);
-                service.measure_3d_geometry(&query)?
-            }
-            pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
-                service.measure_3d_by_accession(acc, pairs, args.hinge_rad)?
-            }
+    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let report = match target {
+        pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
+            let query = Geometry3dQuery::new(seq_id, pairs, args.hinge_rad);
+            service.measure_3d_geometry(&query)?
+        }
+        pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
+            service.measure_3d_by_accession(acc, pairs, args.hinge_rad)?
         }
     };
 
@@ -541,27 +483,20 @@ pub(crate) fn cmd_serve_mcp(
     args: &ServeMcpArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let mut resolved_vault = args.vault.clone();
-    let mut default_vault_alias: Option<String> = None;
-    if !resolved_vault.exists()
-        && let Some(file_name) = resolved_vault.file_name().and_then(|s| s.to_str())
-        && let Some((parent_name, _tier)) =
-            VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias(file_name)
-    {
-        let parent_path = resolved_vault.with_file_name(parent_name);
-        if parent_path.exists() {
-            default_vault_alias = Some(file_name.to_owned());
-            resolved_vault = parent_path;
-        }
-    }
-    let storage = LocalMmapStorage::open(&resolved_vault)?;
-    let reader = VaultReader::open(storage)?;
-    let mut server = McpServer::new(reader);
+    let default_vault_alias = (!args.vault.exists())
+        .then(|| args.vault.file_name().and_then(|s| s.to_str()))
+        .flatten()
+        .filter(|name| {
+            VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias(name).is_some()
+        })
+        .map(str::to_owned);
+    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let mut server = McpServer::with_shared(Arc::clone(service.reader()));
     if let Some(alias) = default_vault_alias {
         server = server.with_default_vault_name(alias);
     }
-    if let Some(p3d) = open_companion_p3d(&resolved_vault, explicit_p3d)? {
-        server = server.with_structure_vault(p3d);
+    if let Some(p3d) = service.structure_vault() {
+        server = server.with_structure_vault(Arc::clone(p3d));
     }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

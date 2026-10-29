@@ -248,10 +248,14 @@ pub fn try_load_p3djoin_sidecar(
         entries.push(entry);
     }
 
+    let has_multi_chain_seqs = entries
+        .windows(2)
+        .any(|w| w[0].pvault_seq_id == w[1].pvault_seq_id);
     Some(super::P3dJoinIndex {
         acc_matches,
         chain_lengths: chain_lengths.clone(),
         seq_to_chain: entries.into_boxed_slice(),
+        has_multi_chain_seqs,
     })
 }
 

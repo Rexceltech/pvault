@@ -1,0 +1,218 @@
+//! Pass 0 (Index Bitmaps), Pass 1 (`ClusterDir`), and Pass 2 (`SeqDir` + `SeqBiophys`) scan evaluators (`pvault_query::dsl::eval::fused::pass_scans`).
+
+use pvault_core::types::LengthBucket;
+use roaring::RoaringBitmap;
+
+use crate::backend::VaultStorage;
+use crate::reader::SoaBiophysScanConfig;
+use crate::service::{ConformationFilter, VaultService};
+
+use super::plan::FusedAndPlan;
+
+impl<S: VaultStorage> VaultService<S> {
+    pub(super) fn run_fused_pass0(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
+        hoist_p3d_preds: bool,
+    ) -> anyhow::Result<bool> {
+        for expr in &plan.tier0_exprs {
+            let cand = running.as_ref().or(initial_candidates);
+            let next = self.eval_expr_with_candidates(expr, cand)?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+
+        if plan.has_3d_with_ensemble
+            && !hoist_p3d_preds
+            && (plan.p3d_preds.is_empty() || plan.has_pass1_or_pass2())
+        {
+            let cand = running.as_ref().or(initial_candidates);
+            let next = self.eval_has_3d_filter(cand, ConformationFilter::With3dEnsemble);
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+
+        // Skip materializing a coarse LengthBucket union over the full vault when the query will
+        // either restrict to `.p3d` chains (`hoist_p3d_preds` or `has_3d_with_ensemble`) or
+        // immediately run a pipelined cluster/zone + SeqDir scan that checks `entry.seq_len` directly
+        // without allocating a multi-hundred-million-bit intermediate bitmap.
+        let has_prior_candidates = running.is_some() || initial_candidates.is_some();
+        let skip_full_vault_len_bucket_union = hoist_p3d_preds
+            || plan.has_3d_with_ensemble
+            || (!has_prior_candidates
+                && plan.p3d_preds.is_empty()
+                && plan.tier1_other_exprs.is_empty()
+                && (plan.can_fuse_exact_biophys_with_pass1_or_pass2(false)
+                    || plan.can_fuse_cluster_and_seq_dir()));
+
+        if !plan.hoisted_len_bounds.is_empty() {
+            let mut merged_min = 0u16;
+            let mut merged_max = u16::MAX;
+            for &(lo, hi) in &plan.hoisted_len_bounds {
+                merged_min = merged_min.max(lo);
+                merged_max = merged_max.min(hi);
+            }
+            if merged_min > merged_max {
+                return Ok(false);
+            }
+            if !skip_full_vault_len_bucket_union {
+                let meta = self.reader().metadata();
+                let min_b = LengthBucket::from_len(merged_min).as_usize();
+                let max_b = LengthBucket::from_len(merged_max).as_usize();
+                if let Some(cur) = running {
+                    if min_b == max_b {
+                        *cur &= meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
+                        if cur.is_empty() {
+                            return Ok(false);
+                        }
+                    }
+                } else if let Some(init) = initial_candidates {
+                    if min_b == max_b {
+                        let mut intersected = meta
+                            .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
+                            .clone();
+                        intersected &= init;
+                        if intersected.is_empty() {
+                            return Ok(false);
+                        }
+                        *running = Some(intersected);
+                    }
+                } else {
+                    let mut bucket_union = meta
+                        .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
+                        .clone();
+                    for b_idx in (min_b + 1)..=max_b {
+                        bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+                    }
+                    if bucket_union.is_empty() {
+                        return Ok(false);
+                    }
+                    *running = Some(bucket_union);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    pub(super) fn run_fused_pass1_and_pass2_pipelined(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        fuse_exact_biophys: bool,
+    ) -> anyhow::Result<bool> {
+        if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+            return Ok(false);
+        }
+        let reader = self.reader();
+        let view = reader.index_view();
+        let _ent_guard = (running.is_none() && !plan.conserved_pct_preds.is_empty())
+            .then(|| reader.scoped_sequential_centroid_entropy());
+
+        let next = if fuse_exact_biophys {
+            let has_seq_pred = plan.has_seq_dir_pass2();
+            let cfg = SoaBiophysScanConfig {
+                compiled_biophys: &plan.compiled_exact_biophys,
+                has_cluster_pred: plan.has_cluster_pass1(),
+                has_seq_pred,
+                needs_member_deltas: plan.needs_member_deltas(),
+                only_centroids: plan.only_centroids(),
+                include_singletons: plan.can_match_any_singleton(),
+                singleton_needs_pred: plan.singleton_needs_pred(),
+            };
+            reader.filter_by_cluster_zone_and_seq_predicate_opt(
+                running.as_ref(),
+                cfg,
+                |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
+                |_, entry| plan.matches_seq_dir_pass2(*entry),
+            )
+        } else {
+            reader.filter_by_cluster_and_seq_predicate_opt(
+                running.as_ref(),
+                |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
+                |_, entry| plan.matches_seq_dir_pass2(*entry),
+            )
+        };
+        if next.is_empty() {
+            return Ok(false);
+        }
+        *running = Some(next);
+
+        for expr in &plan.tier2_other_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn run_fused_pass1_clusters(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+    ) -> anyhow::Result<bool> {
+        if plan.has_cluster_pass1() {
+            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                return Ok(false);
+            }
+            let reader = self.reader();
+            let view = reader.index_view();
+            let _ent_guard = (running.is_none() && !plan.conserved_pct_preds.is_empty())
+                .then(|| reader.scoped_sequential_centroid_entropy());
+            let next = reader.filter_by_cluster_predicate_opt(running.as_ref(), |cid, cmeta| {
+                plan.matches_cluster_pass1(&view, cid, cmeta)
+            });
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+
+        for expr in &plan.tier1_other_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn run_fused_pass2_seq_dir(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+    ) -> anyhow::Result<bool> {
+        if plan.has_seq_dir_pass2() {
+            if running.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                return Ok(false);
+            }
+            let out = self
+                .reader()
+                .filter_by_seq_entry_predicate(running.as_ref(), |_, entry| {
+                    plan.matches_seq_dir_pass2(*entry)
+                });
+            if out.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(out);
+        }
+
+        for expr in &plan.tier2_other_exprs {
+            let next = self.eval_expr_with_candidates(expr, running.as_ref())?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+        Ok(true)
+    }
+}

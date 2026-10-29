@@ -282,6 +282,17 @@ impl VaultWriter {
     /// Appends a cluster to the writer, flushing any full batch in parallel across Rayon worker threads
     /// and propagating I/O or encoding errors immediately.
     pub fn add_cluster(&mut self, cluster: IngestCluster) -> anyhow::Result<()> {
+        if self
+            .sink_state
+            .as_ref()
+            .is_some_and(|st| st.assembled.force_per_seq_explicit_family_names)
+            && cluster.members.len() != 1
+        {
+            anyhow::bail!(
+                "direct singleton fast path requires singleton-only clusters (got {} members)",
+                cluster.members.len()
+            );
+        }
         let cluster_bytes = cluster.estimated_byte_footprint();
         let cluster_residues: u64 = cluster.members.iter().map(|m| u64::from(m.seq_len)).sum();
         self.pending_seqs += cluster.members.len();

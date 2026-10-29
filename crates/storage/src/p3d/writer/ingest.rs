@@ -1,6 +1,6 @@
 //! Streaming Tar/Directory/File 3D Structure Ingestion Pipeline (`pvault_storage::p3d::writer::ingest`).
 
-use super::{StructureVaultWriter, align_up_u64};
+use super::{PreparedP3dChain, StructureVaultWriter, align_up_u64};
 use crate::config::PvaultResourceConfig;
 use crate::format::p3d_pack_companion_path;
 use crate::metadata::HeaderPageCodec;
@@ -86,9 +86,8 @@ struct RawArchiveEntry {
     payload: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
 struct DecodedBatchItem {
-    chains: Vec<P3dChainInput>,
+    chains: Vec<PreparedP3dChain>,
     sampled_rmsd_sum: f64,
     sampled_rmsd_max: f32,
     sampled_rmsd_count: u64,
@@ -185,7 +184,7 @@ fn decode_structure_entry(
             &mut sampled_rmsd_max,
             &mut sampled_rmsd_count,
         )? {
-            out_chains.push(chain_input);
+            out_chains.push(StructureVaultWriter::prepare_chain_input(chain_input)?);
         }
     }
 
@@ -309,8 +308,8 @@ fn process_entry_batch(
                 acc.sampled_rmsd_count += item.sampled_rmsd_count;
                 for chain in item.chains {
                     acc.total_residues += u64::from(chain.span.len.get());
-                    acc.num_conformations += 1 + (chain.variants.len() as u64);
-                    writer.add_chain(chain)?;
+                    acc.num_conformations += chain.num_conformations;
+                    writer.add_prepared_chain(chain)?;
                 }
             }
             Err(err) => {
