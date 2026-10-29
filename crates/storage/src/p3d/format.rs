@@ -508,6 +508,14 @@ impl<'a> AccessionDomainQuery<'a> {
     }
 }
 
+/// Maximum number of `.p3d` chains validated via full $O(N_{\text{chains}})$ relational scan
+/// under [`IntegrityPolicy::HeaderOnlyFastOpen`] (`INV-P3D-FAST-OPEN-BOUNDARY`).
+///
+/// Vaults exceeding this threshold execute $O(1)$ boundary validation (`idx = 0` and `idx = last`)
+/// on fast open, reserving the full $O(N_{\text{chains}})$ relational walk for
+/// [`IntegrityPolicy::VerifyAllCrc32c`] (`StructureVaultReader::verify_checksums`).
+pub const MAX_FAST_OPEN_FULL_VALIDATE_CHAINS: usize = 1_024;
+
 /// Zero-copy, bounds-and-CRC32C-verified view over the pinned index region (`Sections 0..=4`) of a `.p3d` container (`PVAULT32`).
 #[derive(Copy, Clone)]
 pub struct P3dPinnedIndexView<'a> {
@@ -526,11 +534,85 @@ pub struct P3dPinnedIndexView<'a> {
 impl<'a> P3dPinnedIndexView<'a> {
     /// Validates `.p3d` `SidecarHeader`, `PVAULT32` magic, section alignment/bounds, sort order of `ChainJoinDir`,
     /// `State3DiArena` checkpoints, `SoaStructure3dView`, and CRC32C checksums.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Sequential validation of SidecarHeader, RawP3dHeader, sections, State3DiArena, and SoaStructure3dView"
-    )]
     pub fn parse_and_validate(raw: &'a [u8], policy: IntegrityPolicy) -> anyhow::Result<Self> {
+        let (sidecar_header, header) = Self::validate_p3d_headers(raw)?;
+
+        let chains: &'a [RawP3dChainEntry] = Self::cast_pod_section(
+            raw,
+            header,
+            P3dSectionKind::ChainJoinDir,
+            header.num_chains,
+            policy,
+        )?;
+        let confs: &'a [RawConformationEntry] = Self::cast_pod_section(
+            raw,
+            header,
+            P3dSectionKind::ConformationDir,
+            header.num_conformations,
+            policy,
+        )?;
+        let state3di_arena =
+            Self::slice_section(raw, header, P3dSectionKind::State3DiArena, policy)?;
+        let metadata_arena =
+            Self::slice_section(raw, header, P3dSectionKind::ChainMetadataArena, policy)?;
+
+        let num_chains = usize::try_from(header.num_chains)?;
+        let (state3di_checkpoints, state3di_data) =
+            Self::split_state3di_arena(state3di_arena, num_chains)?;
+        let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
+        let expected_legacy_soa_len = expected_legacy_soa_structure3d_byte_len(num_chains);
+        if metadata_arena.len() != expected_soa_len
+            && metadata_arena.len() != expected_legacy_soa_len
+        {
+            anyhow::bail!(
+                "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {expected_soa_len} (or legacy {expected_legacy_soa_len}) for {num_chains} chains",
+                metadata_arena.len()
+            );
+        }
+        let soa_3d =
+            SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid P3D Section 4 (SoaStructure3dView) header or column offsets"
+                )
+            })?;
+
+        if policy.should_verify_all() || chains.len() <= MAX_FAST_OPEN_FULL_VALIDATE_CHAINS {
+            Self::validate_relational_invariants(
+                header,
+                chains,
+                confs,
+                state3di_checkpoints,
+                state3di_data,
+                &soa_3d,
+            )?;
+        } else {
+            Self::validate_fast_open_boundary_invariants(
+                header,
+                chains,
+                confs,
+                state3di_checkpoints,
+                state3di_data,
+                &soa_3d,
+            )?;
+        }
+
+        Ok(Self {
+            raw,
+            sidecar_header,
+            header,
+            chains,
+            confs,
+            state3di_arena,
+            state3di_checkpoints,
+            state3di_data,
+            metadata_arena,
+            soa_3d,
+        })
+    }
+
+    fn validate_p3d_headers(
+        raw: &'a [u8],
+    ) -> anyhow::Result<(&'a SidecarHeader, &'a RawP3dHeader)> {
         let header_size = core::mem::size_of::<RawP3dHeader>();
         if raw.len() < HEADER_PAGE_BYTES {
             anyhow::bail!(
@@ -600,67 +682,7 @@ impl<'a> P3dPinnedIndexView<'a> {
             }
         }
         let _ = validate_section0_provenance_block(raw)?;
-
-        let chains: &'a [RawP3dChainEntry] = Self::cast_pod_section(
-            raw,
-            header,
-            P3dSectionKind::ChainJoinDir,
-            header.num_chains,
-            policy,
-        )?;
-        let confs: &'a [RawConformationEntry] = Self::cast_pod_section(
-            raw,
-            header,
-            P3dSectionKind::ConformationDir,
-            header.num_conformations,
-            policy,
-        )?;
-        let state3di_arena =
-            Self::slice_section(raw, header, P3dSectionKind::State3DiArena, policy)?;
-        let metadata_arena =
-            Self::slice_section(raw, header, P3dSectionKind::ChainMetadataArena, policy)?;
-
-        let num_chains = usize::try_from(header.num_chains)?;
-        let (state3di_checkpoints, state3di_data) =
-            Self::split_state3di_arena(state3di_arena, num_chains)?;
-        let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
-        let expected_legacy_soa_len = expected_legacy_soa_structure3d_byte_len(num_chains);
-        if metadata_arena.len() != expected_soa_len
-            && metadata_arena.len() != expected_legacy_soa_len
-        {
-            anyhow::bail!(
-                "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {expected_soa_len} (or legacy {expected_legacy_soa_len}) for {num_chains} chains",
-                metadata_arena.len()
-            );
-        }
-        let soa_3d =
-            SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid P3D Section 4 (SoaStructure3dView) header or column offsets"
-                )
-            })?;
-
-        Self::validate_relational_invariants(
-            header,
-            chains,
-            confs,
-            state3di_checkpoints,
-            state3di_data,
-            &soa_3d,
-        )?;
-
-        Ok(Self {
-            raw,
-            sidecar_header,
-            header,
-            chains,
-            confs,
-            state3di_arena,
-            state3di_checkpoints,
-            state3di_data,
-            metadata_arena,
-            soa_3d,
-        })
+        Ok((sidecar_header, header))
     }
 
     fn split_state3di_arena(
@@ -691,6 +713,141 @@ impl<'a> P3dPinnedIndexView<'a> {
         clippy::cast_possible_truncation,
         reason = "64-bit section offsets and chain ordinals fit in 64-bit host slice indices and u32 chain_ord"
     )]
+    fn validate_single_chain_invariants(
+        idx: usize,
+        chain: &RawP3dChainEntry,
+        num_conformations: u64,
+        confs: &[RawConformationEntry],
+        soa_3d: &SoaStructure3dView<'_>,
+    ) -> anyhow::Result<()> {
+        if chain.seq_hash().is_none() {
+            anyhow::bail!("Chain {idx} has zero SeqHash64");
+        }
+        if chain.residue_span().is_none() {
+            anyhow::bail!("Chain {idx} has zero-length ResidueSpan");
+        }
+        let conf_count = soa_3d.conf_count(idx);
+        let conf_start = chain.first_conf_id as usize;
+        let conf_end = u64::from(chain.first_conf_id) + u64::from(conf_count);
+        if conf_count == 0 || conf_end > num_conformations {
+            anyhow::bail!(
+                "Chain {idx} conformation range {}..{conf_end} invalid for num_conformations {num_conformations}",
+                chain.first_conf_id
+            );
+        }
+        let chain_ord = idx as u32;
+        let state0_conf = &confs[conf_start];
+        if state0_conf.seq_id != chain_ord || !state0_conf.is_reference_state() {
+            anyhow::bail!(
+                "Chain {idx} first conformation {} is not a valid ReferenceState0 for chain {chain_ord}",
+                chain.first_conf_id
+            );
+        }
+        for var_conf in &confs[conf_start + 1..conf_end as usize] {
+            if var_conf.seq_id != chain_ord || var_conf.parent_conf_id != chain.first_conf_id {
+                anyhow::bail!(
+                    "Chain {idx} variant conformation has invalid seq_id ({}) or parent_conf_id ({})",
+                    var_conf.seq_id,
+                    var_conf.parent_conf_id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates $O(1)$ boundary relational invariants (`idx = 0`, `idx = chains.len() - 1`,
+    /// first/last `state3di_checkpoints`, and global sort order) under `IntegrityPolicy::HeaderOnlyFastOpen`
+    /// when `chains.len() > MAX_FAST_OPEN_FULL_VALIDATE_CHAINS` (`INV-P3D-FAST-OPEN-BOUNDARY`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit checkpoint offsets fit in 64-bit host slice indices"
+    )]
+    fn validate_fast_open_boundary_invariants(
+        header: &RawP3dHeader,
+        chains: &[RawP3dChainEntry],
+        confs: &[RawConformationEntry],
+        state3di_checkpoints: &[u64],
+        state3di_data: &[u8],
+        soa_3d: &SoaStructure3dView<'_>,
+    ) -> anyhow::Result<()> {
+        let Some((first_chain, last_chain)) = chains.first().zip(chains.last()) else {
+            return Ok(());
+        };
+        let last_idx = chains.len() - 1;
+        Self::validate_single_chain_invariants(
+            0,
+            first_chain,
+            header.num_conformations,
+            confs,
+            soa_3d,
+        )?;
+        let first_cp = state3di_checkpoints
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("Missing State3Di checkpoint 0 for chain 0"))?
+            as usize;
+        if first_cp != 0 {
+            anyhow::bail!("State3Di checkpoint 0 mismatch: expected 0, got {first_cp}");
+        }
+        let first_s3di_bytes = packed_5bit_byte_len(first_chain.span_len as usize);
+        if first_s3di_bytes > state3di_data.len() {
+            anyhow::bail!(
+                "Chain 0 State3Di slice end ({first_s3di_bytes}) exceeds State3Di data len {}",
+                state3di_data.len()
+            );
+        }
+
+        if last_idx > 0 {
+            Self::validate_single_chain_invariants(
+                last_idx,
+                last_chain,
+                header.num_conformations,
+                confs,
+                soa_3d,
+            )?;
+            let last_cp_idx = last_idx / STATE3DI_CHECKPOINT_STRIDE;
+            let last_cp_base = last_cp_idx * STATE3DI_CHECKPOINT_STRIDE;
+            let mut tail_offset =
+                state3di_checkpoints
+                    .get(last_cp_idx)
+                    .copied()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Missing State3Di checkpoint {last_cp_idx} for chain {last_idx}"
+                        )
+                    })? as usize;
+            for c in &chains[last_cp_base..=last_idx] {
+                tail_offset = tail_offset.saturating_add(packed_5bit_byte_len(c.span_len as usize));
+            }
+            if tail_offset > state3di_data.len() {
+                anyhow::bail!(
+                    "Chain {last_idx} State3Di slice end ({tail_offset}) exceeds State3Di data len {}",
+                    state3di_data.len()
+                );
+            }
+            let first_key = (
+                first_chain.seq_hash64,
+                first_chain.span_start,
+                first_chain.span_len,
+            );
+            let last_key = (
+                last_chain.seq_hash64,
+                last_chain.span_start,
+                last_chain.span_len,
+            );
+            if last_key < first_key {
+                anyhow::bail!(
+                    "ChainJoinDir is not sorted between index 0 and {last_idx}: {last_key:?} < {first_key:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit section offsets and chain ordinals fit in 64-bit host slice indices and u32 chain_ord"
+    )]
     fn validate_relational_invariants(
         header: &RawP3dHeader,
         chains: &[RawP3dChainEntry],
@@ -701,12 +858,6 @@ impl<'a> P3dPinnedIndexView<'a> {
     ) -> anyhow::Result<()> {
         let mut expected_3di_offset = 0usize;
         for (idx, chain) in chains.iter().enumerate() {
-            if chain.seq_hash().is_none() {
-                anyhow::bail!("Chain {idx} has zero SeqHash64");
-            }
-            if chain.residue_span().is_none() {
-                anyhow::bail!("Chain {idx} has zero-length ResidueSpan");
-            }
             if idx % STATE3DI_CHECKPOINT_STRIDE == 0 {
                 let cp_idx = idx / STATE3DI_CHECKPOINT_STRIDE;
                 let cp_val = state3di_checkpoints.get(cp_idx).copied().ok_or_else(|| {
@@ -726,34 +877,13 @@ impl<'a> P3dPinnedIndexView<'a> {
                     state3di_data.len()
                 );
             }
-
-            let conf_count = soa_3d.conf_count(idx);
-            let conf_start = chain.first_conf_id as usize;
-            let conf_end = u64::from(chain.first_conf_id) + u64::from(conf_count);
-            if conf_count == 0 || conf_end > header.num_conformations {
-                anyhow::bail!(
-                    "Chain {idx} conformation range {}..{conf_end} invalid for num_conformations {}",
-                    chain.first_conf_id,
-                    header.num_conformations
-                );
-            }
-            let chain_ord = idx as u32;
-            let state0_conf = &confs[conf_start];
-            if state0_conf.seq_id != chain_ord || !state0_conf.is_reference_state() {
-                anyhow::bail!(
-                    "Chain {idx} first conformation {} is not a valid ReferenceState0 for chain {chain_ord}",
-                    chain.first_conf_id
-                );
-            }
-            for var_conf in &confs[conf_start + 1..conf_end as usize] {
-                if var_conf.seq_id != chain_ord || var_conf.parent_conf_id != chain.first_conf_id {
-                    anyhow::bail!(
-                        "Chain {idx} variant conformation has invalid seq_id ({}) or parent_conf_id ({})",
-                        var_conf.seq_id,
-                        var_conf.parent_conf_id
-                    );
-                }
-            }
+            Self::validate_single_chain_invariants(
+                idx,
+                chain,
+                header.num_conformations,
+                confs,
+                soa_3d,
+            )?;
             if idx > 0 {
                 let prev = &chains[idx - 1];
                 let prev_key = (prev.seq_hash64, prev.span_start, prev.span_len);
@@ -985,5 +1115,243 @@ impl<'a> P3dPinnedIndexView<'a> {
     #[must_use]
     pub fn provenance_view(&self) -> Option<ProvenanceView<'a>> {
         validate_section0_provenance_block(self.raw).ok().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytemuck::Zeroable;
+    use pvault_core::types::{
+        PV3D_SOA_MAGIC, RawSoaStructure3dHeader, ShardId, Structure3dColumnId,
+        aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
+    };
+
+    #[repr(C, align(64))]
+    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+    struct AlignedCacheLine([u8; 64]);
+
+    fn populate_synthetic_p3d_soa_section(buf: &mut [u8], soa_offset: usize, num_chains: usize) {
+        let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
+        let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
+        let base_off = core::mem::size_of::<RawSoaStructure3dHeader>();
+        let mut u8_col_offsets = [0u32; Structure3dColumnId::LEGACY_U8_COUNT];
+        for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
+            *slot = u32::try_from(base_off + i * u8_col_bytes).expect("fits in u32");
+        }
+        let resolution_offset =
+            u32::try_from(base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes)
+                .expect("fits in u32");
+        let conf_count_offset = u32::try_from(
+            base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes + u16_col_bytes,
+        )
+        .expect("fits in u32");
+        let license_col_offset = u32::try_from(
+            base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes + 2 * u16_col_bytes,
+        )
+        .expect("fits in u32");
+        let soa_hdr = RawSoaStructure3dHeader {
+            magic: PV3D_SOA_MAGIC,
+            num_chains: num_chains as u64,
+            u8_col_offsets,
+            resolution_offset,
+            conf_count_offset,
+            license_col_offset,
+            reserved: [0; 12],
+        };
+        buf[soa_offset..soa_offset + base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
+        let conf_count_col_off = soa_offset + (conf_count_offset as usize);
+        for idx in 0..num_chains {
+            let off = conf_count_col_off + idx * 2;
+            buf[off..off + 2].copy_from_slice(&1u16.to_le_bytes());
+        }
+    }
+
+    fn populate_synthetic_p3d_chain_and_conf_dirs(
+        buf: &mut [u8],
+        chain_dir_offset: usize,
+        conf_dir_offset: usize,
+        num_chains: usize,
+    ) {
+        for idx in 0..num_chains {
+            let chain_entry = RawP3dChainEntry {
+                seq_hash64: (idx as u64) + 1,
+                first_conf_id: u32::try_from(idx).expect("fits in u32"),
+                span_start: 0,
+                span_len: 16,
+            };
+            let c_off = chain_dir_offset + idx * core::mem::size_of::<RawP3dChainEntry>();
+            buf[c_off..c_off + core::mem::size_of::<RawP3dChainEntry>()]
+                .copy_from_slice(bytemuck::bytes_of(&chain_entry));
+
+            let (frame_byte_len, reserved) =
+                RawConformationEntry::encode_frame_byte_len_and_license(
+                    64,
+                    StructureSource::AfdbSwissProt.default_license_kind(),
+                );
+            let conf_entry = RawConformationEntry {
+                seq_id: u32::try_from(idx).expect("fits in u32"),
+                parent_conf_id: u32::MAX,
+                condition_dict_id: 0,
+                source_kind: StructureSource::AfdbSwissProt.as_u8(),
+                mean_plddt: 90,
+                frame_shard_id: ShardId::MONOLITHIC.get(),
+                frame_byte_len,
+                frame_offset: 64,
+                reserved,
+            };
+            let f_off = conf_dir_offset + idx * core::mem::size_of::<RawConformationEntry>();
+            buf[f_off..f_off + core::mem::size_of::<RawConformationEntry>()]
+                .copy_from_slice(bytemuck::bytes_of(&conf_entry));
+        }
+    }
+
+    fn build_synthetic_p3d_index_bytes(num_chains: usize) -> Vec<AlignedCacheLine> {
+        let chain_dir_offset = HEADER_PAGE_BYTES;
+        let chain_dir_bytes = num_chains * core::mem::size_of::<RawP3dChainEntry>();
+        let conf_dir_offset = (chain_dir_offset + chain_dir_bytes + 63) & !63;
+        let conf_dir_bytes = num_chains * core::mem::size_of::<RawConformationEntry>();
+        let s3di_offset = (conf_dir_offset + conf_dir_bytes + 63) & !63;
+
+        let num_cps = num_chains.div_ceil(STATE3DI_CHECKPOINT_STRIDE);
+        let cp_byte_len = num_cps * core::mem::size_of::<u64>();
+        let cp_aligned_len = (cp_byte_len + 63) & !63;
+        let s3di_per_chain = packed_5bit_byte_len(16);
+        let s3di_data_len = num_chains * s3di_per_chain;
+        let s3di_total_bytes = (cp_aligned_len + s3di_data_len + 63) & !63;
+
+        let soa_offset = (s3di_offset + s3di_total_bytes + 63) & !63;
+        let soa_bytes = expected_soa_structure3d_byte_len(num_chains);
+        let total_len = (soa_offset + soa_bytes + 4095) & !4095;
+
+        let mut aligned_lines = vec![AlignedCacheLine([0u8; 64]); total_len / 64];
+        let buf: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned_lines);
+
+        populate_synthetic_p3d_chain_and_conf_dirs(
+            buf,
+            chain_dir_offset,
+            conf_dir_offset,
+            num_chains,
+        );
+
+        for cp_idx in 0..num_cps {
+            let cp_val = (cp_idx * STATE3DI_CHECKPOINT_STRIDE * s3di_per_chain) as u64;
+            let off = s3di_offset + cp_idx * 8;
+            buf[off..off + 8].copy_from_slice(&cp_val.to_le_bytes());
+        }
+
+        populate_synthetic_p3d_soa_section(buf, soa_offset, num_chains);
+
+        let make_desc = |off: usize, len: usize| RawSectionDescriptor {
+            shard_id: ShardId::MONOLITHIC.get(),
+            pad: 0,
+            crc32c: crc32c::crc32c(&buf[off..off + len]),
+            offset: off as u64,
+            byte_len: len as u64,
+        };
+
+        let mut p3d_hdr = RawP3dHeader {
+            magic: P3D_MAGIC,
+            version: P3D_VERSION,
+            pad: [0; 7],
+            flags: P3D_FLAG_HAS_PACKED_RESIDUES,
+            num_chains: num_chains as u64,
+            num_conformations: num_chains as u64,
+            section_descriptors: [
+                RawSectionDescriptor {
+                    shard_id: ShardId::MONOLITHIC.get(),
+                    pad: 0,
+                    crc32c: 0,
+                    offset: P3D_HEADER_OFFSET as u64,
+                    byte_len: core::mem::size_of::<RawP3dHeader>() as u64,
+                },
+                make_desc(chain_dir_offset, chain_dir_bytes),
+                make_desc(conf_dir_offset, conf_dir_bytes),
+                make_desc(s3di_offset, s3di_total_bytes),
+                make_desc(soa_offset, soa_bytes),
+                RawSectionDescriptor {
+                    shard_id: ShardId::MONOLITHIC.get(),
+                    pad: 0,
+                    crc32c: 0,
+                    offset: 64,
+                    byte_len: 0,
+                },
+            ],
+            global_rans_cdfs: FrozenStaticCdfTables::zeroed(),
+        };
+        let hdr_crc = compute_p3d_header_crc32c(&p3d_hdr);
+        p3d_hdr.section_descriptors[0].crc32c = hdr_crc;
+        let hdr_end = P3D_HEADER_OFFSET + core::mem::size_of::<RawP3dHeader>();
+        buf[P3D_HEADER_OFFSET..hdr_end].copy_from_slice(bytemuck::bytes_of(&p3d_hdr));
+
+        let mut sidecar = SidecarHeader {
+            sidecar_magic: PV3D_SIDECAR_MAGIC,
+            sidecar_kind: SidecarKind::Structure3d.as_u16(),
+            section_count: u16::try_from(P3dSectionKind::COUNT).expect("fits in u16"),
+            parent_p1d_crc32c: 0,
+            parent_dataset_uuid: [0; 16],
+            expected_num_seqs: u32::try_from(num_chains).expect("fits in u32"),
+            flags: 0,
+            payload_crc32c: hdr_crc,
+            header_crc32c: 0,
+            reserved: [0; 16],
+        };
+        sidecar.header_crc32c = compute_sidecar_header_crc32c(&sidecar);
+        buf[..P3D_HEADER_OFFSET].copy_from_slice(bytemuck::bytes_of(&sidecar));
+        aligned_lines
+    }
+
+    #[test]
+    fn fast_open_boundary_validates_large_vault_and_verify_all_catches_interior_corruption() {
+        let num_chains = MAX_FAST_OPEN_FULL_VALIDATE_CHAINS + 16;
+        let mut aligned_lines = build_synthetic_p3d_index_bytes(num_chains);
+        let buf: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned_lines);
+
+        assert!(
+            P3dPinnedIndexView::parse_and_validate(buf, IntegrityPolicy::HeaderOnlyFastOpen)
+                .is_ok()
+        );
+        assert!(
+            P3dPinnedIndexView::parse_and_validate(buf, IntegrityPolicy::VerifyAllCrc32c).is_ok()
+        );
+
+        // Corrupt the last chain's seq_hash64 -> FastOpen boundary check must reject it in O(1)!
+        let last_chain_off =
+            HEADER_PAGE_BYTES + (num_chains - 1) * core::mem::size_of::<RawP3dChainEntry>();
+        let saved_last = buf[last_chain_off..last_chain_off + 8].to_vec();
+        buf[last_chain_off..last_chain_off + 8].fill(0);
+        let err_last =
+            P3dPinnedIndexView::parse_and_validate(buf, IntegrityPolicy::HeaderOnlyFastOpen)
+                .err()
+                .expect("corrupted last chain must fail HeaderOnlyFastOpen");
+        assert!(err_last.to_string().contains("has zero SeqHash64"));
+        buf[last_chain_off..last_chain_off + 8].copy_from_slice(&saved_last);
+
+        // Corrupt an interior chain (idx = 500) and recompute ChainJoinDir CRC32C so section CRC passes:
+        // HeaderOnlyFastOpen skips interior chain 500, while VerifyAllCrc32c catches it!
+        let mid_chain_off = HEADER_PAGE_BYTES + 500 * core::mem::size_of::<RawP3dChainEntry>();
+        buf[mid_chain_off..mid_chain_off + 8].fill(0);
+        let chain_dir_bytes = num_chains * core::mem::size_of::<RawP3dChainEntry>();
+        let new_chain_crc =
+            crc32c::crc32c(&buf[HEADER_PAGE_BYTES..HEADER_PAGE_BYTES + chain_dir_bytes]);
+        let hdr_end = P3D_HEADER_OFFSET + core::mem::size_of::<RawP3dHeader>();
+        let mut hdr: RawP3dHeader = *bytemuck::from_bytes(&buf[P3D_HEADER_OFFSET..hdr_end]);
+        hdr.section_descriptors[1].crc32c = new_chain_crc;
+        let new_hdr_crc = compute_p3d_header_crc32c(&hdr);
+        hdr.section_descriptors[0].crc32c = new_hdr_crc;
+        buf[P3D_HEADER_OFFSET..hdr_end].copy_from_slice(bytemuck::bytes_of(&hdr));
+        let mut sidecar: SidecarHeader = *bytemuck::from_bytes(&buf[..P3D_HEADER_OFFSET]);
+        sidecar.payload_crc32c = new_hdr_crc;
+        sidecar.header_crc32c = compute_sidecar_header_crc32c(&sidecar);
+        buf[..P3D_HEADER_OFFSET].copy_from_slice(bytemuck::bytes_of(&sidecar));
+
+        assert!(
+            P3dPinnedIndexView::parse_and_validate(buf, IntegrityPolicy::HeaderOnlyFastOpen)
+                .is_ok()
+        );
+        let err_mid = P3dPinnedIndexView::parse_and_validate(buf, IntegrityPolicy::VerifyAllCrc32c)
+            .err()
+            .expect("VerifyAllCrc32c must catch interior chain 500 corruption");
+        assert!(err_mid.to_string().contains("Chain 500 has zero SeqHash64"));
     }
 }

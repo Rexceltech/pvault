@@ -704,7 +704,8 @@ impl<S: VaultStorage> VaultReader<S> {
         let stride = self.cluster_stride_first_seq(clusters);
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
-        while let Some(raw_seq_id) = iter.next() {
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
             if u64::from(raw_seq_id) >= multi_end {
                 break;
             }
@@ -720,10 +721,9 @@ impl<S: VaultStorage> VaultReader<S> {
                     break;
                 }
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                let Ok(next_u32) = u32::try_from(next_seq) else {
-                    break;
-                };
-                iter.advance_to(next_u32);
+                pending_seq = advance_iter_past_cluster_from(&mut iter, raw_seq_id, next_seq);
+            } else {
+                break;
             }
         }
     }
@@ -881,7 +881,8 @@ impl<S: VaultStorage> VaultReader<S> {
         let mut run_start = 0u32;
         let mut run_end = 0u32;
 
-        while let Some(raw_seq_id) = iter.next() {
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
             if u64::from(raw_seq_id) >= multi_end {
                 break;
             }
@@ -897,10 +898,9 @@ impl<S: VaultStorage> VaultReader<S> {
                     range.end,
                 );
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                let Ok(next_u32) = u32::try_from(next_seq) else {
-                    break;
-                };
-                iter.advance_to(next_u32);
+                pending_seq = advance_iter_past_cluster_from(&mut iter, raw_seq_id, next_seq);
+            } else {
+                break;
             }
         }
         if multi_end < num_seqs
@@ -2262,12 +2262,19 @@ where
     local_bm
 }
 
-/// Coalesces contiguous `SeqId` intervals (`[run_start..run_end)`) before flushing into a
-/// [`RoaringBitmap`] to amortize container B-tree lookups and promote run containers.
+/// Coalesces contiguous `SeqId` intervals (`[run_start..run_end)`) and 64-sequence SIMD bitmasks
+/// into an L1-resident `65,536`-bit (`[u64; 1024]` = `8 KiB`) 16-bit Roaring container buffer
+/// flushed via `RoaringBitmap::from_lsb0_bytes` (`INV-ROARING-LSB0-BLOCK-FLUSH`).
+///
+/// This eliminates per-run `RoaringBitmap::try_push` -> `BitmapStore::max()` ($O(1024)$ reverse
+/// word scans) and per-run container binary searches when scanning dense or medium-density spans.
 struct RoaringRunAccumulator {
     bm: RoaringBitmap,
     run_start: u32,
     run_end: u32,
+    block_key: u16,
+    block_dirty: bool,
+    block_words: [u64; 1024],
 }
 
 impl RoaringRunAccumulator {
@@ -2277,7 +2284,36 @@ impl RoaringRunAccumulator {
             bm: RoaringBitmap::new(),
             run_start: 0,
             run_end: 0,
+            block_key: 0,
+            block_dirty: false,
+            block_words: [0u64; 1024],
         }
+    }
+
+    #[inline]
+    fn flush_pending_run(&mut self) {
+        if self.run_start < self.run_end {
+            flush_monotonic_run(&mut self.bm, self.run_start, self.run_end);
+            self.run_start = 0;
+            self.run_end = 0;
+        }
+    }
+
+    #[inline]
+    fn flush_active_block(&mut self) {
+        if !self.block_dirty {
+            return;
+        }
+        let base_seq = u32::from(self.block_key) << 16;
+        let bytes: &[u8] = bytemuck::cast_slice(&self.block_words);
+        let block_bm = RoaringBitmap::from_lsb0_bytes(base_seq, bytes);
+        if self.bm.is_empty() {
+            self.bm = block_bm;
+        } else {
+            self.bm |= block_bm;
+        }
+        self.block_words.fill(0);
+        self.block_dirty = false;
     }
 
     #[inline]
@@ -2287,6 +2323,12 @@ impl RoaringRunAccumulator {
 
     #[inline]
     fn push_range(&mut self, start: u32, end: u32) {
+        if start >= end {
+            return;
+        }
+        if self.block_dirty {
+            self.flush_active_block();
+        }
         extend_or_flush_run(
             &mut self.bm,
             &mut self.run_start,
@@ -2297,17 +2339,44 @@ impl RoaringRunAccumulator {
     }
 
     #[inline]
-    fn push_chunk64_mask(&mut self, cur: usize, mut mask: u64) {
-        while mask != 0 {
-            let tz = mask.trailing_zeros();
-            let ones = (mask >> tz).trailing_ones();
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "SeqDir count is bounded by u32::MAX"
-            )]
-            let r_start = (cur as u32) + tz;
-            self.push_range(r_start, r_start + ones);
-            mask &= mask.wrapping_add(1u64 << tz);
+    fn push_chunk64_mask(&mut self, cur: usize, mask: u64) {
+        if mask == 0 {
+            return;
+        }
+        self.flush_pending_run();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "SeqDir count is bounded by u32::MAX, so (cur >> 16) fits in u16"
+        )]
+        let key = (cur >> 16) as u16;
+        let bit_in_container = cur & 0xFFFF;
+        let word_idx = bit_in_container >> 6;
+        let bit_shift = bit_in_container & 63;
+
+        if !self.block_dirty {
+            self.block_key = key;
+        } else if self.block_key != key {
+            self.flush_active_block();
+            self.block_key = key;
+        }
+
+        if bit_shift == 0 {
+            self.block_words[word_idx] |= mask;
+            self.block_dirty = true;
+        } else {
+            self.block_words[word_idx] |= mask << bit_shift;
+            self.block_dirty = true;
+            let hi_bits = mask >> (64 - bit_shift);
+            if hi_bits != 0 {
+                if word_idx + 1 < 1024 {
+                    self.block_words[word_idx + 1] |= hi_bits;
+                } else {
+                    self.flush_active_block();
+                    self.block_key = key.wrapping_add(1);
+                    self.block_words[0] |= hi_bits;
+                    self.block_dirty = true;
+                }
+            }
         }
     }
 
@@ -2322,7 +2391,9 @@ impl RoaringRunAccumulator {
     ) {
         let mut cur = span_start;
         while cur < span_end {
-            let n = (span_end - cur).min(64);
+            let max_to_align = (64 - (cur & 63)) & 63;
+            let step_limit = if max_to_align == 0 { 64 } else { max_to_align };
+            let n = (span_end - cur).min(step_limit);
             let mask = eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi);
             self.push_chunk64_mask(cur, mask);
             cur += n;
@@ -2342,7 +2413,9 @@ impl RoaringRunAccumulator {
         let len_bounds = cfg.seq_len_bounds;
         let mut cur = span_start;
         while cur < span_end {
-            let n = (span_end - cur).min(64);
+            let max_to_align = (64 - (cur & 63)) & 63;
+            let step_limit = if max_to_align == 0 { 64 } else { max_to_align };
+            let n = (span_end - cur).min(step_limit);
             let mut mask = soa.evaluate_chunk64(preds, seq_lens, cur, n);
             if mask != 0
                 && let Some((lo, hi)) = len_bounds
@@ -2356,9 +2429,8 @@ impl RoaringRunAccumulator {
 
     #[inline]
     fn finish(mut self) -> RoaringBitmap {
-        if self.run_start < self.run_end {
-            flush_monotonic_run(&mut self.bm, self.run_start, self.run_end);
-        }
+        self.flush_pending_run();
+        self.flush_active_block();
         self.bm
     }
 }
@@ -2366,9 +2438,7 @@ impl RoaringRunAccumulator {
 #[inline]
 fn flush_monotonic_run(bm: &mut RoaringBitmap, start: u32, end: u32) {
     if start.saturating_add(1) == end {
-        if bm.try_push(start).is_err() {
-            bm.insert(start);
-        }
+        bm.insert(start);
     } else if start < end {
         bm.insert_range(start..end);
     }
@@ -2764,9 +2834,33 @@ where
 
 const PARALLEL_CANDIDATE_GALLOP_MIN_SEQS: u64 = 4_096;
 
+const MAX_LINEAR_CLUSTER_SKIP_SEQS: u64 = 64;
+
 #[inline]
 fn advance_iter_past_cluster(iter: &mut roaring::bitmap::Iter<'_>, next_seq: u64) -> Option<u32> {
-    for _ in 0..4 {
+    let first_cand = iter.next()?;
+    if u64::from(first_cand) >= next_seq {
+        return Some(first_cand);
+    }
+    advance_iter_past_cluster_from(iter, first_cand, next_seq)
+}
+
+#[inline]
+fn advance_iter_past_cluster_from(
+    iter: &mut roaring::bitmap::Iter<'_>,
+    cur_seq: u32,
+    next_seq: u64,
+) -> Option<u32> {
+    let remaining = next_seq.saturating_sub(u64::from(cur_seq));
+    if remaining <= MAX_LINEAR_CLUSTER_SKIP_SEQS {
+        loop {
+            let next_cand = iter.next()?;
+            if u64::from(next_cand) >= next_seq {
+                return Some(next_cand);
+            }
+        }
+    }
+    for _ in 0..8 {
         let next_cand = iter.next()?;
         if u64::from(next_cand) >= next_seq {
             return Some(next_cand);
@@ -2775,15 +2869,6 @@ fn advance_iter_past_cluster(iter: &mut roaring::bitmap::Iter<'_>, next_seq: u64
     let next_u32 = u32::try_from(next_seq).ok()?;
     iter.advance_to(next_u32);
     iter.next()
-}
-
-#[inline]
-fn advance_iter_past_cluster_from(
-    iter: &mut roaring::bitmap::Iter<'_>,
-    _cur_seq: u32,
-    next_seq: u64,
-) -> Option<u32> {
-    advance_iter_past_cluster(iter, next_seq)
 }
 
 #[inline]
@@ -3272,6 +3357,14 @@ fn advance_cluster_gallop<'a>(
         *cur_c = c + 1;
         return Some((c, first_meta));
     }
+    let next_c = *cur_c + 1;
+    if let Some(second_meta) = clusters.get(next_c) {
+        let second_end = u64::from(second_meta.first_seq_id) + u64::from(second_meta.member_count);
+        if u64::from(raw_seq_id) < second_end {
+            *cur_c = next_c + 1;
+            return Some((next_c, second_meta));
+        }
+    }
 
     let c = if stride_first_seq.is_empty() {
         let mut lo = *cur_c;
@@ -3327,5 +3420,80 @@ fn advance_cluster_gallop<'a>(
     } else {
         *cur_c = clusters.len();
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roaring_run_accumulator_matches_scalar_insert_across_container_boundaries() {
+        let mut acc = RoaringRunAccumulator::new();
+        let mut expected = RoaringBitmap::new();
+        let mut seq_lens = vec![0u16; 140_000];
+        for (i, slot) in seq_lens.iter_mut().enumerate() {
+            *slot = if i % 3 == 0 || (65_500..65_600).contains(&i) {
+                120
+            } else {
+                20
+            };
+            if *slot >= 80 && *slot <= 350 {
+                expected.insert(u32::try_from(i).expect("fits in u32"));
+            }
+        }
+        // Exercise unaligned spans and container boundary crossings (0..70_000 and 70_000..140_000).
+        acc.flush_seq_len_bounds_span(&seq_lens, 80, 350, 0, 17);
+        acc.flush_seq_len_bounds_span(&seq_lens, 80, 350, 17, 65_539);
+        acc.flush_seq_len_bounds_span(&seq_lens, 80, 350, 65_539, 140_000);
+        let actual = acc.finish();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn roaring_run_accumulator_interleaved_runs_and_blocks_preserve_bits() {
+        let mut acc = RoaringRunAccumulator::new();
+        let mut expected = RoaringBitmap::new();
+
+        acc.push_range(10, 25);
+        expected.insert_range(10..25);
+
+        acc.push_chunk64_mask(64, 0xAA55_AA55_AA55_AA55);
+        for bit in 0..64u32 {
+            if (0xAA55_AA55_AA55_AA55u64 >> bit) & 1 != 0 {
+                expected.insert(64 + bit);
+            }
+        }
+
+        acc.push_id(65_535);
+        expected.insert(65_535);
+        acc.push_chunk64_mask(65_536, 0xF0F0_0F0F);
+        for bit in 0..64u32 {
+            if (0xF0F0_0F0Fu64 >> bit) & 1 != 0 {
+                expected.insert(65_536 + bit);
+            }
+        }
+
+        let actual = acc.finish();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn advance_iter_past_cluster_skips_small_and_large_clusters_identically() {
+        let mut bm = RoaringBitmap::new();
+        for id in [5u32, 6, 7, 19, 42, 60, 68, 200, 205, 500] {
+            bm.insert(id);
+        }
+
+        // Small cluster [5..65) (remaining = 60 <= 64, linear drain path).
+        let mut iter_small = bm.iter();
+        let first = iter_small.next().expect("has first");
+        assert_eq!(first, 5);
+        let next_after_small = advance_iter_past_cluster_from(&mut iter_small, first, 65);
+        assert_eq!(next_after_small, Some(68));
+
+        // Large cluster [68..300) (remaining = 232 > 64, advance_to path).
+        let next_after_large = advance_iter_past_cluster_from(&mut iter_small, 68, 300);
+        assert_eq!(next_after_large, Some(500));
     }
 }
