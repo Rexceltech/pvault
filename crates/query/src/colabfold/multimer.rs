@@ -7,7 +7,7 @@ use super::{
 use crate::backend::VaultStorage;
 use crate::reader::export::VaultExportExt;
 use crate::reader::search::VaultSearchExt;
-use crate::reader::{CentroidProfile, MsaHeaderFormat, VaultReader};
+use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -363,7 +363,8 @@ fn decode_winning_paired_rows<S: VaultStorage>(
             let tuple = winning.tuple_slice(sp.tuple_idx);
             let mut member_seq_ids = Vec::with_capacity(chains.len());
             let mut header_parts = Vec::with_capacity(chains.len());
-            let mut concat_a3m = Vec::new();
+            let total_q_len: usize = chains.iter().map(|c| c.residues.len()).sum();
+            let mut concat_a3m = Vec::with_capacity(total_q_len + chains.len() * 8);
 
             for (chain_idx, cand) in tuple.iter().enumerate() {
                 let meta: RawClusterMeta = view.cluster_meta(cand.cluster_id).ok_or_else(|| {
@@ -374,15 +375,19 @@ fn decode_winning_paired_rows<S: VaultStorage>(
                     .ok_or_else(|| anyhow::anyhow!("Missing cached cluster state"))?;
 
                 let q_res = chains[chain_idx].residues;
-                let part_a3m = reader.project_member_to_query_a3m(
-                    &meta,
-                    cand.seq_id,
+                let tctx = TransitiveQueryContext {
+                    meta: &meta,
                     profile,
-                    q_res,
+                    query: q_res,
                     q_to_c,
                     block_bytes,
+                };
+                reader.project_member_to_query_a3m_into(
+                    &tctx,
+                    cand.seq_id,
+                    None,
+                    &mut concat_a3m,
                 )?;
-                concat_a3m.extend_from_slice(&part_a3m);
                 member_seq_ids.push(cand.seq_id);
                 let part_hdr = reader.format_member_a3m_header(cand.seq_id, header_format);
                 let token = part_hdr.split_whitespace().next().unwrap_or(&part_hdr);

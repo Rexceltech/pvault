@@ -853,7 +853,10 @@ enum QcRunKind {
 struct TransitiveA3mDecodeVisitor<'a> {
     query_len: usize,
     c_len: usize,
+    q_start: usize,
     q_pos: usize,
+    win_start: usize,
+    win_end: usize,
     qc_ops: &'a [DeltaOp],
     qc_op_idx: usize,
     qc_sub_idx: usize,
@@ -862,21 +865,31 @@ struct TransitiveA3mDecodeVisitor<'a> {
 
 impl TransitiveA3mDecodeVisitor<'_> {
     #[inline]
+    fn emit_query_gaps(&mut self, len: usize) -> anyhow::Result<()> {
+        let q_end = self.q_pos + len;
+        if q_end > self.query_len {
+            anyhow::bail!(
+                "q_to_c Delete exceeds query length {} at {}",
+                self.query_len,
+                self.q_pos
+            );
+        }
+        let s = self.q_pos.max(self.win_start);
+        let e = q_end.min(self.win_end);
+        self.q_pos = q_end;
+        if s < e {
+            self.out.resize(self.out.len() + (e - s), b'-');
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn drain_qc_deletes(&mut self) -> anyhow::Result<()> {
         while let Some(DeltaOp::Delete { len }) = self.qc_ops.get(self.qc_op_idx) {
             let del_len = (len.get() as usize) - self.qc_sub_idx;
             self.qc_op_idx += 1;
             self.qc_sub_idx = 0;
-            let q_end = self.q_pos + del_len;
-            if q_end > self.query_len {
-                anyhow::bail!(
-                    "q_to_c Delete exceeds query length {} at {}",
-                    self.query_len,
-                    self.q_pos
-                );
-            }
-            self.q_pos = q_end;
-            self.out.resize(self.out.len() + del_len, b'-');
+            self.emit_query_gaps(del_len)?;
         }
         Ok(())
     }
@@ -945,8 +958,7 @@ impl TransitiveA3mDecodeVisitor<'_> {
             let step = match qc_run {
                 QcRunKind::MatchOrSub { rem: qc_rem } => {
                     let s = rem.min(qc_rem);
-                    self.advance_query_pos(s)?;
-                    self.out.resize(self.out.len() + s, b'-');
+                    self.emit_query_gaps(s)?;
                     s
                 }
                 QcRunKind::Insert { rem: qc_rem } => rem.min(qc_rem),
@@ -971,16 +983,25 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
         if start_pos > c_len {
             anyhow::bail!("start_pos {start_pos} exceeds centroid len {c_len}");
         }
-        if self.q_pos > 0 {
-            self.out.resize(self.out.len() + self.q_pos, b'-');
+        if self.q_start > 0 {
+            self.emit_query_gaps(self.q_start)?;
         }
         if start_pos > 0 {
             self.consume_deleted_centroid_span(0, start_pos, c_len)?;
         }
-        if op_count == 0 {
+        if op_count == 0 || (self.win_end < self.query_len && self.q_pos > self.win_end) {
             Ok(ControlFlow::Break(()))
         } else {
             Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn should_continue(&self, _c_pos: usize) -> ControlFlow<()> {
+        if self.win_end < self.query_len && self.q_pos > self.win_end {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     }
 
@@ -1002,17 +1023,24 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
             let step = match qc_run {
                 QcRunKind::MatchOrSub { rem: qc_rem } => {
                     let s = rem.min(qc_rem);
+                    let old_q = self.q_pos;
                     self.advance_query_pos(s)?;
-                    pvault_core::simd::extend_residues_ascii_upper(
-                        self.out,
-                        &centroid[c_pos..c_pos + s],
-                    );
+                    let qs = old_q.max(self.win_start);
+                    let qe = (old_q + s).min(self.win_end);
+                    if qs < qe {
+                        pvault_core::simd::extend_residues_ascii_upper(
+                            self.out,
+                            &centroid[c_pos + (qs - old_q)..c_pos + (qe - old_q)],
+                        );
+                    }
                     s
                 }
                 QcRunKind::Insert { rem: qc_rem } => {
                     let s = rem.min(qc_rem);
-                    for &aa in &centroid[c_pos..c_pos + s] {
-                        self.out.push(aa.to_ascii_lower());
+                    if self.q_pos > self.win_start && self.q_pos <= self.win_end {
+                        for &aa in &centroid[c_pos..c_pos + s] {
+                            self.out.push(aa.to_ascii_lower());
+                        }
                     }
                     s
                 }
@@ -1030,12 +1058,17 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
         let qc_run = self.peek_qc_centroid_run(col, self.c_len)?;
         match qc_run {
             QcRunKind::MatchOrSub { .. } => {
+                let old_q = self.q_pos;
                 self.advance_query_pos(1)?;
-                self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
+                if old_q >= self.win_start && old_q < self.win_end {
+                    self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
+                }
             }
             QcRunKind::Insert { .. } => {
-                self.out
-                    .push(decode_sub_rank(ref_aa, rank).to_ascii_lower());
+                if self.q_pos > self.win_start && self.q_pos <= self.win_end {
+                    self.out
+                        .push(decode_sub_rank(ref_aa, rank).to_ascii_lower());
+                }
             }
         }
         self.advance_qc_by(1);
@@ -1044,7 +1077,9 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
 
     #[inline]
     fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
-        self.out.push(ins_aa.to_ascii_lower());
+        if self.q_pos > self.win_start && self.q_pos <= self.win_end {
+            self.out.push(ins_aa.to_ascii_lower());
+        }
         Ok(())
     }
 
@@ -1055,6 +1090,9 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
 
     #[inline]
     fn on_finish(&mut self, final_c_pos: usize, c_len: usize) -> anyhow::Result<()> {
+        if self.win_end < self.query_len && self.q_pos > self.win_end {
+            return Ok(());
+        }
         if final_c_pos < c_len {
             self.consume_deleted_centroid_span(final_c_pos, c_len - final_c_pos, c_len)?;
         }
@@ -1063,9 +1101,7 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
             anyhow::bail!("Unexpected extra centroid-producing op in q_to_c after centroid end");
         }
         if self.q_pos < self.query_len {
-            let rem = self.query_len - self.q_pos;
-            self.q_pos = self.query_len;
-            self.out.resize(self.out.len() + rem, b'-');
+            self.emit_query_gaps(self.query_len - self.q_pos)?;
         }
         Ok(())
     }
@@ -1083,7 +1119,38 @@ pub fn decode_record_to_transitive_query_a3m_with_lut_into(
     let mut visitor = TransitiveA3mDecodeVisitor {
         query_len,
         c_len: ctx.centroid.len(),
-        q_pos: q_start,
+        q_start,
+        q_pos: 0,
+        win_start: 0,
+        win_end: query_len,
+        qc_ops: &q_to_c.ops,
+        qc_op_idx: 0,
+        qc_sub_idx: 0,
+        out,
+    };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)
+}
+
+/// Single-pass zero-intermediate-allocation viewport-sliced transitive `.a3m` projector using
+/// precomputed $O(1)$ 12-bit rANS LUTs.
+pub fn decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    query_len: usize,
+    q_to_c: &SequenceDelta,
+    window: ColumnWindow,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let q_start = (q_to_c.start_pos.0 as usize).min(query_len);
+    let win_start = (window.start.0 as usize).min(query_len);
+    let win_end = usize::from(window.end_exclusive()).min(query_len);
+    let mut visitor = TransitiveA3mDecodeVisitor {
+        query_len,
+        c_len: ctx.centroid.len(),
+        q_start,
+        q_pos: 0,
+        win_start,
+        win_end,
         qc_ops: &q_to_c.ops,
         qc_op_idx: 0,
         qc_sub_idx: 0,
@@ -1338,7 +1405,47 @@ mod tests {
                 &mut actual,
             )?;
             assert_eq!(actual, expected);
+
+            for start in 0..query.len() {
+                for len in 1..=(query.len() - start) {
+                    let Some(win) = ColumnWindow::from_raw(
+                        CentroidPos(u16::try_from(start)?),
+                        u16::try_from(len)?,
+                    ) else {
+                        continue;
+                    };
+                    let mut sliced_actual = Vec::new();
+                    decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+                        &ctx,
+                        &record,
+                        query.len(),
+                        &q_to_c,
+                        win,
+                        &mut sliced_actual,
+                    )?;
+                    let sliced_expected = slice_ref_window(&expected, start, start + len);
+                    assert_eq!(sliced_actual, sliced_expected);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn slice_ref_window(a3m_ascii: &[u8], start: usize, end: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut ref_col = 0usize;
+        for &b in a3m_ascii {
+            if b.is_ascii_lowercase() {
+                if ref_col > start && ref_col <= end {
+                    out.push(b);
+                }
+            } else {
+                if ref_col >= start && ref_col < end {
+                    out.push(b);
+                }
+                ref_col += 1;
+            }
+        }
+        out
     }
 }

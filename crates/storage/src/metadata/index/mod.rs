@@ -385,39 +385,6 @@ impl Drop for TlsTaxAccumGuard {
 }
 
 #[inline]
-fn acquire_tls_dense_tax_counts(tax_dir_count: usize) -> Vec<u32> {
-    let mut scratch = TLS_TAX_ACCUM
-        .with(std::cell::Cell::take)
-        .unwrap_or_else(TaxAccumScratch::new);
-    scratch.reset_and_trim_high_water();
-    if scratch.counts.len() < tax_dir_count {
-        scratch.counts.resize(tax_dir_count, 0);
-    }
-    scratch.counts
-}
-
-#[inline]
-fn release_tls_dense_tax_counts(mut counts: Vec<u32>) {
-    if counts.capacity() > MAX_TLS_TAX_COUNTS_CAP {
-        counts.clear();
-        counts.shrink_to(65_536);
-    }
-    TLS_TAX_ACCUM.with(|cell| {
-        if let Some(mut existing) = cell.take() {
-            if existing.counts.capacity() < counts.capacity() {
-                existing.counts = counts;
-            }
-            cell.set(Some(existing));
-        } else {
-            cell.set(Some(TaxAccumScratch {
-                counts,
-                touched_ranks: Vec::new(),
-            }));
-        }
-    });
-}
-
-#[inline]
 pub(in crate::metadata) fn collect_sparse_tax_counts_with_tls<F>(
     tax_dir_count: usize,
     populate: F,
@@ -1235,18 +1202,16 @@ impl MetadataIndex {
         let chunk_len = blocks_per_chunk * 65_536;
         let num_chunks = max_idx.div_ceil(chunk_len);
 
-        let mut merged = (0..num_chunks)
+        let chunk_sparse: Vec<Vec<(usize, u32)>> = (0..num_chunks)
             .into_par_iter()
-            .fold(
-                || acquire_tls_dense_tax_counts(tax_dir_count),
-                |mut local, chunk_idx| {
-                    let start_idx = chunk_idx * chunk_len;
-                    let end_idx = (start_idx + chunk_len).min(max_idx);
-                    let Ok(chunk_start_seq) = u32::try_from(start_idx) else {
-                        return local;
-                    };
-                    let chunk_end_seq = end_idx as u64;
-                    let counts = &mut local[..tax_dir_count];
+            .map(|chunk_idx| {
+                let start_idx = chunk_idx * chunk_len;
+                let end_idx = (start_idx + chunk_len).min(max_idx);
+                let Ok(chunk_start_seq) = u32::try_from(start_idx) else {
+                    return Vec::new();
+                };
+                let chunk_end_seq = end_idx as u64;
+                collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched_ranks| {
                     let mut iter = members.iter();
                     if chunk_start_seq > 0 {
                         iter.advance_to(chunk_start_seq);
@@ -1261,7 +1226,11 @@ impl MetadataIndex {
                             if rank > 0 {
                                 let rank_idx = usize::from(rank - 1);
                                 if rank_idx < tax_dir_count {
-                                    counts[rank_idx] = counts[rank_idx].saturating_add(1);
+                                    let prev = counts[rank_idx];
+                                    if prev == 0 {
+                                        touched_ranks.push(u32::from(rank - 1));
+                                    }
+                                    counts[rank_idx] = prev.saturating_add(1);
                                 }
                             }
                         }
@@ -1278,41 +1247,37 @@ impl MetadataIndex {
                                 slice[pos + 3],
                             ]);
                             if rank > 0 {
-                                let rank_idx = (rank - 1) as usize;
+                                let rank_u32 = rank - 1;
+                                let rank_idx = rank_u32 as usize;
                                 if rank_idx < tax_dir_count {
-                                    counts[rank_idx] = counts[rank_idx].saturating_add(1);
+                                    let prev = counts[rank_idx];
+                                    if prev == 0 {
+                                        touched_ranks.push(rank_u32);
+                                    }
+                                    counts[rank_idx] = prev.saturating_add(1);
                                 }
                             }
                         }
                     }
-                    local
-                },
-            )
-            .reduce(
-                || acquire_tls_dense_tax_counts(tax_dir_count),
-                |mut a, mut b| {
-                    for (dst, src) in a[..tax_dir_count]
-                        .iter_mut()
-                        .zip(b[..tax_dir_count].iter_mut())
-                    {
-                        *dst = dst.saturating_add(*src);
-                        *src = 0;
-                    }
-                    release_tls_dense_tax_counts(b);
-                    a
-                },
-            );
+                })
+            })
+            .collect();
 
-        let mut out = Vec::new();
-        for (rank_idx, slot) in merged[..tax_dir_count].iter_mut().enumerate() {
-            let cnt = *slot;
-            if cnt > 0 {
-                *slot = 0;
-                out.push((rank_idx, cnt));
+        collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched_ranks| {
+            for pairs in &chunk_sparse {
+                for &(rank_idx, cnt) in pairs {
+                    if rank_idx < tax_dir_count {
+                        let prev = counts[rank_idx];
+                        if prev == 0
+                            && let Ok(rank_u32) = u32::try_from(rank_idx)
+                        {
+                            touched_ranks.push(rank_u32);
+                        }
+                        counts[rank_idx] = prev.saturating_add(cnt);
+                    }
+                }
             }
-        }
-        release_tls_dense_tax_counts(merged);
-        out
+        })
     }
 
     #[inline]

@@ -24,7 +24,7 @@ pub use lookup::{
 };
 pub use pvault_storage::reader::{
     AlignedA3mRow, CentroidProfile, ClusterSelector, ResolvedMemberDecodeTarget,
-    SoaBiophysScanConfig, SoaScanFlags, VaultReader,
+    SoaBiophysScanConfig, SoaScanFlags, TransitiveQueryContext, VaultReader,
 };
 pub use search::{
     ClusterFacetFilter, HomologSearchParams, PrositeMemberHit, PrositeScanMode,

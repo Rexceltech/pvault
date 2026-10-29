@@ -2,7 +2,7 @@
 
 use crate::backend::VaultStorage;
 use crate::reader::search::VaultSearchExt;
-use crate::reader::{CentroidProfile, ClusterFacetFilter, VaultReader};
+use crate::reader::{CentroidProfile, ClusterFacetFilter, TransitiveQueryContext, VaultReader};
 use pvault_codec::delta_codec::{
     DeltaDecodeContext, decode_record_to_a3m_sliced_with_lut_into,
     decode_record_to_a3m_with_lut_into,
@@ -396,6 +396,14 @@ fn export_query_projected_rows<S: VaultStorage>(
     let min_grain = crate::config::PvaultResourceConfig::global()
         .query
         .rayon_grain_for_centroid_len(ctx.profile.residues.len());
+    let tctx = TransitiveQueryContext {
+        meta: ctx.meta,
+        profile: ctx.profile,
+        query,
+        q_to_c,
+        block_bytes: ctx.block_bytes,
+    };
+    let cap_hint = cols.map_or(query.len(), |w| usize::from(w.count.get())) + 8;
 
     let member_rows: anyhow::Result<Vec<ExportedA3mRow>> = ctx
         .candidate_raw_ids
@@ -404,18 +412,8 @@ fn export_query_projected_rows<S: VaultStorage>(
         .map(|&raw_id| {
             let seq_id =
                 SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-            let full_a3m = reader.project_member_to_query_a3m(
-                ctx.meta,
-                seq_id,
-                ctx.profile,
-                query,
-                q_to_c,
-                ctx.block_bytes,
-            )?;
-            let a3m_ascii = match cols {
-                Some(win) => slice_a3m_by_ref_window(&full_a3m, win),
-                None => full_a3m,
-            };
+            let mut a3m_ascii = Vec::with_capacity(cap_hint);
+            reader.project_member_to_query_a3m_into(&tctx, seq_id, cols, &mut a3m_ascii)?;
             let header = reader.format_member_a3m_header(seq_id, header_format);
             Ok(ExportedA3mRow {
                 seq_id: Some(seq_id),

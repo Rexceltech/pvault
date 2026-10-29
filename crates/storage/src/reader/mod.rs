@@ -6,19 +6,20 @@ use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::delta_codec::{
     DeltaDecodeContext, decode_record_to_a3m_with_lut_into,
     decode_record_to_aa_composition_with_lut, decode_record_to_sequence_with_lut_into,
+    decode_record_to_transitive_query_a3m_sliced_with_lut_into,
     decode_record_to_transitive_query_a3m_with_lut_into,
 };
 use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::biophysics::{
     AaComposition, CompiledBiophysPredicate, SoaBiophysView, eval_u16_range_mask64,
 };
-use pvault_core::delta::transcode_to_a3m;
+use pvault_core::delta::{transcode_to_a3m, transcode_to_a3m_into};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
-    BiophysColumnMask, ByteExtent, ClusterId, ClusterMemberRole, DatasetProvenance, EntropyBin,
-    FamilyId, LengthBucket, PfamTier, ProvenanceView, RawClusterBiophysZone, RawClusterMeta,
-    RawSeqBiophys, RawSeqEntry, Residue, SeqId, SequenceDelta, TaxId, ZoneMatch,
+    BiophysColumnMask, ByteExtent, ClusterId, ClusterMemberRole, ColumnWindow, DatasetProvenance,
+    EntropyBin, FamilyId, LengthBucket, PfamTier, ProvenanceView, RawClusterBiophysZone,
+    RawClusterMeta, RawSeqBiophys, RawSeqEntry, Residue, SeqId, SequenceDelta, TaxId, ZoneMatch,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -155,6 +156,16 @@ impl AlignedA3mRow {
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.a3m_ascii).unwrap_or("")
     }
+}
+
+/// Borrowed cluster and query alignment context for zero-intermediate-allocation transitive `.a3m` projection.
+#[derive(Copy, Clone, Debug)]
+pub struct TransitiveQueryContext<'a> {
+    pub meta: &'a RawClusterMeta,
+    pub profile: &'a CentroidProfile,
+    pub query: &'a [Residue],
+    pub q_to_c: &'a SequenceDelta,
+    pub block_bytes: &'a [u8],
 }
 
 /// High-density query & decode engine generic over any `VaultStorage` (`LocalMmapStorage` or `ObjectStoreCachedStorage`).
@@ -1838,6 +1849,58 @@ impl<S: VaultStorage> VaultReader<S> {
             .collect()
     }
 
+    /// Single-member transitive MSA projection into a caller-supplied `out` buffer:
+    /// Resolves `seq_id` inside `tctx.meta`, streams `Delta(C_k -> S_i)` from `tctx.block_bytes`
+    /// (or reuses `tctx.q_to_c` when `seq_id` is the centroid), and fuses
+    /// `Delta(Q -> C_k) o Delta(C_k -> S_i)` directly into `.a3m` ASCII bytes (optionally sliced to
+    /// `cols`) in a single pass with zero intermediate `SequenceDelta` or `Vec<u8>` allocations.
+    pub fn project_member_to_query_a3m_into(
+        &self,
+        tctx: &TransitiveQueryContext<'_>,
+        seq_id: SeqId,
+        cols: Option<ColumnWindow>,
+        out: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let view = self.index_view();
+        let (entry, role) = view
+            .resolve_cluster_member(tctx.meta, seq_id)
+            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
+        let Some(rec) = role.slice_from_block(tctx.block_bytes) else {
+            return match cols {
+                None => transcode_to_a3m_into(tctx.query, tctx.q_to_c, out),
+                Some(win) => {
+                    let full = transcode_to_a3m(tctx.query, tctx.q_to_c)?;
+                    slice_a3m_window_into(&full, win, out);
+                    Ok(())
+                }
+            };
+        };
+        let ctx = DeltaDecodeContext::new(
+            &view.header().global_rans_cdfs,
+            &self.decode_luts,
+            &tctx.profile.residues,
+            &tctx.profile.entropy_bins,
+            entry.pct_id_to_centroid,
+        );
+        match cols {
+            Some(win) => decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+                &ctx,
+                rec,
+                tctx.query.len(),
+                tctx.q_to_c,
+                win,
+                out,
+            ),
+            None => decode_record_to_transitive_query_a3m_with_lut_into(
+                &ctx,
+                rec,
+                tctx.query.len(),
+                tctx.q_to_c,
+                out,
+            ),
+        }
+    }
+
     /// Single-member transitive MSA projection:
     /// Resolves `seq_id` inside `meta`, streams `Delta(C_k -> S_i)` from `block_bytes` (or reuses
     /// `q_to_c` when `seq_id` is the centroid), and fuses `Delta(Q -> C_k) o Delta(C_k -> S_i)`
@@ -1851,28 +1914,15 @@ impl<S: VaultStorage> VaultReader<S> {
         q_to_c: &SequenceDelta,
         block_bytes: &[u8],
     ) -> anyhow::Result<Vec<u8>> {
-        let view = self.index_view();
-        let (entry, role) = view
-            .resolve_cluster_member(meta, seq_id)
-            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
-        let Some(rec) = role.slice_from_block(block_bytes) else {
-            return transcode_to_a3m(query, q_to_c);
-        };
-        let ctx = DeltaDecodeContext::new(
-            &view.header().global_rans_cdfs,
-            &self.decode_luts,
-            &profile.residues,
-            &profile.entropy_bins,
-            entry.pct_id_to_centroid,
-        );
-        let mut out = Vec::with_capacity(query.len().max(entry.seq_len as usize) + 8);
-        decode_record_to_transitive_query_a3m_with_lut_into(
-            &ctx,
-            rec,
-            query.len(),
+        let tctx = TransitiveQueryContext {
+            meta,
+            profile,
+            query,
             q_to_c,
-            &mut out,
-        )?;
+            block_bytes,
+        };
+        let mut out = Vec::with_capacity(query.len() + 16);
+        self.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut out)?;
         Ok(out)
     }
 
@@ -3427,6 +3477,27 @@ fn advance_cluster_gallop<'a>(
     } else {
         *cur_c = clusters.len();
         None
+    }
+}
+
+fn slice_a3m_window_into(a3m_ascii: &[u8], cols: ColumnWindow, out: &mut Vec<u8>) {
+    let start = cols.start.0 as usize;
+    let end = usize::from(cols.end_exclusive());
+    let mut ref_col = 0usize;
+    for &b in a3m_ascii {
+        if b.is_ascii_lowercase() {
+            if ref_col > start && ref_col <= end {
+                out.push(b);
+            }
+        } else {
+            if ref_col >= start && ref_col < end {
+                out.push(b);
+            }
+            ref_col += 1;
+            if ref_col > end {
+                break;
+            }
+        }
     }
 }
 

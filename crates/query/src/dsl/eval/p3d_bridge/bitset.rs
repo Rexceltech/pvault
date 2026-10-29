@@ -400,12 +400,6 @@ impl ChainPassBitset {
         let num_chains = soa.num_chains();
         let word_len = num_chains.div_ceil(64);
         let mut words = acquire_tls_bitset_words(word_len, 0);
-        let eval_cold_now = eager_cold && !split.cold_ss_preds.is_empty();
-        let cold_evaluated = if split.cold_ss_preds.is_empty() || eval_cold_now {
-            Vec::new()
-        } else {
-            acquire_tls_bitset_words(word_len, 0)
-        };
 
         if split
             .compiled_hot
@@ -418,6 +412,13 @@ impl ChainPassBitset {
                 lazy_hot: false,
             };
         }
+
+        let eval_cold_now = eager_cold && !split.cold_ss_preds.is_empty();
+        let cold_evaluated = if split.cold_ss_preds.is_empty() || eval_cold_now {
+            Vec::new()
+        } else {
+            acquire_tls_bitset_words(word_len, 0)
+        };
 
         let eval_word = |(w_idx, slot): (usize, &mut u64)| {
             let base_cid = w_idx * 64;
