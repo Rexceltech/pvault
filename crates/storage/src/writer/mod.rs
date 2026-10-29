@@ -196,6 +196,16 @@ impl VaultWriter {
         self.ingested_residues.saturating_add(self.pending_residues)
     }
 
+    /// Minimum number of clusters required to calibrate the 2-way stratified rANS tables.
+    pub const CALIBRATION_MIN_CLUSTERS: usize = CALIBRATION_MIN_CLUSTERS;
+
+    /// Returns the number of uncalibrated clusters currently buffered in `pending_clusters`.
+    #[inline]
+    #[must_use]
+    pub const fn pending_cluster_count(&self) -> usize {
+        self.pending_clusters.len()
+    }
+
     #[inline]
     #[must_use]
     pub const fn has_calibrated_tables(&self) -> bool {

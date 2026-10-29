@@ -32,7 +32,7 @@ pub use crate::metadata::page_slot_codec::{
 };
 use crate::metadata::page_slot_codec::{
     append_pre_decomposed_description, append_resolved_description, encode_page_slot_parts,
-    parse_pre_decomposed_desc,
+    parse_pre_decomposed_all,
 };
 /// Number of 128-sequence header pages queued before parallel compression and sink flush (`64` pages = `8,192` sequences).
 const PARALLEL_PAGE_BATCH_LIMIT: usize = 64;
@@ -165,10 +165,8 @@ impl PreDecomposedMemberMeta {
     /// `flush_pending_clusters` loop performs zero substring searches or integer parses.
     #[must_use]
     pub fn from_member(accession: &str, description: &str, tax_id: Option<TaxId>) -> Self {
-        let desc = parse_pre_decomposed_desc(accession, description, tax_id);
-        let pe = ProteinExistence::extract_from_description(description);
+        let (desc, pe, gene_symbol) = parse_pre_decomposed_all(accession, description, tax_id);
         let reviewed = ProteinExistence::is_reviewed_accession(accession);
-        let gene_symbol = GeneSymbol::extract_from_header(accession, description);
         Self::from_member_inner(accession, desc, pe, reviewed, gene_symbol)
     }
 

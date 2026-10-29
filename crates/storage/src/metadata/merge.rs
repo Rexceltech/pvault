@@ -398,9 +398,52 @@ impl RadixBucket16 {
 
     #[inline]
     #[must_use]
+    pub const fn from_slice_at(bytes: &[u8], depth: usize) -> Self {
+        let b0 = if depth < bytes.len() {
+            bytes[depth] as u16
+        } else {
+            0
+        };
+        let b1 = if depth + 1 < bytes.len() {
+            bytes[depth + 1] as u16
+        } else {
+            0
+        };
+        Self((b0 << 8) | b1)
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn as_usize(self) -> usize {
         self.0 as usize
     }
+}
+
+/// Computes the corpus-wide longest common byte prefix length shared by all `num_seqs` accessions
+/// in `arena`, terminating in $O(1)$ amortized comparisons when prefixes diverge at byte `0`.
+#[inline]
+fn compute_corpus_lcp_depth(arena: &[u8], offsets: &[u32], num_seqs: u32) -> usize {
+    if num_seqs <= 1 {
+        return 0;
+    }
+    let first = acc_slice_at(arena, offsets, 0);
+    let mut lcp = first.len();
+    if lcp == 0 {
+        return 0;
+    }
+    for idx in 1..num_seqs {
+        let cur = acc_slice_at(arena, offsets, idx);
+        let max_k = lcp.min(cur.len());
+        let mut k = 0usize;
+        while k < max_k && first[k] == cur[k] {
+            k += 1;
+        }
+        lcp = k;
+        if lcp == 0 {
+            return 0;
+        }
+    }
+    lcp
 }
 
 #[inline]
@@ -480,6 +523,77 @@ fn sort_terminal_equal_prefix_slice(eq_part: &mut [u32], arena: &[u8], offsets: 
     }
 }
 
+#[inline]
+fn sort_equal_accession_tie_slice(eq_part: &mut [u32]) {
+    if eq_part.len() >= PAR_MULTIKEY_THRESHOLD {
+        eq_part.par_sort_unstable();
+    } else {
+        eq_part.sort_unstable();
+    }
+}
+
+thread_local! {
+    static TLS_MULTIKEY_PAIRS: std::cell::RefCell<Vec<(u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn sort_bucket_inline_keys(
+    bucket: &mut [u32],
+    arena: &[u8],
+    offsets: &[u32],
+    depth: usize,
+) -> Option<u64> {
+    let n = bucket.len();
+    let mut single_equal_word: Option<u64> = None;
+    let mut non_singleton_runs: Vec<(usize, usize, u64)> = Vec::new();
+    TLS_MULTIKEY_PAIRS.with(|cell| {
+        if let Ok(mut pairs) = cell.try_borrow_mut() {
+            pairs.clear();
+            pairs.reserve(n);
+            for &idx in bucket.iter() {
+                let w = load_be_u64_at(acc_slice_at(arena, offsets, idx), depth);
+                pairs.push((w, idx));
+            }
+            pairs.sort_unstable_by_key(|&(w, _)| w);
+            for (slot, &(_, idx)) in bucket.iter_mut().zip(pairs.iter()) {
+                *slot = idx;
+            }
+            if pairs[0].0 == pairs[n - 1].0 {
+                single_equal_word = Some(pairs[0].0);
+            } else {
+                let mut run_start = 0usize;
+                let mut cur_word = pairs[0].0;
+                for (i, &(w, _)) in pairs.iter().enumerate().skip(1) {
+                    if w != cur_word {
+                        if i - run_start > 1 {
+                            non_singleton_runs.push((run_start, i, cur_word));
+                        }
+                        run_start = i;
+                        cur_word = w;
+                    }
+                }
+                if n - run_start > 1 {
+                    non_singleton_runs.push((run_start, n, cur_word));
+                }
+            }
+            if pairs.capacity() > 65_536 {
+                pairs.shrink_to(65_536);
+            }
+        }
+    });
+    if single_equal_word.is_some() {
+        return single_equal_word;
+    }
+    for (run_start, run_end, cur_word) in non_singleton_runs {
+        let sub = &mut bucket[run_start..run_end];
+        if cur_word.trailing_zeros() >= 8 {
+            sort_equal_accession_tie_slice(sub);
+        } else {
+            sort_accession_bucket_multikey(sub, arena, offsets, depth + 8);
+        }
+    }
+    None
+}
+
 fn sort_accession_bucket_multikey(
     mut bucket: &mut [u32],
     arena: &[u8],
@@ -488,6 +602,18 @@ fn sort_accession_bucket_multikey(
 ) {
     while bucket.len() > MULTIKEY_INSERTION_THRESHOLD {
         let n = bucket.len();
+        if n < PAR_MULTIKEY_THRESHOLD {
+            if let Some(w) = sort_bucket_inline_keys(bucket, arena, offsets, depth) {
+                if w.trailing_zeros() >= 8 {
+                    sort_terminal_equal_prefix_slice(bucket, arena, offsets);
+                    return;
+                }
+                depth += 8;
+                continue;
+            }
+            return;
+        }
+
         let mid = n >> 1;
         let k0 = load_be_u64_at(acc_slice_at(arena, offsets, bucket[0]), depth);
         let km = load_be_u64_at(acc_slice_at(arena, offsets, bucket[mid]), depth);
@@ -583,8 +709,9 @@ fn sort_accession_bucket_multikey(
     }
 }
 
-/// Partitions `num_seqs` accession strings into 65,536 2-byte radix buckets in a single $O(N)$ pass,
-/// then sorts all non-empty buckets in parallel via 64-bit word multi-key ternary quicksort.
+/// Partitions `num_seqs` accession strings into 65,536 2-byte radix buckets in a single $O(N)$ pass
+/// starting at the corpus longest common prefix (`lcp_depth`), then sorts all non-empty buckets
+/// in parallel via inline-key 64-bit word multi-key sorting.
 #[must_use]
 pub fn sort_accessions_radix_multikey(arena: &[u8], offsets: &[u32], num_seqs: u32) -> Vec<u32> {
     let n = num_seqs as usize;
@@ -595,9 +722,11 @@ pub fn sort_accessions_radix_multikey(arena: &[u8], offsets: &[u32], num_seqs: u
         return vec![0];
     }
 
+    let lcp_depth = compute_corpus_lcp_depth(arena, offsets, num_seqs);
+
     let mut counts = vec![0u32; 65_536];
     for idx in 0..num_seqs {
-        let b = RadixBucket16::from_slice(acc_slice_at(arena, offsets, idx));
+        let b = RadixBucket16::from_slice_at(acc_slice_at(arena, offsets, idx), lcp_depth);
         counts[b.as_usize()] += 1;
     }
 
@@ -612,7 +741,8 @@ pub fn sort_accessions_radix_multikey(arena: &[u8], offsets: &[u32], num_seqs: u
     let mut write_cursors = bucket_starts[..65_536].to_vec();
     let mut order = vec![0u32; n];
     for idx in 0..num_seqs {
-        let b = RadixBucket16::from_slice(acc_slice_at(arena, offsets, idx)).as_usize();
+        let b =
+            RadixBucket16::from_slice_at(acc_slice_at(arena, offsets, idx), lcp_depth).as_usize();
         let pos = write_cursors[b] as usize;
         order[pos] = idx;
         write_cursors[b] += 1;
@@ -648,6 +778,7 @@ pub fn sort_accessions_radix_multikey(arena: &[u8], offsets: &[u32], num_seqs: u
         }
     }
 
+    let next_depth = lcp_depth + 2;
     non_empty_slices
         .into_par_iter()
         .for_each(|(b_u16, b_slice)| {
@@ -666,7 +797,7 @@ pub fn sort_accessions_radix_multikey(arena: &[u8], offsets: &[u32], num_seqs: u
                     });
                 }
             } else {
-                sort_accession_bucket_multikey(b_slice, arena, offsets, 2);
+                sort_accession_bucket_multikey(b_slice, arena, offsets, next_depth);
             }
         });
 

@@ -795,23 +795,29 @@ impl ProteinExistence {
     #[must_use]
     pub fn extract_from_description(description: &str) -> Self {
         let bytes = description.as_bytes();
-        let mut search_from = 0usize;
-        while let Some(rel) = description[search_from..].find("PE=") {
-            let pos = search_from + rel;
-            let valid_boundary = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
-            let val_idx = pos + 3;
-            if valid_boundary && let Some(&d) = bytes.get(val_idx) {
-                let next_ok = bytes
-                    .get(val_idx + 1)
-                    .is_none_or(|b| b.is_ascii_whitespace() || *b == b';');
-                if next_ok
-                    && let Some(pe) = Self::from_u8(d.wrapping_sub(b'0'))
-                    && pe != Self::Unknown
-                {
-                    return pe;
+        let mut eq_idx = 2usize;
+        while eq_idx < bytes.len() {
+            let Some(rel) = bytes[eq_idx..].iter().position(|&b| b == b'=') else {
+                break;
+            };
+            let pos_eq = eq_idx + rel;
+            if bytes[pos_eq - 2..pos_eq] == *b"PE" {
+                let tag_start = pos_eq - 2;
+                let valid_boundary = tag_start == 0 || bytes[tag_start - 1].is_ascii_whitespace();
+                let val_idx = pos_eq + 1;
+                if valid_boundary && let Some(&d) = bytes.get(val_idx) {
+                    let next_ok = bytes
+                        .get(val_idx + 1)
+                        .is_none_or(|b| b.is_ascii_whitespace() || *b == b';');
+                    if next_ok
+                        && let Some(pe) = Self::from_u8(d.wrapping_sub(b'0'))
+                        && pe != Self::Unknown
+                    {
+                        return pe;
+                    }
                 }
             }
-            search_from = (pos + 3).min(description.len());
+            eq_idx = pos_eq + 1;
         }
         Self::Unknown
     }
@@ -973,42 +979,56 @@ impl GeneSymbol {
     #[must_use]
     pub fn extract_from_header(accession: &str, description: &str) -> Option<Self> {
         let bytes = description.as_bytes();
-        let mut search_from = 0usize;
-        while let Some(rel) = description[search_from..].find("GN=") {
-            let pos = search_from + rel;
-            if pos == 0 || bytes[pos - 1].is_ascii_whitespace() {
-                let start = pos + 3;
-                if let Some(sym) = Self::from_ascii_token(&description[start..]) {
-                    return Some(sym);
+        let mut rep_fallback: Option<Self> = None;
+        let mut eq_idx = 2usize;
+        while eq_idx < bytes.len() {
+            let Some(rel) = bytes[eq_idx..].iter().position(|&b| b == b'=') else {
+                break;
+            };
+            let pos_eq = eq_idx + rel;
+            if bytes[pos_eq - 2..pos_eq] == *b"GN" {
+                let tag_start = pos_eq - 2;
+                if tag_start == 0 || bytes[tag_start - 1].is_ascii_whitespace() {
+                    let start = pos_eq + 1;
+                    if let Some(sym) = Self::from_ascii_token(&description[start..]) {
+                        return Some(sym);
+                    }
+                }
+            } else if rep_fallback.is_none()
+                && pos_eq >= 5
+                && bytes[pos_eq - 5..pos_eq] == *b"RepID"
+            {
+                let tag_start = pos_eq - 5;
+                if tag_start == 0 || bytes[tag_start - 1].is_ascii_whitespace() {
+                    let start = pos_eq + 1;
+                    let tok_len = bytes[start..]
+                        .iter()
+                        .take_while(|b| !b.is_ascii_whitespace())
+                        .count();
+                    rep_fallback =
+                        Self::from_uniprot_entry_name(&description[start..start + tok_len]);
                 }
             }
-            search_from = (pos + 3).min(description.len());
+            eq_idx = pos_eq + 1;
         }
 
-        let mut rep_search = 0usize;
-        while let Some(rel) = description[rep_search..].find("RepID=") {
-            let pos = rep_search + rel;
-            if pos == 0 || bytes[pos - 1].is_ascii_whitespace() {
-                let start = pos + 6;
-                let tok_len = description[start..]
-                    .bytes()
-                    .take_while(|b| !b.is_ascii_whitespace())
-                    .count();
-                if let Some(sym) =
-                    Self::from_uniprot_entry_name(&description[start..start + tok_len])
-                {
-                    return Some(sym);
-                }
-            }
-            rep_search = (pos + 6).min(description.len());
+        if let Some(sym) = rep_fallback {
+            return Some(sym);
         }
 
-        let stripped = accession
-            .trim()
+        Self::extract_from_accession_only(accession)
+    }
+
+    /// Extracts a curated `<ENTRY>_<SPECIES>` [`GeneSymbol`] from `accession` alone (`sp|P04637|P53_HUMAN`).
+    #[inline]
+    #[must_use]
+    pub fn extract_from_accession_only(accession: &str) -> Option<Self> {
+        let trimmed = accession.trim();
+        let stripped = trimmed
             .strip_prefix("UniRef100_")
-            .or_else(|| accession.trim().strip_prefix("UniRef90_"))
-            .or_else(|| accession.trim().strip_prefix("UniRef50_"))
-            .unwrap_or_else(|| accession.trim());
+            .or_else(|| trimmed.strip_prefix("UniRef90_"))
+            .or_else(|| trimmed.strip_prefix("UniRef50_"))
+            .unwrap_or(trimmed);
         Self::from_uniprot_entry_name(stripped)
     }
 }

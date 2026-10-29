@@ -603,14 +603,24 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn aromatic_pct(&self) -> f32 {
-        let tot = self.total_len();
+        self.aromatic_pct_with_total(self.total_len())
+    }
+
+    #[inline]
+    fn aromatic_pct_with_total(&self, tot: u32) -> f32 {
         if tot == 0 {
             return 0.0;
         }
         let arom = u32::from(self.counts[Residue::F.as_usize()])
             + u32::from(self.counts[Residue::W.as_usize()])
             + u32::from(self.counts[Residue::Y.as_usize()]);
-        (100.0 * (arom as f32)) / (tot as f32)
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "arom and tot <= 20 * 65,535 fit in f32"
+        )]
+        {
+            (100.0 * (arom as f32)) / (tot as f32)
+        }
     }
 
     /// Returns Tryptophan + Tyrosine (`W + Y`) residue count for $\text{UV}_{280}$ extinction.
@@ -628,7 +638,11 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn shannon_entropy_bits(&self) -> f32 {
-        let canon = self.canonical_len();
+        self.shannon_entropy_bits_with_canon(self.canonical_len())
+    }
+
+    #[inline]
+    fn shannon_entropy_bits_with_canon(&self, canon: u32) -> f32 {
         if canon <= 1 {
             return 0.0;
         }
@@ -668,7 +682,12 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn molecular_weight_da(&self) -> f32 {
-        if self.total_len() == 0 {
+        self.molecular_weight_da_with_total(self.total_len())
+    }
+
+    #[inline]
+    fn molecular_weight_da_with_total(&self, tot: u32) -> f32 {
+        if tot == 0 {
             return 0.0;
         }
         let mut mass =
@@ -684,7 +703,11 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn aliphatic_index(&self) -> f32 {
-        let canon = self.canonical_len();
+        self.aliphatic_index_with_canon(self.canonical_len())
+    }
+
+    #[inline]
+    fn aliphatic_index_with_canon(&self, canon: u32) -> f32 {
         if canon == 0 {
             return 0.0;
         }
@@ -693,7 +716,13 @@ impl AaComposition {
             + 3.9
                 * (f32::from(self.counts[Residue::I.as_usize()])
                     + f32::from(self.counts[Residue::L.as_usize()]));
-        (100.0 * weighted) / (canon as f32)
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canon <= 20 * 65,535 fits in f32"
+        )]
+        {
+            (100.0 * weighted) / (canon as f32)
+        }
     }
 }
 
@@ -711,7 +740,12 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn uv280_extinction(&self) -> f32 {
-        let mw = self.molecular_weight_da();
+        self.uv280_extinction_with_total(self.total_len())
+    }
+
+    #[inline]
+    fn uv280_extinction_with_total(&self, tot: u32) -> f32 {
+        let mw = self.molecular_weight_da_with_total(tot);
         if mw <= 0.0 {
             return 0.0;
         }
@@ -730,7 +764,11 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn fraction_charged_residues(&self) -> f32 {
-        let tot = self.total_len();
+        self.fraction_charged_with_total(self.total_len())
+    }
+
+    #[inline]
+    fn fraction_charged_with_total(&self, tot: u32) -> f32 {
         if tot == 0 {
             return 0.0;
         }
@@ -749,18 +787,80 @@ impl AaComposition {
 }
 
 /// Computes the Kyte & Doolittle (1982) peak 19-residue sliding-window average hydropathy
-/// over canonical residues ($W = \min(19, L_{\text{canon}})$) in a single $O(L)$ pass using a
-/// stack-allocated 19-entry circular ring buffer (`0` heap allocations).
+/// over canonical residues ($W = \min(19, L_{\text{canon}})$) in a single $O(L)$ pass (`0` heap allocations).
 #[inline]
 #[must_use]
 pub fn max_hydropathy_window_19(residues: &[Residue]) -> f32 {
-    let mut ring = [0i16; 19];
-    let mut ring_pos = 0usize;
     let mut canon_len = 0u32;
     let mut window_sum = 0i32;
     let mut max_sum_19 = i32::MIN;
 
-    for &r in residues {
+    // Fast path: direct lookback `residues[i - 19]` while all encountered residues are canonical (`idx < 20`).
+    let init_limit = residues.len().min(19);
+    let mut idx_pos = 0usize;
+    while idx_pos < init_limit {
+        let r_idx = residues[idx_pos].as_usize();
+        if r_idx >= 20 {
+            break;
+        }
+        window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
+        canon_len += 1;
+        idx_pos += 1;
+    }
+
+    if idx_pos == init_limit {
+        if canon_len == 19 {
+            max_sum_19 = window_sum;
+            while idx_pos < residues.len() {
+                let in_idx = residues[idx_pos].as_usize();
+                if in_idx >= 20 {
+                    break;
+                }
+                let out_idx = residues[idx_pos - 19].as_usize();
+                window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[in_idx])
+                    - i32::from(KYTE_DOOLITTLE_TENTHS[out_idx]);
+                if window_sum > max_sum_19 {
+                    max_sum_19 = window_sum;
+                }
+                canon_len += 1;
+                idx_pos += 1;
+            }
+        }
+        if idx_pos == residues.len() {
+            if canon_len == 0 {
+                return 0.0;
+            }
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "window_sum and max_sum_19 are <= 855, exact in f32"
+            )]
+            return if canon_len < 19 {
+                (window_sum as f32) / ((canon_len * 10) as f32)
+            } else {
+                (max_sum_19 as f32) / 190.0
+            };
+        }
+    }
+
+    // Fallback path when a non-canonical residue (`idx >= 20`) is encountered at `idx_pos`:
+    // seed the 19-entry circular ring buffer from the preceding canonical prefix (`..idx_pos`)
+    // and finish the scan.
+    let mut ring = [0i16; 19];
+    let mut ring_pos = 0usize;
+    if canon_len < 19 {
+        for &r in &residues[..idx_pos] {
+            ring[ring_pos] = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
+            ring_pos += 1;
+        }
+    } else {
+        for &r in &residues[idx_pos - 19..idx_pos] {
+            ring[ring_pos] = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
+            ring_pos += 1;
+        }
+        ring_pos = 0;
+    }
+
+    for &r in &residues[idx_pos..] {
         let idx = r.as_usize();
         if idx < 20 {
             let kd10 = KYTE_DOOLITTLE_TENTHS[idx];
@@ -1028,6 +1128,52 @@ impl PiCutPoint {
     #[inline]
     #[must_use]
     pub fn is_net_charge_positive(&self, comp: &AaComposition) -> bool {
+        self.is_net_charge_positive_counts(&IonizableCountsF32::from_composition(comp))
+    }
+
+    #[inline]
+    fn is_net_charge_positive_counts(&self, ion: &IonizableCountsF32) -> bool {
+        let q_approx = self.w_term
+            + ion.n_k * self.w_k
+            + ion.n_r * self.w_r
+            + ion.n_h * self.w_h
+            + ion.n_d * self.w_d
+            + ion.n_e * self.w_e
+            + ion.n_c * self.w_c
+            + ion.n_y * self.w_y;
+        if q_approx > ion.tol {
+            return true;
+        }
+        if q_approx < -ion.tol {
+            return false;
+        }
+        let pos = self.p_n_term + ion.n_k / self.d_k + ion.n_r / self.d_r + ion.n_h / self.d_h;
+        let neg = self.q_c_term
+            + ion.n_d / self.d_d
+            + ion.n_e / self.d_e
+            + ion.n_c / self.d_c
+            + ion.n_y / self.d_y;
+        (pos - neg) > 0.0
+    }
+}
+
+/// Pre-converted `f32` ionizable residue counts and numerical tolerance hoisted out of the
+/// 8-step `PI_QUANT_CUTPOINTS` binary search.
+#[derive(Copy, Clone, Debug)]
+struct IonizableCountsF32 {
+    n_k: f32,
+    n_r: f32,
+    n_h: f32,
+    n_d: f32,
+    n_e: f32,
+    n_c: f32,
+    n_y: f32,
+    tol: f32,
+}
+
+impl IonizableCountsF32 {
+    #[inline]
+    fn from_composition(comp: &AaComposition) -> Self {
         let n_k = f32::from(comp.counts[Residue::K.as_usize()]);
         let n_r = f32::from(comp.counts[Residue::R.as_usize()]);
         let n_h = f32::from(comp.counts[Residue::H.as_usize()]);
@@ -1035,26 +1181,18 @@ impl PiCutPoint {
         let n_e = f32::from(comp.counts[Residue::E.as_usize()]);
         let n_c = f32::from(comp.counts[Residue::C.as_usize()]);
         let n_y = f32::from(comp.counts[Residue::Y.as_usize()]);
-
-        let q_approx = self.w_term
-            + n_k * self.w_k
-            + n_r * self.w_r
-            + n_h * self.w_h
-            + n_d * self.w_d
-            + n_e * self.w_e
-            + n_c * self.w_c
-            + n_y * self.w_y;
         let n_ion = n_k + n_r + n_h + n_d + n_e + n_c + n_y;
         let tol = 1e-4_f32.max(n_ion * 1e-5);
-        if q_approx > tol {
-            return true;
+        Self {
+            n_k,
+            n_r,
+            n_h,
+            n_d,
+            n_e,
+            n_c,
+            n_y,
+            tol,
         }
-        if q_approx < -tol {
-            return false;
-        }
-        let pos = self.p_n_term + n_k / self.d_k + n_r / self.d_r + n_h / self.d_h;
-        let neg = self.q_c_term + n_d / self.d_d + n_e / self.d_e + n_c / self.d_c + n_y / self.d_y;
-        (pos - neg) > 0.0
     }
 }
 
@@ -1189,16 +1327,17 @@ static PI_QUANT_CUTPOINTS: LazyLock<[PiCutPoint; 255]> = LazyLock::new(|| {
 });
 
 #[inline]
-fn quantize_pi_q(comp: &AaComposition) -> u8 {
-    if comp.total_len() == 0 {
+fn quantize_pi_q_with_total(comp: &AaComposition, total_len: u32) -> u8 {
+    if total_len == 0 {
         return 100; // 2.00 + 0.05 * 100 = 7.00
     }
+    let ion = IonizableCountsF32::from_composition(comp);
     let cutpoints = &*PI_QUANT_CUTPOINTS;
     let mut lo = 0usize;
     let mut hi = 255usize;
     while lo < hi {
         let mid = usize::midpoint(lo, hi);
-        if cutpoints[mid].is_net_charge_positive(comp) {
+        if cutpoints[mid].is_net_charge_positive_counts(&ion) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -1211,6 +1350,143 @@ fn quantize_pi_q(comp: &AaComposition) -> u8 {
     {
         lo as u8
     }
+}
+
+#[inline]
+fn scan_composition_and_hydro_w19_ring_tail(
+    residues: &[Residue],
+    idx_pos: usize,
+    counts: &mut [u16; 20],
+    non_canonical: &mut u16,
+    canon_len: &mut u32,
+    window_sum: &mut i32,
+    max_sum_19: &mut i32,
+) {
+    let mut ring = [0i16; 19];
+    let mut ring_pos = 0usize;
+    if *canon_len < 19 {
+        for &r in &residues[..idx_pos] {
+            ring[ring_pos] = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
+            ring_pos += 1;
+        }
+    } else {
+        for &r in &residues[idx_pos - 19..idx_pos] {
+            ring[ring_pos] = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
+            ring_pos += 1;
+        }
+        ring_pos = 0;
+    }
+
+    for &r in &residues[idx_pos..] {
+        let idx = r.as_usize();
+        if idx < 20 {
+            counts[idx] = counts[idx].saturating_add(1);
+            let kd10 = KYTE_DOOLITTLE_TENTHS[idx];
+            if *canon_len < 19 {
+                ring[ring_pos] = kd10;
+                *window_sum += i32::from(kd10);
+                ring_pos += 1;
+                if ring_pos == 19 {
+                    ring_pos = 0;
+                    *max_sum_19 = *window_sum;
+                }
+            } else {
+                *window_sum += i32::from(kd10) - i32::from(ring[ring_pos]);
+                ring[ring_pos] = kd10;
+                ring_pos += 1;
+                if ring_pos == 19 {
+                    ring_pos = 0;
+                }
+                if *window_sum > *max_sum_19 {
+                    *max_sum_19 = *window_sum;
+                }
+            }
+            *canon_len += 1;
+        } else {
+            *non_canonical = non_canonical.saturating_add(1);
+        }
+    }
+}
+
+/// Scans `residues` to populate `(AaComposition, canon_len, max_hydro_19)` using a direct
+/// lookback fast path (`residues[i - 19]`) on canonical prefixes (`idx < 20` and `len < u16::MAX`),
+/// falling back to a 19-entry circular ring buffer only if non-canonical residues (`idx >= 20`)
+/// or `>= 65,535` residues are encountered.
+#[inline]
+fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposition, u32, f32) {
+    let mut counts = [0u16; 20];
+    let mut non_canonical = 0u16;
+    let mut canon_len = 0u32;
+    let mut window_sum = 0i32;
+    let mut max_sum_19 = i32::MIN;
+
+    let mut idx_pos = 0usize;
+    if residues.len() < usize::from(u16::MAX) {
+        let init_limit = residues.len().min(19);
+        while idx_pos < init_limit {
+            let r_idx = residues[idx_pos].as_usize();
+            if r_idx >= 20 {
+                break;
+            }
+            counts[r_idx] += 1;
+            window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
+            canon_len += 1;
+            idx_pos += 1;
+        }
+        if idx_pos == init_limit && canon_len == 19 {
+            max_sum_19 = window_sum;
+            while idx_pos < residues.len() {
+                let in_idx = residues[idx_pos].as_usize();
+                if in_idx >= 20 {
+                    break;
+                }
+                counts[in_idx] += 1;
+                let out_idx = residues[idx_pos - 19].as_usize();
+                window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[in_idx])
+                    - i32::from(KYTE_DOOLITTLE_TENTHS[out_idx]);
+                if window_sum > max_sum_19 {
+                    max_sum_19 = window_sum;
+                }
+                canon_len += 1;
+                idx_pos += 1;
+            }
+        }
+    }
+
+    if idx_pos < residues.len() {
+        scan_composition_and_hydro_w19_ring_tail(
+            residues,
+            idx_pos,
+            &mut counts,
+            &mut non_canonical,
+            &mut canon_len,
+            &mut window_sum,
+            &mut max_sum_19,
+        );
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "window_sum and max_sum_19 are <= 855, exact in f32"
+    )]
+    let max_hydro_19 = if canon_len == 0 {
+        0.0
+    } else if canon_len < 19 {
+        (window_sum as f32) / ((canon_len * 10) as f32)
+    } else {
+        (max_sum_19 as f32) / 190.0
+    };
+
+    let comp = AaComposition {
+        counts,
+        non_canonical,
+    };
+    let clamped_canon_len = if residues.len() < usize::from(u16::MAX) {
+        canon_len
+    } else {
+        comp.canonical_len()
+    };
+    (comp, clamped_canon_len, max_hydro_19)
 }
 
 #[inline]
@@ -1307,76 +1583,40 @@ impl RawSeqBiophys {
     /// single $O(L)$ linear pass (`INV-BIOPHYS-METRIC-14`).
     #[must_use]
     pub fn from_residues(residues: &[Residue]) -> Self {
-        let mut counts = [0u16; 20];
-        let mut non_canonical = 0u16;
-        let mut ring = [0i16; 19];
-        let mut ring_pos = 0usize;
-        let mut canon_len = 0u32;
-        let mut window_sum = 0i32;
-        let mut max_sum_19 = i32::MIN;
-
-        for &r in residues {
-            let idx = r.as_usize();
-            if idx < 20 {
-                counts[idx] = counts[idx].saturating_add(1);
-                let kd10 = KYTE_DOOLITTLE_TENTHS[idx];
-                if canon_len < 19 {
-                    ring[ring_pos] = kd10;
-                    window_sum += i32::from(kd10);
-                    ring_pos += 1;
-                    if ring_pos == 19 {
-                        ring_pos = 0;
-                        max_sum_19 = window_sum;
-                    }
-                } else {
-                    window_sum += i32::from(kd10) - i32::from(ring[ring_pos]);
-                    ring[ring_pos] = kd10;
-                    ring_pos += 1;
-                    if ring_pos == 19 {
-                        ring_pos = 0;
-                    }
-                    if window_sum > max_sum_19 {
-                        max_sum_19 = window_sum;
-                    }
-                }
-                canon_len += 1;
-            } else {
-                non_canonical = non_canonical.saturating_add(1);
-            }
-        }
-
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "window_sum and max_sum_19 are <= 855, exact in f32"
-        )]
-        let max_hydro_19 = if canon_len == 0 {
-            0.0
-        } else if canon_len < 19 {
-            (window_sum as f32) / ((canon_len * 10) as f32)
-        } else {
-            (max_sum_19 as f32) / 190.0
-        };
-
-        let comp = AaComposition {
-            counts,
-            non_canonical,
-        };
+        let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
+        let total_len = canon_len + u32::from(comp.non_canonical);
         let cys = u8::try_from(comp.cys_count()).unwrap_or(255);
         let pro = u8::try_from(comp.pro_count()).unwrap_or(255);
         let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
 
         Self {
-            pi_q: quantize_pi_q(&comp),
+            pi_q: quantize_pi_q_with_total(&comp, total_len),
             gravy_q: quantize_i8_sign_preserving(comp.gravy(), 25.0),
             charge_q: quantize_i8_sign_preserving(comp.net_charge_ph74(), 2.0),
-            entropy_q: quantize_u8_sign_preserving(comp.shannon_entropy_bits(), 50.0, 216),
-            ai_q: quantize_u8_sign_preserving(comp.aliphatic_index(), 0.5, 195),
+            entropy_q: quantize_u8_sign_preserving(
+                comp.shannon_entropy_bits_with_canon(canon_len),
+                50.0,
+                216,
+            ),
+            ai_q: quantize_u8_sign_preserving(comp.aliphatic_index_with_canon(canon_len), 0.5, 195),
             cys,
             pro,
             trp_tyr,
-            aromatic_pct_q: quantize_u8_sign_preserving(comp.aromatic_pct(), 2.0, 200),
-            fcr_q: quantize_u8_sign_preserving(comp.fraction_charged_residues(), 200.0, 200),
-            a280_q: quantize_u8_sign_preserving(comp.uv280_extinction(), 50.0, 255),
+            aromatic_pct_q: quantize_u8_sign_preserving(
+                comp.aromatic_pct_with_total(total_len),
+                2.0,
+                200,
+            ),
+            fcr_q: quantize_u8_sign_preserving(
+                comp.fraction_charged_with_total(total_len),
+                200.0,
+                200,
+            ),
+            a280_q: quantize_u8_sign_preserving(
+                comp.uv280_extinction_with_total(total_len),
+                50.0,
+                255,
+            ),
             max_hydro_19_q: quantize_i8_sign_preserving(max_hydro_19, 25.0),
         }
     }
@@ -2593,5 +2833,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_canonical_and_non_canonical_sliding_window_parity() {
+        let canonical = parse_seq("MKTIIALSYIFCLVFADYKDDDDKACDEFGHIKLMNPQRSTVWY");
+        let with_x_early = parse_seq("MKTIIXALSYIFCLVFADYKDDDDKACDEFGHIKLMNPQRSTVWY");
+        let with_x_late = parse_seq("MKTIIALSYIFCLVFADYKDDDDKXACDEFGHIKLMNPQRSTVWY");
+        assert!(
+            (max_hydropathy_window_19(&canonical) - max_hydropathy_window_19(&with_x_early)).abs()
+                < 1e-6
+        );
+        assert!(
+            (max_hydropathy_window_19(&canonical) - max_hydropathy_window_19(&with_x_late)).abs()
+                < 1e-6
+        );
+        let b_canon = RawSeqBiophys::from_residues(&canonical);
+        let b_early = RawSeqBiophys::from_residues(&with_x_early);
+        let b_late = RawSeqBiophys::from_residues(&with_x_late);
+        assert_eq!(b_canon.max_hydro_19_q, b_early.max_hydro_19_q);
+        assert_eq!(b_canon.max_hydro_19_q, b_late.max_hydro_19_q);
+        assert_eq!(b_canon.pi_q, b_early.pi_q);
+        assert_eq!(b_canon.gravy_q, b_early.gravy_q);
     }
 }

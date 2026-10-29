@@ -465,9 +465,11 @@ fn slice_cigar_member<'a>(
 /// above which a cluster is scheduled as an isolated front-loaded LPT heavy singleton.
 const HEAVY_CIGAR_CLUSTER_WEIGHT_THRESHOLD: u64 = 65_536;
 
-fn map_cigar_batch_parallel<S, T, F>(
+fn map_cigar_batch_range_parallel<S, T, F>(
     source: &BatchRecordSource<'_>,
     batch: &CigarClusterBatch,
+    start_cluster: usize,
+    end_cluster: usize,
     map_cluster: F,
 ) -> anyhow::Result<Vec<Option<T>>>
 where
@@ -475,12 +477,14 @@ where
     T: Send,
     F: Fn(&mut S, MemberSeqId, &[CompactCigarRow], &[u8]) -> anyhow::Result<Option<T>> + Sync,
 {
-    if batch.is_empty() {
+    let end_cluster = end_cluster.min(batch.cluster_cids.len());
+    if start_cluster >= end_cluster {
         return Ok(Vec::new());
     }
-    let num_clusters = batch.cluster_cids.len();
+    let num_clusters = end_cluster - start_cluster;
     let order: Vec<(usize, u64)> = (0..num_clusters)
-        .map(|c_idx| {
+        .map(|rel_idx| {
+            let c_idx = start_cluster + rel_idx;
             let row_count = batch.cluster_offsets[c_idx + 1] - batch.cluster_offsets[c_idx];
             let weight = if row_count == 0 {
                 0
@@ -489,7 +493,7 @@ where
                     u64::from(source.peek_seq_len(batch.cluster_cids[c_idx]).unwrap_or(1)).max(1);
                 u64::from(row_count).saturating_mul(centroid_len)
             };
-            (c_idx, weight)
+            (rel_idx, weight)
         })
         .collect();
     let stripes = pvault_storage::writer::partition_work_balanced_stripes(
@@ -510,14 +514,15 @@ where
                 let Some(stripe) = stripes.stripe(s_idx) else {
                     break;
                 };
-                for &c_idx_u32 in stripe {
-                    let c_idx = c_idx_u32 as usize;
+                for &rel_idx_u32 in stripe {
+                    let rel_idx = rel_idx_u32 as usize;
+                    let c_idx = start_cluster + rel_idx;
                     let cid = batch.cluster_cids[c_idx];
                     let s = batch.cluster_offsets[c_idx] as usize;
                     let e = batch.cluster_offsets[c_idx + 1] as usize;
                     let res =
                         map_cluster(&mut scratch, cid, &batch.rows[s..e], &batch.cigar_arena)?;
-                    out.push((c_idx, res));
+                    out.push((rel_idx, res));
                 }
             }
             Ok(out)
@@ -525,8 +530,8 @@ where
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut slots: Vec<Option<T>> = std::iter::repeat_with(|| None).take(num_clusters).collect();
-    for (c_idx, item) in stripe_res.into_iter().flatten() {
-        slots[c_idx] = item;
+    for (rel_idx, item) in stripe_res.into_iter().flatten() {
+        slots[rel_idx] = item;
     }
     Ok(slots)
 }
@@ -594,9 +599,24 @@ pub(crate) fn build_cigar_batch_clusters_from_source(
     source: &BatchRecordSource<'_>,
     batch: &CigarClusterBatch,
 ) -> anyhow::Result<Vec<Option<IngestCluster>>> {
-    map_cigar_batch_parallel(source, batch, |scratch, cid, rows, cigar_arena| {
-        build_cluster_from_cigar_slice(source, cid, rows, cigar_arena, scratch)
-    })
+    build_cigar_batch_range_clusters_from_source(source, batch, 0, batch.cluster_cids.len())
+}
+
+pub(crate) fn build_cigar_batch_range_clusters_from_source(
+    source: &BatchRecordSource<'_>,
+    batch: &CigarClusterBatch,
+    start_cluster: usize,
+    end_cluster: usize,
+) -> anyhow::Result<Vec<Option<IngestCluster>>> {
+    map_cigar_batch_range_parallel(
+        source,
+        batch,
+        start_cluster,
+        end_cluster,
+        |scratch, cid, rows, cigar_arena| {
+            build_cluster_from_cigar_slice(source, cid, rows, cigar_arena, scratch)
+        },
+    )
 }
 
 #[derive(Copy, Clone)]
@@ -897,9 +917,32 @@ pub(crate) fn encode_cigar_batch_directly_parallel(
     batch: &CigarClusterBatch,
     tables: &FrozenStaticCdfTables,
 ) -> anyhow::Result<Vec<EncodedCluster>> {
-    let slots = map_cigar_batch_parallel(source, batch, |scratch, cid, rows, cigar_arena| {
-        encode_cluster_from_cigar_slice_directly(source, cid, rows, cigar_arena, tables, scratch)
-    })?;
+    encode_cigar_batch_range_directly_parallel(source, batch, 0, batch.cluster_cids.len(), tables)
+}
+
+pub(crate) fn encode_cigar_batch_range_directly_parallel(
+    source: &BatchRecordSource<'_>,
+    batch: &CigarClusterBatch,
+    start_cluster: usize,
+    end_cluster: usize,
+    tables: &FrozenStaticCdfTables,
+) -> anyhow::Result<Vec<EncodedCluster>> {
+    let slots = map_cigar_batch_range_parallel(
+        source,
+        batch,
+        start_cluster,
+        end_cluster,
+        |scratch, cid, rows, cigar_arena| {
+            encode_cluster_from_cigar_slice_directly(
+                source,
+                cid,
+                rows,
+                cigar_arena,
+                tables,
+                scratch,
+            )
+        },
+    )?;
     Ok(slots.into_iter().flatten().collect())
 }
 

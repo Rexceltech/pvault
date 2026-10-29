@@ -114,24 +114,39 @@ fn strip_uniref_prefix(acc: &str) -> Option<&str> {
 }
 
 #[inline]
+fn find_eq_tag_in_bytes(bytes: &[u8], start: usize, tag_before_eq: &[u8]) -> Option<usize> {
+    let tag_len = tag_before_eq.len();
+    let mut eq_idx = start + tag_len;
+    while eq_idx < bytes.len() {
+        let rel = bytes[eq_idx..].iter().position(|&b| b == b'=')?;
+        let pos_eq = eq_idx + rel;
+        if &bytes[pos_eq - tag_len..pos_eq] == tag_before_eq {
+            return Some(pos_eq - tag_len);
+        }
+        eq_idx = pos_eq + 1;
+    }
+    None
+}
+
+#[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "parse_rep_id_match is only called when description.len() <= u16::MAX"
+    reason = "parse_rep_id_match_at is only called when description.len() <= u16::MAX"
 )]
-fn parse_rep_id_match(
+fn parse_rep_id_match_at(
     accession: &str,
     description: &str,
     tail_start: usize,
+    rep_pos_abs: usize,
 ) -> Option<PreDecomposedRepId> {
-    let text = &description[tail_start..];
-    let rep_pos = text.find("RepID=")?;
-    let rep_start = rep_pos + "RepID=".len();
-    let rep_len = text[rep_start..]
-        .bytes()
+    let bytes = description.as_bytes();
+    let rep_start = rep_pos_abs + "RepID=".len();
+    let rep_len = bytes[rep_start..]
+        .iter()
         .take_while(|b| !b.is_ascii_whitespace())
         .count();
     let rep_end = rep_start + rep_len;
-    let rep_val = &text[rep_start..rep_end];
+    let rep_val = &description[rep_start..rep_end];
     if rep_val.is_empty() {
         return None;
     }
@@ -142,102 +157,250 @@ fn parse_rep_id_match(
     } else {
         return None;
     };
-    let copy_end_rel = if rep_pos > 0 && text.as_bytes()[rep_pos - 1] == b' ' {
-        rep_pos - 1
+    let copy_end_abs = if rep_pos_abs > tail_start && bytes[rep_pos_abs - 1] == b' ' {
+        rep_pos_abs - 1
     } else {
         rep_start
     };
     Some(PreDecomposedRepId {
-        copy_end: (tail_start + copy_end_rel) as u16,
-        after_rep_end: (tail_start + rep_end) as u16,
+        copy_end: copy_end_abs as u16,
+        after_rep_end: rep_end as u16,
         rep_sentinel,
     })
 }
 
+#[inline]
+fn parse_rep_id_match(
+    accession: &str,
+    description: &str,
+    tail_start: usize,
+) -> Option<PreDecomposedRepId> {
+    let rep_pos_abs = find_eq_tag_in_bytes(description.as_bytes(), tail_start, b"RepID")?;
+    parse_rep_id_match_at(accession, description, tail_start, rep_pos_abs)
+}
+
+#[derive(Default)]
+struct SinglePassDescTags {
+    first_tax_pos: Option<usize>,
+    first_tax_id_pos: Option<usize>,
+    first_os_pos: Option<usize>,
+    first_ox_pos: Option<usize>,
+    first_rep_pos: Option<usize>,
+    pe: pvault_core::types::ProteinExistence,
+    gn_sym: Option<pvault_core::types::GeneSymbol>,
+    rep_gene_sym: Option<pvault_core::types::GeneSymbol>,
+}
+
+impl SinglePassDescTags {
+    #[inline]
+    fn scan(description: &str, has_tax_id: bool) -> Self {
+        use pvault_core::types::{GeneSymbol, ProteinExistence};
+
+        let bytes = description.as_bytes();
+        let mut tags = Self::default();
+        if bytes.len() < 3 {
+            return tags;
+        }
+        let mut eq_idx = 2usize;
+        while eq_idx < bytes.len() {
+            let Some(rel) = bytes[eq_idx..].iter().position(|&b| b == b'=') else {
+                break;
+            };
+            let pos_eq = eq_idx + rel;
+            let prev2 = &bytes[pos_eq - 2..pos_eq];
+            if prev2 == b"PE" {
+                if tags.pe == ProteinExistence::Unknown {
+                    let tag_start = pos_eq - 2;
+                    let valid_boundary =
+                        tag_start == 0 || bytes[tag_start - 1].is_ascii_whitespace();
+                    let val_idx = pos_eq + 1;
+                    if valid_boundary && let Some(&d) = bytes.get(val_idx) {
+                        let next_ok = bytes
+                            .get(val_idx + 1)
+                            .is_none_or(|b| b.is_ascii_whitespace() || *b == b';');
+                        if next_ok
+                            && let Some(parsed_pe) = ProteinExistence::from_u8(d.wrapping_sub(b'0'))
+                            && parsed_pe != ProteinExistence::Unknown
+                        {
+                            tags.pe = parsed_pe;
+                        }
+                    }
+                }
+            } else if prev2 == b"GN" {
+                if tags.gn_sym.is_none() {
+                    let tag_start = pos_eq - 2;
+                    if tag_start == 0 || bytes[tag_start - 1].is_ascii_whitespace() {
+                        tags.gn_sym = GeneSymbol::from_ascii_token(&description[pos_eq + 1..]);
+                    }
+                }
+            } else if has_tax_id && prev2 == b"OS" {
+                if tags.first_os_pos.is_none() {
+                    tags.first_os_pos = Some(pos_eq - 2);
+                }
+            } else if has_tax_id && prev2 == b"OX" {
+                if tags.first_ox_pos.is_none()
+                    && pos_eq >= 3
+                    && bytes[pos_eq - 3] == b' '
+                    && let Some(os_p) = tags.first_os_pos
+                    && pos_eq - 3 >= os_p + 3
+                {
+                    tags.first_ox_pos = Some(pos_eq - 3);
+                }
+            } else if has_tax_id && pos_eq >= 3 && &bytes[pos_eq - 3..pos_eq] == b"Tax" {
+                if tags.first_tax_pos.is_none() {
+                    tags.first_tax_pos = Some(pos_eq - 3);
+                }
+            } else if pos_eq >= 5 && &bytes[pos_eq - 5..pos_eq] == b"RepID" {
+                let tag_start = pos_eq - 5;
+                if tags.first_rep_pos.is_none() {
+                    tags.first_rep_pos = Some(tag_start);
+                }
+                if tags.gn_sym.is_none()
+                    && tags.rep_gene_sym.is_none()
+                    && (tag_start == 0 || bytes[tag_start - 1].is_ascii_whitespace())
+                {
+                    let start = pos_eq + 1;
+                    let tok_len = bytes[start..]
+                        .iter()
+                        .take_while(|b| !b.is_ascii_whitespace())
+                        .count();
+                    tags.rep_gene_sym = GeneSymbol::extract_from_accession_only(
+                        &description[start..start + tok_len],
+                    );
+                }
+            } else if has_tax_id
+                && pos_eq >= 6
+                && &bytes[pos_eq - 6..pos_eq] == b" TaxID"
+                && tags.first_tax_id_pos.is_none()
+                && let Some(tax_p) = tags.first_tax_pos
+                && pos_eq - 6 >= tax_p + 4
+            {
+                tags.first_tax_id_pos = Some(pos_eq - 6);
+            }
+            eq_idx = pos_eq + 1;
+        }
+        tags
+    }
+}
+
+/// Single-pass `=`-anchored parser extracting [`PreDecomposedDescMeta`], [`ProteinExistence`],
+/// and [`GeneSymbol`] simultaneously from `(accession, description, tax_id)`.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "description.len() > u16::MAX returns PreDecomposedDescMeta::Fallback at line 808"
+    reason = "description.len() > u16::MAX falls back before any u16 span offset conversion"
 )]
-pub(super) fn parse_pre_decomposed_desc(
+pub(super) fn parse_pre_decomposed_all(
     accession: &str,
     description: &str,
     tax_id: Option<TaxId>,
-) -> PreDecomposedDescMeta {
+) -> (
+    PreDecomposedDescMeta,
+    pvault_core::types::ProteinExistence,
+    Option<pvault_core::types::GeneSymbol>,
+) {
+    use pvault_core::types::{GeneSymbol, ProteinExistence};
+
     if description.is_empty() {
-        return PreDecomposedDescMeta::Empty;
+        return (
+            PreDecomposedDescMeta::Empty,
+            ProteinExistence::Unknown,
+            GeneSymbol::extract_from_accession_only(accession),
+        );
     }
     if description.len() > usize::from(u16::MAX) {
-        return PreDecomposedDescMeta::Fallback;
+        return (
+            PreDecomposedDescMeta::Fallback,
+            ProteinExistence::extract_from_description(description),
+            GeneSymbol::extract_from_header(accession, description),
+        );
     }
-    if description.as_bytes().iter().any(|&b| {
+    let bytes = description.as_bytes();
+    if bytes.iter().any(|&b| {
         b == TAX_ORGANISM_SENTINEL_BYTE
             || b == REP_ID_EXACT_SENTINEL_BYTE
             || b == REP_ID_STRIPPED_SENTINEL_BYTE
             || b == TAX_N1_ORGANISM_SENTINEL_BYTE
     }) {
-        return PreDecomposedDescMeta::Verbatim;
+        return (
+            PreDecomposedDescMeta::Verbatim,
+            ProteinExistence::extract_from_description(description),
+            GeneSymbol::extract_from_header(accession, description),
+        );
     }
 
+    let tags = SinglePassDescTags::scan(description, tax_id.is_some());
     let mut tax_span = PreDecomposedTaxSpan::None;
     let mut tail_start = 0usize;
 
     if let Some(tid) = tax_id {
         let raw_tax = tid.get();
         let mut matched_tax_id = false;
-        if let Some(tax_pos) = description.find("Tax=") {
+        if let (Some(tax_pos), Some(org_end)) = (tags.first_tax_pos, tags.first_tax_id_pos) {
             let org_start = tax_pos + 4;
-            if let Some(rel_end) = description[org_start..].find(" TaxID=") {
-                let org_end = org_start + rel_end;
-                let org_name = &description[org_start..org_end];
-                let id_start = org_end + " TaxID=".len();
-                let id_len = description[id_start..]
-                    .bytes()
-                    .take_while(u8::is_ascii_digit)
-                    .count();
-                let id_end = id_start + id_len;
-                let id_str = &description[id_start..id_end];
-                if !org_name.is_empty()
-                    && !id_str.starts_with('0')
-                    && id_str.parse::<u32>().ok() == Some(raw_tax)
-                {
-                    let (prefix_end, tax_sentinel) =
-                        if tax_pos >= 5 && &description[tax_pos - 5..tax_pos] == " n=1 " {
-                            (tax_pos - 5, TAX_N1_ORGANISM_SENTINEL_BYTE)
-                        } else {
-                            (org_start, TAX_ORGANISM_SENTINEL_BYTE)
-                        };
-                    tax_span = PreDecomposedTaxSpan::TaxIdMatch {
-                        prefix_end: prefix_end as u16,
-                        org_start: org_start as u16,
-                        org_end: org_end as u16,
-                        id_end: id_end as u16,
-                        tax_sentinel,
+            let org_name = &description[org_start..org_end];
+            let id_start = org_end + " TaxID=".len();
+            let id_len = bytes[id_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let id_end = id_start + id_len;
+            let id_str = &description[id_start..id_end];
+            if !org_name.is_empty()
+                && !id_str.starts_with('0')
+                && id_str.parse::<u32>().ok() == Some(raw_tax)
+            {
+                let (prefix_end, tax_sentinel) =
+                    if tax_pos >= 5 && &bytes[tax_pos - 5..tax_pos] == b" n=1 " {
+                        (tax_pos - 5, TAX_N1_ORGANISM_SENTINEL_BYTE)
+                    } else {
+                        (org_start, TAX_ORGANISM_SENTINEL_BYTE)
                     };
-                    tail_start = id_end;
-                    matched_tax_id = true;
-                }
+                tax_span = PreDecomposedTaxSpan::TaxIdMatch {
+                    prefix_end: prefix_end as u16,
+                    org_start: org_start as u16,
+                    org_end: org_end as u16,
+                    id_end: id_end as u16,
+                    tax_sentinel,
+                };
+                tail_start = id_end;
+                matched_tax_id = true;
             }
         }
 
-        if !matched_tax_id && let Some(os_pos) = description.find("OS=") {
+        if !matched_tax_id
+            && let (Some(os_pos), Some(org_end)) = (tags.first_os_pos, tags.first_ox_pos)
+        {
             let org_start = os_pos + 3;
-            if let Some(rel_end) = description[org_start..].find(" OX=") {
-                let org_end = org_start + rel_end;
-                if org_end > org_start {
-                    tax_span = PreDecomposedTaxSpan::SwissProtOs {
-                        org_start: org_start as u16,
-                        org_end: org_end as u16,
-                    };
-                }
+            if org_end > org_start {
+                tax_span = PreDecomposedTaxSpan::SwissProtOs {
+                    org_start: org_start as u16,
+                    org_end: org_end as u16,
+                };
             }
         }
     }
 
-    let rep_match = parse_rep_id_match(accession, description, tail_start);
-    PreDecomposedDescMeta::Parsed {
-        tax_span,
-        rep_match,
-    }
+    let rep_match = match tags.first_rep_pos {
+        Some(rep_pos_abs) if rep_pos_abs >= tail_start => {
+            parse_rep_id_match_at(accession, description, tail_start, rep_pos_abs)
+        }
+        Some(_) => parse_rep_id_match(accession, description, tail_start),
+        None => None,
+    };
+
+    let gene_symbol = tags
+        .gn_sym
+        .or(tags.rep_gene_sym)
+        .or_else(|| GeneSymbol::extract_from_accession_only(accession));
+
+    (
+        PreDecomposedDescMeta::Parsed {
+            tax_span,
+            rep_match,
+        },
+        tags.pe,
+        gene_symbol,
+    )
 }
 
 #[inline]

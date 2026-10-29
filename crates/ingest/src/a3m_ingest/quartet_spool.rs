@@ -3,7 +3,8 @@
 
 use super::cigar_batch::{
     BatchRecordSource, CigarClusterBatch, CompactCigarRow, InMemoryQuartetCorpus,
-    build_cigar_batch_clusters_from_source, encode_cigar_batch_directly_parallel,
+    build_cigar_batch_clusters_from_source, build_cigar_batch_range_clusters_from_source,
+    encode_cigar_batch_directly_parallel, encode_cigar_batch_range_directly_parallel,
     read_next_bucket_aln_batch_with_scratch, read_next_cigar_batch,
 };
 use super::orphan_headers::{
@@ -1840,14 +1841,43 @@ impl QuartetClusterSink for VaultWriter {
             self.submit_encoded_batch(encoded)?;
             return Ok(count);
         }
-        let built = build_cigar_batch_clusters_from_source(source, batch)?;
+
+        let total_in_batch = batch.cluster_cids.len();
+        let mut cursor = 0usize;
         let mut count = 0usize;
-        for cluster in built.into_iter().flatten() {
-            self.add_cluster(cluster)?;
-            count += 1;
+
+        while !self.has_calibrated_tables() && cursor < total_in_batch {
+            let need = VaultWriter::CALIBRATION_MIN_CLUSTERS
+                .saturating_sub(self.pending_cluster_count())
+                .max(1);
+            let split_end = (cursor + need).min(total_in_batch);
+            let built =
+                build_cigar_batch_range_clusters_from_source(source, batch, cursor, split_end)?;
+            for cluster in built.into_iter().flatten() {
+                self.add_cluster(cluster)?;
+                count += 1;
+            }
+            if self.pending_cluster_count() >= VaultWriter::CALIBRATION_MIN_CLUSTERS {
+                self.flush_pending_now()?;
+            }
+            cursor = split_end;
         }
-        if self.has_calibrated_tables() {
-            self.flush_pending_now()?;
+
+        if let Some(&tables) = self.calibrated_tables() {
+            if self.pending_cluster_count() > 0 {
+                self.flush_pending_now()?;
+            }
+            if cursor < total_in_batch {
+                let encoded = encode_cigar_batch_range_directly_parallel(
+                    source,
+                    batch,
+                    cursor,
+                    total_in_batch,
+                    &tables,
+                )?;
+                count += encoded.len();
+                self.submit_encoded_batch(encoded)?;
+            }
         }
         Ok(count)
     }

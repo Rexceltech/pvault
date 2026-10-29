@@ -63,6 +63,68 @@ impl Default for ExternalRunBudget {
     }
 }
 
+/// Coalesces monotonically increasing `SeqId` insertions into contiguous `[run_start, run_end)`
+/// intervals before flushing into the underlying [`RoaringBitmap`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MonotonicRunBitmap {
+    bm: RoaringBitmap,
+    run_start: u32,
+    run_end: u32,
+}
+
+impl MonotonicRunBitmap {
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bm: RoaringBitmap::new(),
+            run_start: 0,
+            run_end: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push_monotonic(&mut self, seq_id: u32) {
+        if self.run_start == self.run_end {
+            self.run_start = seq_id;
+            self.run_end = seq_id + 1;
+        } else if seq_id == self.run_end {
+            self.run_end = seq_id + 1;
+        } else {
+            self.flush_run();
+            self.run_start = seq_id;
+            self.run_end = seq_id + 1;
+        }
+    }
+
+    #[inline]
+    pub fn flush_run(&mut self) {
+        let len = self.run_end - self.run_start;
+        if len == 1 {
+            let _ = self.bm.try_push(self.run_start);
+            self.run_start = 0;
+            self.run_end = 0;
+        } else if len > 1 {
+            self.bm.insert_range(self.run_start..self.run_end);
+            self.run_start = 0;
+            self.run_end = 0;
+        }
+    }
+
+    #[inline]
+    pub fn flush_and_as_bitmap(&mut self) -> &RoaringBitmap {
+        self.flush_run();
+        &self.bm
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.run_start = 0;
+        self.run_end = 0;
+        self.bm.clear();
+    }
+}
+
 /// Bounded-memory ($O(1)$ sequence & cluster RAM when `spool_dir` is set), zero-per-sequence-allocation
 /// builder for Section 4 (`MetadataIndex`).
 pub struct StreamingMetadataBuilder {
@@ -78,9 +140,9 @@ pub struct StreamingMetadataBuilder {
     species_vec: Vec<SpeciesMnemonic>,
     species_map: HashMap<SpeciesMnemonic, NonZeroU16>,
     pub(crate) facets: FacetSpooler,
-    length_bitmaps: [RoaringBitmap; LengthBucket::COUNT],
-    pe_bitmaps: [RoaringBitmap; ProteinExistence::COUNT],
-    reviewed_bitmap: RoaringBitmap,
+    length_bitmaps: [MonotonicRunBitmap; LengthBucket::COUNT],
+    pe_bitmaps: [MonotonicRunBitmap; ProteinExistence::COUNT],
+    reviewed_bitmap: MonotonicRunBitmap,
     pages: HeaderPageSpooler,
 }
 
@@ -100,9 +162,9 @@ impl StreamingMetadataBuilder {
             species_vec: Vec::new(),
             species_map: HashMap::new(),
             facets: FacetSpooler::new(),
-            length_bitmaps: core::array::from_fn(|_| RoaringBitmap::new()),
-            pe_bitmaps: core::array::from_fn(|_| RoaringBitmap::new()),
-            reviewed_bitmap: RoaringBitmap::new(),
+            length_bitmaps: core::array::from_fn(|_| MonotonicRunBitmap::new()),
+            pe_bitmaps: core::array::from_fn(|_| MonotonicRunBitmap::new()),
+            reviewed_bitmap: MonotonicRunBitmap::new(),
             pages: HeaderPageSpooler::new(page_codec),
         }
     }
@@ -292,10 +354,10 @@ impl StreamingMetadataBuilder {
         )?;
 
         let len_bucket = LengthBucket::from_len(seq_len);
-        let _ = self.length_bitmaps[len_bucket.as_usize()].try_push(seq_id_u32);
-        let _ = self.pe_bitmaps[meta.pe.as_usize()].try_push(seq_id_u32);
+        self.length_bitmaps[len_bucket.as_usize()].push_monotonic(seq_id_u32);
+        self.pe_bitmaps[meta.pe.as_usize()].push_monotonic(seq_id_u32);
         if meta.reviewed {
-            let _ = self.reviewed_bitmap.try_push(seq_id_u32);
+            self.reviewed_bitmap.push_monotonic(seq_id_u32);
         }
 
         self.pages.push_pre_decomposed_header_with_pack(
@@ -356,10 +418,10 @@ impl StreamingMetadataBuilder {
         )?;
 
         let len_bucket = LengthBucket::from_len(seq_len);
-        let _ = self.length_bitmaps[len_bucket.as_usize()].try_push(seq_id_u32);
-        let _ = self.pe_bitmaps[meta.pe.as_usize()].try_push(seq_id_u32);
+        self.length_bitmaps[len_bucket.as_usize()].push_monotonic(seq_id_u32);
+        self.pe_bitmaps[meta.pe.as_usize()].push_monotonic(seq_id_u32);
         if meta.reviewed {
-            let _ = self.reviewed_bitmap.try_push(seq_id_u32);
+            self.reviewed_bitmap.push_monotonic(seq_id_u32);
         }
 
         let tax_canonical_match = resolve_tax_canonical_match(
@@ -742,13 +804,13 @@ impl StreamingMetadataBuilder {
         )?;
 
         // 4. Length bitmaps (5 buckets) + PE bitmaps (6 buckets: PE=0..=5) + reviewed bitmap + GeneIndex
-        for bm in &self.length_bitmaps {
-            write_bitmap_io(out, bm)?;
+        for bm in &mut self.length_bitmaps {
+            write_bitmap_io(out, bm.flush_and_as_bitmap())?;
         }
-        for bm in &self.pe_bitmaps {
-            write_bitmap_io(out, bm)?;
+        for bm in &mut self.pe_bitmaps {
+            write_bitmap_io(out, bm.flush_and_as_bitmap())?;
         }
-        write_bitmap_io(out, &self.reviewed_bitmap)?;
+        write_bitmap_io(out, self.reviewed_bitmap.flush_and_as_bitmap())?;
         self.facets
             .write_gene_index_section(spool_dir, self.run_budget, out)?;
 
@@ -850,6 +912,40 @@ mod tests {
         });
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_radix_multikey_homogeneous_prefix_lcp_and_monotonic_run_bitmap() {
+        let mut homo_accessions = Vec::with_capacity(4_000);
+        for i in 0..4_000u32 {
+            homo_accessions.push(format!(
+                "UniRef100_MGYP{:08X}_METAG",
+                i.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+            ));
+        }
+        let mut arena = Vec::new();
+        let mut offsets = vec![0u32];
+        for acc in &homo_accessions {
+            arena.extend_from_slice(acc.as_bytes());
+            offsets.push(u32::try_from(arena.len()).expect("arena fits in u32"));
+        }
+        let actual = sort_accessions_radix_multikey(&arena, &offsets, homo_accessions.len() as u32);
+        let mut expected: Vec<u32> = (0..(homo_accessions.len() as u32)).collect();
+        expected.sort_by(|&a, &b| {
+            homo_accessions[a as usize]
+                .as_bytes()
+                .cmp(homo_accessions[b as usize].as_bytes())
+                .then_with(|| a.cmp(&b))
+        });
+        assert_eq!(actual, expected);
+
+        let mut run_bm = MonotonicRunBitmap::new();
+        let mut ref_bm = RoaringBitmap::new();
+        for &id in &[0u32, 1, 2, 3, 7, 10, 11, 12, 100, 101] {
+            run_bm.push_monotonic(id);
+            ref_bm.insert(id);
+        }
+        assert_eq!(run_bm.flush_and_as_bitmap(), &ref_bm);
     }
 
     #[test]

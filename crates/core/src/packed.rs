@@ -4,8 +4,30 @@
 //! (5 bits/residue)—never 8-bit ASCII FASTA with headers interspersed.
 //! Also provides 5-bit `State3Di` packing and 2-bit per-column Shannon entropy packing.
 
+use std::sync::LazyLock;
+
 use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
 use crate::types::{CentroidPos, EntropyBin, Residue, State3Di};
+
+/// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_F64_LUT`] (`32 KiB`, fits in L1D).
+const C_LOG2_C_LUT_LEN: usize = 4096;
+
+/// Precomputed `c * log2(c)` lookup table for branchless MSA column Shannon entropy
+/// calculation (`H = (N * log2(N) - sum(c_i * log2(c_i))) / N`).
+/// Entries `0` and `1` are `0.0`, eliminating `if c > 0` branches and `libm::__log2_fma` calls
+/// across all 26 amino acid counts whenever `total < 4096`.
+static C_LOG2_C_F64_LUT: LazyLock<Box<[f64; C_LOG2_C_LUT_LEN]>> = LazyLock::new(|| {
+    let mut lut = Box::new([0.0f64; C_LOG2_C_LUT_LEN]);
+    for (k, slot) in lut.iter_mut().enumerate().skip(2) {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "k < 4096 fits exactly in f64 mantissa"
+        )]
+        let kf = k as f64;
+        *slot = kf * kf.log2();
+    }
+    lut
+});
 
 /// Returns the byte length required to store `len` 5-bit symbols: `ceil(len * 5 / 8)`.
 #[inline]
@@ -361,6 +383,7 @@ pub fn compute_column_entropy_bins_into(
     assert_eq!(centroid_len, col_counts.len());
     out_bins.clear();
     out_bins.reserve(centroid_len);
+    let lut = &**C_LOG2_C_F64_LUT;
     for counts in col_counts {
         let mut total = 0u32;
         let mut max_count = 0u32;
@@ -374,14 +397,27 @@ pub fn compute_column_entropy_bins_into(
             out_bins.push(EntropyBin::Conserved);
             continue;
         }
-        let inv_total = 1.0 / f64::from(total);
-        let mut h = 0.0f64;
-        for &c in counts {
-            if c > 0 {
-                let p = f64::from(c) * inv_total;
-                h -= p * p.log2();
+        let total_usize = total as usize;
+        let h = if total_usize < C_LOG2_C_LUT_LEN {
+            let mut sum_c_log2_c = 0.0f64;
+            for &c in counts {
+                sum_c_log2_c += lut[c as usize];
             }
-        }
+            ((lut[total_usize] - sum_c_log2_c) / f64::from(total)).max(0.0)
+        } else {
+            let total_f64 = f64::from(total);
+            let mut sum_c_log2_c = 0.0f64;
+            for &c in counts {
+                let c_usize = c as usize;
+                if c_usize < C_LOG2_C_LUT_LEN {
+                    sum_c_log2_c += lut[c_usize];
+                } else {
+                    let cf = f64::from(c);
+                    sum_c_log2_c += cf * cf.log2();
+                }
+            }
+            ((total_f64 * total_f64.log2() - sum_c_log2_c) / total_f64).max(0.0)
+        };
         let bin = if h < 0.25 {
             EntropyBin::Conserved
         } else if h < 1.0 {
@@ -454,6 +490,14 @@ mod tests {
         compute_column_entropy_bins_into(37, &singleton_counts, &mut scratch);
         let packed = pack_entropy_2bit(&scratch);
         assert_eq!(packed, vec![0u8; packed_2bit_byte_len(37)]);
+
+        // Verify fallback path when total >= 4096 matches LUT path
+        let mut deep_counts = vec![[0u32; 26]; 2];
+        deep_counts[0][0] = 4500;
+        deep_counts[0][1] = 500;
+        deep_counts[1][..8].fill(600);
+        compute_column_entropy_bins_into(2, &deep_counts, &mut scratch);
+        assert_eq!(scratch, vec![EntropyBin::Low, EntropyBin::High]);
     }
 
     #[test]

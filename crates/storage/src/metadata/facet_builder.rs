@@ -1,6 +1,6 @@
 //! Taxon & Family Facet Bitmap Spooler (`pvault_storage::metadata::facet_builder`).
 
-use crate::metadata::builder::{CsrStringSpool, ExternalRunBudget};
+use crate::metadata::builder::{CsrStringSpool, ExternalRunBudget, MonotonicRunBitmap};
 use crate::metadata::io::{
     write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
 };
@@ -340,7 +340,7 @@ impl FacetSpooler {
     where
         F: FnMut(u32, &RoaringBitmap) -> anyhow::Result<()>,
     {
-        let mut reusable_bm = RoaringBitmap::new();
+        let mut reusable_bm = MonotonicRunBitmap::new();
         if self.tax_runs.is_empty() {
             let mut pairs = std::mem::take(&mut self.tax_pairs_buf);
             pairs.par_sort_unstable();
@@ -348,15 +348,15 @@ impl FacetSpooler {
             for pair in pairs {
                 if cur_tax != Some(pair.tax_id) {
                     if let Some(prev_key) = cur_tax {
-                        emit(prev_key, &reusable_bm)?;
+                        emit(prev_key, reusable_bm.flush_and_as_bitmap())?;
                         reusable_bm.clear();
                     }
                     cur_tax = Some(pair.tax_id);
                 }
-                let _ = reusable_bm.try_push(pair.seq_id);
+                reusable_bm.push_monotonic(pair.seq_id);
             }
             if let Some(last_key) = cur_tax {
-                emit(last_key, &reusable_bm)?;
+                emit(last_key, reusable_bm.flush_and_as_bitmap())?;
             }
         } else {
             if !self.tax_pairs_buf.is_empty() {
@@ -368,16 +368,16 @@ impl FacetSpooler {
             ExternalKWayMerger::<TaxSeqPair>::merge_runs(run_files, 128 * 1024, |pair| {
                 if cur_tax != Some(pair.tax_id) {
                     if let Some(prev_key) = cur_tax {
-                        emit(prev_key, &reusable_bm)?;
+                        emit(prev_key, reusable_bm.flush_and_as_bitmap())?;
                         reusable_bm.clear();
                     }
                     cur_tax = Some(pair.tax_id);
                 }
-                let _ = reusable_bm.try_push(pair.seq_id);
+                reusable_bm.push_monotonic(pair.seq_id);
                 Ok(())
             })?;
             if let Some(last_key) = cur_tax {
-                emit(last_key, &reusable_bm)?;
+                emit(last_key, reusable_bm.flush_and_as_bitmap())?;
             }
         }
         Ok(())
