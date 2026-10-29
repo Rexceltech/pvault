@@ -403,11 +403,205 @@ pub const fn expected_soa_structure3d_byte_len(num_chains: usize) -> usize {
         + (2 * u16_col_bytes)
 }
 
+/// Compiled hot `.p3d` Section 4 (`SoaStructure3dArena`) predicate for 32-wide AVX2 / 64-lane
+/// chunk evaluation (`INV-P3-SOA-3D`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledStructure3dPredicate {
+    /// Contiguous inclusive byte range `[lo, hi]` over one of the 6 `1 B/chain` `u8` columns,
+    /// evaluated 32 bytes at a time via AVX2 (`eval_u8_range_mask64`).
+    U8Range {
+        col: Structure3dColumnId,
+        lo: u8,
+        hi: u8,
+    },
+    /// Arbitrary 256-bit lookup table (`[u64; 4]`) over one of the 6 `1 B/chain` `u8` columns,
+    /// evaluated via `eval_u8_lut_mask64`.
+    U8Lut {
+        col: Structure3dColumnId,
+        lut: [u64; 4],
+    },
+    /// Contiguous inclusive `u16` range `[lo_hundredths, hi_hundredths]` (`>= 1`) over
+    /// `resolution_hundredths` (`0` = non-experimental/unannotated).
+    ResolutionRange {
+        lo_hundredths: u16,
+        hi_hundredths: u16,
+    },
+    /// Disjoint `u16` intervals `(lo_hundredths, hi_hundredths)` (`>= 1`) over `resolution_hundredths`.
+    ResolutionIntervals(Vec<(u16, u16)>),
+    /// Contiguous inclusive `u16` range `[lo, hi]` over `conf_counts`.
+    ConfCountRange { lo: u16, hi: u16 },
+    /// Disjoint `u16` intervals `(lo, hi)` over `conf_counts`.
+    ConfCountIntervals(Vec<(u16, u16)>),
+    /// Predicate is provably unsatisfiable over the column's quantized domain.
+    AlwaysFalse,
+}
+
+impl CompiledStructure3dPredicate {
+    /// Compiles a boolean predicate `f(q)` over a `u8` column domain `0..=max_val` into
+    /// either `U8Range`, `U8Lut`, or `AlwaysFalse`.
+    #[must_use]
+    pub fn from_u8_domain(
+        col: Structure3dColumnId,
+        max_val: u8,
+        mut matches: impl FnMut(u8) -> bool,
+    ) -> Self {
+        let mut lut = [0u64; 4];
+        let mut first_match: Option<u8> = None;
+        let mut last_match: u8 = 0;
+        let mut match_count = 0u32;
+        for q in 0..=max_val {
+            if matches(q) {
+                lut[(q >> 6) as usize] |= 1u64 << (q & 63);
+                if first_match.is_none() {
+                    first_match = Some(q);
+                }
+                last_match = q;
+                match_count += 1;
+            }
+        }
+        let Some(lo) = first_match else {
+            return Self::AlwaysFalse;
+        };
+        let span = u32::from(last_match - lo) + 1;
+        if span == match_count {
+            Self::U8Range {
+                col,
+                lo,
+                hi: last_match,
+            }
+        } else {
+            Self::U8Lut { col, lut }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_always_false(&self) -> bool {
+        matches!(self, Self::AlwaysFalse)
+    }
+
+    /// Evaluates this predicate for a single chain `chain_idx` in `soa`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chain(&self, soa: &SoaStructure3dView<'_>, chain_idx: usize) -> bool {
+        match self {
+            Self::U8Range { col, lo, hi } => {
+                let v = soa.u8_column(*col)[chain_idx];
+                v >= *lo && v <= *hi
+            }
+            Self::U8Lut { col, lut } => {
+                let v = soa.u8_column(*col)[chain_idx];
+                (lut[(v >> 6) as usize] & (1u64 << (v & 63))) != 0
+            }
+            Self::ResolutionRange {
+                lo_hundredths,
+                hi_hundredths,
+            } => {
+                let r = soa.resolution_hundredths_at(chain_idx);
+                r != 0 && r >= *lo_hundredths && r <= *hi_hundredths
+            }
+            Self::ResolutionIntervals(ivs) => {
+                let r = soa.resolution_hundredths_at(chain_idx);
+                r != 0 && ivs.iter().any(|&(lo, hi)| r >= lo && r <= hi)
+            }
+            Self::ConfCountRange { lo, hi } => {
+                let c = soa.conf_count(chain_idx);
+                c >= *lo && c <= *hi
+            }
+            Self::ConfCountIntervals(ivs) => {
+                let c = soa.conf_count(chain_idx);
+                ivs.iter().any(|&(lo, hi)| c >= lo && c <= hi)
+            }
+            Self::AlwaysFalse => false,
+        }
+    }
+
+    /// Evaluates this predicate across up to 64 contiguous chains starting at `base_chain_idx`
+    /// in `soa`, returning a `u64` bitmask (`bit k == 1` iff chain `base_chain_idx + k` matches).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_soa_chunk64(
+        &self,
+        soa: &SoaStructure3dView<'_>,
+        base_chain_idx: usize,
+        count: usize,
+    ) -> u64 {
+        let n = count.min(64);
+        if n == 0 {
+            return 0;
+        }
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        match self {
+            Self::U8Range { col, lo, hi } => {
+                let padded_col = soa.u8_column_padded(*col);
+                let simd_len = (padded_col.len().saturating_sub(base_chain_idx))
+                    .min(n.next_multiple_of(32).min(64));
+                crate::simd::eval_u8_range_mask64(
+                    &padded_col[base_chain_idx..base_chain_idx + simd_len],
+                    *lo,
+                    *hi,
+                ) & valid_mask
+            }
+            Self::U8Lut { col, lut } => {
+                let col_slice = &soa.u8_column(*col)[base_chain_idx..base_chain_idx + n];
+                crate::simd::eval_u8_lut_mask64(col_slice, lut) & valid_mask
+            }
+            Self::ResolutionRange {
+                lo_hundredths,
+                hi_hundredths,
+            } => {
+                let res_slice = &soa.resolution_hundredths()[base_chain_idx..base_chain_idx + n];
+                let lo = (*lo_hundredths).max(1);
+                let hi = *hi_hundredths;
+                let mut mask = 0u64;
+                for (i, &r) in res_slice.iter().enumerate() {
+                    if r >= lo && r <= hi {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            Self::ResolutionIntervals(ivs) => {
+                let res_slice = &soa.resolution_hundredths()[base_chain_idx..base_chain_idx + n];
+                let mut mask = 0u64;
+                for (i, &r) in res_slice.iter().enumerate() {
+                    if r != 0 && ivs.iter().any(|&(lo, hi)| r >= lo && r <= hi) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            Self::ConfCountRange { lo, hi } => {
+                let conf_slice = &soa.conf_counts()[base_chain_idx..base_chain_idx + n];
+                let mut mask = 0u64;
+                for (i, &c) in conf_slice.iter().enumerate() {
+                    if c >= *lo && c <= *hi {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            Self::ConfCountIntervals(ivs) => {
+                let conf_slice = &soa.conf_counts()[base_chain_idx..base_chain_idx + n];
+                let mut mask = 0u64;
+                for (i, &c) in conf_slice.iter().enumerate() {
+                    if ivs.iter().any(|&(lo, hi)| c >= lo && c <= hi) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            Self::AlwaysFalse => 0,
+        }
+    }
+}
+
 /// Zero-copy Structure-of-Arrays (`SoA`) view over the 8 structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaStructure3dView<'a> {
     num_chains: usize,
     u8_columns: [&'a [u8]; Structure3dColumnId::COUNT],
+    u8_columns_padded: [&'a [u8]; Structure3dColumnId::COUNT],
     resolution_hundredths: &'a [u16],
     conf_counts: &'a [u16],
 }
@@ -429,11 +623,15 @@ impl<'a> SoaStructure3dView<'a> {
             return None;
         }
 
+        let u8_padded_len = aligned_p3d_u8_col_byte_len(expected_num_chains);
         let mut u8_columns = [&[][..]; Structure3dColumnId::COUNT];
+        let mut u8_columns_padded = [&[][..]; Structure3dColumnId::COUNT];
         for (i, &off) in hdr.u8_col_offsets.iter().enumerate() {
             let start = off as usize;
             let end = start.checked_add(expected_num_chains)?;
+            let padded_end = start.checked_add(u8_padded_len)?;
             u8_columns[i] = section_bytes.get(start..end)?;
+            u8_columns_padded[i] = section_bytes.get(start..padded_end)?;
         }
 
         let u16_byte_len = expected_num_chains.checked_mul(core::mem::size_of::<u16>())?;
@@ -458,6 +656,7 @@ impl<'a> SoaStructure3dView<'a> {
         Some(Self {
             num_chains: expected_num_chains,
             u8_columns,
+            u8_columns_padded,
             resolution_hundredths,
             conf_counts,
         })
@@ -473,6 +672,37 @@ impl<'a> SoaStructure3dView<'a> {
     #[must_use]
     pub const fn u8_column(&self, id: Structure3dColumnId) -> &'a [u8] {
         self.u8_columns[id.as_usize()]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn u8_column_padded(&self, id: Structure3dColumnId) -> &'a [u8] {
+        self.u8_columns_padded[id.as_usize()]
+    }
+
+    /// Evaluates a conjunction of [`CompiledStructure3dPredicate`]s across up to 64 contiguous chains
+    /// starting at `base_chain_idx` using AVX2 32-wide range comparisons (`eval_u8_range_mask64`),
+    /// short-circuiting as soon as the 64-chain bitmask becomes `0` (`INV-P3-SOA-3D`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64(
+        &self,
+        preds: &[CompiledStructure3dPredicate],
+        base_chain_idx: usize,
+        count: usize,
+    ) -> u64 {
+        let n = count.min(64);
+        if n == 0 {
+            return 0;
+        }
+        let mut mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        for cp in preds {
+            mask &= cp.evaluate_soa_chunk64(self, base_chain_idx, n);
+            if mask == 0 {
+                return 0;
+            }
+        }
+        mask
     }
 
     #[inline]

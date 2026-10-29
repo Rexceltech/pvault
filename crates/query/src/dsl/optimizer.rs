@@ -885,6 +885,7 @@ fn optimize_and(
                 has_p3d_pred = true;
                 let verdict = match metric {
                     Structure3dMetric::Plddt
+                    | Structure3dMetric::MinPlddt
                     | Structure3dMetric::HelixPct
                     | Structure3dMetric::SheetPct
                     | Structure3dMetric::CoilPct => check_f32_domain_bounds(np, 0.0, 100.0),

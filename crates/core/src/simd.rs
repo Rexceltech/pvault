@@ -1387,6 +1387,22 @@ pub const fn eval_u8_lut_mask64(col: &[u8], lut: &[u64; 4]) -> u64 {
     mask
 }
 
+/// Issues a non-faulting L1 cache read prefetch hint for the leading byte of `slice` (`_MM_HINT_T0` on `x86_64`).
+#[inline]
+pub fn prefetch_read_l1(slice: &[u8]) {
+    if slice.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: `_mm_prefetch` is a non-faulting CPU cache hint instruction and `slice` is non-empty.
+        unsafe {
+            _mm_prefetch(slice.as_ptr().cast::<i8>(), _MM_HINT_T0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

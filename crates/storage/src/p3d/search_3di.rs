@@ -19,9 +19,10 @@ use pvault_core::search::{
     QueryKmerScorer, align_joint_1d_3di_into_scratch, align_joint_1d_3di_scratch_targets,
     compute_karlin_altschul_stats, homolog_centroid_len_bounds, score_joint_1d_3di_scratch_targets,
 };
+use pvault_core::simd::prefetch_read_l1;
 use pvault_core::types::{
-    ByteExtent, ClusterId, P3dChainId, RawConformationEntry, Residue, SeqHash64, SeqId, State3Di,
-    StructureSource, TaxId,
+    ByteExtent, P3dChainId, RawConformationEntry, Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64,
+    SeqId, State3Di, StructureSource, TaxId,
 };
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -63,21 +64,14 @@ fn unpack_candidate_into_scratch(
 ) -> Option<()> {
     let entry = view.chains().get(c_idx)?;
     let len = entry.span_len as usize;
-    let s3di_slice = view.state3di_slice_for_chain(c_idx)?;
+    let off = view.state3di_offset(c_idx)?;
+    let byte_len = packed_5bit_byte_len(len);
+    let s3di_slice = view.state3di_data().get(off..off + byte_len)?;
     if !unpack_3di_5bit_into(s3di_slice, len, &mut scratch.target_3di) {
         return None;
     }
     if use_1d {
-        let cid = ClusterId::new(u32::try_from(c_idx).ok()?)?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "64-bit canonical_seq_offset maps into 64-bit CentroidAaArena slice"
-        )]
-        let aa_off = p1d_view.canonical_seq_offset(cid)? as usize;
-        let aa_bytes = packed_5bit_byte_len(len);
-        let aa_slice = p1d_view
-            .centroid_aa_arena()
-            .get(aa_off..aa_off + aa_bytes)?;
+        let aa_slice = p1d_view.centroid_aa_arena().get(off..off + byte_len)?;
         if !unpack_residues_5bit_into(aa_slice, len, &mut scratch.target_aa) {
             return None;
         }
@@ -168,6 +162,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         }))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "64-chain checkpoint-chunked parallel 3Di + 1D prefilter with dual-stream prefetching"
+    )]
     fn stage1_prefilter_3di_candidates(
         &self,
         view: &P3dPinnedIndexView<'_>,
@@ -186,6 +184,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let scorer_3di_is_short_bypass = scorer_3di
             .as_ref()
             .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
+        let state3di_cps = view.state3di_checkpoints();
+        let state3di_data = view.state3di_data();
+        let aa_arena = p1d_view.centroid_aa_arena();
         let mut candidates: Vec<(PrefilterScore, usize)> = if chains.len() <= SHORTLIST_CAP {
             chains
                 .iter()
@@ -195,55 +196,75 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 .collect()
         } else {
             chains
-                .par_iter()
+                .par_chunks(STATE3DI_CHECKPOINT_STRIDE)
                 .enumerate()
-                .filter_map(|(c_idx, entry)| {
-                    let len = entry.span_len;
-                    if len < min_len || len > max_len {
-                        return None;
-                    }
-                    let s3di_slice = view.state3di_slice_for_chain(c_idx)?;
-                    let s3di_score = scorer_3di
-                        .as_ref()
-                        .map_or_else(PrefilterScore::default, |s3| {
-                            s3.score_packed_3di(s3di_slice, len)
-                        });
-                    let s1d_score = if let Some(ref s1d) = scorer_1d {
-                        let cid = ClusterId::new(u32::try_from(c_idx).ok()?)?;
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "64-bit canonical_seq_offset maps into 64-bit CentroidAaArena slice"
-                        )]
-                        let aa_off = p1d_view.canonical_seq_offset(cid)? as usize;
-                        let aa_bytes = packed_5bit_byte_len(len as usize);
-                        p1d_view
-                            .centroid_aa_arena()
-                            .get(aa_off..aa_off + aa_bytes)
-                            .map_or_else(PrefilterScore::default, |aa_slice| {
-                                s1d.score_packed_centroid(aa_slice, len)
-                            })
-                    } else {
-                        PrefilterScore::default()
-                    };
-                    let combined = PrefilterScore {
-                        best_diagonal_hits: s3di_score
-                            .best_diagonal_hits
-                            .saturating_mul(2)
-                            .saturating_add(s1d_score.best_diagonal_hits),
-                        exact_3mer_hits: s3di_score
-                            .exact_3mer_hits
-                            .saturating_mul(2)
-                            .saturating_add(s1d_score.exact_3mer_hits),
-                    };
-                    let bypass_3di = query_len <= 6 || len <= 6 || scorer_3di_is_short_bypass;
-                    if combined.best_diagonal_hits >= 1
-                        || combined.exact_3mer_hits >= 2
-                        || bypass_3di
-                    {
-                        Some((combined, c_idx))
-                    } else {
-                        None
-                    }
+                .flat_map_iter(|(cp_idx, chunk)| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "64-bit checkpoint offset maps into 64-bit host slice index"
+                    )]
+                    let mut byte_off = state3di_cps.get(cp_idx).copied().unwrap_or(0) as usize;
+                    let base_c_idx = cp_idx * STATE3DI_CHECKPOINT_STRIDE;
+                    let scorer_3di_ref = scorer_3di.as_ref();
+                    let scorer_1d_ref = scorer_1d.as_ref();
+
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(local_idx, entry)| {
+                            let c_idx = base_c_idx + local_idx;
+                            let len = entry.span_len;
+                            let byte_len = packed_5bit_byte_len(len as usize);
+                            let cur_off = byte_off;
+                            byte_off += byte_len;
+
+                            if len < min_len || len > max_len {
+                                return None;
+                            }
+                            if let Some(pf_3di) = state3di_data.get(cur_off + 256..) {
+                                prefetch_read_l1(pf_3di);
+                            }
+                            if scorer_1d_ref.is_some()
+                                && let Some(pf_aa) = aa_arena.get(cur_off + 256..)
+                            {
+                                prefetch_read_l1(pf_aa);
+                            }
+
+                            let s3di_slice = state3di_data.get(cur_off..cur_off + byte_len)?;
+                            let s3di_score = scorer_3di_ref
+                                .map_or_else(PrefilterScore::default, |s3| {
+                                    s3.score_packed_3di(s3di_slice, len)
+                                });
+                            let s1d_score = if let Some(s1d) = scorer_1d_ref {
+                                aa_arena
+                                    .get(cur_off..cur_off + byte_len)
+                                    .map_or_else(PrefilterScore::default, |aa_slice| {
+                                        s1d.score_packed_centroid(aa_slice, len)
+                                    })
+                            } else {
+                                PrefilterScore::default()
+                            };
+                            let combined = PrefilterScore {
+                                best_diagonal_hits: s3di_score
+                                    .best_diagonal_hits
+                                    .saturating_mul(2)
+                                    .saturating_add(s1d_score.best_diagonal_hits),
+                                exact_3mer_hits: s3di_score
+                                    .exact_3mer_hits
+                                    .saturating_mul(2)
+                                    .saturating_add(s1d_score.exact_3mer_hits),
+                            };
+                            let bypass_3di =
+                                query_len <= 6 || len <= 6 || scorer_3di_is_short_bypass;
+                            if combined.best_diagonal_hits >= 1
+                                || combined.exact_3mer_hits >= 2
+                                || bypass_3di
+                            {
+                                Some((combined, c_idx))
+                            } else {
+                                None
+                            }
+                        })
                 })
                 .collect()
         };

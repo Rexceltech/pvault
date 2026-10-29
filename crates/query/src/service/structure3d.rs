@@ -31,6 +31,23 @@ impl<S: VaultStorage> VaultService<S> {
                 seq_id.get()
             )
         })?;
+        if self.is_coindexed_p3d()
+            && let Some(chain_id) = pvault_core::types::P3dChainId::new(seq_id.get())
+            && let Ok(resolved) = p3d.load_chain(chain_id)
+        {
+            return Ok(ResolvedSequenceEnsemble3D {
+                source: EnsembleResolutionSource::LinkedStructureVault {
+                    chain_id: resolved.chain_id,
+                },
+                ensemble: resolved.ensemble,
+                states_3di: Some(resolved.states_3di),
+                span: Some(resolved.span),
+                full_chain_len: Some(resolved.full_chain_len),
+                mean_plddt: Some(resolved.mean_plddt),
+                primary_accession: Some(resolved.accession),
+                secondary_accession: resolved.secondary_accession,
+            });
+        }
         let seq_hash = SeqHash64::compute(seq_residues);
         let acc = self.reader.metadata().get_accession(seq_id).ok();
         if let Some(resolved) = p3d.resolve_and_load_matching_chain(ChainLookupQuery {

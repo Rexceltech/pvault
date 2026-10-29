@@ -567,6 +567,9 @@ impl FacetSpooler {
         Ok(())
     }
 
+    /// Hard safety ceiling on distinct gene symbols in Section 4 (`GeneIndex`, `Plan §3 Failure Domain 3`).
+    pub const MAX_INTERNED_GENES: usize = 262_144;
+
     pub fn write_gene_index_section<W: Write>(
         &mut self,
         spool_dir: Option<&Path>,
@@ -583,6 +586,9 @@ impl FacetSpooler {
         let mut arena_offset = 0u64;
 
         self.emit_gene_bitmaps(spool_dir, run_budget, |gene_bytes, bm| {
+            if gene_bitmap_offsets.len() > Self::MAX_INTERNED_GENES {
+                return Ok(());
+            }
             let len = gene_bytes
                 .iter()
                 .position(|&b| b == 0)

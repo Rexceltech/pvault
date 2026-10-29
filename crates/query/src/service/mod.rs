@@ -572,7 +572,28 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    /// Returns `true` when the attached `.p3d` structure sidecar is co-indexed (`1:1 SeqId == P3dChainId`)
+    /// with this service's primary `VaultReader` (`INV-P3-UNIFIED-PK`).
+    #[inline]
+    #[must_use]
+    pub fn is_coindexed_p3d(&self) -> bool {
+        let Some(ref p3d) = self.structure_vault else {
+            return false;
+        };
+        let p1d_hdr = self.reader.index_view().header();
+        let p3d_sidecar = p3d.index_view().sidecar_header();
+        p3d_sidecar.parent_dataset_uuid == p1d_hdr.dataset_uuid
+            && p3d_sidecar.parent_p1d_crc32c
+                == p1d_hdr
+                    .descriptor(pvault_core::types::SectionKind::Header)
+                    .crc32c
+            && u64::from(p3d_sidecar.expected_num_seqs) == p1d_hdr.num_seqs
+    }
+
     pub(crate) fn p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
+        if self.is_coindexed_p3d() {
+            return None;
+        }
         let p3d = self.structure_vault.as_ref()?;
         Some(self.p3d_join_cache.get_or_init(|| {
             let chains = p3d.index_view().chains();
@@ -601,11 +622,14 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Pre-warms the [`P3dJoinIndex`] cache for this service if a `.p3d` structure vault is attached.
     pub fn prewarm_p3d_join_index(&self) {
-        let _ = self.p3d_join_bitmaps();
+        if !self.is_coindexed_p3d() {
+            let _ = self.p3d_join_bitmaps();
+        }
     }
 
     /// Fast boolean check testing whether `seq_id` has a `.p3d`-linked 3D conformation.
-    /// Uses `O(1)` bitmap lookup when `p3d_join_cache` is already initialized, or `O(log N)` binary search otherwise.
+    /// Uses `O(1)` identity check when co-indexed (`SeqId == P3dChainId`), `O(1)` bitmap lookup when
+    /// `p3d_join_cache` is already initialized, or `O(log N)` binary search otherwise.
     #[must_use]
     pub fn has_3d_for_seq(&self, seq_id: SeqId) -> bool {
         let Some(entry) = self.reader.seq_entry(seq_id) else {
@@ -614,6 +638,9 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(ref p3d) = self.structure_vault else {
             return false;
         };
+        if self.is_coindexed_p3d() {
+            return u64::from(seq_id.get()) < p3d.index_view().header().num_chains;
+        }
         if let Some(join_idx) = self.p3d_join_cache.get()
             && join_idx.acc_matches.contains(seq_id.get())
         {

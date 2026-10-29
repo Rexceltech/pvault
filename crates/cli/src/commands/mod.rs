@@ -60,7 +60,15 @@ pub(crate) fn open_companion_p3d(
         let storage = LocalP3dMmapStorage::open(p3d_path)?;
         return Ok(Some(Arc::new(StructureVaultReader::open(storage)?)));
     }
-    let sibling = vault_path.with_extension("p3d");
+    let sibling = if vault_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.ends_with(".p3d.p1d"))
+    {
+        vault_path.with_extension("")
+    } else {
+        vault_path.with_extension("p3d")
+    };
     if sibling.is_file() {
         let storage = LocalP3dMmapStorage::open(&sibling)?;
         return Ok(Some(Arc::new(StructureVaultReader::open(storage)?)));
@@ -117,6 +125,16 @@ pub(crate) fn open_vault_service(
             }
             return Ok(service);
         }
+    }
+    if vault_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
+    {
+        let p3d_storage = LocalP3dMmapStorage::open(vault_path)?;
+        let p3d_reader = Arc::new(StructureVaultReader::open(p3d_storage)?);
+        let p1d_reader = Arc::clone(p3d_reader.companion_p1d());
+        return Ok(VaultService::new(p1d_reader).with_structure_vault(p3d_reader));
     }
     let storage = LocalMmapStorage::open(vault_path)?;
     let reader = Arc::new(VaultReader::open(storage)?);

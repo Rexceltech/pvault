@@ -598,7 +598,7 @@ impl StringMatchPredicate {
     }
 }
 
-/// Closed 8-variant `.p3d` numeric structural metric (`Option<Structure3dMetric>` is 1 byte via niche optimization).
+/// Closed 9-variant `.p3d` numeric structural metric (`Option<Structure3dMetric>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Structure3dMetric {
@@ -618,6 +618,8 @@ pub enum Structure3dMetric {
     HingeResidues = 7,
     /// Reconstructed 3D backbone RMSD in Ångströms between State 0 and State 1 (`0.0` if `conf_count < 2`).
     HingeRmsd = 8,
+    /// State 0 minimum per-residue pLDDT confidence score (`0..=100`, `INV-P3-SOA-3D`).
+    MinPlddt = 9,
 }
 
 impl Structure3dMetric {
@@ -626,9 +628,14 @@ impl Structure3dMetric {
     #[must_use]
     pub const fn eval_priority(self) -> u8 {
         match self {
-            Self::Plddt | Self::Resolution | Self::Conformations => 1,
+            Self::Plddt
+            | Self::MinPlddt
+            | Self::Resolution
+            | Self::Conformations
+            | Self::HelixPct
+            | Self::SheetPct
+            | Self::CoilPct => 1,
             Self::HingeResidues => 3,
-            Self::HelixPct | Self::SheetPct | Self::CoilPct => 4,
             Self::HingeRmsd => 5,
         }
     }

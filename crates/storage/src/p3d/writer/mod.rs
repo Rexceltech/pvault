@@ -490,9 +490,39 @@ impl StructureVaultWriter {
             total_residues,
         })
     }
+}
 
-    fn write_companion_p1d(&self, target_path: &Path) -> anyhow::Result<RawHeader> {
-        let p1d_path = p3d_p1d_companion_path(target_path);
+struct StagedCompanionP1d {
+    header: RawHeader,
+    tmp_p1d: PathBuf,
+    final_p1d: PathBuf,
+    tmp_pvpack: PathBuf,
+    final_pvpack: PathBuf,
+    guard_p1d: StagingTargetGuard,
+    guard_pvpack: StagingTargetGuard,
+}
+
+impl StagedCompanionP1d {
+    fn commit(self) -> anyhow::Result<()> {
+        if self.tmp_pvpack.exists() {
+            fs::rename(&self.tmp_pvpack, &self.final_pvpack)?;
+        }
+        fs::rename(&self.tmp_p1d, &self.final_p1d)?;
+        self.guard_pvpack.disarm();
+        self.guard_p1d.disarm();
+        Ok(())
+    }
+}
+
+impl StructureVaultWriter {
+    fn stage_companion_p1d(&self, target_path: &Path) -> anyhow::Result<StagedCompanionP1d> {
+        let final_p1d = p3d_p1d_companion_path(target_path);
+        let final_pvpack = crate::format::pvpack_companion_path(&final_p1d);
+        let tmp_p1d = staging_path(&final_p1d);
+        let tmp_pvpack = crate::format::pvpack_companion_path(&tmp_p1d);
+        let guard_p1d = StagingTargetGuard::new_file(tmp_p1d.clone());
+        let guard_pvpack = StagingTargetGuard::new_file(tmp_pvpack.clone());
+
         let mut p1d_writer = VaultWriter::new(TopologyMode::Monolithic)
             .with_header_codec(self.header_codec)
             .with_per_seq_explicit_family_names(true);
@@ -530,15 +560,25 @@ impl StructureVaultWriter {
                 members: vec![member],
             })?;
         }
-        p1d_writer.finish_returning_header(&p1d_path)
+        let header = p1d_writer.finish_returning_header(&tmp_p1d)?;
+        Ok(StagedCompanionP1d {
+            header,
+            tmp_p1d,
+            final_p1d,
+            tmp_pvpack,
+            final_pvpack,
+            guard_p1d,
+            guard_pvpack,
+        })
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Cohesive atomic writer for .p3d index, SidecarHeader, provenance, and companion .pack"
+        reason = "Cohesive atomic writer for .p3d index, SidecarHeader, provenance, companion .p1d, and .pack"
     )]
     fn write_p3d_atomic(
         target_path: &Path,
+        staged_p1d: StagedCompanionP1d,
         sidecar_hdr: &SidecarHeader,
         header: &RawP3dHeader,
         prov_block: &RawProvenanceBlock,
@@ -600,6 +640,7 @@ impl StructureVaultWriter {
             prov_block.biological_content_digest,
         )?;
 
+        staged_p1d.commit()?;
         fs::rename(&tmp_path, target_path)?;
         sync_parent_dir(target_path);
         guard.disarm();
@@ -696,7 +737,8 @@ impl StructureVaultWriter {
             )
         });
 
-        let p1d_header = self.write_companion_p1d(target_path)?;
+        let staged_p1d = self.stage_companion_p1d(target_path)?;
+        let p1d_header = staged_p1d.header;
 
         let tables = Self::calibrate_torsion_tables(&self.chains);
         let assembled = self.assemble_p3d_sections(&tables)?;
@@ -762,6 +804,7 @@ impl StructureVaultWriter {
 
         Self::write_p3d_atomic(
             target_path,
+            staged_p1d,
             &sidecar_hdr,
             &header,
             &prov_block,

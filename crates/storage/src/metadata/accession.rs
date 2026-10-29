@@ -805,6 +805,13 @@ impl crate::metadata::MetadataIndex {
 
         if members.len() >= 65_536 && desc_ranks.len() > limit {
             use rayon::prelude::*;
+            if allow_fallback && members.len() < 1_048_576 && desc_ranks.len() >= 2 {
+                let c0 = self.probe_tax_desc_entry(0, desc_ranks[0].1 as usize, members, key_range);
+                let c1 = self.probe_tax_desc_entry(1, desc_ranks[1].1 as usize, members, key_range);
+                if u64::from(c0) + u64::from(c1) < members.len() / 64 {
+                    return None;
+                }
+            }
             let init_batch = (limit * 4).clamp(16, 32).min(desc_ranks.len());
             let mut top_k: Vec<(usize, u32)> = (0..init_batch)
                 .into_par_iter()
@@ -923,7 +930,7 @@ impl crate::metadata::MetadataIndex {
         let has_sidecar = self.has_seq_tax_sidecar();
         if limit > 0
             && limit <= Self::CACHED_TOP_TAX_BITMAPS
-            && (!has_sidecar || members.len() >= 1_048_576)
+            && (!has_sidecar || members.len() >= 65_536)
             && let Some(top_k) =
                 self.try_top_k_tax_counts_branch_and_bound(members, limit, has_sidecar)
         {

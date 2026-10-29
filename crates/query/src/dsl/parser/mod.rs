@@ -313,6 +313,13 @@ impl<'a> Parser<'a> {
                     pred: np,
                 })
             }
+            "min_plddt" => {
+                let np = self.parse_numeric_predicate(field_raw, parse_pct_f32)?;
+                Ok(FieldPredicate::Structure3d {
+                    metric: Structure3dMetric::MinPlddt,
+                    pred: np,
+                })
+            }
             "resolution" | "res" => {
                 let np = self.parse_numeric_predicate(field_raw, parse_positive_f32)?;
                 Ok(FieldPredicate::Structure3d {
@@ -480,7 +487,7 @@ impl<'a> Parser<'a> {
                 })
             }
             _ => anyhow::bail!(
-                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, tier, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
+                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, species, family, tier, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, min_plddt, resolution, source, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
             ),
         }
     }
