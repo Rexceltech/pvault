@@ -15,14 +15,12 @@ use pvault_core::search::{
     homolog_centroid_len_bounds,
 };
 use pvault_core::types::{
-    ClusterId, ClusterMemberRole, EntropyBin, LengthBucket, MemberPos, PercentageRange,
-    RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
+    ClusterId, ClusterMemberRole, EditZoneMask, EntropyBin, LengthBucket, MemberPos,
+    PercentageRange, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
-use pvault_storage::syncmer_index::{
-    query_prosite_strict_anchor_clusters, query_syncmer_shortlist,
-};
+use pvault_storage::syncmer_index::{query_prosite_candidate_clusters, query_syncmer_shortlist};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -685,18 +683,11 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             pattern.is_match_packed(slice, len)
         };
 
-        // Fast Path: If the pattern contains >= 1 strictly context-free (`t = 2`)
-        // Open Syncmer anchors and `SyncmerIndex` is present, shortlist candidate centroids first.
-        let strict_anchors = pattern.strict_syncmer_anchors();
-        if !strict_anchors.is_empty()
-            && let Some(syncmer_view) = view.syncmer_index()
-            && let Some(shortlist) = query_prosite_strict_anchor_clusters(
-                syncmer_view,
-                strict_anchors,
-                pattern.min_len(),
-                &view,
-                candidate_seqs,
-            )
+        // Fast Path: If every branch of the pattern has strict 7-mer Open Syncmer anchors
+        // or an exact N/C-terminal di-residue signature in `SyncmerIndex`, shortlist candidate centroids first.
+        if let Some(syncmer_view) = view.syncmer_index()
+            && let Some(shortlist) =
+                query_prosite_candidate_clusters(syncmer_view, pattern, &view, candidate_seqs)
         {
             if shortlist.is_empty() {
                 return RoaringBitmap::new();
@@ -771,14 +762,16 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                         if len < min_len_u16 {
                             continue;
                         }
-                        let seq_range = view.cluster_seq_id_range(cid);
-                        if let Some(filter_bm) = candidate_seqs
-                            && filter_bm.range_cardinality(seq_range.clone()) == 0
-                        {
-                            continue;
-                        }
-                        if test_centroid_at(off, len) {
-                            local_bm.insert_range(seq_range);
+                        if let Some(filter_bm) = candidate_seqs {
+                            let seq_range = view.cluster_seq_id_range(cid);
+                            if filter_bm.range_cardinality(seq_range.clone()) == 0 {
+                                continue;
+                            }
+                            if test_centroid_at(off, len) {
+                                local_bm.insert_range(seq_range);
+                            }
+                        } else if test_centroid_at(off, len) {
+                            local_bm.insert_range(view.cluster_seq_id_range(cid));
                         }
                     }
                     local_bm
@@ -795,9 +788,9 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         out
     }
 
-    /// Deep member-level PROSITE motif scanner:
-    /// Fetches a single Section 5 cluster delta block, decodes member sequences into a reusable
-    /// buffer, and returns all members matching `pattern` along with their 1-based [`MotifSpan`]s.
+    /// Deep member-level PROSITE/ELM motif scanner:
+    /// Uses `EditZoneMask` to skip unmodified non-centroid members without rANS decoding,
+    /// and lazily fetches the Section 5 cluster delta block only when modified members are present.
     fn scan_cluster_members_prosite(
         &self,
         cluster_id: ClusterId,
@@ -809,15 +802,19 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             .cluster_meta(cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
         let profile = self.unpack_centroid_profile(cluster_id)?;
-        let block_bytes = if meta.member_count > 1 {
-            let extent = meta
-                .delta_extent()
-                .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-            self.storage().fetch_extent(extent)?
-        } else {
-            bytes::Bytes::new()
-        };
+        let centroid_spans = pattern.find_all_spans(&profile.residues);
+        let seq_dir = view.seq_dir();
 
+        if meta.member_count > 1
+            && centroid_spans.is_empty()
+            && seq_dir
+                .cluster_edit_zone_union(cluster_id)
+                .is_some_and(EditZoneMask::is_unmodified)
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut block_bytes: Option<bytes::Bytes> = None;
         let mut hits = Vec::new();
         let mut seq_buf = Vec::with_capacity(usize::from(meta.centroid_len) + 64);
 
@@ -833,10 +830,40 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
                 continue;
             };
-            let seq_slice: &[Residue] = match role {
-                ClusterMemberRole::Centroid => &profile.residues,
+            match role {
+                ClusterMemberRole::Centroid => {
+                    if !centroid_spans.is_empty() {
+                        hits.push(PrositeMemberHit {
+                            seq_id,
+                            cluster_id,
+                            spans: centroid_spans.clone(),
+                        });
+                    }
+                }
                 ClusterMemberRole::DeltaRecord { .. } => {
-                    let Some(rec) = role.slice_from_block(&block_bytes) else {
+                    if seq_dir
+                        .member_edit_zone(seq_id, cluster_id, meta.first_seq_id)
+                        .is_some_and(EditZoneMask::is_unmodified)
+                    {
+                        if !centroid_spans.is_empty() {
+                            hits.push(PrositeMemberHit {
+                                seq_id,
+                                cluster_id,
+                                spans: centroid_spans.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    let block = if let Some(b) = &block_bytes {
+                        b
+                    } else {
+                        let extent = meta
+                            .delta_extent()
+                            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                        let fetched = self.storage().fetch_extent(extent)?;
+                        block_bytes.insert(fetched)
+                    };
+                    let Some(rec) = role.slice_from_block(block) else {
                         continue;
                     };
                     let ctx = DeltaDecodeContext {
@@ -850,16 +877,15 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                     if decode_record_to_sequence_with_lut_into(&ctx, rec, &mut seq_buf).is_err() {
                         continue;
                     }
-                    &seq_buf
+                    let spans = pattern.find_all_spans(&seq_buf);
+                    if !spans.is_empty() {
+                        hits.push(PrositeMemberHit {
+                            seq_id,
+                            cluster_id,
+                            spans,
+                        });
+                    }
                 }
-            };
-            let spans = pattern.find_all_spans(seq_slice);
-            if !spans.is_empty() {
-                hits.push(PrositeMemberHit {
-                    seq_id,
-                    cluster_id,
-                    spans,
-                });
             }
         }
         Ok(hits)

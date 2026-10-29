@@ -26,8 +26,9 @@ use pvault_core::packed::{
 };
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, DeltaOp, EntropyBin,
-    ProteinExistence, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
+    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, DeltaOp, EditZoneMask,
+    EntropyBin, ProteinExistence, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue,
+    SeqHash64, TaxId, TerminalSignatureKey,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::stockholm::IngestCluster;
@@ -667,8 +668,19 @@ fn encode_cluster_from_cigar_slice_directly(
     let mut header_arena = Vec::with_capacity(cap_members * 48);
     let mut member_meta = Vec::with_capacity(cap_members);
     let mut member_biophys = Vec::with_capacity(cap_members);
+    let mut terminal_keys = Vec::with_capacity(cap_members * 2);
     let mut cluster_residues = u64::from(centroid_len);
 
+    if scratch.centroid_seq.len() >= 2 {
+        let cs = &scratch.centroid_seq;
+        if let Some(k) = TerminalSignatureKey::n_term(cs[0].as_u8(), cs[1].as_u8()) {
+            terminal_keys.push(k);
+        }
+        let n = cs.len();
+        if let Some(k) = TerminalSignatureKey::c_term(cs[n - 2].as_u8(), cs[n - 1].as_u8()) {
+            terminal_keys.push(k);
+        }
+    }
     member_biophys.push(RawSeqBiophys::from_residues(&scratch.centroid_seq));
 
     let c_acc_bytes = c_view.accession.as_bytes();
@@ -725,6 +737,19 @@ fn encode_cluster_from_cigar_slice_directly(
             &mut scratch.col_counts,
             &mut scratch.member_ops,
         )?;
+        if mem_slice.len() >= 2 {
+            if let Some(k) =
+                TerminalSignatureKey::n_term(mem_slice[0].as_u8(), mem_slice[1].as_u8())
+            {
+                terminal_keys.push(k);
+            }
+            let n = mem_slice.len();
+            if let Some(k) =
+                TerminalSignatureKey::c_term(mem_slice[n - 2].as_u8(), mem_slice[n - 1].as_u8())
+            {
+                terminal_keys.push(k);
+            }
+        }
         member_biophys.push(RawSeqBiophys::from_residues(mem_slice));
         let ops_start = u32::try_from(scratch.cluster_ops_arena.len())?;
         scratch.cluster_ops_arena.append(&mut scratch.member_ops);
@@ -791,10 +816,14 @@ fn encode_cluster_from_cigar_slice_directly(
 
     let mut syncmer_buckets = Vec::with_capacity(scratch.centroid_seq.len() / 2);
     extract_open_syncmers_residues(&scratch.centroid_seq, &mut syncmer_buckets);
+    terminal_keys.sort_unstable();
+    terminal_keys.dedup();
 
     let mut cluster_delta_buf = Vec::with_capacity(scratch.member_deltas.len() * 8);
     let mut seq_entries = Vec::with_capacity(member_meta.len());
     let mut local_delta_offsets = Vec::with_capacity(member_meta.len());
+    let mut member_edit_zones = Vec::with_capacity(scratch.member_deltas.len());
+    let mut cluster_edit_zone_union = EditZoneMask::UNMODIFIED;
 
     seq_entries.push(RawSeqEntry {
         local_delta_len: 0,
@@ -804,9 +833,13 @@ fn encode_cluster_from_cigar_slice_directly(
     });
     local_delta_offsets.push(ClusterDeltaOffset::ZERO);
 
+    let centroid_len_usize = usize::from(centroid_len);
     for md in &scratch.member_deltas {
         let rec_start = cluster_delta_buf.len();
         let ops_slice = &scratch.cluster_ops_arena[md.ops_start as usize..md.ops_end as usize];
+        let zone_mask = EditZoneMask::from_delta_ops(md.start_pos, ops_slice, centroid_len_usize);
+        member_edit_zones.push(zone_mask);
+        cluster_edit_zone_union = cluster_edit_zone_union.union(zone_mask);
         encode_delta_ops_with_scratch(
             &DeltaEncodeContext {
                 tables,
@@ -838,9 +871,12 @@ fn encode_cluster_from_cigar_slice_directly(
         packed_centroid_aa,
         packed_centroid_ent,
         syncmer_buckets,
+        terminal_keys,
         cluster_delta_buf,
         seq_entries,
         local_delta_offsets,
+        member_edit_zones,
+        cluster_edit_zone_union,
         member_biophys,
         cluster_biophys_zone,
         header_arena,

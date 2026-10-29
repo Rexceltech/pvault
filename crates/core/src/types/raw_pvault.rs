@@ -73,6 +73,9 @@ impl SectionKind {
 /// 8-byte magic identifier for `SectionKind::SyncmerIndex` (`"PVSYNC10"`).
 pub const PVSYNC_MAGIC: [u8; 8] = *b"PVSYNC10";
 
+/// 8-byte magic identifier for `TerminalSignatureSubArena` inside `SectionKind::SyncmerIndex` (`"PVTERM20"`).
+pub const PVTERM_MAGIC: [u8; 8] = *b"PVTERM20";
+
 /// Number of `ClusterId`s grouped into a single `u16` logical shard in `SectionKind::SyncmerIndex`.
 pub const SYNCMER_SHARD_CLUSTERS: usize = 65_536;
 
@@ -88,11 +91,100 @@ pub struct RawSyncmerIndexHeader {
     pub bucket_offsets_offset: u64,
     pub postings_offset: u64,
     pub postings_byte_len: u64,
-    pub reserved: [u8; 8],
+    /// 64-byte aligned offset to the `TerminalSignatureSubArena` (`RawTerminalArenaHeader`) inside `SectionKind::SyncmerIndex`.
+    pub terminal_arena_offset: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<RawSyncmerIndexHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<RawSyncmerIndexHeader>() == 8);
+
+/// Fixed 64-byte (`1 CPU cache line`) header at the start of `TerminalSignatureSubArena`
+/// inside `SectionKind::SyncmerIndex` (`INV-MOTIF-TERMINAL-INDEX-5`).
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawTerminalArenaHeader {
+    pub magic: [u8; 8],
+    pub num_buckets: u32,
+    pub flags: u32,
+    pub offsets_byte_offset: u64,
+    pub postings_byte_offset: u64,
+    pub postings_byte_len: u64,
+    pub reserved: [u8; 24],
+}
+
+const _: () = assert!(core::mem::size_of::<RawTerminalArenaHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RawTerminalArenaHeader>() == 8);
+
+/// Bucket key (`0..800`) into the 800-bucket `TerminalSignatureSubArena` (`INV-MOTIF-TERMINAL-INDEX-5`):
+/// - `0..400`: exact N-terminal canonical dimer `(aa0, aa1)` (`aa0 * 20 + aa1`)
+/// - `400..800`: exact C-terminal canonical dimer `(aa_{L-2}, aa_{L-1})` (`400 + penult * 20 + last`)
+#[repr(transparent)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
+pub struct TerminalSignatureKey(pub u16);
+
+impl TerminalSignatureKey {
+    pub const N_TERM_BUCKETS: usize = 400;
+    pub const C_TERM_BUCKETS: usize = 400;
+    pub const SPACE: usize = Self::N_TERM_BUCKETS + Self::C_TERM_BUCKETS;
+
+    #[inline]
+    #[must_use]
+    pub const fn n_term(aa0: u8, aa1: u8) -> Option<Self> {
+        if aa0 < 26 && aa1 < 26 {
+            let b0 = if aa0 < 20 { aa0 } else { 19 };
+            let b1 = if aa1 < 20 { aa1 } else { 19 };
+            Some(Self((b0 as u16) * 20 + (b1 as u16)))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn c_term(penult: u8, last: u8) -> Option<Self> {
+        if penult < 26 && last < 26 {
+            let b0 = if penult < 20 { penult } else { 19 };
+            let b1 = if last < 20 { last } else { 19 };
+            Some(Self(400 + (b0 as u16) * 20 + (b1 as u16)))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_raw(raw: u16) -> Option<Self> {
+        if (raw as usize) < Self::SPACE {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// 8-byte metadata summary for a `65,536`-cluster logical shard in `SectionKind::SyncmerIndex`.
 ///
@@ -265,6 +357,163 @@ impl ClusterMemberRole {
     }
 }
 
+/// 16-zone proportional centroid coordinate edit bitmask (`2 bytes`, `#[repr(transparent)]`, `Pod`, `Zeroable`).
+///
+/// Bit `z` (`0..16`) is `1` if and only if a non-centroid member has at least one substitution,
+/// deletion, insertion, or unaligned N/C-terminal overhang touching proportional centroid zone
+/// `z = ((col * 16) / centroid_len.max(1)).min(15)` (`INV-MOTIF-EDIT-ZONE-6`).
+#[repr(transparent)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
+pub struct EditZoneMask(pub u16);
+
+const _: () = assert!(core::mem::size_of::<EditZoneMask>() == 2);
+const _: () = assert!(core::mem::align_of::<EditZoneMask>() == 2);
+
+impl EditZoneMask {
+    pub const NONE: Self = Self(0);
+    pub const UNMODIFIED: Self = Self(0);
+    pub const ALL: Self = Self(u16::MAX);
+
+    #[inline]
+    #[must_use]
+    pub const fn is_unmodified(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Maps a 0-based centroid column `col` in `0..centroid_len` to proportional zone `0..=15`.
+    #[inline]
+    #[must_use]
+    pub const fn zone_for_col(col: usize, centroid_len: usize) -> u8 {
+        let denom = if centroid_len == 0 { 1 } else { centroid_len };
+        let z = (col * 16) / denom;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "z clamped to <= 15 fits in u8"
+        )]
+        let z_u8 = (if z > 15 { 15 } else { z }) as u8;
+        z_u8
+    }
+
+    /// Returns the `EditZoneMask` spanning 0-based inclusive centroid columns `start_col..=end_col_inclusive`.
+    #[inline]
+    #[must_use]
+    pub const fn from_col_span(
+        start_col: usize,
+        end_col_inclusive: usize,
+        centroid_len: usize,
+    ) -> Self {
+        if start_col > end_col_inclusive || centroid_len == 0 {
+            return Self::NONE;
+        }
+        let z0 = Self::zone_for_col(start_col, centroid_len);
+        let z1 = Self::zone_for_col(end_col_inclusive, centroid_len);
+        let width = (z1 - z0) + 1;
+        let mask = if width >= 16 {
+            u16::MAX
+        } else {
+            ((1u16 << width) - 1) << z0
+        };
+        Self(mask)
+    }
+
+    /// Computes the exact `EditZoneMask` for `(start_pos, ops)` relative to
+    /// a centroid of length `centroid_len` (`INV-MOTIF-EDIT-ZONE-6`).
+    #[inline]
+    #[must_use]
+    pub fn from_delta_ops(
+        start_pos: CentroidPos,
+        ops: &[crate::types::windows::DeltaOp],
+        centroid_len: usize,
+    ) -> Self {
+        use crate::types::windows::DeltaOp;
+        if centroid_len == 0 {
+            return Self::NONE;
+        }
+        let mut mask = Self::NONE;
+        let mut c_pos = usize::from(start_pos.0);
+        if c_pos > 0 {
+            mask = mask.union(Self::from_col_span(
+                0,
+                (c_pos - 1).min(centroid_len - 1),
+                centroid_len,
+            ));
+        }
+        for op in ops {
+            match op {
+                DeltaOp::Match { len } => {
+                    c_pos += usize::from(len.get());
+                }
+                DeltaOp::Substitute { ranks } => {
+                    let n = ranks.len();
+                    if n > 0 {
+                        mask = mask.union(Self::from_col_span(
+                            c_pos,
+                            (c_pos + n - 1).min(centroid_len - 1),
+                            centroid_len,
+                        ));
+                        c_pos += n;
+                    }
+                }
+                DeltaOp::Delete { len } => {
+                    let n = usize::from(len.get());
+                    mask = mask.union(Self::from_col_span(
+                        c_pos,
+                        (c_pos + n - 1).min(centroid_len - 1),
+                        centroid_len,
+                    ));
+                    c_pos += n;
+                }
+                DeltaOp::Insert { residues } => {
+                    if !residues.is_empty() {
+                        let left_col = c_pos.saturating_sub(1).min(centroid_len - 1);
+                        let right_col = c_pos.min(centroid_len - 1);
+                        mask = mask.union(Self::from_col_span(left_col, right_col, centroid_len));
+                    }
+                }
+            }
+        }
+        if c_pos < centroid_len {
+            mask = mask.union(Self::from_col_span(c_pos, centroid_len - 1, centroid_len));
+        }
+        mask
+    }
+
+    /// Computes the exact `EditZoneMask` for a member's [`crate::types::SequenceDelta`] relative to
+    /// a centroid of length `centroid_len` (`INV-MOTIF-EDIT-ZONE-6`).
+    #[inline]
+    #[must_use]
+    pub fn from_sequence_delta(
+        delta: &crate::types::windows::SequenceDelta,
+        centroid_len: usize,
+    ) -> Self {
+        Self::from_delta_ops(delta.start_pos, &delta.ops, centroid_len)
+    }
+}
+
 /// Computes the 64-byte aligned byte length of the `[u16; num_seqs]` sequence length array in Section 2 (`PVAULT20`).
 #[inline]
 #[must_use]
@@ -281,35 +530,52 @@ pub const fn aligned_member_deltas_byte_len(num_non_centroids: usize) -> usize {
     (bytes + 63) & !63
 }
 
-/// Computes the exact byte length of Section 2 (`PVAULT20`: `pad64([u16; num_seqs])` +
-/// `pad64([RawMemberDeltaEntry; num_non_centroids])` + `[ClusterDeltaOffset; num_non_centroids.div_ceil(16)]`).
+/// Computes the 64-byte aligned byte length of the `[ClusterDeltaOffset; num_non_centroids.div_ceil(16)]` array in Section 2 (`PVAULT20`).
 #[inline]
 #[must_use]
-pub const fn expected_seq_dir_v2_byte_len(num_seqs: usize, num_non_centroids: usize) -> usize {
-    let lens_bytes = aligned_seq_lens_byte_len(num_seqs);
-    let deltas_bytes = aligned_member_deltas_byte_len(num_non_centroids);
-    let cp_bytes = num_non_centroids.div_ceil(SEQ_CHECKPOINT_STRIDE)
+pub const fn aligned_seq_checkpoints_byte_len(num_non_centroids: usize) -> usize {
+    let bytes = num_non_centroids.div_ceil(SEQ_CHECKPOINT_STRIDE)
         * core::mem::size_of::<ClusterDeltaOffset>();
-    lens_bytes + deltas_bytes + cp_bytes
+    (bytes + 63) & !63
 }
 
-/// Computes the 4-byte aligned byte length of the `[RawSeqEntry; num_seqs]` prefix in Section 2.
+/// Computes the 64-byte aligned byte length of the `[EditZoneMask; num_non_centroids]` array in Section 2 (`PVAULT20`).
 #[inline]
 #[must_use]
-pub const fn aligned_seq_entries_byte_len(num_seqs: usize) -> usize {
-    let entries_bytes = num_seqs * core::mem::size_of::<RawSeqEntry>();
-    (entries_bytes + 3) & !3
+pub const fn aligned_member_edit_zones_byte_len(num_non_centroids: usize) -> usize {
+    let bytes = num_non_centroids * core::mem::size_of::<EditZoneMask>();
+    (bytes + 63) & !63
 }
 
-/// Computes the exact byte length of Section 2 (`pad4([RawSeqEntry; num_seqs])` followed by
-/// `[ClusterDeltaOffset; num_seqs.div_ceil(16)]`).
+/// Computes the 64-byte aligned byte length of the `[EditZoneMask; num_multi_clusters]` cluster union array in Section 2 (`PVAULT20`).
 #[inline]
 #[must_use]
-pub const fn expected_seq_dir_byte_len(num_seqs: usize) -> usize {
-    let entries_bytes = aligned_seq_entries_byte_len(num_seqs);
-    let checkpoints_bytes =
-        num_seqs.div_ceil(SEQ_CHECKPOINT_STRIDE) * core::mem::size_of::<ClusterDeltaOffset>();
-    entries_bytes + checkpoints_bytes
+pub const fn aligned_cluster_edit_zone_unions_byte_len(num_multi_clusters: usize) -> usize {
+    let bytes = num_multi_clusters * core::mem::size_of::<EditZoneMask>();
+    (bytes + 63) & !63
+}
+
+/// Computes the exact byte length of Section 2 (`PVAULT20`:
+/// `pad64([u16; num_seqs])` + `pad64([RawMemberDeltaEntry; num_non_centroids])` +
+/// `pad64([ClusterDeltaOffset; num_non_centroids.div_ceil(16)])` +
+/// `pad64([EditZoneMask; num_non_centroids])` +
+/// `[EditZoneMask; num_multi_clusters]`).
+#[inline]
+#[must_use]
+pub const fn expected_seq_dir_v2_byte_len(
+    num_seqs: usize,
+    num_non_centroids: usize,
+    num_multi_clusters: usize,
+) -> usize {
+    if num_seqs == 0 {
+        0
+    } else {
+        aligned_seq_lens_byte_len(num_seqs)
+            + aligned_member_deltas_byte_len(num_non_centroids)
+            + aligned_seq_checkpoints_byte_len(num_non_centroids)
+            + aligned_member_edit_zones_byte_len(num_non_centroids)
+            + num_multi_clusters * core::mem::size_of::<EditZoneMask>()
+    }
 }
 
 /// Section 2: Compact Sequence Directory Entry (6 bytes, `#[repr(C)]`, `align(2)`).

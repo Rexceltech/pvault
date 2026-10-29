@@ -8,6 +8,7 @@ use crate::spool::BufTempFile;
 use pvault_core::search::SyncmerBucketId;
 use pvault_core::types::{
     ClusterDeltaOffset, FamilyId, RawClusterMeta, RawSeqBiophys, RawSeqEntry, ShardId, TaxId,
+    TerminalSignatureKey,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -42,6 +43,7 @@ struct DeferredSingletonRecord {
     biophys: RawSeqBiophys,
     packed_centroid_aa: Vec<u8>,
     syncmer_buckets: Vec<SyncmerBucketId>,
+    terminal_keys: Vec<TerminalSignatureKey>,
     family_acc: String,
     acc: String,
     desc: String,
@@ -62,6 +64,7 @@ impl SingletonSpool {
         let tax_raw = m.tax_id.map_or(0u32, TaxId::get);
         let aa_len = u32::try_from(encoded.packed_centroid_aa.len()).unwrap_or(0);
         let sync_count = u32::try_from(encoded.syncmer_buckets.len()).unwrap_or(0);
+        let term_count = u16::try_from(encoded.terminal_keys.len()).unwrap_or(0);
         let fam_len = u16::try_from(family_acc.len()).unwrap_or(0);
         let acc_len = u16::try_from(acc.len()).unwrap_or(0);
         let desc_len = u16::try_from(desc.len()).unwrap_or(0);
@@ -74,6 +77,7 @@ impl SingletonSpool {
         out.extend_from_slice(bytemuck::bytes_of(&encoded.member_biophys[0]));
         out.extend_from_slice(&aa_len.to_le_bytes());
         out.extend_from_slice(&sync_count.to_le_bytes());
+        out.extend_from_slice(&term_count.to_le_bytes());
         out.extend_from_slice(&fam_len.to_le_bytes());
         out.extend_from_slice(&acc_len.to_le_bytes());
         out.extend_from_slice(&desc_len.to_le_bytes());
@@ -81,13 +85,16 @@ impl SingletonSpool {
         for &b in &encoded.syncmer_buckets[..sync_count as usize] {
             out.extend_from_slice(&b.get().to_le_bytes());
         }
+        for &t in &encoded.terminal_keys[..usize::from(term_count)] {
+            out.extend_from_slice(&t.raw().to_le_bytes());
+        }
         out.extend_from_slice(&family_acc.as_bytes()[..usize::from(fam_len)]);
         out.extend_from_slice(&acc.as_bytes()[..usize::from(acc_len)]);
         out.extend_from_slice(&desc.as_bytes()[..usize::from(desc_len)]);
     }
 
     fn read_record<R: Read>(reader: &mut R) -> std::io::Result<DeferredSingletonRecord> {
-        let mut hdr = [0u8; 42];
+        let mut hdr = [0u8; 44];
         reader.read_exact(&mut hdr)?;
         let centroid_len = u16::from_le_bytes([hdr[0], hdr[1]]);
         let tier_mask = hdr[2];
@@ -100,9 +107,10 @@ impl SingletonSpool {
         let biophys: RawSeqBiophys = bytemuck::pod_read_unaligned(&hdr[16..28]);
         let aa_len = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
         let sync_count = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]) as usize;
-        let fam_len = u16::from_le_bytes([hdr[36], hdr[37]]) as usize;
-        let acc_len = u16::from_le_bytes([hdr[38], hdr[39]]) as usize;
-        let desc_len = u16::from_le_bytes([hdr[40], hdr[41]]) as usize;
+        let term_count = u16::from_le_bytes([hdr[36], hdr[37]]) as usize;
+        let fam_len = u16::from_le_bytes([hdr[38], hdr[39]]) as usize;
+        let acc_len = u16::from_le_bytes([hdr[40], hdr[41]]) as usize;
+        let desc_len = u16::from_le_bytes([hdr[42], hdr[43]]) as usize;
 
         let mut packed_centroid_aa = vec![0u8; aa_len];
         reader.read_exact(&mut packed_centroid_aa)?;
@@ -113,6 +121,15 @@ impl SingletonSpool {
             reader.read_exact(&mut raw)?;
             if let Some(id) = SyncmerBucketId::new(u32::from_le_bytes(raw)) {
                 syncmer_buckets.push(id);
+            }
+        }
+
+        let mut terminal_keys = Vec::with_capacity(term_count);
+        for _ in 0..term_count {
+            let mut raw = [0u8; 2];
+            reader.read_exact(&mut raw)?;
+            if let Some(key) = TerminalSignatureKey::from_raw(u16::from_le_bytes(raw)) {
+                terminal_keys.push(key);
             }
         }
 
@@ -131,6 +148,7 @@ impl SingletonSpool {
             biophys,
             packed_centroid_aa,
             syncmer_buckets,
+            terminal_keys,
             family_acc,
             acc,
             desc,
@@ -265,13 +283,16 @@ impl CommitSinkState {
         self.assembled.seq_dir.append_cluster_entries(
             &[single_entry],
             &[ClusterDeltaOffset::ZERO],
+            &[],
+            None,
             spool_dir,
         )?;
 
-        self.assembled.syncmer_index.append_cluster(
+        self.assembled.syncmer_index.append_cluster_with_terminals(
             first_seq_id,
             centroid_len,
             &encoded.syncmer_buckets,
+            &encoded.terminal_keys,
             spool_dir,
         )?;
 
@@ -389,13 +410,16 @@ impl CommitSinkState {
             self.assembled.seq_dir.append_cluster_entries(
                 &encoded.seq_entries,
                 &encoded.local_delta_offsets,
+                &encoded.member_edit_zones,
+                Some(encoded.cluster_edit_zone_union),
                 spool_dir,
             )?;
 
-            self.assembled.syncmer_index.append_cluster(
+            self.assembled.syncmer_index.append_cluster_with_terminals(
                 first_seq_id,
                 centroid_len,
                 &encoded.syncmer_buckets,
+                &encoded.terminal_keys,
                 spool_dir,
             )?;
 
@@ -534,13 +558,16 @@ impl CommitSinkState {
                 self.assembled.seq_dir.append_cluster_entries(
                     &[single_entry],
                     &[ClusterDeltaOffset::ZERO],
+                    &[],
+                    None,
                     spool_dir,
                 )?;
 
-                self.assembled.syncmer_index.append_cluster(
+                self.assembled.syncmer_index.append_cluster_with_terminals(
                     first_seq_id,
                     rec.centroid_len,
                     &rec.syncmer_buckets,
+                    &rec.terminal_keys,
                     spool_dir,
                 )?;
 

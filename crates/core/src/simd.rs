@@ -213,6 +213,7 @@ fn max_u16_64_sse2(bins: &[u16; 64]) -> u16 {
 
 const LANE_LSB_5BIT: u64 = 0x0000_0008_4210_8421;
 const LANE_MSB_5BIT: u64 = 0x0000_0084_2108_4210;
+const LANE_LOW4_5BIT: u64 = 0x0000_007B_DEF7_BDEF;
 
 /// Checks in parallel directly on a packed 40-bit (8 x 5-bit lane) word `w` whether all 8 lanes
 /// hold valid `Residue` discriminants (`< 26`) without butterfly unpacking.
@@ -232,6 +233,46 @@ pub const fn packed_8x_5bit_all_below_26(w: u64) -> bool {
 pub const fn packed_8x_5bit_has_lane_eq(w: u64, code: u8) -> bool {
     let x = w ^ (code as u64).wrapping_mul(LANE_LSB_5BIT);
     (x.wrapping_sub(LANE_LSB_5BIT) & !x & LANE_MSB_5BIT) != 0
+}
+
+/// Computes an exact 8-lane bitmask on a packed 40-bit (8 x 5-bit lane) word `w` where bit
+/// `5 * k + 4` (`k in 0..8`) is `1` if and only if the `k`-th 5-bit lane equals `code` (`0..32`),
+/// with zero cross-lane borrow.
+#[inline]
+#[must_use]
+pub const fn packed_8x_5bit_lane_eq_mask(w: u64, code: u8) -> u64 {
+    let x = w ^ (code as u64).wrapping_mul(LANE_LSB_5BIT);
+    !(x | ((x & LANE_LOW4_5BIT).wrapping_add(LANE_LOW4_5BIT))) & LANE_MSB_5BIT
+}
+
+/// Checks in parallel across 8 5-bit lanes whether ANY lane `k in 0..8` simultaneously satisfies
+/// `lane_k(w_lead) == lead_code` AND `lane_k(w_trail) == trail_code` without unpacking.
+#[inline]
+#[must_use]
+pub const fn packed_8x_5bit_has_pair_eq(
+    w_lead: u64,
+    lead_code: u8,
+    w_trail: u64,
+    trail_code: u8,
+) -> bool {
+    let x = (w_lead ^ (lead_code as u64).wrapping_mul(LANE_LSB_5BIT))
+        | (w_trail ^ (trail_code as u64).wrapping_mul(LANE_LSB_5BIT));
+    (x.wrapping_sub(LANE_LSB_5BIT) & !x & LANE_MSB_5BIT) != 0
+}
+
+/// Computes an exact 8-lane bitmask where bit `5 * k + 4` (`k in 0..8`) is `1` if and only if
+/// `lane_k(w_lead) == lead_code` AND `lane_k(w_trail) == trail_code`, with zero cross-lane borrow.
+#[inline]
+#[must_use]
+pub const fn packed_8x_5bit_pair_eq_mask(
+    w_lead: u64,
+    lead_code: u8,
+    w_trail: u64,
+    trail_code: u8,
+) -> u64 {
+    let x = (w_lead ^ (lead_code as u64).wrapping_mul(LANE_LSB_5BIT))
+        | (w_trail ^ (trail_code as u64).wrapping_mul(LANE_LSB_5BIT));
+    !(x | ((x & LANE_LOW4_5BIT).wrapping_add(LANE_LOW4_5BIT))) & LANE_MSB_5BIT
 }
 
 /// Unpacks 8 consecutive 5-bit codes (`40 bits` in `bits 0..40` of `w`) into the 8 bytes of a `u64`
@@ -324,6 +365,10 @@ pub fn extend_residues_ascii_upper(out: &mut Vec<u8>, residues: &[Residue]) {
     // SAFETY: `out.reserve(n)` guarantees `out.capacity() >= start + n`, and `src.len() == n`.
     // Every byte in `dst..dst.add(n)` is initialized before `out.set_len(start + n)`.
     unsafe {
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))]
         let sp = src.as_ptr();
         let dst = out.as_mut_ptr().add(start);
         let mut i = 0usize;
@@ -1390,17 +1435,477 @@ pub const fn eval_u8_lut_mask64(col: &[u8], lut: &[u64; 4]) -> u64 {
 /// Issues a non-faulting L1 cache read prefetch hint for the leading byte of `slice` (`_MM_HINT_T0` on `x86_64`).
 #[inline]
 pub fn prefetch_read_l1(slice: &[u8]) {
-    if slice.is_empty() {
-        return;
-    }
     #[cfg(target_arch = "x86_64")]
-    {
+    if !slice.is_empty() {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         // SAFETY: `_mm_prefetch` is a non-faulting CPU cache hint instruction and `slice` is non-empty.
         unsafe {
             _mm_prefetch(slice.as_ptr().cast::<i8>(), _MM_HINT_T0);
         }
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = slice;
+}
+
+// ============================================================================
+// Cross-ISA 2-Position SIMD Teddy Nibble-LUT Motif Prefilter (`INV-MOTIF-TEDDY-SIMD-3`)
+// ============================================================================
+
+/// High-nibble selector table for 26-code `Residue` (`0..=25`):
+/// - High nibble `0` (`c in 0..=15`) selects bit `0` (`0x01`) of `lead_lut[c & 0x0F]`.
+/// - High nibble `1` (`c in 16..=25`) selects bit `1` (`0x02`) of `lead_lut[c & 0x0F]`.
+/// - High nibbles `2..=15` (`c >= 32`) select `0x00`.
+const TEDDY_HI_MASK_LUT: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Precomputed 16-byte Nibble-LUTs (`_mm256_shuffle_epi8` / `vqtbl1q_u8` / `i8x16_swizzle`) and
+/// 32-bit character-class masks for 2-position SIMD Teddy motif prefiltering (`INV-MOTIF-TEDDY-SIMD-3`).
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TeddyAnchorMasks {
+    pub lead_lut: [u8; 16],
+    pub trail_lut: [u8; 16],
+    pub lead_mask32: u32,
+    pub trail_mask32: u32,
+    pub delta: u8,
+    pub lead_single_code: Option<u8>,
+    pub trail_single_code: Option<u8>,
+}
+
+impl TeddyAnchorMasks {
+    /// Builds `TeddyAnchorMasks` for two residue character classes separated by fixed offset `delta`.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        lead_allowed: &[bool; Residue::COUNT],
+        trail_allowed: &[bool; Residue::COUNT],
+        delta: u8,
+    ) -> Self {
+        let mut lead_lut = [0u8; 16];
+        let mut trail_lut = [0u8; 16];
+        let mut lead_mask32 = 0u32;
+        let mut trail_mask32 = 0u32;
+        let mut lead_count = 0u8;
+        let mut trail_count = 0u8;
+        let mut lead_last = 0u8;
+        let mut trail_last = 0u8;
+
+        let mut idx = 0usize;
+        while idx < Residue::COUNT {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "idx < Residue::COUNT (26), which fits in u8"
+            )]
+            let code = idx as u8;
+            if lead_allowed[idx] {
+                lead_mask32 |= 1u32 << idx;
+                lead_count += 1;
+                lead_last = code;
+            }
+            if trail_allowed[idx] {
+                trail_mask32 |= 1u32 << idx;
+                trail_count += 1;
+                trail_last = code;
+            }
+            idx += 1;
+        }
+
+        let mut k = 0usize;
+        while k < 16 {
+            let mut l_bits = if lead_allowed[k] { 1u8 } else { 0u8 };
+            let mut t_bits = if trail_allowed[k] { 1u8 } else { 0u8 };
+            if k + 16 < Residue::COUNT {
+                if lead_allowed[k + 16] {
+                    l_bits |= 2u8;
+                }
+                if trail_allowed[k + 16] {
+                    t_bits |= 2u8;
+                }
+            }
+            lead_lut[k] = l_bits;
+            trail_lut[k] = t_bits;
+            k += 1;
+        }
+
+        Self {
+            lead_lut,
+            trail_lut,
+            lead_mask32,
+            trail_mask32,
+            delta,
+            lead_single_code: if lead_count == 1 {
+                Some(lead_last)
+            } else {
+                None
+            },
+            trail_single_code: if trail_count == 1 {
+                Some(trail_last)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Scalar reference implementation returning the first index `i` in `0..residues.len() - delta`
+/// where `residues[i]` is in `masks.lead_mask32` and `residues[i + delta]` is in `masks.trail_mask32`.
+#[inline]
+#[must_use]
+pub const fn find_teddy_pair_candidates_scalar(
+    residues: &[u8],
+    masks: &TeddyAnchorMasks,
+) -> Option<usize> {
+    let delta = masks.delta as usize;
+    if residues.len() <= delta {
+        return None;
+    }
+    let limit = residues.len() - delta;
+    let mut i = 0usize;
+    while i < limit {
+        let a = residues[i];
+        let b = residues[i + delta];
+        if a < 26
+            && b < 26
+            && (masks.lead_mask32 & (1u32 << a)) != 0
+            && (masks.trail_mask32 & (1u32 << b)) != 0
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scans `residues` for the first position `i` where `residues[i]` matches the `lead` character
+/// class and `residues[i + masks.delta]` matches the `trail` character class using cross-ISA
+/// SIMD Nibble-LUT shuffles (`AVX2`, `SSSE3`, `NEON`, `wasm32 simd128`) or scalar fallback.
+#[inline]
+#[must_use]
+pub fn find_teddy_pair_candidates(residues: &[u8], masks: &TeddyAnchorMasks) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        find_teddy_pair_candidates_avx2(residues, masks)
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(target_feature = "avx2"),
+        target_feature = "ssse3"
+    ))]
+    {
+        find_teddy_pair_candidates_ssse3(residues, masks)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        find_teddy_pair_candidates_neon(residues, masks)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        find_teddy_pair_candidates_wasm_simd128(residues, masks)
+    }
+    #[cfg(not(any(
+        all(
+            target_arch = "x86_64",
+            any(target_feature = "avx2", target_feature = "ssse3")
+        ),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        find_teddy_pair_candidates_scalar(residues, masks)
+    }
+}
+
+/// Zero-copy wrapper around [`find_teddy_pair_candidates`] operating on `&[Residue]`.
+#[inline]
+#[must_use]
+pub fn find_teddy_pair_in_residues(seq: &[Residue], masks: &TeddyAnchorMasks) -> Option<usize> {
+    find_teddy_pair_candidates(residue_slice_as_u8(seq), masks)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 and _mm_loadu_si128 support arbitrary unaligned byte addresses"
+)]
+fn find_teddy_pair_candidates_avx2(residues: &[u8], masks: &TeddyAnchorMasks) -> Option<usize> {
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
+        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+    };
+
+    let delta = masks.delta as usize;
+    if residues.len() <= delta {
+        return None;
+    }
+    let limit = residues.len() - delta;
+    let mut idx = 0usize;
+    let ptr = residues.as_ptr();
+
+    // SAFETY: `avx2` is enabled on this target. `_mm_loadu_si128` reads 16 initialized bytes from
+    // `masks.lead_lut`, `masks.trail_lut`, and `TEDDY_HI_MASK_LUT`.
+    let (v_lead_lut, v_trail_lut, v_hi_lut, v_0f, v_zero) = unsafe {
+        (
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(masks.lead_lut.as_ptr().cast::<__m128i>())),
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                masks.trail_lut.as_ptr().cast::<__m128i>(),
+            )),
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                TEDDY_HI_MASK_LUT.as_ptr().cast::<__m128i>(),
+            )),
+            _mm256_set1_epi8(0x0F),
+            _mm256_setzero_si256(),
+        )
+    };
+
+    while idx + 32 <= limit {
+        // SAFETY: `idx + 32 <= limit == residues.len() - delta` guarantees 32 readable bytes
+        // at both `ptr.add(idx)` and `ptr.add(idx + delta)`.
+        let hit_mask = unsafe {
+            let va = _mm256_loadu_si256(ptr.add(idx).cast::<__m256i>());
+            let vb = _mm256_loadu_si256(ptr.add(idx + delta).cast::<__m256i>());
+
+            let va_lo = _mm256_and_si256(va, v_0f);
+            let va_hi = _mm256_and_si256(_mm256_srli_epi16(va, 4), v_0f);
+            let lead_bits = _mm256_and_si256(
+                _mm256_shuffle_epi8(v_lead_lut, va_lo),
+                _mm256_shuffle_epi8(v_hi_lut, va_hi),
+            );
+
+            let vb_lo = _mm256_and_si256(vb, v_0f);
+            let vb_hi = _mm256_and_si256(_mm256_srli_epi16(vb, 4), v_0f);
+            let trail_bits = _mm256_and_si256(
+                _mm256_shuffle_epi8(v_trail_lut, vb_lo),
+                _mm256_shuffle_epi8(v_hi_lut, vb_hi),
+            );
+
+            let either_zero = _mm256_or_si256(
+                _mm256_cmpeq_epi8(lead_bits, v_zero),
+                _mm256_cmpeq_epi8(trail_bits, v_zero),
+            );
+            !_mm256_movemask_epi8(either_zero).cast_unsigned()
+        };
+        if hit_mask != 0 {
+            return Some(idx + hit_mask.trailing_zeros() as usize);
+        }
+        idx += 32;
+    }
+
+    if idx < limit {
+        return find_teddy_pair_candidates_scalar(&residues[idx..], masks).map(|rel| idx + rel);
+    }
+    None
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(target_feature = "avx2"),
+    target_feature = "ssse3"
+))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128 supports arbitrary unaligned byte addresses"
+)]
+fn find_teddy_pair_candidates_ssse3(residues: &[u8], masks: &TeddyAnchorMasks) -> Option<usize> {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
+    };
+
+    let delta = masks.delta as usize;
+    if residues.len() <= delta {
+        return None;
+    }
+    let limit = residues.len() - delta;
+    let mut idx = 0usize;
+    let ptr = residues.as_ptr();
+
+    // SAFETY: `ssse3` (and `sse2`) is enabled on this target. `_mm_loadu_si128` reads 16 bytes
+    // from `masks.lead_lut`, `masks.trail_lut`, and `TEDDY_HI_MASK_LUT`.
+    let (v_lead_lut, v_trail_lut, v_hi_lut, v_0f, v_zero) = unsafe {
+        (
+            _mm_loadu_si128(masks.lead_lut.as_ptr().cast::<__m128i>()),
+            _mm_loadu_si128(masks.trail_lut.as_ptr().cast::<__m128i>()),
+            _mm_loadu_si128(TEDDY_HI_MASK_LUT.as_ptr().cast::<__m128i>()),
+            _mm_set1_epi8(0x0F),
+            _mm_setzero_si128(),
+        )
+    };
+
+    while idx + 16 <= limit {
+        // SAFETY: `idx + 16 <= limit == residues.len() - delta` guarantees 16 readable bytes
+        // at both `ptr.add(idx)` and `ptr.add(idx + delta)`.
+        let hit_mask = unsafe {
+            let va = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let vb = _mm_loadu_si128(ptr.add(idx + delta).cast::<__m128i>());
+
+            let va_lo = _mm_and_si128(va, v_0f);
+            let va_hi = _mm_and_si128(_mm_srli_epi16(va, 4), v_0f);
+            let lead_bits = _mm_and_si128(
+                _mm_shuffle_epi8(v_lead_lut, va_lo),
+                _mm_shuffle_epi8(v_hi_lut, va_hi),
+            );
+
+            let vb_lo = _mm_and_si128(vb, v_0f);
+            let vb_hi = _mm_and_si128(_mm_srli_epi16(vb, 4), v_0f);
+            let trail_bits = _mm_and_si128(
+                _mm_shuffle_epi8(v_trail_lut, vb_lo),
+                _mm_shuffle_epi8(v_hi_lut, vb_hi),
+            );
+
+            let either_zero = _mm_or_si128(
+                _mm_cmpeq_epi8(lead_bits, v_zero),
+                _mm_cmpeq_epi8(trail_bits, v_zero),
+            );
+            (!_mm_movemask_epi8(either_zero).cast_unsigned()) & 0xFFFF
+        };
+        if hit_mask != 0 {
+            return Some(idx + hit_mask.trailing_zeros() as usize);
+        }
+        idx += 16;
+    }
+
+    if idx < limit {
+        return find_teddy_pair_candidates_scalar(&residues[idx..], masks).map(|rel| idx + rel);
+    }
+    None
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+fn find_teddy_pair_candidates_neon(residues: &[u8], masks: &TeddyAnchorMasks) -> Option<usize> {
+    use core::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8, vtstq_u8,
+    };
+
+    let delta = masks.delta as usize;
+    if residues.len() <= delta {
+        return None;
+    }
+    let limit = residues.len() - delta;
+    let mut idx = 0usize;
+    let ptr = residues.as_ptr();
+
+    // SAFETY: `neon` is enabled on `aarch64`. `vld1q_u8` reads 16 initialized bytes from each LUT.
+    let (v_lead_lut, v_trail_lut, v_hi_lut, v_0f) = unsafe {
+        (
+            vld1q_u8(masks.lead_lut.as_ptr()),
+            vld1q_u8(masks.trail_lut.as_ptr()),
+            vld1q_u8(TEDDY_HI_MASK_LUT.as_ptr()),
+            vdupq_n_u8(0x0F),
+        )
+    };
+
+    while idx + 16 <= limit {
+        // SAFETY: `idx + 16 <= limit == residues.len() - delta` guarantees 16 readable bytes
+        // at both `ptr.add(idx)` and `ptr.add(idx + delta)`.
+        let any_hit = unsafe {
+            let va = vld1q_u8(ptr.add(idx));
+            let vb = vld1q_u8(ptr.add(idx + delta));
+
+            let va_lo = vandq_u8(va, v_0f);
+            let va_hi = vshrq_n_u8::<4>(va);
+            let lead_ok = vtstq_u8(vqtbl1q_u8(v_lead_lut, va_lo), vqtbl1q_u8(v_hi_lut, va_hi));
+
+            let vb_lo = vandq_u8(vb, v_0f);
+            let vb_hi = vshrq_n_u8::<4>(vb);
+            let trail_ok = vtstq_u8(vqtbl1q_u8(v_trail_lut, vb_lo), vqtbl1q_u8(v_hi_lut, vb_hi));
+
+            let both_ok = vandq_u8(lead_ok, trail_ok);
+            if vmaxvq_u8(both_ok) != 0 {
+                let mut lanes = [0u8; 16];
+                vst1q_u8(lanes.as_mut_ptr(), both_ok);
+                lanes.iter().position(|&b| b != 0)
+            } else {
+                None
+            }
+        };
+        if let Some(rel) = any_hit {
+            return Some(idx + rel);
+        }
+        idx += 16;
+    }
+
+    if idx < limit {
+        return find_teddy_pair_candidates_scalar(&residues[idx..], masks).map(|rel| idx + rel);
+    }
+    None
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "v128_load supports arbitrary unaligned byte addresses"
+)]
+fn find_teddy_pair_candidates_wasm_simd128(
+    residues: &[u8],
+    masks: &TeddyAnchorMasks,
+) -> Option<usize> {
+    use core::arch::wasm32::{
+        i8x16_swizzle, u8x16_bitmask, u8x16_eq, u8x16_splat, u16x8_shr, v128, v128_and, v128_load,
+        v128_or,
+    };
+
+    let delta = masks.delta as usize;
+    if residues.len() <= delta {
+        return None;
+    }
+    let limit = residues.len() - delta;
+    let mut idx = 0usize;
+    let ptr = residues.as_ptr();
+
+    // SAFETY: `masks.lead_lut`, `masks.trail_lut`, and `TEDDY_HI_MASK_LUT` are 16-byte arrays.
+    let (v_lead_lut, v_trail_lut, v_hi_lut) = unsafe {
+        (
+            v128_load(masks.lead_lut.as_ptr().cast::<v128>()),
+            v128_load(masks.trail_lut.as_ptr().cast::<v128>()),
+            v128_load(TEDDY_HI_MASK_LUT.as_ptr().cast::<v128>()),
+        )
+    };
+    let v_0f = u8x16_splat(0x0F);
+    let v_zero = u8x16_splat(0);
+
+    while idx + 16 <= limit {
+        // SAFETY: `idx + 16 <= limit == residues.len() - delta` guarantees 16 readable bytes
+        // at both `ptr.add(idx)` and `ptr.add(idx + delta)`.
+        let (va, vb) = unsafe {
+            (
+                v128_load(ptr.add(idx).cast::<v128>()),
+                v128_load(ptr.add(idx + delta).cast::<v128>()),
+            )
+        };
+        let va_lo = v128_and(va, v_0f);
+        let va_hi = v128_and(u16x8_shr(va, 4), v_0f);
+        let lead_bits = v128_and(
+            i8x16_swizzle(v_lead_lut, va_lo),
+            i8x16_swizzle(v_hi_lut, va_hi),
+        );
+
+        let vb_lo = v128_and(vb, v_0f);
+        let vb_hi = v128_and(u16x8_shr(vb, 4), v_0f);
+        let trail_bits = v128_and(
+            i8x16_swizzle(v_trail_lut, vb_lo),
+            i8x16_swizzle(v_hi_lut, vb_hi),
+        );
+
+        let either_zero = v128_or(u8x16_eq(lead_bits, v_zero), u8x16_eq(trail_bits, v_zero));
+        let hit_mask = u32::from(!u8x16_bitmask(either_zero));
+        if hit_mask != 0 {
+            return Some(idx + hit_mask.trailing_zeros() as usize);
+        }
+        idx += 16;
+    }
+
+    if idx < limit {
+        return find_teddy_pair_candidates_scalar(&residues[idx..], masks).map(|rel| idx + rel);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1481,5 +1986,88 @@ mod tests {
             expected.push(r.to_ascii_upper());
         }
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn packed_8x_5bit_lane_eq_mask_is_exact_without_cross_lane_borrow() {
+        // Test adjacent lane values that would trigger cross-lane borrow in naive subtraction:
+        // lane 0 = code, lane 1 = code ^ 1, lane 3 = code, lane 7 = code
+        for code in 0u8..26 {
+            let mut lanes = [0u8; 8];
+            lanes[0] = code;
+            lanes[1] = code ^ 1;
+            lanes[2] = (code + 2) % 26;
+            lanes[3] = code;
+            lanes[4] = (code + 15) % 26;
+            lanes[5] = code ^ 1;
+            lanes[6] = (code + 7) % 26;
+            lanes[7] = code;
+            let mut w = 0u64;
+            for (k, &v) in lanes.iter().enumerate() {
+                w |= u64::from(v) << (5 * k);
+            }
+            let mask = packed_8x_5bit_lane_eq_mask(w, code);
+            for (k, &v) in lanes.iter().enumerate() {
+                let bit_set = (mask & (1u64 << (5 * k + 4))) != 0;
+                assert_eq!(bit_set, v == code, "mismatch at code={code}, lane={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn find_teddy_pair_candidates_matches_scalar_across_all_residues_and_lengths() {
+        let mut lead = [false; Residue::COUNT];
+        let mut trail = [false; Residue::COUNT];
+        // Include both low-nibble (< 16) and high-nibble (16..26) residues to verify cross-nibble matching:
+        lead[Residue::C.as_usize()] = true; // < 16
+        lead[Residue::W.as_usize()] = true; // >= 16
+        trail[Residue::H.as_usize()] = true; // < 16
+        trail[Residue::Y.as_usize()] = true; // >= 16
+
+        for delta in [1u8, 3, 7, 13, 16, 31] {
+            let masks = TeddyAnchorMasks::new(&lead, &trail, delta);
+            for len in [0usize, 1, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97] {
+                let mut buf = vec![Residue::A.as_u8(); len];
+                assert_eq!(
+                    find_teddy_pair_candidates(&buf, &masks),
+                    find_teddy_pair_candidates_scalar(&buf, &masks)
+                );
+                let d = usize::from(delta);
+                if len > d {
+                    for pos in 0..(len - d) {
+                        // Test low-nibble lead + high-nibble trail, and vice-versa
+                        for (l_code, t_code) in [
+                            (Residue::C.as_u8(), Residue::Y.as_u8()),
+                            (Residue::W.as_u8(), Residue::H.as_u8()),
+                        ] {
+                            buf[pos] = l_code;
+                            buf[pos + d] = t_code;
+                            assert_eq!(
+                                find_teddy_pair_candidates(&buf, &masks),
+                                Some(pos),
+                                "failed at delta={delta}, len={len}, pos={pos}"
+                            );
+                            assert_eq!(
+                                find_teddy_pair_candidates(&buf, &masks),
+                                find_teddy_pair_candidates_scalar(&buf, &masks)
+                            );
+                            buf[pos] = Residue::A.as_u8();
+                            buf[pos + d] = Residue::A.as_u8();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also test delta = 0 (single-position anchor where lead == trail):
+        let masks0 = TeddyAnchorMasks::new(&lead, &lead, 0);
+        for len in [1usize, 16, 32, 65] {
+            let mut buf = vec![Residue::A.as_u8(); len];
+            for pos in 0..len {
+                buf[pos] = Residue::W.as_u8();
+                assert_eq!(find_teddy_pair_candidates(&buf, &masks0), Some(pos));
+                buf[pos] = Residue::A.as_u8();
+            }
+        }
     }
 }

@@ -19,7 +19,7 @@ pub use self::format::{
     ResolvedSequenceEnsemble3D, StoredEnsemble3D, compute_p3d_header_crc32c,
 };
 pub use self::reader::{
-    P3dResidueSlice, StructureVaultReader, evaluate_3d_geometry_report,
+    P3dPackedResidueTable, P3dResidueSlice, StructureVaultReader, evaluate_3d_geometry_report,
     evaluate_3d_geometry_report_with_entropy,
 };
 pub use self::train_3di::{

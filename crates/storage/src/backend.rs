@@ -42,6 +42,7 @@ enum SequentialTarget {
     Centroids,
     CentroidEntropy,
     MemberDeltas,
+    MemberEditZones,
     BiophysColumns(BiophysColumnMask),
 }
 
@@ -85,6 +86,16 @@ impl<'a> ScopedSequentialGuard<'a> {
         }
     }
 
+    /// Promotes Section 2 `member_edit_zones` to `MADV_SEQUENTIAL` and restores `MADV_RANDOM` on drop.
+    #[inline]
+    pub fn member_edit_zones(storage: &'a dyn VaultStorage) -> Self {
+        storage.advise_member_edit_zones_access(AccessPatternHint::Sequential);
+        Self {
+            storage,
+            target: SequentialTarget::MemberEditZones,
+        }
+    }
+
     /// Promotes the referenced Section 7 `BiophysIndex` columns in `mask` to `MADV_SEQUENTIAL`
     /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-BIOPHYS-MASK-4`).
     #[inline]
@@ -112,6 +123,10 @@ impl Drop for ScopedSequentialGuard<'_> {
             SequentialTarget::MemberDeltas => {
                 self.storage
                     .advise_member_deltas_access(AccessPatternHint::RestoreRandom);
+            }
+            SequentialTarget::MemberEditZones => {
+                self.storage
+                    .advise_member_edit_zones_access(AccessPatternHint::RestoreRandom);
             }
             SequentialTarget::BiophysColumns(mask) => {
                 self.storage
@@ -184,6 +199,10 @@ pub trait VaultStorage: Send + Sync {
     /// Advises the OS kernel that Section 2 `member_deltas` will be scanned sequentially
     /// (`AccessPatternHint::Sequential`) or restored to random access (`AccessPatternHint::RestoreRandom`).
     fn advise_member_deltas_access(&self, _hint: AccessPatternHint) {}
+
+    /// Advises the OS kernel that Section 2 `member_edit_zones` will be scanned sequentially
+    /// (`AccessPatternHint::Sequential`) or restored to random access (`AccessPatternHint::RestoreRandom`).
+    fn advise_member_edit_zones_access(&self, _hint: AccessPatternHint) {}
 
     /// Advises the OS kernel that the selected Section 7 `BiophysIndex` columns in `mask` will be
     /// scanned sequentially (`AccessPatternHint::Sequential`) or restored to random access
@@ -918,6 +937,20 @@ impl VaultStorage for LocalMmapStorage {
             &self.index_mmap,
             seq_dir_off.saturating_add(deltas_only_span.start),
             seq_dir_off.saturating_add(deltas_only_span.end),
+            hint,
+        );
+    }
+
+    #[inline]
+    fn advise_member_edit_zones_access(&self, hint: AccessPatternHint) {
+        let view = PinnedIndexView::from_validated(self.index_bytes());
+        let desc = view.header().descriptor(SectionKind::SeqDir);
+        let seq_dir_off = desc.offset as usize;
+        let zones_span = view.seq_dir_member_edit_zones_relative_span();
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
+            &self.index_mmap,
+            seq_dir_off.saturating_add(zones_span.start),
+            seq_dir_off.saturating_add(zones_span.end),
             hint,
         );
     }

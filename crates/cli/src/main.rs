@@ -170,8 +170,8 @@ pub(crate) enum CliSearchMode<'a> {
 #[derive(Args, Debug)]
 #[group(required = true, multiple = false)]
 pub(crate) struct CliSearchTarget {
-    /// PROSITE motif pattern (e.g. `[AC]-x-V-x(4)-{ED}`)
-    #[arg(short, long)]
+    /// PROSITE or ELM (`SLiM`) motif pattern (e.g. `[AC]-x-V-x(4)-{ED}`, `[RK].[^P][ST]P`, `^M.{0,1}[ST]`, `KDEL$`)
+    #[arg(short, long, visible_alias = "elm")]
     pub(crate) pattern: Option<String>,
     /// Query amino acid sequence for two-stage `QueryKmerScorer` + 64-bit SWAR DP homolog search
     #[arg(short, long)]

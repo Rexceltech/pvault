@@ -8,8 +8,9 @@ use pvault_core::delta::decode_sequence_into;
 use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
 use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
 use pvault_core::types::{
-    BiologicalContentAccumulator, ClusterDeltaOffset, ProteinExistence, RawClusterBiophysZone,
-    RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
+    BiologicalContentAccumulator, ClusterDeltaOffset, EditZoneMask, ProteinExistence,
+    RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
+    TerminalSignatureKey,
 };
 use rayon::prelude::*;
 use std::hash::{Hash, Hasher};
@@ -44,9 +45,12 @@ pub struct EncodedCluster {
     pub packed_centroid_aa: Vec<u8>,
     pub packed_centroid_ent: Vec<u8>,
     pub syncmer_buckets: Vec<SyncmerBucketId>,
+    pub terminal_keys: Vec<TerminalSignatureKey>,
     pub cluster_delta_buf: Vec<u8>,
     pub seq_entries: Vec<RawSeqEntry>,
     pub local_delta_offsets: Vec<ClusterDeltaOffset>,
+    pub member_edit_zones: Vec<EditZoneMask>,
+    pub cluster_edit_zone_union: EditZoneMask,
     pub member_biophys: Vec<RawSeqBiophys>,
     pub cluster_biophys_zone: RawClusterBiophysZone,
     pub header_arena: Vec<u8>,
@@ -160,9 +164,22 @@ fn append_member_header_and_digest(
     })
 }
 
+#[inline]
+fn record_seq_terminal_keys(seq: &[Residue], out: &mut Vec<TerminalSignatureKey>) {
+    if seq.len() >= 2 {
+        if let Some(k) = TerminalSignatureKey::n_term(seq[0].as_u8(), seq[1].as_u8()) {
+            out.push(k);
+        }
+        let n = seq.len();
+        if let Some(k) = TerminalSignatureKey::c_term(seq[n - 2].as_u8(), seq[n - 1].as_u8()) {
+            out.push(k);
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "Single-pass cluster centroid/member rANS + biophysics + Gene/PE metadata encoding"
+    reason = "Single-pass cluster centroid/member rANS + biophysics + EditZoneMask + Gene/PE metadata encoding"
 )]
 fn encode_single_cluster(
     cluster: &IngestCluster,
@@ -181,6 +198,9 @@ fn encode_single_cluster(
     let mut syncmer_buckets = Vec::with_capacity(cluster.centroid.len() / 2);
     extract_open_syncmers_residues(&cluster.centroid, &mut syncmer_buckets);
 
+    let mut terminal_keys = Vec::with_capacity(cluster.members.len() * 2);
+    record_seq_terminal_keys(&cluster.centroid, &mut terminal_keys);
+
     let family_hash = if cluster.family_accession.is_empty() {
         0
     } else {
@@ -192,6 +212,8 @@ fn encode_single_cluster(
     let mut cluster_delta_buf = Vec::new();
     let mut seq_entries = Vec::with_capacity(cluster.members.len());
     let mut local_delta_offsets = Vec::with_capacity(cluster.members.len());
+    let mut member_edit_zones = Vec::with_capacity(cluster.members.len().saturating_sub(1));
+    let mut cluster_edit_zone_union = EditZoneMask::UNMODIFIED;
     let mut member_biophys = Vec::with_capacity(cluster.members.len());
     let mut header_arena =
         Vec::with_capacity(cluster.family_accession.len() + cluster.members.len() * 48);
@@ -235,6 +257,9 @@ fn encode_single_cluster(
                 .delta_from_centroid
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Non-centroid member missing SequenceDelta"))?;
+            let edit_zone = EditZoneMask::from_sequence_delta(delta, cluster.centroid.len());
+            member_edit_zones.push(edit_zone);
+            cluster_edit_zone_union = cluster_edit_zone_union.union(edit_zone);
             let rec_start = cluster_delta_buf.len();
             encode_delta_record_with_scratch(
                 tables,
@@ -247,6 +272,7 @@ fn encode_single_cluster(
             );
             let rec_len = cluster_delta_buf.len() - rec_start;
             decode_sequence_into(&cluster.centroid, delta, member_seq_scratch)?;
+            record_seq_terminal_keys(member_seq_scratch, &mut terminal_keys);
             let bio = RawSeqBiophys::from_residues(member_seq_scratch);
             (
                 ClusterDeltaOffset(u32::try_from(rec_start)?),
@@ -265,6 +291,9 @@ fn encode_single_cluster(
         member_biophys.push(bio_rec);
     }
 
+    terminal_keys.sort_unstable();
+    terminal_keys.dedup();
+
     let cluster_biophys_zone =
         RawClusterBiophysZone::from_members(&cluster.centroid, &member_biophys, &seq_entries);
 
@@ -274,9 +303,12 @@ fn encode_single_cluster(
         packed_centroid_aa,
         packed_centroid_ent,
         syncmer_buckets,
+        terminal_keys,
         cluster_delta_buf,
         seq_entries,
         local_delta_offsets,
+        member_edit_zones,
+        cluster_edit_zone_union,
         member_biophys,
         cluster_biophys_zone,
         header_arena,

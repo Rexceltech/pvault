@@ -520,6 +520,28 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
+    u30_scans.bench_function("uniref30_motif_scan_terminal_kdel", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let kdel_pattern = PrositePattern::compile("[KRHQSAP][DENQT]EL$")
+            .expect("compile ELM TRG_ER_KDEL_1 pattern");
+        let _ = reader.scan_centroids_prosite(black_box(&kdel_pattern), None);
+        b.iter(|| {
+            let hits = reader.scan_centroids_prosite(black_box(&kdel_pattern), None);
+            black_box(hits.len())
+        });
+    });
+    u30_scans.bench_function("uniref30_motif_scan_terminal_nterm_met", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let nterm_pattern =
+            PrositePattern::compile("^M[ST]P.[KR]").expect("compile ELM N-terminal pattern");
+        let _ = reader.scan_centroids_prosite(black_box(&nterm_pattern), None);
+        b.iter(|| {
+            let hits = reader.scan_centroids_prosite(black_box(&nterm_pattern), None);
+            black_box(hits.len())
+        });
+    });
     u30_scans.bench_function("uniref30_homology_search_syncmer_dp", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();

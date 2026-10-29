@@ -303,6 +303,43 @@ fn bench_search_and_alignment(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("elm_scan_cdk_1024_packed_centroids", |b| {
+        let fix = core_fixtures();
+        let elm_cdk = PrositePattern::compile("([ST])P.[KR]").expect("compile ELM CDK");
+        b.iter(|| {
+            let mut hits = 0usize;
+            for (packed, len) in &fix.packed_corpus {
+                if elm_cdk.is_match_packed(black_box(packed), *len) {
+                    hits += 1;
+                }
+            }
+            black_box(hits)
+        });
+    });
+
+    group.bench_function("elm_scan_kdel_1024_packed_centroids", |b| {
+        let fix = core_fixtures();
+        let elm_kdel =
+            PrositePattern::compile("[KRHQSAP][DENQT]EL$").expect("compile ELM TRG_ER_KDEL_1");
+        b.iter(|| {
+            let mut hits = 0usize;
+            for (packed, len) in &fix.packed_corpus {
+                if elm_kdel.is_match_packed(black_box(packed), *len) {
+                    hits += 1;
+                }
+            }
+            black_box(hits)
+        });
+    });
+
+    bench_sw_dp_and_delta(&mut group);
+
+    group.finish();
+}
+
+fn bench_sw_dp_and_delta(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
     group.bench_function("sw_dp_pass1_reject_384aa", |b| {
         let fix = core_fixtures();
         let mut scratch = AlignerScratch::new();
@@ -332,7 +369,7 @@ fn bench_search_and_alignment(c: &mut Criterion) {
         });
     });
 
-    register_entropy_and_joint_dp_benches(&mut group);
+    register_entropy_and_joint_dp_benches(group);
 
     group.bench_function("compose_delta_single_member", |b| {
         let fix = core_fixtures();
@@ -347,8 +384,6 @@ fn bench_search_and_alignment(c: &mut Criterion) {
             black_box(d.ops.len())
         });
     });
-
-    group.finish();
 }
 
 fn register_entropy_and_joint_dp_benches(

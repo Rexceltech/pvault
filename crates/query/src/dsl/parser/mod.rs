@@ -390,7 +390,9 @@ impl<'a> Parser<'a> {
         field_offset: usize,
     ) -> anyhow::Result<FieldPredicate> {
         match field_lower {
-            "motif" | "prosite" | "pattern" => self.parse_motif_predicate(field_raw, false),
+            "motif" | "prosite" | "pattern" | "elm" | "slim" => {
+                self.parse_motif_predicate(field_raw, false)
+            }
             "pi" | "isoelectric_point" => {
                 let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
                 Ok(FieldPredicate::Biophysics1d {

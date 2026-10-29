@@ -141,6 +141,7 @@ const fn default_lookup_limit() -> std::num::NonZeroU32 {
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
     #[default]
+    #[serde(alias = "elm_motif", alias = "elm", alias = "slim", alias = "motif")]
     PrositeMotif,
     HomologAlign,
     #[serde(alias = "3di", alias = "structural_3di")]
@@ -406,7 +407,7 @@ pub fn list_tools_payload() -> Value {
             },
             {
                 "name": "pvault_search_motif_or_homologs",
-                "description": "Motif, 1D homolog, or 3Di search.",
+                "description": "PROSITE/ELM motif, 1D homolog, or 3Di search.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["pattern_or_query_seq"],

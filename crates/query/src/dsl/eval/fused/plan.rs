@@ -76,6 +76,17 @@ impl<'a> FusedAndPlan<'a> {
             .sort_by_key(|e| matches!(e, FilterExpr::Not(_)));
         plan.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
+        plan.exact_motif_preds.sort_by_key(|(pat, pol)| {
+            (
+                matches!(pol, PredicatePolarity::Negated),
+                pat.strict_syncmer_anchors().is_empty()
+                    && matches!(
+                        pat.terminal_query(),
+                        pvault_core::search::TerminalSignatureQuery::None
+                    ),
+                !pat.anchors().is_anchored(),
+            )
+        });
         plan.compiled_exact_biophys =
             compile_biophys_and_motif_bounds(&plan.exact_biophys_preds, &plan.exact_motif_preds);
         plan.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());

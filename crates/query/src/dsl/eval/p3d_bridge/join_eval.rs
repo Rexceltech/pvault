@@ -37,20 +37,45 @@ impl<S: VaultStorage> VaultService<S> {
 
         match scope {
             P3dCandidateScope::AllAccMatches => {
-                let bs = ChainPassBitset::from_split(p3d, &soa, &split, true);
-                if seq_to_chain.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
-                    let slices = partition_seq_to_chain_by_roaring_container(seq_to_chain);
-                    if slices.len() > 1 {
-                        return slices
-                            .into_par_iter()
-                            .map(|slice| project_seq_to_chain_slice_pre_evaluated(&bs, slice))
-                            .reduce(RoaringBitmap::new, |mut a, b| {
-                                a |= b;
-                                a
-                            });
+                let eager_cold = split.cold_ss_preds.is_empty()
+                    || (seq_to_chain.len() as u64).saturating_mul(4) >= num_chains;
+                let mut bs = ChainPassBitset::from_split(p3d, &soa, &split, eager_cold);
+                if eager_cold {
+                    if seq_to_chain.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
+                        let slices = partition_seq_to_chain_by_roaring_container(seq_to_chain);
+                        if slices.len() > 1 {
+                            return slices
+                                .into_par_iter()
+                                .map(|slice| project_seq_to_chain_slice_pre_evaluated(&bs, slice))
+                                .reduce(RoaringBitmap::new, |mut a, b| {
+                                    a |= b;
+                                    a
+                                });
+                        }
                     }
+                    project_seq_to_chain_slice_pre_evaluated(&bs, seq_to_chain)
+                } else {
+                    let mut out = RoaringBitmap::new();
+                    let mut run_start = 0u32;
+                    let mut run_end = 0u32;
+                    let mut last_matched: Option<u32> = None;
+                    for e in seq_to_chain {
+                        let raw_id = e.pvault_seq_id;
+                        if last_matched != Some(raw_id) && bs.test(p3d, &soa, &split, e.chain_id) {
+                            last_matched = Some(raw_id);
+                            append_contiguous_seq_id(
+                                &mut out,
+                                &mut run_start,
+                                &mut run_end,
+                                raw_id,
+                            );
+                        }
+                    }
+                    if run_start < run_end {
+                        out.insert_range(run_start..run_end);
+                    }
+                    out
                 }
-                project_seq_to_chain_slice_pre_evaluated(&bs, seq_to_chain)
             }
             P3dCandidateScope::ConstrainedSubset { base: b, .. } => {
                 let eager_cold = scope.candidate_count(join_idx) >= 32_768;

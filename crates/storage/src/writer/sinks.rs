@@ -8,10 +8,11 @@ use crate::spool::{BufTempFile, ColdPackSink, CrcSpool, SectionPayload, write_ze
 use crate::syncmer_index::SyncmerIndexSink;
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
-    BIOPHYS_SOA_COLUMN_COUNT, CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterDeltaOffset,
+    BIOPHYS_SOA_COLUMN_COUNT, CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterDeltaOffset, EditZoneMask,
     PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawClusterBiophysZone, RawClusterMeta,
     RawMemberDeltaEntry, RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader, SEQ_CHECKPOINT_STRIDE,
-    aligned_member_deltas_byte_len, aligned_seq_lens_byte_len, aligned_soa_column_byte_len,
+    aligned_member_deltas_byte_len, aligned_member_edit_zones_byte_len,
+    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, aligned_soa_column_byte_len,
     expected_soa_biophys_index_byte_len,
 };
 use std::io::Write;
@@ -294,16 +295,20 @@ impl CentroidArenaSink {
 }
 
 /// Mutually exclusive state machine for Section 2 (`Sequence Directory v2`) storage:
-/// `pad64([u16; num_seqs])` + `pad64([RawMemberDeltaEntry; num_non_centroids])` + `[ClusterDeltaOffset; ceil(num_non_centroids / 16)]`.
+/// `pad64([u16; num_seqs])` + `pad64([RawMemberDeltaEntry; num_non_centroids])` +
+/// `pad64([ClusterDeltaOffset; ceil(num_non_centroids / 16)])` +
+/// `pad64([EditZoneMask; num_non_centroids])` + `[EditZoneMask; num_multi_clusters]`.
 enum SeqDirBacking {
     InMemory {
         seq_lens: Vec<u16>,
         member_deltas: Vec<RawMemberDeltaEntry>,
+        member_edit_zones: Vec<EditZoneMask>,
         serialized: Vec<u8>,
     },
     Spooled {
         lens_spool: CrcSpool,
         deltas_spool: Option<BufTempFile>,
+        zones_spool: Option<BufTempFile>,
         finalized_to_spool: bool,
     },
 }
@@ -312,6 +317,7 @@ pub(super) struct SeqDirSink {
     seq_count: usize,
     non_centroid_count: usize,
     checkpoints: Vec<ClusterDeltaOffset>,
+    cluster_edit_zone_unions: Vec<EditZoneMask>,
     backing: SeqDirBacking,
 }
 
@@ -321,9 +327,11 @@ impl SeqDirSink {
             seq_count: 0,
             non_centroid_count: 0,
             checkpoints: Vec::new(),
+            cluster_edit_zone_unions: Vec::new(),
             backing: SeqDirBacking::InMemory {
                 seq_lens: Vec::new(),
                 member_deltas: Vec::new(),
+                member_edit_zones: Vec::new(),
                 serialized: Vec::new(),
             },
         }
@@ -333,18 +341,28 @@ impl SeqDirSink {
         &mut self,
         cluster_entries: &[RawSeqEntry],
         local_delta_offsets: &[ClusterDeltaOffset],
+        member_edit_zones: &[EditZoneMask],
+        cluster_edit_zone_union: Option<EditZoneMask>,
         spool_dir: Option<&Path>,
     ) -> std::io::Result<()> {
         debug_assert_eq!(cluster_entries.len(), local_delta_offsets.len());
+        debug_assert_eq!(
+            cluster_entries.len().saturating_sub(1),
+            member_edit_zones.len()
+        );
         if cluster_entries.is_empty() {
             return Ok(());
         }
 
         self.seq_count += cluster_entries.len();
+        if let Some(union_mask) = cluster_edit_zone_union {
+            self.cluster_edit_zone_unions.push(union_mask);
+        }
 
         if let SeqDirBacking::InMemory {
             seq_lens,
             member_deltas,
+            member_edit_zones: mem_zones,
             ..
         } = &self.backing
             && let Some(dir) = spool_dir
@@ -361,9 +379,16 @@ impl SeqDirSink {
                     .writer
                     .write_all(bytemuck::cast_slice(member_deltas))?;
             }
+            let mut zones_spool = BufTempFile::create(dir)?;
+            if !mem_zones.is_empty() {
+                zones_spool
+                    .writer
+                    .write_all(bytemuck::cast_slice(mem_zones))?;
+            }
             self.backing = SeqDirBacking::Spooled {
                 lens_spool,
                 deltas_spool: Some(deltas_spool),
+                zones_spool: Some(zones_spool),
                 finalized_to_spool: false,
             };
         }
@@ -382,11 +407,12 @@ impl SeqDirSink {
             }
         }
 
-        // Only non-centroid members (`cluster_entries[1..]`) emit `RawMemberDeltaEntry` and delta checkpoints!
+        // Only non-centroid members (`cluster_entries[1..]`) emit `RawMemberDeltaEntry`, delta checkpoints, and `EditZoneMask`!
         if cluster_entries.len() > 1 {
-            for (entry, &offset) in cluster_entries[1..]
+            for ((entry, &offset), &zone_mask) in cluster_entries[1..]
                 .iter()
                 .zip(local_delta_offsets[1..].iter())
+                .zip(member_edit_zones.iter())
             {
                 if self
                     .non_centroid_count
@@ -401,18 +427,26 @@ impl SeqDirSink {
                     cov_to_centroid: entry.cov_to_centroid,
                 };
                 match &mut self.backing {
-                    SeqDirBacking::InMemory { member_deltas, .. } => {
-                        member_deltas.push(delta_entry);
-                    }
-                    SeqDirBacking::Spooled {
-                        deltas_spool: Some(ds),
+                    SeqDirBacking::InMemory {
+                        member_deltas,
+                        member_edit_zones: mem_zones,
                         ..
                     } => {
-                        ds.writer.write_all(bytemuck::bytes_of(&delta_entry))?;
+                        member_deltas.push(delta_entry);
+                        mem_zones.push(zone_mask);
                     }
                     SeqDirBacking::Spooled {
-                        deltas_spool: None, ..
-                    } => {}
+                        deltas_spool,
+                        zones_spool,
+                        ..
+                    } => {
+                        if let Some(ds) = deltas_spool {
+                            ds.writer.write_all(bytemuck::bytes_of(&delta_entry))?;
+                        }
+                        if let Some(zs) = zones_spool {
+                            zs.writer.write_all(bytemuck::bytes_of(&zone_mask))?;
+                        }
+                    }
                 }
             }
         }
@@ -421,6 +455,9 @@ impl SeqDirSink {
 
     pub(super) fn finalize_section(&mut self) -> std::io::Result<()> {
         let cp_bytes: &[u8] = bytemuck::cast_slice(&self.checkpoints);
+        let aligned_cp_len = aligned_seq_checkpoints_byte_len(self.non_centroid_count);
+        let pad_cp = aligned_cp_len - cp_bytes.len();
+
         let lens_bytes_len = self.seq_count * core::mem::size_of::<u16>();
         let aligned_lens_len = aligned_seq_lens_byte_len(self.seq_count);
         let pad_lens = aligned_lens_len - lens_bytes_len;
@@ -430,18 +467,30 @@ impl SeqDirSink {
         let aligned_deltas_len = aligned_member_deltas_byte_len(self.non_centroid_count);
         let pad_deltas = aligned_deltas_len - deltas_bytes_len;
 
+        let zones_bytes_len = self.non_centroid_count * core::mem::size_of::<EditZoneMask>();
+        let aligned_zones_len = aligned_member_edit_zones_byte_len(self.non_centroid_count);
+        let pad_zones = aligned_zones_len - zones_bytes_len;
+
+        let union_bytes: &[u8] = bytemuck::cast_slice(&self.cluster_edit_zone_unions);
+
         match &mut self.backing {
             SeqDirBacking::InMemory {
                 seq_lens,
                 member_deltas,
+                member_edit_zones,
                 serialized,
             } => {
                 let lens_bytes: &[u8] = bytemuck::cast_slice(seq_lens);
                 let delta_bytes: &[u8] = bytemuck::cast_slice(member_deltas);
+                let zone_bytes: &[u8] = bytemuck::cast_slice(member_edit_zones);
                 let expected = if self.seq_count == 0 {
                     0
                 } else {
-                    aligned_lens_len + aligned_deltas_len + cp_bytes.len()
+                    aligned_lens_len
+                        + aligned_deltas_len
+                        + aligned_cp_len
+                        + aligned_zones_len
+                        + union_bytes.len()
                 };
                 if serialized.len() != expected {
                     serialized.clear();
@@ -452,6 +501,17 @@ impl SeqDirSink {
                         serialized.extend_from_slice(delta_bytes);
                         serialized.resize(aligned_lens_len + aligned_deltas_len, 0);
                         serialized.extend_from_slice(cp_bytes);
+                        serialized
+                            .resize(aligned_lens_len + aligned_deltas_len + aligned_cp_len, 0);
+                        serialized.extend_from_slice(zone_bytes);
+                        serialized.resize(
+                            aligned_lens_len
+                                + aligned_deltas_len
+                                + aligned_cp_len
+                                + aligned_zones_len,
+                            0,
+                        );
+                        serialized.extend_from_slice(union_bytes);
                     }
                 }
                 Ok(())
@@ -459,6 +519,7 @@ impl SeqDirSink {
             SeqDirBacking::Spooled {
                 lens_spool,
                 deltas_spool,
+                zones_spool,
                 finalized_to_spool,
             } => {
                 if !*finalized_to_spool {
@@ -475,6 +536,19 @@ impl SeqDirSink {
                         }
                         if !cp_bytes.is_empty() {
                             lens_spool.writer_mut().write_all(cp_bytes)?;
+                        }
+                        if pad_cp > 0 {
+                            write_zero_padding(lens_spool.writer_mut(), pad_cp)?;
+                        }
+                        if let Some(zs) = zones_spool.take() {
+                            let mut reader = zs.into_reader()?;
+                            std::io::copy(&mut reader, lens_spool.writer_mut())?;
+                        }
+                        if pad_zones > 0 {
+                            write_zero_padding(lens_spool.writer_mut(), pad_zones)?;
+                        }
+                        if !union_bytes.is_empty() {
+                            lens_spool.writer_mut().write_all(union_bytes)?;
                         }
                     }
                     *finalized_to_spool = true;

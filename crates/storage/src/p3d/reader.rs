@@ -8,7 +8,7 @@ use super::format::{
     P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
 };
 use crate::backend::{LocalMmapStorage, VaultStorage};
-use crate::format::{IntegrityPolicy, p3d_p1d_companion_path};
+use crate::format::{IntegrityPolicy, PinnedIndexView, p3d_p1d_companion_path};
 use crate::metadata::MetadataIndex;
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -21,7 +21,8 @@ use pvault_core::packed::{
 };
 use pvault_core::types::{
     ByteExtent, CentroidPos, ClusterId, ConformationStateRole, DatasetProvenance, LicenseKind,
-    P3dChainId, ProvenanceView, Residue, SectionKind, SeqId, State3Di, StructureSource, TaxId,
+    P3dChainId, ProvenanceView, RawP3dChainEntry, Residue, SectionKind, SeqId, State3Di,
+    StructureSource, TaxId,
 };
 use std::num::NonZeroU16;
 use std::path::Path;
@@ -74,16 +75,108 @@ impl P3dResidueSlice<'_> {
                         return unpack_residues_5bit_into(aligned_sub, target_len, out);
                     }
                 }
-                for offset in 0..slice_len {
+                let mut offset = 0u16;
+                let bit_start = usize::from(start_0based) * 5;
+                let mut byte_idx = bit_start >> 3;
+                let bit_shift = bit_start & 7;
+                while offset + 8 <= slice_len && byte_idx + 6 <= packed_5bit.len() {
+                    let b = &packed_5bit[byte_idx..byte_idx + 6];
+                    let w = (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0])
+                        >> bit_shift)
+                        & 0x0000_00FF_FFFF_FFFF;
+                    let Some(block) = pvault_core::simd::decode_8_residues_swar(w) else {
+                        out.clear();
+                        return false;
+                    };
+                    out.extend_from_slice(&block);
+                    offset += 8;
+                    byte_idx += 5;
+                }
+                while offset < slice_len {
                     let pos = start_0based.saturating_add(offset);
                     let Some(res) = unpack_residue_at(packed_5bit, CentroidPos(pos)) else {
                         out.clear();
                         return false;
                     };
                     out.push(res);
+                    offset += 1;
                 }
                 true
             }
+        }
+    }
+}
+
+/// Pre-validated zero-copy accessor for `.p3d.p1d` 5-bit packed chain sequences (`INV-P3-UNIFIED-PK`).
+///
+/// Constructed once outside hot loops to avoid repeating `P3dPinnedIndexView` and `PinnedIndexView`
+/// section-header slicing on every chain lookup.
+#[derive(Copy, Clone)]
+pub struct P3dPackedResidueTable<'a> {
+    chains: &'a [RawP3dChainEntry],
+    p1d_view: PinnedIndexView<'a>,
+    centroid_aa_arena: &'a [u8],
+}
+
+impl<'a> P3dPackedResidueTable<'a> {
+    /// Returns the zero-copy 5-bit packed `Residue` byte slice and residue length (`span_len`) for `chain_id`.
+    #[inline]
+    pub fn chain_residues_packed(self, chain_id: P3dChainId) -> anyhow::Result<(&'a [u8], u16)> {
+        let entry = self
+            .chains
+            .get(chain_id.get() as usize)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        let span_len = entry.span_len;
+        if span_len == 0 {
+            return Ok((&[], 0));
+        }
+        let cid = ClusterId::new(chain_id.get()).ok_or_else(|| {
+            anyhow::anyhow!("Invalid ClusterId for P3dChainId {}", chain_id.get())
+        })?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "64-bit canonical_seq_offset maps directly into 64-bit CentroidAaArena slice"
+        )]
+        let start = self.p1d_view.canonical_seq_offset(cid).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Missing canonical_seq_offset in companion .p1d for chain {}",
+                chain_id.get()
+            )
+        })? as usize;
+        let res_byte_len = packed_5bit_byte_len(span_len as usize);
+        let slice = self
+            .centroid_aa_arena
+            .get(start..start + res_byte_len)
+            .ok_or_else(|| anyhow::anyhow!("Companion .p1d packed Residue slice out of bounds"))?;
+        Ok((slice, span_len))
+    }
+
+    /// Resolves a validated [`P3dResidueSlice`] (`FullChainPacked` or `SubChainWindow`) for `[start_0based .. start_0based + slice_len)`.
+    #[inline]
+    #[must_use]
+    pub fn resolve_residue_slice(
+        self,
+        chain_id: P3dChainId,
+        start_0based: u16,
+        slice_len: u16,
+    ) -> Option<P3dResidueSlice<'a>> {
+        let (packed_5bit, chain_len) = self.chain_residues_packed(chain_id).ok()?;
+        let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
+        if slice_len == 0 || end_0based > u32::from(chain_len) {
+            return None;
+        }
+        if start_0based == 0 && slice_len == chain_len {
+            Some(P3dResidueSlice::FullChainPacked {
+                packed_5bit,
+                len: chain_len,
+            })
+        } else {
+            Some(P3dResidueSlice::SubChainWindow {
+                packed_5bit,
+                chain_len,
+                start_0based,
+                slice_len,
+            })
         }
     }
 }
@@ -747,41 +840,32 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         (view.header().flags & P3D_FLAG_HAS_PACKED_RESIDUES) != 0
     }
 
+    /// Returns a pre-validated [`P3dPackedResidueTable`] for zero-overhead batch chain residue resolution
+    /// inside hot loops without repeating section-header validation per lookup.
+    #[inline]
+    #[must_use]
+    pub fn packed_residue_table(&self) -> Option<P3dPackedResidueTable<'_>> {
+        let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
+        if (view.header().flags & P3D_FLAG_HAS_PACKED_RESIDUES) == 0 {
+            return None;
+        }
+        let p1d_view = self.companion_p1d.index_view();
+        let centroid_aa_arena = p1d_view.centroid_aa_arena();
+        Some(P3dPackedResidueTable {
+            chains: view.chains(),
+            p1d_view,
+            centroid_aa_arena,
+        })
+    }
+
     /// Returns the zero-copy 5-bit packed `Residue` byte slice and residue length (`span_len`) for `chain_id`
     /// directly from the companion `.p3d.p1d` `CentroidAaArena` (zero I/O, zero heap allocation, `INV-P3-UNIFIED-PK`).
     #[inline]
     pub fn chain_residues_packed(&self, chain_id: P3dChainId) -> anyhow::Result<(&[u8], u16)> {
-        let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
-        if (view.header().flags & P3D_FLAG_HAS_PACKED_RESIDUES) == 0 {
-            anyhow::bail!("P3D vault missing mandatory P3D_FLAG_HAS_PACKED_RESIDUES");
-        }
-        let entry = view
-            .chain_entry(chain_id)
-            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        let span_len = entry.span_len;
-        if span_len == 0 {
-            return Ok((&[], 0));
-        }
-        let cid = ClusterId::new(chain_id.get()).ok_or_else(|| {
-            anyhow::anyhow!("Invalid ClusterId for P3dChainId {}", chain_id.get())
+        let table = self.packed_residue_table().ok_or_else(|| {
+            anyhow::anyhow!("P3D vault missing mandatory P3D_FLAG_HAS_PACKED_RESIDUES")
         })?;
-        let p1d_view = self.companion_p1d.index_view();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "64-bit canonical_seq_offset maps directly into 64-bit CentroidAaArena slice"
-        )]
-        let start = p1d_view.canonical_seq_offset(cid).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Missing canonical_seq_offset in companion .p1d for chain {}",
-                chain_id.get()
-            )
-        })? as usize;
-        let res_byte_len = packed_5bit_byte_len(span_len as usize);
-        let slice = p1d_view
-            .centroid_aa_arena()
-            .get(start..start + res_byte_len)
-            .ok_or_else(|| anyhow::anyhow!("Companion .p1d packed Residue slice out of bounds"))?;
-        Ok((slice, span_len))
+        table.chain_residues_packed(chain_id)
     }
 
     /// Resolves a validated [`P3dResidueSlice`] (`FullChainPacked` or `SubChainWindow`) for `[start_0based .. start_0based + slice_len)`.
@@ -793,24 +877,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         start_0based: u16,
         slice_len: u16,
     ) -> Option<P3dResidueSlice<'_>> {
-        let (packed_5bit, chain_len) = self.chain_residues_packed(chain_id).ok()?;
-        let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
-        if slice_len == 0 || end_0based > u32::from(chain_len) {
-            return None;
-        }
-        if start_0based == 0 && slice_len == chain_len {
-            Some(P3dResidueSlice::FullChainPacked {
-                packed_5bit,
-                len: chain_len,
-            })
-        } else {
-            Some(P3dResidueSlice::SubChainWindow {
-                packed_5bit,
-                chain_len,
-                start_0based,
-                slice_len,
-            })
-        }
+        self.packed_residue_table()?
+            .resolve_residue_slice(chain_id, start_0based, slice_len)
     }
 
     /// Unpacks a `[start_0based .. start_0based + slice_len)` sub-domain window of the 5-bit `Residue`

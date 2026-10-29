@@ -10,12 +10,14 @@ use crate::syncmer_index::SyncmerIndexView;
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
-    CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterDeltaOffset, ClusterId, ClusterMemberRole, FamilyId,
-    PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET, PVDOM_SIDECAR_MAGIC, PfamTier, ProvenanceView,
-    RawClusterBiophysZone, RawClusterMeta, RawDomSidecarDirectory, RawMemberDeltaEntry,
-    RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys, RawSeqEntry, SEQ_CHECKPOINT_STRIDE,
-    SectionKind, SeqId, SidecarHeader, SidecarKind, aligned_seq_lens_byte_len,
-    expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len,
+    CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterDeltaOffset, ClusterId, ClusterMemberRole,
+    EditZoneMask, FamilyId, PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET, PVDOM_SIDECAR_MAGIC,
+    PfamTier, ProvenanceView, RawClusterBiophysZone, RawClusterMeta, RawDomSidecarDirectory,
+    RawMemberDeltaEntry, RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys, RawSeqEntry,
+    SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId, SidecarHeader, SidecarKind,
+    aligned_member_deltas_byte_len, aligned_member_edit_zones_byte_len,
+    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, expected_seq_dir_v2_byte_len,
+    expected_soa_biophys_index_byte_len,
 };
 use std::num::NonZeroU16;
 
@@ -616,12 +618,16 @@ pub const fn align_up(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
-/// Zero-copy domain view over Section 2 (`pad64([u16; num_seqs])` + `pad64([RawMemberDeltaEntry; num_non_centroids])` + `[ClusterDeltaOffset; ceil(num_non_centroids / 16)]`).
+/// Zero-copy domain view over Section 2 (`pad64([u16; num_seqs])` + `pad64([RawMemberDeltaEntry; num_non_centroids])` +
+/// `pad64([ClusterDeltaOffset; ceil(num_non_centroids / 16)])` + `pad64([EditZoneMask; num_non_centroids])` +
+/// `[EditZoneMask; num_multi_clusters]`).
 #[derive(Copy, Clone, Debug)]
 pub struct SeqDirView<'a> {
     seq_lens: &'a [u16],
     member_deltas: &'a [RawMemberDeltaEntry],
     checkpoints: &'a [ClusterDeltaOffset],
+    member_edit_zones: &'a [EditZoneMask],
+    cluster_edit_zone_unions: &'a [EditZoneMask],
 }
 
 impl<'a> SeqDirView<'a> {
@@ -641,6 +647,18 @@ impl<'a> SeqDirView<'a> {
     #[must_use]
     pub const fn checkpoints(self) -> &'a [ClusterDeltaOffset] {
         self.checkpoints
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn member_edit_zones(self) -> &'a [EditZoneMask] {
+        self.member_edit_zones
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cluster_edit_zone_unions(self) -> &'a [EditZoneMask] {
+        self.cluster_edit_zone_unions
     }
 
     #[inline]
@@ -665,6 +683,33 @@ impl<'a> SeqDirView<'a> {
         }
         let nc_idx = raw_id.checked_sub(cluster_id.get().checked_add(1)?)? as usize;
         self.member_deltas.get(nc_idx).copied()
+    }
+
+    /// Resolves the 16-zone [`EditZoneMask`] for a non-centroid member `seq_id` belonging to `cluster_id`
+    /// (`first_seq_id < seq_id < multi_member_seq_end`) in $O(1)$ via `nc_idx = seq_id - cluster_id - 1`.
+    #[inline]
+    #[must_use]
+    pub fn member_edit_zone(
+        self,
+        seq_id: SeqId,
+        cluster_id: ClusterId,
+        first_seq_id: u32,
+    ) -> Option<EditZoneMask> {
+        let raw_id = seq_id.get();
+        if raw_id <= first_seq_id {
+            return Some(EditZoneMask::UNMODIFIED);
+        }
+        let nc_idx = raw_id.checked_sub(cluster_id.get().checked_add(1)?)? as usize;
+        self.member_edit_zones.get(nc_idx).copied()
+    }
+
+    /// Resolves the bitwise OR union of all member [`EditZoneMask`]s in multi-member `cluster_id`.
+    #[inline]
+    #[must_use]
+    pub fn cluster_edit_zone_union(self, cluster_id: ClusterId) -> Option<EditZoneMask> {
+        self.cluster_edit_zone_unions
+            .get(cluster_id.get() as usize)
+            .copied()
     }
 
     /// Resolves the intra-cluster byte offset for `seq_id` (belonging to multi-member `cluster_id`
@@ -941,21 +986,31 @@ impl<'a> PinnedIndexView<'a> {
         let seq_bytes = slice_fast(SectionKind::SeqDir);
         let num_seqs = header.num_seqs as usize;
         let num_non_centroids = (header.multi_member_seq_end - header.num_multi_clusters) as usize;
+        let num_multi_clusters = header.num_multi_clusters as usize;
         let seq_dir = if seq_bytes.is_empty() {
             SeqDirView {
                 seq_lens: &[],
                 member_deltas: &[],
                 checkpoints: &[],
+                member_edit_zones: &[],
+                cluster_edit_zone_unions: &[],
             }
         } else {
             let lens_byte_len = num_seqs * core::mem::size_of::<u16>();
             let deltas_start = aligned_seq_lens_byte_len(num_seqs);
             let deltas_byte_len = num_non_centroids * core::mem::size_of::<RawMemberDeltaEntry>();
-            let cp_start = deltas_start
-                + pvault_core::types::aligned_member_deltas_byte_len(num_non_centroids);
+            let cp_start = deltas_start + aligned_member_deltas_byte_len(num_non_centroids);
+            let num_cps = num_non_centroids.div_ceil(SEQ_CHECKPOINT_STRIDE);
+            let cp_byte_len = num_cps * core::mem::size_of::<ClusterDeltaOffset>();
+            let zones_start = cp_start + aligned_seq_checkpoints_byte_len(num_non_centroids);
+            let zones_byte_len = num_non_centroids * core::mem::size_of::<EditZoneMask>();
+            let unions_start = zones_start + aligned_member_edit_zones_byte_len(num_non_centroids);
+            let unions_byte_len = num_multi_clusters * core::mem::size_of::<EditZoneMask>();
             let lens_bytes = &seq_bytes[..lens_byte_len];
             let delta_bytes = &seq_bytes[deltas_start..deltas_start + deltas_byte_len];
-            let cp_bytes = &seq_bytes[cp_start..];
+            let cp_bytes = &seq_bytes[cp_start..cp_start + cp_byte_len];
+            let zone_bytes = &seq_bytes[zones_start..zones_start + zones_byte_len];
+            let union_bytes = &seq_bytes[unions_start..unions_start + unions_byte_len];
             SeqDirView {
                 seq_lens: if lens_bytes.is_empty() {
                     &[]
@@ -971,6 +1026,16 @@ impl<'a> PinnedIndexView<'a> {
                     &[]
                 } else {
                     bytemuck::cast_slice(cp_bytes)
+                },
+                member_edit_zones: if zone_bytes.is_empty() {
+                    &[]
+                } else {
+                    bytemuck::cast_slice(zone_bytes)
+                },
+                cluster_edit_zone_unions: if union_bytes.is_empty() {
+                    &[]
+                } else {
+                    bytemuck::cast_slice(union_bytes)
                 },
             }
         };
@@ -1012,10 +1077,12 @@ impl<'a> PinnedIndexView<'a> {
         let bytes = Self::slice_section(raw, header, SectionKind::SeqDir, policy)?;
         let num_seqs = header.num_seqs as usize;
         let num_non_centroids = (header.multi_member_seq_end - header.num_multi_clusters) as usize;
-        let expected_bytes = expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids);
+        let num_multi_clusters = header.num_multi_clusters as usize;
+        let expected_bytes =
+            expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids, num_multi_clusters);
         if bytes.len() != expected_bytes {
             anyhow::bail!(
-                "Section 2 (Sequence Directory v2) byte length {} != expected {} for {num_seqs} sequences and {num_non_centroids} non-centroids",
+                "Section 2 (Sequence Directory v2) byte length {} != expected {} for {num_seqs} sequences, {num_non_centroids} non-centroids, and {num_multi_clusters} multi-clusters",
                 bytes.len(),
                 expected_bytes
             );
@@ -1025,16 +1092,27 @@ impl<'a> PinnedIndexView<'a> {
                 seq_lens: &[],
                 member_deltas: &[],
                 checkpoints: &[],
+                member_edit_zones: &[],
+                cluster_edit_zone_unions: &[],
             });
         }
         let lens_byte_len = num_seqs * core::mem::size_of::<u16>();
         let deltas_start = aligned_seq_lens_byte_len(num_seqs);
         let deltas_byte_len = num_non_centroids * core::mem::size_of::<RawMemberDeltaEntry>();
-        let cp_start =
-            deltas_start + pvault_core::types::aligned_member_deltas_byte_len(num_non_centroids);
+        let cp_start = deltas_start + aligned_member_deltas_byte_len(num_non_centroids);
+        let num_cps = num_non_centroids.div_ceil(SEQ_CHECKPOINT_STRIDE);
+        let cp_byte_len = num_cps * core::mem::size_of::<ClusterDeltaOffset>();
+        let zones_start = cp_start + aligned_seq_checkpoints_byte_len(num_non_centroids);
+        let zones_byte_len = num_non_centroids * core::mem::size_of::<EditZoneMask>();
+        let unions_start = zones_start + aligned_member_edit_zones_byte_len(num_non_centroids);
+        let unions_byte_len = num_multi_clusters * core::mem::size_of::<EditZoneMask>();
+
         let lens_bytes = &bytes[..lens_byte_len];
         let delta_bytes = &bytes[deltas_start..deltas_start + deltas_byte_len];
-        let cp_bytes = &bytes[cp_start..];
+        let cp_bytes = &bytes[cp_start..cp_start + cp_byte_len];
+        let zone_bytes = &bytes[zones_start..zones_start + zones_byte_len];
+        let union_bytes = &bytes[unions_start..unions_start + unions_byte_len];
+
         let seq_lens: &'a [u16] = if lens_bytes.is_empty() {
             &[]
         } else {
@@ -1053,10 +1131,25 @@ impl<'a> PinnedIndexView<'a> {
             bytemuck::try_cast_slice(cp_bytes)
                 .map_err(|e| anyhow::anyhow!("SeqDir checkpoints slice cast error: {e}"))?
         };
+        let member_edit_zones: &'a [EditZoneMask] = if zone_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(zone_bytes)
+                .map_err(|e| anyhow::anyhow!("SeqDir member_edit_zones slice cast error: {e}"))?
+        };
+        let cluster_edit_zone_unions: &'a [EditZoneMask] = if union_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(union_bytes).map_err(|e| {
+                anyhow::anyhow!("SeqDir cluster_edit_zone_unions slice cast error: {e}")
+            })?
+        };
         Ok(SeqDirView {
             seq_lens,
             member_deltas,
             checkpoints,
+            member_edit_zones,
+            cluster_edit_zone_unions,
         })
     }
 
@@ -1490,15 +1583,40 @@ impl<'a> PinnedIndexView<'a> {
             (self.header.multi_member_seq_end - self.header.num_multi_clusters) as usize;
         let deltas_start = aligned_seq_lens_byte_len(num_seqs).min(sec_len);
         let deltas_end = deltas_start
-            .saturating_add(pvault_core::types::aligned_member_deltas_byte_len(
-                num_non_centroids,
-            ))
+            .saturating_add(aligned_member_deltas_byte_len(num_non_centroids))
+            .min(sec_len);
+        let cp_end = deltas_end
+            .saturating_add(aligned_seq_checkpoints_byte_len(num_non_centroids))
+            .min(sec_len);
+        let zones_end = cp_end
+            .saturating_add(aligned_member_edit_zones_byte_len(num_non_centroids))
             .min(sec_len);
         (
             0..deltas_start,
             deltas_start..deltas_end,
-            deltas_start..sec_len,
+            deltas_start..zones_end,
         )
+    }
+
+    /// Returns the relative byte span of `member_edit_zones` inside Section 2 (`SeqDir`).
+    #[inline]
+    #[must_use]
+    pub fn seq_dir_member_edit_zones_relative_span(&self) -> core::ops::Range<usize> {
+        let sec_len = self.header.descriptor(SectionKind::SeqDir).byte_len as usize;
+        if sec_len == 0 {
+            return 0..0;
+        }
+        let num_seqs = self.header.num_seqs as usize;
+        let num_non_centroids =
+            (self.header.multi_member_seq_end - self.header.num_multi_clusters) as usize;
+        let zones_start = aligned_seq_lens_byte_len(num_seqs)
+            .saturating_add(aligned_member_deltas_byte_len(num_non_centroids))
+            .saturating_add(aligned_seq_checkpoints_byte_len(num_non_centroids))
+            .min(sec_len);
+        let zones_end = zones_start
+            .saturating_add(aligned_member_edit_zones_byte_len(num_non_centroids))
+            .min(sec_len);
+        zones_start..zones_end
     }
 
     /// Returns the relative byte spans (`aa_arena_span`, `checkpoints_span`, `entropy_arena_span`)
