@@ -25,6 +25,10 @@ harness = false
 name = "pfam_bench"
 harness = false
 
+[[bench]]
+name = "sort_bench"
+harness = false
+
 
 [dependencies]
 pvault-core.workspace = true

@@ -12,13 +12,11 @@
 mod fused;
 mod p3d_bridge;
 mod predicates;
+mod sort;
 
 use bytes::Bytes;
-use pvault_core::biophysics::{BiophysicsSummaryDto, member_mw_deca_da};
-use pvault_core::types::{
-    ClusterId, LengthBucket, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys, RawSeqEntry,
-    Residue, SeqId, TaxId,
-};
+use pvault_core::biophysics::BiophysicsSummaryDto;
+use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -77,81 +75,6 @@ fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
             children.iter().any(expr_needs_ast_optimizer)
         }
     }
-}
-
-#[inline]
-const fn i8_biased_u32(v: i8) -> u32 {
-    (v.cast_unsigned() ^ 0x80) as u32
-}
-
-#[inline]
-fn pod_sort_key_for_seq(
-    sort: FilterSortOrder,
-    raw_id: u32,
-    entry: RawSeqEntry,
-    biophys: Option<&RawSeqBiophys>,
-    cluster: Option<&RawClusterMeta>,
-    zone: Option<&RawClusterBiophysZone>,
-) -> u64 {
-    let primary: u32 = match sort {
-        FilterSortOrder::SeqIdAsc => raw_id,
-        FilterSortOrder::SeqIdDesc => !raw_id,
-        FilterSortOrder::SeqLenAsc => u32::from(entry.seq_len),
-        FilterSortOrder::SeqLenDesc => u32::from(!entry.seq_len),
-        FilterSortOrder::PctIdDesc => u32::from(!entry.pct_id_to_centroid),
-        FilterSortOrder::PctIdAsc => u32::from(entry.pct_id_to_centroid),
-        FilterSortOrder::CovDesc => u32::from(!entry.cov_to_centroid),
-        FilterSortOrder::ClusterSizeDesc => !cluster.map_or(1, |c| c.member_count),
-        FilterSortOrder::ClusterSizeAsc => cluster.map_or(1, |c| c.member_count),
-        FilterSortOrder::GravyAsc => biophys.map_or(u32::MAX, |b| i8_biased_u32(b.gravy_q)),
-        FilterSortOrder::GravyDesc => biophys.map_or(u32::MAX, |b| !i8_biased_u32(b.gravy_q)),
-        FilterSortOrder::PiAsc => biophys.map_or(u32::MAX, |b| u32::from(b.pi_q)),
-        FilterSortOrder::PiDesc => biophys.map_or(u32::MAX, |b| u32::from(!b.pi_q)),
-        FilterSortOrder::ChargeAsc => biophys.map_or(u32::MAX, |b| i8_biased_u32(b.charge_q)),
-        FilterSortOrder::ChargeDesc => biophys.map_or(u32::MAX, |b| !i8_biased_u32(b.charge_q)),
-        FilterSortOrder::AliphaticIndexDesc => biophys.map_or(u32::MAX, |b| u32::from(!b.ai_q)),
-        FilterSortOrder::AliphaticIndexAsc => biophys.map_or(u32::MAX, |b| u32::from(b.ai_q)),
-        FilterSortOrder::SeqEntropyDesc => biophys.map_or(u32::MAX, |b| u32::from(!b.entropy_q)),
-        FilterSortOrder::SeqEntropyAsc => biophys.map_or(u32::MAX, |b| u32::from(b.entropy_q)),
-        FilterSortOrder::CysCountAsc => biophys.map_or(u32::MAX, |b| u32::from(b.cys)),
-        FilterSortOrder::CysCountDesc => biophys.map_or(u32::MAX, |b| u32::from(!b.cys)),
-        FilterSortOrder::MwAsc => {
-            let mean_res_q = zone.map_or(110, |z| z.mean_res_mass_q);
-            u32::from(member_mw_deca_da(entry.seq_len, mean_res_q))
-        }
-        FilterSortOrder::MwDesc => {
-            let mean_res_q = zone.map_or(110, |z| z.mean_res_mass_q);
-            u32::from(!member_mw_deca_da(entry.seq_len, mean_res_q))
-        }
-        FilterSortOrder::A280Desc => biophys.map_or(u32::MAX, |b| u32::from(!b.a280_q)),
-    };
-    (u64::from(primary) << 32) | u64::from(raw_id)
-}
-
-fn select_top_k_u64<I: IntoIterator<Item = u64>>(iter: I, k: usize) -> Vec<u64> {
-    if k == 0 {
-        return Vec::new();
-    }
-    let cap = k.saturating_mul(2).max(256);
-    let mut buf = Vec::with_capacity(cap);
-    let mut threshold = u64::MAX;
-    for key in iter {
-        if key >= threshold {
-            continue;
-        }
-        buf.push(key);
-        if buf.len() == cap {
-            buf.select_nth_unstable(k - 1);
-            threshold = buf[k - 1];
-            buf.truncate(k);
-        }
-    }
-    if buf.len() > k {
-        buf.select_nth_unstable(k - 1);
-        buf.truncate(k);
-    }
-    buf.sort_unstable();
-    buf
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -358,32 +281,16 @@ impl<S: VaultStorage> VaultService<S> {
                 let offset_usize = usize::try_from(page.offset).unwrap_or(0);
                 let reader = self.reader();
                 let view = reader.index_view();
-
-                let mut cluster_cursor = 0usize;
-                let key_iter = bitmap.iter().filter_map(|raw_id| {
-                    let seq_id = SeqId::new(raw_id)?;
-                    let (cid, cmeta) = view.cluster_id_for_seq_from(seq_id, cluster_cursor)?;
-                    cluster_cursor = cid.get() as usize;
-                    let entry = view.seq_entry_in_cluster(cid, cmeta.first_seq_id, seq_id)?;
-                    let biophys = view.seq_biophys(seq_id);
-                    let zone = view.cluster_biophys_zone(cid);
-                    Some(pod_sort_key_for_seq(
-                        sort,
-                        raw_id,
-                        entry,
-                        biophys.as_ref(),
-                        Some(&cmeta),
-                        zone.as_ref(),
-                    ))
-                });
-
-                let top_k = select_top_k_u64(key_iter, k);
-                Ok(top_k
-                    .into_iter()
-                    .skip(offset_usize)
-                    .take(take_count)
-                    .map(|key| u32::try_from(key & 0xFFFF_FFFF).unwrap_or(0))
-                    .collect())
+                let meta_idx = reader.metadata();
+                Ok(sort::select_non_ordinal_sorted_page(
+                    &view,
+                    meta_idx,
+                    bitmap,
+                    sort,
+                    k,
+                    offset_usize,
+                    take_count,
+                ))
             }
         }
     }

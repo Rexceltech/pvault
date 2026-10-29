@@ -1831,3 +1831,232 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
 
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exhaustive bitwise parity test across all 24 FilterSortOrder variants on Range A + Range B"
+)]
+fn test_all_24_filter_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result<()> {
+    use crate::dsl::{FilterPageRequest, FilterSortOrder};
+    use pvault_core::biophysics::member_mw_deca_da;
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID MultiFamA\n",
+        "#=GF AC PF00201.1\n",
+        "A1_HUMAN/1-16 ACDEFGHIKLMNPQRS\n",
+        "A2_HUMAN/1-15 ACDEFGHIKLMNPQR-\n",
+        "A3_MOUSE/1-14 ACDEFGHIKLMNPQ--\n",
+        "A4_RAT/1-16   CCCCCCCCCCCCCCCC\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID MultiFamB\n",
+        "#=GF AC PF00202.1\n",
+        "B1_HUMAN/1-12 WWWWWWWWWWWW\n",
+        "B2_MOUSE/1-12 DDDDDDDDDDDD\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SingleC\n",
+        "#=GF AC PF00203.1\n",
+        "S1_HUMAN/1-10 KKKKKKKKKK\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SingleD\n",
+        "#=GF AC PF00204.1\n",
+        "S2_MOUSE/1-20 VVVVVVVVVVIIIIIIIIII\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SingleE\n",
+        "#=GF AC PF00205.1\n",
+        "S3_YEAST/1-8  GGGGGGGG\n",
+        "//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("sort_parity.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(Arc::clone(&reader));
+    let view = reader.index_view();
+
+    let all_bm = service.evaluate_filter_expr(&FilterExpr::All)?;
+    assert_eq!(all_bm.len(), 9);
+
+    let all_sorts = [
+        FilterSortOrder::SeqIdAsc,
+        FilterSortOrder::SeqIdDesc,
+        FilterSortOrder::SeqLenAsc,
+        FilterSortOrder::SeqLenDesc,
+        FilterSortOrder::PctIdDesc,
+        FilterSortOrder::PctIdAsc,
+        FilterSortOrder::CovDesc,
+        FilterSortOrder::ClusterSizeDesc,
+        FilterSortOrder::ClusterSizeAsc,
+        FilterSortOrder::GravyAsc,
+        FilterSortOrder::GravyDesc,
+        FilterSortOrder::PiAsc,
+        FilterSortOrder::PiDesc,
+        FilterSortOrder::ChargeAsc,
+        FilterSortOrder::ChargeDesc,
+        FilterSortOrder::AliphaticIndexDesc,
+        FilterSortOrder::AliphaticIndexAsc,
+        FilterSortOrder::SeqEntropyDesc,
+        FilterSortOrder::SeqEntropyAsc,
+        FilterSortOrder::CysCountAsc,
+        FilterSortOrder::CysCountDesc,
+        FilterSortOrder::MwAsc,
+        FilterSortOrder::MwDesc,
+        FilterSortOrder::A280Desc,
+    ];
+
+    let i8_biased = |v: i8| -> u32 { u32::from(v.cast_unsigned() ^ 0x80) };
+    let oracle_key = |sort: FilterSortOrder, raw_id: u32| -> u64 {
+        let sid = SeqId::new(raw_id).unwrap();
+        let cid = view.cluster_id_for_seq(sid).unwrap();
+        let cmeta = view.cluster_meta(cid).unwrap();
+        let entry = view
+            .seq_entry_in_cluster(cid, cmeta.first_seq_id, sid)
+            .unwrap();
+        let biophys = view.seq_biophys(sid).unwrap();
+        let zone = view.cluster_biophys_zone(cid).unwrap();
+        let primary: u32 = match sort {
+            FilterSortOrder::SeqIdAsc => raw_id,
+            FilterSortOrder::SeqIdDesc => !raw_id,
+            FilterSortOrder::SeqLenAsc => u32::from(entry.seq_len),
+            FilterSortOrder::SeqLenDesc => u32::from(!entry.seq_len),
+            FilterSortOrder::PctIdDesc => u32::from(!entry.pct_id_to_centroid),
+            FilterSortOrder::PctIdAsc => u32::from(entry.pct_id_to_centroid),
+            FilterSortOrder::CovDesc => u32::from(!entry.cov_to_centroid),
+            FilterSortOrder::ClusterSizeDesc => !cmeta.member_count,
+            FilterSortOrder::ClusterSizeAsc => cmeta.member_count,
+            FilterSortOrder::GravyAsc => i8_biased(biophys.gravy_q),
+            FilterSortOrder::GravyDesc => !i8_biased(biophys.gravy_q),
+            FilterSortOrder::PiAsc => u32::from(biophys.pi_q),
+            FilterSortOrder::PiDesc => u32::from(!biophys.pi_q),
+            FilterSortOrder::ChargeAsc => i8_biased(biophys.charge_q),
+            FilterSortOrder::ChargeDesc => !i8_biased(biophys.charge_q),
+            FilterSortOrder::AliphaticIndexDesc => u32::from(!biophys.ai_q),
+            FilterSortOrder::AliphaticIndexAsc => u32::from(biophys.ai_q),
+            FilterSortOrder::SeqEntropyDesc => u32::from(!biophys.entropy_q),
+            FilterSortOrder::SeqEntropyAsc => u32::from(biophys.entropy_q),
+            FilterSortOrder::CysCountAsc => u32::from(biophys.cys),
+            FilterSortOrder::CysCountDesc => u32::from(!biophys.cys),
+            FilterSortOrder::MwAsc => {
+                u32::from(member_mw_deca_da(entry.seq_len, zone.mean_res_mass_q))
+            }
+            FilterSortOrder::MwDesc => {
+                u32::from(!member_mw_deca_da(entry.seq_len, zone.mean_res_mass_q))
+            }
+            FilterSortOrder::A280Desc => u32::from(!biophys.a280_q),
+        };
+        (u64::from(primary) << 32) | u64::from(raw_id)
+    };
+
+    for sort in all_sorts {
+        let mut expected_all: Vec<u32> = all_bm.iter().collect();
+        expected_all.sort_by_key(|&id| oracle_key(sort, id));
+
+        for &(offset, limit) in &[(0u64, 9u16), (0, 4), (2, 4), (5, 10), (0, 0), (9, 5)] {
+            let page = FilterPageRequest {
+                offset,
+                limit,
+                sort,
+            };
+            let actual = service.select_sorted_page_raw_ids(&all_bm, page)?;
+            let start = usize::try_from(offset).unwrap().min(expected_all.len());
+            let end = start
+                .saturating_add(usize::from(limit))
+                .min(expected_all.len());
+            assert_eq!(
+                actual,
+                &expected_all[start..end],
+                "Sort parity mismatch for sort={sort:?}, offset={offset}, limit={limit}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_homolog_sort_clusters_permutation_parity_with_ties() {
+    use crate::service::{HomologClusterHitDto, HomologSortOrder};
+
+    let make_hit = |i: u32| -> HomologClusterHitDto {
+        let score = 100 + ((i * 7) % 15).cast_signed();
+        let bit_score = (score as f32) * 0.5 + ((i % 3) as f32) * 0.25;
+        let e_value = match i % 6 {
+            0 => 0.0,
+            1 => 1e-50,
+            2 => 1e-20,
+            3 => 1e-5,
+            4 => 0.01,
+            _ => 1.5,
+        };
+        HomologClusterHitDto {
+            vault: Some(if i.is_multiple_of(2) {
+                "vault_a".to_owned()
+            } else {
+                "vault_b".to_owned()
+            }),
+            cluster_id: (200 - i) % 37,
+            family_name: None,
+            centroid_seq_id: i,
+            centroid_accession: format!("ACC_{i}"),
+            centroid_description: String::new(),
+            centroid_tax_id: Some(9606),
+            centroid_taxon_label: None,
+            alignment_score: score,
+            bit_score,
+            e_value,
+            pct_id_to_query: u8::try_from(50 + (i % 10)).unwrap_or(50),
+            pct_id_aligned: 60,
+            core_pct_id: 60,
+            cov_query: u8::try_from(70 + (i % 8)).unwrap_or(70),
+            cov_target: 75,
+            query_start: 1,
+            query_end: 100,
+            centroid_start: 1,
+            centroid_end: 100,
+            centroid_len: u16::try_from(120 + (i % 12)).unwrap_or(120),
+            cigar: String::new(),
+            member_count: 1 + (i % 20),
+            has_3d: false,
+        }
+    };
+
+    let base_hits: Vec<HomologClusterHitDto> = (0..120).map(make_hit).collect();
+    for order in [
+        HomologSortOrder::ScoreDesc,
+        HomologSortOrder::PctIdDesc,
+        HomologSortOrder::CovQueryDesc,
+        HomologSortOrder::MemberCountDesc,
+        HomologSortOrder::CentroidLenAsc,
+        HomologSortOrder::CentroidLenDesc,
+    ] {
+        // Compare N=120 (compact key-index + cycle permutation path) against reference sort_by
+        let mut actual = base_hits.clone();
+        order.sort_clusters(&mut actual);
+
+        let mut expected = base_hits.clone();
+        expected.sort_by(|a, b| {
+            let mut pair = [a.clone(), b.clone()];
+            order.sort_clusters(&mut pair);
+            if pair[0].centroid_seq_id == a.centroid_seq_id {
+                core::cmp::Ordering::Less
+            } else {
+                core::cmp::Ordering::Greater
+            }
+        });
+
+        let actual_ids: Vec<u32> = actual.iter().map(|h| h.centroid_seq_id).collect();
+        let expected_ids: Vec<u32> = expected.iter().map(|h| h.centroid_seq_id).collect();
+        assert_eq!(
+            actual_ids, expected_ids,
+            "HomologSortOrder::{order:?} parity mismatch"
+        );
+    }
+}
