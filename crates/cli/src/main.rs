@@ -6,7 +6,7 @@ mod commands_search;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
     cmd_asr, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_inspect, cmd_lookup,
-    cmd_msa, cmd_train_3di,
+    cmd_merge_3d, cmd_msa, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
@@ -311,34 +311,59 @@ pub(crate) struct IngestArgs {
 pub(crate) enum CliStructureSource {
     #[default]
     Auto,
-    #[value(name = "pdb", alias = "experimental")]
+    #[value(
+        name = "pdb",
+        alias = "wwpdb",
+        alias = "pdb100",
+        alias = "experimental"
+    )]
     Pdb,
-    #[value(name = "afdb", alias = "alphafold", alias = "af3")]
-    Afdb,
+    #[value(
+        name = "afdb-swissprot",
+        alias = "afdb_swissprot",
+        alias = "afdb",
+        alias = "alphafold"
+    )]
+    AfdbSwissProt,
+    #[value(name = "afdb-proteome", alias = "afdb_proteome")]
+    AfdbProteome,
+    #[value(name = "scope40", alias = "scope")]
+    Scope40,
     #[value(name = "esmatlas", alias = "esmfold")]
     Esmatlas,
+    #[value(name = "boltz", alias = "boltz1", alias = "boltz2")]
+    Boltz,
+    #[value(name = "af3", alias = "alphafold3")]
+    Af3,
+    #[value(name = "custom")]
+    Custom,
 }
 
 impl CliStructureSource {
     pub(crate) const fn to_source_override(self) -> Option<StructureSource> {
         match self {
             Self::Auto => None,
-            Self::Pdb => Some(StructureSource::Experimental),
-            Self::Afdb => Some(StructureSource::Af3OrBoltz2),
+            Self::Pdb => Some(StructureSource::WwPdb),
+            Self::AfdbSwissProt => Some(StructureSource::AfdbSwissProt),
+            Self::AfdbProteome => Some(StructureSource::AfdbProteome),
+            Self::Scope40 => Some(StructureSource::Scope40),
             Self::Esmatlas => Some(StructureSource::EsmFold),
+            Self::Boltz => Some(StructureSource::BoltzOpenFold),
+            Self::Af3 => Some(StructureSource::AlphaFold3),
+            Self::Custom => Some(StructureSource::Custom),
         }
     }
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct Ingest3dArgs {
-    /// Input structure path (`.cif`/`.mmcif`/`.pdb`/`.gz`, directory of structures, or `.tar`/`.tar.gz` proteome archive)
-    #[arg(short, long)]
-    pub(crate) input: PathBuf,
+    /// Input structure path(s) (`.cif`/`.mmcif`/`.pdb`/`.gz`, directory of structures, or `.tar`/`.tar.gz` archive; comma-separated or repeated)
+    #[arg(short, long, value_delimiter = ',', num_args = 1.., required = true)]
+    pub(crate) input: Vec<PathBuf>,
     /// Output `.p3d` 3D Structure & Conformation Vault file path
     #[arg(short, long)]
     pub(crate) output: PathBuf,
-    /// Structure source override (`auto`, `pdb`, `afdb`, or `esmatlas`)
+    /// Structure source override (`auto`, `pdb`, `afdb-swissprot`, `afdb-proteome`, `scope40`, `esmatlas`, `boltz`, `af3`, or `custom`)
     #[arg(long, value_enum, default_value_t = CliStructureSource::Auto)]
     pub(crate) source: CliStructureSource,
     /// Optional single-character chain ID filter (e.g. `A`)
@@ -346,6 +371,19 @@ pub(crate) struct Ingest3dArgs {
     pub(crate) chain: Option<char>,
     #[command(flatten)]
     pub(crate) provenance: ProvenanceCliOpts,
+    /// Emit structured JSON summary
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct Merge3dArgs {
+    /// Input `.p3d` vault path(s) to merge (accepts comma-separated paths or repeated `--input`)
+    #[arg(short, long = "input", visible_alias = "inputs", value_delimiter = ',', num_args = 1.., required = true)]
+    pub(crate) input: Vec<PathBuf>,
+    /// Output unified `.p3d` 3D Structure & Conformation Vault file path
+    #[arg(short, long)]
+    pub(crate) output: PathBuf,
     /// Emit structured JSON summary
     #[arg(long)]
     pub(crate) json: bool,
@@ -679,6 +717,9 @@ enum Commands {
     /// Ingest PDB (`.pdb`/`.gz`), `ModelCIF`/`mmCIF` (`.cif`/`.gz`), directories, or `AlphaFold` `.tar` archives into a `.p3d` 3D Structure Vault
     #[command(name = "ingest-3d", visible_alias = "ingest3d")]
     Ingest3d(Ingest3dArgs),
+    /// Zero-redecode merge of multiple `.p3d` structure vaults into a single unified `.p3d` vault
+    #[command(name = "merge-3d", visible_alias = "merge3d")]
+    Merge3d(Merge3dArgs),
     /// Reconstruct and export an explicit atomistic `PDB` file (`N, CA, C, O, CB` + `REMARK 800` provenance) from a `.p3d` or `.pvault`
     #[command(name = "export-pdb", visible_alias = "export_pdb")]
     ExportPdb(ExportPdbArgs),
@@ -733,6 +774,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Ingest(ref args) => cmd_ingest(args, compute_threads),
         Commands::Ingest3d(ref args) => cmd_ingest_3d(args, compute_threads),
+        Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
         Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),
         Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d),
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),

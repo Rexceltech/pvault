@@ -3,7 +3,10 @@
 
 pub mod ingest;
 
-pub use self::ingest::{P3dIngestErrorPolicy, P3dIngestOptions, P3dIngestReport, ingest_3d_path};
+pub use self::ingest::{
+    P3dIngestErrorPolicy, P3dIngestOptions, P3dIngestReport, ingest_3d_path, ingest_3d_paths,
+    merge_p3d_vaults,
+};
 
 use super::format::{
     P3D_FLAG_HAS_PACKED_RESIDUES, P3D_HEADER_OFFSET, P3D_MAGIC, P3D_VERSION, P3dChainInput,
@@ -25,9 +28,9 @@ use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::packed::pack_3di_5bit;
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance,
-    ExperimentalResolution, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC,
-    PV3D_SOA_MAGIC, RamachandranClass, RawConformationEntry, RawP3dChainEntry, RawProvenanceBlock,
-    RawSectionDescriptor, RawSoaStructure3dHeader, Residue, ResidueSpan,
+    ExperimentalResolution, LicenseKind, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
+    PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, RamachandranClass, RawConformationEntry, RawP3dChainEntry,
+    RawProvenanceBlock, RawSectionDescriptor, RawSoaStructure3dHeader, Residue, ResidueSpan,
     STATE3DI_CHECKPOINT_STRIDE, SecondaryStructure, SectionKind, SeqHash64, ShardId, SidecarHeader,
     SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
     aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
@@ -71,6 +74,7 @@ struct StagedP3dChain {
     span: ResidueSpan,
     resolution: Option<ExperimentalResolution>,
     source: StructureSource,
+    license: LicenseKind,
     mean_plddt: u8,
     min_plddt_q: u8,
     helix_pct_q: u8,
@@ -91,6 +95,7 @@ pub(super) struct PreparedP3dChain {
     pub(super) span: ResidueSpan,
     pub(super) resolution: Option<ExperimentalResolution>,
     pub(super) source: StructureSource,
+    pub(super) license: LicenseKind,
     pub(super) mean_plddt: u8,
     pub(super) min_plddt_q: u8,
     pub(super) helix_pct_q: u8,
@@ -236,9 +241,17 @@ impl StructureVaultWriter {
     }
 
     pub(super) fn prepare_chain_input(chain: P3dChainInput) -> anyhow::Result<PreparedP3dChain> {
+        Self::prepare_chain_input_with_license(chain, None)
+    }
+
+    pub(super) fn prepare_chain_input_with_license(
+        chain: P3dChainInput,
+        license_override: Option<LicenseKind>,
+    ) -> anyhow::Result<PreparedP3dChain> {
         Self::validate_chain_input(&chain)?;
 
         let seq_hash = chain.seq_hash();
+        let license = license_override.unwrap_or_else(|| chain.source.default_license_kind());
         let packed_3di = if chain.states_3di.is_empty() {
             let unknown_3di = vec![State3Di::Unknown; chain.residues.len()];
             pack_3di_5bit(&unknown_3di)
@@ -295,6 +308,7 @@ impl StructureVaultWriter {
             span: chain.span,
             resolution: chain.resolution,
             source: chain.source,
+            license,
             mean_plddt: chain.mean_plddt,
             min_plddt_q,
             helix_pct_q,
@@ -338,6 +352,7 @@ impl StructureVaultWriter {
             span: prepared.span,
             resolution: prepared.resolution,
             source: prepared.source,
+            license: prepared.license,
             mean_plddt: prepared.mean_plddt,
             min_plddt_q: prepared.min_plddt_q,
             helix_pct_q: prepared.helix_pct_q,
@@ -352,6 +367,15 @@ impl StructureVaultWriter {
 
     pub fn add_chain(&mut self, chain: P3dChainInput) -> anyhow::Result<()> {
         let prepared = Self::prepare_chain_input(chain)?;
+        self.add_prepared_chain(prepared)
+    }
+
+    pub fn add_chain_with_license(
+        &mut self,
+        chain: P3dChainInput,
+        license: LicenseKind,
+    ) -> anyhow::Result<()> {
+        let prepared = Self::prepare_chain_input_with_license(chain, Some(license))?;
         self.add_prepared_chain(prepared)
     }
 
@@ -370,7 +394,10 @@ impl StructureVaultWriter {
                 byte_len,
             } => {
                 let (state0_len_lo, state0_reserved) =
-                    RawConformationEntry::encode_frame_byte_len(*byte_len);
+                    RawConformationEntry::encode_frame_byte_len_and_license(
+                        *byte_len,
+                        chain.license,
+                    );
                 raw_confs.push(RawConformationEntry {
                     seq_id: chain_ord,
                     parent_conf_id: u32::MAX,
@@ -392,7 +419,10 @@ impl StructureVaultWriter {
                 let (state0_offset, state0_len_u32) =
                     cold_pack.append_aligned(&state0_bytes, 1, spool_dir)?;
                 let (state0_len_lo, state0_reserved) =
-                    RawConformationEntry::encode_frame_byte_len(state0_len_u32);
+                    RawConformationEntry::encode_frame_byte_len_and_license(
+                        state0_len_u32,
+                        chain.license,
+                    );
                 raw_confs.push(RawConformationEntry {
                     seq_id: chain_ord,
                     parent_conf_id: u32::MAX,
@@ -409,7 +439,10 @@ impl StructureVaultWriter {
                     let (var_offset, var_len_u32) =
                         cold_pack.append_aligned(&var_bytes, 1, spool_dir)?;
                     let (var_len_lo, var_reserved) =
-                        RawConformationEntry::encode_frame_byte_len(var_len_u32);
+                        RawConformationEntry::encode_frame_byte_len_and_license(
+                            var_len_u32,
+                            chain.license,
+                        );
                     raw_confs.push(RawConformationEntry {
                         seq_id: chain_ord,
                         parent_conf_id: first_conf_id,
@@ -454,14 +487,18 @@ impl StructureVaultWriter {
         let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
         let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
         let base_off = core::mem::size_of::<RawSoaStructure3dHeader>();
-        let mut u8_col_offsets = [0u32; Structure3dColumnId::COUNT];
+        let mut u8_col_offsets = [0u32; Structure3dColumnId::LEGACY_U8_COUNT];
         for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
             *slot = u32::try_from(base_off + i * u8_col_bytes)?;
         }
         let resolution_offset =
-            u32::try_from(base_off + Structure3dColumnId::COUNT * u8_col_bytes)?;
-        let conf_count_offset =
-            u32::try_from(base_off + Structure3dColumnId::COUNT * u8_col_bytes + u16_col_bytes)?;
+            u32::try_from(base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes)?;
+        let conf_count_offset = u32::try_from(
+            base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes + u16_col_bytes,
+        )?;
+        let license_col_offset = u32::try_from(
+            base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes + 2 * u16_col_bytes,
+        )?;
         let mut soa_3d_arena = vec![0u8; expected_soa_len];
         let soa_hdr = RawSoaStructure3dHeader {
             magic: PV3D_SOA_MAGIC,
@@ -469,7 +506,8 @@ impl StructureVaultWriter {
             u8_col_offsets,
             resolution_offset,
             conf_count_offset,
-            reserved: [0; 16],
+            license_col_offset,
+            reserved: [0; 12],
         };
         soa_3d_arena[..base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
 
@@ -522,6 +560,7 @@ impl StructureVaultWriter {
             soa_3d_arena
                 [u8_col_offsets[Structure3dColumnId::CoilPct.as_usize()] as usize + chain_idx] =
                 chain.coil_pct_q;
+            soa_3d_arena[(license_col_offset as usize) + chain_idx] = chain.license.as_u8();
 
             let res_pos = (resolution_offset as usize) + chain_idx * 2;
             soa_3d_arena[res_pos..res_pos + 2].copy_from_slice(&res_hundredths.to_le_bytes());
@@ -792,6 +831,7 @@ impl StructureVaultWriter {
                 c.seq_hash.get(),
                 c.span.start.0,
                 c.span.len.get(),
+                c.source.priority_rank(),
                 c.accession.clone(),
             )
         });

@@ -28,4 +28,5 @@ pub use self::train_3di::{
 };
 pub use self::writer::{
     P3dIngestErrorPolicy, P3dIngestOptions, P3dIngestReport, StructureVaultWriter, ingest_3d_path,
+    ingest_3d_paths, merge_p3d_vaults,
 };

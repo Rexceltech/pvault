@@ -11,7 +11,7 @@ use crate::reader::VaultLookupExt;
 use crate::reader::conservation::VaultConservationExt;
 use core::num::NonZeroU32;
 use pvault_3d::pdb_ingest::{PdbExportSpec, format_pdb_with_provenance};
-use pvault_core::types::{MemberPos, Residue, SeqHash64, SeqId};
+use pvault_core::types::{DatasetProvenance, MemberPos, Residue, SeqHash64, SeqId};
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
@@ -46,6 +46,8 @@ impl<S: VaultStorage> VaultService<S> {
                 mean_plddt: Some(resolved.mean_plddt),
                 primary_accession: Some(resolved.accession),
                 secondary_accession: resolved.secondary_accession,
+                structure_source: Some(resolved.source),
+                license: Some(resolved.license),
             });
         }
         let seq_hash = SeqHash64::compute(seq_residues);
@@ -66,6 +68,8 @@ impl<S: VaultStorage> VaultService<S> {
                 mean_plddt: Some(resolved.mean_plddt),
                 primary_accession: Some(resolved.accession),
                 secondary_accession: resolved.secondary_accession,
+                structure_source: Some(resolved.source),
+                license: Some(resolved.license),
             });
         }
 
@@ -134,7 +138,15 @@ impl<S: VaultStorage> VaultService<S> {
         )?;
         let frame = resolved_3d.ensemble.materialize_frame(state_idx)?;
         let prov = if let Some(ref p3d) = self.structure_vault {
-            p3d.provenance()
+            let hdr_prov = p3d.provenance();
+            if let Some(src) = resolved_3d.structure_source {
+                let lic = resolved_3d
+                    .license
+                    .unwrap_or_else(|| src.default_license_kind());
+                DatasetProvenance::from_structure_source(src, lic, Some(&hdr_prov))
+            } else {
+                hdr_prov
+            }
         } else {
             self.reader.provenance()
         };

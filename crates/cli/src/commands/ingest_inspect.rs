@@ -1,15 +1,19 @@
 //! Ingest, 3D Ingest, PDB Export, Vault/Cluster Inspect, and 3Di Training CLI Handlers.
 
 use super::{build_provenance_from_cli, open_vault_service, read_proc_status_mib};
-use crate::{ExportPdbArgs, Ingest3dArgs, IngestArgs, InspectArgs, InspectScope, Train3diArgs};
-use pvault_core::types::{ClusterId, P3dSectionKind, Residue, SeqId, TopologyMode};
+use crate::{
+    ExportPdbArgs, Ingest3dArgs, IngestArgs, InspectArgs, InspectScope, Merge3dArgs, Train3diArgs,
+};
+use pvault_core::types::{
+    ClusterId, LicenseKind, P3dSectionKind, Residue, SeqId, StructureSource, TopologyMode,
+};
 use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
 use pvault_query::reader::{ClusterSelector, VaultConservationExt, VaultEpistasisExt};
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     P3D_FLAG_HAS_PACKED_RESIDUES, P3dIngestErrorPolicy, P3dIngestOptions, StructureVaultReader,
-    Train3diConfig, ingest_3d_path, run_train_3di_pipeline,
+    Train3diConfig, ingest_3d_paths, merge_p3d_vaults, run_train_3di_pipeline,
 };
 use pvault_storage::writer::VaultWriter;
 use std::io::Write;
@@ -72,7 +76,8 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
     let provenance_override = if has_explicit_prov {
         let fallback_name = args
             .input
-            .file_name()
+            .first()
+            .and_then(|p| p.file_name())
             .or_else(|| args.output.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("structures.p3d");
@@ -80,15 +85,23 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
     } else {
         None
     };
+    let license_override = if args.provenance.license.is_some() {
+        provenance_override
+            .as_ref()
+            .map(|p| p.license_policy.as_borrowed().kind())
+    } else {
+        None
+    };
     let options = P3dIngestOptions {
         provenance_override,
         source_override: args.source.to_source_override(),
+        license_override,
         chain_filter: args.chain,
         error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
         ..P3dIngestOptions::default()
     };
     let t0 = Instant::now();
-    let stats = ingest_3d_path(&args.input, &args.output, &options)?;
+    let stats = ingest_3d_paths(&args.input, &args.output, &options)?;
     let total_elapsed = t0.elapsed();
     let peak_rss = read_proc_status_mib("VmHWM:");
     let out_bytes = stats.output_p3d_bytes;
@@ -137,6 +150,49 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
     Ok(())
 }
 
+pub(crate) fn cmd_merge_3d(args: &Merge3dArgs, compute_threads: usize) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let stats = merge_p3d_vaults(&args.input, &args.output, &P3dIngestOptions::default())?;
+    let total_elapsed = t0.elapsed();
+    let peak_rss = read_proc_status_mib("VmHWM:");
+    let out_bytes = stats.output_p3d_bytes;
+    let bytes_per_residue = if stats.total_residues > 0 {
+        (out_bytes as f64) / (stats.total_residues as f64)
+    } else {
+        0.0
+    };
+
+    if args.json {
+        let val = serde_json::json!({
+            "output_path": args.output,
+            "compute_threads": compute_threads,
+            "vaults_merged": stats.files_processed,
+            "chains_merged": stats.num_chains,
+            "conformations_merged": stats.num_conformations,
+            "total_residues": stats.total_residues,
+            "output_bytes": out_bytes,
+            "bytes_per_residue": bytes_per_residue,
+            "elapsed_secs": total_elapsed.as_secs_f64(),
+            "peak_rss_mib": peak_rss,
+        });
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!(
+            "Merged {} 3D chains ({} conformations, {} residues) from {} .p3d vaults into {} ({:.2} MiB, {:.2} B/res) [threads={compute_threads}]\n  Total Time:        {:.2?} (Peak RSS: {:.1} MiB)",
+            stats.num_chains,
+            stats.num_conformations,
+            stats.total_residues,
+            stats.files_processed,
+            args.output.display(),
+            (out_bytes as f64) / (1024.0 * 1024.0),
+            bytes_per_residue,
+            total_elapsed,
+            peak_rss,
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn cmd_export_pdb(
     args: &ExportPdbArgs,
     explicit_p3d: Option<&std::path::Path>,
@@ -161,6 +217,66 @@ pub(crate) fn cmd_export_pdb(
         println!("Exported PDB structure to {}", args.output.display());
     }
     Ok(())
+}
+
+fn compute_p3d_source_and_license_breakdown(
+    p3d: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+) -> (
+    serde_json::Map<String, serde_json::Value>,
+    serde_json::Map<String, serde_json::Value>,
+) {
+    let view = p3d.index_view();
+    let mut source_counts = [0_u64; 256];
+    let mut license_counts = [0_u64; 256];
+    let soa = view.soa_3d();
+    let confs = view.confs();
+    for (idx, c) in view.chains().iter().enumerate() {
+        let src = soa
+            .source(idx)
+            .or_else(|| {
+                confs
+                    .get(c.first_conf_id as usize)
+                    .and_then(|cf| StructureSource::from_u8(cf.source_kind))
+            })
+            .unwrap_or(StructureSource::Custom);
+        source_counts[usize::from(src.as_u8())] += 1;
+        let lic = soa
+            .license_kind(idx)
+            .or_else(|| {
+                confs
+                    .get(c.first_conf_id as usize)
+                    .and_then(pvault_core::types::RawConformationEntry::license_kind)
+            })
+            .unwrap_or_else(|| src.default_license_kind());
+        license_counts[usize::from(lic.as_u8())] += 1;
+    }
+    let mut sources_json = serde_json::Map::new();
+    for raw in [0_u8, 1, 2, 3, 4, 5, 6, 7, 254] {
+        if let Some(src) = StructureSource::from_u8(raw) {
+            let cnt = source_counts[usize::from(raw)];
+            if cnt > 0 {
+                sources_json.insert(src.as_str().to_owned(), serde_json::Value::from(cnt));
+            }
+        }
+    }
+    let mut licenses_json = serde_json::Map::new();
+    for lic in [
+        LicenseKind::Cc0PublicDomain,
+        LicenseKind::CcBy4Attribution,
+        LicenseKind::PermissiveOpenSource,
+        LicenseKind::ProprietaryCustomer,
+        LicenseKind::CcBySa4ShareAlike,
+        LicenseKind::NonCommercialRestricted,
+    ] {
+        let cnt = license_counts[usize::from(lic.as_u8())];
+        if cnt > 0 {
+            licenses_json.insert(
+                lic.default_spdx_id().to_owned(),
+                serde_json::Value::from(cnt),
+            );
+        }
+    }
+    (sources_json, licenses_json)
 }
 
 fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
@@ -190,6 +306,8 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
         }));
     }
 
+    let (sources_json, licenses_json) = compute_p3d_source_and_license_breakdown(&p3d);
+
     if args.json {
         let val = serde_json::json!({
             "vault_type": "p3d",
@@ -199,6 +317,8 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
             "total_chains": header.num_chains,
             "total_conformations": header.num_conformations,
             "total_residues": total_residues,
+            "sources": sources_json,
+            "licenses": licenses_json,
             "sections": sections_json,
             "provenance": prov,
         });
@@ -215,6 +335,18 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
         total_residues,
         has_packed_residues,
     );
+    if !sources_json.is_empty() {
+        println!("  Dataset Sources:");
+        for (name, cnt) in &sources_json {
+            println!("    {name:<20}: {cnt:>10} chains");
+        }
+    }
+    if !licenses_json.is_empty() {
+        println!("  License Breakdown:");
+        for (spdx, cnt) in &licenses_json {
+            println!("    {spdx:<20}: {cnt:>10} chains");
+        }
+    }
     println!("  Section Breakdown:");
     for kind in P3dSectionKind::ALL {
         let desc = header.descriptor(kind);

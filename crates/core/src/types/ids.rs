@@ -377,23 +377,56 @@ impl RamachandranClass {
     }
 }
 
-/// Closed 3D conformation experimental/predictive source classification.
+/// Closed 3D conformation experimental/predictive dataset origin classification (`INV-P3-SOA-3D`).
+///
+/// Stored as `1 B/chain` in `.p3d` Section 4 (`Structure3dColumnId::SourceKind`) and in
+/// `.p3d` Section 2 (`RawConformationEntry::source_kind`). Discriminant `255` is left uninhabited
+/// so `size_of::<Option<StructureSource>>() == 1`.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum StructureSource {
-    Experimental = 0,
-    Af3OrBoltz2 = 1,
+    /// Experimental structure from the Worldwide Protein Data Bank (`pdb100` / `wwPDB`, `CC0-1.0`).
+    WwPdb = 0,
+    /// Curated `AlphaFold` Protein Structure Database Swiss-Prot release (`afdb_swissprot`, `CC-BY-4.0`).
+    AfdbSwissProt = 1,
+    /// `ESMFold` Metagenomic Atlas predicted structure (`esmfold`, `CC-BY-4.0`).
     EsmFold = 2,
+    /// `AlphaFold` Protein Structure Database reference proteome (`afdb_proteome`, `CC-BY-4.0`).
+    AfdbProteome = 3,
+    /// `SCOPe` 40% Astral structural domain classification (`scope40`, `CC-BY-4.0`).
+    Scope40 = 4,
+    /// `Boltz-1` / `OpenFold` permissive predicted structure (`boltz`, `MIT` / `Apache-2.0`).
+    BoltzOpenFold = 5,
+    /// `AlphaFold 3` predicted structure (`alphafold3`, `Non-Commercial`).
+    AlphaFold3 = 6,
+    /// Proprietary or customer-supplied structure (`custom`, `Proprietary`).
+    Custom = 254,
 }
 
+#[expect(
+    non_upper_case_globals,
+    reason = "Backward-compatible PascalCase enum variant aliases"
+)]
 impl StructureSource {
+    /// Backward-compatible alias for [`Self::WwPdb`].
+    pub const Experimental: Self = Self::WwPdb;
+    /// Backward-compatible alias for [`Self::AfdbSwissProt`].
+    pub const Af3OrBoltz2: Self = Self::AfdbSwissProt;
+    /// Backward-compatible alias for [`Self::AfdbSwissProt`].
+    pub const AlphaFoldDb: Self = Self::AfdbSwissProt;
+
     #[inline]
     #[must_use]
     pub const fn from_u8(val: u8) -> Option<Self> {
         match val {
-            0 => Some(Self::Experimental),
-            1 => Some(Self::Af3OrBoltz2),
+            0 => Some(Self::WwPdb),
+            1 => Some(Self::AfdbSwissProt),
             2 => Some(Self::EsmFold),
+            3 => Some(Self::AfdbProteome),
+            4 => Some(Self::Scope40),
+            5 => Some(Self::BoltzOpenFold),
+            6 => Some(Self::AlphaFold3),
+            254 => Some(Self::Custom),
             _ => None,
         }
     }
@@ -402,6 +435,137 @@ impl StructureSource {
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// Canonical dataset identifier surfaced on CLI, MCP, REST, and Python SDK DTOs.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WwPdb => "pdb100",
+            Self::AfdbSwissProt => "afdb_swissprot",
+            Self::EsmFold => "esmfold",
+            Self::AfdbProteome => "afdb_proteome",
+            Self::Scope40 => "scope40",
+            Self::BoltzOpenFold => "boltz",
+            Self::AlphaFold3 => "alphafold3",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Returns `true` if the structure originates from experimental crystallography/cryo-EM/NMR (`WwPdb` or `Scope40`).
+    #[inline]
+    #[must_use]
+    pub const fn is_experimental(self) -> bool {
+        matches!(self, Self::WwPdb | Self::Scope40)
+    }
+
+    /// Returns `true` if the structure is a computational prediction (`Afdb*`, `EsmFold`, `BoltzOpenFold`, `AlphaFold3`).
+    #[inline]
+    #[must_use]
+    pub const fn is_predicted(self) -> bool {
+        matches!(
+            self,
+            Self::AfdbSwissProt
+                | Self::AfdbProteome
+                | Self::EsmFold
+                | Self::BoltzOpenFold
+                | Self::AlphaFold3
+        )
+    }
+
+    /// Returns `true` if the structure belongs to an `AlphaFold` Protein Structure Database release.
+    #[inline]
+    #[must_use]
+    pub const fn is_afdb(self) -> bool {
+        matches!(self, Self::AfdbSwissProt | Self::AfdbProteome)
+    }
+
+    /// Default [`crate::types::LicenseKind`] associated with this structural dataset origin.
+    #[inline]
+    #[must_use]
+    pub const fn default_license_kind(self) -> crate::types::LicenseKind {
+        match self {
+            Self::WwPdb => crate::types::LicenseKind::Cc0PublicDomain,
+            Self::AfdbSwissProt | Self::AfdbProteome | Self::Scope40 | Self::EsmFold => {
+                crate::types::LicenseKind::CcBy4Attribution
+            }
+            Self::BoltzOpenFold => crate::types::LicenseKind::PermissiveOpenSource,
+            Self::AlphaFold3 => crate::types::LicenseKind::NonCommercialRestricted,
+            Self::Custom => crate::types::LicenseKind::ProprietaryCustomer,
+        }
+    }
+
+    /// Deterministic experimental-first resolution priority rank (`0` = highest priority).
+    #[inline]
+    #[must_use]
+    pub const fn priority_rank(self) -> u8 {
+        match self {
+            Self::WwPdb => 0,
+            Self::Scope40 => 1,
+            Self::AfdbSwissProt => 2,
+            Self::AfdbProteome => 3,
+            Self::AlphaFold3 => 4,
+            Self::BoltzOpenFold => 5,
+            Self::EsmFold => 6,
+            Self::Custom => 7,
+        }
+    }
+
+    /// Default upstream dataset display name for per-chain `REMARK 800` PDB provenance.
+    #[inline]
+    #[must_use]
+    pub const fn default_source_name(self) -> &'static str {
+        match self {
+            Self::WwPdb => "Worldwide Protein Data Bank (wwPDB / PDB100)",
+            Self::AfdbSwissProt => {
+                "AlphaFold Protein Structure Database Swiss-Prot (EMBL-EBI / Google DeepMind)"
+            }
+            Self::AfdbProteome => {
+                "AlphaFold Protein Structure Database Reference Proteomes (EMBL-EBI / Google DeepMind)"
+            }
+            Self::Scope40 => {
+                "SCOPe 2.08 Structural Classification of Proteins (UC Berkeley / LBNL)"
+            }
+            Self::EsmFold => "ESMFold Metagenomic Atlas (Meta AI)",
+            Self::BoltzOpenFold => "Boltz-1 / OpenFold Biomolecular Structure Prediction",
+            Self::AlphaFold3 => "AlphaFold 3 Predicted Structure (Google DeepMind)",
+            Self::Custom => "Custom 3D Structural Vault",
+        }
+    }
+
+    /// Default upstream source URL for per-chain `REMARK 800` PDB provenance.
+    #[inline]
+    #[must_use]
+    pub const fn default_source_url(self) -> &'static str {
+        match self {
+            Self::WwPdb => "https://www.wwpdb.org/",
+            Self::AfdbSwissProt | Self::AfdbProteome => "https://alphafold.ebi.ac.uk/",
+            Self::Scope40 => "https://scop.berkeley.edu/",
+            Self::EsmFold => "https://esmatlas.com/",
+            Self::BoltzOpenFold => "https://github.com/jwohlwend/boltz",
+            Self::AlphaFold3 => "https://alphafoldserver.com/",
+            Self::Custom => "",
+        }
+    }
+
+    /// Default academic citation for per-chain `REMARK 800` PDB provenance.
+    #[inline]
+    #[must_use]
+    pub const fn default_citation(self) -> &'static str {
+        match self {
+            Self::WwPdb => "wwPDB Consortium (2019) Nucleic Acids Res. 47:D520-D528",
+            Self::AfdbSwissProt | Self::AfdbProteome => {
+                "Jumper et al. (2021) Nature 596:583-589; Varadi et al. (2024) NAR 52:D368-D375"
+            }
+            Self::Scope40 => "Chandonia et al. (2022) Nucleic Acids Res. 50:D553-D559",
+            Self::EsmFold => "Lin et al. (2023) Science 379:1123-1130",
+            Self::BoltzOpenFold => {
+                "Wohlwend et al. (2024) bioRxiv; Ahdritz et al. (2024) Nat. Methods"
+            }
+            Self::AlphaFold3 => "Abramson et al. (2024) Nature 630:493-500",
+            Self::Custom => "",
+        }
     }
 }
 

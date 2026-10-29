@@ -200,7 +200,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     pub fn export_chain_pdb(&self, selector: &str, state_idx: u16) -> anyhow::Result<String> {
         let resolved = self.resolve_and_load_chain_by_selector(selector)?;
         let frame = resolved.ensemble.materialize_frame(state_idx)?;
-        let prov = self.provenance();
+        let container_prov = self.provenance();
+        let chain_prov = pvault_core::types::DatasetProvenance::from_structure_source(
+            resolved.source,
+            resolved.license,
+            Some(&container_prov),
+        );
         format_pdb_with_provenance(&PdbExportSpec {
             accession: &resolved.accession,
             description: &resolved.description,
@@ -208,7 +213,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             frame: &frame,
             span_start_1based: resolved.span.start.0.saturating_add(1),
             mean_plddt: resolved.mean_plddt,
-            provenance: Some(&prov),
+            provenance: Some(&chain_prov),
         })
     }
 

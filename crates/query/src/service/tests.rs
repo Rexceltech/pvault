@@ -880,27 +880,44 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     let unfused_plddt = service.evaluate_filter_expr(&FilterExpr::parse("plddt >= 85")?)?;
     assert_eq!(fused_plddt, &has_3d_bm & &unfused_plddt);
 
-    // 3. Verify selective path (1 candidate: `seq_id = 1 AND has_3d = true AND plddt >= 85 AND resolution <= 2.0`)
-    // and bulk path (`has_3d = true AND plddt >= 85 AND resolution <= 2.0`) both uphold INV-FUSION-SEMANTIC-EQUIVALENCE
-    // on multi-chain sequence 1 (which has plddt=95 on chain 1 and resolution=1.50 on chain 269).
+    // 3. Verify selective path (1 candidate: `seq_id = 1 AND ...`) and bulk path (`has_3d = true AND ...`)
+    // both uphold `INV-P3D-JOIN-COUPLED` on multi-chain sequence 1 (which has plddt=95, res=3.00A on chain 1
+    // and plddt=70, res=1.50A on chain 269):
+    // - Split across chains (`plddt >= 85 AND resolution <= 2.0`) must NOT match sequence 1 in either path.
+    // - Satisfied on the same chain (`plddt >= 70 AND resolution <= 2.0 AND source = 'experimental'`) MUST match sequence 1 in both paths.
     let multi_pred_query =
         "has_3d = true AND plddt >= 85 AND resolution <= 2.0 AND helix_pct >= 0.0";
     let bulk_multi_bm = service.evaluate_filter_expr(&FilterExpr::parse(multi_pred_query)?)?;
     assert!(
-        bulk_multi_bm.contains(1),
-        "Multi-chain sequence 1 must match under INV-FUSION-SEMANTIC-EQUIVALENCE"
+        !bulk_multi_bm.contains(1),
+        "Multi-chain sequence 1 must NOT match split-chain predicates under INV-P3D-JOIN-COUPLED"
     );
 
     let selective_multi_bm = service.evaluate_filter_expr(&FilterExpr::parse(&format!(
         "seq_id = 1 AND {multi_pred_query}"
     ))?)?;
-    assert_eq!(selective_multi_bm.iter().collect::<Vec<_>>(), vec![1]);
+    assert!(selective_multi_bm.is_empty());
 
-    // Compare fused vs pairwise unfused intersection across all 269 sequences
+    let coupled_chain269_query =
+        "has_3d = true AND plddt >= 70 AND resolution <= 2.0 AND source = 'experimental'";
+    let bulk_coupled_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse(coupled_chain269_query)?)?;
+    assert!(
+        bulk_coupled_bm.contains(1),
+        "Multi-chain sequence 1 must match when chain 269 satisfies all predicates under INV-P3D-JOIN-COUPLED"
+    );
+    let selective_coupled_bm = service.evaluate_filter_expr(&FilterExpr::parse(&format!(
+        "seq_id = 1 AND {coupled_chain269_query}"
+    ))?)?;
+    assert_eq!(selective_coupled_bm.iter().collect::<Vec<_>>(), vec![1]);
+
+    // Compare fused vs pairwise unfused intersection across all single-chain sequences (excluding multi-chain seq 1)
     let p1 = service.evaluate_filter_expr(&FilterExpr::parse("plddt >= 85")?)?;
     let p2 = service.evaluate_filter_expr(&FilterExpr::parse("resolution <= 2.0")?)?;
     let p3 = service.evaluate_filter_expr(&FilterExpr::parse("helix_pct >= 0.0")?)?;
-    assert_eq!(bulk_multi_bm, &(&(&has_3d_bm & &p1) & &p2) & &p3);
+    let mut uncoupled_intersection = &(&(&has_3d_bm & &p1) & &p2) & &p3;
+    uncoupled_intersection.remove(1);
+    assert_eq!(bulk_multi_bm, uncoupled_intersection);
 
     // 4. Verify `INV-OPT-SEMANTIC-EQUIVALENCE` between unoptimized (`eval_expr_with_candidates`) and
     // optimized (`evaluate_filter_expr`) evaluation across De Morgan, OR factoring, and domain bounds.
@@ -1499,6 +1516,318 @@ fn test_materialize_filtered_cluster_page_range_a_and_range_b_singletons() -> an
     assert_eq!(clusters_by_id.len(), 1);
     assert_eq!(clusters_by_id[0].cluster_id, 1);
     assert_eq!(clusters_by_id[0].centroid_accession, "S1_HUMAN/1-10");
+
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end verification of unified .p3d source/license columns, zero-redecode merge-3d, multi-hit accession ranking, per-chain PDB REMARK 800 provenance, standalone 1D license fallback, and INV-P3D-JOIN-COUPLED"
+)]
+fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Result<()> {
+    use crate::p3d::{
+        ChainLookupQuery, P3dChainInput, P3dIngestOptions, StructureVaultReader,
+        StructureVaultWriter, merge_p3d_vaults,
+    };
+    use core::num::NonZeroU16;
+    use pvault_core::types::{
+        DatasetProvenance, ExperimentalResolution, LicenseKind, ProvenancePreset,
+        RawSoaStructure3dHeader, ResidueSpan, SoaStructure3dView, Structure3dColumnId,
+        StructureSource,
+    };
+
+    // 1. Verify ProvenancePreset::UniRef30 ColabFold URL & dual citation
+    let uniref_prov = DatasetProvenance::from_preset(ProvenancePreset::UniRef30, "2023_02");
+    assert_eq!(uniref_prov.source_url, "https://colabfold.mmseqs.com/");
+    assert_eq!(
+        uniref_prov.license_policy.as_borrowed().kind(),
+        LicenseKind::CcBy4Attribution
+    );
+    assert!(
+        uniref_prov
+            .license_policy
+            .as_borrowed()
+            .citation()
+            .contains("Mirdita et al.")
+    );
+
+    // 2. Verify RawSoaStructure3dHeader 64-byte layout and legacy 6-column backward compatibility
+    assert_eq!(core::mem::size_of::<RawSoaStructure3dHeader>(), 64);
+    assert_eq!(
+        core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset),
+        48
+    );
+    let mut legacy_blocks = vec![bytemuck::Zeroable::zeroed(); 9];
+    legacy_blocks[0] = RawSoaStructure3dHeader {
+        magic: *b"PV3DSOA2",
+        num_chains: 2,
+        u8_col_offsets: [64, 128, 192, 256, 320, 384],
+        resolution_offset: 448,
+        conf_count_offset: 512,
+        license_col_offset: 0, // Legacy 6-column .p3d file
+        reserved: [0; 12],
+    };
+    let legacy_buf: &mut [u8] = bytemuck::cast_slice_mut(&mut legacy_blocks);
+    // SourceKind is column 2 (offset 192)
+    legacy_buf[192] = StructureSource::WwPdb.as_u8();
+    legacy_buf[193] = StructureSource::AlphaFold3.as_u8();
+    let legacy_soa = SoaStructure3dView::from_bytes(legacy_buf, 2).unwrap();
+    assert!(!legacy_soa.has_explicit_license_column());
+    assert_eq!(
+        legacy_soa.license_kind(0),
+        Some(LicenseKind::Cc0PublicDomain)
+    );
+    assert_eq!(
+        legacy_soa.license_kind(1),
+        Some(LicenseKind::NonCommercialRestricted)
+    );
+    assert_eq!(
+        legacy_soa.u8_column(Structure3dColumnId::LicenseKind),
+        &[] as &[u8]
+    );
+
+    // 3. Build a 1D .pvault with 2 sequences (P00533 and Q14118) stamped with UniRef30 (CC-BY-4.0) provenance
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID KinFam\n",
+        "#=GF AC PF00069.1\n",
+        "#=GS P00533 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS Q14118 DE Tax=Homo sapiens TaxID=9606\n",
+        "P00533 ACDEFGHIKLMNPQRSTVWY\n",
+        "Q14118 ACDEFGHIKLMNPQRSTVWY\n",
+        "//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("seqs.pvault");
+    let mut v_writer = VaultWriter::new(TopologyMode::Monolithic).with_provenance(uniref_prov);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| v_writer.add_cluster(c))?;
+    v_writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+
+    // 4. Verify standalone 1D .pvault `license` filter (no .p3d attached) in top-level and AND paths
+    let service_1d_only = VaultService::new(Arc::clone(&pvault_reader));
+    assert_eq!(
+        service_1d_only
+            .evaluate_filter_expr(&FilterExpr::parse("license = 'cc_by_4'")?)?
+            .len(),
+        2
+    );
+    assert_eq!(
+        service_1d_only
+            .evaluate_filter_expr(&FilterExpr::parse("license = 'commercial_ok'")?)?
+            .len(),
+        2
+    );
+    assert_eq!(
+        service_1d_only
+            .evaluate_filter_expr(&FilterExpr::parse("license = 'cc0'")?)?
+            .len(),
+        0
+    );
+    assert_eq!(
+        service_1d_only
+            .evaluate_filter_expr(&FilterExpr::parse("tax_id = 9606 AND license = 'cc_by_4'")?)?
+            .len(),
+        2
+    );
+    assert_eq!(
+        service_1d_only
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "has_3d = false AND license = 'cc_by_4'"
+            )?)?
+            .len(),
+        2
+    );
+
+    // 5. Build two separate .p3d vaults and merge them via zero-redecode `merge_p3d_vaults`:
+    // - Vault A (afdb_part.p3d): P00533 as AfdbSwissProt (plddt=95, CC-BY-4.0)
+    // - Vault B (pdb_and_af3_part.p3d): P00533 as WwPdb (plddt=88, res=1.80A, CC0-1.0) + Q14118 as AlphaFold3 (plddt=92, NonCommercial)
+    let seq_residues = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
+    let ens = build_test_ensemble(&seq_residues, 0.15)?;
+    let span = ResidueSpan::new(
+        MemberPos(0),
+        NonZeroU16::new(u16::try_from(seq_residues.len())?).unwrap(),
+    );
+    let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&seq_residues)?);
+
+    let p3d_a_path = tmp.path().join("afdb_part.p3d");
+    let mut writer_a = StructureVaultWriter::new();
+    writer_a.add_chain_with_license(
+        P3dChainInput {
+            accession: "P00533".to_owned(),
+            secondary_accession: Some("EGFR_HUMAN".to_owned()),
+            description: "AFDB EGFR prediction".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: seq_residues.clone(),
+            span,
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            mean_plddt: 95,
+            states_3di: states_3di.clone(),
+            state0_frame: ens.state0.clone(),
+            variants: Vec::new(),
+        },
+        LicenseKind::CcBy4Attribution,
+    )?;
+    writer_a.finish(&p3d_a_path)?;
+
+    let p3d_b_path = tmp.path().join("pdb_and_af3_part.p3d");
+    let mut writer_b = StructureVaultWriter::new();
+    writer_b.add_chain_with_license(
+        P3dChainInput {
+            accession: "P00533".to_owned(),
+            secondary_accession: Some("1IVO_A".to_owned()),
+            description: "Experimental EGFR crystal structure".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: seq_residues.clone(),
+            span,
+            resolution: ExperimentalResolution::from_hundredths(180),
+            source: StructureSource::WwPdb,
+            mean_plddt: 88,
+            states_3di: states_3di.clone(),
+            state0_frame: ens.state0.clone(),
+            variants: Vec::new(),
+        },
+        LicenseKind::Cc0PublicDomain,
+    )?;
+    writer_b.add_chain_with_license(
+        P3dChainInput {
+            accession: "Q14118".to_owned(),
+            secondary_accession: Some("DAG1_HUMAN".to_owned()),
+            description: "AF3 Dystroglycan model".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: seq_residues.clone(),
+            span,
+            resolution: None,
+            source: StructureSource::AlphaFold3,
+            mean_plddt: 92,
+            states_3di,
+            state0_frame: ens.state0,
+            variants: Vec::new(),
+        },
+        LicenseKind::NonCommercialRestricted,
+    )?;
+    writer_b.finish(&p3d_b_path)?;
+
+    let merged_p3d_path = tmp.path().join("structures.p3d");
+    let merge_report = merge_p3d_vaults(
+        &[p3d_a_path, p3d_b_path],
+        &merged_p3d_path,
+        &P3dIngestOptions::default(),
+    )?;
+    assert_eq!(merge_report.num_chains, 3);
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &merged_p3d_path,
+    )?)?);
+
+    // 6. Verify multi-hit primary accession lookup returns BOTH P00533 chains (chain 0 and chain 1)
+    let p00533_hits = p3d_reader
+        .companion_p1d()
+        .metadata()
+        .lookup_all_accessions("P00533");
+    assert_eq!(
+        p00533_hits.iter().map(|s| s.get()).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+
+    // 7. Verify experimental-first candidate ranking selects the WwPdb chain (chain 0, plddt=88) over AfdbSwissProt (chain 1, plddt=95)
+    let resolved_match = p3d_reader
+        .resolve_and_load_matching_chain(ChainLookupQuery {
+            seq_hash: pvault_core::types::SeqHash64::compute(&seq_residues),
+            accession: Some("P00533"),
+            target_residues: &seq_residues,
+        })?
+        .expect("must resolve P00533");
+    assert_eq!(resolved_match.chain_id.get(), 0);
+    assert_eq!(resolved_match.source, StructureSource::WwPdb);
+    assert_eq!(resolved_match.license, LicenseKind::Cc0PublicDomain);
+    assert_eq!(resolved_match.mean_plddt, 88);
+
+    let resolved_sel = p3d_reader.resolve_and_load_chain_by_selector("P00533")?;
+    assert_eq!(resolved_sel.chain_id.get(), 0);
+    assert_eq!(resolved_sel.source, StructureSource::WwPdb);
+    assert_eq!(resolved_sel.license, LicenseKind::Cc0PublicDomain);
+
+    // 8. Verify per-chain REMARK 800 provenance on PDB export
+    let pdb_chain0 = p3d_reader.export_chain_pdb("chain_0", 0)?;
+    assert!(pdb_chain0.contains("Worldwide Protein Data Bank (wwPDB / PDB100)"));
+    assert!(pdb_chain0.contains("CC0-1.0"));
+
+    let pdb_chain1 = p3d_reader.export_chain_pdb("chain_1", 0)?;
+    assert!(pdb_chain1.contains("AlphaFold Protein Structure Database Swiss-Prot"));
+    assert!(pdb_chain1.contains("CC-BY-4.0"));
+
+    let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
+    let seq0_pdb = service.export_sequence_pdb(SeqId::new(0).unwrap(), 0)?;
+    assert!(seq0_pdb.contains("Worldwide Protein Data Bank (wwPDB / PDB100)"));
+    assert!(seq0_pdb.contains("CC0-1.0"));
+
+    // 9. Verify coupled per-chain existential join (`INV-P3D-JOIN-COUPLED`) and umbrella sets
+    // P00533 (seq 0) has Chain 0 = (AfdbSwissProt, CC-BY-4.0, plddt=95) and Chain 1 = (WwPdb, CC0-1.0, plddt=88).
+    // Split across chains (`source = 'pdb100' AND plddt >= 92` or `license = 'cc0' AND plddt >= 92`) MUST NOT match!
+    assert!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse("source = 'pdb100' AND plddt >= 92")?)?
+            .is_empty()
+    );
+    assert!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse("license = 'cc0' AND plddt >= 92")?)?
+            .is_empty()
+    );
+    assert!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "seq_id = 0 AND source = 'pdb100' AND plddt >= 92"
+            )?)?
+            .is_empty()
+    );
+
+    // Coupled on the same chain MUST match!
+    assert_eq!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "source = 'pdb100' AND license = 'cc0' AND plddt >= 85"
+            )?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert_eq!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "source = 'afdb_swissprot' AND license = 'cc_by_4' AND plddt >= 92"
+            )?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert_eq!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "source = 'alphafold3' AND license = 'non_commercial'"
+            )?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse("source = 'predicted'")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse("license = 'commercial_ok'")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
 
     Ok(())
 }

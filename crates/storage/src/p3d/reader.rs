@@ -20,8 +20,8 @@ use pvault_core::packed::{
     unpack_residues_5bit_into,
 };
 use pvault_core::types::{
-    ByteExtent, CentroidPos, ClusterId, ConformationStateRole, DatasetProvenance, P3dChainId,
-    ProvenanceView, Residue, SectionKind, SeqId, State3Di, StructureSource, TaxId,
+    ByteExtent, CentroidPos, ClusterId, ConformationStateRole, DatasetProvenance, LicenseKind,
+    P3dChainId, ProvenanceView, Residue, SectionKind, SeqId, State3Di, StructureSource, TaxId,
 };
 use std::num::NonZeroU16;
 use std::path::Path;
@@ -226,6 +226,41 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         )
     }
 
+    /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using Section 1 (`ChainJoinDir`)
+    /// and Section 4 (`SoaStructure3dView`) so experimental chains (`WwPdb` with lowest resolution, then `Scope40`)
+    /// take priority over predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
+    fn sort_p3d_candidates_by_priority(
+        &self,
+        candidates: &mut [P3dChainId],
+        target_seq_len: Option<u16>,
+    ) {
+        if candidates.len() <= 1 {
+            return;
+        }
+        let view = self.index_view();
+        let soa = view.soa_3d();
+        let chains = view.chains();
+        candidates.sort_by_key(|&cid| {
+            let c_idx = cid.get() as usize;
+            let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+            let span_len = chains.get(c_idx).map_or(0, |e| e.span_len);
+            let exact_len_rank = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
+            let quality_key: u16 = if src.is_experimental() {
+                let r = soa.resolution_hundredths_at(c_idx);
+                if r == 0 { u16::MAX } else { r }
+            } else {
+                u16::from(100u8.saturating_sub(soa.mean_plddt_q(c_idx)))
+            };
+            (
+                src.priority_rank(),
+                quality_key,
+                exact_len_rank,
+                std::cmp::Reverse(span_len),
+                cid.get(),
+            )
+        });
+    }
+
     /// Resolves a [`ChainLookupQuery`] (`seq_hash`, optional `.pvault` `accession`, and `target_residues`)
     /// to its matching full-length or domain-sliced [`ResolvedP3dChain`].
     pub fn resolve_and_load_matching_chain(
@@ -252,6 +287,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 }
             }
         }
+
+        self.sort_p3d_candidates_by_priority(&mut candidates, u16::try_from(seq_len).ok());
 
         for chain_id in candidates {
             let mut resolved = self.load_chain(chain_id)?;
@@ -344,6 +381,11 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     }
                 }
 
+                let target_dom_len = pa
+                    .domain_range_1based
+                    .map(|(s1, e1)| e1.get().saturating_sub(s1.get()).saturating_add(1));
+                self.sort_p3d_candidates_by_priority(&mut candidates, target_dom_len);
+
                 for cid in candidates {
                     let mut resolved = self.load_chain(cid)?;
                     if let Some((s1, e1)) = pa.domain_range_1based {
@@ -405,13 +447,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         });
         let secondary_accession = self.secondary_accession(cid).map(str::to_owned);
         let tax_id = self.metadata().seq_tax_id(sid).map(TaxId::get);
-        let source = match soa.source(c_idx) {
-            Some(StructureSource::Experimental) => "pdb",
-            Some(StructureSource::Af3OrBoltz2) => "af2",
-            Some(StructureSource::EsmFold) => "esmfold",
-            None => "unknown",
-        }
-        .to_owned();
+        let src_enum = soa.source(c_idx);
+        let source = src_enum
+            .map_or("unknown", StructureSource::as_str)
+            .to_owned();
+        let license = soa
+            .license_kind(c_idx)
+            .or_else(|| src_enum.map(StructureSource::default_license_kind))
+            .map_or("unknown", LicenseKind::default_spdx_id)
+            .to_owned();
         Some(P3dChainSearchHitDto {
             chain_id: cid.get(),
             accession,
@@ -422,6 +466,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             conf_count: soa.conf_count(c_idx),
             mean_plddt,
             source,
+            license,
         })
     }
 
@@ -568,10 +613,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             }
             CrossTableJoinKey::ByAccession(acc) => {
                 let mut out = Vec::new();
-                if let Some(seq_id) = self.metadata().lookup_accession(acc)
-                    && let Some(cid) = P3dChainId::new(seq_id.get())
-                {
-                    out.push(cid);
+                for seq_id in self.metadata().lookup_all_accessions(acc) {
+                    if let Some(cid) = P3dChainId::new(seq_id.get())
+                        && !out.contains(&cid)
+                    {
+                        out.push(cid);
+                    }
                 }
                 // Also check all secondary UniProt entry codes (`CH60_ECOLI`) indexed via `ExplicitFamilyNames` (`O(log N)`)
                 for fam_id in self.metadata().resolve_all_family_names(acc) {
@@ -892,6 +939,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .unwrap_or_else(|_| (format!("chain_{}", chain_id.get()), String::new()));
         let secondary_accession = self.secondary_accession(chain_id).map(str::to_owned);
         let tax_id = self.metadata().seq_tax_id(raw_seq_id);
+        let source = soa
+            .source(c_idx)
+            .or_else(|| state0_conf.source())
+            .unwrap_or(StructureSource::AfdbSwissProt);
+        let license = soa
+            .license_kind(c_idx)
+            .or_else(|| state0_conf.license_kind())
+            .unwrap_or_else(|| source.default_license_kind());
 
         Ok(ResolvedP3dChain {
             chain_id,
@@ -904,6 +959,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             full_chain_len: span.len.get(),
             mean_plddt: state0_conf.mean_plddt,
             resolution,
+            source,
+            license,
             residues,
             state_roles,
             states_3di,

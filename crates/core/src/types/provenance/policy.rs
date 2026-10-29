@@ -23,6 +23,8 @@ pub enum LicenseKind {
     PermissiveOpenSource = 3,
     /// Customer-owned private vault in commercial `SaaS`.
     ProprietaryCustomer = 4,
+    /// Creative Commons Attribution-ShareAlike 4.0 (`CC-BY-SA-4.0`).
+    CcBySa4ShareAlike = 5,
     /// Non-Commercial Restricted (`CC-BY-NC-4.0` / `CC-BY-NC-SA-4.0`, e.g. `AlphaFold` 3 outputs).
     NonCommercialRestricted = 255,
 }
@@ -38,9 +40,16 @@ impl LicenseKind {
             2 => Some(Self::CcBy4Attribution),
             3 => Some(Self::PermissiveOpenSource),
             4 => Some(Self::ProprietaryCustomer),
+            5 => Some(Self::CcBySa4ShareAlike),
             255 => Some(Self::NonCommercialRestricted),
             _ => None,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
     }
 
     #[inline]
@@ -51,6 +60,7 @@ impl LicenseKind {
             Self::CcBy4Attribution => "CC-BY-4.0",
             Self::PermissiveOpenSource => "Apache-2.0 OR MIT",
             Self::ProprietaryCustomer => "LicenseRef-Proprietary-Customer",
+            Self::CcBySa4ShareAlike => "CC-BY-SA-4.0",
             Self::NonCommercialRestricted => "CC-BY-NC-SA-4.0",
         }
     }
@@ -63,8 +73,22 @@ impl LicenseKind {
             Self::CcBy4Attribution => "https://creativecommons.org/licenses/by/4.0/",
             Self::PermissiveOpenSource => "https://opensource.org/licenses/Apache-2.0",
             Self::ProprietaryCustomer => "",
+            Self::CcBySa4ShareAlike => "https://creativecommons.org/licenses/by-sa/4.0/",
             Self::NonCommercialRestricted => "https://creativecommons.org/licenses/by-nc-sa/4.0/",
         }
+    }
+
+    /// Returns `true` if the license permits commercial use (with or without attribution/share-alike).
+    #[inline]
+    #[must_use]
+    pub const fn is_commercial_compatible(self) -> bool {
+        matches!(
+            self,
+            Self::Cc0PublicDomain
+                | Self::CcBy4Attribution
+                | Self::PermissiveOpenSource
+                | Self::CcBySa4ShareAlike
+        )
     }
 }
 
@@ -86,6 +110,12 @@ pub enum LicensePolicy<'a> {
     },
     /// Customer-owned or private vault.
     ProprietaryCustomer { tenant_scope: &'a str },
+    /// `CC-BY-SA-4.0` Attribution-ShareAlike (`citation` and `modification_notice` mandatory).
+    ShareAlikeCcBySa4 {
+        license_url: &'a str,
+        citation: &'a str,
+        modification_notice: &'a str,
+    },
     /// Non-commercial restricted dataset (`CC-BY-NC-4.0` / `CC-BY-NC-SA-4.0`, e.g. `AlphaFold` 3 outputs).
     NonCommercialRestricted {
         spdx_id: &'a str,
@@ -102,6 +132,7 @@ impl<'a> LicensePolicy<'a> {
             Self::AttributionCcBy4 { .. } => LicenseKind::CcBy4Attribution,
             Self::PermissiveOpenSource { .. } => LicenseKind::PermissiveOpenSource,
             Self::ProprietaryCustomer { .. } => LicenseKind::ProprietaryCustomer,
+            Self::ShareAlikeCcBySa4 { .. } => LicenseKind::CcBySa4ShareAlike,
             Self::NonCommercialRestricted { .. } => LicenseKind::NonCommercialRestricted,
         }
     }
@@ -112,6 +143,7 @@ impl<'a> LicensePolicy<'a> {
         match self {
             Self::PublicDomainCc0 { .. } => "CC0-1.0",
             Self::AttributionCcBy4 { .. } => "CC-BY-4.0",
+            Self::ShareAlikeCcBySa4 { .. } => "CC-BY-SA-4.0",
             Self::PermissiveOpenSource { spdx_id, .. }
             | Self::NonCommercialRestricted { spdx_id, .. } => {
                 if spdx_id.is_empty() {
@@ -130,7 +162,8 @@ impl<'a> LicensePolicy<'a> {
         match self {
             Self::PublicDomainCc0 { license_url }
             | Self::AttributionCcBy4 { license_url, .. }
-            | Self::PermissiveOpenSource { license_url, .. } => license_url,
+            | Self::PermissiveOpenSource { license_url, .. }
+            | Self::ShareAlikeCcBySa4 { license_url, .. } => license_url,
             Self::ProprietaryCustomer { .. } => "",
             Self::NonCommercialRestricted { .. } => {
                 "https://creativecommons.org/licenses/by-nc-sa/4.0/"
@@ -142,7 +175,9 @@ impl<'a> LicensePolicy<'a> {
     #[must_use]
     pub const fn citation(self) -> &'a str {
         match self {
-            Self::AttributionCcBy4 { citation, .. } => citation,
+            Self::AttributionCcBy4 { citation, .. } | Self::ShareAlikeCcBySa4 { citation, .. } => {
+                citation
+            }
             _ => "",
         }
     }
@@ -152,6 +187,10 @@ impl<'a> LicensePolicy<'a> {
     pub const fn modification_notice(self) -> &'a str {
         match self {
             Self::AttributionCcBy4 {
+                modification_notice,
+                ..
+            }
+            | Self::ShareAlikeCcBySa4 {
                 modification_notice,
                 ..
             } => modification_notice,
@@ -187,6 +226,15 @@ impl<'a> LicensePolicy<'a> {
             Self::ProprietaryCustomer { tenant_scope } => OwnedLicensePolicy::ProprietaryCustomer {
                 tenant_scope: tenant_scope.to_owned(),
             },
+            Self::ShareAlikeCcBySa4 {
+                license_url,
+                citation,
+                modification_notice,
+            } => OwnedLicensePolicy::ShareAlikeCcBySa4 {
+                license_url: license_url.to_owned(),
+                citation: citation.to_owned(),
+                modification_notice: modification_notice.to_owned(),
+            },
             Self::NonCommercialRestricted {
                 spdx_id,
                 restriction_reason,
@@ -216,6 +264,11 @@ pub enum OwnedLicensePolicy {
     },
     ProprietaryCustomer {
         tenant_scope: String,
+    },
+    ShareAlikeCcBySa4 {
+        license_url: String,
+        citation: String,
+        modification_notice: String,
     },
     NonCommercialRestricted {
         spdx_id: String,
@@ -248,6 +301,15 @@ impl OwnedLicensePolicy {
             Self::ProprietaryCustomer { tenant_scope } => {
                 LicensePolicy::ProprietaryCustomer { tenant_scope }
             }
+            Self::ShareAlikeCcBySa4 {
+                license_url,
+                citation,
+                modification_notice,
+            } => LicensePolicy::ShareAlikeCcBySa4 {
+                license_url,
+                citation,
+                modification_notice,
+            },
             Self::NonCommercialRestricted {
                 spdx_id,
                 restriction_reason,
@@ -509,6 +571,7 @@ pub enum ProvenancePreset {
     ColabFoldEnvDb = 4,
     WwPdb = 5,
     AlphaFoldDbV4 = 6,
+    UnifiedStructures3d = 7,
     Custom = 254,
 }
 
@@ -523,6 +586,7 @@ impl ProvenancePreset {
             4 => Some(Self::ColabFoldEnvDb),
             5 => Some(Self::WwPdb),
             6 => Some(Self::AlphaFoldDbV4),
+            7 => Some(Self::UnifiedStructures3d),
             254 => Some(Self::Custom),
             _ => None,
         }
@@ -539,6 +603,9 @@ impl ProvenancePreset {
             }
             "pdb" | "wwpdb" | "pdb100" | "pdb70" | "pdb-cc0" => Some(Self::WwPdb),
             "afdb" | "afdb-v4" | "alphafold" | "afdb-cc-by-4.0" => Some(Self::AlphaFoldDbV4),
+            "structures" | "unified-3d" | "unified_3d" | "structures-3d" => {
+                Some(Self::UnifiedStructures3d)
+            }
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -554,14 +621,22 @@ impl ProvenancePreset {
             Some((Self::UniRef30, "2023_02"))
         } else if lower.contains("uniref") {
             Some((Self::UniRef30, "latest"))
-        } else if lower.contains("swissprot") {
+        } else if lower.contains("swissprot") && !lower.contains("afdb") {
             Some((Self::UniProtSwissProt, "latest"))
         } else if lower.contains("colabfold_envdb_202108") || lower.contains("envdb") {
             Some((Self::ColabFoldEnvDb, "2021_08"))
-        } else if lower.contains("afdb") || lower.contains("alphafold") {
+        } else if lower.contains("afdb")
+            || lower.contains("alphafold")
+            || lower.contains("up000")
+            || lower.contains("ecoli")
+        {
             Some((Self::AlphaFoldDbV4, "v4"))
+        } else if lower.contains("scope40") || lower.contains("scope") {
+            Some((Self::WwPdb, "2.08"))
         } else if lower.contains("pdb100") || lower.contains("pdb70") || lower.starts_with("pdb") {
             Some((Self::WwPdb, "pdb100"))
+        } else if lower.contains("structures") || lower.contains("unified") {
+            Some((Self::UnifiedStructures3d, "unified"))
         } else {
             None
         }
@@ -572,12 +647,15 @@ impl ProvenancePreset {
     pub const fn default_source_name(self) -> &'static str {
         match self {
             Self::PfamA => "Pfam-A / InterPro (EMBL-EBI)",
-            Self::UniRef30 => "UniRef30 / UniProt Reference Clusters",
+            Self::UniRef30 => "ColabFold UniRef30 (UniProt Reference Clusters / MMseqs2)",
             Self::UniProtSwissProt => "UniProtKB/Swiss-Prot",
             Self::ColabFoldEnvDb => "ColabFold EnvDB (BFD / MGnify / SMAG / MetaEuk)",
             Self::WwPdb => "Worldwide Protein Data Bank (wwPDB)",
             Self::AlphaFoldDbV4 => {
                 "AlphaFold Protein Structure Database (EMBL-EBI / Google DeepMind)"
+            }
+            Self::UnifiedStructures3d => {
+                "Unified 3D Structure Vault (wwPDB / AlphaFold DB / SCOPe)"
             }
             Self::Custom => "Custom Biological Vault",
         }
@@ -588,10 +666,10 @@ impl ProvenancePreset {
     pub const fn default_source_url(self) -> &'static str {
         match self {
             Self::PfamA => "https://www.ebi.ac.uk/interpro/",
-            Self::UniRef30 | Self::UniProtSwissProt => "https://www.uniprot.org/",
-            Self::ColabFoldEnvDb => "https://colabfold.mmseqs.com/",
+            Self::UniRef30 | Self::ColabFoldEnvDb => "https://colabfold.mmseqs.com/",
+            Self::UniProtSwissProt => "https://www.uniprot.org/",
             Self::WwPdb => "https://www.wwpdb.org/",
-            Self::AlphaFoldDbV4 => "https://alphafold.ebi.ac.uk/",
+            Self::AlphaFoldDbV4 | Self::UnifiedStructures3d => "https://alphafold.ebi.ac.uk/",
             Self::Custom => "",
         }
     }
@@ -602,7 +680,15 @@ impl ProvenancePreset {
             Self::PfamA | Self::WwPdb => OwnedLicensePolicy::PublicDomainCc0 {
                 license_url: "https://creativecommons.org/publicdomain/zero/1.0/".to_owned(),
             },
-            Self::UniRef30 | Self::UniProtSwissProt => OwnedLicensePolicy::AttributionCcBy4 {
+            Self::UniRef30 => OwnedLicensePolicy::AttributionCcBy4 {
+                license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
+                citation: "The UniProt Consortium (2023) Nucleic Acids Res. 51(D1):D523-D531; Mirdita et al. (2022) Nature Methods 19:679-682"
+                    .to_owned(),
+                modification_notice:
+                    "Sequences clustered and rANS-delta encoded into .pvault format by pvault."
+                        .to_owned(),
+            },
+            Self::UniProtSwissProt => OwnedLicensePolicy::AttributionCcBy4 {
                 license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
                 citation: "The UniProt Consortium (2023) Nucleic Acids Res. 51(D1):D523-D531"
                     .to_owned(),
@@ -618,15 +704,17 @@ impl ProvenancePreset {
                     "Metagenomic clusters indexed and rANS-delta encoded into .pvault format by pvault."
                         .to_owned(),
             },
-            Self::AlphaFoldDbV4 => OwnedLicensePolicy::AttributionCcBy4 {
-                license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
-                citation:
-                    "Jumper et al. (2021) Nature 596:583-589; Varadi et al. (2024) NAR 52:D368-D375"
-                        .to_owned(),
-                modification_notice:
-                    "3D coordinates quantized into .p3d NeRF torsion format (<=0.10 A RMSD) and State3Di alphabet by pvault."
-                        .to_owned(),
-            },
+            Self::AlphaFoldDbV4 | Self::UnifiedStructures3d => {
+                OwnedLicensePolicy::AttributionCcBy4 {
+                    license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
+                    citation:
+                        "Jumper et al. (2021) Nature 596:583-589; Varadi et al. (2024) NAR 52:D368-D375; wwPDB Consortium (2019) NAR 47:D520-D528"
+                            .to_owned(),
+                    modification_notice:
+                        "3D coordinates quantized into .p3d NeRF torsion format (<=0.10 A RMSD) and State3Di alphabet by pvault."
+                            .to_owned(),
+                }
+            }
             Self::Custom => OwnedLicensePolicy::ProprietaryCustomer {
                 tenant_scope: "local".to_owned(),
             },
@@ -698,6 +786,63 @@ impl DatasetProvenance {
             topology: None,
             merkle_root_sha256: None,
             biological_content_digest: None,
+        }
+    }
+
+    /// Synthesizes a per-chain [`DatasetProvenance`] reflecting a resolved 3D chain's
+    /// [`crate::types::StructureSource`] and [`LicenseKind`] (inheriting digests and timestamps
+    /// from `container_prov` when provided).
+    #[must_use]
+    pub fn from_structure_source(
+        source: crate::types::StructureSource,
+        license: LicenseKind,
+        container_prov: Option<&Self>,
+    ) -> Self {
+        let preset = match source {
+            crate::types::StructureSource::WwPdb => ProvenancePreset::WwPdb,
+            crate::types::StructureSource::AfdbSwissProt
+            | crate::types::StructureSource::AfdbProteome => ProvenancePreset::AlphaFoldDbV4,
+            _ => ProvenancePreset::Custom,
+        };
+        let notice = "3D coordinates quantized into .p3d NeRF torsion format (<=0.10 A RMSD) and State3Di alphabet by pvault.";
+        let license_policy = match license {
+            LicenseKind::Cc0PublicDomain => OwnedLicensePolicy::PublicDomainCc0 {
+                license_url: license.default_license_url().to_owned(),
+            },
+            LicenseKind::CcBy4Attribution => OwnedLicensePolicy::AttributionCcBy4 {
+                license_url: license.default_license_url().to_owned(),
+                citation: source.default_citation().to_owned(),
+                modification_notice: notice.to_owned(),
+            },
+            LicenseKind::PermissiveOpenSource => OwnedLicensePolicy::PermissiveOpenSource {
+                spdx_id: license.default_spdx_id().to_owned(),
+                license_url: license.default_license_url().to_owned(),
+            },
+            LicenseKind::ProprietaryCustomer => OwnedLicensePolicy::ProprietaryCustomer {
+                tenant_scope: "local".to_owned(),
+            },
+            LicenseKind::CcBySa4ShareAlike => OwnedLicensePolicy::ShareAlikeCcBySa4 {
+                license_url: license.default_license_url().to_owned(),
+                citation: source.default_citation().to_owned(),
+                modification_notice: notice.to_owned(),
+            },
+            LicenseKind::NonCommercialRestricted => OwnedLicensePolicy::NonCommercialRestricted {
+                spdx_id: license.default_spdx_id().to_owned(),
+                restriction_reason: notice.to_owned(),
+            },
+        };
+        Self {
+            origin: container_prov.map_or(ProvenanceOrigin::EmbeddedSection0, |p| p.origin),
+            preset,
+            source_name: source.default_source_name().to_owned(),
+            release_version: container_prov
+                .map_or_else(|| source.as_str().to_owned(), |p| p.release_version.clone()),
+            source_url: source.default_source_url().to_owned(),
+            license_policy,
+            ingested_at_unix_secs: container_prov.map_or(0, |p| p.ingested_at_unix_secs),
+            topology: container_prov.and_then(|p| p.topology.clone()),
+            merkle_root_sha256: container_prov.and_then(|p| p.merkle_root_sha256),
+            biological_content_digest: container_prov.and_then(|p| p.biological_content_digest),
         }
     }
 

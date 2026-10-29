@@ -1,7 +1,7 @@
 //! Vectorized 3D `SoA` column predicates and `ChainPassBitset` evaluation (`pvault_query::dsl::eval::p3d_bridge::bitset`).
 
 use pvault_core::types::{
-    CompiledStructure3dPredicate, P3dChainId, SoaStructure3dView, Structure3dColumnId,
+    CompiledStructure3dPredicate, LicenseKind, P3dChainId, SoaStructure3dView, Structure3dColumnId,
     StructureSource,
 };
 use rayon::prelude::*;
@@ -64,10 +64,24 @@ fn compile_u16_intervals(
 fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredicate {
     match pred {
         FieldPredicate::StructureSource { sources, polarity } => {
-            CompiledStructure3dPredicate::from_u8_domain(Structure3dColumnId::SourceKind, 2, |q| {
-                StructureSource::from_u8(q)
-                    .is_some_and(|src| polarity.apply(sources.contains(&src)))
-            })
+            CompiledStructure3dPredicate::from_u8_domain(
+                Structure3dColumnId::SourceKind,
+                254,
+                |q| {
+                    StructureSource::from_u8(q)
+                        .is_some_and(|src| polarity.apply(sources.contains(&src)))
+                },
+            )
+        }
+        FieldPredicate::StructureLicense { licenses, polarity } => {
+            CompiledStructure3dPredicate::from_u8_domain(
+                Structure3dColumnId::LicenseKind,
+                255,
+                |q| {
+                    LicenseKind::from_raw(q)
+                        .is_some_and(|lic| polarity.apply(licenses.contains(&lic)))
+                },
+            )
         }
         FieldPredicate::Structure3d { metric, pred: np } => match metric {
             Structure3dMetric::Plddt => CompiledStructure3dPredicate::from_u8_domain(
@@ -298,8 +312,8 @@ impl<'a> P3dPredicateSplit<'a> {
             && self.matches_cold_only(p3d, soa, cid)
     }
 
-    /// Evaluates `matched_chains` for a single sequence while preserving exact `INV-FUSION-SEMANTIC-EQUIVALENCE`
-    /// ($\forall p \in \text{p3d\_preds}, \exists \text{cid} \in \text{matched\_chains}: p(\text{cid})$)
+    /// Evaluates `matched_chains` for a single sequence while enforcing coupled per-chain existential
+    /// semantics (`INV-P3D-JOIN-COUPLED`: $\exists \text{cid} \in \text{matched\_chains}, \forall p \in \text{p3d\_preds}: p(\text{cid})$)
     /// with zero per-chain heap allocations.
     #[inline]
     pub(super) fn matches_chain_run(
@@ -310,42 +324,14 @@ impl<'a> P3dPredicateSplit<'a> {
         bitset: &mut Option<ChainPassBitset>,
     ) -> bool {
         if let Some(bs) = bitset.as_mut() {
-            if matched_chains
+            matched_chains
                 .iter()
                 .any(|e| bs.test(p3d, soa, self, e.chain_id))
-            {
-                return true;
-            }
-            if matched_chains.len() <= 1 || self.all_preds.len() <= 1 {
-                return false;
-            }
-        } else if matched_chains.len() == 1 {
-            return self.matches_single_chain(p3d, soa, matched_chains[0].chain_id);
-        } else if matched_chains
-            .iter()
-            .any(|e| self.matches_single_chain(p3d, soa, e.chain_id))
-        {
-            return true;
-        } else if self.all_preds.len() <= 1 {
-            return false;
+        } else {
+            matched_chains
+                .iter()
+                .any(|e| self.matches_single_chain(p3d, soa, e.chain_id))
         }
-
-        self.matches_multi_chain_existential_fallback(p3d, soa, matched_chains)
-    }
-
-    #[inline]
-    pub(super) fn matches_multi_chain_existential_fallback(
-        &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
-        soa: &SoaStructure3dView<'_>,
-        matched_chains: &[P3dJoinEntry],
-    ) -> bool {
-        self.all_preds.iter().all(|pred| {
-            matched_chains.iter().any(|e| {
-                let mut cache = ChainEvalCache::default();
-                matches_p3d_chain_predicate(p3d, soa, e.chain_id, pred, &mut cache)
-            })
-        })
     }
 }
 
@@ -499,6 +485,12 @@ pub(super) fn matches_p3d_chain_predicate(
                 return false;
             };
             polarity.apply(sources.contains(&src))
+        }
+        FieldPredicate::StructureLicense { licenses, polarity } => {
+            let Some(lic) = soa.license_kind(c_idx) else {
+                return false;
+            };
+            polarity.apply(licenses.contains(&lic))
         }
         FieldPredicate::Structure3diMotif {
             pattern, polarity, ..

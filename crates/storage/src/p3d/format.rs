@@ -11,10 +11,11 @@ use pvault_3d::nerf::{AnchoredTorsionFrame, FoldSimilarityClass};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::types::{
-    ConformationStateRole, ExperimentalResolution, MemberPos, P3dChainId, P3dSectionKind,
-    PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, ProvenanceView, RawConformationEntry,
-    RawP3dChainEntry, RawSectionDescriptor, Residue, ResidueSpan, STATE3DI_CHECKPOINT_STRIDE,
-    SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView, State3Di, StructureSource, TaxId,
+    ConformationStateRole, ExperimentalResolution, LicenseKind, MemberPos, P3dChainId,
+    P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, ProvenanceView,
+    RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, Residue, ResidueSpan,
+    STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView,
+    State3Di, StructureSource, TaxId, expected_legacy_soa_structure3d_byte_len,
     expected_soa_structure3d_byte_len,
 };
 use serde::{Deserialize, Serialize};
@@ -277,6 +278,8 @@ pub struct ResolvedP3dChain {
     pub full_chain_len: u16,
     pub mean_plddt: u8,
     pub resolution: Option<ExperimentalResolution>,
+    pub source: StructureSource,
+    pub license: LicenseKind,
     pub residues: Vec<Residue>,
     pub state_roles: Vec<ConformationStateRole>,
     pub states_3di: Vec<State3Di>,
@@ -370,6 +373,8 @@ pub struct P3dChainSearchHitDto {
     pub conf_count: u16,
     pub mean_plddt: u8,
     pub source: String,
+    #[serde(default)]
+    pub license: String,
 }
 
 /// Closed sum type specifying how a structural `State3Di` search queries a `.p3d` vault.
@@ -400,6 +405,8 @@ pub struct P3dStructuralSearchHitDto {
     pub span_len: u16,
     pub mean_plddt: u8,
     pub source: String,
+    #[serde(default)]
+    pub license: String,
     pub alignment_score: i32,
     pub bit_score: f32,
     pub e_value: f64,
@@ -425,6 +432,8 @@ pub struct P3dStructuralSearchHitDto {
 #[derive(Clone, Debug)]
 pub struct ResolvedSequenceEnsemble3D {
     pub source: EnsembleResolutionSource,
+    pub structure_source: Option<StructureSource>,
+    pub license: Option<LicenseKind>,
     pub ensemble: StoredEnsemble3D,
     pub states_3di: Option<Vec<State3Di>>,
     pub span: Option<ResidueSpan>,
@@ -615,9 +624,12 @@ impl<'a> P3dPinnedIndexView<'a> {
         let (state3di_checkpoints, state3di_data) =
             Self::split_state3di_arena(state3di_arena, num_chains)?;
         let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
-        if metadata_arena.len() != expected_soa_len {
+        let expected_legacy_soa_len = expected_legacy_soa_structure3d_byte_len(num_chains);
+        if metadata_arena.len() != expected_soa_len
+            && metadata_arena.len() != expected_legacy_soa_len
+        {
             anyhow::bail!(
-                "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {expected_soa_len} for {num_chains} chains",
+                "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {expected_soa_len} (or legacy {expected_legacy_soa_len}) for {num_chains} chains",
                 metadata_arena.len()
             );
         }

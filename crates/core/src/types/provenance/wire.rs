@@ -427,6 +427,11 @@ impl<'a> ProvenanceView<'a> {
             LicenseKind::ProprietaryCustomer => LicensePolicy::ProprietaryCustomer {
                 tenant_scope: spdx_or_scope,
             },
+            LicenseKind::CcBySa4ShareAlike => LicensePolicy::ShareAlikeCcBySa4 {
+                license_url,
+                citation,
+                modification_notice: modification_or_reason,
+            },
             LicenseKind::NonCommercialRestricted => LicensePolicy::NonCommercialRestricted {
                 spdx_id: spdx_or_scope,
                 restriction_reason: modification_or_reason,

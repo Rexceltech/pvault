@@ -2,6 +2,7 @@
 
 use crate::types::alphabet::Residue;
 use crate::types::ids::{ConfId, MemberPos, SeqId, ShardId, StructureSource};
+use crate::types::provenance::LicenseKind;
 use crate::types::raw_pvault::SectionKind;
 use crate::types::windows::ByteExtent;
 use core::num::{NonZeroU16, NonZeroU64};
@@ -319,7 +320,7 @@ impl RawP3dChainEntry {
     }
 }
 
-/// Identifies one of the 6 `1 B/chain` Structure-of-Arrays (`SoA`) 3D structural columns in `PVAULT32` (`INV-P3-SOA-3D`).
+/// Identifies one of the 7 `1 B/chain` Structure-of-Arrays (`SoA`) 3D structural columns in `PVAULT32` (`INV-P3-SOA-3D`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Structure3dColumnId {
@@ -327,7 +328,7 @@ pub enum Structure3dColumnId {
     MeanPlddt = 0,
     /// State 0 minimum residue pLDDT confidence score (`0..=100`).
     MinPlddt = 1,
-    /// `StructureSource` (`0 = Experimental`, `1 = PredictedAf3Boltz2`, `2 = PredictedEsmFold`).
+    /// `StructureSource` (`0 = WwPdb`, `1 = AfdbSwissProt`, `2 = EsmFold`, `3 = AfdbProteome`, `4 = Scope40`, ...).
     SourceKind = 2,
     /// State 0 quantized $\alpha$-helix percentage (`round(helix_pct * 2.0)` in `0..=200`, `0.5%` steps).
     HelixPct = 3,
@@ -335,17 +336,23 @@ pub enum Structure3dColumnId {
     SheetPct = 4,
     /// State 0 quantized loop/coil percentage (`round(coil_pct * 2.0)` in `0..=200`, `0.5%` steps).
     CoilPct = 5,
+    /// Per-chain `LicenseKind` (`1 = CC0-1.0`, `2 = CC-BY-4.0`, `3 = Permissive`, `4 = Proprietary`, `5 = CC-BY-SA-4.0`, `255 = NonCommercial`).
+    LicenseKind = 6,
 }
 
 impl Structure3dColumnId {
-    pub const COUNT: usize = 6;
-    pub const ALL: [Self; 6] = [
+    /// Number of `u8` columns stored in `RawSoaStructure3dHeader::u8_col_offsets` (`0..6`).
+    pub const LEGACY_U8_COUNT: usize = 6;
+    /// Total number of `u8` columns including `LicenseKind` (`7`).
+    pub const COUNT: usize = 7;
+    pub const ALL: [Self; 7] = [
         Self::MeanPlddt,
         Self::MinPlddt,
         Self::SourceKind,
         Self::HelixPct,
         Self::SheetPct,
         Self::CoilPct,
+        Self::LicenseKind,
     ];
 
     #[inline]
@@ -362,19 +369,26 @@ impl Structure3dColumnId {
 }
 
 /// 64-byte (`1 CPU cache line`) header at the start of `.p3d` Section 4 (`ChainMetadataArena`) in `PVAULT32` (`INV-P3-SOA-3D`).
+///
+/// Bytes `0..48` preserve the exact binary layout of legacy 6-column `.p3d` vaults, and `license_col_offset`
+/// occupies bytes `48..52` (which was zero-initialized `reserved[0..4]` in legacy 6-column vaults).
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSoaStructure3dHeader {
     pub magic: [u8; 8],
     pub num_chains: u64,
-    pub u8_col_offsets: [u32; Structure3dColumnId::COUNT],
+    pub u8_col_offsets: [u32; Structure3dColumnId::LEGACY_U8_COUNT],
     pub resolution_offset: u32,
     pub conf_count_offset: u32,
-    pub reserved: [u8; 16],
+    pub license_col_offset: u32,
+    pub reserved: [u8; 12],
 }
 
 const _: () = assert!(core::mem::size_of::<RawSoaStructure3dHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<RawSoaStructure3dHeader>() == 64);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, resolution_offset) == 40);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, conf_count_offset) == 44);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset) == 48);
 
 /// Computes the 64-byte aligned byte length of a `[u8; num_chains]` column in `SoaStructure3dView`.
 #[inline]
@@ -391,8 +405,20 @@ pub const fn aligned_p3d_u16_col_byte_len(num_chains: usize) -> usize {
     (bytes + 63) & !63
 }
 
-/// Computes the exact byte length of `.p3d` Section 4 (`RawSoaStructure3dHeader` +
+/// Computes the legacy 6-column byte length of `.p3d` Section 4 (`RawSoaStructure3dHeader` +
 /// `6 * pad64([u8; num_chains])` + `2 * pad64([u16; num_chains])`).
+#[inline]
+#[must_use]
+pub const fn expected_legacy_soa_structure3d_byte_len(num_chains: usize) -> usize {
+    let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
+    let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
+    core::mem::size_of::<RawSoaStructure3dHeader>()
+        + (Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes)
+        + (2 * u16_col_bytes)
+}
+
+/// Computes the exact 7-column byte length of `.p3d` Section 4 (`RawSoaStructure3dHeader` +
+/// `7 * pad64([u8; num_chains])` + `2 * pad64([u16; num_chains])`).
 #[inline]
 #[must_use]
 pub const fn expected_soa_structure3d_byte_len(num_chains: usize) -> usize {
@@ -401,6 +427,42 @@ pub const fn expected_soa_structure3d_byte_len(num_chains: usize) -> usize {
     core::mem::size_of::<RawSoaStructure3dHeader>()
         + (Structure3dColumnId::COUNT * u8_col_bytes)
         + (2 * u16_col_bytes)
+}
+
+#[inline]
+#[must_use]
+const fn license_range_to_source_lut(lo: u8, hi: u8) -> [u64; 4] {
+    let mut lut = [0u64; 4];
+    let mut s = 0usize;
+    while s <= 255 {
+        #[expect(clippy::cast_possible_truncation, reason = "s is in 0..=255")]
+        if let Some(src) = StructureSource::from_u8(s as u8) {
+            let lic = src.default_license_kind().as_u8();
+            if lic >= lo && lic <= hi {
+                lut[s >> 6] |= 1u64 << (s & 63);
+            }
+        }
+        s += 1;
+    }
+    lut
+}
+
+#[inline]
+#[must_use]
+const fn license_lut_to_source_lut(lic_lut: &[u64; 4]) -> [u64; 4] {
+    let mut lut = [0u64; 4];
+    let mut s = 0usize;
+    while s <= 255 {
+        #[expect(clippy::cast_possible_truncation, reason = "s is in 0..=255")]
+        if let Some(src) = StructureSource::from_u8(s as u8) {
+            let lic = src.default_license_kind().as_u8();
+            if (lic_lut[(lic >> 6) as usize] & (1u64 << (lic & 63))) != 0 {
+                lut[s >> 6] |= 1u64 << (s & 63);
+            }
+        }
+        s += 1;
+    }
+    lut
 }
 
 /// Compiled hot `.p3d` Section 4 (`SoaStructure3dArena`) predicate for 32-wide AVX2 / 64-lane
@@ -486,11 +548,23 @@ impl CompiledStructure3dPredicate {
     pub fn evaluate_chain(&self, soa: &SoaStructure3dView<'_>, chain_idx: usize) -> bool {
         match self {
             Self::U8Range { col, lo, hi } => {
-                let v = soa.u8_column(*col)[chain_idx];
+                let v = if *col == Structure3dColumnId::LicenseKind
+                    && !soa.has_explicit_license_column()
+                {
+                    soa.license_kind_raw(chain_idx)
+                } else {
+                    soa.u8_column(*col)[chain_idx]
+                };
                 v >= *lo && v <= *hi
             }
             Self::U8Lut { col, lut } => {
-                let v = soa.u8_column(*col)[chain_idx];
+                let v = if *col == Structure3dColumnId::LicenseKind
+                    && !soa.has_explicit_license_column()
+                {
+                    soa.license_kind_raw(chain_idx)
+                } else {
+                    soa.u8_column(*col)[chain_idx]
+                };
                 (lut[(v >> 6) as usize] & (1u64 << (v & 63))) != 0
             }
             Self::ResolutionRange {
@@ -533,6 +607,12 @@ impl CompiledStructure3dPredicate {
         let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
         match self {
             Self::U8Range { col, lo, hi } => {
+                if *col == Structure3dColumnId::LicenseKind && !soa.has_explicit_license_column() {
+                    let src_lut = license_range_to_source_lut(*lo, *hi);
+                    let col_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
+                        [base_chain_idx..base_chain_idx + n];
+                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut) & valid_mask;
+                }
                 let padded_col = soa.u8_column_padded(*col);
                 let simd_len = (padded_col.len().saturating_sub(base_chain_idx))
                     .min(n.next_multiple_of(32).min(64));
@@ -543,6 +623,12 @@ impl CompiledStructure3dPredicate {
                 ) & valid_mask
             }
             Self::U8Lut { col, lut } => {
+                if *col == Structure3dColumnId::LicenseKind && !soa.has_explicit_license_column() {
+                    let src_lut = license_lut_to_source_lut(lut);
+                    let col_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
+                        [base_chain_idx..base_chain_idx + n];
+                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut) & valid_mask;
+                }
                 let col_slice = &soa.u8_column(*col)[base_chain_idx..base_chain_idx + n];
                 crate::simd::eval_u8_lut_mask64(col_slice, lut) & valid_mask
             }
@@ -596,18 +682,22 @@ impl CompiledStructure3dPredicate {
     }
 }
 
-/// Zero-copy Structure-of-Arrays (`SoA`) view over the 8 structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
+/// Zero-copy Structure-of-Arrays (`SoA`) view over the structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaStructure3dView<'a> {
     num_chains: usize,
     u8_columns: [&'a [u8]; Structure3dColumnId::COUNT],
     u8_columns_padded: [&'a [u8]; Structure3dColumnId::COUNT],
+    has_explicit_license_col: bool,
     resolution_hundredths: &'a [u16],
     conf_counts: &'a [u16],
 }
 
 impl<'a> SoaStructure3dView<'a> {
     /// Parses and validates a zero-copy [`SoaStructure3dView`] from `section_bytes`.
+    ///
+    /// Supports both the 7-column `SoaStructure3dView` layout (`license_col_offset != 0`)
+    /// and legacy 6-column `.p3d` vaults (`license_col_offset == 0`) with zero migration.
     #[must_use]
     pub fn from_bytes(section_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
         let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
@@ -634,6 +724,16 @@ impl<'a> SoaStructure3dView<'a> {
             u8_columns_padded[i] = section_bytes.get(start..padded_end)?;
         }
 
+        let has_explicit_license_col = hdr.license_col_offset != 0;
+        let lic_idx = Structure3dColumnId::LicenseKind.as_usize();
+        if has_explicit_license_col {
+            let start = hdr.license_col_offset as usize;
+            let end = start.checked_add(expected_num_chains)?;
+            let padded_end = start.checked_add(u8_padded_len)?;
+            u8_columns[lic_idx] = section_bytes.get(start..end)?;
+            u8_columns_padded[lic_idx] = section_bytes.get(start..padded_end)?;
+        }
+
         let u16_byte_len = expected_num_chains.checked_mul(core::mem::size_of::<u16>())?;
         let res_start = hdr.resolution_offset as usize;
         let res_end = res_start.checked_add(u16_byte_len)?;
@@ -657,6 +757,7 @@ impl<'a> SoaStructure3dView<'a> {
             num_chains: expected_num_chains,
             u8_columns,
             u8_columns_padded,
+            has_explicit_license_col,
             resolution_hundredths,
             conf_counts,
         })
@@ -666,6 +767,13 @@ impl<'a> SoaStructure3dView<'a> {
     #[must_use]
     pub const fn num_chains(&self) -> usize {
         self.num_chains
+    }
+
+    /// Returns `true` when Section 4 contains an explicit `LicenseKind` `u8` column (`license_col_offset != 0`).
+    #[inline]
+    #[must_use]
+    pub const fn has_explicit_license_column(&self) -> bool {
+        self.has_explicit_license_col
     }
 
     #[inline]
@@ -739,6 +847,29 @@ impl<'a> SoaStructure3dView<'a> {
     #[must_use]
     pub const fn source(&self, chain_idx: usize) -> Option<StructureSource> {
         StructureSource::from_u8(self.source_kind(chain_idx))
+    }
+
+    /// Returns the raw `LicenseKind` discriminant (`1..=255`) for `chain_idx`, transparently
+    /// deriving from `source_kind` on legacy 6-column `.p3d` vaults (`license_col_offset == 0`).
+    #[inline]
+    #[must_use]
+    pub const fn license_kind_raw(&self, chain_idx: usize) -> u8 {
+        if self.has_explicit_license_col {
+            let raw = self.u8_columns[Structure3dColumnId::LicenseKind.as_usize()][chain_idx];
+            if raw != 0 {
+                return raw;
+            }
+        }
+        match self.source(chain_idx) {
+            Some(src) => src.default_license_kind().as_u8(),
+            None => 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn license_kind(&self, chain_idx: usize) -> Option<LicenseKind> {
+        LicenseKind::from_raw(self.license_kind_raw(chain_idx))
     }
 
     #[inline]
@@ -850,6 +981,37 @@ impl RawConformationEntry {
         let hi = (len >> 16) as u16;
         let hi_bytes = hi.to_le_bytes();
         (lo, [hi_bytes[0], hi_bytes[1], 0, 0, 0, 0, 0, 0])
+    }
+
+    /// Splits a 32-bit conformation extent byte length and per-chain [`LicenseKind`] into
+    /// `(frame_byte_len_lo, reserved_with_hi16_and_license)` (`reserved[2] = license.as_u8()`).
+    #[inline]
+    #[must_use]
+    pub const fn encode_frame_byte_len_and_license(
+        len: u32,
+        license: LicenseKind,
+    ) -> (u16, [u8; 8]) {
+        let lo = (len & 0xFFFF) as u16;
+        let hi = (len >> 16) as u16;
+        let hi_bytes = hi.to_le_bytes();
+        (
+            lo,
+            [hi_bytes[0], hi_bytes[1], license.as_u8(), 0, 0, 0, 0, 0],
+        )
+    }
+
+    /// Returns the per-conformation [`LicenseKind`] stored in `reserved[2]`, falling back to
+    /// `self.source().map(StructureSource::default_license_kind)` when `reserved[2] == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn license_kind(&self) -> Option<LicenseKind> {
+        match LicenseKind::from_raw(self.reserved[2]) {
+            Some(lic) => Some(lic),
+            None => match self.source() {
+                Some(src) => Some(src.default_license_kind()),
+                None => None,
+            },
+        }
     }
 
     /// Reconstructs the 32-bit conformation frame byte length from `frame_byte_len` (low 16 bits)

@@ -948,6 +948,16 @@ fn optimize_and(
                 }
                 kept_exprs.push(FilterExpr::Pred(pred));
             }
+            FieldPredicate::StructureLicense { licenses, polarity } => {
+                // Note: `license` can also evaluate against a standalone 1D `.pvault` file's
+                // header `LicensePolicy` when no `.p3d` vault is attached, so it does NOT set
+                // `has_p3d_pred = true` (`has_3d = false AND license = 'cc-by-4.0'` is satisfiable).
+                if licenses.is_empty() && *polarity == PredicatePolarity::Positive {
+                    bump_rewrite(rewrites);
+                    return FilterExpr::Empty;
+                }
+                kept_exprs.push(FilterExpr::Pred(pred));
+            }
             FieldPredicate::Structure3diMotif { .. } => {
                 has_p3d_pred = true;
                 kept_exprs.push(FilterExpr::Pred(pred));

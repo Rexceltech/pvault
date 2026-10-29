@@ -188,6 +188,44 @@ impl MetadataIndex {
         found
     }
 
+    /// Multi-match exact accession lookup returning all `SeqId`s with exact `accession`
+    /// across front-coded buckets (used by unified `.p3d` vaults where multiple datasets
+    /// share the same primary accession).
+    #[must_use]
+    pub fn lookup_all_accessions(&self, accession: &str) -> Vec<SeqId> {
+        let n_buckets = self.bucket_count();
+        if n_buckets == 0 || accession.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for b_idx in self.find_candidate_bucket(accession)..n_buckets {
+            let mut keep_going = true;
+            self.scan_bucket(
+                b_idx,
+                ACC_BUCKET_SIZE,
+                |_, acc_str, seq_id_raw| match acc_str.cmp(accession) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => {
+                        if let Some(sid) = SeqId::new(seq_id_raw)
+                            && !out.contains(&sid)
+                        {
+                            out.push(sid);
+                        }
+                        true
+                    }
+                    std::cmp::Ordering::Greater => {
+                        keep_going = false;
+                        false
+                    }
+                },
+            );
+            if !keep_going {
+                break;
+            }
+        }
+        out
+    }
+
     /// Prefix scan over sorted accessions returning a `RoaringBitmap` of matching `SeqId`s.
     #[must_use]
     pub fn lookup_accession_prefix(&self, prefix: &str) -> RoaringBitmap {

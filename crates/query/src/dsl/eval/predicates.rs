@@ -53,6 +53,7 @@ impl<S: VaultStorage> VaultService<S> {
 
             // Tier 3B: .p3d 3D Structural, 3Di Motif, Secondary Structure & Hinge Dynamics
             FieldPredicate::StructureSource { .. }
+            | FieldPredicate::StructureLicense { .. }
             | FieldPredicate::Structure3diMotif { .. }
             | FieldPredicate::Structure3d { .. } => {
                 Ok(self.eval_fused_p3d_predicates(candidates, &[pred]))

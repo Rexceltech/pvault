@@ -97,6 +97,7 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::PctId(np) => self.pct_id_preds.push(np),
             FieldPredicate::Cov(np) => self.cov_preds.push(np),
             FieldPredicate::StructureSource { .. }
+            | FieldPredicate::StructureLicense { .. }
             | FieldPredicate::Structure3diMotif { .. }
             | FieldPredicate::Structure3d { .. } => {
                 self.p3d_preds.push(p);

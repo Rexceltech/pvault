@@ -45,14 +45,23 @@ fn estimate_alignment_tm_score(pct_id: u8, cov_query: u8, cov_target: u8) -> f32
 }
 
 #[inline]
-fn format_structure_source_label(conf: Option<&RawConformationEntry>) -> String {
-    match conf.and_then(RawConformationEntry::source) {
-        Some(StructureSource::Experimental) => "pdb",
-        Some(StructureSource::Af3OrBoltz2) => "af2",
-        Some(StructureSource::EsmFold) => "esmfold",
-        None => "unknown",
-    }
-    .to_owned()
+fn format_structure_source_and_license(
+    soa: &pvault_core::types::SoaStructure3dView<'_>,
+    c_idx: usize,
+    conf: Option<&RawConformationEntry>,
+) -> (String, String) {
+    let src = soa
+        .source(c_idx)
+        .or_else(|| conf.and_then(RawConformationEntry::source));
+    let lic = soa
+        .license_kind(c_idx)
+        .or_else(|| conf.and_then(RawConformationEntry::license_kind))
+        .or_else(|| src.map(StructureSource::default_license_kind));
+    (
+        src.map_or("unknown", StructureSource::as_str).to_owned(),
+        lic.map_or("unknown", pvault_core::types::LicenseKind::default_spdx_id)
+            .to_owned(),
+    )
 }
 
 fn unpack_candidate_into_scratch(
@@ -464,7 +473,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
             let state0_conf = confs.get(entry.first_conf_id as usize);
             let mean_plddt = state0_conf.map_or(0, |c| c.mean_plddt);
-            let source_label = format_structure_source_label(state0_conf);
+            let (source_label, license_label) =
+                format_structure_source_and_license(&view.soa_3d(), c_idx, state0_conf);
 
             let (tm_score, superposed_rmsd_angstroms, lddt, fold_class) = self
                 .evaluate_candidate_superposition(
@@ -486,6 +496,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 span_len: entry.span_len,
                 mean_plddt,
                 source: source_label,
+                license: license_label,
                 alignment_score: aln.score,
                 bit_score: ka.bit_score,
                 e_value: ka.e_value,
@@ -561,6 +572,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             return Vec::new();
         }
         let view = self.index_view();
+        let soa = view.soa_3d();
         let chains = view.chains();
         let confs = view.confs();
         let db_total_residues = view.header().num_chains.max(1).saturating_mul(300);
@@ -604,7 +616,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             );
             let state0_conf = confs.get(entry.first_conf_id as usize);
             let mean_plddt = state0_conf.map_or(0, |c| c.mean_plddt);
-            let source_label = format_structure_source_label(state0_conf);
+            let (source_label, license_label) =
+                format_structure_source_and_license(&soa, chain_ord as usize, state0_conf);
             let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
             let est_tm = estimate_alignment_tm_score(eff_pct, aln.cov_query, aln.cov_target);
             let fold_class = FoldSimilarityClass::from_tm_score(est_tm);
@@ -619,6 +632,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 span_len: entry.span_len,
                 mean_plddt,
                 source: source_label,
+                license: license_label,
                 alignment_score: aln.score,
                 bit_score: ka.bit_score,
                 e_value: ka.e_value,

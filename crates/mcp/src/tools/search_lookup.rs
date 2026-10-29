@@ -134,6 +134,8 @@ fn run_mcp_search_3di<S: VaultStorage>(
                 "secondary_accession": h.secondary_accession,
                 "span_len": h.span_len,
                 "mean_plddt": h.mean_plddt,
+                "source": h.source,
+                "license": h.license,
                 "alignment_score": h.alignment_score,
                 "bit_score": h.bit_score,
                 "e_value": h.e_value,

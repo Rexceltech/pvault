@@ -1,7 +1,9 @@
 //! Predicate Productions & Scalar Value Parsers (`pvault_query::dsl::parser::predicates`).
 
 use pvault_core::search::PrositePattern;
-use pvault_core::types::{ClusterId, Percentage, PfamTier, SeqId, StructureSource, TaxId};
+use pvault_core::types::{
+    ClusterId, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
+};
 
 use super::Parser;
 use super::lexer::{SpannedToken, Token};
@@ -540,9 +542,10 @@ impl<'a> Parser<'a> {
                 })?;
                 let raw = extract_string_token(field_name, item_sp)?;
                 self.bump_nodes(1, item_sp.offset)?;
-                let src = parse_structure_source_str(&raw, item_sp.offset)?;
-                if !sources.contains(&src) {
-                    sources.push(src);
+                for src in parse_structure_source_set(&raw, item_sp.offset)? {
+                    if !sources.contains(&src) {
+                        sources.push(src);
+                    }
                 }
                 match self.peek() {
                     Some(SpannedToken {
@@ -589,14 +592,103 @@ impl<'a> Parser<'a> {
             )
         })?;
         let raw = extract_string_token(field_name, val_sp)?;
-        let src = parse_structure_source_str(&raw, val_sp.offset)?;
+        let sources = parse_structure_source_set(&raw, val_sp.offset)?;
         let pol = if op == CompOp::Eq {
             PredicatePolarity::Positive
         } else {
             PredicatePolarity::Negated
         };
         Ok(FieldPredicate::StructureSource {
-            sources: vec![src],
+            sources,
+            polarity: pol,
+        })
+    }
+
+    pub(super) fn parse_structure_license_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut polarity = PredicatePolarity::Positive;
+        if self.consume_ident_eq("NOT").is_some() {
+            polarity = PredicatePolarity::Negated;
+        }
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            if !matches!(
+                self.next(),
+                Some(SpannedToken {
+                    tok: Token::LParen,
+                    ..
+                })
+            ) {
+                anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
+            }
+            let mut licenses = Vec::new();
+            loop {
+                let item_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                    )
+                })?;
+                let raw = extract_string_token(field_name, item_sp)?;
+                self.bump_nodes(1, item_sp.offset)?;
+                for lic in parse_structure_license_set(&raw, item_sp.offset)? {
+                    if !licenses.contains(&lic) {
+                        licenses.push(lic);
+                    }
+                }
+                match self.peek() {
+                    Some(SpannedToken {
+                        tok: Token::Comma, ..
+                    }) => {
+                        self.next();
+                    }
+                    Some(SpannedToken {
+                        tok: Token::RParen, ..
+                    }) => {
+                        self.next();
+                        break;
+                    }
+                    Some(other) => anyhow::bail!(
+                        "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
+                        other.offset,
+                        other.tok
+                    ),
+                    None => anyhow::bail!(
+                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                    ),
+                }
+            }
+            return Ok(FieldPredicate::StructureLicense { licenses, polarity });
+        }
+
+        if matches!(polarity, PredicatePolarity::Negated) {
+            anyhow::bail!("Expected 'IN' after 'NOT' for field '{field_name}'");
+        }
+
+        let op_sp = self
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Expected '=', '!=', or 'IN' after '{field_name}'"))?;
+        let Token::Op(op @ (CompOp::Eq | CompOp::Ne)) = op_sp.tok else {
+            anyhow::bail!(
+                "Field '{field_name}' only supports '=', '!=', or 'IN (...)' at byte offset {}",
+                op_sp.offset
+            );
+        };
+        let val_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected license value after '{}' for '{field_name}'",
+                op.as_str()
+            )
+        })?;
+        let raw = extract_string_token(field_name, val_sp)?;
+        let licenses = parse_structure_license_set(&raw, val_sp.offset)?;
+        let pol = if op == CompOp::Eq {
+            PredicatePolarity::Positive
+        } else {
+            PredicatePolarity::Negated
+        };
+        Ok(FieldPredicate::StructureLicense {
+            licenses,
             polarity: pol,
         })
     }
@@ -842,15 +934,72 @@ fn classify_like_pattern(raw_pat: &str, polarity: PredicatePolarity) -> StringMa
     }
 }
 
-fn parse_structure_source_str(raw: &str, offset: usize) -> anyhow::Result<StructureSource> {
+fn parse_structure_source_set(raw: &str, offset: usize) -> anyhow::Result<Vec<StructureSource>> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "pdb" | "experimental" | "xray" | "cryoem" | "nmr" => Ok(StructureSource::Experimental),
-        "afdb" | "af2" | "af3" | "alphafold" | "boltz2" | "boltz" => {
-            Ok(StructureSource::Af3OrBoltz2)
+        "pdb" | "pdb100" | "wwpdb" => Ok(vec![StructureSource::WwPdb]),
+        "afdb_swissprot" | "swissprot" | "afdb-swissprot" => {
+            Ok(vec![StructureSource::AfdbSwissProt])
         }
-        "esmatlas" | "esmfold" | "esm" => Ok(StructureSource::EsmFold),
+        "afdb_proteome" | "proteome" | "afdb_ecoli" | "ecoli" | "afdb-proteome" => {
+            Ok(vec![StructureSource::AfdbProteome])
+        }
+        "scope40" | "scope" | "scop" => Ok(vec![StructureSource::Scope40]),
+        "esmatlas" | "esmfold" | "esm" => Ok(vec![StructureSource::EsmFold]),
+        "boltz" | "boltz2" | "openfold" | "boltz_openfold" => {
+            Ok(vec![StructureSource::BoltzOpenFold])
+        }
+        "af3" | "alphafold3" | "alphafold_3" => Ok(vec![StructureSource::AlphaFold3]),
+        "custom" => Ok(vec![StructureSource::Custom]),
+        // Umbrella sets:
+        "experimental" | "xray" | "cryoem" | "nmr" => {
+            Ok(vec![StructureSource::WwPdb, StructureSource::Scope40])
+        }
+        "afdb" | "af2" | "alphafold" => Ok(vec![
+            StructureSource::AfdbSwissProt,
+            StructureSource::AfdbProteome,
+        ]),
+        "predicted" => Ok(vec![
+            StructureSource::AfdbSwissProt,
+            StructureSource::AfdbProteome,
+            StructureSource::EsmFold,
+            StructureSource::BoltzOpenFold,
+            StructureSource::AlphaFold3,
+        ]),
         _ => anyhow::bail!(
-            "Unknown structure source '{raw}' at byte offset {offset} (expected 'pdb', 'afdb'/'af3'/'boltz2', or 'esmatlas'/'esmfold')"
+            "Unknown structure source '{raw}' at byte offset {offset} (expected 'pdb100'/'pdb', 'afdb_swissprot', 'afdb_proteome', 'scope40', 'esmfold'/'esmatlas', 'boltz', 'alphafold3'/'af3', 'custom', or umbrella 'experimental'/'afdb'/'predicted')"
+        ),
+    }
+}
+
+fn parse_structure_license_set(raw: &str, offset: usize) -> anyhow::Result<Vec<LicenseKind>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cc0" | "cc0-1.0" | "public_domain" | "public-domain" => {
+            Ok(vec![LicenseKind::Cc0PublicDomain])
+        }
+        "cc-by" | "cc-by-4.0" | "cc_by_4" | "cc_by" | "attribution" => {
+            Ok(vec![LicenseKind::CcBy4Attribution])
+        }
+        "permissive" | "mit" | "apache" | "apache-2.0" | "bsd" => {
+            Ok(vec![LicenseKind::PermissiveOpenSource])
+        }
+        "cc-by-sa" | "cc-by-sa-4.0" | "cc_by_sa_4" | "cc_by_sa" | "sharealike" | "share-alike" => {
+            Ok(vec![LicenseKind::CcBySa4ShareAlike])
+        }
+        "proprietary" | "customer" | "private" | "internal" => {
+            Ok(vec![LicenseKind::ProprietaryCustomer])
+        }
+        "non_commercial" | "non-commercial" | "nc" | "academic" | "af3_nc" => {
+            Ok(vec![LicenseKind::NonCommercialRestricted])
+        }
+        // Umbrella sets:
+        "commercial_ok" | "commercial" | "commercial-ok" => Ok(vec![
+            LicenseKind::Cc0PublicDomain,
+            LicenseKind::CcBy4Attribution,
+            LicenseKind::PermissiveOpenSource,
+            LicenseKind::CcBySa4ShareAlike,
+        ]),
+        _ => anyhow::bail!(
+            "Unknown license '{raw}' at byte offset {offset} (expected 'cc0-1.0'/'cc0', 'cc-by-4.0'/'cc-by', 'permissive'/'apache-2.0', 'cc-by-sa-4.0'/'cc-by-sa', 'proprietary', 'non_commercial'/'nc', or umbrella 'commercial_ok')"
         ),
     }
 }

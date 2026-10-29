@@ -1,22 +1,25 @@
 //! Streaming Tar/Directory/File 3D Structure Ingestion Pipeline (`pvault_storage::p3d::writer::ingest`).
 
 use super::{PreparedP3dChain, StructureVaultWriter, align_up_u64};
+use crate::backend::VaultStorage;
 use crate::config::PvaultResourceConfig;
 use crate::format::p3d_pack_companion_path;
 use crate::metadata::HeaderPageCodec;
 use crate::p3d::format::{P3dChainInput, P3dVariantInput};
+use crate::p3d::reader::StructureVaultReader;
 use crate::spool::{
     BufferedFileStream, lookup_or_hash_input_artifact, record_in_memory_input_artifact,
 };
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use flate2::read::MultiGzDecoder;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{AnchoredTorsionFrame, compute_backbone_rmsd};
 use pvault_3d::pdb_ingest::{CompressionWrapping, ParsedStructureChain, parse_structure_bytes};
 use pvault_3d::state3di::extract_3di_sequence;
+use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
-    DatasetProvenance, MemberPos, OwnedInputArtifact, OwnedInputLineageTopology, ProvenancePreset,
-    ResidueSpan, StructureSource,
+    DatasetProvenance, LicenseKind, MemberPos, OwnedInputArtifact, OwnedInputLineageTopology,
+    P3dChainId, ProvenancePreset, ResidueSpan, SeqId, StructureSource,
 };
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -36,13 +39,14 @@ pub enum P3dIngestErrorPolicy {
     FailFastStrict = 1,
 }
 
-/// Configuration options for [`ingest_3d_path`].
+/// Configuration options for [`ingest_3d_path`], [`ingest_3d_paths`], and [`merge_p3d_vaults`].
 #[derive(Clone, Debug)]
 pub struct P3dIngestOptions {
     pub preset: Option<ProvenancePreset>,
     pub release_version: Option<String>,
     pub provenance_override: Option<DatasetProvenance>,
     pub source_override: Option<StructureSource>,
+    pub license_override: Option<LicenseKind>,
     pub chain_filter: Option<char>,
     pub header_codec: HeaderPageCodec,
     pub error_policy: P3dIngestErrorPolicy,
@@ -55,6 +59,7 @@ impl Default for P3dIngestOptions {
             release_version: None,
             provenance_override: None,
             source_override: None,
+            license_override: None,
             chain_filter: None,
             header_codec: HeaderPageCodec::Lz4,
             error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
@@ -137,10 +142,41 @@ fn strip_structure_extensions(name: &str) -> Option<(&str, bool)> {
     None
 }
 
+#[inline]
+fn infer_source_from_path_hint(path: &Path) -> Option<StructureSource> {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname.contains("scope") {
+        Some(StructureSource::Scope40)
+    } else if fname.contains("swissprot") {
+        Some(StructureSource::AfdbSwissProt)
+    } else if fname.contains("up000")
+        || fname.contains("proteome")
+        || fname.contains("ecoli")
+        || (fname.contains("afdb") && !fname.contains("swissprot"))
+    {
+        Some(StructureSource::AfdbProteome)
+    } else if fname.contains("esm") {
+        Some(StructureSource::EsmFold)
+    } else if fname.contains("boltz") || fname.contains("openfold") {
+        Some(StructureSource::BoltzOpenFold)
+    } else if fname.contains("af3") || fname.contains("alphafold3") {
+        Some(StructureSource::AlphaFold3)
+    } else if fname.contains("pdb") || fname.contains("wwpdb") {
+        Some(StructureSource::WwPdb)
+    } else {
+        None
+    }
+}
+
 fn decode_structure_entry(
     entry: &RawArchiveEntry,
     measure_rmsd: bool,
     source_override: Option<StructureSource>,
+    license_override: Option<LicenseKind>,
     chain_filter: Option<char>,
 ) -> anyhow::Result<DecodedBatchItem> {
     let mut decompressed_buf = Vec::new();
@@ -184,7 +220,10 @@ fn decode_structure_entry(
             &mut sampled_rmsd_max,
             &mut sampled_rmsd_count,
         )? {
-            out_chains.push(StructureVaultWriter::prepare_chain_input(chain_input)?);
+            out_chains.push(StructureVaultWriter::prepare_chain_input_with_license(
+                chain_input,
+                license_override,
+            )?);
         }
     }
 
@@ -292,6 +331,7 @@ fn process_entry_batch(
                     entry,
                     measure_rmsd,
                     options.source_override,
+                    options.license_override,
                     options.chain_filter,
                 ),
             )
@@ -565,21 +605,92 @@ fn ingest_directory_batches(
     Ok(input_bytes)
 }
 
+fn ensure_output_does_not_alias_inputs(
+    input_paths: &[PathBuf],
+    output_path: &Path,
+) -> anyhow::Result<()> {
+    let out_canon = fs::canonicalize(output_path).ok();
+    for inp in input_paths {
+        if inp == output_path {
+            anyhow::bail!(
+                "Output path '{}' must not alias input path '{}'",
+                output_path.display(),
+                inp.display()
+            );
+        }
+        if let (Some(oc), Ok(ic)) = (out_canon.as_ref(), fs::canonicalize(inp))
+            && oc == &ic
+        {
+            anyhow::bail!(
+                "Output path '{}' resolves to the same file as input path '{}'",
+                output_path.display(),
+                inp.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn build_multi_artifact_topology(
+    artifacts: &[OwnedInputArtifact],
+) -> Option<OwnedInputLineageTopology> {
+    if artifacts.is_empty() {
+        return None;
+    }
+    if artifacts.len() == 1 {
+        return Some(OwnedInputLineageTopology::SingleStream(
+            artifacts[0].clone(),
+        ));
+    }
+    let file_count = NonZeroU32::new(u32::try_from(artifacts.len()).unwrap_or(u32::MAX))
+        .unwrap_or(NonZeroU32::MIN);
+    let total_sum: u64 = artifacts
+        .iter()
+        .map(|a| a.byte_len.get())
+        .fold(0u64, u64::saturating_add);
+    let total_bytes = NonZeroU64::new(total_sum.max(1)).unwrap_or(NonZeroU64::MIN);
+    let merkle_root = if artifacts.iter().all(|a| a.sha256.is_none()) {
+        None
+    } else {
+        let mut hasher = Sha256Hasher::new();
+        for art in artifacts {
+            hasher.update(art.file_name.as_bytes());
+            hasher.update(&art.byte_len.get().to_le_bytes());
+            if let Some(d) = art.sha256 {
+                hasher.update(&d.to_bytes());
+            } else {
+                hasher.update(&[0u8; 32]);
+            }
+        }
+        Some(hasher.finalize())
+    };
+    Some(OwnedInputLineageTopology::StructureShards {
+        file_count,
+        total_bytes,
+        merkle_root,
+    })
+}
+
 fn resolve_ingest_provenance(
     lower_name: &str,
+    is_multi_input: bool,
     options: &P3dIngestOptions,
     writer: &StructureVaultWriter,
-    primary_artifact: Option<OwnedInputArtifact>,
+    artifacts: &[OwnedInputArtifact],
 ) -> DatasetProvenance {
     let mut prov = if let Some(ref custom_prov) = options.provenance_override {
         custom_prov.clone()
     } else {
         let inferred_preset = options.preset.unwrap_or_else(|| {
-            if lower_name.contains("up000")
+            if is_multi_input {
+                ProvenancePreset::UnifiedStructures3d
+            } else if lower_name.contains("up000")
                 || lower_name.contains("afdb")
                 || lower_name.contains("alphafold")
                 || lower_name.starts_with("af-")
-                || writer.first_chain_source() == Some(StructureSource::Af3OrBoltz2)
+                || writer
+                    .first_chain_source()
+                    .is_some_and(StructureSource::is_afdb)
             {
                 ProvenancePreset::AlphaFoldDbV4
             } else {
@@ -592,6 +703,7 @@ fn resolve_ingest_provenance(
             .unwrap_or_else(|| match inferred_preset {
                 ProvenancePreset::AlphaFoldDbV4 => "v4".to_owned(),
                 ProvenancePreset::WwPdb => "wwpdb".to_owned(),
+                ProvenancePreset::UnifiedStructures3d => "unified".to_owned(),
                 _ => "1.0".to_owned(),
             });
         DatasetProvenance::from_preset(inferred_preset, release)
@@ -599,8 +711,7 @@ fn resolve_ingest_provenance(
     prov.ingested_at_unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    if let Some(art) = primary_artifact {
-        let topology = OwnedInputLineageTopology::SingleStream(art);
+    if let Some(topology) = build_multi_artifact_topology(artifacts) {
         prov.merkle_root_sha256 = topology.compute_merkle_root();
         prov.topology = Some(topology);
     }
@@ -608,14 +719,19 @@ fn resolve_ingest_provenance(
     prov
 }
 
-/// High-throughput parallel 3D structure ingestion from a single `.cif`/`.pdb`/`.gz` file,
-/// directory of structure files, or `.tar`/`.tar.gz` proteome archive (e.g. `UP000000625_83333_ECOLI_v4.tar`)
-/// into an atomic `.p3d` Orthogonal Structural Vault.
-pub fn ingest_3d_path(
-    input_path: &Path,
+/// High-throughput parallel 3D structure ingestion from one or more `.cif`/`.pdb`/`.gz` files,
+/// directories of structure files, or `.tar`/`.tar.gz` proteome archives into a single atomic `.p3d`
+/// Orthogonal Structural Vault.
+pub fn ingest_3d_paths(
+    input_paths: &[PathBuf],
     output_path: &Path,
     options: &P3dIngestOptions,
 ) -> anyhow::Result<P3dIngestReport> {
+    if input_paths.is_empty() {
+        anyhow::bail!("At least one --input path is required for ingest_3d_paths");
+    }
+    ensure_output_does_not_alias_inputs(input_paths, output_path)?;
+
     let t0 = Instant::now();
     let spool_dir = output_path
         .parent()
@@ -625,47 +741,65 @@ pub fn ingest_3d_path(
         .with_header_codec(options.header_codec)
         .with_spool_dir(spool_dir);
     let mut acc = BatchMetricsAccumulator::default();
+    let mut total_input_bytes = 0u64;
+    let mut artifacts = Vec::with_capacity(input_paths.len());
 
-    let file_name_str = input_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("structures");
-    let lower_name = file_name_str.to_ascii_lowercase();
-    let ext = input_path.extension().and_then(|s| s.to_str());
-    let is_tar = ext
-        .is_some_and(|e| e.eq_ignore_ascii_case("tar") || e.eq_ignore_ascii_case("tgz"))
-        || lower_name.ends_with(".tar.gz");
-
-    let (input_bytes, primary_artifact) = if input_path.is_dir() {
-        let bytes = ingest_directory_batches(input_path, options, &mut writer, &mut acc)?;
-        (bytes, None)
-    } else if is_tar {
-        let bytes = fs::metadata(input_path).map_or(0, |m| m.len());
-        {
-            let mut stream = BufferedFileStream::open(input_path)?;
-            stream_tar_archive(&mut stream, options, &mut writer, &mut acc)?;
+    for input_path in input_paths {
+        let mut scoped_opts = options.clone();
+        if scoped_opts.source_override.is_none() {
+            scoped_opts.source_override = infer_source_from_path_hint(input_path);
         }
-        (bytes, Some(lookup_or_hash_input_artifact(input_path)))
-    } else {
-        let payload = fs::read(input_path)?;
-        let bytes = payload.len() as u64;
-        let artifact = record_in_memory_input_artifact(input_path, &payload);
-        let batch = vec![RawArchiveEntry {
-            name: file_name_str.to_owned(),
-            payload,
-        }];
-        process_entry_batch(&batch, options, &mut writer, &mut acc)?;
-        (bytes, Some(artifact))
-    };
+        let file_name_str = input_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("structures");
+        let lower_name = file_name_str.to_ascii_lowercase();
+        let ext = input_path.extension().and_then(|s| s.to_str());
+        let is_tar = ext
+            .is_some_and(|e| e.eq_ignore_ascii_case("tar") || e.eq_ignore_ascii_case("tgz"))
+            || lower_name.ends_with(".tar.gz");
 
-    if writer.num_chains() == 0 {
-        anyhow::bail!(
-            "No valid 3D polypeptide chains found in '{}'",
-            input_path.display()
-        );
+        if input_path.is_dir() {
+            let bytes = ingest_directory_batches(input_path, &scoped_opts, &mut writer, &mut acc)?;
+            total_input_bytes += bytes;
+        } else if is_tar {
+            let bytes = fs::metadata(input_path).map_or(0, |m| m.len());
+            {
+                let mut stream = BufferedFileStream::open(input_path)?;
+                stream_tar_archive(&mut stream, &scoped_opts, &mut writer, &mut acc)?;
+            }
+            total_input_bytes += bytes;
+            artifacts.push(lookup_or_hash_input_artifact(input_path));
+        } else {
+            let payload = fs::read(input_path)?;
+            let bytes = payload.len() as u64;
+            let artifact = record_in_memory_input_artifact(input_path, &payload);
+            let batch = vec![RawArchiveEntry {
+                name: file_name_str.to_owned(),
+                payload,
+            }];
+            process_entry_batch(&batch, &scoped_opts, &mut writer, &mut acc)?;
+            total_input_bytes += bytes;
+            artifacts.push(artifact);
+        }
     }
 
-    let prov = resolve_ingest_provenance(&lower_name, options, &writer, primary_artifact);
+    if writer.num_chains() == 0 {
+        anyhow::bail!("No valid 3D polypeptide chains found in input path(s)");
+    }
+
+    let first_lower = input_paths[0]
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("structures")
+        .to_ascii_lowercase();
+    let prov = resolve_ingest_provenance(
+        &first_lower,
+        input_paths.len() > 1,
+        options,
+        &writer,
+        &artifacts,
+    );
     writer.set_provenance(prov.clone());
     writer.finish(output_path)?;
 
@@ -691,12 +825,256 @@ pub fn ingest_3d_path(
         total_residues: acc.total_residues,
         skipped_entries: acc.skipped_entries,
         deduplicated_pdb_entries: acc.deduplicated_pdb_entries,
-        input_bytes,
+        input_bytes: total_input_bytes,
         output_p3d_bytes,
         elapsed_secs: t0.elapsed().as_secs_f64(),
         sampled_rmsd_count: acc.sampled_rmsd_count,
         mean_backbone_rmsd_angstroms: mean_rmsd,
         max_backbone_rmsd_angstroms: acc.sampled_rmsd_max,
+        provenance: prov,
+    })
+}
+
+/// High-throughput parallel 3D structure ingestion from a single `.cif`/`.pdb`/`.gz` file,
+/// directory of structure files, or `.tar`/`.tar.gz` proteome archive (e.g. `UP000000625_83333_ECOLI_v4.tar`)
+/// into an atomic `.p3d` Orthogonal Structural Vault.
+pub fn ingest_3d_path(
+    input_path: &Path,
+    output_path: &Path,
+    options: &P3dIngestOptions,
+) -> anyhow::Result<P3dIngestReport> {
+    ingest_3d_paths(&[input_path.to_path_buf()], output_path, options)
+}
+
+fn prepare_multi_conf_merged_chain(
+    reader: &StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    cid: P3dChainId,
+    entry: &pvault_core::types::RawP3dChainEntry,
+    conf_count: u16,
+    confs: &[pvault_core::types::RawConformationEntry],
+    source: StructureSource,
+    license: LicenseKind,
+) -> anyhow::Result<PreparedP3dChain> {
+    let resolved = reader.load_chain(cid)?;
+    let conf_range = entry.conf_id_range(conf_count);
+    let var_confs = &confs[(conf_range.start as usize) + 1..conf_range.end as usize];
+    let variants = resolved
+        .ensemble
+        .variant_deltas
+        .into_iter()
+        .zip(var_confs)
+        .map(|(delta, vc)| P3dVariantInput {
+            delta,
+            condition_dict_id: vc.condition_dict_id,
+            source: vc.source().unwrap_or(source),
+            mean_plddt: vc.mean_plddt,
+        })
+        .collect();
+    StructureVaultWriter::prepare_chain_input_with_license(
+        P3dChainInput {
+            accession: resolved.accession,
+            secondary_accession: resolved.secondary_accession,
+            description: resolved.description,
+            tax_id: resolved.tax_id,
+            residues: resolved.residues,
+            span: resolved.span,
+            resolution: resolved.resolution,
+            source,
+            mean_plddt: resolved.mean_plddt,
+            states_3di: resolved.states_3di,
+            state0_frame: resolved.ensemble.state0,
+            variants,
+        },
+        Some(license),
+    )
+}
+
+fn append_vault_chains_to_writer(
+    reader: &StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    path_source_hint: Option<StructureSource>,
+    options: &P3dIngestOptions,
+    writer: &mut StructureVaultWriter,
+    total_residues: &mut u64,
+    num_conformations: &mut u64,
+) -> anyhow::Result<()> {
+    let view = reader.index_view();
+    let chains = view.chains();
+    let confs = view.confs();
+    let soa = view.soa_3d();
+
+    for (c_idx, entry) in chains.iter().enumerate() {
+        let cid_u32 = u32::try_from(c_idx)?;
+        let (Some(cid), Some(seq_hash), Some(span)) = (
+            P3dChainId::new(cid_u32),
+            entry.seq_hash(),
+            entry.residue_span(),
+        ) else {
+            continue;
+        };
+
+        let raw_source = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+        let source = if let Some(over) = options.source_override {
+            over
+        } else if !soa.has_explicit_license_column()
+            && let Some(hint) = path_source_hint
+        {
+            hint
+        } else {
+            raw_source
+        };
+        let license = options.license_override.unwrap_or_else(|| {
+            if soa.has_explicit_license_column() {
+                soa.license_kind(c_idx)
+                    .unwrap_or_else(|| source.default_license_kind())
+            } else {
+                source.default_license_kind()
+            }
+        });
+
+        let conf_count = soa.conf_count(c_idx);
+        if conf_count == 1 {
+            let state0_conf = confs
+                .get(entry.first_conf_id as usize)
+                .ok_or_else(|| anyhow::anyhow!("State 0 conformation out of bounds"))?;
+            let extent = state0_conf
+                .frame_extent()
+                .ok_or_else(|| anyhow::anyhow!("Invalid State 0 frame_extent"))?;
+            let state0_bytes = reader.storage().fetch_extent(extent)?.to_vec();
+            let (packed_3di_slice, _) = reader.chain_3di_packed(cid)?;
+            let residues = reader.unpack_chain_residues(cid)?;
+            let sid = SeqId::new(cid_u32)
+                .ok_or_else(|| anyhow::anyhow!("Invalid SeqId for chain {cid_u32}"))?;
+            let (accession, description) = reader
+                .metadata()
+                .get_header(sid)
+                .unwrap_or_else(|_| (format!("chain_{cid_u32}"), String::new()));
+
+            *total_residues += u64::from(span.len.get());
+            *num_conformations += 1;
+            writer.add_prepared_chain(PreparedP3dChain {
+                accession,
+                secondary_accession: reader.secondary_accession(cid).map(str::to_owned),
+                description,
+                tax_id: reader.metadata().seq_tax_id(sid),
+                seq_hash,
+                span,
+                resolution: soa.resolution(c_idx),
+                source,
+                license,
+                mean_plddt: soa.mean_plddt_q(c_idx),
+                min_plddt_q: soa.min_plddt_q(c_idx),
+                helix_pct_q: soa.helix_pct_q(c_idx),
+                sheet_pct_q: soa.sheet_pct_q(c_idx),
+                coil_pct_q: soa.coil_pct_q(c_idx),
+                packed_3di: packed_3di_slice.to_vec(),
+                residues,
+                state0_bytes_if_no_variants: Some(state0_bytes),
+                state0_with_variants: None,
+                num_conformations: 1,
+            })?;
+        } else {
+            let prepared = prepare_multi_conf_merged_chain(
+                reader, cid, entry, conf_count, confs, source, license,
+            )?;
+            *total_residues += u64::from(prepared.span.len.get());
+            *num_conformations += prepared.num_conformations;
+            writer.add_prepared_chain(prepared)?;
+        }
+    }
+    Ok(())
+}
+
+/// Zero-redecode merge of multiple existing `.p3d` Structural Vaults into a single unified `.p3d`
+/// container (`INV-MERGE-3D-ZERO-REDECODE`).
+///
+/// For single-conformation (`State 0`) chains, copies pre-encoded `AnchoredTorsionFrame` bytes
+/// directly from each source `.p3d.pack` and 5-bit `packed_3di` slices from Section 3 without
+/// re-running `NeRF` coordinate reconstruction or `3Di` extraction.
+pub fn merge_p3d_vaults(
+    input_vaults: &[PathBuf],
+    output_path: &Path,
+    options: &P3dIngestOptions,
+) -> anyhow::Result<P3dIngestReport> {
+    if input_vaults.is_empty() {
+        anyhow::bail!("At least one --input .p3d vault is required for merge_p3d_vaults");
+    }
+    ensure_output_does_not_alias_inputs(input_vaults, output_path)?;
+
+    let t0 = Instant::now();
+    let spool_dir = output_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut writer = StructureVaultWriter::new()
+        .with_header_codec(options.header_codec)
+        .with_spool_dir(spool_dir);
+
+    let mut total_input_bytes = 0u64;
+    let mut total_residues = 0u64;
+    let mut num_conformations = 0u64;
+    let mut artifacts = Vec::with_capacity(input_vaults.len());
+    let mut first_vault_prov: Option<DatasetProvenance> = None;
+
+    for vault_path in input_vaults {
+        let hot_bytes = fs::metadata(vault_path).map_or(0, |m| m.len());
+        let pack_bytes = fs::metadata(p3d_pack_companion_path(vault_path)).map_or(0, |m| m.len());
+        total_input_bytes += hot_bytes + pack_bytes;
+        artifacts.push(lookup_or_hash_input_artifact(vault_path));
+
+        let reader = StructureVaultReader::open_path(vault_path)?;
+        if first_vault_prov.is_none() {
+            first_vault_prov = Some(reader.provenance());
+        }
+        append_vault_chains_to_writer(
+            &reader,
+            infer_source_from_path_hint(vault_path),
+            options,
+            &mut writer,
+            &mut total_residues,
+            &mut num_conformations,
+        )?;
+    }
+
+    if writer.num_chains() == 0 {
+        anyhow::bail!("No chains found in input .p3d vault(s)");
+    }
+
+    let first_lower = input_vaults[0]
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("structures")
+        .to_ascii_lowercase();
+    let mut effective_opts = options.clone();
+    if input_vaults.len() == 1 && effective_opts.provenance_override.is_none() {
+        effective_opts.provenance_override = first_vault_prov;
+    }
+    let prov = resolve_ingest_provenance(
+        &first_lower,
+        input_vaults.len() > 1,
+        &effective_opts,
+        &writer,
+        &artifacts,
+    );
+    writer.set_provenance(prov.clone());
+    writer.finish(output_path)?;
+
+    let hot_p3d_bytes = fs::metadata(output_path).map_or(0, |m| m.len());
+    let pack_p3d_bytes = fs::metadata(p3d_pack_companion_path(output_path)).map_or(0, |m| m.len());
+    let output_p3d_bytes = hot_p3d_bytes + pack_p3d_bytes;
+
+    Ok(P3dIngestReport {
+        files_processed: input_vaults.len() as u64,
+        num_chains: writer.num_chains() as u64,
+        num_conformations,
+        total_residues,
+        skipped_entries: 0,
+        deduplicated_pdb_entries: 0,
+        input_bytes: total_input_bytes,
+        output_p3d_bytes,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+        sampled_rmsd_count: 0,
+        mean_backbone_rmsd_angstroms: 0.0,
+        max_backbone_rmsd_angstroms: 0.0,
         provenance: prov,
     })
 }

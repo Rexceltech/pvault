@@ -1,7 +1,7 @@
 //! Cached `.p3djoin` and on-the-fly `.p3d` sequence projection evaluators (`pvault_query::dsl::eval::p3d_bridge::join_eval`).
 
 use bytes::Bytes;
-use pvault_core::types::{ClusterId, P3dChainId, Residue, SeqHash64, SeqId, SoaStructure3dView};
+use pvault_core::types::{ClusterId, P3dChainId, Residue, SeqHash64, SeqId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -12,9 +12,7 @@ use crate::reader::CentroidProfile;
 use crate::service::{P3dJoinEntry, VaultService};
 
 use super::P3dCandidateScope;
-use super::bitset::{
-    ChainEvalCache, ChainPassBitset, P3dPredicateSplit, matches_p3d_chain_predicate,
-};
+use super::bitset::{ChainPassBitset, P3dPredicateSplit};
 
 const PARALLEL_JOIN_PROJECTION_MIN_ENTRIES: usize = 65_536;
 
@@ -40,37 +38,19 @@ impl<S: VaultStorage> VaultService<S> {
         match scope {
             P3dCandidateScope::AllAccMatches => {
                 let bs = ChainPassBitset::from_split(p3d, &soa, &split, true);
-                let single_chain_fast =
-                    !join_idx.has_multi_chain_seqs || split.all_preds.len() == 1;
                 if seq_to_chain.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
                     let slices = partition_seq_to_chain_by_roaring_container(seq_to_chain);
                     if slices.len() > 1 {
                         return slices
                             .into_par_iter()
-                            .map(|slice| {
-                                project_seq_to_chain_slice_pre_evaluated(
-                                    p3d,
-                                    &soa,
-                                    &split,
-                                    &bs,
-                                    slice,
-                                    single_chain_fast,
-                                )
-                            })
+                            .map(|slice| project_seq_to_chain_slice_pre_evaluated(&bs, slice))
                             .reduce(RoaringBitmap::new, |mut a, b| {
                                 a |= b;
                                 a
                             });
                     }
                 }
-                project_seq_to_chain_slice_pre_evaluated(
-                    p3d,
-                    &soa,
-                    &split,
-                    &bs,
-                    seq_to_chain,
-                    single_chain_fast,
-                )
+                project_seq_to_chain_slice_pre_evaluated(&bs, seq_to_chain)
             }
             P3dCandidateScope::ConstrainedSubset { base: b, .. } => {
                 let eager_cold = scope.candidate_count(join_idx) >= 32_768;
@@ -123,7 +103,27 @@ impl<S: VaultStorage> VaultService<S> {
             return RoaringBitmap::new();
         }
         let Some(p3d) = self.structure_vault() else {
-            return RoaringBitmap::new();
+            // Standalone 1D `.pvault` fallback: if all `p3d_preds` are `FieldPredicate::StructureLicense`,
+            // evaluate against the 1D `.pvault` header `LicensePolicy` (`O(1)`).
+            let vault_lic = self
+                .reader()
+                .provenance()
+                .license_policy
+                .as_borrowed()
+                .kind();
+            let all_match = p3d_preds.iter().all(|pred| match pred {
+                FieldPredicate::StructureLicense { licenses, polarity } => {
+                    polarity.apply(licenses.contains(&vault_lic))
+                }
+                _ => false,
+            });
+            return if all_match {
+                candidates
+                    .cloned()
+                    .unwrap_or_else(|| self.full_universe_bitmap())
+            } else {
+                RoaringBitmap::new()
+            };
         };
         let p3d_view = p3d.index_view();
         let num_chains = p3d_view.header().num_chains;
@@ -217,23 +217,9 @@ impl<S: VaultStorage> VaultService<S> {
             if chain_ids.is_empty() {
                 continue;
             }
-            let matched = if chain_ids.len() == 1 {
-                split.matches_single_chain(p3d, &soa, chain_ids[0])
-            } else if chain_ids
+            let matched = chain_ids
                 .iter()
-                .any(|&cid| split.matches_single_chain(p3d, &soa, cid))
-            {
-                true
-            } else if p3d_preds.len() <= 1 {
-                false
-            } else {
-                p3d_preds.iter().all(|pred| {
-                    chain_ids.iter().any(|&cid| {
-                        let mut cache = ChainEvalCache::default();
-                        matches_p3d_chain_predicate(p3d, &soa, cid, pred, &mut cache)
-                    })
-                })
-            };
+                .any(|&cid| split.matches_single_chain(p3d, &soa, cid));
             if matched {
                 refined.insert(raw_id);
             }
@@ -284,49 +270,19 @@ fn append_contiguous_seq_id(
 }
 
 fn project_seq_to_chain_slice_pre_evaluated(
-    p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
-    soa: &SoaStructure3dView<'_>,
-    split: &P3dPredicateSplit<'_>,
     bs: &ChainPassBitset,
     slice: &[P3dJoinEntry],
-    single_chain_fast: bool,
 ) -> RoaringBitmap {
     let mut out = RoaringBitmap::new();
     let mut run_start = 0u32;
     let mut run_end = 0u32;
+    let mut last_matched: Option<u32> = None;
 
-    if single_chain_fast {
-        let mut last_matched: Option<u32> = None;
-        for e in slice {
-            let raw_id = e.pvault_seq_id;
-            if last_matched != Some(raw_id) && bs.test_pre_evaluated(e.chain_id) {
-                last_matched = Some(raw_id);
-                append_contiguous_seq_id(&mut out, &mut run_start, &mut run_end, raw_id);
-            }
-        }
-    } else {
-        let mut cursor = 0usize;
-        while cursor < slice.len() {
-            let raw_id = slice[cursor].pvault_seq_id;
-            let start = cursor;
-            cursor += 1;
-            while cursor < slice.len() && slice[cursor].pvault_seq_id == raw_id {
-                cursor += 1;
-            }
-            let matched_chains = &slice[start..cursor];
-            let matched = if matched_chains.len() == 1 {
-                bs.test_pre_evaluated(matched_chains[0].chain_id)
-            } else if matched_chains
-                .iter()
-                .any(|e| bs.test_pre_evaluated(e.chain_id))
-            {
-                true
-            } else {
-                split.matches_multi_chain_existential_fallback(p3d, soa, matched_chains)
-            };
-            if matched {
-                append_contiguous_seq_id(&mut out, &mut run_start, &mut run_end, raw_id);
-            }
+    for e in slice {
+        let raw_id = e.pvault_seq_id;
+        if last_matched != Some(raw_id) && bs.test_pre_evaluated(e.chain_id) {
+            last_matched = Some(raw_id);
+            append_contiguous_seq_id(&mut out, &mut run_start, &mut run_end, raw_id);
         }
     }
     if run_start < run_end {

@@ -5,7 +5,7 @@ mod ingest_inspect;
 
 pub(crate) use self::analysis::{cmd_asr, cmd_filter, cmd_lookup, cmd_msa};
 pub(crate) use self::ingest_inspect::{
-    cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_inspect, cmd_train_3di,
+    cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_inspect, cmd_merge_3d, cmd_train_3di,
 };
 
 use crate::ProvenanceCliOpts;
@@ -193,33 +193,51 @@ pub(crate) fn build_provenance_from_cli(
     if let Some(ref lic) = opts.license {
         let lower = lic.trim().to_ascii_lowercase();
         prov.license_policy = match lower.as_str() {
-            "cc0" | "cc0-1.0" => OwnedLicensePolicy::PublicDomainCc0 {
-                license_url: "https://creativecommons.org/publicdomain/zero/1.0/".to_owned(),
-            },
-            "cc-by" | "cc-by-4.0" => OwnedLicensePolicy::AttributionCcBy4 {
-                license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
-                citation: opts
-                    .citation
-                    .clone()
-                    .unwrap_or_else(|| prov.license_policy.as_borrowed().citation().to_owned()),
-                modification_notice:
-                    "Indexed and rANS-delta encoded into .pvault/.p3d format by pvault.".to_owned(),
-            },
-            "mit" | "apache-2.0" => OwnedLicensePolicy::PermissiveOpenSource {
-                spdx_id: lic.trim().to_uppercase(),
-                license_url: "https://opensource.org/licenses/Apache-2.0".to_owned(),
-            },
-            "proprietary" => OwnedLicensePolicy::ProprietaryCustomer {
-                tenant_scope: "customer".to_owned(),
-            },
-            "non-commercial" | "cc-by-nc" | "cc-by-nc-sa-4.0" => {
-                OwnedLicensePolicy::NonCommercialRestricted {
-                    spdx_id: "CC-BY-NC-SA-4.0".to_owned(),
-                    restriction_reason: "Non-commercial research use only".to_owned(),
+            "cc0" | "cc0-1.0" | "cc0_1_0" | "public_domain" => {
+                OwnedLicensePolicy::PublicDomainCc0 {
+                    license_url: "https://creativecommons.org/publicdomain/zero/1.0/".to_owned(),
                 }
             }
+            "cc-by" | "cc-by-4" | "cc-by-4.0" | "cc_by_4" | "cc_by_4_0" => {
+                OwnedLicensePolicy::AttributionCcBy4 {
+                    license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
+                    citation: opts
+                        .citation
+                        .clone()
+                        .unwrap_or_else(|| prov.license_policy.as_borrowed().citation().to_owned()),
+                    modification_notice:
+                        "Indexed and rANS-delta encoded into .pvault/.p3d format by pvault."
+                            .to_owned(),
+                }
+            }
+            "cc-by-sa" | "cc-by-sa-4" | "cc-by-sa-4.0" | "cc_by_sa_4" | "cc_by_sa_4_0" => {
+                OwnedLicensePolicy::ShareAlikeCcBySa4 {
+                    license_url: "https://creativecommons.org/licenses/by-sa/4.0/".to_owned(),
+                    citation: opts
+                        .citation
+                        .clone()
+                        .unwrap_or_else(|| prov.license_policy.as_borrowed().citation().to_owned()),
+                    modification_notice:
+                        "Indexed and rANS-delta encoded into .pvault/.p3d format by pvault."
+                            .to_owned(),
+                }
+            }
+            "mit" | "apache-2.0" | "apache_2_0" | "permissive" => {
+                OwnedLicensePolicy::PermissiveOpenSource {
+                    spdx_id: lic.trim().to_uppercase(),
+                    license_url: "https://opensource.org/licenses/Apache-2.0".to_owned(),
+                }
+            }
+            "proprietary" | "custom" => OwnedLicensePolicy::ProprietaryCustomer {
+                tenant_scope: "customer".to_owned(),
+            },
+            "non-commercial" | "non_commercial" | "cc-by-nc" | "cc-by-nc-sa"
+            | "cc-by-nc-sa-4.0" => OwnedLicensePolicy::NonCommercialRestricted {
+                spdx_id: "CC-BY-NC-SA-4.0".to_owned(),
+                restriction_reason: "Non-commercial research use only".to_owned(),
+            },
             _ => anyhow::bail!(
-                "Invalid --license '{lic}' (expected cc0-1.0, cc-by-4.0, mit, apache-2.0, proprietary, or non-commercial)"
+                "Invalid --license '{lic}' (expected cc0-1.0, cc-by-4.0, cc-by-sa-4.0, mit, apache-2.0, proprietary, or non-commercial)"
             ),
         };
     } else if let Some(ref cit) = opts.citation
