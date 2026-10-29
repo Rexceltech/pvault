@@ -8,7 +8,9 @@ use pvault_codec::delta_codec::{
     decode_record_to_aa_composition_with_lut, decode_record_to_sequence_with_lut_into,
 };
 use pvault_codec::tables::StaticDecodeLutTables;
-use pvault_core::biophysics::{AaComposition, CompiledBiophysPredicate, SoaBiophysView};
+use pvault_core::biophysics::{
+    AaComposition, CompiledBiophysPredicate, SoaBiophysView, eval_u16_range_mask64,
+};
 use pvault_core::delta::{compose_delta, transcode_to_a3m};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::align_query_to_centroid;
@@ -79,6 +81,8 @@ impl SoaScanFlags {
 pub struct SoaBiophysScanConfig<'a> {
     /// Compiled quantized biophysical predicates evaluated via planar `SoaBiophysView`.
     pub compiled_biophys: &'a [CompiledBiophysPredicate],
+    /// Optional fused positive `[min_len, max_len]` sequence length bounds (`INV-SOA-LEN-FUSION`).
+    pub seq_len_bounds: Option<(u16, u16)>,
     /// Packed planner flags (`SoaScanFlags`, 1 byte).
     pub flags: SoaScanFlags,
 }
@@ -118,6 +122,15 @@ impl SoaBiophysScanConfig<'_> {
     #[must_use]
     pub const fn singleton_needs_pred(&self) -> bool {
         self.flags.contains(SoaScanFlags::SINGLETON_NEEDS_PRED)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn matches_seq_len(&self, seq_len: u16) -> bool {
+        match self.seq_len_bounds {
+            Some((lo, hi)) => seq_len >= lo && seq_len <= hi,
+            None => true,
+        }
     }
 }
 
@@ -1045,11 +1058,6 @@ impl<S: VaultStorage> VaultReader<S> {
     /// predicate `cluster_pred(cluster_id, cluster_meta)` with a sequence-level Pass 2 `SeqDir`
     /// predicate `seq_pred(seq_id, raw_seq_entry)` in a single streaming pass without materializing
     /// an intermediate Pass 1B `RoaringBitmap`.
-    #[expect(
-        clippy::too_many_lines,
-        clippy::cast_possible_truncation,
-        reason = "dispatches full-vault vs candidate-restricted parallel and sequential fused cluster+seq scans on 64-bit host"
-    )]
     pub fn filter_by_cluster_and_seq_predicate_opt<FC, FS>(
         &self,
         base: Option<&RoaringBitmap>,
@@ -1064,52 +1072,92 @@ impl<S: VaultStorage> VaultReader<S> {
             return RoaringBitmap::new();
         }
         let view = self.index_view();
-        let clusters = view.clusters();
         let seq_lens = view.seq_dir().seq_lens();
         if seq_lens.is_empty() {
             return RoaringBitmap::new();
         }
         let num_seqs = seq_lens.len() as u64;
+        let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
+            return self.filter_cluster_and_seq_full_vault(&view, &cluster_pred, &seq_pred);
+        };
+        self.filter_cluster_and_seq_candidates_vault(&view, base_bm, &cluster_pred, &seq_pred)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit host usize can represent all sequence and cluster indices"
+    )]
+    fn filter_cluster_and_seq_full_vault<FC, FS>(
+        &self,
+        view: &PinnedIndexView<'_>,
+        cluster_pred: &FC,
+        seq_pred: &FS,
+    ) -> RoaringBitmap
+    where
+        FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
+        FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
+    {
+        let _deltas_guard = self.scoped_sequential_member_deltas();
+        let clusters = view.clusters();
+        let seq_lens = view.seq_dir().seq_lens();
+        let num_seqs = seq_lens.len() as u64;
         let multi_end = view.header().multi_member_seq_end;
         let num_multi = view.header().num_multi_clusters as usize;
-
-        let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
-            let _deltas_guard = self.scoped_sequential_member_deltas();
-            let mut bm = if clusters.len() >= 4_096 {
-                let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-                let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
-                clusters
-                    .par_chunks(chunk_len)
-                    .enumerate()
-                    .map(|(chunk_idx, cluster_chunk)| {
-                        filter_cluster_and_seq_slice_full(
-                            cluster_chunk,
-                            chunk_idx * chunk_len,
-                            &view,
-                            &cluster_pred,
-                            &seq_pred,
-                        )
-                    })
-                    .reduce(RoaringBitmap::new, |mut a, b| {
-                        a |= b;
-                        a
-                    })
-            } else {
-                filter_cluster_and_seq_slice_full(clusters, 0, &view, &cluster_pred, &seq_pred)
-            };
-            if multi_end < num_seqs {
-                bm |= filter_singletons_cluster_and_seq_full(
-                    seq_lens,
-                    multi_end as usize,
-                    num_seqs as usize,
-                    num_multi,
-                    &cluster_pred,
-                    &seq_pred,
-                );
-            }
-            return bm;
+        let mut bm = if clusters.len() >= 4_096 {
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
+            clusters
+                .par_chunks(chunk_len)
+                .enumerate()
+                .map(|(chunk_idx, cluster_chunk)| {
+                    filter_cluster_and_seq_slice_full(
+                        cluster_chunk,
+                        chunk_idx * chunk_len,
+                        view,
+                        cluster_pred,
+                        seq_pred,
+                    )
+                })
+                .reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    a
+                })
+        } else {
+            filter_cluster_and_seq_slice_full(clusters, 0, view, cluster_pred, seq_pred)
         };
+        if multi_end < num_seqs {
+            bm |= filter_singletons_cluster_and_seq_full(
+                seq_lens,
+                multi_end as usize,
+                num_seqs as usize,
+                num_multi,
+                cluster_pred,
+                seq_pred,
+            );
+        }
+        bm
+    }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit host usize can represent all sequence and cluster indices"
+    )]
+    fn filter_cluster_and_seq_candidates_vault<FC, FS>(
+        &self,
+        view: &PinnedIndexView<'_>,
+        base_bm: &RoaringBitmap,
+        cluster_pred: &FC,
+        seq_pred: &FS,
+    ) -> RoaringBitmap
+    where
+        FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
+        FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
+    {
+        let clusters = view.clusters();
+        let seq_lens = view.seq_dir().seq_lens();
+        let num_seqs = seq_lens.len() as u64;
+        let multi_end = view.header().multi_member_seq_end;
+        let num_multi = view.header().num_multi_clusters as usize;
         let stride = self.cluster_stride_first_seq(clusters);
         let mut bm =
             if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
@@ -1148,10 +1196,10 @@ impl<S: VaultStorage> VaultReader<S> {
                                 chunk_start_seq,
                                 chunk_end_seq,
                             },
-                            &view,
+                            view,
                             base_bm,
-                            &cluster_pred,
-                            &seq_pred,
+                            cluster_pred,
+                            seq_pred,
                         )
                     })
                     .reduce(RoaringBitmap::new, |mut a, b| {
@@ -1167,10 +1215,10 @@ impl<S: VaultStorage> VaultReader<S> {
                         chunk_start_seq: 0,
                         chunk_end_seq: multi_end,
                     },
-                    &view,
+                    view,
                     base_bm,
-                    &cluster_pred,
-                    &seq_pred,
+                    cluster_pred,
+                    seq_pred,
                 )
             };
         if multi_end < num_seqs {
@@ -1180,8 +1228,8 @@ impl<S: VaultStorage> VaultReader<S> {
                 multi_end,
                 num_seqs,
                 num_multi,
-                &cluster_pred,
-                &seq_pred,
+                cluster_pred,
+                seq_pred,
             );
         }
         bm
@@ -1189,10 +1237,6 @@ impl<S: VaultStorage> VaultReader<S> {
 
     /// Two-level cluster zone-map + planar [`SoaBiophysView`] AVX2 + `SeqDir` scan
     /// (`INV-BIOPHYS-ZONE-PRUNING`, `INV-FUSED-CLUSTER-SEQ-SCAN`, & `INV-P2-SOA-SIMD`).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "dispatches full-vault vs candidate-restricted parallel and sequential two-level zone + planar SoA member scans on 64-bit host"
-    )]
     pub fn filter_by_cluster_zone_and_seq_predicate_opt<FC, FS>(
         &self,
         base: Option<&RoaringBitmap>,
@@ -1208,71 +1252,104 @@ impl<S: VaultStorage> VaultReader<S> {
             return RoaringBitmap::new();
         }
         let view = self.index_view();
-        let clusters = view.clusters();
         let Some(soa) = view.soa_biophys() else {
             return RoaringBitmap::new();
         };
-        let zones = soa.zones();
         let seq_lens = view.seq_dir().seq_lens();
         if seq_lens.is_empty() {
             return RoaringBitmap::new();
         }
         let num_seqs = seq_lens.len() as u64;
-        let multi_end = view.header().multi_member_seq_end;
-
         let ctx = ClusterZoneScanCtx {
             view: &view,
             soa: &soa,
             seq_lens,
             cfg,
         };
-
         let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
-            let _biophys_guard =
-                (!cfg.only_centroids() && !cfg.compiled_biophys.is_empty()).then(|| {
-                    self.scoped_sequential_biophys_columns(CompiledBiophysPredicate::column_mask(
-                        cfg.compiled_biophys,
-                    ))
-                });
-            let _deltas_guard = (!cfg.only_centroids() && cfg.needs_member_deltas())
-                .then(|| self.scoped_sequential_member_deltas());
-            let mut bm = if clusters.len() >= 4_096 {
-                let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-                let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
-                clusters
-                    .par_chunks(chunk_len)
-                    .zip(zones.par_chunks(chunk_len))
-                    .enumerate()
-                    .map(|(chunk_idx, (cluster_chunk, zone_chunk))| {
-                        filter_cluster_zone_and_seq_slice_full(
-                            cluster_chunk,
-                            zone_chunk,
-                            chunk_idx * chunk_len,
-                            ctx,
-                            &cluster_pred,
-                            &seq_pred,
-                        )
-                    })
-                    .reduce(RoaringBitmap::new, |mut a, b| {
-                        a |= b;
-                        a
-                    })
-            } else {
-                filter_cluster_zone_and_seq_slice_full(
-                    clusters,
-                    zones,
-                    0,
-                    ctx,
-                    &cluster_pred,
-                    &seq_pred,
-                )
-            };
-            if cfg.include_singletons() && multi_end < num_seqs {
-                bm |= filter_singletons_zone_and_seq_full(ctx, &cluster_pred, &seq_pred);
-            }
-            return bm;
+            return self.filter_cluster_zone_full_vault(ctx, &cluster_pred, &seq_pred);
         };
+        self.filter_cluster_zone_candidates_vault(ctx, base_bm, &cluster_pred, &seq_pred)
+    }
 
+    fn filter_cluster_zone_full_vault<FC, FS>(
+        &self,
+        ctx: ClusterZoneScanCtx<'_>,
+        cluster_pred: &FC,
+        seq_pred: &FS,
+    ) -> RoaringBitmap
+    where
+        FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
+        FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
+    {
+        let cfg = ctx.cfg;
+        let _biophys_guard =
+            (!cfg.only_centroids() && !cfg.compiled_biophys.is_empty()).then(|| {
+                self.scoped_sequential_biophys_columns(CompiledBiophysPredicate::column_mask(
+                    cfg.compiled_biophys,
+                ))
+            });
+        let _deltas_guard = (!cfg.only_centroids() && cfg.needs_member_deltas())
+            .then(|| self.scoped_sequential_member_deltas());
+        let clusters = ctx.view.clusters();
+        let zones = ctx.soa.zones();
+        let num_seqs = ctx.seq_lens.len() as u64;
+        let multi_end = ctx.view.header().multi_member_seq_end;
+        let mut bm = if clusters.len() >= 4_096 {
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
+            clusters
+                .par_chunks(chunk_len)
+                .zip(zones.par_chunks(chunk_len))
+                .enumerate()
+                .map(|(chunk_idx, (cluster_chunk, zone_chunk))| {
+                    filter_cluster_zone_and_seq_slice_full(
+                        cluster_chunk,
+                        zone_chunk,
+                        chunk_idx * chunk_len,
+                        ctx,
+                        cluster_pred,
+                        seq_pred,
+                    )
+                })
+                .reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    a
+                })
+        } else {
+            filter_cluster_zone_and_seq_slice_full(clusters, zones, 0, ctx, cluster_pred, seq_pred)
+        };
+        if cfg.include_singletons() && multi_end < num_seqs {
+            bm |= filter_singletons_zone_and_seq_full(ctx, cluster_pred, seq_pred);
+        }
+        bm
+    }
+
+    fn filter_cluster_zone_candidates_vault<FC, FS>(
+        &self,
+        ctx: ClusterZoneScanCtx<'_>,
+        base_bm: &RoaringBitmap,
+        cluster_pred: &FC,
+        seq_pred: &FS,
+    ) -> RoaringBitmap
+    where
+        FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
+        FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
+    {
+        let cfg = ctx.cfg;
+        let num_seqs = ctx.seq_lens.len() as u64;
+        let multi_end = ctx.view.header().multi_member_seq_end;
+        // Promote active 1 B/seq BiophysIndex columns to MADV_SEQUENTIAL when candidate density
+        // averages at least 16 candidates per 4 KB OS page (`base_bm.len() * 256 >= num_seqs`).
+        let _biophys_guard = (!cfg.compiled_biophys.is_empty()
+            && base_bm.len().saturating_mul(256) >= num_seqs)
+            .then(|| {
+                self.scoped_sequential_biophys_columns(CompiledBiophysPredicate::column_mask(
+                    cfg.compiled_biophys,
+                ))
+            });
+        let clusters = ctx.view.clusters();
+        let zones = ctx.soa.zones();
         let stride = self.cluster_stride_first_seq(clusters);
         let mut bm = if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS
             && clusters.len() >= 4_096
@@ -1317,8 +1394,8 @@ impl<S: VaultStorage> VaultReader<S> {
                         slice,
                         ctx,
                         base_bm,
-                        &cluster_pred,
-                        &seq_pred,
+                        cluster_pred,
+                        seq_pred,
                     )
                 })
                 .reduce(RoaringBitmap::new, |mut a, b| {
@@ -1334,10 +1411,10 @@ impl<S: VaultStorage> VaultReader<S> {
                 chunk_start_seq: 0,
                 chunk_end_seq: multi_end,
             };
-            filter_cluster_zone_and_seq_slice_gallop(slice, ctx, base_bm, &cluster_pred, &seq_pred)
+            filter_cluster_zone_and_seq_slice_gallop(slice, ctx, base_bm, cluster_pred, seq_pred)
         };
         if cfg.include_singletons() && multi_end < num_seqs {
-            bm |= filter_singletons_zone_and_seq_candidates(ctx, base_bm, &cluster_pred, &seq_pred);
+            bm |= filter_singletons_zone_and_seq_candidates(ctx, base_bm, cluster_pred, seq_pred);
         }
         bm
     }
@@ -1410,7 +1487,7 @@ impl<S: VaultStorage> VaultReader<S> {
             .cluster_meta(cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterMeta missing"))?;
         let (entry, role) = view
-            .resolve_cluster_member(&cluster_meta, seq_id)
+            .resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
         let profile = self.unpack_centroid_profile(cluster_id)?;
 
@@ -1535,7 +1612,7 @@ impl<S: VaultStorage> VaultReader<S> {
             .cluster_id_for_seq_from(seq_id, start_idx)
             .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
         let (entry, role) = view
-            .resolve_cluster_member(&cluster_meta, seq_id)
+            .resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
         self.decode_resolved_member_with_cluster_cache(
             ResolvedMemberDecodeTarget {
@@ -1595,7 +1672,7 @@ impl<S: VaultStorage> VaultReader<S> {
             .cluster_meta(cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterMeta missing"))?;
         let (entry, role) = view
-            .resolve_cluster_member(&cluster_meta, seq_id)
+            .resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
 
         if current_cluster
@@ -1669,7 +1746,7 @@ impl<S: VaultStorage> VaultReader<S> {
                 let seq_id =
                     SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
                 let (entry, role) = view
-                    .resolve_cluster_member(&meta, seq_id)
+                    .resolve_cluster_member_with_id(cluster_id, &meta, seq_id)
                     .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
                 let Some(rec) = role.slice_from_block(block_bytes) else {
                     return Ok((seq_id, profile.residues.clone()));
@@ -1736,7 +1813,7 @@ impl<S: VaultStorage> VaultReader<S> {
                 let seq_id =
                     SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
                 let (entry, role) = view
-                    .resolve_cluster_member(&meta, seq_id)
+                    .resolve_cluster_member_with_id(cluster_id, &meta, seq_id)
                     .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
                 let Some(rec) = role.slice_from_block(block_bytes) else {
                     let mut a3m_ascii = Vec::with_capacity(profile.residues.len());
@@ -2220,29 +2297,59 @@ impl RoaringRunAccumulator {
     }
 
     #[inline]
-    fn flush_soa_biophys_span(
+    fn push_chunk64_mask(&mut self, cur: usize, mut mask: u64) {
+        while mask != 0 {
+            let tz = mask.trailing_zeros();
+            let ones = (mask >> tz).trailing_ones();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "SeqDir count is bounded by u32::MAX"
+            )]
+            let r_start = (cur as u32) + tz;
+            self.push_range(r_start, r_start + ones);
+            mask &= mask.wrapping_add(1u64 << tz);
+        }
+    }
+
+    #[inline]
+    fn flush_seq_len_bounds_span(
         &mut self,
-        soa: &SoaBiophysView<'_>,
         seq_lens: &[u16],
-        preds: &[CompiledBiophysPredicate],
+        lo: u16,
+        hi: u16,
         span_start: usize,
         span_end: usize,
     ) {
         let mut cur = span_start;
         while cur < span_end {
             let n = (span_end - cur).min(64);
+            let mask = eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi);
+            self.push_chunk64_mask(cur, mask);
+            cur += n;
+        }
+    }
+
+    #[inline]
+    fn flush_soa_biophys_span(
+        &mut self,
+        soa: &SoaBiophysView<'_>,
+        seq_lens: &[u16],
+        cfg: SoaBiophysScanConfig<'_>,
+        span_start: usize,
+        span_end: usize,
+    ) {
+        let preds = cfg.compiled_biophys;
+        let len_bounds = cfg.seq_len_bounds;
+        let mut cur = span_start;
+        while cur < span_end {
+            let n = (span_end - cur).min(64);
             let mut mask = soa.evaluate_chunk64(preds, seq_lens, cur, n);
-            while mask != 0 {
-                let tz = mask.trailing_zeros();
-                let ones = (mask >> tz).trailing_ones();
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "SeqDir count is bounded by u32::MAX"
-                )]
-                let r_start = (cur as u32) + tz;
-                self.push_range(r_start, r_start + ones);
-                mask &= mask.wrapping_add(1u64 << tz);
+            if mask != 0
+                && let Some((lo, hi)) = len_bounds
+            {
+                mask &= eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi);
             }
+            self.push_chunk64_mask(cur, mask);
             cur += n;
         }
     }
@@ -2334,6 +2441,11 @@ where
         while cur < shard_end {
             let n = (shard_end - cur).min(64);
             let mut mask = soa.evaluate_chunk64(cfg.compiled_biophys, seq_lens, cur, n);
+            if mask != 0
+                && let Some((lo, hi)) = cfg.seq_len_bounds
+            {
+                mask &= eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi);
+            }
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -2360,7 +2472,7 @@ where
             cur += n;
         }
     } else {
-        acc.flush_soa_biophys_span(soa, seq_lens, cfg.compiled_biophys, shard_start, shard_end);
+        acc.flush_soa_biophys_span(soa, seq_lens, cfg, shard_start, shard_end);
     }
     acc.finish()
 }
@@ -2441,6 +2553,9 @@ where
         let Some(&seq_len) = seq_lens.get(abs_idx) else {
             continue;
         };
+        if !cfg.matches_seq_len(seq_len) {
+            continue;
+        }
         if cfg.singleton_needs_pred() {
             let rank = (u64::from(raw_seq_id) - multi_end) as usize;
             let (Some(cluster_id), Some(seq_id)) = (
@@ -2730,6 +2845,9 @@ where
         if cfg.has_cluster_pred() && !cluster_pred(cluster_id, cmeta) {
             continue;
         }
+        if !cfg.matches_seq_len(cmeta.centroid_len) {
+            continue;
+        }
         let raw_id = cmeta.first_seq_id;
         let abs_idx = raw_id as usize;
         let Some(seq_id) = SeqId::new(raw_id) else {
@@ -2763,6 +2881,7 @@ fn scan_cluster_zone_member_chunks64<FS>(
     let start_idx = range.start as usize;
     let end_idx = (range.end as usize).min(ctx.seq_lens.len());
     let needs_deltas = ctx.cfg.needs_member_deltas();
+    let len_bounds = ctx.cfg.seq_len_bounds;
     let mut cur = start_idx;
     while cur < end_idx {
         let n = (end_idx - cur).min(64);
@@ -2772,6 +2891,11 @@ fn scan_cluster_zone_member_chunks64<FS>(
             ctx.soa
                 .evaluate_chunk64(ctx.cfg.compiled_biophys, ctx.seq_lens, cur, n)
         };
+        if mask != 0
+            && let Some((lo, hi)) = len_bounds
+        {
+            mask &= eval_u16_range_mask64(&ctx.seq_lens[cur..cur + n], lo, hi);
+        }
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -2831,7 +2955,7 @@ where
     let mut some_end = 0usize;
     let flush_pending_some = |acc: &mut RoaringRunAccumulator, s: &mut usize, e: &mut usize| {
         if *s < *e {
-            acc.flush_soa_biophys_span(ctx.soa, ctx.seq_lens, cfg.compiled_biophys, *s, *e);
+            acc.flush_soa_biophys_span(ctx.soa, ctx.seq_lens, cfg, *s, *e);
             *s = 0;
             *e = 0;
         }
@@ -2857,7 +2981,15 @@ where
             ZoneMatch::AllMatch if !cfg.has_seq_pred() => {
                 flush_pending_some(&mut acc, &mut some_start, &mut some_end);
                 let range = cmeta.seq_id_range();
-                acc.push_range(range.start, range.end);
+                if let Some((lo, hi)) = cfg.seq_len_bounds {
+                    let start_idx = range.start as usize;
+                    let end_idx = (range.end as usize).min(ctx.seq_lens.len());
+                    if start_idx < end_idx {
+                        acc.flush_seq_len_bounds_span(ctx.seq_lens, lo, hi, start_idx, end_idx);
+                    }
+                } else {
+                    acc.push_range(range.start, range.end);
+                }
             }
             ZoneMatch::SomeMayMatch if !cfg.has_seq_pred() => {
                 let range = cmeta.seq_id_range();
@@ -2920,6 +3052,7 @@ where
         if (!only_centroids || cur_seq == cmeta.first_seq_id)
             && let Some(seq_id) = SeqId::new(cur_seq)
             && let Some(&seq_len) = ctx.seq_lens.get(abs_idx)
+            && cfg.matches_seq_len(seq_len)
         {
             let pass_seq = if has_seq_pred {
                 let entry = if needs_deltas {
@@ -3007,7 +3140,9 @@ where
             ZoneMatch::NoneMatch => {
                 pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
             }
-            ZoneMatch::AllMatch if !cfg.has_seq_pred() && !cfg.only_centroids() => {
+            ZoneMatch::AllMatch
+                if !cfg.has_seq_pred() && !cfg.only_centroids() && cfg.seq_len_bounds.is_none() =>
+            {
                 let member_limit = next_seq.min(slice.chunk_end_seq);
                 let mut cur_seq = raw_seq_id;
                 loop {

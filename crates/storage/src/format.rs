@@ -1407,7 +1407,45 @@ impl<'a> PinnedIndexView<'a> {
     }
 
     /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
-    /// `DeltaRecord { offset, byte_len }`) in **at most 15 `u16` additions (`< 4 ns`)**.
+    /// `DeltaRecord { offset, byte_len }`) in $O(1)$ (**at most 15 `u16` additions, `< 4 ns`**)
+    /// when `cluster_id` is already known (`INV-ZERO-REDUNDANT-CLUSTER-LOOKUP`).
+    #[inline]
+    #[must_use]
+    pub fn resolve_cluster_member_with_id(
+        &self,
+        cluster_id: ClusterId,
+        cluster_meta: &RawClusterMeta,
+        seq_id: SeqId,
+    ) -> Option<(RawSeqEntry, ClusterMemberRole)> {
+        let raw_id = seq_id.get();
+        if !cluster_meta.seq_id_range().contains(&raw_id) {
+            return None;
+        }
+        if raw_id == cluster_meta.first_seq_id || cluster_meta.member_count <= 1 {
+            let seq_len = self.seq_dir.seq_len(seq_id)?;
+            return Some((
+                RawSeqEntry {
+                    seq_len,
+                    local_delta_len: 0,
+                    pct_id_to_centroid: 100,
+                    cov_to_centroid: 100,
+                },
+                ClusterMemberRole::Centroid,
+            ));
+        }
+        let entry = self.seq_entry_in_cluster(cluster_id, cluster_meta.first_seq_id, seq_id)?;
+        let offset = self
+            .seq_dir
+            .delta_offset(seq_id, cluster_id, cluster_meta.first_seq_id)?;
+        let role = ClusterMemberRole::DeltaRecord {
+            offset,
+            byte_len: entry.local_delta_len,
+        };
+        Some((entry, role))
+    }
+
+    /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
+    /// `DeltaRecord { offset, byte_len }`).
     #[inline]
     #[must_use]
     pub fn resolve_cluster_member(
@@ -1432,15 +1470,7 @@ impl<'a> PinnedIndexView<'a> {
             ));
         }
         let cid = self.cluster_id_for_seq(SeqId::new(cluster_meta.first_seq_id)?)?;
-        let entry = self.seq_entry_in_cluster(cid, cluster_meta.first_seq_id, seq_id)?;
-        let offset = self
-            .seq_dir
-            .delta_offset(seq_id, cid, cluster_meta.first_seq_id)?;
-        let role = ClusterMemberRole::DeltaRecord {
-            offset,
-            byte_len: entry.local_delta_len,
-        };
-        Some((entry, role))
+        self.resolve_cluster_member_with_id(cid, cluster_meta, seq_id)
     }
 
     /// Total number of clusters (`num_multi_clusters` + singletons) in the vault.
@@ -1522,6 +1552,66 @@ impl<'a> PinnedIndexView<'a> {
             offset = offset.saturating_add(pvault_core::packed::packed_5bit_byte_len(len) as u64);
         }
         Some(offset)
+    }
+
+    /// Resolves `(seq_len, centroid_data_offset)` for a Range B singleton (`raw_seq_id >= multi_member_seq_end`),
+    /// reusing a monotonic `(next_c_idx, next_offset)` cursor within the same 64-cluster checkpoint block.
+    #[inline]
+    #[must_use]
+    pub fn resolve_singleton_len_and_offset_from(
+        &self,
+        seq_id: SeqId,
+        cursor: &mut Option<(usize, u64)>,
+    ) -> Option<(u16, u64)> {
+        let raw_id = seq_id.get();
+        if u64::from(raw_id) < self.header.multi_member_seq_end
+            || u64::from(raw_id) >= self.header.num_seqs
+        {
+            return None;
+        }
+        let seq_lens = self.seq_dir.seq_lens();
+        let seq_len = *seq_lens.get(raw_id as usize)?;
+        let singleton_rank = u64::from(raw_id) - self.header.multi_member_seq_end;
+        let c_idx = (self.header.num_multi_clusters + singleton_rank) as usize;
+        let cp_idx = c_idx / CANONICAL_SEQ_CHECKPOINT_STRIDE;
+
+        let (scan_start, mut offset) = match *cursor {
+            Some((prev_c_idx, prev_off))
+                if prev_c_idx <= c_idx
+                    && prev_c_idx / CANONICAL_SEQ_CHECKPOINT_STRIDE == cp_idx =>
+            {
+                (prev_c_idx, prev_off)
+            }
+            _ => {
+                let cp_table_start =
+                    align_up(self.header.centroid_aa_bytes as usize, CACHE_LINE_ALIGN);
+                let num_seq_cps =
+                    (self.header.num_clusters as usize).div_ceil(CANONICAL_SEQ_CHECKPOINT_STRIDE);
+                let cp_table_end =
+                    cp_table_start.checked_add(num_seq_cps * core::mem::size_of::<u64>())?;
+                let cp_bytes = self.centroid_arena.get(cp_table_start..cp_table_end)?;
+                let cp_slice: &[u64] = bytemuck::try_cast_slice(cp_bytes).ok()?;
+                (
+                    cp_idx * CANONICAL_SEQ_CHECKPOINT_STRIDE,
+                    *cp_slice.get(cp_idx)?,
+                )
+            }
+        };
+
+        for k in scan_start..c_idx {
+            let len = if let Some(m) = self.clusters.get(k) {
+                m.centroid_len as usize
+            } else {
+                let rank = (k as u64) - self.header.num_multi_clusters;
+                let s_idx = (self.header.multi_member_seq_end + rank) as usize;
+                (*seq_lens.get(s_idx)?) as usize
+            };
+            offset = offset.saturating_add(pvault_core::packed::packed_5bit_byte_len(len) as u64);
+        }
+        let next_off = offset
+            .saturating_add(pvault_core::packed::packed_5bit_byte_len(seq_len as usize) as u64);
+        *cursor = Some((c_idx + 1, next_off));
+        Some((seq_len, offset))
     }
 
     /// O(1) zero-allocation cluster lookup `ClusterId -> RawClusterMeta` (synthesizing Range B singletons on the fly).

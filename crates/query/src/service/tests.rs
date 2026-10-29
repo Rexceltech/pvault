@@ -712,7 +712,7 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     assert_eq!(anchored.iter().collect::<Vec<_>>(), vec![3]);
 
     // Verify `cys = 0` + `motif` on non-centroid member B2 (seq 4 has cys=0, while centroid B1 has cys=1)
-    // and exercise `eval_centroid_motif_fallback` with Syncmer-anchored positive/negated motifs.
+    // and verify `only_centroids` Syncmer-anchored motif evaluation (`INV-NO-SILENT-CENTROID-FALLBACK`).
     let cys_zero_bm = service.evaluate_filter_expr(&FilterExpr::parse("cys = 0")?)?;
     assert_eq!(cys_zero_bm.iter().collect::<Vec<_>>(), vec![4]);
     let fused_cys_zero_deglyco =
@@ -720,18 +720,14 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     assert_eq!(fused_cys_zero_deglyco, &cys_zero_bm & &deglyco);
     assert_eq!(fused_cys_zero_deglyco.iter().collect::<Vec<_>>(), vec![4]);
 
-    let pat_anchored =
-        pvault_core::search::PrositePattern::compile("A-C-D-E-F-G-H-I-K-L-M-A-Q-R-A-P-V-V-L-L")?;
-    assert!(!pat_anchored.strict_syncmer_anchors().is_empty());
-    let pat_glyco = pvault_core::search::PrositePattern::compile("N-x-[ST]")?;
-    let fallback_bm = service.eval_centroid_motif_fallback(
-        Some(&cys_zero_bm),
-        &[
-            (&pat_anchored, crate::dsl::PredicatePolarity::Positive),
-            (&pat_glyco, crate::dsl::PredicatePolarity::Negated),
-        ],
-    );
-    assert_eq!(fallback_bm.iter().collect::<Vec<_>>(), vec![4]);
+    let centroid_anchored = service.evaluate_filter_expr(&FilterExpr::parse(
+        "is_centroid = true AND motif = 'A-C-D-E-F-G-H-I-K-L-M-A-Q-R-A-P-V-V-L-L' AND motif != 'N-x-[ST]'",
+    )?)?;
+    assert_eq!(centroid_anchored.iter().collect::<Vec<_>>(), vec![3]);
+    let fused_len_biophys_motif = service.evaluate_filter_expr(&FilterExpr::parse(
+        "motif != 'N-x-[ST]' AND cys = 0 AND gravy < 2.0 AND len = 18..22",
+    )?)?;
+    assert_eq!(fused_len_biophys_motif.iter().collect::<Vec<_>>(), vec![4]);
 
     // 2. Exact member C-terminal residue (`V-W-F` only in seq 2, `P-V-V-W-Y` in seqs 0, 1 pushes min_pro=1, min_trp_tyr=2)
     let exact_vwf = service.evaluate_filter_expr(&FilterExpr::parse("motif = 'V-W-F'")?)?;
@@ -2205,4 +2201,93 @@ fn test_topk_u64_selector_merge_associativity_and_parity() {
         seq_sel.into_id_sorted_usize_vec(),
         merged.into_id_sorted_usize_vec()
     );
+}
+
+#[test]
+fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Result<()> {
+    use crate::dsl::{
+        FilterExpr, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, PredicatePolarity,
+    };
+    use pvault_core::biophysics::eval_u16_range_mask64;
+    use pvault_core::search::PrositePattern;
+
+    // 1. Verify 64-wide u16 range mask helper across full 64-element and tail slices
+    let lens: Vec<u16> = (50..130).collect();
+    let mask64 = eval_u16_range_mask64(&lens[..64], 60, 75);
+    assert_eq!(mask64.count_ones(), 16);
+    for (bit, &len_val) in lens.iter().enumerate().take(64) {
+        let in_range = ((mask64 >> bit) & 1) != 0;
+        assert_eq!(in_range, (60..=75).contains(&len_val));
+    }
+    let tail_mask = eval_u16_range_mask64(&lens[64..], 114, 125);
+    assert_eq!(tail_mask.count_ones(), 12);
+
+    // 2. Verify fast-error candidate guard rejects oversized unanchored candidate sets
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID TestBudgetFam\n",
+        "#=GF AC PF00099.1\n",
+        "P99901/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "P99902/1-20 AADEFGHIKLMAPQRSAVWL\n",
+        "//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("budget_test.pvault");
+    writer.finish(&vault_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+    let pat = PrositePattern::compile("N-x-[ST]")?;
+    crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
+        MAX_EXACT_MOTIF_DELTA_CANDIDATES,
+        MAX_EXACT_MOTIF_DELTA_CANDIDATES,
+    )
+    .expect("exact delta boundary must be accepted");
+    let err_delta = crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
+        MAX_EXACT_MOTIF_DELTA_CANDIDATES + 1,
+        MAX_EXACT_MOTIF_DELTA_CANDIDATES + 1,
+    )
+    .expect_err("oversized delta candidate set must fail fast");
+    let msg_delta = err_delta.to_string();
+    assert!(
+        msg_delta.contains("exceeding the interactive exact-member budget")
+            && msg_delta.contains("is_centroid = true"),
+        "unexpected error message: {msg_delta}"
+    );
+    crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
+        MAX_EXACT_MOTIF_CANDIDATES,
+        0,
+    )
+    .expect("up to 1,048,576 centroid/singleton candidates must be accepted when delta_cands == 0");
+
+    let mut huge_total_bm = roaring::RoaringBitmap::new();
+    huge_total_bm.insert_range(
+        0..=u32::try_from(MAX_EXACT_MOTIF_CANDIDATES)
+            .expect("MAX_EXACT_MOTIF_CANDIDATES fits in u32"),
+    );
+    let err_total = service
+        .eval_exact_member_biophysics_and_motifs(
+            Some(&huge_total_bm),
+            &[],
+            &[(&pat, PredicatePolarity::Negated)],
+            true,
+        )
+        .expect_err("oversized total candidate set must fail fast");
+    assert!(
+        err_total
+            .to_string()
+            .contains("exceeding the interactive exact-member budget")
+    );
+
+    // 3. Verify fused seq_len_bounds + SoaBiophysView scan matches separate evaluation
+    let separate_len = service.evaluate_filter_expr(&FilterExpr::parse("len = 4..30")?)?;
+    let separate_biophys =
+        service.evaluate_filter_expr(&FilterExpr::parse("cys >= 0 AND gravy < 5.0")?)?;
+    let fused = service.evaluate_filter_expr(&FilterExpr::parse(
+        "cys >= 0 AND gravy < 5.0 AND len = 4..30",
+    )?)?;
+    assert_eq!(fused, &separate_len & &separate_biophys);
+
+    Ok(())
 }

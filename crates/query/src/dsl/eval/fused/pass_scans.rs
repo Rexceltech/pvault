@@ -136,7 +136,9 @@ impl<S: VaultStorage> VaultService<S> {
             .then(|| reader.scoped_sequential_centroid_entropy());
 
         let next = if fuse_exact_biophys {
-            let has_seq_pred = plan.has_seq_dir_pass2();
+            let seq_len_bounds = plan.fused_soa_seq_len_bounds();
+            let fuse_seq_len = seq_len_bounds.is_some();
+            let has_seq_pred = plan.has_residual_seq_dir_pass2(fuse_seq_len);
             let flags = SoaScanFlags::empty()
                 .with_flag_if(SoaScanFlags::HAS_CLUSTER_PRED, plan.has_cluster_pass1())
                 .with_flag_if(SoaScanFlags::HAS_SEQ_PRED, has_seq_pred)
@@ -151,10 +153,11 @@ impl<S: VaultStorage> VaultService<S> {
                 )
                 .with_flag_if(
                     SoaScanFlags::SINGLETON_NEEDS_PRED,
-                    plan.singleton_needs_pred(),
+                    plan.singleton_needs_residual_pred(fuse_seq_len),
                 );
             let cfg = SoaBiophysScanConfig {
                 compiled_biophys: &plan.compiled_exact_biophys,
+                seq_len_bounds,
                 flags,
             };
             reader.filter_by_cluster_zone_and_seq_predicate_opt(

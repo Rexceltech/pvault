@@ -9,7 +9,7 @@
 //!   centroid and delta block are read at most once.
 //! - `INV-FILTER-PAGINATION`: Materializes `[offset .. offset + limit)` via `RoaringBitmap::select(rank)`.
 
-mod fused;
+pub(crate) mod fused;
 mod p3d_bridge;
 mod predicates;
 mod sort;

@@ -147,6 +147,36 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
+    pub(super) fn fused_soa_seq_len_bounds(&self) -> Option<(u16, u16)> {
+        if self.seq_len_preds.is_empty()
+            || self.hoisted_len_bounds.len() != self.seq_len_preds.len()
+        {
+            return None;
+        }
+        let mut merged_min = 0u16;
+        let mut merged_max = u16::MAX;
+        for &(lo, hi) in &self.hoisted_len_bounds {
+            merged_min = merged_min.max(lo);
+            merged_max = merged_max.min(hi);
+        }
+        Some((merged_min, merged_max))
+    }
+
+    #[inline]
+    pub(super) const fn has_residual_seq_dir_pass2(&self, fuse_seq_len_into_soa: bool) -> bool {
+        !self.is_centroid_preds.is_empty()
+            || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
+            || !self.pct_id_preds.is_empty()
+            || !self.cov_preds.is_empty()
+    }
+
+    #[inline]
+    pub(super) const fn singleton_needs_residual_pred(&self, fuse_seq_len_into_soa: bool) -> bool {
+        !self.centroid_len_preds.is_empty()
+            || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
+    }
+
+    #[inline]
     pub(super) const fn has_pass1_or_pass2(&self) -> bool {
         self.has_cluster_pass1()
             || !self.tier1_other_exprs.is_empty()
@@ -194,11 +224,6 @@ impl<'a> FusedAndPlan<'a> {
             && self.is_centroid_preds.iter().all(|&want| want)
             && self.pct_id_preds.iter().all(|np| np.matches_ord(p100))
             && self.cov_preds.iter().all(|np| np.matches_ord(p100))
-    }
-
-    #[inline]
-    pub(super) const fn singleton_needs_pred(&self) -> bool {
-        !self.centroid_len_preds.is_empty() || !self.seq_len_preds.is_empty()
     }
 
     #[inline]

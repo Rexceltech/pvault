@@ -1910,6 +1910,27 @@ impl CompiledBiophysPredicate {
     }
 }
 
+/// Evaluates a closed `u16` interval `[lo, hi]` across up to 64 contiguous elements of `slice`,
+/// returning a `u64` bitmask (`bit k == 1` iff `lo <= slice[k] && slice[k] <= hi`).
+#[inline]
+#[must_use]
+pub const fn eval_u16_range_mask64(slice: &[u16], lo: u16, hi: u16) -> u64 {
+    if lo > hi {
+        return 0;
+    }
+    let n = if slice.len() < 64 { slice.len() } else { 64 };
+    let span = hi.wrapping_sub(lo);
+    let mut mask = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        if slice[i].wrapping_sub(lo) <= span {
+            mask |= 1u64 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
 /// Zero-copy Structure-of-Arrays (`SoA`) view over the 14 `1 B/seq` biophysical columns and
 /// multi-member cluster zone maps in `SectionKind::BiophysIndex` (`INV-P2-SOA-SIMD`).
 #[derive(Copy, Clone, Debug)]

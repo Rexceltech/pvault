@@ -1,6 +1,6 @@
 //! Multi-Predicate Conjunction Planner & Fused Scan Evaluators (`pvault_query::dsl::eval::fused`).
 
-mod motif_eval;
+pub(crate) mod motif_eval;
 mod pass_scans;
 mod plan;
 
@@ -146,6 +146,7 @@ impl<S: VaultStorage> VaultService<S> {
                 cand,
                 rem_compiled_biophys,
                 &plan.exact_motif_preds,
+                plan.only_centroids(),
             )?;
             if next.is_empty() {
                 return Ok(false);
