@@ -561,6 +561,51 @@ impl BiophysicsColumnId {
     pub const fn bit(self) -> u16 {
         1u16 << (self as u8)
     }
+
+    /// Returns the inclusive `(min_raw_u8, max_raw_u8)` quantized representation envelope
+    /// stored in the planar `SoA` byte column (`i8 ^ 0x80` for signed columns).
+    #[inline]
+    #[must_use]
+    pub const fn valid_raw_u8_domain(self) -> (u8, u8) {
+        match self {
+            Self::ShannonEntropyBits => (0, 216),
+            Self::AliphaticIndex => (0, 195),
+            Self::CysPct | Self::AromaticPct | Self::FractionChargedResidues => (0, 200),
+            Self::Gravy | Self::NetChargePh74 | Self::MaxHydropathyWindow19 => (1, 255),
+            Self::IsoelectricPoint
+            | Self::CysCount
+            | Self::ProCount
+            | Self::TrpTyrCount
+            | Self::Uv280Extinction
+            | Self::MeanResidueMass => (0, 255),
+        }
+    }
+
+    /// Returns the tight physical `(min_raw_u8, max_raw_u8)` envelope attainable by any biological
+    /// sequence quantized via `RawSeqBiophys::from_residues`:
+    /// - `IsoelectricPoint`: bisection over $[0.0, 14.0]$ (`round((pi - 2.0) * 20.0)` $\in 0..=240$).
+    /// - `Gravy` & `MaxHydropathyWindow19`: Kyte-Doolittle $[-4.5, +4.5]$ (`round(kd * 25.0)` $\in -113..=113$, biased `15..=241`).
+    /// - `NetChargePh74`: clamped `i8` $\in -127..=127$ (biased `1..=255`).
+    /// - `ShannonEntropyBits`: $\le$ `log_2(20)` $\approx 4.3219$ (`0..=216`).
+    /// - `AliphaticIndex`: $\le 390.0$ (`0..=195`).
+    /// - `CysPct`, `AromaticPct`, `FractionChargedResidues`: $0..=100\%$ (`0..=200`).
+    #[inline]
+    #[must_use]
+    pub const fn physical_raw_u8_domain(self) -> (u8, u8) {
+        match self {
+            Self::IsoelectricPoint => (0, 240),
+            Self::Gravy | Self::MaxHydropathyWindow19 => (15, 241),
+            Self::NetChargePh74 => (1, 255),
+            Self::ShannonEntropyBits => (0, 216),
+            Self::AliphaticIndex => (0, 195),
+            Self::CysPct | Self::AromaticPct | Self::FractionChargedResidues => (0, 200),
+            Self::CysCount
+            | Self::ProCount
+            | Self::TrpTyrCount
+            | Self::Uv280Extinction
+            | Self::MeanResidueMass => (0, 255),
+        }
+    }
 }
 
 /// Zero-allocation 16-bit bitmask over [`BiophysicsColumnId`] (`INV-MADVISE-ADT-5`).

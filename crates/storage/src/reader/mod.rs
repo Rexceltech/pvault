@@ -4,8 +4,10 @@ use crate::backend::{ScopedSequentialGuard, VaultStorage};
 use crate::format::{DomainSidecarView, IntegrityPolicy, PinnedIndexView};
 use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::delta_codec::{
-    DeltaDecodeContext, decode_record_to_a3m_with_lut_into,
-    decode_record_to_aa_composition_with_lut, decode_record_to_sequence_with_lut_into,
+    DeltaDecodeContext, MemberMotifDecodeOutcome, decode_record_to_a3m_with_lut_into,
+    decode_record_to_aa_composition_with_lut,
+    decode_record_to_sequence_or_preserve_span_with_lut_into,
+    decode_record_to_sequence_with_lut_into,
     decode_record_to_transitive_query_a3m_sliced_with_lut_into,
     decode_record_to_transitive_query_a3m_with_lut_into,
 };
@@ -1534,23 +1536,12 @@ impl<S: VaultStorage> VaultReader<S> {
         Ok(out)
     }
 
-    /// Decodes a pre-resolved cluster member `(cluster_id, cluster_meta, entry, role)` into reusable
-    /// `out_residues`, reusing `CentroidProfile` allocations in place across cluster transitions.
-    ///
-    /// When `target.has_more_in_cluster` is `false` and the cluster's delta block is not yet cached, fetches
-    /// only the single member's record extent rather than the full cluster delta block.
-    pub fn decode_resolved_member_with_cluster_cache(
+    #[inline]
+    fn ensure_cluster_profile_cached<'a>(
         &self,
-        target: ResolvedMemberDecodeTarget<'_>,
-        current_cluster: &mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
-        out_residues: &mut Vec<Residue>,
-    ) -> anyhow::Result<()> {
-        let cluster_id = target.cluster_id;
-        let cluster_meta = target.cluster_meta;
-        let entry = target.entry;
-        let role = target.role;
-        let has_more_in_cluster = target.has_more_in_cluster;
-        let view = self.index_view();
+        cluster_id: ClusterId,
+        current_cluster: &'a mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
+    ) -> anyhow::Result<&'a mut (ClusterId, CentroidProfile, bytes::Bytes)> {
         if let Some((cid, profile, block_bytes)) = current_cluster {
             if *cid != cluster_id {
                 self.unpack_centroid_profile_into(cluster_id, profile)?;
@@ -1561,6 +1552,38 @@ impl<S: VaultStorage> VaultReader<S> {
             let profile = self.unpack_centroid_profile(cluster_id)?;
             *current_cluster = Some((cluster_id, profile, bytes::Bytes::new()));
         }
+        current_cluster
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Cluster cache unexpectedly empty"))
+    }
+
+    #[inline]
+    fn decode_record_slice_with_optional_span(
+        ctx: &DeltaDecodeContext<'_>,
+        rec: &[u8],
+        centroid_span_0based: Option<(usize, usize)>,
+        out_residues: &mut Vec<Residue>,
+    ) -> anyhow::Result<MemberMotifDecodeOutcome> {
+        if let Some(span) = centroid_span_0based {
+            decode_record_to_sequence_or_preserve_span_with_lut_into(ctx, rec, span, out_residues)
+        } else {
+            decode_record_to_sequence_with_lut_into(ctx, rec, out_residues)?;
+            Ok(MemberMotifDecodeOutcome::DecodedFullSequence)
+        }
+    }
+
+    fn decode_resolved_member_inner(
+        &self,
+        target: ResolvedMemberDecodeTarget<'_>,
+        current_cluster: &mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
+        centroid_span_0based: Option<(usize, usize)>,
+        out_residues: &mut Vec<Residue>,
+    ) -> anyhow::Result<MemberMotifDecodeOutcome> {
+        let cluster_meta = target.cluster_meta;
+        let entry = target.entry;
+        let role = target.role;
+        let has_more_in_cluster = target.has_more_in_cluster;
+        let view = self.index_view();
         let (_, profile, block_bytes) = current_cluster
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Cluster cache unexpectedly empty"))?;
@@ -1568,7 +1591,12 @@ impl<S: VaultStorage> VaultReader<S> {
         out_residues.clear();
         match role {
             ClusterMemberRole::Centroid => {
-                out_residues.extend_from_slice(&profile.residues);
+                if centroid_span_0based.is_some() {
+                    Ok(MemberMotifDecodeOutcome::PreservedCentroidMatch)
+                } else {
+                    out_residues.extend_from_slice(&profile.residues);
+                    Ok(MemberMotifDecodeOutcome::DecodedFullSequence)
+                }
             }
             ClusterMemberRole::DeltaRecord { offset, byte_len } => {
                 out_residues.reserve(entry.seq_len as usize);
@@ -1588,10 +1616,20 @@ impl<S: VaultStorage> VaultReader<S> {
                     u32::from(byte_len),
                 );
                 if let Some(record_slice) = self.storage.borrow_extent(record_extent)? {
-                    decode_record_to_sequence_with_lut_into(&ctx, record_slice, out_residues)?;
+                    Self::decode_record_slice_with_optional_span(
+                        &ctx,
+                        record_slice,
+                        centroid_span_0based,
+                        out_residues,
+                    )
                 } else if block_bytes.is_empty() && !has_more_in_cluster {
                     let record_bytes = self.storage.fetch_extent(record_extent)?;
-                    decode_record_to_sequence_with_lut_into(&ctx, &record_bytes, out_residues)?;
+                    Self::decode_record_slice_with_optional_span(
+                        &ctx,
+                        &record_bytes,
+                        centroid_span_0based,
+                        out_residues,
+                    )
                 } else {
                     if block_bytes.is_empty() {
                         let extent = cluster_meta
@@ -1602,11 +1640,57 @@ impl<S: VaultStorage> VaultReader<S> {
                     let rec = role
                         .slice_from_block(block_bytes)
                         .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
-                    decode_record_to_sequence_with_lut_into(&ctx, rec, out_residues)?;
+                    Self::decode_record_slice_with_optional_span(
+                        &ctx,
+                        rec,
+                        centroid_span_0based,
+                        out_residues,
+                    )
                 }
             }
         }
+    }
+
+    /// Decodes a pre-resolved cluster member `(cluster_id, cluster_meta, entry, role)` into reusable
+    /// `out_residues`, reusing `CentroidProfile` allocations in place across cluster transitions.
+    ///
+    /// When `target.has_more_in_cluster` is `false` and the cluster's delta block is not yet cached, fetches
+    /// only the single member's record extent rather than the full cluster delta block.
+    pub fn decode_resolved_member_with_cluster_cache(
+        &self,
+        target: ResolvedMemberDecodeTarget<'_>,
+        current_cluster: &mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
+        out_residues: &mut Vec<Residue>,
+    ) -> anyhow::Result<()> {
+        let _ = self.ensure_cluster_profile_cached(target.cluster_id, current_cluster)?;
+        let _ = self.decode_resolved_member_inner(target, current_cluster, None, out_residues)?;
         Ok(())
+    }
+
+    /// Single-pass centroid-span-aware variant of [`Self::decode_resolved_member_with_cluster_cache`] (`B4`).
+    ///
+    /// Lazily resolves and caches `resolve_centroid_span(&profile.residues)` once per `cluster_id`
+    /// in `centroid_span_cache`, and short-circuits rANS decoding with [`MemberMotifDecodeOutcome::PreservedCentroidMatch`]
+    /// whenever the member preserves the centroid's positive unanchored match interval verbatim.
+    pub fn decode_resolved_member_or_preserve_span_with_cluster_cache(
+        &self,
+        target: ResolvedMemberDecodeTarget<'_>,
+        current_cluster: &mut Option<(ClusterId, CentroidProfile, bytes::Bytes)>,
+        centroid_span_cache: &mut Option<(ClusterId, Option<(usize, usize)>)>,
+        resolve_centroid_span: impl FnOnce(&[Residue]) -> Option<(usize, usize)>,
+        out_residues: &mut Vec<Residue>,
+    ) -> anyhow::Result<MemberMotifDecodeOutcome> {
+        let cluster_id = target.cluster_id;
+        let (_, profile, _) = self.ensure_cluster_profile_cached(cluster_id, current_cluster)?;
+        let span = match *centroid_span_cache {
+            Some((cid, cached_span)) if cid == cluster_id => cached_span,
+            _ => {
+                let s = resolve_centroid_span(&profile.residues);
+                *centroid_span_cache = Some((cluster_id, s));
+                s
+            }
+        };
+        self.decode_resolved_member_inner(target, current_cluster, span, out_residues)
     }
 
     /// Decodes a sequence `SeqId` into reusable `out_residues` while caching the active cluster's

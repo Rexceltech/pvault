@@ -13,7 +13,10 @@
 //! - Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$)
 
 use crate::packed::packed_5bit_byte_len;
-use crate::simd::{eval_u8_lut_mask64, eval_u8_range_mask64, packed_8x_5bit_has_lane_eq};
+use crate::simd::{
+    eval_u8_coupled_lut32_ge_mask64, eval_u8_coupled_lut32_ge_mask64_exact, eval_u8_lut_mask64,
+    eval_u8_range_mask64, packed_8x_5bit_has_lane_eq,
+};
 pub use crate::simd::{
     eval_u8_range_mask64_exact, eval_u16_range_mask64, eval_u16_range_mask64_exact,
 };
@@ -1778,22 +1781,25 @@ impl CompiledBiophysPredicate {
             };
         }
 
-        let (idx_lo, idx_hi): (u8, u8) = match metric {
-            BiophysicsMetric::IsoelectricPoint
-            | BiophysicsMetric::CysCount
-            | BiophysicsMetric::ProCount
-            | BiophysicsMetric::TrpTyrCount
-            | BiophysicsMetric::Uv280Extinction => (0, 255),
-            BiophysicsMetric::ShannonEntropyBits => (0, 216),
-            BiophysicsMetric::AliphaticIndex => (0, 195),
-            BiophysicsMetric::CysPct
-            | BiophysicsMetric::AromaticPct
-            | BiophysicsMetric::FractionChargedResidues => (0, 200),
-            BiophysicsMetric::Gravy
-            | BiophysicsMetric::NetChargePh74
-            | BiophysicsMetric::MaxHydropathyWindow19 => (1, 255), // i8 -127..=127 biased by +128
+        let col_id = match metric {
+            BiophysicsMetric::IsoelectricPoint => BiophysicsColumnId::IsoelectricPoint,
+            BiophysicsMetric::Gravy => BiophysicsColumnId::Gravy,
+            BiophysicsMetric::NetChargePh74 => BiophysicsColumnId::NetChargePh74,
+            BiophysicsMetric::ShannonEntropyBits => BiophysicsColumnId::ShannonEntropyBits,
+            BiophysicsMetric::AliphaticIndex => BiophysicsColumnId::AliphaticIndex,
+            BiophysicsMetric::CysCount => BiophysicsColumnId::CysCount,
+            BiophysicsMetric::ProCount => BiophysicsColumnId::ProCount,
+            BiophysicsMetric::TrpTyrCount => BiophysicsColumnId::TrpTyrCount,
+            BiophysicsMetric::AromaticPct => BiophysicsColumnId::AromaticPct,
+            BiophysicsMetric::FractionChargedResidues => {
+                BiophysicsColumnId::FractionChargedResidues
+            }
+            BiophysicsMetric::Uv280Extinction => BiophysicsColumnId::Uv280Extinction,
+            BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
+            BiophysicsMetric::CysPct => BiophysicsColumnId::CysPct,
             BiophysicsMetric::MolecularWeightDa => unreachable!(),
         };
+        let (idx_lo, idx_hi) = col_id.valid_raw_u8_domain();
 
         let domain_mask = bitmask_256_range(idx_lo, idx_hi);
         let mut lut = [0u64; 4];
@@ -1818,25 +1824,6 @@ impl CompiledBiophysPredicate {
             reason = "total_ones is bounded by 0..=256, which fits in u16"
         )]
         let active_bins = total_ones as u16;
-
-        let col_id = match metric {
-            BiophysicsMetric::IsoelectricPoint => BiophysicsColumnId::IsoelectricPoint,
-            BiophysicsMetric::Gravy => BiophysicsColumnId::Gravy,
-            BiophysicsMetric::NetChargePh74 => BiophysicsColumnId::NetChargePh74,
-            BiophysicsMetric::ShannonEntropyBits => BiophysicsColumnId::ShannonEntropyBits,
-            BiophysicsMetric::AliphaticIndex => BiophysicsColumnId::AliphaticIndex,
-            BiophysicsMetric::CysCount => BiophysicsColumnId::CysCount,
-            BiophysicsMetric::ProCount => BiophysicsColumnId::ProCount,
-            BiophysicsMetric::TrpTyrCount => BiophysicsColumnId::TrpTyrCount,
-            BiophysicsMetric::AromaticPct => BiophysicsColumnId::AromaticPct,
-            BiophysicsMetric::FractionChargedResidues => {
-                BiophysicsColumnId::FractionChargedResidues
-            }
-            BiophysicsMetric::Uv280Extinction => BiophysicsColumnId::Uv280Extinction,
-            BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
-            BiophysicsMetric::CysPct => BiophysicsColumnId::CysPct,
-            BiophysicsMetric::MolecularWeightDa => unreachable!(),
-        };
 
         Self {
             metric,
@@ -2345,18 +2332,21 @@ impl CompiledBiophysPredicate {
             } => {
                 let full_col = soa.column(*col_id);
                 if let Some((lo, hi)) = *single_interval {
+                    let (dom_lo, dom_hi) = col_id.valid_raw_u8_domain();
+                    let soa_lo = if lo <= dom_lo { 0 } else { lo };
+                    let soa_hi = if hi >= dom_hi { u8::MAX } else { hi };
                     if let Some(chunk) = full_col
                         .get(base_seq_idx..)
                         .and_then(|s| s.first_chunk::<64>())
                     {
-                        eval_u8_range_mask64_exact(chunk, lo, hi)
+                        eval_u8_range_mask64_exact(chunk, soa_lo, soa_hi)
                     } else {
                         let simd_len = (full_col.len().saturating_sub(base_seq_idx))
                             .min(n.next_multiple_of(32).min(64));
                         eval_u8_range_mask64(
                             &full_col[base_seq_idx..base_seq_idx + simd_len],
-                            lo,
-                            hi,
+                            soa_lo,
+                            soa_hi,
                         )
                     }
                 } else {
@@ -2380,17 +2370,24 @@ impl CompiledBiophysPredicate {
             CompiledBiophysRepr::CoupledHydro19TrpTyr {
                 req_biased_by_wy, ..
             } => {
-                let hydro_col = &soa.column(BiophysicsColumnId::MaxHydropathyWindow19)
-                    [base_seq_idx..base_seq_idx + n];
-                let wy_col =
-                    &soa.column(BiophysicsColumnId::TrpTyrCount)[base_seq_idx..base_seq_idx + n];
-                let mut mask = 0u64;
-                for i in 0..n {
-                    if hydro_col[i] >= req_biased_by_wy[(wy_col[i] as usize).min(31)] {
-                        mask |= 1u64 << i;
-                    }
+                let full_hydro = soa.column(BiophysicsColumnId::MaxHydropathyWindow19);
+                let full_wy = soa.column(BiophysicsColumnId::TrpTyrCount);
+                if let (Some(hydro_chunk), Some(wy_chunk)) = (
+                    full_hydro
+                        .get(base_seq_idx..)
+                        .and_then(|s| s.first_chunk::<64>()),
+                    full_wy
+                        .get(base_seq_idx..)
+                        .and_then(|s| s.first_chunk::<64>()),
+                ) {
+                    eval_u8_coupled_lut32_ge_mask64_exact(hydro_chunk, wy_chunk, req_biased_by_wy)
+                } else {
+                    eval_u8_coupled_lut32_ge_mask64(
+                        &full_hydro[base_seq_idx..base_seq_idx + n],
+                        &full_wy[base_seq_idx..base_seq_idx + n],
+                        req_biased_by_wy,
+                    )
                 }
-                mask
             }
         }
     }

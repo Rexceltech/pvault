@@ -16,13 +16,13 @@ use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::packed::{
-    packed_5bit_byte_len, unpack_3di_5bit, unpack_residue_at, unpack_residues_5bit,
-    unpack_residues_5bit_into,
+    packed_5bit_byte_len, unpack_3di_5bit, unpack_residues_5bit, unpack_residues_5bit_into,
 };
+use pvault_core::search::prosite::PrositePattern;
 use pvault_core::types::{
-    ByteExtent, CentroidPos, ClusterId, ConformationStateRole, DatasetProvenance, LicenseKind,
-    P3dChainId, ProvenanceView, RawP3dChainEntry, Residue, SectionKind, SeqId, State3Di,
-    StructureSource, TaxId,
+    ByteExtent, ClusterId, ConformationStateRole, DatasetProvenance, LicenseKind, P3dChainId,
+    ProvenanceView, RawP3dChainEntry, Residue, SectionKind, SeqId, State3Di, StructureSource,
+    TaxId,
 };
 use std::num::NonZeroU16;
 use std::path::Path;
@@ -37,8 +37,9 @@ pub enum P3dResidueSlice<'a> {
     /// Byte-aligned at bit offset 0 of the chain's packed residue region, eligible for direct
     /// 5-byte SWAR `is_match_packed` and `unpack_residues_5bit_into`.
     FullChainPacked { packed_5bit: &'a [u8], len: u16 },
-    /// Sub-domain slice within `0..chain_len`, unpacked into a pre-allocated `&mut Vec<Residue>`
-    /// scratch buffer in `O(slice_len)` bit-extractions without heap allocation.
+    /// Sub-domain slice within `0..chain_len`, evaluated directly in 5-bit packed form via
+    /// 5-byte block alignment (`is_match_packed_subwindow`) or unpacked into a pre-allocated
+    /// `&mut Vec<Residue>` scratch buffer in `O(slice_len)` SWAR blocks without heap allocation.
     SubChainWindow {
         packed_5bit: &'a [u8],
         chain_len: u16,
@@ -48,6 +49,28 @@ pub enum P3dResidueSlice<'a> {
 }
 
 impl P3dResidueSlice<'_> {
+    /// Evaluates a compiled [`PrositePattern`] directly over this 5-bit packed residue slice
+    /// without unpacking into a `Vec<Residue>`.
+    #[inline]
+    #[must_use]
+    pub fn matches_packed_pattern(self, pat: &PrositePattern) -> bool {
+        match self {
+            Self::FullChainPacked { packed_5bit, len } => pat.is_match_packed(packed_5bit, len),
+            Self::SubChainWindow {
+                packed_5bit,
+                chain_len,
+                start_0based,
+                slice_len,
+            } => {
+                let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
+                if slice_len == 0 || end_0based > u32::from(chain_len) {
+                    return false;
+                }
+                pat.is_match_packed_subwindow(packed_5bit, start_0based, slice_len)
+            }
+        }
+    }
+
     /// Unpacks this residue slice into caller scratch buffer `out` with zero heap allocations after warmup.
     #[inline]
     pub fn unpack_into(self, out: &mut Vec<Residue>) -> bool {
@@ -65,43 +88,12 @@ impl P3dResidueSlice<'_> {
                 if slice_len == 0 || end_0based > u32::from(chain_len) {
                     return false;
                 }
-                let target_len = slice_len as usize;
-                out.clear();
-                out.reserve(target_len);
-                if start_0based.trailing_zeros() >= 3 {
-                    let byte_start = (usize::from(start_0based) >> 3) * 5;
-                    let byte_need = packed_5bit_byte_len(target_len);
-                    if let Some(aligned_sub) = packed_5bit.get(byte_start..byte_start + byte_need) {
-                        return unpack_residues_5bit_into(aligned_sub, target_len, out);
-                    }
-                }
-                let mut offset = 0u16;
-                let bit_start = usize::from(start_0based) * 5;
-                let mut byte_idx = bit_start >> 3;
-                let bit_shift = bit_start & 7;
-                while offset + 8 <= slice_len && byte_idx + 6 <= packed_5bit.len() {
-                    let b = &packed_5bit[byte_idx..byte_idx + 6];
-                    let w = (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0])
-                        >> bit_shift)
-                        & 0x0000_00FF_FFFF_FFFF;
-                    let Some(block) = pvault_core::simd::decode_8_residues_swar(w) else {
-                        out.clear();
-                        return false;
-                    };
-                    out.extend_from_slice(&block);
-                    offset += 8;
-                    byte_idx += 5;
-                }
-                while offset < slice_len {
-                    let pos = start_0based.saturating_add(offset);
-                    let Some(res) = unpack_residue_at(packed_5bit, CentroidPos(pos)) else {
-                        out.clear();
-                        return false;
-                    };
-                    out.push(res);
-                    offset += 1;
-                }
-                true
+                pvault_core::simd::unpack_packed_residue_window_5bit(
+                    packed_5bit,
+                    start_0based,
+                    slice_len,
+                    out,
+                )
             }
         }
     }

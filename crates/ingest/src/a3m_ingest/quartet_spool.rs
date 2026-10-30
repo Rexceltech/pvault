@@ -1222,12 +1222,12 @@ impl BucketRecordArena {
         )
     }
 
-    /// Sorts `self.slots` by `(mid, offset)` in parallel across Rayon workers, deduplicates any
+    /// Sorts `self.slots` by `(mid, offset)` using linear-time $O(N)$ stable radix sort, deduplicates any
     /// duplicate `mid` rows deterministically, and builds the 65,536-entry prefix directory in a
     /// single linear pass.
     pub(crate) fn sort_and_build_prefix_directory(&mut self) {
         if !self.slots.is_sorted_by_key(|s| (s.mid, s.offset())) {
-            self.slots.par_sort_unstable_by_key(|s| (s.mid, s.offset()));
+            pvault_core::sort::stable_radix_sort_by_u32_key(&mut self.slots, |s| s.mid.0);
         }
         let has_dups = self.slots.windows(2).any(|w| w[0].mid == w[1].mid);
         if has_dups {

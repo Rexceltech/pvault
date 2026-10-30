@@ -234,6 +234,139 @@ pub fn decode_record_to_sequence_with_lut_into(
     drive_rans_delta_visitor(ctx, record, &mut visitor)
 }
 
+/// Outcome of a single-pass centroid-span-aware member sequence decode (`B4`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MemberMotifDecodeOutcome {
+    /// The centroid match interval `[c_start, c_end_exclusive)` was preserved verbatim across
+    /// `OP_MATCH` operations (zero interior insertions, substitutions, or deletions), allowing
+    /// the rANS decode loop to terminate early without materializing the remainder of `out`.
+    PreservedCentroidMatch,
+    /// The centroid match interval was mutated (or not covered), so `out` has been populated
+    /// with the complete unaligned member sequence in a single forward pass.
+    DecodedFullSequence,
+}
+
+struct SpanPreservingSequenceVisitor<'a> {
+    out: &'a mut Vec<Residue>,
+    c_start: usize,
+    c_end_exclusive: usize,
+    span_intact: bool,
+    preserved_early_exit: bool,
+}
+
+impl DeltaOpVisitor for SpanPreservingSequenceVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        _c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        self.out.clear();
+        if start_pos > self.c_start || self.c_start >= self.c_end_exclusive {
+            self.span_intact = false;
+        }
+        if op_count == 0 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn should_continue(&self, _c_pos: usize) -> ControlFlow<()> {
+        if self.preserved_early_exit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let slice = centroid
+            .get(c_pos..c_pos + run_len)
+            .ok_or_else(|| anyhow::anyhow!("Match out of bounds in streaming decode"))?;
+        if self.span_intact && c_pos + run_len >= self.c_end_exclusive {
+            self.preserved_early_exit = true;
+            return Ok(());
+        }
+        self.out.extend_from_slice(slice);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_start(&mut self, c_pos: usize, run_len: usize) -> anyhow::Result<()> {
+        if self.span_intact && c_pos < self.c_end_exclusive && c_pos + run_len > self.c_start {
+            self.span_intact = false;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, _col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        self.out.push(decode_sub_rank(ref_aa, rank));
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_start(&mut self, c_pos: usize, _run_len: usize) -> anyhow::Result<()> {
+        if self.span_intact && c_pos > self.c_start && c_pos < self.c_end_exclusive {
+            self.span_intact = false;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
+        self.out.push(ins_aa);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, c_pos: usize, run_len: usize, _c_len: usize) -> anyhow::Result<()> {
+        if self.span_intact && c_pos < self.c_end_exclusive && c_pos + run_len > self.c_start {
+            self.span_intact = false;
+        }
+        Ok(())
+    }
+}
+
+/// Single-pass member sequence decoder that monitors whether a known positive unanchored centroid
+/// match interval `centroid_match_span_0based = (c_start, c_end_exclusive)` is preserved verbatim:
+/// - If `[c_start, c_end_exclusive)` is covered purely by `OP_MATCH` operations with zero interior
+///   insertions (`c_pos in (c_start, c_end_exclusive)`), substitutions, or deletions, returns
+///   [`MemberMotifDecodeOutcome::PreservedCentroidMatch`] immediately once `c_pos + run_len >= c_end_exclusive`.
+/// - Otherwise continues populating `out` seamlessly in the same forward pass and returns
+///   [`MemberMotifDecodeOutcome::DecodedFullSequence`].
+pub fn decode_record_to_sequence_or_preserve_span_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    centroid_match_span_0based: (usize, usize),
+    out: &mut Vec<Residue>,
+) -> anyhow::Result<MemberMotifDecodeOutcome> {
+    out.clear();
+    let (c_start, c_end_exclusive) = centroid_match_span_0based;
+    let mut visitor = SpanPreservingSequenceVisitor {
+        out,
+        c_start,
+        c_end_exclusive,
+        span_intact: c_start < c_end_exclusive,
+        preserved_early_exit: false,
+    };
+    drive_rans_delta_visitor(ctx, record, &mut visitor)?;
+    if visitor.preserved_early_exit {
+        Ok(MemberMotifDecodeOutcome::PreservedCentroidMatch)
+    } else {
+        Ok(MemberMotifDecodeOutcome::DecodedFullSequence)
+    }
+}
+
 // ============================================================================
 // Visitor 3: Streaming Full `.a3m` Transcoder (`A3mVisitor`)
 // ============================================================================
@@ -1447,5 +1580,84 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn test_decode_record_to_sequence_or_preserve_span_with_lut_into() -> anyhow::Result<()> {
+        use Residue::{A, C, D, E, F, G, H, I, K, L, M, N};
+        let nz = |v: u16| NonZeroU16::new(v).ok_or_else(|| anyhow::anyhow!("zero run_len"));
+        let tables = FrozenStaticCdfTables::default_biological_ref();
+        let luts = FrozenStaticCdfTables::default_decode_luts();
+        let centroid = [A, C, D, E, F, G, H, I, K, L, M, N];
+        let bins = [EntropyBin::Medium; 12];
+        let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 85);
+
+        // 1. Span [2..6) preserved across OP_MATCH runs and boundary insertions (at c_pos == 2 and c_pos == 6).
+        let preserved_delta = SequenceDelta {
+            start_pos: CentroidPos(0),
+            ops: vec![
+                DeltaOp::Match { len: nz(2)? },
+                DeltaOp::Insert { residues: vec![K] },
+                DeltaOp::Match { len: nz(4)? },
+                DeltaOp::Insert { residues: vec![L] },
+                DeltaOp::Substitute {
+                    ranks: vec![SubRank::R1, SubRank::R2],
+                },
+                DeltaOp::Match { len: nz(4)? },
+            ],
+        };
+        let rec_preserved = encode_delta_record(tables, &centroid, &bins, 85, &preserved_delta);
+        let mut out = Vec::new();
+        let outcome = decode_record_to_sequence_or_preserve_span_with_lut_into(
+            &ctx,
+            &rec_preserved,
+            (2, 6),
+            &mut out,
+        )?;
+        assert_eq!(outcome, MemberMotifDecodeOutcome::PreservedCentroidMatch);
+
+        // 2. Interior insertion at c_pos == 4 inside (2, 6) invalidates span and decodes full sequence.
+        let ins_mutated_delta = SequenceDelta {
+            start_pos: CentroidPos(0),
+            ops: vec![
+                DeltaOp::Match { len: nz(4)? },
+                DeltaOp::Insert { residues: vec![K] },
+                DeltaOp::Match { len: nz(8)? },
+            ],
+        };
+        let rec_ins = encode_delta_record(tables, &centroid, &bins, 85, &ins_mutated_delta);
+        let mut expected = Vec::new();
+        decode_record_to_sequence_with_lut_into(&ctx, &rec_ins, &mut expected)?;
+        let outcome_ins = decode_record_to_sequence_or_preserve_span_with_lut_into(
+            &ctx,
+            &rec_ins,
+            (2, 6),
+            &mut out,
+        )?;
+        assert_eq!(outcome_ins, MemberMotifDecodeOutcome::DecodedFullSequence);
+        assert_eq!(out, expected);
+
+        // 3. Substitution overlapping [2, 6) invalidates span and decodes full sequence.
+        let sub_mutated_delta = SequenceDelta {
+            start_pos: CentroidPos(0),
+            ops: vec![
+                DeltaOp::Match { len: nz(5)? },
+                DeltaOp::Substitute {
+                    ranks: vec![SubRank::R0],
+                },
+                DeltaOp::Match { len: nz(6)? },
+            ],
+        };
+        let rec_sub = encode_delta_record(tables, &centroid, &bins, 85, &sub_mutated_delta);
+        decode_record_to_sequence_with_lut_into(&ctx, &rec_sub, &mut expected)?;
+        let outcome_sub = decode_record_to_sequence_or_preserve_span_with_lut_into(
+            &ctx,
+            &rec_sub,
+            (2, 6),
+            &mut out,
+        )?;
+        assert_eq!(outcome_sub, MemberMotifDecodeOutcome::DecodedFullSequence);
+        assert_eq!(out, expected);
+        Ok(())
     }
 }

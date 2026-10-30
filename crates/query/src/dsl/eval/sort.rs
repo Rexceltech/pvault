@@ -101,13 +101,15 @@ fn select_planar_biophys_u8(
     };
     let col = soa.column(col_id);
     let mut hist = TopKHist256::with_capacity(k);
+    let (dom_lo, dom_hi) = col_id.physical_raw_u8_domain();
+    let min_possible_bucket = if desc { !dom_hi } else { dom_lo };
 
     if desc {
         for raw_id in bitmap {
             let Some(&val) = col.get(raw_id as usize) else {
                 break;
             };
-            if hist.push(!val, raw_id, 0) {
+            if hist.push(!val, raw_id, min_possible_bucket) {
                 break;
             }
         }
@@ -116,7 +118,7 @@ fn select_planar_biophys_u8(
             let Some(&val) = col.get(raw_id as usize) else {
                 break;
             };
-            if hist.push(val, raw_id, 0) {
+            if hist.push(val, raw_id, min_possible_bucket) {
                 break;
             }
         }

@@ -956,24 +956,24 @@ impl PrositeBranch {
     }
 
     #[inline]
-    fn is_match_packed(&self, packed: &[u8], len: u16) -> bool {
-        let len_usize = usize::from(len);
-        if len_usize < self.fwd.min_len
+    fn is_match_packed_subwindow(&self, packed: &[u8], start_off: usize, len_usize: usize) -> bool {
+        let slice_len = len_usize.saturating_sub(start_off);
+        if slice_len < self.fwd.min_len
             || packed.len() < crate::packed::packed_5bit_byte_len(len_usize)
         {
             return false;
         }
         match self.anchors {
             TerminalAnchorSpec::NTerminal => {
-                let win_len = len_usize.min(self.fwd.len);
+                let win_len = slice_len.min(self.fwd.len);
                 let mut buf = [Residue::A; 64];
-                if !unpack_packed_window(packed, 0, win_len, &mut buf) {
+                if !unpack_packed_window(packed, start_off, win_len, &mut buf) {
                     return false;
                 }
                 self.find_first(&buf[..win_len]).is_some()
             }
             TerminalAnchorSpec::CTerminal => {
-                let win_len = len_usize.min(self.rev.len);
+                let win_len = slice_len.min(self.rev.len);
                 let win_start = len_usize - win_len;
                 let mut buf = [Residue::A; 64];
                 if !unpack_packed_window(packed, win_start, win_len, &mut buf) {
@@ -982,31 +982,35 @@ impl PrositeBranch {
                 self.find_first(&buf[..win_len]).is_some()
             }
             TerminalAnchorSpec::BothTermini => {
-                if len_usize > self.fwd.len {
+                if slice_len > self.fwd.len {
                     return false;
                 }
                 let mut buf = [Residue::A; 64];
-                if !unpack_packed_window(packed, 0, len_usize, &mut buf) {
+                if !unpack_packed_window(packed, start_off, slice_len, &mut buf) {
                     return false;
                 }
-                self.find_first(&buf[..len_usize]).is_some()
+                self.find_first(&buf[..slice_len]).is_some()
             }
             TerminalAnchorSpec::Unanchored => {
                 if let Some(anchor) = &self.teddy_anchor {
+                    let target = PackedAnchorTarget {
+                        packed,
+                        start_off,
+                        len_usize,
+                        anchor,
+                    };
                     if anchor.masks.delta > 0
                         && let (Some(l_code), Some(t_code)) = (
                             anchor.masks.lead_single_code,
                             anchor.masks.trail_single_code,
                         )
                     {
-                        return self.is_match_packed_dual_anchor(
-                            packed, len_usize, anchor, l_code, t_code,
-                        );
+                        return self.is_match_packed_dual_anchor(target, l_code, t_code);
                     }
                     if anchor.masks.lead_single_code.is_some()
                         || anchor.masks.trail_single_code.is_some()
                     {
-                        return self.is_match_packed_single_anchor(packed, len_usize, anchor);
+                        return self.is_match_packed_single_anchor(target);
                     }
                     if anchor.masks.delta > 0
                         && let (Some(l_class), Some(t_class)) = (
@@ -1014,28 +1018,27 @@ impl PrositeBranch {
                             anchor.masks.trail_small_class,
                         )
                     {
-                        return self.is_match_packed_dual_class_anchor(
-                            packed, len_usize, anchor, l_class, t_class,
-                        );
+                        return self.is_match_packed_dual_class_anchor(target, l_class, t_class);
                     }
                     if anchor.masks.lead_small_class.is_some()
                         || anchor.masks.trail_small_class.is_some()
                     {
-                        return self.is_match_packed_small_class_anchor(packed, len_usize, anchor);
+                        return self.is_match_packed_small_class_anchor(target);
                     }
                 }
-                self.is_match_packed_swar(packed, len_usize)
+                self.is_match_packed_swar(packed, start_off, len_usize)
             }
         }
     }
 
     #[inline]
-    fn is_match_packed_small_class_anchor(
-        &self,
-        packed: &[u8],
-        len_usize: usize,
-        anchor: &TeddyAnchorPair,
-    ) -> bool {
+    fn is_match_packed_small_class_anchor(&self, target: PackedAnchorTarget<'_>) -> bool {
+        let PackedAnchorTarget {
+            packed,
+            start_off,
+            len_usize,
+            anchor,
+        } = target;
         let (scan_lead, scan_class, partner_mask32) = match (
             anchor.masks.lead_small_class,
             anchor.masks.trail_small_class,
@@ -1043,14 +1046,9 @@ impl PrositeBranch {
             (Some(l_c), Some(t_c)) if t_c.len < l_c.len => (false, t_c, anchor.masks.lead_mask32),
             (Some(l_c), _) => (true, l_c, anchor.masks.trail_mask32),
             (None, Some(t_c)) => (false, t_c, anchor.masks.lead_mask32),
-            (None, None) => return self.is_match_packed_swar(packed, len_usize),
+            (None, None) => return self.is_match_packed_swar(packed, start_off, len_usize),
         };
 
-        let target = PackedAnchorTarget {
-            packed,
-            len_usize,
-            anchor,
-        };
         let mut idx = 0usize;
         let mut byte_idx = 0usize;
         while idx + 24 <= len_usize && byte_idx + 15 <= packed.len() {
@@ -1112,17 +1110,16 @@ impl PrositeBranch {
     #[inline]
     fn is_match_packed_dual_class_anchor(
         &self,
-        packed: &[u8],
-        len_usize: usize,
-        anchor: &TeddyAnchorPair,
+        target: PackedAnchorTarget<'_>,
         l_class: SmallClassCodes,
         t_class: SmallClassCodes,
     ) -> bool {
-        let target = PackedAnchorTarget {
+        let PackedAnchorTarget {
             packed,
             len_usize,
             anchor,
-        };
+            ..
+        } = target;
         let delta = usize::from(anchor.masks.delta);
         let delta_byte = (delta * 5) >> 3;
         let delta_bit = (delta * 5) & 7;
@@ -1196,11 +1193,12 @@ impl PrositeBranch {
     ) -> bool {
         let PackedAnchorTarget {
             packed,
+            start_off,
             len_usize,
             anchor,
         } = target;
         let delta = usize::from(anchor.masks.delta);
-        let min_pre = usize::from(anchor.lead_min_prefix);
+        let min_lead = start_off + usize::from(anchor.lead_min_prefix);
         let trail_mask32 = anchor.masks.trail_mask32;
         while idx < tail_limit && byte_idx < packed.len() {
             let w = if idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
@@ -1215,7 +1213,7 @@ impl PrositeBranch {
                     let lane = (m.trailing_zeros() as usize) / 5;
                     m &= m - 1;
                     let lead_pos = idx + lane;
-                    if lead_pos >= min_pre && lead_pos < tail_limit {
+                    if lead_pos >= min_lead && lead_pos < tail_limit {
                         #[expect(
                             clippy::cast_possible_truncation,
                             reason = "lead_pos + delta < len_usize <= u16::MAX fits in u16"
@@ -1240,19 +1238,20 @@ impl PrositeBranch {
     }
 
     #[inline]
-    fn is_match_packed_single_anchor(
-        &self,
-        packed: &[u8],
-        len_usize: usize,
-        anchor: &TeddyAnchorPair,
-    ) -> bool {
+    fn is_match_packed_single_anchor(&self, target: PackedAnchorTarget<'_>) -> bool {
+        let PackedAnchorTarget {
+            packed,
+            start_off,
+            len_usize,
+            anchor,
+        } = target;
         if anchor.masks.delta > 0
             && let (Some(l_code), Some(t_code)) = (
                 anchor.masks.lead_single_code,
                 anchor.masks.trail_single_code,
             )
         {
-            return self.is_match_packed_dual_anchor(packed, len_usize, anchor, l_code, t_code);
+            return self.is_match_packed_dual_anchor(target, l_code, t_code);
         }
 
         let (scan_lead, scan_code, partner_mask32) = match (
@@ -1261,14 +1260,9 @@ impl PrositeBranch {
         ) {
             (Some(l_code), _) => (true, l_code, anchor.masks.trail_mask32),
             (None, Some(t_code)) => (false, t_code, anchor.masks.lead_mask32),
-            (None, None) => return self.is_match_packed_swar(packed, len_usize),
+            (None, None) => return self.is_match_packed_swar(packed, start_off, len_usize),
         };
 
-        let target = PackedAnchorTarget {
-            packed,
-            len_usize,
-            anchor,
-        };
         let mut idx = 0usize;
         let mut byte_idx = 0usize;
         while idx + 24 <= len_usize && byte_idx + 15 <= packed.len() {
@@ -1346,11 +1340,12 @@ impl PrositeBranch {
     ) -> bool {
         let PackedAnchorTarget {
             packed,
+            start_off,
             len_usize,
             anchor,
         } = target;
         let delta = usize::from(anchor.masks.delta);
-        let min_pre = usize::from(anchor.lead_min_prefix);
+        let min_lead = start_off + usize::from(anchor.lead_min_prefix);
         let min_suf = usize::from(anchor.trail_min_suffix);
         while m != 0 {
             let lane = (m.trailing_zeros() as usize) / 5;
@@ -1363,7 +1358,7 @@ impl PrositeBranch {
             }) else {
                 continue;
             };
-            if lead_pos < min_pre || lead_pos + delta + min_suf >= len_usize {
+            if lead_pos < min_lead || lead_pos + delta + min_suf >= len_usize {
                 continue;
             }
             if delta == 0 {
@@ -1397,17 +1392,16 @@ impl PrositeBranch {
     #[inline]
     fn is_match_packed_dual_anchor(
         &self,
-        packed: &[u8],
-        len_usize: usize,
-        anchor: &TeddyAnchorPair,
+        target: PackedAnchorTarget<'_>,
         l_code: u8,
         t_code: u8,
     ) -> bool {
-        let target = PackedAnchorTarget {
+        let PackedAnchorTarget {
             packed,
             len_usize,
             anchor,
-        };
+            ..
+        } = target;
         let delta = usize::from(anchor.masks.delta);
         let delta_byte = (delta * 5) >> 3;
         let delta_bit = (delta * 5) & 7;
@@ -1490,12 +1484,12 @@ impl PrositeBranch {
         idx: usize,
         tail_limit: usize,
     ) -> bool {
-        let min_pre = usize::from(target.anchor.lead_min_prefix);
+        let min_lead = target.start_off + usize::from(target.anchor.lead_min_prefix);
         while m != 0 {
             let lane = (m.trailing_zeros() as usize) / 5;
             m &= m - 1;
             let lead_pos = idx + lane;
-            if lead_pos >= min_pre
+            if lead_pos >= min_lead
                 && lead_pos < tail_limit
                 && self.verify_packed_candidate_window(target, lead_pos)
             {
@@ -1517,11 +1511,12 @@ impl PrositeBranch {
     ) -> bool {
         let PackedAnchorTarget {
             packed,
+            start_off,
             len_usize,
             anchor,
         } = target;
         let delta = usize::from(anchor.masks.delta);
-        let min_pre = usize::from(anchor.lead_min_prefix);
+        let min_lead = start_off + usize::from(anchor.lead_min_prefix);
         while idx < tail_limit && byte_idx < packed.len() {
             let w = if idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
                 let lb = &packed[byte_idx..byte_idx + 5];
@@ -1535,7 +1530,7 @@ impl PrositeBranch {
                     let lane = (m.trailing_zeros() as usize) / 5;
                     m &= m - 1;
                     let lead_pos = idx + lane;
-                    if lead_pos >= min_pre && lead_pos < tail_limit {
+                    if lead_pos >= min_lead && lead_pos < tail_limit {
                         #[expect(
                             clippy::cast_possible_truncation,
                             reason = "lead_pos + delta < len_usize <= u16::MAX fits in u16"
@@ -1567,13 +1562,14 @@ impl PrositeBranch {
     ) -> bool {
         let PackedAnchorTarget {
             packed,
+            start_off,
             len_usize,
             anchor,
         } = target;
         let delta = usize::from(anchor.masks.delta);
         let max_pre = usize::from(anchor.lead_max_prefix);
         let max_suf = usize::from(anchor.trail_max_suffix);
-        let win_start = lead_pos.saturating_sub(max_pre);
+        let win_start = lead_pos.saturating_sub(max_pre).max(start_off);
         let win_end = (lead_pos + delta + 1 + max_suf).min(len_usize);
         let win_len = win_end - win_start;
         let mut buf = [Residue::A; 64];
@@ -1600,11 +1596,53 @@ impl PrositeBranch {
     }
 
     #[inline]
-    fn is_match_packed_swar(&self, packed: &[u8], len_usize: usize) -> bool {
+    fn is_match_packed_tail_scalar(
+        &self,
+        packed: &[u8],
+        mut idx: usize,
+        len_usize: usize,
+        mut state: u64,
+    ) -> bool {
+        let accept = self.fwd.accept_bit;
+        while idx < len_usize {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "idx < len_usize <= u16::MAX fits in u16"
+            )]
+            let Some(res) = unpack_residue_at(packed, CentroidPos(idx as u16)) else {
+                return false;
+            };
+            state = self.fwd.step(state, res);
+            if (state & accept) == 0 {
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn is_match_packed_swar(&self, packed: &[u8], start_off: usize, len_usize: usize) -> bool {
         let mut state = !0u64;
         let accept = self.fwd.accept_bit;
-        let mut idx = 0usize;
+        let mut idx = start_off;
         let mut byte_idx = 0usize;
+
+        if start_off > 0 {
+            let first_aligned = 8.min(len_usize);
+            if self.is_match_packed_tail_scalar(packed, idx, first_aligned, state) {
+                return true;
+            }
+            while idx < first_aligned {
+                #[expect(clippy::cast_possible_truncation, reason = "idx < 8 fits in u16")]
+                let Some(res) = unpack_residue_at(packed, CentroidPos(idx as u16)) else {
+                    return false;
+                };
+                state = self.fwd.step(state, res);
+                idx += 1;
+            }
+            byte_idx = 5;
+        }
 
         if self.fwd.opt_mask_0 == 0 && self.fwd.start_entry_mask == 1 {
             while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
@@ -1629,20 +1667,6 @@ impl PrositeBranch {
                 } else {
                     break;
                 }
-            }
-            while idx < len_usize {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "idx < len_usize <= u16::MAX fits in u16"
-                )]
-                let Some(res) = unpack_residue_at(packed, CentroidPos(idx as u16)) else {
-                    return false;
-                };
-                state = (state << 1) | self.fwd.char_masks[res.as_usize()];
-                if (state & accept) == 0 {
-                    return true;
-                }
-                idx += 1;
             }
         } else {
             let entry_mask32 = self.first_entry_mask32;
@@ -1672,22 +1696,8 @@ impl PrositeBranch {
                     break;
                 }
             }
-            while idx < len_usize {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "idx < len_usize <= u16::MAX fits in u16"
-                )]
-                let Some(res) = unpack_residue_at(packed, CentroidPos(idx as u16)) else {
-                    return false;
-                };
-                state = self.fwd.step(state, res);
-                if (state & accept) == 0 {
-                    return true;
-                }
-                idx += 1;
-            }
         }
-        false
+        self.is_match_packed_tail_scalar(packed, idx, len_usize, state)
     }
 }
 
@@ -1866,6 +1876,25 @@ impl PrositePattern {
         self.branches.iter().filter_map(|b| b.find_first(seq)).min()
     }
 
+    /// Returns the first 0-based half-open match interval `Some((start_0based, end_exclusive))`
+    /// on `seq` when the pattern is unanchored (`TerminalAnchorSpec::Unanchored`), without heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn find_first_unanchored_span_0based(&self, seq: &[Residue]) -> Option<(usize, usize)> {
+        if self.anchors.is_anchored() || seq.len() < self.min_len {
+            return None;
+        }
+        for b in &self.branches {
+            if !b.anchors.is_anchored()
+                && let Some(end_idx) = b.find_first(seq)
+            {
+                let start_idx = b.rev.resolve_longest_start(seq, end_idx);
+                return Some((start_idx, end_idx + 1));
+            }
+        }
+        None
+    }
+
     /// Scans an unpacked `&[Residue]` slice and returns all 1-based inclusive [`MotifSpan`]
     /// intervals matching the compiled PROSITE or ELM pattern.
     #[must_use]
@@ -1898,10 +1927,41 @@ impl PrositePattern {
     #[inline]
     #[must_use]
     pub fn is_match_packed(&self, packed: &[u8], len: u16) -> bool {
-        if usize::from(len) < self.min_len {
+        self.is_match_packed_subwindow(packed, 0, len)
+    }
+
+    /// Scans a 0-based sub-window `[start_0based .. start_0based + slice_len)` inside a 5-bit
+    /// packed residue buffer directly via 5-byte (`8`-residue) block alignment without unpacking
+    /// the slice into a heap or scratch `Vec<Residue>`.
+    #[inline]
+    #[must_use]
+    pub fn is_match_packed_subwindow(
+        &self,
+        packed: &[u8],
+        start_0based: u16,
+        slice_len: u16,
+    ) -> bool {
+        let len_usize = usize::from(slice_len);
+        if len_usize < self.min_len {
             return false;
         }
-        self.branches.iter().any(|b| b.is_match_packed(packed, len))
+        let start_usize = usize::from(start_0based);
+        let Some(end_usize) = start_usize.checked_add(len_usize) else {
+            return false;
+        };
+        if end_usize > usize::from(u16::MAX)
+            || packed.len() < crate::packed::packed_5bit_byte_len(end_usize)
+        {
+            return false;
+        }
+        let block_start = start_usize & !7;
+        let byte_start = (block_start >> 3) * 5;
+        let rem = start_usize & 7;
+        let aligned_packed = &packed[byte_start..];
+        let aligned_end = rem + len_usize;
+        self.branches
+            .iter()
+            .any(|b| b.is_match_packed_subwindow(aligned_packed, rem, aligned_end))
     }
 
     /// Returns `true` if unpacked `states` matches the compiled 3Di structural motif anywhere.
@@ -2040,11 +2100,10 @@ fn push_span_1based(spans: &mut Vec<MotifSpan>, start_idx: usize, end_idx: usize
     }
 }
 
-/// Reads an unaligned 8-byte little-endian `u64` at `bytes[offset..offset + 8]`.
-/// Caller must ensure `offset + 8 <= bytes.len()`.
 #[derive(Copy, Clone)]
 struct PackedAnchorTarget<'a> {
     packed: &'a [u8],
+    start_off: usize,
     len_usize: usize,
     anchor: &'a TeddyAnchorPair,
 }
@@ -2080,9 +2139,6 @@ fn load_partial_5bit_word(tail_bytes: &[u8], rem_lanes: usize) -> u64 {
     ((raw & valid_mask) | (!valid_mask)) & 0x0000_00FF_FFFF_FFFF
 }
 
-/// Unpacks `win_len` (`<= 64`) residues starting at `win_start` from 5-bit `packed` into `out`
-/// using bit-shifted 8-residue SWAR (`decode_8_residues_swar`) for 8-residue chunks (`5` bytes per step)
-/// and a clamped 8-byte SWAR tail load whenever `packed.len() >= 8`.
 #[inline]
 fn unpack_packed_window(
     packed: &[u8],
@@ -2090,52 +2146,7 @@ fn unpack_packed_window(
     win_len: usize,
     out: &mut [Residue; 64],
 ) -> bool {
-    if win_len > 64 {
-        return false;
-    }
-    let start_bit = win_start * 5;
-    let mut byte_idx = start_bit >> 3;
-    let bit_shift = start_bit & 7;
-    let mut k = 0usize;
-    while k + 8 <= win_len && byte_idx + 8 <= packed.len() {
-        let w = (read_u64_le_at(packed, byte_idx) >> bit_shift) & 0x0000_00FF_FFFF_FFFF;
-        let Some(block) = decode_8_residues_swar(w) else {
-            return false;
-        };
-        out[k..k + 8].copy_from_slice(&block);
-        k += 8;
-        byte_idx += 5;
-    }
-    let rem = win_len - k;
-    if rem == 0 {
-        return true;
-    }
-    let bit_pos = (win_start + k) * 5;
-    if rem <= 8 && k + 8 <= 64 && packed.len() >= 8 && bit_pos + rem * 5 <= packed.len() * 8 {
-        let load_off = (bit_pos >> 3).min(packed.len() - 8);
-        let shift = bit_pos - (load_off << 3);
-        let valid_mask = if rem == 8 {
-            0x0000_00FF_FFFF_FFFF
-        } else {
-            (1u64 << (rem * 5)) - 1
-        };
-        let w = (read_u64_le_at(packed, load_off) >> shift) & valid_mask;
-        let Some(block) = decode_8_residues_swar(w) else {
-            return false;
-        };
-        out[k..k + 8].copy_from_slice(&block);
-        return true;
-    }
-    for (rel, slot) in out[k..win_len].iter_mut().enumerate() {
-        let Ok(pos) = u16::try_from(win_start + k + rel) else {
-            return false;
-        };
-        let Some(res) = unpack_residue_at(packed, CentroidPos(pos)) else {
-            return false;
-        };
-        *slot = res;
-    }
-    true
+    crate::simd::unpack_packed_window_fixed64(packed, win_start, win_len, out)
 }
 
 #[inline]
@@ -3301,5 +3312,35 @@ mod tests {
         let hb = hydro_pat.composition_bounds();
         assert_eq!(hb.min_aliphatic, 6);
         assert_eq!(hb.min_max_hydro_19_tenths, 13 * 19 + 6 * 18);
+    }
+
+    #[test]
+    fn test_is_match_packed_subwindow_parity_across_all_alignments() {
+        let full_seq = parse_seq(
+            "ACDEFGHIKLMNPQRSTVWYCACAACACGHACDEFKDELMAAAARSTVWYCACAACACGHALIVMAADAAAKKDEL",
+        );
+        let packed = pack_residues_5bit(&full_seq);
+        for pat_str in [
+            "C-x(2,4)-C-x(3)-[LIVMFYWC]-x(8)-H-x(3,5)-H",
+            "[LIVM]-x(2)-[DE]-x(3)-[RK]",
+            "[LIVMFW](2)-x(1,3)-[AVIL](2)",
+            "<M-x(1,4)-[RK]",
+            "K-D-E-L>",
+            "<M-A-A-A-A-R>",
+        ] {
+            let pat = PrositePattern::compile(pat_str).expect("compile motif");
+            for start in 0..full_seq.len() {
+                for end in start..=full_seq.len() {
+                    let sub_slice = &full_seq[start..end];
+                    let start_u16 = u16::try_from(start).unwrap();
+                    let len_u16 = u16::try_from(end - start).unwrap();
+                    assert_eq!(
+                        pat.is_match_packed_subwindow(&packed, start_u16, len_u16),
+                        pat.is_match(sub_slice),
+                        "subwindow mismatch for {pat_str} at [{start}..{end})"
+                    );
+                }
+            }
+        }
     }
 }

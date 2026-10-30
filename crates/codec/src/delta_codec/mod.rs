@@ -10,13 +10,14 @@
 mod visitors;
 
 pub use visitors::{
-    CENTROID_GAP_BYTE, accumulate_record_column_counts, accumulate_record_column_counts_with_lut,
-    decode_delta_record, decode_delta_record_with_lut, decode_record_to_a3m_into,
-    decode_record_to_a3m_sliced_into, decode_record_to_a3m_sliced_with_lut_into,
-    decode_record_to_a3m_with_lut_into, decode_record_to_aa_composition,
-    decode_record_to_aa_composition_with_lut,
+    CENTROID_GAP_BYTE, MemberMotifDecodeOutcome, accumulate_record_column_counts,
+    accumulate_record_column_counts_with_lut, decode_delta_record, decode_delta_record_with_lut,
+    decode_record_to_a3m_into, decode_record_to_a3m_sliced_into,
+    decode_record_to_a3m_sliced_with_lut_into, decode_record_to_a3m_with_lut_into,
+    decode_record_to_aa_composition, decode_record_to_aa_composition_with_lut,
     decode_record_to_centroid_columns_prefix_with_lut_into,
     decode_record_to_centroid_columns_with_lut_into, decode_record_to_sequence_into,
+    decode_record_to_sequence_or_preserve_span_with_lut_into,
     decode_record_to_sequence_with_lut_into,
     decode_record_to_transitive_query_a3m_sliced_with_lut_into,
     decode_record_to_transitive_query_a3m_with_lut_into,

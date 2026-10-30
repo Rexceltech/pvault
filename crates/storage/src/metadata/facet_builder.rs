@@ -165,7 +165,7 @@ impl FacetSpooler {
         let Some(dir) = spool_dir else {
             return Ok(());
         };
-        self.tax_pairs_buf.par_sort_unstable();
+        pvault_core::sort::stable_radix_sort_by_u32_key(&mut self.tax_pairs_buf, |p| p.tax_id);
         let mut run_file = BufTempFile::create(dir)?;
         run_file
             .writer
@@ -195,7 +195,9 @@ impl FacetSpooler {
         let Some(dir) = spool_dir else {
             return Ok(());
         };
-        self.family_intervals_buf.par_sort_unstable();
+        pvault_core::sort::stable_radix_sort_by_u32_key(&mut self.family_intervals_buf, |i| {
+            i.family_id
+        });
         let mut run_file = BufTempFile::create(dir)?;
         run_file
             .writer
@@ -343,7 +345,7 @@ impl FacetSpooler {
         let mut reusable_bm = MonotonicRunBitmap::new();
         if self.tax_runs.is_empty() {
             let mut pairs = std::mem::take(&mut self.tax_pairs_buf);
-            pairs.par_sort_unstable();
+            pvault_core::sort::stable_radix_sort_by_u32_key(&mut pairs, |p| p.tax_id);
             let mut cur_tax = None;
             for pair in pairs {
                 if cur_tax != Some(pair.tax_id) {
@@ -395,7 +397,7 @@ impl FacetSpooler {
         let mut reusable_bm = RoaringBitmap::new();
         if self.family_runs.is_empty() {
             let mut intervals = std::mem::take(&mut self.family_intervals_buf);
-            intervals.par_sort_unstable();
+            pvault_core::sort::stable_radix_sort_by_u32_key(&mut intervals, |i| i.family_id);
             let mut cur_fam = None;
             for item in intervals {
                 if cur_fam != Some(item.family_id) {

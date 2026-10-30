@@ -339,3 +339,119 @@ where
 {
     sort_by_u64_key_with_tie_break_in_place(slice, &mut key_fn, |_, _| Ordering::Equal);
 }
+
+/// Linear-time $O(N)$ stable 2-pass 16-bit LSB radix sort over `u32` keys (`I1`).
+///
+/// Preserves the relative arrival order of elements with equal `key_fn(item)` (matching
+/// `slice.sort_by_key(key_fn)` bit-for-bit):
+/// - For small slices (`slice.len() <= 256`), delegates directly to `slice.sort_by_key`.
+/// - If `max(key) < 65_536` (`max_hi == 0`), completes in a single 16-bit counting-sort pass.
+/// - Otherwise, completes in two 16-bit LSB passes (`slice -> tmp` on bits `0..16`, then
+///   `tmp -> slice` on bits `16..32` without an extra copy).
+pub fn stable_radix_sort_by_u32_key<T, K>(slice: &mut [T], key_fn: K)
+where
+    T: Copy,
+    K: Fn(&T) -> u32,
+{
+    if slice.len() <= 256 {
+        slice.sort_by_key(&key_fn);
+        return;
+    }
+
+    let mut counts_lo = vec![0usize; 65_536];
+    let mut max_hi = 0u32;
+    let mut already_sorted = true;
+    let mut prev_key = 0u32;
+
+    for (idx, item) in slice.iter().enumerate() {
+        let k = key_fn(item);
+        if idx > 0 && k < prev_key {
+            already_sorted = false;
+        }
+        prev_key = k;
+        counts_lo[(k & 0xFFFF) as usize] += 1;
+        max_hi |= k >> 16;
+    }
+    if already_sorted {
+        return;
+    }
+
+    let mut running_lo = 0usize;
+    for c in &mut counts_lo {
+        let cnt = *c;
+        *c = running_lo;
+        running_lo += cnt;
+    }
+
+    let mut tmp = vec![slice[0]; slice.len()];
+    if max_hi == 0 {
+        for &item in slice.iter() {
+            let b_lo = (key_fn(&item) & 0xFFFF) as usize;
+            let pos = counts_lo[b_lo];
+            tmp[pos] = item;
+            counts_lo[b_lo] = pos + 1;
+        }
+        slice.copy_from_slice(&tmp);
+        return;
+    }
+
+    let mut counts_hi = vec![0usize; 65_536];
+    for &item in slice.iter() {
+        let k = key_fn(&item);
+        let b_lo = (k & 0xFFFF) as usize;
+        let b_hi = (k >> 16) as usize;
+        counts_hi[b_hi] += 1;
+        let pos = counts_lo[b_lo];
+        tmp[pos] = item;
+        counts_lo[b_lo] = pos + 1;
+    }
+
+    let mut running_hi = 0usize;
+    for c in &mut counts_hi {
+        let cnt = *c;
+        *c = running_hi;
+        running_hi += cnt;
+    }
+
+    for &item in &tmp {
+        let b_hi = (key_fn(&item) >> 16) as usize;
+        let pos = counts_hi[b_hi];
+        slice[pos] = item;
+        counts_hi[b_hi] = pos + 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_radix_sort_by_u32_key_preserves_stability_1pass_and_2pass() {
+        // 1-pass (< 65536) stability check:
+        let mut items_1pass: Vec<(u32, u32)> = (0..1024u32)
+            .map(|i| ((i.wrapping_mul(7919)) % 500, i))
+            .collect();
+        let mut expected_1pass = items_1pass.clone();
+        expected_1pass.sort_by_key(|&(k, _)| k);
+        stable_radix_sort_by_u32_key(&mut items_1pass, |&(k, _)| k);
+        assert_eq!(items_1pass, expected_1pass);
+
+        // 2-pass (full 32-bit key space) stability check:
+        let mut items_2pass: Vec<(u32, u32)> = (0..1024u32)
+            .map(|i| {
+                let key = match i % 5 {
+                    0 => 0,
+                    1 => 65_535,
+                    2 => 65_536,
+                    3 => (i % 17) * 100_000 + (i % 7),
+                    _ => u32::MAX - (i % 3),
+                };
+                (key, i)
+            })
+            .collect();
+        let mut expected_2pass = items_2pass.clone();
+        expected_2pass.sort_by_key(|&(k, _)| k);
+        stable_radix_sort_by_u32_key(&mut items_2pass, |&(k, _)| k);
+        assert_eq!(items_2pass, expected_2pass);
+    }
+}

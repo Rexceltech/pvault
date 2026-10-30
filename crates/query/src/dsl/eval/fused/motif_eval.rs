@@ -392,7 +392,6 @@ impl<S: VaultStorage> VaultService<S> {
                         (min_positive_len, max_positive_len),
                         motif_preds,
                         &mut scratch.cursor_join_idx,
-                        &mut scratch.seq_scratch,
                     )
                 {
                     if p3d_hit {
@@ -505,6 +504,7 @@ struct MemberMotifChunkScratch {
     cursor_cluster_idx: usize,
     singleton_offset_cursor: Option<(usize, u64)>,
     seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)>,
+    centroid_span_cache: Option<(ClusterId, Option<(usize, usize)>)>,
     seq_scratch: Vec<Residue>,
 }
 
@@ -515,6 +515,7 @@ impl MemberMotifChunkScratch {
             cursor_cluster_idx: 0,
             singleton_offset_cursor: None,
             seq_cluster_cache: None,
+            centroid_span_cache: None,
             seq_scratch: Vec::with_capacity(512),
         }
     }
@@ -525,6 +526,7 @@ impl MemberMotifChunkScratch {
         self.cursor_cluster_idx = 0;
         self.singleton_offset_cursor = None;
         self.seq_cluster_cache = None;
+        self.centroid_span_cache = None;
         self.seq_scratch.clear();
         if self.seq_scratch.capacity() > MAX_RETAINED_MOTIF_RESIDUE_CAP {
             self.seq_scratch.shrink_to(MAX_RETAINED_MOTIF_RESIDUE_CAP);
@@ -583,7 +585,6 @@ impl MemberMotifChunkScratch {
                     (ctx.min_positive_len, ctx.max_positive_len),
                     ctx.motif_preds,
                     &mut self.cursor_join_idx,
-                    &mut self.seq_scratch,
                 ) {
                     return Ok(p3d_hit);
                 }
@@ -600,6 +601,7 @@ impl MemberMotifChunkScratch {
                     target,
                     ctx.motif_preds,
                     &mut self.seq_cluster_cache,
+                    &mut self.centroid_span_cache,
                     &mut self.seq_scratch,
                 )
             }
@@ -613,8 +615,26 @@ fn decode_and_match_delta_member<S: VaultStorage>(
     target: pvault_storage::reader::ResolvedMemberDecodeTarget<'_>,
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
     seq_cluster_cache: &mut Option<(ClusterId, CentroidProfile, Bytes)>,
+    centroid_span_cache: &mut Option<(ClusterId, Option<(usize, usize)>)>,
     seq_scratch: &mut Vec<Residue>,
 ) -> anyhow::Result<bool> {
+    if let [(pat, PredicatePolarity::Positive)] = motif_preds
+        && !pat.anchors().is_anchored()
+    {
+        let outcome = reader.decode_resolved_member_or_preserve_span_with_cluster_cache(
+            target,
+            seq_cluster_cache,
+            centroid_span_cache,
+            |centroid_seq| pat.find_first_unanchored_span_0based(centroid_seq),
+            seq_scratch,
+        )?;
+        return Ok(match outcome {
+            pvault_codec::delta_codec::MemberMotifDecodeOutcome::PreservedCentroidMatch => true,
+            pvault_codec::delta_codec::MemberMotifDecodeOutcome::DecodedFullSequence => {
+                pat.is_match(seq_scratch)
+            }
+        });
+    }
     reader.decode_resolved_member_with_cluster_cache(target, seq_cluster_cache, seq_scratch)?;
     Ok(motif_preds
         .iter()
@@ -643,7 +663,6 @@ fn try_eval_p3d_motif_fast_path(
     pos_len_bounds: (u16, u16),
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
     cursor_join_idx: &mut usize,
-    seq_scratch: &mut Vec<Residue>,
 ) -> Option<bool> {
     let (p3d_table, join_idx) = p3d_bridge?;
     if !all_in_p3d && !join_idx.acc_matches.contains(seq_id.get()) {
@@ -653,26 +672,16 @@ fn try_eval_p3d_motif_fast_path(
     if join_entry.slice_len < pos_len_bounds.0 || join_entry.slice_len > pos_len_bounds.1 {
         return Some(false);
     }
-    match p3d_table.resolve_residue_slice(
+    let slice = p3d_table.resolve_residue_slice(
         join_entry.chain_id,
         join_entry.chain_start_0based,
         join_entry.slice_len,
-    )? {
-        crate::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
-            Some(matches_packed_motifs(packed_5bit, len, motif_preds))
-        }
-        slice @ crate::p3d::P3dResidueSlice::SubChainWindow { .. } => {
-            if slice.unpack_into(seq_scratch) {
-                Some(
-                    motif_preds
-                        .iter()
-                        .all(|(pat, pol)| pol.apply(pat.is_match(seq_scratch))),
-                )
-            } else {
-                None
-            }
-        }
-    }
+    )?;
+    Some(
+        motif_preds
+            .iter()
+            .all(|(pat, pol)| pol.apply(slice.matches_packed_pattern(pat))),
+    )
 }
 
 #[inline]
