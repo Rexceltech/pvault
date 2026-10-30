@@ -103,4 +103,28 @@ mod tests {
         raw.string_arena[0] ^= 0xFF;
         assert!(ProvenanceView::parse_and_validate(&raw).is_err());
     }
+
+    #[test]
+    fn infer_from_filename_recognizes_2025_and_2026_releases() {
+        assert_eq!(
+            ProvenancePreset::infer_from_filename("uniref30_2601.pvault"),
+            Some((ProvenancePreset::UniRef30, "2026_01"))
+        );
+        assert_eq!(
+            ProvenancePreset::infer_from_filename("sprot2503.pvault"),
+            Some((ProvenancePreset::UniProtSwissProt, "2025_03"))
+        );
+        assert_eq!(
+            ProvenancePreset::infer_from_filename("mini_swissprot2503"),
+            Some((ProvenancePreset::UniProtSwissProt, "2025_03"))
+        );
+        assert_eq!(
+            ProvenancePreset::infer_from_filename("pdb100_230517.pvault"),
+            Some((ProvenancePreset::WwPdb, "230517"))
+        );
+        assert_eq!(
+            ProvenancePreset::infer_from_filename("wwpdb.p3d"),
+            Some((ProvenancePreset::WwPdb, "current"))
+        );
+    }
 }

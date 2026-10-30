@@ -5,7 +5,8 @@ use crate::{
     ExportPdbArgs, Ingest3dArgs, IngestArgs, InspectArgs, InspectScope, Merge3dArgs, Train3diArgs,
 };
 use pvault_core::types::{
-    ClusterId, LicenseKind, P3dSectionKind, Residue, SeqId, StructureSource, TopologyMode,
+    ClusterId, DatasetProvenance, LicenseKind, P3dSectionKind, Residue, SeqId, StructureSource,
+    StructureSourceSummaryDto, TopologyMode,
 };
 use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
 use pvault_query::reader::{ClusterSelector, VaultConservationExt, VaultEpistasisExt};
@@ -325,6 +326,80 @@ fn compute_p3d_source_and_license_breakdown(
     (sources_json, licenses_json)
 }
 
+fn format_provenance_block_text(prov: &DatasetProvenance) -> String {
+    use core::fmt::Write as _;
+    let pol = prov.license_policy.as_borrowed();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "  Provenance ({:?}):\n    Source:      {} (release {})\n    URL:         {}\n    License:     {} ({})",
+        prov.origin,
+        prov.source_name,
+        prov.release_version,
+        prov.source_url,
+        pol.spdx_id(),
+        pol.license_url(),
+    );
+    if !pol.citation().is_empty() {
+        let _ = writeln!(out, "    Citation:    {}", pol.citation());
+    }
+    if let Some(bio) = prov.biological_content_digest {
+        let _ = writeln!(out, "    Bio Digest:  {}", bio.to_hex());
+    }
+    if let Some(merkle) = prov.merkle_root_sha256 {
+        let _ = writeln!(out, "    Merkle Root: {}", merkle.to_hex());
+    }
+    if let Some(ref topo) = prov.topology {
+        for art in topo.artifacts() {
+            let _ = writeln!(
+                out,
+                "    Input File:  {} ({} bytes, sha256={})",
+                art.file_name,
+                art.byte_len.get(),
+                art.sha256.map_or_else(
+                    || "none".to_owned(),
+                    pvault_core::types::Sha256Digest::to_hex
+                )
+            );
+        }
+    }
+    out
+}
+
+fn format_p3d_constituent_sources_text(
+    heading: &str,
+    sources: &[StructureSourceSummaryDto],
+) -> String {
+    use core::fmt::Write as _;
+    if sources.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "  {heading} ({} sources):", sources.len());
+    for (idx, src) in sources.iter().enumerate() {
+        let modality = if src.is_experimental {
+            "experimental"
+        } else {
+            "predicted"
+        };
+        let _ = writeln!(
+            out,
+            "    [{}] {}: {} (release {}, {}, {} chains)\n        URL:      {}\n        License:  {} ({})\n        Citation: {}",
+            idx + 1,
+            src.source_id,
+            src.source_name,
+            src.source_version,
+            modality,
+            src.chain_count,
+            src.source_url,
+            src.spdx_license,
+            src.license_kind.default_license_url(),
+            src.attribution_text,
+        );
+    }
+    out
+}
+
 fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
     let p3d = StructureVaultReader::open_path(&args.vault)?;
     let view = p3d.index_view();
@@ -412,22 +487,14 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
             bpr
         );
     }
-    let pol = prov.license_policy.as_borrowed();
-    println!(
-        "  Provenance ({:?}):\n    Source:      {} (release {})\n    URL:         {}\n    License:     {} ({})",
-        prov.origin,
-        prov.source_name,
-        prov.release_version,
-        prov.source_url,
-        pol.spdx_id(),
-        pol.license_url(),
+    print!("{}", format_provenance_block_text(&prov));
+    print!(
+        "{}",
+        format_p3d_constituent_sources_text(
+            "Constituent 3D Dataset Provenance",
+            p3d.source_breakdown()
+        )
     );
-    if !pol.citation().is_empty() {
-        println!("    Citation:    {}", pol.citation());
-    }
-    if let Some(bio) = prov.biological_content_digest {
-        println!("    Bio Digest:  {}", bio.to_hex());
-    }
     Ok(())
 }
 
@@ -467,52 +534,14 @@ fn inspect_vault_overview(
             sec.index, sec.name, sec.byte_len, sec.megabytes, sec.bits_per_residue
         );
     }
-    let prov = &overview.provenance;
-    let pol = prov.license_policy.as_borrowed();
-    println!(
-        "  Provenance ({:?}):\n    Source:      {} (release {})\n    URL:         {}\n    License:     {} ({})",
-        prov.origin,
-        prov.source_name,
-        prov.release_version,
-        prov.source_url,
-        pol.spdx_id(),
-        pol.license_url(),
+    print!("{}", format_provenance_block_text(&overview.provenance));
+    print!(
+        "{}",
+        format_p3d_constituent_sources_text(
+            "Companion 3D Structure Sources",
+            &overview.structure_sources
+        )
     );
-    if !pol.citation().is_empty() {
-        println!("    Citation:    {}", pol.citation());
-    }
-    if let Some(bio) = prov.biological_content_digest {
-        println!("    Bio Digest:  {}", bio.to_hex());
-    }
-    if let Some(merkle) = prov.merkle_root_sha256 {
-        println!("    Merkle Root: {}", merkle.to_hex());
-    }
-    if let Some(ref topo) = prov.topology {
-        for art in topo.artifacts() {
-            println!(
-                "    Input File:  {} ({} bytes, sha256={})",
-                art.file_name,
-                art.byte_len.get(),
-                art.sha256.map_or_else(
-                    || "none".to_owned(),
-                    pvault_core::types::Sha256Digest::to_hex
-                )
-            );
-        }
-    }
-    if !overview.structure_sources.is_empty() {
-        println!("  Companion 3D Structure Sources:");
-        for src in &overview.structure_sources {
-            println!(
-                "    {:<16} ({}, {}): {:>10} chains [{}]",
-                src.source_id,
-                src.source_name,
-                src.source_version,
-                src.chain_count,
-                src.spdx_license,
-            );
-        }
-    }
     Ok(())
 }
 
@@ -623,4 +652,58 @@ pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_p3d_constituent_sources_renders_each_source_provenance_card() {
+        let sources = vec![
+            StructureSourceSummaryDto::from_source(
+                StructureSource::WwPdb,
+                LicenseKind::Cc0PublicDomain,
+                12_345,
+            ),
+            StructureSourceSummaryDto::from_source(
+                StructureSource::AfdbSwissProt,
+                LicenseKind::CcBy4Attribution,
+                542_378,
+            ),
+            StructureSourceSummaryDto::from_source(
+                StructureSource::AfdbProteome,
+                LicenseKind::CcBy4Attribution,
+                4_363,
+            ),
+            StructureSourceSummaryDto::from_source(
+                StructureSource::Scope40,
+                LicenseKind::Cc0PublicDomain,
+                15_177,
+            ),
+        ];
+
+        let rendered =
+            format_p3d_constituent_sources_text("Constituent 3D Dataset Provenance", &sources);
+        assert!(rendered.contains("Constituent 3D Dataset Provenance (4 sources):"));
+        assert!(rendered.contains(
+            "[1] pdb100: Worldwide Protein Data Bank (wwPDB / PDB100) (release pdb100, experimental, 12345 chains)"
+        ));
+        assert!(rendered.contains("URL:      https://www.wwpdb.org/"));
+        assert!(
+            rendered
+                .contains("License:  CC0-1.0 (https://creativecommons.org/publicdomain/zero/1.0/)")
+        );
+        assert!(rendered.contains(
+            "[2] afdb_swissprot: AlphaFold Protein Structure Database Swiss-Prot (EMBL-EBI / Google DeepMind) (release v4, predicted, 542378 chains)"
+        ));
+        assert!(rendered.contains(
+            "[3] afdb_proteome: AlphaFold Protein Structure Database Reference Proteomes (EMBL-EBI / Google DeepMind) (release v4, predicted, 4363 chains)"
+        ));
+        assert!(rendered.contains(
+            "[4] scope40: SCOPe 2.08 Structural Classification of Proteins (UC Berkeley / LBNL) (release 2.08, experimental, 15177 chains)"
+        ));
+        assert!(rendered.contains("URL:      https://scop.berkeley.edu/"));
+        assert!(rendered.contains("Chandonia et al. (2022) Nucleic Acids Res. 50:D553-D559"));
+    }
 }

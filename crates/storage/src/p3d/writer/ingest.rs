@@ -348,6 +348,7 @@ fn decode_structure_entry(
     }
 
     let mut out_chains = Vec::with_capacity(parsed_chains.len());
+    let mut seen_entry_seqs: Vec<(u64, usize)> = Vec::with_capacity(parsed_chains.len());
     let mut sampled_rmsd_sum = 0.0f64;
     let mut sampled_rmsd_max = 0.0f32;
     let mut sampled_rmsd_count = 0u64;
@@ -361,6 +362,18 @@ fn decode_structure_entry(
                 .is_some_and(|c| c.eq_ignore_ascii_case(&ch_filter))
         {
             continue;
+        }
+        if chain_filter.is_none()
+            && let Some(model0) = parsed.models.first()
+        {
+            let seq_key = (
+                pvault_core::types::SeqHash64::compute(&model0.residues).get(),
+                model0.residues.len(),
+            );
+            if seen_entry_seqs.contains(&seq_key) {
+                continue;
+            }
+            seen_entry_seqs.push(seq_key);
         }
         if let Some(src) = source_override {
             parsed.source = src;
@@ -1271,5 +1284,72 @@ mod tests {
         // 3. Truncated gzip stream fails deterministically without hanging
         let truncated = &gz_a[..gz_a.len() / 2];
         assert!(decompress_gzip_into(&mut decomp, truncated, &mut out, "trunc.cif.gz").is_err());
+    }
+
+    #[test]
+    fn test_decode_structure_entry_deduplicates_homooligomer_chains() {
+        let multi_chain_cif = br"data_1TST
+_entry.id 1TST
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 ? 22.686 15.247 -3.772 20.00 1
+ATOM 2 C CA . MET A 1 ? 21.336 14.934 -4.298 20.00 1
+ATOM 3 C C . MET A 1 ? 20.839 13.681 -3.599 20.00 1
+ATOM 4 N N . ALA A 2 ? 19.671 13.715 -2.955 20.00 1
+ATOM 5 C CA . ALA A 2 ? 19.060 12.506 -2.402 20.00 1
+ATOM 6 C C . ALA A 2 ? 18.405 11.716 -3.546 20.00 1
+ATOM 7 N N . SER A 3 ? 18.923 10.532 -3.860 20.00 1
+ATOM 8 C CA . SER A 3 ? 18.248 9.584 -4.743 20.00 1
+ATOM 9 C C . SER A 3 ? 17.212 8.818 -3.922 20.00 1
+ATOM 10 N N . MET B 1 ? 32.686 15.247 -3.772 20.00 1
+ATOM 11 C CA . MET B 1 ? 31.336 14.934 -4.298 20.00 1
+ATOM 12 C C . MET B 1 ? 30.839 13.681 -3.599 20.00 1
+ATOM 13 N N . ALA B 2 ? 29.671 13.715 -2.955 20.00 1
+ATOM 14 C CA . ALA B 2 ? 29.060 12.506 -2.402 20.00 1
+ATOM 15 C C . ALA B 2 ? 28.405 11.716 -3.546 20.00 1
+ATOM 16 N N . SER B 3 ? 28.923 10.532 -3.860 20.00 1
+ATOM 17 C CA . SER B 3 ? 28.248 9.584 -4.743 20.00 1
+ATOM 18 C C . SER B 3 ? 27.212 8.818 -3.922 20.00 1
+ATOM 19 N N . MET C 1 ? 42.686 15.247 -3.772 20.00 1
+ATOM 20 C CA . MET C 1 ? 41.336 14.934 -4.298 20.00 1
+ATOM 21 C C . MET C 1 ? 40.839 13.681 -3.599 20.00 1
+ATOM 22 N N . ALA C 2 ? 39.671 13.715 -2.955 20.00 1
+ATOM 23 C CA . ALA C 2 ? 39.060 12.506 -2.402 20.00 1
+ATOM 24 C C . ALA C 2 ? 38.405 11.716 -3.546 20.00 1
+ATOM 25 N N . VAL C 3 ? 38.923 10.532 -3.860 20.00 1
+ATOM 26 C CA . VAL C 3 ? 38.248 9.584 -4.743 20.00 1
+ATOM 27 C C . VAL C 3 ? 37.212 8.818 -3.922 20.00 1
+";
+        let entry = RawArchiveEntry {
+            name: "1tst.cif".to_owned(),
+            payload: multi_chain_cif.to_vec(),
+        };
+        // Without chain_filter: identical chain B (MAS) is deduplicated; distinct chain C (MAV) is kept
+        let decoded =
+            decode_structure_entry(&entry, false, Some(StructureSource::WwPdb), None, None)
+                .unwrap();
+        assert_eq!(decoded.chains.len(), 2);
+        assert_eq!(decoded.chains[0].accession, "1TST_A");
+        assert_eq!(decoded.chains[1].accession, "1TST_C");
+
+        // With explicit chain_filter = Some('B'): chain B is explicitly selected
+        let decoded_b =
+            decode_structure_entry(&entry, false, Some(StructureSource::WwPdb), None, Some('B'))
+                .unwrap();
+        assert_eq!(decoded_b.chains.len(), 1);
+        assert_eq!(decoded_b.chains[0].accession, "1TST_B");
     }
 }

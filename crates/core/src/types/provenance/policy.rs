@@ -617,11 +617,19 @@ impl ProvenancePreset {
         let lower = file_name.to_ascii_lowercase();
         if lower.contains("pfam") {
             Some((Self::PfamA, "37.0"))
+        } else if lower.contains("uniref30_2601") {
+            Some((Self::UniRef30, "2026_01"))
         } else if lower.contains("uniref30_2302") {
             Some((Self::UniRef30, "2023_02"))
         } else if lower.contains("uniref") {
             Some((Self::UniRef30, "latest"))
-        } else if lower.contains("swissprot") && !lower.contains("afdb") {
+        } else if (lower.contains("sprot2503") || lower.contains("swissprot2503"))
+            && !lower.contains("afdb")
+        {
+            Some((Self::UniProtSwissProt, "2025_03"))
+        } else if (lower.contains("swissprot") || lower.contains("sprot"))
+            && !lower.contains("afdb")
+        {
             Some((Self::UniProtSwissProt, "latest"))
         } else if lower.contains("colabfold_envdb_202108") || lower.contains("envdb") {
             Some((Self::ColabFoldEnvDb, "2021_08"))
@@ -633,8 +641,12 @@ impl ProvenancePreset {
             Some((Self::AlphaFoldDbV4, "v4"))
         } else if lower.contains("scope40") || lower.contains("scope") {
             Some((Self::WwPdb, "2.08"))
-        } else if lower.contains("pdb100") || lower.contains("pdb70") || lower.starts_with("pdb") {
+        } else if lower.contains("pdb100_230517") {
+            Some((Self::WwPdb, "230517"))
+        } else if lower.contains("pdb100") || lower.contains("pdb70") {
             Some((Self::WwPdb, "pdb100"))
+        } else if lower.contains("wwpdb") || lower.starts_with("pdb") {
+            Some((Self::WwPdb, "current"))
         } else if lower.contains("structures") || lower.contains("unified") {
             Some((Self::UnifiedStructures3d, "unified"))
         } else {

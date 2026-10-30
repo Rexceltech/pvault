@@ -63,6 +63,56 @@ pub struct ColabFoldSynthesisOptions {
     pub pass_mode: HomologSearchPassMode,
 }
 
+struct UniqueSeqCandidateBuffer<'a> {
+    chains: &'a [pvault_core::types::RawP3dChainEntry],
+    primary: Vec<P3dChainId>,
+    seen_seq_keys: Vec<(u64, u16)>,
+    overflow: Vec<P3dChainId>,
+}
+
+impl<'a> UniqueSeqCandidateBuffer<'a> {
+    fn new(chains: &'a [pvault_core::types::RawP3dChainEntry], capacity: usize) -> Self {
+        Self {
+            chains,
+            primary: Vec::with_capacity(capacity),
+            seen_seq_keys: Vec::with_capacity(capacity),
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, cid: P3dChainId) {
+        if self.primary.contains(&cid) || self.overflow.contains(&cid) {
+            return;
+        }
+        if let Some(entry) = self.chains.get(cid.get() as usize) {
+            let key = (entry.seq_hash64, entry.span_len);
+            if self.seen_seq_keys.contains(&key) {
+                self.overflow.push(cid);
+                return;
+            }
+            self.seen_seq_keys.push(key);
+        }
+        self.primary.push(cid);
+    }
+
+    fn extend(&mut self, cids: impl IntoIterator<Item = P3dChainId>) {
+        for cid in cids {
+            self.push(cid);
+        }
+    }
+
+    fn finalize(mut self, max_candidates: usize) -> Vec<P3dChainId> {
+        for cid in self.overflow {
+            if self.primary.len() >= max_candidates {
+                break;
+            }
+            self.primary.push(cid);
+        }
+        self.primary.truncate(max_candidates);
+        self.primary
+    }
+}
+
 impl<S: VaultStorage> VaultService<S> {
     /// Synthesizes a complete `api.colabfold.com`-compatible `.tar.gz` bundle (`uniref.a3m`,
     /// optional `bfd.mgnify30.metaeuk30.smag30.a3m`, optional `pair.a3m`, `pdb70.m8`, and `alis_2302.sh`)
@@ -435,30 +485,28 @@ impl<S: VaultStorage> VaultService<S> {
         msa_bundle: Option<&SynthesizedMsaBundle>,
         max_direct_candidates: usize,
     ) -> Vec<P3dChainId> {
+        let p3d_view = p3d.index_view();
+        let mut buf = UniqueSeqCandidateBuffer::new(p3d_view.chains(), max_direct_candidates);
         let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
-        let mut direct_cids: Vec<P3dChainId> = p3d.resolve_join(CrossTableJoinKey::BySeqHash(
-            SeqHash64::compute(query_residues),
-        ));
-        for cid in p3d.resolve_matching_chain_ids_for_accession(q_id, query_len_u16) {
-            if !direct_cids.contains(&cid) {
-                direct_cids.push(cid);
-            }
-        }
+
+        buf.extend(
+            p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                query_residues,
+            ))),
+        );
+        buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, query_len_u16));
+
         if let Some(bundle) = msa_bundle {
             let view = self.reader.index_view();
             for c_hit in &bundle.matched_clusters {
-                if direct_cids.len() >= max_direct_candidates {
+                if buf.primary.len() >= max_direct_candidates {
                     break;
                 }
                 if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
                     let c_len = view
                         .cluster_centroid_len(c_hit.cluster_id)
                         .unwrap_or(query_len_u16);
-                    for cid in p3d.resolve_matching_chain_ids_for_accession(&c_acc, c_len) {
-                        if !direct_cids.contains(&cid) {
-                            direct_cids.push(cid);
-                        }
-                    }
+                    buf.extend(p3d.resolve_matching_chain_ids_for_accession(&c_acc, c_len));
                 }
             }
             let mut ungapped_member: Vec<Residue> = Vec::with_capacity(query_residues.len());
@@ -467,17 +515,13 @@ impl<S: VaultStorage> VaultService<S> {
                 .iter()
                 .take(MAX_DIRECT_MEMBER_TEMPLATE_PROBES)
             {
-                if direct_cids.len() >= max_direct_candidates {
+                if buf.primary.len() >= max_direct_candidates {
                     break;
                 }
                 let matched_by_acc =
                     p3d.resolve_matching_chain_ids_for_accession(&row.header, query_len_u16);
                 if !matched_by_acc.is_empty() {
-                    for cid in matched_by_acc {
-                        if !direct_cids.contains(&cid) {
-                            direct_cids.push(cid);
-                        }
-                    }
+                    buf.extend(matched_by_acc);
                     continue;
                 }
                 ungapped_member.clear();
@@ -489,18 +533,52 @@ impl<S: VaultStorage> VaultService<S> {
                     }
                 }
                 if !ungapped_member.is_empty() {
-                    for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                        &ungapped_member,
-                    ))) {
-                        if !direct_cids.contains(&cid) {
-                            direct_cids.push(cid);
-                        }
-                    }
+                    buf.extend(
+                        p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                            &ungapped_member,
+                        ))),
+                    );
                 }
             }
         }
-        direct_cids.truncate(max_direct_candidates);
-        direct_cids
+        buf.finalize(max_direct_candidates)
+    }
+
+    fn dedup_template_hits_by_sequence(
+        chains: &[pvault_core::types::RawP3dChainEntry],
+        candidates: Vec<P3dStructuralSearchHitDto>,
+        max_templates: usize,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        let mut primary: Vec<P3dStructuralSearchHitDto> = Vec::with_capacity(max_templates);
+        let mut seen_seq_keys: Vec<(u64, u16)> = Vec::with_capacity(max_templates);
+        let mut overflow: Vec<P3dStructuralSearchHitDto> = Vec::new();
+
+        for hit in candidates {
+            if primary.iter().any(|h| h.chain_id == hit.chain_id)
+                || overflow.iter().any(|h| h.chain_id == hit.chain_id)
+            {
+                continue;
+            }
+            if let Some(entry) = chains.get(hit.chain_id as usize) {
+                let key = (entry.seq_hash64, entry.span_len);
+                if seen_seq_keys.contains(&key) {
+                    overflow.push(hit);
+                    continue;
+                }
+                seen_seq_keys.push(key);
+            }
+            primary.push(hit);
+            if primary.len() >= max_templates {
+                return primary;
+            }
+        }
+        for hit in overflow {
+            if primary.len() >= max_templates {
+                break;
+            }
+            primary.push(hit);
+        }
+        primary
     }
 
     fn resolve_p3d_template_hits(
@@ -518,12 +596,11 @@ impl<S: VaultStorage> VaultService<S> {
             msa_bundle,
             max_templates * 2,
         );
-        let mut hits = p3d.evaluate_direct_template_candidates(query_residues, &direct_cids);
-        hits.truncate(max_templates);
+        let mut candidates = p3d.evaluate_direct_template_candidates(query_residues, &direct_cids);
 
-        if hits.len() < max_templates {
-            let limit =
-                NonZeroU32::new(MAX_COLABFOLD_TEMPLATES_PER_CHAIN).unwrap_or(NonZeroU32::MIN);
+        if candidates.len() < max_templates * 2 {
+            let limit = NonZeroU32::new(MAX_COLABFOLD_TEMPLATES_PER_CHAIN.saturating_mul(2))
+                .unwrap_or(NonZeroU32::MIN);
             let search_seed = direct_cids
                 .iter()
                 .copied()
@@ -551,17 +628,11 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             };
             if let Ok(extra_hits) = p3d.search_3di_homologs(query_input, 0, limit) {
-                for eh in extra_hits {
-                    if hits.len() >= max_templates {
-                        break;
-                    }
-                    if !hits.iter().any(|h| h.chain_id == eh.chain_id) {
-                        hits.push(eh);
-                    }
-                }
+                candidates.extend(extra_hits);
             }
         }
-        hits
+        let view = p3d.index_view();
+        Self::dedup_template_hits_by_sequence(view.chains(), candidates, max_templates)
     }
 
     fn emit_p3d_template_hit(
@@ -650,5 +721,57 @@ impl<S: VaultStorage> VaultService<S> {
             hit.e_value, hit.bit_score
         );
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::types::RawP3dChainEntry;
+
+    #[test]
+    fn unique_seq_candidate_buffer_prioritizes_distinct_sequence_hashes() {
+        let chains = [
+            RawP3dChainEntry {
+                seq_hash64: 0xAA11,
+                first_conf_id: 0,
+                span_start: 0,
+                span_len: 100,
+            },
+            RawP3dChainEntry {
+                seq_hash64: 0xAA11,
+                first_conf_id: 1,
+                span_start: 0,
+                span_len: 100,
+            },
+            RawP3dChainEntry {
+                seq_hash64: 0xBB22,
+                first_conf_id: 2,
+                span_start: 0,
+                span_len: 100,
+            },
+            RawP3dChainEntry {
+                seq_hash64: 0xCC33,
+                first_conf_id: 3,
+                span_start: 0,
+                span_len: 95,
+            },
+        ];
+
+        let mut buf = UniqueSeqCandidateBuffer::new(&chains, 4);
+        for raw_cid in [0u32, 1, 2, 3] {
+            buf.push(P3dChainId::new(raw_cid).unwrap());
+        }
+        // When capped at 3: chains 0 (0xAA11), 2 (0xBB22), and 3 (0xCC33) are chosen ahead of duplicate chain 1
+        let top3: Vec<u32> = buf.finalize(3).into_iter().map(P3dChainId::get).collect();
+        assert_eq!(top3, vec![0, 2, 3]);
+
+        // When capped at 4: duplicate chain 1 backfills the 4th slot after all distinct sequences
+        let mut buf4 = UniqueSeqCandidateBuffer::new(&chains, 4);
+        for raw_cid in [0u32, 1, 2, 3] {
+            buf4.push(P3dChainId::new(raw_cid).unwrap());
+        }
+        let top4: Vec<u32> = buf4.finalize(4).into_iter().map(P3dChainId::get).collect();
+        assert_eq!(top4, vec![0, 2, 3, 1]);
     }
 }

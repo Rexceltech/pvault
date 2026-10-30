@@ -79,54 +79,71 @@ impl<S: VaultStorage> VaultService<S> {
                     || plan.can_fuse_cluster_and_seq_dir()));
 
         if !plan.hoisted_len_bounds.is_empty() {
-            let mut merged_min = 0u16;
-            let mut merged_max = u16::MAX;
-            for &(lo, hi) in &plan.hoisted_len_bounds {
-                merged_min = merged_min.max(lo);
-                merged_max = merged_max.min(hi);
-            }
-            if merged_min > merged_max {
-                return Ok(false);
-            }
-            if !skip_full_vault_len_bucket_union {
-                let meta = self.reader().metadata();
-                let min_b = LengthBucket::from_len(merged_min).as_usize();
-                let max_b = LengthBucket::from_len(merged_max).as_usize();
-                let covers_all_buckets = min_b == 0 && max_b + 1 == LengthBucket::COUNT;
-                if let Some(cur) = running {
-                    if min_b == max_b {
-                        *cur &= meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
-                        if cur.is_empty() {
-                            return Ok(false);
-                        }
-                    }
-                } else if let Some(init) = initial_candidates {
-                    if min_b == max_b {
-                        let intersected =
-                            init & meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
-                        if intersected.is_empty() {
-                            return Ok(false);
-                        }
-                        *running = Some(intersected);
-                    }
-                } else if !covers_all_buckets
-                    && !matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12)
-                {
-                    let mut bucket_union = meta
-                        .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
-                        .clone();
-                    for b_idx in (min_b + 1)..=max_b {
-                        bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
-                    }
-                    if bucket_union.is_empty() {
-                        return Ok(false);
-                    }
-                    *running = Some(bucket_union);
-                }
-            }
+            return Ok(self.apply_hoisted_len_bucket_bounds(
+                plan,
+                running,
+                initial_candidates,
+                p3d_schedule,
+                skip_full_vault_len_bucket_union,
+            ));
         }
 
         Ok(true)
+    }
+
+    fn apply_hoisted_len_bucket_bounds(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
+        p3d_schedule: P3dPassSchedule,
+        skip_full_vault_len_bucket_union: bool,
+    ) -> bool {
+        let mut merged_min = 0u16;
+        let mut merged_max = u16::MAX;
+        for &(lo, hi) in &plan.hoisted_len_bounds {
+            merged_min = merged_min.max(lo);
+            merged_max = merged_max.min(hi);
+        }
+        if merged_min > merged_max {
+            return false;
+        }
+        if skip_full_vault_len_bucket_union {
+            return true;
+        }
+        let meta = self.reader().metadata();
+        let min_b = LengthBucket::from_len(merged_min).as_usize();
+        let max_b = LengthBucket::from_len(merged_max).as_usize();
+        let covers_all_buckets = min_b == 0 && max_b + 1 == LengthBucket::COUNT;
+        if let Some(cur) = running {
+            if min_b == max_b {
+                *cur &= meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
+                if cur.is_empty() {
+                    return false;
+                }
+            }
+        } else if let Some(init) = initial_candidates {
+            if min_b == max_b {
+                let intersected = init & meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
+                if intersected.is_empty() {
+                    return false;
+                }
+                *running = Some(intersected);
+            }
+        } else if !covers_all_buckets && !matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12)
+        {
+            let mut bucket_union = meta
+                .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
+                .clone();
+            for b_idx in (min_b + 1)..=max_b {
+                bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+            }
+            if bucket_union.is_empty() {
+                return false;
+            }
+            *running = Some(bucket_union);
+        }
+        true
     }
 
     pub(super) fn run_fused_pass1_and_pass2_pipelined(
