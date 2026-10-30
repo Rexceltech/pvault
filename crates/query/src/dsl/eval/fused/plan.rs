@@ -115,6 +115,12 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::PrositeMotif {
                 pattern, polarity, ..
             } => {
+                if matches!(polarity, PredicatePolarity::Positive)
+                    && let Ok(min_len) = u16::try_from(pattern.min_len())
+                    && min_len > 1
+                {
+                    self.hoisted_len_bounds.push((min_len, u16::MAX));
+                }
                 self.exact_motif_preds.push((pattern, *polarity));
             }
             FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => {
@@ -145,6 +151,7 @@ impl<'a> FusedAndPlan<'a> {
     #[inline]
     pub(super) fn fused_soa_seq_len_bounds(&self) -> Option<(u16, u16)> {
         if self.hoisted_len_bounds.is_empty()
+            || (self.seq_len_preds.is_empty() && self.only_centroids())
             || !self
                 .seq_len_preds
                 .iter()
@@ -157,13 +164,6 @@ impl<'a> FusedAndPlan<'a> {
         for &(lo, hi) in &self.hoisted_len_bounds {
             merged_min = merged_min.max(lo);
             merged_max = merged_max.min(hi);
-        }
-        for &(pat, pol) in &self.exact_motif_preds {
-            if matches!(pol, PredicatePolarity::Positive)
-                && let Ok(min_len) = u16::try_from(pat.min_len())
-            {
-                merged_min = merged_min.max(min_len);
-            }
         }
         Some((merged_min, merged_max))
     }

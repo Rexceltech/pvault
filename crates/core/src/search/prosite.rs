@@ -7,7 +7,8 @@ use crate::simd::{
     MASK_60BIT_12LANES, TeddyAnchorMasks, decode_8_residues_swar, decode_8_state3di_swar,
     find_teddy_pair_in_residues, packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq,
     packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask,
-    packed_12x_5bit_has_lane_eq, packed_12x_5bit_lane_eq_mask,
+    packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq, packed_12x_5bit_lane_eq_mask,
+    packed_12x_5bit_pair_eq_mask,
 };
 use crate::types::{CentroidPos, Residue, State3Di};
 use core::num::NonZeroU16;
@@ -1004,69 +1005,41 @@ impl PrositeBranch {
         let mut idx = 0usize;
         let mut byte_idx = 0usize;
 
-        if delta <= 4 {
-            let shift = u32::from(anchor.masks.delta) * 5;
-            while idx + 16 + delta <= len_usize && byte_idx + 13 <= packed.len() {
-                let raw0 = read_u64_le_at(packed, byte_idx);
-                let w_lead0 = raw0 & 0x0000_00FF_FFFF_FFFF;
-                let w_trail0 = (raw0 >> shift) & 0x0000_00FF_FFFF_FFFF;
-                if packed_8x_5bit_has_pair_eq(w_lead0, l_code, w_trail0, t_code)
-                    && self.verify_dual_anchor_swar_word(
-                        target,
-                        packed_8x_5bit_pair_eq_mask(w_lead0, l_code, w_trail0, t_code),
-                        idx,
-                        tail_limit,
-                    )
-                {
-                    return true;
-                }
-                let raw1 = read_u64_le_at(packed, byte_idx + 5);
-                let w_lead1 = raw1 & 0x0000_00FF_FFFF_FFFF;
-                let w_trail1 = (raw1 >> shift) & 0x0000_00FF_FFFF_FFFF;
-                if packed_8x_5bit_has_pair_eq(w_lead1, l_code, w_trail1, t_code)
-                    && self.verify_dual_anchor_swar_word(
-                        target,
-                        packed_8x_5bit_pair_eq_mask(w_lead1, l_code, w_trail1, t_code),
-                        idx + 8,
-                        tail_limit,
-                    )
-                {
-                    return true;
-                }
-                idx += 16;
-                byte_idx += 10;
+        while idx + 24 + delta <= len_usize && byte_idx + delta_byte + 16 <= packed.len() {
+            let lead128 = read_u128_le_at(packed, byte_idx);
+            let trail128 = read_u128_le_at(packed, byte_idx + delta_byte) >> delta_bit;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Explicitly extracting low 60 bits of u128 into u64 via MASK_60BIT_12LANES"
+            )]
+            let (w_lead0, w_lead1, w_trail0, w_trail1) = (
+                (lead128 as u64) & MASK_60BIT_12LANES,
+                ((lead128 >> 60) as u64) & MASK_60BIT_12LANES,
+                (trail128 as u64) & MASK_60BIT_12LANES,
+                ((trail128 >> 60) as u64) & MASK_60BIT_12LANES,
+            );
+            if packed_12x_5bit_has_pair_eq(w_lead0, l_code, w_trail0, t_code)
+                && self.verify_dual_anchor_swar_word(
+                    target,
+                    packed_12x_5bit_pair_eq_mask(w_lead0, l_code, w_trail0, t_code),
+                    idx,
+                    tail_limit,
+                )
+            {
+                return true;
             }
-        } else {
-            while idx + 16 + delta <= len_usize && byte_idx + delta_byte + 13 <= packed.len() {
-                let w_lead0 = read_u64_le_at(packed, byte_idx) & 0x0000_00FF_FFFF_FFFF;
-                let w_trail0 = (read_u64_le_at(packed, byte_idx + delta_byte) >> delta_bit)
-                    & 0x0000_00FF_FFFF_FFFF;
-                if packed_8x_5bit_has_pair_eq(w_lead0, l_code, w_trail0, t_code)
-                    && self.verify_dual_anchor_swar_word(
-                        target,
-                        packed_8x_5bit_pair_eq_mask(w_lead0, l_code, w_trail0, t_code),
-                        idx,
-                        tail_limit,
-                    )
-                {
-                    return true;
-                }
-                let w_lead1 = read_u64_le_at(packed, byte_idx + 5) & 0x0000_00FF_FFFF_FFFF;
-                let w_trail1 = (read_u64_le_at(packed, byte_idx + 5 + delta_byte) >> delta_bit)
-                    & 0x0000_00FF_FFFF_FFFF;
-                if packed_8x_5bit_has_pair_eq(w_lead1, l_code, w_trail1, t_code)
-                    && self.verify_dual_anchor_swar_word(
-                        target,
-                        packed_8x_5bit_pair_eq_mask(w_lead1, l_code, w_trail1, t_code),
-                        idx + 8,
-                        tail_limit,
-                    )
-                {
-                    return true;
-                }
-                idx += 16;
-                byte_idx += 10;
+            if packed_12x_5bit_has_pair_eq(w_lead1, l_code, w_trail1, t_code)
+                && self.verify_dual_anchor_swar_word(
+                    target,
+                    packed_12x_5bit_pair_eq_mask(w_lead1, l_code, w_trail1, t_code),
+                    idx + 12,
+                    tail_limit,
+                )
+            {
+                return true;
             }
+            idx += 24;
+            byte_idx += 15;
         }
 
         while idx + 8 <= len_usize
@@ -1662,6 +1635,13 @@ fn read_u64_le_at(bytes: &[u8], offset: usize) -> u64 {
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&bytes[offset..offset + 8]);
     u64::from_le_bytes(buf)
+}
+
+#[inline]
+fn read_u128_le_at(bytes: &[u8], offset: usize) -> u128 {
+    let mut buf = [0u8; 16];
+    buf.copy_from_slice(&bytes[offset..offset + 16]);
+    u128::from_le_bytes(buf)
 }
 
 /// Loads `rem_lanes` (`1..=7`) 5-bit lanes from `tail_bytes` into a 40-bit SWAR word, filling unused

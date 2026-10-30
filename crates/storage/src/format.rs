@@ -1016,9 +1016,9 @@ impl<'a> PinnedIndexView<'a> {
         let num_seqs = header.num_seqs as usize;
         let num_non_centroids = (header.multi_member_seq_end - header.num_multi_clusters) as usize;
         let expected_bytes = expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids);
-        if bytes.len() < expected_bytes {
+        if bytes.len() != expected_bytes {
             anyhow::bail!(
-                "Section 2 (Sequence Directory v2) byte length {} < expected {} for {num_seqs} sequences and {num_non_centroids} non-centroids",
+                "Section 2 (Sequence Directory v2) byte length {} != expected {} for {num_seqs} sequences and {num_non_centroids} non-centroids",
                 bytes.len(),
                 expected_bytes
             );

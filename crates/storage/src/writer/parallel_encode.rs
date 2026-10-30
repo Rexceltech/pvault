@@ -273,10 +273,39 @@ fn append_member_header_and_digest(
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Single-pass cluster centroid/member rANS + biophysics + Gene/PE metadata encoding"
-)]
+#[inline]
+fn encode_non_centroid_member_delta_and_biophys(
+    cluster: &IngestCluster,
+    member: &IngestMember,
+    tables: &FrozenStaticCdfTables,
+    rans_scratch: &mut DeltaEncodeScratch,
+    member_seq_scratch: &mut Vec<Residue>,
+    cluster_delta_buf: &mut Vec<u8>,
+) -> anyhow::Result<(ClusterDeltaOffset, u16, RawSeqBiophys)> {
+    let delta = member
+        .delta_from_centroid
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Non-centroid member missing SequenceDelta"))?;
+    let rec_start = cluster_delta_buf.len();
+    encode_delta_record_with_scratch(
+        tables,
+        &cluster.centroid,
+        &cluster.col_entropy_bins,
+        member.pct_id_to_centroid,
+        delta,
+        rans_scratch,
+        cluster_delta_buf,
+    );
+    let rec_len = cluster_delta_buf.len() - rec_start;
+    decode_sequence_into(&cluster.centroid, delta, member_seq_scratch)?;
+    let bio = RawSeqBiophys::from_residues(member_seq_scratch);
+    Ok((
+        ClusterDeltaOffset(u32::try_from(rec_start)?),
+        u16::try_from(rec_len)?,
+        bio,
+    ))
+}
+
 fn encode_single_cluster(
     cluster: &IngestCluster,
     tables: &FrozenStaticCdfTables,
@@ -344,28 +373,14 @@ fn encode_single_cluster(
                 RawSeqBiophys::from_residues(&cluster.centroid),
             )
         } else {
-            let delta = member
-                .delta_from_centroid
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Non-centroid member missing SequenceDelta"))?;
-            let rec_start = cluster_delta_buf.len();
-            encode_delta_record_with_scratch(
+            encode_non_centroid_member_delta_and_biophys(
+                cluster,
+                member,
                 tables,
-                &cluster.centroid,
-                &cluster.col_entropy_bins,
-                member.pct_id_to_centroid,
-                delta,
                 rans_scratch,
+                member_seq_scratch,
                 &mut cluster_delta_buf,
-            );
-            let rec_len = cluster_delta_buf.len() - rec_start;
-            decode_sequence_into(&cluster.centroid, delta, member_seq_scratch)?;
-            let bio = RawSeqBiophys::from_residues(member_seq_scratch);
-            (
-                ClusterDeltaOffset(u32::try_from(rec_start)?),
-                u16::try_from(rec_len)?,
-                bio,
-            )
+            )?
         };
 
         seq_entries.push(RawSeqEntry {

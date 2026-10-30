@@ -279,6 +279,30 @@ impl<S: VaultStorage> VaultService<S> {
             active_base.range_cardinality(0..multi_end_u32)
         };
         if initial_delta_cands > 0 {
+            if active_base.range_cardinality(multi_end_u32..u32::MAX) > 0
+                && motif_preds.iter().any(|&(pat, pol)| {
+                    matches!(pol, PredicatePolarity::Positive)
+                        && !pat.strict_syncmer_anchors().is_empty()
+                })
+            {
+                let reader = self.reader();
+                let mut singletons = active_base.clone();
+                singletons.remove_range(0..multi_end_u32);
+                for &(pat, pol) in motif_preds {
+                    if matches!(pol, PredicatePolarity::Positive)
+                        && !pat.strict_syncmer_anchors().is_empty()
+                    {
+                        singletons = reader.scan_centroid_seq_ids_prosite(pat, Some(&singletons));
+                        if singletons.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                let mut next_bm = active_base.clone();
+                next_bm.remove_range(multi_end_u32..u32::MAX);
+                next_bm |= singletons;
+                *pruned_bm = Some(next_bm);
+            }
             return Ok(true);
         }
 

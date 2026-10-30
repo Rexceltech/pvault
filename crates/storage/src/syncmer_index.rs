@@ -86,6 +86,12 @@ impl<'a> SyncmerIndexView<'a> {
                 SyncmerBucketId::SPACE
             );
         }
+        if header.reserved != 0 {
+            anyhow::bail!(
+                "SyncmerIndex reserved header field must be 0, got {}",
+                header.reserved
+            );
+        }
 
         let shard_start = header.shard_meta_offset as usize;
         let shard_end = shard_start
