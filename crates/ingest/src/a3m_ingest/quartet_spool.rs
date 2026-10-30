@@ -1465,10 +1465,53 @@ fn flush_pass2_batch(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Cohesive Pass 2 header+sequence lockstep staging and parallel bucket routing"
-)]
+fn resolve_staged_header_span(
+    mid: u32,
+    row_byte_start: usize,
+    matched_hdr: Option<(u16, u16, Option<pvault_core::types::TaxId>)>,
+    orphan_headers: &OrphanHeaderBuilder,
+    staged_bytes: &mut Vec<u8>,
+) -> anyhow::Result<(bool, u32, u32, u32, u32, Option<pvault_core::types::TaxId>)> {
+    if let Some((acc_len, desc_len, tax_id)) = matched_hdr {
+        let a_s = u32::try_from(row_byte_start)?;
+        let a_e = a_s + u32::from(acc_len);
+        let d_s = a_e;
+        let d_e = d_s + u32::from(desc_len);
+        Ok((true, a_s, a_e, d_s, d_e, tax_id))
+    } else if let Some(v) = orphan_headers.get_in_memory(MemberSeqId(mid)) {
+        let acc_b = v.accession.as_bytes();
+        let desc_b = v.description.as_bytes();
+        let acc_len = u16::try_from(acc_b.len()).unwrap_or(u16::MAX);
+        let desc_len = u16::try_from(desc_b.len()).unwrap_or(u16::MAX);
+        let a_s = u32::try_from(staged_bytes.len())?;
+        staged_bytes.extend_from_slice(&acc_b[..usize::from(acc_len)]);
+        let a_e = u32::try_from(staged_bytes.len())?;
+        let d_s = a_e;
+        staged_bytes.extend_from_slice(&desc_b[..usize::from(desc_len)]);
+        let d_e = u32::try_from(staged_bytes.len())?;
+        Ok((true, a_s, a_e, d_s, d_e, v.tax_id))
+    } else {
+        Ok((false, 0, 0, 0, 0, None))
+    }
+}
+
+fn finalize_pass2_spools(
+    seq_spools: &mut [BucketSeqSpool; ClusterBucketId::COUNT],
+    mut spool_writer: Pass2SpoolWriter,
+) -> anyhow::Result<()> {
+    let mut final_batch = spool_writer.checkout_batch()?;
+    seq_spools
+        .par_iter_mut()
+        .zip(final_batch.buckets.par_iter_mut())
+        .try_for_each(|(spool, out_bucket)| spool.finish_pass2_into_io_bucket(out_bucket))?;
+    spool_writer.submit_batch(final_batch)?;
+    let spool_files = spool_writer.finish()?;
+    for (spool, files) in seq_spools.iter_mut().zip(spool_files) {
+        spool.payload_spool = files.payload_spool;
+    }
+    Ok(())
+}
+
 fn route_sequences_and_headers_into_buckets(
     header_path: &Path,
     seq_path: &Path,
@@ -1516,27 +1559,13 @@ fn route_sequences_and_headers_into_buckets(
                 }
 
                 let (has_hdr, acc_start, acc_end, desc_start, desc_end, tax_id) =
-                    if let Some((acc_len, desc_len, tax_id)) = matched_hdr {
-                        let a_s = u32::try_from(row_byte_start)?;
-                        let a_e = a_s + u32::from(acc_len);
-                        let d_s = a_e;
-                        let d_e = d_s + u32::from(desc_len);
-                        (true, a_s, a_e, d_s, d_e, tax_id)
-                    } else if let Some(v) = orphan_headers.get_in_memory(MemberSeqId(mid)) {
-                        let acc_b = v.accession.as_bytes();
-                        let desc_b = v.description.as_bytes();
-                        let acc_len = u16::try_from(acc_b.len()).unwrap_or(u16::MAX);
-                        let desc_len = u16::try_from(desc_b.len()).unwrap_or(u16::MAX);
-                        let a_s = u32::try_from(staged_bytes.len())?;
-                        staged_bytes.extend_from_slice(&acc_b[..usize::from(acc_len)]);
-                        let a_e = u32::try_from(staged_bytes.len())?;
-                        let d_s = a_e;
-                        staged_bytes.extend_from_slice(&desc_b[..usize::from(desc_len)]);
-                        let d_e = u32::try_from(staged_bytes.len())?;
-                        (true, a_s, a_e, d_s, d_e, v.tax_id)
-                    } else {
-                        (false, 0, 0, 0, 0, None)
-                    };
+                    resolve_staged_header_span(
+                        mid,
+                        row_byte_start,
+                        matched_hdr,
+                        &orphan_headers,
+                        &mut staged_bytes,
+                    )?;
 
                 let seq_start = u32::try_from(staged_bytes.len())?;
                 staged_bytes.extend_from_slice(seq_raw);
@@ -1578,18 +1607,7 @@ fn route_sequences_and_headers_into_buckets(
                 staged_bytes.clear();
             }
 
-            let mut final_batch = spool_writer.checkout_batch()?;
-            seq_spools
-                .par_iter_mut()
-                .zip(final_batch.buckets.par_iter_mut())
-                .try_for_each(|(spool, out_bucket)| {
-                    spool.finish_pass2_into_io_bucket(out_bucket)
-                })?;
-            spool_writer.submit_batch(final_batch)?;
-            let spool_files = spool_writer.finish()?;
-            for (spool, files) in seq_spools.iter_mut().zip(spool_files) {
-                spool.payload_spool = files.payload_spool;
-            }
+            finalize_pass2_spools(&mut seq_spools, spool_writer)?;
 
             hdr_cursor
                 .drain_remaining(|rem_mid, view| orphan_headers.insert(rem_mid, view, spool_dir))?;

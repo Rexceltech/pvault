@@ -709,57 +709,61 @@ impl<S: VaultStorage> VaultService<S> {
         out: &mut Vec<P3dJoinEntry>,
     ) {
         self.collect_pvault_matches_for_stem_with_target(
-            cursor, stem, stem, span_len, chain_id, limit, out,
+            cursor,
+            stem,
+            P3dChainJoinProbe {
+                target_acc: stem,
+                span_len,
+                chain_id,
+                limit,
+            },
+            out,
         );
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Hot cross-vault join helper separating cursor prefix probe from normalized target accession"
-    )]
     fn collect_pvault_matches_for_stem_with_target(
         &self,
         cursor: &mut crate::metadata::SortedStemJoinCursor<'_>,
         probe_prefix: &str,
-        target_acc: &str,
-        span_len: u16,
-        chain_id: P3dChainId,
-        limit: NonZeroU32,
+        probe: P3dChainJoinProbe<'_>,
         out: &mut Vec<P3dJoinEntry>,
     ) {
-        cursor.scan_stem_matches(probe_prefix, limit, |stem_entry| {
+        cursor.scan_stem_matches(probe_prefix, probe.limit, |stem_entry| {
             let pvault_seq_id = stem_entry.seq_id;
             let Some(entry) = self.reader.seq_entry(pvault_seq_id) else {
                 return;
             };
-            if entry.seq_len > span_len {
+            if entry.seq_len > probe.span_len {
                 return;
             }
             let pa = stem_entry.to_domain_query();
-            if pa.stem_without_range != target_acc && pa.bare_accession != target_acc {
+            if pa.stem_without_range != probe.target_acc && pa.bare_accession != probe.target_acc {
                 return;
             }
             if let Some((s1, e1)) = pa.domain_range_1based {
                 let dom_len = e1.get().saturating_sub(s1.get()).saturating_add(1);
-                if e1.get() > span_len || dom_len != entry.seq_len {
+                if e1.get() > probe.span_len || dom_len != entry.seq_len {
                     return;
                 }
                 let start_0based = s1.get().saturating_sub(1);
                 out.push(P3dJoinEntry::anchored(
                     pvault_seq_id.get(),
-                    chain_id,
+                    probe.chain_id,
                     start_0based,
                     entry.seq_len,
                 ));
-            } else if entry.seq_len == span_len {
+            } else if entry.seq_len == probe.span_len {
                 out.push(P3dJoinEntry::anchored(
                     pvault_seq_id.get(),
-                    chain_id,
+                    probe.chain_id,
                     0,
                     entry.seq_len,
                 ));
             } else {
-                out.push(P3dJoinEntry::unanchored(pvault_seq_id.get(), chain_id));
+                out.push(P3dJoinEntry::unanchored(
+                    pvault_seq_id.get(),
+                    probe.chain_id,
+                ));
             }
         });
     }
@@ -831,6 +835,14 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+#[derive(Copy, Clone)]
+struct P3dChainJoinProbe<'a> {
+    target_acc: &'a str,
+    span_len: u16,
+    chain_id: P3dChainId,
+    limit: NonZeroU32,
+}
+
 struct PrimaryJoinBucketCursors<'a> {
     uniref_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
     sp_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
@@ -871,21 +883,18 @@ impl<S: VaultStorage> VaultService<S> {
     fn probe_primary_p3d_chain_accession(
         &self,
         cursors: &mut PrimaryJoinBucketCursors<'_>,
-        acc: &str,
-        span_len: u16,
-        chain_id: P3dChainId,
-        limit: NonZeroU32,
+        probe: P3dChainJoinProbe<'_>,
         out: &mut Vec<P3dJoinEntry>,
     ) {
         if let Some(uc) = cursors.uniref_cursor.as_mut() {
             cursors.uniref_probe.clear();
             cursors.uniref_probe.push_str("UniRef100_");
-            cursors.uniref_probe.push_str(acc);
+            cursors.uniref_probe.push_str(probe.target_acc);
             if let Some(sid) = uc.lookup_exact_monotonic(&cursors.uniref_probe) {
                 self.push_uniref_join_match(
                     sid,
-                    chain_id,
-                    span_len,
+                    probe.chain_id,
+                    probe.span_len,
                     cursors.defer_uniref_anchoring,
                     out,
                 );
@@ -894,33 +903,17 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(spc) = cursors.sp_cursor.as_mut() {
             cursors.pipe_probe.clear();
             cursors.pipe_probe.push_str("sp|");
-            cursors.pipe_probe.push_str(acc);
-            self.collect_pvault_matches_for_stem_with_target(
-                spc,
-                &cursors.pipe_probe,
-                acc,
-                span_len,
-                chain_id,
-                limit,
-                out,
-            );
+            cursors.pipe_probe.push_str(probe.target_acc);
+            self.collect_pvault_matches_for_stem_with_target(spc, &cursors.pipe_probe, probe, out);
         }
         if let Some(trc) = cursors.tr_cursor.as_mut() {
             cursors.pipe_probe.clear();
             cursors.pipe_probe.push_str("tr|");
-            cursors.pipe_probe.push_str(acc);
-            self.collect_pvault_matches_for_stem_with_target(
-                trc,
-                &cursors.pipe_probe,
-                acc,
-                span_len,
-                chain_id,
-                limit,
-                out,
-            );
+            cursors.pipe_probe.push_str(probe.target_acc);
+            self.collect_pvault_matches_for_stem_with_target(trc, &cursors.pipe_probe, probe, out);
         }
         if let Some(sc) = cursors.stem_cursor.as_mut() {
-            self.collect_pvault_matches_for_stem(sc, acc, span_len, chain_id, limit, out);
+            self.collect_pvault_matches_for_stem_with_target(sc, probe.target_acc, probe, out);
         }
     }
 
@@ -976,10 +969,12 @@ impl<S: VaultStorage> VaultService<S> {
                         {
                             self.probe_primary_p3d_chain_accession(
                                 &mut cursors,
-                                acc,
-                                chains[idx].span_len,
-                                chain_id,
-                                DOMAIN_SCAN_LIMIT,
+                                P3dChainJoinProbe {
+                                    target_acc: acc,
+                                    span_len: chains[idx].span_len,
+                                    chain_id,
+                                    limit: DOMAIN_SCAN_LIMIT,
+                                },
                                 &mut local,
                             );
                         }
