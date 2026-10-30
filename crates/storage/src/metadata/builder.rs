@@ -134,7 +134,7 @@ pub struct StreamingMetadataBuilder {
     spool_dir: Option<PathBuf>,
     run_budget: ExternalRunBudget,
     acc_run_base_seq_id: u32,
-    accession_arena: Vec<u8>,
+    accession_arena: String,
     accession_offsets: Vec<u32>,
     pub(crate) acc_runs: Vec<File>,
     species_vec: Vec<SpeciesMnemonic>,
@@ -156,7 +156,7 @@ impl StreamingMetadataBuilder {
             spool_dir: None,
             run_budget: ExternalRunBudget::DEFAULT,
             acc_run_base_seq_id: 0,
-            accession_arena: Vec::new(),
+            accession_arena: String::new(),
             accession_offsets: vec![0],
             acc_runs: Vec::new(),
             species_vec: Vec::new(),
@@ -331,7 +331,7 @@ impl StreamingMetadataBuilder {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("SeqId overflow in StreamingMetadataBuilder"))?;
 
-        self.accession_arena.extend_from_slice(accession.as_bytes());
+        self.accession_arena.push_str(accession);
         self.accession_offsets
             .push(u32::try_from(self.accession_arena.len())?);
 
@@ -397,7 +397,7 @@ impl StreamingMetadataBuilder {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("SeqId overflow in StreamingMetadataBuilder"))?;
 
-        self.accession_arena.extend_from_slice(accession.as_bytes());
+        self.accession_arena.push_str(accession);
         self.accession_offsets
             .push(u32::try_from(self.accession_arena.len())?);
 
@@ -472,7 +472,7 @@ impl StreamingMetadataBuilder {
             .ok_or_else(|| anyhow::anyhow!("Missing spool_dir for accession run"))?;
         let mut run_file = BufTempFile::create(dir)?;
 
-        let arena = &self.accession_arena;
+        let arena = self.accession_arena.as_bytes();
         let offsets = &self.accession_offsets;
         let base_seq_id = self.acc_run_base_seq_id;
         let run_len_u32 = u32::try_from(run_len)?;
@@ -516,7 +516,7 @@ impl StreamingMetadataBuilder {
     }
 
     fn encode_bucket_batch(
-        arena: &[u8],
+        arena: &str,
         offsets: &[u32],
         sorted_indices: &[u32],
         seq_ids: Option<&[u32]>,
@@ -538,8 +538,7 @@ impl StreamingMetadataBuilder {
                         &mut tail_buf
                     };
                     let idx = idx_u32 as usize;
-                    let acc_slice = &arena[offsets[idx] as usize..offsets[idx + 1] as usize];
-                    let acc = std::str::from_utf8(acc_slice).unwrap_or("");
+                    let acc = &arena[offsets[idx] as usize..offsets[idx + 1] as usize];
                     let seq_id_u32 = seq_ids.map_or(idx_u32, |ids| ids[idx]);
                     prev_stem = encode_accession_entry(
                         acc,
@@ -592,7 +591,8 @@ impl StreamingMetadataBuilder {
     ) -> anyhow::Result<()> {
         let arena = std::mem::take(&mut self.accession_arena);
         let offsets = std::mem::take(&mut self.accession_offsets);
-        let sorted_indices = sort_accessions_radix_multikey(&arena, &offsets, self.num_seqs);
+        let sorted_indices =
+            sort_accessions_radix_multikey(arena.as_bytes(), &offsets, self.num_seqs);
 
         let mut seq_to_acc_slot = vec![0u32; self.num_seqs as usize];
         for (sorted_rank, &seq_id) in sorted_indices.iter().enumerate() {
@@ -653,7 +653,7 @@ impl StreamingMetadataBuilder {
         if self.acc_run_len() > 0 {
             self.flush_accession_run()?;
         }
-        self.accession_arena = Vec::new();
+        self.accession_arena = String::new();
         self.accession_offsets = Vec::new();
 
         let dir = self
@@ -668,7 +668,7 @@ impl StreamingMetadataBuilder {
         let run_files = std::mem::take(&mut self.acc_runs);
         let page_codec = self.page_codec;
 
-        let mut batch_arena = Vec::with_capacity(MERGE_BATCH_SEQS * 20);
+        let mut batch_arena = String::with_capacity(MERGE_BATCH_SEQS * 20);
         let mut batch_offsets = Vec::with_capacity(MERGE_BATCH_SEQS + 1);
         batch_offsets.push(0u32);
         let mut batch_seq_ids = Vec::with_capacity(MERGE_BATCH_SEQS);
@@ -680,7 +680,7 @@ impl StreamingMetadataBuilder {
         let mut seq_to_acc_slot = vec![0u32; self.num_seqs as usize];
         let mut sorted_rank = 0usize;
 
-        let flush_batch = |batch_arena: &mut Vec<u8>,
+        let flush_batch = |batch_arena: &mut String,
                            batch_offsets: &mut Vec<u32>,
                            batch_seq_ids: &mut Vec<u32>,
                            acc_bucket_offsets: &mut Vec<u64>,
@@ -725,7 +725,9 @@ impl StreamingMetadataBuilder {
             }
             sorted_rank += 1;
 
-            batch_arena.extend_from_slice(&rec.acc);
+            if let Ok(acc_str) = std::str::from_utf8(&rec.acc) {
+                batch_arena.push_str(acc_str);
+            }
             batch_offsets.push(u32::try_from(batch_arena.len())?);
             batch_seq_ids.push(rec.seq_id);
             if batch_seq_ids.len() == MERGE_BATCH_SEQS {

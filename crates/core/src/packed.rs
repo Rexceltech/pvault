@@ -393,12 +393,28 @@ pub fn compute_column_entropy_bins_u16_into(
     out_bins.resize(centroid_len, EntropyBin::Conserved);
     let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
     for (dst, counts) in out_bins.iter_mut().zip(col_counts) {
+        let (canon_counts, non_canon_counts) = counts.split_at(20);
+        let has_non_canon = (non_canon_counts[0]
+            | non_canon_counts[1]
+            | non_canon_counts[2]
+            | non_canon_counts[3]
+            | non_canon_counts[4]
+            | non_canon_counts[5])
+            != 0;
         let mut total = 0u32;
         let mut max_count = 0u16;
-        for &c in counts {
+        for &c in canon_counts {
             total += u32::from(c);
             if c > max_count {
                 max_count = c;
+            }
+        }
+        if has_non_canon {
+            for &c in non_canon_counts {
+                total += u32::from(c);
+                if c > max_count {
+                    max_count = c;
+                }
             }
         }
         if total <= 1 || u32::from(max_count) == total {
@@ -406,8 +422,13 @@ pub fn compute_column_entropy_bins_u16_into(
             continue;
         }
         let mut sum_c_log2_c = 0.0f64;
-        for &c in counts {
+        for &c in canon_counts {
             sum_c_log2_c += lut[usize::from(c)];
+        }
+        if has_non_canon {
+            for &c in non_canon_counts {
+                sum_c_log2_c += lut[usize::from(c)];
+            }
         }
         let total_usize = total as usize;
         let total_log2_total = if total_usize < C_LOG2_C_LUT_LEN {
@@ -439,29 +460,50 @@ pub fn compute_column_entropy_bins_into(
     out_bins.resize(centroid_len, EntropyBin::Conserved);
     let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
     for (dst, counts) in out_bins.iter_mut().zip(col_counts) {
+        let (canon_counts, non_canon_counts) = counts.split_at(20);
+        let has_non_canon = (non_canon_counts[0]
+            | non_canon_counts[1]
+            | non_canon_counts[2]
+            | non_canon_counts[3]
+            | non_canon_counts[4]
+            | non_canon_counts[5])
+            != 0;
         let mut total = 0u32;
         let mut max_count = 0u32;
-        for &c in counts {
+        for &c in canon_counts {
             total += c;
             if c > max_count {
                 max_count = c;
+            }
+        }
+        if has_non_canon {
+            for &c in non_canon_counts {
+                total += c;
+                if c > max_count {
+                    max_count = c;
+                }
             }
         }
         if total <= 1 || max_count == total {
             *dst = EntropyBin::Conserved;
             continue;
         }
+        let active_slice = if has_non_canon {
+            &counts[..]
+        } else {
+            canon_counts
+        };
         let total_usize = total as usize;
         let h = if total_usize < C_LOG2_C_LUT_LEN {
             let mut sum_c_log2_c = 0.0f64;
-            for &c in counts {
+            for &c in active_slice {
                 sum_c_log2_c += lut[(c as usize) & (C_LOG2_C_LUT_LEN - 1)];
             }
             ((lut[total_usize] - sum_c_log2_c) / f64::from(total)).max(0.0)
         } else {
             let total_f64 = f64::from(total);
             let mut sum_c_log2_c = 0.0f64;
-            for &c in counts {
+            for &c in active_slice {
                 let c_usize = c as usize;
                 if c_usize < C_LOG2_C_LUT_LEN {
                     sum_c_log2_c += lut[c_usize];
