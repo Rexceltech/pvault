@@ -225,13 +225,13 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
-    pub(super) fn can_fuse_exact_biophys_with_pass1_or_pass2(&self, hoist_p3d_preds: bool) -> bool {
+    pub(super) fn can_fuse_exact_biophys_with_pass1_or_pass2(&self, has_large_p3d: bool) -> bool {
         !self.compiled_exact_biophys.is_empty()
             && self.tier1_other_exprs.is_empty()
             && self.tier2_other_exprs.is_empty()
             && self.tier3b_other_exprs.is_empty()
-            && (hoist_p3d_preds || self.p3d_preds.is_empty())
-            && (self.has_cluster_pass1() || self.has_seq_dir_pass2())
+            && (has_large_p3d || self.p3d_preds.is_empty())
+            && (self.has_cluster_pass1() || self.has_seq_dir_pass2() || has_large_p3d)
     }
 
     #[inline]

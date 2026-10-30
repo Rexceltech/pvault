@@ -11,7 +11,22 @@ use crate::backend::VaultStorage;
 use crate::dsl::ast::FilterExpr;
 use crate::service::VaultService;
 
+use self::motif_eval::ExactMotifScanScope;
 use self::plan::{FusedAndPlan, collect_and_conjuncts};
+
+/// Execution schedule for cross-vault `.p3d` predicates within `eval_fused_and` (`INV-P3D-1D-PREFILTER-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum P3dPassSchedule {
+    /// Either no `.p3d` predicates exist or the attached `.p3d` vault is small (`<= 256` chains).
+    StandardPass3B,
+    /// Large `.p3d` vault with no 1D Pass 1 / Pass 2 / `SoaBiophysView` predicates: evaluate `.p3d`
+    /// immediately after Pass 0.
+    HoistBeforePass12,
+    /// Large `.p3d` vault with cached `.p3djoin` and 1D Pass 1 / Pass 2 / `SoaBiophysView` predicates:
+    /// seed `running` with `p3d_acc_matches_for_universe` in Pass 0, prune via 1D Pass 1/Pass 2 +
+    /// `SoaBiophysView` first, and evaluate `.p3d` predicates on the narrowed survivors before Pass 3A.
+    SeedAccInPass0ThenDefer,
+}
 
 impl<S: VaultStorage> VaultService<S> {
     pub(super) fn eval_fused_and(
@@ -36,19 +51,28 @@ impl<S: VaultStorage> VaultService<S> {
         let plan = FusedAndPlan::from_flat_conjuncts(flat);
         let mut running: Option<RoaringBitmap> = None;
 
-        // Pass 3B (Hoisted when P3dJoinIndex + ChainPassBitset is active on large .p3d vaults):
-        // Evaluates 550K chains in ~1-3 ms and prunes the candidate set before Pass 1 / Pass 2 scans.
-        let hoist_p3d_preds = !plan.p3d_preds.is_empty()
+        let has_large_p3d = !plan.p3d_preds.is_empty()
             && self
                 .structure_vault()
                 .is_some_and(|p3d| p3d.index_view().header().num_chains > 256);
+        let defer_p3d_after_pass12 = has_large_p3d
+            && !self.is_coindexed_p3d()
+            && self.p3d_join_bitmaps().is_some()
+            && (plan.has_pass1_or_pass2() || !plan.compiled_exact_biophys.is_empty());
+        let p3d_schedule = if defer_p3d_after_pass12 {
+            P3dPassSchedule::SeedAccInPass0ThenDefer
+        } else if has_large_p3d {
+            P3dPassSchedule::HoistBeforePass12
+        } else {
+            P3dPassSchedule::StandardPass3B
+        };
 
         // Pass 0: Tier-0 Bitmaps & Hoisted Coarse LengthBucket Unions
-        if !self.run_fused_pass0(&plan, &mut running, candidates, hoist_p3d_preds)? {
+        if !self.run_fused_pass0(&plan, &mut running, candidates, p3d_schedule)? {
             return Ok(RoaringBitmap::new());
         }
 
-        if hoist_p3d_preds {
+        if matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12) {
             let cand = running.as_ref().or(candidates);
             if cand.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(RoaringBitmap::new());
@@ -63,7 +87,7 @@ impl<S: VaultStorage> VaultService<S> {
         let skip_pass12_for_centroid_motif =
             running.is_none() && candidates.is_none() && plan.is_pure_centroid_motif_scan();
         let fuse_exact_biophys = skip_pass12_for_centroid_motif
-            || plan.can_fuse_exact_biophys_with_pass1_or_pass2(hoist_p3d_preds);
+            || plan.can_fuse_exact_biophys_with_pass1_or_pass2(has_large_p3d);
 
         if !skip_pass12_for_centroid_motif {
             if fuse_exact_biophys || plan.can_fuse_cluster_and_seq_dir() {
@@ -94,7 +118,7 @@ impl<S: VaultStorage> VaultService<S> {
             &plan,
             &mut running,
             candidates,
-            hoist_p3d_preds,
+            p3d_schedule,
             fuse_exact_biophys,
         )? {
             return Ok(RoaringBitmap::new());
@@ -110,12 +134,13 @@ impl<S: VaultStorage> VaultService<S> {
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
         candidates: Option<&RoaringBitmap>,
-        hoist_p3d_preds: bool,
+        p3d_schedule: P3dPassSchedule,
         fuse_exact_biophys: bool,
     ) -> anyhow::Result<bool> {
-        // Pass 3B (Remaining): non-hoisted `p3d_preds` (small vaults <= 256 chains) & `tier3b_other_exprs`
-        // (`has_3d = false`, `NOT (<p3d_pred>)`, Tier-3B `OR`s) after Pass 1 & Pass 2 have narrowed `running`.
-        if !hoist_p3d_preds && !plan.p3d_preds.is_empty() {
+        // Pass 3B (Remaining): deferred large-vault `p3d_preds` (after 1D pruning), small vaults <= 256 chains,
+        // & `tier3b_other_exprs` (`has_3d = false`, `NOT (<p3d_pred>)`, Tier-3B `OR`s).
+        if !matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12) && !plan.p3d_preds.is_empty()
+        {
             let cand = running.as_ref().or(candidates);
             if cand.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
@@ -147,11 +172,21 @@ impl<S: VaultStorage> VaultService<S> {
             if cand.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
             }
+            let known_p3d_subset = (plan.has_3d_with_ensemble || !plan.p3d_preds.is_empty())
+                && !self.is_coindexed_p3d()
+                && self
+                    .structure_vault()
+                    .is_some_and(|p3d| p3d.index_view().header().num_chains > 256)
+                && self.p3d_join_bitmaps().is_some();
+            let scope = ExactMotifScanScope {
+                only_centroids: plan.only_centroids(),
+                known_p3d_subset,
+            };
             let next = self.eval_exact_member_biophysics_and_motifs(
                 cand,
                 rem_compiled_biophys,
                 &plan.exact_motif_preds,
-                plan.only_centroids(),
+                scope,
             )?;
             if next.is_empty() {
                 return Ok(false);

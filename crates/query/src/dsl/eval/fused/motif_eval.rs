@@ -18,6 +18,26 @@ use crate::service::VaultService;
 
 use super::plan::compile_biophys_and_motif_bounds;
 
+/// Candidate scope invariants propagated into Pass 3A exact-member motif evaluation (`INV-MOTIF-P3D-SUBSET-PROVEN-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExactMotifScanScope {
+    /// Whether the conjunction is already restricted to cluster centroids (`is_centroid = true`).
+    pub(crate) only_centroids: bool,
+    /// Whether prior passes in `eval_fused_and` already restricted `candidates` to a subset of `P3dJoinIndex::acc_matches`.
+    pub(crate) known_p3d_subset: bool,
+}
+
+/// Outcome of Stage-1 centroid/singleton syncmer and packed `CentroidArena` pre-filtering (`INV-MOTIF-STAGE1-CARDINALITY-REUSE-4`).
+enum Stage1MotifOutcome {
+    /// Evaluation completed directly over `CentroidAaArena` (`delta_cands == 0`).
+    Completed(RoaringBitmap),
+    /// Member-level motif evaluation is required, preserving the invariant Range-A `[0..multi_end_u32)` cardinality.
+    ContinueToMemberScan {
+        pruned_bm: Option<RoaringBitmap>,
+        delta_cands: u64,
+    },
+}
+
 /// Policy governing whether exact PROSITE/ELM motif evaluation initializes a cold [`crate::service::P3dJoinIndex`]
 /// or reuses an already-populated cache (`INV-LAZY-P3D-JOIN-ON-1D-AND-CENTROID-MOTIFS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -58,7 +78,7 @@ impl<S: VaultStorage> VaultService<S> {
             candidates,
             &compiled_biophys,
             motif_preds,
-            false,
+            ExactMotifScanScope::default(),
             seq_len_bounds,
         )
     }
@@ -68,14 +88,14 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
         compiled_biophys: &[CompiledBiophysPredicate],
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
-        only_centroids: bool,
+        scope: ExactMotifScanScope,
     ) -> anyhow::Result<RoaringBitmap> {
         let seq_len_bounds = positive_motif_len_bounds(motif_preds);
         self.eval_exact_member_biophysics_and_motifs_with_len_bounds(
             candidates,
             compiled_biophys,
             motif_preds,
-            only_centroids,
+            scope,
             seq_len_bounds,
         )
     }
@@ -85,13 +105,13 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
         compiled_biophys: &[CompiledBiophysPredicate],
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
-        only_centroids: bool,
+        scope: ExactMotifScanScope,
         seq_len_bounds: Option<(u16, u16)>,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         if compiled_biophys.is_empty()
             && candidates.is_none()
-            && only_centroids
+            && scope.only_centroids
             && !motif_preds.is_empty()
         {
             return self.eval_unfiltered_centroid_motifs(motif_preds, seq_len_bounds);
@@ -110,7 +130,7 @@ impl<S: VaultStorage> VaultService<S> {
                 compiled_biophys,
                 seq_len_bounds,
                 flags: SoaScanFlags::INCLUDE_SINGLETONS
-                    .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, only_centroids),
+                    .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, scope.only_centroids),
             };
             owned_base = reader.filter_by_cluster_zone_and_seq_predicate_opt(
                 candidates,
@@ -130,24 +150,22 @@ impl<S: VaultStorage> VaultService<S> {
 
         let multi_end = reader.index_view().header().multi_member_seq_end;
         let multi_end_u32 = u32::try_from(multi_end).unwrap_or(u32::MAX);
-        let mut pruned_bm = None;
-        if !self.prefilter_motif_candidates_stage1(
+        let (pruned_bm, delta_cands) = match self.prefilter_motif_candidates_stage1(
             active_base,
             motif_preds,
-            only_centroids,
+            scope.only_centroids,
             multi_end_u32,
-            &mut pruned_bm,
         )? {
-            return Ok(pruned_bm.unwrap_or_default());
-        }
+            Stage1MotifOutcome::Completed(bm) => return Ok(bm),
+            Stage1MotifOutcome::ContinueToMemberScan {
+                pruned_bm,
+                delta_cands,
+            } => (pruned_bm, delta_cands),
+        };
 
         let active_base = pruned_bm.as_ref().unwrap_or(active_base);
-        let delta_cands = if only_centroids {
-            0
-        } else {
-            active_base.range_cardinality(0..multi_end_u32)
-        };
-        let bridge_policy = self.resolve_motif_p3d_bridge_policy(active_base, delta_cands)?;
+        let bridge_policy =
+            self.resolve_motif_p3d_bridge_policy(active_base, delta_cands, scope.known_p3d_subset)?;
         let all_in_p3d = bridge_policy.is_all_in_p3d();
 
         let _centroids_guard = (!all_in_p3d && active_base.len() >= 4096)
@@ -234,12 +252,17 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         active_base: &RoaringBitmap,
         delta_cands: u64,
+        known_p3d_subset: bool,
     ) -> anyhow::Result<MotifP3dBridgePolicy> {
+        let has_packed_p3d = self
+            .structure_vault()
+            .is_some_and(|p3d| p3d.has_packed_residues());
+        if known_p3d_subset && has_packed_p3d {
+            return Ok(MotifP3dBridgePolicy::AllCandidatesInP3d);
+        }
         let zero_delta_within_budget =
             delta_cands == 0 && active_base.len() <= MAX_EXACT_MOTIF_CANDIDATES;
-        let all_in_p3d = self
-            .structure_vault()
-            .is_some_and(|p3d| p3d.has_packed_residues())
+        let all_in_p3d = has_packed_p3d
             && if zero_delta_within_budget {
                 self.warm_p3d_join_bitmaps()
             } else {
@@ -259,26 +282,22 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
-    /// Stage 1 centroid/singleton `SyncmerIndex` and packed 5-bit `CentroidArena` evaluation (`INV-MOTIF-CANDIDATE-GUARD`).
-    ///
-    /// Returns `Ok(false)` when evaluation completes early (because `delta_cands == 0` so all motif
-    /// predicates were evaluated directly over `CentroidAaArena` via `scan_centroids_prosite`), or
-    /// `Ok(true)` when `delta_cands > 0` requires member-level evaluation.
+    /// Stage 1 centroid/singleton `SyncmerIndex` and packed 5-bit `CentroidArena` evaluation (`INV-MOTIF-CANDIDATE-GUARD`, `INV-MOTIF-STAGE1-CARDINALITY-REUSE-4`).
     fn prefilter_motif_candidates_stage1(
         &self,
         active_base: &RoaringBitmap,
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
         only_centroids: bool,
         multi_end_u32: u32,
-        pruned_bm: &mut Option<RoaringBitmap>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Stage1MotifOutcome> {
         let initial_delta_cands = if only_centroids {
             0
         } else {
             active_base.range_cardinality(0..multi_end_u32)
         };
         if initial_delta_cands > 0 {
-            if active_base.range_cardinality(multi_end_u32..u32::MAX) > 0
+            let mut pruned_bm = None;
+            if active_base.len() > initial_delta_cands
                 && motif_preds.iter().any(|&(pat, pol)| {
                     matches!(pol, PredicatePolarity::Positive)
                         && !pat.strict_syncmer_anchors().is_empty()
@@ -298,11 +317,14 @@ impl<S: VaultStorage> VaultService<S> {
                     }
                 }
                 let mut next_bm = active_base.clone();
-                next_bm.remove_range(multi_end_u32..u32::MAX);
+                next_bm.remove_range(multi_end_u32..=u32::MAX);
                 next_bm |= singletons;
-                *pruned_bm = Some(next_bm);
+                pruned_bm = Some(next_bm);
             }
-            return Ok(true);
+            return Ok(Stage1MotifOutcome::ContinueToMemberScan {
+                pruned_bm,
+                delta_cands: initial_delta_cands,
+            });
         }
 
         let reader = self.reader();
@@ -312,8 +334,12 @@ impl<S: VaultStorage> VaultService<S> {
             .any(|(pat, _)| pat.strict_syncmer_anchors().is_empty())
             && active_base.len() <= dense_threshold
         {
-            return Ok(true);
+            return Ok(Stage1MotifOutcome::ContinueToMemberScan {
+                pruned_bm: None,
+                delta_cands: 0,
+            });
         }
+        let mut pruned_bm: Option<RoaringBitmap> = None;
         for &(pat, pol) in motif_preds {
             let cur_bm = pruned_bm.as_ref().unwrap_or(active_base);
             if pat.strict_syncmer_anchors().is_empty() {
@@ -323,27 +349,24 @@ impl<S: VaultStorage> VaultService<S> {
             match pol {
                 PredicatePolarity::Positive => {
                     if hits.is_empty() {
-                        *pruned_bm = Some(RoaringBitmap::new());
-                        return Ok(false);
+                        return Ok(Stage1MotifOutcome::Completed(RoaringBitmap::new()));
                     }
-                    *pruned_bm = Some(hits);
+                    pruned_bm = Some(hits);
                 }
                 PredicatePolarity::Negated => {
                     if !hits.is_empty() {
                         let diff = cur_bm - hits;
                         if diff.is_empty() {
-                            *pruned_bm = Some(RoaringBitmap::new());
-                            return Ok(false);
+                            return Ok(Stage1MotifOutcome::Completed(RoaringBitmap::new()));
                         }
-                        *pruned_bm = Some(diff);
+                        pruned_bm = Some(diff);
                     }
                 }
             }
         }
-        if pruned_bm.is_none() {
-            *pruned_bm = Some(active_base.clone());
-        }
-        Ok(false)
+        Ok(Stage1MotifOutcome::Completed(
+            pruned_bm.unwrap_or_else(|| active_base.clone()),
+        ))
     }
 
     fn eval_exact_member_motif_iter<I: Iterator<Item = u32>>(

@@ -71,6 +71,7 @@ impl<S: VaultStorage> VaultService<S> {
             }
             P3dCandidateScope::ConstrainedWith3d(ref candidates_with_3d) => {
                 let eager_cold = scope.candidate_count(join_idx) >= 32_768;
+                let is_pre_evaluated = split.cold_ss_preds.is_empty() || eager_cold;
                 let mut bitset = if split.should_pre_evaluate_bitset(num_chains, join_idx, &scope) {
                     Some(ChainPassBitset::from_split(p3d, &soa, &split, eager_cold))
                 } else if !split.cold_ss_preds.is_empty() {
@@ -78,6 +79,15 @@ impl<S: VaultStorage> VaultService<S> {
                 } else {
                     None
                 };
+                if is_pre_evaluated
+                    && let Some(ref bs) = bitset
+                    && let Some((min_seq, max_seq)) = contiguous_acc_matches_bounds(
+                        &join_idx.acc_matches,
+                        candidates_with_3d.as_ref(),
+                    )
+                {
+                    return project_seq_range_pre_evaluated(seq_to_chain, bs, min_seq, max_seq);
+                }
                 project_constrained_with_3d(
                     p3d,
                     &soa,
@@ -268,40 +278,89 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+/// Returns `Some((min_seq, max_seq))` when `candidates_with_3d` (which is already a subset of
+/// `acc_matches`) equals the full interval `acc_matches ∩ [min_seq..=max_seq]`, verified in
+/// `O(1)` container metadata via `range_cardinality` (`INV-P3D-SLICE-PROJECTION-2`).
+#[inline]
+fn contiguous_acc_matches_bounds(
+    acc_matches: &RoaringBitmap,
+    candidates_with_3d: &RoaringBitmap,
+) -> Option<(u32, u32)> {
+    let min_seq = candidates_with_3d.min()?;
+    let max_seq = candidates_with_3d.max()?;
+    (acc_matches.range_cardinality(min_seq..=max_seq) == candidates_with_3d.len())
+        .then_some((min_seq, max_seq))
+}
+
+fn project_decoded_entries_pre_evaluated(
+    decoded: &[P3dJoinEntry],
+    bs: &ChainPassBitset,
+) -> RoaringBitmap {
+    if decoded.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
+        let slices = partition_seq_to_chain_by_roaring_container(decoded);
+        if slices.len() > 1 {
+            return slices
+                .into_par_iter()
+                .map(|slice| project_seq_to_chain_slice_pre_evaluated(bs, slice))
+                .reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    a
+                });
+        }
+    }
+    project_seq_to_chain_slice_pre_evaluated(bs, decoded)
+}
+
+fn project_raw_chunks_entries_pre_evaluated(
+    chunks: &[[u8; 12]],
+    bs: &ChainPassBitset,
+) -> RoaringBitmap {
+    if chunks.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
+        let slices = partition_raw_chunks_by_roaring_container(chunks);
+        if slices.len() > 1 {
+            return slices
+                .into_par_iter()
+                .map(|slice| project_raw_chunks_slice_pre_evaluated(bs, slice))
+                .reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    a
+                });
+        }
+    }
+    project_raw_chunks_slice_pre_evaluated(bs, chunks)
+}
+
 fn project_all_acc_matches_pre_evaluated(
     seq_to_chain: &P3dJoinEntries,
     bs: &ChainPassBitset,
 ) -> RoaringBitmap {
     match seq_to_chain.view() {
+        P3dJoinEntriesView::Decoded(decoded) => project_decoded_entries_pre_evaluated(decoded, bs),
+        P3dJoinEntriesView::RawChunks(chunks) => {
+            project_raw_chunks_entries_pre_evaluated(chunks, bs)
+        }
+    }
+}
+
+fn project_seq_range_pre_evaluated(
+    seq_to_chain: &P3dJoinEntries,
+    bs: &ChainPassBitset,
+    min_seq: u32,
+    max_seq: u32,
+) -> RoaringBitmap {
+    match seq_to_chain.view() {
         P3dJoinEntriesView::Decoded(decoded) => {
-            if decoded.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
-                let slices = partition_seq_to_chain_by_roaring_container(decoded);
-                if slices.len() > 1 {
-                    return slices
-                        .into_par_iter()
-                        .map(|slice| project_seq_to_chain_slice_pre_evaluated(bs, slice))
-                        .reduce(RoaringBitmap::new, |mut a, b| {
-                            a |= b;
-                            a
-                        });
-                }
-            }
-            project_seq_to_chain_slice_pre_evaluated(bs, decoded)
+            let start = decoded.partition_point(|e| e.pvault_seq_id < min_seq);
+            let end = start + decoded[start..].partition_point(|e| e.pvault_seq_id <= max_seq);
+            project_decoded_entries_pre_evaluated(&decoded[start..end], bs)
         }
         P3dJoinEntriesView::RawChunks(chunks) => {
-            if chunks.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
-                let slices = partition_raw_chunks_by_roaring_container(chunks);
-                if slices.len() > 1 {
-                    return slices
-                        .into_par_iter()
-                        .map(|slice| project_raw_chunks_slice_pre_evaluated(bs, slice))
-                        .reduce(RoaringBitmap::new, |mut a, b| {
-                            a |= b;
-                            a
-                        });
-                }
-            }
-            project_raw_chunks_slice_pre_evaluated(bs, chunks)
+            let start =
+                chunks.partition_point(|&ch| P3dJoinEntry::seq_id_from_le_chunk(ch) < min_seq);
+            let end = start
+                + chunks[start..]
+                    .partition_point(|&ch| P3dJoinEntry::seq_id_from_le_chunk(ch) <= max_seq);
+            project_raw_chunks_entries_pre_evaluated(&chunks[start..end], bs)
         }
     }
 }
@@ -579,5 +638,24 @@ mod tests {
             total_len += s.len();
         }
         assert_eq!(total_len, entries.len());
+    }
+
+    #[test]
+    fn contiguous_acc_matches_bounds_identifies_prefix_and_rejects_proper_subset() {
+        let mut acc = RoaringBitmap::new();
+        for id in (10..500u32).step_by(3) {
+            acc.insert(id);
+        }
+        let mut seed_universe = RoaringBitmap::new();
+        seed_universe.insert_range(0..200);
+        let constrained = &acc & &seed_universe;
+        assert_eq!(
+            contiguous_acc_matches_bounds(&acc, &constrained),
+            Some((10, 199))
+        );
+
+        let mut filtered = constrained.clone();
+        filtered.remove(100);
+        assert_eq!(contiguous_acc_matches_bounds(&acc, &filtered), None);
     }
 }

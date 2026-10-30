@@ -7,6 +7,7 @@ use crate::backend::VaultStorage;
 use crate::reader::{SoaBiophysScanConfig, SoaScanFlags};
 use crate::service::{ConformationFilter, VaultService};
 
+use super::P3dPassSchedule;
 use super::plan::FusedAndPlan;
 
 impl<S: VaultStorage> VaultService<S> {
@@ -15,7 +16,7 @@ impl<S: VaultStorage> VaultService<S> {
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
         initial_candidates: Option<&RoaringBitmap>,
-        hoist_p3d_preds: bool,
+        p3d_schedule: P3dPassSchedule,
     ) -> anyhow::Result<bool> {
         let num_seqs = self.reader().metadata().num_seqs();
         for expr in &plan.tier0_exprs {
@@ -46,10 +47,15 @@ impl<S: VaultStorage> VaultService<S> {
             *running = Some(next);
         }
 
-        if plan.has_3d_with_ensemble
-            && !hoist_p3d_preds
-            && (plan.p3d_preds.is_empty() || plan.has_pass1_or_pass2())
-        {
+        let seed_3d_in_pass0 = match p3d_schedule {
+            P3dPassSchedule::SeedAccInPass0ThenDefer => true,
+            P3dPassSchedule::HoistBeforePass12 => false,
+            P3dPassSchedule::StandardPass3B => {
+                plan.has_3d_with_ensemble
+                    && (plan.p3d_preds.is_empty() || plan.has_pass1_or_pass2())
+            }
+        };
+        if seed_3d_in_pass0 {
             let cand = running.as_ref().or(initial_candidates);
             let next = self.eval_has_3d_filter(cand, ConformationFilter::With3dEnsemble);
             if next.is_empty() {
@@ -59,11 +65,12 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         // Skip materializing a coarse LengthBucket union over the full vault when the query will
-        // either restrict to `.p3d` chains (`hoist_p3d_preds` or `has_3d_with_ensemble`) or
+        // either restrict to `.p3d` chains (`p3d_schedule != StandardPass3B` or `has_3d_with_ensemble`) or
         // immediately run a pipelined cluster/zone + SeqDir scan that checks `entry.seq_len` directly
         // without allocating a multi-hundred-million-bit intermediate bitmap.
         let has_tier0_candidates = running.is_some();
-        let skip_full_vault_len_bucket_union = hoist_p3d_preds
+        let has_large_p3d = !matches!(p3d_schedule, P3dPassSchedule::StandardPass3B);
+        let skip_full_vault_len_bucket_union = has_large_p3d
             || plan.has_3d_with_ensemble
             || (!has_tier0_candidates
                 && plan.p3d_preds.is_empty()
