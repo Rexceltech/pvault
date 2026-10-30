@@ -630,19 +630,24 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> RoaringBitmap {
         let reader = self.reader();
         let meta = reader.metadata();
-        let coarse_opt = np.positive_bounds(0, u16::MAX).map(|(min_len, max_len)| {
-            let min_b = LengthBucket::from_len(min_len).as_usize();
-            let max_b = LengthBucket::from_len(max_len).as_usize();
-            let mut bucket_union = RoaringBitmap::new();
-            for b_idx in min_b..=max_b {
-                let bucket = LengthBucket::ALL[b_idx];
-                bucket_union |= meta.bitmap_for_length_bucket(bucket);
-            }
-            match candidates {
-                Some(c) => c & &bucket_union,
-                None => bucket_union,
-            }
-        });
+        let coarse_opt = np
+            .positive_bounds(0, u16::MAX)
+            .and_then(|(min_len, max_len)| {
+                let min_b = LengthBucket::from_len(min_len).as_usize();
+                let max_b = LengthBucket::from_len(max_len).as_usize();
+                if min_b == 0 && max_b + 1 == LengthBucket::COUNT {
+                    return None;
+                }
+                let mut bucket_union = RoaringBitmap::new();
+                for b_idx in min_b..=max_b {
+                    let bucket = LengthBucket::ALL[b_idx];
+                    bucket_union |= meta.bitmap_for_length_bucket(bucket);
+                }
+                Some(match candidates {
+                    Some(c) => c & &bucket_union,
+                    None => bucket_union,
+                })
+            });
         let base_ref = coarse_opt.as_ref().or(candidates);
         reader.filter_by_seq_entry_predicate(base_ref, |_, e| np.matches_ord(e.seq_len))
     }

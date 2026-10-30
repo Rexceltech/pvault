@@ -18,7 +18,7 @@ pub use a3m::{
 
 use crate::blosum::encode_sub_rank;
 use crate::simd::first_residue_mismatch_offset;
-use crate::types::{CentroidPos, DeltaOp, EditZoneMask, Residue, SequenceDelta, SubRank};
+use crate::types::{CentroidPos, DeltaOp, Residue, SequenceDelta, SubRank};
 use core::num::NonZeroU16;
 
 /// 1-byte operation tag matching rANS transition symbol tags (`OP_MATCH = 0..=OP_DEL = 3`).
@@ -584,7 +584,6 @@ pub struct DecodedCompactCigarStats {
     pub seq_len: u16,
     pub pct_id: u8,
     pub cov: u8,
-    pub edit_zone_mask: EditZoneMask,
 }
 
 struct CompactDeltaBuilder<'a> {
@@ -596,7 +595,6 @@ struct CompactDeltaBuilder<'a> {
     subs: u16,
     seq_len: u16,
     centroid_len: usize,
-    edit_mask: EditZoneMask,
 }
 
 impl<'a> CompactDeltaBuilder<'a> {
@@ -612,7 +610,6 @@ impl<'a> CompactDeltaBuilder<'a> {
             subs: 0,
             seq_len: 0,
             centroid_len,
-            edit_mask: EditZoneMask::NONE,
         }
     }
 
@@ -621,14 +618,6 @@ impl<'a> CompactDeltaBuilder<'a> {
         if let DeltaEncodingPhase::LeadingOverhang { start_pos } = self.phase {
             self.phase = DeltaEncodingPhase::Active { start_pos };
             self.c_pos = start_pos.0;
-            let sp = usize::from(start_pos.0);
-            if sp > 0 && self.centroid_len > 0 {
-                self.edit_mask = self.edit_mask.union(EditZoneMask::from_col_span(
-                    0,
-                    (sp - 1).min(self.centroid_len - 1),
-                    self.centroid_len,
-                ));
-            }
         }
     }
 
@@ -671,13 +660,6 @@ impl<'a> CompactDeltaBuilder<'a> {
         let Some(nz_count) = NonZeroU16::new(count) else {
             return;
         };
-        if self.centroid_len > 0 {
-            let col0 = usize::from(self.c_pos);
-            let col1 = (col0 + usize::from(count) - 1).min(self.centroid_len - 1);
-            self.edit_mask =
-                self.edit_mask
-                    .union(EditZoneMask::from_col_span(col0, col1, self.centroid_len));
-        }
         if self.arena.ops.len() > self.ops_start
             && let Some(last) = self.arena.ops.last_mut()
             && last.kind == CompactDeltaOpKind::Delete
@@ -700,12 +682,6 @@ impl<'a> CompactDeltaBuilder<'a> {
 
     #[inline]
     fn push_substitute(&mut self, rank: SubRank) {
-        if self.centroid_len > 0 {
-            let col = usize::from(self.c_pos).min(self.centroid_len - 1);
-            self.edit_mask =
-                self.edit_mask
-                    .union(EditZoneMask::from_col_span(col, col, self.centroid_len));
-        }
         self.arena.sub_ranks.push(rank);
         if self.arena.ops.len() > self.ops_start
             && let Some(last) = self.arena.ops.last_mut()
@@ -754,16 +730,6 @@ impl<'a> CompactDeltaBuilder<'a> {
             .seq_len
             .checked_add(add_len)
             .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u16::MAX"))?;
-        if self.centroid_len > 0 {
-            let cp = usize::from(self.c_pos);
-            let left_col = cp.saturating_sub(1).min(self.centroid_len - 1);
-            let right_col = cp.min(self.centroid_len - 1);
-            self.edit_mask = self.edit_mask.union(EditZoneMask::from_col_span(
-                left_col,
-                right_col,
-                self.centroid_len,
-            ));
-        }
         let payload_start = u32::try_from(self.arena.ins_residues.len())?;
         self.arena.ins_residues.extend_from_slice(residues);
         if self.arena.ops.len() > self.ops_start
@@ -853,15 +819,7 @@ impl<'a> CompactDeltaBuilder<'a> {
     }
 
     #[inline]
-    fn finish(mut self) -> anyhow::Result<DecodedCompactCigarStats> {
-        let end_col = usize::from(self.c_pos);
-        if self.centroid_len > 0 && end_col < self.centroid_len {
-            self.edit_mask = self.edit_mask.union(EditZoneMask::from_col_span(
-                end_col,
-                self.centroid_len - 1,
-                self.centroid_len,
-            ));
-        }
+    fn finish(self) -> anyhow::Result<DecodedCompactCigarStats> {
         let matches = usize::from(self.matches);
         let subs = usize::from(self.subs);
         let aligned_cols = matches + subs;
@@ -883,14 +841,13 @@ impl<'a> CompactDeltaBuilder<'a> {
             seq_len: self.seq_len,
             pct_id,
             cov,
-            edit_zone_mask: self.edit_mask,
         })
     }
 }
 
 /// Decodes an `MMseqs2` `tsv2exprofiledb` CIGAR string directly into `arena` (`CompactDeltaOp` + flat
-/// `sub_ranks` and `ins_residues` slices) while computing the 16-bit `EditZoneMask` and updating
-/// `col_counts` in a single pass with zero per-op heap allocations (`INV-INGEST-W2-COMPACT-DELTA-1`).
+/// `sub_ranks` and `ins_residues` slices) and updates `col_counts` in a single pass with zero per-op
+/// heap allocations (`INV-INGEST-W2-COMPACT-DELTA-1`).
 pub fn decode_cigar_to_compact_delta_into<C: ColumnCountSlice + ?Sized>(
     centroid: &[Residue],
     member_slice: &[Residue],

@@ -563,7 +563,7 @@ impl VaultWriter {
         let mut len = HEADER_PAGE_BYTES as u64;
         for sec_bytes in [
             (num_multi_clusters * core::mem::size_of::<RawClusterMeta>()) as u64,
-            expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids, num_multi_clusters) as u64,
+            expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids) as u64,
             centroid_len,
             metadata_len as u64,
             syncmer_len,

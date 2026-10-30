@@ -23,7 +23,7 @@ pub use search::{
     KarlinAltschulStats, MAX_MOTIF_BRANCHES, MotifCompositionBounds, MotifQuantifier, MotifSpan,
     MotifSyntaxDialect, MurphyGroup, PrefilterOutcome, PrefilterScore, PrositeBranch,
     PrositePattern, QueryKmerScorer, SYNCMER_BYPASS_QUERY_LEN, ScoringMode, SyncmerBucketId,
-    TeddyAnchorPair, TerminalAnchorSpec, TerminalSignatureQuery, align_query_to_centroid,
+    TeddyAnchorPair, TerminalAnchorSpec, align_query_to_centroid,
     align_query_to_centroid_with_options, align_query_to_centroid_with_threshold,
     compute_karlin_altschul_stats, compute_local_composition_bias,
     extract_open_syncmers_packed_5bit, extract_open_syncmers_residues, homolog_centroid_len_bounds,

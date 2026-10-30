@@ -60,28 +60,33 @@ impl<S: VaultStorage> VaultService<S> {
             running = Some(next);
         }
 
-        let fuse_exact_biophys = plan.can_fuse_exact_biophys_with_pass1_or_pass2(hoist_p3d_preds);
+        let skip_pass12_for_centroid_motif =
+            running.is_none() && candidates.is_none() && plan.is_pure_centroid_motif_scan();
+        let fuse_exact_biophys = skip_pass12_for_centroid_motif
+            || plan.can_fuse_exact_biophys_with_pass1_or_pass2(hoist_p3d_preds);
 
-        if fuse_exact_biophys || plan.can_fuse_cluster_and_seq_dir() {
-            // Pipelined Pass 1 -> ZoneMap -> Pass 2 -> MemberBiophys Operator Fusion
-            // (`INV-FUSED-CLUSTER-SEQ-SCAN` & `INV-BIOPHYS-ZONE-PRUNING`):
-            if !self.run_fused_pass1_and_pass2_pipelined(
-                &plan,
-                &mut running,
-                candidates,
-                fuse_exact_biophys,
-            )? {
-                return Ok(RoaringBitmap::new());
-            }
-        } else {
-            // Pass 1: Fused Cluster-Level Pass (Tier-1 over surviving clusters)
-            if !self.run_fused_pass1_clusters(&plan, &mut running, candidates)? {
-                return Ok(RoaringBitmap::new());
-            }
+        if !skip_pass12_for_centroid_motif {
+            if fuse_exact_biophys || plan.can_fuse_cluster_and_seq_dir() {
+                // Pipelined Pass 1 -> ZoneMap -> Pass 2 -> MemberBiophys Operator Fusion
+                // (`INV-FUSED-CLUSTER-SEQ-SCAN` & `INV-BIOPHYS-ZONE-PRUNING`):
+                if !self.run_fused_pass1_and_pass2_pipelined(
+                    &plan,
+                    &mut running,
+                    candidates,
+                    fuse_exact_biophys,
+                )? {
+                    return Ok(RoaringBitmap::new());
+                }
+            } else {
+                // Pass 1: Fused Cluster-Level Pass (Tier-1 over surviving clusters)
+                if !self.run_fused_pass1_clusters(&plan, &mut running, candidates)? {
+                    return Ok(RoaringBitmap::new());
+                }
 
-            // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
-            if !self.run_fused_pass2_seq_dir(&plan, &mut running, candidates)? {
-                return Ok(RoaringBitmap::new());
+                // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
+                if !self.run_fused_pass2_seq_dir(&plan, &mut running, candidates)? {
+                    return Ok(RoaringBitmap::new());
+                }
             }
         }
 

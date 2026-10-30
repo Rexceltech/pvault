@@ -16,12 +16,11 @@
 use crate::format::{CACHE_LINE_ALIGN, PinnedIndexView, align_up};
 use crate::spool::{BufTempFile, CrcSpool, SectionPayload, write_zero_padding};
 use pvault_core::search::{
-    PrositePattern, SYNCMER_BYPASS_QUERY_LEN, SyncmerBucketId, TerminalSignatureQuery,
-    extract_open_syncmers_residues, homolog_centroid_len_bounds,
+    PrositePattern, SYNCMER_BYPASS_QUERY_LEN, SyncmerBucketId, extract_open_syncmers_residues,
+    homolog_centroid_len_bounds,
 };
 use pvault_core::types::{
-    ClusterId, PVSYNC_MAGIC, PVTERM_MAGIC, RawSyncmerIndexHeader, RawSyncmerShardMeta,
-    RawTerminalArenaHeader, SYNCMER_SHARD_CLUSTERS, TerminalSignatureKey,
+    ClusterId, PVSYNC_MAGIC, RawSyncmerIndexHeader, RawSyncmerShardMeta, SYNCMER_SHARD_CLUSTERS,
 };
 use rayon::prelude::*;
 use std::io::{Read, Write};
@@ -32,11 +31,6 @@ pub const SYNCMER_SHORTLIST_GATE: usize = 8_192;
 
 const NUM_BUCKET_PARTITIONS: usize = 64;
 const BUCKETS_PER_PARTITION: usize = SyncmerBucketId::SPACE / NUM_BUCKET_PARTITIONS; // 4,096
-const TERMINAL_OFFSETS_LEN: usize = TerminalSignatureKey::SPACE + 1; // 801
-const TERMINAL_OFFSETS_PADDED_BYTES: usize = align_up(
-    TERMINAL_OFFSETS_LEN * core::mem::size_of::<u64>(),
-    CACHE_LINE_ALIGN,
-);
 
 /// Zero-copy, bounds-verified view over `SectionKind::SyncmerIndex`.
 #[derive(Copy, Clone, Debug)]
@@ -45,13 +39,10 @@ pub struct SyncmerIndexView<'a> {
     shards: &'a [RawSyncmerShardMeta],
     bucket_offsets: &'a [u64],
     postings_words: &'a [u16],
-    terminal_offsets: &'a [u64],
-    terminal_postings: &'a [u8],
 }
 
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::too_many_lines,
     reason = "64-bit SyncmerIndex section offsets map directly into 64-bit host slice indices and num_shards fits in u32"
 )]
 impl<'a> SyncmerIndexView<'a> {
@@ -148,65 +139,11 @@ impl<'a> SyncmerIndexView<'a> {
             );
         }
 
-        let term_start = header.terminal_arena_offset as usize;
-        let min_term_start = align_up(post_end, CACHE_LINE_ALIGN);
-        if term_start < min_term_start || !term_start.is_multiple_of(CACHE_LINE_ALIGN) {
-            anyhow::bail!(
-                "SyncmerIndex terminal_arena_offset {term_start} invalid (min {min_term_start})"
-            );
-        }
-        let term_hdr_size = core::mem::size_of::<RawTerminalArenaHeader>();
-        let term_hdr_end = term_start
-            .checked_add(term_hdr_size)
-            .ok_or_else(|| anyhow::anyhow!("SyncmerIndex terminal header overflow"))?;
-        let term_hdr_bytes = raw
-            .get(term_start..term_hdr_end)
-            .ok_or_else(|| anyhow::anyhow!("SyncmerIndex terminal header out of bounds"))?;
-        let term_hdr: &'a RawTerminalArenaHeader = bytemuck::try_from_bytes(term_hdr_bytes)
-            .map_err(|e| anyhow::anyhow!("Unaligned RawTerminalArenaHeader: {e}"))?;
-        if term_hdr.magic != PVTERM_MAGIC {
-            anyhow::bail!("Invalid TerminalArena magic: {:?}", term_hdr.magic);
-        }
-        if term_hdr.num_buckets as usize != TerminalSignatureKey::SPACE {
-            anyhow::bail!(
-                "TerminalArena num_buckets {} != {}",
-                term_hdr.num_buckets,
-                TerminalSignatureKey::SPACE
-            );
-        }
-        let toff_bytes_len = TERMINAL_OFFSETS_LEN * core::mem::size_of::<u64>();
-        let toff_end = term_hdr_end
-            .checked_add(toff_bytes_len)
-            .ok_or_else(|| anyhow::anyhow!("TerminalArena offsets overflow"))?;
-        let toff_bytes = raw
-            .get(term_hdr_end..toff_end)
-            .ok_or_else(|| anyhow::anyhow!("TerminalArena offsets out of bounds"))?;
-        let terminal_offsets: &'a [u64] = bytemuck::try_cast_slice(toff_bytes)
-            .map_err(|e| anyhow::anyhow!("TerminalArena offsets cast error: {e}"))?;
-        if terminal_offsets.last().copied() != Some(term_hdr.postings_byte_len) {
-            anyhow::bail!(
-                "TerminalArena sentinel offset {:?} != postings_byte_len {}",
-                terminal_offsets.last(),
-                term_hdr.postings_byte_len
-            );
-        }
-        let tpost_start = term_hdr_end
-            .checked_add(TERMINAL_OFFSETS_PADDED_BYTES)
-            .ok_or_else(|| anyhow::anyhow!("TerminalArena postings start overflow"))?;
-        let tpost_end = tpost_start
-            .checked_add(term_hdr.postings_byte_len as usize)
-            .ok_or_else(|| anyhow::anyhow!("TerminalArena postings end overflow"))?;
-        let terminal_postings = raw
-            .get(tpost_start..tpost_end)
-            .ok_or_else(|| anyhow::anyhow!("TerminalArena postings out of bounds"))?;
-
         Ok(Some(Self {
             header,
             shards,
             bucket_offsets,
             postings_words,
-            terminal_offsets,
-            terminal_postings,
         }))
     }
 
@@ -238,24 +175,11 @@ impl<'a> SyncmerIndexView<'a> {
         } else {
             bytemuck::cast_slice(post_bytes)
         };
-        let term_start = header.terminal_arena_offset as usize;
-        let term_hdr_size = core::mem::size_of::<RawTerminalArenaHeader>();
-        let term_hdr: &'a RawTerminalArenaHeader =
-            bytemuck::from_bytes(&raw[term_start..term_start + term_hdr_size]);
-        let toff_start = term_start + term_hdr_size;
-        let toff_len = TERMINAL_OFFSETS_LEN * core::mem::size_of::<u64>();
-        let terminal_offsets: &'a [u64] =
-            bytemuck::cast_slice(&raw[toff_start..toff_start + toff_len]);
-        let tpost_start = toff_start + TERMINAL_OFFSETS_PADDED_BYTES;
-        let tpost_len = term_hdr.postings_byte_len as usize;
-        let terminal_postings = &raw[tpost_start..tpost_start + tpost_len];
         Some(Self {
             header,
             shards,
             bucket_offsets,
             postings_words,
-            terminal_offsets,
-            terminal_postings,
         })
     }
 
@@ -291,89 +215,14 @@ impl<'a> SyncmerIndexView<'a> {
         let end_word = (self.bucket_offsets[idx + 1] as usize) >> 1;
         self.postings_words.get(start_word..end_word).unwrap_or(&[])
     }
+}
 
-    /// Deserializes the `RoaringBitmap` of cluster IDs containing `key` in the `TerminalSignatureSubArena`.
-    #[inline]
-    #[must_use]
-    pub fn terminal_bucket_bitmap(
-        &self,
-        key: TerminalSignatureKey,
-    ) -> Option<roaring::RoaringBitmap> {
-        let idx = key.as_usize();
-        let start = *self.terminal_offsets.get(idx)? as usize;
-        let end = *self.terminal_offsets.get(idx + 1)? as usize;
-        if start >= end {
-            return Some(roaring::RoaringBitmap::new());
-        }
-        let slice = self.terminal_postings.get(start..end)?;
-        roaring::RoaringBitmap::deserialize_from(slice).ok()
-    }
-
-    fn union_n_term_dimer(&self, first_mask20: u32, second_mask20: u32) -> roaring::RoaringBitmap {
-        let mut bm = roaring::RoaringBitmap::new();
-        for aa0 in 0u8..20 {
-            if (first_mask20 & (1u32 << aa0)) == 0 {
-                continue;
-            }
-            for aa1 in 0u8..20 {
-                if (second_mask20 & (1u32 << aa1)) != 0
-                    && let Some(key) = TerminalSignatureKey::n_term(aa0, aa1)
-                    && let Some(b) = self.terminal_bucket_bitmap(key)
-                {
-                    bm |= b;
-                }
-            }
-        }
-        bm
-    }
-
-    fn union_c_term_dimer(&self, penult_mask20: u32, last_mask20: u32) -> roaring::RoaringBitmap {
-        let mut bm = roaring::RoaringBitmap::new();
-        for penult in 0u8..20 {
-            if (penult_mask20 & (1u32 << penult)) == 0 {
-                continue;
-            }
-            for last in 0u8..20 {
-                if (last_mask20 & (1u32 << last)) != 0
-                    && let Some(key) = TerminalSignatureKey::c_term(penult, last)
-                    && let Some(b) = self.terminal_bucket_bitmap(key)
-                {
-                    bm |= b;
-                }
-            }
-        }
-        bm
-    }
-
-    /// Unions (or intersects for `BothTermini`) the `RoaringBitmap`s for all `TerminalSignatureKey`s in `query`.
-    #[must_use]
-    pub fn query_terminal_signature(
-        &self,
-        query: &TerminalSignatureQuery,
-    ) -> Option<roaring::RoaringBitmap> {
-        match *query {
-            TerminalSignatureQuery::None => None,
-            TerminalSignatureQuery::NTerminalDimer {
-                allowed_first_mask20,
-                allowed_second_mask20,
-            } => Some(self.union_n_term_dimer(allowed_first_mask20, allowed_second_mask20)),
-            TerminalSignatureQuery::CTerminalDimer {
-                allowed_penult_mask20,
-                allowed_last_mask20,
-            } => Some(self.union_c_term_dimer(allowed_penult_mask20, allowed_last_mask20)),
-            TerminalSignatureQuery::BothTermini {
-                n_first_mask20,
-                n_second_mask20,
-                c_penult_mask20,
-                c_last_mask20,
-            } => {
-                let mut n_bm = self.union_n_term_dimer(n_first_mask20, n_second_mask20);
-                let c_bm = self.union_c_term_dimer(c_penult_mask20, c_last_mask20);
-                n_bm &= c_bm;
-                Some(n_bm)
-            }
-        }
-    }
+struct SyncmerIndexLayout {
+    header: RawSyncmerIndexHeader,
+    shards_padded_len: usize,
+    boff_padded_len: usize,
+    bucket_offsets: Vec<u64>,
+    total_section_len: usize,
 }
 
 enum FinalizedSyncmerSection {
@@ -400,8 +249,6 @@ pub struct SyncmerIndexSink {
     bucket_byte_lens: Vec<u32>,
     /// `64` bucket-range `BufTempFile` partition spools (`4,096` buckets per partition).
     partition_spools: Vec<Option<BufTempFile>>,
-    /// `800` terminal di-residue signature buckets (`0..400` N-terminal, `400..800` C-terminal).
-    terminal_buckets: Vec<roaring::RoaringBitmap>,
     finalized: FinalizedSyncmerSection,
 }
 
@@ -424,9 +271,6 @@ impl SyncmerIndexSink {
             cur_shard_postings: Vec::new(),
             bucket_byte_lens: Vec::new(),
             partition_spools: (0..NUM_BUCKET_PARTITIONS).map(|_| None).collect(),
-            terminal_buckets: (0..TerminalSignatureKey::SPACE)
-                .map(|_| roaring::RoaringBitmap::new())
-                .collect(),
             finalized: FinalizedSyncmerSection::Unbuilt,
         }
     }
@@ -440,25 +284,6 @@ impl SyncmerIndexSink {
         syncmer_buckets: &[SyncmerBucketId],
         spool_dir: Option<&Path>,
     ) -> anyhow::Result<()> {
-        self.append_cluster_with_terminals(
-            first_seq_id,
-            centroid_len,
-            syncmer_buckets,
-            &[],
-            spool_dir,
-        )
-    }
-
-    /// Appends a cluster's pre-extracted Open Syncmer buckets and cluster-union terminal di-residue
-    /// keys to the active `65,536`-cluster logical shard and `TerminalSignatureSubArena`.
-    pub fn append_cluster_with_terminals(
-        &mut self,
-        first_seq_id: u32,
-        centroid_len: u16,
-        syncmer_buckets: &[SyncmerBucketId],
-        terminal_keys: &[TerminalSignatureKey],
-        spool_dir: Option<&Path>,
-    ) -> anyhow::Result<()> {
         if self.cur_shard_count == 0 {
             self.cur_min_len = centroid_len;
             self.cur_max_len = centroid_len;
@@ -466,11 +291,6 @@ impl SyncmerIndexSink {
         } else {
             self.cur_min_len = self.cur_min_len.min(centroid_len);
             self.cur_max_len = self.cur_max_len.max(centroid_len);
-        }
-
-        let cid_u32 = u32::try_from(self.num_clusters)?;
-        for &key in terminal_keys {
-            self.terminal_buckets[key.as_usize()].insert(cid_u32);
         }
 
         let local_cid = u16::try_from(self.cur_shard_count)?;
@@ -647,9 +467,13 @@ impl SyncmerIndexSink {
             self.bucket_byte_lens = vec![0u32; SyncmerBucketId::SPACE];
         }
 
-        let terminal_arena_bytes = self.serialize_terminal_arena()?;
-        let (header, shards_padded_len, boff_padded_len, bucket_offsets, _) =
-            self.compute_layout_and_header(terminal_arena_bytes.len());
+        let SyncmerIndexLayout {
+            header,
+            shards_padded_len,
+            boff_padded_len,
+            bucket_offsets,
+            total_section_len,
+        } = self.compute_layout_and_header();
 
         let base_dir = spool_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
         let mut out_spool = CrcSpool::create(&base_dir)?;
@@ -671,14 +495,14 @@ impl SyncmerIndexSink {
 
         self.transpose_partitions_into_spool(&mut out_spool)?;
 
-        let written_before_term =
+        let written_before_pad =
             usize::try_from(header.postings_offset + header.postings_byte_len)?;
-        let term_start = usize::try_from(header.terminal_arena_offset)?;
-        write_zero_padding(out_spool.writer_mut(), term_start - written_before_term)?;
-        out_spool.writer_mut().write_all(&terminal_arena_bytes)?;
+        write_zero_padding(
+            out_spool.writer_mut(),
+            total_section_len - written_before_pad,
+        )?;
 
         self.bucket_byte_lens = Vec::new();
-        self.terminal_buckets = Vec::new();
         let (file, byte_len, crc32c) = out_spool.into_rewound_file()?;
         self.finalized = FinalizedSyncmerSection::Spooled {
             file,
@@ -806,9 +630,13 @@ impl SyncmerIndexSink {
             }
         }
 
-        let terminal_arena_bytes = self.serialize_terminal_arena()?;
-        let (header, shards_padded_len, boff_padded_len, bucket_offsets, total_section_len) =
-            self.compute_layout_and_header(terminal_arena_bytes.len());
+        let SyncmerIndexLayout {
+            header,
+            shards_padded_len,
+            boff_padded_len,
+            bucket_offsets,
+            total_section_len,
+        } = self.compute_layout_and_header();
         let mut out = Vec::with_capacity(total_section_len);
         out.extend_from_slice(bytemuck::bytes_of(&header));
         let shards_bytes: &[u8] = bytemuck::cast_slice(&self.shards_meta);
@@ -831,58 +659,10 @@ impl SyncmerIndexSink {
                 out.extend_from_slice(&local_cid.to_le_bytes());
             }
         }
-        let term_start = usize::try_from(header.terminal_arena_offset)?;
-        out.resize(term_start, 0);
-        out.extend_from_slice(&terminal_arena_bytes);
+        out.resize(total_section_len, 0);
         debug_assert_eq!(out.len(), total_section_len);
         self.cur_shard_postings = Vec::new();
         self.bucket_byte_lens = Vec::new();
-        self.terminal_buckets = Vec::new();
-        Ok(out)
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "TerminalSignatureKey::SPACE is 800 (< u32::MAX)"
-    )]
-    fn serialize_terminal_arena(&self) -> anyhow::Result<Vec<u8>> {
-        let mut terminal_offsets = Vec::with_capacity(TERMINAL_OFFSETS_LEN);
-        let mut postings_buf = Vec::new();
-        terminal_offsets.push(0u64);
-        for bm in &self.terminal_buckets {
-            if !bm.is_empty() {
-                bm.serialize_into(&mut postings_buf)?;
-            }
-            terminal_offsets.push(postings_buf.len() as u64);
-        }
-        while terminal_offsets.len() < TERMINAL_OFFSETS_LEN {
-            terminal_offsets.push(postings_buf.len() as u64);
-        }
-        let postings_byte_len = postings_buf.len() as u64;
-        let postings_padded_len = align_up(postings_buf.len(), CACHE_LINE_ALIGN);
-        let hdr = RawTerminalArenaHeader {
-            magic: PVTERM_MAGIC,
-            num_buckets: TerminalSignatureKey::SPACE as u32,
-            flags: 0,
-            offsets_byte_offset: core::mem::size_of::<RawTerminalArenaHeader>() as u64,
-            postings_byte_offset: (core::mem::size_of::<RawTerminalArenaHeader>()
-                + TERMINAL_OFFSETS_PADDED_BYTES) as u64,
-            postings_byte_len,
-            reserved: [0; 24],
-        };
-        let total_len = core::mem::size_of::<RawTerminalArenaHeader>()
-            + TERMINAL_OFFSETS_PADDED_BYTES
-            + postings_padded_len;
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(bytemuck::bytes_of(&hdr));
-        let off_bytes: &[u8] = bytemuck::cast_slice(&terminal_offsets);
-        out.extend_from_slice(off_bytes);
-        out.resize(
-            core::mem::size_of::<RawTerminalArenaHeader>() + TERMINAL_OFFSETS_PADDED_BYTES,
-            0,
-        );
-        out.extend_from_slice(&postings_buf);
-        out.resize(total_len, 0);
         Ok(out)
     }
 
@@ -890,10 +670,7 @@ impl SyncmerIndexSink {
         clippy::cast_possible_truncation,
         reason = "SyncmerIndex section byte length fits in 64-bit usize and shard/bucket counts fit in u32"
     )]
-    fn compute_layout_and_header(
-        &self,
-        terminal_arena_len: usize,
-    ) -> (RawSyncmerIndexHeader, usize, usize, Vec<u64>, usize) {
+    fn compute_layout_and_header(&self) -> SyncmerIndexLayout {
         let hdr_size = core::mem::size_of::<RawSyncmerIndexHeader>(); // 64B
         let shards_padded_len = align_up(
             self.shards_meta.len() * core::mem::size_of::<RawSyncmerShardMeta>(),
@@ -914,11 +691,8 @@ impl SyncmerIndexSink {
             running_bytes += u64::from(b_len);
             bucket_offsets.push(running_bytes);
         }
-        let postings_end_aligned =
-            align_up((postings_offset + running_bytes) as usize, CACHE_LINE_ALIGN);
-        let terminal_arena_offset = postings_end_aligned as u64;
         let total_section_len =
-            align_up(postings_end_aligned + terminal_arena_len, CACHE_LINE_ALIGN);
+            align_up((postings_offset + running_bytes) as usize, CACHE_LINE_ALIGN);
         let header = RawSyncmerIndexHeader {
             magic: PVSYNC_MAGIC,
             num_clusters: self.num_clusters,
@@ -928,15 +702,15 @@ impl SyncmerIndexSink {
             bucket_offsets_offset,
             postings_offset,
             postings_byte_len: running_bytes,
-            terminal_arena_offset,
+            reserved: 0,
         };
-        (
+        SyncmerIndexLayout {
             header,
             shards_padded_len,
             boff_padded_len,
             bucket_offsets,
             total_section_len,
-        )
+        }
     }
 
     #[must_use]
@@ -1934,12 +1708,11 @@ pub fn query_prosite_strict_anchor_clusters(
     Some(candidates)
 }
 
-/// Combined `SyncmerIndex` + `TerminalSignatureSubArena` prefilter for `PrositePattern`
+/// Exact context-free `SyncmerIndex` prefilter for `PrositePattern`
 /// (supporting single-branch and multi-branch `(A|B)` PROSITE and ELM patterns).
 ///
-/// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` is index-selective
-/// via either strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`) or an exact N/C-terminal
-/// di-residue signature (`terminal_signature`). Returns `None` when any branch requires a full scan.
+/// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` has `>= 1`
+/// strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`). Returns `None` when any branch requires a full scan.
 #[must_use]
 pub fn query_prosite_candidate_clusters(
     view: SyncmerIndexView<'_>,
@@ -1951,59 +1724,21 @@ pub fn query_prosite_candidate_clusters(
     if branches.is_empty()
         || !branches
             .iter()
-            .all(|b| !b.strict_syncmer_anchors().is_empty() || b.terminal_query().is_some())
+            .all(|b| !b.strict_syncmer_anchors().is_empty())
     {
         return None;
     }
 
     let mut all_candidates = Vec::new();
     for branch in branches {
-        let min_len_u16 = u16::try_from(branch.min_len()).unwrap_or(u16::MAX);
-        match (
+        let sync_cids = query_prosite_strict_anchor_clusters(
+            view,
             branch.strict_syncmer_anchors(),
-            branch.terminal_query().is_some(),
-        ) {
-            (anchors, true) if !anchors.is_empty() => {
-                let term_bm = view.query_terminal_signature(branch.terminal_query())?;
-                if term_bm.is_empty() {
-                    continue;
-                }
-                let mut sync_cids = query_prosite_strict_anchor_clusters(
-                    view,
-                    anchors,
-                    branch.min_len(),
-                    index,
-                    candidate_seqs,
-                )?;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "cluster count is bounded by u32::MAX"
-                )]
-                sync_cids.retain(|&c_idx| term_bm.contains(c_idx as u32));
-                all_candidates.extend(sync_cids);
-            }
-            (anchors, false) if !anchors.is_empty() => {
-                let sync_cids = query_prosite_strict_anchor_clusters(
-                    view,
-                    anchors,
-                    branch.min_len(),
-                    index,
-                    candidate_seqs,
-                )?;
-                all_candidates.extend(sync_cids);
-            }
-            (_, true) => {
-                let term_bm = view.query_terminal_signature(branch.terminal_query())?;
-                collect_terminal_branch_clusters(
-                    &term_bm,
-                    min_len_u16,
-                    index,
-                    candidate_seqs,
-                    &mut all_candidates,
-                )?;
-            }
-            _ => return None,
-        }
+            branch.min_len(),
+            index,
+            candidate_seqs,
+        )?;
+        all_candidates.extend(sync_cids);
     }
 
     if branches.len() > 1 {
@@ -2011,145 +1746,6 @@ pub fn query_prosite_candidate_clusters(
         all_candidates.dedup();
     }
     Some(all_candidates)
-}
-
-fn collect_terminal_branch_clusters(
-    term_bm: &roaring::RoaringBitmap,
-    min_len_u16: u16,
-    index: &PinnedIndexView<'_>,
-    candidate_seqs: Option<&roaring::RoaringBitmap>,
-    all_candidates: &mut Vec<usize>,
-) -> Option<()> {
-    let max_terminal_shortlist = (index.num_clusters() / 8).max(4096) as u64;
-    if term_bm.len() > max_terminal_shortlist
-        && candidate_seqs.is_none_or(|bm| bm.len() > max_terminal_shortlist)
-    {
-        return None;
-    }
-    if let Some(filter_bm) = candidate_seqs
-        && filter_bm.len() < term_bm.len()
-    {
-        let mut cursor_cluster_idx = 0usize;
-        let mut last_cid = u32::MAX;
-        for raw_seq_id in filter_bm {
-            let Some(seq_id) = pvault_core::types::SeqId::new(raw_seq_id) else {
-                continue;
-            };
-            let Some((cid, meta)) = index.cluster_id_for_seq_from(seq_id, cursor_cluster_idx)
-            else {
-                continue;
-            };
-            cursor_cluster_idx = cid.get() as usize;
-            if cid.get() != last_cid {
-                last_cid = cid.get();
-                if meta.centroid_len >= min_len_u16 && term_bm.contains(cid.get()) {
-                    all_candidates.push(cid.get() as usize);
-                }
-            }
-        }
-        return Some(());
-    }
-    let raw_cids: Vec<u32> = term_bm.iter().collect();
-    if raw_cids.len() >= 4096 {
-        let filtered: Vec<usize> = raw_cids
-            .par_chunks(2048)
-            .map(|chunk| {
-                let mut local = Vec::with_capacity(chunk.len());
-                for &cid_raw in chunk {
-                    let Some(cid) = ClusterId::new(cid_raw) else {
-                        continue;
-                    };
-                    if let Some(c_len) = index.cluster_centroid_len(cid)
-                        && c_len >= min_len_u16
-                        && candidate_seqs.is_none_or(|bm| {
-                            bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0
-                        })
-                    {
-                        local.push(cid_raw as usize);
-                    }
-                }
-                local
-            })
-            .reduce(Vec::new, |mut a, mut b| {
-                a.append(&mut b);
-                a
-            });
-        all_candidates.extend(filtered);
-    } else {
-        for cid_raw in raw_cids {
-            let Some(cid) = ClusterId::new(cid_raw) else {
-                continue;
-            };
-            if let Some(c_len) = index.cluster_centroid_len(cid)
-                && c_len >= min_len_u16
-                && candidate_seqs
-                    .is_none_or(|bm| bm.range_cardinality(index.cluster_seq_id_range(cid)) > 0)
-            {
-                all_candidates.push(cid_raw as usize);
-            }
-        }
-    }
-    Some(())
-}
-
-/// Exact cluster-union terminal-signature prefilter for Pass 3A exact-member evaluation:
-/// when every branch of `pattern` has a `TerminalSignatureQuery`, intersects `candidate_seqs`
-/// with the sequence ranges of clusters present in the `TerminalSignatureSubArena`.
-#[must_use]
-pub fn filter_seq_bitmap_by_terminal_signature(
-    view: SyncmerIndexView<'_>,
-    pattern: &PrositePattern,
-    index: &PinnedIndexView<'_>,
-    candidate_seqs: &roaring::RoaringBitmap,
-) -> Option<roaring::RoaringBitmap> {
-    let branches = pattern.branches();
-    if branches.is_empty() || !branches.iter().all(|b| b.terminal_query().is_some()) {
-        return None;
-    }
-    let mut cluster_bm = roaring::RoaringBitmap::new();
-    for branch in branches {
-        if let Some(bm) = view.query_terminal_signature(branch.terminal_query()) {
-            cluster_bm |= bm;
-        }
-    }
-    if cluster_bm.is_empty() {
-        return Some(roaring::RoaringBitmap::new());
-    }
-    let max_terminal_shortlist = (index.num_clusters() / 8).max(4096) as u64;
-    if cluster_bm.len() > max_terminal_shortlist && candidate_seqs.len() > max_terminal_shortlist {
-        return None;
-    }
-    if candidate_seqs.len() <= cluster_bm.len() {
-        let mut out = roaring::RoaringBitmap::new();
-        let mut cursor_cluster_idx = 0usize;
-        for raw_seq_id in candidate_seqs {
-            let Some(seq_id) = pvault_core::types::SeqId::new(raw_seq_id) else {
-                continue;
-            };
-            let Some((cid, _)) = index.cluster_id_for_seq_from(seq_id, cursor_cluster_idx) else {
-                continue;
-            };
-            cursor_cluster_idx = cid.get() as usize;
-            if cluster_bm.contains(cid.get()) {
-                out.insert(raw_seq_id);
-            }
-        }
-        return Some(out);
-    }
-    let mut seq_mask = roaring::RoaringBitmap::new();
-    for cid_raw in cluster_bm {
-        let Some(cid) = ClusterId::new(cid_raw) else {
-            continue;
-        };
-        let seq_range = index.cluster_seq_id_range(cid);
-        if seq_range.start < seq_range.end
-            && candidate_seqs.range_cardinality(seq_range.clone()) > 0
-        {
-            seq_mask.insert_range(seq_range);
-        }
-    }
-    seq_mask &= candidate_seqs;
-    Some(seq_mask)
 }
 
 #[cfg(test)]

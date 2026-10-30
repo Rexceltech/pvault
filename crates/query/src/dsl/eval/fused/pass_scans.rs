@@ -85,6 +85,7 @@ impl<S: VaultStorage> VaultService<S> {
                 let meta = self.reader().metadata();
                 let min_b = LengthBucket::from_len(merged_min).as_usize();
                 let max_b = LengthBucket::from_len(merged_max).as_usize();
+                let covers_all_buckets = min_b == 0 && max_b + 1 == LengthBucket::COUNT;
                 if let Some(cur) = running {
                     if min_b == max_b {
                         *cur &= meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
@@ -101,7 +102,7 @@ impl<S: VaultStorage> VaultService<S> {
                         }
                         *running = Some(intersected);
                     }
-                } else {
+                } else if !covers_all_buckets {
                     let mut bucket_union = meta
                         .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
                         .clone();

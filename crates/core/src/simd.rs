@@ -215,6 +215,12 @@ const LANE_LSB_5BIT: u64 = 0x0000_0008_4210_8421;
 const LANE_MSB_5BIT: u64 = 0x0000_0084_2108_4210;
 const LANE_LOW4_5BIT: u64 = 0x0000_007B_DEF7_BDEF;
 
+const LANE12_LSB_5BIT: u64 = 0x0084_2108_4210_8421;
+const LANE12_MSB_5BIT: u64 = 0x0842_1084_2108_4210;
+const LANE12_LOW4_5BIT: u64 = 0x07BD_EF7B_DEF7_BDEF;
+/// 60-bit mask covering 12 packed 5-bit residue lanes (`12 * 5 = 60` bits) inside a `u64`.
+pub const MASK_60BIT_12LANES: u64 = 0x0FFF_FFFF_FFFF_FFFF;
+
 /// Checks in parallel directly on a packed 40-bit (8 x 5-bit lane) word `w` whether all 8 lanes
 /// hold valid `Residue` discriminants (`< 26`) without butterfly unpacking.
 ///
@@ -273,6 +279,57 @@ pub const fn packed_8x_5bit_pair_eq_mask(
     let x = (w_lead ^ (lead_code as u64).wrapping_mul(LANE_LSB_5BIT))
         | (w_trail ^ (trail_code as u64).wrapping_mul(LANE_LSB_5BIT));
     !(x | ((x & LANE_LOW4_5BIT).wrapping_add(LANE_LOW4_5BIT))) & LANE_MSB_5BIT
+}
+
+/// Checks in parallel directly on a packed 60-bit (`12 x 5-bit` lane) word `w60` whether any of
+/// the 12 5-bit lanes equals `code` (`0..32`) without unpacking (`INV-SWAR12-5BIT-SAFETY`).
+#[inline]
+#[must_use]
+pub const fn packed_12x_5bit_has_lane_eq(w60: u64, code: u8) -> bool {
+    let x = w60 ^ (code as u64).wrapping_mul(LANE12_LSB_5BIT);
+    (x.wrapping_sub(LANE12_LSB_5BIT) & !x & LANE12_MSB_5BIT) != 0
+}
+
+/// Computes an exact 12-lane bitmask on a packed 60-bit (`12 x 5-bit` lane) word `w60` where bit
+/// `5 * k + 4` (`k in 0..12`) is `1` if and only if the `k`-th 5-bit lane equals `code` (`0..32`),
+/// with zero cross-lane borrow (`INV-SWAR12-5BIT-SAFETY`).
+#[inline]
+#[must_use]
+pub const fn packed_12x_5bit_lane_eq_mask(w60: u64, code: u8) -> u64 {
+    let x = w60 ^ (code as u64).wrapping_mul(LANE12_LSB_5BIT);
+    !(x | ((x & LANE12_LOW4_5BIT).wrapping_add(LANE12_LOW4_5BIT))) & LANE12_MSB_5BIT
+}
+
+/// Checks in parallel across 12 5-bit lanes (`60 bits`) whether ANY lane `k in 0..12`
+/// simultaneously satisfies `lane_k(w_lead60) == lead_code` AND `lane_k(w_trail60) == trail_code`
+/// without unpacking (`INV-SWAR12-5BIT-SAFETY`).
+#[inline]
+#[must_use]
+pub const fn packed_12x_5bit_has_pair_eq(
+    w_lead60: u64,
+    lead_code: u8,
+    w_trail60: u64,
+    trail_code: u8,
+) -> bool {
+    let x = (w_lead60 ^ (lead_code as u64).wrapping_mul(LANE12_LSB_5BIT))
+        | (w_trail60 ^ (trail_code as u64).wrapping_mul(LANE12_LSB_5BIT));
+    (x.wrapping_sub(LANE12_LSB_5BIT) & !x & LANE12_MSB_5BIT) != 0
+}
+
+/// Computes an exact 12-lane bitmask on 60-bit words `w_lead60` and `w_trail60` where bit
+/// `5 * k + 4` (`k in 0..12`) is `1` if and only if `lane_k(w_lead60) == lead_code` AND
+/// `lane_k(w_trail60) == trail_code`, with zero cross-lane borrow (`INV-SWAR12-5BIT-SAFETY`).
+#[inline]
+#[must_use]
+pub const fn packed_12x_5bit_pair_eq_mask(
+    w_lead60: u64,
+    lead_code: u8,
+    w_trail60: u64,
+    trail_code: u8,
+) -> u64 {
+    let x = (w_lead60 ^ (lead_code as u64).wrapping_mul(LANE12_LSB_5BIT))
+        | (w_trail60 ^ (trail_code as u64).wrapping_mul(LANE12_LSB_5BIT));
+    !(x | ((x & LANE12_LOW4_5BIT).wrapping_add(LANE12_LOW4_5BIT))) & LANE12_MSB_5BIT
 }
 
 /// Unpacks 8 consecutive 5-bit codes (`40 bits` in `bits 0..40` of `w`) into the 8 bytes of a `u64`

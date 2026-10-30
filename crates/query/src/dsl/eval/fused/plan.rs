@@ -79,11 +79,7 @@ impl<'a> FusedAndPlan<'a> {
         plan.exact_motif_preds.sort_by_key(|(pat, pol)| {
             (
                 matches!(pol, PredicatePolarity::Negated),
-                pat.strict_syncmer_anchors().is_empty()
-                    && matches!(
-                        pat.terminal_query(),
-                        pvault_core::search::TerminalSignatureQuery::None
-                    ),
+                pat.strict_syncmer_anchors().is_empty(),
                 !pat.anchors().is_anchored(),
             )
         });
@@ -148,8 +144,11 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) fn fused_soa_seq_len_bounds(&self) -> Option<(u16, u16)> {
-        if self.seq_len_preds.is_empty()
-            || self.hoisted_len_bounds.len() != self.seq_len_preds.len()
+        if self.hoisted_len_bounds.is_empty()
+            || !self
+                .seq_len_preds
+                .iter()
+                .all(|np| np.positive_bounds(0, u16::MAX).is_some())
         {
             return None;
         }
@@ -159,7 +158,29 @@ impl<'a> FusedAndPlan<'a> {
             merged_min = merged_min.max(lo);
             merged_max = merged_max.min(hi);
         }
+        for &(pat, pol) in &self.exact_motif_preds {
+            if matches!(pol, PredicatePolarity::Positive)
+                && let Ok(min_len) = u16::try_from(pat.min_len())
+            {
+                merged_min = merged_min.max(min_len);
+            }
+        }
         Some((merged_min, merged_max))
+    }
+
+    #[inline]
+    pub(super) fn is_pure_centroid_motif_scan(&self) -> bool {
+        self.only_centroids()
+            && !self.exact_motif_preds.is_empty()
+            && self.exact_biophys_preds.is_empty()
+            && !self.has_cluster_pass1()
+            && self.tier1_other_exprs.is_empty()
+            && self.seq_len_preds.is_empty()
+            && self.pct_id_preds.is_empty()
+            && self.cov_preds.is_empty()
+            && self.tier2_other_exprs.is_empty()
+            && self.p3d_preds.is_empty()
+            && self.tier3b_other_exprs.is_empty()
     }
 
     #[inline]

@@ -15,7 +15,7 @@ use pvault_core::search::{
     homolog_centroid_len_bounds, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
-    ClusterId, ClusterMemberRole, EditZoneMask, EntropyBin, LengthBucket, MemberPos,
+    BiophysicsColumnId, ClusterId, ClusterMemberRole, EntropyBin, LengthBucket, MemberPos,
     PercentageRange, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
@@ -144,6 +144,12 @@ impl ClusterFacetFilter<'_> {
 
 pub trait VaultSearchExt<S: VaultStorage> {
     fn scan_centroids_prosite(
+        &self,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap;
+
+    fn scan_centroid_seq_ids_prosite(
         &self,
         pattern: &PrositePattern,
         candidate_seqs: Option<&RoaringBitmap>,
@@ -650,151 +656,416 @@ fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
     });
 }
 
-impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
-    /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
-    /// `PrositePattern` (`rayon` data-parallel, zero I/O).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "strict syncmer anchor prefilter + parallel 5-bit canonical sequence PROSITE motif scan across Range A and Range B"
-    )]
-    fn scan_centroids_prosite(
-        &self,
-        pattern: &PrositePattern,
-        candidate_seqs: Option<&RoaringBitmap>,
-    ) -> RoaringBitmap {
-        let view = self.index_view();
-        let total_clusters = view.num_clusters();
-        if total_clusters == 0 {
-            return RoaringBitmap::new();
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CentroidScanOutputMode {
+    ExpandClusterMembers,
+    CentroidSeqIdOnly,
+}
+
+impl CentroidScanOutputMode {
+    #[inline]
+    const fn expands_cluster_members(self) -> bool {
+        matches!(self, Self::ExpandClusterMembers)
+    }
+}
+
+#[inline]
+fn append_contiguous_range(
+    bm: &mut RoaringBitmap,
+    run_start: &mut u32,
+    run_end: &mut u32,
+    start: u32,
+    end: u32,
+) {
+    if start >= end {
+        return;
+    }
+    if *run_start < *run_end && start == *run_end {
+        *run_end = end;
+    } else {
+        if *run_start < *run_end {
+            bm.insert_range(*run_start..*run_end);
         }
-        let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-        let chunk_len = total_clusters.div_ceil(target_chunks).clamp(256, 32_768);
+        *run_start = start;
+        *run_end = end;
+    }
+}
+
+#[derive(Copy, Clone)]
+struct CentroidMotifScanner<'a> {
+    view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    arena: &'a [u8],
+    pattern: &'a PrositePattern,
+    candidate_seqs: Option<&'a RoaringBitmap>,
+    mode: CentroidScanOutputMode,
+    min_len_u16: u16,
+    min_cys_u8: u8,
+    min_pro_u8: u8,
+    min_trp_tyr_u8: u8,
+    cys_col: Option<&'a [u8]>,
+    pro_col: Option<&'a [u8]>,
+    trp_tyr_col: Option<&'a [u8]>,
+}
+
+impl<'a> CentroidMotifScanner<'a> {
+    fn new(
+        view: &'a pvault_storage::format::PinnedIndexView<'a>,
+        pattern: &'a PrositePattern,
+        candidate_seqs: Option<&'a RoaringBitmap>,
+        mode: CentroidScanOutputMode,
+    ) -> Self {
         let arena = view.centroid_aa_arena();
         #[expect(
             clippy::cast_possible_truncation,
             reason = "pattern.min_len() is <= 64, which fits in u16"
         )]
         let min_len_u16 = pattern.min_len().min(usize::from(u16::MAX)) as u16;
-
-        let test_centroid_at = |off: usize, len: u16| -> bool {
-            if len < min_len_u16 {
-                return false;
-            }
-            let aa_bytes = packed_5bit_byte_len(len as usize);
-            let Some(slice) = arena.get(off..off + aa_bytes) else {
-                return false;
-            };
-            pattern.is_match_packed(slice, len)
-        };
-
-        // Fast Path: If every branch of the pattern has strict 7-mer Open Syncmer anchors
-        // or an exact N/C-terminal di-residue signature in `SyncmerIndex`, shortlist candidate centroids first.
-        if let Some(syncmer_view) = view.syncmer_index()
-            && let Some(shortlist) =
-                query_prosite_candidate_clusters(syncmer_view, pattern, &view, candidate_seqs)
-        {
-            if shortlist.is_empty() {
-                return RoaringBitmap::new();
-            }
-            let mut out = shortlist
-                .par_chunks(1024)
-                .map(|cid_chunk| {
-                    let mut local_bm = RoaringBitmap::new();
-                    for &c_idx in cid_chunk {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "c_idx fits in u32 ClusterId"
-                        )]
-                        let Some(cid) = ClusterId::new(c_idx as u32) else {
-                            continue;
-                        };
-                        let Some(meta) = view.cluster_meta(cid) else {
-                            continue;
-                        };
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
-                        )]
-                        let off = meta.centroid_data_offset as usize;
-                        if test_centroid_at(off, meta.centroid_len) {
-                            local_bm.insert_range(meta.seq_id_range());
-                        }
-                    }
-                    local_bm
-                })
-                .reduce(RoaringBitmap::new, |mut a, b| {
-                    a |= b;
-                    a
-                });
-            if let Some(filter_bm) = candidate_seqs {
-                out &= filter_bm;
-            }
-            return out;
+        let comp = pattern.composition_bounds();
+        let min_cys_u8 = u8::try_from(comp.min_cys.min(255)).unwrap_or(u8::MAX);
+        let min_pro_u8 = u8::try_from(comp.min_pro.min(255)).unwrap_or(u8::MAX);
+        let min_trp_tyr_u8 = u8::try_from(comp.min_trp_tyr.min(255)).unwrap_or(u8::MAX);
+        let soa = view.soa_biophys();
+        let cys_col = (min_cys_u8 > 0)
+            .then(|| soa.map(|s| s.column(BiophysicsColumnId::CysCount)))
+            .flatten();
+        let pro_col = (min_pro_u8 > 0)
+            .then(|| soa.map(|s| s.column(BiophysicsColumnId::ProCount)))
+            .flatten();
+        let trp_tyr_col = (min_trp_tyr_u8 > 0)
+            .then(|| soa.map(|s| s.column(BiophysicsColumnId::TrpTyrCount)))
+            .flatten();
+        Self {
+            view,
+            arena,
+            pattern,
+            candidate_seqs,
+            mode,
+            min_len_u16,
+            min_cys_u8,
+            min_pro_u8,
+            min_trp_tyr_u8,
+            cys_col,
+            pro_col,
+            trp_tyr_col,
         }
+    }
 
-        // Full Scan Path: Partition `0..total_clusters` into `target_chunks`
-        // contiguous chunks (`8..=64` across active Rayon workers) and build disjoint `RoaringBitmap`s in parallel.
-        let mut out = {
-            let _seq_guard = self.scoped_sequential_centroids();
-            let num_chunks = total_clusters.div_ceil(chunk_len);
-            (0..num_chunks)
-                .into_par_iter()
-                .map(|chunk_idx| {
-                    let start_c = chunk_idx * chunk_len;
-                    let end_c = (start_c + chunk_len).min(total_clusters);
+    #[inline]
+    fn passes_composition(&self, first_seq_id: u32) -> bool {
+        let idx = first_seq_id as usize;
+        if let Some(col) = self.cys_col
+            && col.get(idx).is_some_and(|&v| v < self.min_cys_u8)
+        {
+            return false;
+        }
+        if let Some(col) = self.pro_col
+            && col.get(idx).is_some_and(|&v| v < self.min_pro_u8)
+        {
+            return false;
+        }
+        if let Some(col) = self.trp_tyr_col
+            && col.get(idx).is_some_and(|&v| v < self.min_trp_tyr_u8)
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn test_centroid_at(&self, off: usize, len: u16, first_seq_id: u32) -> bool {
+        if len < self.min_len_u16 || !self.passes_composition(first_seq_id) {
+            return false;
+        }
+        let aa_bytes = packed_5bit_byte_len(len as usize);
+        let Some(slice) = self.arena.get(off..off + aa_bytes) else {
+            return false;
+        };
+        self.pattern.is_match_packed(slice, len)
+    }
+
+    fn scan_syncmer_shortlist(&self, shortlist: &[usize]) -> RoaringBitmap {
+        if shortlist.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let expand = self.mode.expands_cluster_members();
+        let mut out = shortlist
+            .par_chunks(1024)
+            .map(|cid_chunk| {
+                let mut local_bm = RoaringBitmap::new();
+                let (mut run_start, mut run_end) = (0u32, 0u32);
+                for &c_idx in cid_chunk {
                     #[expect(
                         clippy::cast_possible_truncation,
-                        reason = "start_c fits in u32 ClusterId and 64-bit offset maps into slice"
+                        reason = "c_idx fits in u32 ClusterId"
                     )]
-                    let mut running_off = ClusterId::new(start_c as u32)
-                        .and_then(|cid| view.canonical_seq_offset(cid))
-                        .unwrap_or(0) as usize;
-                    let mut local_bm = RoaringBitmap::new();
-                    for c_idx in start_c..end_c {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "c_idx fits in u32 ClusterId"
-                        )]
-                        let Some(cid) = ClusterId::new(c_idx as u32) else {
-                            continue;
-                        };
-                        let Some(len) = view.cluster_centroid_len(cid) else {
-                            continue;
-                        };
-                        let off = running_off;
-                        running_off += packed_5bit_byte_len(len as usize);
-                        if len < min_len_u16 {
-                            continue;
-                        }
-                        if let Some(filter_bm) = candidate_seqs {
-                            let seq_range = view.cluster_seq_id_range(cid);
-                            if filter_bm.range_cardinality(seq_range.clone()) == 0 {
-                                continue;
-                            }
-                            if test_centroid_at(off, len) {
-                                local_bm.insert_range(seq_range);
-                            }
-                        } else if test_centroid_at(off, len) {
-                            local_bm.insert_range(view.cluster_seq_id_range(cid));
-                        }
+                    let Some(cid) = ClusterId::new(c_idx as u32) else {
+                        continue;
+                    };
+                    let Some(meta) = self.view.cluster_meta(cid) else {
+                        continue;
+                    };
+                    if !expand
+                        && let Some(filter_bm) = self.candidate_seqs
+                        && !filter_bm.contains(meta.first_seq_id)
+                    {
+                        continue;
                     }
-                    local_bm
-                })
-                .reduce(RoaringBitmap::new, |mut a, b| {
-                    a |= b;
-                    a
-                })
-        };
-
-        if let Some(filter_bm) = candidate_seqs {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
+                    )]
+                    let off = meta.centroid_data_offset as usize;
+                    if self.test_centroid_at(off, meta.centroid_len, meta.first_seq_id) {
+                        let range = if expand {
+                            meta.seq_id_range()
+                        } else {
+                            meta.first_seq_id..meta.first_seq_id.saturating_add(1)
+                        };
+                        append_contiguous_range(
+                            &mut local_bm,
+                            &mut run_start,
+                            &mut run_end,
+                            range.start,
+                            range.end,
+                        );
+                    }
+                }
+                if run_start < run_end {
+                    local_bm.insert_range(run_start..run_end);
+                }
+                local_bm
+            })
+            .reduce(RoaringBitmap::new, |mut a, b| {
+                a |= b;
+                a
+            });
+        if expand && let Some(filter_bm) = self.candidate_seqs {
             out &= filter_bm;
         }
         out
     }
 
+    fn scan_chunk(&self, start_c: usize, end_c: usize) -> RoaringBitmap {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "start_c and end_c fit in u32 ClusterId"
+        )]
+        if let Some(filter_bm) = self.candidate_seqs
+            && let (Some(first_cid), Some(last_cid)) = (
+                ClusterId::new(start_c as u32),
+                ClusterId::new((end_c - 1) as u32),
+            )
+        {
+            let chunk_seq_start = self.view.cluster_seq_id_range(first_cid).start;
+            let chunk_seq_end = self.view.cluster_seq_id_range(last_cid).end;
+            if filter_bm.range_cardinality(chunk_seq_start..chunk_seq_end) == 0 {
+                return RoaringBitmap::new();
+            }
+        }
+
+        let mut local_bm = RoaringBitmap::new();
+        let (mut run_start, mut run_end) = (0u32, 0u32);
+        let num_multi_clusters = self.view.num_multi_clusters();
+        let multi_end_c = end_c.min(num_multi_clusters);
+        if start_c < multi_end_c {
+            self.scan_range_a_slice(
+                &self.view.clusters()[start_c..multi_end_c],
+                &mut local_bm,
+                &mut run_start,
+                &mut run_end,
+            );
+        }
+        let single_start_c = start_c.max(num_multi_clusters);
+        if single_start_c < end_c {
+            self.scan_range_b_slice(
+                single_start_c,
+                end_c,
+                &mut local_bm,
+                &mut run_start,
+                &mut run_end,
+            );
+        }
+        if run_start < run_end {
+            local_bm.insert_range(run_start..run_end);
+        }
+        local_bm
+    }
+
+    fn scan_range_a_slice(
+        &self,
+        cluster_slice: &[RawClusterMeta],
+        local_bm: &mut RoaringBitmap,
+        run_start: &mut u32,
+        run_end: &mut u32,
+    ) {
+        let expand = self.mode.expands_cluster_members();
+        for cmeta in cluster_slice {
+            let len = cmeta.centroid_len;
+            if len < self.min_len_u16 {
+                continue;
+            }
+            let first_seq_id = cmeta.first_seq_id;
+            let seq_range = cmeta.seq_id_range();
+            if let Some(filter_bm) = self.candidate_seqs {
+                let has_cand = if expand {
+                    filter_bm.range_cardinality(seq_range.clone()) > 0
+                } else {
+                    filter_bm.contains(first_seq_id)
+                };
+                if !has_cand {
+                    continue;
+                }
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "64-bit centroid_data_offset maps into 64-bit CentroidArena slice"
+            )]
+            let off = cmeta.centroid_data_offset as usize;
+            if self.test_centroid_at(off, len, first_seq_id) {
+                let hit_end = if expand {
+                    seq_range.end
+                } else {
+                    first_seq_id.saturating_add(1)
+                };
+                append_contiguous_range(local_bm, run_start, run_end, first_seq_id, hit_end);
+            }
+        }
+    }
+
+    fn scan_range_b_slice(
+        &self,
+        single_start_c: usize,
+        end_c: usize,
+        local_bm: &mut RoaringBitmap,
+        run_start: &mut u32,
+        run_end: &mut u32,
+    ) {
+        let num_multi_clusters = self.view.num_multi_clusters();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "multi_member_seq_end fits in usize on 64-bit host"
+        )]
+        let multi_member_seq_end = self.view.header().multi_member_seq_end as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "single_start_c fits in u32 ClusterId and 64-bit offset maps into slice"
+        )]
+        let mut running_off = ClusterId::new(single_start_c as u32)
+            .and_then(|cid| self.view.canonical_seq_offset(cid))
+            .unwrap_or(0) as usize;
+        let start_seq_idx = multi_member_seq_end + (single_start_c - num_multi_clusters);
+        let end_seq_idx = multi_member_seq_end + (end_c - num_multi_clusters);
+        let Some(singleton_lens) = self.view.seq_lens().get(start_seq_idx..end_seq_idx) else {
+            return;
+        };
+        for (rel, &len) in singleton_lens.iter().enumerate() {
+            let off = running_off;
+            running_off += packed_5bit_byte_len(len as usize);
+            if len < self.min_len_u16 {
+                continue;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "SeqDir count is bounded by u32::MAX"
+            )]
+            let first_seq_id = (start_seq_idx + rel) as u32;
+            if let Some(filter_bm) = self.candidate_seqs
+                && !filter_bm.contains(first_seq_id)
+            {
+                continue;
+            }
+            if self.test_centroid_at(off, len, first_seq_id) {
+                append_contiguous_range(
+                    local_bm,
+                    run_start,
+                    run_end,
+                    first_seq_id,
+                    first_seq_id.saturating_add(1),
+                );
+            }
+        }
+    }
+}
+
+fn scan_centroids_prosite_with_mode<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    pattern: &PrositePattern,
+    candidate_seqs: Option<&RoaringBitmap>,
+    mode: CentroidScanOutputMode,
+) -> RoaringBitmap {
+    let view = reader.index_view();
+    let total_clusters = view.num_clusters();
+    if total_clusters == 0 {
+        return RoaringBitmap::new();
+    }
+    let scanner = CentroidMotifScanner::new(&view, pattern, candidate_seqs, mode);
+
+    if let Some(syncmer_view) = view.syncmer_index()
+        && let Some(shortlist) =
+            query_prosite_candidate_clusters(syncmer_view, pattern, &view, candidate_seqs)
+    {
+        return scanner.scan_syncmer_shortlist(&shortlist);
+    }
+
+    let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+    let chunk_len = total_clusters.div_ceil(target_chunks).max(256);
+    let mut out = {
+        let _seq_guard = reader.scoped_sequential_centroids();
+        let num_chunks = total_clusters.div_ceil(chunk_len);
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let start_c = chunk_idx * chunk_len;
+                let end_c = (start_c + chunk_len).min(total_clusters);
+                scanner.scan_chunk(start_c, end_c)
+            })
+            .reduce(RoaringBitmap::new, |mut a, b| {
+                a |= b;
+                a
+            })
+    };
+
+    if mode.expands_cluster_members()
+        && let Some(filter_bm) = candidate_seqs
+    {
+        out &= filter_bm;
+    }
+    out
+}
+
+impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
+    /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
+    /// `PrositePattern` (`rayon` data-parallel, zero I/O), expanding matching centroids to their cluster members.
+    fn scan_centroids_prosite(
+        &self,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        scan_centroids_prosite_with_mode(
+            self,
+            pattern,
+            candidate_seqs,
+            CentroidScanOutputMode::ExpandClusterMembers,
+        )
+    }
+
+    /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
+    /// `PrositePattern`, returning only matching centroid `SeqId`s (`first_seq_id`).
+    fn scan_centroid_seq_ids_prosite(
+        &self,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        scan_centroids_prosite_with_mode(
+            self,
+            pattern,
+            candidate_seqs,
+            CentroidScanOutputMode::CentroidSeqIdOnly,
+        )
+    }
+
     /// Deep member-level PROSITE/ELM motif scanner:
-    /// Uses `EditZoneMask` to skip unmodified non-centroid members without rANS decoding,
-    /// and lazily fetches the Section 5 cluster delta block only when modified members are present.
+    /// Lazily fetches the Section 5 cluster delta block only when non-centroid members are present.
     fn scan_cluster_members_prosite(
         &self,
         cluster_id: ClusterId,
@@ -807,16 +1078,6 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
         let profile = self.unpack_centroid_profile(cluster_id)?;
         let centroid_spans = pattern.find_all_spans(&profile.residues);
-        let seq_dir = view.seq_dir();
-
-        if meta.member_count > 1
-            && centroid_spans.is_empty()
-            && seq_dir
-                .cluster_edit_zone_union(cluster_id)
-                .is_some_and(EditZoneMask::is_unmodified)
-        {
-            return Ok(Vec::new());
-        }
 
         let mut block_bytes: Option<bytes::Bytes> = None;
         let mut hits = Vec::new();
@@ -845,19 +1106,6 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                     }
                 }
                 ClusterMemberRole::DeltaRecord { .. } => {
-                    if seq_dir
-                        .member_edit_zone(seq_id, cluster_id, meta.first_seq_id)
-                        .is_some_and(EditZoneMask::is_unmodified)
-                    {
-                        if !centroid_spans.is_empty() {
-                            hits.push(PrositeMemberHit {
-                                seq_id,
-                                cluster_id,
-                                spans: centroid_spans.clone(),
-                            });
-                        }
-                        continue;
-                    }
                     let block = if let Some(b) = &block_bytes {
                         b
                     } else {

@@ -23,13 +23,13 @@ pub const MAX_EXPR_DEPTH: usize = 32;
 /// Maximum total AST nodes/elements (`256`), including `IN (...)` set items.
 pub const MAX_EXPR_NODES: usize = 256;
 
-/// Hard candidate ceiling (`1,048,576` sequences) before evaluating unanchored Tier-3A
+/// Hard candidate ceiling (`67,108,864` sequences) before evaluating unanchored Tier-3A
 /// exact-member motif scans across `CentroidArena`.
-pub const MAX_EXACT_MOTIF_CANDIDATES: u64 = 1_048_576;
+pub const MAX_EXACT_MOTIF_CANDIDATES: u64 = 67_108_864;
 
-/// Hard candidate ceiling (`262,144` non-centroid Range A sequences) before evaluating Tier-3A
-/// exact-member motif spans that require cluster edit-zone / `.pvpack` delta decompression.
-pub const MAX_EXACT_MOTIF_DELTA_CANDIDATES: u64 = 262_144;
+/// Hard candidate ceiling (`2,097,152` non-centroid Range A sequences) before evaluating Tier-3A
+/// exact-member motif spans that require `.pvpack` delta decompression.
+pub const MAX_EXACT_MOTIF_DELTA_CANDIDATES: u64 = 2_097_152;
 
 /// Backwards-compatible alias for [`MAX_EXACT_MOTIF_DELTA_CANDIDATES`].
 pub const MAX_EXACT_BIOPHYSICS_CANDIDATES: u64 = MAX_EXACT_MOTIF_DELTA_CANDIDATES;

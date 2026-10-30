@@ -2205,9 +2205,7 @@ fn test_topk_u64_selector_merge_associativity_and_parity() {
 
 #[test]
 fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Result<()> {
-    use crate::dsl::{
-        FilterExpr, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, PredicatePolarity,
-    };
+    use crate::dsl::{FilterExpr, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES};
     use pvault_core::biophysics::eval_u16_range_mask64;
     use pvault_core::search::PrositePattern;
 
@@ -2259,26 +2257,18 @@ fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Resul
         MAX_EXACT_MOTIF_CANDIDATES,
         0,
     )
-    .expect("up to 1,048,576 centroid/singleton candidates must be accepted when delta_cands == 0");
-
-    let mut huge_total_bm = roaring::RoaringBitmap::new();
-    huge_total_bm.insert_range(
-        0..=u32::try_from(MAX_EXACT_MOTIF_CANDIDATES)
-            .expect("MAX_EXACT_MOTIF_CANDIDATES fits in u32"),
-    );
-    let err_total = service
-        .eval_exact_member_biophysics_and_motifs(
-            Some(&huge_total_bm),
-            &[],
-            &[(&pat, PredicatePolarity::Negated)],
-            true,
-        )
-        .expect_err("oversized total candidate set must fail fast");
+    .expect("up to MAX_EXACT_MOTIF_CANDIDATES centroid/singleton candidates must be accepted when delta_cands == 0");
+    let err_total = crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
+        MAX_EXACT_MOTIF_CANDIDATES + 1,
+        0,
+    )
+    .expect_err("oversized total candidate set must fail fast");
     assert!(
         err_total
             .to_string()
             .contains("exceeding the interactive exact-member budget")
     );
+    let _ = &pat;
 
     // 3. Verify fused seq_len_bounds + SoaBiophysView scan matches separate evaluation
     let separate_len = service.evaluate_filter_expr(&FilterExpr::parse("len = 4..30")?)?;

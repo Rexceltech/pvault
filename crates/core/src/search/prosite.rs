@@ -4,9 +4,10 @@ use crate::biophysics::AaComposition;
 use crate::packed::{unpack_3di_at, unpack_residue_at};
 use crate::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
 use crate::simd::{
-    TeddyAnchorMasks, decode_8_residues_swar, decode_8_state3di_swar, find_teddy_pair_in_residues,
-    packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq,
-    packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask,
+    MASK_60BIT_12LANES, TeddyAnchorMasks, decode_8_residues_swar, decode_8_state3di_swar,
+    find_teddy_pair_in_residues, packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq,
+    packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask,
+    packed_12x_5bit_has_lane_eq, packed_12x_5bit_lane_eq_mask,
 };
 use crate::types::{CentroidPos, Residue, State3Di};
 use core::num::NonZeroU16;
@@ -150,42 +151,6 @@ pub struct TeddyAnchorPair {
     /// `true` when the branch is unanchored, fixed-length (`min_len == len == delta + 1`), and all
     /// positions outside `lead` (offset `0`) and `trail` (offset `delta`) are unconstrained wildcards.
     pub exact_pair_only: bool,
-}
-
-/// Precomputed 20-bit canonical amino acid bitmasks (`0..20`) for querying the 800-bucket
-/// `TerminalSignatureSubArena` (`INV-MOTIF-TERMINAL-INDEX-5`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum TerminalSignatureQuery {
-    #[default]
-    None,
-    NTerminalDimer {
-        allowed_first_mask20: u32,
-        allowed_second_mask20: u32,
-    },
-    CTerminalDimer {
-        allowed_penult_mask20: u32,
-        allowed_last_mask20: u32,
-    },
-    BothTermini {
-        n_first_mask20: u32,
-        n_second_mask20: u32,
-        c_penult_mask20: u32,
-        c_last_mask20: u32,
-    },
-}
-
-impl TerminalSignatureQuery {
-    #[inline]
-    #[must_use]
-    pub const fn is_some(&self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_none(&self) -> bool {
-        matches!(self, Self::None)
-    }
 }
 
 /// Compile-time lower bounds on sequence length and canonical amino acid class counts implied by
@@ -522,7 +487,6 @@ pub struct PrositeBranch {
     first_fixed_code: Option<u8>,
     composition_bounds: MotifCompositionBounds,
     strict_syncmer_anchors: Vec<SyncmerBucketId>,
-    terminal_query: TerminalSignatureQuery,
 }
 
 impl PrositeBranch {
@@ -536,12 +500,6 @@ impl PrositeBranch {
     #[must_use]
     pub fn strict_syncmer_anchors(&self) -> &[SyncmerBucketId] {
         &self.strict_syncmer_anchors
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn terminal_query(&self) -> &TerminalSignatureQuery {
-        &self.terminal_query
     }
 
     fn from_tokens(
@@ -601,12 +559,6 @@ impl PrositeBranch {
             None
         };
 
-        let terminal_query = if is_3di {
-            TerminalSignatureQuery::None
-        } else {
-            build_single_branch_terminal_query(&fwd, &rev, anchors)
-        };
-
         Ok(Self {
             fwd,
             rev,
@@ -615,7 +567,6 @@ impl PrositeBranch {
             first_fixed_code,
             composition_bounds,
             strict_syncmer_anchors,
-            terminal_query,
         })
     }
 
@@ -865,7 +816,6 @@ impl PrositeBranch {
             }
             TerminalAnchorSpec::Unanchored => {
                 if let Some(anchor) = &self.teddy_anchor
-                    && anchor.masks.delta > 0
                     && (anchor.masks.lead_single_code.is_some()
                         || anchor.masks.trail_single_code.is_some())
                 {
@@ -883,10 +833,12 @@ impl PrositeBranch {
         len_usize: usize,
         anchor: &TeddyAnchorPair,
     ) -> bool {
-        if let (Some(l_code), Some(t_code)) = (
-            anchor.masks.lead_single_code,
-            anchor.masks.trail_single_code,
-        ) {
+        if anchor.masks.delta > 0
+            && let (Some(l_code), Some(t_code)) = (
+                anchor.masks.lead_single_code,
+                anchor.masks.trail_single_code,
+            )
+        {
             return self.is_match_packed_dual_anchor(packed, len_usize, anchor, l_code, t_code);
         }
 
@@ -894,25 +846,56 @@ impl PrositeBranch {
             anchor.masks.lead_single_code,
             anchor.masks.trail_single_code,
         ) {
-            (Some(l_code), None) => (true, l_code, anchor.masks.trail_mask32),
+            (Some(l_code), _) => (true, l_code, anchor.masks.trail_mask32),
             (None, Some(t_code)) => (false, t_code, anchor.masks.lead_mask32),
-            _ => return self.is_match_packed_swar(packed, len_usize),
+            (None, None) => return self.is_match_packed_swar(packed, len_usize),
         };
 
+        let target = PackedAnchorTarget {
+            packed,
+            len_usize,
+            anchor,
+        };
         let mut idx = 0usize;
         let mut byte_idx = 0usize;
+        while idx + 24 <= len_usize && byte_idx + 15 <= packed.len() {
+            let w0 = read_u64_le_at(packed, byte_idx) & MASK_60BIT_12LANES;
+            let w1 = (read_u64_le_at(packed, byte_idx + 7) >> 4) & MASK_60BIT_12LANES;
+            if packed_12x_5bit_has_lane_eq(w0, scan_code)
+                && self.verify_single_anchor_lane_mask(
+                    target,
+                    packed_12x_5bit_lane_eq_mask(w0, scan_code),
+                    idx,
+                    scan_lead,
+                    partner_mask32,
+                )
+            {
+                return true;
+            }
+            if packed_12x_5bit_has_lane_eq(w1, scan_code)
+                && self.verify_single_anchor_lane_mask(
+                    target,
+                    packed_12x_5bit_lane_eq_mask(w1, scan_code),
+                    idx + 12,
+                    scan_lead,
+                    partner_mask32,
+                )
+            {
+                return true;
+            }
+            idx += 24;
+            byte_idx += 15;
+        }
+
         while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
             let b = &packed[byte_idx..byte_idx + 5];
             let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
             if packed_8x_5bit_has_lane_eq(w, scan_code)
-                && self.verify_single_anchor_swar_word(
-                    packed,
-                    len_usize,
-                    anchor,
-                    w,
+                && self.verify_single_anchor_lane_mask(
+                    target,
+                    packed_8x_5bit_lane_eq_mask(w, scan_code),
                     idx,
                     scan_lead,
-                    scan_code,
                     partner_mask32,
                 )
             {
@@ -925,14 +908,11 @@ impl PrositeBranch {
         if idx < len_usize {
             let w_tail = load_partial_5bit_word(&packed[byte_idx..], len_usize - idx);
             if packed_8x_5bit_has_lane_eq(w_tail, scan_code)
-                && self.verify_single_anchor_swar_word(
-                    packed,
-                    len_usize,
-                    anchor,
-                    w_tail,
+                && self.verify_single_anchor_lane_mask(
+                    target,
+                    packed_8x_5bit_lane_eq_mask(w_tail, scan_code),
                     idx,
                     scan_lead,
-                    scan_code,
                     partner_mask32,
                 )
             {
@@ -943,27 +923,22 @@ impl PrositeBranch {
     }
 
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Private hot-path helper passing scalar SWAR state in registers without wrapper struct overhead"
-    )]
-    fn verify_single_anchor_swar_word(
+    fn verify_single_anchor_lane_mask(
         &self,
-        packed: &[u8],
-        len_usize: usize,
-        anchor: &TeddyAnchorPair,
-        w: u64,
+        target: PackedAnchorTarget<'_>,
+        mut m: u64,
         idx: usize,
         scan_lead: bool,
-        scan_code: u8,
         partner_mask32: u32,
     ) -> bool {
+        let PackedAnchorTarget {
+            packed,
+            len_usize,
+            anchor,
+        } = target;
         let delta = usize::from(anchor.masks.delta);
         let min_pre = usize::from(anchor.lead_min_prefix);
-        let max_pre = usize::from(anchor.lead_max_prefix);
         let min_suf = usize::from(anchor.trail_min_suffix);
-        let max_suf = usize::from(anchor.trail_max_suffix);
-        let mut m = packed_8x_5bit_lane_eq_mask(w, scan_code);
         while m != 0 {
             let lane = (m.trailing_zeros() as usize) / 5;
             m &= m - 1;
@@ -976,6 +951,12 @@ impl PrositeBranch {
                 continue;
             };
             if lead_pos < min_pre || lead_pos + delta + min_suf >= len_usize {
+                continue;
+            }
+            if delta == 0 {
+                if self.verify_packed_candidate_window(target, lead_pos) {
+                    return true;
+                }
                 continue;
             }
             let partner_pos = if scan_lead {
@@ -992,15 +973,7 @@ impl PrositeBranch {
                 return false;
             };
             if (partner_mask32 & (1u32 << partner_res.as_u8())) != 0
-                && self.verify_packed_candidate_window(
-                    packed,
-                    len_usize,
-                    lead_pos,
-                    delta,
-                    max_pre,
-                    max_suf,
-                    anchor.exact_pair_only,
-                )
+                && self.verify_packed_candidate_window(target, lead_pos)
             {
                 return true;
             }
@@ -1017,17 +990,85 @@ impl PrositeBranch {
         l_code: u8,
         t_code: u8,
     ) -> bool {
+        let target = PackedAnchorTarget {
+            packed,
+            len_usize,
+            anchor,
+        };
         let delta = usize::from(anchor.masks.delta);
-        let min_pre = usize::from(anchor.lead_min_prefix);
-        let max_pre = usize::from(anchor.lead_max_prefix);
-        let min_suf = usize::from(anchor.trail_min_suffix);
-        let max_suf = usize::from(anchor.trail_max_suffix);
         let delta_byte = (delta * 5) >> 3;
         let delta_bit = (delta * 5) & 7;
+        let min_suf = usize::from(anchor.trail_min_suffix);
         let tail_limit = len_usize.saturating_sub(delta + min_suf);
 
         let mut idx = 0usize;
         let mut byte_idx = 0usize;
+
+        if delta <= 4 {
+            let shift = u32::from(anchor.masks.delta) * 5;
+            while idx + 16 + delta <= len_usize && byte_idx + 13 <= packed.len() {
+                let raw0 = read_u64_le_at(packed, byte_idx);
+                let w_lead0 = raw0 & 0x0000_00FF_FFFF_FFFF;
+                let w_trail0 = (raw0 >> shift) & 0x0000_00FF_FFFF_FFFF;
+                if packed_8x_5bit_has_pair_eq(w_lead0, l_code, w_trail0, t_code)
+                    && self.verify_dual_anchor_swar_word(
+                        target,
+                        packed_8x_5bit_pair_eq_mask(w_lead0, l_code, w_trail0, t_code),
+                        idx,
+                        tail_limit,
+                    )
+                {
+                    return true;
+                }
+                let raw1 = read_u64_le_at(packed, byte_idx + 5);
+                let w_lead1 = raw1 & 0x0000_00FF_FFFF_FFFF;
+                let w_trail1 = (raw1 >> shift) & 0x0000_00FF_FFFF_FFFF;
+                if packed_8x_5bit_has_pair_eq(w_lead1, l_code, w_trail1, t_code)
+                    && self.verify_dual_anchor_swar_word(
+                        target,
+                        packed_8x_5bit_pair_eq_mask(w_lead1, l_code, w_trail1, t_code),
+                        idx + 8,
+                        tail_limit,
+                    )
+                {
+                    return true;
+                }
+                idx += 16;
+                byte_idx += 10;
+            }
+        } else {
+            while idx + 16 + delta <= len_usize && byte_idx + delta_byte + 13 <= packed.len() {
+                let w_lead0 = read_u64_le_at(packed, byte_idx) & 0x0000_00FF_FFFF_FFFF;
+                let w_trail0 = (read_u64_le_at(packed, byte_idx + delta_byte) >> delta_bit)
+                    & 0x0000_00FF_FFFF_FFFF;
+                if packed_8x_5bit_has_pair_eq(w_lead0, l_code, w_trail0, t_code)
+                    && self.verify_dual_anchor_swar_word(
+                        target,
+                        packed_8x_5bit_pair_eq_mask(w_lead0, l_code, w_trail0, t_code),
+                        idx,
+                        tail_limit,
+                    )
+                {
+                    return true;
+                }
+                let w_lead1 = read_u64_le_at(packed, byte_idx + 5) & 0x0000_00FF_FFFF_FFFF;
+                let w_trail1 = (read_u64_le_at(packed, byte_idx + 5 + delta_byte) >> delta_bit)
+                    & 0x0000_00FF_FFFF_FFFF;
+                if packed_8x_5bit_has_pair_eq(w_lead1, l_code, w_trail1, t_code)
+                    && self.verify_dual_anchor_swar_word(
+                        target,
+                        packed_8x_5bit_pair_eq_mask(w_lead1, l_code, w_trail1, t_code),
+                        idx + 8,
+                        tail_limit,
+                    )
+                {
+                    return true;
+                }
+                idx += 16;
+                byte_idx += 10;
+            }
+        }
+
         while idx + 8 <= len_usize
             && idx + delta + 8 <= len_usize
             && byte_idx + delta_byte + 6 <= packed.len()
@@ -1039,57 +1080,63 @@ impl PrositeBranch {
                 >> delta_bit)
                 & 0x0000_00FF_FFFF_FFFF;
 
-            if packed_8x_5bit_has_pair_eq(w_lead, l_code, w_trail, t_code) {
-                let mut m = packed_8x_5bit_pair_eq_mask(w_lead, l_code, w_trail, t_code);
-                while m != 0 {
-                    let lane = (m.trailing_zeros() as usize) / 5;
-                    m &= m - 1;
-                    let lead_pos = idx + lane;
-                    if lead_pos >= min_pre
-                        && lead_pos < tail_limit
-                        && self.verify_packed_candidate_window(
-                            packed,
-                            len_usize,
-                            lead_pos,
-                            delta,
-                            max_pre,
-                            max_suf,
-                            anchor.exact_pair_only,
-                        )
-                    {
-                        return true;
-                    }
-                }
+            if packed_8x_5bit_has_pair_eq(w_lead, l_code, w_trail, t_code)
+                && self.verify_dual_anchor_swar_word(
+                    target,
+                    packed_8x_5bit_pair_eq_mask(w_lead, l_code, w_trail, t_code),
+                    idx,
+                    tail_limit,
+                )
+            {
+                return true;
             }
             idx += 8;
             byte_idx += 5;
         }
 
-        self.is_match_packed_dual_anchor_tail(
-            packed, len_usize, anchor, l_code, t_code, idx, byte_idx, tail_limit,
-        )
+        self.is_match_packed_dual_anchor_tail(target, l_code, t_code, idx, byte_idx, tail_limit)
     }
 
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Private hot-path tail helper passing scalar cursor indices in registers"
-    )]
+    fn verify_dual_anchor_swar_word(
+        &self,
+        target: PackedAnchorTarget<'_>,
+        mut m: u64,
+        idx: usize,
+        tail_limit: usize,
+    ) -> bool {
+        let min_pre = usize::from(target.anchor.lead_min_prefix);
+        while m != 0 {
+            let lane = (m.trailing_zeros() as usize) / 5;
+            m &= m - 1;
+            let lead_pos = idx + lane;
+            if lead_pos >= min_pre
+                && lead_pos < tail_limit
+                && self.verify_packed_candidate_window(target, lead_pos)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
     fn is_match_packed_dual_anchor_tail(
         &self,
-        packed: &[u8],
-        len_usize: usize,
-        anchor: &TeddyAnchorPair,
+        target: PackedAnchorTarget<'_>,
         l_code: u8,
         t_code: u8,
         mut idx: usize,
         mut byte_idx: usize,
         tail_limit: usize,
     ) -> bool {
+        let PackedAnchorTarget {
+            packed,
+            len_usize,
+            anchor,
+        } = target;
         let delta = usize::from(anchor.masks.delta);
         let min_pre = usize::from(anchor.lead_min_prefix);
-        let max_pre = usize::from(anchor.lead_max_prefix);
-        let max_suf = usize::from(anchor.trail_max_suffix);
         while idx < tail_limit && byte_idx < packed.len() {
             let w = if idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
                 let lb = &packed[byte_idx..byte_idx + 5];
@@ -1114,15 +1161,7 @@ impl PrositeBranch {
                             return false;
                         };
                         if r_trail.as_u8() == t_code
-                            && self.verify_packed_candidate_window(
-                                packed,
-                                len_usize,
-                                lead_pos,
-                                delta,
-                                max_pre,
-                                max_suf,
-                                anchor.exact_pair_only,
-                            )
+                            && self.verify_packed_candidate_window(target, lead_pos)
                         {
                             return true;
                         }
@@ -1136,20 +1175,19 @@ impl PrositeBranch {
     }
 
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Private hot-path helper passing scalar window bounds in registers without constructing a wrapper struct"
-    )]
     fn verify_packed_candidate_window(
         &self,
-        packed: &[u8],
-        len_usize: usize,
+        target: PackedAnchorTarget<'_>,
         lead_pos: usize,
-        delta: usize,
-        max_pre: usize,
-        max_suf: usize,
-        exact_pair_only: bool,
     ) -> bool {
+        let PackedAnchorTarget {
+            packed,
+            len_usize,
+            anchor,
+        } = target;
+        let delta = usize::from(anchor.masks.delta);
+        let max_pre = usize::from(anchor.lead_max_prefix);
+        let max_suf = usize::from(anchor.trail_max_suffix);
         let win_start = lead_pos.saturating_sub(max_pre);
         let win_end = (lead_pos + delta + 1 + max_suf).min(len_usize);
         let win_len = win_end - win_start;
@@ -1157,7 +1195,7 @@ impl PrositeBranch {
         if !unpack_packed_window(packed, win_start, win_len, &mut buf) {
             return false;
         }
-        if exact_pair_only {
+        if anchor.exact_pair_only {
             true
         } else {
             self.find_first_unanchored_shift_or(&buf[..win_len])
@@ -1272,7 +1310,6 @@ pub struct PrositePattern {
     max_len: usize,
     composition_bounds: MotifCompositionBounds,
     strict_syncmer_anchors: Vec<SyncmerBucketId>,
-    terminal_query: TerminalSignatureQuery,
 }
 
 impl PrositePattern {
@@ -1315,7 +1352,6 @@ impl PrositePattern {
             composition_bounds = composition_bounds.min_with(b.composition_bounds);
             strict_syncmer_anchors.retain(|id| b.strict_syncmer_anchors.binary_search(id).is_ok());
         }
-        let terminal_query = build_terminal_signature_query(&branches);
 
         Ok(Self {
             branches,
@@ -1325,7 +1361,6 @@ impl PrositePattern {
             max_len,
             composition_bounds,
             strict_syncmer_anchors,
-            terminal_query,
         })
     }
 
@@ -1372,7 +1407,6 @@ impl PrositePattern {
             max_len,
             composition_bounds,
             strict_syncmer_anchors: Vec::new(),
-            terminal_query: TerminalSignatureQuery::None,
         })
     }
 
@@ -1404,12 +1438,6 @@ impl PrositePattern {
     #[must_use]
     pub const fn anchors(&self) -> TerminalAnchorSpec {
         self.anchors
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn terminal_query(&self) -> &TerminalSignatureQuery {
-        &self.terminal_query
     }
 
     #[inline]
@@ -1620,6 +1648,22 @@ fn push_span_1based(spans: &mut Vec<MotifSpan>, start_idx: usize, end_idx: usize
     }
 }
 
+/// Reads an unaligned 8-byte little-endian `u64` at `bytes[offset..offset + 8]`.
+/// Caller must ensure `offset + 8 <= bytes.len()`.
+#[derive(Copy, Clone)]
+struct PackedAnchorTarget<'a> {
+    packed: &'a [u8],
+    len_usize: usize,
+    anchor: &'a TeddyAnchorPair,
+}
+
+#[inline]
+fn read_u64_le_at(bytes: &[u8], offset: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_le_bytes(buf)
+}
+
 /// Loads `rem_lanes` (`1..=7`) 5-bit lanes from `tail_bytes` into a 40-bit SWAR word, filling unused
 /// upper lanes with `0x1F` (`31`) so they never match any valid residue discriminant (`0..26`).
 #[inline]
@@ -1782,8 +1826,12 @@ fn select_teddy_anchor_pair(
                 continue;
             }
             let mut score = u64::from(pa.prob_pp10k) * u64::from(pb.prob_pp10k);
-            // Favor pairs where at least one anchor is a single fixed residue for 5-bit SWAR skipping:
-            if count_allowed(&pa.allowed).0 == 1 || count_allowed(&pb.allowed).0 == 1 {
+            // Favor pairs where one or both anchors are single fixed residues for 5-bit SWAR skipping:
+            let a_single = count_allowed(&pa.allowed).0 == 1;
+            let b_single = count_allowed(&pb.allowed).0 == 1;
+            if a_single && b_single {
+                score /= 4;
+            } else if a_single || b_single {
                 score /= 2;
             }
             if best_pair.is_none_or(|(best_s, _, _)| score < best_s) {
@@ -1823,7 +1871,13 @@ fn select_teddy_anchor_pair(
     let best_single = positions
         .iter()
         .filter(|p| p.prob_pp10k < 9_000)
-        .min_by_key(|p| p.prob_pp10k)?;
+        .min_by_key(|p| {
+            let mut s = p.prob_pp10k;
+            if count_allowed(&p.allowed).0 == 1 {
+                s /= 2;
+            }
+            s
+        })?;
     let (Ok(min_p), Ok(max_p), Ok(min_s), Ok(max_s)) = (
         u8::try_from(best_single.min_prefix),
         u8::try_from(best_single.max_prefix),
@@ -1840,135 +1894,6 @@ fn select_teddy_anchor_pair(
         trail_max_suffix: max_s,
         exact_pair_only: total_min_len == 1 && total_max_len == 1 && non_wildcard_count == 1,
     })
-}
-
-/// Computes the 20-bit terminal residue bitmasks `(first_mask20, second_mask20)` for an automaton,
-/// folding non-canonical residue codes (`20..26`: `B, Z, J, U, O, X`) into bucket coordinate `19`
-/// to match [`crate::types::raw_pvault::TerminalSignatureKey`] with zero false negatives (`INV-MOTIF-TERMINAL-INDEX-5`).
-fn automaton_terminal_dimer_masks20(auto: &ShiftOrAutomaton) -> (u32, u32) {
-    let mut first_mask20 = 0u32;
-    let mut second_mask20 = 0u32;
-    for r0 in 0..Residue::COUNT {
-        let s1 = auto.step_with_entry(!0u64, r0, true);
-        if s1 != !0u64 {
-            first_mask20 |= 1u32 << r0.min(19);
-            for r1 in 0..Residue::COUNT {
-                let s2 = auto.step_with_entry(s1, r1, false);
-                if s2 != !0u64 {
-                    second_mask20 |= 1u32 << r1.min(19);
-                }
-            }
-        }
-    }
-    (first_mask20, second_mask20)
-}
-
-fn build_single_branch_terminal_query(
-    fwd: &ShiftOrAutomaton,
-    rev: &ShiftOrAutomaton,
-    anchors: TerminalAnchorSpec,
-) -> TerminalSignatureQuery {
-    if fwd.min_len < 2 {
-        return TerminalSignatureQuery::None;
-    }
-    let has_n = matches!(
-        anchors,
-        TerminalAnchorSpec::NTerminal | TerminalAnchorSpec::BothTermini
-    );
-    let has_c = matches!(
-        anchors,
-        TerminalAnchorSpec::CTerminal | TerminalAnchorSpec::BothTermini
-    );
-    let (n_first, n_second) = if has_n {
-        automaton_terminal_dimer_masks20(fwd)
-    } else {
-        (0, 0)
-    };
-    let (c_penult, c_last) = if has_c {
-        let (last, penult) = automaton_terminal_dimer_masks20(rev);
-        (penult, last)
-    } else {
-        (0, 0)
-    };
-    let n_prod = n_first.count_ones() * n_second.count_ones();
-    let c_prod = c_penult.count_ones() * c_last.count_ones();
-    let n_selective = has_n && n_prod > 0 && n_prod < 400;
-    let c_selective = has_c && c_prod > 0 && c_prod < 400;
-    match (n_selective, c_selective) {
-        (true, true) => TerminalSignatureQuery::BothTermini {
-            n_first_mask20: n_first,
-            n_second_mask20: n_second,
-            c_penult_mask20: c_penult,
-            c_last_mask20: c_last,
-        },
-        (true, false) => TerminalSignatureQuery::NTerminalDimer {
-            allowed_first_mask20: n_first,
-            allowed_second_mask20: n_second,
-        },
-        (false, true) => TerminalSignatureQuery::CTerminalDimer {
-            allowed_penult_mask20: c_penult,
-            allowed_last_mask20: c_last,
-        },
-        (false, false) => TerminalSignatureQuery::None,
-    }
-}
-
-fn build_terminal_signature_query(branches: &[PrositeBranch]) -> TerminalSignatureQuery {
-    if branches.is_empty() || branches.iter().any(|b| b.fwd.min_len < 2) {
-        return TerminalSignatureQuery::None;
-    }
-    let all_n = branches.iter().all(|b| {
-        matches!(
-            b.anchors,
-            TerminalAnchorSpec::NTerminal | TerminalAnchorSpec::BothTermini
-        )
-    });
-    let all_c = branches.iter().all(|b| {
-        matches!(
-            b.anchors,
-            TerminalAnchorSpec::CTerminal | TerminalAnchorSpec::BothTermini
-        )
-    });
-
-    let (mut n_first, mut n_second) = (0u32, 0u32);
-    if all_n {
-        for b in branches {
-            let (f, s) = automaton_terminal_dimer_masks20(&b.fwd);
-            n_first |= f;
-            n_second |= s;
-        }
-    }
-    let (mut c_penult, mut c_last) = (0u32, 0u32);
-    if all_c {
-        for b in branches {
-            let (last, penult) = automaton_terminal_dimer_masks20(&b.rev);
-            c_penult |= penult;
-            c_last |= last;
-        }
-    }
-
-    let n_prod = n_first.count_ones() * n_second.count_ones();
-    let c_prod = c_penult.count_ones() * c_last.count_ones();
-    let n_selective = all_n && n_prod > 0 && n_prod < 400;
-    let c_selective = all_c && c_prod > 0 && c_prod < 400;
-
-    match (n_selective, c_selective) {
-        (true, true) => TerminalSignatureQuery::BothTermini {
-            n_first_mask20: n_first,
-            n_second_mask20: n_second,
-            c_penult_mask20: c_penult,
-            c_last_mask20: c_last,
-        },
-        (true, false) => TerminalSignatureQuery::NTerminalDimer {
-            allowed_first_mask20: n_first,
-            allowed_second_mask20: n_second,
-        },
-        (false, true) => TerminalSignatureQuery::CTerminalDimer {
-            allowed_penult_mask20: c_penult,
-            allowed_last_mask20: c_last,
-        },
-        (false, false) => TerminalSignatureQuery::None,
-    }
 }
 
 fn detect_motif_dialect(pattern: &str) -> MotifSyntaxDialect {
@@ -2689,7 +2614,7 @@ mod tests {
     }
 
     #[test]
-    fn test_non_canonical_residue_exclusion_and_terminal_signatures() {
+    fn test_non_canonical_residue_exclusion_and_swar12_single_anchor() {
         // Regression test for P0-1: `C-{X}-H` / `C[^X]H` must NOT treat `{X}` / `[^X]` as a full wildcard
         let pat_no_x = PrositePattern::compile("C-{X}-H").expect("compile C-{X}-H");
         let seq_x = parse_seq("AACXHAA");
@@ -2704,24 +2629,30 @@ mod tests {
         assert!(pat_no_x.is_match_packed(&packed_ok, u16::try_from(seq_ok.len()).unwrap()));
         assert_eq!(pat_no_x.find_all_spans(&seq_ok).len(), 1);
 
-        // Regression test for P0-2: non-canonical terminal residues (`20..26`) map to bucket coordinate 19
-        let n_key = crate::types::raw_pvault::TerminalSignatureKey::n_term(
-            Residue::M.as_u8(),
-            Residue::X.as_u8(),
-        )
-        .expect("MX terminal key");
-        assert_eq!(n_key.raw(), u16::from(Residue::M.as_u8()) * 20 + 19);
-
-        let pat_mx = PrositePattern::compile("^MX[ST]").expect("compile ^MX[ST]");
-        match pat_mx.terminal_query() {
-            TerminalSignatureQuery::NTerminalDimer {
-                allowed_first_mask20,
-                allowed_second_mask20,
-            } => {
-                assert_ne!(allowed_first_mask20 & (1u32 << Residue::M.as_u8()), 0);
-                assert_ne!(allowed_second_mask20 & (1u32 << 19), 0);
+        // Verify 12-lane SWAR single-anchor (`delta == 0`, e.g. `C-x(2,4)-C`, `[RK]-x(2,3)-[DE]-x(2,3)-Y`)
+        // and `delta <= 4` dual-anchor (`N-{P}-[ST]-{P}`) across all alignment offsets `0..64`
+        for pat_str in [
+            "C-x(2,4)-C",
+            "[RK]-x(2,3)-[DE]-x(2,3)-Y",
+            "N-{P}-[ST]-{P}",
+            "C-x(2)-C-x(3)-[LIVMFYWC]-x(8)-H-x(3,5)-H",
+        ] {
+            let pat = PrositePattern::compile(pat_str).expect("compile motif");
+            for pre in 0..40 {
+                for suf in 0..30 {
+                    let mut s = "A".repeat(pre);
+                    s.push_str("CAACKAAEDAAYAAANASTACAAACAALAAAAAAAAHAAAAH");
+                    s.push_str(&"G".repeat(suf));
+                    let seq = parse_seq(&s);
+                    let packed = pack_residues_5bit(&seq);
+                    let len = u16::try_from(seq.len()).unwrap();
+                    assert_eq!(
+                        pat.is_match_packed(&packed, len),
+                        pat.is_match(&seq),
+                        "mismatch for {pat_str} at pre={pre}, suf={suf}"
+                    );
+                }
             }
-            other => panic!("expected NTerminalDimer, got {other:?}"),
         }
     }
 }

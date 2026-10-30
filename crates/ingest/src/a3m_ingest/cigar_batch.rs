@@ -27,9 +27,8 @@ use pvault_core::packed::{
 };
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, EditZoneMask, EntropyBin,
-    ProteinExistence, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
-    TerminalSignatureKey,
+    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, EntropyBin, ProteinExistence,
+    RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::stockholm::IngestCluster;
@@ -681,7 +680,6 @@ struct StagedMemberDelta {
     seq_len: u16,
     pct_id: u8,
     cov: u8,
-    edit_zone_mask: EditZoneMask,
 }
 
 #[derive(Default)]
@@ -698,8 +696,6 @@ struct EncodedDeltaStreams {
     cluster_delta_buf: Vec<u8>,
     seq_entries: Vec<RawSeqEntry>,
     local_delta_offsets: Vec<ClusterDeltaOffset>,
-    member_edit_zones: Vec<EditZoneMask>,
-    cluster_edit_zone_union: EditZoneMask,
 }
 
 impl ClusterDeltaAccumulator {
@@ -767,7 +763,6 @@ impl ClusterDeltaAccumulator {
             seq_len: stats.seq_len,
             pct_id: stats.pct_id,
             cov: stats.cov,
-            edit_zone_mask: stats.edit_zone_mask,
         });
         Ok(stats)
     }
@@ -798,8 +793,6 @@ impl ClusterDeltaAccumulator {
         let mut cluster_delta_buf = Vec::with_capacity(self.member_deltas.len() * 8);
         let mut seq_entries = Vec::with_capacity(total_members);
         let mut local_delta_offsets = Vec::with_capacity(total_members);
-        let mut member_edit_zones = Vec::with_capacity(self.member_deltas.len());
-        let mut cluster_edit_zone_union = EditZoneMask::UNMODIFIED;
 
         seq_entries.push(RawSeqEntry {
             local_delta_len: 0,
@@ -812,8 +805,6 @@ impl ClusterDeltaAccumulator {
         for md in &self.member_deltas {
             let rec_start = cluster_delta_buf.len();
             let ops_slice = &self.delta_arena.ops[md.ops_start as usize..md.ops_end as usize];
-            member_edit_zones.push(md.edit_zone_mask);
-            cluster_edit_zone_union = cluster_edit_zone_union.union(md.edit_zone_mask);
             encode_compact_delta_ops_with_scratch(
                 &DeltaEncodeContext {
                     tables,
@@ -841,8 +832,6 @@ impl ClusterDeltaAccumulator {
             cluster_delta_buf,
             seq_entries,
             local_delta_offsets,
-            member_edit_zones,
-            cluster_edit_zone_union,
         })
     }
 }
@@ -854,19 +843,6 @@ struct FusedCigarWorkerScratch {
     header_bytes: Vec<u8>,
     fallback_acc: String,
     acc: ClusterDeltaAccumulator,
-}
-
-#[inline]
-fn push_terminal_signature_keys(seq: &[Residue], terminal_keys: &mut Vec<TerminalSignatureKey>) {
-    if seq.len() >= 2 {
-        if let Some(k) = TerminalSignatureKey::n_term(seq[0].as_u8(), seq[1].as_u8()) {
-            terminal_keys.push(k);
-        }
-        let n = seq.len();
-        if let Some(k) = TerminalSignatureKey::c_term(seq[n - 2].as_u8(), seq[n - 1].as_u8()) {
-            terminal_keys.push(k);
-        }
-    }
 }
 
 pub(crate) fn calibrate_tables_from_cigar_batch_range(
@@ -958,7 +934,6 @@ struct StagedClusterMetadata {
     header_arena: String,
     member_meta: Vec<EncodedMemberMetaRecord>,
     member_biophys: Vec<RawSeqBiophys>,
-    terminal_keys: Vec<TerminalSignatureKey>,
     cluster_bio_digest: BiologicalContentAccumulator,
     cluster_residues: u64,
 }
@@ -980,9 +955,7 @@ impl StagedClusterMetadata {
         let mut header_arena = String::with_capacity(cap_members * 48);
         let mut member_meta = Vec::with_capacity(cap_members);
         let mut member_biophys = Vec::with_capacity(cap_members);
-        let mut terminal_keys = Vec::with_capacity(cap_members * 2);
 
-        push_terminal_signature_keys(centroid_seq, &mut terminal_keys);
         member_biophys.push(RawSeqBiophys::from_residues(centroid_seq));
 
         let (c_acc_str, family_acc_len) = clamp_str_to_u16_char_boundary(c_view.accession);
@@ -1020,7 +993,6 @@ impl StagedClusterMetadata {
             header_arena,
             member_meta,
             member_biophys,
-            terminal_keys,
             cluster_bio_digest,
             cluster_residues: u64::from(centroid_len),
         }
@@ -1032,7 +1004,6 @@ impl StagedClusterMetadata {
         m_view: &BorrowedHeaderView<'_>,
         stats: &pvault_core::delta::DecodedCompactCigarStats,
     ) -> anyhow::Result<()> {
-        push_terminal_signature_keys(mem_slice, &mut self.terminal_keys);
         self.member_biophys
             .push(RawSeqBiophys::from_residues(mem_slice));
         self.cluster_residues += u64::from(stats.seq_len);
@@ -1141,8 +1112,6 @@ fn encode_cluster_from_cigar_slice_directly(
 
     let mut syncmer_buckets = Vec::with_capacity(centroid_len_usize / 2);
     extract_open_syncmers_residues(centroid_seq, &mut syncmer_buckets);
-    meta.terminal_keys.sort_unstable();
-    meta.terminal_keys.dedup();
 
     let streams = scratch.acc.encode_staged_deltas(
         centroid_seq,
@@ -1162,12 +1131,9 @@ fn encode_cluster_from_cigar_slice_directly(
         packed_centroid_aa,
         packed_centroid_ent,
         syncmer_buckets,
-        terminal_keys: meta.terminal_keys,
         cluster_delta_buf: streams.cluster_delta_buf,
         seq_entries: streams.seq_entries,
         local_delta_offsets: streams.local_delta_offsets,
-        member_edit_zones: streams.member_edit_zones,
-        cluster_edit_zone_union: streams.cluster_edit_zone_union,
         member_biophys: meta.member_biophys,
         cluster_biophys_zone,
         header_arena: meta.header_arena,
@@ -1475,10 +1441,6 @@ mod tests {
             multi_built.members[1].delta_from_centroid.as_ref().unwrap(),
         );
         assert_eq!(encoded[1].cluster_delta_buf, expected_delta_rec);
-        assert_eq!(
-            encoded[1].member_edit_zones[0],
-            EditZoneMask::from_col_span(19, 19, 20)
-        );
 
         // Verify direct calibration parity against CorpusTrainer::observe_delta
         let cal_direct = calibrate_tables_from_cigar_batch_range(&source, &batch, 0, 2)?;
