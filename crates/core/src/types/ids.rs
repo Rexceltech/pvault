@@ -408,6 +408,18 @@ pub enum StructureSource {
     reason = "Backward-compatible PascalCase enum variant aliases"
 )]
 impl StructureSource {
+    /// All canonical `StructureSource` variants in deterministic order.
+    pub const ALL: [Self; 8] = [
+        Self::WwPdb,
+        Self::AfdbSwissProt,
+        Self::EsmFold,
+        Self::AfdbProteome,
+        Self::Scope40,
+        Self::BoltzOpenFold,
+        Self::AlphaFold3,
+        Self::Custom,
+    ];
+
     /// Backward-compatible alias for [`Self::WwPdb`].
     pub const Experimental: Self = Self::WwPdb;
     /// Backward-compatible alias for [`Self::AfdbSwissProt`].
@@ -565,6 +577,19 @@ impl StructureSource {
             }
             Self::AlphaFold3 => "Abramson et al. (2024) Nature 630:493-500",
             Self::Custom => "",
+        }
+    }
+
+    /// Canonical upstream release version string for this structural dataset source.
+    #[inline]
+    #[must_use]
+    pub const fn default_release_version(self) -> &'static str {
+        match self {
+            Self::WwPdb => "pdb100",
+            Self::AfdbSwissProt | Self::AfdbProteome => "v4",
+            Self::Scope40 => "2.08",
+            Self::EsmFold => "2023_02",
+            Self::BoltzOpenFold | Self::AlphaFold3 | Self::Custom => "1.0",
         }
     }
 }

@@ -4,8 +4,8 @@ mod cursor;
 mod scans;
 
 pub use crate::metadata::accession::{
-    DecodedAccessionStemEntry, SpeciesNamespacePresence, UniRef100PrefixPresence,
-    extract_uniprot_protein_stem, parse_accession_residue_span,
+    DecodedAccessionStemEntry, SpeciesNamespacePresence, UniProtPipePrefixPresence,
+    UniRef100PrefixPresence, extract_uniprot_protein_stem, parse_accession_residue_span,
 };
 pub use crate::metadata::csr::ZeroCopyStringTable;
 pub use cursor::SortedStemJoinCursor;

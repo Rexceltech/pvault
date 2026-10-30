@@ -4,7 +4,9 @@ use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqReco
 use crate::reader::ClusterSelector;
 pub use pvault_3d::SpatialConservationSummaryDto;
 use pvault_core::biophysics::BiophysicsSummaryDto;
-use pvault_core::types::{DatasetProvenance, LengthBucket, MemberPos, SeqId};
+use pvault_core::types::{
+    DatasetProvenance, LengthBucket, MemberPos, SeqId, StructureSourceSummaryDto,
+};
 pub use pvault_storage::p3d::{
     ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
     ResidueContactQuery, StoredEnsemble3D,
@@ -223,6 +225,8 @@ pub struct VaultOverviewDto {
     pub provenance: DatasetProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure_provenance: Option<DatasetProvenance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structure_sources: Vec<StructureSourceSummaryDto>,
 }
 
 /// Per-column conservation and Shannon entropy summary computed without materializing `.a3m` strings.

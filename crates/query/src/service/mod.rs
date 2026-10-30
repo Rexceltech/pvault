@@ -708,7 +708,26 @@ impl<S: VaultStorage> VaultService<S> {
         limit: NonZeroU32,
         out: &mut Vec<P3dJoinEntry>,
     ) {
-        cursor.scan_stem_matches(stem, limit, |stem_entry| {
+        self.collect_pvault_matches_for_stem_with_target(
+            cursor, stem, stem, span_len, chain_id, limit, out,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Hot cross-vault join helper separating cursor prefix probe from normalized target accession"
+    )]
+    fn collect_pvault_matches_for_stem_with_target(
+        &self,
+        cursor: &mut crate::metadata::SortedStemJoinCursor<'_>,
+        probe_prefix: &str,
+        target_acc: &str,
+        span_len: u16,
+        chain_id: P3dChainId,
+        limit: NonZeroU32,
+        out: &mut Vec<P3dJoinEntry>,
+    ) {
+        cursor.scan_stem_matches(probe_prefix, limit, |stem_entry| {
             let pvault_seq_id = stem_entry.seq_id;
             let Some(entry) = self.reader.seq_entry(pvault_seq_id) else {
                 return;
@@ -717,7 +736,7 @@ impl<S: VaultStorage> VaultService<S> {
                 return;
             }
             let pa = stem_entry.to_domain_query();
-            if pa.stem_without_range != stem && pa.bare_accession != stem {
+            if pa.stem_without_range != target_acc && pa.bare_accession != target_acc {
                 return;
             }
             if let Some((s1, e1)) = pa.domain_range_1based {
@@ -810,6 +829,100 @@ impl<S: VaultStorage> VaultService<S> {
 
         matched_pairs.append(&mut sec_matched);
     }
+}
+
+struct PrimaryJoinBucketCursors<'a> {
+    uniref_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
+    sp_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
+    tr_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
+    stem_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
+    uniref_probe: String,
+    pipe_probe: String,
+    defer_uniref_anchoring: bool,
+}
+
+impl<'a> PrimaryJoinBucketCursors<'a> {
+    fn new(
+        pvault_meta: &'a crate::metadata::MetadataIndex,
+        probe_uniref: bool,
+        pipe_presence: crate::metadata::UniProtPipePrefixPresence,
+        probe_bare_stems: bool,
+        defer_uniref_anchoring: bool,
+    ) -> Self {
+        Self {
+            uniref_cursor: probe_uniref
+                .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta)),
+            sp_cursor: pipe_presence
+                .has_sp_pipe
+                .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta)),
+            tr_cursor: pipe_presence
+                .has_tr_pipe
+                .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta)),
+            stem_cursor: probe_bare_stems
+                .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta)),
+            uniref_probe: String::new(),
+            pipe_probe: String::new(),
+            defer_uniref_anchoring,
+        }
+    }
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    fn probe_primary_p3d_chain_accession(
+        &self,
+        cursors: &mut PrimaryJoinBucketCursors<'_>,
+        acc: &str,
+        span_len: u16,
+        chain_id: P3dChainId,
+        limit: NonZeroU32,
+        out: &mut Vec<P3dJoinEntry>,
+    ) {
+        if let Some(uc) = cursors.uniref_cursor.as_mut() {
+            cursors.uniref_probe.clear();
+            cursors.uniref_probe.push_str("UniRef100_");
+            cursors.uniref_probe.push_str(acc);
+            if let Some(sid) = uc.lookup_exact_monotonic(&cursors.uniref_probe) {
+                self.push_uniref_join_match(
+                    sid,
+                    chain_id,
+                    span_len,
+                    cursors.defer_uniref_anchoring,
+                    out,
+                );
+            }
+        }
+        if let Some(spc) = cursors.sp_cursor.as_mut() {
+            cursors.pipe_probe.clear();
+            cursors.pipe_probe.push_str("sp|");
+            cursors.pipe_probe.push_str(acc);
+            self.collect_pvault_matches_for_stem_with_target(
+                spc,
+                &cursors.pipe_probe,
+                acc,
+                span_len,
+                chain_id,
+                limit,
+                out,
+            );
+        }
+        if let Some(trc) = cursors.tr_cursor.as_mut() {
+            cursors.pipe_probe.clear();
+            cursors.pipe_probe.push_str("tr|");
+            cursors.pipe_probe.push_str(acc);
+            self.collect_pvault_matches_for_stem_with_target(
+                trc,
+                &cursors.pipe_probe,
+                acc,
+                span_len,
+                chain_id,
+                limit,
+                out,
+            );
+        }
+        if let Some(sc) = cursors.stem_cursor.as_mut() {
+            self.collect_pvault_matches_for_stem(sc, acc, span_len, chain_id, limit, out);
+        }
+    }
 
     fn build_p3d_join_index(
         &self,
@@ -827,13 +940,17 @@ impl<S: VaultStorage> VaultService<S> {
             pvault_meta.uniref100_prefix_presence(),
             crate::metadata::UniRef100PrefixPresence::Present
         );
+        let pipe_presence = pvault_meta.uniprot_pipe_prefix_presence();
         let probe_bare_stems = !exclusively_uniref100
             && (!probe_uniref
                 || matches!(
                     pvault_meta.species_namespace_presence(),
                     crate::metadata::SpeciesNamespacePresence::Present
                 ));
-        let defer_uniref_anchoring = probe_uniref && !probe_bare_stems;
+        let defer_uniref_anchoring = probe_uniref
+            && !probe_bare_stems
+            && !pipe_presence.has_sp_pipe
+            && !pipe_presence.has_tr_pipe;
 
         let p3d_buckets = p3d_meta.bucket_count();
         let mut matched_pairs: Vec<P3dJoinEntry> = (0..p3d_buckets
@@ -842,39 +959,23 @@ impl<S: VaultStorage> VaultService<S> {
             .flat_map_iter(|task_idx| {
                 let b_start = task_idx * PRIMARY_BUCKETS_PER_TASK;
                 let b_end = (b_start + PRIMARY_BUCKETS_PER_TASK).min(p3d_buckets);
-                let mut uniref_cursor =
-                    probe_uniref.then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta));
-                let mut stem_cursor = probe_bare_stems
-                    .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta));
+                let mut cursors = PrimaryJoinBucketCursors::new(
+                    pvault_meta,
+                    probe_uniref,
+                    pipe_presence,
+                    probe_bare_stems,
+                    defer_uniref_anchoring,
+                );
                 let mut local = Vec::new();
-                let mut uniref_probe = String::new();
-
                 for b_idx in b_start..b_end {
                     p3d_meta.for_each_accession_in_bucket(b_idx, |p3d_seq_id, acc| {
                         let idx = p3d_seq_id.get() as usize;
-                        let Some(chain_id) = P3dChainId::new(p3d_seq_id.get()) else {
-                            return;
-                        };
-                        if idx >= chains.len() || acc.is_empty() {
-                            return;
-                        }
-                        if let Some(uc) = uniref_cursor.as_mut() {
-                            uniref_probe.clear();
-                            uniref_probe.push_str("UniRef100_");
-                            uniref_probe.push_str(acc);
-                            if let Some(sid) = uc.lookup_exact_monotonic(&uniref_probe) {
-                                self.push_uniref_join_match(
-                                    sid,
-                                    chain_id,
-                                    chains[idx].span_len,
-                                    defer_uniref_anchoring,
-                                    &mut local,
-                                );
-                            }
-                        }
-                        if let Some(sc) = stem_cursor.as_mut() {
-                            self.collect_pvault_matches_for_stem(
-                                sc,
+                        if idx < chains.len()
+                            && !acc.is_empty()
+                            && let Some(chain_id) = P3dChainId::new(p3d_seq_id.get())
+                        {
+                            self.probe_primary_p3d_chain_accession(
+                                &mut cursors,
                                 acc,
                                 chains[idx].span_len,
                                 chain_id,
@@ -1169,6 +1270,10 @@ impl<S: VaultStorage> VaultService<S> {
             .map_or(0, |p3d| p3d.index_view().header().num_conformations);
         let provenance = self.provenance();
         let structure_provenance = self.structure_vault.as_ref().map(|p3d| p3d.provenance());
+        let structure_sources = self
+            .structure_vault
+            .as_ref()
+            .map_or_else(Vec::new, |p3d| p3d.source_breakdown().to_vec());
 
         VaultOverviewDto {
             topology_mode: header.topology_mode,
@@ -1182,6 +1287,7 @@ impl<S: VaultStorage> VaultService<S> {
             sections,
             provenance,
             structure_provenance,
+            structure_sources,
         }
     }
 

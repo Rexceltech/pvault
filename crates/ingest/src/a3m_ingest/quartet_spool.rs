@@ -2,30 +2,26 @@
 //! (`pvault_ingest::a3m_ingest::quartet_spool`).
 
 use super::cigar_batch::{
-    BatchRecordSource, CigarClusterBatch, CompactCigarRow, InMemoryQuartetCorpus,
+    AlnClusterStream, BatchRecordSource, CigarClusterBatch, CompactCigarRow, InMemoryQuartetCorpus,
     build_cigar_batch_clusters_from_source, build_cigar_batch_range_clusters_from_source,
     calibrate_tables_from_cigar_batch_range, encode_cigar_batch_directly_parallel,
     encode_cigar_batch_range_directly_parallel, read_next_bucket_aln_batch_with_scratch,
-    read_next_cigar_batch,
 };
 use super::orphan_headers::{
     HeaderStreamBatch, HeaderStreamCursor, OrphanHeaderBuilder, OrphanHeaderStore,
     stream_headers_to_channel_deferred,
 };
 use super::quartet_types::{
-    ColabFoldTsvQuartet, MemberSeqId, PackedRecordSpan, QuartetCorpusLimits,
+    ColabFoldTsvQuartet, KeyedRecordStream, MemberSeqId, PackedRecordSpan, QuartetCorpusLimits,
     UNIFIED_SPOOL_RECORD_PREFIX_BYTES, encode_unified_spool_payload, resolve_writable_spool_dir,
 };
-use super::{
-    MAX_DENSE_ROUTER_MID, open_buffered_stream, packed_5bit_byte_len, parse_ascii_u32,
-    trim_ascii_slice,
-};
+use super::{MAX_DENSE_ROUTER_MID, packed_5bit_byte_len};
 use pvault_core::types::Residue;
 use pvault_storage::stockholm::IngestCluster;
 use pvault_storage::writer::VaultWriter;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
 /// Strongly-typed 7-bit cluster partition bucket identifier (`0..128`).
@@ -1322,10 +1318,7 @@ fn partition_aln_into_buckets(
     [BucketAlnSpool; ClusterBucketId::COUNT],
     usize,
 )> {
-    let mut aln_reader = open_buffered_stream(aln_path)?;
-    let mut raw_line = Vec::with_capacity(512);
-    let mut cur_cid = None;
-    let mut pending_first_row = None;
+    let mut aln_stream = AlnClusterStream::open(aln_path)?;
     let mut batch = CigarClusterBatch::new();
     let mut router = MidBucketRouter::new();
     let mut aln_spools: [BucketAlnSpool; ClusterBucketId::COUNT] =
@@ -1335,13 +1328,7 @@ fn partition_aln_into_buckets(
 
     loop {
         batch.clear();
-        let eof = read_next_cigar_batch(
-            &mut aln_reader,
-            &mut raw_line,
-            &mut cur_cid,
-            &mut pending_first_row,
-            &mut batch,
-        )?;
+        let eof = aln_stream.read_next_batch(&mut batch)?;
         for (c_idx, &cid) in batch.cluster_cids.iter().enumerate() {
             let bucket = ClusterBucketId::from_ordinal(cluster_ordinal);
             cluster_ordinal += 1;
@@ -1504,8 +1491,7 @@ fn route_sequences_and_headers_into_buckets(
             let mut seq_spools: [BucketSeqSpool; ClusterBucketId::COUNT] =
                 core::array::from_fn(BucketSeqSpool::new);
             let mut spool_writer = Pass2SpoolWriter::spawn(spool_dir)?;
-            let mut seq_reader = open_buffered_stream(seq_path)?;
-            let mut raw_line = Vec::with_capacity(1024);
+            let mut seq_reader = KeyedRecordStream::open(seq_path)?;
             let mut staged_rows = Vec::with_capacity(
                 pass2_trigger
                     .max_items
@@ -1515,20 +1501,7 @@ fn route_sequences_and_headers_into_buckets(
             let mut staged_bytes =
                 Vec::with_capacity(pass2_trigger.max_bytes.as_usize().min(64 * 1024 * 1024));
 
-            loop {
-                raw_line.clear();
-                if seq_reader.read_until(b'\n', &mut raw_line)? == 0 {
-                    break;
-                }
-                let trimmed = trim_ascii_slice(&raw_line);
-                let Some(tab_pos) = trimmed.iter().position(|&b| b == b'\t') else {
-                    continue;
-                };
-                let Some(mid) = parse_ascii_u32(&trimmed[..tab_pos]) else {
-                    continue;
-                };
-                let seq_raw = trim_ascii_slice(&trimmed[tab_pos + 1..]);
-
+            while let Some((mid, seq_raw)) = seq_reader.next_record()? {
                 let row_byte_start = staged_bytes.len();
                 let matched_hdr = hdr_cursor.append_matching_or_stash_into(
                     mid,
@@ -1981,9 +1954,7 @@ pub(crate) fn parse_colabfold_tsv_quartet_into_sink_with_limits<S: QuartetCluste
     sink: &mut S,
 ) -> anyhow::Result<usize> {
     if let Some(in_mem) = InMemoryQuartetCorpus::try_load(&quartet.header, &quartet.seq, limits)? {
-        let mut aln_reader = open_buffered_stream(&quartet.aln)?;
-        let mut raw_line = Vec::with_capacity(512);
-        let (mut cur_cid, mut pending_first_row) = (None, None);
+        let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
         let mut batch = CigarClusterBatch::new();
         let source = BatchRecordSource::InMemory {
             hdr_arena: &in_mem.hdr_arena,
@@ -1996,13 +1967,7 @@ pub(crate) fn parse_colabfold_tsv_quartet_into_sink_with_limits<S: QuartetCluste
         let mut cluster_count = 0usize;
         loop {
             batch.clear();
-            let eof = read_next_cigar_batch(
-                &mut aln_reader,
-                &mut raw_line,
-                &mut cur_cid,
-                &mut pending_first_row,
-                &mut batch,
-            )?;
+            let eof = aln_stream.read_next_batch(&mut batch)?;
             if !batch.is_empty() {
                 cluster_count += sink.emit_batch_from_source(&source, &batch)?;
             }

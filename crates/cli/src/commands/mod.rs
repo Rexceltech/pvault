@@ -60,50 +60,11 @@ pub(crate) fn open_companion_p3d(
         let storage = LocalP3dMmapStorage::open(p3d_path)?;
         return Ok(Some(Arc::new(StructureVaultReader::open(storage)?)));
     }
-    let sibling = if vault_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n.ends_with(".p3d.p1d"))
-    {
-        vault_path.with_extension("")
-    } else {
-        vault_path.with_extension("p3d")
+    let Some(p3d_path) = pvault_storage::p3d::resolve_companion_p3d_path(vault_path, None) else {
+        return Ok(None);
     };
-    if sibling.is_file() {
-        let storage = LocalP3dMmapStorage::open(&sibling)?;
-        return Ok(Some(Arc::new(StructureVaultReader::open(storage)?)));
-    }
-    if let Some(parent) = vault_path.parent().filter(|p| p.is_dir())
-        && let Ok(entries) = std::fs::read_dir(parent)
-    {
-        let mut candidates: Vec<(u64, std::path::PathBuf)> = entries
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let p = e.path();
-                let name = p.file_name()?.to_str()?;
-                if !name.starts_with('.')
-                    && p.extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
-                    && p.is_file()
-                {
-                    let sz = e.metadata().map_or(0, |m| m.len());
-                    Some((sz, p))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
-        for (_sz, p3d_path) in candidates {
-            if let Ok(storage) = LocalP3dMmapStorage::open(&p3d_path)
-                && let Ok(reader) = StructureVaultReader::open(storage)
-            {
-                return Ok(Some(Arc::new(reader)));
-            }
-        }
-    }
-    Ok(None)
+    let storage = LocalP3dMmapStorage::open(&p3d_path)?;
+    Ok(Some(Arc::new(StructureVaultReader::open(storage)?)))
 }
 
 pub(crate) fn open_vault_service(

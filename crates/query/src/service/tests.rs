@@ -2349,3 +2349,100 @@ fn test_rm79_motif_biophysics_and_swar_oracle_parity() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyhow::Result<()> {
+    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, P3dChainId, ResidueSpan, StructureSource};
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID PipeJoinFam\n",
+        "#=GF AC PF09999.1\n",
+        "sp|A0A0K2RVI7|9A024_PARPR ACDEFGHIKLMNPQRSTVWY\n",
+        "tr|Q9Y6K9|IKKG_HUMAN      ACDEFGHIKLMNPQRSTVWF\n",
+        "//\n",
+    );
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("sprot.pvault");
+    let p3d_path = tmp.path().join("structures.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let seq0 = SeqId::new(0).unwrap();
+    let seq1 = SeqId::new(1).unwrap();
+    let seq0_residues = pvault_reader.decode_sequence(seq0)?;
+    let seq1_residues = pvault_reader.decode_sequence(seq1)?;
+
+    let ens0 = build_test_ensemble(&seq0_residues, 0.20)?;
+    let ens1 = build_test_ensemble(&seq1_residues, 0.15)?;
+    let span = ResidueSpan::new(
+        MemberPos(0),
+        NonZeroU16::new(u16::try_from(seq0_residues.len())?).unwrap(),
+    );
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "A0A0K2RVI7".to_owned(),
+        secondary_accession: Some("9A024_PARPR".to_owned()),
+        description: "AlphaFold chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq0_residues.clone(),
+        span,
+        resolution: None,
+        source: StructureSource::AlphaFoldDb,
+        mean_plddt: 91,
+        states_3di: extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?),
+        state0_frame: ens0.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "Q9Y6K9".to_owned(),
+        secondary_accession: Some("IKKG_HUMAN".to_owned()),
+        description: "PDB chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq1_residues.clone(),
+        span,
+        resolution: ExperimentalResolution::from_hundredths(190),
+        source: StructureSource::Experimental,
+        mean_plddt: 96,
+        states_3di: extract_3di_sequence(&ens1.state0.reconstruct_full(&seq1_residues)?),
+        state0_frame: ens1.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
+
+    // Verify cross-table join resolves both sp|<acc>|<entry_name> and tr|<acc>|<entry_name>
+    let filter_3d = service
+        .filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some("has_3d = true"))?)?;
+    assert_eq!(filter_3d.summary.matched_seq_count, 2);
+    assert!(filter_3d.bitmap.contains(0));
+    assert!(filter_3d.bitmap.contains(1));
+
+    let res0 =
+        service.resolve_sequence_ensemble_3d(seq0, &seq0_residues, DEFAULT_HINGE_AMPLITUDE_RAD)?;
+    assert_eq!(
+        res0.source,
+        EnsembleResolutionSource::LinkedStructureVault {
+            chain_id: P3dChainId::new(0).unwrap()
+        }
+    );
+
+    let overview = service.vault_overview();
+    assert_eq!(overview.structure_sources.len(), 2);
+    assert_eq!(overview.structure_sources[0].source_id, "pdb100");
+    assert_eq!(overview.structure_sources[0].chain_count, 1);
+    assert_eq!(overview.structure_sources[1].source_id, "afdb_swissprot");
+    assert_eq!(overview.structure_sources[1].chain_count, 1);
+
+    Ok(())
+}

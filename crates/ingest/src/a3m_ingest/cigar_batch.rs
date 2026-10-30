@@ -7,13 +7,13 @@ use super::orphan_headers::{
 };
 use super::quartet_spool::BucketRecordArena;
 use super::quartet_types::{
-    CompactIdIndex, CorpusSeqSpan, MemberSeqId, QuartetCorpusLimits, SpanSlot,
-    decode_unified_spool_record,
+    CompactIdIndex, CorpusSeqSpan, FfindexRecordStream, KeyedRecordStream, MemberSeqId,
+    QuartetCorpusLimits, SpanSlot, decode_unified_spool_record, ffindex_companion_path,
 };
 use super::{
-    BorrowedHeaderView, ClusterProfileAccumulator, PARALLEL_CIGAR_CLUSTER_BATCH,
-    PARALLEL_CIGAR_ROW_BATCH, has_ext_ci, open_buffered_stream, parse_ascii_u16, parse_ascii_u32,
-    trim_ascii_slice,
+    BorrowedHeaderView, BufferedFileStream, ClusterProfileAccumulator,
+    PARALLEL_CIGAR_CLUSTER_BATCH, PARALLEL_CIGAR_ROW_BATCH, has_ext_ci, open_buffered_stream,
+    parse_ascii_u16, parse_ascii_u32, trim_ascii_slice,
 };
 use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{
@@ -139,24 +139,10 @@ impl InMemoryQuartetCorpus {
             });
 
             let mut hdr_cursor = HeaderStreamCursor::new(rx);
-            let mut seq_reader = open_buffered_stream(seq_path)?;
-            let mut raw_line = Vec::with_capacity(1024);
+            let mut seq_reader = KeyedRecordStream::open(seq_path)?;
             let mut exceeded_limits = false;
 
-            loop {
-                raw_line.clear();
-                if seq_reader.read_until(b'\n', &mut raw_line)? == 0 {
-                    break;
-                }
-                let trimmed = trim_ascii_slice(&raw_line);
-                let Some(tab_pos) = trimmed.iter().position(|&b| b == b'\t') else {
-                    continue;
-                };
-                let Some(mid) = parse_ascii_u32(&trimmed[..tab_pos]) else {
-                    continue;
-                };
-                let seq_raw = trim_ascii_slice(&trimmed[tab_pos + 1..]);
-
+            while let Some((mid, seq_raw)) = seq_reader.next_record()? {
                 let _ = hdr_cursor.match_or_stash_each(mid, |hdr_mid, view, is_equal| {
                     let extra = view.accession.len()
                         + view.description.len()
@@ -1182,6 +1168,121 @@ pub(crate) fn encode_cigar_batch_range_directly_parallel(
     Ok(slots.into_iter().flatten().collect())
 }
 
+/// Unified streaming alignment batch reader supporting both legacy 12-column `_aln.tsv[.gz]`
+/// and prebuilt 11-column `MMseqs2` `exprofiledb` `_aln` + `_aln.index` `ffindex` files.
+pub(crate) enum AlnClusterStream {
+    Tsv {
+        reader: BufferedFileStream,
+        raw_line: Vec<u8>,
+        cur_cid: Option<MemberSeqId>,
+        pending_first_row: Option<(MemberSeqId, CompactCigarRow, Vec<u8>)>,
+    },
+    Ffindex(FfindexRecordStream),
+}
+
+impl AlnClusterStream {
+    pub(crate) fn open(aln_path: &Path) -> anyhow::Result<Self> {
+        if let Some(index_path) = ffindex_companion_path(aln_path) {
+            Ok(Self::Ffindex(FfindexRecordStream::open(
+                aln_path,
+                &index_path,
+            )?))
+        } else {
+            Ok(Self::Tsv {
+                reader: open_buffered_stream(aln_path)?,
+                raw_line: Vec::with_capacity(512),
+                cur_cid: None,
+                pending_first_row: None,
+            })
+        }
+    }
+
+    pub(crate) fn read_next_batch(
+        &mut self,
+        batch: &mut CigarClusterBatch,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Tsv {
+                reader,
+                raw_line,
+                cur_cid,
+                pending_first_row,
+            } => read_next_cigar_batch(reader, raw_line, cur_cid, pending_first_row, batch),
+            Self::Ffindex(ff) => read_next_ffindex_cigar_batch(ff, batch),
+        }
+    }
+}
+
+fn read_next_ffindex_cigar_batch(
+    ff: &mut FfindexRecordStream,
+    batch: &mut CigarClusterBatch,
+) -> anyhow::Result<bool> {
+    while let Some((_profile_id, payload)) = ff.next_record()? {
+        let mut cluster_cid: Option<MemberSeqId> = None;
+        for raw_line in payload.split(|&b| b == b'\n') {
+            let trimmed = trim_ascii_slice(raw_line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cols = trimmed
+                .split(u8::is_ascii_whitespace)
+                .filter(|s| !s.is_empty());
+            let Some(mid_s) = cols.next() else { continue };
+            let _score = cols.next();
+            let _seq_id = cols.next();
+            let _eval = cols.next();
+            let Some(qs_s) = cols.next() else { continue };
+            let _qe_s = cols.next();
+            let _ql_s = cols.next();
+            let Some(ts_s) = cols.next() else { continue };
+            let Some(te_s) = cols.next() else { continue };
+            let _tl_s = cols.next();
+            let Some(cigar_raw) = cols.next() else {
+                continue;
+            };
+
+            let (Some(mid_u32), Some(q_start), Some(t_start), Some(t_end)) = (
+                parse_ascii_u32(mid_s),
+                parse_ascii_u16(qs_s),
+                parse_ascii_u16(ts_s),
+                parse_ascii_u16(te_s),
+            ) else {
+                continue;
+            };
+            let mid = MemberSeqId(mid_u32);
+            let cid = *cluster_cid.get_or_insert(mid);
+            if mid != cid {
+                let cigar_bytes = trim_ascii_slice(cigar_raw);
+                let Some(cigar_len) = u16::try_from(cigar_bytes.len())
+                    .ok()
+                    .and_then(NonZeroU16::new)
+                else {
+                    continue;
+                };
+                let cigar_offset = u32::try_from(batch.cigar_arena.len())
+                    .map_err(|_| anyhow::anyhow!("CIGAR batch arena offset overflows u32"))?;
+                batch.cigar_arena.extend_from_slice(cigar_bytes);
+                batch.rows.push(CompactCigarRow {
+                    mid,
+                    cigar_offset,
+                    q_start: CentroidPos(q_start),
+                    t_start,
+                    t_end,
+                    cigar_len,
+                    _pad: 0,
+                });
+            }
+        }
+        if let Some(cid) = cluster_cid {
+            batch.finish_cluster(cid);
+            if batch.should_flush() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn read_next_cigar_batch<R: BufRead + ?Sized>(
     aln_reader: &mut R,
     raw_line: &mut Vec<u8>,
@@ -1462,6 +1563,119 @@ mod tests {
             bytemuck::bytes_of(&cal_direct),
             bytemuck::bytes_of(&cal_ref)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exprofile_ffindex_quartet_in_memory_and_bucket_spool_bijection() -> anyhow::Result<()> {
+        use crate::a3m_ingest::{
+            ColabFoldQuartetLayout, IngestFormat, IngestSource,
+            parse_colabfold_tsv_quartet_with_limits, quartet_types::resolve_colabfold_tsv_quartet,
+        };
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir()?;
+        let write_ffindex = |name: &str, records: &[(u32, &[u8])]| -> anyhow::Result<()> {
+            let mut data_f = std::fs::File::create(dir.path().join(name))?;
+            let mut idx_f = std::fs::File::create(dir.path().join(format!("{name}.index")))?;
+            let mut offset = 0u64;
+            for &(id, payload) in records {
+                data_f.write_all(payload)?;
+                data_f.write_all(b"\n\0")?;
+                let len = (payload.len() + 2) as u64;
+                writeln!(idx_f, "{id}\t{offset}\t{len}")?;
+                offset += len;
+            }
+            Ok(())
+        };
+
+        write_ffindex(
+            "testdb_seq_h",
+            &[
+                (
+                    0,
+                    b"sp|P83570|GWA_SEPOF Neuropeptide GWa OS=Sepia officinalis OX=6610 PE=1 SV=1",
+                ),
+                (
+                    1,
+                    b"sp|P0DPR3|TRDD1_HUMAN T cell receptor delta diversity 1 OS=Homo sapiens PE=1 SV=1",
+                ),
+                (2, b"SRR5579871_1772 Metagenomic contig protein"),
+            ],
+        )?;
+        write_ffindex(
+            "testdb_seq",
+            &[
+                (0, b"ACDEFGHIKLMNPQRSTVWY"),
+                (1, b"ACDEFGHIKLMNPQRSTVWF"),
+                (2, b"MNPQRSTVWYACDEFGHIKL"),
+            ],
+        )?;
+        // Profile 0 has centroid mid=2 (singleton); Profile 1 has centroid mid=0 + member mid=1
+        write_ffindex(
+            "testdb_aln",
+            &[
+                (0, b"2 40 1.00 1.0E-10 0 19 20 0 19 20 20M"),
+                (
+                    1,
+                    b"0 40 1.00 1.0E-10 0 19 20 0 19 20 20M\n1 38 0.95 2.0E-9 0 19 20 0 19 20 20M",
+                ),
+            ],
+        )?;
+        std::fs::write(
+            dir.path().join("testdb_mapping"),
+            b"0\t6610\n1\t9606\n2\t0\n",
+        )?;
+
+        let resolved_dir = IngestSource::resolve(dir.path(), IngestFormat::Auto, None, None)?;
+        assert_eq!(
+            resolved_dir,
+            IngestSource::ColabFoldTsv { path: dir.path() }
+        );
+
+        let quartet = resolve_colabfold_tsv_quartet(dir.path()).unwrap();
+        assert!(matches!(
+            quartet.layout(),
+            ColabFoldQuartetLayout::ExprofileFfindex {
+                tax_mapping: Some(_),
+                ..
+            }
+        ));
+
+        let mut in_mem_clusters = Vec::new();
+        parse_colabfold_tsv_quartet_with_limits(
+            &quartet,
+            dir.path(),
+            QuartetCorpusLimits::default(),
+            |c| {
+                in_mem_clusters.push(c);
+                Ok(())
+            },
+        )?;
+
+        let mut spool_clusters = Vec::new();
+        parse_colabfold_tsv_quartet_with_limits(
+            &quartet,
+            dir.path(),
+            QuartetCorpusLimits {
+                max_in_memory_arena_bytes: 0,
+                max_dense_mem_id: 0,
+            },
+            |c| {
+                spool_clusters.push(c);
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(in_mem_clusters.len(), 2);
+        assert_eq!(spool_clusters.len(), 2);
+        assert_eq!(in_mem_clusters[0].family_accession, "SRR5579871_1772");
+        assert_eq!(in_mem_clusters[0].members[0].tax_id, None);
+        assert_eq!(in_mem_clusters[1].family_accession, "sp|P83570|GWA_SEPOF");
+        assert_eq!(in_mem_clusters[1].members[0].tax_id, TaxId::new(6610));
+        // Member 1 lacked OX= in header, so TaxId(9606) was supplied by testdb_mapping!
+        assert_eq!(in_mem_clusters[1].members[1].tax_id, TaxId::new(9606));
+        assert_eq!(spool_clusters[1].members[1].tax_id, TaxId::new(9606));
         Ok(())
     }
 }

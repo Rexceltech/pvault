@@ -24,7 +24,8 @@ pub use builder::{ExternalRunBudget, StreamingMetadataBuilder};
 pub use csr::{CsrStringSpool, ZeroCopyStringTable};
 pub use index::{
     DecodedAccessionStemEntry, MetadataIndex, MetadataMadviseSpans, RoaringKeyRange,
-    SeqTaxRankCache, SortedStemJoinCursor, SpeciesNamespacePresence, UniRef100PrefixPresence,
+    SeqTaxRankCache, SortedStemJoinCursor, SpeciesNamespacePresence, UniProtPipePrefixPresence,
+    UniRef100PrefixPresence,
 };
 pub use merge::{
     ExternalKWayMerger, ExternalRunItem, RadixBucket16, sort_accessions_radix_multikey,
@@ -266,6 +267,7 @@ pub fn extract_uniprot_mnemonic_tax_id(seq_name: &str) -> Option<TaxId> {
     if mnemonic.is_empty()
         || mnemonic.len() > 5
         || !mnemonic.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !mnemonic.bytes().any(|b| b.is_ascii_alphabetic())
     {
         return None;
     }
@@ -334,4 +336,71 @@ pub fn decode_synthetic_mnemonic_tax_id(tax_id: TaxId) -> Option<String> {
     }
     chars[..len].reverse();
     String::from_utf8(chars[..len].to_vec()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accession::{AccessionRange, DecodedAccessionStemEntry, decompose_accession};
+    use super::extract_uniprot_mnemonic_tax_id;
+    use pvault_core::types::SeqId;
+
+    #[test]
+    fn numeric_metagenomic_contig_suffixes_do_not_pollute_species_or_tax_id() {
+        for raw in ["ERR1712226_463459", "SRR5579871_1772", "MGYP001195183329"] {
+            let dec = decompose_accession(raw);
+            assert_eq!(dec.stem, raw.as_bytes());
+            assert_eq!(dec.species, None);
+            assert_eq!(dec.range, None);
+            assert_eq!(extract_uniprot_mnemonic_tax_id(raw), None);
+        }
+
+        let fung = decompose_accession("A0A1R0GM38_9FUNG");
+        assert_eq!(fung.stem, b"A0A1R0GM38");
+        assert_eq!(fung.species, Some("9FUNG"));
+        assert!(extract_uniprot_mnemonic_tax_id("A0A1R0GM38_9FUNG").is_some());
+
+        let hum = decompose_accession("P00533_HUMAN/10-120");
+        assert_eq!(hum.stem, b"P00533");
+        assert_eq!(hum.species, Some("HUMAN"));
+        assert_eq!(
+            hum.range,
+            Some(AccessionRange {
+                start: 10,
+                span: 110
+            })
+        );
+        assert_eq!(
+            extract_uniprot_mnemonic_tax_id("P00533_HUMAN/10-120").map(super::TaxId::get),
+            Some(9606)
+        );
+    }
+
+    #[test]
+    fn decoded_accession_stem_entry_normalizes_uniprot_pipe_with_and_without_range() {
+        let sid = SeqId::new(0).expect("valid SeqId");
+        let bare_entry = DecodedAccessionStemEntry {
+            seq_id: sid,
+            stem_with_species: "sp|Q6GZX4|001R_FRG3G",
+            domain_range: None,
+        };
+        let q1 = bare_entry.to_domain_query();
+        assert_eq!(q1.bare_accession, "Q6GZX4");
+        assert_eq!(q1.stem_without_range, "001R_FRG3G");
+
+        let ranged_entry = DecodedAccessionStemEntry {
+            seq_id: sid,
+            stem_with_species: "tr|A0A1R0GM38|A0A1R0GM38_9FUNG",
+            domain_range: Some(AccessionRange {
+                start: 15,
+                span: 45,
+            }),
+        };
+        let q2 = ranged_entry.to_domain_query();
+        assert_eq!(q2.bare_accession, "A0A1R0GM38");
+        assert_eq!(q2.stem_without_range, "A0A1R0GM38_9FUNG");
+        assert_eq!(
+            q2.domain_range_1based.map(|(s, e)| (s.get(), e.get())),
+            Some((15, 60))
+        );
+    }
 }

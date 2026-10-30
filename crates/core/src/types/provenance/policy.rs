@@ -750,6 +750,43 @@ impl ProvenanceOrigin {
     }
 }
 
+/// Constituent 3D structural dataset provenance summary aggregated from `.p3d` Section 4 (`SoaStructure3dArena`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructureSourceSummaryDto {
+    pub source_id: String,
+    pub source_name: String,
+    pub source_version: String,
+    pub source_url: String,
+    pub spdx_license: String,
+    pub license_kind: LicenseKind,
+    pub attribution_text: String,
+    pub chain_count: u64,
+    pub is_experimental: bool,
+}
+
+impl StructureSourceSummaryDto {
+    /// Constructs a canonical constituent 3D source summary from a [`crate::types::StructureSource`],
+    /// [`LicenseKind`], and total chain count.
+    #[must_use]
+    pub fn from_source(
+        source: crate::types::StructureSource,
+        license_kind: LicenseKind,
+        chain_count: u64,
+    ) -> Self {
+        Self {
+            source_id: source.as_str().to_owned(),
+            source_name: source.default_source_name().to_owned(),
+            source_version: source.default_release_version().to_owned(),
+            source_url: source.default_source_url().to_owned(),
+            spdx_license: license_kind.default_spdx_id().to_owned(),
+            license_kind,
+            attribution_text: source.default_citation().to_owned(),
+            chain_count,
+            is_experimental: source.is_experimental(),
+        }
+    }
+}
+
 /// Complete owned dataset provenance descriptor for `.pvault` and `.p3d` containers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatasetProvenance {

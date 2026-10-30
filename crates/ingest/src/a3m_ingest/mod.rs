@@ -34,8 +34,8 @@ pub use quartet_spool::{
     parse_colabfold_tsv_quartet_with_limits,
 };
 pub use quartet_types::{
-    ColabFoldTsvQuartet, CorpusSeqSpan, MemberSeqId, PackedHeaderSpan, PackedRecordSpan,
-    QuartetCorpusLimits,
+    ColabFoldQuartetLayout, ColabFoldTsvQuartet, CorpusSeqSpan, MemberSeqId, PackedHeaderSpan,
+    PackedRecordSpan, QuartetCorpusLimits,
 };
 pub use tar::{parse_a3m_tar_stream, parse_mmseqs_ffindex};
 
@@ -256,13 +256,16 @@ impl<'a> IngestSource<'a> {
             });
         }
         if input.is_dir() {
+            if quartet_types::resolve_colabfold_tsv_quartet(input).is_some() {
+                return Ok(Self::ColabFoldTsv { path: input });
+            }
             let seed_path = ["Pfam-A.seed.gz", "Pfam-A.seed"]
                 .into_iter()
                 .map(|n| input.join(n))
                 .find(|p| p.is_file())
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Directory {} does not contain Pfam-A.seed.gz or Pfam-A.seed",
+                        "Directory {} does not contain a ColabFold quartet or Pfam-A.seed[.gz]",
                         input.display()
                     )
                 })?;
@@ -297,7 +300,10 @@ impl<'a> IngestSource<'a> {
                 ffindex_path,
             });
         }
-        if has_ext_ci(input, "tsv") || name_lower.ends_with(".tsv.gz") {
+        if has_ext_ci(input, "tsv")
+            || name_lower.ends_with(".tsv.gz")
+            || quartet_types::resolve_colabfold_tsv_quartet(input).is_some()
+        {
             return Ok(Self::ColabFoldTsv { path: input });
         }
         if has_ext_ci(input, "a3m") || name_lower.ends_with(".a3m.gz") {

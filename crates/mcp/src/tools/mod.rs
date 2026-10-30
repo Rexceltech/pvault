@@ -43,22 +43,54 @@ pub(super) fn parse_subsampling_mode(raw: Option<&str>) -> MsaSubsamplingMode {
     MsaSubsamplingMode::parse_spec(s, 128).unwrap_or(MsaSubsamplingMode::TopIdentity)
 }
 
+fn compact_vault_overview_for_mcp(
+    dto: pvault_query::service::VaultOverviewDto,
+) -> anyhow::Result<Value> {
+    let mut val = serde_json::to_value(dto)?;
+    for key in ["provenance", "structure_provenance"] {
+        if let Some(obj) = val.get_mut(key).and_then(Value::as_object_mut) {
+            obj.remove("merkle_root_sha256");
+            obj.remove("biological_content_digest");
+            obj.remove("license_policy");
+            obj.remove("source_url");
+            obj.remove("topology");
+            obj.remove("origin");
+            obj.remove("preset");
+            obj.remove("ingested_at_unix_secs");
+        }
+    }
+    if let Some(secs) = val.get_mut("sections").and_then(Value::as_array_mut) {
+        for sec in secs {
+            if let Some(obj) = sec.as_object_mut() {
+                obj.remove("offset");
+                obj.remove("crc32c");
+                obj.remove("megabytes");
+            }
+        }
+    }
+    if let Some(sources) = val
+        .get_mut("structure_sources")
+        .and_then(Value::as_array_mut)
+    {
+        for item in sources {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("attribution_text");
+                obj.remove("source_url");
+                obj.remove("source_name");
+                obj.remove("source_version");
+                obj.remove("is_experimental");
+            }
+        }
+    }
+    Ok(val)
+}
+
 impl<S: VaultStorage> McpServer<S> {
     /// Tool 0: `pvault_vault_overview`
     pub(crate) fn tool_vault_overview(&self, args: &Value) -> anyhow::Result<Value> {
         let params: VaultOverviewParams = serde_json::from_value(args.clone())?;
         let svc = self.service_for_vault(params.vault.as_deref())?;
-        let dto = svc.vault_overview();
-        let mut val = serde_json::to_value(dto)?;
-        for key in ["provenance", "structure_provenance"] {
-            if let Some(obj) = val.get_mut(key).and_then(Value::as_object_mut) {
-                obj.remove("merkle_root_sha256");
-                obj.remove("biological_content_digest");
-                obj.remove("license_policy");
-                obj.remove("source_url");
-            }
-        }
-        Ok(val)
+        compact_vault_overview_for_mcp(svc.vault_overview())
     }
 
     pub(super) fn resolve_where_spec(
@@ -374,6 +406,78 @@ mod tests {
                 actual_set, expected_set,
                 "Schema key mismatch on tool {tool_name}"
             );
+        }
+    }
+
+    #[test]
+    fn test_compact_vault_overview_with_all_8_structure_sources_respects_inv_5_1() {
+        use pvault_core::types::{
+            DatasetProvenance, ProvenancePreset, SectionKind, StructureSource,
+            StructureSourceSummaryDto,
+        };
+        use pvault_query::service::{VaultOverviewDto, VaultSectionDto};
+
+        let sections: Vec<VaultSectionDto> = SectionKind::ALL
+            .iter()
+            .map(|&kind| VaultSectionDto {
+                index: kind.as_usize(),
+                name: kind.name().to_owned(),
+                offset: 0,
+                byte_len: 1024 * 1024,
+                crc32c: 0,
+                megabytes: 1.0,
+                bits_per_residue: 0.5,
+            })
+            .collect();
+        let structure_sources: Vec<StructureSourceSummaryDto> = StructureSource::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &src)| {
+                StructureSourceSummaryDto::from_source(
+                    src,
+                    src.default_license_kind(),
+                    (i as u64 + 1) * 10_000,
+                )
+            })
+            .collect();
+        let dto = VaultOverviewDto {
+            topology_mode: 0,
+            flags: 0,
+            total_clusters: 127_203,
+            total_sequences: 573_661,
+            total_conformations: 569_708,
+            total_residues: 202_968_349,
+            total_bytes: 173 * 1024 * 1024,
+            bits_per_residue: 6.82,
+            sections,
+            provenance: DatasetProvenance::from_preset(
+                ProvenancePreset::UniProtSwissProt,
+                "2025_03",
+            ),
+            structure_provenance: Some(DatasetProvenance::from_preset(
+                ProvenancePreset::UnifiedStructures3d,
+                "v4",
+            )),
+            structure_sources,
+        };
+        let compacted = super::compact_vault_overview_for_mcp(dto).expect("compact overview");
+        let serialized = serde_json::to_string(&compacted).expect("serialize");
+        // Even when wrapped in MCP structuredContent + text envelope (2x payload + ~180 B), must stay < 4096 B
+        assert!(
+            serialized.len() * 2 + 256 < MAX_MCP_RESPONSE_BYTES,
+            "compacted overview serialized length ({}) must leave room for MCP JSON-RPC envelope under {MAX_MCP_RESPONSE_BYTES} B",
+            serialized.len()
+        );
+        let arr = compacted["structure_sources"]
+            .as_array()
+            .expect("sources array");
+        assert_eq!(arr.len(), 8);
+        for item in arr {
+            assert!(item.get("source_id").is_some());
+            assert!(item.get("chain_count").is_some());
+            assert!(item.get("attribution_text").is_none());
+            assert!(item.get("source_url").is_none());
+            assert!(item.get("source_name").is_none());
         }
     }
 }

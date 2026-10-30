@@ -133,6 +133,7 @@ pub fn decompose_accession(acc: &str) -> DecomposedAccession<'_> {
             && sp
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && sp.bytes().any(|b| b.is_ascii_uppercase())
         {
             return DecomposedAccession {
                 stem: &bytes[..us_pos],
@@ -243,6 +244,14 @@ pub fn encode_accession_entry<'a, S: std::hash::BuildHasher>(
 pub enum UniRef100PrefixPresence {
     Present,
     Absent,
+}
+
+/// Domain state indicating whether a `.pvault` [`crate::metadata::MetadataIndex`] contains any
+/// `UniProt` pipe-delimited accessions beginning with `"sp|"` or `"tr|"` (`INV-P3DJOIN-UNIPROT-PIPE`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UniProtPipePrefixPresence {
+    pub has_sp_pipe: bool,
+    pub has_tr_pipe: bool,
 }
 
 /// Closed domain state indicating whether a `.pvault` [`crate::metadata::MetadataIndex`]
@@ -512,23 +521,14 @@ impl<'a> DecodedAccessionStemEntry<'a> {
     pub fn to_domain_query(self) -> crate::p3d::AccessionDomainQuery<'a> {
         if let Some(r) = self.domain_range {
             let trimmed = self.stem_with_species.trim();
-            let uniref_stripped = trimmed
-                .strip_prefix("UniRef100_")
-                .or_else(|| trimmed.strip_prefix("UniRef90_"))
-                .or_else(|| trimmed.strip_prefix("UniRef50_"))
-                .unwrap_or(trimmed);
-            let no_version = uniref_stripped
-                .split_once('.')
-                .map_or(uniref_stripped, |(stem, _ver)| stem);
-            let bare_accession = no_version
-                .split_once('_')
-                .map_or(no_version, |(bare, _species)| bare);
+            let (stem_without_range, bare_accession) =
+                crate::p3d::AccessionDomainQuery::parse_stem_without_range(trimmed);
             let domain_range_1based = NonZeroU16::new(r.start)
                 .zip(NonZeroU16::new(r.end()))
                 .filter(|(s, e)| s <= e);
             crate::p3d::AccessionDomainQuery {
                 raw_query: trimmed,
-                stem_without_range: no_version,
+                stem_without_range,
                 bare_accession,
                 domain_range_1based,
             }
@@ -1058,7 +1058,7 @@ impl crate::metadata::MetadataIndex {
 
         collect_prefix(base);
         if bare.len() == base.len() {
-            for uniref_prefix in ["UniRef100_", "UniRef90_", "UniRef50_"] {
+            for uniref_prefix in ["UniRef100_", "UniRef90_", "UniRef50_", "sp|", "tr|"] {
                 let prefixed = format!("{uniref_prefix}{bare}");
                 collect_prefix(&prefixed);
             }
@@ -1077,10 +1077,18 @@ impl crate::metadata::MetadataIndex {
     }
 }
 
-/// Strips an optional `UniRef100_`, `UniRef90_`, or `UniRef50_` cluster prefix from an accession stem.
+/// Strips an optional `UniRef100_`, `UniRef90_`, `UniRef50_`, or `sp|<acc>|` / `tr|<acc>|` prefix from an accession stem.
 #[inline]
 #[must_use]
 pub fn strip_uniref_prefix(accession: &str) -> &str {
+    if let Some(after_db) = accession
+        .strip_prefix("sp|")
+        .or_else(|| accession.strip_prefix("tr|"))
+    {
+        return after_db
+            .split_once('|')
+            .map_or(after_db, |(acc_part, _)| acc_part);
+    }
     accession
         .strip_prefix("UniRef100_")
         .or_else(|| accession.strip_prefix("UniRef90_"))

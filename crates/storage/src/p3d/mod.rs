@@ -16,7 +16,8 @@ pub use self::format::{
     P3dChainInput, P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView,
     P3dStructuralQueryInput, P3dStructuralSearchHitDto, P3dVariantInput, RawP3dFooter,
     RawP3dHeader, ResidueContactMeasurementDto, ResidueContactQuery, ResolvedP3dChain,
-    ResolvedSequenceEnsemble3D, StoredEnsemble3D, compute_p3d_header_crc32c,
+    ResolvedSequenceEnsemble3D, StoredEnsemble3D, compute_p3d_header_crc32c, find_best_p3d_in_dir,
+    resolve_companion_p3d_path,
 };
 pub use self::reader::{
     P3dPackedResidueTable, P3dResidueSlice, StructureVaultReader, evaluate_3d_geometry_report,

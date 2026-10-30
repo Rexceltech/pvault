@@ -1,6 +1,8 @@
 //! Front-Coded Accession Bucket Binary Search, Prefix/Stem Scans & Page Visitors (`pvault_storage::metadata::index::scans`).
 
-use super::{DecodedAccessionStemEntry, MetadataIndex, UniRef100PrefixPresence};
+use super::{
+    DecodedAccessionStemEntry, MetadataIndex, UniProtPipePrefixPresence, UniRef100PrefixPresence,
+};
 use crate::metadata::ACC_BUCKET_SIZE;
 use crate::metadata::accession::{
     RawAccessionSlotRef, cmp_stem_and_species_bytes, decode_accession_entry,
@@ -313,6 +315,21 @@ impl MetadataIndex {
             UniRef100PrefixPresence::Absent
         } else {
             UniRef100PrefixPresence::Present
+        }
+    }
+
+    /// Probes in $O(\log B)$ time whether any accession in this index begins with `"sp|"` or `"tr|"`.
+    #[must_use]
+    pub fn uniprot_pipe_prefix_presence(&self) -> UniProtPipePrefixPresence {
+        let has_sp_pipe = !self
+            .scan_accession_prefix("sp|", NonZeroU32::MIN)
+            .is_empty();
+        let has_tr_pipe = !self
+            .scan_accession_prefix("tr|", NonZeroU32::MIN)
+            .is_empty();
+        UniProtPipePrefixPresence {
+            has_sp_pipe,
+            has_tr_pipe,
         }
     }
 

@@ -19,7 +19,11 @@ use pvault_storage::writer::VaultWriter;
 use std::io::Write;
 use std::time::Instant;
 
-pub(crate) fn cmd_ingest(args: &IngestArgs, compute_threads: usize) -> anyhow::Result<()> {
+pub(crate) fn cmd_ingest(
+    args: &IngestArgs,
+    explicit_p3d: Option<&std::path::Path>,
+    compute_threads: usize,
+) -> anyhow::Result<()> {
     let source = IngestSource::resolve_multi(
         &args.input,
         args.format.into(),
@@ -64,7 +68,47 @@ pub(crate) fn cmd_ingest(args: &IngestArgs, compute_threads: usize) -> anyhow::R
         peak_rss,
         total_elapsed
     );
+    prewarm_companion_p3d_join_for_vault(&args.output, explicit_p3d);
     Ok(())
+}
+
+fn prewarm_companion_p3d_join_for_vault(
+    vault_path: &std::path::Path,
+    explicit_p3d: Option<&std::path::Path>,
+) {
+    if let Ok(service) = open_vault_service(vault_path, explicit_p3d)
+        && service.structure_vault().is_some()
+    {
+        service.prewarm_p3d_join_index();
+    }
+}
+
+fn refresh_sibling_p3d_join_sidecars(p3d_output_path: &std::path::Path) {
+    let parent = p3d_output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".p3d.p1d") {
+            continue;
+        }
+        if p.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pvault"))
+            && p.is_file()
+            && pvault_storage::p3d::resolve_companion_p3d_path(&p, None)
+                .is_some_and(|comp| comp == p3d_output_path)
+        {
+            prewarm_companion_p3d_join_for_vault(&p, Some(p3d_output_path));
+        }
+    }
 }
 
 pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyhow::Result<()> {
@@ -102,6 +146,7 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
     };
     let t0 = Instant::now();
     let stats = ingest_3d_paths(&args.input, &args.output, &options)?;
+    refresh_sibling_p3d_join_sidecars(&args.output);
     let total_elapsed = t0.elapsed();
     let peak_rss = read_proc_status_mib("VmHWM:");
     let out_bytes = stats.output_p3d_bytes;
@@ -153,6 +198,7 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
 pub(crate) fn cmd_merge_3d(args: &Merge3dArgs, compute_threads: usize) -> anyhow::Result<()> {
     let t0 = Instant::now();
     let stats = merge_p3d_vaults(&args.input, &args.output, &P3dIngestOptions::default())?;
+    refresh_sibling_p3d_join_sidecars(&args.output);
     let total_elapsed = t0.elapsed();
     let peak_rss = read_proc_status_mib("VmHWM:");
     let out_bytes = stats.output_p3d_bytes;
@@ -319,6 +365,7 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
             "total_residues": total_residues,
             "sources": sources_json,
             "licenses": licenses_json,
+            "structure_sources": p3d.source_breakdown(),
             "sections": sections_json,
             "provenance": prov,
         });
@@ -450,6 +497,19 @@ fn inspect_vault_overview(
                     || "none".to_owned(),
                     pvault_core::types::Sha256Digest::to_hex
                 )
+            );
+        }
+    }
+    if !overview.structure_sources.is_empty() {
+        println!("  Companion 3D Structure Sources:");
+        for src in &overview.structure_sources {
+            println!(
+                "    {:<16} ({}, {}): {:>10} chains [{}]",
+                src.source_id,
+                src.source_name,
+                src.source_version,
+                src.chain_count,
+                src.spdx_license,
             );
         }
     }

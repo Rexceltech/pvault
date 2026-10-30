@@ -2,58 +2,351 @@
 //! (`pvault_ingest::a3m_ingest::quartet_types`).
 
 use super::{
-    BorrowedHeaderView, DEFAULT_MAX_DENSE_MEM_ID, DEFAULT_MAX_IN_MEMORY_ARENA_BYTES,
-    pack_residues_5bit, packed_5bit_byte_len, unpack_residues_5bit,
+    BorrowedHeaderView, BufferedFileStream, DEFAULT_MAX_DENSE_MEM_ID,
+    DEFAULT_MAX_IN_MEMORY_ARENA_BYTES, STREAM_BUF_CAPACITY, has_ext_ci, open_buffered_stream,
+    pack_residues_5bit, packed_5bit_byte_len, parse_ascii_u32, trim_ascii_slice,
+    unpack_residues_5bit,
 };
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use memmap2::{Advice, Mmap};
 use pvault_core::types::{Residue, TaxId};
 use pvault_storage::spool::BufTempFile;
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-/// Resolved file paths for a 4-file `ColabFold` `tsv2exprofiledb` quartet (`<prefix>_h.tsv`, `<prefix>_aln.tsv`, `<prefix>_seq.tsv`).
-#[derive(Clone, Debug)]
+/// Closed sum type distinguishing legacy `.tsv`/`.tsv.gz` quartets from prebuilt `MMseqs2`
+/// `exprofiledb` `ffindex` quartets (`2503` / `2601` / `2023+`, `INV-INGEST-EXPROFILE-ZERO-EXPAND`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColabFoldQuartetLayout {
+    /// Legacy `2302` / `202108` `.tsv` or `.tsv.gz` 2-column / 12-column streams.
+    Tsv {
+        header: PathBuf,
+        aln: PathBuf,
+        seq: PathBuf,
+    },
+    /// Prebuilt `MMseqs2` `exprofiledb` `ffindex` files (`2503` / `2601` / `2023+`).
+    ExprofileFfindex {
+        header_data: PathBuf,
+        header_index: PathBuf,
+        aln_data: PathBuf,
+        aln_index: PathBuf,
+        seq_data: PathBuf,
+        seq_index: PathBuf,
+        tax_mapping: Option<PathBuf>,
+    },
+}
+
+/// Resolved file paths for a 4-file `ColabFold` `tsv2exprofiledb` or `exprofiledb` quartet
+/// (`<prefix>_h.tsv[.gz]` / `<prefix>_seq_h`, `<prefix>_aln.tsv[.gz]` / `<prefix>_aln`, `<prefix>_seq.tsv[.gz]` / `<prefix>_seq`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColabFoldTsvQuartet {
     pub header: PathBuf,
     pub aln: PathBuf,
     pub seq: PathBuf,
 }
 
+impl ColabFoldTsvQuartet {
+    /// Returns the resolved [`ColabFoldQuartetLayout`] (`Tsv` or `ExprofileFfindex`) for this quartet.
+    #[must_use]
+    pub fn layout(&self) -> ColabFoldQuartetLayout {
+        if let (Some(header_index), Some(aln_index), Some(seq_index)) = (
+            ffindex_companion_path(&self.header),
+            ffindex_companion_path(&self.aln),
+            ffindex_companion_path(&self.seq),
+        ) {
+            return ColabFoldQuartetLayout::ExprofileFfindex {
+                header_data: self.header.clone(),
+                header_index,
+                aln_data: self.aln.clone(),
+                aln_index,
+                seq_data: self.seq.clone(),
+                seq_index,
+                tax_mapping: resolve_tax_mapping_path(&self.aln),
+            };
+        }
+        ColabFoldQuartetLayout::Tsv {
+            header: self.header.clone(),
+            aln: self.aln.clone(),
+            seq: self.seq.clone(),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn append_index_ext(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".index");
+    PathBuf::from(os)
+}
+
+#[inline]
+pub(crate) fn ffindex_companion_path(data_path: &Path) -> Option<PathBuf> {
+    if has_ext_ci(data_path, "tsv") || has_ext_ci(data_path, "gz") {
+        return None;
+    }
+    let idx = append_index_ext(data_path);
+    idx.is_file().then_some(idx)
+}
+
+pub(crate) fn resolve_tax_mapping_path(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let file_name = path.file_name()?.to_str()?;
+    let base_stem = strip_colabfold_component_suffix(file_name)?;
+    let mapping = dir.join(format!("{base_stem}_mapping"));
+    mapping.is_file().then_some(mapping)
+}
+
+fn strip_colabfold_component_suffix(file_name: &str) -> Option<&str> {
+    let without_gz = file_name
+        .strip_suffix(".gz")
+        .or_else(|| file_name.strip_suffix(".GZ"))
+        .unwrap_or(file_name);
+    let without_ext = without_gz
+        .strip_suffix(".tsv")
+        .or_else(|| without_gz.strip_suffix(".TSV"))
+        .or_else(|| without_gz.strip_suffix(".index"))
+        .or_else(|| without_gz.strip_suffix(".INDEX"))
+        .or_else(|| without_gz.strip_suffix(".dbtype"))
+        .or_else(|| without_gz.strip_suffix(".DBTYPE"))
+        .unwrap_or(without_gz);
+    if without_ext.is_empty() {
+        return None;
+    }
+    let base_stem = without_ext
+        .strip_suffix("_seq_h")
+        .or_else(|| without_ext.strip_suffix("_aln"))
+        .or_else(|| without_ext.strip_suffix("_seq"))
+        .or_else(|| without_ext.strip_suffix("_h"))
+        .or_else(|| without_ext.strip_suffix("_mapping"))
+        .unwrap_or(without_ext);
+    (!base_stem.is_empty()).then_some(base_stem)
+}
+
 fn find_tsv_variant(dir: &Path, stem: &str, suffix: &str) -> Option<PathBuf> {
     let p1 = dir.join(format!("{stem}{suffix}.tsv"));
-    if p1.exists() {
+    if p1.is_file() {
         return Some(p1);
     }
     let p2 = dir.join(format!("{stem}{suffix}.tsv.gz"));
-    if p2.exists() {
+    if p2.is_file() {
         return Some(p2);
     }
     None
 }
 
-pub(crate) fn resolve_colabfold_tsv_quartet(input: &Path) -> Option<ColabFoldTsvQuartet> {
-    let dir = input.parent()?;
-    let file_name = input.file_name()?.to_str()?;
-    let without_gz = file_name
-        .strip_suffix(".gz")
-        .or_else(|| file_name.strip_suffix(".GZ"))
-        .unwrap_or(file_name);
-    let raw_stem = without_gz
-        .strip_suffix(".tsv")
-        .or_else(|| without_gz.strip_suffix(".TSV"))?;
-    let base_stem = raw_stem
-        .strip_suffix("_aln")
-        .or_else(|| raw_stem.strip_suffix("_seq"))
-        .or_else(|| raw_stem.strip_suffix("_h"))
-        .unwrap_or(raw_stem);
-
+fn resolve_quartet_in_dir_by_stem(dir: &Path, base_stem: &str) -> Option<ColabFoldTsvQuartet> {
+    let ff_header = dir.join(format!("{base_stem}_seq_h"));
+    let ff_aln = dir.join(format!("{base_stem}_aln"));
+    let ff_seq = dir.join(format!("{base_stem}_seq"));
+    if ff_header.is_file()
+        && append_index_ext(&ff_header).is_file()
+        && ff_aln.is_file()
+        && append_index_ext(&ff_aln).is_file()
+        && ff_seq.is_file()
+        && append_index_ext(&ff_seq).is_file()
+    {
+        return Some(ColabFoldTsvQuartet {
+            header: ff_header,
+            aln: ff_aln,
+            seq: ff_seq,
+        });
+    }
     let header = find_tsv_variant(dir, base_stem, "_h")?;
     let aln = find_tsv_variant(dir, base_stem, "_aln")?;
     let seq = find_tsv_variant(dir, base_stem, "_seq")?;
     Some(ColabFoldTsvQuartet { header, aln, seq })
+}
+
+pub(crate) fn resolve_colabfold_tsv_quartet(input: &Path) -> Option<ColabFoldTsvQuartet> {
+    if input.is_dir() {
+        let mut names: Vec<String> = std::fs::read_dir(input)
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|name| {
+                name.ends_with("_aln.index")
+                    || name.ends_with("_aln.tsv")
+                    || name.ends_with("_aln.tsv.gz")
+            })
+            .collect();
+        names.sort_unstable();
+        for name in names {
+            if let Some(stem) = strip_colabfold_component_suffix(&name)
+                && let Some(q) = resolve_quartet_in_dir_by_stem(input, stem)
+            {
+                return Some(q);
+            }
+        }
+        return None;
+    }
+
+    let dir = input.parent()?;
+    let file_name = input.file_name()?.to_str()?;
+    let base_stem = strip_colabfold_component_suffix(file_name)?;
+    resolve_quartet_in_dir_by_stem(dir, base_stem)
+}
+
+/// Zero-expansion streaming reader for an `MMseqs2` `ffindex` pair (`<name>` + `<name>.index`,
+/// `INV-INGEST-EXPROFILE-ZERO-EXPAND`).
+pub(crate) struct FfindexRecordStream {
+    index_reader: BufReader<File>,
+    data_reader: BufReader<File>,
+    data_file_len: u64,
+    cursor_offset: u64,
+    index_line_buf: Vec<u8>,
+    payload_buf: Vec<u8>,
+}
+
+impl FfindexRecordStream {
+    pub(crate) fn open(data_path: &Path, index_path: &Path) -> anyhow::Result<Self> {
+        let data_file = File::open(data_path)?;
+        let data_file_len = data_file.metadata()?.len();
+        let index_file = File::open(index_path)?;
+        Ok(Self {
+            index_reader: BufReader::with_capacity(STREAM_BUF_CAPACITY, index_file),
+            data_reader: BufReader::with_capacity(STREAM_BUF_CAPACITY, data_file),
+            data_file_len,
+            cursor_offset: 0,
+            index_line_buf: Vec::with_capacity(128),
+            payload_buf: Vec::with_capacity(4096),
+        })
+    }
+
+    pub(crate) fn next_record(&mut self) -> anyhow::Result<Option<(u32, &[u8])>> {
+        loop {
+            self.index_line_buf.clear();
+            if self
+                .index_reader
+                .read_until(b'\n', &mut self.index_line_buf)?
+                == 0
+            {
+                return Ok(None);
+            }
+            let trimmed = trim_ascii_slice(&self.index_line_buf);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cols = trimmed.split(|&b| b == b'\t');
+            let (Some(id_s), Some(off_s), Some(len_s)) = (cols.next(), cols.next(), cols.next())
+            else {
+                anyhow::bail!("Malformed ffindex line: expected 3 tab-separated columns");
+            };
+            let record_id = parse_ascii_u32(id_s)
+                .ok_or_else(|| anyhow::anyhow!("Invalid ffindex record ID"))?;
+            let offset = parse_ascii_u64(off_s)
+                .ok_or_else(|| anyhow::anyhow!("Invalid ffindex offset for record {record_id}"))?;
+            let length = parse_ascii_u64(len_s)
+                .ok_or_else(|| anyhow::anyhow!("Invalid ffindex length for record {record_id}"))?;
+
+            if offset < self.cursor_offset {
+                anyhow::bail!(
+                    "Non-monotonic ffindex offset {offset} < cursor {} at record {record_id}",
+                    self.cursor_offset
+                );
+            }
+            let end_offset = offset.checked_add(length).ok_or_else(|| {
+                anyhow::anyhow!("ffindex offset+length overflow at record {record_id}")
+            })?;
+            if end_offset > self.data_file_len {
+                anyhow::bail!(
+                    "ffindex record {record_id} span {offset}..{end_offset} exceeds data file length {}",
+                    self.data_file_len
+                );
+            }
+
+            let skip = offset - self.cursor_offset;
+            if skip > 0 {
+                std::io::copy(
+                    &mut (&mut self.data_reader).take(skip),
+                    &mut std::io::sink(),
+                )?;
+            }
+            let len_usize = usize::try_from(length)?;
+            self.payload_buf.resize(len_usize, 0);
+            self.data_reader.read_exact(&mut self.payload_buf)?;
+            self.cursor_offset = end_offset;
+
+            let mut end = self.payload_buf.len();
+            while end > 0 && matches!(self.payload_buf[end - 1], 0 | b'\n' | b'\r' | b' ' | b'\t') {
+                end -= 1;
+            }
+            return Ok(Some((record_id, &self.payload_buf[..end])));
+        }
+    }
+}
+
+#[inline]
+fn parse_ascii_u64(slice: &[u8]) -> Option<u64> {
+    let trimmed = trim_ascii_slice(slice);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in trimmed {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+/// Unified streaming reader yielding `(MemberSeqId_u32, payload_bytes)` across both `.tsv[.gz]`
+/// (`<id>\t<payload>\n`) and `MMseqs2` `ffindex` (`<name>` + `<name>.index`) files.
+pub(crate) enum KeyedRecordStream {
+    Tsv {
+        reader: BufferedFileStream,
+        line_buf: Vec<u8>,
+    },
+    Ffindex(FfindexRecordStream),
+}
+
+impl KeyedRecordStream {
+    pub(crate) fn open(data_path: &Path) -> anyhow::Result<Self> {
+        if let Some(index_path) = ffindex_companion_path(data_path) {
+            Ok(Self::Ffindex(FfindexRecordStream::open(
+                data_path,
+                &index_path,
+            )?))
+        } else {
+            Ok(Self::Tsv {
+                reader: open_buffered_stream(data_path)?,
+                line_buf: Vec::with_capacity(1024),
+            })
+        }
+    }
+
+    pub(crate) fn next_record(&mut self) -> anyhow::Result<Option<(u32, &[u8])>> {
+        match self {
+            Self::Tsv { reader, line_buf } => {
+                let (mid, start, end) = loop {
+                    line_buf.clear();
+                    if reader.read_until(b'\n', line_buf)? == 0 {
+                        return Ok(None);
+                    }
+                    let Some(tab_pos) = line_buf.iter().position(|&b| b == b'\t') else {
+                        continue;
+                    };
+                    let Some(mid) = parse_ascii_u32(&line_buf[..tab_pos]) else {
+                        continue;
+                    };
+                    let rest = &line_buf[tab_pos + 1..];
+                    let rel_s = rest
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace() && *b != 0)
+                        .unwrap_or(rest.len());
+                    let rel_e = rest
+                        .iter()
+                        .rposition(|b| !b.is_ascii_whitespace() && *b != 0)
+                        .map_or(rel_s, |p| p + 1);
+                    break (mid, tab_pos + 1 + rel_s, tab_pos + 1 + rel_e);
+                };
+                Ok(Some((mid, &line_buf[start..end])))
+            }
+            Self::Ffindex(ff) => ff.next_record(),
+        }
+    }
 }
 
 /// Strongly-typed member sequence identifier in a `ColabFold` 4-file `tsv2exprofiledb` quartet.
@@ -700,7 +993,7 @@ pub(crate) fn decode_unified_spool_record<'a>(
     Ok(Some(BorrowedHeaderView {
         accession: acc,
         description: desc,
-        tax_id: TaxId::new(tax_raw),
+        tax_id: (tax_raw > 0).then(|| TaxId::new(tax_raw)).flatten(),
         pre_meta: None,
     }))
 }

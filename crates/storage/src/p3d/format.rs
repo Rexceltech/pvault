@@ -465,6 +465,49 @@ pub struct AccessionDomainQuery<'a> {
 }
 
 impl<'a> AccessionDomainQuery<'a> {
+    /// Strips `UniRef*_` or `sp|`/`tr|` prefixes, `.version`, and `_SPECIES` suffixes from a
+    /// range-stripped accession slice in $O(|\text{acc}|)$ with zero heap allocation, returning
+    /// `(stem_without_range, bare_accession)`.
+    #[inline]
+    #[must_use]
+    pub fn parse_stem_without_range(before_slash: &'a str) -> (&'a str, &'a str) {
+        if let Some(after_db) = before_slash
+            .strip_prefix("sp|")
+            .or_else(|| before_slash.strip_prefix("tr|"))
+        {
+            if let Some((acc_part, entry_part)) = after_db.split_once('|') {
+                let acc_no_ver = acc_part.split_once('.').map_or(acc_part, |(s, _)| s);
+                let bare_accession = acc_no_ver.split_once('_').map_or(acc_no_ver, |(b, _)| b);
+                let entry_no_ver = entry_part.split_once('.').map_or(entry_part, |(s, _)| s);
+                let stem_without_range = if entry_no_ver.is_empty() {
+                    bare_accession
+                } else {
+                    entry_no_ver
+                };
+                return (stem_without_range, bare_accession);
+            }
+            let no_version = after_db.split_once('.').map_or(after_db, |(s, _)| s);
+            let bare_accession = no_version.split_once('_').map_or(no_version, |(b, _)| b);
+            return (no_version, bare_accession);
+        }
+
+        let uniref_stripped = before_slash
+            .strip_prefix("UniRef100_")
+            .or_else(|| before_slash.strip_prefix("UniRef90_"))
+            .or_else(|| before_slash.strip_prefix("UniRef50_"))
+            .unwrap_or(before_slash);
+
+        let no_version = uniref_stripped
+            .split_once('.')
+            .map_or(uniref_stripped, |(stem, _ver)| stem);
+
+        let bare_accession = no_version
+            .split_once('_')
+            .map_or(no_version, |(bare, _species)| bare);
+
+        (no_version, bare_accession)
+    }
+
     /// Decomposes a `.pvault` sequence accession in $O(|\text{acc}|)$ with zero heap allocation.
     #[must_use]
     pub fn parse(raw: &'a str) -> Self {
@@ -485,27 +528,109 @@ impl<'a> AccessionDomainQuery<'a> {
             None => (trimmed, None),
         };
 
-        let uniref_stripped = before_slash
-            .strip_prefix("UniRef100_")
-            .or_else(|| before_slash.strip_prefix("UniRef90_"))
-            .or_else(|| before_slash.strip_prefix("UniRef50_"))
-            .unwrap_or(before_slash);
-
-        let no_version = uniref_stripped
-            .split_once('.')
-            .map_or(uniref_stripped, |(stem, _ver)| stem);
-
-        let bare_accession = no_version
-            .split_once('_')
-            .map_or(no_version, |(bare, _species)| bare);
+        let (stem_without_range, bare_accession) = Self::parse_stem_without_range(before_slash);
 
         Self {
             raw_query: trimmed,
-            stem_without_range: no_version,
+            stem_without_range,
             bare_accession,
             domain_range_1based,
         }
     }
+
+    /// Returns the 4 ordered candidate accession probes (`raw_query`, `stem_without_range`,
+    /// `bare_accession`, and `stem_without_range` stripped of any `_SPECIES` suffix) for `.p3d` joins.
+    #[inline]
+    #[must_use]
+    pub fn join_probes(&self) -> [&'a str; 4] {
+        let stem_bare = self
+            .stem_without_range
+            .split_once('_')
+            .map_or(self.stem_without_range, |(b, _)| b);
+        [
+            self.raw_query,
+            self.stem_without_range,
+            self.bare_accession,
+            stem_bare,
+        ]
+    }
+}
+
+/// Resolves the best `.p3d` structure vault inside `dir` following `INV-P3D-DISCOVERY-CANONICAL`:
+/// 1. `<dir>/structures.p3d` (canonical unified 3D structure vault)
+/// 2. `<dir>/<preferred_stem>.p3d` (exact companion stem match)
+/// 3. Largest `.p3d` file in `<dir>` (tie-broken lexicographically by filename)
+#[must_use]
+pub fn find_best_p3d_in_dir(
+    dir: &std::path::Path,
+    preferred_stem: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let canonical = dir.join("structures.p3d");
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    if let Some(stem) = preferred_stem.filter(|s| !s.is_empty()) {
+        let mut file_name = std::ffi::OsString::from(stem);
+        file_name.push(".p3d");
+        let companion = dir.join(file_name);
+        if companion.is_file() {
+            return Some(companion);
+        }
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(u64, std::ffi::OsString, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
+            && let Ok(meta) = entry.metadata()
+        {
+            let len = meta.len();
+            let fname = entry.file_name();
+            let replace = match &best {
+                None => true,
+                Some((best_len, best_name, _)) => {
+                    len > *best_len || (len == *best_len && fname < *best_name)
+                }
+            };
+            if replace {
+                best = Some((len, fname, path));
+            }
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
+/// Resolves the companion `.p3d` path for `vault_path` and optional `explicit_p3d` (`INV-P3D-DISCOVERY-CANONICAL`).
+#[must_use]
+pub fn resolve_companion_p3d_path(
+    vault_path: &std::path::Path,
+    explicit_p3d: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let preferred_stem = if vault_path.is_dir() {
+        None
+    } else {
+        vault_path.file_stem()
+    };
+    if let Some(exp) = explicit_p3d {
+        if exp.is_dir() {
+            return find_best_p3d_in_dir(exp, preferred_stem);
+        }
+        return exp.is_file().then(|| exp.to_path_buf());
+    }
+    if vault_path.is_dir() {
+        return find_best_p3d_in_dir(vault_path, None);
+    }
+    let parent = vault_path.parent()?;
+    let parent_dir = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    find_best_p3d_in_dir(parent_dir, preferred_stem)
 }
 
 /// Maximum number of `.p3d` chains validated via full $O(N_{\text{chains}})$ relational scan
@@ -1353,5 +1478,58 @@ mod tests {
             .err()
             .expect("VerifyAllCrc32c must catch interior chain 500 corruption");
         assert!(err_mid.to_string().contains("Chain 500 has zero SeqHash64"));
+    }
+
+    #[test]
+    fn accession_domain_query_parses_uniprot_pipe_and_uniref_prefixes() {
+        let sp = AccessionDomainQuery::parse("sp|Q6GZX4|001R_FRG3G");
+        assert_eq!(sp.raw_query, "sp|Q6GZX4|001R_FRG3G");
+        assert_eq!(sp.stem_without_range, "001R_FRG3G");
+        assert_eq!(sp.bare_accession, "Q6GZX4");
+        assert_eq!(sp.domain_range_1based, None);
+        assert_eq!(
+            sp.join_probes(),
+            ["sp|Q6GZX4|001R_FRG3G", "001R_FRG3G", "Q6GZX4", "001R"]
+        );
+
+        let tr = AccessionDomainQuery::parse("tr|A0A1R0GM38.1|A0A1R0GM38_9FUNG/10-80");
+        assert_eq!(tr.stem_without_range, "A0A1R0GM38_9FUNG");
+        assert_eq!(tr.bare_accession, "A0A1R0GM38");
+        assert_eq!(
+            tr.domain_range_1based.map(|(s, e)| (s.get(), e.get())),
+            Some((10, 80))
+        );
+    }
+
+    #[test]
+    fn resolve_companion_p3d_path_prefers_structures_p3d() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let vault_path = dir.join("pfam_a.pvault");
+        std::fs::write(&vault_path, b"dummy")?;
+
+        let legacy_stem = dir.join("pfam_a.p3d");
+        std::fs::write(&legacy_stem, b"1234567890")?;
+        let other_large = dir.join("afdb_swissprot.p3d");
+        std::fs::write(&other_large, b"12345678901234567890")?;
+
+        // Without structures.p3d, exact <stem>.p3d wins over larger unrelated .p3d
+        assert_eq!(
+            resolve_companion_p3d_path(&vault_path, None),
+            Some(legacy_stem)
+        );
+
+        // Once structures.p3d exists, it takes canonical priority
+        let canonical = dir.join("structures.p3d");
+        std::fs::write(&canonical, b"1234")?;
+        assert_eq!(
+            resolve_companion_p3d_path(&vault_path, None),
+            Some(canonical.clone())
+        );
+        assert_eq!(
+            resolve_companion_p3d_path(&vault_path, Some(dir)),
+            Some(canonical)
+        );
+        Ok(())
     }
 }

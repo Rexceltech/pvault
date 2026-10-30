@@ -849,6 +849,37 @@ impl<'a> SoaStructure3dView<'a> {
         StructureSource::from_u8(self.source_kind(chain_idx))
     }
 
+    /// Aggregates per-source chain counts in a single contiguous byte-array pass over
+    /// `Structure3dColumnId::SourceKind`, ordered deterministically by descending `chain_count`
+    /// and tie-broken by [`StructureSource::priority_rank`].
+    #[must_use]
+    pub fn summarize_sources(&self) -> Vec<crate::types::StructureSourceSummaryDto> {
+        let mut counts = [0u64; 256];
+        for &b in self.u8_columns[Structure3dColumnId::SourceKind.as_usize()] {
+            counts[b as usize] += 1;
+        }
+        let mut out = Vec::new();
+        for src in StructureSource::ALL {
+            let cnt = counts[src.as_u8() as usize];
+            if cnt > 0 {
+                out.push((
+                    src,
+                    crate::types::StructureSourceSummaryDto::from_source(
+                        src,
+                        src.default_license_kind(),
+                        cnt,
+                    ),
+                ));
+            }
+        }
+        out.sort_by(|(sa, a), (sb, b)| {
+            b.chain_count
+                .cmp(&a.chain_count)
+                .then_with(|| sa.priority_rank().cmp(&sb.priority_rank()))
+        });
+        out.into_iter().map(|(_, dto)| dto).collect()
+    }
+
     /// Returns the raw `LicenseKind` discriminant (`1..=255`) for `chain_idx`, transparently
     /// deriving from `source_kind` on legacy 6-column `.p3d` vaults (`license_col_offset == 0`).
     #[inline]

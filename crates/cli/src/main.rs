@@ -774,7 +774,7 @@ fn main() -> anyhow::Result<()> {
     let explicit_p3d = cli.p3d.as_deref();
 
     match cli.command {
-        Commands::Ingest(ref args) => cmd_ingest(args, compute_threads),
+        Commands::Ingest(ref args) => cmd_ingest(args, explicit_p3d, compute_threads),
         Commands::Ingest3d(ref args) => cmd_ingest_3d(args, compute_threads),
         Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
         Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),

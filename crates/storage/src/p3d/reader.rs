@@ -22,7 +22,7 @@ use pvault_core::search::prosite::PrositePattern;
 use pvault_core::types::{
     ByteExtent, ClusterId, ConformationStateRole, DatasetProvenance, LicenseKind, P3dChainId,
     ProvenanceView, RawP3dChainEntry, Residue, SectionKind, SeqId, State3Di, StructureSource,
-    TaxId,
+    StructureSourceSummaryDto, TaxId,
 };
 use std::num::NonZeroU16;
 use std::path::Path;
@@ -192,6 +192,7 @@ pub struct StructureVaultReader<S: VaultStorage = LocalP3dMmapStorage> {
     storage: S,
     companion_p1d: Arc<VaultReader<LocalMmapStorage>>,
     decode_luts: Box<StaticDecodeLutTables>,
+    source_breakdown: Vec<StructureSourceSummaryDto>,
 }
 
 impl StructureVaultReader<LocalP3dMmapStorage> {
@@ -213,6 +214,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         )?;
         let expected_chains = view.header().num_chains;
         let decode_luts = view.header().global_rans_cdfs.build_decode_luts();
+        let source_breakdown = view.soa_3d().summarize_sources();
         let local_path = storage.local_index_path().ok_or_else(|| {
             anyhow::anyhow!(
                 "StructureVaultReader requires local_index_path for companion .p3d.p1d core"
@@ -255,7 +257,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             storage,
             companion_p1d,
             decode_luts,
+            source_breakdown,
         })
+    }
+
+    /// Returns the cached constituent 3D dataset provenance breakdown (`INV-P3D-SOURCE-BREAKDOWN-O1`).
+    #[inline]
+    #[must_use]
+    pub fn source_breakdown(&self) -> &[StructureSourceSummaryDto] {
+        &self.source_breakdown
     }
 
     /// Explicitly verifies all `.p3d` and companion `.p3d.p1d` section CRC32C checksums.
@@ -361,7 +371,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let parsed_acc = query.accession.map(AccessionDomainQuery::parse);
 
         if let Some(ref pa) = parsed_acc {
-            for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
+            for probe in pa.join_probes() {
                 if probe.is_empty() {
                     continue;
                 }
@@ -443,7 +453,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             P3dChainSelector::ByAccession(trimmed) => {
                 let pa = AccessionDomainQuery::parse(trimmed);
                 let mut candidates = Vec::new();
-                for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
+                for probe in pa.join_probes() {
                     if probe.is_empty() {
                         continue;
                     }
@@ -763,7 +773,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let pa = AccessionDomainQuery::parse(pvault_acc);
         let view = self.index_view();
         let mut out = Vec::new();
-        for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
+        for probe in pa.join_probes() {
             if probe.is_empty() {
                 continue;
             }

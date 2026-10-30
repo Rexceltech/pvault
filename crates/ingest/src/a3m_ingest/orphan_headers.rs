@@ -2,17 +2,16 @@
 
 use super::fasta_tsv::FlatHeaderSpan;
 use super::quartet_types::{
-    CompactIdIndex, IndexSpoolWriter8B, MemberSeqId, MmapCompactIndex, PackedHeaderSpan,
-    RollingFadviseArenaWriter, SpanSlot,
+    CompactIdIndex, IndexSpoolWriter8B, KeyedRecordStream, MemberSeqId, MmapCompactIndex,
+    PackedHeaderSpan, RollingFadviseArenaWriter, SpanSlot, resolve_tax_mapping_path,
 };
 use super::{
-    BorrowedHeaderView, ORPHAN_HEADER_IN_MEM_LIMIT, open_buffered_stream, parse_ascii_u32,
-    parse_fasta_header_view, resolve_header_tax_id, split_fasta_header_tokens, trim_ascii_slice,
+    BorrowedHeaderView, ORPHAN_HEADER_IN_MEM_LIMIT, parse_ascii_u32, parse_fasta_header_view,
+    resolve_header_tax_id, split_fasta_header_tokens,
 };
 use pvault_core::types::TaxId;
 use pvault_storage::writer::clamp_str_to_u16_char_boundary;
 use std::fs::File;
-use std::io::BufRead;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -93,36 +92,74 @@ pub(crate) fn stream_headers_to_channel_deferred(
     stream_headers_to_channel_with_mode(header_path, tx, true);
 }
 
+struct TaxMappingStream {
+    stream: KeyedRecordStream,
+    peeked: Option<(u32, Option<TaxId>)>,
+}
+
+impl TaxMappingStream {
+    fn open_optional(header_path: &Path) -> Option<Self> {
+        let map_path = resolve_tax_mapping_path(header_path)?;
+        let stream = KeyedRecordStream::open(&map_path).ok()?;
+        Some(Self {
+            stream,
+            peeked: None,
+        })
+    }
+
+    fn lookup_lockstep(&mut self, target_mid: u32) -> Option<TaxId> {
+        loop {
+            if let Some((mid, tax)) = self.peeked {
+                if mid == target_mid {
+                    self.peeked = None;
+                    return tax;
+                } else if mid > target_mid {
+                    return None;
+                }
+                self.peeked = None;
+            }
+            let Ok(Some((mid, payload))) = self.stream.next_record() else {
+                return None;
+            };
+            let tax = parse_ascii_u32(payload)
+                .filter(|&v| v > 0)
+                .and_then(TaxId::new);
+            if mid == target_mid {
+                return tax;
+            } else if mid > target_mid {
+                self.peeked = Some((mid, tax));
+                return None;
+            }
+        }
+    }
+}
+
 fn stream_headers_to_channel_with_mode(
     header_path: &Path,
     tx: &std::sync::mpsc::SyncSender<anyhow::Result<HeaderStreamBatch>>,
     defer_tax_id: bool,
 ) {
     let run = || -> anyhow::Result<()> {
-        let mut reader = open_buffered_stream(header_path)?;
-        let mut raw_line = Vec::with_capacity(512);
+        let mut reader = KeyedRecordStream::open(header_path)?;
+        let mut tax_mapping = TaxMappingStream::open_optional(header_path);
         let mut batch = HeaderStreamBatch::new();
-        loop {
-            raw_line.clear();
-            if reader.read_until(b'\n', &mut raw_line)? == 0 {
-                break;
-            }
-            let trimmed = trim_ascii_slice(&raw_line);
-            let Some(tab_pos) = trimmed.iter().position(|&b| b == b'\t') else {
-                continue;
-            };
-            let Some(mid) = parse_ascii_u32(&trimmed[..tab_pos]) else {
-                continue;
-            };
-            let Ok(hdr_str) = std::str::from_utf8(&trimmed[tab_pos + 1..]) else {
+        while let Some((mid, hdr_bytes)) = reader.next_record()? {
+            let mapped_tax = tax_mapping.as_mut().and_then(|m| m.lookup_lockstep(mid));
+            let Ok(hdr_str) = std::str::from_utf8(hdr_bytes) else {
                 continue;
             };
             let (accession, description, tax_id) = if defer_tax_id {
                 let (acc, desc) = split_fasta_header_tokens(hdr_str);
-                (acc, desc, None)
+                let deferred_tax =
+                    if mapped_tax.is_some() && !desc.contains("OX=") && !desc.contains("TaxID=") {
+                        mapped_tax
+                    } else {
+                        None
+                    };
+                (acc, desc, deferred_tax)
             } else {
                 let view = parse_fasta_header_view(hdr_str);
-                (view.accession, view.description, view.tax_id)
+                (view.accession, view.description, view.tax_id.or(mapped_tax))
             };
             let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(accession);
             let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(description);
@@ -440,7 +477,7 @@ impl OrphanHeaderStore {
                 Ok(Some(BorrowedHeaderView {
                     accession: acc,
                     description: desc,
-                    tax_id: TaxId::new(tax_raw),
+                    tax_id: (tax_raw > 0).then(|| TaxId::new(tax_raw)).flatten(),
                     pre_meta: None,
                 }))
             }
