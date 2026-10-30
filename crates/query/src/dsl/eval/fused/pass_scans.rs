@@ -109,7 +109,9 @@ impl<S: VaultStorage> VaultService<S> {
                         }
                         *running = Some(intersected);
                     }
-                } else if !covers_all_buckets {
+                } else if !covers_all_buckets
+                    && !matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12)
+                {
                     let mut bucket_union = meta
                         .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
                         .clone();

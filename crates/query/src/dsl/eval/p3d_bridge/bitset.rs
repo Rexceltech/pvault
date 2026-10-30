@@ -466,7 +466,15 @@ impl ChainPassBitset {
         }
     }
 
-    /// Lock-free immutable bit test for a `ChainPassBitset` built with `eager_cold = true`.
+    /// Returns `true` iff every bit in `words` is already fully evaluated (built via
+    /// [`Self::from_split`] rather than [`Self::from_lazy_all`], with no deferred on-demand
+    /// `cold_evaluated` state).
+    #[inline]
+    pub(super) const fn is_fully_pre_evaluated(&self) -> bool {
+        !self.lazy_hot && self.cold_evaluated.is_empty()
+    }
+
+    /// Lock-free immutable bit test for a `ChainPassBitset` satisfying [`Self::is_fully_pre_evaluated`].
     #[inline]
     pub(super) fn test_pre_evaluated(&self, cid: P3dChainId) -> bool {
         let idx = cid.get() as usize;

@@ -41,7 +41,7 @@ impl<S: VaultStorage> VaultService<S> {
                 let eager_cold = split.cold_ss_preds.is_empty()
                     || (seq_to_chain.len() as u64).saturating_mul(4) >= num_chains;
                 let mut bs = ChainPassBitset::from_split(p3d, &soa, &split, eager_cold);
-                if eager_cold {
+                if bs.is_fully_pre_evaluated() {
                     project_all_acc_matches_pre_evaluated(seq_to_chain, &bs)
                 } else {
                     let mut out = RoaringBitmap::new();
@@ -71,7 +71,6 @@ impl<S: VaultStorage> VaultService<S> {
             }
             P3dCandidateScope::ConstrainedWith3d(ref candidates_with_3d) => {
                 let eager_cold = scope.candidate_count(join_idx) >= 32_768;
-                let is_pre_evaluated = split.cold_ss_preds.is_empty() || eager_cold;
                 let mut bitset = if split.should_pre_evaluate_bitset(num_chains, join_idx, &scope) {
                     Some(ChainPassBitset::from_split(p3d, &soa, &split, eager_cold))
                 } else if !split.cold_ss_preds.is_empty() {
@@ -79,14 +78,22 @@ impl<S: VaultStorage> VaultService<S> {
                 } else {
                     None
                 };
-                if is_pre_evaluated
-                    && let Some(ref bs) = bitset
-                    && let Some((min_seq, max_seq)) = contiguous_acc_matches_bounds(
+                if let Some(ref bs) = bitset
+                    && bs.is_fully_pre_evaluated()
+                    && let (Some(min_seq), Some(max_seq)) =
+                        (candidates_with_3d.min(), candidates_with_3d.max())
+                {
+                    let projected =
+                        project_seq_range_pre_evaluated(seq_to_chain, bs, min_seq, max_seq);
+                    if contiguous_acc_matches_bounds(
                         &join_idx.acc_matches,
                         candidates_with_3d.as_ref(),
                     )
-                {
-                    return project_seq_range_pre_evaluated(seq_to_chain, bs, min_seq, max_seq);
+                    .is_some()
+                    {
+                        return projected;
+                    }
+                    return projected & candidates_with_3d.as_ref();
                 }
                 project_constrained_with_3d(
                     p3d,
@@ -657,5 +664,11 @@ mod tests {
         let mut filtered = constrained.clone();
         filtered.remove(100);
         assert_eq!(contiguous_acc_matches_bounds(&acc, &filtered), None);
+    }
+
+    #[test]
+    fn lazy_all_chain_pass_bitset_is_never_marked_pre_evaluated() {
+        let lazy = ChainPassBitset::from_lazy_all(1024);
+        assert!(!lazy.is_fully_pre_evaluated());
     }
 }

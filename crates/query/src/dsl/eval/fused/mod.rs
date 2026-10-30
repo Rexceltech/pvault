@@ -51,11 +51,15 @@ impl<S: VaultStorage> VaultService<S> {
         let plan = FusedAndPlan::from_flat_conjuncts(flat);
         let mut running: Option<RoaringBitmap> = None;
 
-        let has_large_p3d = !plan.p3d_preds.is_empty()
-            && self
-                .structure_vault()
-                .is_some_and(|p3d| p3d.index_view().header().num_chains > 256);
+        let p3d_num_chains = self
+            .structure_vault()
+            .map_or(0, |p3d| p3d.index_view().header().num_chains);
+        let has_large_p3d = !plan.p3d_preds.is_empty() && p3d_num_chains > 256;
+        let has_selective_pass0 = candidates
+            .is_some_and(|c| c.len() <= p3d_num_chains.saturating_mul(4))
+            || !plan.tier0_exprs.is_empty();
         let defer_p3d_after_pass12 = has_large_p3d
+            && has_selective_pass0
             && !self.is_coindexed_p3d()
             && self.p3d_join_bitmaps().is_some()
             && (plan.has_pass1_or_pass2() || !plan.compiled_exact_biophys.is_empty());
