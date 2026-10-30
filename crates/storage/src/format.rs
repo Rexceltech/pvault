@@ -828,37 +828,80 @@ pub fn compute_header_crc32c(header: &RawHeader) -> u32 {
     crc32c::crc32c(bytemuck::bytes_of(&copy))
 }
 
-/// Stateful $O(1)$ sequential cursor over members of a single cluster (`INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
+/// Exponential galloping search returning the largest index `rel` in `rem` (`rem` non-empty and
+/// `rem[0].first_seq_id <= raw_id`) such that `rem[rel].first_seq_id <= raw_id` (`INV-SORT-CLUSTER-GALLOP-11`).
+#[inline]
+#[must_use]
+pub fn gallop_cluster_index(rem: &[RawClusterMeta], raw_id: u32) -> usize {
+    debug_assert!(!rem.is_empty() && rem[0].first_seq_id <= raw_id);
+    let mut lo = 0usize;
+    let mut step = 1usize;
+    while step < rem.len() && rem[step].first_seq_id <= raw_id {
+        lo = step;
+        step <<= 1;
+    }
+    let hi = step.min(rem.len());
+    lo + rem[lo + 1..hi].partition_point(|c| c.first_seq_id <= raw_id)
+}
+
+/// Stateful $O(1)$ sequential cursor over members of a single cluster
+/// (`INV-CLUSTER-MEMBER-O1-RESOLVE-11`, `INV-STORAGE-CLUSTER-CURSOR-SLICE-16`).
 ///
-/// Advances `running_delta_offset` in a single `u32` addition (`prev_offset + prev_delta_len`)
+/// Pre-slices the cluster's `seq_lens` and `member_deltas` sub-slices once at construction time and
+/// advances `running_delta_offset` in a single `u32` addition (`prev_offset + prev_delta_len`)
 /// whenever `seq_id` is consecutive (`raw_id == expected_next_raw_id`), falling back to
 /// [`SeqDirView::delta_offset`] only when non-consecutive `seq_id` gaps occur.
 #[derive(Copy, Clone, Debug)]
 pub struct SequentialClusterMemberCursor<'a> {
     seq_dir: SeqDirView<'a>,
+    cluster_seq_lens: &'a [u16],
+    cluster_deltas: &'a [RawMemberDeltaEntry],
     cluster_id: ClusterId,
     first_seq_id: u32,
-    range_end: u32,
-    member_count: u32,
-    multi_member_seq_end: u64,
     expected_next_raw_id: u32,
     running_delta_offset: u32,
 }
 
 impl SequentialClusterMemberCursor<'_> {
+    /// Resolves `(pct_id_to_centroid, ClusterMemberRole)` for `raw_id` within this cluster in $O(1)$
+    /// without reading `seq_lens` or constructing [`SeqId`] (`INV-STORAGE-CLUSTER-CURSOR-SLICE-16`).
+    #[inline]
+    #[must_use]
+    pub fn resolve_role_and_pct_id(&mut self, raw_id: u32) -> Option<(u8, ClusterMemberRole)> {
+        let rel_idx = raw_id.checked_sub(self.first_seq_id)? as usize;
+        if rel_idx >= self.cluster_seq_lens.len() {
+            return None;
+        }
+        if rel_idx == 0 || self.cluster_deltas.is_empty() {
+            return Some((100, ClusterMemberRole::Centroid));
+        }
+        let d = *self.cluster_deltas.get(rel_idx - 1)?;
+        let offset = if raw_id == self.expected_next_raw_id {
+            ClusterDeltaOffset(self.running_delta_offset)
+        } else {
+            let seq_id = SeqId::new(raw_id)?;
+            self.seq_dir
+                .delta_offset(seq_id, self.cluster_id, self.first_seq_id)?
+        };
+        self.expected_next_raw_id = raw_id.saturating_add(1);
+        self.running_delta_offset = offset.as_u32().saturating_add(u32::from(d.local_delta_len));
+        Some((
+            d.pct_id_to_centroid,
+            ClusterMemberRole::DeltaRecord {
+                offset,
+                byte_len: d.local_delta_len,
+            },
+        ))
+    }
+
     /// Resolves `(RawSeqEntry, ClusterMemberRole)` for `seq_id` within this cluster in $O(1)$ time.
     #[inline]
     #[must_use]
     pub fn resolve(&mut self, seq_id: SeqId) -> Option<(RawSeqEntry, ClusterMemberRole)> {
         let raw_id = seq_id.get();
-        if raw_id < self.first_seq_id || raw_id >= self.range_end {
-            return None;
-        }
-        let seq_len = self.seq_dir.seq_len(seq_id)?;
-        if raw_id == self.first_seq_id
-            || self.member_count <= 1
-            || u64::from(raw_id) >= self.multi_member_seq_end
-        {
+        let rel_idx = raw_id.checked_sub(self.first_seq_id)? as usize;
+        let &seq_len = self.cluster_seq_lens.get(rel_idx)?;
+        if rel_idx == 0 || self.cluster_deltas.is_empty() {
             return Some((
                 RawSeqEntry {
                     seq_len,
@@ -869,9 +912,7 @@ impl SequentialClusterMemberCursor<'_> {
                 ClusterMemberRole::Centroid,
             ));
         }
-        let d = self
-            .seq_dir
-            .member_delta(seq_id, self.cluster_id, self.first_seq_id)?;
+        let d = *self.cluster_deltas.get(rel_idx - 1)?;
         let offset = if raw_id == self.expected_next_raw_id {
             ClusterDeltaOffset(self.running_delta_offset)
         } else {
@@ -1368,10 +1409,7 @@ impl<'a> PinnedIndexView<'a> {
             if raw_id < next_meta.first_seq_id {
                 return None;
             }
-            let rel = self.clusters[next_idx..]
-                .partition_point(|c| c.first_seq_id <= raw_id)
-                .checked_sub(1)?;
-            next_idx + rel
+            next_idx + gallop_cluster_index(&self.clusters[next_idx..], raw_id)
         } else {
             self.clusters[..cur_idx]
                 .partition_point(|c| c.first_seq_id <= raw_id)
@@ -1425,24 +1463,42 @@ impl<'a> PinnedIndexView<'a> {
     }
 
     /// Creates a stateful [`SequentialClusterMemberCursor`] for `cluster_id` and `cluster_meta`
-    /// (`INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
+    /// (`INV-CLUSTER-MEMBER-O1-RESOLVE-11`, `INV-STORAGE-CLUSTER-CURSOR-SLICE-16`).
     #[inline]
     #[must_use]
-    pub const fn sequential_cluster_member_cursor(
+    pub fn sequential_cluster_member_cursor(
         &self,
         cluster_id: ClusterId,
         cluster_meta: &RawClusterMeta,
     ) -> SequentialClusterMemberCursor<'a> {
+        let first_seq_id = cluster_meta.first_seq_id;
+        let range_end = first_seq_id.saturating_add(cluster_meta.member_count);
+        let lens = self.seq_dir.seq_lens;
+        let start_idx = (first_seq_id as usize).min(lens.len());
+        let end_idx = (range_end as usize).min(lens.len());
+        let cluster_seq_lens = &lens[start_idx..end_idx];
+
+        let cluster_deltas = if cluster_meta.member_count > 1
+            && u64::from(first_seq_id) < self.header.multi_member_seq_end
+            && let Some(first_nc) = first_seq_id.checked_sub(cluster_id.get())
+        {
+            let deltas = self.seq_dir.member_deltas;
+            let nc_start = (first_nc as usize).min(deltas.len());
+            let nc_end = nc_start
+                .saturating_add((cluster_meta.member_count - 1) as usize)
+                .min(deltas.len());
+            &deltas[nc_start..nc_end]
+        } else {
+            &[]
+        };
+
         SequentialClusterMemberCursor {
             seq_dir: self.seq_dir,
+            cluster_seq_lens,
+            cluster_deltas,
             cluster_id,
-            first_seq_id: cluster_meta.first_seq_id,
-            range_end: cluster_meta
-                .first_seq_id
-                .saturating_add(cluster_meta.member_count),
-            member_count: cluster_meta.member_count,
-            multi_member_seq_end: self.header.multi_member_seq_end,
-            expected_next_raw_id: cluster_meta.first_seq_id.saturating_add(1),
+            first_seq_id,
+            expected_next_raw_id: first_seq_id.saturating_add(1),
             running_delta_offset: 0,
         }
     }

@@ -12,11 +12,14 @@
 //! - `INV-SORT-MW-STRATA-8`: Section 4 `LengthBucket` stratum pruning & integer `seq_len` pre-gate for `MwAsc` / `MwDesc`.
 //! - `INV-SORT-ADAPTIVE-ITER-9`: Span-density-aware `BitmapScanStrategy` dispatch (`SingleContiguousRange`, `ContiguousRuns`, `SparseElements`).
 //! - `INV-SORT-SIMD-CUTOFF-10`: 64-byte SIMD cutoff skipping in `push_planar_biophys_slice`.
+//! - `INV-SORT-CLUSTER-GALLOP-11`: Exponential galloping cluster lookup in `resolve_multi_cluster_from` and `>=` tie-cutoff cluster skipping.
+//! - `INV-SORT-U16-SIMD-CUTOFF-12`: 64-element SIMD `u16` cutoff skipping in `push_seq_len_slice` and `push_mw_slice` + contiguous-range stratum bypass.
 
 use pvault_core::biophysics::{SoaBiophysView, eval_u8_range_mask64_exact, member_mw_deca_da};
+use pvault_core::simd::eval_u16_range_mask64_exact;
 use pvault_core::sort::{TopKHist256, TopKU64Selector};
 use pvault_core::types::{BiophysicsColumnId, ClusterId, LengthBucket, RawClusterMeta, SeqId};
-use pvault_storage::format::PinnedIndexView;
+use pvault_storage::format::{PinnedIndexView, gallop_cluster_index};
 use roaring::RoaringBitmap;
 
 use super::super::ast::FilterSortOrder;
@@ -155,10 +158,34 @@ fn contiguous_raw_id_range(
 }
 
 /// Returns `true` when Section 4 `LengthBucket` stratum intersection is faster than scanning
-/// `bitmap` directly (`bitmap_len >= 32_768` AND `bitmap_len >= total_seqs / 64`, `INV-SORT-STRATA-DENSITY-7`).
+/// `bitmap` directly (`total_seqs > 4_194_304`, non-contiguous `bitmap`, `bitmap_len >= min_candidates`,
+/// AND `bitmap_len >= total_seqs / 64`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-U16-SIMD-CUTOFF-12`).
+///
+/// For exact sequence-length sorts (`is_exact_len_sort == true`), `LengthBucket`s form a strictly
+/// disjoint partition so only 1 stratum intersection is needed (`min_candidates = 32_768`); for
+/// molecular-weight sorts (`is_exact_len_sort == false`), residue-mass variance (`57..188 Da`)
+/// causes 4–8 bucket intersections, so direct SIMD `push_mw_slice` scanning is faster up to
+/// `4_194_304` candidates.
 #[inline]
-fn should_use_length_strata(bitmap_len: u64, total_seqs: usize) -> bool {
-    bitmap_len >= 32_768 && usize::try_from(bitmap_len).unwrap_or(usize::MAX) >= (total_seqs / 64)
+fn should_use_length_strata(
+    bitmap: &RoaringBitmap,
+    total_seqs: usize,
+    is_exact_len_sort: bool,
+) -> bool {
+    if total_seqs <= 4_194_304 {
+        return false;
+    }
+    let min_candidates = if is_exact_len_sort { 32_768 } else { 4_194_305 };
+    let bitmap_len = bitmap.len();
+    if bitmap_len < min_candidates
+        || usize::try_from(bitmap_len).unwrap_or(usize::MAX) < (total_seqs / 64)
+    {
+        return false;
+    }
+    !matches!(
+        classify_bitmap_scan(bitmap, total_seqs),
+        BitmapScanStrategy::SingleContiguousRange { .. }
+    )
 }
 
 /// Clamps an inclusive contiguous sequence-ID run from [`roaring::bitmap::Iter::next_range`]
@@ -340,14 +367,78 @@ fn select_planar_biophys_u8(
 }
 
 #[inline]
-fn push_seq_len_slice(sel: &mut TopKU64Selector, slice: &[u16], start_id: u32, desc: bool) {
-    for (raw_id, &len) in (start_id..).zip(slice) {
+fn push_seq_len_scalar(sel: &mut TopKU64Selector, slice: &[u16], start_id: u32, desc: bool) {
+    for (i, &len) in slice.iter().enumerate() {
         let primary = if desc {
             u32::from(!len)
         } else {
             u32::from(len)
         };
+        if primary <= sel.threshold_primary_u32() {
+            let raw_id = start_id.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
+            sel.push(primary, raw_id);
+        }
+    }
+}
+
+#[inline]
+fn push_seq_len_slice(sel: &mut TopKU64Selector, slice: &[u16], start_id: u32, desc: bool) {
+    if slice.len() < 64 {
+        push_seq_len_scalar(sel, slice, start_id, desc);
+        return;
+    }
+
+    let mut pos = 0usize;
+    while pos < slice.len() && sel.threshold_primary_u32() >= u32::from(u16::MAX) {
+        let len = slice[pos];
+        let primary = if desc {
+            u32::from(!len)
+        } else {
+            u32::from(len)
+        };
+        let raw_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
         sel.push(primary, raw_id);
+        pos += 1;
+    }
+
+    while let Some(chunk) = slice.get(pos..).and_then(|s| s.first_chunk::<64>()) {
+        let thresh = sel.threshold_primary_u32();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to u16::MAX before converting to u16"
+        )]
+        let thresh_u16 = thresh.min(u32::from(u16::MAX)) as u16;
+        let (req_lo, req_hi) = if desc {
+            (!thresh_u16, u16::MAX)
+        } else {
+            (0, thresh_u16)
+        };
+        let mut mask = eval_u16_range_mask64_exact(chunk, req_lo, req_hi);
+        if mask != 0 {
+            let chunk_start_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let len = chunk[bit];
+                let primary = if desc {
+                    u32::from(!len)
+                } else {
+                    u32::from(len)
+                };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bit is in 0..64 from u64::trailing_zeros"
+                )]
+                let raw_id = chunk_start_id.saturating_add(bit as u32);
+                sel.push(primary, raw_id);
+            }
+        }
+        pos += 64;
+    }
+
+    if pos < slice.len() {
+        let tail_start = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+        push_seq_len_scalar(sel, &slice[pos..], tail_start, desc);
     }
 }
 
@@ -401,7 +492,7 @@ fn select_seq_len_page(
     let seq_lens = view.seq_lens();
     let mut sel = TopKU64Selector::with_capacity(k);
 
-    if should_use_length_strata(bitmap.len(), seq_lens.len()) {
+    if should_use_length_strata(bitmap, seq_lens.len(), true) {
         let mut strata: Vec<RoaringBitmap> = Vec::with_capacity(LengthBucket::COUNT);
         let mut accumulated = 0usize;
 
@@ -582,10 +673,7 @@ fn resolve_multi_cluster_from(
         if raw_id < next_meta.first_seq_id {
             return None;
         }
-        let rel = clusters[next_idx..]
-            .partition_point(|c| c.first_seq_id <= raw_id)
-            .checked_sub(1)?;
-        next_idx + rel
+        next_idx + gallop_cluster_index(&clusters[next_idx..], raw_id)
     } else {
         clusters[..cur_idx]
             .partition_point(|c| c.first_seq_id <= raw_id)
@@ -625,6 +713,58 @@ fn mw_can_beat_threshold(seq_len: u16, desc: bool, threshold_primary: u32) -> bo
 }
 
 #[inline]
+fn mw_seq_len_bounds_for_threshold(desc: bool, threshold_primary: u32) -> (u16, u16) {
+    if threshold_primary >= u32::from(u16::MAX) {
+        return (0, u16::MAX);
+    }
+    if desc {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "threshold_primary < u32::from(u16::MAX) fits in u16"
+        )]
+        let req_mw = u32::from(!(threshold_primary as u16));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to u16::MAX before converting to u16"
+        )]
+        let lo = req_mw
+            .saturating_sub(3)
+            .div_ceil(19)
+            .min(u32::from(u16::MAX)) as u16;
+        (lo, u16::MAX)
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to u16::MAX before converting to u16"
+        )]
+        let hi = (threshold_primary / 5).min(u32::from(u16::MAX)) as u16;
+        (0, hi)
+    }
+}
+
+#[inline]
+fn push_mw_scalar(
+    sel: &mut TopKU64Selector,
+    seq_lens_slice: &[u16],
+    mass_slice: &[u8],
+    start_id: u32,
+    desc: bool,
+) {
+    let n = seq_lens_slice.len().min(mass_slice.len());
+    let lens = &seq_lens_slice[..n];
+    let masses = &mass_slice[..n];
+    for (i, &seq_len) in lens.iter().enumerate() {
+        if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
+            continue;
+        }
+        let mw = member_mw_deca_da(seq_len, masses[i]);
+        let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
+        let raw_id = start_id.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
+        sel.push(primary, raw_id);
+    }
+}
+
+#[inline]
 fn push_mw_slice(
     sel: &mut TopKU64Selector,
     seq_lens_slice: &[u16],
@@ -632,14 +772,53 @@ fn push_mw_slice(
     start_id: u32,
     desc: bool,
 ) {
-    let pairs = seq_lens_slice.iter().zip(mass_slice);
-    for (raw_id, (&seq_len, &mean_res_q)) in (start_id..).zip(pairs) {
-        if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
-            continue;
-        }
-        let mw = member_mw_deca_da(seq_len, mean_res_q);
+    let n = seq_lens_slice.len().min(mass_slice.len());
+    let lens = &seq_lens_slice[..n];
+    let masses = &mass_slice[..n];
+    if n < 64 {
+        push_mw_scalar(sel, lens, masses, start_id, desc);
+        return;
+    }
+
+    let mut pos = 0usize;
+    while pos < n && sel.threshold_primary_u32() >= u32::from(u16::MAX) {
+        let seq_len = lens[pos];
+        let mw = member_mw_deca_da(seq_len, masses[pos]);
         let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
+        let raw_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
         sel.push(primary, raw_id);
+        pos += 1;
+    }
+
+    while let Some(chunk) = lens.get(pos..).and_then(|s| s.first_chunk::<64>()) {
+        let (req_lo, req_hi) = mw_seq_len_bounds_for_threshold(desc, sel.threshold_primary_u32());
+        let mut mask = eval_u16_range_mask64_exact(chunk, req_lo, req_hi);
+        if mask != 0 {
+            let chunk_masses = &masses[pos..pos + 64];
+            let chunk_start_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let seq_len = chunk[bit];
+                if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
+                    continue;
+                }
+                let mw = member_mw_deca_da(seq_len, chunk_masses[bit]);
+                let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bit is in 0..64 from u64::trailing_zeros"
+                )]
+                let raw_id = chunk_start_id.saturating_add(bit as u32);
+                sel.push(primary, raw_id);
+            }
+        }
+        pos += 64;
+    }
+
+    if pos < n {
+        let tail_start = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+        push_mw_scalar(sel, &lens[pos..], &masses[pos..], tail_start, desc);
     }
 }
 
@@ -757,7 +936,7 @@ fn select_mw_page(
 
     let mut sel = TopKU64Selector::with_capacity(k);
 
-    if should_use_length_strata(bitmap.len(), seq_lens.len()) {
+    if should_use_length_strata(bitmap, seq_lens.len(), false) {
         let buckets_iter: [LengthBucket; LengthBucket::COUNT] = if desc {
             let mut rev = LengthBucket::ALL;
             rev.reverse();
@@ -828,8 +1007,9 @@ fn select_cluster_size_desc_page(
             if cur_raw >= range_end {
                 continue;
             }
-            // If this cluster's `primary` is strictly worse than `threshold_primary_u32()`, skip the entire cluster!
-            if primary > sel.threshold_primary_u32() {
+            // Since `raw_id` is scanned in strictly ascending order, any cluster with
+            // `primary >= sel.threshold_primary_u32()` cannot beat the existing `k` entries in `sel`.
+            if primary >= sel.threshold_primary_u32() {
                 bm_iter.advance_to(range_end);
                 peeked = bm_iter.next();
                 continue;
@@ -844,6 +1024,11 @@ fn select_cluster_size_desc_page(
                 }
                 range_a_matches += 1;
                 sel.push(primary, raw_id);
+                if primary >= sel.threshold_primary_u32() {
+                    bm_iter.advance_to(range_end);
+                    peeked = bm_iter.next();
+                    break;
+                }
                 peeked = bm_iter.next();
             }
         }
@@ -861,14 +1046,14 @@ fn select_cluster_size_desc_page(
             };
             let primary = !cmeta.member_count;
             let range_end = cmeta.first_seq_id.saturating_add(cmeta.member_count);
-            if primary > sel.threshold_primary_u32() {
+            if primary >= sel.threshold_primary_u32() {
                 cluster_cursor = cluster_cursor.saturating_add(1);
                 bm_iter.advance_to(range_end);
                 continue;
             }
             range_a_matches += 1;
             sel.push(primary, raw_id);
-            if primary > sel.threshold_primary_u32() {
+            if primary >= sel.threshold_primary_u32() {
                 cluster_cursor = cluster_cursor.saturating_add(1);
                 bm_iter.advance_to(range_end);
             }
@@ -929,7 +1114,7 @@ fn select_cluster_size_asc_page(
             if cur_raw >= range_end {
                 continue;
             }
-            if primary > sel.threshold_primary_u32() {
+            if primary >= sel.threshold_primary_u32() {
                 bm_iter.advance_to(range_end);
                 peeked = bm_iter.next();
                 continue;
@@ -943,6 +1128,11 @@ fn select_cluster_size_asc_page(
                     break;
                 }
                 sel.push(primary, raw_id);
+                if primary >= sel.threshold_primary_u32() {
+                    bm_iter.advance_to(range_end);
+                    peeked = bm_iter.next();
+                    break;
+                }
                 peeked = bm_iter.next();
             }
         }
@@ -959,13 +1149,13 @@ fn select_cluster_size_asc_page(
             };
             let primary = cmeta.member_count;
             let range_end = cmeta.first_seq_id.saturating_add(cmeta.member_count);
-            if primary > sel.threshold_primary_u32() {
+            if primary >= sel.threshold_primary_u32() {
                 cluster_cursor = cluster_cursor.saturating_add(1);
                 bm_iter.advance_to(range_end);
                 continue;
             }
             sel.push(primary, raw_id);
-            if primary > sel.threshold_primary_u32() {
+            if primary >= sel.threshold_primary_u32() {
                 cluster_cursor = cluster_cursor.saturating_add(1);
                 bm_iter.advance_to(range_end);
             }
@@ -1013,11 +1203,29 @@ mod tests {
     }
 
     #[test]
-    fn should_use_length_strata_respects_density_and_minimum_floor() {
-        assert!(!should_use_length_strata(32_767, 100_000));
-        assert!(should_use_length_strata(32_768, 100_000));
-        assert!(!should_use_length_strata(593_534, 345_241_484));
-        assert!(should_use_length_strata(50_000_000, 345_241_484));
+    fn should_use_length_strata_respects_density_and_contiguous_bypass() {
+        let mut iv = RoaringBitmap::new();
+        iv.insert_range(0..100_000);
+        // Vaults with <= 4,194,304 sequences or contiguous ranges bypass RoaringBitmap strata:
+        assert!(!should_use_length_strata(&iv, 100_000, true));
+        assert!(!should_use_length_strata(&iv, 1_646_105, false));
+
+        let mut gapped = RoaringBitmap::new();
+        gapped.insert_range(0..30_000_000);
+        gapped.insert_range(40_000_000..65_000_000);
+        assert!(should_use_length_strata(&gapped, 345_241_484, true));
+        assert!(should_use_length_strata(&gapped, 345_241_484, false));
+
+        let mut medium_gapped = RoaringBitmap::new();
+        medium_gapped.insert_range(0..800_000);
+        medium_gapped.insert_range(1_000_000..1_846_105);
+        assert!(should_use_length_strata(&medium_gapped, 61_295_632, true));
+        assert!(!should_use_length_strata(&medium_gapped, 61_295_632, false));
+
+        let mut sparse = RoaringBitmap::new();
+        sparse.insert_range(0..500_000);
+        sparse.insert(1_000_000);
+        assert!(!should_use_length_strata(&sparse, 345_241_484, true));
     }
 
     #[test]
@@ -1077,6 +1285,32 @@ mod tests {
                 h_ref.push(b, 1_000 + u32::try_from(i).unwrap(), 0);
             }
             assert_eq!(h_simd.into_page(0, 10), h_ref.into_page(0, 10));
+        }
+    }
+
+    #[test]
+    fn push_seq_len_and_mw_slice_simd_cutoff_matches_scalar() {
+        let mut lens = vec![150u16; 512];
+        lens[5] = 12;
+        lens[77] = 8;
+        lens[213] = 2_400;
+        lens[399] = 4_800;
+        let mut masses = vec![103u8; 512];
+        masses[5] = 40;
+        masses[213] = 220;
+
+        for desc in [false, true] {
+            let mut s_simd = TopKU64Selector::with_capacity(10);
+            push_seq_len_slice(&mut s_simd, &lens, 500, desc);
+            let mut s_ref = TopKU64Selector::with_capacity(10);
+            push_seq_len_scalar(&mut s_ref, &lens, 500, desc);
+            assert_eq!(s_simd.into_page(0, 10), s_ref.into_page(0, 10));
+
+            let mut mw_simd = TopKU64Selector::with_capacity(10);
+            push_mw_slice(&mut mw_simd, &lens, &masses, 500, desc);
+            let mut mw_ref = TopKU64Selector::with_capacity(10);
+            push_mw_scalar(&mut mw_ref, &lens, &masses, 500, desc);
+            assert_eq!(mw_simd.into_page(0, 10), mw_ref.into_page(0, 10));
         }
     }
 }

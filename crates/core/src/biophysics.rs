@@ -1562,23 +1562,42 @@ pub fn quantize_centroid_mean_res_mass(centroid: &[Residue]) -> u8 {
     }
 }
 
+/// Compile-time lookup table mapping `mean_res_mass_q: u8` (`0..=255`) to
+/// `57.0 + (f32::from(mean_res_mass_q) / 1.95)` (`INV-BIOPHYS-MW-LUT-ROUND-13`).
+const MEAN_RES_MASS_DA_LUT: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut q = 0usize;
+    while q < 256 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "q is in 0..256, which is exact in f32"
+        )]
+        {
+            table[q] = 57.0 + ((q as f32) / 1.95);
+        }
+        q += 1;
+    }
+    table
+};
+
 /// Computes a member's quantized molecular weight in deca-Daltons (`10 Da` units, `0..=65535`)
-/// from its `seq_len` and its cluster's `mean_res_mass_q`.
+/// from its `seq_len` and its cluster's `mean_res_mass_q` (`INV-BIOPHYS-MW-LUT-ROUND-13`).
 #[inline]
 #[must_use]
-pub fn member_mw_deca_da(seq_len: u16, mean_res_mass_q: u8) -> u16 {
+pub const fn member_mw_deca_da(seq_len: u16, mean_res_mass_q: u8) -> u16 {
     if seq_len == 0 {
         return 0;
     }
-    let mean_mass = 57.0 + (f32::from(mean_res_mass_q) / 1.95);
-    let mw = TERMINAL_WATER_MASS_DA + f32::from(seq_len) * mean_mass;
+    let mean_mass = MEAN_RES_MASS_DA_LUT[mean_res_mass_q as usize];
+    let mw = TERMINAL_WATER_MASS_DA + (seq_len as f32) * mean_mass;
+    let deca_da = mw * 0.1;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "clamped to [0.0, 65535.0] before converting to u16"
+        reason = "deca_da >= 0.0 and Rust float-to-u16 cast saturates to 0..=65535"
     )]
     {
-        (mw * 0.1).round().clamp(0.0, f32::from(u16::MAX)) as u16
+        ((deca_da as f64) + 0.5) as u16
     }
 }
 
@@ -3088,5 +3107,41 @@ mod tests {
         assert_eq!(b_canon.max_hydro_19_q, b_late.max_hydro_19_q);
         assert_eq!(b_canon.pi_q, b_early.pi_q);
         assert_eq!(b_canon.gravy_q, b_early.gravy_q);
+    }
+
+    #[test]
+    fn test_member_mw_deca_da_lut_and_inline_round_bit_identity() {
+        for q in 0..=u8::MAX {
+            let mean_mass = 57.0 + (f32::from(q) / 1.95);
+            for seq_len in [
+                0u16,
+                1,
+                2,
+                15,
+                64,
+                127,
+                255,
+                512,
+                1024,
+                4096,
+                16384,
+                u16::MAX,
+            ] {
+                let expected = if seq_len == 0 {
+                    0u16
+                } else {
+                    let mw = TERMINAL_WATER_MASS_DA + f32::from(seq_len) * mean_mass;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "clamped to [0.0, 65535.0] in reference test"
+                    )]
+                    {
+                        (mw * 0.1).round().clamp(0.0, f32::from(u16::MAX)) as u16
+                    }
+                };
+                assert_eq!(member_mw_deca_da(seq_len, q), expected);
+            }
+        }
     }
 }

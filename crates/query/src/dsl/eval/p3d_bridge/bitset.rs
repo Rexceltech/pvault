@@ -309,6 +309,27 @@ impl<'a> P3dPredicateSplit<'a> {
             && self.matches_cold_only(p3d, soa, cid)
     }
 
+    #[inline]
+    pub(super) fn matches_single_chain_with_memo(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        soa: &SoaStructure3dView<'_>,
+        cid: P3dChainId,
+        cold_memo: &mut Option<ColdChainMemo>,
+    ) -> bool {
+        if !self.matches_hot_and_hinge_short_circuit(p3d, soa, cid) {
+            return false;
+        }
+        if self.cold_ss_preds.is_empty() {
+            return true;
+        }
+        if let Some(memo) = cold_memo.as_mut() {
+            memo.test_or_eval(p3d, soa, self, cid)
+        } else {
+            self.matches_cold_only(p3d, soa, cid)
+        }
+    }
+
     /// Evaluates `matched_chains` for a single sequence while enforcing coupled per-chain existential
     /// semantics (`INV-P3D-JOIN-COUPLED`: $\exists \text{cid} \in \text{matched\_chains}, \forall p \in \text{p3d\_preds}: p(\text{cid})$)
     /// with zero per-chain heap allocations.
@@ -319,6 +340,7 @@ impl<'a> P3dPredicateSplit<'a> {
         soa: &SoaStructure3dView<'_>,
         matched_chains: I,
         bitset: &mut Option<ChainPassBitset>,
+        cold_memo: &mut Option<ColdChainMemo>,
     ) -> bool
     where
         I: IntoIterator<Item = P3dChainId>,
@@ -330,8 +352,44 @@ impl<'a> P3dPredicateSplit<'a> {
         } else {
             matched_chains
                 .into_iter()
-                .any(|cid| self.matches_single_chain(p3d, soa, cid))
+                .any(|cid| self.matches_single_chain_with_memo(p3d, soa, cid, cold_memo))
         }
+    }
+}
+
+/// 2 KiB L1-resident direct-mapped memoization cache (`256` slots) for cold secondary-structure /
+/// conformational hinge predicates on selective 1D+3D joins (`INV-P3D-JOIN-STACK-COLD-MEMO-15`).
+///
+/// Each slot packs `((u64::from(cid.get()) + 1) << 1) | u64::from(matched)`. A value of `0` denotes
+/// an empty slot. Probed strictly after a chain passes `matches_hot_and_hinge_short_circuit`.
+pub(super) struct ColdChainMemo {
+    slots: [u64; 256],
+}
+
+impl ColdChainMemo {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self { slots: [0u64; 256] }
+    }
+
+    #[inline]
+    pub(super) fn test_or_eval(
+        &mut self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        soa: &SoaStructure3dView<'_>,
+        split: &P3dPredicateSplit<'_>,
+        cid: P3dChainId,
+    ) -> bool {
+        let raw = cid.get();
+        let slot_idx = (raw as usize) & 255;
+        let tag = (u64::from(raw) + 1) << 1;
+        let cur = self.slots[slot_idx];
+        if (cur & !1u64) == tag {
+            return (cur & 1u64) != 0;
+        }
+        let matched = split.matches_cold_only(p3d, soa, cid);
+        self.slots[slot_idx] = tag | u64::from(matched);
+        matched
     }
 }
 
@@ -375,13 +433,12 @@ fn release_tls_bitset_words(mut words: Vec<u64>) {
 }
 
 /// L1/L2-resident dense bitset (`68.8 KiB` for `550,122` chains, plus an optional `68.8 KiB`
-/// `cold_evaluated` memoization bitset when `cold_ss_preds` is non-empty or lazy evaluation is active)
+/// `cold_evaluated` memoization bitset when `cold_ss_preds` is non-empty and deferred)
 /// recording which `P3dChainId`s satisfy all `.p3d` predicates (`hot_preds` + `cold_ss_preds`)
 /// simultaneously (`INV-OPT-P3D-BITSET-UNIFIED`).
 pub(super) struct ChainPassBitset {
     pub(super) words: Vec<u64>,
     cold_evaluated: Vec<u64>,
-    lazy_hot: bool,
 }
 
 impl Drop for ChainPassBitset {
@@ -411,7 +468,6 @@ impl ChainPassBitset {
             return Self {
                 words,
                 cold_evaluated: Vec::new(),
-                lazy_hot: false,
             };
         }
 
@@ -452,26 +508,14 @@ impl ChainPassBitset {
         Self {
             words,
             cold_evaluated,
-            lazy_hot: false,
         }
     }
 
-    pub(super) fn from_lazy_all(num_chains: u64) -> Self {
-        let n = usize::try_from(num_chains).unwrap_or(0);
-        let word_len = n.div_ceil(64);
-        Self {
-            words: acquire_tls_bitset_words(word_len, !0u64),
-            cold_evaluated: acquire_tls_bitset_words(word_len, 0),
-            lazy_hot: true,
-        }
-    }
-
-    /// Returns `true` iff every bit in `words` is already fully evaluated (built via
-    /// [`Self::from_split`] rather than [`Self::from_lazy_all`], with no deferred on-demand
+    /// Returns `true` iff every bit in `words` is already fully evaluated (no deferred on-demand
     /// `cold_evaluated` state).
     #[inline]
     pub(super) const fn is_fully_pre_evaluated(&self) -> bool {
-        !self.lazy_hot && self.cold_evaluated.is_empty()
+        self.cold_evaluated.is_empty()
     }
 
     /// Lock-free immutable bit test for a `ChainPassBitset` satisfying [`Self::is_fully_pre_evaluated`].
@@ -509,12 +553,7 @@ impl ChainPassBitset {
             return true;
         }
         self.cold_evaluated[word_idx] |= bit_mask;
-        let matched = if self.lazy_hot {
-            split.matches_single_chain(p3d, soa, cid)
-        } else {
-            split.matches_cold_only(p3d, soa, cid)
-        };
-        if matched {
+        if split.matches_cold_only(p3d, soa, cid) {
             true
         } else {
             self.words[word_idx] &= !bit_mask;

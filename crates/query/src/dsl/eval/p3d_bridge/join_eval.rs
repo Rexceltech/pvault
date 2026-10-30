@@ -11,7 +11,7 @@ use crate::p3d::CrossTableJoinKey;
 use crate::reader::CentroidProfile;
 use crate::service::{P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, VaultService};
 
-use super::bitset::{ChainPassBitset, P3dPredicateSplit};
+use super::bitset::{ChainPassBitset, ColdChainMemo, P3dPredicateSplit};
 use super::{P3dBaseGuarantee, P3dCandidateScope};
 
 const PARALLEL_JOIN_PROJECTION_MIN_ENTRIES: usize = 65_536;
@@ -74,8 +74,6 @@ impl<S: VaultStorage> VaultService<S> {
                 let eager_cold = scope.candidate_count(join_idx) >= 32_768;
                 let mut bitset = if split.should_pre_evaluate_bitset(num_chains, join_idx, &scope) {
                     Some(ChainPassBitset::from_split(p3d, &soa, &split, eager_cold))
-                } else if !split.cold_ss_preds.is_empty() {
-                    Some(ChainPassBitset::from_lazy_all(num_chains))
                 } else {
                     None
                 };
@@ -441,6 +439,8 @@ fn project_constrained_with_3d(
     let mut refined = RoaringBitmap::new();
     let mut run_start = 0u32;
     let mut run_end = 0u32;
+    let mut cold_memo =
+        (!split.cold_ss_preds.is_empty() && bitset.is_none()).then(ColdChainMemo::new);
 
     match seq_to_chain.view() {
         P3dJoinEntriesView::Decoded(entries) => {
@@ -460,6 +460,7 @@ fn project_constrained_with_3d(
                         soa,
                         entries[start..cursor].iter().map(|e| e.chain_id),
                         bitset,
+                        &mut cold_memo,
                     )
                 {
                     append_contiguous_seq_id(&mut refined, &mut run_start, &mut run_end, raw_id);
@@ -487,6 +488,7 @@ fn project_constrained_with_3d(
                             .iter()
                             .filter_map(|&ch| P3dJoinEntry::from_le_bytes(ch).map(|e| e.chain_id)),
                         bitset,
+                        &mut cold_memo,
                     )
                 {
                     append_contiguous_seq_id(&mut refined, &mut run_start, &mut run_end, raw_id);
@@ -512,7 +514,7 @@ fn gallop_find_seq_id_decoded(rem: &[P3dJoinEntry], raw_id: u32) -> usize {
         step <<= 1;
     }
     let hi = step.min(rem.len());
-    lo + rem[lo..hi].partition_point(|e| e.pvault_seq_id < raw_id)
+    lo + 1 + rem[lo + 1..hi].partition_point(|e| e.pvault_seq_id < raw_id)
 }
 
 #[inline]
@@ -527,7 +529,7 @@ fn gallop_find_seq_id_raw(rem: &[[u8; 12]], raw_id: u32) -> usize {
         step <<= 1;
     }
     let hi = step.min(rem.len());
-    lo + rem[lo..hi].partition_point(|&ch| P3dJoinEntry::seq_id_from_le_chunk(ch) < raw_id)
+    lo + 1 + rem[lo + 1..hi].partition_point(|&ch| P3dJoinEntry::seq_id_from_le_chunk(ch) < raw_id)
 }
 
 #[inline]
@@ -682,8 +684,29 @@ mod tests {
     }
 
     #[test]
-    fn lazy_all_chain_pass_bitset_is_never_marked_pre_evaluated() {
-        let lazy = ChainPassBitset::from_lazy_all(1024);
-        assert!(!lazy.is_fully_pre_evaluated());
+    fn gallop_find_seq_id_decoded_and_raw_match_partition_point() {
+        let mut entries = Vec::new();
+        for (i, seq_id) in [5u32, 8, 9, 25, 26, 100, 1024, 2048]
+            .into_iter()
+            .enumerate()
+        {
+            let cid = P3dChainId::new(u32::try_from(i).unwrap()).unwrap();
+            entries.push(P3dJoinEntry {
+                pvault_seq_id: seq_id,
+                chain_id: cid,
+                chain_start_0based: 0,
+                slice_len: 50,
+            });
+        }
+        let raw_chunks: Vec<[u8; 12]> = entries.iter().map(|e| e.to_le_bytes()).collect();
+        for start in 0..entries.len() {
+            let rem_e = &entries[start..];
+            let rem_r = &raw_chunks[start..];
+            for target in [0u32, 5, 6, 8, 9, 10, 25, 26, 50, 100, 500, 1024, 2048, 3000] {
+                let expected = rem_e.partition_point(|e| e.pvault_seq_id < target);
+                assert_eq!(gallop_find_seq_id_decoded(rem_e, target), expected);
+                assert_eq!(gallop_find_seq_id_raw(rem_r, target), expected);
+            }
+        }
     }
 }

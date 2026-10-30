@@ -235,6 +235,110 @@ pub fn compute_outward_sidechain_unit_vector(
     }
 }
 
+#[derive(Copy, Clone)]
+struct ResidueHseFrame {
+    ca: [f32; 3],
+    unit_dir: [f32; 3],
+    up: u8,
+    down: u8,
+    c8: u8,
+}
+
+#[inline]
+fn accumulate_hse_and_coord_8a_unmapped(frames: &mut [ResidueHseFrame]) {
+    for i in 0..frames.len() {
+        let (head, tail) = frames.split_at_mut(i + 1);
+        let frame_i = head[i];
+        let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
+        for frame_j in tail {
+            let d = sub(frame_j.ca, frame_i.ca);
+            let d_sq = dot(d, d);
+            if d_sq > 100.0 || d_sq <= 1e-8 {
+                continue;
+            }
+            if dot(d, frame_i.unit_dir) >= 0.0 {
+                up_i = up_i.saturating_add(1);
+            } else {
+                down_i = down_i.saturating_add(1);
+            }
+            if dot(d, frame_j.unit_dir) <= 0.0 {
+                frame_j.up = frame_j.up.saturating_add(1);
+            } else {
+                frame_j.down = frame_j.down.saturating_add(1);
+            }
+            if d_sq <= 64.0 {
+                c8_i = c8_i.saturating_add(1);
+                frame_j.c8 = frame_j.c8.saturating_add(1);
+            }
+        }
+        head[i].up = up_i;
+        head[i].down = down_i;
+        head[i].c8 = c8_i;
+    }
+}
+
+#[inline]
+fn accumulate_hse_and_coord_8a_mapped(
+    frames: &mut [ResidueHseFrame],
+    map_buf: &mut EntropyMappingBuffer,
+) -> (f32, f32) {
+    let n = frames.len();
+    let (mut moran_num, mut moran_w_sum) = (0.0f32, 0.0f32);
+    for i in 0..n {
+        let (head, tail) = frames.split_at_mut(i + 1);
+        let frame_i = head[i];
+        let (h_i, dh_i, i_mapped) = (
+            map_buf.entropies[i],
+            map_buf.entropies[i] - map_buf.mean_h,
+            map_buf.has_h[i],
+        );
+        let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
+        for (offset, frame_j) in tail.iter_mut().enumerate() {
+            let j = i + 1 + offset;
+            let d = sub(frame_j.ca, frame_i.ca);
+            let d_sq = dot(d, d);
+            if d_sq > 100.0 || d_sq <= 1e-8 {
+                continue;
+            }
+            if dot(d, frame_i.unit_dir) >= 0.0 {
+                up_i = up_i.saturating_add(1);
+            } else {
+                down_i = down_i.saturating_add(1);
+            }
+            if dot(d, frame_j.unit_dir) <= 0.0 {
+                frame_j.up = frame_j.up.saturating_add(1);
+            } else {
+                frame_j.down = frame_j.down.saturating_add(1);
+            }
+            if d_sq <= 64.0 {
+                c8_i = c8_i.saturating_add(1);
+                frame_j.c8 = frame_j.c8.saturating_add(1);
+                let j_mapped = map_buf.has_h[j];
+                if i_mapped || j_mapped {
+                    let w = (-d_sq / 36.0).exp();
+                    let h_j = map_buf.entropies[j];
+                    if j_mapped {
+                        map_buf.weighted_h_sum[i] += w * h_j;
+                        map_buf.weight_sum[i] += w;
+                    }
+                    if i_mapped {
+                        map_buf.weighted_h_sum[j] += w * h_i;
+                        map_buf.weight_sum[j] += w;
+                    }
+                    if i_mapped && j_mapped {
+                        moran_num += 2.0 * w * dh_i * (h_j - map_buf.mean_h);
+                        moran_w_sum += 2.0 * w;
+                    }
+                }
+            }
+        }
+        head[i].up = up_i;
+        head[i].down = down_i;
+        head[i].c8 = c8_i;
+    }
+    (moran_num, moran_w_sum)
+}
+
 /// Evaluates per-residue $8.0\text{ \AA}$ contact-averaged Shannon entropy ($\bar{H}_{8\text{\AA}}$),
 /// $10.0\text{ \AA}$ Half-Sphere Exposure (`hse_up`, `hse_down`), 4-quadrant `HotspotQuadrant` classification,
 /// and whole-chain Global Moran's $I_{8\text{\AA}}$ in a single fused upper-triangle pass ($0 \le i < j < L$).
@@ -262,58 +366,23 @@ pub fn compute_spatial_conservation_and_hse(
         );
     }
 
-    let unit_dirs: Vec<[f32; 3]> = (0..n)
-        .map(|i| compute_outward_sidechain_unit_vector(atoms, i))
+    let mut frames: Vec<ResidueHseFrame> = (0..n)
+        .map(|i| ResidueHseFrame {
+            ca: atoms[i].ca,
+            unit_dir: compute_outward_sidechain_unit_vector(atoms, i),
+            up: 0,
+            down: 0,
+            c8: 0,
+        })
         .collect();
     let mut map_buf = init_entropy_mapping(n, col_entropies);
 
-    let (mut hse_up, mut hse_down, mut coord_8a) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
-    let (mut moran_num, mut moran_w_sum) = (0.0f32, 0.0f32);
-
-    for i in 0..n {
-        let (ca_i, u_i, h_i, dh_i, i_mapped) = (
-            atoms[i].ca,
-            unit_dirs[i],
-            map_buf.entropies[i],
-            map_buf.entropies[i] - map_buf.mean_h,
-            map_buf.has_h[i],
-        );
-        for j in (i + 1)..n {
-            let d = sub(atoms[j].ca, ca_i);
-            let d_sq = dot(d, d);
-            if d_sq > 100.0 || d_sq <= 1e-8 {
-                continue;
-            }
-            if dot(d, u_i) >= 0.0 {
-                hse_up[i] = hse_up[i].saturating_add(1);
-            } else {
-                hse_down[i] = hse_down[i].saturating_add(1);
-            }
-            if dot(d, unit_dirs[j]) <= 0.0 {
-                hse_up[j] = hse_up[j].saturating_add(1);
-            } else {
-                hse_down[j] = hse_down[j].saturating_add(1);
-            }
-            if d_sq <= 64.0 {
-                coord_8a[i] = coord_8a[i].saturating_add(1);
-                coord_8a[j] = coord_8a[j].saturating_add(1);
-                let (w, j_mapped, h_j) =
-                    ((-d_sq / 36.0).exp(), map_buf.has_h[j], map_buf.entropies[j]);
-                if j_mapped {
-                    map_buf.weighted_h_sum[i] += w * h_j;
-                    map_buf.weight_sum[i] += w;
-                }
-                if i_mapped {
-                    map_buf.weighted_h_sum[j] += w * h_i;
-                    map_buf.weight_sum[j] += w;
-                }
-                if i_mapped && j_mapped {
-                    moran_num += 2.0 * w * dh_i * (h_j - map_buf.mean_h);
-                    moran_w_sum += 2.0 * w;
-                }
-            }
-        }
-    }
+    let (moran_num, moran_w_sum) = if map_buf.mapped_count == 0 {
+        accumulate_hse_and_coord_8a_unmapped(&mut frames);
+        (0.0f32, 0.0f32)
+    } else {
+        accumulate_hse_and_coord_8a_mapped(&mut frames, &mut map_buf)
+    };
 
     let morans_i_8a = if map_buf.mapped_count >= 3 && moran_w_sum > 1e-6 && map_buf.var_sum > 1e-6 {
         let raw_i = ((map_buf.mapped_count as f32) / moran_w_sum) * (moran_num / map_buf.var_sum);
@@ -322,7 +391,7 @@ pub fn compute_spatial_conservation_and_hse(
         None
     };
 
-    build_spatial_summary_and_hotspots(n, &hse_up, &hse_down, &coord_8a, &map_buf, morans_i_8a)
+    build_spatial_summary_and_hotspots(&frames, &map_buf, morans_i_8a)
 }
 
 struct EntropyMappingBuffer {
@@ -340,6 +409,17 @@ struct EntropyMappingBuffer {
     reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
 )]
 fn init_entropy_mapping(n: usize, col_entropies: Option<&[f32]>) -> EntropyMappingBuffer {
+    let Some(col_slice) = col_entropies else {
+        return EntropyMappingBuffer {
+            entropies: Vec::new(),
+            has_h: Vec::new(),
+            weighted_h_sum: Vec::new(),
+            weight_sum: Vec::new(),
+            mapped_count: 0,
+            mean_h: 0.0,
+            var_sum: 0.0,
+        };
+    };
     let mut entropies = Vec::with_capacity(n);
     let mut has_h = Vec::with_capacity(n);
     let mut weighted_h_sum = Vec::with_capacity(n);
@@ -348,10 +428,7 @@ fn init_entropy_mapping(n: usize, col_entropies: Option<&[f32]>) -> EntropyMappi
     let mut sum_h = 0.0f32;
 
     for i in 0..n {
-        if let Some(raw) = col_entropies
-            .and_then(|s| s.get(i).copied())
-            .filter(|h| h.is_finite())
-        {
+        if let Some(raw) = col_slice.get(i).copied().filter(|h| h.is_finite()) {
             let h = raw.clamp(0.0, 4.321_928);
             entropies.push(h);
             has_h.push(true);
@@ -391,13 +468,11 @@ fn init_entropy_mapping(n: usize, col_entropies: Option<&[f32]>) -> EntropyMappi
     reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
 )]
 fn build_spatial_summary_and_hotspots(
-    n: usize,
-    hse_up: &[u8],
-    hse_down: &[u8],
-    coord_8a: &[u8],
+    frames: &[ResidueHseFrame],
     map_buf: &EntropyMappingBuffer,
     morans_i_8a: Option<f32>,
 ) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+    let n = frames.len();
     let entropies = &map_buf.entropies;
     let has_h = &map_buf.has_h;
     let weighted_h_sum = &map_buf.weighted_h_sum;
@@ -409,24 +484,30 @@ fn build_spatial_summary_and_hotspots(
     let mut sum_coord_8a = 0u32;
     let mut sum_hse_up = 0u32;
 
-    for i in 0..n {
+    for (i, frame) in frames.iter().enumerate() {
         let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
-        let up = hse_up[i];
-        let down = hse_down[i];
-        let c8 = coord_8a[i];
+        let up = frame.up;
+        let down = frame.down;
+        let c8 = frame.c8;
         let c10 = up.saturating_add(down);
-        let h_8a = if weight_sum[i] > 0.0 {
-            (weighted_h_sum[i] / weight_sum[i]).clamp(0.0, 4.321_928)
+        let (h_8a, h_1d, is_mapped) = if map_buf.mapped_count == 0 {
+            (2.30, 2.30, false)
         } else {
-            2.30
+            let h8 = if weight_sum[i] > 0.0 {
+                (weighted_h_sum[i] / weight_sum[i]).clamp(0.0, 4.321_928)
+            } else {
+                2.30
+            };
+            let mapped = has_h[i];
+            let h1 = if mapped { entropies[i] } else { h8 };
+            (h8, h1, mapped)
         };
-        let h_1d = if has_h[i] { entropies[i] } else { h_8a };
         let quadrant = HotspotQuadrant::classify(h_1d, up);
 
         match quadrant {
             HotspotQuadrant::SurfaceHotspot => {
                 quadrant_counts.surface_hotspot = quadrant_counts.surface_hotspot.saturating_add(1);
-                if has_h[i] {
+                if is_mapped {
                     surface_hotspot_candidates.push(HotspotResidueDto {
                         residue_idx,
                         residue_num: residue_idx.saturating_add(1),

@@ -309,7 +309,9 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
         }
         self.rejected_by_header = false;
         self.col_residues.fill(None);
-        self.col_ins_len.fill(0);
+        if !self.col_ins_len.is_empty() {
+            self.col_ins_len.fill(0);
+        }
         if op_count == 0 {
             Ok(ControlFlow::Break(()))
         } else {
@@ -362,7 +364,7 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
 
     #[inline]
     fn on_ins_start(&mut self, c_pos: usize, run_len: usize) -> anyhow::Result<()> {
-        if self.c_len > 0 {
+        if self.c_len > 0 && !self.col_ins_len.is_empty() {
             let target_col = c_pos.saturating_sub(1).min(self.c_len - 1);
             if let Some(slot) = self.col_ins_len.get_mut(target_col) {
                 let ins_n = u16::try_from(run_len).unwrap_or(u16::MAX);
@@ -402,17 +404,20 @@ struct ClusterColumnConstraintEvaluator<'a> {
 impl ClusterColumnConstraintEvaluator<'_> {
     #[inline]
     fn matches_member(&mut self, raw_id: u32) -> bool {
-        let Some(seq_id) = SeqId::new(raw_id) else {
-            return false;
-        };
-        let Some((entry, role)) = self.cursor.resolve(seq_id) else {
+        let Some((pct_id_to_centroid, role)) = self.cursor.resolve_role_and_pct_id(raw_id) else {
             return false;
         };
         match role {
             ClusterMemberRole::Centroid => {
-                for (c, &r) in self.profile.residues[..self.active_len].iter().enumerate() {
-                    self.col_residues[c] = Some(r);
-                    self.col_ins_len[c] = 0;
+                for (slot, &r) in self
+                    .col_residues
+                    .iter_mut()
+                    .zip(&self.profile.residues[..self.active_len])
+                {
+                    *slot = Some(r);
+                }
+                if !self.col_ins_len.is_empty() {
+                    self.col_ins_len.fill(0);
                 }
             }
             ClusterMemberRole::DeltaRecord { .. } => {
@@ -424,7 +429,7 @@ impl ClusterColumnConstraintEvaluator<'_> {
                     luts: self.luts,
                     centroid: &self.profile.residues,
                     col_entropy_bins: &self.profile.entropy_bins,
-                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                    pct_id_to_centroid,
                 };
                 let mut visitor = ColumnConstraintVisitor {
                     c_len: self.c_len,
@@ -520,7 +525,11 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
             min_required_insertion_col,
             max_constrained_col,
             col_residues: vec![None; active_len],
-            col_ins_len: vec![0u16; active_len],
+            col_ins_len: if min_required_insertion_col.is_some() {
+                vec![0u16; active_len]
+            } else {
+                Vec::new()
+            },
         };
         let mut matched = RoaringBitmap::new();
 
