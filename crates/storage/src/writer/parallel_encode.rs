@@ -53,17 +53,34 @@ pub struct EncodedCluster {
     pub cluster_edit_zone_union: EditZoneMask,
     pub member_biophys: Vec<RawSeqBiophys>,
     pub cluster_biophys_zone: RawClusterBiophysZone,
-    pub header_arena: Vec<u8>,
+    pub header_arena: String,
     pub member_meta: Vec<EncodedMemberMetaRecord>,
     pub cluster_residues: u64,
     pub family_hash: u64,
     pub cluster_bio_digest: BiologicalContentAccumulator,
 }
 
+#[inline]
+#[must_use]
+pub fn clamp_str_to_u16_char_boundary(s: &str) -> (&str, u16) {
+    let max_len = s.len().min(usize::from(u16::MAX));
+    let mut end = max_len;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "end <= u16::MAX by construction"
+    )]
+    (&s[..end], end as u16)
+}
+
 impl EncodedCluster {
     #[inline]
     pub(super) fn family_accession(&self) -> &str {
-        std::str::from_utf8(&self.header_arena[..usize::from(self.family_acc_len)]).unwrap_or("")
+        self.header_arena
+            .get(..usize::from(self.family_acc_len))
+            .unwrap_or("")
     }
 
     #[inline]
@@ -71,10 +88,8 @@ impl EncodedCluster {
         let acc_s = m.acc_offset as usize;
         let acc_e = acc_s + usize::from(m.acc_len);
         let desc_e = acc_e + usize::from(m.desc_len);
-        let acc =
-            std::str::from_utf8(self.header_arena.get(acc_s..acc_e).unwrap_or(&[])).unwrap_or("");
-        let desc =
-            std::str::from_utf8(self.header_arena.get(acc_e..desc_e).unwrap_or(&[])).unwrap_or("");
+        let acc = self.header_arena.get(acc_s..acc_e).unwrap_or("");
+        let desc = self.header_arena.get(acc_e..desc_e).unwrap_or("");
         (acc, desc)
     }
 }
@@ -218,23 +233,21 @@ fn append_member_header_and_digest(
     member: &IngestMember,
     m_idx: usize,
     centroid_hash: SeqHash64,
-    header_arena: &mut Vec<u8>,
+    header_arena: &mut String,
     cluster_bio_digest: &mut BiologicalContentAccumulator,
 ) -> anyhow::Result<EncodedMemberMetaRecord> {
     let pre =
         PreDecomposedMemberMeta::from_member(&member.accession, &member.description, member.tax_id);
-    let acc_bytes = member.accession.as_bytes();
-    let desc_bytes = member.description.as_bytes();
-    let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
-    let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
+    let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(&member.accession);
+    let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(&member.description);
     let acc_offset = if m_idx == 0 && member.accession == cluster.family_accession {
         0u32
     } else {
         let off = u32::try_from(header_arena.len())?;
-        header_arena.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
+        header_arena.push_str(acc_str);
         off
     };
-    header_arena.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
+    header_arena.push_str(desc_str);
 
     if m_idx == 0 {
         cluster_bio_digest.record_sequence(
@@ -316,10 +329,10 @@ fn encode_single_cluster(
     let mut cluster_edit_zone_union = EditZoneMask::UNMODIFIED;
     let mut member_biophys = Vec::with_capacity(cluster.members.len());
     let mut header_arena =
-        Vec::with_capacity(cluster.family_accession.len() + cluster.members.len() * 48);
-    let family_acc_bytes = cluster.family_accession.as_bytes();
-    let family_acc_len = u16::try_from(family_acc_bytes.len()).unwrap_or(u16::MAX);
-    header_arena.extend_from_slice(&family_acc_bytes[..usize::from(family_acc_len)]);
+        String::with_capacity(cluster.family_accession.len() + cluster.members.len() * 48);
+    let (family_acc_str, family_acc_len) =
+        clamp_str_to_u16_char_boundary(&cluster.family_accession);
+    header_arena.push_str(family_acc_str);
 
     let mut member_meta: Vec<EncodedMemberMetaRecord> = Vec::with_capacity(cluster.members.len());
     let mut cluster_residues = 0u64;

@@ -4,8 +4,9 @@
 use super::cigar_batch::{
     BatchRecordSource, CigarClusterBatch, CompactCigarRow, InMemoryQuartetCorpus,
     build_cigar_batch_clusters_from_source, build_cigar_batch_range_clusters_from_source,
-    encode_cigar_batch_directly_parallel, encode_cigar_batch_range_directly_parallel,
-    read_next_bucket_aln_batch_with_scratch, read_next_cigar_batch,
+    calibrate_tables_from_cigar_batch_range, encode_cigar_batch_directly_parallel,
+    encode_cigar_batch_range_directly_parallel, read_next_bucket_aln_batch_with_scratch,
+    read_next_cigar_batch,
 };
 use super::orphan_headers::{
     HeaderStreamBatch, HeaderStreamCursor, OrphanHeaderBuilder, OrphanHeaderStore,
@@ -1843,6 +1844,22 @@ impl QuartetClusterSink for VaultWriter {
         }
 
         let total_in_batch = batch.cluster_cids.len();
+        if self.pending_cluster_count() == 0
+            && total_in_batch >= VaultWriter::CALIBRATION_MIN_CLUSTERS
+        {
+            let tables = calibrate_tables_from_cigar_batch_range(
+                source,
+                batch,
+                0,
+                VaultWriter::CALIBRATION_MIN_CLUSTERS,
+            )?;
+            self.set_calibrated_tables(tables);
+            let encoded = encode_cigar_batch_directly_parallel(source, batch, &tables)?;
+            let count = encoded.len();
+            self.submit_encoded_batch(encoded)?;
+            return Ok(count);
+        }
+
         let mut cursor = 0usize;
         let mut count = 0usize;
 

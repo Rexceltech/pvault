@@ -9,24 +9,25 @@ use std::sync::LazyLock;
 use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
 use crate::types::{CentroidPos, EntropyBin, Residue, State3Di};
 
-/// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_F64_LUT`] (`32 KiB`, fits in L1D).
-const C_LOG2_C_LUT_LEN: usize = 4096;
+/// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_F64_LUT`] (`64 Ki` entries, covers all `u16` counts with zero bounds checks).
+const C_LOG2_C_LUT_LEN: usize = 65_536;
 
 /// Precomputed `c * log2(c)` lookup table for branchless MSA column Shannon entropy
 /// calculation (`H = (N * log2(N) - sum(c_i * log2(c_i))) / N`).
 /// Entries `0` and `1` are `0.0`, eliminating `if c > 0` branches and `libm::__log2_fma` calls
-/// across all 26 amino acid counts whenever `total < 4096`.
+/// across all 26 amino acid counts whenever `total < 65_536`.
 static C_LOG2_C_F64_LUT: LazyLock<Box<[f64; C_LOG2_C_LUT_LEN]>> = LazyLock::new(|| {
-    let mut lut = Box::new([0.0f64; C_LOG2_C_LUT_LEN]);
+    let mut lut = vec![0.0f64; C_LOG2_C_LUT_LEN].into_boxed_slice();
     for (k, slot) in lut.iter_mut().enumerate().skip(2) {
         #[expect(
             clippy::cast_precision_loss,
-            reason = "k < 4096 fits exactly in f64 mantissa"
+            reason = "k < 65_536 fits exactly in f64 mantissa"
         )]
         let kf = k as f64;
         *slot = kf * kf.log2();
     }
-    lut
+    lut.try_into()
+        .unwrap_or_else(|_| unreachable!("C_LOG2_C_F64_LUT length is C_LOG2_C_LUT_LEN"))
 });
 
 /// Returns the byte length required to store `len` 5-bit symbols: `ceil(len * 5 / 8)`.
@@ -366,6 +367,60 @@ pub fn count_conserved_entropy_2bit(packed: &[u8], len: usize) -> u32 {
     count
 }
 
+#[inline]
+fn quantize_entropy_bin_from_bits(h: f64) -> EntropyBin {
+    if h < 0.25 {
+        EntropyBin::Conserved
+    } else if h < 1.0 {
+        EntropyBin::Low
+    } else if h < 2.2 {
+        EntropyBin::Medium
+    } else {
+        EntropyBin::High
+    }
+}
+
+/// Computes the 2-bit quantized Shannon `EntropyBin` for each centroid column across a cluster
+/// from compact `[u16; 26]` column counts (used when cluster member count `< 65,535`),
+/// reusing `out_bins` (`0` per-cluster heap allocations after warmup) and indexing
+/// `C_LOG2_C_F64_LUT` (`[f64; 65_536]`) with `usize::from(c: u16)` for zero inner-loop bounds checks.
+pub fn compute_column_entropy_bins_u16_into(
+    centroid_len: usize,
+    col_counts: &[[u16; 26]],
+    out_bins: &mut Vec<EntropyBin>,
+) {
+    assert_eq!(centroid_len, col_counts.len());
+    out_bins.resize(centroid_len, EntropyBin::Conserved);
+    let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
+    for (dst, counts) in out_bins.iter_mut().zip(col_counts) {
+        let mut total = 0u32;
+        let mut max_count = 0u16;
+        for &c in counts {
+            total += u32::from(c);
+            if c > max_count {
+                max_count = c;
+            }
+        }
+        if total <= 1 || u32::from(max_count) == total {
+            *dst = EntropyBin::Conserved;
+            continue;
+        }
+        let mut sum_c_log2_c = 0.0f64;
+        for &c in counts {
+            sum_c_log2_c += lut[usize::from(c)];
+        }
+        let total_usize = total as usize;
+        let total_log2_total = if total_usize < C_LOG2_C_LUT_LEN {
+            lut[total_usize]
+        } else {
+            let tf = f64::from(total);
+            tf * tf.log2()
+        };
+        let h = ((total_log2_total - sum_c_log2_c) / f64::from(total)).max(0.0);
+        *dst = quantize_entropy_bin_from_bits(h);
+    }
+}
+
 /// Computes the 2-bit quantized Shannon `EntropyBin` for each centroid column across a cluster,
 /// reusing the caller-supplied `out_bins` buffer (`0` per-cluster heap allocations after warmup)
 /// and short-circuiting 100%-conserved columns (`total <= 1` or `max_count == total` $\implies H \equiv 0.0\text{ bits}$)
@@ -381,10 +436,9 @@ pub fn compute_column_entropy_bins_into(
     out_bins: &mut Vec<EntropyBin>,
 ) {
     assert_eq!(centroid_len, col_counts.len());
-    out_bins.clear();
-    out_bins.reserve(centroid_len);
-    let lut = &**C_LOG2_C_F64_LUT;
-    for counts in col_counts {
+    out_bins.resize(centroid_len, EntropyBin::Conserved);
+    let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
+    for (dst, counts) in out_bins.iter_mut().zip(col_counts) {
         let mut total = 0u32;
         let mut max_count = 0u32;
         for &c in counts {
@@ -394,14 +448,14 @@ pub fn compute_column_entropy_bins_into(
             }
         }
         if total <= 1 || max_count == total {
-            out_bins.push(EntropyBin::Conserved);
+            *dst = EntropyBin::Conserved;
             continue;
         }
         let total_usize = total as usize;
         let h = if total_usize < C_LOG2_C_LUT_LEN {
             let mut sum_c_log2_c = 0.0f64;
             for &c in counts {
-                sum_c_log2_c += lut[c as usize];
+                sum_c_log2_c += lut[(c as usize) & (C_LOG2_C_LUT_LEN - 1)];
             }
             ((lut[total_usize] - sum_c_log2_c) / f64::from(total)).max(0.0)
         } else {
@@ -418,16 +472,7 @@ pub fn compute_column_entropy_bins_into(
             }
             ((total_f64 * total_f64.log2() - sum_c_log2_c) / total_f64).max(0.0)
         };
-        let bin = if h < 0.25 {
-            EntropyBin::Conserved
-        } else if h < 1.0 {
-            EntropyBin::Low
-        } else if h < 2.2 {
-            EntropyBin::Medium
-        } else {
-            EntropyBin::High
-        };
-        out_bins.push(bin);
+        *dst = quantize_entropy_bin_from_bits(h);
     }
 }
 

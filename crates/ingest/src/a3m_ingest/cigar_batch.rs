@@ -12,34 +12,37 @@ use super::quartet_types::{
 };
 use super::{
     BorrowedHeaderView, ClusterProfileAccumulator, PARALLEL_CIGAR_CLUSTER_BATCH,
-    PARALLEL_CIGAR_ROW_BATCH, open_buffered_stream, parse_ascii_u16, parse_ascii_u32,
+    PARALLEL_CIGAR_ROW_BATCH, has_ext_ci, open_buffered_stream, parse_ascii_u16, parse_ascii_u32,
     trim_ascii_slice,
 };
 use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{
-    DeltaEncodeContext, DeltaEncodeScratch, encode_delta_ops_with_scratch,
+    DeltaEncodeContext, DeltaEncodeScratch, encode_compact_delta_ops_with_scratch,
 };
-use pvault_codec::tables::FrozenStaticCdfTables;
-use pvault_core::delta::{decode_cigar_to_delta, decode_cigar_to_delta_into};
+use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
+use pvault_core::delta::{DeltaOpArena, decode_cigar_to_compact_delta_into, decode_cigar_to_delta};
 use pvault_core::packed::{
-    compute_column_entropy_bins_into, pack_entropy_2bit, pack_residues_5bit,
+    compute_column_entropy_bins_into, compute_column_entropy_bins_u16_into, pack_entropy_2bit,
+    pack_residues_5bit,
 };
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, DeltaOp, EditZoneMask,
-    EntropyBin, ProteinExistence, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue,
-    SeqHash64, TaxId, TerminalSignatureKey,
+    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, EditZoneMask, EntropyBin,
+    ProteinExistence, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
+    TerminalSignatureKey,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::stockholm::IngestCluster;
-use pvault_storage::writer::{EncodedCluster, EncodedMemberMetaRecord, hash_family_accession};
+use pvault_storage::writer::{
+    EncodedCluster, EncodedMemberMetaRecord, clamp_str_to_u16_char_boundary, hash_family_accession,
+};
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::io::{BufRead, Read};
 use std::path::Path;
 
 pub(crate) struct InMemoryQuartetCorpus {
-    pub(crate) hdr_arena: Vec<u8>,
+    pub(crate) hdr_arena: String,
     pub(crate) hdr_spans: Vec<FlatHeaderSpan>,
     pub(crate) hdr_index: CompactIdIndex,
     pub(crate) seq_arena: Vec<Residue>,
@@ -48,16 +51,18 @@ pub(crate) struct InMemoryQuartetCorpus {
 }
 
 impl InMemoryQuartetCorpus {
-    fn new_empty(seq_hint: usize, limits: QuartetCorpusLimits) -> Self {
-        let init_arena_cap = seq_hint.min(limits.max_in_memory_arena_bytes / 4);
-        let init_spans_cap = (seq_hint / 128)
+    fn new_empty(seq_hint: usize, hdr_hint: usize, limits: QuartetCorpusLimits) -> Self {
+        let init_seq_cap = seq_hint.min(limits.max_in_memory_arena_bytes / 2);
+        let init_hdr_cap = hdr_hint.min(limits.max_in_memory_arena_bytes / 4);
+        let init_spans_cap = (init_seq_cap / 96)
+            .max(1024)
             .min(limits.max_dense_mem_id as usize)
             .min(limits.max_in_memory_arena_bytes / 64);
         Self {
-            hdr_arena: Vec::with_capacity(init_arena_cap / 2),
+            hdr_arena: String::with_capacity(init_hdr_cap),
             hdr_spans: Vec::with_capacity(init_spans_cap),
             hdr_index: CompactIdIndex::with_capacity(init_spans_cap),
-            seq_arena: Vec::with_capacity(init_arena_cap),
+            seq_arena: Vec::with_capacity(init_seq_cap),
             seq_spans: Vec::with_capacity(init_spans_cap),
             seq_index: CompactIdIndex::with_capacity(init_spans_cap),
         }
@@ -79,17 +84,15 @@ impl InMemoryQuartetCorpus {
     fn push_header(
         &mut self,
         mid: u32,
-        acc_bytes: &[u8],
-        desc_bytes: &[u8],
+        accession: &str,
+        description: &str,
         tax_id: Option<TaxId>,
     ) -> anyhow::Result<()> {
-        let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
-        let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
+        let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(accession);
+        let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(description);
         let acc_start = self.hdr_arena.len() as u64;
-        self.hdr_arena
-            .extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
-        self.hdr_arena
-            .extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
+        self.hdr_arena.push_str(acc_str);
+        self.hdr_arena.push_str(desc_str);
         let slot = SpanSlot::from_index(self.hdr_spans.len())?;
         self.hdr_spans.push(FlatHeaderSpan {
             acc_start,
@@ -106,15 +109,29 @@ impl InMemoryQuartetCorpus {
         seq_path: &Path,
         limits: QuartetCorpusLimits,
     ) -> anyhow::Result<Option<Self>> {
-        let seq_hint = std::fs::metadata(seq_path)
+        let raw_seq_len = std::fs::metadata(seq_path)
             .ok()
             .and_then(|m| usize::try_from(m.len()).ok())
             .unwrap_or(0);
-        if seq_hint > limits.max_in_memory_arena_bytes {
+        if raw_seq_len > limits.max_in_memory_arena_bytes {
             return Ok(None);
         }
+        let seq_hint = if has_ext_ci(seq_path, "gz") {
+            raw_seq_len.saturating_mul(4)
+        } else {
+            raw_seq_len
+        };
+        let raw_hdr_len = std::fs::metadata(header_path)
+            .ok()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(raw_seq_len / 2);
+        let hdr_hint = if has_ext_ci(header_path, "gz") {
+            raw_hdr_len.saturating_mul(4)
+        } else {
+            raw_hdr_len
+        };
 
-        let mut corpus = Self::new_empty(seq_hint, limits);
+        let mut corpus = Self::new_empty(seq_hint, hdr_hint, limits);
         let (tx, rx) = std::sync::mpsc::sync_channel::<anyhow::Result<HeaderStreamBatch>>(8);
         std::thread::scope(|s| -> anyhow::Result<Option<Self>> {
             s.spawn(move || {
@@ -125,7 +142,6 @@ impl InMemoryQuartetCorpus {
             let mut hdr_cursor = HeaderStreamCursor::new(rx);
             let mut seq_reader = open_buffered_stream(seq_path)?;
             let mut raw_line = Vec::with_capacity(1024);
-            let mut hdr_scratch = Vec::with_capacity(256);
             let mut exceeded_limits = false;
 
             loop {
@@ -142,41 +158,21 @@ impl InMemoryQuartetCorpus {
                 };
                 let seq_raw = trim_ascii_slice(&trimmed[tab_pos + 1..]);
 
-                hdr_scratch.clear();
-                let matched_hdr = hdr_cursor.append_matching_or_stash_into(
-                    mid,
-                    &mut hdr_scratch,
-                    |stashed_mid, view| {
-                        let acc_b = view.accession.as_bytes();
-                        let desc_b = &view.description.as_bytes()
-                            [..view.description.len().min(usize::from(u16::MAX))];
-                        if corpus.would_exceed(stashed_mid, acc_b.len() + desc_b.len(), limits) {
-                            exceeded_limits = true;
-                            return Ok(());
-                        }
-                        corpus.push_header(stashed_mid, acc_b, desc_b, view.tax_id)
-                    },
-                )?;
+                let _ = hdr_cursor.match_or_stash_each(mid, |hdr_mid, view, is_equal| {
+                    let extra = view.accession.len()
+                        + view.description.len()
+                        + if is_equal { seq_raw.len() } else { 0 };
+                    if corpus.would_exceed(hdr_mid, extra, limits) {
+                        exceeded_limits = true;
+                        return Ok(());
+                    }
+                    corpus.push_header(hdr_mid, view.accession, view.description, view.tax_id)
+                })?;
 
-                if exceeded_limits {
+                if exceeded_limits || corpus.would_exceed(mid, seq_raw.len(), limits) {
                     return Ok(None);
                 }
 
-                let hdr_extra = hdr_scratch.len();
-                if corpus.would_exceed(mid, seq_raw.len() + hdr_extra, limits) {
-                    return Ok(None);
-                }
-
-                if let Some((acc_len, desc_len, tax_id)) = matched_hdr {
-                    let a_len = usize::from(acc_len);
-                    let d_len = usize::from(desc_len);
-                    corpus.push_header(
-                        mid,
-                        &hdr_scratch[..a_len],
-                        &hdr_scratch[a_len..a_len + d_len],
-                        tax_id,
-                    )?;
-                }
                 let offset = corpus.seq_arena.len() as u64;
                 corpus.seq_arena.reserve(seq_raw.len());
                 corpus
@@ -199,14 +195,12 @@ impl InMemoryQuartetCorpus {
                 if exceeded_limits {
                     return Ok(());
                 }
-                let acc_b = view.accession.as_bytes();
-                let desc_b = &view.description.as_bytes()
-                    [..view.description.len().min(usize::from(u16::MAX))];
-                if corpus.would_exceed(rem_mid, acc_b.len() + desc_b.len(), limits) {
+                let extra = view.accession.len() + view.description.len();
+                if corpus.would_exceed(rem_mid, extra, limits) {
                     exceeded_limits = true;
                     return Ok(());
                 }
-                corpus.push_header(rem_mid, acc_b, desc_b, view.tax_id)
+                corpus.push_header(rem_mid, view.accession, view.description, view.tax_id)
             })?;
 
             if exceeded_limits {
@@ -227,7 +221,7 @@ struct QuartetWorkerScratch {
 
 pub(crate) enum BatchRecordSource<'a> {
     InMemory {
-        hdr_arena: &'a [u8],
+        hdr_arena: &'a str,
         hdr_spans: &'a [FlatHeaderSpan],
         hdr_index: &'a CompactIdIndex,
         seq_arena: &'a [Residue],
@@ -264,13 +258,52 @@ impl BatchRecordSource<'_> {
     }
 
     #[inline]
-    fn resolve_seq_and_header_borrowed<'b>(
-        &'b self,
+    fn resolve_seq_borrowed<'s, 'b>(
+        &'s self,
         mid: MemberSeqId,
-        seq_out: &mut Vec<Residue>,
-        hdr_scratch: &'b mut Vec<u8>,
-        fallback_acc: &'b mut String,
-    ) -> anyhow::Result<Option<BorrowedHeaderView<'b>>> {
+        seq_out: &'b mut Vec<Residue>,
+    ) -> anyhow::Result<Option<&'b [Residue]>>
+    where
+        's: 'b,
+    {
+        match self {
+            Self::InMemory {
+                seq_arena,
+                seq_spans,
+                seq_index,
+                ..
+            } => {
+                let Some(seq_slot) = seq_index.get(mid) else {
+                    return Ok(None);
+                };
+                let Some(sp) = seq_spans.get(seq_slot) else {
+                    return Ok(None);
+                };
+                let s = usize::try_from(sp.offset).unwrap_or(usize::MAX);
+                let e = s.saturating_add(usize::from(sp.len.get()));
+                Ok(seq_arena.get(s..e))
+            }
+            Self::BucketArena { arena, .. } => {
+                let Some(raw) = arena.get_raw_record(mid) else {
+                    return Ok(None);
+                };
+                let _ = decode_unified_spool_record(raw, seq_out)?;
+                Ok(Some(seq_out.as_slice()))
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_seq_and_header_borrowed<'s, 'hr>(
+        &'s self,
+        mid: MemberSeqId,
+        seq_out: &'s mut Vec<Residue>,
+        hdr_scratch: &'hr mut Vec<u8>,
+        fallback_acc: &'hr mut String,
+    ) -> anyhow::Result<Option<(&'s [Residue], BorrowedHeaderView<'hr>)>>
+    where
+        's: 'hr,
+    {
         match self {
             Self::InMemory {
                 hdr_arena,
@@ -291,8 +324,6 @@ impl BatchRecordSource<'_> {
                 let Some(slice) = seq_arena.get(s..e) else {
                     return Ok(None);
                 };
-                seq_out.clear();
-                seq_out.extend_from_slice(slice);
 
                 if let Some(hdr_slot) = hdr_index.get(mid)
                     && let Some(h) = hdr_spans.get(hdr_slot)
@@ -301,25 +332,29 @@ impl BatchRecordSource<'_> {
                     let as_ = usize::try_from(h.acc_start).unwrap_or(0);
                     let ae = as_ + usize::from(h.acc_len);
                     let de = ae + usize::from(h.desc_len);
-                    let acc =
-                        std::str::from_utf8(hdr_arena.get(as_..ae).unwrap_or(&[])).unwrap_or("");
-                    let desc =
-                        std::str::from_utf8(hdr_arena.get(ae..de).unwrap_or(&[])).unwrap_or("");
-                    Ok(Some(BorrowedHeaderView {
-                        accession: acc,
-                        description: desc,
-                        tax_id: h.tax_id,
-                        pre_meta: None,
-                    }))
+                    let acc = hdr_arena.get(as_..ae).unwrap_or("");
+                    let desc = hdr_arena.get(ae..de).unwrap_or("");
+                    Ok(Some((
+                        slice,
+                        BorrowedHeaderView {
+                            accession: acc,
+                            description: desc,
+                            tax_id: h.tax_id,
+                            pre_meta: None,
+                        },
+                    )))
                 } else {
                     fallback_acc.clear();
                     let _ = write!(fallback_acc, "seq_{}", mid.0);
-                    Ok(Some(BorrowedHeaderView {
-                        accession: fallback_acc.as_str(),
-                        description: "",
-                        tax_id: None,
-                        pre_meta: None,
-                    }))
+                    Ok(Some((
+                        slice,
+                        BorrowedHeaderView {
+                            accession: fallback_acc.as_str(),
+                            description: "",
+                            tax_id: None,
+                            pre_meta: None,
+                        },
+                    )))
                 }
             }
             Self::BucketArena {
@@ -330,18 +365,21 @@ impl BatchRecordSource<'_> {
                     return Ok(None);
                 };
                 if let Some(inline_view) = decode_unified_spool_record(raw, seq_out)? {
-                    Ok(Some(inline_view))
+                    Ok(Some((seq_out.as_slice(), inline_view)))
                 } else if let Some(orphan) = orphan_headers.resolve_borrowed(mid, hdr_scratch)? {
-                    Ok(Some(orphan))
+                    Ok(Some((seq_out.as_slice(), orphan)))
                 } else {
                     fallback_acc.clear();
                     let _ = write!(fallback_acc, "seq_{}", mid.0);
-                    Ok(Some(BorrowedHeaderView {
-                        accession: fallback_acc.as_str(),
-                        description: "",
-                        tax_id: None,
-                        pre_meta: None,
-                    }))
+                    Ok(Some((
+                        seq_out.as_slice(),
+                        BorrowedHeaderView {
+                            accession: fallback_acc.as_str(),
+                            description: "",
+                            tax_id: None,
+                            pre_meta: None,
+                        },
+                    )))
                 }
             }
         }
@@ -543,7 +581,7 @@ fn build_cluster_from_cigar_slice(
     cigar_arena: &[u8],
     scratch: &mut QuartetWorkerScratch,
 ) -> anyhow::Result<Option<IngestCluster>> {
-    let Some(c_view) = source.resolve_seq_and_header_borrowed(
+    let Some((c_seq, c_view)) = source.resolve_seq_and_header_borrowed(
         cid,
         &mut scratch.centroid_seq,
         &mut scratch.header_bytes,
@@ -555,7 +593,7 @@ fn build_cluster_from_cigar_slice(
     let c_acc = c_view.accession.to_owned();
     let c_desc = c_view.description.to_owned();
     let c_tax = c_view.tax_id;
-    let centroid = scratch.centroid_seq.clone();
+    let centroid = c_seq.to_vec();
     let fam_name = c_acc.clone();
     let mut acc = ClusterProfileAccumulator::new(centroid, c_acc, c_desc, c_tax, rows.len() + 1)?;
 
@@ -563,7 +601,7 @@ fn build_cluster_from_cigar_slice(
         if row.mid == cid {
             continue;
         }
-        let Some(m_view) = source.resolve_seq_and_header_borrowed(
+        let Some((m_seq, m_view)) = source.resolve_seq_and_header_borrowed(
             row.mid,
             &mut scratch.member_seq,
             &mut scratch.header_bytes,
@@ -572,8 +610,7 @@ fn build_cluster_from_cigar_slice(
         else {
             continue;
         };
-        let Some((mem_slice, cigar_bytes)) =
-            slice_cigar_member(cid, row, &scratch.member_seq, cigar_arena)
+        let Some((mem_slice, cigar_bytes)) = slice_cigar_member(cid, row, m_seq, cigar_arena)
         else {
             continue;
         };
@@ -627,6 +664,7 @@ struct StagedMemberDelta {
     seq_len: u16,
     pct_id: u8,
     cov: u8,
+    edit_zone_mask: EditZoneMask,
 }
 
 #[derive(Default)]
@@ -635,12 +673,171 @@ struct FusedCigarWorkerScratch {
     member_seq: Vec<Residue>,
     header_bytes: Vec<u8>,
     fallback_acc: String,
+    col_counts_u16: Vec<[u16; Residue::COUNT]>,
     col_counts: Vec<[u32; Residue::COUNT]>,
     col_entropy_bins: Vec<EntropyBin>,
-    member_ops: Vec<DeltaOp>,
-    cluster_ops_arena: Vec<DeltaOp>,
+    delta_arena: DeltaOpArena,
     member_deltas: Vec<StagedMemberDelta>,
     rans_scratch: DeltaEncodeScratch,
+}
+
+#[inline]
+fn init_column_counts(
+    c_seq: &[Residue],
+    use_u16_counts: bool,
+    col_counts_u16: &mut Vec<[u16; Residue::COUNT]>,
+    col_counts: &mut Vec<[u32; Residue::COUNT]>,
+) {
+    let centroid_len = c_seq.len();
+    if use_u16_counts {
+        col_counts_u16.clear();
+        col_counts_u16.resize(centroid_len, [0u16; Residue::COUNT]);
+        for (col_idx, &res) in c_seq.iter().enumerate() {
+            col_counts_u16[col_idx][res.as_usize()] += 1;
+        }
+    } else {
+        col_counts.clear();
+        col_counts.resize(centroid_len, [0u32; Residue::COUNT]);
+        for (col_idx, &res) in c_seq.iter().enumerate() {
+            col_counts[col_idx][res.as_usize()] += 1;
+        }
+    }
+}
+
+#[inline]
+fn compute_entropy_bins(
+    centroid_len: usize,
+    use_u16_counts: bool,
+    col_counts_u16: &[[u16; Residue::COUNT]],
+    col_counts: &[[u32; Residue::COUNT]],
+    col_entropy_bins: &mut Vec<EntropyBin>,
+) {
+    if use_u16_counts {
+        compute_column_entropy_bins_u16_into(centroid_len, col_counts_u16, col_entropy_bins);
+    } else {
+        compute_column_entropy_bins_into(centroid_len, col_counts, col_entropy_bins);
+    }
+}
+
+pub(crate) fn calibrate_tables_from_cigar_batch_range(
+    source: &BatchRecordSource<'_>,
+    batch: &CigarClusterBatch,
+    start_cluster: usize,
+    end_cluster: usize,
+) -> anyhow::Result<FrozenStaticCdfTables> {
+    let mut trainer = CorpusTrainer::from_default_biological_priors(1);
+    let end = end_cluster.min(batch.cluster_cids.len());
+    if start_cluster >= end {
+        return Ok(trainer.build());
+    }
+    let num_clusters = end - start_cluster;
+    let step = (num_clusters / 2048).max(1);
+    let mut scratch = FusedCigarWorkerScratch::default();
+
+    for c_idx in (start_cluster..end).step_by(step) {
+        calibrate_single_cigar_cluster(source, batch, c_idx, &mut scratch, &mut trainer)?;
+    }
+
+    Ok(trainer.build())
+}
+
+fn calibrate_single_cigar_cluster(
+    source: &BatchRecordSource<'_>,
+    batch: &CigarClusterBatch,
+    c_idx: usize,
+    scratch: &mut FusedCigarWorkerScratch,
+    trainer: &mut CorpusTrainer,
+) -> anyhow::Result<()> {
+    let cid = batch.cluster_cids[c_idx];
+    let s = batch.cluster_offsets[c_idx] as usize;
+    let e = batch.cluster_offsets[c_idx + 1] as usize;
+    let rows = &batch.rows[s..e];
+    if !rows.iter().any(|r| r.mid != cid) {
+        return Ok(());
+    }
+    let Some(c_seq) = source.resolve_seq_borrowed(cid, &mut scratch.centroid_seq)? else {
+        return Ok(());
+    };
+    let Some(centroid_len_u16) = u16::try_from(c_seq.len()).ok() else {
+        return Ok(());
+    };
+    let centroid_len = usize::from(centroid_len_u16);
+    let use_u16_counts = rows.len() < usize::from(u16::MAX);
+    init_column_counts(
+        c_seq,
+        use_u16_counts,
+        &mut scratch.col_counts_u16,
+        &mut scratch.col_counts,
+    );
+    scratch.delta_arena.clear();
+    scratch.member_deltas.clear();
+
+    for row in rows {
+        if row.mid == cid {
+            continue;
+        }
+        let Some(m_seq) = source.resolve_seq_borrowed(row.mid, &mut scratch.member_seq)? else {
+            continue;
+        };
+        let Some((mem_slice, cigar_bytes)) =
+            slice_cigar_member(cid, row, m_seq, &batch.cigar_arena)
+        else {
+            continue;
+        };
+        let ops_start = u32::try_from(scratch.delta_arena.ops.len())?;
+        let stats = if use_u16_counts {
+            decode_cigar_to_compact_delta_into(
+                c_seq,
+                mem_slice,
+                row.q_start,
+                cigar_bytes,
+                scratch.col_counts_u16.as_mut_slice(),
+                &mut scratch.delta_arena,
+            )?
+        } else {
+            decode_cigar_to_compact_delta_into(
+                c_seq,
+                mem_slice,
+                row.q_start,
+                cigar_bytes,
+                scratch.col_counts.as_mut_slice(),
+                &mut scratch.delta_arena,
+            )?
+        };
+        let ops_end = u32::try_from(scratch.delta_arena.ops.len())?;
+        scratch.member_deltas.push(StagedMemberDelta {
+            ops_start,
+            ops_end,
+            start_pos: stats.start_pos,
+            seq_len: stats.seq_len,
+            pct_id: stats.pct_id,
+            cov: stats.cov,
+            edit_zone_mask: stats.edit_zone_mask,
+        });
+    }
+
+    if scratch.member_deltas.is_empty() {
+        return Ok(());
+    }
+    compute_entropy_bins(
+        centroid_len,
+        use_u16_counts,
+        &scratch.col_counts_u16,
+        &scratch.col_counts,
+        &mut scratch.col_entropy_bins,
+    );
+
+    for md in &scratch.member_deltas {
+        let ops_slice = &scratch.delta_arena.ops[md.ops_start as usize..md.ops_end as usize];
+        trainer.observe_compact_delta_ops(
+            c_seq,
+            &scratch.col_entropy_bins,
+            md.pct_id,
+            ops_slice,
+            &scratch.delta_arena,
+        );
+    }
+    Ok(())
 }
 
 #[expect(
@@ -655,7 +852,7 @@ fn encode_cluster_from_cigar_slice_directly(
     tables: &FrozenStaticCdfTables,
     scratch: &mut FusedCigarWorkerScratch,
 ) -> anyhow::Result<Option<EncodedCluster>> {
-    let Some(c_view) = source.resolve_seq_and_header_borrowed(
+    let Some((centroid_seq, c_view)) = source.resolve_seq_and_header_borrowed(
         cid,
         &mut scratch.centroid_seq,
         &mut scratch.header_bytes,
@@ -664,52 +861,41 @@ fn encode_cluster_from_cigar_slice_directly(
     else {
         return Ok(None);
     };
-    let centroid_len = u16::try_from(scratch.centroid_seq.len())?;
-
-    let has_non_centroid = rows.iter().any(|r| r.mid != cid);
-    if has_non_centroid {
-        scratch.col_counts.clear();
-        scratch
-            .col_counts
-            .resize(scratch.centroid_seq.len(), [0u32; Residue::COUNT]);
-        for (c_idx, &res) in scratch.centroid_seq.iter().enumerate() {
-            scratch.col_counts[c_idx][res.as_usize()] += 1;
-        }
-    }
+    let centroid_len = u16::try_from(centroid_seq.len())?;
 
     let family_hash = if c_view.accession.is_empty() {
         0
     } else {
         hash_family_accession(c_view.accession)
     };
-    let centroid_hash = SeqHash64::compute(&scratch.centroid_seq);
+    let centroid_hash = SeqHash64::compute(centroid_seq);
     let mut cluster_bio_digest = BiologicalContentAccumulator::new();
 
     let cap_members = rows.len() + 1;
-    let mut header_arena = Vec::with_capacity(cap_members * 48);
+    let mut header_arena = String::with_capacity(cap_members * 48);
     let mut member_meta = Vec::with_capacity(cap_members);
     let mut member_biophys = Vec::with_capacity(cap_members);
     let mut terminal_keys = Vec::with_capacity(cap_members * 2);
-    let mut cluster_residues = u64::from(centroid_len);
 
-    if scratch.centroid_seq.len() >= 2 {
-        let cs = &scratch.centroid_seq;
-        if let Some(k) = TerminalSignatureKey::n_term(cs[0].as_u8(), cs[1].as_u8()) {
+    if centroid_seq.len() >= 2 {
+        if let Some(k) =
+            TerminalSignatureKey::n_term(centroid_seq[0].as_u8(), centroid_seq[1].as_u8())
+        {
             terminal_keys.push(k);
         }
-        let n = cs.len();
-        if let Some(k) = TerminalSignatureKey::c_term(cs[n - 2].as_u8(), cs[n - 1].as_u8()) {
+        let n = centroid_seq.len();
+        if let Some(k) =
+            TerminalSignatureKey::c_term(centroid_seq[n - 2].as_u8(), centroid_seq[n - 1].as_u8())
+        {
             terminal_keys.push(k);
         }
     }
-    member_biophys.push(RawSeqBiophys::from_residues(&scratch.centroid_seq));
+    member_biophys.push(RawSeqBiophys::from_residues(centroid_seq));
 
-    let c_acc_bytes = c_view.accession.as_bytes();
-    let c_desc_bytes = c_view.description.as_bytes();
-    let family_acc_len = u16::try_from(c_acc_bytes.len()).unwrap_or(u16::MAX);
-    let c_desc_len = u16::try_from(c_desc_bytes.len()).unwrap_or(u16::MAX);
-    header_arena.extend_from_slice(&c_acc_bytes[..usize::from(family_acc_len)]);
-    header_arena.extend_from_slice(&c_desc_bytes[..usize::from(c_desc_len)]);
+    let (c_acc_str, family_acc_len) = clamp_str_to_u16_char_boundary(c_view.accession);
+    let (c_desc_str, c_desc_len) = clamp_str_to_u16_char_boundary(c_view.description);
+    header_arena.push_str(c_acc_str);
+    header_arena.push_str(c_desc_str);
 
     let c_pre = c_view.pre_meta.unwrap_or_else(|| {
         PreDecomposedMemberMeta::from_member(c_view.accession, c_view.description, c_view.tax_id)
@@ -729,14 +915,27 @@ fn encode_cluster_from_cigar_slice_directly(
         centroid_len,
     );
 
-    scratch.cluster_ops_arena.clear();
+    let mut cluster_residues = u64::from(centroid_len);
+    let centroid_len_usize = usize::from(centroid_len);
+    let has_non_centroid = rows.iter().any(|r| r.mid != cid);
+    let use_u16_counts = rows.len() < usize::from(u16::MAX);
+    if has_non_centroid {
+        init_column_counts(
+            centroid_seq,
+            use_u16_counts,
+            &mut scratch.col_counts_u16,
+            &mut scratch.col_counts,
+        );
+    }
+
+    scratch.delta_arena.clear();
     scratch.member_deltas.clear();
 
     for row in rows {
         if row.mid == cid {
             continue;
         }
-        let Some(m_view) = source.resolve_seq_and_header_borrowed(
+        let Some((m_seq, m_view)) = source.resolve_seq_and_header_borrowed(
             row.mid,
             &mut scratch.member_seq,
             &mut scratch.header_bytes,
@@ -745,19 +944,30 @@ fn encode_cluster_from_cigar_slice_directly(
         else {
             continue;
         };
-        let Some((mem_slice, cigar_bytes)) =
-            slice_cigar_member(cid, row, &scratch.member_seq, cigar_arena)
+        let Some((mem_slice, cigar_bytes)) = slice_cigar_member(cid, row, m_seq, cigar_arena)
         else {
             continue;
         };
-        let stats = decode_cigar_to_delta_into(
-            &scratch.centroid_seq,
-            mem_slice,
-            row.q_start,
-            cigar_bytes,
-            &mut scratch.col_counts,
-            &mut scratch.member_ops,
-        )?;
+        let ops_start = u32::try_from(scratch.delta_arena.ops.len())?;
+        let stats = if use_u16_counts {
+            decode_cigar_to_compact_delta_into(
+                centroid_seq,
+                mem_slice,
+                row.q_start,
+                cigar_bytes,
+                scratch.col_counts_u16.as_mut_slice(),
+                &mut scratch.delta_arena,
+            )?
+        } else {
+            decode_cigar_to_compact_delta_into(
+                centroid_seq,
+                mem_slice,
+                row.q_start,
+                cigar_bytes,
+                scratch.col_counts.as_mut_slice(),
+                &mut scratch.delta_arena,
+            )?
+        };
         if mem_slice.len() >= 2 {
             if let Some(k) =
                 TerminalSignatureKey::n_term(mem_slice[0].as_u8(), mem_slice[1].as_u8())
@@ -772,9 +982,7 @@ fn encode_cluster_from_cigar_slice_directly(
             }
         }
         member_biophys.push(RawSeqBiophys::from_residues(mem_slice));
-        let ops_start = u32::try_from(scratch.cluster_ops_arena.len())?;
-        scratch.cluster_ops_arena.append(&mut scratch.member_ops);
-        let ops_end = u32::try_from(scratch.cluster_ops_arena.len())?;
+        let ops_end = u32::try_from(scratch.delta_arena.ops.len())?;
         scratch.member_deltas.push(StagedMemberDelta {
             ops_start,
             ops_end,
@@ -782,6 +990,7 @@ fn encode_cluster_from_cigar_slice_directly(
             seq_len: stats.seq_len,
             pct_id: stats.pct_id,
             cov: stats.cov,
+            edit_zone_mask: stats.edit_zone_mask,
         });
 
         cluster_residues += u64::from(stats.seq_len);
@@ -798,13 +1007,11 @@ fn encode_cluster_from_cigar_slice_directly(
         if m_pre.pe == ProteinExistence::Unknown {
             m_pre.pe = c_pre.pe;
         }
-        let m_acc_bytes = m_view.accession.as_bytes();
-        let m_desc_bytes = m_view.description.as_bytes();
-        let m_acc_len = u16::try_from(m_acc_bytes.len()).unwrap_or(u16::MAX);
-        let m_desc_len = u16::try_from(m_desc_bytes.len()).unwrap_or(u16::MAX);
+        let (m_acc_str, m_acc_len) = clamp_str_to_u16_char_boundary(m_view.accession);
+        let (m_desc_str, m_desc_len) = clamp_str_to_u16_char_boundary(m_view.description);
         let acc_offset = u32::try_from(header_arena.len())?;
-        header_arena.extend_from_slice(&m_acc_bytes[..usize::from(m_acc_len)]);
-        header_arena.extend_from_slice(&m_desc_bytes[..usize::from(m_desc_len)]);
+        header_arena.push_str(m_acc_str);
+        header_arena.push_str(m_desc_str);
         member_meta.push(EncodedMemberMetaRecord {
             acc_offset,
             acc_len: m_acc_len,
@@ -823,20 +1030,22 @@ fn encode_cluster_from_cigar_slice_directly(
         );
     }
 
-    let packed_centroid_aa = pack_residues_5bit(&scratch.centroid_seq);
+    let packed_centroid_aa = pack_residues_5bit(centroid_seq);
     let packed_centroid_ent = if scratch.member_deltas.is_empty() {
         Vec::new()
     } else {
-        compute_column_entropy_bins_into(
-            scratch.centroid_seq.len(),
+        compute_entropy_bins(
+            centroid_len_usize,
+            use_u16_counts,
+            &scratch.col_counts_u16,
             &scratch.col_counts,
             &mut scratch.col_entropy_bins,
         );
         pack_entropy_2bit(&scratch.col_entropy_bins)
     };
 
-    let mut syncmer_buckets = Vec::with_capacity(scratch.centroid_seq.len() / 2);
-    extract_open_syncmers_residues(&scratch.centroid_seq, &mut syncmer_buckets);
+    let mut syncmer_buckets = Vec::with_capacity(centroid_len_usize / 2);
+    extract_open_syncmers_residues(centroid_seq, &mut syncmer_buckets);
     terminal_keys.sort_unstable();
     terminal_keys.dedup();
 
@@ -854,22 +1063,21 @@ fn encode_cluster_from_cigar_slice_directly(
     });
     local_delta_offsets.push(ClusterDeltaOffset::ZERO);
 
-    let centroid_len_usize = usize::from(centroid_len);
     for md in &scratch.member_deltas {
         let rec_start = cluster_delta_buf.len();
-        let ops_slice = &scratch.cluster_ops_arena[md.ops_start as usize..md.ops_end as usize];
-        let zone_mask = EditZoneMask::from_delta_ops(md.start_pos, ops_slice, centroid_len_usize);
-        member_edit_zones.push(zone_mask);
-        cluster_edit_zone_union = cluster_edit_zone_union.union(zone_mask);
-        encode_delta_ops_with_scratch(
+        let ops_slice = &scratch.delta_arena.ops[md.ops_start as usize..md.ops_end as usize];
+        member_edit_zones.push(md.edit_zone_mask);
+        cluster_edit_zone_union = cluster_edit_zone_union.union(md.edit_zone_mask);
+        encode_compact_delta_ops_with_scratch(
             &DeltaEncodeContext {
                 tables,
-                centroid: &scratch.centroid_seq,
+                centroid: centroid_seq,
                 col_entropy_bins: &scratch.col_entropy_bins,
                 pct_id_to_centroid: md.pct_id,
             },
             md.start_pos,
             ops_slice,
+            &scratch.delta_arena,
             &mut scratch.rans_scratch,
             &mut cluster_delta_buf,
         );
@@ -884,7 +1092,7 @@ fn encode_cluster_from_cigar_slice_directly(
     }
 
     let cluster_biophys_zone =
-        RawClusterBiophysZone::from_members(&scratch.centroid_seq, &member_biophys, &seq_entries);
+        RawClusterBiophysZone::from_members(centroid_seq, &member_biophys, &seq_entries);
 
     Ok(Some(EncodedCluster {
         centroid_len,
@@ -1123,26 +1331,18 @@ mod tests {
     #[test]
     fn test_singleton_and_multimember_cigar_batch_entropy_and_lpt_equivalence() -> anyhow::Result<()>
     {
-        let mut corpus = InMemoryQuartetCorpus::new_empty(1024, QuartetCorpusLimits::default());
+        let mut corpus =
+            InMemoryQuartetCorpus::new_empty(1024, 512, QuartetCorpusLimits::default());
         let seq0_bytes = b"ACDEFGHIKLMNPQRSTVWY";
         let seq1_bytes = b"ACDEFGHIKLMNPQRSTVWF";
         let seq2_bytes = b"MNPQRSTVWYACDEFGHIKL";
 
         for (mid, (acc, seq_b)) in [
-            (
-                10u32,
-                (b"UniRef100_P00001_ECOLI".as_slice(), seq0_bytes.as_slice()),
-            ),
-            (
-                11u32,
-                (b"UniRef100_P00002_ECOLI".as_slice(), seq1_bytes.as_slice()),
-            ),
-            (
-                20u32,
-                (b"UniRef100_P00003_HUMAN".as_slice(), seq2_bytes.as_slice()),
-            ),
+            (10u32, ("UniRef100_P00001_ECOLI", seq0_bytes.as_slice())),
+            (11u32, ("UniRef100_P00002_ECOLI", seq1_bytes.as_slice())),
+            (20u32, ("UniRef100_P00003_HUMAN", seq2_bytes.as_slice())),
         ] {
-            corpus.push_header(mid, acc, b"Rep", TaxId::new(562))?;
+            corpus.push_header(mid, acc, "Rep", TaxId::new(562))?;
             let offset = corpus.seq_arena.len() as u64;
             corpus
                 .seq_arena
@@ -1204,6 +1404,39 @@ mod tests {
         assert_eq!(
             encoded[1].packed_centroid_ent,
             pack_entropy_2bit(&multi_built.col_entropy_bins)
+        );
+        let expected_delta_rec = pvault_codec::delta_codec::encode_delta_record(
+            &tables,
+            &multi_built.centroid,
+            &multi_built.col_entropy_bins,
+            multi_built.members[1].pct_id_to_centroid,
+            multi_built.members[1].delta_from_centroid.as_ref().unwrap(),
+        );
+        assert_eq!(encoded[1].cluster_delta_buf, expected_delta_rec);
+        assert_eq!(
+            encoded[1].member_edit_zones[0],
+            EditZoneMask::from_col_span(19, 19, 20)
+        );
+
+        // Verify direct calibration parity against CorpusTrainer::observe_delta
+        let cal_direct = calibrate_tables_from_cigar_batch_range(&source, &batch, 0, 2)?;
+        let mut ref_trainer = CorpusTrainer::from_default_biological_priors(1);
+        for c in built.iter().flatten() {
+            for m in c.members.iter().skip(1) {
+                if let Some(d) = &m.delta_from_centroid {
+                    ref_trainer.observe_delta(
+                        &c.centroid,
+                        &c.col_entropy_bins,
+                        m.pct_id_to_centroid,
+                        d,
+                    );
+                }
+            }
+        }
+        let cal_ref = ref_trainer.build();
+        assert_eq!(
+            bytemuck::bytes_of(&cal_direct),
+            bytemuck::bytes_of(&cal_ref)
         );
         Ok(())
     }

@@ -383,17 +383,20 @@ pub fn extract_tax_id(text: &str) -> Option<TaxId> {
     }
     let mut i = 2usize;
     while i < bytes.len() {
-        let b = bytes[i];
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'=' || b == b':') else {
+            break;
+        };
+        let pos = i + rel;
+        let b = bytes[pos];
         let matched = if b == b'=' {
-            &bytes[i - 2..i] == b"OX"
-                || (i >= 5 && (&bytes[i - 5..i] == b"TaxID" || &bytes[i - 5..i] == b"taxid"))
-        } else if b == b':' {
-            i >= 5 && (&bytes[i - 5..i] == b"TaxID" || &bytes[i - 5..i] == b"taxid")
+            &bytes[pos - 2..pos] == b"OX"
+                || (pos >= 5
+                    && (&bytes[pos - 5..pos] == b"TaxID" || &bytes[pos - 5..pos] == b"taxid"))
         } else {
-            false
+            pos >= 5 && (&bytes[pos - 5..pos] == b"TaxID" || &bytes[pos - 5..pos] == b"taxid")
         };
         if matched {
-            let mut j = i + 1;
+            let mut j = pos + 1;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
@@ -412,7 +415,7 @@ pub fn extract_tax_id(text: &str) -> Option<TaxId> {
                 return Some(t);
             }
         }
-        i += 1;
+        i = pos + 1;
     }
     None
 }

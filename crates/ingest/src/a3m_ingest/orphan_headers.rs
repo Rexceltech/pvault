@@ -10,6 +10,7 @@ use super::{
     parse_fasta_header_view, resolve_header_tax_id, split_fasta_header_tokens, trim_ascii_slice,
 };
 use pvault_core::types::TaxId;
+use pvault_storage::writer::clamp_str_to_u16_char_boundary;
 use std::fs::File;
 use std::io::BufRead;
 use std::os::unix::fs::FileExt;
@@ -29,7 +30,7 @@ pub(crate) struct HeaderBatchEntry {
 /// Chunk of parsed headers streamed from the `_h.tsv` producer thread to the `_seq.tsv` unified merger thread.
 pub(crate) struct HeaderStreamBatch {
     pub(crate) entries: Vec<HeaderBatchEntry>,
-    pub(crate) arena: Vec<u8>,
+    pub(crate) arena: String,
     max_entries: usize,
     max_bytes: usize,
 }
@@ -43,7 +44,7 @@ impl HeaderStreamBatch {
         let max_bytes = trigger.max_bytes.as_usize();
         Self {
             entries: Vec::with_capacity(max_entries.min(65_536)),
-            arena: Vec::with_capacity(max_bytes.min(16 * 1024 * 1024)),
+            arena: String::with_capacity(max_bytes.min(16 * 1024 * 1024)),
             max_entries,
             max_bytes,
         }
@@ -65,8 +66,8 @@ impl HeaderStreamBatch {
         let s = e.byte_start as usize;
         let ae = s + usize::from(e.acc_len);
         let de = ae + usize::from(e.desc_len);
-        let acc = std::str::from_utf8(self.arena.get(s..ae).unwrap_or(&[])).unwrap_or("");
-        let desc = std::str::from_utf8(self.arena.get(ae..de).unwrap_or(&[])).unwrap_or("");
+        let acc = self.arena.get(s..ae).unwrap_or("");
+        let desc = self.arena.get(ae..de).unwrap_or("");
         BorrowedHeaderView {
             accession: acc,
             description: desc,
@@ -123,15 +124,8 @@ fn stream_headers_to_channel_with_mode(
                 let view = parse_fasta_header_view(hdr_str);
                 (view.accession, view.description, view.tax_id)
             };
-            let acc_bytes = accession.as_bytes();
-            let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
-            let desc_bytes =
-                &description.as_bytes()[..description.len().min(usize::from(u16::MAX))];
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "desc_bytes slice length is explicitly clamped to <= u16::MAX"
-            )]
-            let desc_len = desc_bytes.len() as u16;
+            let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(accession);
+            let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(description);
             let row_bytes = usize::from(acc_len) + usize::from(desc_len);
             if !batch.is_empty()
                 && (batch.should_flush()
@@ -143,10 +137,8 @@ fn stream_headers_to_channel_with_mode(
                 }
             }
             let byte_start = u32::try_from(batch.arena.len()).unwrap_or(0);
-            batch
-                .arena
-                .extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
-            batch.arena.extend_from_slice(desc_bytes);
+            batch.arena.push_str(acc_str);
+            batch.arena.push_str(desc_str);
             batch.entries.push(HeaderBatchEntry {
                 mid,
                 byte_start,
@@ -168,7 +160,7 @@ fn stream_headers_to_channel_with_mode(
 /// Auxiliary store for headers that did not arrive in lockstep order with `_seq.tsv`.
 pub(crate) enum OrphanHeaderBuilder {
     InMemory {
-        arena: Vec<u8>,
+        arena: String,
         spans: Vec<FlatHeaderSpan>,
         id_index: CompactIdIndex,
     },
@@ -182,7 +174,7 @@ pub(crate) enum OrphanHeaderBuilder {
 pub(crate) enum OrphanHeaderStore {
     Empty,
     InMemory {
-        arena: Vec<u8>,
+        arena: String,
         spans: Vec<FlatHeaderSpan>,
         id_index: CompactIdIndex,
     },
@@ -196,7 +188,7 @@ pub(crate) enum OrphanHeaderStore {
 impl OrphanHeaderBuilder {
     pub(crate) fn new() -> Self {
         Self::InMemory {
-            arena: Vec::new(),
+            arena: String::new(),
             spans: Vec::new(),
             id_index: CompactIdIndex::with_capacity(0),
         }
@@ -236,15 +228,8 @@ impl OrphanHeaderBuilder {
         let resolved_tax_id = view
             .tax_id
             .or_else(|| resolve_header_tax_id(view.accession, view.description));
-        let acc_bytes = view.accession.as_bytes();
-        let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
-        let desc_bytes =
-            &view.description.as_bytes()[..view.description.len().min(usize::from(u16::MAX))];
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "desc_bytes slice length is explicitly clamped to <= u16::MAX"
-        )]
-        let desc_len = desc_bytes.len() as u16;
+        let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(view.accession);
+        let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(view.description);
         let row_bytes = usize::from(acc_len) + usize::from(desc_len);
 
         if let Self::InMemory {
@@ -262,12 +247,13 @@ impl OrphanHeaderBuilder {
                 let mut arena_writer = RollingFadviseArenaWriter::create(spool_dir)?;
                 let mut index_writer = IndexSpoolWriter8B::create(spool_dir)?;
                 let mut row_scratch = Vec::with_capacity(512);
+                let arena_bytes = arena.as_bytes();
                 for (id, span_idx) in id_index.sorted_entries() {
                     let sp = spans[span_idx];
                     if sp.acc_len > 0 {
                         #[expect(
                             clippy::cast_possible_truncation,
-                            reason = "in-memory arena offset came from Vec<u8>::len() (usize)"
+                            reason = "in-memory arena offset came from String::len() (usize)"
                         )]
                         let as_ = sp.acc_start as usize;
                         let ae = as_ + usize::from(sp.acc_len);
@@ -277,8 +263,8 @@ impl OrphanHeaderBuilder {
                             &mut index_writer,
                             &mut row_scratch,
                             id,
-                            &arena[as_..ae],
-                            &arena[ae..de],
+                            &arena_bytes[as_..ae],
+                            &arena_bytes[ae..de],
                             sp.tax_id,
                         )?;
                     }
@@ -298,8 +284,8 @@ impl OrphanHeaderBuilder {
                 id_index,
             } => {
                 let acc_start = arena.len() as u64;
-                arena.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
-                arena.extend_from_slice(desc_bytes);
+                arena.push_str(acc_str);
+                arena.push_str(desc_str);
                 let slot = SpanSlot::from_index(spans.len())?;
                 spans.push(FlatHeaderSpan {
                     acc_start,
@@ -319,8 +305,8 @@ impl OrphanHeaderBuilder {
                 index_writer,
                 row_scratch,
                 mid,
-                &acc_bytes[..usize::from(acc_len)],
-                desc_bytes,
+                acc_str.as_bytes(),
+                desc_str.as_bytes(),
                 resolved_tax_id,
             ),
         }
@@ -342,8 +328,8 @@ impl OrphanHeaderBuilder {
             let as_ = usize::try_from(h.acc_start).ok()?;
             let ae = as_ + usize::from(h.acc_len);
             let de = ae + usize::from(h.desc_len);
-            let acc = std::str::from_utf8(arena.get(as_..ae)?).ok()?;
-            let desc = std::str::from_utf8(arena.get(ae..de)?).ok()?;
+            let acc = arena.get(as_..ae)?;
+            let desc = arena.get(ae..de)?;
             Some(BorrowedHeaderView {
                 accession: acc,
                 description: desc,
@@ -414,8 +400,8 @@ impl OrphanHeaderStore {
                 let as_ = usize::try_from(h.acc_start).unwrap_or(0);
                 let ae = as_ + usize::from(h.acc_len);
                 let de = ae + usize::from(h.desc_len);
-                let acc = std::str::from_utf8(arena.get(as_..ae).unwrap_or(&[])).unwrap_or("");
-                let desc = std::str::from_utf8(arena.get(ae..de).unwrap_or(&[])).unwrap_or("");
+                let acc = arena.get(as_..ae).unwrap_or("");
+                let desc = arena.get(ae..de).unwrap_or("");
                 Ok(Some(BorrowedHeaderView {
                     accession: acc,
                     description: desc,
@@ -506,6 +492,42 @@ impl HeaderStreamCursor {
         }
     }
 
+    /// Zero-allocation header cursor match: invokes `on_header(front_mid, view, is_equal)` while `front_mid <= seq_mid`.
+    pub(crate) fn match_or_stash_each<F>(
+        &mut self,
+        seq_mid: u32,
+        mut on_header: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: FnMut(u32, BorrowedHeaderView<'_>, bool) -> anyhow::Result<()>,
+    {
+        while let Some(front_mid) = self.ensure_front()? {
+            match front_mid.cmp(&seq_mid) {
+                std::cmp::Ordering::Equal => {
+                    let batch = self
+                        .cur_batch
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("Missing current header batch"))?;
+                    let view = batch.view(self.cur_idx);
+                    self.cur_idx += 1;
+                    on_header(front_mid, view, true)?;
+                    return Ok(true);
+                }
+                std::cmp::Ordering::Less => {
+                    let batch = self
+                        .cur_batch
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("Missing current header batch"))?;
+                    let view = batch.view(self.cur_idx);
+                    on_header(front_mid, view, false)?;
+                    self.cur_idx += 1;
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        Ok(false)
+    }
+
     /// Zero-allocation header cursor match: appends matched
     /// `accession` and `description` bytes directly into `staged_bytes` and returns `(acc_len, desc_len, tax_id)`.
     pub(crate) fn append_matching_or_stash_into<F>(
@@ -517,37 +539,20 @@ impl HeaderStreamCursor {
     where
         F: FnMut(u32, BorrowedHeaderView<'_>) -> anyhow::Result<()>,
     {
-        while let Some(front_mid) = self.ensure_front()? {
-            match front_mid.cmp(&seq_mid) {
-                std::cmp::Ordering::Equal => {
-                    let batch = self
-                        .cur_batch
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("Missing current header batch"))?;
-                    let view = batch.view(self.cur_idx);
-                    let acc_bytes = view.accession.as_bytes();
-                    let desc_bytes = view.description.as_bytes();
-                    let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
-                    let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
-                    staged_bytes.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
-                    staged_bytes.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
-                    let tax_id = view.tax_id;
-                    self.cur_idx += 1;
-                    return Ok(Some((acc_len, desc_len, tax_id)));
-                }
-                std::cmp::Ordering::Less => {
-                    let batch = self
-                        .cur_batch
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("Missing current header batch"))?;
-                    let view = batch.view(self.cur_idx);
-                    on_stash(front_mid, view)?;
-                    self.cur_idx += 1;
-                }
-                std::cmp::Ordering::Greater => break,
+        let mut matched = None;
+        self.match_or_stash_each(seq_mid, |front_mid, view, is_equal| {
+            if is_equal {
+                let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(view.accession);
+                let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(view.description);
+                staged_bytes.extend_from_slice(acc_str.as_bytes());
+                staged_bytes.extend_from_slice(desc_str.as_bytes());
+                matched = Some((acc_len, desc_len, view.tax_id));
+                Ok(())
+            } else {
+                on_stash(front_mid, view)
             }
-        }
-        Ok(None)
+        })?;
+        Ok(matched)
     }
 
     pub(crate) fn drain_remaining<F>(&mut self, mut on_header: F) -> anyhow::Result<()>

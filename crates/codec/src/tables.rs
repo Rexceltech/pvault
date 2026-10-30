@@ -4,6 +4,7 @@
 //! and referenced implicitly via static biological contexts during per-record decoding.
 
 use crate::rans::{RansDecodeLut, RansModel};
+use pvault_core::delta::{CompactDeltaOp, CompactDeltaOpKind, DeltaOpArena};
 use pvault_core::types::{DeltaOp, EntropyBin, RawSeqEntry, Residue, SequenceDelta};
 use std::sync::OnceLock;
 
@@ -124,6 +125,56 @@ impl CorpusTrainer {
             }
 
             prev_op = op_tag;
+        }
+    }
+
+    /// Accumulates empirical transition counts from a slice of [`CompactDeltaOp`]s backed by `arena`.
+    pub fn observe_compact_delta_ops(
+        &mut self,
+        centroid: &[Residue],
+        col_entropy_bins: &[EntropyBin],
+        pct_id_to_centroid: u8,
+        ops: &[CompactDeltaOp],
+        arena: &DeltaOpArena,
+    ) {
+        let id_bucket = RawSeqEntry::pct_id_to_bucket(pct_id_to_centroid);
+        for op in ops {
+            let op_tag = op.kind.as_usize();
+            let prev_op = op.prev_op.as_usize();
+            let run = usize::from(op.run_len.get());
+            let mut c_pos = usize::from(op.c_pos.0);
+
+            self.op_transition[prev_op][id_bucket][op_tag] += 1;
+            let len_sym = (run.saturating_sub(1)).min(63);
+            self.run_len[op_tag][id_bucket][len_sym] += 1;
+
+            if op.kind == CompactDeltaOpKind::Substitute {
+                let pay_start = op.payload_offset as usize;
+                let ranks = &arena.sub_ranks[pay_start..pay_start + run];
+                for &rank in ranks {
+                    if let Some(&ref_aa) = centroid.get(c_pos) {
+                        let ent_bin = col_entropy_bins
+                            .get(c_pos)
+                            .copied()
+                            .unwrap_or(EntropyBin::Conserved)
+                            .as_usize();
+                        self.sub_rank[ref_aa.as_usize()][ent_bin][rank.as_usize()] += 1;
+                    }
+                    c_pos += 1;
+                }
+            } else if op.kind == CompactDeltaOpKind::Insert {
+                let pay_start = op.payload_offset as usize;
+                let residues = &arena.ins_residues[pay_start..pay_start + run];
+                let mut prev_aa = if c_pos > 0 {
+                    centroid.get(c_pos - 1).copied().unwrap_or(Residue::A)
+                } else {
+                    centroid.first().copied().unwrap_or(Residue::A)
+                };
+                for &res in residues {
+                    self.ins_aa[prev_aa.as_usize()][res.as_usize()] += 1;
+                    prev_aa = res;
+                }
+            }
         }
     }
 

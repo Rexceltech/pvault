@@ -636,21 +636,39 @@ pub struct BorrowedHeaderView<'a> {
 #[inline]
 #[must_use]
 pub(crate) fn split_fasta_header_tokens(raw_header_line: &str) -> (&str, &str) {
-    let body = raw_header_line
-        .trim()
+    let trimmed = raw_header_line.trim_ascii();
+    let body = trimmed
         .strip_prefix('>')
-        .unwrap_or(raw_header_line.trim())
-        .trim_start();
-
-    let mut split_iter = body.splitn(2, char::is_whitespace);
-    let first_token = split_iter.next().unwrap_or("UNKNOWN");
-    let description = split_iter.next().map_or("", str::trim);
-    let accession = if first_token.is_empty() {
-        "UNKNOWN"
-    } else {
-        first_token
-    };
-    (accession, description)
+        .unwrap_or(trimmed)
+        .trim_ascii_start();
+    if body.is_empty() {
+        return ("UNKNOWN", "");
+    }
+    let bytes = body.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_whitespace() {
+            let first_token = &body[..idx];
+            let description = body[idx + 1..].trim_ascii();
+            let accession = if first_token.is_empty() {
+                "UNKNOWN"
+            } else {
+                first_token
+            };
+            return (accession, description);
+        }
+        if !b.is_ascii() {
+            let mut split_iter = body.splitn(2, char::is_whitespace);
+            let first_token = split_iter.next().unwrap_or("UNKNOWN");
+            let description = split_iter.next().map_or("", str::trim);
+            let accession = if first_token.is_empty() {
+                "UNKNOWN"
+            } else {
+                first_token
+            };
+            return (accession, description);
+        }
+    }
+    (body, "")
 }
 
 /// Resolves `TaxId` from a split `(accession, description)` pair.

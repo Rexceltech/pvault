@@ -27,6 +27,7 @@ use crate::tables::{
     FrozenStaticCdfTables, OP_DEL, OP_INS, OP_MATCH, OP_SUB, StaticDecodeLutTables,
 };
 use core::ops::ControlFlow;
+use pvault_core::delta::{CompactDeltaOp, CompactDeltaOpKind, DeltaOpArena};
 use pvault_core::types::{
     CentroidPos, DeltaOp, EntropyBin, RawSeqEntry, Residue, SequenceDelta, SubRank,
 };
@@ -480,6 +481,102 @@ pub fn encode_delta_ops_with_scratch(
     }
 
     RansEncoder::finish_scratch_into(state, words_rev, out);
+    if !scratch.overflow_rev.is_empty() {
+        for &b in scratch.overflow_rev.iter().rev() {
+            out.push(b);
+        }
+    }
+}
+
+/// Encodes a slice of `CompactDeltaOp`s backed by `arena` into `out` using reusable `scratch` buffers
+/// with zero `OpMeta` pre-pass and zero 4-way enum jump tables (`INV-INGEST-W2-COMPACT-DELTA-1`).
+pub fn encode_compact_delta_ops_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    start_pos: CentroidPos,
+    ops: &[CompactDeltaOp],
+    arena: &DeltaOpArena,
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) {
+    let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&start_pos.0.to_le_bytes());
+    out.extend_from_slice(&op_count.to_le_bytes());
+
+    if op_count == 0 {
+        return;
+    }
+
+    let id_bucket = RawSeqEntry::pct_id_to_bucket(ctx.pct_id_to_centroid);
+    scratch.overflow_rev.clear();
+    scratch.words_rev.clear();
+
+    let tables = ctx.tables;
+    let centroid = ctx.centroid;
+    let col_entropy_bins = ctx.col_entropy_bins;
+    let mut state = RANS_L;
+    let words_rev = &mut scratch.words_rev;
+
+    for op in ops.iter().rev() {
+        let op_tag = op.kind.as_usize();
+        let prev_op = op.prev_op.as_usize();
+        let run_len = op.run_len.get();
+        let base_c_pos = usize::from(op.c_pos.0);
+
+        if op.kind == CompactDeltaOpKind::Substitute {
+            let pay_start = op.payload_offset as usize;
+            let ranks = &arena.sub_ranks[pay_start..pay_start + usize::from(run_len)];
+            for (k, &rank) in ranks.iter().enumerate().rev() {
+                let pos = base_c_pos + k;
+                let ref_aa = centroid.get(pos).copied().unwrap_or(Residue::A);
+                let ent_bin = col_entropy_bins
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(EntropyBin::Conserved)
+                    .as_u8() as usize;
+                let model = &tables.cdf_sub_rank[ref_aa.as_usize()][ent_bin];
+                RansEncoder::put_with_scratch(&mut state, words_rev, model, rank.as_usize());
+            }
+        } else if op.kind == CompactDeltaOpKind::Insert {
+            let pay_start = op.payload_offset as usize;
+            let residues = &arena.ins_residues[pay_start..pay_start + usize::from(run_len)];
+            let anchor_aa = if base_c_pos > 0 {
+                centroid.get(base_c_pos - 1).copied().unwrap_or(Residue::A)
+            } else {
+                centroid.first().copied().unwrap_or(Residue::A)
+            };
+            for (k, &res) in residues.iter().enumerate().rev() {
+                let prev_aa = if k == 0 { anchor_aa } else { residues[k - 1] };
+                let model = &tables.cdf_ins_aa[prev_aa.as_usize()];
+                RansEncoder::put_with_scratch(&mut state, words_rev, model, res.as_usize());
+            }
+        }
+
+        let len_sym = if run_len >= 63 {
+            63
+        } else {
+            (run_len - 1) as usize
+        };
+        RansEncoder::put_with_scratch(
+            &mut state,
+            words_rev,
+            &tables.cdf_run_len[op_tag][id_bucket],
+            len_sym,
+        );
+        RansEncoder::put_with_scratch(
+            &mut state,
+            words_rev,
+            &tables.cdf_op_transition[prev_op][id_bucket],
+            op_tag,
+        );
+    }
+
+    RansEncoder::finish_scratch_into(state, words_rev, out);
+    for op in ops {
+        let run_len = op.run_len.get();
+        if run_len >= 63 {
+            write_varint_u16_rev(&mut scratch.overflow_rev, run_len - 63);
+        }
+    }
     if !scratch.overflow_rev.is_empty() {
         for &b in scratch.overflow_rev.iter().rev() {
             out.push(b);

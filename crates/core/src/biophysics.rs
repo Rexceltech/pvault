@@ -646,7 +646,7 @@ impl AaComposition {
         if canon <= 1 {
             return 0.0;
         }
-        let lut = &*C_LOG2_C_LUT;
+        let lut: &[f32; C_LOG2_C_LUT_LEN] = &C_LOG2_C_LUT;
         let canon_usize = canon as usize;
         #[expect(
             clippy::cast_precision_loss,
@@ -658,7 +658,7 @@ impl AaComposition {
             let n_log2_n = lut[canon_usize];
             let mut sum_c_log2_c = 0.0_f32;
             for &cnt in &self.counts {
-                sum_c_log2_c += lut[cnt as usize];
+                sum_c_log2_c += lut[usize::from(cnt) & (C_LOG2_C_LUT_LEN - 1)];
             }
             return ((n_log2_n - sum_c_log2_c) / canon_f32).max(0.0);
         }
@@ -666,7 +666,7 @@ impl AaComposition {
         let n_log2_n = canon_f32 * canon_f32.log2();
         let mut sum_c_log2_c = 0.0_f32;
         for &cnt in &self.counts {
-            let idx = cnt as usize;
+            let idx = usize::from(cnt);
             if idx < C_LOG2_C_LUT_LEN {
                 sum_c_log2_c += lut[idx];
             } else {
@@ -745,13 +745,16 @@ impl AaComposition {
 
     #[inline]
     fn uv280_extinction_with_total(&self, tot: u32) -> f32 {
+        let n_w = u32::from(self.counts[Residue::W.as_usize()]);
+        let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
+        let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
+        if n_w == 0 && n_y == 0 && n_c_pairs == 0 {
+            return 0.0;
+        }
         let mw = self.molecular_weight_da_with_total(tot);
         if mw <= 0.0 {
             return 0.0;
         }
-        let n_w = u32::from(self.counts[Residue::W.as_usize()]);
-        let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
-        let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
         #[expect(
             clippy::cast_precision_loss,
             reason = "residue counts <= 65,535 fit exactly in f32"

@@ -6,7 +6,7 @@ pub mod sinks;
 
 pub use parallel_encode::{
     BatchTierMasks, EncodedCluster, EncodedMemberMetaRecord, WorkBalancedStripes,
-    hash_family_accession, partition_work_balanced_stripes,
+    clamp_str_to_u16_char_boundary, hash_family_accession, partition_work_balanced_stripes,
 };
 
 use self::commit_pipe::{BackgroundCommitPipe, CommitBatchJob, CommitSinkState, SingletonSpool};
@@ -216,6 +216,11 @@ impl VaultWriter {
     #[must_use]
     pub const fn calibrated_tables(&self) -> Option<&FrozenStaticCdfTables> {
         self.tables.as_ref()
+    }
+
+    #[inline]
+    pub fn set_calibrated_tables(&mut self, tables: FrozenStaticCdfTables) {
+        self.tables = Some(tables);
     }
 
     #[inline]
