@@ -160,7 +160,7 @@ impl BackboneAtomSlot {
     #[inline]
     #[must_use]
     pub const fn from_atom_name_bytes(bytes: &[u8]) -> Option<Self> {
-        match bytes.trim_ascii() {
+        match trim_ascii_fast(bytes) {
             b"N" => Some(Self::N),
             b"CA" => Some(Self::Ca),
             b"C" => Some(Self::C),
@@ -313,12 +313,33 @@ pub struct ParsedStructureChain {
     pub models: Vec<ParsedConformationModel>,
 }
 
+/// Fast single-comparison (`b <= b' '`) ASCII leading/trailing whitespace trimmer (`INV-MMCIF-ASCII-WS-3`).
+#[inline]
+#[must_use]
+pub(super) const fn trim_ascii_fast(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        if *first <= b' ' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = bytes {
+        if *last <= b' ' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Zero-allocation conversion of a 3-letter IUPAC amino acid byte slice (`b"ALA"`, `b"MSE"`, `b"SEC"`, ...)
 /// to [`Residue`].
 #[inline]
 #[must_use]
 pub const fn parse_three_letter_residue_bytes(comp_bytes: &[u8]) -> Option<Residue> {
-    let [b0, b1, b2] = *comp_bytes.trim_ascii() else {
+    let [b0, b1, b2] = *trim_ascii_fast(comp_bytes) else {
         return None;
     };
     match &[
@@ -424,7 +445,7 @@ pub fn parse_alphafold_identifier(raw_stem_or_entry: &str) -> Option<(&str, Alph
 
 #[inline]
 pub(super) const fn is_primary_altloc_bytes(altloc: &[u8]) -> bool {
-    let bytes = altloc.trim_ascii();
+    let bytes = trim_ascii_fast(altloc);
     bytes.is_empty() || matches!(bytes[0], b'.' | b'?' | b'A' | b'a' | b'1')
 }
 
@@ -441,22 +462,67 @@ const POW10_F32: [f32; 8] = [
 
 /// Fast IEEE-754 bit-exact ASCII decimal float parser (`INV-FLOAT-EXACT-IEEE754-2`).
 ///
-/// For standard coordinate and B-factor decimals with `<= 7` significant digits and `<= 7`
-/// fractional digits, both `mantissa <= 9_999_999 < 2^24` and `10^frac_digits <= 10^7 < 2^24`
-/// are exact in IEEE-754 `f32`, so hardware `fdiv` (`(mantissa as f32) / POW10_F32[frac_digits]`)
-/// produces the exact round-to-nearest-even `f32` bit pattern of `str::parse::<f32>()`.
+/// Includes branchless fixed-decimal fast paths for `.ddd` (`1..=2` integer digits + 3 fractional
+/// digits, matching `> 99.8%` of PDB and `AlphaFold` mmCIF coordinates) and `.dd` (`1..=2` integer
+/// digits + 2 fractional digits, matching `> 99.9%` of B-factors/pLDDT) without jump tables or loops.
+/// For general decimals with `<= 7` significant digits and `<= 7` fractional digits, both
+/// `mantissa <= 9_999_999 < 2^24` and `10^frac_digits <= 10^7 < 2^24` are exact in IEEE-754 `f32`,
+/// so hardware `fdiv` (`(mantissa as f32) / POW10_F32[frac_digits]`) produces the exact
+/// round-to-nearest-even `f32` bit pattern of `str::parse::<f32>()`.
 /// Falls back to `str::parse::<f32>()` for `> 7` digits or scientific notation.
 #[inline]
 pub(super) fn parse_f32_fast_bytes(bytes: &[u8]) -> Option<f32> {
-    let s = bytes.trim_ascii();
+    let s = trim_ascii_fast(bytes);
     if s.is_empty() {
         return None;
     }
-    let (neg, mut idx) = match s[0] {
-        b'-' => (true, 1usize),
-        b'+' => (false, 1usize),
-        _ => (false, 0usize),
+    let (neg, rem) = match s[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
     };
+    let rlen = rem.len();
+
+    // Branchless Fast Path 1: 1 or 2 integer digits + ".ddd" (length 5 or 6, e.g. "3.772", "22.686").
+    // When rlen == 5, rem[0] and rem[rlen - 5] both alias the single integer digit and `(rlen == 6)` is 0.
+    // When rlen == 6, rem[0] is tens and rem[rlen - 5] is ones, and `(rlen == 6)` is 1.
+    if (rlen == 5 || rlen == 6) && rem[rlen - 4] == b'.' {
+        let d_tens = rem[0].wrapping_sub(b'0');
+        let d_ones = rem[rlen - 5].wrapping_sub(b'0');
+        let f0 = rem[rlen - 3].wrapping_sub(b'0');
+        let f1 = rem[rlen - 2].wrapping_sub(b'0');
+        let f2 = rem[rlen - 1].wrapping_sub(b'0');
+        if d_tens.max(d_ones).max(f0).max(f1).max(f2) <= 9 {
+            let int_part = u32::from(d_tens) * (10 * u32::from(rlen == 6)) + u32::from(d_ones);
+            let mantissa =
+                int_part * 1_000 + u32::from(f0) * 100 + u32::from(f1) * 10 + u32::from(f2);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "int_part <= 99 guarantees mantissa <= 99_999 < 2^24, which is exact in IEEE-754 f32"
+            )]
+            let val = (mantissa as f32) / 1_000.0_f32;
+            return Some(if neg { -val } else { val });
+        }
+    }
+
+    // Branchless Fast Path 2: 1 or 2 integer digits + ".dd" (length 4 or 5, e.g. "9.12", "46.33").
+    if (rlen == 4 || rlen == 5) && rem[rlen - 3] == b'.' {
+        let d_tens = rem[0].wrapping_sub(b'0');
+        let d_ones = rem[rlen - 4].wrapping_sub(b'0');
+        let f0 = rem[rlen - 2].wrapping_sub(b'0');
+        let f1 = rem[rlen - 1].wrapping_sub(b'0');
+        if d_tens.max(d_ones).max(f0).max(f1) <= 9 {
+            let int_part = u32::from(d_tens) * (10 * u32::from(rlen == 5)) + u32::from(d_ones);
+            let mantissa = int_part * 100 + u32::from(f0) * 10 + u32::from(f1);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "int_part <= 99 guarantees mantissa <= 9_999 < 2^24, which is exact in IEEE-754 f32"
+            )]
+            let val = (mantissa as f32) / 100.0_f32;
+            return Some(if neg { -val } else { val });
+        }
+    }
+
     let mut mantissa: u32 = 0;
     let mut total_digits: u32 = 0;
     let mut sig_digits: u32 = 0;
@@ -464,8 +530,7 @@ pub(super) fn parse_f32_fast_bytes(bytes: &[u8]) -> Option<f32> {
     let mut seen_dot = false;
     let mut fast_ok = true;
 
-    while idx < s.len() {
-        let b = s[idx];
+    for &b in rem {
         let d = b.wrapping_sub(b'0');
         if d <= 9 {
             total_digits += 1;
@@ -484,7 +549,6 @@ pub(super) fn parse_f32_fast_bytes(bytes: &[u8]) -> Option<f32> {
             fast_ok = false;
             break;
         }
-        idx += 1;
     }
 
     if fast_ok && total_digits > 0 && sig_digits <= 7 && frac_digits <= 7 {
@@ -503,7 +567,7 @@ pub(super) fn parse_f32_fast_bytes(bytes: &[u8]) -> Option<f32> {
 /// Fast ASCII signed 32-bit integer parser for PDB/mmCIF residue sequence numbers.
 #[inline]
 pub(super) fn parse_i32_fast_bytes(bytes: &[u8]) -> Option<i32> {
-    let s = bytes.trim_ascii();
+    let s = trim_ascii_fast(bytes);
     if s.is_empty() {
         return None;
     }
@@ -531,7 +595,7 @@ pub(super) fn parse_i32_fast_bytes(bytes: &[u8]) -> Option<i32> {
 /// Fast ASCII unsigned 16-bit integer parser for PDB/mmCIF model numbers.
 #[inline]
 pub(super) fn parse_u16_fast_bytes(bytes: &[u8]) -> Option<u16> {
-    let s = bytes.trim_ascii();
+    let s = trim_ascii_fast(bytes);
     if let [b] = *s {
         let d = b.wrapping_sub(b'0');
         if d <= 9 {
@@ -1097,12 +1161,19 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
             "0.0",
             "-0.0",
             "+0.0",
+            "0.00",
+            "-0.00",
+            "0.000",
+            "-0.000",
             "1.0",
             "-1.0",
             "22.686",
             "-3.772",
             "46.33",
+            "-46.33",
             "100.00",
+            "9999.99",
+            "-9999.99",
             "0.001",
             "-0.009",
             "007.250",
@@ -1111,6 +1182,8 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
             "-999.999",
             "1234.567",
             "-1234.567",
+            "9999.999",
+            "-9999.999",
             "12.34567",
             "1234567",
             "12345678.9",
@@ -1135,6 +1208,16 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
         assert!(parse_f32_fast_bytes(b".").is_none());
         assert!(parse_f32_fast_bytes(b"-.").is_none());
         assert!(parse_f32_fast_bytes(b"abc").is_none());
+        assert!(parse_f32_fast_bytes(b"12.3a5").is_none());
+        assert!(parse_f32_fast_bytes(b"12.3a").is_none());
+        assert!(parse_f32_fast_bytes(b"1a.234").is_none());
+    }
+
+    #[test]
+    fn test_parse_mmcif_bytes_rejects_invalid_utf8_in_header_and_garbage() {
+        assert!(parse_mmcif_bytes(&[0xff, 0xfe, 0xfd], None).is_err());
+        assert!(parse_mmcif_bytes(b"data_\xff\n", None).is_err());
+        assert!(parse_mmcif_bytes(b"_entry.id \xff\n", None).is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::{
     BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedStructureChain,
     group_builders_into_chains, is_primary_altloc_bytes, parse_f32_fast_bytes,
     parse_i32_fast_bytes, parse_three_letter_residue_bytes, parse_u16_fast_bytes,
-    resolve_or_create_builder_idx,
+    resolve_or_create_builder_idx, trim_ascii_fast,
 };
 use pvault_core::types::{ExperimentalResolution, Residue, StructureSource, TaxId};
 
@@ -27,6 +27,8 @@ struct MmcifAtomSiteColumns {
     model_num: Option<u8>,
     sifts_acc: Option<u8>,
     total_cols: u8,
+    max_col_xyz: u8,
+    max_col_xyz_b: u8,
     max_col_base: u8,
     max_col_with_sifts: u8,
 }
@@ -71,6 +73,8 @@ impl MmcifAtomSiteColumns {
             model_num: None,
             sifts_acc: None,
             total_cols,
+            max_col_xyz: 0,
+            max_col_xyz_b: 0,
             max_col_base: 0,
             max_col_with_sifts: 0,
         };
@@ -105,21 +109,23 @@ impl MmcifAtomSiteColumns {
                 _ => {}
             }
         }
-        let base_indices = [
+        let xyz_indices = [
             cols.group_pdb,
             cols.atom_id,
             cols.alt_id,
             cols.comp_id,
-            cols.asym_id,
             cols.seq_id,
             cols.ins_code,
             cols.cartn_x,
             cols.cartn_y,
             cols.cartn_z,
-            cols.b_iso,
-            cols.model_num,
         ];
-        cols.max_col_base = base_indices.into_iter().flatten().max().unwrap_or(0);
+        cols.max_col_xyz = xyz_indices.into_iter().flatten().max().unwrap_or(0);
+        cols.max_col_xyz_b = cols.max_col_xyz.max(cols.b_iso.unwrap_or(0));
+        cols.max_col_base = cols
+            .max_col_xyz_b
+            .max(cols.asym_id.unwrap_or(0))
+            .max(cols.model_num.unwrap_or(0));
         cols.max_col_with_sifts = cols.max_col_base.max(cols.sifts_acc.unwrap_or(0));
         cols.is_valid().then_some(cols)
     }
@@ -165,16 +171,20 @@ fn tokenize_mmcif_line<'a>(line: &'a str, tokens: &mut Vec<&'a str>) {
 }
 
 /// Scans an `_atom_site` row into a fixed stack slice array up to `max_target_col`,
-/// rejecting sidechain/hydrogen atoms immediately upon reaching the `atom_id` column.
+/// rejecting sidechain/hydrogen atoms immediately upon reaching the `atom_id` column,
+/// and pruning columns beyond `Cartn_z` / `B_iso_or_equiv` for subsequent backbone atoms
+/// (`CA`, `C`, `CB`, `O`) of the active residue.
 #[inline]
 fn scan_mmcif_atom_tokens<'a>(
     bytes: &'a [u8],
     cols: &MmcifAtomSiteColumns,
     need_sifts: bool,
+    cursor: &ActiveMmcifResidueCursor<'a>,
     out: &mut [&'a [u8]; MAX_MMCIF_COLS],
-) -> Option<(usize, BackboneAtomSlot)> {
+) -> Option<(usize, BackboneAtomSlot, bool)> {
     let atom_col = usize::from(cols.atom_id?);
-    let max_target_col = usize::from(if need_sifts {
+    let max_xyz_col = usize::from(cols.max_col_xyz);
+    let mut max_target_col = usize::from(if need_sifts {
         cols.max_col_with_sifts
     } else {
         cols.max_col_base
@@ -183,20 +193,21 @@ fn scan_mmcif_atom_tokens<'a>(
     let mut i = 0usize;
     let mut col_idx = 0usize;
     let mut found_slot: Option<BackboneAtomSlot> = None;
+    let mut same_res_continuation = false;
 
     while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
+        while i < len && bytes[i] <= b' ' {
             i += 1;
         }
         if i >= len || bytes[i] == b'#' {
             break;
         }
-        let tok: &'a [u8] = if bytes[i] == b'\'' || bytes[i] == b'"' {
-            let quote = bytes[i];
+        let b_start = bytes[i];
+        let tok: &'a [u8] = if b_start == b'\'' || b_start == b'"' {
             let start = i + 1;
             i += 1;
             while i < len {
-                if bytes[i] == quote && (i + 1 == len || bytes[i + 1].is_ascii_whitespace()) {
+                if bytes[i] == b_start && (i + 1 == len || bytes[i + 1] <= b' ') {
                     break;
                 }
                 i += 1;
@@ -209,7 +220,7 @@ fn scan_mmcif_atom_tokens<'a>(
         } else {
             let start = i;
             i += 1;
-            while i < len && !bytes[i].is_ascii_whitespace() {
+            while i < len && bytes[i] > b' ' {
                 i += 1;
             }
             &bytes[start..i]
@@ -219,14 +230,35 @@ fn scan_mmcif_atom_tokens<'a>(
             found_slot = Some(BackboneAtomSlot::from_atom_name_bytes(tok)?);
         }
         out[col_idx] = tok;
-        if col_idx == max_target_col {
-            return Some((col_idx + 1, found_slot?));
+        if col_idx == max_xyz_col && !need_sifts && cursor.valid && cursor.residue.is_some() {
+            let slot = found_slot?;
+            let slot_bit = 1u8 << (slot as u8);
+            let tokens_so_far = &out[..=col_idx];
+            if (cursor.seen_slots_mask & slot_bit) == 0
+                && MmcifAtomSiteColumns::tok(cols.seq_id, tokens_so_far) == Some(cursor.seq_tok)
+                && MmcifAtomSiteColumns::tok(cols.comp_id, tokens_so_far) == Some(cursor.comp_tok)
+            {
+                let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens_so_far)
+                    .and_then(clean_mmcif_val_bytes)
+                    .and_then(|s| s.first().copied())
+                    .unwrap_or(b' ');
+                if ins_code == cursor.ins_code {
+                    same_res_continuation = true;
+                    if slot != BackboneAtomSlot::Ca && cursor.has_b_factor {
+                        return Some((col_idx + 1, slot, true));
+                    }
+                    max_target_col = usize::from(cols.max_col_xyz_b);
+                }
+            }
+        }
+        if col_idx >= max_target_col {
+            return Some((col_idx + 1, found_slot?, same_res_continuation));
         }
         col_idx += 1;
     }
 
     if col_idx >= usize::from(cols.total_cols.min(7)) {
-        Some((col_idx, found_slot?))
+        Some((col_idx, found_slot?, same_res_continuation))
     } else {
         None
     }
@@ -244,7 +276,7 @@ fn clean_mmcif_val(val: &str) -> Option<&str> {
 
 #[inline]
 const fn clean_mmcif_val_bytes(val: &[u8]) -> Option<&[u8]> {
-    let trimmed = val.trim_ascii();
+    let trimmed = trim_ascii_fast(val);
     if trimmed.is_empty() || matches!(trimmed, b"?" | b".") {
         None
     } else {
@@ -257,6 +289,8 @@ const fn clean_mmcif_val_bytes(val: &[u8]) -> Option<&[u8]> {
 #[derive(Copy, Clone, Default)]
 struct ActiveMmcifResidueCursor<'a> {
     valid: bool,
+    seen_slots_mask: u8,
+    has_b_factor: bool,
     seq_tok: &'a [u8],
     ins_code: u8,
     comp_tok: &'a [u8],
@@ -267,42 +301,53 @@ struct ActiveMmcifResidueCursor<'a> {
     builder_idx: usize,
 }
 
+#[derive(Copy, Clone)]
+struct MmcifRowResidueKey<'a> {
+    seq_tok: &'a [u8],
+    ins_code: u8,
+    comp_tok: &'a [u8],
+    asym_tok: &'a [u8],
+    model_tok: &'a [u8],
+    slot: BackboneAtomSlot,
+}
+
 impl<'a> ActiveMmcifResidueCursor<'a> {
     #[inline]
     fn resolve_or_update(
         &mut self,
-        seq_tok: &'a [u8],
-        ins_code: u8,
-        comp_tok: &'a [u8],
-        asym_tok: &'a [u8],
-        model_tok: &'a [u8],
+        key: MmcifRowResidueKey<'a>,
         builders: &mut Vec<ChainModelBuilder>,
     ) -> Option<(i32, Residue, usize)> {
+        let slot_bit = 1u8 << (key.slot as u8);
         if self.valid
-            && self.seq_tok == seq_tok
-            && self.ins_code == ins_code
-            && self.comp_tok == comp_tok
-            && self.asym_tok == asym_tok
-            && self.model_tok == model_tok
+            && self.seq_tok == key.seq_tok
+            && self.ins_code == key.ins_code
+            && self.comp_tok == key.comp_tok
+            && self.asym_tok == key.asym_tok
+            && self.model_tok == key.model_tok
         {
+            self.seen_slots_mask |= slot_bit;
+            self.has_b_factor = true;
             return Some((self.res_seq, self.residue?, self.builder_idx));
         }
-        let parsed_res = parse_three_letter_residue_bytes(comp_tok);
-        let parsed_seq = parse_i32_fast_bytes(seq_tok).unwrap_or(0);
+        let parsed_res = parse_three_letter_residue_bytes(key.comp_tok);
+        let parsed_seq = parse_i32_fast_bytes(key.seq_tok).unwrap_or(0);
         let b_idx = if parsed_res.is_some() {
-            let chain_bytes = clean_mmcif_val_bytes(asym_tok).unwrap_or(b"A");
-            let model_num = parse_u16_fast_bytes(model_tok).unwrap_or(1);
+            let chain_bytes = clean_mmcif_val_bytes(key.asym_tok).unwrap_or(b"A");
+            let model_num = parse_u16_fast_bytes(key.model_tok).unwrap_or(1);
             resolve_or_create_builder_idx(builders, chain_bytes, model_num)
         } else {
             0
         };
         *self = Self {
             valid: true,
-            seq_tok,
-            ins_code,
-            comp_tok,
-            asym_tok,
-            model_tok,
+            seen_slots_mask: slot_bit,
+            has_b_factor: parsed_res.is_some(),
+            seq_tok: key.seq_tok,
+            ins_code: key.ins_code,
+            comp_tok: key.comp_tok,
+            asym_tok: key.asym_tok,
+            model_tok: key.model_tok,
             res_seq: parsed_seq,
             residue: parsed_res,
             builder_idx: b_idx,
@@ -321,7 +366,8 @@ fn push_mmcif_atom_row<'a>(
     builders: &mut Vec<ChainModelBuilder>,
 ) {
     let need_sifts = meta.db_accession.is_empty() && cols.sifts_acc.is_some();
-    let Some((num_tokens, slot)) = scan_mmcif_atom_tokens(line_bytes, cols, need_sifts, row_tokens)
+    let Some((num_tokens, slot, same_res_continuation)) =
+        scan_mmcif_atom_tokens(line_bytes, cols, need_sifts, cursor, row_tokens)
     else {
         return;
     };
@@ -343,27 +389,42 @@ fn push_mmcif_atom_row<'a>(
         return;
     }
 
-    let (Some(comp_tok), Some(seq_tok)) = (
-        MmcifAtomSiteColumns::tok(cols.comp_id, tokens),
-        MmcifAtomSiteColumns::tok(cols.seq_id, tokens),
-    ) else {
-        return;
-    };
-    if is_hetatm && comp_tok.trim_ascii() == b"HOH" {
-        return;
-    }
+    let (res_seq, ins_code, residue, builder_idx) = if same_res_continuation {
+        let Some(res) = cursor.residue else {
+            return;
+        };
+        cursor.seen_slots_mask |= 1u8 << (slot as u8);
+        cursor.has_b_factor = true;
+        (cursor.res_seq, cursor.ins_code, res, cursor.builder_idx)
+    } else {
+        let (Some(comp_tok), Some(seq_tok)) = (
+            MmcifAtomSiteColumns::tok(cols.comp_id, tokens),
+            MmcifAtomSiteColumns::tok(cols.seq_id, tokens),
+        ) else {
+            return;
+        };
+        if is_hetatm && trim_ascii_fast(comp_tok) == b"HOH" {
+            return;
+        }
+        let asym_tok = MmcifAtomSiteColumns::tok(cols.asym_id, tokens).unwrap_or(b"A");
+        let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens)
+            .and_then(clean_mmcif_val_bytes)
+            .and_then(|s| s.first().copied())
+            .unwrap_or(b' ');
+        let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
 
-    let asym_tok = MmcifAtomSiteColumns::tok(cols.asym_id, tokens).unwrap_or(b"A");
-    let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens)
-        .and_then(clean_mmcif_val_bytes)
-        .and_then(|s| s.first().copied())
-        .unwrap_or(b' ');
-    let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
-
-    let Some((res_seq, residue, builder_idx)) =
-        cursor.resolve_or_update(seq_tok, ins_code, comp_tok, asym_tok, model_tok, builders)
-    else {
-        return;
+        let key = MmcifRowResidueKey {
+            seq_tok,
+            ins_code,
+            comp_tok,
+            asym_tok,
+            model_tok,
+            slot,
+        };
+        let Some((r_seq, res, b_idx)) = cursor.resolve_or_update(key, builders) else {
+            return;
+        };
+        (r_seq, ins_code, res, b_idx)
     };
 
     let (Some(x), Some(y), Some(z)) = (
@@ -464,13 +525,15 @@ impl MmcifLoopState {
     #[inline]
     fn advance_headers<'a>(
         &mut self,
-        line: &'a str,
+        bytes: &'a [u8],
         b0: u8,
         current_loop_headers: &mut Vec<&'a str>,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         match *self {
             Self::HeaderStart => {
                 if b0 == b'_' {
+                    let line = std::str::from_utf8(bytes)
+                        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF header: {e}"))?;
                     let col_tag = line.split_ascii_whitespace().next().unwrap_or(line);
                     if col_tag.starts_with("_atom_site.") {
                         current_loop_headers.push(col_tag);
@@ -478,29 +541,75 @@ impl MmcifLoopState {
                     } else {
                         *self = Self::NonAtomHeaders;
                     }
-                    return true;
+                    return Ok(true);
                 }
                 *self = Self::Outside;
             }
             Self::AtomSiteHeaders => {
                 if b0 == b'_' {
+                    let line = std::str::from_utf8(bytes)
+                        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF header: {e}"))?;
                     let col_tag = line.split_ascii_whitespace().next().unwrap_or(line);
                     current_loop_headers.push(col_tag);
-                    return true;
+                    return Ok(true);
                 }
                 *self = MmcifAtomSiteColumns::from_headers(current_loop_headers)
                     .map_or(Self::NonAtomRows, Self::AtomSiteRows);
             }
             Self::NonAtomHeaders => {
                 if b0 == b'_' {
-                    return true;
+                    let _ = std::str::from_utf8(bytes)
+                        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF header: {e}"))?;
+                    return Ok(true);
                 }
                 *self = Self::NonAtomRows;
             }
             Self::Outside | Self::AtomSiteRows(_) | Self::NonAtomRows => {}
         }
-        false
+        Ok(false)
     }
+}
+
+/// Scans for the next `\n` byte using 64-bit SWAR (`0x0A` broadcast + Mycroft zero-byte detection),
+/// returning `(line_without_newline, remaining_bytes_after_newline)`.
+#[inline]
+const fn next_line_swar(bytes: &[u8]) -> (&[u8], &[u8]) {
+    const NL_BROADCAST: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const LO_BYTES: u64 = 0x0101_0101_0101_0101;
+    const HI_BYTES: u64 = 0x8080_8080_8080_8080;
+
+    let len = bytes.len();
+    let mut offset = 0usize;
+    while offset + 8 <= len {
+        let word = u64::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
+        let xored = word ^ NL_BROADCAST;
+        let mask = xored.wrapping_sub(LO_BYTES) & !xored & HI_BYTES;
+        if mask != 0 {
+            let pos = offset + ((mask.trailing_zeros() >> 3) as usize);
+            let (_, after) = bytes.split_at(pos + 1);
+            let (line, _) = bytes.split_at(pos);
+            return (line, after);
+        }
+        offset += 8;
+    }
+    while offset < len {
+        if bytes[offset] == b'\n' {
+            let (_, after) = bytes.split_at(offset + 1);
+            let (line, _) = bytes.split_at(offset);
+            return (line, after);
+        }
+        offset += 1;
+    }
+    (bytes, &[])
 }
 
 /// Parses an `mmCIF` / `AlphaFold` `ModelCIF` (`.cif`) byte slice in a single streaming pass.
@@ -508,9 +617,6 @@ pub fn parse_mmcif_bytes(
     raw_bytes: &[u8],
     file_name_hint: Option<&str>,
 ) -> anyhow::Result<Vec<ParsedStructureChain>> {
-    let text = std::str::from_utf8(raw_bytes)
-        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
-
     let mut meta = ExtractedStructureMeta::default();
     let mut builders: Vec<ChainModelBuilder> = Vec::new();
     let mut kv_tokens: Vec<&str> = Vec::with_capacity(8);
@@ -519,9 +625,11 @@ pub fn parse_mmcif_bytes(
     let mut current_loop_headers: Vec<&str> = Vec::with_capacity(32);
     let mut loop_state = MmcifLoopState::Outside;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim_ascii();
-        let bytes = line.as_bytes();
+    let mut rem = raw_bytes;
+    while !rem.is_empty() {
+        let (raw_line, rest) = next_line_swar(rem);
+        rem = rest;
+        let bytes = trim_ascii_fast(raw_line);
         let Some(&b0) = bytes.first() else {
             continue;
         };
@@ -534,20 +642,20 @@ pub fn parse_mmcif_bytes(
             continue;
         }
 
-        if line == "loop_" {
+        if bytes == b"loop_" {
             loop_state = MmcifLoopState::HeaderStart;
             current_loop_headers.clear();
             cursor.valid = false;
             continue;
         }
 
-        if loop_state.advance_headers(line, b0, &mut current_loop_headers) {
+        if loop_state.advance_headers(bytes, b0, &mut current_loop_headers)? {
             continue;
         }
 
         match loop_state {
             MmcifLoopState::AtomSiteRows(ref cols) => {
-                if b0 != b'_' && !line.starts_with("data_") {
+                if b0 != b'_' && !bytes.starts_with(b"data_") {
                     push_mmcif_atom_row(
                         cols,
                         bytes,
@@ -562,7 +670,7 @@ pub fn parse_mmcif_bytes(
                 cursor.valid = false;
             }
             MmcifLoopState::NonAtomRows => {
-                if b0 != b'_' && !line.starts_with("data_") {
+                if b0 != b'_' && !bytes.starts_with(b"data_") {
                     continue;
                 }
                 loop_state = MmcifLoopState::Outside;
@@ -574,15 +682,24 @@ pub fn parse_mmcif_bytes(
         }
 
         if b0 == b'_' {
+            let line = std::str::from_utf8(bytes)
+                .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
             tokenize_mmcif_line(line, &mut kv_tokens);
             if kv_tokens.len() >= 2 {
                 apply_mmcif_metadata_kv(kv_tokens[0], kv_tokens[1], &mut meta);
             }
-        } else if let Some(data_id) = line.strip_prefix("data_")
-            && meta.entry_id.is_empty()
-        {
-            data_id.trim_ascii().clone_into(&mut meta.entry_id);
+        } else if bytes.starts_with(b"data_") && meta.entry_id.is_empty() {
+            let line = std::str::from_utf8(bytes)
+                .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
+            if let Some(data_id) = line.strip_prefix("data_") {
+                data_id.trim_ascii().clone_into(&mut meta.entry_id);
+            }
         }
+    }
+
+    if builders.is_empty() {
+        let _ = std::str::from_utf8(raw_bytes)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
     }
 
     Ok(group_builders_into_chains(builders, &meta, file_name_hint))

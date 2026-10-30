@@ -452,6 +452,9 @@ impl PartnerSearchScratch {
         best_d2_i: &mut f32,
         best_idx_i: &mut u32,
     ) {
+        if range.is_empty() {
+            return;
+        }
         let vix = vc.x[i];
         let viy = vc.y[i];
         let viz = vc.z[i];
@@ -460,23 +463,41 @@ impl PartnerSearchScratch {
             reason = "protein chain length n fits well within u32"
         )]
         let i_u32 = i as u32;
-        for j in range {
-            let dx = vix - vc.x[j];
-            let dy = viy - vc.y[j];
-            let dz = viz - vc.z[j];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "protein chain length n fits well within u32"
+        )]
+        let start_u32 = range.start as u32;
+        let xs = &vc.x[range.clone()];
+        let ys = &vc.y[range.clone()];
+        let zs = &vc.z[range.clone()];
+        let best_d2_slice = &mut self.best_dist_sq[range.clone()];
+        let best_idx_slice = &mut self.best_partner_idx[range];
+
+        for (offset, ((((&vx, &vy), &vz), best_d2_j), best_idx_j)) in xs
+            .iter()
+            .zip(ys)
+            .zip(zs)
+            .zip(best_d2_slice)
+            .zip(best_idx_slice)
+            .enumerate()
+        {
+            let dx = vix - vx;
+            let dy = viy - vy;
+            let dz = viz - vz;
             let d2 = dx * dx + dy * dy + dz * dz;
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "protein chain length n fits well within u32"
             )]
-            let j_u32 = j as u32;
+            let j_u32 = start_u32 + (offset as u32);
             if d2 < *best_d2_i {
                 *best_d2_i = d2;
                 *best_idx_i = j_u32;
             }
-            if d2 < self.best_dist_sq[j] {
-                self.best_dist_sq[j] = d2;
-                self.best_partner_idx[j] = i_u32;
+            if d2 < *best_d2_j {
+                *best_d2_j = d2;
+                *best_idx_j = i_u32;
             }
         }
     }
@@ -510,8 +531,8 @@ fn precompute_chain_kinematics(
         let mut best_idx_i = scratch.best_partner_idx[i];
 
         let b_i = i / VC_BLOCK_LEN;
-        let first_far_block = (b_i + 2).min(blocks.len());
-        let near_end = (first_far_block * VC_BLOCK_LEN).min(n);
+        let near_end = ((b_i + 1) * VC_BLOCK_LEN).max(i + 4).min(n);
+        let first_far_block = (b_i + 1).min(blocks.len());
 
         scratch.eval_span(&vc, i, (i + 2)..near_end, &mut best_d2_i, &mut best_idx_i);
 
@@ -520,7 +541,7 @@ fn precompute_chain_kinematics(
             if blk.min_dist_sq_to_point(vix, viy, viz) > threshold {
                 continue;
             }
-            let block_start = b_j * VC_BLOCK_LEN;
+            let block_start = (b_j * VC_BLOCK_LEN).max(near_end);
             let block_end = ((b_j + 1) * VC_BLOCK_LEN).min(n);
             scratch.eval_span(
                 &vc,

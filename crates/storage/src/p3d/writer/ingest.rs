@@ -11,7 +11,7 @@ use crate::spool::{
     BufferedFileStream, lookup_or_hash_input_artifact, record_in_memory_input_artifact,
 };
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use flate2::read::MultiGzDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{AnchoredTorsionFrame, compute_backbone_rmsd};
 use pvault_3d::pdb_ingest::{CompressionWrapping, ParsedStructureChain, parse_structure_bytes};
@@ -33,8 +33,146 @@ const DECOMPRESS_MIN_CAP_BYTES: usize = 64 * 1024;
 const DECOMPRESS_MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
 const DECOMPRESS_SHRINK_TARGET_BYTES: usize = 1024 * 1024;
 
+const GZIP_FHCRC: u8 = 1 << 1;
+const GZIP_FEXTRA: u8 = 1 << 2;
+const GZIP_FNAME: u8 = 1 << 3;
+const GZIP_FCOMMENT: u8 = 1 << 4;
+const GZIP_FRESERVED: u8 = 0b1110_0000;
+
+/// Parses a single RFC 1952 gzip member header starting at `bytes`, returning the byte offset
+/// of the raw deflate body relative to `bytes`.
+#[inline]
+fn skip_gzip_header(bytes: &[u8], name: &str) -> anyhow::Result<usize> {
+    if bytes.len() < 10 || bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 8 {
+        anyhow::bail!("Invalid RFC 1952 gzip header in '{name}'");
+    }
+    let flags = bytes[3];
+    if (flags & GZIP_FRESERVED) != 0 {
+        anyhow::bail!("Reserved gzip flag bits set in '{name}'");
+    }
+    let mut pos = 10usize;
+    if (flags & GZIP_FEXTRA) != 0 {
+        if pos + 2 > bytes.len() {
+            anyhow::bail!("Truncated gzip FEXTRA length in '{name}'");
+        }
+        let xlen = usize::from(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+        pos += 2 + xlen;
+        if pos > bytes.len() {
+            anyhow::bail!("Truncated gzip FEXTRA field in '{name}'");
+        }
+    }
+    if (flags & GZIP_FNAME) != 0 {
+        let Some(nul) = bytes
+            .get(pos..)
+            .and_then(|s| s.iter().position(|&b| b == 0))
+        else {
+            anyhow::bail!("Truncated gzip FNAME field in '{name}'");
+        };
+        pos += nul + 1;
+    }
+    if (flags & GZIP_FCOMMENT) != 0 {
+        let Some(nul) = bytes
+            .get(pos..)
+            .and_then(|s| s.iter().position(|&b| b == 0))
+        else {
+            anyhow::bail!("Truncated gzip FCOMMENT field in '{name}'");
+        };
+        pos += nul + 1;
+    }
+    if (flags & GZIP_FHCRC) != 0 {
+        pos += 2;
+        if pos > bytes.len() {
+            anyhow::bail!("Truncated gzip FHCRC field in '{name}'");
+        }
+    }
+    Ok(pos)
+}
+
 thread_local! {
-    static DECOMPRESS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static DECOMPRESS_SCRATCH: RefCell<(Decompress, Vec<u8>)> =
+        RefCell::new((Decompress::new(false), Vec::new()));
+}
+
+/// Inflates a single-member or concatenated multi-member gzip `payload` directly into the
+/// high-water-mark initialized slice of `buf` via `Decompress::decompress` (`INV-DECOMPRESS-TLS-BOUND-4`),
+/// avoiding `Decompress::decompress_vec`'s per-entry `spare_capacity_mut` zero-filling (`memset`)
+/// and `BufReader` intermediate copies. Returns the decompressed byte length `out_offset`.
+fn decompress_gzip_into(
+    decomp: &mut Decompress,
+    payload: &[u8],
+    buf: &mut Vec<u8>,
+    name: &str,
+) -> anyhow::Result<usize> {
+    let target_len = payload
+        .len()
+        .saturating_mul(8)
+        .max(DECOMPRESS_MIN_CAP_BYTES);
+    if buf.len() < target_len {
+        buf.resize(target_len, 0);
+    }
+
+    let mut in_offset = skip_gzip_header(payload, name)?;
+    let mut out_offset = 0usize;
+    decomp.reset(false);
+
+    loop {
+        if out_offset == buf.len() {
+            let new_len = buf.len().saturating_mul(2).max(DECOMPRESS_MIN_CAP_BYTES);
+            buf.resize(new_len, 0);
+        }
+        let in_before = decomp.total_in();
+        let out_before = decomp.total_out();
+        let status = decomp
+            .decompress(
+                &payload[in_offset..],
+                &mut buf[out_offset..],
+                FlushDecompress::None,
+            )
+            .map_err(|e| anyhow::anyhow!("Gzip inflate error in '{name}': {e}"))?;
+        let consumed = usize::try_from(decomp.total_in() - in_before).unwrap_or(0);
+        let produced = usize::try_from(decomp.total_out() - out_before).unwrap_or(0);
+        in_offset = in_offset.saturating_add(consumed);
+        out_offset = out_offset.saturating_add(produced);
+
+        match status {
+            Status::StreamEnd => {
+                // Consume the 8-byte RFC 1952 trailer (CRC32 + ISIZE)
+                if in_offset + 8 > payload.len() {
+                    anyhow::bail!("Truncated gzip 8-byte trailer in '{name}'");
+                }
+                let stored_isize =
+                    u32::from_le_bytes(payload[in_offset + 4..in_offset + 8].try_into()?);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "RFC 1952 ISIZE is uncompressed member size modulo 2^32"
+                )]
+                let actual_isize = decomp.total_out() as u32;
+                if stored_isize != actual_isize {
+                    anyhow::bail!(
+                        "Gzip trailer ISIZE mismatch in '{name}': stored {stored_isize}, actual {actual_isize}"
+                    );
+                }
+                in_offset += 8;
+                while in_offset < payload.len()
+                    && (payload[in_offset] == 0 || payload[in_offset].is_ascii_whitespace())
+                {
+                    in_offset += 1;
+                }
+                if in_offset >= payload.len() {
+                    return Ok(out_offset);
+                }
+                // Concatenated multi-member gzip stream: advance past next member header & reset raw deflate
+                let hdr_len = skip_gzip_header(&payload[in_offset..], name)?;
+                in_offset += hdr_len;
+                decomp.reset(false);
+            }
+            Status::Ok | Status::BufError => {
+                if consumed == 0 && produced == 0 {
+                    anyhow::bail!("Truncated or corrupted gzip stream in '{name}'");
+                }
+            }
+        }
+    }
 }
 
 /// Closed error policy for malformed structure entries during batch/archive ingestion.
@@ -190,19 +328,11 @@ fn decode_structure_entry(
 ) -> anyhow::Result<DecodedBatchItem> {
     let parsed_chains = match CompressionWrapping::detect(Some(&entry.name), &entry.payload) {
         CompressionWrapping::Gzip => DECOMPRESS_SCRATCH.with(|cell| -> anyhow::Result<_> {
-            let mut decompressed_buf = cell.borrow_mut();
-            decompressed_buf.clear();
-            let target_cap = entry
-                .payload
-                .len()
-                .saturating_mul(8)
-                .max(DECOMPRESS_MIN_CAP_BYTES);
-            if decompressed_buf.capacity() < target_cap {
-                decompressed_buf.reserve(target_cap);
-            }
-            let mut dec = MultiGzDecoder::new(&entry.payload[..]);
-            dec.read_to_end(&mut decompressed_buf)?;
-            let res = parse_structure_bytes(&decompressed_buf, Some(&entry.name));
+            let mut scratch = cell.borrow_mut();
+            let (decomp, decompressed_buf) = &mut *scratch;
+            let decomp_len =
+                decompress_gzip_into(decomp, &entry.payload, decompressed_buf, &entry.name)?;
+            let res = parse_structure_bytes(&decompressed_buf[..decomp_len], Some(&entry.name));
             if decompressed_buf.capacity() > DECOMPRESS_MAX_RETAINED_BYTES {
                 decompressed_buf.clear();
                 decompressed_buf.shrink_to(DECOMPRESS_SHRINK_TARGET_BYTES);
@@ -1101,4 +1231,45 @@ pub fn merge_p3d_vaults(
         max_backbone_rmsd_angstroms: 0.0,
         provenance: prov,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn test_decompress_gzip_into_single_and_multi_member_and_truncated() {
+        let mut decomp = Decompress::new(false);
+        let mut out = Vec::new();
+
+        // 1. Single-member high-compression ratio (> 8x) payload
+        let raw_a = vec![b'A'; 200_000];
+        let mut enc_a = GzEncoder::new(Vec::new(), Compression::fast());
+        enc_a.write_all(&raw_a).unwrap();
+        let gz_a = enc_a.finish().unwrap();
+
+        let len_a = decompress_gzip_into(&mut decomp, &gz_a, &mut out, "single.cif.gz").unwrap();
+        assert_eq!(&out[..len_a], &raw_a[..]);
+
+        // 2. Concatenated multi-member gzip stream
+        let raw_b = b"data_TEST\n_entry.id TEST\n";
+        let mut enc_b = GzEncoder::new(Vec::new(), Compression::fast());
+        enc_b.write_all(raw_b).unwrap();
+        let gz_b = enc_b.finish().unwrap();
+
+        let mut multi_gz = gz_a.clone();
+        multi_gz.extend_from_slice(&gz_b);
+        let len_multi =
+            decompress_gzip_into(&mut decomp, &multi_gz, &mut out, "multi.cif.gz").unwrap();
+        assert_eq!(len_multi, raw_a.len() + raw_b.len());
+        assert_eq!(&out[..raw_a.len()], &raw_a[..]);
+        assert_eq!(&out[raw_a.len()..len_multi], &raw_b[..]);
+
+        // 3. Truncated gzip stream fails deterministically without hanging
+        let truncated = &gz_a[..gz_a.len() / 2];
+        assert!(decompress_gzip_into(&mut decomp, truncated, &mut out, "trunc.cif.gz").is_err());
+    }
 }
