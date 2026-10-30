@@ -13,6 +13,7 @@ use crate::service::VaultService;
 
 use self::motif_eval::ExactMotifScanScope;
 use self::plan::{FusedAndPlan, collect_and_conjuncts};
+use super::p3d_bridge::P3dBaseGuarantee;
 
 /// Execution schedule for cross-vault `.p3d` predicates within `eval_fused_and` (`INV-P3D-1D-PREFILTER-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -149,7 +150,16 @@ impl<S: VaultStorage> VaultService<S> {
             if cand.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
             }
-            let next = self.eval_fused_p3d_predicates(cand, &plan.p3d_preds);
+            let guarantee = if running.is_some()
+                && (matches!(p3d_schedule, P3dPassSchedule::SeedAccInPass0ThenDefer)
+                    || plan.has_3d_with_ensemble)
+            {
+                P3dBaseGuarantee::KnownAccMatchesSubset
+            } else {
+                P3dBaseGuarantee::Arbitrary
+            };
+            let next =
+                self.eval_fused_p3d_predicates_with_guarantee(cand, &plan.p3d_preds, guarantee);
             if next.is_empty() {
                 return Ok(false);
             }

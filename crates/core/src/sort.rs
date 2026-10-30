@@ -35,6 +35,21 @@ impl TopKHist256 {
         }
     }
 
+    /// Returns `true` when `total_accepted >= k`, meaning any future candidate must have
+    /// `bucket < cutoff_bucket` to enter the top `k` (`INV-SORT-SIMD-CUTOFF-10`).
+    #[inline]
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.total_accepted >= self.k
+    }
+
+    /// Returns the current worst bucket rank in `0..=255` accepted into the top `k`.
+    #[inline]
+    #[must_use]
+    pub const fn cutoff_bucket(&self) -> u8 {
+        self.cutoff_bucket
+    }
+
     /// Returns `true` when `cutoff_bucket <= min_possible_bucket` and `total_accepted >= k`,
     /// guaranteeing no future candidate (whose bucket rank is `>= min_possible_bucket` and whose
     /// `raw_id` is strictly greater than all accepted items) can ever enter the top `k`.

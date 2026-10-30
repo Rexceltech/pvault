@@ -828,6 +828,73 @@ pub fn compute_header_crc32c(header: &RawHeader) -> u32 {
     crc32c::crc32c(bytemuck::bytes_of(&copy))
 }
 
+/// Stateful $O(1)$ sequential cursor over members of a single cluster (`INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
+///
+/// Advances `running_delta_offset` in a single `u32` addition (`prev_offset + prev_delta_len`)
+/// whenever `seq_id` is consecutive (`raw_id == expected_next_raw_id`), falling back to
+/// [`SeqDirView::delta_offset`] only when non-consecutive `seq_id` gaps occur.
+#[derive(Copy, Clone, Debug)]
+pub struct SequentialClusterMemberCursor<'a> {
+    seq_dir: SeqDirView<'a>,
+    cluster_id: ClusterId,
+    first_seq_id: u32,
+    range_end: u32,
+    member_count: u32,
+    multi_member_seq_end: u64,
+    expected_next_raw_id: u32,
+    running_delta_offset: u32,
+}
+
+impl SequentialClusterMemberCursor<'_> {
+    /// Resolves `(RawSeqEntry, ClusterMemberRole)` for `seq_id` within this cluster in $O(1)$ time.
+    #[inline]
+    #[must_use]
+    pub fn resolve(&mut self, seq_id: SeqId) -> Option<(RawSeqEntry, ClusterMemberRole)> {
+        let raw_id = seq_id.get();
+        if raw_id < self.first_seq_id || raw_id >= self.range_end {
+            return None;
+        }
+        let seq_len = self.seq_dir.seq_len(seq_id)?;
+        if raw_id == self.first_seq_id
+            || self.member_count <= 1
+            || u64::from(raw_id) >= self.multi_member_seq_end
+        {
+            return Some((
+                RawSeqEntry {
+                    seq_len,
+                    local_delta_len: 0,
+                    pct_id_to_centroid: 100,
+                    cov_to_centroid: 100,
+                },
+                ClusterMemberRole::Centroid,
+            ));
+        }
+        let d = self
+            .seq_dir
+            .member_delta(seq_id, self.cluster_id, self.first_seq_id)?;
+        let offset = if raw_id == self.expected_next_raw_id {
+            ClusterDeltaOffset(self.running_delta_offset)
+        } else {
+            self.seq_dir
+                .delta_offset(seq_id, self.cluster_id, self.first_seq_id)?
+        };
+        self.expected_next_raw_id = raw_id.saturating_add(1);
+        self.running_delta_offset = offset.as_u32().saturating_add(u32::from(d.local_delta_len));
+        Some((
+            RawSeqEntry {
+                seq_len,
+                local_delta_len: d.local_delta_len,
+                pct_id_to_centroid: d.pct_id_to_centroid,
+                cov_to_centroid: d.cov_to_centroid,
+            },
+            ClusterMemberRole::DeltaRecord {
+                offset,
+                byte_len: d.local_delta_len,
+            },
+        ))
+    }
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "64-bit .pvault section offsets and ClusterId indices map into 64-bit host slice indices and u32 ClusterId"
@@ -1357,6 +1424,52 @@ impl<'a> PinnedIndexView<'a> {
         Some((entry, role))
     }
 
+    /// Creates a stateful [`SequentialClusterMemberCursor`] for `cluster_id` and `cluster_meta`
+    /// (`INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
+    #[inline]
+    #[must_use]
+    pub const fn sequential_cluster_member_cursor(
+        &self,
+        cluster_id: ClusterId,
+        cluster_meta: &RawClusterMeta,
+    ) -> SequentialClusterMemberCursor<'a> {
+        SequentialClusterMemberCursor {
+            seq_dir: self.seq_dir,
+            cluster_id,
+            first_seq_id: cluster_meta.first_seq_id,
+            range_end: cluster_meta
+                .first_seq_id
+                .saturating_add(cluster_meta.member_count),
+            member_count: cluster_meta.member_count,
+            multi_member_seq_end: self.header.multi_member_seq_end,
+            expected_next_raw_id: cluster_meta.first_seq_id.saturating_add(1),
+            running_delta_offset: 0,
+        }
+    }
+
+    /// Resolves `ClusterId` for `cluster_meta` in $O(1)$ safe pointer-address arithmetic when
+    /// `cluster_meta` is a borrowed element of `self.clusters`, falling back to
+    /// `self.cluster_id_for_seq` for synthetic/stack-allocated `RawClusterMeta` values
+    /// (`INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
+    #[inline]
+    fn cluster_id_for_meta(&self, cluster_meta: &RawClusterMeta) -> Option<ClusterId> {
+        let elem_size = core::mem::size_of::<RawClusterMeta>();
+        let base_addr = self.clusters.as_ptr().addr();
+        let meta_addr = core::ptr::from_ref(cluster_meta).addr();
+        let byte_diff = meta_addr.wrapping_sub(base_addr);
+        if byte_diff.is_multiple_of(elem_size) {
+            let idx = byte_diff / elem_size;
+            if let Some(c) = self.clusters.get(idx)
+                && c.first_seq_id == cluster_meta.first_seq_id
+                && let Ok(idx_u32) = u32::try_from(idx)
+                && let Some(cid) = ClusterId::new(idx_u32)
+            {
+                return Some(cid);
+            }
+        }
+        self.cluster_id_for_seq(SeqId::new(cluster_meta.first_seq_id)?)
+    }
+
     /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
     /// `DeltaRecord { offset, byte_len }`).
     #[inline]
@@ -1382,7 +1495,7 @@ impl<'a> PinnedIndexView<'a> {
                 ClusterMemberRole::Centroid,
             ));
         }
-        let cid = self.cluster_id_for_seq(SeqId::new(cluster_meta.first_seq_id)?)?;
+        let cid = self.cluster_id_for_meta(cluster_meta)?;
         self.resolve_cluster_member_with_id(cid, cluster_meta, seq_id)
     }
 

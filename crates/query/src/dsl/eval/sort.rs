@@ -7,8 +7,13 @@
 //! - `INV-SORT-HIST256-3`: 256-bucket L1 counting ratchet & $O(K)$ mathematical early exit for `u8` sort keys.
 //! - `INV-SORT-STRATA-4`: Section 4 `LengthBucket` stratum narrowing for `SeqLenAsc` / `SeqLenDesc`.
 //! - `INV-SORT-CLUSTER-5`: Range A / Range B singleton fast paths for `ClusterSize` & `PctId` / `Cov`.
+//! - `INV-SORT-CONTIGUOUS-SLICE-6`: Contiguous run slice scanning for dense bitmaps.
+//! - `INV-SORT-STRATA-DENSITY-7`: Vault-relative candidate density gate for Section 4 `LengthBucket` strata.
+//! - `INV-SORT-MW-STRATA-8`: Section 4 `LengthBucket` stratum pruning & integer `seq_len` pre-gate for `MwAsc` / `MwDesc`.
+//! - `INV-SORT-ADAPTIVE-ITER-9`: Span-density-aware `BitmapScanStrategy` dispatch (`SingleContiguousRange`, `ContiguousRuns`, `SparseElements`).
+//! - `INV-SORT-SIMD-CUTOFF-10`: 64-byte SIMD cutoff skipping in `push_planar_biophys_slice`.
 
-use pvault_core::biophysics::{SoaBiophysView, member_mw_deca_da};
+use pvault_core::biophysics::{SoaBiophysView, eval_u8_range_mask64_exact, member_mw_deca_da};
 use pvault_core::sort::{TopKHist256, TopKU64Selector};
 use pvault_core::types::{BiophysicsColumnId, ClusterId, LengthBucket, RawClusterMeta, SeqId};
 use pvault_storage::format::PinnedIndexView;
@@ -37,7 +42,7 @@ const fn biophys_column_for_sort(sort: FilterSortOrder) -> Option<(BiophysicsCol
     }
 }
 
-/// Executes top-$K$ selection for all 22 non-ordinal [`FilterSortOrder`] variants (`INV-SORT-ORDER-1`..`5`).
+/// Executes top-$K$ selection for all 22 non-ordinal [`FilterSortOrder`] variants (`INV-SORT-ORDER-1`..`10`).
 pub(super) fn select_non_ordinal_sorted_page(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
@@ -47,6 +52,9 @@ pub(super) fn select_non_ordinal_sorted_page(
     offset: usize,
     take_count: usize,
 ) -> Vec<u32> {
+    if k == 0 || take_count == 0 || bitmap.is_empty() {
+        return Vec::new();
+    }
     if let Some((col_id, desc)) = biophys_column_for_sort(sort) {
         return select_planar_biophys_u8(view, bitmap, col_id, desc, k, offset, take_count);
     }
@@ -72,9 +80,61 @@ pub(super) fn select_non_ordinal_sorted_page(
         FilterSortOrder::ClusterSizeAsc => {
             select_cluster_size_asc_page(view, bitmap, k, offset, take_count)
         }
-        FilterSortOrder::MwAsc => select_mw_page(view, bitmap, false, k, offset, take_count),
-        FilterSortOrder::MwDesc => select_mw_page(view, bitmap, true, k, offset, take_count),
+        FilterSortOrder::MwAsc => {
+            select_mw_page(view, meta_idx, bitmap, false, k, offset, take_count)
+        }
+        FilterSortOrder::MwDesc => {
+            select_mw_page(view, meta_idx, bitmap, true, k, offset, take_count)
+        }
         _ => Vec::new(),
+    }
+}
+
+/// Span-density-aware traversal strategy for a `RoaringBitmap` clamped to `0..upper_bound`
+/// (`INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BitmapScanStrategy {
+    /// `bitmap` is empty or forms a single contiguous integer interval `min..=max`.
+    SingleContiguousRange {
+        start_id: u32,
+        range: std::ops::Range<usize>,
+    },
+    /// `bitmap` has average span density `>= 1 / 256` (`len * 256 >= max - min + 1`),
+    /// where `roaring::bitmap::Iter::next_range` coalesces contiguous cluster/tier runs profitably.
+    ContiguousRuns,
+    /// `bitmap` is ultra-sparse across `min..=max` (`len * 256 < max - min + 1`, e.g. `< 0.4%` taxonomy
+    /// slices across 345M sequences), where direct element iteration `for raw_id in bitmap` avoids
+    /// `ArrayStore::next_range` binary searches on isolated IDs.
+    SparseElements,
+}
+
+#[inline]
+fn classify_bitmap_scan(bitmap: &RoaringBitmap, upper_bound: usize) -> BitmapScanStrategy {
+    let Some(min) = bitmap.min() else {
+        return BitmapScanStrategy::SingleContiguousRange {
+            start_id: 0,
+            range: 0..0,
+        };
+    };
+    let Some(max) = bitmap.max() else {
+        return BitmapScanStrategy::SingleContiguousRange {
+            start_id: 0,
+            range: 0..0,
+        };
+    };
+    let len = bitmap.len();
+    let span = u64::from(max - min) + 1;
+    if span == len {
+        let start = (min as usize).min(upper_bound);
+        let end = (max as usize).saturating_add(1).min(upper_bound);
+        BitmapScanStrategy::SingleContiguousRange {
+            start_id: min,
+            range: start..end,
+        }
+    } else if len.saturating_mul(256) >= span {
+        BitmapScanStrategy::ContiguousRuns
+    } else {
+        BitmapScanStrategy::SparseElements
     }
 }
 
@@ -82,21 +142,23 @@ pub(super) fn select_non_ordinal_sorted_page(
 /// represents a single contiguous integer interval (`bitmap.is_empty()` or
 /// `u64::from(max - min) + 1 == bitmap.len()`), enabling direct linear slice scans without
 /// `RoaringBitmap::iter()` state-machine overhead (`INV-SORT-CONTIGUOUS-SLICE-6`).
+#[cfg(test)]
 #[inline]
 fn contiguous_raw_id_range(
     bitmap: &RoaringBitmap,
     upper_bound: usize,
 ) -> Option<(u32, std::ops::Range<usize>)> {
-    let Some(min) = bitmap.min() else {
-        return Some((0, 0..0));
-    };
-    let max = bitmap.max()?;
-    if u64::from(max - min) + 1 != bitmap.len() {
-        return None;
+    match classify_bitmap_scan(bitmap, upper_bound) {
+        BitmapScanStrategy::SingleContiguousRange { start_id, range } => Some((start_id, range)),
+        BitmapScanStrategy::ContiguousRuns | BitmapScanStrategy::SparseElements => None,
     }
-    let start = (min as usize).min(upper_bound);
-    let end = (max as usize).saturating_add(1).min(upper_bound);
-    Some((min, start..end))
+}
+
+/// Returns `true` when Section 4 `LengthBucket` stratum intersection is faster than scanning
+/// `bitmap` directly (`bitmap_len >= 32_768` AND `bitmap_len >= total_seqs / 64`, `INV-SORT-STRATA-DENSITY-7`).
+#[inline]
+fn should_use_length_strata(bitmap_len: u64, total_seqs: usize) -> bool {
+    bitmap_len >= 32_768 && usize::try_from(bitmap_len).unwrap_or(usize::MAX) >= (total_seqs / 64)
 }
 
 /// Clamps an inclusive contiguous sequence-ID run from [`roaring::bitmap::Iter::next_range`]
@@ -118,7 +180,7 @@ fn clamp_inclusive_run(
 }
 
 #[inline]
-fn push_planar_biophys_slice(
+fn push_planar_biophys_scalar(
     hist: &mut TopKHist256,
     slice: &[u8],
     start_id: u32,
@@ -141,7 +203,75 @@ fn push_planar_biophys_slice(
     false
 }
 
-/// Planar `1 B/seq` `SoaBiophysView` column scan + 256-bucket L1 histogram ratchet (`INV-SORT-PLANAR-2`, `INV-SORT-HIST256-3`, `INV-SORT-CONTIGUOUS-SLICE-6`).
+#[inline]
+fn push_planar_biophys_slice(
+    hist: &mut TopKHist256,
+    slice: &[u8],
+    start_id: u32,
+    desc: bool,
+    min_possible_bucket: u8,
+) -> bool {
+    if slice.len() < 64 {
+        return push_planar_biophys_scalar(hist, slice, start_id, desc, min_possible_bucket);
+    }
+
+    let mut pos = 0usize;
+    while pos < slice.len() && !hist.is_full() {
+        let val = slice[pos];
+        let bucket = if desc { !val } else { val };
+        let raw_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+        pos += 1;
+        if hist.push(bucket, raw_id, min_possible_bucket) {
+            return true;
+        }
+    }
+
+    while let Some(chunk) = slice.get(pos..).and_then(|s| s.first_chunk::<64>()) {
+        let cutoff = hist.cutoff_bucket();
+        if cutoff == 0 {
+            return true;
+        }
+        let (req_lo, req_hi) = if desc {
+            ((!cutoff).saturating_add(1), u8::MAX)
+        } else {
+            (0, cutoff - 1)
+        };
+        let mut mask = eval_u8_range_mask64_exact(chunk, req_lo, req_hi);
+        if mask != 0 {
+            let chunk_start_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let val = chunk[bit];
+                let bucket = if desc { !val } else { val };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bit is in 0..64 from u64::trailing_zeros"
+                )]
+                let raw_id = chunk_start_id.saturating_add(bit as u32);
+                if hist.push(bucket, raw_id, min_possible_bucket) {
+                    return true;
+                }
+            }
+        }
+        pos += 64;
+    }
+
+    if pos < slice.len() {
+        let tail_start = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+        return push_planar_biophys_scalar(
+            hist,
+            &slice[pos..],
+            tail_start,
+            desc,
+            min_possible_bucket,
+        );
+    }
+    hist.is_saturated_at(min_possible_bucket)
+}
+
+/// Planar `1 B/seq` `SoaBiophysView` column scan + 256-bucket L1 histogram ratchet
+/// (`INV-SORT-PLANAR-2`, `INV-SORT-HIST256-3`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-SIMD-CUTOFF-10`).
 fn select_planar_biophys_u8(
     view: &PinnedIndexView<'_>,
     bitmap: &RoaringBitmap,
@@ -167,19 +297,43 @@ fn select_planar_biophys_u8(
     let (dom_lo, dom_hi) = col_id.physical_raw_u8_domain();
     let min_possible_bucket = if desc { !dom_hi } else { dom_lo };
 
-    if let Some((start_id, range)) = contiguous_raw_id_range(bitmap, col.len()) {
-        let _ =
-            push_planar_biophys_slice(&mut hist, &col[range], start_id, desc, min_possible_bucket);
-        return hist.into_page(offset, take_count);
-    }
-
-    let mut it = bitmap.iter();
-    while let Some(range_inc) = it.next_range() {
-        let Some((start_id, range)) = clamp_inclusive_run(range_inc, col.len()) else {
-            break;
-        };
-        if push_planar_biophys_slice(&mut hist, &col[range], start_id, desc, min_possible_bucket) {
-            break;
+    match classify_bitmap_scan(bitmap, col.len()) {
+        BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
+            let _ = push_planar_biophys_slice(
+                &mut hist,
+                &col[range],
+                start_id,
+                desc,
+                min_possible_bucket,
+            );
+        }
+        BitmapScanStrategy::ContiguousRuns => {
+            let mut it = bitmap.iter();
+            while let Some(range_inc) = it.next_range() {
+                let Some((start_id, range)) = clamp_inclusive_run(range_inc, col.len()) else {
+                    break;
+                };
+                if push_planar_biophys_slice(
+                    &mut hist,
+                    &col[range],
+                    start_id,
+                    desc,
+                    min_possible_bucket,
+                ) {
+                    break;
+                }
+            }
+        }
+        BitmapScanStrategy::SparseElements => {
+            for raw_id in bitmap {
+                let Some(&val) = col.get(raw_id as usize) else {
+                    break;
+                };
+                let bucket = if desc { !val } else { val };
+                if hist.push(bucket, raw_id, min_possible_bucket) {
+                    break;
+                }
+            }
         }
     }
     hist.into_page(offset, take_count)
@@ -204,20 +358,37 @@ fn push_seq_len_bitmap(
     bitmap: &RoaringBitmap,
     desc: bool,
 ) {
-    if let Some((start_id, range)) = contiguous_raw_id_range(bitmap, seq_lens.len()) {
-        push_seq_len_slice(sel, &seq_lens[range], start_id, desc);
-        return;
-    }
-    let mut it = bitmap.iter();
-    while let Some(range_inc) = it.next_range() {
-        let Some((start_id, range)) = clamp_inclusive_run(range_inc, seq_lens.len()) else {
-            break;
-        };
-        push_seq_len_slice(sel, &seq_lens[range], start_id, desc);
+    match classify_bitmap_scan(bitmap, seq_lens.len()) {
+        BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
+            push_seq_len_slice(sel, &seq_lens[range], start_id, desc);
+        }
+        BitmapScanStrategy::ContiguousRuns => {
+            let mut it = bitmap.iter();
+            while let Some(range_inc) = it.next_range() {
+                let Some((start_id, range)) = clamp_inclusive_run(range_inc, seq_lens.len()) else {
+                    break;
+                };
+                push_seq_len_slice(sel, &seq_lens[range], start_id, desc);
+            }
+        }
+        BitmapScanStrategy::SparseElements => {
+            for raw_id in bitmap {
+                let Some(&len) = seq_lens.get(raw_id as usize) else {
+                    break;
+                };
+                let primary = if desc {
+                    u32::from(!len)
+                } else {
+                    u32::from(len)
+                };
+                sel.push(primary, raw_id);
+            }
+        }
     }
 }
 
-/// Section 4 `LengthBucket` stratum narrowing + planar `2 B/seq` `seq_lens` scan (`INV-SORT-STRATA-4`, `INV-SORT-CONTIGUOUS-SLICE-6`).
+/// Section 4 `LengthBucket` stratum narrowing + planar `2 B/seq` `seq_lens` scan
+/// (`INV-SORT-STRATA-4`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-ADAPTIVE-ITER-9`).
 fn select_seq_len_page(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
@@ -230,7 +401,7 @@ fn select_seq_len_page(
     let seq_lens = view.seq_lens();
     let mut sel = TopKU64Selector::with_capacity(k);
 
-    if bitmap.len() > 32_768 {
+    if should_use_length_strata(bitmap.len(), seq_lens.len()) {
         let mut strata: Vec<RoaringBitmap> = Vec::with_capacity(LengthBucket::COUNT);
         let mut accumulated = 0usize;
 
@@ -294,7 +465,8 @@ fn eval_pct_id_or_cov_for_raw_id(
     }
 }
 
-/// Range A / Range B `PctIdDesc`, `PctIdAsc`, and `CovDesc` with 256-bucket L1 histogram early exit (`INV-SORT-CLUSTER-5`, `INV-SORT-CONTIGUOUS-SLICE-6`).
+/// Range A / Range B `PctIdDesc`, `PctIdAsc`, and `CovDesc` with 256-bucket L1 histogram early exit
+/// (`INV-SORT-CLUSTER-5`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`).
 fn select_pct_id_or_cov_page(
     view: &PinnedIndexView<'_>,
     bitmap: &RoaringBitmap,
@@ -311,47 +483,70 @@ fn select_pct_id_or_cov_page(
     let mut cluster_cursor = 0usize;
     let min_possible_bucket = if desc { !100u8 } else { 0u8 };
 
-    if let Some((start_id, range)) = contiguous_raw_id_range(bitmap, seq_lens_len) {
-        let count = u32::try_from(range.len()).unwrap_or(u32::MAX);
-        for raw_id in start_id..start_id.saturating_add(count) {
-            let Some(val) = eval_pct_id_or_cov_for_raw_id(
-                view,
-                &seq_dir,
-                multi_end,
-                is_pct_id,
-                raw_id,
-                &mut cluster_cursor,
-            ) else {
-                continue;
-            };
-            let bucket = if desc { !val } else { val };
-            if hist.push(bucket, raw_id, min_possible_bucket) {
-                break;
+    match classify_bitmap_scan(bitmap, seq_lens_len) {
+        BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
+            let count = u32::try_from(range.len()).unwrap_or(u32::MAX);
+            for raw_id in start_id..start_id.saturating_add(count) {
+                let Some(val) = eval_pct_id_or_cov_for_raw_id(
+                    view,
+                    &seq_dir,
+                    multi_end,
+                    is_pct_id,
+                    raw_id,
+                    &mut cluster_cursor,
+                ) else {
+                    continue;
+                };
+                let bucket = if desc { !val } else { val };
+                if hist.push(bucket, raw_id, min_possible_bucket) {
+                    break;
+                }
             }
         }
-        return hist.into_page(offset, take_count);
-    }
-
-    let mut it = bitmap.iter();
-    'runs: while let Some(range_inc) = it.next_range() {
-        let Some((start_id, range)) = clamp_inclusive_run(range_inc, seq_lens_len) else {
-            break;
-        };
-        let count = u32::try_from(range.len()).unwrap_or(u32::MAX);
-        for raw_id in start_id..start_id.saturating_add(count) {
-            let Some(val) = eval_pct_id_or_cov_for_raw_id(
-                view,
-                &seq_dir,
-                multi_end,
-                is_pct_id,
-                raw_id,
-                &mut cluster_cursor,
-            ) else {
-                continue;
-            };
-            let bucket = if desc { !val } else { val };
-            if hist.push(bucket, raw_id, min_possible_bucket) {
-                break 'runs;
+        BitmapScanStrategy::ContiguousRuns => {
+            let mut it = bitmap.iter();
+            'runs: while let Some(range_inc) = it.next_range() {
+                let Some((start_id, range)) = clamp_inclusive_run(range_inc, seq_lens_len) else {
+                    break;
+                };
+                let count = u32::try_from(range.len()).unwrap_or(u32::MAX);
+                for raw_id in start_id..start_id.saturating_add(count) {
+                    let Some(val) = eval_pct_id_or_cov_for_raw_id(
+                        view,
+                        &seq_dir,
+                        multi_end,
+                        is_pct_id,
+                        raw_id,
+                        &mut cluster_cursor,
+                    ) else {
+                        continue;
+                    };
+                    let bucket = if desc { !val } else { val };
+                    if hist.push(bucket, raw_id, min_possible_bucket) {
+                        break 'runs;
+                    }
+                }
+            }
+        }
+        BitmapScanStrategy::SparseElements => {
+            for raw_id in bitmap {
+                if (raw_id as usize) >= seq_lens_len {
+                    break;
+                }
+                let Some(val) = eval_pct_id_or_cov_for_raw_id(
+                    view,
+                    &seq_dir,
+                    multi_end,
+                    is_pct_id,
+                    raw_id,
+                    &mut cluster_cursor,
+                ) else {
+                    continue;
+                };
+                let bucket = if desc { !val } else { val };
+                if hist.push(bucket, raw_id, min_possible_bucket) {
+                    break;
+                }
             }
         }
     }
@@ -406,6 +601,29 @@ fn resolve_multi_cluster_from(
     }
 }
 
+/// Conservative integer pre-gate for `MwAsc` / `MwDesc` (`INV-SORT-MW-STRATA-8`).
+///
+/// Because `mean_res_mass_q in 0..=255` maps to `mean_mass in [57.0, 187.76923] Da`,
+/// `member_mw_deca_da(seq_len, q)` always satisfies:
+/// - `u32::from(member_mw_deca_da(seq_len, q)) <= u32::from(seq_len) * 19 + 3`
+/// - `u32::from(member_mw_deca_da(seq_len, q)) >= u32::from(seq_len) * 5` (before clamping to `u16::MAX`).
+#[inline]
+fn mw_can_beat_threshold(seq_len: u16, desc: bool, threshold_primary: u32) -> bool {
+    if threshold_primary >= u32::from(u16::MAX) {
+        return true;
+    }
+    if desc {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "threshold_primary < u32::from(u16::MAX) fits in u16"
+        )]
+        let req_mw = u32::from(!(threshold_primary as u16));
+        u32::from(seq_len) * 19 + 3 >= req_mw
+    } else {
+        u32::from(seq_len) * 5 <= threshold_primary
+    }
+}
+
 #[inline]
 fn push_mw_slice(
     sel: &mut TopKU64Selector,
@@ -416,15 +634,117 @@ fn push_mw_slice(
 ) {
     let pairs = seq_lens_slice.iter().zip(mass_slice);
     for (raw_id, (&seq_len, &mean_res_q)) in (start_id..).zip(pairs) {
+        if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
+            continue;
+        }
         let mw = member_mw_deca_da(seq_len, mean_res_q);
         let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
         sel.push(primary, raw_id);
     }
 }
 
-/// `MwAsc` / `MwDesc` using `seq_lens` (`2 B/seq`) + `soa.column(BiophysicsColumnId::MeanResidueMass)` (`1 B/seq`) (`INV-SORT-PLANAR-2`, `INV-SORT-CONTIGUOUS-SLICE-6`).
+#[inline]
+fn push_mw_bitmap(
+    sel: &mut TopKU64Selector,
+    seq_lens: &[u16],
+    mean_mass_col: Option<&[u8]>,
+    bitmap: &RoaringBitmap,
+    desc: bool,
+) {
+    if let Some(mass_col) = mean_mass_col {
+        let limit = seq_lens.len().min(mass_col.len());
+        match classify_bitmap_scan(bitmap, limit) {
+            BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
+                push_mw_slice(
+                    sel,
+                    &seq_lens[range.clone()],
+                    &mass_col[range],
+                    start_id,
+                    desc,
+                );
+            }
+            BitmapScanStrategy::ContiguousRuns => {
+                let mut it = bitmap.iter();
+                while let Some(range_inc) = it.next_range() {
+                    let Some((start_id, range)) = clamp_inclusive_run(range_inc, limit) else {
+                        break;
+                    };
+                    push_mw_slice(
+                        sel,
+                        &seq_lens[range.clone()],
+                        &mass_col[range],
+                        start_id,
+                        desc,
+                    );
+                }
+            }
+            BitmapScanStrategy::SparseElements => {
+                for raw_id in bitmap {
+                    let idx = raw_id as usize;
+                    if idx >= limit {
+                        break;
+                    }
+                    let seq_len = seq_lens[idx];
+                    if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
+                        continue;
+                    }
+                    let mw = member_mw_deca_da(seq_len, mass_col[idx]);
+                    let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
+                    sel.push(primary, raw_id);
+                }
+            }
+        }
+    } else {
+        match classify_bitmap_scan(bitmap, seq_lens.len()) {
+            BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
+                for (raw_id, &seq_len) in (start_id..).zip(&seq_lens[range]) {
+                    if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
+                        continue;
+                    }
+                    let mw = member_mw_deca_da(seq_len, 110);
+                    let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
+                    sel.push(primary, raw_id);
+                }
+            }
+            BitmapScanStrategy::ContiguousRuns => {
+                let mut it = bitmap.iter();
+                while let Some(range_inc) = it.next_range() {
+                    let Some((start_id, range)) = clamp_inclusive_run(range_inc, seq_lens.len())
+                    else {
+                        break;
+                    };
+                    for (raw_id, &seq_len) in (start_id..).zip(&seq_lens[range]) {
+                        if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
+                            continue;
+                        }
+                        let mw = member_mw_deca_da(seq_len, 110);
+                        let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
+                        sel.push(primary, raw_id);
+                    }
+                }
+            }
+            BitmapScanStrategy::SparseElements => {
+                for raw_id in bitmap {
+                    let Some(&seq_len) = seq_lens.get(raw_id as usize) else {
+                        break;
+                    };
+                    if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
+                        continue;
+                    }
+                    let mw = member_mw_deca_da(seq_len, 110);
+                    let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
+                    sel.push(primary, raw_id);
+                }
+            }
+        }
+    }
+}
+
+/// `MwAsc` / `MwDesc` using `seq_lens` (`2 B/seq`) + `soa.column(BiophysicsColumnId::MeanResidueMass)` (`1 B/seq`)
+/// (`INV-SORT-PLANAR-2`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-MW-STRATA-8`, `INV-SORT-ADAPTIVE-ITER-9`).
 fn select_mw_page(
     view: &PinnedIndexView<'_>,
+    meta_idx: &MetadataIndex,
     bitmap: &RoaringBitmap,
     desc: bool,
     k: usize,
@@ -437,52 +757,39 @@ fn select_mw_page(
 
     let mut sel = TopKU64Selector::with_capacity(k);
 
-    if let Some(mass_col) = mean_mass_col {
-        let limit = seq_lens.len().min(mass_col.len());
-        if let Some((start_id, range)) = contiguous_raw_id_range(bitmap, limit) {
-            push_mw_slice(
-                &mut sel,
-                &seq_lens[range.clone()],
-                &mass_col[range],
-                start_id,
-                desc,
-            );
-            return sel.into_page(offset, take_count);
-        }
-        let mut it = bitmap.iter();
-        while let Some(range_inc) = it.next_range() {
-            let Some((start_id, range)) = clamp_inclusive_run(range_inc, limit) else {
-                break;
+    if should_use_length_strata(bitmap.len(), seq_lens.len()) {
+        let buckets_iter: [LengthBucket; LengthBucket::COUNT] = if desc {
+            let mut rev = LengthBucket::ALL;
+            rev.reverse();
+            rev
+        } else {
+            LengthBucket::ALL
+        };
+        let mut evaluated_strata = false;
+        for bucket in buckets_iter {
+            let best_bucket_primary = if desc {
+                u32::from(!member_mw_deca_da(bucket.max_len(), 255))
+            } else {
+                u32::from(member_mw_deca_da(bucket.min_len(), 0))
             };
-            push_mw_slice(
-                &mut sel,
-                &seq_lens[range.clone()],
-                &mass_col[range],
-                start_id,
-                desc,
-            );
-        }
-    } else {
-        if let Some((start_id, range)) = contiguous_raw_id_range(bitmap, seq_lens.len()) {
-            for (raw_id, &seq_len) in (start_id..).zip(&seq_lens[range]) {
-                let mw = member_mw_deca_da(seq_len, 110);
-                let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
-                sel.push(primary, raw_id);
-            }
-            return sel.into_page(offset, take_count);
-        }
-        let mut it = bitmap.iter();
-        while let Some(range_inc) = it.next_range() {
-            let Some((start_id, range)) = clamp_inclusive_run(range_inc, seq_lens.len()) else {
+            if best_bucket_primary > sel.threshold_primary_u32() {
                 break;
-            };
-            for (raw_id, &seq_len) in (start_id..).zip(&seq_lens[range]) {
-                let mw = member_mw_deca_da(seq_len, 110);
-                let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
-                sel.push(primary, raw_id);
             }
+            let bucket_bm = meta_idx.bitmap_for_length_bucket(bucket);
+            if !bucket_bm.is_empty() {
+                evaluated_strata = true;
+            }
+            let stratum = bitmap & bucket_bm;
+            if !stratum.is_empty() {
+                push_mw_bitmap(&mut sel, seq_lens, mean_mass_col, &stratum, desc);
+            }
+        }
+        if evaluated_strata {
+            return sel.into_page(offset, take_count);
         }
     }
+
+    push_mw_bitmap(&mut sel, seq_lens, mean_mass_col, bitmap, desc);
     sel.into_page(offset, take_count)
 }
 
@@ -703,5 +1010,73 @@ mod tests {
 
         iv.remove(150);
         assert_eq!(contiguous_raw_id_range(&iv, 500), None);
+    }
+
+    #[test]
+    fn should_use_length_strata_respects_density_and_minimum_floor() {
+        assert!(!should_use_length_strata(32_767, 100_000));
+        assert!(should_use_length_strata(32_768, 100_000));
+        assert!(!should_use_length_strata(593_534, 345_241_484));
+        assert!(should_use_length_strata(50_000_000, 345_241_484));
+    }
+
+    #[test]
+    fn classify_bitmap_scan_distinguishes_contiguous_runs_from_sparse_bitmaps() {
+        let mut iv = RoaringBitmap::new();
+        iv.insert_range(10..500);
+        assert!(matches!(
+            classify_bitmap_scan(&iv, 1_000),
+            BitmapScanStrategy::SingleContiguousRange {
+                start_id: 10,
+                range
+            } if range == (10..500)
+        ));
+
+        let mut runs = RoaringBitmap::new();
+        runs.insert_range(100..500);
+        runs.insert_range(1_000..1_400);
+        assert!(matches!(
+            classify_bitmap_scan(&runs, 2_000),
+            BitmapScanStrategy::ContiguousRuns
+        ));
+
+        let mut sparse = RoaringBitmap::new();
+        for raw_id in (0..100_000u32).step_by(300) {
+            sparse.insert(raw_id);
+        }
+        assert!(matches!(
+            classify_bitmap_scan(&sparse, 100_000),
+            BitmapScanStrategy::SparseElements
+        ));
+    }
+
+    #[test]
+    fn mw_can_beat_threshold_never_rejects_capable_sequence_lengths() {
+        for seq_len in [1u16, 16, 64, 256, 1_024, 4_096, 16_384] {
+            let max_actual = member_mw_deca_da(seq_len, 255);
+            let min_actual = member_mw_deca_da(seq_len, 0);
+            assert!(mw_can_beat_threshold(seq_len, true, u32::from(!max_actual)));
+            assert!(mw_can_beat_threshold(seq_len, false, u32::from(min_actual)));
+        }
+    }
+
+    #[test]
+    fn push_planar_biophys_slice_simd_cutoff_matches_scalar_hist() {
+        let mut col = vec![128u8; 512];
+        col[3] = 5;
+        col[67] = 2;
+        col[199] = 250;
+        col[411] = 254;
+        for desc in [false, true] {
+            let mut h_simd = TopKHist256::with_capacity(10);
+            push_planar_biophys_slice(&mut h_simd, &col, 1_000, desc, 0);
+
+            let mut h_ref = TopKHist256::with_capacity(10);
+            for (i, &val) in col.iter().enumerate() {
+                let b = if desc { !val } else { val };
+                h_ref.push(b, 1_000 + u32::try_from(i).unwrap(), 0);
+            }
+            assert_eq!(h_simd.into_page(0, 10), h_ref.into_page(0, 10));
+        }
     }
 }

@@ -383,6 +383,71 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
     }
 }
 
+struct ClusterColumnConstraintEvaluator<'a> {
+    cursor: pvault_storage::format::SequentialClusterMemberCursor<'a>,
+    tables: &'a pvault_codec::tables::FrozenStaticCdfTables,
+    luts: &'a pvault_codec::tables::StaticDecodeLutTables,
+    profile: &'a crate::reader::CentroidProfile,
+    block_bytes: &'a [u8],
+    rules: &'a [ColumnConstraint],
+    c_len: usize,
+    active_len: usize,
+    min_required_residue_col: Option<usize>,
+    min_required_insertion_col: Option<usize>,
+    max_constrained_col: usize,
+    col_residues: Vec<Option<Residue>>,
+    col_ins_len: Vec<u16>,
+}
+
+impl ClusterColumnConstraintEvaluator<'_> {
+    #[inline]
+    fn matches_member(&mut self, raw_id: u32) -> bool {
+        let Some(seq_id) = SeqId::new(raw_id) else {
+            return false;
+        };
+        let Some((entry, role)) = self.cursor.resolve(seq_id) else {
+            return false;
+        };
+        match role {
+            ClusterMemberRole::Centroid => {
+                for (c, &r) in self.profile.residues[..self.active_len].iter().enumerate() {
+                    self.col_residues[c] = Some(r);
+                    self.col_ins_len[c] = 0;
+                }
+            }
+            ClusterMemberRole::DeltaRecord { .. } => {
+                let Some(rec) = role.slice_from_block(self.block_bytes) else {
+                    return false;
+                };
+                let ctx = DeltaDecodeContext {
+                    tables: self.tables,
+                    luts: self.luts,
+                    centroid: &self.profile.residues,
+                    col_entropy_bins: &self.profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                let mut visitor = ColumnConstraintVisitor {
+                    c_len: self.c_len,
+                    min_required_residue_col: self.min_required_residue_col,
+                    min_required_insertion_col: self.min_required_insertion_col,
+                    max_constrained_col: self.max_constrained_col,
+                    rejected_by_header: false,
+                    col_residues: &mut self.col_residues,
+                    col_ins_len: &mut self.col_ins_len,
+                };
+                if drive_rans_delta_visitor(&ctx, rec, &mut visitor).is_err()
+                    || visitor.rejected_by_header
+                {
+                    return false;
+                }
+            }
+        }
+        self.rules
+            .iter()
+            .all(|rule| evaluate_column_constraint(*rule, &self.col_residues, &self.col_ins_len))
+    }
+}
+
 pub trait VaultLookupExt<S: VaultStorage> {
     fn filter_cluster_by_column_constraints(
         &self,
@@ -402,7 +467,7 @@ pub trait VaultLookupExt<S: VaultStorage> {
 
 impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
     /// Filters `candidates` inside `cluster_id` by evaluating [`ColumnConstraint`] rules
-    /// directly on `SequenceDelta` operations without dynamic programming.
+    /// directly on `SequenceDelta` operations without dynamic programming (`INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
     fn filter_cluster_by_column_constraints(
         &self,
         cluster_id: ClusterId,
@@ -416,6 +481,10 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
         let meta = view
             .cluster_meta(cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
+        let seq_range = meta.seq_id_range();
+        if seq_range.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
         let profile = self.unpack_centroid_profile(cluster_id)?;
         let c_len = profile.residues.len();
 
@@ -438,58 +507,39 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
         };
 
         let active_len = max_constrained_col + 1;
-        let mut col_residues: Vec<Option<Residue>> = vec![None; active_len];
-        let mut col_ins_len: Vec<u16> = vec![0u16; active_len];
+        let mut eval = ClusterColumnConstraintEvaluator {
+            cursor: view.sequential_cluster_member_cursor(cluster_id, &meta),
+            tables: &view.header().global_rans_cdfs,
+            luts: self.decode_luts(),
+            profile: &profile,
+            block_bytes: &block_bytes,
+            rules,
+            c_len,
+            active_len,
+            min_required_residue_col,
+            min_required_insertion_col,
+            max_constrained_col,
+            col_residues: vec![None; active_len],
+            col_ins_len: vec![0u16; active_len],
+        };
         let mut matched = RoaringBitmap::new();
 
-        for raw_id in candidates {
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
-                continue;
-            };
-
-            match role {
-                ClusterMemberRole::Centroid => {
-                    for (c, &r) in profile.residues[..active_len].iter().enumerate() {
-                        col_residues[c] = Some(r);
-                        col_ins_len[c] = 0;
-                    }
-                }
-                ClusterMemberRole::DeltaRecord { .. } => {
-                    let Some(rec) = role.slice_from_block(&block_bytes) else {
-                        continue;
-                    };
-                    let ctx = DeltaDecodeContext {
-                        tables: &view.header().global_rans_cdfs,
-                        luts: self.decode_luts(),
-                        centroid: &profile.residues,
-                        col_entropy_bins: &profile.entropy_bins,
-                        pct_id_to_centroid: entry.pct_id_to_centroid,
-                    };
-                    let mut visitor = ColumnConstraintVisitor {
-                        c_len,
-                        min_required_residue_col,
-                        min_required_insertion_col,
-                        max_constrained_col,
-                        rejected_by_header: false,
-                        col_residues: &mut col_residues,
-                        col_ins_len: &mut col_ins_len,
-                    };
-                    if drive_rans_delta_visitor(&ctx, rec, &mut visitor).is_err()
-                        || visitor.rejected_by_header
-                    {
-                        continue;
-                    }
+        if candidates.range_cardinality(seq_range.clone()) == u64::from(meta.member_count) {
+            for raw_id in seq_range {
+                if eval.matches_member(raw_id) {
+                    matched.insert(raw_id);
                 }
             }
-
-            if rules
-                .iter()
-                .all(|rule| evaluate_column_constraint(*rule, &col_residues, &col_ins_len))
-            {
-                matched.insert(raw_id);
+        } else {
+            let mut it = candidates.iter();
+            it.advance_to(seq_range.start);
+            for raw_id in it {
+                if raw_id >= seq_range.end {
+                    break;
+                }
+                if eval.matches_member(raw_id) {
+                    matched.insert(raw_id);
+                }
             }
         }
 

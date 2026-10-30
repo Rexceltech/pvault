@@ -11,8 +11,8 @@ use crate::p3d::CrossTableJoinKey;
 use crate::reader::CentroidProfile;
 use crate::service::{P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, VaultService};
 
-use super::P3dCandidateScope;
 use super::bitset::{ChainPassBitset, P3dPredicateSplit};
+use super::{P3dBaseGuarantee, P3dCandidateScope};
 
 const PARALLEL_JOIN_PROJECTION_MIN_ENTRIES: usize = 65_536;
 
@@ -23,8 +23,9 @@ impl<S: VaultStorage> VaultService<S> {
         join_idx: &crate::service::P3dJoinIndex,
         base: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
+        guarantee: P3dBaseGuarantee,
     ) -> RoaringBitmap {
-        let Some(scope) = P3dCandidateScope::resolve(self, base, join_idx) else {
+        let Some(scope) = P3dCandidateScope::resolve(self, base, join_idx, guarantee) else {
             return RoaringBitmap::new();
         };
         let p3d_view = p3d.index_view();
@@ -112,6 +113,19 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
     ) -> RoaringBitmap {
+        self.eval_fused_p3d_predicates_with_guarantee(
+            candidates,
+            p3d_preds,
+            P3dBaseGuarantee::Arbitrary,
+        )
+    }
+
+    pub(in crate::dsl::eval) fn eval_fused_p3d_predicates_with_guarantee(
+        &self,
+        candidates: Option<&RoaringBitmap>,
+        p3d_preds: &[&FieldPredicate],
+        guarantee: P3dBaseGuarantee,
+    ) -> RoaringBitmap {
         if candidates.is_some_and(RoaringBitmap::is_empty) || p3d_preds.is_empty() {
             return RoaringBitmap::new();
         }
@@ -147,8 +161,9 @@ impl<S: VaultStorage> VaultService<S> {
         if num_chains > 256
             && let Some(join_idx) = cached_p3d
         {
-            return self
-                .eval_fused_p3d_predicates_cached_join(p3d, join_idx, candidates, p3d_preds);
+            return self.eval_fused_p3d_predicates_cached_join(
+                p3d, join_idx, candidates, p3d_preds, guarantee,
+            );
         }
 
         self.eval_small_vault_p3d_fallback(p3d, cached_p3d, candidates, p3d_preds)

@@ -14,6 +14,16 @@ use crate::p3d::CrossTableJoinKey;
 use crate::reader::CentroidProfile;
 use crate::service::{ConformationFilter, VaultService};
 
+/// Pre-condition guarantee on `base` passed to [`P3dCandidateScope::resolve`] (`INV-P3D-KNOWN-ACC-SUBSET-12`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::dsl::eval) enum P3dBaseGuarantee {
+    /// `base` is an arbitrary candidate bitmap that must be intersected with `p3d_acc_matches_for_universe`.
+    Arbitrary,
+    /// `base` was already intersected with `p3d_acc_matches_for_universe` (or produced by `eval_has_3d_filter`
+    /// with `With3dEnsemble`) and subsequently narrowed strictly by conjunctive intersections.
+    KnownAccMatchesSubset,
+}
+
 /// Candidate sequence scope for cached cross-vault `.p3d` predicate refinement.
 pub(super) enum P3dCandidateScope<'a> {
     /// Candidate set covers every sequence in `join_idx.acc_matches` (`base` is `None` or a superset of `acc_matches`).
@@ -28,6 +38,7 @@ impl<'a> P3dCandidateScope<'a> {
         svc: &'a VaultService<S>,
         base: Option<&'a RoaringBitmap>,
         join_idx: &'a crate::service::P3dJoinIndex,
+        guarantee: P3dBaseGuarantee,
     ) -> Option<Self> {
         let acc_len = join_idx.acc_matches.len();
         if acc_len == 0 || join_idx.seq_to_chain.is_empty() {
@@ -53,8 +64,16 @@ impl<'a> P3dCandidateScope<'a> {
             };
         }
         let b = base?;
-        if b.is_empty() {
+        let k = b.len();
+        if k == 0 {
             return None;
+        }
+        if matches!(guarantee, P3dBaseGuarantee::KnownAccMatchesSubset) {
+            return if k == acc_len {
+                Some(Self::AllAccMatches)
+            } else {
+                Some(Self::ConstrainedWith3d(Cow::Borrowed(b)))
+            };
         }
         let intersected = b & svc.p3d_acc_matches_for_universe(join_idx);
         let k = intersected.len();
