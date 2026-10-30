@@ -292,75 +292,250 @@ fn build_residue_descriptor(
     ])
 }
 
-fn precompute_chain_kinematics(
-    atoms: &[BackboneResidueAtoms],
-) -> (Vec<NearestVirtualPartner>, Vec<[f32; 3]>, Vec<[f32; 4]>) {
-    let n = atoms.len();
-    let mut vc_x = Vec::with_capacity(n);
-    let mut vc_y = Vec::with_capacity(n);
-    let mut vc_z = Vec::with_capacity(n);
-    for a in atoms {
-        let d = sub(a.cb, a.ca);
-        vc_x.push(1.5f32.mul_add(d[0], a.ca[0]));
-        vc_y.push(1.5f32.mul_add(d[1], a.ca[1]));
-        vc_z.push(1.5f32.mul_add(d[2], a.ca[2]));
+const VC_BLOCK_LEN: usize = 16;
+
+struct VirtualCenters {
+    x: Vec<f32>,
+    y: Vec<f32>,
+    z: Vec<f32>,
+}
+
+impl VirtualCenters {
+    #[inline]
+    fn from_atoms(atoms: &[BackboneResidueAtoms]) -> Self {
+        let num_res = atoms.len();
+        let mut x = Vec::with_capacity(num_res);
+        let mut y = Vec::with_capacity(num_res);
+        let mut z = Vec::with_capacity(num_res);
+        for atom in atoms {
+            let delta = sub(atom.cb, atom.ca);
+            x.push(1.5f32.mul_add(delta[0], atom.ca[0]));
+            y.push(1.5f32.mul_add(delta[1], atom.ca[1]));
+            z.push(1.5f32.mul_add(delta[2], atom.ca[2]));
+        }
+        Self { x, y, z }
     }
 
-    let mut best_dist_sq = vec![f32::MAX; n];
-    let mut best_partner_idx = vec![u32::MAX; n];
-    for i in 0..n.saturating_sub(2) {
-        let vix = vc_x[i];
-        let viy = vc_y[i];
-        let viz = vc_z[i];
-        let mut best_d2_i = best_dist_sq[i];
-        let mut best_idx_i = best_partner_idx[i];
+    #[inline]
+    fn dist_sq(&self, i: usize, j: usize) -> f32 {
+        let dx = self.x[i] - self.x[j];
+        let dy = self.y[i] - self.y[j];
+        let dz = self.z[i] - self.z[j];
+        dx * dx + dy * dy + dz * dz
+    }
+
+    #[inline]
+    fn local_upper_bound_d2(&self, k: usize, n: usize) -> f32 {
+        let mut ub = f32::MAX;
+        if k >= 2 {
+            let d2 = self.dist_sq(k - 2, k);
+            if d2 < ub {
+                ub = d2;
+            }
+        }
+        if k >= 3 {
+            let d2 = self.dist_sq(k - 3, k);
+            if d2 < ub {
+                ub = d2;
+            }
+        }
+        if k + 2 < n {
+            let d2 = self.dist_sq(k, k + 2);
+            if d2 < ub {
+                ub = d2;
+            }
+        }
+        if k + 3 < n {
+            let d2 = self.dist_sq(k, k + 3);
+            if d2 < ub {
+                ub = d2;
+            }
+        }
+        ub
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct VcBlockAabb {
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    min_z: f32,
+    max_z: f32,
+    max_ub_d2: f32,
+}
+
+impl VcBlockAabb {
+    #[inline]
+    fn build_blocks(vc: &VirtualCenters, n: usize) -> Vec<Self> {
+        let num_blocks = n.div_ceil(VC_BLOCK_LEN);
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for b in 0..num_blocks {
+            let start = b * VC_BLOCK_LEN;
+            let end = ((b + 1) * VC_BLOCK_LEN).min(n);
+            let mut min_x = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut min_y = f32::MAX;
+            let mut max_y = f32::MIN;
+            let mut min_z = f32::MAX;
+            let mut max_z = f32::MIN;
+            let mut max_ub_d2 = 0.0f32;
+
+            for k in start..end {
+                let (vx, vy, vz) = (vc.x[k], vc.y[k], vc.z[k]);
+                if vx < min_x {
+                    min_x = vx;
+                }
+                if vx > max_x {
+                    max_x = vx;
+                }
+                if vy < min_y {
+                    min_y = vy;
+                }
+                if vy > max_y {
+                    max_y = vy;
+                }
+                if vz < min_z {
+                    min_z = vz;
+                }
+                if vz > max_z {
+                    max_z = vz;
+                }
+                let ub_k = vc.local_upper_bound_d2(k, n);
+                if ub_k > max_ub_d2 || !ub_k.is_finite() {
+                    max_ub_d2 = if ub_k.is_finite() { ub_k } else { f32::MAX };
+                }
+            }
+            blocks.push(Self {
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                min_z,
+                max_z,
+                max_ub_d2,
+            });
+        }
+        blocks
+    }
+
+    #[inline]
+    fn min_dist_sq_to_point(&self, px: f32, py: f32, pz: f32) -> f32 {
+        let dx = (self.min_x - px).max(px - self.max_x).max(0.0);
+        let dy = (self.min_y - py).max(py - self.max_y).max(0.0);
+        let dz = (self.min_z - pz).max(pz - self.max_z).max(0.0);
+        dx * dx + dy * dy + dz * dz
+    }
+}
+
+struct PartnerSearchScratch {
+    best_dist_sq: Vec<f32>,
+    best_partner_idx: Vec<u32>,
+}
+
+impl PartnerSearchScratch {
+    #[inline]
+    fn new(n: usize) -> Self {
+        Self {
+            best_dist_sq: vec![f32::MAX; n],
+            best_partner_idx: vec![u32::MAX; n],
+        }
+    }
+
+    #[inline]
+    fn eval_span(
+        &mut self,
+        vc: &VirtualCenters,
+        i: usize,
+        range: core::ops::Range<usize>,
+        best_d2_i: &mut f32,
+        best_idx_i: &mut u32,
+    ) {
+        let vix = vc.x[i];
+        let viy = vc.y[i];
+        let viz = vc.z[i];
         #[expect(
             clippy::cast_possible_truncation,
             reason = "protein chain length n fits well within u32"
         )]
         let i_u32 = i as u32;
-        let start = i + 2;
-        for (offset, (((&vx, &vy), &vz), (d2_j, idx_j))) in vc_x[start..]
-            .iter()
-            .zip(&vc_y[start..])
-            .zip(&vc_z[start..])
-            .zip(
-                best_dist_sq[start..]
-                    .iter_mut()
-                    .zip(&mut best_partner_idx[start..]),
-            )
-            .enumerate()
-        {
-            let dx = vix - vx;
-            let dy = viy - vy;
-            let dz = viz - vz;
+        for j in range {
+            let dx = vix - vc.x[j];
+            let dy = viy - vc.y[j];
+            let dz = viz - vc.z[j];
             let d2 = dx * dx + dy * dy + dz * dz;
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "protein chain length n fits well within u32"
             )]
-            let j_u32 = (start + offset) as u32;
-            if d2 < best_d2_i {
-                best_d2_i = d2;
-                best_idx_i = j_u32;
+            let j_u32 = j as u32;
+            if d2 < *best_d2_i {
+                *best_d2_i = d2;
+                *best_idx_i = j_u32;
             }
-            if d2 < *d2_j {
-                *d2_j = d2;
-                *idx_j = i_u32;
+            if d2 < self.best_dist_sq[j] {
+                self.best_dist_sq[j] = d2;
+                self.best_partner_idx[j] = i_u32;
             }
         }
-        best_dist_sq[i] = best_d2_i;
-        best_partner_idx[i] = best_idx_i;
     }
 
-    let nearest_partners: Vec<NearestVirtualPartner> = best_partner_idx
-        .into_iter()
-        .zip(best_dist_sq)
-        .map(|(partner_idx, dist_sq)| NearestVirtualPartner {
-            partner_idx,
-            dist_sq,
-        })
-        .collect();
+    #[inline]
+    fn into_partners(self) -> Vec<NearestVirtualPartner> {
+        self.best_partner_idx
+            .into_iter()
+            .zip(self.best_dist_sq)
+            .map(|(partner_idx, dist_sq)| NearestVirtualPartner {
+                partner_idx,
+                dist_sq,
+            })
+            .collect()
+    }
+}
+
+fn precompute_chain_kinematics(
+    atoms: &[BackboneResidueAtoms],
+) -> (Vec<NearestVirtualPartner>, Vec<[f32; 3]>, Vec<[f32; 4]>) {
+    let n = atoms.len();
+    let vc = VirtualCenters::from_atoms(atoms);
+    let blocks = VcBlockAabb::build_blocks(&vc, n);
+    let mut scratch = PartnerSearchScratch::new(n);
+
+    for i in 0..n.saturating_sub(2) {
+        let vix = vc.x[i];
+        let viy = vc.y[i];
+        let viz = vc.z[i];
+        let mut best_d2_i = scratch.best_dist_sq[i];
+        let mut best_idx_i = scratch.best_partner_idx[i];
+
+        let b_i = i / VC_BLOCK_LEN;
+        let first_far_block = (b_i + 2).min(blocks.len());
+        let near_end = (first_far_block * VC_BLOCK_LEN).min(n);
+
+        scratch.eval_span(&vc, i, (i + 2)..near_end, &mut best_d2_i, &mut best_idx_i);
+
+        for (b_j, blk) in blocks.iter().enumerate().skip(first_far_block) {
+            let threshold = best_d2_i.max(blk.max_ub_d2);
+            if blk.min_dist_sq_to_point(vix, viy, viz) > threshold {
+                continue;
+            }
+            let block_start = b_j * VC_BLOCK_LEN;
+            let block_end = ((b_j + 1) * VC_BLOCK_LEN).min(n);
+            scratch.eval_span(
+                &vc,
+                i,
+                block_start..block_end,
+                &mut best_d2_i,
+                &mut best_idx_i,
+            );
+        }
+
+        scratch.best_dist_sq[i] = best_d2_i;
+        scratch.best_partner_idx[i] = best_idx_i;
+    }
+
+    let nearest_partners = scratch.into_partners();
 
     let mut ca_steps = vec![[0.0f32; 3]; n];
     for r in 1..n {
@@ -480,4 +655,116 @@ pub fn extract_legacy_grid_3di_sequence(atoms: &[BackboneResidueAtoms]) -> Vec<S
         out.push(State3Di::ALL[state_idx]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_nearest_partners(atoms: &[BackboneResidueAtoms]) -> Vec<NearestVirtualPartner> {
+        let n = atoms.len();
+        let vc = VirtualCenters::from_atoms(atoms);
+        let mut best_partner_idx = vec![u32::MAX; n];
+        let mut best_dist_sq = vec![f32::INFINITY; n];
+        for i in 0..n.saturating_sub(2) {
+            let vix = vc.x[i];
+            let viy = vc.y[i];
+            let viz = vc.z[i];
+            let mut best_d2_i = best_dist_sq[i];
+            let mut best_idx_i = best_partner_idx[i];
+            for j in (i + 2)..n {
+                let dx = vix - vc.x[j];
+                let dy = viy - vc.y[j];
+                let dz = viz - vc.z[j];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best_d2_i {
+                    best_d2_i = d2;
+                    best_idx_i = u32::try_from(j).unwrap();
+                }
+                if d2 < best_dist_sq[j] {
+                    best_dist_sq[j] = d2;
+                    best_partner_idx[j] = u32::try_from(i).unwrap();
+                }
+            }
+            best_dist_sq[i] = best_d2_i;
+            best_partner_idx[i] = best_idx_i;
+        }
+        best_partner_idx
+            .into_iter()
+            .zip(best_dist_sq)
+            .map(|(partner_idx, dist_sq)| NearestVirtualPartner {
+                partner_idx,
+                dist_sq,
+            })
+            .collect()
+    }
+
+    fn make_residue_at(ca: [f32; 3]) -> BackboneResidueAtoms {
+        BackboneResidueAtoms {
+            n: [ca[0] - 1.2, ca[1] + 0.4, ca[2] - 0.3],
+            ca,
+            c: [ca[0] + 1.3, ca[1] - 0.5, ca[2] + 0.2],
+            o: [ca[0] + 2.1, ca[1] - 1.1, ca[2] + 0.5],
+            cb: [ca[0] - 0.2, ca[1] - 1.4, ca[2] + 0.6],
+        }
+    }
+
+    #[test]
+    fn test_aabb_pruned_partner_search_matches_naive_on_folded_and_disordered_chain() {
+        // 180-residue synthetic chain combining compact globular turns, long-range hairpins,
+        // and an extended disordered tail (> 15 Å step spacing).
+        let mut atoms = Vec::with_capacity(180);
+        for r in 0..140 {
+            let t = (r as f32) * 0.29;
+            let fold = ((r as f32) * 0.045).sin() * 18.0;
+            let ca = [
+                t.cos() * 7.5 + fold,
+                t.sin() * 7.5 + ((r as f32) * 0.11).cos() * 9.0,
+                (r % 35) as f32 * 1.45 - ((r / 35) as f32) * 8.0,
+            ];
+            atoms.push(make_residue_at(ca));
+        }
+        for r in 0..40 {
+            let ca = [200.0 + (r as f32) * 22.0, -150.0, (r as f32) * 19.0];
+            atoms.push(make_residue_at(ca));
+        }
+
+        let expected = naive_nearest_partners(&atoms);
+        let (actual, _, _) = precompute_chain_kinematics(&atoms);
+        assert_eq!(actual.len(), expected.len());
+        for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.partner_idx, e.partner_idx,
+                "partner_idx mismatch at residue {idx}"
+            );
+            assert_eq!(
+                a.dist_sq.to_bits(),
+                e.dist_sq.to_bits(),
+                "dist_sq bit mismatch at residue {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_aabb_pruned_partner_search_preserves_exact_distance_tie_breaking() {
+        // Place residue 0 at origin and two equidistant candidates in different 16-residue blocks:
+        // residue 5 (near span) and residue 40 (far block 2) at exact distance^2 = 64.0.
+        let mut atoms: Vec<BackboneResidueAtoms> = (0..55)
+            .map(|r| make_residue_at([500.0 + (r as f32) * 30.0, 500.0, 500.0]))
+            .collect();
+        atoms[0] = make_residue_at([0.0, 0.0, 0.0]);
+        atoms[5] = make_residue_at([8.0, 0.0, 0.0]);
+        atoms[40] = make_residue_at([8.0, 0.0, 0.0]);
+
+        let expected = naive_nearest_partners(&atoms);
+        let (actual, _, _) = precompute_chain_kinematics(&atoms);
+        assert_eq!(actual[0].partner_idx, 5);
+        for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.partner_idx, e.partner_idx,
+                "tie-break mismatch at residue {idx}"
+            );
+            assert_eq!(a.dist_sq.to_bits(), e.dist_sq.to_bits());
+        }
+    }
 }

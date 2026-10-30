@@ -2,9 +2,9 @@
 //! (`pvault_3d::pdb_ingest::pdb`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedBackboneAtom,
-    ParsedStructureChain, group_builders_into_chains, is_primary_altloc,
-    parse_three_letter_residue, push_builder_atom,
+    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedStructureChain,
+    group_builders_into_chains, is_primary_altloc_bytes, parse_f32_fast_bytes,
+    parse_i32_fast_bytes, parse_three_letter_residue_bytes, resolve_or_create_builder_idx,
 };
 use pvault_core::types::{ExperimentalResolution, TaxId};
 
@@ -99,59 +99,52 @@ fn apply_pdb_metadata_line(
 
 #[inline]
 fn push_pdb_atom_line(line: &str, current_model_num: u16, builders: &mut Vec<ChainModelBuilder>) {
-    if line.len() < 54 {
+    let bytes = line.as_bytes();
+    if bytes.len() < 54 {
         return;
     }
-    let atom_name = &line[12..16];
-    let Some(slot) = BackboneAtomSlot::from_atom_name(atom_name) else {
+    let Some(slot) = BackboneAtomSlot::from_atom_name_bytes(&bytes[12..16]) else {
         return;
     };
-    let alt_loc = &line[16..17];
-    if !is_primary_altloc(alt_loc) {
+    if !is_primary_altloc_bytes(&bytes[16..17]) {
         return;
     }
-    let comp_str = &line[17..20];
-    if line.starts_with("HETATM") && comp_str.trim() == "HOH" {
+    let comp_bytes = &bytes[17..20];
+    if bytes.starts_with(b"HETATM") && comp_bytes.trim_ascii() == b"HOH" {
         return;
     }
-    let Some(residue) = parse_three_letter_residue(comp_str) else {
+    let Some(residue) = parse_three_letter_residue_bytes(comp_bytes) else {
         return;
     };
-    let chain_ch = line.as_bytes().get(21).copied().unwrap_or(b'A');
+    let chain_ch = bytes.get(21).copied().unwrap_or(b'A');
     let chain_buf = [if chain_ch.is_ascii_whitespace() {
         b'A'
     } else {
         chain_ch
     }];
-    let chain_str = std::str::from_utf8(&chain_buf).unwrap_or("A");
-    let res_seq: i32 = line[22..26].trim().parse().unwrap_or(0);
-    let ins_code = line.as_bytes().get(26).copied().unwrap_or(b' ');
+    let res_seq: i32 = parse_i32_fast_bytes(&bytes[22..26]).unwrap_or(0);
+    let ins_code = bytes.get(26).copied().unwrap_or(b' ');
 
-    let (Ok(x), Ok(y), Ok(z)) = (
-        line[30..38].trim().parse::<f32>(),
-        line[38..46].trim().parse::<f32>(),
-        line[46..54].trim().parse::<f32>(),
+    let (Some(x), Some(y), Some(z)) = (
+        parse_f32_fast_bytes(&bytes[30..38]),
+        parse_f32_fast_bytes(&bytes[38..46]),
+        parse_f32_fast_bytes(&bytes[46..54]),
     ) else {
         return;
     };
-    let b_factor = line
-        .get(60..66)
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .unwrap_or(0.0);
 
-    push_builder_atom(
-        builders,
-        chain_str,
-        current_model_num,
-        ParsedBackboneAtom {
-            res_seq,
-            ins_code,
-            residue,
-            slot,
-            xyz: [x, y, z],
-            b_factor,
-        },
-    );
+    let b_idx = resolve_or_create_builder_idx(builders, &chain_buf, current_model_num);
+    let builder = &mut builders[b_idx];
+    let b_factor = if builder.needs_b_factor(res_seq, ins_code, slot) {
+        bytes
+            .get(60..66)
+            .and_then(parse_f32_fast_bytes)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_factor);
 }
 
 /// Parses a legacy 80-column Protein Data Bank (`.pdb`) byte slice in a single streaming pass.

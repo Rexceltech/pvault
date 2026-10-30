@@ -159,15 +159,21 @@ impl BackboneAtomSlot {
 
     #[inline]
     #[must_use]
-    pub fn from_atom_name(name: &str) -> Option<Self> {
-        match name.trim() {
-            "N" => Some(Self::N),
-            "CA" => Some(Self::Ca),
-            "C" => Some(Self::C),
-            "O" | "OXT" => Some(Self::O),
-            "CB" => Some(Self::Cb),
+    pub const fn from_atom_name_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes.trim_ascii() {
+            b"N" => Some(Self::N),
+            b"CA" => Some(Self::Ca),
+            b"C" => Some(Self::C),
+            b"O" | b"OXT" => Some(Self::O),
+            b"CB" => Some(Self::Cb),
             _ => None,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_atom_name(name: &str) -> Option<Self> {
+        Self::from_atom_name_bytes(name.as_bytes())
     }
 
     #[inline]
@@ -307,39 +313,54 @@ pub struct ParsedStructureChain {
     pub models: Vec<ParsedConformationModel>,
 }
 
+/// Zero-allocation conversion of a 3-letter IUPAC amino acid byte slice (`b"ALA"`, `b"MSE"`, `b"SEC"`, ...)
+/// to [`Residue`].
+#[inline]
+#[must_use]
+pub const fn parse_three_letter_residue_bytes(comp_bytes: &[u8]) -> Option<Residue> {
+    let [b0, b1, b2] = *comp_bytes.trim_ascii() else {
+        return None;
+    };
+    match &[
+        b0.to_ascii_uppercase(),
+        b1.to_ascii_uppercase(),
+        b2.to_ascii_uppercase(),
+    ] {
+        b"ALA" => Some(Residue::A),
+        b"CYS" | b"CSO" | b"CSD" | b"CME" | b"CSS" => Some(Residue::C),
+        b"ASP" | b"IAS" => Some(Residue::D),
+        b"GLU" | b"PCA" | b"CGU" => Some(Residue::E),
+        b"PHE" => Some(Residue::F),
+        b"GLY" => Some(Residue::G),
+        b"HIS" | b"HID" | b"HIE" | b"HIP" | b"HSD" | b"HSE" | b"HSP" => Some(Residue::H),
+        b"ILE" => Some(Residue::I),
+        b"LYS" | b"MLY" | b"KCX" | b"LLP" => Some(Residue::K),
+        b"LEU" => Some(Residue::L),
+        b"MET" | b"MSE" | b"FME" => Some(Residue::M),
+        b"ASN" => Some(Residue::N),
+        b"PYL" => Some(Residue::O),
+        b"PRO" | b"HYP" => Some(Residue::P),
+        b"GLN" => Some(Residue::Q),
+        b"ARG" => Some(Residue::R),
+        b"SER" | b"SEP" => Some(Residue::S),
+        b"THR" | b"TPO" => Some(Residue::T),
+        b"SEC" => Some(Residue::U),
+        b"VAL" => Some(Residue::V),
+        b"TRP" => Some(Residue::W),
+        b"TYR" | b"PTR" | b"TYS" => Some(Residue::Y),
+        b"ASX" => Some(Residue::B),
+        b"GLX" => Some(Residue::Z),
+        b"XLE" => Some(Residue::J),
+        b"UNK" | b"XAA" => Some(Residue::X),
+        _ => None,
+    }
+}
+
 /// Converts a 3-letter IUPAC amino acid code (`"ALA"`, `"MSE"`, `"SEC"`, ...) to [`Residue`].
 #[inline]
 #[must_use]
 pub fn parse_three_letter_residue(comp_id: &str) -> Option<Residue> {
-    match comp_id.trim().to_ascii_uppercase().as_str() {
-        "ALA" => Some(Residue::A),
-        "CYS" | "CSO" | "CSD" | "CME" | "CSS" => Some(Residue::C),
-        "ASP" | "IAS" => Some(Residue::D),
-        "GLU" | "PCA" | "CGU" => Some(Residue::E),
-        "PHE" => Some(Residue::F),
-        "GLY" => Some(Residue::G),
-        "HIS" | "HID" | "HIE" | "HIP" | "HSD" | "HSE" | "HSP" => Some(Residue::H),
-        "ILE" => Some(Residue::I),
-        "LYS" | "MLY" | "KCX" | "LLP" => Some(Residue::K),
-        "LEU" => Some(Residue::L),
-        "MET" | "MSE" | "FME" => Some(Residue::M),
-        "ASN" => Some(Residue::N),
-        "PYL" => Some(Residue::O),
-        "PRO" | "HYP" => Some(Residue::P),
-        "GLN" => Some(Residue::Q),
-        "ARG" => Some(Residue::R),
-        "SER" | "SEP" => Some(Residue::S),
-        "THR" | "TPO" => Some(Residue::T),
-        "SEC" => Some(Residue::U),
-        "VAL" => Some(Residue::V),
-        "TRP" => Some(Residue::W),
-        "TYR" | "PTR" | "TYS" => Some(Residue::Y),
-        "ASX" => Some(Residue::B),
-        "GLX" => Some(Residue::Z),
-        "XLE" => Some(Residue::J),
-        "UNK" | "XAA" => Some(Residue::X),
-        _ => None,
-    }
+    parse_three_letter_residue_bytes(comp_id.as_bytes())
 }
 
 /// Converts a [`Residue`] back to its canonical 3-letter PDB residue name.
@@ -402,9 +423,134 @@ pub fn parse_alphafold_identifier(raw_stem_or_entry: &str) -> Option<(&str, Alph
 }
 
 #[inline]
-pub(super) fn is_primary_altloc(altloc: &str) -> bool {
-    let bytes = altloc.trim().as_bytes();
+pub(super) const fn is_primary_altloc_bytes(altloc: &[u8]) -> bool {
+    let bytes = altloc.trim_ascii();
     bytes.is_empty() || matches!(bytes[0], b'.' | b'?' | b'A' | b'a' | b'1')
+}
+
+const POW10_F32: [f32; 8] = [
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+];
+
+/// Fast IEEE-754 bit-exact ASCII decimal float parser (`INV-FLOAT-EXACT-IEEE754-2`).
+///
+/// For standard coordinate and B-factor decimals with `<= 7` significant digits and `<= 7`
+/// fractional digits, both `mantissa <= 9_999_999 < 2^24` and `10^frac_digits <= 10^7 < 2^24`
+/// are exact in IEEE-754 `f32`, so hardware `fdiv` (`(mantissa as f32) / POW10_F32[frac_digits]`)
+/// produces the exact round-to-nearest-even `f32` bit pattern of `str::parse::<f32>()`.
+/// Falls back to `str::parse::<f32>()` for `> 7` digits or scientific notation.
+#[inline]
+pub(super) fn parse_f32_fast_bytes(bytes: &[u8]) -> Option<f32> {
+    let s = bytes.trim_ascii();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, mut idx) = match s[0] {
+        b'-' => (true, 1usize),
+        b'+' => (false, 1usize),
+        _ => (false, 0usize),
+    };
+    let mut mantissa: u32 = 0;
+    let mut total_digits: u32 = 0;
+    let mut sig_digits: u32 = 0;
+    let mut frac_digits: u32 = 0;
+    let mut seen_dot = false;
+    let mut fast_ok = true;
+
+    while idx < s.len() {
+        let b = s[idx];
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            total_digits += 1;
+            if mantissa > 0 || d > 0 {
+                sig_digits += 1;
+                if sig_digits <= 7 {
+                    mantissa = mantissa * 10 + u32::from(d);
+                }
+            }
+            if seen_dot {
+                frac_digits += 1;
+            }
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            fast_ok = false;
+            break;
+        }
+        idx += 1;
+    }
+
+    if fast_ok && total_digits > 0 && sig_digits <= 7 && frac_digits <= 7 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sig_digits <= 7 guarantees mantissa <= 9_999_999 < 2^24, which is exact in IEEE-754 f32"
+        )]
+        let num = mantissa as f32;
+        let val = num / POW10_F32[frac_digits as usize];
+        return Some(if neg { -val } else { val });
+    }
+
+    std::str::from_utf8(s).ok()?.parse::<f32>().ok()
+}
+
+/// Fast ASCII signed 32-bit integer parser for PDB/mmCIF residue sequence numbers.
+#[inline]
+pub(super) fn parse_i32_fast_bytes(bytes: &[u8]) -> Option<i32> {
+    let s = bytes.trim_ascii();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, mut idx) = match s[0] {
+        b'-' => (true, 1usize),
+        b'+' => (false, 1usize),
+        _ => (false, 0usize),
+    };
+    let rem = s.len() - idx;
+    if rem == 0 || rem > 9 {
+        return std::str::from_utf8(s).ok()?.parse::<i32>().ok();
+    }
+    let mut acc: i32 = 0;
+    while idx < s.len() {
+        let d = s[idx].wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + i32::from(d);
+        idx += 1;
+    }
+    Some(if neg { -acc } else { acc })
+}
+
+/// Fast ASCII unsigned 16-bit integer parser for PDB/mmCIF model numbers.
+#[inline]
+pub(super) fn parse_u16_fast_bytes(bytes: &[u8]) -> Option<u16> {
+    let s = bytes.trim_ascii();
+    if let [b] = *s {
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            return Some(u16::from(d));
+        }
+        return None;
+    }
+    if s.is_empty() || s.len() > 5 {
+        return std::str::from_utf8(s).ok()?.parse::<u16>().ok();
+    }
+    let mut acc: u32 = 0;
+    for &b in s {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + u32::from(d);
+    }
+    u16::try_from(acc).ok()
 }
 
 #[derive(Default)]
@@ -557,6 +703,25 @@ pub(super) struct ChainModelBuilder {
 }
 
 impl ChainModelBuilder {
+    /// Returns `true` iff `record_atom` will actually consume `b_factor` for `(res_seq, ins_code, slot)`.
+    #[inline]
+    pub(super) fn needs_b_factor(
+        &self,
+        res_seq: i32,
+        ins_code: u8,
+        slot: BackboneAtomSlot,
+    ) -> bool {
+        if slot == BackboneAtomSlot::Ca {
+            return true;
+        }
+        match self.accumulators.last() {
+            Some(last) if last.res_seq == res_seq && last.ins_code == ins_code => {
+                last.b_factor_count == 0
+            }
+            _ => true,
+        }
+    }
+
     #[inline]
     pub(super) fn push_atom(
         &mut self,
@@ -640,64 +805,32 @@ impl ChainModelBuilder {
     }
 }
 
-/// Parsed single backbone atom record streamed from PDB or mmCIF input.
-#[derive(Copy, Clone, Debug)]
-pub(super) struct ParsedBackboneAtom {
-    pub(super) res_seq: i32,
-    pub(super) ins_code: u8,
-    pub(super) residue: Residue,
-    pub(super) slot: BackboneAtomSlot,
-    pub(super) xyz: [f32; 3],
-    pub(super) b_factor: f32,
-}
-
 #[inline]
-pub(super) fn push_builder_atom(
+pub(super) fn resolve_or_create_builder_idx(
     builders: &mut Vec<ChainModelBuilder>,
-    chain_str: &str,
+    chain_bytes: &[u8],
     model_num: u16,
-    atom: ParsedBackboneAtom,
-) {
-    if let Some(last_b) = builders.last_mut()
-        && last_b.chain_label == chain_str
-        && last_b.model_num == model_num
-    {
-        last_b.push_atom(
-            atom.res_seq,
-            atom.ins_code,
-            atom.residue,
-            atom.slot,
-            atom.xyz,
-            atom.b_factor,
-        );
-    } else if let Some(existing) = builders
-        .iter_mut()
-        .find(|b| b.chain_label == chain_str && b.model_num == model_num)
-    {
-        existing.push_atom(
-            atom.res_seq,
-            atom.ins_code,
-            atom.residue,
-            atom.slot,
-            atom.xyz,
-            atom.b_factor,
-        );
-    } else {
-        let mut b = ChainModelBuilder {
-            chain_label: chain_str.to_owned(),
-            model_num,
-            accumulators: Vec::with_capacity(256),
-        };
-        b.push_atom(
-            atom.res_seq,
-            atom.ins_code,
-            atom.residue,
-            atom.slot,
-            atom.xyz,
-            atom.b_factor,
-        );
-        builders.push(b);
+) -> usize {
+    let len = builders.len();
+    if len > 0 {
+        let last_b = &builders[len - 1];
+        if last_b.chain_label.as_bytes() == chain_bytes && last_b.model_num == model_num {
+            return len - 1;
+        }
+        if let Some(pos) = builders
+            .iter()
+            .position(|b| b.chain_label.as_bytes() == chain_bytes && b.model_num == model_num)
+        {
+            return pos;
+        }
     }
+    let chain_label = std::str::from_utf8(chain_bytes).unwrap_or("A").to_owned();
+    builders.push(ChainModelBuilder {
+        chain_label,
+        model_num,
+        accumulators: Vec::with_capacity(256),
+    });
+    builders.len() - 1
 }
 
 pub(super) fn group_builders_into_chains(
@@ -955,5 +1088,85 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
             rmsd < 0.08,
             "Expected PDB export roundtrip RMSD < 0.08 Å, got {rmsd:.4} Å"
         );
+    }
+
+    #[test]
+    fn test_parse_f32_fast_bytes_bit_exact_with_std() {
+        let samples = [
+            "0",
+            "0.0",
+            "-0.0",
+            "+0.0",
+            "1.0",
+            "-1.0",
+            "22.686",
+            "-3.772",
+            "46.33",
+            "100.00",
+            "0.001",
+            "-0.009",
+            "007.250",
+            "-000.125",
+            "999.999",
+            "-999.999",
+            "1234.567",
+            "-1234.567",
+            "12.34567",
+            "1234567",
+            "12345678.9",
+            "0.0000001",
+            "1.23e-4",
+            "-5.67E2",
+            "  42.125  ",
+        ];
+        for s in samples {
+            let expected: f32 = s.trim().parse().unwrap();
+            let actual = parse_f32_fast_bytes(s.as_bytes()).unwrap();
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "bit mismatch for {s:?}: got {actual} ({:#010x}), expected {expected} ({:#010x})",
+                actual.to_bits(),
+                expected.to_bits()
+            );
+        }
+        assert!(parse_f32_fast_bytes(b"").is_none());
+        assert!(parse_f32_fast_bytes(b"   ").is_none());
+        assert!(parse_f32_fast_bytes(b".").is_none());
+        assert!(parse_f32_fast_bytes(b"-.").is_none());
+        assert!(parse_f32_fast_bytes(b"abc").is_none());
+    }
+
+    #[test]
+    fn test_zero_alloc_atom_and_residue_byte_helpers() {
+        assert_eq!(
+            BackboneAtomSlot::from_atom_name_bytes(b"N"),
+            Some(BackboneAtomSlot::N)
+        );
+        assert_eq!(
+            BackboneAtomSlot::from_atom_name_bytes(b"CA"),
+            Some(BackboneAtomSlot::Ca)
+        );
+        assert_eq!(
+            BackboneAtomSlot::from_atom_name_bytes(b" CA "),
+            Some(BackboneAtomSlot::Ca)
+        );
+        assert_eq!(
+            BackboneAtomSlot::from_atom_name_bytes(b"CB"),
+            Some(BackboneAtomSlot::Cb)
+        );
+        assert_eq!(
+            BackboneAtomSlot::from_atom_name_bytes(b"OXT"),
+            Some(BackboneAtomSlot::O)
+        );
+        assert_eq!(BackboneAtomSlot::from_atom_name_bytes(b"CG1"), None);
+        assert_eq!(BackboneAtomSlot::from_atom_name_bytes(b"HA"), None);
+
+        assert_eq!(parse_three_letter_residue_bytes(b"ALA"), Some(Residue::A));
+        assert_eq!(parse_three_letter_residue_bytes(b"mse"), Some(Residue::M));
+        assert_eq!(parse_three_letter_residue_bytes(b"SEC"), Some(Residue::U));
+        assert_eq!(parse_three_letter_residue_bytes(b"PYL"), Some(Residue::O));
+        assert_eq!(parse_three_letter_residue_bytes(b"HOH"), None);
+        assert_eq!(parse_three_letter_residue_bytes(b"DA"), None);
     }
 }

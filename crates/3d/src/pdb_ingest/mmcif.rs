@@ -2,31 +2,41 @@
 //! (`pvault_3d::pdb_ingest::mmcif`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedBackboneAtom,
-    ParsedStructureChain, group_builders_into_chains, is_primary_altloc,
-    parse_three_letter_residue, push_builder_atom,
+    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedStructureChain,
+    group_builders_into_chains, is_primary_altloc_bytes, parse_f32_fast_bytes,
+    parse_i32_fast_bytes, parse_three_letter_residue_bytes, parse_u16_fast_bytes,
+    resolve_or_create_builder_idx,
 };
-use pvault_core::types::{ExperimentalResolution, StructureSource, TaxId};
+use pvault_core::types::{ExperimentalResolution, Residue, StructureSource, TaxId};
+
+const MAX_MMCIF_COLS: usize = 48;
 
 #[derive(Copy, Clone, Debug)]
 struct MmcifAtomSiteColumns {
-    group_pdb: Option<usize>,
-    atom_id: Option<usize>,
-    alt_id: Option<usize>,
-    comp_id: Option<usize>,
-    asym_id: Option<usize>,
-    seq_id: Option<usize>,
-    ins_code: Option<usize>,
-    cartn_x: Option<usize>,
-    cartn_y: Option<usize>,
-    cartn_z: Option<usize>,
-    b_iso: Option<usize>,
-    model_num: Option<usize>,
-    sifts_acc: Option<usize>,
-    total_cols: usize,
+    group_pdb: Option<u8>,
+    atom_id: Option<u8>,
+    alt_id: Option<u8>,
+    comp_id: Option<u8>,
+    asym_id: Option<u8>,
+    seq_id: Option<u8>,
+    ins_code: Option<u8>,
+    cartn_x: Option<u8>,
+    cartn_y: Option<u8>,
+    cartn_z: Option<u8>,
+    b_iso: Option<u8>,
+    model_num: Option<u8>,
+    sifts_acc: Option<u8>,
+    total_cols: u8,
+    max_col_base: u8,
+    max_col_with_sifts: u8,
 }
 
 impl MmcifAtomSiteColumns {
+    #[inline]
+    fn tok<'a>(col: Option<u8>, tokens: &[&'a [u8]]) -> Option<&'a [u8]> {
+        tokens.get(usize::from(col?)).copied()
+    }
+
     const fn is_valid(&self) -> bool {
         self.atom_id.is_some()
             && self.comp_id.is_some()
@@ -35,6 +45,7 @@ impl MmcifAtomSiteColumns {
             && self.cartn_x.is_some()
             && self.cartn_y.is_some()
             && self.cartn_z.is_some()
+            && (self.max_col_with_sifts as usize) < MAX_MMCIF_COLS
     }
 
     fn from_headers(headers: &[&str]) -> Option<Self> {
@@ -44,6 +55,7 @@ impl MmcifAtomSiteColumns {
         {
             return None;
         }
+        let total_cols = u8::try_from(headers.len()).ok()?;
         let mut cols = Self {
             group_pdb: None,
             atom_id: None,
@@ -58,9 +70,12 @@ impl MmcifAtomSiteColumns {
             b_iso: None,
             model_num: None,
             sifts_acc: None,
-            total_cols: headers.len(),
+            total_cols,
+            max_col_base: 0,
+            max_col_with_sifts: 0,
         };
-        for (idx, &h) in headers.iter().enumerate() {
+        for (idx_usize, &h) in headers.iter().enumerate() {
+            let idx = u8::try_from(idx_usize).ok()?;
             match h {
                 "_atom_site.group_PDB" => cols.group_pdb = Some(idx),
                 "_atom_site.label_atom_id" => cols.atom_id = Some(idx),
@@ -90,11 +105,27 @@ impl MmcifAtomSiteColumns {
                 _ => {}
             }
         }
+        let base_indices = [
+            cols.group_pdb,
+            cols.atom_id,
+            cols.alt_id,
+            cols.comp_id,
+            cols.asym_id,
+            cols.seq_id,
+            cols.ins_code,
+            cols.cartn_x,
+            cols.cartn_y,
+            cols.cartn_z,
+            cols.b_iso,
+            cols.model_num,
+        ];
+        cols.max_col_base = base_indices.into_iter().flatten().max().unwrap_or(0);
+        cols.max_col_with_sifts = cols.max_col_base.max(cols.sifts_acc.unwrap_or(0));
         cols.is_valid().then_some(cols)
     }
 }
 
-/// Tokenizes a single `mmCIF` line into borrowed string slices (handling single/double quotes)
+/// Tokenizes a single `mmCIF` metadata line into borrowed string slices (handling single/double quotes)
 /// into a caller-reused `tokens` buffer (`0` heap allocations per line).
 #[inline]
 fn tokenize_mmcif_line<'a>(line: &'a str, tokens: &mut Vec<&'a str>) {
@@ -133,9 +164,77 @@ fn tokenize_mmcif_line<'a>(line: &'a str, tokens: &mut Vec<&'a str>) {
     }
 }
 
+/// Scans an `_atom_site` row into a fixed stack slice array up to `max_target_col`,
+/// rejecting sidechain/hydrogen atoms immediately upon reaching the `atom_id` column.
+#[inline]
+fn scan_mmcif_atom_tokens<'a>(
+    bytes: &'a [u8],
+    cols: &MmcifAtomSiteColumns,
+    need_sifts: bool,
+    out: &mut [&'a [u8]; MAX_MMCIF_COLS],
+) -> Option<(usize, BackboneAtomSlot)> {
+    let atom_col = usize::from(cols.atom_id?);
+    let max_target_col = usize::from(if need_sifts {
+        cols.max_col_with_sifts
+    } else {
+        cols.max_col_base
+    });
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut col_idx = 0usize;
+    let mut found_slot: Option<BackboneAtomSlot> = None;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'#' {
+            break;
+        }
+        let tok: &'a [u8] = if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            let start = i + 1;
+            i += 1;
+            while i < len {
+                if bytes[i] == quote && (i + 1 == len || bytes[i + 1].is_ascii_whitespace()) {
+                    break;
+                }
+                i += 1;
+            }
+            let slice = &bytes[start..i];
+            if i < len {
+                i += 1;
+            }
+            slice
+        } else {
+            let start = i;
+            i += 1;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &bytes[start..i]
+        };
+
+        if col_idx == atom_col {
+            found_slot = Some(BackboneAtomSlot::from_atom_name_bytes(tok)?);
+        }
+        out[col_idx] = tok;
+        if col_idx == max_target_col {
+            return Some((col_idx + 1, found_slot?));
+        }
+        col_idx += 1;
+    }
+
+    if col_idx >= usize::from(cols.total_cols.min(7)) {
+        Some((col_idx, found_slot?))
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn clean_mmcif_val(val: &str) -> Option<&str> {
-    let trimmed = val.trim();
+    let trimmed = val.trim_ascii();
     if trimmed.is_empty() || trimmed == "?" || trimmed == "." {
         None
     } else {
@@ -144,109 +243,155 @@ fn clean_mmcif_val(val: &str) -> Option<&str> {
 }
 
 #[inline]
-fn push_mmcif_atom_row(
+const fn clean_mmcif_val_bytes(val: &[u8]) -> Option<&[u8]> {
+    let trimmed = val.trim_ascii();
+    if trimmed.is_empty() || matches!(trimmed, b"?" | b".") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Per-residue cursor caching parsed residue/chain/model identifiers across consecutive backbone
+/// atoms (`N`, `CA`, `C`, `CB`, `O`) of the same residue.
+#[derive(Copy, Clone, Default)]
+struct ActiveMmcifResidueCursor<'a> {
+    valid: bool,
+    seq_tok: &'a [u8],
+    ins_code: u8,
+    comp_tok: &'a [u8],
+    asym_tok: &'a [u8],
+    model_tok: &'a [u8],
+    res_seq: i32,
+    residue: Option<Residue>,
+    builder_idx: usize,
+}
+
+impl<'a> ActiveMmcifResidueCursor<'a> {
+    #[inline]
+    fn resolve_or_update(
+        &mut self,
+        seq_tok: &'a [u8],
+        ins_code: u8,
+        comp_tok: &'a [u8],
+        asym_tok: &'a [u8],
+        model_tok: &'a [u8],
+        builders: &mut Vec<ChainModelBuilder>,
+    ) -> Option<(i32, Residue, usize)> {
+        if self.valid
+            && self.seq_tok == seq_tok
+            && self.ins_code == ins_code
+            && self.comp_tok == comp_tok
+            && self.asym_tok == asym_tok
+            && self.model_tok == model_tok
+        {
+            return Some((self.res_seq, self.residue?, self.builder_idx));
+        }
+        let parsed_res = parse_three_letter_residue_bytes(comp_tok);
+        let parsed_seq = parse_i32_fast_bytes(seq_tok).unwrap_or(0);
+        let b_idx = if parsed_res.is_some() {
+            let chain_bytes = clean_mmcif_val_bytes(asym_tok).unwrap_or(b"A");
+            let model_num = parse_u16_fast_bytes(model_tok).unwrap_or(1);
+            resolve_or_create_builder_idx(builders, chain_bytes, model_num)
+        } else {
+            0
+        };
+        *self = Self {
+            valid: true,
+            seq_tok,
+            ins_code,
+            comp_tok,
+            asym_tok,
+            model_tok,
+            res_seq: parsed_seq,
+            residue: parsed_res,
+            builder_idx: b_idx,
+        };
+        Some((parsed_seq, parsed_res?, b_idx))
+    }
+}
+
+#[inline]
+fn push_mmcif_atom_row<'a>(
     cols: &MmcifAtomSiteColumns,
-    tokens: &[&str],
+    line_bytes: &'a [u8],
+    row_tokens: &mut [&'a [u8]; MAX_MMCIF_COLS],
+    cursor: &mut ActiveMmcifResidueCursor<'a>,
     meta: &mut ExtractedStructureMeta,
     builders: &mut Vec<ChainModelBuilder>,
 ) {
-    if tokens.len() < cols.total_cols.min(7) {
+    let need_sifts = meta.db_accession.is_empty() && cols.sifts_acc.is_some();
+    let Some((num_tokens, slot)) = scan_mmcif_atom_tokens(line_bytes, cols, need_sifts, row_tokens)
+    else {
         return;
-    }
-    if let Some(g_idx) = cols.group_pdb
-        && tokens.get(g_idx).copied() != Some("ATOM")
-        && tokens.get(g_idx).copied() != Some("HETATM")
+    };
+    let tokens = &row_tokens[..num_tokens];
+
+    let is_hetatm = if cols.group_pdb.is_some() {
+        match MmcifAtomSiteColumns::tok(cols.group_pdb, tokens) {
+            Some(b"ATOM") => false,
+            Some(b"HETATM") => true,
+            _ => return,
+        }
+    } else {
+        false
+    };
+
+    if let Some(alt) = MmcifAtomSiteColumns::tok(cols.alt_id, tokens)
+        && !is_primary_altloc_bytes(alt)
     {
         return;
     }
-    if let Some(alt_idx) = cols.alt_id
-        && let Some(&alt) = tokens.get(alt_idx)
-        && !is_primary_altloc(alt)
-    {
-        return;
-    }
-    let Some(atom_name) = cols.atom_id.and_then(|i| tokens.get(i)).copied() else {
-        return;
-    };
-    let Some(slot) = BackboneAtomSlot::from_atom_name(atom_name) else {
-        return;
-    };
-    let Some(comp_str) = cols.comp_id.and_then(|i| tokens.get(i)).copied() else {
-        return;
-    };
-    let Some(residue) = parse_three_letter_residue(comp_str) else {
-        return;
-    };
-    // Skip non-polymer HETATM rows (water/ligands) while keeping modified amino acids (MSE/SEP)
-    if let Some(g_idx) = cols.group_pdb
-        && tokens.get(g_idx).copied() == Some("HETATM")
-        && comp_str == "HOH"
-    {
-        return;
-    }
-    let chain_str = cols
-        .asym_id
-        .and_then(|i| tokens.get(i))
-        .copied()
-        .and_then(clean_mmcif_val)
-        .unwrap_or("A");
-    let res_seq: i32 = cols
-        .seq_id
-        .and_then(|i| tokens.get(i))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let ins_code = cols
-        .ins_code
-        .and_then(|i| tokens.get(i))
-        .copied()
-        .and_then(clean_mmcif_val)
-        .and_then(|s| s.as_bytes().first().copied())
-        .unwrap_or(b' ');
-    let (Some(x), Some(y), Some(z)) = (
-        cols.cartn_x
-            .and_then(|i| tokens.get(i))
-            .and_then(|s| s.parse::<f32>().ok()),
-        cols.cartn_y
-            .and_then(|i| tokens.get(i))
-            .and_then(|s| s.parse::<f32>().ok()),
-        cols.cartn_z
-            .and_then(|i| tokens.get(i))
-            .and_then(|s| s.parse::<f32>().ok()),
+
+    let (Some(comp_tok), Some(seq_tok)) = (
+        MmcifAtomSiteColumns::tok(cols.comp_id, tokens),
+        MmcifAtomSiteColumns::tok(cols.seq_id, tokens),
     ) else {
         return;
     };
-    let b_iso = cols
-        .b_iso
-        .and_then(|i| tokens.get(i))
-        .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(0.0);
-    let model_num: u16 = cols
-        .model_num
-        .and_then(|i| tokens.get(i))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-
-    if meta.db_accession.is_empty()
-        && let Some(s_idx) = cols.sifts_acc
-        && let Some(&s_val) = tokens.get(s_idx)
-        && let Some(cleaned) = clean_mmcif_val(s_val)
-    {
-        cleaned.clone_into(&mut meta.db_accession);
+    if is_hetatm && comp_tok.trim_ascii() == b"HOH" {
+        return;
     }
 
-    push_builder_atom(
-        builders,
-        chain_str,
-        model_num,
-        ParsedBackboneAtom {
-            res_seq,
-            ins_code,
-            residue,
-            slot,
-            xyz: [x, y, z],
-            b_factor: b_iso,
-        },
-    );
+    let asym_tok = MmcifAtomSiteColumns::tok(cols.asym_id, tokens).unwrap_or(b"A");
+    let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens)
+        .and_then(clean_mmcif_val_bytes)
+        .and_then(|s| s.first().copied())
+        .unwrap_or(b' ');
+    let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
+
+    let Some((res_seq, residue, builder_idx)) =
+        cursor.resolve_or_update(seq_tok, ins_code, comp_tok, asym_tok, model_tok, builders)
+    else {
+        return;
+    };
+
+    let (Some(x), Some(y), Some(z)) = (
+        MmcifAtomSiteColumns::tok(cols.cartn_x, tokens).and_then(parse_f32_fast_bytes),
+        MmcifAtomSiteColumns::tok(cols.cartn_y, tokens).and_then(parse_f32_fast_bytes),
+        MmcifAtomSiteColumns::tok(cols.cartn_z, tokens).and_then(parse_f32_fast_bytes),
+    ) else {
+        return;
+    };
+
+    let builder = &mut builders[builder_idx];
+    let b_iso = if builder.needs_b_factor(res_seq, ins_code, slot) {
+        MmcifAtomSiteColumns::tok(cols.b_iso, tokens)
+            .and_then(parse_f32_fast_bytes)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    if need_sifts
+        && let Some(s_val) = MmcifAtomSiteColumns::tok(cols.sifts_acc, tokens)
+        && let Some(cleaned) = clean_mmcif_val_bytes(s_val)
+        && let Ok(s_str) = std::str::from_utf8(cleaned)
+    {
+        s_str.clone_into(&mut meta.db_accession);
+    }
+
+    builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_iso);
 }
 
 #[inline]
@@ -305,6 +450,59 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+enum MmcifLoopState {
+    Outside,
+    HeaderStart,
+    AtomSiteHeaders,
+    NonAtomHeaders,
+    AtomSiteRows(MmcifAtomSiteColumns),
+    NonAtomRows,
+}
+
+impl MmcifLoopState {
+    #[inline]
+    fn advance_headers<'a>(
+        &mut self,
+        line: &'a str,
+        b0: u8,
+        current_loop_headers: &mut Vec<&'a str>,
+    ) -> bool {
+        match *self {
+            Self::HeaderStart => {
+                if b0 == b'_' {
+                    let col_tag = line.split_ascii_whitespace().next().unwrap_or(line);
+                    if col_tag.starts_with("_atom_site.") {
+                        current_loop_headers.push(col_tag);
+                        *self = Self::AtomSiteHeaders;
+                    } else {
+                        *self = Self::NonAtomHeaders;
+                    }
+                    return true;
+                }
+                *self = Self::Outside;
+            }
+            Self::AtomSiteHeaders => {
+                if b0 == b'_' {
+                    let col_tag = line.split_ascii_whitespace().next().unwrap_or(line);
+                    current_loop_headers.push(col_tag);
+                    return true;
+                }
+                *self = MmcifAtomSiteColumns::from_headers(current_loop_headers)
+                    .map_or(Self::NonAtomRows, Self::AtomSiteRows);
+            }
+            Self::NonAtomHeaders => {
+                if b0 == b'_' {
+                    return true;
+                }
+                *self = Self::NonAtomRows;
+            }
+            Self::Outside | Self::AtomSiteRows(_) | Self::NonAtomRows => {}
+        }
+        false
+    }
+}
+
 /// Parses an `mmCIF` / `AlphaFold` `ModelCIF` (`.cif`) byte slice in a single streaming pass.
 pub fn parse_mmcif_bytes(
     raw_bytes: &[u8],
@@ -315,62 +513,75 @@ pub fn parse_mmcif_bytes(
 
     let mut meta = ExtractedStructureMeta::default();
     let mut builders: Vec<ChainModelBuilder> = Vec::new();
-    let mut tokens: Vec<&str> = Vec::with_capacity(32);
-
-    let mut in_loop_headers = false;
+    let mut kv_tokens: Vec<&str> = Vec::with_capacity(8);
+    let mut row_tokens: [&[u8]; MAX_MMCIF_COLS] = [&[]; MAX_MMCIF_COLS];
+    let mut cursor = ActiveMmcifResidueCursor::default();
     let mut current_loop_headers: Vec<&str> = Vec::with_capacity(32);
-    let mut atom_cols: Option<MmcifAtomSiteColumns> = None;
+    let mut loop_state = MmcifLoopState::Outside;
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            if line.starts_with('#') {
-                in_loop_headers = false;
-                atom_cols = None;
-                current_loop_headers.clear();
-            }
+        let line = raw_line.trim_ascii();
+        let bytes = line.as_bytes();
+        let Some(&b0) = bytes.first() else {
             continue;
-        }
-
-        if let Some(data_id) = line.strip_prefix("data_") {
-            if meta.entry_id.is_empty() {
-                data_id.trim().clone_into(&mut meta.entry_id);
+        };
+        if b0 == b'#' || b0 == b';' {
+            if b0 == b'#' {
+                loop_state = MmcifLoopState::Outside;
+                current_loop_headers.clear();
+                cursor.valid = false;
             }
             continue;
         }
 
         if line == "loop_" {
-            in_loop_headers = true;
-            atom_cols = None;
+            loop_state = MmcifLoopState::HeaderStart;
             current_loop_headers.clear();
+            cursor.valid = false;
             continue;
         }
 
-        if in_loop_headers {
-            if line.starts_with('_') {
-                let col_tag = line.split_ascii_whitespace().next().unwrap_or(line);
-                current_loop_headers.push(col_tag);
-                continue;
-            }
-            in_loop_headers = false;
-            atom_cols = MmcifAtomSiteColumns::from_headers(&current_loop_headers);
+        if loop_state.advance_headers(line, b0, &mut current_loop_headers) {
+            continue;
         }
 
-        if let Some(ref cols) = atom_cols {
-            if line.starts_with('_') {
-                atom_cols = None;
-            } else {
-                tokenize_mmcif_line(line, &mut tokens);
-                push_mmcif_atom_row(cols, &tokens, &mut meta, &mut builders);
-                continue;
+        match loop_state {
+            MmcifLoopState::AtomSiteRows(ref cols) => {
+                if b0 != b'_' && !line.starts_with("data_") {
+                    push_mmcif_atom_row(
+                        cols,
+                        bytes,
+                        &mut row_tokens,
+                        &mut cursor,
+                        &mut meta,
+                        &mut builders,
+                    );
+                    continue;
+                }
+                loop_state = MmcifLoopState::Outside;
+                cursor.valid = false;
             }
+            MmcifLoopState::NonAtomRows => {
+                if b0 != b'_' && !line.starts_with("data_") {
+                    continue;
+                }
+                loop_state = MmcifLoopState::Outside;
+            }
+            MmcifLoopState::Outside
+            | MmcifLoopState::HeaderStart
+            | MmcifLoopState::AtomSiteHeaders
+            | MmcifLoopState::NonAtomHeaders => {}
         }
 
-        if line.starts_with('_') {
-            tokenize_mmcif_line(line, &mut tokens);
-            if tokens.len() >= 2 {
-                apply_mmcif_metadata_kv(tokens[0], tokens[1], &mut meta);
+        if b0 == b'_' {
+            tokenize_mmcif_line(line, &mut kv_tokens);
+            if kv_tokens.len() >= 2 {
+                apply_mmcif_metadata_kv(kv_tokens[0], kv_tokens[1], &mut meta);
             }
+        } else if let Some(data_id) = line.strip_prefix("data_")
+            && meta.entry_id.is_empty()
+        {
+            data_id.trim_ascii().clone_into(&mut meta.entry_id);
         }
     }
 

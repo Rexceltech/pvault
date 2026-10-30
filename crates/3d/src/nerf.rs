@@ -34,6 +34,8 @@ pub const BOND_ANGLE_RESIDUAL_STEP_RAD: f32 = 0.0020;
 
 /// Maximum peptide `C_{i-1} - N_i` distance (in Angstroms) considered a continuous covalent peptide bond.
 pub const MAX_PEPTIDE_BOND_GAP_ANGSTROMS: f32 = 2.5;
+const MAX_PEPTIDE_BOND_GAP_SQ: f32 =
+    MAX_PEPTIDE_BOND_GAP_ANGSTROMS * MAX_PEPTIDE_BOND_GAP_ANGSTROMS;
 
 /// Bit 31 flag in the serialized `AnchoredTorsionFrame` header `num_res` word indicating
 /// explicit 3-byte [`QuantizedBondAngleResiduals`].
@@ -350,8 +352,7 @@ impl ClosedLoopAnchorState {
         block_start: usize,
     ) -> Self {
         let phi_rad = if block_start > 0
-            && dist(atoms[block_start - 1].c, atoms[block_start].n)
-                <= MAX_PEPTIDE_BOND_GAP_ANGSTROMS
+            && dist_sq(atoms[block_start - 1].c, atoms[block_start].n) <= MAX_PEPTIDE_BOND_GAP_SQ
         {
             dihedral_angle(
                 atoms[block_start - 1].c,
@@ -378,7 +379,7 @@ impl ClosedLoopAnchorState {
         default_geoms: &DefaultNerfGeometries,
         residual_pair: &mut [QuantizedBondAngleResiduals],
     ) -> (f32, f32) {
-        let next_contiguous = dist(curr_atom.c, next_atom.n) <= MAX_PEPTIDE_BOND_GAP_ANGSTROMS;
+        let next_contiguous = dist_sq(curr_atom.c, next_atom.n) <= MAX_PEPTIDE_BOND_GAP_SQ;
 
         let psi_rad = dihedral_angle(self.n, self.ca, self.c, next_atom.n);
         let delta_c = if next_contiguous {
@@ -656,7 +657,7 @@ impl AnchoredTorsionFrame {
 
         let mut torsions = Vec::with_capacity(n);
         let mut chi_offsets = Vec::with_capacity(n);
-        let mut chi_slab = Vec::new();
+        let mut chi_slab = Vec::with_capacity(n.saturating_mul(2));
         let mut bond_residuals = vec![QuantizedBondAngleResiduals::ZERO; n];
         let default_geoms = DefaultNerfGeometries::new();
 

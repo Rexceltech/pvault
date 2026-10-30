@@ -22,11 +22,20 @@ use pvault_core::types::{
     P3dChainId, ProvenancePreset, ResidueSpan, SeqId, StructureSource,
 };
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const DECOMPRESS_MIN_CAP_BYTES: usize = 64 * 1024;
+const DECOMPRESS_MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+const DECOMPRESS_SHRINK_TARGET_BYTES: usize = 1024 * 1024;
+
+thread_local! {
+    static DECOMPRESS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Closed error policy for malformed structure entries during batch/archive ingestion.
 #[repr(u8)]
@@ -179,18 +188,31 @@ fn decode_structure_entry(
     license_override: Option<LicenseKind>,
     chain_filter: Option<char>,
 ) -> anyhow::Result<DecodedBatchItem> {
-    let mut decompressed_buf = Vec::new();
-    let uncompressed: &[u8] = match CompressionWrapping::detect(Some(&entry.name), &entry.payload) {
-        CompressionWrapping::Gzip => {
+    let parsed_chains = match CompressionWrapping::detect(Some(&entry.name), &entry.payload) {
+        CompressionWrapping::Gzip => DECOMPRESS_SCRATCH.with(|cell| -> anyhow::Result<_> {
+            let mut decompressed_buf = cell.borrow_mut();
+            decompressed_buf.clear();
+            let target_cap = entry
+                .payload
+                .len()
+                .saturating_mul(8)
+                .max(DECOMPRESS_MIN_CAP_BYTES);
+            if decompressed_buf.capacity() < target_cap {
+                decompressed_buf.reserve(target_cap);
+            }
             let mut dec = MultiGzDecoder::new(&entry.payload[..]);
-            decompressed_buf.reserve(entry.payload.len() * 4);
             dec.read_to_end(&mut decompressed_buf)?;
-            &decompressed_buf
+            let res = parse_structure_bytes(&decompressed_buf, Some(&entry.name));
+            if decompressed_buf.capacity() > DECOMPRESS_MAX_RETAINED_BYTES {
+                decompressed_buf.clear();
+                decompressed_buf.shrink_to(DECOMPRESS_SHRINK_TARGET_BYTES);
+            }
+            res
+        })?,
+        CompressionWrapping::Uncompressed => {
+            parse_structure_bytes(&entry.payload, Some(&entry.name))?
         }
-        CompressionWrapping::Uncompressed => &entry.payload,
     };
-
-    let parsed_chains = parse_structure_bytes(uncompressed, Some(&entry.name))?;
     if parsed_chains.is_empty() {
         anyhow::bail!("No valid polypeptide backbone chains in '{}'", entry.name);
     }
@@ -249,7 +271,9 @@ fn convert_parsed_chain_to_p3d_input(
     sampled_rmsd_max: &mut f32,
     sampled_rmsd_count: &mut u64,
 ) -> anyhow::Result<Option<P3dChainInput>> {
-    let Some(model0) = parsed.models.first() else {
+    let num_models = parsed.models.len();
+    let mut models_iter = parsed.models.into_iter();
+    let Some(model0) = models_iter.next() else {
         return Ok(None);
     };
     let Ok(len_u16) = u16::try_from(model0.residues.len()) else {
@@ -276,8 +300,8 @@ fn convert_parsed_chain_to_p3d_input(
     }
 
     let states_3di = extract_3di_sequence(&model0.atoms);
-    let mut variants = Vec::with_capacity(parsed.models.len().saturating_sub(1));
-    for (v_idx, var_model) in parsed.models.iter().skip(1).enumerate() {
+    let mut variants = Vec::with_capacity(num_models.saturating_sub(1));
+    for (v_idx, var_model) in models_iter.enumerate() {
         if var_model.residues.len() != model0.residues.len() {
             continue;
         }
@@ -298,7 +322,7 @@ fn convert_parsed_chain_to_p3d_input(
         secondary_accession: parsed.secondary_entry_code,
         description: parsed.description,
         tax_id: parsed.tax_id,
-        residues: model0.residues.clone(),
+        residues: model0.residues,
         span,
         resolution: parsed.resolution,
         source: parsed.source,
@@ -404,27 +428,27 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> std::io::Re
     Ok(true)
 }
 
-fn skip_bytes<R: Read>(reader: &mut R, mut to_skip: u64) -> std::io::Result<()> {
-    let mut scratch = [0u8; 8 * 1024];
+fn skip_bytes<R: BufRead>(reader: &mut R, mut to_skip: u64) -> std::io::Result<()> {
     while to_skip > 0 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Min with 8 KiB scratch buffer length fits in usize"
-        )]
-        let chunk = (to_skip.min(scratch.len() as u64)) as usize;
-        let n = reader.read(&mut scratch[..chunk])?;
-        if n == 0 {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "Unexpected EOF while skipping tar member payload",
             ));
         }
-        to_skip -= n as u64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Min with available slice length fits in usize"
+        )]
+        let step = (to_skip.min(avail.len() as u64)) as usize;
+        reader.consume(step);
+        to_skip -= step as u64;
     }
     Ok(())
 }
 
-fn stream_tar_archive<R: Read>(
+fn stream_tar_archive<R: BufRead>(
     reader: &mut R,
     options: &P3dIngestOptions,
     writer: &mut StructureVaultWriter,
