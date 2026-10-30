@@ -12,6 +12,7 @@ use pvault_codec::delta_codec::{
 use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::biophysics::{
     AaComposition, CompiledBiophysPredicate, SoaBiophysView, eval_u16_range_mask64,
+    eval_u16_range_mask64_exact,
 };
 use pvault_core::delta::{transcode_to_a3m, transcode_to_a3m_into};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
@@ -2446,13 +2447,24 @@ impl RoaringRunAccumulator {
         span_start: usize,
         span_end: usize,
     ) {
+        if lo > hi {
+            return;
+        }
         let mut cur = span_start;
         while cur < span_end {
             let max_to_align = (64 - (cur & 63)) & 63;
             let step_limit = if max_to_align == 0 { 64 } else { max_to_align };
             let n = (span_end - cur).min(step_limit);
-            let mask = eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi);
-            self.push_chunk64_mask(cur, mask);
+            let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            let mask = if let Some(chunk) = seq_lens.get(cur..).and_then(|s| s.first_chunk::<64>())
+            {
+                eval_u16_range_mask64_exact(chunk, lo, hi) & valid_mask
+            } else {
+                eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi)
+            };
+            if mask != 0 {
+                self.push_chunk64_mask(cur, mask);
+            }
             cur += n;
         }
     }
@@ -2474,12 +2486,22 @@ impl RoaringRunAccumulator {
             let step_limit = if max_to_align == 0 { 64 } else { max_to_align };
             let n = (span_end - cur).min(step_limit);
             let mut mask = soa.evaluate_chunk64(preds, seq_lens, cur, n);
-            if mask != 0
-                && let Some((lo, hi)) = len_bounds
-            {
-                mask &= eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi);
+            if mask != 0 {
+                if let Some((lo, hi)) = len_bounds {
+                    mask &= if lo > hi {
+                        0
+                    } else if let Some(chunk) =
+                        seq_lens.get(cur..).and_then(|s| s.first_chunk::<64>())
+                    {
+                        eval_u16_range_mask64_exact(chunk, lo, hi)
+                    } else {
+                        eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi)
+                    };
+                }
+                if mask != 0 {
+                    self.push_chunk64_mask(cur, mask);
+                }
             }
-            self.push_chunk64_mask(cur, mask);
             cur += n;
         }
     }
@@ -2495,7 +2517,9 @@ impl RoaringRunAccumulator {
 #[inline]
 fn flush_monotonic_run(bm: &mut RoaringBitmap, start: u32, end: u32) {
     if start.saturating_add(1) == end {
-        bm.insert(start);
+        if bm.try_push(start).is_err() {
+            bm.insert(start);
+        }
     } else if start < end {
         bm.insert_range(start..end);
     }

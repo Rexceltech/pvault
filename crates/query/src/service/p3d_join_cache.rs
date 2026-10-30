@@ -17,8 +17,10 @@ use pvault_core::types::{P3dChainId, P3dSectionKind, SectionKind};
 use roaring::RoaringBitmap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Magic bytes for the persistent `.p3djoin` sidecar header (`"P3DJOIN1"`).
 pub const P3D_JOIN_MAGIC: [u8; 8] = *b"P3DJOIN1";
@@ -97,6 +99,12 @@ impl P3dJoinEntry {
 
     #[inline]
     #[must_use]
+    pub const fn seq_id_from_le_chunk(b: [u8; 12]) -> u32 {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn from_le_bytes(b: [u8; 12]) -> Option<Self> {
         let pvault_seq_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let raw_cid = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
@@ -111,6 +119,218 @@ impl P3dJoinEntry {
             chain_start_0based,
             slice_len,
         })
+    }
+}
+
+/// Borrowed view over a [`P3dJoinEntries`] table (`INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
+#[derive(Copy, Clone, Debug)]
+pub enum P3dJoinEntriesView<'a> {
+    /// Eagerly decoded `P3dJoinEntry` slice (in-memory build or small sidecar).
+    Decoded(&'a [P3dJoinEntry]),
+    /// Zero-copy 12-byte little-endian records directly inside the `.p3djoin` `Mmap`.
+    RawChunks(&'a [[u8; 12]]),
+}
+
+/// Zero-copy / lazily-materialized sorted `P3dJoinEntry` table (`INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
+pub struct P3dJoinEntries {
+    inner: P3dJoinEntriesRepr,
+}
+
+enum P3dJoinEntriesRepr {
+    Owned(Box<[P3dJoinEntry]>),
+    Mmap {
+        mmap: Arc<Mmap>,
+        entries_count: usize,
+        decoded: OnceLock<Box<[P3dJoinEntry]>>,
+    },
+}
+
+impl P3dJoinEntries {
+    /// Wraps an owned `Box<[P3dJoinEntry]>` slice.
+    #[inline]
+    #[must_use]
+    pub const fn from_boxed(entries: Box<[P3dJoinEntry]>) -> Self {
+        Self {
+            inner: P3dJoinEntriesRepr::Owned(entries),
+        }
+    }
+
+    /// Wraps a validated `.p3djoin` `Arc<Mmap>` containing `entries_count` 12-byte entries at offset `64`
+    /// without allocating or decoding the entry array on open (`INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
+    #[inline]
+    #[must_use]
+    pub const fn from_mmap(mmap: Arc<Mmap>, entries_count: usize) -> Self {
+        Self {
+            inner: P3dJoinEntriesRepr::Mmap {
+                mmap,
+                entries_count,
+                decoded: OnceLock::new(),
+            },
+        }
+    }
+
+    /// Returns the number of entries in $O(1)$ without materializing the `Mmap` entry array.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match &self.inner {
+            P3dJoinEntriesRepr::Owned(b) => b.len(),
+            P3dJoinEntriesRepr::Mmap { entries_count, .. } => *entries_count,
+        }
+    }
+
+    /// Returns `true` if the entry table is empty in $O(1)$ without materializing the `Mmap` entry array.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a zero-allocation borrowed [`P3dJoinEntriesView`] over either the decoded slice
+    /// or the raw 12-byte little-endian chunks in the `.p3djoin` `Mmap`.
+    #[inline]
+    #[must_use]
+    pub fn view(&self) -> P3dJoinEntriesView<'_> {
+        match &self.inner {
+            P3dJoinEntriesRepr::Owned(b) => P3dJoinEntriesView::Decoded(b),
+            P3dJoinEntriesRepr::Mmap {
+                mmap,
+                entries_count,
+                decoded,
+            } => {
+                if let Some(b) = decoded.get() {
+                    return P3dJoinEntriesView::Decoded(b);
+                }
+                let end = 64 + entries_count * 12;
+                let chunks = mmap[64..end].as_chunks::<12>().0;
+                P3dJoinEntriesView::RawChunks(chunks)
+            }
+        }
+    }
+
+    /// Returns the `pvault_seq_id` at `index` in $O(1)$ without materializing the `Mmap` entry array.
+    #[inline]
+    #[must_use]
+    pub fn seq_id_at(&self, index: usize) -> Option<u32> {
+        match self.view() {
+            P3dJoinEntriesView::Decoded(s) => s.get(index).map(|e| e.pvault_seq_id),
+            P3dJoinEntriesView::RawChunks(c) => c
+                .get(index)
+                .copied()
+                .map(P3dJoinEntry::seq_id_from_le_chunk),
+        }
+    }
+
+    /// Decodes and returns the [`P3dJoinEntry`] at `index` in $O(1)$ without materializing the `Mmap` entry array.
+    #[inline]
+    #[must_use]
+    pub fn entry_at(&self, index: usize) -> Option<P3dJoinEntry> {
+        match self.view() {
+            P3dJoinEntriesView::Decoded(s) => s.get(index).copied(),
+            P3dJoinEntriesView::RawChunks(c) => {
+                c.get(index).copied().and_then(P3dJoinEntry::from_le_bytes)
+            }
+        }
+    }
+
+    /// Advances from `start` via $O(1)$ amortized exponential gallop + binary search to the first
+    /// index `>= start` whose `pvault_seq_id >= raw_id`, operating directly on the `Mmap` chunks when unmaterialized.
+    #[inline]
+    #[must_use]
+    pub fn gallop_find_seq_id_from(&self, start: usize, raw_id: u32) -> usize {
+        match self.view() {
+            P3dJoinEntriesView::Decoded(s) => {
+                if start >= s.len() {
+                    return s.len();
+                }
+                let rem = &s[start..];
+                if rem[0].pvault_seq_id >= raw_id {
+                    return start;
+                }
+                let mut step = 1usize;
+                let mut lo = 0usize;
+                while step < rem.len() && rem[step].pvault_seq_id < raw_id {
+                    lo = step;
+                    step <<= 1;
+                }
+                let hi = step.min(rem.len());
+                start + lo + rem[lo..hi].partition_point(|e| e.pvault_seq_id < raw_id)
+            }
+            P3dJoinEntriesView::RawChunks(c) => {
+                if start >= c.len() {
+                    return c.len();
+                }
+                let rem = &c[start..];
+                if P3dJoinEntry::seq_id_from_le_chunk(rem[0]) >= raw_id {
+                    return start;
+                }
+                let mut step = 1usize;
+                let mut lo = 0usize;
+                while step < rem.len() && P3dJoinEntry::seq_id_from_le_chunk(rem[step]) < raw_id {
+                    lo = step;
+                    step <<= 1;
+                }
+                let hi = step.min(rem.len());
+                start
+                    + lo
+                    + rem[lo..hi]
+                        .partition_point(|&ch| P3dJoinEntry::seq_id_from_le_chunk(ch) < raw_id)
+            }
+        }
+    }
+
+    #[inline]
+    fn as_decoded_slice(&self) -> &[P3dJoinEntry] {
+        match &self.inner {
+            P3dJoinEntriesRepr::Owned(b) => b,
+            P3dJoinEntriesRepr::Mmap {
+                mmap,
+                entries_count,
+                decoded,
+            } => decoded.get_or_init(|| {
+                let end = 64 + entries_count * 12;
+                let chunks = mmap[64..end].as_chunks::<12>().0;
+                chunks
+                    .iter()
+                    .copied()
+                    .filter_map(P3dJoinEntry::from_le_bytes)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            }),
+        }
+    }
+}
+
+impl Deref for P3dJoinEntries {
+    type Target = [P3dJoinEntry];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_decoded_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a P3dJoinEntries {
+    type Item = &'a P3dJoinEntry;
+    type IntoIter = core::slice::Iter<'a, P3dJoinEntry>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_decoded_slice().iter()
+    }
+}
+
+impl From<Box<[P3dJoinEntry]>> for P3dJoinEntries {
+    #[inline]
+    fn from(entries: Box<[P3dJoinEntry]>) -> Self {
+        Self::from_boxed(entries)
+    }
+}
+
+impl From<Vec<P3dJoinEntry>> for P3dJoinEntries {
+    #[inline]
+    fn from(entries: Vec<P3dJoinEntry>) -> Self {
+        Self::from_boxed(entries.into_boxed_slice())
     }
 }
 
@@ -190,11 +410,16 @@ fn entry_within_parent_bounds(entry: P3dJoinEntry, stamp: &P3dJoinParentStamp) -
         && u64::from(entry.chain_id.get()) < stamp.p3d_num_chains
 }
 
-fn decode_and_validate_p3djoin_entries(
+enum ValidatedP3dJoinEntries {
+    SmallDecoded(Box<[P3dJoinEntry]>),
+    LargeMmapBoundsVerified,
+}
+
+fn validate_p3djoin_entries(
     entries_bytes: &[u8],
     expected_entries_crc32c: u32,
     stamp: &P3dJoinParentStamp,
-) -> Option<Box<[P3dJoinEntry]>> {
+) -> Option<ValidatedP3dJoinEntries> {
     let (chunks, rem) = entries_bytes.as_chunks::<12>();
     if !rem.is_empty() {
         return None;
@@ -220,7 +445,9 @@ fn decode_and_validate_p3djoin_entries(
             prev_key = Some(key);
             entries.push(entry);
         }
-        return Some(entries.into_boxed_slice());
+        return Some(ValidatedP3dJoinEntries::SmallDecoded(
+            entries.into_boxed_slice(),
+        ));
     }
 
     let first = P3dJoinEntry::from_le_bytes(chunks[0])?;
@@ -231,16 +458,11 @@ fn decode_and_validate_p3djoin_entries(
     if (first.pvault_seq_id, first.chain_id.get()) >= (last.pvault_seq_id, last.chain_id.get()) {
         return None;
     }
-
-    let mut entries = Vec::with_capacity(entries_count);
-    for &chunk in chunks {
-        entries.push(P3dJoinEntry::from_le_bytes(chunk)?);
-    }
-    Some(entries.into_boxed_slice())
+    Some(ValidatedP3dJoinEntries::LargeMmapBoundsVerified)
 }
 
 /// Attempts to load and validate a cached [`super::P3dJoinIndex`] from `<vault>.p3djoin`
-/// (`INV-P3DJOIN-MMAP-AND-UNCHECKED-ROARING`).
+/// (`INV-P3DJOIN-MMAP-AND-UNCHECKED-ROARING`, `INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
 /// Returns `None` if the sidecar does not exist, fails CRC32C validation, or does not match `stamp`.
 #[must_use]
 pub fn try_load_p3djoin_sidecar(
@@ -296,8 +518,12 @@ pub fn try_load_p3djoin_sidecar(
     }
 
     let acc_matches = RoaringBitmap::deserialize_unchecked_from(bitmap_bytes).ok()?;
-    let seq_to_chain =
-        decode_and_validate_p3djoin_entries(entries_bytes, hdr.entries_crc32c, stamp)?;
+    let seq_to_chain = match validate_p3djoin_entries(entries_bytes, hdr.entries_crc32c, stamp)? {
+        ValidatedP3dJoinEntries::SmallDecoded(boxed) => P3dJoinEntries::from_boxed(boxed),
+        ValidatedP3dJoinEntries::LargeMmapBoundsVerified => {
+            P3dJoinEntries::from_mmap(Arc::new(buf), entries_count)
+        }
+    };
     let has_multi_chain_seqs = (seq_to_chain.len() as u64) > acc_matches.len();
     Some(super::P3dJoinIndex {
         acc_matches,
@@ -330,8 +556,17 @@ pub fn try_save_p3djoin_sidecar(
         let bitmap_crc32c = crc32c::crc32c(&bitmap_bytes);
 
         let mut entries_bytes = Vec::with_capacity(join_idx.seq_to_chain.len().saturating_mul(12));
-        for entry in &join_idx.seq_to_chain {
-            entries_bytes.extend_from_slice(&entry.to_le_bytes());
+        match join_idx.seq_to_chain.view() {
+            P3dJoinEntriesView::Decoded(entries) => {
+                for entry in entries {
+                    entries_bytes.extend_from_slice(&entry.to_le_bytes());
+                }
+            }
+            P3dJoinEntriesView::RawChunks(chunks) => {
+                for chunk in chunks {
+                    entries_bytes.extend_from_slice(chunk);
+                }
+            }
         }
         let entries_crc32c = crc32c::crc32c(&entries_bytes);
 
@@ -405,7 +640,7 @@ mod tests {
         let idx_1to1 = super::super::P3dJoinIndex {
             acc_matches: acc_matches.clone(),
             chain_lengths: RoaringBitmap::new(),
-            seq_to_chain: seq_to_chain.clone().into_boxed_slice(),
+            seq_to_chain: P3dJoinEntries::from_boxed(seq_to_chain.clone().into_boxed_slice()),
             has_multi_chain_seqs: false,
         };
         try_save_p3djoin_sidecar(&sidecar, &stamp, &idx_1to1);
@@ -414,6 +649,27 @@ mod tests {
             try_load_p3djoin_sidecar(&sidecar, &stamp, &RoaringBitmap::new()).expect("load 1:1");
         assert!(!loaded_1to1.has_multi_chain_seqs);
         assert_eq!(loaded_1to1.seq_to_chain.len(), seq_to_chain.len());
+        assert!(matches!(
+            loaded_1to1.seq_to_chain.view(),
+            P3dJoinEntriesView::RawChunks(_)
+        ));
+        assert_eq!(
+            loaded_1to1.seq_to_chain.gallop_find_seq_id_from(0, 500),
+            500
+        );
+        assert_eq!(
+            loaded_1to1.seq_to_chain.entry_at(500),
+            Some(seq_to_chain[500])
+        );
+        assert!(matches!(
+            loaded_1to1.seq_to_chain.view(),
+            P3dJoinEntriesView::RawChunks(_)
+        ));
+        assert_eq!(&loaded_1to1.seq_to_chain[..], &seq_to_chain[..]);
+        assert!(matches!(
+            loaded_1to1.seq_to_chain.view(),
+            P3dJoinEntriesView::Decoded(_)
+        ));
 
         // Add a second chain for the last sequence (`1:N` homodimer/multi-chain)
         seq_to_chain.push(P3dJoinEntry::anchored(
@@ -425,7 +681,7 @@ mod tests {
         let idx_multi = super::super::P3dJoinIndex {
             acc_matches,
             chain_lengths: RoaringBitmap::new(),
-            seq_to_chain: seq_to_chain.into_boxed_slice(),
+            seq_to_chain: P3dJoinEntries::from_boxed(seq_to_chain.into_boxed_slice()),
             has_multi_chain_seqs: true,
         };
         try_save_p3djoin_sidecar(&sidecar, &stamp, &idx_multi);
@@ -459,6 +715,6 @@ mod tests {
             raw.extend_from_slice(&e.to_le_bytes());
         }
         let crc = crc32c::crc32c(&raw);
-        assert!(decode_and_validate_p3djoin_entries(&raw, crc, &stamp).is_none());
+        assert!(validate_p3djoin_entries(&raw, crc, &stamp).is_none());
     }
 }

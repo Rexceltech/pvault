@@ -1396,7 +1396,7 @@ impl MetadataIndex {
 
     #[inline]
     fn deserialize_entry_bitmap(&self, entry: BitmapIndexEntryV2) -> Option<RoaringBitmap> {
-        RoaringBitmap::deserialize_from(self.bitmap_slice_for_entry(entry)?).ok()
+        RoaringBitmap::deserialize_unchecked_from(self.bitmap_slice_for_entry(entry)?).ok()
     }
 
     fn deserialize_dir_bitmap_arc_cached(
@@ -1411,7 +1411,7 @@ impl MetadataIndex {
         }
         let (entry, _) = self.binary_search_bitmap_dir_with_rank(dir_span, dir_count, key)?;
         let raw_slice = self.bitmap_slice_for_entry(entry)?;
-        let bm = Arc::new(RoaringBitmap::deserialize_from(raw_slice).ok()?);
+        let bm = Arc::new(RoaringBitmap::deserialize_unchecked_from(raw_slice).ok()?);
         if raw_slice.len() <= BoundedBitmapCache::MAX_CACHEABLE_SERIALIZED_BYTES {
             self.hot_bitmaps.insert(cache_key, Arc::clone(&bm));
         }
@@ -1704,7 +1704,7 @@ impl MetadataIndex {
                 .raw_bytes
                 .get(self.data.length_bitmap_spans[idx].clone())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| RoaringBitmap::deserialize_from(s).ok())
+                .and_then(|s| RoaringBitmap::deserialize_unchecked_from(s).ok())
                 .unwrap_or_default()
         })
     }
@@ -1719,7 +1719,7 @@ impl MetadataIndex {
                 .raw_bytes
                 .get(self.data.pe_bitmap_spans[idx].clone())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| RoaringBitmap::deserialize_from(s).ok())
+                .and_then(|s| RoaringBitmap::deserialize_unchecked_from(s).ok())
                 .unwrap_or_default()
         })
     }
@@ -1733,7 +1733,7 @@ impl MetadataIndex {
                 .raw_bytes
                 .get(self.data.reviewed_bitmap_span.clone())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| RoaringBitmap::deserialize_from(s).ok())
+                .and_then(|s| RoaringBitmap::deserialize_unchecked_from(s).ok())
                 .unwrap_or_default()
         })
     }
@@ -1800,7 +1800,7 @@ impl MetadataIndex {
                     {
                         return Some(RoaringBitmap::new());
                     }
-                    return RoaringBitmap::deserialize_from(slice).ok();
+                    return RoaringBitmap::deserialize_unchecked_from(slice).ok();
                 }
             }
         }
@@ -1850,7 +1850,7 @@ impl MetadataIndex {
             {
                 continue;
             }
-            if let Ok(bm) = RoaringBitmap::deserialize_from(slice) {
+            if let Ok(bm) = RoaringBitmap::deserialize_unchecked_from(slice) {
                 union |= bm;
             }
         }

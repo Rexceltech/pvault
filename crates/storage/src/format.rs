@@ -506,7 +506,7 @@ impl<'a> DomainSidecarView<'a> {
             .is_some_and(|&m| tier.matches_mask(m))
     }
 
-    /// Deserializes the precomputed `RoaringBitmap` of all `SeqId`s matching `tier` (`INV-P2-PFAM-TIERS`).
+    /// Deserializes the precomputed `RoaringBitmap` of all `SeqId`s matching `tier` (`INV-P2-PFAM-TIERS`, `INV-METADATA-UNCHECKED-ROARING`).
     #[must_use]
     pub fn tier_bitmap(&self, tier: PfamTier) -> roaring::RoaringBitmap {
         let bytes = match tier {
@@ -514,7 +514,7 @@ impl<'a> DomainSidecarView<'a> {
             PfamTier::Rp15 => self.rp15_bitmap_bytes,
             PfamTier::Rp35 => self.rp35_bitmap_bytes,
         };
-        roaring::RoaringBitmap::deserialize_from(bytes).unwrap_or_default()
+        roaring::RoaringBitmap::deserialize_unchecked_from(bytes).unwrap_or_default()
     }
 }
 

@@ -9,7 +9,7 @@ use crate::backend::VaultStorage;
 use crate::dsl::ast::FieldPredicate;
 use crate::p3d::CrossTableJoinKey;
 use crate::reader::CentroidProfile;
-use crate::service::{P3dJoinEntry, VaultService};
+use crate::service::{P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, VaultService};
 
 use super::P3dCandidateScope;
 use super::bitset::{ChainPassBitset, P3dPredicateSplit};
@@ -42,25 +42,16 @@ impl<S: VaultStorage> VaultService<S> {
                     || (seq_to_chain.len() as u64).saturating_mul(4) >= num_chains;
                 let mut bs = ChainPassBitset::from_split(p3d, &soa, &split, eager_cold);
                 if eager_cold {
-                    if seq_to_chain.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
-                        let slices = partition_seq_to_chain_by_roaring_container(seq_to_chain);
-                        if slices.len() > 1 {
-                            return slices
-                                .into_par_iter()
-                                .map(|slice| project_seq_to_chain_slice_pre_evaluated(&bs, slice))
-                                .reduce(RoaringBitmap::new, |mut a, b| {
-                                    a |= b;
-                                    a
-                                });
-                        }
-                    }
-                    project_seq_to_chain_slice_pre_evaluated(&bs, seq_to_chain)
+                    project_all_acc_matches_pre_evaluated(seq_to_chain, &bs)
                 } else {
                     let mut out = RoaringBitmap::new();
                     let mut run_start = 0u32;
                     let mut run_end = 0u32;
                     let mut last_matched: Option<u32> = None;
-                    for e in seq_to_chain {
+                    for idx in 0..seq_to_chain.len() {
+                        let Some(e) = seq_to_chain.entry_at(idx) else {
+                            continue;
+                        };
                         let raw_id = e.pvault_seq_id;
                         if last_matched != Some(raw_id) && bs.test(p3d, &soa, &split, e.chain_id) {
                             last_matched = Some(raw_id);
@@ -87,40 +78,14 @@ impl<S: VaultStorage> VaultService<S> {
                 } else {
                     None
                 };
-                let mut cursor = 0usize;
-                let mut refined = RoaringBitmap::new();
-                let mut run_start = 0u32;
-                let mut run_end = 0u32;
-
-                for raw_id in candidates_with_3d.as_ref() {
-                    let rem = &seq_to_chain[cursor..];
-                    if rem.is_empty() {
-                        break;
-                    }
-                    let offset = gallop_find_seq_id(rem, raw_id);
-                    cursor += offset;
-                    let start = cursor;
-                    while cursor < seq_to_chain.len()
-                        && seq_to_chain[cursor].pvault_seq_id == raw_id
-                    {
-                        cursor += 1;
-                    }
-                    let matched_chains = &seq_to_chain[start..cursor];
-                    if !matched_chains.is_empty()
-                        && split.matches_chain_run(p3d, &soa, matched_chains, &mut bitset)
-                    {
-                        append_contiguous_seq_id(
-                            &mut refined,
-                            &mut run_start,
-                            &mut run_end,
-                            raw_id,
-                        );
-                    }
-                }
-                if run_start < run_end {
-                    flush_contiguous_seq_run(&mut refined, run_start, run_end);
-                }
-                refined
+                project_constrained_with_3d(
+                    p3d,
+                    &soa,
+                    &split,
+                    seq_to_chain,
+                    candidates_with_3d.as_ref(),
+                    &mut bitset,
+                )
             }
         }
     }
@@ -303,6 +268,44 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+fn project_all_acc_matches_pre_evaluated(
+    seq_to_chain: &P3dJoinEntries,
+    bs: &ChainPassBitset,
+) -> RoaringBitmap {
+    match seq_to_chain.view() {
+        P3dJoinEntriesView::Decoded(decoded) => {
+            if decoded.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
+                let slices = partition_seq_to_chain_by_roaring_container(decoded);
+                if slices.len() > 1 {
+                    return slices
+                        .into_par_iter()
+                        .map(|slice| project_seq_to_chain_slice_pre_evaluated(bs, slice))
+                        .reduce(RoaringBitmap::new, |mut a, b| {
+                            a |= b;
+                            a
+                        });
+                }
+            }
+            project_seq_to_chain_slice_pre_evaluated(bs, decoded)
+        }
+        P3dJoinEntriesView::RawChunks(chunks) => {
+            if chunks.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
+                let slices = partition_raw_chunks_by_roaring_container(chunks);
+                if slices.len() > 1 {
+                    return slices
+                        .into_par_iter()
+                        .map(|slice| project_raw_chunks_slice_pre_evaluated(bs, slice))
+                        .reduce(RoaringBitmap::new, |mut a, b| {
+                            a |= b;
+                            a
+                        });
+                }
+            }
+            project_raw_chunks_slice_pre_evaluated(bs, chunks)
+        }
+    }
+}
+
 /// Partitions a sorted `seq_to_chain` slice into sub-slices aligned strictly on 16-bit Roaring
 /// container boundaries (`pvault_seq_id >> 16`) so that each shard constructs disjoint Roaring
 /// containers and every `pvault_seq_id`'s contiguous chain run stays inside a single shard.
@@ -326,15 +329,133 @@ fn partition_seq_to_chain_by_roaring_container(
     slices
 }
 
-#[inline]
-fn flush_contiguous_seq_run(out: &mut RoaringBitmap, start: u32, end: u32) {
-    if end.saturating_sub(start) <= 8 {
-        for v in start..end {
-            if out.try_push(v).is_err() {
-                out.insert(v);
+fn partition_raw_chunks_by_roaring_container(chunks: &[[u8; 12]]) -> Vec<&[[u8; 12]]> {
+    let target_shards = (rayon::current_num_threads() * 2).clamp(4, 32);
+    let step = chunks.len().div_ceil(target_shards).max(8_192);
+    let mut slices = Vec::with_capacity(target_shards);
+    let mut start = 0usize;
+    while start < chunks.len() {
+        let mut end = (start + step).min(chunks.len());
+        if end < chunks.len() {
+            let boundary_container = P3dJoinEntry::seq_id_from_le_chunk(chunks[end - 1]) >> 16;
+            end += chunks[end..].partition_point(|&ch| {
+                (P3dJoinEntry::seq_id_from_le_chunk(ch) >> 16) == boundary_container
+            });
+        }
+        slices.push(&chunks[start..end]);
+        start = end;
+    }
+    slices
+}
+
+fn project_constrained_with_3d(
+    p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    soa: &pvault_core::types::SoaStructure3dView<'_>,
+    split: &P3dPredicateSplit<'_>,
+    seq_to_chain: &P3dJoinEntries,
+    candidates_with_3d: &RoaringBitmap,
+    bitset: &mut Option<ChainPassBitset>,
+) -> RoaringBitmap {
+    let mut cursor = 0usize;
+    let mut refined = RoaringBitmap::new();
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
+
+    match seq_to_chain.view() {
+        P3dJoinEntriesView::Decoded(entries) => {
+            for raw_id in candidates_with_3d {
+                let rem = &entries[cursor..];
+                if rem.is_empty() {
+                    break;
+                }
+                cursor += gallop_find_seq_id_decoded(rem, raw_id);
+                let start = cursor;
+                while cursor < entries.len() && entries[cursor].pvault_seq_id == raw_id {
+                    cursor += 1;
+                }
+                if start < cursor
+                    && split.matches_chain_ids(
+                        p3d,
+                        soa,
+                        entries[start..cursor].iter().map(|e| e.chain_id),
+                        bitset,
+                    )
+                {
+                    append_contiguous_seq_id(&mut refined, &mut run_start, &mut run_end, raw_id);
+                }
             }
         }
-    } else {
+        P3dJoinEntriesView::RawChunks(chunks) => {
+            for raw_id in candidates_with_3d {
+                let rem = &chunks[cursor..];
+                if rem.is_empty() {
+                    break;
+                }
+                cursor += gallop_find_seq_id_raw(rem, raw_id);
+                let start = cursor;
+                while cursor < chunks.len()
+                    && P3dJoinEntry::seq_id_from_le_chunk(chunks[cursor]) == raw_id
+                {
+                    cursor += 1;
+                }
+                if start < cursor
+                    && split.matches_chain_ids(
+                        p3d,
+                        soa,
+                        chunks[start..cursor]
+                            .iter()
+                            .filter_map(|&ch| P3dJoinEntry::from_le_bytes(ch).map(|e| e.chain_id)),
+                        bitset,
+                    )
+                {
+                    append_contiguous_seq_id(&mut refined, &mut run_start, &mut run_end, raw_id);
+                }
+            }
+        }
+    }
+    if run_start < run_end {
+        flush_contiguous_seq_run(&mut refined, run_start, run_end);
+    }
+    refined
+}
+
+#[inline]
+fn gallop_find_seq_id_decoded(rem: &[P3dJoinEntry], raw_id: u32) -> usize {
+    if rem[0].pvault_seq_id >= raw_id {
+        return 0;
+    }
+    let mut step = 1usize;
+    let mut lo = 0usize;
+    while step < rem.len() && rem[step].pvault_seq_id < raw_id {
+        lo = step;
+        step <<= 1;
+    }
+    let hi = step.min(rem.len());
+    lo + rem[lo..hi].partition_point(|e| e.pvault_seq_id < raw_id)
+}
+
+#[inline]
+fn gallop_find_seq_id_raw(rem: &[[u8; 12]], raw_id: u32) -> usize {
+    if P3dJoinEntry::seq_id_from_le_chunk(rem[0]) >= raw_id {
+        return 0;
+    }
+    let mut step = 1usize;
+    let mut lo = 0usize;
+    while step < rem.len() && P3dJoinEntry::seq_id_from_le_chunk(rem[step]) < raw_id {
+        lo = step;
+        step <<= 1;
+    }
+    let hi = step.min(rem.len());
+    lo + rem[lo..hi].partition_point(|&ch| P3dJoinEntry::seq_id_from_le_chunk(ch) < raw_id)
+}
+
+#[inline]
+fn flush_contiguous_seq_run(out: &mut RoaringBitmap, start: u32, end: u32) {
+    if start.saturating_add(1) == end {
+        if out.try_push(start).is_err() {
+            out.insert(start);
+        }
+    } else if start < end {
         out.insert_range(start..end);
     }
 }
@@ -379,19 +500,29 @@ fn project_seq_to_chain_slice_pre_evaluated(
     out
 }
 
-#[inline]
-fn gallop_find_seq_id(rem: &[P3dJoinEntry], raw_id: u32) -> usize {
-    if rem[0].pvault_seq_id == raw_id {
-        return 0;
+fn project_raw_chunks_slice_pre_evaluated(
+    bs: &ChainPassBitset,
+    slice: &[[u8; 12]],
+) -> RoaringBitmap {
+    let mut out = RoaringBitmap::new();
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
+    let mut last_matched: Option<u32> = None;
+
+    for &chunk in slice {
+        let raw_id = P3dJoinEntry::seq_id_from_le_chunk(chunk);
+        if last_matched != Some(raw_id)
+            && let Some(e) = P3dJoinEntry::from_le_bytes(chunk)
+            && bs.test_pre_evaluated(e.chain_id)
+        {
+            last_matched = Some(raw_id);
+            append_contiguous_seq_id(&mut out, &mut run_start, &mut run_end, raw_id);
+        }
     }
-    let mut step = 1usize;
-    let mut lo = 0usize;
-    while step < rem.len() && rem[step].pvault_seq_id < raw_id {
-        lo = step;
-        step <<= 1;
+    if run_start < run_end {
+        flush_contiguous_seq_run(&mut out, run_start, run_end);
     }
-    let hi = step.min(rem.len());
-    lo + rem[lo..hi].partition_point(|e| e.pvault_seq_id < raw_id)
+    out
 }
 
 #[cfg(test)]

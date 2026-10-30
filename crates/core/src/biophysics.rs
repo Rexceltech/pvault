@@ -13,8 +13,10 @@
 //! - Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$)
 
 use crate::packed::packed_5bit_byte_len;
-pub use crate::simd::eval_u16_range_mask64;
 use crate::simd::{eval_u8_lut_mask64, eval_u8_range_mask64, packed_8x_5bit_has_lane_eq};
+pub use crate::simd::{
+    eval_u8_range_mask64_exact, eval_u16_range_mask64, eval_u16_range_mask64_exact,
+};
 use crate::types::{
     BiophysicsColumnId, PVSOA_BIOPHYS_MAGIC, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry,
     RawSoaBiophysHeader, Residue, ZoneMatch,
@@ -1877,25 +1879,14 @@ impl CompiledBiophysPredicate {
         }
     }
 
-    /// Evaluates this predicate across a slice of up to 64 contiguous sequence entries starting at
-    /// `base_seq_idx` in `soa`, returning a `u64` bitmask (`bit k == 1` iff sequence `base_seq_idx + k` matches).
-    ///
-    /// Uses 32-wide AVX2 (`eval_u8_range_mask64`) for single-interval predicates over any of the 13
-    /// direct `1 B/seq` `SoA` columns (including precomputed `CysPct`), touching only `1 B/seq` instead of `12 B/seq`.
     #[inline]
-    #[must_use]
-    pub fn evaluate_soa_chunk64(
+    fn evaluate_soa_chunk64_unmasked(
         &self,
         soa: &SoaBiophysView<'_>,
         seq_lens: &[u16],
         base_seq_idx: usize,
-        count: usize,
+        n: usize,
     ) -> u64 {
-        let n = count.min(64);
-        if n == 0 {
-            return 0;
-        }
-        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
         match &self.repr {
             CompiledBiophysRepr::ByteLut {
                 lut,
@@ -1905,13 +1896,23 @@ impl CompiledBiophysPredicate {
             } => {
                 let full_col = soa.column(*col_id);
                 if let Some((lo, hi)) = *single_interval {
-                    let simd_len = (full_col.len().saturating_sub(base_seq_idx))
-                        .min(n.next_multiple_of(32).min(64));
-                    eval_u8_range_mask64(&full_col[base_seq_idx..base_seq_idx + simd_len], lo, hi)
-                        & valid_mask
+                    if let Some(chunk) = full_col
+                        .get(base_seq_idx..)
+                        .and_then(|s| s.first_chunk::<64>())
+                    {
+                        eval_u8_range_mask64_exact(chunk, lo, hi)
+                    } else {
+                        let simd_len = (full_col.len().saturating_sub(base_seq_idx))
+                            .min(n.next_multiple_of(32).min(64));
+                        eval_u8_range_mask64(
+                            &full_col[base_seq_idx..base_seq_idx + simd_len],
+                            lo,
+                            hi,
+                        )
+                    }
                 } else {
                     let col_slice = &full_col[base_seq_idx..base_seq_idx + n];
-                    eval_u8_lut_mask64(col_slice, lut) & valid_mask
+                    eval_u8_lut_mask64(col_slice, lut)
                 }
             }
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
@@ -1928,6 +1929,29 @@ impl CompiledBiophysPredicate {
                 mask
             }
         }
+    }
+
+    /// Evaluates this predicate across a slice of up to 64 contiguous sequence entries starting at
+    /// `base_seq_idx` in `soa`, returning a `u64` bitmask (`bit k == 1` iff sequence `base_seq_idx + k` matches).
+    ///
+    /// Uses 32-wide AVX2 (`eval_u8_range_mask64_exact` / `eval_u8_range_mask64`) for single-interval
+    /// predicates over any of the 13 direct `1 B/seq` `SoA` columns (including precomputed `CysPct`),
+    /// touching only `1 B/seq` instead of `12 B/seq`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_soa_chunk64(
+        &self,
+        soa: &SoaBiophysView<'_>,
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+    ) -> u64 {
+        let n = count.min(64);
+        if n == 0 {
+            return 0;
+        }
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        self.evaluate_soa_chunk64_unmasked(soa, seq_lens, base_seq_idx, n) & valid_mask
     }
 }
 
@@ -2182,7 +2206,7 @@ impl<'a> SoaBiophysView<'a> {
         }
         let mut mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
         for cp in preds {
-            mask &= cp.evaluate_soa_chunk64(self, seq_lens, base_seq_idx, n);
+            mask &= cp.evaluate_soa_chunk64_unmasked(self, seq_lens, base_seq_idx, n);
             if mask == 0 {
                 return 0;
             }

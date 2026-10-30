@@ -7,7 +7,6 @@ use pvault_core::types::{
 use rayon::prelude::*;
 
 use crate::dsl::ast::{FieldPredicate, NumericPredicate, Structure3dMetric};
-use crate::service::P3dJoinEntry;
 
 use super::P3dCandidateScope;
 
@@ -314,21 +313,24 @@ impl<'a> P3dPredicateSplit<'a> {
     /// semantics (`INV-P3D-JOIN-COUPLED`: $\exists \text{cid} \in \text{matched\_chains}, \forall p \in \text{p3d\_preds}: p(\text{cid})$)
     /// with zero per-chain heap allocations.
     #[inline]
-    pub(super) fn matches_chain_run(
+    pub(super) fn matches_chain_ids<I>(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
         soa: &SoaStructure3dView<'_>,
-        matched_chains: &[P3dJoinEntry],
+        matched_chains: I,
         bitset: &mut Option<ChainPassBitset>,
-    ) -> bool {
+    ) -> bool
+    where
+        I: IntoIterator<Item = P3dChainId>,
+    {
         if let Some(bs) = bitset.as_mut() {
             matched_chains
-                .iter()
-                .any(|e| bs.test(p3d, soa, self, e.chain_id))
+                .into_iter()
+                .any(|cid| bs.test(p3d, soa, self, cid))
         } else {
             matched_chains
-                .iter()
-                .any(|e| self.matches_single_chain(p3d, soa, e.chain_id))
+                .into_iter()
+                .any(|cid| self.matches_single_chain(p3d, soa, cid))
         }
     }
 }

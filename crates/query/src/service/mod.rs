@@ -34,8 +34,8 @@ pub use dto::{
 };
 
 pub use p3d_join_cache::{
-    P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dJoinEntry, P3dJoinParentStamp, p3djoin_companion_path,
-    try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
+    P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry,
+    P3dJoinParentStamp, p3djoin_companion_path, try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
 
 use crate::backend::VaultStorage;
@@ -70,7 +70,7 @@ pub struct P3dJoinIndex {
     pub chain_lengths: RoaringBitmap,
     /// Sorted `P3dJoinEntry` records (`(pvault_seq_id, chain_id)`) enabling $O(1)$ / L1-gallop `.p3d`
     /// chain and 1D coordinate window resolution without decompressing Cold Header Pages or `.pvpack` deltas.
-    pub seq_to_chain: Box<[P3dJoinEntry]>,
+    pub seq_to_chain: P3dJoinEntries,
     /// True if any `pvault_seq_id` in `seq_to_chain` maps to two or more `.p3d` chains (`run_len > 1`).
     pub has_multi_chain_seqs: bool,
 }
@@ -86,33 +86,41 @@ impl P3dJoinIndex {
         cursor: &mut usize,
     ) -> Option<P3dJoinEntry> {
         let raw_id = seq_id.get();
-        let entries = &self.seq_to_chain;
-        if *cursor >= entries.len() {
-            return None;
-        }
-        let rem = &entries[*cursor..];
-        let offset = if rem[0].pvault_seq_id == raw_id {
-            0
-        } else {
-            let mut step = 1usize;
-            let mut lo = 0usize;
-            while step < rem.len() && rem[step].pvault_seq_id < raw_id {
-                lo = step;
-                step <<= 1;
+        match self.seq_to_chain.view() {
+            P3dJoinEntriesView::Decoded(entries) => {
+                if *cursor >= entries.len() {
+                    return None;
+                }
+                *cursor = self.seq_to_chain.gallop_find_seq_id_from(*cursor, raw_id);
+                let mut scan = *cursor;
+                while scan < entries.len() && entries[scan].pvault_seq_id == raw_id {
+                    let entry = entries[scan];
+                    if entry.is_anchored() {
+                        return Some(entry);
+                    }
+                    scan += 1;
+                }
+                None
             }
-            let hi = step.min(rem.len());
-            lo + rem[lo..hi].partition_point(|e| e.pvault_seq_id < raw_id)
-        };
-        *cursor += offset;
-        let mut scan = *cursor;
-        while scan < entries.len() && entries[scan].pvault_seq_id == raw_id {
-            let entry = entries[scan];
-            if entry.is_anchored() {
-                return Some(entry);
+            P3dJoinEntriesView::RawChunks(chunks) => {
+                if *cursor >= chunks.len() {
+                    return None;
+                }
+                *cursor = self.seq_to_chain.gallop_find_seq_id_from(*cursor, raw_id);
+                let mut scan = *cursor;
+                while scan < chunks.len()
+                    && P3dJoinEntry::seq_id_from_le_chunk(chunks[scan]) == raw_id
+                {
+                    if let Some(entry) = P3dJoinEntry::from_le_bytes(chunks[scan])
+                        && entry.is_anchored()
+                    {
+                        return Some(entry);
+                    }
+                    scan += 1;
+                }
+                None
             }
-            scan += 1;
         }
-        None
     }
 }
 
@@ -906,7 +914,7 @@ impl<S: VaultStorage> VaultService<S> {
         P3dJoinIndex {
             acc_matches,
             chain_lengths,
-            seq_to_chain: matched_pairs.into_boxed_slice(),
+            seq_to_chain: P3dJoinEntries::from_boxed(matched_pairs.into_boxed_slice()),
             has_multi_chain_seqs,
         }
     }
