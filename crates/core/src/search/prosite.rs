@@ -1,14 +1,14 @@
 //! Unified Bit-Parallel PROSITE & ELM (`SLiM`) Motif Compiler and SIMD Teddy Scanner (`pvault_core::search::prosite`).
 
-use crate::biophysics::AaComposition;
+use crate::biophysics::{AaComposition, KYTE_DOOLITTLE_TENTHS, quantize_hydropathy_i8};
 use crate::packed::{unpack_3di_at, unpack_residue_at};
 use crate::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
 use crate::simd::{
-    MASK_60BIT_12LANES, TeddyAnchorMasks, decode_8_residues_swar, decode_8_state3di_swar,
-    find_teddy_pair_in_residues, packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq,
-    packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask,
-    packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq, packed_12x_5bit_lane_eq_mask,
-    packed_12x_5bit_pair_eq_mask,
+    MASK_60BIT_12LANES, SmallClassCodes, TeddyAnchorMasks, decode_8_residues_swar,
+    decode_8_state3di_swar, find_teddy_pair_in_residues, packed_8x_5bit_all_below_26,
+    packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
+    packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
+    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask,
 };
 use crate::types::{CentroidPos, Residue, State3Di};
 use core::num::NonZeroU16;
@@ -155,10 +155,12 @@ pub struct TeddyAnchorPair {
 }
 
 /// Compile-time lower bounds on sequence length and canonical amino acid class counts implied by
-/// mandatory non-wildcard repetitions in a [`PrositePattern`] (`INV-OPT-DOMAIN-BOUNDS`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// mandatory non-wildcard repetitions in a [`PrositePattern`] (`INV-OPT-DOMAIN-BOUNDS`, `INV-MOTIF-BIOPHYS-PROJECTION`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MotifCompositionBounds {
     pub min_len: u16,
+    /// Exact upper bound on sequence length when `anchors == TerminalAnchorSpec::BothTermini` (`^...$` / `<...>`).
+    pub max_len: Option<u16>,
     pub min_cys: u16,
     pub min_his: u16,
     pub min_pro: u16,
@@ -167,14 +169,75 @@ pub struct MotifCompositionBounds {
     pub min_aromatic: u16,
     pub min_acidic: u16,
     pub min_basic: u16,
+    /// Mandatory `D|E|K|R` count (charged residues excluding `H`, exact numerator of `fcr`).
+    pub min_charged_dekr: u16,
+    /// Mandatory `A|V|I|L` count (aliphatic residues, positive terms of `ai`).
+    pub min_aliphatic: u16,
+    /// Lower bound (`0..=2`) on the number of distinct canonical residue classes required (`>= 2` implies `entropy > 0`).
+    pub min_distinct_canon_classes: u8,
+    /// Worst-case lower bound on the 19-residue Kyte-Doolittle hydropathy sum in tenths (`-855..=855`, where `855 = 19 * 45`).
+    /// Defaults to `-855` (`19 * -45`, all `Arg`). When `> 0`, implies `max_hydro_19 > 0.0`.
+    pub min_max_hydro_19_tenths: i16,
+    /// Worst-case lower bound on the 19-residue Kyte-Doolittle hydropathy sum in tenths when all non-mandatory
+    /// `W/Y` positions inside the window take their minimum non-`W/Y` hydropathy (`-855..=855`).
+    pub min_max_hydro_19_no_wy_tenths: i16,
+    /// Maximum per-residue Kyte-Doolittle hydropathy drop in tenths (`0..=90`) within the best `no_wy` window
+    /// when a position chooses `W` or `Y` instead of its minimum non-`W/Y` residue.
+    pub max_wy_hydro_drop_tenths: i16,
+}
+
+impl Default for MotifCompositionBounds {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            min_len: 0,
+            max_len: None,
+            min_cys: 0,
+            min_his: 0,
+            min_pro: 0,
+            min_gly: 0,
+            min_trp_tyr: 0,
+            min_aromatic: 0,
+            min_acidic: 0,
+            min_basic: 0,
+            min_charged_dekr: 0,
+            min_aliphatic: 0,
+            min_distinct_canon_classes: 0,
+            min_max_hydro_19_tenths: -855,
+            min_max_hydro_19_no_wy_tenths: -855,
+            max_wy_hydro_drop_tenths: 0,
+        }
+    }
 }
 
 impl MotifCompositionBounds {
-    /// Returns `true` if `comp` satisfies all mandatory residue-count lower bounds of this motif.
+    /// Returns the minimum quantized `max_hydro_19_q` (`> 0`) required for any sequence whose total
+    /// `W + Y` count is at most `max_trp_tyr`, or `None` if the lower bound is `<= 0`.
+    #[inline]
+    #[must_use]
+    pub fn required_min_hydro_19_q(&self, max_trp_tyr: u8) -> Option<i8> {
+        let wy_penalty = i16::from(max_trp_tyr).saturating_mul(self.max_wy_hydro_drop_tenths);
+        let tenths = self.min_max_hydro_19_tenths.max(
+            self.min_max_hydro_19_no_wy_tenths
+                .saturating_sub(wy_penalty),
+        );
+        if tenths <= 0 {
+            return None;
+        }
+        let q = quantize_hydropathy_i8(f32::from(tenths) / 190.0);
+        (q > 0).then_some(q)
+    }
+    /// Returns `true` if `comp` satisfies all mandatory residue-count lower bounds (and optional `max_len`) of this motif.
     #[inline]
     #[must_use]
     pub fn is_satisfied_by(&self, comp: &AaComposition) -> bool {
-        if comp.total_len() < u32::from(self.min_len) {
+        let tot = comp.total_len();
+        if tot < u32::from(self.min_len) {
+            return false;
+        }
+        if let Some(max_l) = self.max_len
+            && tot > u32::from(max_l)
+        {
             return false;
         }
         let counts = comp.canonical_counts();
@@ -197,10 +260,19 @@ impl MotifCompositionBounds {
         if acidic < self.min_acidic {
             return false;
         }
-        let basic = counts[Residue::K.as_usize()]
-            .saturating_add(counts[Residue::R.as_usize()])
-            .saturating_add(counts[Residue::H.as_usize()]);
-        basic >= self.min_basic
+        let lys_arg = counts[Residue::K.as_usize()].saturating_add(counts[Residue::R.as_usize()]);
+        if acidic.saturating_add(lys_arg) < self.min_charged_dekr {
+            return false;
+        }
+        let basic = lys_arg.saturating_add(counts[Residue::H.as_usize()]);
+        if basic < self.min_basic {
+            return false;
+        }
+        let aliphatic = counts[Residue::A.as_usize()]
+            .saturating_add(counts[Residue::V.as_usize()])
+            .saturating_add(counts[Residue::I.as_usize()])
+            .saturating_add(counts[Residue::L.as_usize()]);
+        aliphatic >= self.min_aliphatic
     }
 
     /// Component-wise minimum across alternation branches (`OR` of branches requires at least the
@@ -208,12 +280,17 @@ impl MotifCompositionBounds {
     #[inline]
     #[must_use]
     pub const fn min_with(self, other: Self) -> Self {
+        let max_len = match (self.max_len, other.max_len) {
+            (Some(a), Some(b)) => Some(if a > b { a } else { b }),
+            _ => None,
+        };
         Self {
             min_len: if self.min_len < other.min_len {
                 self.min_len
             } else {
                 other.min_len
             },
+            max_len,
             min_cys: if self.min_cys < other.min_cys {
                 self.min_cys
             } else {
@@ -254,6 +331,43 @@ impl MotifCompositionBounds {
             } else {
                 other.min_basic
             },
+            min_charged_dekr: if self.min_charged_dekr < other.min_charged_dekr {
+                self.min_charged_dekr
+            } else {
+                other.min_charged_dekr
+            },
+            min_aliphatic: if self.min_aliphatic < other.min_aliphatic {
+                self.min_aliphatic
+            } else {
+                other.min_aliphatic
+            },
+            min_distinct_canon_classes: if self.min_distinct_canon_classes
+                < other.min_distinct_canon_classes
+            {
+                self.min_distinct_canon_classes
+            } else {
+                other.min_distinct_canon_classes
+            },
+            min_max_hydro_19_tenths: if self.min_max_hydro_19_tenths < other.min_max_hydro_19_tenths
+            {
+                self.min_max_hydro_19_tenths
+            } else {
+                other.min_max_hydro_19_tenths
+            },
+            min_max_hydro_19_no_wy_tenths: if self.min_max_hydro_19_no_wy_tenths
+                < other.min_max_hydro_19_no_wy_tenths
+            {
+                self.min_max_hydro_19_no_wy_tenths
+            } else {
+                other.min_max_hydro_19_no_wy_tenths
+            },
+            max_wy_hydro_drop_tenths: if self.max_wy_hydro_drop_tenths
+                > other.max_wy_hydro_drop_tenths
+            {
+                self.max_wy_hydro_drop_tenths
+            } else {
+                other.max_wy_hydro_drop_tenths
+            },
         }
     }
 
@@ -261,12 +375,31 @@ impl MotifCompositionBounds {
     #[inline]
     #[must_use]
     pub const fn max_with(self, other: Self) -> Self {
+        let max_len = match (self.max_len, other.max_len) {
+            (Some(a), Some(b)) => Some(if a < b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let (min_max_hydro_19_no_wy_tenths, max_wy_hydro_drop_tenths) =
+            if self.min_max_hydro_19_no_wy_tenths >= other.min_max_hydro_19_no_wy_tenths {
+                (
+                    self.min_max_hydro_19_no_wy_tenths,
+                    self.max_wy_hydro_drop_tenths,
+                )
+            } else {
+                (
+                    other.min_max_hydro_19_no_wy_tenths,
+                    other.max_wy_hydro_drop_tenths,
+                )
+            };
         Self {
             min_len: if self.min_len > other.min_len {
                 self.min_len
             } else {
                 other.min_len
             },
+            max_len,
             min_cys: if self.min_cys > other.min_cys {
                 self.min_cys
             } else {
@@ -307,6 +440,31 @@ impl MotifCompositionBounds {
             } else {
                 other.min_basic
             },
+            min_charged_dekr: if self.min_charged_dekr > other.min_charged_dekr {
+                self.min_charged_dekr
+            } else {
+                other.min_charged_dekr
+            },
+            min_aliphatic: if self.min_aliphatic > other.min_aliphatic {
+                self.min_aliphatic
+            } else {
+                other.min_aliphatic
+            },
+            min_distinct_canon_classes: if self.min_distinct_canon_classes
+                > other.min_distinct_canon_classes
+            {
+                self.min_distinct_canon_classes
+            } else {
+                other.min_distinct_canon_classes
+            },
+            min_max_hydro_19_tenths: if self.min_max_hydro_19_tenths > other.min_max_hydro_19_tenths
+            {
+                self.min_max_hydro_19_tenths
+            } else {
+                other.min_max_hydro_19_tenths
+            },
+            min_max_hydro_19_no_wy_tenths,
+            max_wy_hydro_drop_tenths,
         }
     }
 }
@@ -486,6 +644,8 @@ pub struct PrositeBranch {
     anchors: TerminalAnchorSpec,
     teddy_anchor: Option<TeddyAnchorPair>,
     first_fixed_code: Option<u8>,
+    first_small_class: Option<SmallClassCodes>,
+    first_entry_mask32: u32,
     composition_bounds: MotifCompositionBounds,
     strict_syncmer_anchors: Vec<SyncmerBucketId>,
 }
@@ -512,25 +672,24 @@ impl PrositeBranch {
         let rev_tokens: Vec<ParsedMotifToken> = tokens.iter().rev().copied().collect();
         let rev = ShiftOrAutomaton::from_tokens(&rev_tokens)?;
 
-        let mut composition_bounds = MotifCompositionBounds::default();
         let mut cur_literal_run: Vec<Residue> = Vec::new();
         let mut strict_syncmer_anchors: Vec<SyncmerBucketId> = Vec::new();
         let mut run_syncmers: Vec<SyncmerBucketId> = Vec::new();
         let mut first_fixed_code: Option<u8> = None;
+        let mut first_small_class: Option<SmallClassCodes> = None;
 
         for (tok_idx, token) in tokens.iter().enumerate() {
             let tok_min = token.quantifier.min_usize();
             let tok_max = token.quantifier.max_usize();
             let (allowed_count, single_code) = count_allowed(&token.allowed);
-            if tok_idx == 0 && tok_min >= 1 && allowed_count == 1 {
-                first_fixed_code = single_code;
+            if tok_idx == 0 && tok_min >= 1 {
+                if allowed_count == 1 {
+                    first_fixed_code = single_code;
+                } else if allowed_count <= 4 {
+                    first_small_class = SmallClassCodes::from_allowed(&token.allowed);
+                }
             }
             if !is_3di {
-                accumulate_token_composition_bounds(
-                    &mut composition_bounds,
-                    &token.allowed,
-                    tok_min,
-                );
                 if allowed_count == 1
                     && tok_min == tok_max
                     && let Some(code) = single_code
@@ -552,7 +711,22 @@ impl PrositeBranch {
         }
         strict_syncmer_anchors.sort_unstable();
         strict_syncmer_anchors.dedup();
-        composition_bounds.min_len = u16::try_from(fwd.min_len).unwrap_or(u16::MAX);
+
+        let composition_bounds = if is_3di {
+            MotifCompositionBounds {
+                min_len: u16::try_from(fwd.min_len).unwrap_or(u16::MAX),
+                ..MotifCompositionBounds::default()
+            }
+        } else {
+            compute_branch_composition_bounds(tokens, anchors, fwd.min_len, fwd.len)
+        };
+
+        let mut first_entry_mask32 = 0u32;
+        for r in 0..Residue::COUNT {
+            if (fwd.char_masks[r] & fwd.start_entry_mask) != fwd.start_entry_mask {
+                first_entry_mask32 |= 1u32 << r;
+            }
+        }
 
         let teddy_anchor = if anchors == TerminalAnchorSpec::Unanchored {
             select_teddy_anchor_pair(tokens, fwd.min_len, fwd.len)
@@ -566,6 +740,8 @@ impl PrositeBranch {
             anchors,
             teddy_anchor,
             first_fixed_code,
+            first_small_class,
+            first_entry_mask32,
             composition_bounds,
             strict_syncmer_anchors,
         })
@@ -816,15 +992,251 @@ impl PrositeBranch {
                 self.find_first(&buf[..len_usize]).is_some()
             }
             TerminalAnchorSpec::Unanchored => {
-                if let Some(anchor) = &self.teddy_anchor
-                    && (anchor.masks.lead_single_code.is_some()
-                        || anchor.masks.trail_single_code.is_some())
-                {
-                    return self.is_match_packed_single_anchor(packed, len_usize, anchor);
+                if let Some(anchor) = &self.teddy_anchor {
+                    if anchor.masks.delta > 0
+                        && let (Some(l_code), Some(t_code)) = (
+                            anchor.masks.lead_single_code,
+                            anchor.masks.trail_single_code,
+                        )
+                    {
+                        return self.is_match_packed_dual_anchor(
+                            packed, len_usize, anchor, l_code, t_code,
+                        );
+                    }
+                    if anchor.masks.lead_single_code.is_some()
+                        || anchor.masks.trail_single_code.is_some()
+                    {
+                        return self.is_match_packed_single_anchor(packed, len_usize, anchor);
+                    }
+                    if anchor.masks.delta > 0
+                        && let (Some(l_class), Some(t_class)) = (
+                            anchor.masks.lead_small_class,
+                            anchor.masks.trail_small_class,
+                        )
+                    {
+                        return self.is_match_packed_dual_class_anchor(
+                            packed, len_usize, anchor, l_class, t_class,
+                        );
+                    }
+                    if anchor.masks.lead_small_class.is_some()
+                        || anchor.masks.trail_small_class.is_some()
+                    {
+                        return self.is_match_packed_small_class_anchor(packed, len_usize, anchor);
+                    }
                 }
                 self.is_match_packed_swar(packed, len_usize)
             }
         }
+    }
+
+    #[inline]
+    fn is_match_packed_small_class_anchor(
+        &self,
+        packed: &[u8],
+        len_usize: usize,
+        anchor: &TeddyAnchorPair,
+    ) -> bool {
+        let (scan_lead, scan_class, partner_mask32) = match (
+            anchor.masks.lead_small_class,
+            anchor.masks.trail_small_class,
+        ) {
+            (Some(l_c), Some(t_c)) if t_c.len < l_c.len => (false, t_c, anchor.masks.lead_mask32),
+            (Some(l_c), _) => (true, l_c, anchor.masks.trail_mask32),
+            (None, Some(t_c)) => (false, t_c, anchor.masks.lead_mask32),
+            (None, None) => return self.is_match_packed_swar(packed, len_usize),
+        };
+
+        let target = PackedAnchorTarget {
+            packed,
+            len_usize,
+            anchor,
+        };
+        let mut idx = 0usize;
+        let mut byte_idx = 0usize;
+        while idx + 24 <= len_usize && byte_idx + 15 <= packed.len() {
+            let w0 = read_u64_le_at(packed, byte_idx) & MASK_60BIT_12LANES;
+            let w1 = (read_u64_le_at(packed, byte_idx + 7) >> 4) & MASK_60BIT_12LANES;
+            let m0 = scan_class.lane12_eq_mask(w0);
+            if m0 != 0
+                && self.verify_single_anchor_lane_mask(target, m0, idx, scan_lead, partner_mask32)
+            {
+                return true;
+            }
+            let m1 = scan_class.lane12_eq_mask(w1);
+            if m1 != 0
+                && self.verify_single_anchor_lane_mask(
+                    target,
+                    m1,
+                    idx + 12,
+                    scan_lead,
+                    partner_mask32,
+                )
+            {
+                return true;
+            }
+            idx += 24;
+            byte_idx += 15;
+        }
+
+        while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
+            let b = &packed[byte_idx..byte_idx + 5];
+            let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+            let m = scan_class.lane8_eq_mask(w);
+            if m != 0
+                && self.verify_single_anchor_lane_mask(target, m, idx, scan_lead, partner_mask32)
+            {
+                return true;
+            }
+            idx += 8;
+            byte_idx += 5;
+        }
+
+        if idx < len_usize {
+            let w_tail = load_partial_5bit_word(&packed[byte_idx..], len_usize - idx);
+            let m_tail = scan_class.lane8_eq_mask(w_tail);
+            if m_tail != 0
+                && self.verify_single_anchor_lane_mask(
+                    target,
+                    m_tail,
+                    idx,
+                    scan_lead,
+                    partner_mask32,
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn is_match_packed_dual_class_anchor(
+        &self,
+        packed: &[u8],
+        len_usize: usize,
+        anchor: &TeddyAnchorPair,
+        l_class: SmallClassCodes,
+        t_class: SmallClassCodes,
+    ) -> bool {
+        let target = PackedAnchorTarget {
+            packed,
+            len_usize,
+            anchor,
+        };
+        let delta = usize::from(anchor.masks.delta);
+        let delta_byte = (delta * 5) >> 3;
+        let delta_bit = (delta * 5) & 7;
+        let min_suf = usize::from(anchor.trail_min_suffix);
+        let tail_limit = len_usize.saturating_sub(delta + min_suf);
+
+        let mut idx = 0usize;
+        let mut byte_idx = 0usize;
+
+        while idx + 24 + delta <= len_usize && byte_idx + delta_byte + 16 <= packed.len() {
+            let lead128 = read_u128_le_at(packed, byte_idx);
+            let trail128 = read_u128_le_at(packed, byte_idx + delta_byte) >> delta_bit;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Explicitly extracting low 60 bits of u128 into u64 via MASK_60BIT_12LANES"
+            )]
+            let (w_lead0, w_lead1, w_trail0, w_trail1) = (
+                (lead128 as u64) & MASK_60BIT_12LANES,
+                ((lead128 >> 60) as u64) & MASK_60BIT_12LANES,
+                (trail128 as u64) & MASK_60BIT_12LANES,
+                ((trail128 >> 60) as u64) & MASK_60BIT_12LANES,
+            );
+            let pair_mask0 = l_class.lane12_eq_mask(w_lead0) & t_class.lane12_eq_mask(w_trail0);
+            if pair_mask0 != 0
+                && self.verify_dual_anchor_swar_word(target, pair_mask0, idx, tail_limit)
+            {
+                return true;
+            }
+            let pair_mask1 = l_class.lane12_eq_mask(w_lead1) & t_class.lane12_eq_mask(w_trail1);
+            if pair_mask1 != 0
+                && self.verify_dual_anchor_swar_word(target, pair_mask1, idx + 12, tail_limit)
+            {
+                return true;
+            }
+            idx += 24;
+            byte_idx += 15;
+        }
+
+        while idx + 8 <= len_usize
+            && idx + delta + 8 <= len_usize
+            && byte_idx + delta_byte + 6 <= packed.len()
+        {
+            let lb = &packed[byte_idx..byte_idx + 5];
+            let w_lead = u64::from_le_bytes([lb[0], lb[1], lb[2], lb[3], lb[4], 0, 0, 0]);
+            let tb = &packed[byte_idx + delta_byte..byte_idx + delta_byte + 6];
+            let w_trail = (u64::from_le_bytes([tb[0], tb[1], tb[2], tb[3], tb[4], tb[5], 0, 0])
+                >> delta_bit)
+                & 0x0000_00FF_FFFF_FFFF;
+
+            let pair_mask = l_class.lane8_eq_mask(w_lead) & t_class.lane8_eq_mask(w_trail);
+            if pair_mask != 0
+                && self.verify_dual_anchor_swar_word(target, pair_mask, idx, tail_limit)
+            {
+                return true;
+            }
+            idx += 8;
+            byte_idx += 5;
+        }
+
+        self.is_match_packed_dual_class_anchor_tail(target, l_class, idx, byte_idx, tail_limit)
+    }
+
+    #[inline]
+    fn is_match_packed_dual_class_anchor_tail(
+        &self,
+        target: PackedAnchorTarget<'_>,
+        l_class: SmallClassCodes,
+        mut idx: usize,
+        mut byte_idx: usize,
+        tail_limit: usize,
+    ) -> bool {
+        let PackedAnchorTarget {
+            packed,
+            len_usize,
+            anchor,
+        } = target;
+        let delta = usize::from(anchor.masks.delta);
+        let min_pre = usize::from(anchor.lead_min_prefix);
+        let trail_mask32 = anchor.masks.trail_mask32;
+        while idx < tail_limit && byte_idx < packed.len() {
+            let w = if idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
+                let lb = &packed[byte_idx..byte_idx + 5];
+                u64::from_le_bytes([lb[0], lb[1], lb[2], lb[3], lb[4], 0, 0, 0])
+            } else {
+                load_partial_5bit_word(&packed[byte_idx..], tail_limit - idx)
+            };
+            if l_class.has_lane8_eq(w) {
+                let mut m = l_class.lane8_eq_mask(w);
+                while m != 0 {
+                    let lane = (m.trailing_zeros() as usize) / 5;
+                    m &= m - 1;
+                    let lead_pos = idx + lane;
+                    if lead_pos >= min_pre && lead_pos < tail_limit {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "lead_pos + delta < len_usize <= u16::MAX fits in u16"
+                        )]
+                        let Some(r_trail) =
+                            unpack_residue_at(packed, CentroidPos((lead_pos + delta) as u16))
+                        else {
+                            return false;
+                        };
+                        if (trail_mask32 & (1u32 << r_trail.as_u8())) != 0
+                            && self.verify_packed_candidate_window(target, lead_pos)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            idx += 8;
+            byte_idx += 5;
+        }
+        false
     }
 
     #[inline]
@@ -1177,6 +1589,17 @@ impl PrositeBranch {
     }
 
     #[inline]
+    fn can_skip_idle_swar_word(&self, w: u64) -> bool {
+        if let Some(first_code) = self.first_fixed_code {
+            !packed_8x_5bit_has_lane_eq(w, first_code) && packed_8x_5bit_all_below_26(w)
+        } else if let Some(first_class) = self.first_small_class {
+            !first_class.has_lane8_eq(w) && packed_8x_5bit_all_below_26(w)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     fn is_match_packed_swar(&self, packed: &[u8], len_usize: usize) -> bool {
         let mut state = !0u64;
         let accept = self.fwd.accept_bit;
@@ -1187,11 +1610,7 @@ impl PrositeBranch {
             while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
                 let b = &packed[byte_idx..byte_idx + 5];
                 let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
-                if state == !0u64
-                    && let Some(first_code) = self.first_fixed_code
-                    && !packed_8x_5bit_has_lane_eq(w, first_code)
-                    && packed_8x_5bit_all_below_26(w)
-                {
+                if state == !0u64 && self.can_skip_idle_swar_word(w) {
                     idx += 8;
                     byte_idx += 5;
                     continue;
@@ -1226,14 +1645,11 @@ impl PrositeBranch {
                 idx += 1;
             }
         } else {
+            let entry_mask32 = self.first_entry_mask32;
             while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
                 let b = &packed[byte_idx..byte_idx + 5];
                 let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
-                if state == !0u64
-                    && let Some(first_code) = self.first_fixed_code
-                    && !packed_8x_5bit_has_lane_eq(w, first_code)
-                    && packed_8x_5bit_all_below_26(w)
-                {
+                if state == !0u64 && self.can_skip_idle_swar_word(w) {
                     idx += 8;
                     byte_idx += 5;
                     continue;
@@ -1241,6 +1657,9 @@ impl PrositeBranch {
                 if let Some(block) = decode_8_residues_swar(w) {
                     let mut hit_acc = !0u64;
                     for res in block {
+                        if state == !0u64 && (entry_mask32 & (1u32 << res.as_u8())) == 0 {
+                            continue;
+                        }
                         state = self.fwd.step(state, res);
                         hit_acc &= state;
                     }
@@ -1661,7 +2080,9 @@ fn load_partial_5bit_word(tail_bytes: &[u8], rem_lanes: usize) -> u64 {
     ((raw & valid_mask) | (!valid_mask)) & 0x0000_00FF_FFFF_FFFF
 }
 
-/// Unpacks `win_len` (`<= 64`) residues starting at `win_start` from 5-bit `packed` into `out`.
+/// Unpacks `win_len` (`<= 64`) residues starting at `win_start` from 5-bit `packed` into `out`
+/// using bit-shifted 8-residue SWAR (`decode_8_residues_swar`) for 8-residue chunks (`5` bytes per step)
+/// and a clamped 8-byte SWAR tail load whenever `packed.len() >= 8`.
 #[inline]
 fn unpack_packed_window(
     packed: &[u8],
@@ -1672,8 +2093,41 @@ fn unpack_packed_window(
     if win_len > 64 {
         return false;
     }
-    for (k, slot) in out.iter_mut().take(win_len).enumerate() {
-        let Ok(pos) = u16::try_from(win_start + k) else {
+    let start_bit = win_start * 5;
+    let mut byte_idx = start_bit >> 3;
+    let bit_shift = start_bit & 7;
+    let mut k = 0usize;
+    while k + 8 <= win_len && byte_idx + 8 <= packed.len() {
+        let w = (read_u64_le_at(packed, byte_idx) >> bit_shift) & 0x0000_00FF_FFFF_FFFF;
+        let Some(block) = decode_8_residues_swar(w) else {
+            return false;
+        };
+        out[k..k + 8].copy_from_slice(&block);
+        k += 8;
+        byte_idx += 5;
+    }
+    let rem = win_len - k;
+    if rem == 0 {
+        return true;
+    }
+    let bit_pos = (win_start + k) * 5;
+    if rem <= 8 && k + 8 <= 64 && packed.len() >= 8 && bit_pos + rem * 5 <= packed.len() * 8 {
+        let load_off = (bit_pos >> 3).min(packed.len() - 8);
+        let shift = bit_pos - (load_off << 3);
+        let valid_mask = if rem == 8 {
+            0x0000_00FF_FFFF_FFFF
+        } else {
+            (1u64 << (rem * 5)) - 1
+        };
+        let w = (read_u64_le_at(packed, load_off) >> shift) & valid_mask;
+        let Some(block) = decode_8_residues_swar(w) else {
+            return false;
+        };
+        out[k..k + 8].copy_from_slice(&block);
+        return true;
+    }
+    for (rel, slot) in out[k..win_len].iter_mut().enumerate() {
+        let Ok(pos) = u16::try_from(win_start + k + rel) else {
             return false;
         };
         let Some(res) = unpack_residue_at(packed, CentroidPos(pos)) else {
@@ -1806,13 +2260,17 @@ fn select_teddy_anchor_pair(
                 continue;
             }
             let mut score = u64::from(pa.prob_pp10k) * u64::from(pb.prob_pp10k);
-            // Favor pairs where one or both anchors are single fixed residues for 5-bit SWAR skipping:
-            let a_single = count_allowed(&pa.allowed).0 == 1;
-            let b_single = count_allowed(&pb.allowed).0 == 1;
-            if a_single && b_single {
+            // Favor pairs where one or both anchors are single fixed residues or small classes (<= 4) for 5-bit SWAR skipping:
+            let a_count = count_allowed(&pa.allowed).0;
+            let b_count = count_allowed(&pb.allowed).0;
+            if a_count == 1 && b_count == 1 {
                 score /= 4;
-            } else if a_single || b_single {
+            } else if (a_count == 1 && b_count <= 4) || (b_count == 1 && a_count <= 4) {
+                score /= 3;
+            } else if a_count == 1 || b_count == 1 {
                 score /= 2;
+            } else if a_count <= 4 && b_count <= 4 {
+                score = (score * 2) / 3;
             }
             if best_pair.is_none_or(|(best_s, _, _)| score < best_s) {
                 best_pair = Some((score, i, j));
@@ -2267,6 +2725,118 @@ fn parse_quantifier_range(inner: &str, full_pattern: &str) -> anyhow::Result<Mot
     }
 }
 
+fn compute_branch_composition_bounds(
+    tokens: &[ParsedMotifToken],
+    anchors: TerminalAnchorSpec,
+    min_len: usize,
+    max_len: usize,
+) -> MotifCompositionBounds {
+    let mut bounds = MotifCompositionBounds {
+        min_len: u16::try_from(min_len).unwrap_or(u16::MAX),
+        max_len: (anchors == TerminalAnchorSpec::BothTermini)
+            .then(|| u16::try_from(max_len).unwrap_or(u16::MAX)),
+        ..MotifCompositionBounds::default()
+    };
+
+    let mut canon_mandatory_positions = 0usize;
+    let mut common_canon_mask = 0u32;
+    let mut run_min_kd: Vec<(i16, i16)> = Vec::with_capacity(max_len);
+
+    for token in tokens {
+        let tok_min = token.quantifier.min_usize();
+        let tok_max = token.quantifier.max_usize();
+        accumulate_token_composition_bounds(&mut bounds, &token.allowed, tok_min);
+
+        let is_canon_only = token.allowed[20..Residue::COUNT].iter().all(|&ok| !ok);
+        if tok_min > 0 && is_canon_only {
+            let mut tok_mask = 0u32;
+            for (idx, &ok) in token.allowed[..20].iter().enumerate() {
+                if ok {
+                    tok_mask |= 1u32 << idx;
+                }
+            }
+            if tok_mask != 0 {
+                if canon_mandatory_positions == 0 {
+                    common_canon_mask = tok_mask;
+                } else {
+                    common_canon_mask &= tok_mask;
+                }
+                canon_mandatory_positions += tok_min;
+            }
+        }
+
+        if tok_min == tok_max
+            && is_canon_only
+            && let Some(kd_pair) = min_canonical_kd_tenths_pair(&token.allowed)
+        {
+            run_min_kd.extend(core::iter::repeat_n(kd_pair, tok_max));
+        } else {
+            update_hydro19_lower_bound_from_run(&run_min_kd, &mut bounds);
+            run_min_kd.clear();
+        }
+    }
+    update_hydro19_lower_bound_from_run(&run_min_kd, &mut bounds);
+
+    if canon_mandatory_positions >= 2 && common_canon_mask == 0 {
+        bounds.min_distinct_canon_classes = 2;
+    } else if canon_mandatory_positions >= 1 {
+        bounds.min_distinct_canon_classes = 1;
+    }
+
+    bounds
+}
+
+#[inline]
+fn min_canonical_kd_tenths_pair(allowed: &[bool; Residue::COUNT]) -> Option<(i16, i16)> {
+    let mut min_kd: Option<i16> = None;
+    let mut min_kd_no_wy: Option<i16> = None;
+    for (idx, &ok) in allowed[..20].iter().enumerate() {
+        if ok {
+            let kd = KYTE_DOOLITTLE_TENTHS[idx];
+            min_kd = Some(min_kd.map_or(kd, |cur| cur.min(kd)));
+            if idx != Residue::W.as_usize() && idx != Residue::Y.as_usize() {
+                min_kd_no_wy = Some(min_kd_no_wy.map_or(kd, |cur| cur.min(kd)));
+            }
+        }
+    }
+    let kd_all = min_kd?;
+    Some((kd_all, min_kd_no_wy.unwrap_or(kd_all)))
+}
+
+fn update_hydro19_lower_bound_from_run(
+    run_min_kd: &[(i16, i16)],
+    bounds: &mut MotifCompositionBounds,
+) {
+    for s in 0..run_min_kd.len() {
+        let mut win_sum = 0i16;
+        let mut win_sum_no_wy = 0i16;
+        let mut max_drop = 0i16;
+        let max_k = 19usize.min(run_min_kd.len() - s);
+        for k in 1..=max_k {
+            let (kd_all, kd_no_wy) = run_min_kd[s + k - 1];
+            win_sum = win_sum.saturating_add(kd_all);
+            win_sum_no_wy = win_sum_no_wy.saturating_add(kd_no_wy);
+            let drop = kd_no_wy.saturating_sub(kd_all).max(0);
+            if drop > max_drop {
+                max_drop = drop;
+            }
+            let pad_arg = 45i16.saturating_mul(i16::try_from(19 - k).unwrap_or(0));
+            let worst_case_19 = win_sum.saturating_sub(pad_arg);
+            if worst_case_19 > bounds.min_max_hydro_19_tenths {
+                bounds.min_max_hydro_19_tenths = worst_case_19;
+            }
+            let worst_case_no_wy_19 = win_sum_no_wy.saturating_sub(pad_arg);
+            if worst_case_no_wy_19 > bounds.min_max_hydro_19_no_wy_tenths
+                || (worst_case_no_wy_19 == bounds.min_max_hydro_19_no_wy_tenths
+                    && max_drop < bounds.max_wy_hydro_drop_tenths)
+            {
+                bounds.min_max_hydro_19_no_wy_tenths = worst_case_no_wy_19;
+                bounds.max_wy_hydro_drop_tenths = max_drop;
+            }
+        }
+    }
+}
+
 fn accumulate_token_composition_bounds(
     bounds: &mut MotifCompositionBounds,
     allowed: &[bool; Residue::COUNT],
@@ -2285,6 +2855,8 @@ fn accumulate_token_composition_bounds(
     let mut only_aromatic = true;
     let mut only_acidic = true;
     let mut only_basic = true;
+    let mut only_charged_dekr = true;
+    let mut only_aliphatic = true;
 
     for (idx, &ok) in allowed.iter().enumerate() {
         if !ok {
@@ -2321,6 +2893,20 @@ fn accumulate_token_composition_bounds(
         {
             only_basic = false;
         }
+        if idx != Residue::D.as_usize()
+            && idx != Residue::E.as_usize()
+            && idx != Residue::K.as_usize()
+            && idx != Residue::R.as_usize()
+        {
+            only_charged_dekr = false;
+        }
+        if idx != Residue::A.as_usize()
+            && idx != Residue::V.as_usize()
+            && idx != Residue::I.as_usize()
+            && idx != Residue::L.as_usize()
+        {
+            only_aliphatic = false;
+        }
     }
     if !any_allowed {
         return;
@@ -2348,6 +2934,12 @@ fn accumulate_token_composition_bounds(
     }
     if only_basic {
         bounds.min_basic = bounds.min_basic.saturating_add(rep);
+    }
+    if only_charged_dekr {
+        bounds.min_charged_dekr = bounds.min_charged_dekr.saturating_add(rep);
+    }
+    if only_aliphatic {
+        bounds.min_aliphatic = bounds.min_aliphatic.saturating_add(rep);
     }
 }
 
@@ -2634,5 +3226,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_rm79_packed_char_class_swar_window_and_extended_bounds() {
+        // 1. Verify bit-shifted 8-residue SWAR `unpack_packed_window` across all bit alignments `0..8` and lengths `0..=64`
+        let seq = parse_seq(
+            "ACDEFGHIKLMNPQRSTVWYBZXACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+        );
+        let packed = pack_residues_5bit(&seq);
+        for win_start in 0..=16 {
+            for win_len in 0..=64 {
+                if win_start + win_len > seq.len() {
+                    continue;
+                }
+                let mut buf = [Residue::A; 64];
+                assert!(unpack_packed_window(&packed, win_start, win_len, &mut buf));
+                assert_eq!(
+                    &buf[..win_len],
+                    &seq[win_start..win_start + win_len],
+                    "window mismatch at win_start={win_start}, win_len={win_len}"
+                );
+            }
+        }
+
+        // 2. Verify packed small character-class anchors (`1..=4` codes) and BothTermini across all alignment offsets
+        for pat_str in [
+            "[LIVM]-x(2)-[DE]-x(3)-[RK]",
+            "[AVIL]-x(4)-[FYW]",
+            "[LIVMFW](4)-[AVIL](3)-[LIVMFW](5)-[AVIL](3)-[LIVMFW](4)",
+            "<M-x(2,5)-[RK]>",
+        ] {
+            let pat = PrositePattern::compile(pat_str).expect("compile motif");
+            for pre in 0..32 {
+                for suf in 0..24 {
+                    for hit in [true, false] {
+                        let mut s = "A".repeat(pre);
+                        if hit {
+                            s.push_str("LAADAAAKAAAVAAAAYLLLLAAALLLLLAAALLLL");
+                        } else {
+                            s.push_str("GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG");
+                        }
+                        s.push_str(&"G".repeat(suf));
+                        let seq_r = parse_seq(&s);
+                        let pk = pack_residues_5bit(&seq_r);
+                        let len = u16::try_from(seq_r.len()).unwrap();
+                        assert_eq!(
+                            pat.is_match_packed(&pk, len),
+                            pat.is_match(&seq_r),
+                            "mismatch for {pat_str} at pre={pre}, suf={suf}, hit={hit}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Verify extended `MotifCompositionBounds` (`max_len`, `min_charged_dekr`, `min_aliphatic`, `min_distinct_canon_classes`, `min_max_hydro_19_tenths`)
+        let char_pat = PrositePattern::compile("[LIVM]-x(2)-[DE]-x(3)-[RK]").unwrap();
+        let cb = char_pat.composition_bounds();
+        assert_eq!(cb.min_len, 8);
+        assert_eq!(cb.max_len, None);
+        assert_eq!(cb.min_acidic, 1);
+        assert_eq!(cb.min_basic, 1);
+        assert_eq!(cb.min_charged_dekr, 2);
+        assert_eq!(cb.min_distinct_canon_classes, 2);
+
+        let both_pat = PrositePattern::compile("<M-x(2,5)-[RK]>").unwrap();
+        assert_eq!(both_pat.composition_bounds().min_len, 4);
+        assert_eq!(both_pat.composition_bounds().max_len, Some(7));
+
+        let hydro_pat =
+            PrositePattern::compile("[LIVMF](4)-[AVIL](3)-[LIVMF](5)-[AVIL](3)-[LIVMF](4)")
+                .unwrap();
+        let hb = hydro_pat.composition_bounds();
+        assert_eq!(hb.min_aliphatic, 6);
+        assert_eq!(hb.min_max_hydro_19_tenths, 13 * 19 + 6 * 18);
     }
 }

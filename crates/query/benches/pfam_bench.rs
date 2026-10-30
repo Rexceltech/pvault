@@ -430,6 +430,33 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("pfam_seed_motif_scan_char_class", |b| {
+            common::ensure_rayon_pool();
+            let seed_reader = common::pfam_seed_reader();
+            let pattern = PrositePattern::compile("[LIVM]-x(2)-[DE]-x(3)-[RK]")
+                .expect("compile char-class PROSITE pattern");
+            b.iter(|| {
+                let hits = seed_reader.scan_centroids_prosite(black_box(&pattern), None);
+                black_box(hits.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_4tier_where_motif_hydrophobic_tm_page50", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let tm_motif_spec = MetadataFilterSpec::parse_where(Some(
+                "motif = '[LIVMFW](4)-[AVIL](3)-[LIVMFW](5)-[AVIL](3)-[LIVMFW](4)'",
+            ))
+            .expect("parse hydrophobic tm motif where")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&tm_motif_spec))
+                    .expect("4-tier hydrophobic tm motif where filter");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+
         c.bench_function("pfam_seed_cluster0_msa_a3m", |b| {
             common::ensure_rayon_pool();
             let seed_reader = common::pfam_seed_reader();

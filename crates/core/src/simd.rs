@@ -1804,6 +1804,117 @@ pub fn prefetch_read_l1(slice: &[u8]) {
 /// - High nibbles `2..=15` (`c >= 32`) select `0x00`.
 const TEDDY_HI_MASK_LUT: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
+/// Compact, `Copy` bounded code list for character-class anchors with `1..=4` allowed 5-bit residue codes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SmallClassCodes {
+    pub codes: [u8; 4],
+    pub len: u8,
+}
+
+impl SmallClassCodes {
+    /// Extracts a [`SmallClassCodes`] if `allowed` has between `1` and `4` permitted residues (`None` otherwise).
+    #[inline]
+    #[must_use]
+    pub const fn from_allowed(allowed: &[bool; Residue::COUNT]) -> Option<Self> {
+        let mut codes = [0u8; 4];
+        let mut count = 0usize;
+        let mut idx = 0usize;
+        while idx < Residue::COUNT {
+            if allowed[idx] {
+                if count >= 4 {
+                    return None;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "idx < Residue::COUNT (26), which fits in u8"
+                )]
+                {
+                    codes[count] = idx as u8;
+                }
+                count += 1;
+            }
+            idx += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "count is in 1..=4, which fits in u8"
+        )]
+        Some(Self {
+            codes,
+            len: count as u8,
+        })
+    }
+
+    /// Computes an exact 12-lane bitmask on a packed 60-bit (`12 x 5-bit` lane) word `w60` where bit
+    /// `5 * k + 4` (`k in 0..12`) is `1` if and only if the `k`-th 5-bit lane matches any code in `self`.
+    #[inline]
+    #[must_use]
+    pub const fn lane12_eq_mask(self, w60: u64) -> u64 {
+        match self.len {
+            0 => 0,
+            1 => packed_12x_5bit_lane_eq_mask(w60, self.codes[0]),
+            2 => {
+                packed_12x_5bit_lane_eq_mask(w60, self.codes[0])
+                    | packed_12x_5bit_lane_eq_mask(w60, self.codes[1])
+            }
+            3 => {
+                packed_12x_5bit_lane_eq_mask(w60, self.codes[0])
+                    | packed_12x_5bit_lane_eq_mask(w60, self.codes[1])
+                    | packed_12x_5bit_lane_eq_mask(w60, self.codes[2])
+            }
+            _ => {
+                packed_12x_5bit_lane_eq_mask(w60, self.codes[0])
+                    | packed_12x_5bit_lane_eq_mask(w60, self.codes[1])
+                    | packed_12x_5bit_lane_eq_mask(w60, self.codes[2])
+                    | packed_12x_5bit_lane_eq_mask(w60, self.codes[3])
+            }
+        }
+    }
+
+    /// Checks in parallel across 12 5-bit lanes (`60 bits`) whether any lane matches any code in `self`.
+    #[inline]
+    #[must_use]
+    pub const fn has_lane12_eq(self, w60: u64) -> bool {
+        self.lane12_eq_mask(w60) != 0
+    }
+
+    /// Computes an exact 8-lane bitmask on a packed 40-bit (`8 x 5-bit` lane) word `w` where bit
+    /// `5 * k + 4` (`k in 0..8`) is `1` if and only if the `k`-th 5-bit lane matches any code in `self`.
+    #[inline]
+    #[must_use]
+    pub const fn lane8_eq_mask(self, w: u64) -> u64 {
+        match self.len {
+            0 => 0,
+            1 => packed_8x_5bit_lane_eq_mask(w, self.codes[0]),
+            2 => {
+                packed_8x_5bit_lane_eq_mask(w, self.codes[0])
+                    | packed_8x_5bit_lane_eq_mask(w, self.codes[1])
+            }
+            3 => {
+                packed_8x_5bit_lane_eq_mask(w, self.codes[0])
+                    | packed_8x_5bit_lane_eq_mask(w, self.codes[1])
+                    | packed_8x_5bit_lane_eq_mask(w, self.codes[2])
+            }
+            _ => {
+                packed_8x_5bit_lane_eq_mask(w, self.codes[0])
+                    | packed_8x_5bit_lane_eq_mask(w, self.codes[1])
+                    | packed_8x_5bit_lane_eq_mask(w, self.codes[2])
+                    | packed_8x_5bit_lane_eq_mask(w, self.codes[3])
+            }
+        }
+    }
+
+    /// Checks in parallel across 8 5-bit lanes (`40 bits`) whether any lane matches any code in `self`.
+    #[inline]
+    #[must_use]
+    pub const fn has_lane8_eq(self, w: u64) -> bool {
+        self.lane8_eq_mask(w) != 0
+    }
+}
+
 /// Precomputed 16-byte Nibble-LUTs (`_mm256_shuffle_epi8` / `vqtbl1q_u8` / `i8x16_swizzle`) and
 /// 32-bit character-class masks for 2-position SIMD Teddy motif prefiltering (`INV-MOTIF-TEDDY-SIMD-3`).
 #[repr(C, align(16))]
@@ -1816,6 +1927,8 @@ pub struct TeddyAnchorMasks {
     pub delta: u8,
     pub lead_single_code: Option<u8>,
     pub trail_single_code: Option<u8>,
+    pub lead_small_class: Option<SmallClassCodes>,
+    pub trail_small_class: Option<SmallClassCodes>,
 }
 
 impl TeddyAnchorMasks {
@@ -1889,6 +2002,8 @@ impl TeddyAnchorMasks {
             } else {
                 None
             },
+            lead_small_class: SmallClassCodes::from_allowed(lead_allowed),
+            trail_small_class: SmallClassCodes::from_allowed(trail_allowed),
         }
     }
 }

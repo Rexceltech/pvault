@@ -692,35 +692,26 @@ fn append_contiguous_range(
 }
 
 #[derive(Copy, Clone)]
-struct CentroidMotifScanner<'a> {
-    view: &'a pvault_storage::format::PinnedIndexView<'a>,
-    arena: &'a [u8],
-    pattern: &'a PrositePattern,
-    candidate_seqs: Option<&'a RoaringBitmap>,
-    mode: CentroidScanOutputMode,
+struct CentroidSoaPrefilter<'a> {
     min_len_u16: u16,
+    max_len_u16: u16,
     min_cys_u8: u8,
     min_pro_u8: u8,
     min_trp_tyr_u8: u8,
     cys_col: Option<&'a [u8]>,
     pro_col: Option<&'a [u8]>,
     trp_tyr_col: Option<&'a [u8]>,
+    hydro_col: Option<(&'a [u8], &'a [u8], [u8; 32])>,
 }
 
-impl<'a> CentroidMotifScanner<'a> {
+impl<'a> CentroidSoaPrefilter<'a> {
     fn new(
         view: &'a pvault_storage::format::PinnedIndexView<'a>,
         pattern: &'a PrositePattern,
-        candidate_seqs: Option<&'a RoaringBitmap>,
-        mode: CentroidScanOutputMode,
     ) -> Self {
-        let arena = view.centroid_aa_arena();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "pattern.min_len() is <= 64, which fits in u16"
-        )]
-        let min_len_u16 = pattern.min_len().min(usize::from(u16::MAX)) as u16;
         let comp = pattern.composition_bounds();
+        let min_len_u16 = comp.min_len;
+        let max_len_u16 = comp.max_len.unwrap_or(u16::MAX);
         let min_cys_u8 = u8::try_from(comp.min_cys.min(255)).unwrap_or(u8::MAX);
         let min_pro_u8 = u8::try_from(comp.min_pro.min(255)).unwrap_or(u8::MAX);
         let min_trp_tyr_u8 = u8::try_from(comp.min_trp_tyr.min(255)).unwrap_or(u8::MAX);
@@ -734,24 +725,52 @@ impl<'a> CentroidMotifScanner<'a> {
         let trp_tyr_col = (min_trp_tyr_u8 > 0)
             .then(|| soa.map(|s| s.column(BiophysicsColumnId::TrpTyrCount)))
             .flatten();
+        let hydro_col = (comp.min_max_hydro_19_no_wy_tenths > 0
+            || comp.min_max_hydro_19_tenths > 0)
+            .then(|| {
+                let s = soa?;
+                let mut req_biased_by_wy = [1u8; 32];
+                for (w, slot) in req_biased_by_wy.iter_mut().enumerate() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "w is bounded by 0..32, which fits in u8"
+                    )]
+                    if let Some(q) = comp.required_min_hydro_19_q(w as u8) {
+                        *slot = q.cast_unsigned() ^ 0x80;
+                    }
+                }
+                (req_biased_by_wy[0] > 1).then(|| {
+                    (
+                        s.column(BiophysicsColumnId::MaxHydropathyWindow19),
+                        s.column(BiophysicsColumnId::TrpTyrCount),
+                        req_biased_by_wy,
+                    )
+                })
+            })
+            .flatten();
         Self {
-            view,
-            arena,
-            pattern,
-            candidate_seqs,
-            mode,
             min_len_u16,
+            max_len_u16,
             min_cys_u8,
             min_pro_u8,
             min_trp_tyr_u8,
             cys_col,
             pro_col,
             trp_tyr_col,
+            hydro_col,
         }
     }
 
     #[inline]
-    fn passes_composition(&self, first_seq_id: u32) -> bool {
+    const fn matches_len(&self, len: u16) -> bool {
+        len >= self.min_len_u16 && len <= self.max_len_u16
+    }
+
+    #[inline]
+    fn passes(&self, first_seq_id: u32, len: u16) -> bool {
+        if !self.matches_len(len) {
+            return false;
+        }
         let idx = first_seq_id as usize;
         if let Some(col) = self.cys_col
             && col.get(idx).is_some_and(|&v| v < self.min_cys_u8)
@@ -768,12 +787,46 @@ impl<'a> CentroidMotifScanner<'a> {
         {
             return false;
         }
+        if let Some((h_col, wy_col, ref req_lut)) = self.hydro_col
+            && let (Some(&h_biased), Some(&wy)) = (h_col.get(idx), wy_col.get(idx))
+            && h_biased < req_lut[(wy as usize).min(31)]
+        {
+            return false;
+        }
         true
+    }
+}
+
+#[derive(Copy, Clone)]
+struct CentroidMotifScanner<'a> {
+    view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    arena: &'a [u8],
+    pattern: &'a PrositePattern,
+    candidate_seqs: Option<&'a RoaringBitmap>,
+    mode: CentroidScanOutputMode,
+    prefilter: CentroidSoaPrefilter<'a>,
+}
+
+impl<'a> CentroidMotifScanner<'a> {
+    fn new(
+        view: &'a pvault_storage::format::PinnedIndexView<'a>,
+        pattern: &'a PrositePattern,
+        candidate_seqs: Option<&'a RoaringBitmap>,
+        mode: CentroidScanOutputMode,
+    ) -> Self {
+        Self {
+            view,
+            arena: view.centroid_aa_arena(),
+            pattern,
+            candidate_seqs,
+            mode,
+            prefilter: CentroidSoaPrefilter::new(view, pattern),
+        }
     }
 
     #[inline]
     fn test_centroid_at(&self, off: usize, len: u16, first_seq_id: u32) -> bool {
-        if len < self.min_len_u16 || !self.passes_composition(first_seq_id) {
+        if !self.prefilter.passes(first_seq_id, len) {
             return false;
         }
         let aa_bytes = packed_5bit_byte_len(len as usize);
@@ -901,7 +954,7 @@ impl<'a> CentroidMotifScanner<'a> {
         let expand = self.mode.expands_cluster_members();
         for cmeta in cluster_slice {
             let len = cmeta.centroid_len;
-            if len < self.min_len_u16 {
+            if !self.prefilter.matches_len(len) {
                 continue;
             }
             let first_seq_id = cmeta.first_seq_id;
@@ -961,7 +1014,7 @@ impl<'a> CentroidMotifScanner<'a> {
         for (rel, &len) in singleton_lens.iter().enumerate() {
             let off = running_off;
             running_off += packed_5bit_byte_len(len as usize);
-            if len < self.min_len_u16 {
+            if !self.prefilter.matches_len(len) {
                 continue;
             }
             #[expect(

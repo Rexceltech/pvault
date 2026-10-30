@@ -2281,3 +2281,71 @@ fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Resul
 
     Ok(())
 }
+
+#[test]
+fn test_rm79_motif_biophysics_and_swar_oracle_parity() -> anyhow::Result<()> {
+    use crate::dsl::FilterExpr;
+    use pvault_core::search::PrositePattern;
+
+    let rm79_sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Rm79Fam1\n",
+        "#=GF AC PF09901.1\n",
+        "P90001/1-24 MIVLDAAKRRWWWWYYYYACDEFG\n",
+        "P90002/1-24 MIVLEAARKKWWWWYYYYACDEFG\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Rm79Fam2\n",
+        "#=GF AC PF09902.1\n",
+        "P90003/1-20 LIVFWAVILLIVFWAVILLI\n",
+        "P90004/1-20 WWWWWAVILWWWWWAVILWW\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Rm79Fam3\n",
+        "#=GF AC PF09903.1\n",
+        "P90005/1-12 MAAAAAAAAKRR\n",
+        "//\n",
+    );
+    let mut rm79_writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(rm79_sto.as_bytes()), |c| {
+        rm79_writer.add_cluster(c)
+    })?;
+    let tmp = tempfile::tempdir()?;
+    let rm79_path = tmp.path().join("rm79_parity.pvault");
+    rm79_writer.finish(&rm79_path)?;
+    let rm79_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&rm79_path)?)?);
+    let rm79_service = VaultService::new(Arc::clone(&rm79_reader));
+    let raw_seqs: [&[u8]; 5] = [
+        b"MIVLDAAKRRWWWWYYYYACDEFG",
+        b"MIVLEAARKKWWWWYYYYACDEFG",
+        b"LIVFWAVILLIVFWAVILLI",
+        b"WWWWWAVILWWWWWAVILWW",
+        b"MAAAAAAAAKRR",
+    ];
+
+    for motif_raw in [
+        "[LIVM]-x(2)-[DE]-x(3)-[RK]",
+        "[LIVMFW](4)-[AVIL](3)-[LIVMFW](5)-[AVIL](3)-[LIVMFW](4)",
+        "<M-x(8,10)-[RK](2)>",
+        "W(4)-Y(4)",
+        "[DE]-x-[RK]",
+    ] {
+        let pat = PrositePattern::compile(motif_raw)?;
+        let mut oracle_bm = roaring::RoaringBitmap::new();
+        for (idx, seq) in raw_seqs.iter().enumerate() {
+            let residues: Vec<Residue> =
+                seq.iter().filter_map(|&b| Residue::from_ascii(b)).collect();
+            if pat.is_match(&residues) {
+                oracle_bm.insert(u32::try_from(idx).unwrap());
+            }
+        }
+        let dsl_str = format!("motif = '{motif_raw}'");
+        let actual_bm = rm79_service.evaluate_filter_expr(&FilterExpr::parse(&dsl_str)?)?;
+        assert_eq!(
+            actual_bm, oracle_bm,
+            "RM-79 motif bitmap mismatch against brute-force oracle for {motif_raw}"
+        );
+    }
+
+    Ok(())
+}

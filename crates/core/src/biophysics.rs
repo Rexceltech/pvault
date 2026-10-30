@@ -77,7 +77,7 @@ pub const KYTE_DOOLITTLE_HYDROPATHY: [f32; 20] = [
 
 /// Exact fixed-point tenths (`10 * hydropathy`) of [`KYTE_DOOLITTLE_HYDROPATHY`], enabling
 /// single-pass `i32` dot-product accumulation with zero IEEE-754 decimal representation noise.
-const KYTE_DOOLITTLE_TENTHS: [i16; 20] = [
+pub const KYTE_DOOLITTLE_TENTHS: [i16; 20] = [
     18,  // A (0)
     25,  // C (1)
     -35, // D (2)
@@ -1492,6 +1492,14 @@ fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposition, u32, 
     (comp, clamped_canon_len, max_hydro_19)
 }
 
+/// Quantizes a Kyte-Doolittle hydropathy value (`GRAVY` or `MaxHydropathyWindow19`) into a
+/// sign-preserving `i8` (`round(val * 25.0)` clamped to `-127..=127`, with non-zero inputs mapped to `!= 0`).
+#[inline]
+#[must_use]
+pub fn quantize_hydropathy_i8(val: f32) -> i8 {
+    quantize_i8_sign_preserving(val, 25.0)
+}
+
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
@@ -1509,13 +1517,15 @@ fn quantize_i8_sign_preserving(val: f32, scale: f32) -> i8 {
     }
 }
 
+/// Sign-preserving `u8` quantizer (`round(val * scale)` clamped to `1..=max_q` when `val > 0.0`, `0` otherwise).
 #[inline]
+#[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "clamped to 0..=max_q (<= 255) before converting to u8"
 )]
-fn quantize_u8_sign_preserving(val: f32, scale: f32, max_q: u8) -> u8 {
+pub fn quantize_u8_sign_preserving(val: f32, scale: f32, max_q: u8) -> u8 {
     if !val.is_finite() || val <= 0.0 {
         return 0;
     }
@@ -1721,6 +1731,12 @@ enum CompiledBiophysRepr {
     },
     /// Sorted, non-overlapping inclusive intervals `(lo, hi)` of deca-Daltons (`0..=65535`) for `MolecularWeightDa`.
     MwDecaIntervals(Vec<(u16, u16)>),
+    /// Coupled lower bound on `MaxHydropathyWindow19` (biased `u8` in `1..=255`) indexed by
+    /// `TrpTyrCount.min(31)` (`0..=31`).
+    CoupledHydro19TrpTyr {
+        req_biased_by_wy: [u8; 32],
+        active_bins: u16,
+    },
 }
 
 /// Pre-compiled quantized evaluator for a `(BiophysicsMetric, NumericPredicate<f32>)` pair (`INV-BIOPHYS-ZONE-MEMBER-SCAN`).
@@ -1844,13 +1860,137 @@ impl CompiledBiophysPredicate {
         }
     }
 
+    /// Constructs a `CompiledBiophysPredicate` requiring an unsigned `u8` quantized column bin
+    /// `bin >= min_bin` (`min_bin in 0..=max_q`) in $O(1)$ with zero floating-point rounding.
+    #[must_use]
+    pub const fn from_min_quantized_u8(metric: BiophysicsMetric, min_bin: u8) -> Self {
+        let (idx_hi, col_id) = match metric {
+            BiophysicsMetric::IsoelectricPoint => (255, BiophysicsColumnId::IsoelectricPoint),
+            BiophysicsMetric::ProCount => (255, BiophysicsColumnId::ProCount),
+            BiophysicsMetric::TrpTyrCount => (255, BiophysicsColumnId::TrpTyrCount),
+            BiophysicsMetric::Uv280Extinction => (255, BiophysicsColumnId::Uv280Extinction),
+            BiophysicsMetric::ShannonEntropyBits => (216, BiophysicsColumnId::ShannonEntropyBits),
+            BiophysicsMetric::AliphaticIndex => (195, BiophysicsColumnId::AliphaticIndex),
+            BiophysicsMetric::CysPct => (200, BiophysicsColumnId::CysPct),
+            BiophysicsMetric::AromaticPct => (200, BiophysicsColumnId::AromaticPct),
+            BiophysicsMetric::FractionChargedResidues => {
+                (200, BiophysicsColumnId::FractionChargedResidues)
+            }
+            BiophysicsMetric::CysCount
+            | BiophysicsMetric::Gravy
+            | BiophysicsMetric::NetChargePh74
+            | BiophysicsMetric::MaxHydropathyWindow19
+            | BiophysicsMetric::MolecularWeightDa => (255, BiophysicsColumnId::CysCount),
+        };
+        let domain_mask = bitmask_256_range(0, idx_hi);
+        if min_bin > idx_hi {
+            return Self {
+                metric,
+                repr: CompiledBiophysRepr::ByteLut {
+                    lut: [0u64; 4],
+                    domain_mask,
+                    single_interval: None,
+                    active_bins: 0,
+                    col_id,
+                },
+            };
+        }
+        let lut = bitmask_256_range(min_bin, idx_hi);
+        let active_bins = (idx_hi - min_bin) as u16 + 1;
+        Self {
+            metric,
+            repr: CompiledBiophysRepr::ByteLut {
+                lut,
+                domain_mask,
+                single_interval: Some((min_bin, idx_hi)),
+                active_bins,
+                col_id,
+            },
+        }
+    }
+
+    /// Constructs a `CompiledBiophysPredicate` requiring a signed `i8` quantized column bin
+    /// (`Gravy`, `NetChargePh74`, or `MaxHydropathyWindow19`) `bin >= min_bin_i8` in $O(1)$.
+    #[must_use]
+    pub const fn from_min_quantized_i8(metric: BiophysicsMetric, min_bin_i8: i8) -> Self {
+        let col_id = match metric {
+            BiophysicsMetric::Gravy => BiophysicsColumnId::Gravy,
+            BiophysicsMetric::NetChargePh74 => BiophysicsColumnId::NetChargePh74,
+            _ => BiophysicsColumnId::MaxHydropathyWindow19,
+        };
+        let lo_biased = i8_to_u8_biased(if min_bin_i8 < -127 { -127 } else { min_bin_i8 });
+        let domain_mask = bitmask_256_range(1, 255);
+        let lut = bitmask_256_range(lo_biased, 255);
+        let active_bins = (255 - lo_biased) as u16 + 1;
+        Self {
+            metric,
+            repr: CompiledBiophysRepr::ByteLut {
+                lut,
+                domain_mask,
+                single_interval: Some((lo_biased, 255)),
+                active_bins,
+                col_id,
+            },
+        }
+    }
+
+    /// Constructs a `CompiledBiophysPredicate` enforcing the coupled `(TrpTyrCount, MaxHydropathyWindow19)`
+    /// lower bound `max_hydro_19_q >= required_min_hydro_19_q(trp_tyr)` derived from a rigid canonical
+    /// motif window (`min_uncond_tenths`, `min_no_wy_tenths`, `max_wy_drop_tenths`).
+    #[must_use]
+    pub fn from_coupled_hydro19_trp_tyr(
+        min_uncond_tenths: i16,
+        min_no_wy_tenths: i16,
+        max_wy_drop_tenths: i16,
+    ) -> Option<Self> {
+        if min_uncond_tenths <= 0 && min_no_wy_tenths <= 0 {
+            return None;
+        }
+        if max_wy_drop_tenths <= 0 || min_no_wy_tenths <= min_uncond_tenths {
+            if min_uncond_tenths <= 0 {
+                return None;
+            }
+            let q = quantize_hydropathy_i8(f32::from(min_uncond_tenths) / 190.0);
+            return (q > 0)
+                .then(|| Self::from_min_quantized_i8(BiophysicsMetric::MaxHydropathyWindow19, q));
+        }
+        let mut req_biased_by_wy = [1u8; 32];
+        for (w, slot) in req_biased_by_wy.iter_mut().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap,
+                reason = "w is bounded by 0..32, which fits in i16 without truncation or sign wrap"
+            )]
+            let wy_penalty = (w as i16).saturating_mul(max_wy_drop_tenths);
+            let tenths = min_uncond_tenths.max(min_no_wy_tenths.saturating_sub(wy_penalty));
+            if tenths > 0 {
+                let q = quantize_hydropathy_i8(f32::from(tenths) / 190.0);
+                if q > 0 {
+                    *slot = i8_to_u8_biased(q);
+                }
+            }
+        }
+        if req_biased_by_wy[0] <= 1 {
+            return None;
+        }
+        let active_bins = u16::from(255 - req_biased_by_wy[0]) + 1;
+        Some(Self {
+            metric: BiophysicsMetric::MaxHydropathyWindow19,
+            repr: CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy,
+                active_bins,
+            },
+        })
+    }
+
     /// Returns the number of active quantized bins (`0..=256`) matched by this predicate,
     /// used by the query planner to evaluate the most selective predicates first.
     #[inline]
     #[must_use]
     pub fn active_quantized_bins(&self) -> u16 {
         match &self.repr {
-            CompiledBiophysRepr::ByteLut { active_bins, .. } => *active_bins,
+            CompiledBiophysRepr::ByteLut { active_bins, .. }
+            | CompiledBiophysRepr::CoupledHydro19TrpTyr { active_bins, .. } => *active_bins,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 let mut total_span: u32 = 0;
                 for &(lo, hi) in ivs {
@@ -1913,7 +2053,8 @@ impl CompiledBiophysPredicate {
     #[must_use]
     pub fn is_always_false(&self) -> bool {
         match &self.repr {
-            CompiledBiophysRepr::ByteLut { active_bins, .. } => *active_bins == 0,
+            CompiledBiophysRepr::ByteLut { active_bins, .. }
+            | CompiledBiophysRepr::CoupledHydro19TrpTyr { active_bins, .. } => *active_bins == 0,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.is_empty(),
         }
     }
@@ -1927,7 +2068,45 @@ impl CompiledBiophysPredicate {
                 lut, domain_mask, ..
             } => lut == domain_mask,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.len() == 1 && ivs[0] == (0, u16::MAX),
+            CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy, ..
+            } => req_biased_by_wy[0] <= 1,
         }
+    }
+
+    /// Returns the largest active `u8` quantized bin (`0..=255`) matched by a `ByteLut` predicate,
+    /// or `None` if no bin matches or if `self` is not a `ByteLut`.
+    #[inline]
+    #[must_use]
+    pub const fn max_active_u8_bin(&self) -> Option<u8> {
+        let CompiledBiophysRepr::ByteLut { lut, .. } = &self.repr else {
+            return None;
+        };
+        let mut w = 4usize;
+        while w > 0 {
+            w -= 1;
+            let word = lut[w];
+            if word != 0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "w * 64 + word.ilog2() is in 0..=255"
+                )]
+                let idx = (w as u32 * 64 + word.ilog2()) as u8;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Returns the largest active signed `i8` quantized bin (`-127..=127`) matched by a signed
+    /// `ByteLut` predicate (`Gravy`, `NetChargePh74`, `MaxHydropathyWindow19`).
+    #[inline]
+    #[must_use]
+    pub const fn max_active_i8_bin(&self) -> Option<i8> {
+        let Some(biased) = self.max_active_u8_bin() else {
+            return None;
+        };
+        Some((biased ^ 0x80).cast_signed())
     }
 
     /// Classifies a cluster's [`RawClusterBiophysZone`] into [`ZoneMatch::AllMatch`],
@@ -2016,6 +2195,24 @@ impl CompiledBiophysPredicate {
                     ZoneMatch::NoneMatch
                 }
             }
+            CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy, ..
+            } => {
+                let lo_hydro = i8_to_u8_biased(zone.min.max_hydro_19_q);
+                let hi_hydro = i8_to_u8_biased(zone.max.max_hydro_19_q);
+                if lo_hydro > hi_hydro || zone.min.trp_tyr > zone.max.trp_tyr {
+                    return ZoneMatch::NoneMatch;
+                }
+                let min_req = req_biased_by_wy[(zone.max.trp_tyr as usize).min(31)];
+                let max_req = req_biased_by_wy[(zone.min.trp_tyr as usize).min(31)];
+                if hi_hydro < min_req {
+                    ZoneMatch::NoneMatch
+                } else if lo_hydro >= max_req {
+                    ZoneMatch::AllMatch
+                } else {
+                    ZoneMatch::SomeMayMatch
+                }
+            }
         }
     }
 
@@ -2055,6 +2252,12 @@ impl CompiledBiophysPredicate {
                 let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
                 ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
             }
+            CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy, ..
+            } => {
+                let idx = i8_to_u8_biased(raw.max_hydro_19_q);
+                idx >= req_biased_by_wy[(raw.trp_tyr as usize).min(31)]
+            }
         }
     }
 
@@ -2091,6 +2294,9 @@ impl CompiledBiophysPredicate {
         let mut mask = crate::types::BiophysColumnMask::EMPTY;
         for p in preds {
             mask.insert(p.soa_column_id());
+            if matches!(p.repr, CompiledBiophysRepr::CoupledHydro19TrpTyr { .. }) {
+                mask.insert(BiophysicsColumnId::TrpTyrCount);
+            }
         }
         mask
     }
@@ -2166,6 +2372,21 @@ impl CompiledBiophysPredicate {
                 for i in 0..n {
                     let mw_deca = member_mw_deca_da(len_slice[i], mass_col[i]);
                     if ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy, ..
+            } => {
+                let hydro_col = &soa.column(BiophysicsColumnId::MaxHydropathyWindow19)
+                    [base_seq_idx..base_seq_idx + n];
+                let wy_col =
+                    &soa.column(BiophysicsColumnId::TrpTyrCount)[base_seq_idx..base_seq_idx + n];
+                let mut mask = 0u64;
+                for i in 0..n {
+                    if hydro_col[i] >= req_biased_by_wy[(wy_col[i] as usize).min(31)] {
                         mask |= 1u64 << i;
                     }
                 }
@@ -2492,6 +2713,18 @@ impl<'a> SoaBiophysView<'a> {
                     };
                     let mw_deca = member_mw_deca_da(seq_len, mass_q);
                     ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
+                }
+                CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                    req_biased_by_wy, ..
+                } => {
+                    let (Some(&hydro_b), Some(&wy)) = (
+                        self.columns[BiophysicsColumnId::MaxHydropathyWindow19.as_usize()]
+                            .get(seq_idx),
+                        self.columns[BiophysicsColumnId::TrpTyrCount.as_usize()].get(seq_idx),
+                    ) else {
+                        return false;
+                    };
+                    hydro_b >= req_biased_by_wy[(wy as usize).min(31)]
                 }
             };
             if !matched {

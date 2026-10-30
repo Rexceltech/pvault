@@ -332,6 +332,21 @@ fn bench_search_and_alignment(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("prosite_scan_char_class_1024_packed_centroids", |b| {
+        let fix = core_fixtures();
+        let char_class =
+            PrositePattern::compile("[LIVM]-x(2)-[DE]-x(3)-[RK]").expect("compile char class");
+        b.iter(|| {
+            let mut hits = 0usize;
+            for (packed, len) in &fix.packed_corpus {
+                if char_class.is_match_packed(black_box(packed), *len) {
+                    hits += 1;
+                }
+            }
+            black_box(hits)
+        });
+    });
+
     bench_sw_dp_and_delta(&mut group);
 
     group.finish();

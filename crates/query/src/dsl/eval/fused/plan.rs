@@ -1,7 +1,9 @@
 //! Cost-based conjunction planner and predicate classification (`pvault_query::dsl::eval::fused::plan`).
 
-use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate};
-use pvault_core::search::PrositePattern;
+use pvault_core::biophysics::{
+    BiophysicsMetric, CompiledBiophysPredicate, member_cys_pct_q, quantize_u8_sign_preserving,
+};
+use pvault_core::search::{MotifCompositionBounds, PrositePattern};
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry};
 use pvault_storage::format::PinnedIndexView;
 
@@ -83,8 +85,17 @@ impl<'a> FusedAndPlan<'a> {
                 !pat.anchors().is_anchored(),
             )
         });
-        plan.compiled_exact_biophys =
-            compile_biophys_and_motif_bounds(&plan.exact_biophys_preds, &plan.exact_motif_preds);
+        let max_len_opt = plan
+            .hoisted_len_bounds
+            .iter()
+            .map(|&(_, hi)| hi)
+            .min()
+            .filter(|&hi| hi < u16::MAX);
+        plan.compiled_exact_biophys = compile_biophys_and_motif_bounds_with_len(
+            &plan.exact_biophys_preds,
+            &plan.exact_motif_preds,
+            max_len_opt,
+        );
         plan.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
         plan
     }
@@ -115,11 +126,12 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::PrositeMotif {
                 pattern, polarity, ..
             } => {
-                if matches!(polarity, PredicatePolarity::Positive)
-                    && let Ok(min_len) = u16::try_from(pattern.min_len())
-                    && min_len > 1
-                {
-                    self.hoisted_len_bounds.push((min_len, u16::MAX));
+                if matches!(polarity, PredicatePolarity::Positive) {
+                    let cb = pattern.composition_bounds();
+                    let max_l = cb.max_len.unwrap_or(u16::MAX);
+                    if cb.min_len > 1 || cb.max_len.is_some() {
+                        self.hoisted_len_bounds.push((cb.min_len, max_l));
+                    }
                 }
                 self.exact_motif_preds.push((pattern, *polarity));
             }
@@ -151,7 +163,6 @@ impl<'a> FusedAndPlan<'a> {
     #[inline]
     pub(super) fn fused_soa_seq_len_bounds(&self) -> Option<(u16, u16)> {
         if self.hoisted_len_bounds.is_empty()
-            || (self.seq_len_preds.is_empty() && self.only_centroids())
             || !self
                 .seq_len_preds
                 .iter()
@@ -164,6 +175,9 @@ impl<'a> FusedAndPlan<'a> {
         for &(lo, hi) in &self.hoisted_len_bounds {
             merged_min = merged_min.max(lo);
             merged_max = merged_max.min(hi);
+        }
+        if self.seq_len_preds.is_empty() && self.only_centroids() && merged_max == u16::MAX {
+            return None;
         }
         Some((merged_min, merged_max))
     }
@@ -323,43 +337,76 @@ pub(super) fn compile_biophys_and_motif_bounds(
     biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
 ) -> Vec<CompiledBiophysPredicate> {
+    compile_biophys_and_motif_bounds_with_len(biophys_preds, motif_preds, None)
+}
+
+pub(super) fn compile_biophys_and_motif_bounds_with_len(
+    biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
+    motif_preds: &[(&PrositePattern, PredicatePolarity)],
+    max_seq_len_opt: Option<u16>,
+) -> Vec<CompiledBiophysPredicate> {
     let mut compiled: Vec<CompiledBiophysPredicate> = biophys_preds
         .iter()
         .map(|&(m, p)| p.compile_biophys_predicate(m))
         .collect();
 
-    let mut min_cys = 0u16;
-    let mut min_trp_tyr = 0u16;
-    let mut min_pro = 0u16;
+    let mut bounds = MotifCompositionBounds::default();
+    let mut has_pos_motif = false;
     for &(pat, polarity) in motif_preds {
         if matches!(polarity, PredicatePolarity::Positive) {
-            let b = pat.composition_bounds();
-            min_cys = min_cys.max(b.min_cys);
-            min_trp_tyr = min_trp_tyr.max(b.min_trp_tyr);
-            min_pro = min_pro.max(b.min_pro);
+            let b = *pat.composition_bounds();
+            bounds = if has_pos_motif {
+                bounds.max_with(b)
+            } else {
+                has_pos_motif = true;
+                b
+            };
         }
     }
-    if min_cys > 0 {
-        let lo = f32::from(min_cys);
-        compiled.push(CompiledBiophysPredicate::from_predicate(
-            BiophysicsMetric::CysCount,
-            |v| v >= lo,
-        ));
+
+    if has_pos_motif {
+        if bounds.min_cys > 0 {
+            let min_cys_u8 = u8::try_from(bounds.min_cys.min(255)).unwrap_or(u8::MAX);
+            compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+                BiophysicsMetric::CysCount,
+                min_cys_u8,
+            ));
+        }
+        if bounds.min_trp_tyr > 0 {
+            let min_wy_u8 = u8::try_from(bounds.min_trp_tyr.min(255)).unwrap_or(u8::MAX);
+            compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+                BiophysicsMetric::TrpTyrCount,
+                min_wy_u8,
+            ));
+        }
+        if bounds.min_pro > 0 {
+            let min_pro_u8 = u8::try_from(bounds.min_pro.min(255)).unwrap_or(u8::MAX);
+            compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+                BiophysicsMetric::ProCount,
+                min_pro_u8,
+            ));
+        }
+        if let Some(hydro_cp) = CompiledBiophysPredicate::from_coupled_hydro19_trp_tyr(
+            bounds.min_max_hydro_19_tenths,
+            bounds.min_max_hydro_19_no_wy_tenths,
+            bounds.max_wy_hydro_drop_tenths,
+        ) {
+            compiled.push(hydro_cp);
+        }
+
+        let eff_max_len = match (bounds.max_len, max_seq_len_opt) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+        .filter(|&l| l > 0 && l < u16::MAX);
+
+        if let Some(max_l) = eff_max_len {
+            push_length_normalized_motif_bounds(&bounds, max_l, &mut compiled);
+        }
     }
-    if min_trp_tyr > 0 {
-        let lo = f32::from(min_trp_tyr);
-        compiled.push(CompiledBiophysPredicate::from_predicate(
-            BiophysicsMetric::TrpTyrCount,
-            |v| v >= lo,
-        ));
-    }
-    if min_pro > 0 {
-        let lo = f32::from(min_pro);
-        compiled.push(CompiledBiophysPredicate::from_predicate(
-            BiophysicsMetric::ProCount,
-            |v| v >= lo,
-        ));
-    }
+
     compiled.sort_by_key(|cp| {
         (
             cp.needs_seq_len(),
@@ -368,6 +415,64 @@ pub(super) fn compile_biophys_and_motif_bounds(
         )
     });
     compiled
+}
+
+fn push_length_normalized_motif_bounds(
+    bounds: &MotifCompositionBounds,
+    max_l: u16,
+    compiled: &mut Vec<CompiledBiophysPredicate>,
+) {
+    let max_l_f32 = f32::from(max_l);
+    if bounds.min_cys > 0 {
+        let cys_u8 = u8::try_from(bounds.min_cys.min(255)).unwrap_or(u8::MAX);
+        let min_cys_pct_q = member_cys_pct_q(cys_u8, max_l);
+        if min_cys_pct_q > 0 {
+            compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+                BiophysicsMetric::CysPct,
+                min_cys_pct_q,
+            ));
+        }
+    }
+    if bounds.min_aromatic > 0 {
+        let min_arom_pct = (f32::from(bounds.min_aromatic) * 100.0) / max_l_f32;
+        let q = quantize_u8_sign_preserving(min_arom_pct, 2.0, 200);
+        compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+            BiophysicsMetric::AromaticPct,
+            q,
+        ));
+    }
+    if bounds.min_charged_dekr > 0 {
+        let min_fcr = f32::from(bounds.min_charged_dekr) / max_l_f32;
+        let q = quantize_u8_sign_preserving(min_fcr, 200.0, 200);
+        compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+            BiophysicsMetric::FractionChargedResidues,
+            q,
+        ));
+    }
+    if bounds.min_aliphatic > 0 {
+        let min_ai = (f32::from(bounds.min_aliphatic) * 100.0) / max_l_f32;
+        let q = quantize_u8_sign_preserving(min_ai, 0.5, 195);
+        compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+            BiophysicsMetric::AliphaticIndex,
+            q,
+        ));
+    }
+    if bounds.min_trp_tyr > 0 || bounds.min_cys >= 2 {
+        let min_ext =
+            f32::from(bounds.min_trp_tyr) * 1_490.0 + f32::from(bounds.min_cys / 2) * 125.0;
+        let max_mw = max_l_f32 * 186.213 + 18.015_24;
+        let q = quantize_u8_sign_preserving(min_ext / max_mw, 50.0, 255);
+        compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+            BiophysicsMetric::Uv280Extinction,
+            q,
+        ));
+    }
+    if bounds.min_distinct_canon_classes >= 2 {
+        compiled.push(CompiledBiophysPredicate::from_min_quantized_u8(
+            BiophysicsMetric::ShannonEntropyBits,
+            1,
+        ));
+    }
 }
 
 pub(super) fn collect_and_conjuncts<'a>(children: &'a [FilterExpr], out: &mut Vec<&'a FilterExpr>) {

@@ -53,8 +53,7 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(RoaringBitmap::new());
         }
         let compiled_biophys = compile_biophys_and_motif_bounds(biophys_preds, motif_preds);
-        let min_len = min_positive_motif_len(motif_preds);
-        let seq_len_bounds = (min_len > 0).then_some((min_len, u16::MAX));
+        let seq_len_bounds = positive_motif_len_bounds(motif_preds);
         self.eval_exact_member_biophysics_and_motifs_with_len_bounds(
             candidates,
             &compiled_biophys,
@@ -71,8 +70,7 @@ impl<S: VaultStorage> VaultService<S> {
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
         only_centroids: bool,
     ) -> anyhow::Result<RoaringBitmap> {
-        let min_len = min_positive_motif_len(motif_preds);
-        let seq_len_bounds = (min_len > 0).then_some((min_len, u16::MAX));
+        let seq_len_bounds = positive_motif_len_bounds(motif_preds);
         self.eval_exact_member_biophysics_and_motifs_with_len_bounds(
             candidates,
             compiled_biophys,
@@ -98,8 +96,9 @@ impl<S: VaultStorage> VaultService<S> {
         {
             return self.eval_unfiltered_centroid_motifs(motif_preds, seq_len_bounds);
         }
+        let has_upper_len_bound = seq_len_bounds.is_some_and(|(_, hi)| hi < u16::MAX);
         let owned_base;
-        let active_base = if compiled_biophys.is_empty() {
+        let active_base = if compiled_biophys.is_empty() && !has_upper_len_bound {
             if let Some(bm) = candidates {
                 bm
             } else {
@@ -356,7 +355,8 @@ impl<S: VaultStorage> VaultService<S> {
         let reader = self.reader();
         let mut out = RoaringBitmap::new();
         let (mut run_start, mut run_end) = (0u32, 0u32);
-        let min_positive_len = min_positive_motif_len(motif_preds);
+        let (min_positive_len, max_positive_len) =
+            positive_motif_len_bounds(motif_preds).unwrap_or((0, u16::MAX));
         let view = reader.index_view();
         let multi_end = view.header().multi_member_seq_end;
         let arena = view.centroid_aa_arena();
@@ -375,6 +375,7 @@ impl<S: VaultStorage> VaultService<S> {
             p3d_bridge: p3d_bridge.as_ref(),
             all_in_p3d,
             min_positive_len,
+            max_positive_len,
             motif_preds,
         };
 
@@ -388,7 +389,7 @@ impl<S: VaultStorage> VaultService<S> {
                         p3d_bridge.as_ref(),
                         all_in_p3d,
                         seq_id,
-                        min_positive_len,
+                        (min_positive_len, max_positive_len),
                         motif_preds,
                         &mut scratch.cursor_join_idx,
                         &mut scratch.seq_scratch,
@@ -406,6 +407,7 @@ impl<S: VaultStorage> VaultService<S> {
                     )
                     .is_some_and(|(seq_len, centroid_offset)| {
                         seq_len >= min_positive_len
+                            && seq_len <= max_positive_len
                             && evaluate_centroid_motif_hit(
                                 arena,
                                 centroid_offset,
@@ -546,7 +548,9 @@ impl MemberMotifChunkScratch {
         self.cursor_cluster_idx = cluster_id.get() as usize;
         let arena = view.centroid_aa_arena();
         if seq_id.get() == cluster_meta.first_seq_id {
-            if cluster_meta.centroid_len < ctx.min_positive_len {
+            if cluster_meta.centroid_len < ctx.min_positive_len
+                || cluster_meta.centroid_len > ctx.max_positive_len
+            {
                 return Ok(false);
             }
             return Ok(evaluate_centroid_motif_hit(
@@ -561,7 +565,7 @@ impl MemberMotifChunkScratch {
         else {
             return Ok(false);
         };
-        if entry.seq_len < ctx.min_positive_len {
+        if entry.seq_len < ctx.min_positive_len || entry.seq_len > ctx.max_positive_len {
             return Ok(false);
         }
         match role {
@@ -576,7 +580,7 @@ impl MemberMotifChunkScratch {
                     ctx.p3d_bridge,
                     ctx.all_in_p3d,
                     seq_id,
-                    ctx.min_positive_len,
+                    (ctx.min_positive_len, ctx.max_positive_len),
                     ctx.motif_preds,
                     &mut self.cursor_join_idx,
                     &mut self.seq_scratch,
@@ -624,6 +628,7 @@ struct RangeAMotifEvalCtx<'a> {
     )>,
     all_in_p3d: bool,
     min_positive_len: u16,
+    max_positive_len: u16,
     motif_preds: &'a [(&'a PrositePattern, PredicatePolarity)],
 }
 
@@ -635,7 +640,7 @@ fn try_eval_p3d_motif_fast_path(
     )>,
     all_in_p3d: bool,
     seq_id: SeqId,
-    min_positive_len: u16,
+    pos_len_bounds: (u16, u16),
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
     cursor_join_idx: &mut usize,
     seq_scratch: &mut Vec<Residue>,
@@ -645,7 +650,7 @@ fn try_eval_p3d_motif_fast_path(
         return None;
     }
     let join_entry = join_idx.lookup_anchored_seq_entry_from(seq_id, cursor_join_idx)?;
-    if join_entry.slice_len < min_positive_len {
+    if join_entry.slice_len < pos_len_bounds.0 || join_entry.slice_len > pos_len_bounds.1 {
         return Some(false);
     }
     match p3d_table.resolve_residue_slice(
@@ -671,13 +676,21 @@ fn try_eval_p3d_motif_fast_path(
 }
 
 #[inline]
-fn min_positive_motif_len(motif_preds: &[(&PrositePattern, PredicatePolarity)]) -> u16 {
-    motif_preds
-        .iter()
-        .filter(|(_, pol)| matches!(pol, PredicatePolarity::Positive))
-        .map(|(pat, _)| u16::try_from(pat.min_len()).unwrap_or(u16::MAX))
-        .max()
-        .unwrap_or(0)
+fn positive_motif_len_bounds(
+    motif_preds: &[(&PrositePattern, PredicatePolarity)],
+) -> Option<(u16, u16)> {
+    let mut min_len = 0u16;
+    let mut max_len = u16::MAX;
+    for &(pat, pol) in motif_preds {
+        if matches!(pol, PredicatePolarity::Positive) {
+            let cb = pat.composition_bounds();
+            min_len = min_len.max(cb.min_len);
+            if let Some(hi) = cb.max_len {
+                max_len = max_len.min(hi);
+            }
+        }
+    }
+    (min_len > 0 || max_len < u16::MAX).then_some((min_len, max_len))
 }
 
 #[inline]
