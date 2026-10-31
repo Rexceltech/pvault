@@ -572,6 +572,7 @@ pub enum ProvenancePreset {
     WwPdb = 5,
     AlphaFoldDbV4 = 6,
     UnifiedStructures3d = 7,
+    NcbiTaxonomy = 8,
     Custom = 254,
 }
 
@@ -587,6 +588,7 @@ impl ProvenancePreset {
             5 => Some(Self::WwPdb),
             6 => Some(Self::AlphaFoldDbV4),
             7 => Some(Self::UnifiedStructures3d),
+            8 => Some(Self::NcbiTaxonomy),
             254 => Some(Self::Custom),
             _ => None,
         }
@@ -606,6 +608,9 @@ impl ProvenancePreset {
             "structures" | "unified-3d" | "unified_3d" | "structures-3d" => {
                 Some(Self::UnifiedStructures3d)
             }
+            "taxonomy" | "ncbi-taxonomy" | "ncbi_taxonomy" | "pvtax" | "taxdump" => {
+                Some(Self::NcbiTaxonomy)
+            }
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -615,7 +620,9 @@ impl ProvenancePreset {
     #[must_use]
     pub fn infer_from_filename(file_name: &str) -> Option<(Self, &'static str)> {
         let lower = file_name.to_ascii_lowercase();
-        if lower.contains("pfam") {
+        if lower.contains("pvtax") || lower.contains("taxonomy") || lower.contains("taxdump") {
+            Some((Self::NcbiTaxonomy, "2026_01"))
+        } else if lower.contains("pfam") {
             Some((Self::PfamA, "37.0"))
         } else if lower.contains("uniref30_2601") {
             Some((Self::UniRef30, "2026_01"))
@@ -631,6 +638,8 @@ impl ProvenancePreset {
             && !lower.contains("afdb")
         {
             Some((Self::UniProtSwissProt, "latest"))
+        } else if lower.contains("colabfold_envdb_2023") || lower.contains("envdb_2023") {
+            Some((Self::ColabFoldEnvDb, "2023"))
         } else if lower.contains("colabfold_envdb_202108") || lower.contains("envdb") {
             Some((Self::ColabFoldEnvDb, "2021_08"))
         } else if lower.contains("afdb")
@@ -669,6 +678,7 @@ impl ProvenancePreset {
             Self::UnifiedStructures3d => {
                 "Unified 3D Structure Vault (wwPDB / AlphaFold DB / SCOPe)"
             }
+            Self::NcbiTaxonomy => "NCBI Taxonomy (National Center for Biotechnology Information)",
             Self::Custom => "Custom Biological Vault",
         }
     }
@@ -682,6 +692,32 @@ impl ProvenancePreset {
             Self::UniProtSwissProt => "https://www.uniprot.org/",
             Self::WwPdb => "https://www.wwpdb.org/",
             Self::AlphaFoldDbV4 | Self::UnifiedStructures3d => "https://alphafold.ebi.ac.uk/",
+            Self::NcbiTaxonomy => "https://www.ncbi.nlm.nih.gov/taxonomy",
+            Self::Custom => "",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn default_citation(self) -> &'static str {
+        match self {
+            Self::PfamA => "Mistry et al. (2021) Nucleic Acids Res. 49(D1):D412-D419",
+            Self::UniRef30 => {
+                "The UniProt Consortium (2023) Nucleic Acids Res. 51(D1):D523-D531; Mirdita et al. (2022) Nature Methods 19:679-682"
+            }
+            Self::UniProtSwissProt => {
+                "The UniProt Consortium (2023) Nucleic Acids Res. 51(D1):D523-D531"
+            }
+            Self::ColabFoldEnvDb => {
+                "Mirdita et al. (2022) Nature Methods 19:679-682; Mitchell et al. (2020) NAR"
+            }
+            Self::WwPdb => "wwPDB Consortium (2019) Nucleic Acids Res. 47(D1):D520-D528",
+            Self::AlphaFoldDbV4 | Self::UnifiedStructures3d => {
+                "Jumper et al. (2021) Nature 596:583-589; Varadi et al. (2024) NAR 52:D368-D375; wwPDB Consortium (2019) NAR 47:D520-D528"
+            }
+            Self::NcbiTaxonomy => {
+                "Schoch CL et al. NCBI Taxonomy: a comprehensive update on curation, resources and tools. Database (Oxford). 2020;2020:baaa062."
+            }
             Self::Custom => "",
         }
     }
@@ -691,6 +727,9 @@ impl ProvenancePreset {
         match self {
             Self::PfamA | Self::WwPdb => OwnedLicensePolicy::PublicDomainCc0 {
                 license_url: "https://creativecommons.org/publicdomain/zero/1.0/".to_owned(),
+            },
+            Self::NcbiTaxonomy => OwnedLicensePolicy::PublicDomainCc0 {
+                license_url: "https://www.ncbi.nlm.nih.gov/home/about/policies/".to_owned(),
             },
             Self::UniRef30 => OwnedLicensePolicy::AttributionCcBy4 {
                 license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),

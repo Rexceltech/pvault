@@ -2,7 +2,8 @@
 
 use super::{build_provenance_from_cli, open_vault_service, read_proc_status_mib};
 use crate::{
-    ExportPdbArgs, Ingest3dArgs, IngestArgs, InspectArgs, InspectScope, Merge3dArgs, Train3diArgs,
+    ExportPdbArgs, Ingest3dArgs, IngestArgs, IngestTaxonomyArgs, InspectArgs, InspectScope,
+    Merge3dArgs, Train3diArgs,
 };
 use pvault_core::types::{
     ClusterId, DatasetProvenance, LicenseKind, P3dSectionKind, Residue, SeqId, StructureSource,
@@ -70,6 +71,43 @@ pub(crate) fn cmd_ingest(
         total_elapsed
     );
     prewarm_companion_p3d_join_for_vault(&args.output, explicit_p3d);
+    Ok(())
+}
+
+pub(crate) fn cmd_ingest_taxonomy(args: &IngestTaxonomyArgs) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let source = pvault_storage::taxonomy::TaxonomyInputSource::detect(&args.input)?;
+    let stats = pvault_storage::taxonomy::TaxPvtaxBuilder::build_to_file(
+        &source,
+        &args.output,
+        &args.release,
+    )?;
+    let elapsed = t0.elapsed();
+    let peak_rss = read_proc_status_mib("VmHWM:");
+    if args.json {
+        let val = serde_json::json!({
+            "output_path": args.output,
+            "release": args.release,
+            "num_nodes": stats.num_nodes,
+            "num_internal_clades": stats.num_internal_clades,
+            "max_tax_id": stats.max_tax_id,
+            "output_bytes": stats.total_bytes,
+            "elapsed_secs": elapsed.as_secs_f64(),
+            "peak_rss_mib": peak_rss,
+        });
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!(
+            "Ingested {} NCBI taxonomy nodes ({} internal clades, max_tax_id={}) into {} ({:.2} MiB)\n  Total Time: {:.2?} (Peak RSS: {:.1} MiB)",
+            stats.num_nodes,
+            stats.num_internal_clades,
+            stats.max_tax_id,
+            args.output.display(),
+            (stats.total_bytes as f64) / (1024.0 * 1024.0),
+            elapsed,
+            peak_rss,
+        );
+    }
     Ok(())
 }
 
@@ -535,6 +573,15 @@ fn inspect_vault_overview(
         );
     }
     print!("{}", format_provenance_block_text(&overview.provenance));
+    if let Some(ref tax_prov) = overview.companion_taxonomy_provenance {
+        println!(
+            "  Companion Taxonomy (tax.pvtax): {} (release {}, {} [{}])",
+            tax_prov.source_name,
+            tax_prov.release_version,
+            tax_prov.license_policy.as_borrowed().spdx_id(),
+            tax_prov.source_url,
+        );
+    }
     print!(
         "{}",
         format_p3d_constituent_sources_text(

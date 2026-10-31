@@ -18,7 +18,9 @@ use crate::format::{
     HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter, RawHeader, build_dom_sidecar_bytes,
     compute_header_crc32c, dom_sidecar_companion_path, pvpack_companion_path,
 };
-use crate::metadata::{HeaderPageCodec, MetadataSectionOutput, StreamingMetadataBuilder};
+use crate::metadata::{
+    CsrStringSpool, HeaderPageCodec, MetadataSectionOutput, StreamingMetadataBuilder,
+};
 use crate::spool::{
     SectionPayload, StagingTargetGuard, preallocate_file, staging_path, write_zero_padding,
 };
@@ -242,9 +244,22 @@ impl VaultWriter {
         if let Some(ref mut st) = self.sink_state {
             st.assembled.meta_builder.set_spool_dir(dir.clone());
             st.spool_dir = Some(dir.clone());
+            if let Some(pvtax) = crate::taxonomy::TaxPvtaxView::auto_discover_for_vault_path(
+                &dir.join("vault.pvault"),
+            ) {
+                st.assembled.meta_builder.set_taxonomy_fallback(pvtax);
+            }
         }
         self.spool_dir = Some(dir);
         self
+    }
+
+    /// Explicitly attaches a companion [`crate::taxonomy::TaxPvtaxView`] side-table for organism-name
+    /// fallback during Section 4 finalization (`RM-89`).
+    pub fn set_taxonomy_fallback(&mut self, pvtax: std::sync::Arc<crate::taxonomy::TaxPvtaxView>) {
+        if let Some(ref mut st) = self.sink_state {
+            st.assembled.meta_builder.set_taxonomy_fallback(pvtax);
+        }
     }
 
     /// Overrides the Section 1 and Section 3 spooling thresholds (`cluster_dir_spool_threshold` and
@@ -517,8 +532,24 @@ impl VaultWriter {
         );
         meta_builder.set_family_mapping_mode(family_mapping_mode);
         let family_names = std::mem::take(&mut state.assembled.family_names);
-        let metadata_section = meta_builder
-            .finish_spooled_with_pack(family_names, Some(&mut state.assembled.delta_arena))?;
+        meta_builder.seal_and_flush_to_cold_pack(&mut state.assembled.delta_arena)?;
+
+        let spool_dir = state.spool_dir.as_deref();
+        let sec4_ctx = Section4FinalizeContext {
+            meta_builder,
+            family_names,
+        };
+        let syncmer_job = SyncmerShardFinalizeJob {
+            raw_clusters: &mut state.assembled.raw_clusters,
+            seq_dir: &mut state.assembled.seq_dir,
+            centroid_arena: &mut state.assembled.centroid_arena,
+            syncmer_index: &mut state.assembled.syncmer_index,
+            biophys_index: &mut state.assembled.biophys_index,
+            spool_dir,
+        };
+        let (sec4_res, syncmer_res) = rayon::join(|| sec4_ctx.execute(), || syncmer_job.execute());
+        let metadata_section = sec4_res?;
+        syncmer_res?;
 
         let ctx = FinalizeWriteContext {
             tables: &tables,
@@ -830,5 +861,37 @@ impl VaultWriter {
         crate::spool::sync_parent_dir(target_path);
         guard.disarm();
         Ok(written_header)
+    }
+}
+
+struct Section4FinalizeContext {
+    meta_builder: StreamingMetadataBuilder,
+    family_names: CsrStringSpool,
+}
+
+impl Section4FinalizeContext {
+    fn execute(self) -> anyhow::Result<MetadataSectionOutput> {
+        self.meta_builder
+            .finish_spooled_with_pack(self.family_names, None)
+    }
+}
+
+struct SyncmerShardFinalizeJob<'a> {
+    raw_clusters: &'a mut ClusterDirSink,
+    seq_dir: &'a mut SeqDirSink,
+    centroid_arena: &'a mut CentroidArenaSink,
+    syncmer_index: &'a mut SyncmerIndexSink,
+    biophys_index: &'a mut BiophysIndexSink,
+    spool_dir: Option<&'a Path>,
+}
+
+impl SyncmerShardFinalizeJob<'_> {
+    fn execute(self) -> anyhow::Result<()> {
+        self.raw_clusters.finalize_section()?;
+        self.seq_dir.finalize_section()?;
+        self.centroid_arena.finalize_section()?;
+        self.syncmer_index.finalize_section(self.spool_dir)?;
+        self.biophys_index.finalize_section()?;
+        Ok(())
     }
 }

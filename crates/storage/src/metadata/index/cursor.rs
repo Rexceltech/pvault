@@ -195,66 +195,6 @@ impl<'a> SortedStemJoinCursor<'a> {
         });
     }
 
-    #[inline]
-    fn gallop_first_stem_lt(&self, start_b: usize, target_stem: &str) -> usize {
-        let mut lo = start_b;
-        let mut step = 1usize;
-        while lo + step < self.n_buckets {
-            let idx = lo + step;
-            let is_lt = self
-                .meta
-                .bucket_first_stem_cmp(idx, target_stem)
-                .is_some_and(|(ord, _)| ord.is_lt());
-            if is_lt {
-                lo = idx;
-                step <<= 1;
-            } else {
-                break;
-            }
-        }
-        let mut left = lo;
-        let mut right = (lo + step).min(self.n_buckets);
-        while left < right {
-            let mid = left + (right - left) / 2;
-            let first_lt = self
-                .meta
-                .bucket_first_stem_cmp(mid, target_stem)
-                .is_some_and(|(ord, _)| ord.is_lt());
-            if first_lt {
-                left = mid + 1;
-            } else {
-                right = mid;
-            }
-        }
-        left
-    }
-
-    #[inline]
-    fn gallop_first_acc_le(&self, start_b: usize, target: &str) -> usize {
-        let mut lo = start_b;
-        let mut step = 1usize;
-        while lo + step < self.n_buckets {
-            let idx = lo + step;
-            if self.meta.bucket_first_acc_le(idx, target) {
-                lo = idx;
-                step <<= 1;
-            } else {
-                break;
-            }
-        }
-        let mut left = lo + 1;
-        let mut right = (lo + step).min(self.n_buckets);
-        while left < right {
-            let mid = left + (right - left) / 2;
-            if self.meta.bucket_first_acc_le(mid, target) {
-                left = mid + 1;
-            } else {
-                right = mid;
-            }
-        }
-        left.saturating_sub(1).max(start_b)
-    }
-
     fn advance_to_candidate_bucket(&mut self, stem: &str, is_monotonic: bool) -> Option<usize> {
         let stem_bytes = stem.as_bytes();
         if is_monotonic && let Some(cur_b) = self.cached_bucket_idx {
@@ -267,23 +207,19 @@ impl<'a> SortedStemJoinCursor<'a> {
                 if cur_b + 1 >= self.n_buckets {
                     return None;
                 }
-                let (ord_next, starts_next) = self.meta.bucket_first_stem_cmp(cur_b + 1, stem)?;
-                if ord_next.is_gt() && !starts_next {
+                if self.meta.bucket_first_stem_gt_non_prefix(cur_b + 1, stem) {
                     // Inter-bucket gap miss: `last_stem(cur_b) < stem < first_stem(cur_b + 1)`
                     return None;
                 }
-                let pos = self.gallop_first_stem_lt(cur_b + 1, stem);
-                let target_b = pos.saturating_sub(1).max(cur_b + 1);
+                let target_b = self.meta.find_candidate_bucket_by_stem(stem).max(cur_b + 1);
                 self.load_bucket(target_b);
             }
         } else {
-            let (ord_first, starts_first) = self.meta.bucket_first_stem_cmp(0, stem)?;
-            if ord_first.is_gt() && !starts_first {
+            if self.meta.bucket_first_stem_gt_non_prefix(0, stem) {
                 return None;
             }
             let cand_b = self.meta.find_candidate_bucket_by_stem(stem);
-            let (ord0, starts0) = self.meta.bucket_first_stem_cmp(cand_b, stem)?;
-            if ord0.is_gt() && !starts0 {
+            if self.meta.bucket_first_stem_gt_non_prefix(cand_b, stem) {
                 return None;
             }
             if self.cached_bucket_idx == Some(cand_b) {
@@ -301,10 +237,9 @@ impl<'a> SortedStemJoinCursor<'a> {
                 .is_lt();
         if all_lt {
             if active_b + 1 < self.n_buckets
-                && self
+                && !self
                     .meta
-                    .bucket_first_stem_cmp(active_b + 1, stem)
-                    .is_some_and(|(ord, st)| ord.is_le() || st)
+                    .bucket_first_stem_gt_non_prefix(active_b + 1, stem)
             {
                 active_b += 1;
                 self.load_bucket(active_b);
@@ -382,10 +317,7 @@ impl<'a> SortedStemJoinCursor<'a> {
             max_matches,
         };
         for over_b in (active_b + 1)..self.n_buckets {
-            let Some((ord0, starts0)) = self.meta.bucket_first_stem_cmp(over_b, stem) else {
-                break;
-            };
-            if ord0.is_gt() && !starts0 {
+            if self.meta.bucket_first_stem_gt_non_prefix(over_b, stem) {
                 break;
             }
             if !self.meta.scan_single_bucket_stem_matches(
@@ -400,13 +332,12 @@ impl<'a> SortedStemJoinCursor<'a> {
     }
 
     /// Resolves an exact bare accession `target` (without `/start-end` domain range suffix) in
-    /// amortized $O(1)$ / $O(\log(\Delta b))$ time when probes are supplied in ascending ASCII order.
+    /// amortized $O(1)$ / $O(\log S + \log 64)$ time when probes are supplied in ascending ASCII order.
     ///
     /// Guarantees bit-for-bit identical `Option<SeqId>` results to [`MetadataIndex::lookup_accession`]
     /// for bare accessions (including both species-interned `UniRef100_<ACC>` slots where `sp_id != 0`
-    /// and overflow slots where `sp_id == 0`), while galloping across bucket headers from the
-    /// previous bucket position and lazily decoding bucket slots only up to the target position
-    /// with zero heap allocations.
+    /// and overflow slots where `sp_id == 0`), using the Section 4 Superblock-LCP Fence Directory
+    /// and lazily decoding bucket slots only up to the target position with zero heap allocations.
     #[must_use]
     pub fn lookup_exact_monotonic(&mut self, target: &str) -> Option<SeqId> {
         if self.n_buckets == 0 || target.is_empty() {
@@ -421,7 +352,7 @@ impl<'a> SortedStemJoinCursor<'a> {
             if cur_b + 1 >= self.n_buckets || !self.meta.bucket_first_acc_le(cur_b + 1, target) {
                 cur_b
             } else {
-                self.gallop_first_acc_le(cur_b + 1, target)
+                self.meta.find_candidate_bucket(target).max(cur_b + 1)
             }
         } else {
             if !self.meta.bucket_first_acc_le(0, target) {

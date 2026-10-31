@@ -47,7 +47,11 @@ fn compact_vault_overview_for_mcp(
     dto: pvault_query::service::VaultOverviewDto,
 ) -> anyhow::Result<Value> {
     let mut val = serde_json::to_value(dto)?;
-    for key in ["provenance", "structure_provenance"] {
+    for key in [
+        "provenance",
+        "structure_provenance",
+        "companion_taxonomy_provenance",
+    ] {
         if let Some(obj) = val.get_mut(key).and_then(Value::as_object_mut) {
             obj.remove("merkle_root_sha256");
             obj.remove("biological_content_digest");
@@ -68,6 +72,13 @@ fn compact_vault_overview_for_mcp(
             }
         }
     }
+    if let Some(root) = val.as_object_mut() {
+        for opt_key in ["structure_provenance", "companion_taxonomy_provenance"] {
+            if root.get(opt_key).is_some_and(Value::is_null) {
+                root.remove(opt_key);
+            }
+        }
+    }
     if let Some(sources) = val
         .get_mut("structure_sources")
         .and_then(Value::as_array_mut)
@@ -79,6 +90,7 @@ fn compact_vault_overview_for_mcp(
                 obj.remove("source_name");
                 obj.remove("source_version");
                 obj.remove("is_experimental");
+                obj.remove("license_kind");
             }
         }
     }
@@ -234,6 +246,7 @@ impl<S: VaultStorage> McpServer<S> {
                 "has_more": report.summary.has_more,
                 "length_bucket_histogram": report.summary.length_bucket_histogram,
                 "top_tax_ids": report.summary.top_tax_ids,
+                "top_superkingdoms": report.summary.top_superkingdoms,
                 "records": report.summary.records,
             }));
         }
@@ -252,6 +265,7 @@ impl<S: VaultStorage> McpServer<S> {
             "has_more": report.summary.has_more,
             "length_bucket_histogram": report.summary.length_bucket_histogram,
             "top_tax_ids": report.summary.top_tax_ids,
+            "top_superkingdoms": report.summary.top_superkingdoms,
             "records": report.summary.records,
         }))
     }
@@ -457,6 +471,10 @@ mod tests {
             structure_provenance: Some(DatasetProvenance::from_preset(
                 ProvenancePreset::UnifiedStructures3d,
                 "v4",
+            )),
+            companion_taxonomy_provenance: Some(DatasetProvenance::from_preset(
+                ProvenancePreset::NcbiTaxonomy,
+                "2026_01",
             )),
             structure_sources,
         };

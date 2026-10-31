@@ -387,9 +387,17 @@ struct RawHeaderPage {
     non_empty: bool,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum PageArenaDestination {
+    #[default]
+    InlineSection4,
+    ExternalColdPack,
+}
+
 /// Bounded-memory spooler for 128-sequence binary-encoded header pages (`page_offsets` + `page_arena`).
 pub struct HeaderPageSpooler {
     page_codec: HeaderPageCodec,
+    arena_dest: PageArenaDestination,
     page_count: u32,
     page_arena_byte_len: u64,
     page_offsets_mem: Vec<u64>,
@@ -409,6 +417,7 @@ impl HeaderPageSpooler {
     pub fn new(page_codec: HeaderPageCodec) -> Self {
         Self {
             page_codec,
+            arena_dest: PageArenaDestination::InlineSection4,
             page_count: 0,
             page_arena_byte_len: 0,
             page_offsets_mem: Vec::new(),
@@ -705,6 +714,7 @@ impl HeaderPageSpooler {
         }
 
         if let Some(pack) = cold_pack {
+            self.arena_dest = PageArenaDestination::ExternalColdPack;
             for comp_opt in compressed_batch {
                 let entry: u64 = if let Some(ref comp) = comp_opt {
                     self.has_non_empty_pages = true;
@@ -755,6 +765,18 @@ impl HeaderPageSpooler {
         Ok(())
     }
 
+    /// Seals any partial trailing 128-sequence page and flushes all queued pages into `cold_pack`
+    /// so Section 4 finalization can execute concurrently without holding `&mut ColdPackSink`.
+    pub fn seal_and_flush_to_cold_pack(
+        &mut self,
+        spool_dir: Option<&Path>,
+        cold_pack: &mut ColdPackSink,
+    ) -> anyhow::Result<()> {
+        self.arena_dest = PageArenaDestination::ExternalColdPack;
+        self.seal_current_page_with_pack(spool_dir, Some(cold_pack))?;
+        self.flush_queued_pages_with_pack(spool_dir, Some(cold_pack))
+    }
+
     /// Finalizes any partial trailing page, compresses all remaining queued pages, and writes
     /// `page_offsets: [u64; page_count + 1]` + `page_arena` into `out`.
     pub fn finish_into<W: Write>(
@@ -766,16 +788,19 @@ impl HeaderPageSpooler {
     }
 
     /// Finalizes any partial trailing page and writes `page_dir` + `page_arena` into `out`.
-    /// When `cold_pack` is `Some`, writes self-describing `[u64; page_count]` entries and
-    /// `page_arena_byte_len = 0`.
+    /// When `cold_pack` is `Some` (or `seal_and_flush_to_cold_pack` was called), writes
+    /// self-describing `[u64; page_count]` entries and `page_arena_byte_len = 0`.
     pub fn finish_into_with_pack<W: Write>(
         mut self,
         spool_dir: Option<&Path>,
         mut cold_pack: Option<&mut ColdPackSink>,
         out: &mut W,
     ) -> anyhow::Result<()> {
+        if cold_pack.is_some() {
+            self.arena_dest = PageArenaDestination::ExternalColdPack;
+        }
         self.seal_current_page_with_pack(spool_dir, cold_pack.as_deref_mut())?;
-        self.flush_queued_pages_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+        self.flush_queued_pages_with_pack(spool_dir, cold_pack)?;
 
         // Phase 2 (`INV-P2-PROSE-DESC`): When zero non-empty prose descriptions exist in the vault
         // (e.g., `pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`, `pfam_a`), elide `page_offsets` entirely (`0` pages, `0 B`)!
@@ -789,7 +814,7 @@ impl HeaderPageSpooler {
             return Ok(());
         }
 
-        if cold_pack.is_some() {
+        if self.arena_dest == PageArenaDestination::ExternalColdPack {
             anyhow::ensure!(
                 self.page_arena_byte_len == 0
                     && self.page_arena_mem.is_empty()

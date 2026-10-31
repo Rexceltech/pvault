@@ -3,17 +3,19 @@
 
 use super::fasta_tsv::FlatHeaderSpan;
 use super::orphan_headers::{
-    HeaderStreamBatch, HeaderStreamCursor, OrphanHeaderStore, stream_headers_to_channel,
+    HeaderStreamBatch, HeaderStreamCursor, OrphanHeaderStore, TaxMappingLookup,
+    stream_headers_to_channel,
 };
 use super::quartet_spool::BucketRecordArena;
 use super::quartet_types::{
-    CompactIdIndex, CorpusSeqSpan, FfindexRecordStream, KeyedRecordStream, MemberSeqId,
-    QuartetCorpusLimits, SpanSlot, decode_unified_spool_record, ffindex_companion_path,
+    CompactIdIndex, CorpusSeqSpan, FfindexRecordStream, FfindexSpanDirectory, KeyedRecordStream,
+    MemberSeqId, PackedFfindexSpan, QuartetCorpusLimits, SpanSlot, decode_unified_spool_record,
+    ffindex_companion_path, map_readonly_optional, trim_ffindex_record_bytes,
 };
 use super::{
     BorrowedHeaderView, BufferedFileStream, ClusterProfileAccumulator,
     PARALLEL_CIGAR_CLUSTER_BATCH, PARALLEL_CIGAR_ROW_BATCH, has_ext_ci, open_buffered_stream,
-    parse_ascii_u16, parse_ascii_u32, trim_ascii_slice,
+    parse_ascii_u16, parse_ascii_u32, parse_fasta_header_view, trim_ascii_slice,
 };
 use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{
@@ -196,6 +198,72 @@ impl InMemoryQuartetCorpus {
     }
 }
 
+/// Zero-copy `mmap`-backed `MMseqs2` `exprofiledb` `ffindex` corpus (`RM-83`, `Plan §1.3`).
+pub(crate) struct DirectFfindexCorpus {
+    hdr_mmap: Option<memmap2::Mmap>,
+    hdr_dir: FfindexSpanDirectory,
+    seq_mmap: Option<memmap2::Mmap>,
+    seq_dir: FfindexSpanDirectory,
+    tax_mapping: Option<TaxMappingLookup>,
+}
+
+impl DirectFfindexCorpus {
+    pub(crate) fn try_open(
+        header_data: &Path,
+        header_index: &Path,
+        seq_data: &Path,
+        seq_index: &Path,
+        limits: QuartetCorpusLimits,
+    ) -> anyhow::Result<Option<Self>> {
+        let seq_len = std::fs::metadata(seq_data).map_or(0, |m| m.len());
+        let hdr_len = std::fs::metadata(header_data).map_or(0, |m| m.len());
+        let total_len = seq_len.saturating_add(hdr_len);
+        if total_len > limits.max_in_memory_arena_bytes as u64 {
+            return Ok(None);
+        }
+        let seq_mmap = map_readonly_optional(seq_data)?;
+        let hdr_mmap = map_readonly_optional(header_data)?;
+        let (seq_res, hdr_res) = rayon::join(
+            || FfindexSpanDirectory::parse_from_index(seq_index, seq_len, limits.max_dense_mem_id),
+            || {
+                FfindexSpanDirectory::parse_from_index(
+                    header_index,
+                    hdr_len,
+                    limits.max_dense_mem_id,
+                )
+            },
+        );
+        let seq_dir = seq_res?;
+        let hdr_dir = hdr_res?;
+        let tax_mapping = TaxMappingLookup::open_optional(header_data);
+        Ok(Some(Self {
+            hdr_mmap,
+            hdr_dir,
+            seq_mmap,
+            seq_dir,
+            tax_mapping,
+        }))
+    }
+
+    #[inline]
+    fn raw_seq_slice(&self, span: PackedFfindexSpan) -> Option<&[u8]> {
+        let mmap = self.seq_mmap.as_ref()?;
+        let start = span.offset();
+        let end = start.checked_add(span.byte_len())?;
+        let raw = mmap.get(start..end)?;
+        Some(trim_ffindex_record_bytes(raw))
+    }
+
+    #[inline]
+    fn raw_hdr_str(&self, span: PackedFfindexSpan) -> Option<&str> {
+        let mmap = self.hdr_mmap.as_ref()?;
+        let start = span.offset();
+        let end = start.checked_add(span.byte_len())?;
+        let raw = mmap.get(start..end)?;
+        std::str::from_utf8(trim_ffindex_record_bytes(raw)).ok()
+    }
+}
+
 #[derive(Default)]
 struct QuartetWorkerScratch {
     centroid_seq: Vec<Residue>,
@@ -212,6 +280,9 @@ pub(crate) enum BatchRecordSource<'a> {
         seq_arena: &'a [Residue],
         seq_spans: &'a [CorpusSeqSpan],
         seq_index: &'a CompactIdIndex,
+    },
+    DirectFfindexMmap {
+        corpus: &'a DirectFfindexCorpus,
     },
     BucketArena {
         arena: &'a BucketRecordArena,
@@ -231,6 +302,11 @@ impl BatchRecordSource<'_> {
                 let seq_slot = seq_index.get(mid)?;
                 let sp = seq_spans.get(seq_slot)?;
                 Some(sp.len.get())
+            }
+            Self::DirectFfindexMmap { corpus } => {
+                let span = corpus.seq_dir.get(mid)?;
+                let slice = corpus.raw_seq_slice(span)?;
+                u16::try_from(slice.len()).ok()
             }
             Self::BucketArena { arena, .. } => {
                 let raw = arena.get_raw_record(mid)?;
@@ -267,6 +343,21 @@ impl BatchRecordSource<'_> {
                 let s = usize::try_from(sp.offset).unwrap_or(usize::MAX);
                 let e = s.saturating_add(usize::from(sp.len.get()));
                 Ok(seq_arena.get(s..e))
+            }
+            Self::DirectFfindexMmap { corpus } => {
+                let Some(span) = corpus.seq_dir.get(mid) else {
+                    return Ok(None);
+                };
+                let Some(raw) = corpus.raw_seq_slice(span) else {
+                    return Ok(None);
+                };
+                seq_out.clear();
+                seq_out.reserve(raw.len());
+                seq_out.extend(raw.iter().filter_map(|&b| Residue::from_ascii(b)));
+                if seq_out.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(seq_out.as_slice()))
             }
             Self::BucketArena { arena, .. } => {
                 let Some(raw) = arena.get_raw_record(mid) else {
@@ -342,6 +433,12 @@ impl BatchRecordSource<'_> {
                     )))
                 }
             }
+            Self::DirectFfindexMmap { corpus } => Ok(Self::resolve_direct_ffindex_seq_and_header(
+                corpus,
+                mid,
+                seq_out,
+                fallback_acc,
+            )),
             Self::BucketArena {
                 arena,
                 orphan_headers,
@@ -368,6 +465,57 @@ impl BatchRecordSource<'_> {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn resolve_direct_ffindex_seq_and_header<'s, 'hr>(
+        corpus: &'s DirectFfindexCorpus,
+        mid: MemberSeqId,
+        seq_out: &'s mut Vec<Residue>,
+        fallback_acc: &'hr mut String,
+    ) -> Option<(&'s [Residue], BorrowedHeaderView<'hr>)>
+    where
+        's: 'hr,
+    {
+        let seq_span = corpus.seq_dir.get(mid)?;
+        let raw_seq = corpus.raw_seq_slice(seq_span)?;
+        seq_out.clear();
+        seq_out.reserve(raw_seq.len());
+        seq_out.extend(raw_seq.iter().filter_map(|&b| Residue::from_ascii(b)));
+        if seq_out.is_empty() {
+            return None;
+        }
+        let mapped_tax = corpus
+            .tax_mapping
+            .as_ref()
+            .and_then(|m| m.lookup_by_mid(mid.0));
+        if let Some(hdr_span) = corpus.hdr_dir.get(mid)
+            && let Some(hdr_str) = corpus.raw_hdr_str(hdr_span)
+        {
+            let view = parse_fasta_header_view(hdr_str);
+            if !view.accession.is_empty() {
+                return Some((
+                    seq_out.as_slice(),
+                    BorrowedHeaderView {
+                        accession: view.accession,
+                        description: view.description,
+                        tax_id: view.tax_id.or(mapped_tax),
+                        pre_meta: None,
+                    },
+                ));
+            }
+        }
+        fallback_acc.clear();
+        let _ = write!(fallback_acc, "seq_{}", mid.0);
+        Some((
+            seq_out.as_slice(),
+            BorrowedHeaderView {
+                accession: fallback_acc.as_str(),
+                description: "",
+                tax_id: mapped_tax,
+                pre_meta: None,
+            },
+        ))
     }
 }
 
@@ -1566,30 +1714,35 @@ mod tests {
         Ok(())
     }
 
+    fn write_test_ffindex(
+        dir: &std::path::Path,
+        name: &str,
+        records: &[(u32, &[u8])],
+    ) -> anyhow::Result<()> {
+        use std::io::Write as _;
+        let mut data_f = std::fs::File::create(dir.join(name))?;
+        let mut idx_f = std::fs::File::create(dir.join(format!("{name}.index")))?;
+        let mut offset = 0u64;
+        for &(id, payload) in records {
+            data_f.write_all(payload)?;
+            data_f.write_all(b"\n\0")?;
+            let len = (payload.len() + 2) as u64;
+            writeln!(idx_f, "{id}\t{offset}\t{len}")?;
+            offset += len;
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_exprofile_ffindex_quartet_in_memory_and_bucket_spool_bijection() -> anyhow::Result<()> {
         use crate::a3m_ingest::{
             ColabFoldQuartetLayout, IngestFormat, IngestSource,
             parse_colabfold_tsv_quartet_with_limits, quartet_types::resolve_colabfold_tsv_quartet,
         };
-        use std::io::Write as _;
 
         let dir = tempfile::tempdir()?;
-        let write_ffindex = |name: &str, records: &[(u32, &[u8])]| -> anyhow::Result<()> {
-            let mut data_f = std::fs::File::create(dir.path().join(name))?;
-            let mut idx_f = std::fs::File::create(dir.path().join(format!("{name}.index")))?;
-            let mut offset = 0u64;
-            for &(id, payload) in records {
-                data_f.write_all(payload)?;
-                data_f.write_all(b"\n\0")?;
-                let len = (payload.len() + 2) as u64;
-                writeln!(idx_f, "{id}\t{offset}\t{len}")?;
-                offset += len;
-            }
-            Ok(())
-        };
-
-        write_ffindex(
+        write_test_ffindex(
+            dir.path(),
             "testdb_seq_h",
             &[
                 (
@@ -1603,7 +1756,8 @@ mod tests {
                 (2, b"SRR5579871_1772 Metagenomic contig protein"),
             ],
         )?;
-        write_ffindex(
+        write_test_ffindex(
+            dir.path(),
             "testdb_seq",
             &[
                 (0, b"ACDEFGHIKLMNPQRSTVWY"),
@@ -1612,7 +1766,8 @@ mod tests {
             ],
         )?;
         // Profile 0 has centroid mid=2 (singleton); Profile 1 has centroid mid=0 + member mid=1
-        write_ffindex(
+        write_test_ffindex(
+            dir.path(),
             "testdb_aln",
             &[
                 (0, b"2 40 1.00 1.0E-10 0 19 20 0 19 20 20M"),
@@ -1676,6 +1831,53 @@ mod tests {
         // Member 1 lacked OX= in header, so TaxId(9606) was supplied by testdb_mapping!
         assert_eq!(in_mem_clusters[1].members[1].tax_id, TaxId::new(9606));
         assert_eq!(spool_clusters[1].members[1].tax_id, TaxId::new(9606));
+
+        verify_binary_taxm_quartet_bijection(dir.path(), &quartet)
+    }
+
+    fn verify_binary_taxm_quartet_bijection(
+        dir: &std::path::Path,
+        quartet: &crate::a3m_ingest::ColabFoldTsvQuartet,
+    ) -> anyhow::Result<()> {
+        use crate::a3m_ingest::parse_colabfold_tsv_quartet_with_limits;
+        let mut bin_map = Vec::with_capacity(24);
+        for (mid, tid) in [(0u32, 6610u32), (1u32, 9606u32), (2u32, 0u32)] {
+            bin_map.extend_from_slice(&mid.to_le_bytes());
+            bin_map.extend_from_slice(&tid.to_le_bytes());
+        }
+        std::fs::write(dir.join("testdb_mapping"), &bin_map)?;
+        std::fs::write(
+            dir.join("testdb_mapping.dbtype"),
+            [0x13u8, 0x00, 0x17, 0x0c, 0x00],
+        )?;
+
+        let mut bin_direct = Vec::new();
+        parse_colabfold_tsv_quartet_with_limits(
+            quartet,
+            dir,
+            QuartetCorpusLimits::default(),
+            |c| {
+                bin_direct.push(c);
+                Ok(())
+            },
+        )?;
+        let mut bin_spool = Vec::new();
+        parse_colabfold_tsv_quartet_with_limits(
+            quartet,
+            dir,
+            QuartetCorpusLimits {
+                max_in_memory_arena_bytes: 0,
+                max_dense_mem_id: 0,
+            },
+            |c| {
+                bin_spool.push(c);
+                Ok(())
+            },
+        )?;
+        assert_eq!(bin_direct[0].members[0].tax_id, None);
+        assert_eq!(bin_direct[1].members[0].tax_id, TaxId::new(6610));
+        assert_eq!(bin_direct[1].members[1].tax_id, TaxId::new(9606));
+        assert_eq!(bin_spool[1].members[1].tax_id, TaxId::new(9606));
         Ok(())
     }
 }

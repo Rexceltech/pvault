@@ -22,6 +22,10 @@ impl<S: VaultStorage> VaultService<S> {
         match pred {
             // Tier 0: Index & Bitmap Operations
             FieldPredicate::TaxId(np) => Ok(self.eval_tax_id_predicate(np, candidates)),
+            FieldPredicate::Clade {
+                selectors,
+                polarity,
+            } => self.eval_clade_predicate(selectors, *polarity, candidates),
             FieldPredicate::Species(sp) => Ok(self.eval_species_predicate(sp, candidates)),
             FieldPredicate::FamilyId(np) => Ok(self.eval_family_id_predicate(np, candidates)),
             FieldPredicate::FamilyName(sp) => Ok(self.eval_family_name_predicate(sp, candidates)),
@@ -102,6 +106,21 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)
+    }
+
+    fn eval_clade_predicate(
+        &self,
+        selectors: &[pvault_storage::taxonomy::CladeSelector],
+        polarity: PredicatePolarity,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let meta = self.reader().metadata();
+        let mut pos_bm = RoaringBitmap::new();
+        for sel in selectors {
+            let bm = meta.eval_clade_bitmap(sel)?;
+            pos_bm |= bm.as_ref();
+        }
+        Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
     }
 
     #[inline]

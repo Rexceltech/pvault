@@ -201,8 +201,14 @@ impl<S: VaultStorage> VaultReader<S> {
                 "Corrupt .pvault container: MetadataArena (Section 4) is empty for non-empty vault with {expected_seqs} sequences"
             );
         }
-        let metadata = MetadataIndex::from_owned_bytes(meta_bytes)?
+        let mut metadata = MetadataIndex::from_owned_bytes(meta_bytes)?
             .with_cold_payload_source(storage.cold_payload_source());
+        if let Some(index_path) = storage.local_index_path()
+            && let Some(pvtax) =
+                crate::taxonomy::TaxPvtaxView::auto_discover_for_vault_path(index_path)
+        {
+            metadata.set_taxonomy(pvtax);
+        }
         if u64::from(metadata.num_seqs()) != expected_seqs {
             anyhow::bail!(
                 "Corrupt .pvault container: MetadataIndex num_seqs ({}) does not match header.num_seqs ({expected_seqs})",
@@ -343,6 +349,20 @@ impl<S: VaultStorage> VaultReader<S> {
     #[inline]
     pub const fn metadata(&self) -> &MetadataIndex {
         &self.metadata
+    }
+
+    /// Attaches a companion [`crate::taxonomy::TaxPvtaxView`] side-table to this reader's [`MetadataIndex`] (`RM-89`).
+    #[inline]
+    pub fn set_taxonomy(&mut self, pvtax: Arc<crate::taxonomy::TaxPvtaxView>) {
+        self.metadata.set_taxonomy(pvtax);
+    }
+
+    /// Builder-style attachment for a companion [`crate::taxonomy::TaxPvtaxView`] side-table (`RM-89`).
+    #[inline]
+    #[must_use]
+    pub fn with_taxonomy(mut self, pvtax: Arc<crate::taxonomy::TaxPvtaxView>) -> Self {
+        self.metadata.set_taxonomy(pvtax);
+        self
     }
 
     #[inline]

@@ -782,6 +782,98 @@ impl<'a> Parser<'a> {
         })
     }
 
+    pub(super) fn parse_clade_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut polarity = PredicatePolarity::Positive;
+        if self.consume_ident_eq("NOT").is_some() {
+            polarity = PredicatePolarity::Negated;
+        }
+
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            if !matches!(
+                self.next(),
+                Some(SpannedToken {
+                    tok: Token::LParen,
+                    ..
+                })
+            ) {
+                anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
+            }
+            let mut selectors = Vec::new();
+            loop {
+                let item_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                    )
+                })?;
+                let raw = extract_string_token(field_name, item_sp)?;
+                self.bump_nodes(1, item_sp.offset)?;
+                let sel = pvault_storage::taxonomy::CladeSelector::parse(&raw);
+                if !selectors.contains(&sel) {
+                    selectors.push(sel);
+                }
+                match self.peek() {
+                    Some(SpannedToken {
+                        tok: Token::Comma, ..
+                    }) => {
+                        self.next();
+                    }
+                    Some(SpannedToken {
+                        tok: Token::RParen, ..
+                    }) => {
+                        self.next();
+                        break;
+                    }
+                    Some(other) => anyhow::bail!(
+                        "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
+                        other.offset,
+                        other.tok
+                    ),
+                    None => anyhow::bail!(
+                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
+                    ),
+                }
+            }
+            return Ok(FieldPredicate::Clade {
+                selectors,
+                polarity,
+            });
+        }
+
+        if matches!(polarity, PredicatePolarity::Negated) {
+            anyhow::bail!("Expected 'IN' after 'NOT' for field '{field_name}'");
+        }
+
+        let op_sp = self
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Expected '=', '!=', or 'IN' after '{field_name}'"))?;
+        let Token::Op(op @ (CompOp::Eq | CompOp::Ne)) = op_sp.tok else {
+            anyhow::bail!(
+                "Field '{field_name}' only supports '=', '!=', or 'IN (...)' at byte offset {}",
+                op_sp.offset
+            );
+        };
+        let val_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected clade name or TaxId after '{}' for '{field_name}'",
+                op.as_str()
+            )
+        })?;
+        let raw = extract_string_token(field_name, val_sp)?;
+        let sel = pvault_storage::taxonomy::CladeSelector::parse(&raw);
+        let pol = if op == CompOp::Eq {
+            PredicatePolarity::Positive
+        } else {
+            PredicatePolarity::Negated
+        };
+        Ok(FieldPredicate::Clade {
+            selectors: vec![sel],
+            polarity: pol,
+        })
+    }
+
     pub(super) fn parse_motif_predicate(
         &mut self,
         field_name: &str,

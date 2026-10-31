@@ -234,9 +234,13 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
                 let Some(seq_id) = SeqId::new(raw_id) else {
                     continue;
                 };
-                let Some(tax_id) = meta_index.seq_tax_id(seq_id) else {
+                let Some(raw_tax_id) = meta_index.seq_tax_id(seq_id) else {
                     continue;
                 };
+                let tax_id = meta_index
+                    .taxonomy()
+                    .and_then(|pvtax| pvtax.normalize_to_species(raw_tax_id))
+                    .unwrap_or(raw_tax_id);
                 let Some(entry) = view.seq_entry(seq_id) else {
                     continue;
                 };

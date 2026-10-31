@@ -5,8 +5,8 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_inspect, cmd_lookup,
-    cmd_merge_3d, cmd_msa, cmd_train_3di,
+    cmd_asr, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
+    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
@@ -712,10 +712,29 @@ pub(crate) struct Train3diArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct IngestTaxonomyArgs {
+    /// Input NCBI taxdump directory (`nodes.dmp` + `names.dmp` [+ `merged.dmp`]) or `MMseqs2` binary `*_taxonomy` file
+    #[arg(short, long)]
+    pub(crate) input: PathBuf,
+    /// Output `.pvtax` file path (e.g. `data/tax.pvtax`)
+    #[arg(short, long)]
+    pub(crate) output: PathBuf,
+    /// Upstream NCBI Taxonomy release version (e.g. `2026_01`)
+    #[arg(long, default_value = "2026_01")]
+    pub(crate) release: String,
+    /// Emit structured JSON summary
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
     Ingest(IngestArgs),
+    /// Ingest NCBI Taxonomy (`nodes.dmp` + `names.dmp` or `MMseqs2` binary `*_taxonomy`) into a zero-copy `tax.pvtax` side-table
+    #[command(name = "ingest-taxonomy", visible_alias = "ingest_taxonomy")]
+    IngestTaxonomy(IngestTaxonomyArgs),
     /// Ingest PDB (`.pdb`/`.gz`), `ModelCIF`/`mmCIF` (`.cif`/`.gz`), directories, or `AlphaFold` `.tar` archives into a `.p3d` 3D Structure Vault
     #[command(name = "ingest-3d", visible_alias = "ingest3d")]
     Ingest3d(Ingest3dArgs),
@@ -775,6 +794,7 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Ingest(ref args) => cmd_ingest(args, explicit_p3d, compute_threads),
+        Commands::IngestTaxonomy(ref args) => cmd_ingest_taxonomy(args),
         Commands::Ingest3d(ref args) => cmd_ingest_3d(args, compute_threads),
         Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
         Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),

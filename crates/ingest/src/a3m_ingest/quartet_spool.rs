@@ -2,18 +2,20 @@
 //! (`pvault_ingest::a3m_ingest::quartet_spool`).
 
 use super::cigar_batch::{
-    AlnClusterStream, BatchRecordSource, CigarClusterBatch, CompactCigarRow, InMemoryQuartetCorpus,
-    build_cigar_batch_clusters_from_source, build_cigar_batch_range_clusters_from_source,
-    calibrate_tables_from_cigar_batch_range, encode_cigar_batch_directly_parallel,
-    encode_cigar_batch_range_directly_parallel, read_next_bucket_aln_batch_with_scratch,
+    AlnClusterStream, BatchRecordSource, CigarClusterBatch, CompactCigarRow, DirectFfindexCorpus,
+    InMemoryQuartetCorpus, build_cigar_batch_clusters_from_source,
+    build_cigar_batch_range_clusters_from_source, calibrate_tables_from_cigar_batch_range,
+    encode_cigar_batch_directly_parallel, encode_cigar_batch_range_directly_parallel,
+    read_next_bucket_aln_batch_with_scratch,
 };
 use super::orphan_headers::{
     HeaderStreamBatch, HeaderStreamCursor, OrphanHeaderBuilder, OrphanHeaderStore,
     stream_headers_to_channel_deferred,
 };
 use super::quartet_types::{
-    ColabFoldTsvQuartet, KeyedRecordStream, MemberSeqId, PackedRecordSpan, QuartetCorpusLimits,
-    UNIFIED_SPOOL_RECORD_PREFIX_BYTES, encode_unified_spool_payload, resolve_writable_spool_dir,
+    ColabFoldQuartetLayout, ColabFoldTsvQuartet, KeyedRecordStream, MemberSeqId, PackedRecordSpan,
+    QuartetCorpusLimits, UNIFIED_SPOOL_RECORD_PREFIX_BYTES, encode_unified_spool_payload,
+    resolve_writable_spool_dir,
 };
 use super::{MAX_DENSE_ROUTER_MID, packed_5bit_byte_len};
 use pvault_core::types::Residue;
@@ -1971,7 +1973,40 @@ pub(crate) fn parse_colabfold_tsv_quartet_into_sink_with_limits<S: QuartetCluste
     limits: QuartetCorpusLimits,
     sink: &mut S,
 ) -> anyhow::Result<usize> {
-    if let Some(in_mem) = InMemoryQuartetCorpus::try_load(&quartet.header, &quartet.seq, limits)? {
+    if let ColabFoldQuartetLayout::ExprofileFfindex {
+        header_data,
+        header_index,
+        seq_data,
+        seq_index,
+        ..
+    } = quartet.layout()
+    {
+        if let Some(direct) = DirectFfindexCorpus::try_open(
+            &header_data,
+            &header_index,
+            &seq_data,
+            &seq_index,
+            limits,
+        )? {
+            let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
+            let mut batch = CigarClusterBatch::new();
+            let source = BatchRecordSource::DirectFfindexMmap { corpus: &direct };
+            let mut cluster_count = 0usize;
+            loop {
+                batch.clear();
+                let eof = aln_stream.read_next_batch(&mut batch)?;
+                if !batch.is_empty() {
+                    cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+                }
+                if eof {
+                    break;
+                }
+            }
+            return Ok(cluster_count);
+        }
+    } else if let Some(in_mem) =
+        InMemoryQuartetCorpus::try_load(&quartet.header, &quartet.seq, limits)?
+    {
         let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
         let mut batch = CigarClusterBatch::new();
         let source = BatchRecordSource::InMemory {

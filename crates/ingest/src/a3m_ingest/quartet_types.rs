@@ -3,16 +3,15 @@
 
 use super::{
     BorrowedHeaderView, BufferedFileStream, DEFAULT_MAX_DENSE_MEM_ID,
-    DEFAULT_MAX_IN_MEMORY_ARENA_BYTES, STREAM_BUF_CAPACITY, has_ext_ci, open_buffered_stream,
-    pack_residues_5bit, packed_5bit_byte_len, parse_ascii_u32, trim_ascii_slice,
-    unpack_residues_5bit,
+    DEFAULT_MAX_IN_MEMORY_ARENA_BYTES, has_ext_ci, open_buffered_stream, pack_residues_5bit,
+    packed_5bit_byte_len, parse_ascii_u32, trim_ascii_slice, unpack_residues_5bit,
 };
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use memmap2::{Advice, Mmap};
 use pvault_core::types::{Residue, TaxId};
 use pvault_storage::spool::BufTempFile;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -187,43 +186,103 @@ pub(crate) fn resolve_colabfold_tsv_quartet(input: &Path) -> Option<ColabFoldTsv
     resolve_quartet_in_dir_by_stem(dir, base_stem)
 }
 
-/// Zero-expansion streaming reader for an `MMseqs2` `ffindex` pair (`<name>` + `<name>.index`,
-/// `INV-INGEST-EXPROFILE-ZERO-EXPAND`).
+const FFINDEX_EVICT_WINDOW_BYTES: usize = 64 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn map_readonly_optional(path: &Path) -> anyhow::Result<Option<Mmap>> {
+    Ok(map_readonly_file_and_mmap_optional(path)?.map(|(_, m)| m))
+}
+
+#[inline]
+fn map_readonly_file_and_mmap_optional(path: &Path) -> anyhow::Result<Option<(File, Mmap)>> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    #[expect(
+        unsafe_code,
+        reason = "read-only mmap over immutable MMseqs2 ffindex file"
+    )]
+    // SAFETY: `file` is an immutable on-disk `MMseqs2` `ffindex` data or `.index` file.
+    let mmap = unsafe { Mmap::map(&file)? };
+    Ok(Some((file, mmap)))
+}
+
+#[inline]
+pub(crate) fn trim_ffindex_record_bytes(slice: &[u8]) -> &[u8] {
+    let mut end = slice.len();
+    while end > 0 && matches!(slice[end - 1], 0 | b'\n' | b'\r' | b' ' | b'\t') {
+        end -= 1;
+    }
+    &slice[..end]
+}
+
+/// Zero-copy `mmap`-backed streaming reader for an `MMseqs2` `ffindex` pair (`<name>` + `<name>.index`,
+/// `INV-INGEST-EXPROFILE-ZERO-EXPAND`, `RM-83`).
 pub(crate) struct FfindexRecordStream {
-    index_reader: BufReader<File>,
-    data_reader: BufReader<File>,
+    index_mmap: Option<(File, Mmap)>,
+    data_mmap: Option<(File, Mmap)>,
     data_file_len: u64,
+    index_cursor: usize,
     cursor_offset: u64,
-    index_line_buf: Vec<u8>,
-    payload_buf: Vec<u8>,
+    evicted_index_offset: usize,
+    evicted_data_offset: usize,
 }
 
 impl FfindexRecordStream {
     pub(crate) fn open(data_path: &Path, index_path: &Path) -> anyhow::Result<Self> {
-        let data_file = File::open(data_path)?;
-        let data_file_len = data_file.metadata()?.len();
-        let index_file = File::open(index_path)?;
+        let data_mmap = map_readonly_file_and_mmap_optional(data_path)?;
+        let data_file_len = data_mmap.as_ref().map_or(0, |(_, m)| m.len() as u64);
+        if let Some((_, ref m)) = data_mmap {
+            let _ = m.advise(Advice::Sequential);
+        }
+        let index_mmap = map_readonly_file_and_mmap_optional(index_path)?;
+        if let Some((_, ref m)) = index_mmap {
+            let _ = m.advise(Advice::Sequential);
+        }
         Ok(Self {
-            index_reader: BufReader::with_capacity(STREAM_BUF_CAPACITY, index_file),
-            data_reader: BufReader::with_capacity(STREAM_BUF_CAPACITY, data_file),
+            index_mmap,
+            data_mmap,
             data_file_len,
+            index_cursor: 0,
             cursor_offset: 0,
-            index_line_buf: Vec::with_capacity(128),
-            payload_buf: Vec::with_capacity(4096),
+            evicted_index_offset: 0,
+            evicted_data_offset: 0,
         })
     }
 
     pub(crate) fn next_record(&mut self) -> anyhow::Result<Option<(u32, &[u8])>> {
+        let Some((ref idx_file, ref idx_mmap)) = self.index_mmap else {
+            return Ok(None);
+        };
+        let idx_bytes = &idx_mmap[..];
         loop {
-            self.index_line_buf.clear();
-            if self
-                .index_reader
-                .read_until(b'\n', &mut self.index_line_buf)?
-                == 0
-            {
+            if self.index_cursor >= idx_bytes.len() {
                 return Ok(None);
             }
-            let trimmed = trim_ascii_slice(&self.index_line_buf);
+            if self.index_cursor.saturating_sub(self.evicted_index_offset)
+                >= FFINDEX_EVICT_WINDOW_BYTES
+            {
+                let page_end = self.index_cursor & !4095;
+                if page_end > self.evicted_index_offset {
+                    pvault_storage::spool::advise_dontneed_range(
+                        idx_file,
+                        self.evicted_index_offset as u64,
+                        (page_end - self.evicted_index_offset) as u64,
+                    );
+                    self.evicted_index_offset = page_end;
+                }
+            }
+            let rem = &idx_bytes[self.index_cursor..];
+            let line_len = rem
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(rem.len(), |pos| pos + 1);
+            let line = &rem[..line_len];
+            self.index_cursor += line_len;
+
+            let trimmed = trim_ascii_slice(line);
             if trimmed.is_empty() {
                 continue;
             }
@@ -254,24 +313,26 @@ impl FfindexRecordStream {
                     self.data_file_len
                 );
             }
-
-            let skip = offset - self.cursor_offset;
-            if skip > 0 {
-                std::io::copy(
-                    &mut (&mut self.data_reader).take(skip),
-                    &mut std::io::sink(),
-                )?;
-            }
-            let len_usize = usize::try_from(length)?;
-            self.payload_buf.resize(len_usize, 0);
-            self.data_reader.read_exact(&mut self.payload_buf)?;
             self.cursor_offset = end_offset;
 
-            let mut end = self.payload_buf.len();
-            while end > 0 && matches!(self.payload_buf[end - 1], 0 | b'\n' | b'\r' | b' ' | b'\t') {
-                end -= 1;
+            let start_usize = usize::try_from(offset)?;
+            let end_usize = usize::try_from(end_offset)?;
+            let Some((ref data_file, ref data_mmap)) = self.data_mmap else {
+                return Ok(Some((record_id, &[])));
+            };
+            if start_usize.saturating_sub(self.evicted_data_offset) >= FFINDEX_EVICT_WINDOW_BYTES {
+                let page_end = start_usize & !4095;
+                if page_end > self.evicted_data_offset {
+                    pvault_storage::spool::advise_dontneed_range(
+                        data_file,
+                        self.evicted_data_offset as u64,
+                        (page_end - self.evicted_data_offset) as u64,
+                    );
+                    self.evicted_data_offset = page_end;
+                }
             }
-            return Ok(Some((record_id, &self.payload_buf[..end])));
+            let raw_slice = &data_mmap[start_usize..end_usize];
+            return Ok(Some((record_id, trim_ffindex_record_bytes(raw_slice))));
         }
     }
 }
@@ -510,6 +571,152 @@ const _: () = {
     assert!(core::mem::size_of::<PackedHeaderSpan>() == 8);
     assert!(core::mem::size_of::<Option<PackedHeaderSpan>>() == 8);
 };
+
+/// Niche-packed 8-byte `(byte_offset_44bit, byte_len_20bit)` span into an `mmap`'d `ffindex` data file
+/// (`Plan §1.3`, `size_of::<Option<PackedFfindexSpan>>() == 8`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PackedFfindexSpan(NonZeroU64);
+
+const _: () = {
+    assert!(core::mem::size_of::<PackedFfindexSpan>() == 8);
+    assert!(core::mem::size_of::<Option<PackedFfindexSpan>>() == 8);
+};
+
+impl PackedFfindexSpan {
+    pub const LEN_BITS: u32 = 20;
+    pub const LEN_MASK: u64 = (1u64 << Self::LEN_BITS) - 1;
+    const MAX_OFFSET: u64 = (1u64 << 44) - 1;
+
+    #[inline]
+    pub fn new(offset: u64, byte_len: u64) -> Option<Self> {
+        if byte_len == 0 || byte_len > Self::LEN_MASK || offset > Self::MAX_OFFSET {
+            return None;
+        }
+        let raw = (offset << Self::LEN_BITS) | byte_len;
+        NonZeroU64::new(raw).map(Self)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn offset(self) -> usize {
+        (self.0.get() >> Self::LEN_BITS) as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        (self.0.get() & Self::LEN_MASK) as usize
+    }
+}
+
+/// Zero-copy span directory over an `MMseqs2` `.index` file (`Plan §1.3`).
+pub enum FfindexSpanDirectory {
+    /// Dense `0..N` `MemberSeqId` layout (`O(1)` direct array indexing, 8 bytes/record).
+    DenseByMemberRank(Vec<Option<PackedFfindexSpan>>),
+    /// Sparse or non-contiguous `MemberSeqId` layout (`O(log N)` binary search).
+    SparseSorted(Vec<(MemberSeqId, PackedFfindexSpan)>),
+}
+
+impl FfindexSpanDirectory {
+    pub(crate) fn parse_from_index(
+        index_path: &Path,
+        data_file_len: u64,
+        max_dense_mem_id: u32,
+    ) -> anyhow::Result<Self> {
+        let Some(idx_mmap) = map_readonly_optional(index_path)? else {
+            return Ok(Self::DenseByMemberRank(Vec::new()));
+        };
+        let bytes = &idx_mmap[..];
+        let est_records = (bytes.len() / 16).max(64).min(max_dense_mem_id as usize);
+        let mut dense: Option<Vec<Option<PackedFfindexSpan>>> =
+            Some(Vec::with_capacity(est_records));
+        let mut sparse: Vec<(MemberSeqId, PackedFfindexSpan)> = Vec::new();
+        let mut cursor = 0usize;
+
+        while cursor < bytes.len() {
+            let rem = &bytes[cursor..];
+            let line_len = rem
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(rem.len(), |pos| pos + 1);
+            let line = &rem[..line_len];
+            cursor += line_len;
+
+            let trimmed = trim_ascii_slice(line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cols = trimmed.split(|&b| b == b'\t');
+            let (Some(id_s), Some(off_s), Some(len_s)) = (cols.next(), cols.next(), cols.next())
+            else {
+                anyhow::bail!("Malformed ffindex line in {}", index_path.display());
+            };
+            let Some(record_id) = parse_ascii_u32(id_s) else {
+                continue;
+            };
+            let Some(offset) = parse_ascii_u64(off_s) else {
+                continue;
+            };
+            let Some(length) = parse_ascii_u64(len_s) else {
+                continue;
+            };
+            if offset
+                .checked_add(length)
+                .is_none_or(|end| end > data_file_len)
+            {
+                anyhow::bail!(
+                    "ffindex span {offset}..+{length} exceeds data length {data_file_len}"
+                );
+            }
+            let Some(span) = PackedFfindexSpan::new(offset, length) else {
+                continue;
+            };
+
+            if let Some(ref mut d_vec) = dense {
+                let id_usize = record_id as usize;
+                let dense_limit = d_vec.len().saturating_add(4096).saturating_mul(2);
+                if record_id <= max_dense_mem_id && id_usize <= dense_limit {
+                    if d_vec.len() <= id_usize {
+                        d_vec.resize(id_usize + 1, None);
+                    }
+                    d_vec[id_usize] = Some(span);
+                    continue;
+                }
+                for (idx, &opt) in d_vec.iter().enumerate() {
+                    if let Some(sp) = opt
+                        && let Ok(idx_u32) = u32::try_from(idx)
+                    {
+                        sparse.push((MemberSeqId(idx_u32), sp));
+                    }
+                }
+                dense = None;
+            }
+            sparse.push((MemberSeqId(record_id), span));
+        }
+
+        if let Some(d_vec) = dense {
+            Ok(Self::DenseByMemberRank(d_vec))
+        } else {
+            if !sparse.is_sorted_by_key(|&(mid, _)| mid) {
+                sparse.sort_unstable_by_key(|&(mid, _)| mid);
+            }
+            Ok(Self::SparseSorted(sparse))
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get(&self, mid: MemberSeqId) -> Option<PackedFfindexSpan> {
+        match self {
+            Self::DenseByMemberRank(slots) => slots.get(mid.0 as usize).copied().flatten(),
+            Self::SparseSorted(entries) => {
+                let idx = entries.binary_search_by_key(&mid, |&(k, _)| k).ok()?;
+                Some(entries[idx].1)
+            }
+        }
+    }
+}
 
 pub(crate) fn resolve_writable_spool_dir(preferred: Option<&Path>) -> PathBuf {
     use std::sync::{LazyLock, Mutex};

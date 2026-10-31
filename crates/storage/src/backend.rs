@@ -43,6 +43,7 @@ enum SequentialTarget {
     CentroidEntropy,
     MemberDeltas,
     BiophysColumns(BiophysColumnMask),
+    AccBucketArena { rel_start: usize, rel_end: usize },
 }
 
 /// Zero-allocation RAII guard that promotes a `VaultStorage` sub-span to `MADV_SEQUENTIAL`
@@ -95,6 +96,20 @@ impl<'a> ScopedSequentialGuard<'a> {
             target: SequentialTarget::BiophysColumns(mask),
         }
     }
+
+    /// Promotes Section 4 `acc_bucket_arena` (`rel_span`) to `MADV_SEQUENTIAL` and restores
+    /// `MADV_RANDOM` on drop (`RM-84`).
+    #[inline]
+    pub fn acc_bucket_arena(storage: &'a dyn VaultStorage, rel_span: Range<usize>) -> Self {
+        storage.advise_acc_bucket_arena_access(rel_span.clone(), AccessPatternHint::Sequential);
+        Self {
+            storage,
+            target: SequentialTarget::AccBucketArena {
+                rel_start: rel_span.start,
+                rel_end: rel_span.end,
+            },
+        }
+    }
 }
 
 impl Drop for ScopedSequentialGuard<'_> {
@@ -116,6 +131,12 @@ impl Drop for ScopedSequentialGuard<'_> {
             SequentialTarget::BiophysColumns(mask) => {
                 self.storage
                     .advise_biophys_columns_access(mask, AccessPatternHint::RestoreRandom);
+            }
+            SequentialTarget::AccBucketArena { rel_start, rel_end } => {
+                self.storage.advise_acc_bucket_arena_access(
+                    rel_start..rel_end,
+                    AccessPatternHint::RestoreRandom,
+                );
             }
         }
     }
@@ -189,6 +210,11 @@ pub trait VaultStorage: Send + Sync {
     /// scanned sequentially (`AccessPatternHint::Sequential`) or restored to random access
     /// (`AccessPatternHint::RestoreRandom`) (`INV-MADVISE-BIOPHYS-MASK-4`).
     fn advise_biophys_columns_access(&self, _mask: BiophysColumnMask, _hint: AccessPatternHint) {}
+
+    /// Advises the OS kernel that Section 4 `acc_bucket_arena` (`rel_span`) will be scanned
+    /// sequentially (`AccessPatternHint::Sequential`) or restored to random access
+    /// (`AccessPatternHint::RestoreRandom`) (`RM-84`).
+    fn advise_acc_bucket_arena_access(&self, _rel_span: Range<usize>, _hint: AccessPatternHint) {}
 
     /// Advises the OS kernel that Section 3 (`CentroidArena` / `State3DiArena`) will be scanned
     /// sequentially (`enable = true` -> `MADV_SEQUENTIAL`) or restored to random (`enable = false` -> `MADV_RANDOM`).
@@ -918,6 +944,21 @@ impl VaultStorage for LocalMmapStorage {
             &self.index_mmap,
             seq_dir_off.saturating_add(deltas_only_span.start),
             seq_dir_off.saturating_add(deltas_only_span.end),
+            hint,
+        );
+    }
+
+    #[inline]
+    fn advise_acc_bucket_arena_access(&self, rel_span: Range<usize>, hint: AccessPatternHint) {
+        if rel_span.is_empty() {
+            return;
+        }
+        let view = PinnedIndexView::from_validated(self.index_bytes());
+        let meta_off = view.header().descriptor(SectionKind::MetadataArena).offset as usize;
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
+            &self.index_mmap,
+            meta_off.saturating_add(rel_span.start),
+            meta_off.saturating_add(rel_span.end),
             hint,
         );
     }

@@ -768,48 +768,160 @@ impl<S: VaultStorage> VaultService<S> {
         });
     }
 
-    fn scan_p3d_secondary_accession_pass(
+    fn sweep_target_bucket_sorted_p3d_probes(
         &self,
-        p3d_meta: &crate::metadata::MetadataIndex,
-        chains: &[pvault_core::types::RawP3dChainEntry],
-        exclusively_uniref100: bool,
-        limit: NonZeroU32,
-        matched_pairs: &mut Vec<P3dJoinEntry>,
+        cfg: P3dSortedProbeSweepConfig<'_>,
+    ) -> Vec<P3dJoinEntry> {
+        const PROBES_PER_SWEEP_TASK: usize = 16_384;
+
+        let p3d_buckets = cfg.p3d_meta.bucket_count();
+        let mut primary_records: Vec<(P3dChainId, u16, String)> = Vec::new();
+        for b_idx in 0..p3d_buckets {
+            cfg.p3d_meta
+                .for_each_accession_in_bucket(b_idx, |p3d_seq_id, acc| {
+                    let idx = p3d_seq_id.get() as usize;
+                    if idx < cfg.chains.len()
+                        && !acc.is_empty()
+                        && let Some(chain_id) = P3dChainId::new(p3d_seq_id.get())
+                    {
+                        primary_records.push((chain_id, cfg.chains[idx].span_len, acc.to_owned()));
+                    }
+                });
+        }
+
+        let mut probes = Self::collect_sorted_p3d_bucket_probes(cfg, &primary_records);
+        probes.par_sort_unstable_by_key(|p| (p.target_bucket_idx, p.role, p.p3d_item_idx));
+
+        probes
+            .par_chunks(PROBES_PER_SWEEP_TASK)
+            .flat_map_iter(|chunk| {
+                let mut cursors = PrimaryJoinBucketCursors::new(
+                    cfg.pvault_meta,
+                    cfg.probe_uniref,
+                    cfg.pipe_presence,
+                    cfg.probe_bare_stems,
+                    false,
+                );
+                let mut local = Vec::new();
+                for probe in chunk {
+                    self.execute_sorted_p3d_bucket_probe(
+                        *probe,
+                        cfg,
+                        &primary_records,
+                        &mut cursors,
+                        &mut local,
+                    );
+                }
+                local
+            })
+            .collect()
+    }
+
+    fn collect_sorted_p3d_bucket_probes(
+        cfg: P3dSortedProbeSweepConfig<'_>,
+        primary_records: &[(P3dChainId, u16, String)],
+    ) -> Vec<P3dBucketProbe> {
+        const PRIMARY_BUCKETS_PER_TASK: usize = 64;
+
+        let mut probes: Vec<P3dBucketProbe> = primary_records
+            .par_chunks(PRIMARY_BUCKETS_PER_TASK * 128)
+            .enumerate()
+            .flat_map_iter(|(chunk_idx, chunk)| {
+                let base_idx = chunk_idx * (PRIMARY_BUCKETS_PER_TASK * 128);
+                let mut local = Vec::with_capacity(chunk.len() * 2);
+                let mut uniref_buf = String::with_capacity(32);
+                let mut pipe_buf = String::with_capacity(32);
+                for (offset, (_, _, acc)) in chunk.iter().enumerate() {
+                    let Ok(p3d_item_idx) = u32::try_from(base_idx + offset) else {
+                        continue;
+                    };
+                    if cfg.probe_uniref {
+                        uniref_buf.clear();
+                        uniref_buf.push_str("UniRef100_");
+                        uniref_buf.push_str(acc);
+                        let b = u32::try_from(cfg.pvault_meta.find_candidate_bucket(&uniref_buf))
+                            .unwrap_or(0);
+                        local.push(P3dBucketProbe {
+                            target_bucket_idx: b,
+                            p3d_item_idx,
+                            role: P3dProbeRole::UniRef100Exact,
+                        });
+                    }
+                    if cfg.pipe_presence.has_sp_pipe {
+                        pipe_buf.clear();
+                        pipe_buf.push_str("sp|");
+                        pipe_buf.push_str(acc);
+                        let b =
+                            u32::try_from(cfg.pvault_meta.find_candidate_bucket_by_stem(&pipe_buf))
+                                .unwrap_or(0);
+                        local.push(P3dBucketProbe {
+                            target_bucket_idx: b,
+                            p3d_item_idx,
+                            role: P3dProbeRole::SpPipeStem,
+                        });
+                    }
+                    if cfg.pipe_presence.has_tr_pipe {
+                        pipe_buf.clear();
+                        pipe_buf.push_str("tr|");
+                        pipe_buf.push_str(acc);
+                        let b =
+                            u32::try_from(cfg.pvault_meta.find_candidate_bucket_by_stem(&pipe_buf))
+                                .unwrap_or(0);
+                        local.push(P3dBucketProbe {
+                            target_bucket_idx: b,
+                            p3d_item_idx,
+                            role: P3dProbeRole::TrPipeStem,
+                        });
+                    }
+                    if cfg.probe_bare_stems {
+                        let b = u32::try_from(cfg.pvault_meta.find_candidate_bucket_by_stem(acc))
+                            .unwrap_or(0);
+                        local.push(P3dBucketProbe {
+                            target_bucket_idx: b,
+                            p3d_item_idx,
+                            role: P3dProbeRole::BareStem,
+                        });
+                    }
+                }
+                local
+            })
+            .collect();
+
+        if !cfg.exclusively_uniref100 {
+            Self::append_secondary_p3d_bucket_probes(cfg, &mut probes);
+        }
+        probes
+    }
+
+    fn append_secondary_p3d_bucket_probes(
+        cfg: P3dSortedProbeSweepConfig<'_>,
+        probes: &mut Vec<P3dBucketProbe>,
     ) {
         const SECONDARY_ORDER_PER_TASK: usize = 8192;
-        if exclusively_uniref100 {
-            return;
-        }
-        let pvault_meta = self.reader.metadata();
-        let species_presence = pvault_meta.species_namespace_presence();
-        let order_len = p3d_meta.family_name_order_len();
+        let species_presence = cfg.pvault_meta.species_namespace_presence();
+        let order_len = cfg.p3d_meta.family_name_order_len();
         if order_len == 0
             || (matches!(
                 species_presence,
                 crate::metadata::SpeciesNamespacePresence::Absent
-            ) && chains.len() > 256)
+            ) && cfg.chains.len() > 256)
         {
             return;
         }
         let sec_tasks = order_len.div_ceil(SECONDARY_ORDER_PER_TASK);
-        let mut sec_matched: Vec<P3dJoinEntry> = (0..sec_tasks)
+        let mut sec_probes: Vec<P3dBucketProbe> = (0..sec_tasks)
             .into_par_iter()
             .flat_map_iter(|task_idx| {
                 let o_start = task_idx * SECONDARY_ORDER_PER_TASK;
                 let o_end = (o_start + SECONDARY_ORDER_PER_TASK).min(order_len);
-                let mut cursor = crate::metadata::SortedStemJoinCursor::new(pvault_meta);
                 let mut local = Vec::new();
-
                 for order_pos in o_start..o_end {
-                    let Some((chain_idx_u32, sec)) = p3d_meta.sorted_family_name_at(order_pos)
+                    let Some((chain_idx_u32, sec)) = cfg.p3d_meta.sorted_family_name_at(order_pos)
                     else {
                         continue;
                     };
                     let idx = chain_idx_u32 as usize;
-                    let Some(chain_id) = P3dChainId::new(chain_idx_u32) else {
-                        continue;
-                    };
-                    if idx >= chains.len()
+                    if idx >= cfg.chains.len()
                         || sec.is_empty()
                         || (matches!(
                             species_presence,
@@ -818,21 +930,141 @@ impl<S: VaultStorage> VaultService<S> {
                     {
                         continue;
                     }
-                    self.collect_pvault_matches_for_stem(
-                        &mut cursor,
-                        sec,
-                        chains[idx].span_len,
-                        chain_id,
-                        limit,
-                        &mut local,
-                    );
+                    let Ok(p3d_item_idx) = u32::try_from(order_pos) else {
+                        continue;
+                    };
+                    let b = u32::try_from(cfg.pvault_meta.find_candidate_bucket_by_stem(sec))
+                        .unwrap_or(0);
+                    local.push(P3dBucketProbe {
+                        target_bucket_idx: b,
+                        p3d_item_idx,
+                        role: P3dProbeRole::SecondaryStem,
+                    });
                 }
                 local
             })
             .collect();
-
-        matched_pairs.append(&mut sec_matched);
+        probes.append(&mut sec_probes);
     }
+
+    fn execute_sorted_p3d_bucket_probe(
+        &self,
+        probe: P3dBucketProbe,
+        cfg: P3dSortedProbeSweepConfig<'_>,
+        primary_records: &[(P3dChainId, u16, String)],
+        cursors: &mut PrimaryJoinBucketCursors<'_>,
+        out: &mut Vec<P3dJoinEntry>,
+    ) {
+        if matches!(probe.role, P3dProbeRole::SecondaryStem) {
+            let Some((chain_idx_u32, sec)) = cfg
+                .p3d_meta
+                .sorted_family_name_at(probe.p3d_item_idx as usize)
+            else {
+                return;
+            };
+            let idx = chain_idx_u32 as usize;
+            let Some(chain_id) = P3dChainId::new(chain_idx_u32) else {
+                return;
+            };
+            if idx < cfg.chains.len()
+                && let Some(secc) = cursors.sec_cursor.as_mut()
+            {
+                self.collect_pvault_matches_for_stem(
+                    secc,
+                    sec,
+                    cfg.chains[idx].span_len,
+                    chain_id,
+                    cfg.limit,
+                    out,
+                );
+            }
+            return;
+        }
+
+        let Some((chain_id, span_len, acc)) = primary_records.get(probe.p3d_item_idx as usize)
+        else {
+            return;
+        };
+        let join_probe = P3dChainJoinProbe {
+            target_acc: acc,
+            span_len: *span_len,
+            chain_id: *chain_id,
+            limit: cfg.limit,
+        };
+        match probe.role {
+            P3dProbeRole::UniRef100Exact => {
+                if let Some(uc) = cursors.uniref_cursor.as_mut() {
+                    cursors.uniref_probe.clear();
+                    cursors.uniref_probe.push_str("UniRef100_");
+                    cursors.uniref_probe.push_str(acc);
+                    if let Some(sid) = uc.lookup_exact_monotonic(&cursors.uniref_probe) {
+                        self.push_uniref_join_match(sid, *chain_id, *span_len, false, out);
+                    }
+                }
+            }
+            P3dProbeRole::SpPipeStem => {
+                if let Some(spc) = cursors.sp_cursor.as_mut() {
+                    cursors.pipe_probe.clear();
+                    cursors.pipe_probe.push_str("sp|");
+                    cursors.pipe_probe.push_str(acc);
+                    self.collect_pvault_matches_for_stem_with_target(
+                        spc,
+                        &cursors.pipe_probe,
+                        join_probe,
+                        out,
+                    );
+                }
+            }
+            P3dProbeRole::TrPipeStem => {
+                if let Some(trc) = cursors.tr_cursor.as_mut() {
+                    cursors.pipe_probe.clear();
+                    cursors.pipe_probe.push_str("tr|");
+                    cursors.pipe_probe.push_str(acc);
+                    self.collect_pvault_matches_for_stem_with_target(
+                        trc,
+                        &cursors.pipe_probe,
+                        join_probe,
+                        out,
+                    );
+                }
+            }
+            P3dProbeRole::BareStem => {
+                if let Some(sc) = cursors.stem_cursor.as_mut() {
+                    self.collect_pvault_matches_for_stem_with_target(sc, acc, join_probe, out);
+                }
+            }
+            P3dProbeRole::SecondaryStem => {}
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct P3dSortedProbeSweepConfig<'a> {
+    p3d_meta: &'a crate::metadata::MetadataIndex,
+    pvault_meta: &'a crate::metadata::MetadataIndex,
+    chains: &'a [pvault_core::types::RawP3dChainEntry],
+    probe_uniref: bool,
+    pipe_presence: crate::metadata::UniProtPipePrefixPresence,
+    probe_bare_stems: bool,
+    exclusively_uniref100: bool,
+    limit: NonZeroU32,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum P3dProbeRole {
+    UniRef100Exact = 0,
+    SpPipeStem = 1,
+    TrPipeStem = 2,
+    BareStem = 3,
+    SecondaryStem = 4,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct P3dBucketProbe {
+    target_bucket_idx: u32,
+    p3d_item_idx: u32,
+    role: P3dProbeRole,
 }
 
 #[derive(Copy, Clone)]
@@ -848,6 +1080,7 @@ struct PrimaryJoinBucketCursors<'a> {
     sp_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
     tr_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
     stem_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
+    sec_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
     uniref_probe: String,
     pipe_probe: String,
     defer_uniref_anchoring: bool,
@@ -871,6 +1104,8 @@ impl<'a> PrimaryJoinBucketCursors<'a> {
                 .has_tr_pipe
                 .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta)),
             stem_cursor: probe_bare_stems
+                .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta)),
+            sec_cursor: (!defer_uniref_anchoring)
                 .then(|| crate::metadata::SortedStemJoinCursor::new(pvault_meta)),
             uniref_probe: String::new(),
             pipe_probe: String::new(),
@@ -945,52 +1180,61 @@ impl<S: VaultStorage> VaultService<S> {
             && !pipe_presence.has_sp_pipe
             && !pipe_presence.has_tr_pipe;
 
-        let p3d_buckets = p3d_meta.bucket_count();
-        let mut matched_pairs: Vec<P3dJoinEntry> = (0..p3d_buckets
-            .div_ceil(PRIMARY_BUCKETS_PER_TASK))
-            .into_par_iter()
-            .flat_map_iter(|task_idx| {
-                let b_start = task_idx * PRIMARY_BUCKETS_PER_TASK;
-                let b_end = (b_start + PRIMARY_BUCKETS_PER_TASK).min(p3d_buckets);
-                let mut cursors = PrimaryJoinBucketCursors::new(
-                    pvault_meta,
-                    probe_uniref,
-                    pipe_presence,
-                    probe_bare_stems,
-                    defer_uniref_anchoring,
-                );
-                let mut local = Vec::new();
-                for b_idx in b_start..b_end {
-                    p3d_meta.for_each_accession_in_bucket(b_idx, |p3d_seq_id, acc| {
-                        let idx = p3d_seq_id.get() as usize;
-                        if idx < chains.len()
-                            && !acc.is_empty()
-                            && let Some(chain_id) = P3dChainId::new(p3d_seq_id.get())
-                        {
-                            self.probe_primary_p3d_chain_accession(
-                                &mut cursors,
-                                P3dChainJoinProbe {
-                                    target_acc: acc,
-                                    span_len: chains[idx].span_len,
-                                    chain_id,
-                                    limit: DOMAIN_SCAN_LIMIT,
-                                },
-                                &mut local,
-                            );
-                        }
-                    });
-                }
-                local
-            })
-            .collect();
-
-        self.scan_p3d_secondary_accession_pass(
-            p3d_meta,
-            chains,
-            exclusively_uniref100,
-            DOMAIN_SCAN_LIMIT,
-            &mut matched_pairs,
+        let _acc_seq_guard = pvault_storage::ScopedSequentialGuard::acc_bucket_arena(
+            self.reader.storage(),
+            pvault_meta.acc_bucket_arena_relative_span(),
         );
+
+        let p3d_buckets = p3d_meta.bucket_count();
+        let mut matched_pairs: Vec<P3dJoinEntry> = if defer_uniref_anchoring {
+            (0..p3d_buckets.div_ceil(PRIMARY_BUCKETS_PER_TASK))
+                .into_par_iter()
+                .flat_map_iter(|task_idx| {
+                    let b_start = task_idx * PRIMARY_BUCKETS_PER_TASK;
+                    let b_end = (b_start + PRIMARY_BUCKETS_PER_TASK).min(p3d_buckets);
+                    let mut cursors = PrimaryJoinBucketCursors::new(
+                        pvault_meta,
+                        probe_uniref,
+                        pipe_presence,
+                        probe_bare_stems,
+                        defer_uniref_anchoring,
+                    );
+                    let mut local = Vec::new();
+                    for b_idx in b_start..b_end {
+                        p3d_meta.for_each_accession_in_bucket(b_idx, |p3d_seq_id, acc| {
+                            let idx = p3d_seq_id.get() as usize;
+                            if idx < chains.len()
+                                && !acc.is_empty()
+                                && let Some(chain_id) = P3dChainId::new(p3d_seq_id.get())
+                            {
+                                self.probe_primary_p3d_chain_accession(
+                                    &mut cursors,
+                                    P3dChainJoinProbe {
+                                        target_acc: acc,
+                                        span_len: chains[idx].span_len,
+                                        chain_id,
+                                        limit: DOMAIN_SCAN_LIMIT,
+                                    },
+                                    &mut local,
+                                );
+                            }
+                        });
+                    }
+                    local
+                })
+                .collect()
+        } else {
+            self.sweep_target_bucket_sorted_p3d_probes(P3dSortedProbeSweepConfig {
+                p3d_meta,
+                pvault_meta,
+                chains,
+                probe_uniref,
+                pipe_presence,
+                probe_bare_stems,
+                exclusively_uniref100,
+                limit: DOMAIN_SCAN_LIMIT,
+            })
+        };
 
         matched_pairs.sort_unstable_by_key(|e| {
             (
@@ -1060,6 +1304,8 @@ impl<S: VaultStorage> VaultService<S> {
         chains: &[pvault_core::types::RawP3dChainEntry],
         matched_pairs: &mut Vec<P3dJoinEntry>,
     ) {
+        let _seq_guard =
+            pvault_storage::ScopedSequentialGuard::member_deltas(self.reader.storage());
         let resolve_entry = |mut e: P3dJoinEntry| -> Option<P3dJoinEntry> {
             let (Some(seq_id), Some(chain)) = (
                 SeqId::new(e.pvault_seq_id),
@@ -1289,6 +1535,11 @@ impl<S: VaultStorage> VaultService<S> {
             .map_or(0, |p3d| p3d.index_view().header().num_conformations);
         let provenance = self.provenance();
         let structure_provenance = self.structure_vault.as_ref().map(|p3d| p3d.provenance());
+        let companion_taxonomy_provenance = self
+            .reader
+            .metadata()
+            .taxonomy()
+            .and_then(|pvtax| pvtax.provenance().ok().flatten());
         let structure_sources = self
             .structure_vault
             .as_ref()
@@ -1306,6 +1557,7 @@ impl<S: VaultStorage> VaultService<S> {
             sections,
             provenance,
             structure_provenance,
+            companion_taxonomy_provenance,
             structure_sources,
         }
     }

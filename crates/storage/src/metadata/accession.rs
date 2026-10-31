@@ -150,6 +150,20 @@ pub fn decompose_accession(acc: &str) -> DecomposedAccession<'_> {
     }
 }
 
+/// Returns the `<STEM>[_<SPECIES>]` slice of `acc` (stripping any canonical `/<START>-<END>`
+/// coordinate suffix recognized by [`decompose_accession`]).
+#[inline]
+#[must_use]
+pub fn accession_stem_with_species_slice(acc: &str) -> &str {
+    let dec = decompose_accession(acc);
+    if let Some(sp) = dec.species {
+        let total_len = dec.stem.len() + 1 + sp.len();
+        &acc[..total_len]
+    } else {
+        std::str::from_utf8(dec.stem).unwrap_or(acc)
+    }
+}
+
 /// Encodes a single sorted accession entry into `buf` using front-coding against `prev_stem`,
 /// $O(1)$ species dictionary lookup, compact `AccessionRange` coordinate packing,
 /// and 24-bit/32-bit `SeqId`, returning the new stem slice for the next entry's LCP.

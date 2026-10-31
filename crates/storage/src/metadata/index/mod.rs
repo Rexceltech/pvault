@@ -16,7 +16,10 @@ use crate::metadata::page_builder::{
     REP_ID_EXACT_SENTINEL_BYTE, REP_ID_STRIPPED_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE,
     TAX_ORGANISM_SENTINEL_BYTE, decode_page_slot_with, expand_normalized_description,
 };
-use crate::metadata::{BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec};
+use crate::metadata::{
+    AsciiFenceKey64, BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec, LcpSkipLen,
+    SuperblockIdx,
+};
 use bytes::Bytes;
 use core::cell::RefCell;
 use core::num::{NonZeroU32, NonZeroU64};
@@ -41,6 +44,7 @@ const _: () = assert!(core::mem::size_of::<Option<BitmapCacheKey>>() == 8);
 impl BitmapCacheKey {
     const DOMAIN_TAX: u64 = 1 << 32;
     const DOMAIN_FAMILY: u64 = 2 << 32;
+    const DOMAIN_CLADE: u64 = 3 << 32;
 
     #[inline]
     #[must_use]
@@ -56,6 +60,16 @@ impl BitmapCacheKey {
     #[must_use]
     pub const fn for_family(family_id: FamilyId) -> Self {
         let raw = Self::DOMAIN_FAMILY | (family_id.get() as u64);
+        match NonZeroU64::new(raw) {
+            Some(nz) => Self(nz),
+            None => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn for_clade(clade_tax_id: TaxId) -> Self {
+        let raw = Self::DOMAIN_CLADE | (clade_tax_id.get() as u64);
         match NonZeroU64::new(raw) {
             Some(nz) => Self(nz),
             None => unreachable!(),
@@ -447,6 +461,11 @@ pub(super) struct MetadataIndexData {
     pub(super) family_mapping_mode: FamilyMappingMode,
     pub(super) acc_bucket_offsets_span: Range<usize>,
     pub(super) acc_bucket_offsets_count: usize,
+    pub(super) sb_lcp_lens_span: Range<usize>,
+    pub(super) sb_lcp_lens_count: usize,
+    pub(super) sb_first_keys: ZeroCopyStringTable,
+    pub(super) acc_bucket_fences_span: Range<usize>,
+    pub(super) acc_bucket_fences_count: usize,
     pub(super) acc_bucket_arena_span: Range<usize>,
     pub(super) seq_to_acc_slot_span: Range<usize>,
     pub(super) seq_to_acc_slot_count: usize,
@@ -475,6 +494,7 @@ pub(super) struct MetadataIndexData {
     pub(super) page_dir_count: usize,
     pub(super) page_arena_span: Range<usize>,
     pub(super) cold_payload_source: ColdPayloadSource,
+    pub(super) taxonomy: Option<Arc<crate::taxonomy::TaxPvtaxView>>,
 }
 
 /// Zero-copy view over Section 4 (`Metadata & Bitmap Index Arena`) that opens in `< 5 µs`
@@ -558,6 +578,19 @@ impl MetadataIndex {
         if raw_bytes.is_empty() {
             return Ok(Self::default());
         }
+        let data = Self::parse_metadata_index_data(raw_bytes)?;
+        Ok(Self {
+            data,
+            length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            pe_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            reviewed_bitmap: OnceLock::new(),
+            tax_desc_cardinality_order: OnceLock::new(),
+            top_tax_bitmaps: OnceLock::new(),
+            hot_bitmaps: BoundedBitmapCache::new(),
+        })
+    }
+
+    fn parse_metadata_index_data(raw_bytes: Bytes) -> anyhow::Result<MetadataIndexData> {
         let bytes = &raw_bytes[..];
         let mut cursor = 0usize;
 
@@ -576,6 +609,11 @@ impl MetadataIndex {
 
         let (acc_bucket_offsets_span, acc_bucket_offsets_count) =
             read_pod_span::<u64>(bytes, &mut cursor)?;
+        let (sb_lcp_lens_span, sb_lcp_lens_count) =
+            read_pod_span::<LcpSkipLen>(bytes, &mut cursor)?;
+        let sb_first_keys = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
+        let (acc_bucket_fences_span, acc_bucket_fences_count) =
+            read_pod_span::<AsciiFenceKey64>(bytes, &mut cursor)?;
         let acc_bucket_arena_span = read_span_u64(bytes, &mut cursor)?;
         let (seq_to_acc_slot_span, seq_to_acc_slot_count) =
             read_pod_span::<u32>(bytes, &mut cursor)?;
@@ -614,50 +652,48 @@ impl MetadataIndex {
         let (page_dir_span, page_dir_count) = read_pod_span::<u64>(bytes, &mut cursor)?;
         let page_arena_span = read_span_u64(bytes, &mut cursor)?;
 
-        Ok(Self {
-            data: MetadataIndexData {
-                instance_id: NEXT_METADATA_INDEX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
-                raw_bytes,
-                num_seqs,
-                page_codec,
-                family_mapping_mode,
-                acc_bucket_offsets_span,
-                acc_bucket_offsets_count,
-                acc_bucket_arena_span,
-                seq_to_acc_slot_span,
-                seq_to_acc_slot_count,
-                species_dict,
-                seq_tax_u16_span,
-                seq_tax_u16_count,
-                seq_tax_u32_span,
-                seq_tax_u32_count,
-                tax_dir_span,
-                tax_dir_count,
-                family_dir_span,
-                family_dir_count,
-                bitmap_arena_span,
-                tax_organism_names,
-                length_bitmap_spans,
-                pe_bitmap_spans,
-                reviewed_bitmap_span,
-                gene_names,
-                gene_bitmap_offsets_span,
-                gene_bitmap_offsets_count,
-                gene_bitmap_arena_span,
-                family_names,
-                family_name_order_span,
-                family_name_order_count,
-                page_dir_span,
-                page_dir_count,
-                page_arena_span,
-                cold_payload_source: ColdPayloadSource::None,
-            },
-            length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
-            pe_bitmaps: core::array::from_fn(|_| OnceLock::new()),
-            reviewed_bitmap: OnceLock::new(),
-            tax_desc_cardinality_order: OnceLock::new(),
-            top_tax_bitmaps: OnceLock::new(),
-            hot_bitmaps: BoundedBitmapCache::new(),
+        Ok(MetadataIndexData {
+            instance_id: NEXT_METADATA_INDEX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            raw_bytes,
+            num_seqs,
+            page_codec,
+            family_mapping_mode,
+            acc_bucket_offsets_span,
+            acc_bucket_offsets_count,
+            sb_lcp_lens_span,
+            sb_lcp_lens_count,
+            sb_first_keys,
+            acc_bucket_fences_span,
+            acc_bucket_fences_count,
+            acc_bucket_arena_span,
+            seq_to_acc_slot_span,
+            seq_to_acc_slot_count,
+            species_dict,
+            seq_tax_u16_span,
+            seq_tax_u16_count,
+            seq_tax_u32_span,
+            seq_tax_u32_count,
+            tax_dir_span,
+            tax_dir_count,
+            family_dir_span,
+            family_dir_count,
+            bitmap_arena_span,
+            tax_organism_names,
+            length_bitmap_spans,
+            pe_bitmap_spans,
+            reviewed_bitmap_span,
+            gene_names,
+            gene_bitmap_offsets_span,
+            gene_bitmap_offsets_count,
+            gene_bitmap_arena_span,
+            family_names,
+            family_name_order_span,
+            family_name_order_count,
+            page_dir_span,
+            page_dir_count,
+            page_arena_span,
+            cold_payload_source: ColdPayloadSource::None,
+            taxonomy: None,
         })
     }
 
@@ -681,6 +717,27 @@ impl MetadataIndex {
         }
     }
 
+    /// Attaches a companion [`crate::taxonomy::TaxPvtaxView`] side-table (`RM-89`).
+    #[inline]
+    pub fn set_taxonomy(&mut self, pvtax: Arc<crate::taxonomy::TaxPvtaxView>) {
+        self.data.taxonomy = Some(pvtax);
+    }
+
+    /// Builder-style attachment for a companion [`crate::taxonomy::TaxPvtaxView`] side-table (`RM-89`).
+    #[inline]
+    #[must_use]
+    pub fn with_taxonomy(mut self, pvtax: Arc<crate::taxonomy::TaxPvtaxView>) -> Self {
+        self.data.taxonomy = Some(pvtax);
+        self
+    }
+
+    /// Returns the attached companion [`crate::taxonomy::TaxPvtaxView`], if present.
+    #[inline]
+    #[must_use]
+    pub fn taxonomy(&self) -> Option<&Arc<crate::taxonomy::TaxPvtaxView>> {
+        self.data.taxonomy.as_ref()
+    }
+
     #[inline]
     #[must_use]
     pub const fn num_seqs(&self) -> u32 {
@@ -697,6 +754,14 @@ impl MetadataIndex {
     #[must_use]
     pub const fn family_mapping_mode(&self) -> FamilyMappingMode {
         self.data.family_mapping_mode
+    }
+
+    /// Returns the relative byte span (`start..end`) of the front-coded `acc_bucket_arena`
+    /// inside Section 4 (`MetadataArena`).
+    #[inline]
+    #[must_use]
+    pub fn acc_bucket_arena_relative_span(&self) -> Range<usize> {
+        self.data.acc_bucket_arena_span.clone()
     }
 
     /// Returns the relative byte span (`start..end`) of the compressed 128-sequence `page_arena`
@@ -792,6 +857,54 @@ impl MetadataIndex {
             .get(self.data.acc_bucket_offsets_span.start + idx * 8..)?
             .get(..8)?;
         Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    /// Returns the number of 64-bucket superblocks in the Section 4 fence directory (`RM-65` Part 1).
+    #[inline]
+    #[must_use]
+    pub const fn superblock_count(&self) -> usize {
+        self.data.sb_lcp_lens_count
+    }
+
+    #[inline]
+    #[must_use]
+    pub(in crate::metadata) fn superblock_lcp_len(&self, sb: SuperblockIdx) -> LcpSkipLen {
+        let idx = sb.as_usize();
+        if idx >= self.data.sb_lcp_lens_count {
+            return LcpSkipLen(0);
+        }
+        self.data
+            .raw_bytes
+            .get(self.data.sb_lcp_lens_span.start + idx)
+            .copied()
+            .map_or(LcpSkipLen(0), LcpSkipLen)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(in crate::metadata) fn superblock_first_acc(&self, sb: SuperblockIdx) -> Option<&str> {
+        self.data
+            .sb_first_keys
+            .get(&self.data.raw_bytes, sb.as_usize())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(in crate::metadata) fn bucket_fence(&self, bucket_idx: usize) -> AsciiFenceKey64 {
+        if bucket_idx >= self.data.acc_bucket_fences_count {
+            return AsciiFenceKey64::default();
+        }
+        let Some(b) = self
+            .data
+            .raw_bytes
+            .get(self.data.acc_bucket_fences_span.start + bucket_idx * 8..)
+            .and_then(|s| s.get(..8))
+        else {
+            return AsciiFenceKey64::default();
+        };
+        AsciiFenceKey64::from_raw(u64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
@@ -1373,6 +1486,12 @@ impl MetadataIndex {
         let raw = tax_id.get();
         if let Some(org_name) = self
             .tax_organism_name(tax_id)
+            .or_else(|| {
+                self.data
+                    .taxonomy
+                    .as_ref()
+                    .and_then(|pvtax| pvtax.scientific_name(tax_id))
+            })
             .or_else(|| crate::metadata::canonical_organism_name_for_tax_id(tax_id))
         {
             return format!("{org_name} ({raw})");
@@ -1381,6 +1500,177 @@ impl MetadataIndex {
             return format!("UniProt:{mnemonic} ({raw})");
         }
         format!("TaxId:{raw}")
+    }
+
+    /// Evaluates a taxonomic clade selector (`clade = 'Mammalia'`, `clade_id = 40674`) into a
+    /// cached `Arc<RoaringBitmap>` of matching `SeqId`s (`RM-89`, `INV-RM89-CLADE-EVAL-2`).
+    ///
+    /// # Errors
+    /// Returns an actionable error if no companion `tax.pvtax` side-table is attached to this vault.
+    pub fn eval_clade_bitmap(
+        &self,
+        selector: &crate::taxonomy::CladeSelector,
+    ) -> anyhow::Result<Arc<RoaringBitmap>> {
+        let Some(pvtax) = self.data.taxonomy.as_ref() else {
+            anyhow::bail!(
+                "Cannot evaluate clade filter {selector:?}: no companion tax.pvtax taxonomy side-table is loaded for this vault. Run `pvault ingest-taxonomy` to build data/tax.pvtax."
+            );
+        };
+        let Some((clade_tax_id, euler, _sci_name)) = pvtax.resolve_clade(selector) else {
+            return Ok(Arc::new(RoaringBitmap::new()));
+        };
+        let cache_key = BitmapCacheKey::for_clade(clade_tax_id);
+        if let Some(cached) = self.hot_bitmaps.get(cache_key) {
+            return Ok(cached);
+        }
+
+        let n_tax = self.tax_dir_count();
+        let mut matching_ranks = Vec::new();
+        for rank_idx in 0..n_tax {
+            if let Some(entry) = self.tax_dir_entry(rank_idx)
+                && let Some(tid) = TaxId::new(entry.key_id)
+                && let Some(dfs) = pvtax.dfs_rank(tid)
+                && euler.contains(dfs)
+            {
+                matching_ranks.push(rank_idx);
+            }
+        }
+
+        let plan = match matching_ranks.len() {
+            0 => crate::taxonomy::CladeEvalPlan::Empty,
+            1 => crate::taxonomy::CladeEvalPlan::SingleTaxon(matching_ranks[0]),
+            2..=512 => crate::taxonomy::CladeEvalPlan::SparseMultiUnion(matching_ranks),
+            _ => crate::taxonomy::CladeEvalPlan::DensePlanarScan(euler),
+        };
+
+        let bm = match plan {
+            crate::taxonomy::CladeEvalPlan::Empty => RoaringBitmap::new(),
+            crate::taxonomy::CladeEvalPlan::SingleTaxon(rank_idx) => {
+                self.bitmap_for_tax_rank(rank_idx).unwrap_or_default()
+            }
+            crate::taxonomy::CladeEvalPlan::SparseMultiUnion(ranks) => {
+                let mut out = RoaringBitmap::new();
+                for r in ranks {
+                    if let Some(b) = self.bitmap_for_tax_rank(r) {
+                        out |= b;
+                    }
+                }
+                out
+            }
+            crate::taxonomy::CladeEvalPlan::DensePlanarScan(_interval) => {
+                let mut rank_bitset = vec![0u64; (n_tax + 1).div_ceil(64)];
+                for rank_idx in 0..n_tax {
+                    if let Some(entry) = self.tax_dir_entry(rank_idx)
+                        && let Some(tid) = TaxId::new(entry.key_id)
+                        && let Some(dfs) = pvtax.dfs_rank(tid)
+                        && euler.contains(dfs)
+                    {
+                        let r1 = rank_idx + 1;
+                        rank_bitset[r1 >> 6] |= 1u64 << (r1 & 63);
+                    }
+                }
+                let mut run_bm = crate::metadata::builder::MonotonicRunBitmap::new();
+                if self.data.seq_tax_u16_count > 0 {
+                    if let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone())
+                    {
+                        for (seq_idx, chunk) in slice.as_chunks::<2>().0.iter().enumerate() {
+                            let r1 = usize::from(u16::from_le_bytes(*chunk));
+                            if r1 > 0 && (rank_bitset[r1 >> 6] & (1u64 << (r1 & 63))) != 0 {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    reason = "seq_idx < num_seqs <= u32::MAX"
+                                )]
+                                run_bm.push_monotonic(seq_idx as u32);
+                            }
+                        }
+                    }
+                } else if self.data.seq_tax_u32_count > 0
+                    && let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone())
+                {
+                    for (seq_idx, chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
+                        let r1 = u32::from_le_bytes(*chunk) as usize;
+                        if r1 > 0 && (rank_bitset[r1 >> 6] & (1u64 << (r1 & 63))) != 0 {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "seq_idx < num_seqs <= u32::MAX"
+                            )]
+                            run_bm.push_monotonic(seq_idx as u32);
+                        }
+                    }
+                }
+                run_bm.flush_and_as_bitmap().clone()
+            }
+        };
+
+        let arc = Arc::new(bm);
+        if arc.serialized_size() <= BoundedBitmapCache::MAX_CACHEABLE_SERIALIZED_BYTES {
+            self.hot_bitmaps.insert(cache_key, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    /// Aggregates sequence counts by superkingdom/domain (`Bacteria`, `Eukaryota`, `Archaea`, `Viruses`)
+    /// when a companion `tax.pvtax` side-table is attached (`RM-89`).
+    #[must_use]
+    pub fn top_superkingdoms_for_bitmap(
+        &self,
+        members: &RoaringBitmap,
+        limit: usize,
+    ) -> Vec<(TaxId, String, u64)> {
+        let Some(pvtax) = self.data.taxonomy.as_ref() else {
+            return Vec::new();
+        };
+        let n_tax = self.tax_dir_count();
+        if n_tax == 0 || members.is_empty() {
+            return Vec::new();
+        }
+        let mut sk_counts = std::collections::HashMap::<TaxId, u64>::new();
+        let is_full_vault = members.len() == u64::from(self.data.num_seqs);
+        if is_full_vault {
+            for rank_idx in 0..n_tax {
+                let Some(entry) = self.tax_dir_entry(rank_idx) else {
+                    continue;
+                };
+                let Some(tid) = TaxId::new(entry.key_id) else {
+                    continue;
+                };
+                let Some(sk_id) = pvtax.superkingdom_tax_id(tid) else {
+                    continue;
+                };
+                let cnt = self.tax_bitmap_cardinality_by_rank(rank_idx).unwrap_or(0);
+                if cnt > 0 {
+                    *sk_counts.entry(sk_id).or_insert(0) += cnt;
+                }
+            }
+        } else if self.has_seq_tax_sidecar() {
+            let sparse = if members.len() >= 131_072 {
+                self.accumulate_seq_tax_counts_parallel(members, n_tax)
+            } else {
+                collect_sparse_tax_counts_with_tls(n_tax, |counts, touched| {
+                    self.accumulate_seq_tax_counts(members, counts, touched);
+                })
+            };
+            for (rank_idx, cnt) in sparse {
+                if let Some(entry) = self.tax_dir_entry(rank_idx)
+                    && let Some(tid) = TaxId::new(entry.key_id)
+                    && let Some(sk_id) = pvtax.superkingdom_tax_id(tid)
+                {
+                    *sk_counts.entry(sk_id).or_insert(0) += u64::from(cnt);
+                }
+            }
+        }
+        let mut out: Vec<(TaxId, String, u64)> = sk_counts
+            .into_iter()
+            .map(|(sk_id, cnt)| {
+                let name = pvtax
+                    .scientific_name(sk_id)
+                    .map_or_else(|| format!("TaxId:{}", sk_id.get()), str::to_string);
+                (sk_id, name, cnt)
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.get().cmp(&b.0.get())));
+        out.truncate(limit);
+        out
     }
 
     #[inline]

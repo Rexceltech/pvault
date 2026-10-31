@@ -517,6 +517,16 @@ impl<S: VaultStorage> VaultService<S> {
             });
         }
 
+        let sk_pairs = meta_index.top_superkingdoms_for_bitmap(&bitmap, 4);
+        let mut top_superkingdoms = Vec::with_capacity(sk_pairs.len());
+        for (tid, taxon_label, count) in sk_pairs {
+            top_superkingdoms.push(TaxonCountDto {
+                tax_id: tid.get(),
+                taxon_label,
+                count,
+            });
+        }
+
         let next_end = page.offset.saturating_add(u64::from(page.limit));
         let has_more = page.limit > 0 && next_end < matched_seq_count;
 
@@ -529,6 +539,7 @@ impl<S: VaultStorage> VaultService<S> {
             has_more,
             length_bucket_histogram: len_buckets,
             top_tax_ids: top_tax,
+            top_superkingdoms,
             records,
         };
 

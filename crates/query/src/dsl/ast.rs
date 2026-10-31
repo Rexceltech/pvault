@@ -1017,6 +1017,10 @@ const _: () = assert!(core::mem::size_of::<Option<Structure3dMetric>>() == 1);
 pub enum FieldPredicate {
     // --- Tier 0: Index & Bitmap Operations ---
     TaxId(NumericPredicate<TaxId>),
+    Clade {
+        selectors: Vec<pvault_storage::taxonomy::CladeSelector>,
+        polarity: PredicatePolarity,
+    },
     Species(StringMatchPredicate),
     FamilyId(NumericPredicate<u32>),
     FamilyName(StringMatchPredicate),
@@ -1081,6 +1085,7 @@ impl FieldPredicate {
     pub const fn cost_tier(&self) -> EvalCostTier {
         match self {
             Self::TaxId(_)
+            | Self::Clade { .. }
             | Self::Species(_)
             | Self::FamilyId(_)
             | Self::FamilyName(_)
@@ -1149,6 +1154,13 @@ impl FieldPredicate {
             Self::FamilyName(sp) => Some(Self::FamilyName(sp.invert())),
             Self::Accession(sp) => Some(Self::Accession(sp.invert())),
             Self::Gene(sp) => Some(Self::Gene(sp.invert())),
+            Self::Clade {
+                selectors,
+                polarity,
+            } => Some(Self::Clade {
+                selectors: selectors.clone(),
+                polarity: polarity.invert(),
+            }),
             Self::Tier { tiers, polarity } => Some(Self::Tier {
                 tiers: tiers.clone(),
                 polarity: polarity.invert(),

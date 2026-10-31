@@ -38,9 +38,185 @@ use std::fs::File;
 /// Number of sorted accessions packed into each front-coded bucket.
 pub const ACC_BUCKET_SIZE: usize = 128;
 
+/// Number of front-coded 128-accession buckets grouped into each superblock (`8,192` accessions,
+/// `RM-65` Part 1).
+pub const SUPERBLOCK_BUCKETS: usize = 64;
+
 /// High-bit tag flag on the Section 4 `HeaderPageCodec` header byte indicating `V2Csr64`
 /// (64-bit internal arena offsets + zero-copy CSR string tables).
 pub const SECTION4_V2_CSR64_FLAG: u8 = 0x80;
+
+/// Big-endian 8-byte ASCII suffix fence packed into a native `u64` (`RM-65` Part 1).
+///
+/// Comparing two [`AsciiFenceKey64`] values with `<` / `>` / `Ord` performs a single-cycle
+/// 64-bit integer comparison equivalent to `memcmp` on the 8-byte NUL-padded suffix after the
+/// enclosing 64-bucket superblock's longest common prefix (`sb_lcp_lens`).
+#[repr(transparent)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
+pub struct AsciiFenceKey64(u64);
+
+impl AsciiFenceKey64 {
+    #[inline]
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_suffix(bytes: &[u8]) -> Self {
+        let mut buf = [0u8; 8];
+        let n = bytes.len().min(8);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Self(u64::from_be_bytes(buf))
+    }
+
+    /// Returns `(diff_byte_idx, self_byte_at_diff)` (`0..8`) for the first differing byte
+    /// between `self` and `rhs`, or `None` if all 8 bytes are equal.
+    #[inline]
+    #[must_use]
+    pub const fn first_diff_byte_and_lhs(self, rhs: Self) -> Option<(usize, u8)> {
+        let xor = self.0 ^ rhs.0;
+        if xor == 0 {
+            return None;
+        }
+        let diff_idx = (xor.leading_zeros() / 8) as usize;
+        let lhs_byte = ((self.0 >> ((7 - diff_idx) * 8)) & 0xFF) as u8;
+        Some((diff_idx, lhs_byte))
+    }
+}
+
+/// Shared prefix byte length (`0..=255`) across all 64 bucket slot-0 stems in a superblock (`RM-65` Part 1).
+#[repr(transparent)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
+pub struct LcpSkipLen(pub u8);
+
+impl LcpSkipLen {
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Strongly typed index of a 64-bucket superblock (`8,192` accessions) in Section 4 (`RM-65` Part 1).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SuperblockIdx(pub u32);
+
+impl SuperblockIdx {
+    #[inline]
+    #[must_use]
+    pub const fn from_bucket_idx(bucket_idx: usize) -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bucket_idx / 64 fits in u32 for <= 2^32 sequences"
+        )]
+        Self((bucket_idx / SUPERBLOCK_BUCKETS) as u32)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn first_bucket_idx(self) -> usize {
+        (self.0 as usize) * SUPERBLOCK_BUCKETS
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn bucket_range(self, total_buckets: usize) -> core::ops::Range<usize> {
+        let start = self.first_bucket_idx().min(total_buckets);
+        let end = (start + SUPERBLOCK_BUCKETS).min(total_buckets);
+        start..end
+    }
+}
+
+/// Closed sum type for evaluating a query key against a superblock's shared LCP prefix (`RM-65` Part 1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SuperblockProbeOutcome {
+    /// Query key matches all `lcp_len` shared prefix bytes of the superblock; `target_fence`
+    /// holds the next 8 bytes of the query key at `target[lcp_len..]`.
+    Matched {
+        lcp_len: LcpSkipLen,
+        target_fence: AsciiFenceKey64,
+        target_suffix_len: usize,
+    },
+    /// Query key diverged from the superblock's shared prefix before `lcp_len`.
+    /// `ordering` is `sb_prefix.cmp(target)` (`Less` means `sb_prefix < target`,
+    /// `Greater` means `sb_prefix > target`).
+    DivergedBeforeLcp {
+        ordering: core::cmp::Ordering,
+        sb_starts_with_target: bool,
+    },
+}
+
+impl SuperblockProbeOutcome {
+    #[inline]
+    #[must_use]
+    pub fn evaluate(sb_prefix: &[u8], target: &[u8], lcp_len: LcpSkipLen) -> Self {
+        let common = sb_prefix.len().min(target.len());
+        match sb_prefix[..common].cmp(&target[..common]) {
+            core::cmp::Ordering::Less => Self::DivergedBeforeLcp {
+                ordering: core::cmp::Ordering::Less,
+                sb_starts_with_target: false,
+            },
+            core::cmp::Ordering::Greater => Self::DivergedBeforeLcp {
+                ordering: core::cmp::Ordering::Greater,
+                sb_starts_with_target: false,
+            },
+            core::cmp::Ordering::Equal => {
+                if target.len() < sb_prefix.len() {
+                    Self::DivergedBeforeLcp {
+                        ordering: core::cmp::Ordering::Greater,
+                        sb_starts_with_target: true,
+                    }
+                } else {
+                    let suffix = &target[sb_prefix.len()..];
+                    Self::Matched {
+                        lcp_len,
+                        target_fence: AsciiFenceKey64::from_suffix(suffix),
+                        target_suffix_len: suffix.len(),
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Closed domain discriminator for cluster-to-family mapping and Section 4 storage elision.
 #[repr(u8)]

@@ -2446,3 +2446,98 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
 
     Ok(())
 }
+
+#[test]
+fn test_companion_pvtax_clade_predicates_and_superkingdom_summary() -> anyhow::Result<()> {
+    use pvault_core::types::ProvenancePreset;
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxonomyInputSource};
+
+    let tmp = tempfile::tempdir()?;
+    let taxdump_dir = tmp.path().join("taxdump");
+    std::fs::create_dir_all(&taxdump_dir)?;
+    std::fs::write(
+        taxdump_dir.join("nodes.dmp"),
+        "1\t|\t1\t|\tno rank\t|\n\
+         2\t|\t1\t|\tsuperkingdom\t|\n\
+         562\t|\t2\t|\tspecies\t|\n\
+         83333\t|\t562\t|\tstrain\t|\n\
+         2759\t|\t1\t|\tsuperkingdom\t|\n\
+         40674\t|\t2759\t|\tclass\t|\n\
+         9606\t|\t40674\t|\tspecies\t|\n\
+         10090\t|\t40674\t|\tspecies\t|\n",
+    )?;
+    std::fs::write(
+        taxdump_dir.join("names.dmp"),
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+         2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+         562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+         83333\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|\n\
+         2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+         40674\t|\tMammalia\t|\t\t|\tscientific name\t|\n\
+         9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
+         10090\t|\tMus musculus\t|\t\t|\tscientific name\t|\n",
+    )?;
+
+    let pvtax_path = tmp.path().join("tax.pvtax");
+    let source = TaxonomyInputSource::detect(&taxdump_dir)?;
+    TaxPvtaxBuilder::build_to_file(&source, &pvtax_path, "2026_01")?;
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID CladeFam\n",
+        "#=GF AC PF00123.1\n",
+        "#=GS SEQ_HUMAN DE Human TaxID=9606\n",
+        "#=GS SEQ_MOUSE DE Mouse TaxID=10090\n",
+        "#=GS SEQ_ECOLI DE EcoliK12 TaxID=83333\n",
+        "SEQ_HUMAN ACDEFGHIKLMNPQRSTVWY\n",
+        "SEQ_MOUSE ACDEFGHIKLMNPQRSTVWF\n",
+        "SEQ_ECOLI ACDEFGHIKLMNPQRSTVWA\n",
+        "//\n",
+    );
+    let pvault_path = tmp.path().join("clade_test.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(tmp.path());
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    // VaultReader::open auto-discovers `tax.pvtax` in `tmp.path()`
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let service = VaultService::new(reader);
+
+    let overview = service.vault_overview();
+    let tax_prov = overview
+        .companion_taxonomy_provenance
+        .expect("companion tax.pvtax provenance must be present");
+    assert_eq!(tax_prov.preset, ProvenancePreset::NcbiTaxonomy);
+    assert_eq!(tax_prov.release_version, "2026_01");
+
+    // `clade = 'Mammalia'` and `clade_id = 40674` match seq 0 (9606) and seq 1 (10090)
+    let mam_by_name = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
+        Some("clade = 'Mammalia'"),
+    )?)?;
+    assert_eq!(mam_by_name.bitmap.iter().collect::<Vec<_>>(), vec![0, 1]);
+    let mam_by_id = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
+        Some("clade_id = 40674"),
+    )?)?;
+    assert_eq!(mam_by_id.bitmap, mam_by_name.bitmap);
+
+    // `clade = 'Bacteria'` matches seq 2 (83333 E. coli K-12)
+    let bac = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(
+        "clade = 'Bacteria'",
+    ))?)?;
+    assert_eq!(bac.bitmap.iter().collect::<Vec<_>>(), vec![2]);
+
+    // Unconstrained filter summary reports `top_superkingdoms` (Eukaryota: 2, Bacteria: 1)
+    let all_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(None)?)?;
+    assert_eq!(all_rep.summary.top_superkingdoms.len(), 2);
+    assert_eq!(all_rep.summary.top_superkingdoms[0].tax_id, 2759);
+    assert_eq!(
+        all_rep.summary.top_superkingdoms[0].taxon_label,
+        "Eukaryota"
+    );
+    assert_eq!(all_rep.summary.top_superkingdoms[0].count, 2);
+    assert_eq!(all_rep.summary.top_superkingdoms[1].tax_id, 2);
+    assert_eq!(all_rep.summary.top_superkingdoms[1].taxon_label, "Bacteria");
+    assert_eq!(all_rep.summary.top_superkingdoms[1].count, 1);
+
+    Ok(())
+}

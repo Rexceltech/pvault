@@ -179,6 +179,8 @@ pub struct MetadataFilterSummaryDto {
     pub has_more: bool,
     pub length_bucket_histogram: [u32; LengthBucket::COUNT],
     pub top_tax_ids: Vec<TaxonCountDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_superkingdoms: Vec<TaxonCountDto>,
     #[serde(default)]
     pub records: Vec<FilteredSeqRecordDto>,
 }
@@ -225,6 +227,8 @@ pub struct VaultOverviewDto {
     pub provenance: DatasetProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure_provenance: Option<DatasetProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_taxonomy_provenance: Option<DatasetProvenance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structure_sources: Vec<StructureSourceSummaryDto>,
 }

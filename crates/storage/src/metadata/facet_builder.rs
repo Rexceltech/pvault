@@ -21,6 +21,7 @@ pub struct FacetSpooler {
     tax_keys_bitmap: RoaringBitmap,
     last_inserted_tax: u32,
     pub(crate) tax_organisms: HashMap<u32, String>,
+    pub(crate) taxonomy_fallback: Option<std::sync::Arc<crate::taxonomy::TaxPvtaxView>>,
     raw_tax_mem: Vec<u32>,
     tax_seq_spool: Option<BufTempFile>,
     tax_pairs_buf: Vec<TaxSeqPair>,
@@ -44,6 +45,7 @@ impl FacetSpooler {
             tax_keys_bitmap: RoaringBitmap::new(),
             last_inserted_tax: 0,
             tax_organisms: HashMap::new(),
+            taxonomy_fallback: None,
             raw_tax_mem: Vec::new(),
             tax_seq_spool: None,
             tax_pairs_buf: Vec::new(),
@@ -508,7 +510,17 @@ impl FacetSpooler {
         // Write `tax_organism_names` CSR dictionary aligned 1:1 with `tax_dir` (`tax_keys`)
         let mut tax_org_spool = CsrStringSpool::new();
         for &raw_tax in tax_keys {
-            let org_name = self.tax_organisms.get(&raw_tax).map_or("", String::as_str);
+            let org_name = self
+                .tax_organisms
+                .get(&raw_tax)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    self.taxonomy_fallback.as_ref().and_then(|pvtax| {
+                        TaxId::new(raw_tax).and_then(|id| pvtax.scientific_name(id))
+                    })
+                })
+                .unwrap_or("");
             tax_org_spool.push(org_name, spool_dir)?;
         }
         self.tax_organisms.clear();

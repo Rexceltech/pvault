@@ -3,11 +3,11 @@
 use super::{
     DecodedAccessionStemEntry, MetadataIndex, UniProtPipePrefixPresence, UniRef100PrefixPresence,
 };
-use crate::metadata::ACC_BUCKET_SIZE;
 use crate::metadata::accession::{
-    RawAccessionSlotRef, cmp_stem_and_species_bytes, decode_accession_entry,
-    decode_raw_accession_slot,
+    RawAccessionSlotRef, accession_stem_with_species_slice, cmp_stem_and_species_bytes,
+    decode_accession_entry, decode_raw_accession_slot,
 };
+use crate::metadata::{ACC_BUCKET_SIZE, SuperblockIdx, SuperblockProbeOutcome};
 use pvault_core::types::SeqId;
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
@@ -46,8 +46,110 @@ impl MetadataIndex {
 
     #[inline]
     pub(super) fn bucket_first_acc_le(&self, bucket_idx: usize, target: &str) -> bool {
-        self.bucket_first_acc_cmp(bucket_idx, target)
-            .is_some_and(std::cmp::Ordering::is_le)
+        if bucket_idx >= self.bucket_count() {
+            return false;
+        }
+        let sb = SuperblockIdx::from_bucket_idx(bucket_idx);
+        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+            return false;
+        };
+        if bucket_idx == sb.first_bucket_idx() {
+            return sb_acc <= target;
+        }
+        let lcp_len = self.superblock_lcp_len(sb);
+        let sb_stem = accession_stem_with_species_slice(sb_acc);
+        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target.as_bytes(), lcp_len) {
+            SuperblockProbeOutcome::DivergedBeforeLcp { ordering, .. } => ordering.is_lt(),
+            SuperblockProbeOutcome::Matched { target_fence, .. } => {
+                let fence = self.bucket_fence(bucket_idx);
+                if let Some((_, lhs_byte)) = fence.first_diff_byte_and_lhs(target_fence)
+                    && lhs_byte != 0
+                {
+                    return fence < target_fence;
+                }
+                self.bucket_first_acc_cmp(bucket_idx, target)
+                    .is_some_and(std::cmp::Ordering::is_le)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn bucket_first_acc_lt(&self, bucket_idx: usize, target: &str) -> bool {
+        if bucket_idx >= self.bucket_count() {
+            return false;
+        }
+        let sb = SuperblockIdx::from_bucket_idx(bucket_idx);
+        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+            return false;
+        };
+        if bucket_idx == sb.first_bucket_idx() {
+            return sb_acc < target;
+        }
+        let lcp_len = self.superblock_lcp_len(sb);
+        let sb_stem = accession_stem_with_species_slice(sb_acc);
+        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target.as_bytes(), lcp_len) {
+            SuperblockProbeOutcome::DivergedBeforeLcp { ordering, .. } => ordering.is_lt(),
+            SuperblockProbeOutcome::Matched { target_fence, .. } => {
+                let fence = self.bucket_fence(bucket_idx);
+                if let Some((_, lhs_byte)) = fence.first_diff_byte_and_lhs(target_fence)
+                    && lhs_byte != 0
+                {
+                    return fence < target_fence;
+                }
+                self.bucket_first_acc_cmp(bucket_idx, target)
+                    .is_some_and(std::cmp::Ordering::is_lt)
+            }
+        }
+    }
+
+    /// Returns `true` iff `slot0_stem(bucket_idx) > target_stem && !slot0_stem(bucket_idx).starts_with(target_stem)`,
+    /// evaluated in $O(1)$ via the Section 4 Superblock-LCP Fence Directory (`RM-65` Part 1).
+    #[inline]
+    pub(super) fn bucket_first_stem_gt_non_prefix(
+        &self,
+        bucket_idx: usize,
+        target_stem: &str,
+    ) -> bool {
+        if bucket_idx >= self.bucket_count() {
+            return true;
+        }
+        let sb = SuperblockIdx::from_bucket_idx(bucket_idx);
+        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+            return true;
+        };
+        let sb_stem = accession_stem_with_species_slice(sb_acc);
+        if bucket_idx == sb.first_bucket_idx() {
+            return sb_stem > target_stem && !sb_stem.starts_with(target_stem);
+        }
+        let lcp_len = self.superblock_lcp_len(sb);
+        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target_stem.as_bytes(), lcp_len) {
+            SuperblockProbeOutcome::DivergedBeforeLcp {
+                ordering,
+                sb_starts_with_target,
+            } => ordering.is_gt() && !sb_starts_with_target,
+            SuperblockProbeOutcome::Matched {
+                target_fence,
+                target_suffix_len,
+                ..
+            } => {
+                let fence = self.bucket_fence(bucket_idx);
+                if let Some((diff_idx, _)) = fence.first_diff_byte_and_lhs(target_fence) {
+                    if diff_idx < target_suffix_len {
+                        fence > target_fence
+                    } else {
+                        false
+                    }
+                } else if target_suffix_len <= 8 {
+                    false
+                } else {
+                    self.bucket_first_stem_cmp(bucket_idx, target_stem)
+                        .is_some_and(|(ord, st)| ord.is_gt() && !st)
+                }
+            }
+        }
     }
 
     #[inline]
@@ -135,38 +237,166 @@ impl MetadataIndex {
         });
     }
 
-    /// Zero-allocation $O(\log B)$ binary search locating the candidate bucket for `target`.
+    /// Zero-allocation 2-level Superblock-LCP Fence Directory search locating the candidate bucket
+    /// for `target` in $O(\log S + \log 64)$ time inside L3 cache (`RM-65` Part 1).
     #[inline]
-    pub(crate) fn find_candidate_bucket(&self, target: &str) -> usize {
-        let (mut left, mut right) = (0usize, self.bucket_count());
-        while left < right {
-            let mid = left + (right - left) / 2;
-            if self.bucket_first_acc_le(mid, target) {
-                left = mid + 1;
+    #[must_use]
+    pub fn find_candidate_bucket(&self, target: &str) -> usize {
+        let total_buckets = self.bucket_count();
+        let sb_count = self.superblock_count();
+        if total_buckets == 0 || sb_count == 0 {
+            return 0;
+        }
+        let (mut sb_left, mut sb_right) = (0usize, sb_count);
+        while sb_left < sb_right {
+            let mid = sb_left + (sb_right - sb_left) / 2;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "mid < sb_count <= u32::MAX"
+            )]
+            let sb_acc = self
+                .superblock_first_acc(SuperblockIdx(mid as u32))
+                .unwrap_or("");
+            if sb_acc <= target {
+                sb_left = mid + 1;
             } else {
-                right = mid;
+                sb_right = mid;
             }
         }
-        left.saturating_sub(1)
+        if sb_left == 0 {
+            return 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "sb_left - 1 < sb_count <= u32::MAX"
+        )]
+        let sb = SuperblockIdx((sb_left - 1) as u32);
+        let range = sb.bucket_range(total_buckets);
+        if range.len() <= 1 {
+            return range.start;
+        }
+        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+            return range.start;
+        };
+        let lcp_len = self.superblock_lcp_len(sb);
+        let sb_stem = accession_stem_with_species_slice(sb_acc);
+        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target.as_bytes(), lcp_len) {
+            SuperblockProbeOutcome::DivergedBeforeLcp { ordering, .. } => {
+                if ordering.is_lt() {
+                    range.end - 1
+                } else {
+                    range.start
+                }
+            }
+            SuperblockProbeOutcome::Matched { target_fence, .. } => {
+                let (mut left, mut right) = (range.start + 1, range.end);
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    let fence = self.bucket_fence(mid);
+                    let is_le = if let Some((_, lhs_byte)) =
+                        fence.first_diff_byte_and_lhs(target_fence)
+                        && lhs_byte != 0
+                    {
+                        fence < target_fence
+                    } else {
+                        self.bucket_first_acc_cmp(mid, target)
+                            .is_some_and(std::cmp::Ordering::is_le)
+                    };
+                    if is_le {
+                        left = mid + 1;
+                    } else {
+                        right = mid;
+                    }
+                }
+                left - 1
+            }
+        }
     }
 
-    /// Zero-allocation $O(\log B)$ strict lower-bound search locating the last bucket where
-    /// `first_stem(b) < target_stem`.
+    /// Zero-allocation 2-level Superblock-LCP Fence Directory strict lower-bound search locating
+    /// the last bucket where `first_stem(b) < target_stem` (`RM-65` Part 1).
     #[inline]
-    pub(crate) fn find_candidate_bucket_by_stem(&self, target_stem: &str) -> usize {
-        let (mut left, mut right) = (0usize, self.bucket_count());
-        while left < right {
-            let mid = left + (right - left) / 2;
-            let first_lt = self
-                .bucket_first_stem_cmp(mid, target_stem)
-                .is_some_and(|(ord, _)| ord.is_lt());
-            if first_lt {
-                left = mid + 1;
+    #[must_use]
+    pub fn find_candidate_bucket_by_stem(&self, target_stem: &str) -> usize {
+        let total_buckets = self.bucket_count();
+        let sb_count = self.superblock_count();
+        if total_buckets == 0 || sb_count == 0 {
+            return 0;
+        }
+        let (mut sb_left, mut sb_right) = (0usize, sb_count);
+        while sb_left < sb_right {
+            let mid = sb_left + (sb_right - sb_left) / 2;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "mid < sb_count <= u32::MAX"
+            )]
+            let sb_acc = self
+                .superblock_first_acc(SuperblockIdx(mid as u32))
+                .unwrap_or("");
+            let sb_stem = accession_stem_with_species_slice(sb_acc);
+            if sb_stem < target_stem {
+                sb_left = mid + 1;
             } else {
-                right = mid;
+                sb_right = mid;
             }
         }
-        left.saturating_sub(1)
+        if sb_left == 0 {
+            return 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "sb_left - 1 < sb_count <= u32::MAX"
+        )]
+        let sb = SuperblockIdx((sb_left - 1) as u32);
+        let range = sb.bucket_range(total_buckets);
+        if range.len() <= 1 {
+            return range.start;
+        }
+        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+            return range.start;
+        };
+        let lcp_len = self.superblock_lcp_len(sb);
+        let sb_stem = accession_stem_with_species_slice(sb_acc);
+        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target_stem.as_bytes(), lcp_len) {
+            SuperblockProbeOutcome::DivergedBeforeLcp { ordering, .. } => {
+                if ordering.is_lt() {
+                    range.end - 1
+                } else {
+                    range.start
+                }
+            }
+            SuperblockProbeOutcome::Matched {
+                target_fence,
+                target_suffix_len,
+                ..
+            } => {
+                let (mut left, mut right) = (range.start + 1, range.end);
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    let fence = self.bucket_fence(mid);
+                    let is_lt = match fence.cmp(&target_fence) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => {
+                            if target_suffix_len < 8 {
+                                false
+                            } else {
+                                self.bucket_first_stem_cmp(mid, target_stem)
+                                    .is_some_and(|(ord, _)| ord.is_lt())
+                            }
+                        }
+                    };
+                    if is_lt {
+                        left = mid + 1;
+                    } else {
+                        right = mid;
+                    }
+                }
+                left - 1
+            }
+        }
     }
 
     /// Exact accession lookup in $O(\log(N/128))$ time via zero-heap-allocation front-coded bucket search.
@@ -198,11 +428,7 @@ impl MetadataIndex {
     #[inline]
     pub(crate) fn find_first_candidate_bucket(&self, target: &str) -> usize {
         let mut b_idx = self.find_candidate_bucket(target);
-        while b_idx > 0
-            && self
-                .bucket_first_acc_cmp(b_idx, target)
-                .is_some_and(std::cmp::Ordering::is_eq)
-        {
+        while b_idx > 0 && !self.bucket_first_acc_lt(b_idx, target) {
             b_idx -= 1;
         }
         b_idx

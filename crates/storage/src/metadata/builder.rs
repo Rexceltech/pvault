@@ -1,6 +1,9 @@
 //! Bounded-Memory Streaming Metadata Builder (`pvault_storage::metadata::builder`).
 
-use crate::metadata::accession::{MAX_INTERNED_SPECIES, SpeciesMnemonic, encode_accession_entry};
+use crate::metadata::accession::{
+    MAX_INTERNED_SPECIES, SpeciesMnemonic, accession_stem_with_species_slice,
+    encode_accession_entry,
+};
 pub use crate::metadata::csr::CsrStringSpool;
 use crate::metadata::facet_builder::FacetSpooler;
 use crate::metadata::io::{
@@ -13,7 +16,10 @@ use crate::metadata::page_builder::{
     HeaderPageSpooler, PreDecomposedHeaderInput, PreDecomposedMemberMeta, ResolvedPageSlotInput,
     resolve_tax_canonical_match,
 };
-use crate::metadata::{ACC_BUCKET_SIZE, FamilyMappingMode, HeaderPageCodec, MetadataSectionOutput};
+use crate::metadata::{
+    ACC_BUCKET_SIZE, AsciiFenceKey64, FamilyMappingMode, HeaderPageCodec, LcpSkipLen,
+    MetadataSectionOutput, SUPERBLOCK_BUCKETS,
+};
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool};
 use pvault_core::types::{FamilyId, LengthBucket, ProteinExistence, TaxId};
 use rayon::prelude::*;
@@ -248,6 +254,12 @@ impl StreamingMetadataBuilder {
             .and_then(NonZeroU16::new)?;
         self.species_map.insert(mnemonic, id);
         Some(id)
+    }
+
+    /// Attaches an optional companion [`crate::taxonomy::TaxPvtaxView`] side-table so `TaxId`s
+    /// without inline `OS=` header strings still populate Section 4's `tax_organism_names` CSR dictionary (`RM-89`).
+    pub fn set_taxonomy_fallback(&mut self, pvtax: std::sync::Arc<crate::taxonomy::TaxPvtaxView>) {
+        self.facets.taxonomy_fallback = Some(pvtax);
     }
 
     /// Appends a single sequence's metadata with $O(1)$ bounded RAM when `spool_dir` is configured.
@@ -606,6 +618,14 @@ impl StreamingMetadataBuilder {
             }
         }
 
+        let num_buckets = sorted_indices.len().div_ceil(ACC_BUCKET_SIZE);
+        let mut fence_builder = SuperblockFenceBuilder::with_bucket_capacity(num_buckets);
+        for bucket_slots in sorted_indices.chunks(ACC_BUCKET_SIZE) {
+            let idx = bucket_slots[0] as usize;
+            let acc = &arena[offsets[idx] as usize..offsets[idx + 1] as usize];
+            fence_builder.push_bucket_slot0(acc);
+        }
+
         let encoded_buckets = Self::encode_bucket_batch(
             &arena,
             &offsets,
@@ -632,6 +652,7 @@ impl StreamingMetadataBuilder {
 
         write_pod_slice_io(out, &acc_bucket_offsets)?;
         drop(acc_bucket_offsets);
+        fence_builder.write_into(out)?;
         write_u64_io(out, total_bucket_bytes)?;
         for b in encoded_buckets {
             out.write_all(&b)?;
@@ -663,6 +684,7 @@ impl StreamingMetadataBuilder {
         let mut acc_arena_spool = BufTempFile::create(dir)?;
         let num_buckets = (self.num_seqs as usize).div_ceil(ACC_BUCKET_SIZE);
         let mut acc_bucket_offsets = Vec::with_capacity(num_buckets + 1);
+        let mut fence_builder = SuperblockFenceBuilder::with_bucket_capacity(num_buckets);
         let mut acc_arena_bytes = 0u64;
 
         let run_files = std::mem::take(&mut self.acc_runs);
@@ -684,12 +706,19 @@ impl StreamingMetadataBuilder {
                            batch_offsets: &mut Vec<u32>,
                            batch_seq_ids: &mut Vec<u32>,
                            acc_bucket_offsets: &mut Vec<u64>,
+                           fence_builder: &mut SuperblockFenceBuilder,
                            acc_arena_bytes: &mut u64,
                            acc_arena_spool: &mut BufTempFile|
          -> anyhow::Result<()> {
             let count = batch_seq_ids.len();
             if count == 0 {
                 return Ok(());
+            }
+            for bucket_slots in batch_indices[..count].chunks(ACC_BUCKET_SIZE) {
+                let idx = bucket_slots[0] as usize;
+                let acc =
+                    &batch_arena[batch_offsets[idx] as usize..batch_offsets[idx + 1] as usize];
+                fence_builder.push_bucket_slot0(acc);
             }
             let encoded = Self::encode_bucket_batch(
                 batch_arena,
@@ -736,6 +765,7 @@ impl StreamingMetadataBuilder {
                     &mut batch_offsets,
                     &mut batch_seq_ids,
                     &mut acc_bucket_offsets,
+                    &mut fence_builder,
                     &mut acc_arena_bytes,
                     &mut acc_arena_spool,
                 )?;
@@ -749,6 +779,7 @@ impl StreamingMetadataBuilder {
                 &mut batch_offsets,
                 &mut batch_seq_ids,
                 &mut acc_bucket_offsets,
+                &mut fence_builder,
                 &mut acc_arena_bytes,
                 &mut acc_arena_spool,
             )?;
@@ -757,6 +788,7 @@ impl StreamingMetadataBuilder {
 
         write_pod_slice_io(out, &acc_bucket_offsets)?;
         drop(acc_bucket_offsets);
+        fence_builder.write_into(out)?;
 
         let mut arena_reader = acc_arena_spool.into_reader()?;
         write_u64_io(out, acc_arena_bytes)?;
@@ -832,6 +864,16 @@ impl StreamingMetadataBuilder {
         Ok(())
     }
 
+    /// Seals and flushes any remaining partial or queued 128-sequence header pages into `cold_pack`
+    /// so Section 4 finalization can run concurrently with Section 5 (`SyncmerIndex`) finalization.
+    pub fn seal_and_flush_to_cold_pack(
+        &mut self,
+        cold_pack: &mut ColdPackSink,
+    ) -> anyhow::Result<()> {
+        let spool_dir = self.spool_dir.as_deref();
+        self.pages.seal_and_flush_to_cold_pack(spool_dir, cold_pack)
+    }
+
     /// Finalizes the metadata index into an in-memory `Vec<u8>`.
     pub fn finish(self, family_names: CsrStringSpool) -> anyhow::Result<Vec<u8>> {
         let mut out = Vec::new();
@@ -859,6 +901,86 @@ impl StreamingMetadataBuilder {
             self.write_into_with_pack(family_names, cold_pack, &mut out)?;
             Ok(MetadataSectionOutput::Bytes(out))
         }
+    }
+}
+
+struct SuperblockFenceBuilder {
+    sb_lcp_lens: Vec<LcpSkipLen>,
+    sb_first_offsets: Vec<u64>,
+    sb_first_bytes: Vec<u8>,
+    acc_bucket_fences: Vec<AsciiFenceKey64>,
+    pending_slot0_accs: Vec<String>,
+}
+
+impl SuperblockFenceBuilder {
+    fn with_bucket_capacity(num_buckets: usize) -> Self {
+        let num_sb = num_buckets.div_ceil(SUPERBLOCK_BUCKETS);
+        let mut sb_first_offsets = Vec::with_capacity(num_sb + 1);
+        sb_first_offsets.push(0u64);
+        Self {
+            sb_lcp_lens: Vec::with_capacity(num_sb),
+            sb_first_offsets,
+            sb_first_bytes: Vec::with_capacity(num_sb * 20),
+            acc_bucket_fences: Vec::with_capacity(num_buckets),
+            pending_slot0_accs: Vec::with_capacity(SUPERBLOCK_BUCKETS),
+        }
+    }
+
+    fn push_bucket_slot0(&mut self, acc: &str) {
+        self.pending_slot0_accs.push(acc.to_owned());
+        if self.pending_slot0_accs.len() == SUPERBLOCK_BUCKETS {
+            self.flush_superblock();
+        }
+    }
+
+    fn flush_superblock(&mut self) {
+        if self.pending_slot0_accs.is_empty() {
+            return;
+        }
+        let first_acc = &self.pending_slot0_accs[0];
+        self.sb_first_bytes.extend_from_slice(first_acc.as_bytes());
+        self.sb_first_offsets.push(self.sb_first_bytes.len() as u64);
+
+        let first_stem = accession_stem_with_species_slice(first_acc).as_bytes();
+        let last_stem = self.pending_slot0_accs.last().map_or(first_stem, |s| {
+            accession_stem_with_species_slice(s).as_bytes()
+        });
+        let mut lcp = first_stem
+            .iter()
+            .zip(last_stem.iter())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(255);
+        for acc in &self.pending_slot0_accs {
+            let st = accession_stem_with_species_slice(acc).as_bytes();
+            lcp = lcp.min(
+                first_stem[..lcp]
+                    .iter()
+                    .zip(st.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            );
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "lcp is explicitly clamped to <= 255"
+        )]
+        self.sb_lcp_lens.push(LcpSkipLen(lcp as u8));
+        for acc in self.pending_slot0_accs.drain(..) {
+            let stem = accession_stem_with_species_slice(&acc).as_bytes();
+            let suffix = stem.get(lcp..).unwrap_or(&[]);
+            self.acc_bucket_fences
+                .push(AsciiFenceKey64::from_suffix(suffix));
+        }
+    }
+
+    fn write_into<W: Write>(mut self, out: &mut W) -> anyhow::Result<()> {
+        self.flush_superblock();
+        write_pod_slice_io(out, &self.sb_lcp_lens)?;
+        write_pod_slice_io(out, &self.sb_first_offsets)?;
+        write_byte_slice_u64_io(out, &self.sb_first_bytes)?;
+        write_pod_slice_io(out, &self.acc_bucket_fences)?;
+        Ok(())
     }
 }
 
