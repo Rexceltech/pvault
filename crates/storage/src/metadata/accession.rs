@@ -181,7 +181,9 @@ pub fn accession_stem_with_species_bytes(acc: &[u8]) -> &[u8] {
 #[inline]
 #[must_use]
 pub fn accession_stem_with_species_slice(acc: &str) -> &str {
-    let base_len = strip_canonical_accession_range_bytes(acc.as_bytes()).0.len();
+    let base_len = strip_canonical_accession_range_bytes(acc.as_bytes())
+        .0
+        .len();
     &acc[..base_len]
 }
 
@@ -612,11 +614,13 @@ impl<'a> RawAccessionSlotRef<'a> {
         }
 
         match self.range {
-            None => if rem.is_empty() {
-                std::cmp::Ordering::Equal
-            } else {
-                std::cmp::Ordering::Less
-            },
+            None => {
+                if rem.is_empty() {
+                    std::cmp::Ordering::Equal
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            }
             Some(r) => {
                 let mut range_buf = [0u8; 16];
                 let range_bytes = format_range_ascii_stack(r, &mut range_buf);

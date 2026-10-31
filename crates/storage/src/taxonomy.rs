@@ -1718,20 +1718,18 @@ impl TaxPvtaxView {
     /// which deterministically selects the largest clade subtree.
     #[must_use]
     pub fn resolve_name_to_tax_id(&self, query_name: &str) -> Option<TaxId> {
-        let target = query_name.trim();
+        let target = query_name.trim().as_bytes();
         if target.is_empty() {
             return None;
         }
+        let backing = self.backing.as_bytes();
         let order = self.raw_name_order();
         let (mut left, mut right) = (0usize, order.len());
         while left < right {
             let mid = left + (right - left) / 2;
             let node_idx = u32::from_le(order[mid]) as usize;
-            let cand = self
-                .sci_names
-                .get(self.backing.as_bytes(), node_idx)
-                .unwrap_or("");
-            if cmp_ascii_case_insensitive(cand, target) == std::cmp::Ordering::Less {
+            let cand = self.sci_names.get_bytes(backing, node_idx).unwrap_or(&[]);
+            if cmp_ascii_case_insensitive_bytes(cand, target) == std::cmp::Ordering::Less {
                 left = mid + 1;
             } else {
                 right = mid;
@@ -1739,8 +1737,8 @@ impl TaxPvtaxView {
         }
         let &raw_idx = order.get(left)?;
         let node_idx = u32::from_le(raw_idx) as usize;
-        let cand = self.sci_names.get(self.backing.as_bytes(), node_idx)?;
-        if cmp_ascii_case_insensitive(cand, target) != std::cmp::Ordering::Equal {
+        let cand = self.sci_names.get_bytes(backing, node_idx)?;
+        if cmp_ascii_case_insensitive_bytes(cand, target) != std::cmp::Ordering::Equal {
             return None;
         }
         let raw = self.raw_nodes().get(node_idx)?;
@@ -1804,8 +1802,8 @@ impl TaxPvtaxView {
 }
 
 #[inline]
-fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
-    for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+fn cmp_ascii_case_insensitive_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    for (&ba, &bb) in a.iter().zip(b.iter()) {
         let la = ba.to_ascii_lowercase();
         let lb = bb.to_ascii_lowercase();
         match la.cmp(&lb) {
@@ -1814,6 +1812,11 @@ fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+#[inline]
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    cmp_ascii_case_insensitive_bytes(a.as_bytes(), b.as_bytes())
 }
 
 #[cfg(test)]

@@ -4,9 +4,8 @@ use super::{
     DecodedAccessionStemEntry, MetadataIndex, UniProtPipePrefixPresence, UniRef100PrefixPresence,
 };
 use crate::metadata::accession::{
-    RawAccessionSlotRef, RawDecodedSlot, accession_stem_with_species_bytes,
-    cmp_short_ascii_slices, cmp_stem_and_species_bytes, decode_raw_accession_slot,
-    format_decoded_accession_slot,
+    RawAccessionSlotRef, RawDecodedSlot, accession_stem_with_species_bytes, cmp_short_ascii_slices,
+    cmp_stem_and_species_bytes, decode_raw_accession_slot, format_decoded_accession_slot,
 };
 use crate::metadata::{ACC_BUCKET_SIZE, SuperblockIdx, SuperblockProbeOutcome};
 use pvault_core::types::SeqId;
@@ -214,26 +213,24 @@ impl MetadataIndex {
             && cur0 < raw_bucket.len()
         {
             let inst_id = self.data.instance_id;
-            let cache_ok = if inst_id == 0
-                || scratch.inst_id != inst_id
-                || scratch.bucket_idx != bucket_idx
-            {
-                scratch.inst_id = 0;
-                if self
-                    .data
-                    .page_codec
-                    .decompress_into(&raw_bucket[cur0..], 16 * 1024, &mut scratch.decompressed)
-                    .is_ok()
-                {
-                    scratch.inst_id = inst_id;
-                    scratch.bucket_idx = bucket_idx;
-                    true
+            let cache_ok =
+                if inst_id == 0 || scratch.inst_id != inst_id || scratch.bucket_idx != bucket_idx {
+                    scratch.inst_id = 0;
+                    if self
+                        .data
+                        .page_codec
+                        .decompress_into(&raw_bucket[cur0..], 16 * 1024, &mut scratch.decompressed)
+                        .is_ok()
+                    {
+                        scratch.inst_id = inst_id;
+                        scratch.bucket_idx = bucket_idx;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
-                    false
-                }
-            } else {
-                true
-            };
+                    true
+                };
             if cache_ok {
                 let (mut cur_tail, mut slot_idx) = (0usize, 1usize);
                 while cur_tail < scratch.decompressed.len() && slot_idx < max_entries {

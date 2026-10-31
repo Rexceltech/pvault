@@ -743,6 +743,37 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
+        if common::pfam_seed_reader().metadata().taxonomy().is_some() {
+            c.bench_function("pfam_where_clade_mammalia_page50", |b| {
+                common::ensure_rayon_pool();
+                let seed_svc = common::pfam_seed_service_plain();
+                let clade_spec =
+                    MetadataFilterSpec::parse_where(Some("clade = 'Mammalia' AND len = 100..400"))
+                        .expect("parse clade where")
+                        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+                let _ = seed_svc
+                    .filter_metadata_with_summary(&clade_spec)
+                    .expect("warm clade_spec");
+                b.iter(|| {
+                    let rep = seed_svc
+                        .filter_metadata_with_summary(black_box(&clade_spec))
+                        .expect("clade filter");
+                    black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                });
+            });
+
+            c.bench_function("pfam_clade_enterobacterales_euler_bitmap", |b| {
+                let seed_meta = common::pfam_seed_reader().metadata();
+                let sel = pvault_storage::taxonomy::CladeSelector::parse("Enterobacterales");
+                b.iter(|| {
+                    let bm = seed_meta
+                        .eval_clade_bitmap(black_box(&sel))
+                        .expect("eval_clade_bitmap");
+                    black_box(bm.len())
+                });
+            });
+        }
+
         if common::swissprot_p3d_path().exists() {
             c.bench_function("p3d_swissprot_cached_join_filter_pfam_seed", |b| {
                 common::ensure_rayon_pool();

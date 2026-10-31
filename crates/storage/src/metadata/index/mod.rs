@@ -147,6 +147,7 @@ impl Default for BoundedBitmapCache {
 
 impl BoundedBitmapCache {
     pub const MAX_CACHEABLE_SERIALIZED_BYTES: usize = 256 * 1024;
+    pub const MAX_CACHEABLE_CLADE_SERIALIZED_BYTES: usize = 64 * 1024 * 1024;
 
     #[inline]
     #[must_use]
@@ -1133,25 +1134,21 @@ impl MetadataIndex {
         let raw_all = &self.data.raw_bytes[..];
         let sp_lookup = |i: usize| self.data.species_dict.get(raw_all, i);
         let mut resolved = None;
-        self.scan_bucket_raw(
-            bucket_idx,
-            target_slot + 1,
-            |slot, stem_bytes, raw_slot| {
-                if slot == target_slot {
-                    let mut full_str = String::with_capacity(32);
-                    crate::metadata::accession::format_decoded_accession_slot(
-                        stem_bytes,
-                        raw_slot,
-                        sp_lookup,
-                        &mut full_str,
-                    );
-                    resolved = Some(full_str);
-                    false
-                } else {
-                    true
-                }
-            },
-        );
+        self.scan_bucket_raw(bucket_idx, target_slot + 1, |slot, stem_bytes, raw_slot| {
+            if slot == target_slot {
+                let mut full_str = String::with_capacity(32);
+                crate::metadata::accession::format_decoded_accession_slot(
+                    stem_bytes,
+                    raw_slot,
+                    sp_lookup,
+                    &mut full_str,
+                );
+                resolved = Some(full_str);
+                false
+            } else {
+                true
+            }
+        });
         resolved.ok_or_else(|| {
             anyhow::anyhow!(
                 "Failed to decode accession slot {target_slot} in bucket {bucket_idx} for SeqId {}",
@@ -1540,20 +1537,37 @@ impl MetadataIndex {
             return Ok(cached);
         }
 
+        let max_real_tax_id = pvtax.max_tax_id();
         let n_tax = self.tax_dir_count();
         let mut matching_ranks = Vec::new();
+        let mut total_bitmap_bytes = 0u64;
         for rank_idx in 0..n_tax {
-            if let Some(entry) = self.tax_dir_entry(rank_idx)
-                && let Some(tid) = TaxId::new(entry.key_id)
+            let Some(entry) = self.tax_dir_entry(rank_idx) else {
+                break;
+            };
+            if entry.key_id > max_real_tax_id {
+                break;
+            }
+            if let Some(tid) = TaxId::new(entry.key_id)
                 && let Some(dfs) = pvtax.dfs_rank(tid)
                 && euler.contains(dfs)
             {
                 matching_ranks.push(rank_idx);
+                total_bitmap_bytes = total_bitmap_bytes.saturating_add(u64::from(entry.byte_len));
             }
         }
 
-        let use_dense_scan = matching_ranks.len() > 512 && self.has_seq_tax_sidecar();
-        let mut rank_bitset = if use_dense_scan {
+        let planar_bytes = if self.data.seq_tax_u16_count > 0 {
+            (self.data.seq_tax_u16_count as u64).saturating_mul(2)
+        } else if self.data.seq_tax_u32_count > 0 {
+            (self.data.seq_tax_u32_count as u64).saturating_mul(4)
+        } else {
+            0
+        };
+        let use_dense_scan = matching_ranks.len() > 512
+            && planar_bytes > 0
+            && total_bitmap_bytes.saturating_mul(8) >= planar_bytes;
+        let rank_bitset = if use_dense_scan {
             let mut bits = vec![0u64; (n_tax + 1).div_ceil(64)];
             for &rank_idx in &matching_ranks {
                 let r1 = rank_idx + 1;
@@ -1574,25 +1588,57 @@ impl MetadataIndex {
             crate::taxonomy::CladeEvalPlan::SparseMultiUnion(matching_ranks)
         };
 
-        let bm = match plan {
+        let bm = self.execute_clade_eval_plan(plan, &rank_bitset);
+        let arc = Arc::new(bm);
+        if arc.serialized_size() <= BoundedBitmapCache::MAX_CACHEABLE_CLADE_SERIALIZED_BYTES {
+            self.hot_bitmaps.insert(cache_key, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    fn execute_clade_eval_plan(
+        &self,
+        plan: crate::taxonomy::CladeEvalPlan,
+        rank_bitset: &[u64],
+    ) -> RoaringBitmap {
+        match plan {
             crate::taxonomy::CladeEvalPlan::Empty => RoaringBitmap::new(),
             crate::taxonomy::CladeEvalPlan::SingleTaxon(rank_idx) => {
                 self.bitmap_for_tax_rank(rank_idx).unwrap_or_default()
             }
             crate::taxonomy::CladeEvalPlan::SparseMultiUnion(ranks) => {
                 use roaring::MultiOps;
-                let mut bitmaps: Vec<RoaringBitmap> = ranks
-                    .into_iter()
-                    .filter_map(|r| self.bitmap_for_tax_rank(r))
-                    .collect();
-                match bitmaps.len() {
-                    0 => RoaringBitmap::new(),
-                    1 => bitmaps.pop().unwrap_or_default(),
-                    _ => bitmaps.symmetric_difference(),
+                if ranks.len() >= 256 {
+                    ranks
+                        .par_chunks(64)
+                        .filter_map(|chunk| {
+                            let mut bms: Vec<RoaringBitmap> = chunk
+                                .iter()
+                                .filter_map(|&r| self.bitmap_for_tax_rank(r))
+                                .collect();
+                            match bms.len() {
+                                0 => None,
+                                1 => bms.pop(),
+                                _ => Some(bms.union()),
+                            }
+                        })
+                        .reduce(RoaringBitmap::new, |mut acc, bm| {
+                            acc |= bm;
+                            acc
+                        })
+                } else {
+                    let mut bitmaps: Vec<RoaringBitmap> = ranks
+                        .into_iter()
+                        .filter_map(|r| self.bitmap_for_tax_rank(r))
+                        .collect();
+                    match bitmaps.len() {
+                        0 => RoaringBitmap::new(),
+                        1 => bitmaps.pop().unwrap_or_default(),
+                        _ => bitmaps.union(),
+                    }
                 }
             }
             crate::taxonomy::CladeEvalPlan::DensePlanarScan(_interval) => {
-                let _ = &mut rank_bitset;
                 let mut run_bm = crate::metadata::builder::MonotonicRunBitmap::new();
                 if self.data.seq_tax_u16_count > 0 {
                     if let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone())
@@ -1624,13 +1670,7 @@ impl MetadataIndex {
                 }
                 run_bm.flush_and_as_bitmap().clone()
             }
-        };
-
-        let arc = Arc::new(bm);
-        if arc.serialized_size() <= BoundedBitmapCache::MAX_CACHEABLE_SERIALIZED_BYTES {
-            self.hot_bitmaps.insert(cache_key, Arc::clone(&arc));
         }
-        Ok(arc)
     }
 
     /// Aggregates sequence counts by superkingdom/domain (`Bacteria`, `Eukaryota`, `Archaea`, `Viruses`)

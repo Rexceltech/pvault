@@ -274,6 +274,40 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
         });
     });
 
+    if common::uniref30_reader().metadata().taxonomy().is_some() {
+        c.bench_function("uniref30_clade_enterobacterales_euler_bitmap", |b| {
+            let meta = common::uniref30_reader().metadata();
+            let sel = pvault_storage::taxonomy::CladeSelector::parse("Enterobacterales");
+            b.iter(|| {
+                let bm = meta
+                    .eval_clade_bitmap(black_box(&sel))
+                    .expect("eval_clade_bitmap");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("uniref30_taxon_lineage_path_lookup", |b| {
+            let pvtax = common::uniref30_reader()
+                .metadata()
+                .taxonomy()
+                .expect("tax.pvtax")
+                .clone();
+            let tid = pvault_core::types::TaxId::new(9606).expect("TaxId(9606)");
+            b.iter(|| {
+                let mut cur = Some(black_box(tid));
+                let mut depth = 0usize;
+                while let Some(t) = cur {
+                    let Some(node) = pvtax.resolve_tax_id(t) else {
+                        break;
+                    };
+                    depth += node.scientific_name.len();
+                    cur = node.parent_tax_id;
+                }
+                black_box(depth)
+            });
+        });
+    }
+
     c.bench_function("uniref30_rm42_boolean_algebra_345m", |b| {
         let reader = common::uniref30_reader();
         let fx = rm42_fixture();
