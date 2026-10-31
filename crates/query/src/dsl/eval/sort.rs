@@ -14,16 +14,30 @@
 //! - `INV-SORT-SIMD-CUTOFF-10`: 64-byte SIMD cutoff skipping in `push_planar_biophys_slice`.
 //! - `INV-SORT-CLUSTER-GALLOP-11`: Exponential galloping cluster lookup in `resolve_multi_cluster_from` and `>=` tie-cutoff cluster skipping.
 //! - `INV-SORT-U16-SIMD-CUTOFF-12`: 64-element SIMD `u16` cutoff skipping in `push_seq_len_slice` and `push_mw_slice` + contiguous-range stratum bypass.
+//! - `INV-SORT-U8-SIMD16-TAIL-13`: 16-byte SIMD tail loop in `push_planar_biophys_slice` + scalar pre-filter before `TopKHist256::push`.
+//! - `INV-SORT-U16-SIMD16-TAIL-14`: 16-element SIMD `u16` tail loop in `push_seq_len_slice` and `push_mw_slice`.
+//! - `INV-SORT-CLUSTER-STRIDE-GALLOP-15`: L3-resident 16-cluster stride pre-bounding (`cluster_stride_first_seq`) in `resolve_multi_cluster_from`.
 
-use pvault_core::biophysics::{SoaBiophysView, eval_u8_range_mask64_exact, member_mw_deca_da};
-use pvault_core::simd::eval_u16_range_mask64_exact;
+use pvault_core::biophysics::{
+    SoaBiophysView, eval_u8_range_mask16_exact, eval_u8_range_mask64_exact, member_mw_deca_da,
+};
+use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact};
 use pvault_core::sort::{TopKHist256, TopKU64Selector};
 use pvault_core::types::{BiophysicsColumnId, ClusterId, LengthBucket, RawClusterMeta, SeqId};
 use pvault_storage::format::{PinnedIndexView, gallop_cluster_index};
+use pvault_storage::reader::CLUSTER_STRIDE_STEP;
 use roaring::RoaringBitmap;
 
 use super::super::ast::FilterSortOrder;
 use crate::metadata::MetadataIndex;
+
+/// Bounded top-$K$ pagination window parameters (`k = offset + take_count`).
+#[derive(Copy, Clone, Debug)]
+pub(super) struct SortPageSlice {
+    pub k: usize,
+    pub offset: usize,
+    pub take_count: usize,
+}
 
 #[inline]
 const fn biophys_column_for_sort(sort: FilterSortOrder) -> Option<(BiophysicsColumnId, bool)> {
@@ -45,50 +59,41 @@ const fn biophys_column_for_sort(sort: FilterSortOrder) -> Option<(BiophysicsCol
     }
 }
 
-/// Executes top-$K$ selection for all 22 non-ordinal [`FilterSortOrder`] variants (`INV-SORT-ORDER-1`..`10`).
+/// Executes top-$K$ selection for all 22 non-ordinal [`FilterSortOrder`] variants (`INV-SORT-ORDER-1`..`15`).
 pub(super) fn select_non_ordinal_sorted_page(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
+    stride_first_seq: &[u32],
     bitmap: &RoaringBitmap,
     sort: FilterSortOrder,
-    k: usize,
-    offset: usize,
-    take_count: usize,
+    slice: SortPageSlice,
 ) -> Vec<u32> {
-    if k == 0 || take_count == 0 || bitmap.is_empty() {
+    if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
         return Vec::new();
     }
     if let Some((col_id, desc)) = biophys_column_for_sort(sort) {
-        return select_planar_biophys_u8(view, bitmap, col_id, desc, k, offset, take_count);
+        return select_planar_biophys_u8(view, bitmap, col_id, desc, slice);
     }
     match sort {
-        FilterSortOrder::SeqLenAsc => {
-            select_seq_len_page(view, meta_idx, bitmap, false, k, offset, take_count)
-        }
-        FilterSortOrder::SeqLenDesc => {
-            select_seq_len_page(view, meta_idx, bitmap, true, k, offset, take_count)
-        }
+        FilterSortOrder::SeqLenAsc => select_seq_len_page(view, meta_idx, bitmap, false, slice),
+        FilterSortOrder::SeqLenDesc => select_seq_len_page(view, meta_idx, bitmap, true, slice),
         FilterSortOrder::PctIdDesc => {
-            select_pct_id_or_cov_page(view, bitmap, true, true, k, offset, take_count)
+            select_pct_id_or_cov_page(view, stride_first_seq, bitmap, true, true, slice)
         }
         FilterSortOrder::PctIdAsc => {
-            select_pct_id_or_cov_page(view, bitmap, true, false, k, offset, take_count)
+            select_pct_id_or_cov_page(view, stride_first_seq, bitmap, true, false, slice)
         }
         FilterSortOrder::CovDesc => {
-            select_pct_id_or_cov_page(view, bitmap, false, true, k, offset, take_count)
+            select_pct_id_or_cov_page(view, stride_first_seq, bitmap, false, true, slice)
         }
         FilterSortOrder::ClusterSizeDesc => {
-            select_cluster_size_desc_page(view, bitmap, k, offset, take_count)
+            select_cluster_size_desc_page(view, stride_first_seq, bitmap, slice)
         }
         FilterSortOrder::ClusterSizeAsc => {
-            select_cluster_size_asc_page(view, bitmap, k, offset, take_count)
+            select_cluster_size_asc_page(view, stride_first_seq, bitmap, slice)
         }
-        FilterSortOrder::MwAsc => {
-            select_mw_page(view, meta_idx, bitmap, false, k, offset, take_count)
-        }
-        FilterSortOrder::MwDesc => {
-            select_mw_page(view, meta_idx, bitmap, true, k, offset, take_count)
-        }
+        FilterSortOrder::MwAsc => select_mw_page(view, meta_idx, bitmap, false, slice),
+        FilterSortOrder::MwDesc => select_mw_page(view, meta_idx, bitmap, true, slice),
         _ => Vec::new(),
     }
 }
@@ -216,13 +221,21 @@ fn push_planar_biophys_scalar(
 ) -> bool {
     if desc {
         for (raw_id, &val) in (start_id..).zip(slice) {
-            if hist.push(!val, raw_id, min_possible_bucket) {
+            let bucket = !val;
+            if hist.is_full() && bucket > hist.cutoff_bucket() {
+                continue;
+            }
+            if hist.push(bucket, raw_id, min_possible_bucket) {
                 return true;
             }
         }
     } else {
         for (raw_id, &val) in (start_id..).zip(slice) {
-            if hist.push(val, raw_id, min_possible_bucket) {
+            let bucket = val;
+            if hist.is_full() && bucket > hist.cutoff_bucket() {
+                continue;
+            }
+            if hist.push(bucket, raw_id, min_possible_bucket) {
                 return true;
             }
         }
@@ -238,7 +251,7 @@ fn push_planar_biophys_slice(
     desc: bool,
     min_possible_bucket: u8,
 ) -> bool {
-    if slice.len() < 64 {
+    if slice.len() < 16 {
         return push_planar_biophys_scalar(hist, slice, start_id, desc, min_possible_bucket);
     }
 
@@ -284,6 +297,37 @@ fn push_planar_biophys_slice(
         pos += 64;
     }
 
+    while let Some(chunk) = slice.get(pos..).and_then(|s| s.first_chunk::<16>()) {
+        let cutoff = hist.cutoff_bucket();
+        if cutoff == 0 {
+            return true;
+        }
+        let (req_lo, req_hi) = if desc {
+            ((!cutoff).saturating_add(1), u8::MAX)
+        } else {
+            (0, cutoff - 1)
+        };
+        let mut mask = eval_u8_range_mask16_exact(chunk, req_lo, req_hi);
+        if mask != 0 {
+            let chunk_start_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let val = chunk[bit];
+                let bucket = if desc { !val } else { val };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bit is in 0..16 from u16::trailing_zeros"
+                )]
+                let raw_id = chunk_start_id.saturating_add(bit as u32);
+                if hist.push(bucket, raw_id, min_possible_bucket) {
+                    return true;
+                }
+            }
+        }
+        pos += 16;
+    }
+
     if pos < slice.len() {
         let tail_start = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
         return push_planar_biophys_scalar(
@@ -298,15 +342,13 @@ fn push_planar_biophys_slice(
 }
 
 /// Planar `1 B/seq` `SoaBiophysView` column scan + 256-bucket L1 histogram ratchet
-/// (`INV-SORT-PLANAR-2`, `INV-SORT-HIST256-3`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-SIMD-CUTOFF-10`).
+/// (`INV-SORT-PLANAR-2`, `INV-SORT-HIST256-3`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-SIMD-CUTOFF-10`, `INV-SORT-U8-SIMD16-TAIL-13`).
 fn select_planar_biophys_u8(
     view: &PinnedIndexView<'_>,
     bitmap: &RoaringBitmap,
     col_id: BiophysicsColumnId,
     desc: bool,
-    k: usize,
-    offset: usize,
-    take_count: usize,
+    slice: SortPageSlice,
 ) -> Vec<u32> {
     let num_seqs = view.header().num_seqs;
     let Some(soa) = view.soa_biophys() else {
@@ -315,12 +357,12 @@ fn select_planar_biophys_u8(
         return bitmap
             .iter()
             .take_while(|&raw_id| u64::from(raw_id) < num_seqs)
-            .skip(offset)
-            .take(take_count)
+            .skip(slice.offset)
+            .take(slice.take_count)
             .collect();
     };
     let col = soa.column(col_id);
-    let mut hist = TopKHist256::with_capacity(k);
+    let mut hist = TopKHist256::with_capacity(slice.k);
     let (dom_lo, dom_hi) = col_id.physical_raw_u8_domain();
     let min_possible_bucket = if desc { !dom_hi } else { dom_lo };
 
@@ -357,13 +399,16 @@ fn select_planar_biophys_u8(
                     break;
                 };
                 let bucket = if desc { !val } else { val };
+                if hist.is_full() && bucket > hist.cutoff_bucket() {
+                    continue;
+                }
                 if hist.push(bucket, raw_id, min_possible_bucket) {
                     break;
                 }
             }
         }
     }
-    hist.into_page(offset, take_count)
+    hist.into_page(slice.offset, slice.take_count)
 }
 
 #[inline]
@@ -383,7 +428,7 @@ fn push_seq_len_scalar(sel: &mut TopKU64Selector, slice: &[u16], start_id: u32, 
 
 #[inline]
 fn push_seq_len_slice(sel: &mut TopKU64Selector, slice: &[u16], start_id: u32, desc: bool) {
-    if slice.len() < 64 {
+    if slice.len() < 16 {
         push_seq_len_scalar(sel, slice, start_id, desc);
         return;
     }
@@ -436,6 +481,41 @@ fn push_seq_len_slice(sel: &mut TopKU64Selector, slice: &[u16], start_id: u32, d
         pos += 64;
     }
 
+    while let Some(chunk) = slice.get(pos..).and_then(|s| s.first_chunk::<16>()) {
+        let thresh = sel.threshold_primary_u32();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to u16::MAX before converting to u16"
+        )]
+        let thresh_u16 = thresh.min(u32::from(u16::MAX)) as u16;
+        let (req_lo, req_hi) = if desc {
+            (!thresh_u16, u16::MAX)
+        } else {
+            (0, thresh_u16)
+        };
+        let mut mask = eval_u16_range_mask16_exact(chunk, req_lo, req_hi);
+        if mask != 0 {
+            let chunk_start_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let len = chunk[bit];
+                let primary = if desc {
+                    u32::from(!len)
+                } else {
+                    u32::from(len)
+                };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bit is in 0..16 from u16::trailing_zeros"
+                )]
+                let raw_id = chunk_start_id.saturating_add(bit as u32);
+                sel.push(primary, raw_id);
+            }
+        }
+        pos += 16;
+    }
+
     if pos < slice.len() {
         let tail_start = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
         push_seq_len_scalar(sel, &slice[pos..], tail_start, desc);
@@ -479,18 +559,16 @@ fn push_seq_len_bitmap(
 }
 
 /// Section 4 `LengthBucket` stratum narrowing + planar `2 B/seq` `seq_lens` scan
-/// (`INV-SORT-STRATA-4`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-ADAPTIVE-ITER-9`).
+/// (`INV-SORT-STRATA-4`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-U16-SIMD16-TAIL-14`).
 fn select_seq_len_page(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
     bitmap: &RoaringBitmap,
     desc: bool,
-    k: usize,
-    offset: usize,
-    take_count: usize,
+    slice: SortPageSlice,
 ) -> Vec<u32> {
     let seq_lens = view.seq_lens();
-    let mut sel = TopKU64Selector::with_capacity(k);
+    let mut sel = TopKU64Selector::with_capacity(slice.k);
 
     if should_use_length_strata(bitmap, seq_lens.len(), true) {
         let mut strata: Vec<RoaringBitmap> = Vec::with_capacity(LengthBucket::COUNT);
@@ -511,7 +589,7 @@ fn select_seq_len_page(
                 accumulated = accumulated
                     .saturating_add(usize::try_from(stratum.len()).unwrap_or(usize::MAX));
                 strata.push(stratum);
-                if accumulated >= k {
+                if accumulated >= slice.k {
                     break;
                 }
             }
@@ -522,17 +600,18 @@ fn select_seq_len_page(
             for stratum in &strata {
                 push_seq_len_bitmap(&mut sel, seq_lens, stratum, desc);
             }
-            return sel.into_page(offset, take_count);
+            return sel.into_page(slice.offset, slice.take_count);
         }
     }
 
     push_seq_len_bitmap(&mut sel, seq_lens, bitmap, desc);
-    sel.into_page(offset, take_count)
+    sel.into_page(slice.offset, slice.take_count)
 }
 
 #[inline]
 fn eval_pct_id_or_cov_for_raw_id(
     view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
     seq_dir: &pvault_storage::format::SeqDirView<'_>,
     multi_end: u64,
     is_pct_id: bool,
@@ -543,7 +622,7 @@ fn eval_pct_id_or_cov_for_raw_id(
         return Some(100);
     }
     let seq_id = SeqId::new(raw_id)?;
-    let (cid, cmeta) = resolve_multi_cluster_from(view, raw_id, cluster_cursor)?;
+    let (cid, cmeta) = resolve_multi_cluster_from(view, stride_first_seq, raw_id, cluster_cursor)?;
     if raw_id == cmeta.first_seq_id {
         Some(100)
     } else {
@@ -557,20 +636,19 @@ fn eval_pct_id_or_cov_for_raw_id(
 }
 
 /// Range A / Range B `PctIdDesc`, `PctIdAsc`, and `CovDesc` with 256-bucket L1 histogram early exit
-/// (`INV-SORT-CLUSTER-5`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`).
+/// (`INV-SORT-CLUSTER-5`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
 fn select_pct_id_or_cov_page(
     view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
     bitmap: &RoaringBitmap,
     is_pct_id: bool,
     desc: bool,
-    k: usize,
-    offset: usize,
-    take_count: usize,
+    slice: SortPageSlice,
 ) -> Vec<u32> {
     let seq_dir = view.seq_dir();
     let seq_lens_len = seq_dir.seq_lens().len();
     let multi_end = view.header().multi_member_seq_end;
-    let mut hist = TopKHist256::with_capacity(k);
+    let mut hist = TopKHist256::with_capacity(slice.k);
     let mut cluster_cursor = 0usize;
     let min_possible_bucket = if desc { !100u8 } else { 0u8 };
 
@@ -580,6 +658,7 @@ fn select_pct_id_or_cov_page(
             for raw_id in start_id..start_id.saturating_add(count) {
                 let Some(val) = eval_pct_id_or_cov_for_raw_id(
                     view,
+                    stride_first_seq,
                     &seq_dir,
                     multi_end,
                     is_pct_id,
@@ -589,6 +668,9 @@ fn select_pct_id_or_cov_page(
                     continue;
                 };
                 let bucket = if desc { !val } else { val };
+                if hist.is_full() && bucket > hist.cutoff_bucket() {
+                    continue;
+                }
                 if hist.push(bucket, raw_id, min_possible_bucket) {
                     break;
                 }
@@ -604,6 +686,7 @@ fn select_pct_id_or_cov_page(
                 for raw_id in start_id..start_id.saturating_add(count) {
                     let Some(val) = eval_pct_id_or_cov_for_raw_id(
                         view,
+                        stride_first_seq,
                         &seq_dir,
                         multi_end,
                         is_pct_id,
@@ -613,6 +696,9 @@ fn select_pct_id_or_cov_page(
                         continue;
                     };
                     let bucket = if desc { !val } else { val };
+                    if hist.is_full() && bucket > hist.cutoff_bucket() {
+                        continue;
+                    }
                     if hist.push(bucket, raw_id, min_possible_bucket) {
                         break 'runs;
                     }
@@ -626,6 +712,7 @@ fn select_pct_id_or_cov_page(
                 }
                 let Some(val) = eval_pct_id_or_cov_for_raw_id(
                     view,
+                    stride_first_seq,
                     &seq_dir,
                     multi_end,
                     is_pct_id,
@@ -635,20 +722,25 @@ fn select_pct_id_or_cov_page(
                     continue;
                 };
                 let bucket = if desc { !val } else { val };
+                if hist.is_full() && bucket > hist.cutoff_bucket() {
+                    continue;
+                }
                 if hist.push(bucket, raw_id, min_possible_bucket) {
                     break;
                 }
             }
         }
     }
-    hist.into_page(offset, take_count)
+    hist.into_page(slice.offset, slice.take_count)
 }
 
 /// Resolves `(ClusterId, RawClusterMeta)` strictly within Range A (`raw_id < multi_member_seq_end`)
-/// without ever invoking `cluster_meta` or `canonical_seq_offset`.
+/// without ever invoking `cluster_meta` or `canonical_seq_offset` (`INV-SORT-CLUSTER-GALLOP-11`,
+/// `INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
 #[inline]
 fn resolve_multi_cluster_from(
     view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
     raw_id: u32,
     cluster_cursor: &mut usize,
 ) -> Option<(ClusterId, RawClusterMeta)> {
@@ -673,7 +765,25 @@ fn resolve_multi_cluster_from(
         if raw_id < next_meta.first_seq_id {
             return None;
         }
-        next_idx + gallop_cluster_index(&clusters[next_idx..], raw_id)
+        if stride_first_seq.is_empty() {
+            next_idx + gallop_cluster_index(&clusters[next_idx..], raw_id)
+        } else {
+            let s_cur = next_idx / CLUSTER_STRIDE_STEP;
+            let mut s_lo = s_cur;
+            let mut step = 1usize;
+            while s_cur + step < stride_first_seq.len() && stride_first_seq[s_cur + step] <= raw_id
+            {
+                s_lo = s_cur + step;
+                step <<= 1;
+            }
+            let s_hi = (s_cur + step).min(stride_first_seq.len());
+            let s_idx = s_lo
+                + stride_first_seq[s_lo + 1..s_hi]
+                    .partition_point(|&first_seq| first_seq <= raw_id);
+            let c_lo = (s_idx * CLUSTER_STRIDE_STEP).max(next_idx);
+            let c_hi = ((s_idx + 1) * CLUSTER_STRIDE_STEP).min(clusters.len());
+            c_lo + clusters[c_lo + 1..c_hi].partition_point(|c| c.first_seq_id <= raw_id)
+        }
     } else {
         clusters[..cur_idx]
             .partition_point(|c| c.first_seq_id <= raw_id)
@@ -775,7 +885,7 @@ fn push_mw_slice(
     let n = seq_lens_slice.len().min(mass_slice.len());
     let lens = &seq_lens_slice[..n];
     let masses = &mass_slice[..n];
-    if n < 64 {
+    if n < 16 {
         push_mw_scalar(sel, lens, masses, start_id, desc);
         return;
     }
@@ -814,6 +924,32 @@ fn push_mw_slice(
             }
         }
         pos += 64;
+    }
+
+    while let Some(chunk) = lens.get(pos..).and_then(|s| s.first_chunk::<16>()) {
+        let (req_lo, req_hi) = mw_seq_len_bounds_for_threshold(desc, sel.threshold_primary_u32());
+        let mut mask = eval_u16_range_mask16_exact(chunk, req_lo, req_hi);
+        if mask != 0 {
+            let chunk_masses = &masses[pos..pos + 16];
+            let chunk_start_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let seq_len = chunk[bit];
+                if !mw_can_beat_threshold(seq_len, desc, sel.threshold_primary_u32()) {
+                    continue;
+                }
+                let mw = member_mw_deca_da(seq_len, chunk_masses[bit]);
+                let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bit is in 0..16 from u16::trailing_zeros"
+                )]
+                let raw_id = chunk_start_id.saturating_add(bit as u32);
+                sel.push(primary, raw_id);
+            }
+        }
+        pos += 16;
     }
 
     if pos < n {
@@ -920,21 +1056,19 @@ fn push_mw_bitmap(
 }
 
 /// `MwAsc` / `MwDesc` using `seq_lens` (`2 B/seq`) + `soa.column(BiophysicsColumnId::MeanResidueMass)` (`1 B/seq`)
-/// (`INV-SORT-PLANAR-2`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-MW-STRATA-8`, `INV-SORT-ADAPTIVE-ITER-9`).
+/// (`INV-SORT-PLANAR-2`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-MW-STRATA-8`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-U16-SIMD16-TAIL-14`).
 fn select_mw_page(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
     bitmap: &RoaringBitmap,
     desc: bool,
-    k: usize,
-    offset: usize,
-    take_count: usize,
+    slice: SortPageSlice,
 ) -> Vec<u32> {
     let seq_lens = view.seq_lens();
     let soa: Option<SoaBiophysView<'_>> = view.soa_biophys();
     let mean_mass_col = soa.map(|s| s.column(BiophysicsColumnId::MeanResidueMass));
 
-    let mut sel = TopKU64Selector::with_capacity(k);
+    let mut sel = TopKU64Selector::with_capacity(slice.k);
 
     if should_use_length_strata(bitmap, seq_lens.len(), false) {
         let buckets_iter: [LengthBucket; LengthBucket::COUNT] = if desc {
@@ -964,27 +1098,26 @@ fn select_mw_page(
             }
         }
         if evaluated_strata {
-            return sel.into_page(offset, take_count);
+            return sel.into_page(slice.offset, slice.take_count);
         }
     }
 
     push_mw_bitmap(&mut sel, seq_lens, mean_mass_col, bitmap, desc);
-    sel.into_page(offset, take_count)
+    sel.into_page(slice.offset, slice.take_count)
 }
 
-/// `ClusterSizeDesc` exploiting Range A (`0..num_multi_clusters`) vs Range B singletons (`INV-SORT-CLUSTER-5`).
+/// `ClusterSizeDesc` exploiting Range A (`0..num_multi_clusters`) vs Range B singletons (`INV-SORT-CLUSTER-5`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
 fn select_cluster_size_desc_page(
     view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
     bitmap: &RoaringBitmap,
-    k: usize,
-    offset: usize,
-    take_count: usize,
+    slice: SortPageSlice,
 ) -> Vec<u32> {
     let clusters = view.clusters();
     let multi_end = view.header().multi_member_seq_end;
     let num_seqs = view.header().num_seqs;
     let seq_lens_len = view.seq_lens().len();
-    let mut sel = TopKU64Selector::with_capacity(k);
+    let mut sel = TopKU64Selector::with_capacity(slice.k);
     let mut range_a_matches = 0usize;
 
     let dense_threshold = (clusters.len() / 4).max(1024);
@@ -1040,7 +1173,8 @@ fn select_cluster_size_desc_page(
             if u64::from(raw_id) >= multi_end || (raw_id as usize) >= seq_lens_len {
                 break;
             }
-            let Some((_, cmeta)) = resolve_multi_cluster_from(view, raw_id, &mut cluster_cursor)
+            let Some((_, cmeta)) =
+                resolve_multi_cluster_from(view, stride_first_seq, raw_id, &mut cluster_cursor)
             else {
                 continue;
             };
@@ -1062,11 +1196,11 @@ fn select_cluster_size_desc_page(
 
     // Only touch Range B singletons (`member_count == 1`) if Range A yielded fewer than `k` matches
     // or if `sel.threshold_primary_u32() >= !1`.
-    if (range_a_matches < k || sel.threshold_primary_u32() >= !1u32)
+    if (range_a_matches < slice.k || sel.threshold_primary_u32() >= !1u32)
         && multi_end < num_seqs
         && let Ok(start_u32) = u32::try_from(multi_end)
     {
-        let needed_singletons = k;
+        let needed_singletons = slice.k;
         let mut s_iter = bitmap.iter();
         s_iter.advance_to(start_u32);
         for raw_id in s_iter.take(needed_singletons) {
@@ -1077,22 +1211,21 @@ fn select_cluster_size_desc_page(
         }
     }
 
-    sel.into_page(offset, take_count)
+    sel.into_page(slice.offset, slice.take_count)
 }
 
-/// `ClusterSizeAsc` exploiting Range B singletons (`member_count == 1`) and Range A skipping (`INV-SORT-CLUSTER-5`).
+/// `ClusterSizeAsc` exploiting Range B singletons (`member_count == 1`) and Range A skipping (`INV-SORT-CLUSTER-5`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
 fn select_cluster_size_asc_page(
     view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
     bitmap: &RoaringBitmap,
-    k: usize,
-    offset: usize,
-    take_count: usize,
+    slice: SortPageSlice,
 ) -> Vec<u32> {
     let clusters = view.clusters();
     let multi_end = view.header().multi_member_seq_end;
     let num_seqs = view.header().num_seqs;
     let seq_lens_len = view.seq_lens().len();
-    let mut sel = TopKU64Selector::with_capacity(k);
+    let mut sel = TopKU64Selector::with_capacity(slice.k);
 
     // 1. Scan Range A multi-member clusters first (skipping any cluster whose `member_count > threshold_primary`).
     let dense_threshold = (clusters.len() / 4).max(1024);
@@ -1143,7 +1276,8 @@ fn select_cluster_size_asc_page(
             if u64::from(raw_id) >= multi_end || (raw_id as usize) >= seq_lens_len {
                 break;
             }
-            let Some((_, cmeta)) = resolve_multi_cluster_from(view, raw_id, &mut cluster_cursor)
+            let Some((_, cmeta)) =
+                resolve_multi_cluster_from(view, stride_first_seq, raw_id, &mut cluster_cursor)
             else {
                 continue;
             };
@@ -1168,7 +1302,7 @@ fn select_cluster_size_asc_page(
     {
         let mut s_iter = bitmap.iter();
         s_iter.advance_to(start_u32);
-        for raw_id in s_iter.take(k) {
+        for raw_id in s_iter.take(slice.k) {
             if u64::from(raw_id) >= num_seqs || (raw_id as usize) >= seq_lens_len {
                 break;
             }
@@ -1176,7 +1310,7 @@ fn select_cluster_size_asc_page(
         }
     }
 
-    sel.into_page(offset, take_count)
+    sel.into_page(slice.offset, slice.take_count)
 }
 
 #[cfg(test)]
@@ -1311,6 +1445,31 @@ mod tests {
             let mut mw_ref = TopKU64Selector::with_capacity(10);
             push_mw_scalar(&mut mw_ref, &lens, &masses, 500, desc);
             assert_eq!(mw_simd.into_page(0, 10), mw_ref.into_page(0, 10));
+        }
+
+        // Also verify 16-element SIMD tail loops on medium slices (lengths 16..63 and 64 + 16..63):
+        for test_len in [16usize, 23, 32, 47, 48, 63, 80, 95, 111] {
+            let sub_lens = &lens[..test_len];
+            let sub_masses = &masses[..test_len];
+            for desc in [false, true] {
+                let mut h_simd = TopKHist256::with_capacity(5);
+                push_planar_biophys_slice(&mut h_simd, sub_masses, 200, desc, 0);
+                let mut h_ref = TopKHist256::with_capacity(5);
+                push_planar_biophys_scalar(&mut h_ref, sub_masses, 200, desc, 0);
+                assert_eq!(h_simd.into_page(0, 5), h_ref.into_page(0, 5));
+
+                let mut s_simd = TopKU64Selector::with_capacity(5);
+                push_seq_len_slice(&mut s_simd, sub_lens, 200, desc);
+                let mut s_ref = TopKU64Selector::with_capacity(5);
+                push_seq_len_scalar(&mut s_ref, sub_lens, 200, desc);
+                assert_eq!(s_simd.into_page(0, 5), s_ref.into_page(0, 5));
+
+                let mut mw_simd = TopKU64Selector::with_capacity(5);
+                push_mw_slice(&mut mw_simd, sub_lens, sub_masses, 200, desc);
+                let mut mw_ref = TopKU64Selector::with_capacity(5);
+                push_mw_scalar(&mut mw_ref, sub_lens, sub_masses, 200, desc);
+                assert_eq!(mw_simd.into_page(0, 5), mw_ref.into_page(0, 5));
+            }
         }
     }
 }

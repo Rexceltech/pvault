@@ -181,7 +181,8 @@ pub struct VaultReader<S: VaultStorage> {
     dom_tier_bitmaps: [OnceLock<Arc<RoaringBitmap>>; 3],
 }
 
-const CLUSTER_STRIDE_STEP: usize = 16;
+/// Stride step (`16` clusters = `384 B` of `RawClusterMeta`) for the L3-resident `first_seq_id` stride index.
+pub const CLUSTER_STRIDE_STEP: usize = 16;
 
 impl<S: VaultStorage> VaultReader<S> {
     /// Initializes a `VaultReader` over `storage`, validating the pinned index header and Section 4
@@ -227,9 +228,11 @@ impl<S: VaultStorage> VaultReader<S> {
         })
     }
 
+    /// Returns the lazily cached 16-cluster stride table (`stride_first_seq[s] = clusters[s * 16].first_seq_id`)
+    /// when `clusters.len() > 65_536` (`2 MiB` L2 cache), or `&[]` for smaller vaults (`INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
     #[inline]
-    fn cluster_stride_first_seq<'a>(&'a self, clusters: &[RawClusterMeta]) -> &'a [u32] {
-        // Only build the 64-cluster stride table when ClusterDir exceeds 65,536 clusters (2 MiB L2 cache).
+    pub fn cluster_stride_first_seq<'a>(&'a self, clusters: &[RawClusterMeta]) -> &'a [u32] {
+        // Only build the 16-cluster stride table when ClusterDir exceeds 65,536 clusters (2 MiB L2 cache).
         if clusters.len() <= 65_536 {
             return &[];
         }
@@ -243,6 +246,13 @@ impl<S: VaultStorage> VaultReader<S> {
             }
             v.into_boxed_slice()
         })
+    }
+
+    /// Returns the cached 16-cluster stride table if already initialized, or `&[]` without
+    /// triggering cold `OnceLock` initialization (`INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
+    #[inline]
+    pub fn cached_cluster_stride_first_seq(&self) -> &[u32] {
+        self.cluster_stride_first_seq.get().map_or(&[], Box::as_ref)
     }
 
     /// Explicitly verifies all section CRC32C checksums across the pinned index and optional `.pdom` sidecar.

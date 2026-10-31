@@ -293,14 +293,30 @@ impl<S: VaultStorage> VaultService<S> {
                 let reader = self.reader();
                 let view = reader.index_view();
                 let meta_idx = reader.metadata();
+                let stride_first_seq = match sort {
+                    FilterSortOrder::ClusterSizeDesc | FilterSortOrder::ClusterSizeAsc
+                        if bitmap.len() >= 4_096 =>
+                    {
+                        reader.cluster_stride_first_seq(view.clusters())
+                    }
+                    FilterSortOrder::ClusterSizeDesc
+                    | FilterSortOrder::ClusterSizeAsc
+                    | FilterSortOrder::PctIdDesc
+                    | FilterSortOrder::PctIdAsc
+                    | FilterSortOrder::CovDesc => reader.cached_cluster_stride_first_seq(),
+                    _ => &[],
+                };
                 Ok(sort::select_non_ordinal_sorted_page(
                     &view,
                     meta_idx,
+                    stride_first_seq,
                     bitmap,
                     sort,
-                    k,
-                    offset_usize,
-                    take_count,
+                    sort::SortPageSlice {
+                        k,
+                        offset: offset_usize,
+                        take_count,
+                    },
                 ))
             }
         }

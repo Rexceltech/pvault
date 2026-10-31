@@ -225,17 +225,54 @@ impl SequenceLookupRecord {
     }
 }
 
-/// Pre-analyzed column constraint horizon and 4-byte header rejection bounds.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Pre-analyzed column constraint horizon, sparse column indices, and 4-byte header rejection bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum CompiledColumnConstraints {
     /// At least one rule targets a column `>= c_len`, which evaluates to `false` for all members.
     OutOfBoundsRule,
-    /// Active rule set bounded to `0..=max_constrained_col`.
-    Active {
-        min_required_residue_col: Option<usize>,
-        min_required_insertion_col: Option<usize>,
-        max_constrained_col: usize,
-    },
+    /// Active rule set bounded to `0..=max_constrained_col` and sorted by `(finalized_after_col, col_idx)`.
+    Active(ActiveColumnConstraints),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveColumnConstraints {
+    rules: Vec<ColumnConstraint>,
+    constrained_cols: Vec<usize>,
+    insertion_cols: Vec<usize>,
+    min_required_residue_col: Option<usize>,
+    min_required_insertion_col: Option<usize>,
+    max_valid_start_pos: usize,
+    requires_nonempty_ops: bool,
+    max_constrained_col: usize,
+}
+
+impl ActiveColumnConstraints {
+    #[inline]
+    const fn rejects_header(&self, start_pos: usize, op_count: usize) -> bool {
+        (self.requires_nonempty_ops && op_count == 0) || start_pos > self.max_valid_start_pos
+    }
+}
+
+impl ColumnConstraint {
+    #[inline]
+    const fn col_idx(self) -> usize {
+        match self {
+            Self::ResidueIn { col, .. }
+            | Self::ResidueNotIn { col, .. }
+            | Self::HasInsertionAt { col, .. }
+            | Self::HasDeletionAt { col } => col.0 as usize,
+        }
+    }
+
+    #[inline]
+    const fn finalized_after_col(self) -> usize {
+        match self {
+            Self::ResidueIn { col, .. }
+            | Self::ResidueNotIn { col, .. }
+            | Self::HasDeletionAt { col } => col.0 as usize,
+            Self::HasInsertionAt { col, .. } => (col.0 as usize) + 1,
+        }
+    }
 }
 
 impl CompiledColumnConstraints {
@@ -243,6 +280,8 @@ impl CompiledColumnConstraints {
         let mut min_required_residue_col: Option<usize> = None;
         let mut min_required_insertion_col: Option<usize> = None;
         let mut max_constrained_col = 0usize;
+        let mut constrained_cols = Vec::with_capacity(rules.len());
+        let mut insertion_cols = Vec::new();
 
         for &rule in rules {
             let col = match rule {
@@ -251,15 +290,21 @@ impl CompiledColumnConstraints {
                     let c = usize::from(col.0);
                     min_required_residue_col =
                         Some(min_required_residue_col.map_or(c, |prev| prev.min(c)));
+                    constrained_cols.push(c);
                     c
                 }
                 ColumnConstraint::HasInsertionAt { col, .. } => {
                     let c = usize::from(col.0);
                     min_required_insertion_col =
                         Some(min_required_insertion_col.map_or(c, |prev| prev.min(c)));
+                    insertion_cols.push(c);
                     c
                 }
-                ColumnConstraint::HasDeletionAt { col } => usize::from(col.0),
+                ColumnConstraint::HasDeletionAt { col } => {
+                    let c = usize::from(col.0);
+                    constrained_cols.push(c);
+                    c
+                }
             };
             if col >= c_len {
                 return Self::OutOfBoundsRule;
@@ -269,22 +314,43 @@ impl CompiledColumnConstraints {
             }
         }
 
-        Self::Active {
+        let mut sorted_rules = rules.to_vec();
+        sorted_rules.sort_by_key(|r| (r.finalized_after_col(), r.col_idx()));
+        constrained_cols.sort_unstable();
+        constrained_cols.dedup();
+        insertion_cols.sort_unstable();
+        insertion_cols.dedup();
+
+        let max_valid_start_pos = match (min_required_residue_col, min_required_insertion_col) {
+            (Some(r), Some(i)) => r.min(i.saturating_add(1)),
+            (Some(r), None) => r,
+            (None, Some(i)) => i.saturating_add(1),
+            (None, None) => usize::MAX,
+        };
+        let requires_nonempty_ops =
+            min_required_residue_col.is_some() || min_required_insertion_col.is_some();
+
+        Self::Active(ActiveColumnConstraints {
+            rules: sorted_rules,
+            constrained_cols,
+            insertion_cols,
             min_required_residue_col,
             min_required_insertion_col,
+            max_valid_start_pos,
+            requires_nonempty_ops,
             max_constrained_col,
-        }
+        })
     }
 }
 
-/// Zero-allocation streaming rANS visitor that projects only `0..=max_constrained_col` and short-circuits
-/// on the 4-byte record header or once `c_pos > max_constrained_col + 1`.
+/// Zero-allocation streaming rANS visitor that resets and populates only constrained columns (`O(|R|)`)
+/// and evaluates finalized rules inside `should_continue` to abort rANS decoding on the first failing column
+/// (`INV-COL-CONSTRAINT-STREAM-EARLY-EXIT-14`).
 struct ColumnConstraintVisitor<'a> {
     c_len: usize,
-    min_required_residue_col: Option<usize>,
-    min_required_insertion_col: Option<usize>,
-    max_constrained_col: usize,
-    rejected_by_header: bool,
+    compiled: &'a ActiveColumnConstraints,
+    next_rule_idx: usize,
+    failed: bool,
     col_residues: &'a mut [Option<Residue>],
     col_ins_len: &'a mut [u16],
 }
@@ -297,20 +363,21 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
         op_count: usize,
         _c_len: usize,
     ) -> anyhow::Result<ControlFlow<()>> {
-        if self
-            .min_required_residue_col
-            .is_some_and(|min_c| op_count == 0 || start_pos > min_c)
-            || self
-                .min_required_insertion_col
-                .is_some_and(|min_c| op_count == 0 || start_pos.saturating_sub(1) > min_c)
-        {
-            self.rejected_by_header = true;
+        if self.compiled.rejects_header(start_pos, op_count) {
+            self.failed = true;
             return Ok(ControlFlow::Break(()));
         }
-        self.rejected_by_header = false;
-        self.col_residues.fill(None);
-        if !self.col_ins_len.is_empty() {
-            self.col_ins_len.fill(0);
+        self.next_rule_idx = 0;
+        self.failed = false;
+        for &c in &self.compiled.constrained_cols {
+            if let Some(slot) = self.col_residues.get_mut(c) {
+                *slot = None;
+            }
+        }
+        for &c in &self.compiled.insertion_cols {
+            if let Some(slot) = self.col_ins_len.get_mut(c) {
+                *slot = 0;
+            }
         }
         if op_count == 0 {
             Ok(ControlFlow::Break(()))
@@ -320,8 +387,21 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
     }
 
     #[inline]
-    fn should_continue(&self, c_pos: usize) -> ControlFlow<()> {
-        if c_pos > self.max_constrained_col + 1 {
+    fn should_continue(&mut self, c_pos: usize) -> ControlFlow<()> {
+        if self.failed || self.next_rule_idx == self.compiled.rules.len() {
+            return ControlFlow::Break(());
+        }
+        while let Some(&rule) = self.compiled.rules.get(self.next_rule_idx) {
+            if c_pos <= rule.finalized_after_col() {
+                break;
+            }
+            if !evaluate_column_constraint(rule, self.col_residues, self.col_ins_len) {
+                self.failed = true;
+                return ControlFlow::Break(());
+            }
+            self.next_rule_idx += 1;
+        }
+        if self.next_rule_idx == self.compiled.rules.len() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -335,15 +415,16 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
         run_len: usize,
         centroid: &[Residue],
     ) -> anyhow::Result<()> {
-        let end = (c_pos + run_len)
-            .min(centroid.len())
-            .min(self.col_residues.len());
-        if c_pos < end {
-            for (slot, &aa) in self.col_residues[c_pos..end]
-                .iter_mut()
-                .zip(&centroid[c_pos..end])
-            {
-                *slot = Some(aa);
+        let end = (c_pos + run_len).min(centroid.len());
+        for &col in &self.compiled.constrained_cols {
+            if col < c_pos {
+                continue;
+            }
+            if col >= end {
+                break;
+            }
+            if let Some(slot) = self.col_residues.get_mut(col) {
+                *slot = centroid.get(col).copied();
             }
         }
         Ok(())
@@ -389,14 +470,11 @@ struct ClusterColumnConstraintEvaluator<'a> {
     cursor: pvault_storage::format::SequentialClusterMemberCursor<'a>,
     tables: &'a pvault_codec::tables::FrozenStaticCdfTables,
     luts: &'a pvault_codec::tables::StaticDecodeLutTables,
-    profile: &'a crate::reader::CentroidProfile,
+    centroid_residues: &'a [Residue],
+    centroid_entropy_bins: &'a [pvault_core::types::EntropyBin],
     block_bytes: &'a [u8],
-    rules: &'a [ColumnConstraint],
     c_len: usize,
-    active_len: usize,
-    min_required_residue_col: Option<usize>,
-    min_required_insertion_col: Option<usize>,
-    max_constrained_col: usize,
+    compiled: ActiveColumnConstraints,
     col_residues: Vec<Option<Residue>>,
     col_ins_len: Vec<u16>,
 }
@@ -409,47 +487,57 @@ impl ClusterColumnConstraintEvaluator<'_> {
         };
         match role {
             ClusterMemberRole::Centroid => {
-                for (slot, &r) in self
-                    .col_residues
-                    .iter_mut()
-                    .zip(&self.profile.residues[..self.active_len])
-                {
-                    *slot = Some(r);
+                for &c in &self.compiled.constrained_cols {
+                    if let Some(slot) = self.col_residues.get_mut(c) {
+                        *slot = self.centroid_residues.get(c).copied();
+                    }
                 }
-                if !self.col_ins_len.is_empty() {
-                    self.col_ins_len.fill(0);
+                for &c in &self.compiled.insertion_cols {
+                    if let Some(slot) = self.col_ins_len.get_mut(c) {
+                        *slot = 0;
+                    }
                 }
+                self.compiled.rules.iter().all(|&rule| {
+                    evaluate_column_constraint(rule, &self.col_residues, &self.col_ins_len)
+                })
             }
             ClusterMemberRole::DeltaRecord { .. } => {
                 let Some(rec) = role.slice_from_block(self.block_bytes) else {
                     return false;
                 };
+                if rec.len() < 4 {
+                    return false;
+                }
+                let start_pos = usize::from(u16::from_le_bytes([rec[0], rec[1]]));
+                let op_count = usize::from(u16::from_le_bytes([rec[2], rec[3]]));
+                if self.compiled.rejects_header(start_pos, op_count) {
+                    return false;
+                }
                 let ctx = DeltaDecodeContext {
                     tables: self.tables,
                     luts: self.luts,
-                    centroid: &self.profile.residues,
-                    col_entropy_bins: &self.profile.entropy_bins,
+                    centroid: self.centroid_residues,
+                    col_entropy_bins: self.centroid_entropy_bins,
                     pct_id_to_centroid,
                 };
                 let mut visitor = ColumnConstraintVisitor {
                     c_len: self.c_len,
-                    min_required_residue_col: self.min_required_residue_col,
-                    min_required_insertion_col: self.min_required_insertion_col,
-                    max_constrained_col: self.max_constrained_col,
-                    rejected_by_header: false,
+                    compiled: &self.compiled,
+                    next_rule_idx: 0,
+                    failed: false,
                     col_residues: &mut self.col_residues,
                     col_ins_len: &mut self.col_ins_len,
                 };
-                if drive_rans_delta_visitor(&ctx, rec, &mut visitor).is_err()
-                    || visitor.rejected_by_header
-                {
+                if drive_rans_delta_visitor(&ctx, rec, &mut visitor).is_err() || visitor.failed {
                     return false;
                 }
+                self.compiled.rules[visitor.next_rule_idx..]
+                    .iter()
+                    .all(|&rule| {
+                        evaluate_column_constraint(rule, &self.col_residues, &self.col_ins_len)
+                    })
             }
         }
-        self.rules
-            .iter()
-            .all(|rule| evaluate_column_constraint(*rule, &self.col_residues, &self.col_ins_len))
     }
 }
 
@@ -493,11 +581,8 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
         let profile = self.unpack_centroid_profile(cluster_id)?;
         let c_len = profile.residues.len();
 
-        let CompiledColumnConstraints::Active {
-            min_required_residue_col,
-            min_required_insertion_col,
-            max_constrained_col,
-        } = CompiledColumnConstraints::compile(rules, c_len)
+        let CompiledColumnConstraints::Active(compiled) =
+            CompiledColumnConstraints::compile(rules, c_len)
         else {
             return Ok(RoaringBitmap::new());
         };
@@ -511,21 +596,19 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
             bytes::Bytes::new()
         };
 
-        let active_len = max_constrained_col + 1;
+        let active_len = compiled.max_constrained_col + 1;
+        let has_ins = compiled.min_required_insertion_col.is_some();
         let mut eval = ClusterColumnConstraintEvaluator {
             cursor: view.sequential_cluster_member_cursor(cluster_id, &meta),
             tables: &view.header().global_rans_cdfs,
             luts: self.decode_luts(),
-            profile: &profile,
+            centroid_residues: &profile.residues,
+            centroid_entropy_bins: &profile.entropy_bins,
             block_bytes: &block_bytes,
-            rules,
             c_len,
-            active_len,
-            min_required_residue_col,
-            min_required_insertion_col,
-            max_constrained_col,
+            compiled,
             col_residues: vec![None; active_len],
-            col_ins_len: if min_required_insertion_col.is_some() {
+            col_ins_len: if has_ins {
                 vec![0u16; active_len]
             } else {
                 Vec::new()
@@ -946,5 +1029,95 @@ pub fn evaluate_column_constraint(
             .get(usize::from(col.0))
             .copied()
             .is_some_and(|opt| opt.is_none()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_codec::delta_codec::DeltaOpVisitor;
+    use std::num::NonZeroU16;
+
+    #[test]
+    fn column_constraint_visitor_streams_early_exit_and_sparse_state() {
+        let centroid = [
+            Residue::A,
+            Residue::C,
+            Residue::D,
+            Residue::E,
+            Residue::F,
+            Residue::G,
+            Residue::H,
+            Residue::I,
+        ];
+        let rules = [
+            ColumnConstraint::ResidueIn {
+                col: CentroidPos(1),
+                allowed_mask: 1u32 << Residue::C.as_u8(),
+            },
+            ColumnConstraint::HasInsertionAt {
+                col: CentroidPos(3),
+                min_len: NonZeroU16::new(2).expect("nonzero"),
+            },
+        ];
+        let CompiledColumnConstraints::Active(active) =
+            CompiledColumnConstraints::compile(&rules, centroid.len())
+        else {
+            panic!("expected ActiveColumnConstraints");
+        };
+        assert_eq!(active.constrained_cols, vec![1]);
+        assert_eq!(active.insertion_cols, vec![3]);
+        assert_eq!(active.rules.len(), 2);
+        assert_eq!(active.rules[0].finalized_after_col(), 1); // ResidueIn at col 1 finalized after col 1
+        assert_eq!(active.rules[1].finalized_after_col(), 4); // HasInsertionAt at col 3 finalized after col 4
+
+        let mut col_residues = vec![None; centroid.len()];
+        let mut col_ins_len = vec![0u16; centroid.len()];
+
+        // Case 1: deletion at col 1 triggers Break as soon as c_pos advances past 1 (c_pos == 2).
+        {
+            let mut vis = ColumnConstraintVisitor {
+                c_len: centroid.len(),
+                compiled: &active,
+                next_rule_idx: 0,
+                failed: false,
+                col_residues: &mut col_residues,
+                col_ins_len: &mut col_ins_len,
+            };
+            assert_eq!(
+                vis.on_header(0, 2, centroid.len()).expect("header"),
+                ControlFlow::Continue(())
+            );
+            vis.on_match(0, 1, &centroid).expect("match"); // col 0 matches A
+            assert_eq!(vis.should_continue(1), ControlFlow::Continue(()));
+            vis.on_del(1, 1, centroid.len()).expect("del"); // col 1 deleted -> fails ResidueIn(col=1, C)
+            assert_eq!(vis.should_continue(2), ControlFlow::Break(()));
+            assert!(vis.failed);
+        }
+
+        // Case 2: col 1 matches C and col 3 gets insertion of len 2 -> early exit Break once all rules pass!
+        {
+            let mut vis = ColumnConstraintVisitor {
+                c_len: centroid.len(),
+                compiled: &active,
+                next_rule_idx: 0,
+                failed: false,
+                col_residues: &mut col_residues,
+                col_ins_len: &mut col_ins_len,
+            };
+            assert_eq!(
+                vis.on_header(0, 3, centroid.len()).expect("header"),
+                ControlFlow::Continue(())
+            );
+            vis.on_match(0, 4, &centroid).expect("match"); // cols 0..4 match centroid (col 1 == C)
+            assert_eq!(vis.should_continue(4), ControlFlow::Continue(()));
+            // Insertion at c_pos == 4 attaches to target_col = 4 - 1 = 3:
+            vis.on_ins_start(4, 2).expect("ins");
+            vis.on_match(4, 1, &centroid).expect("match");
+            // At c_pos == 5 (> 4), both rules are finalized and satisfied -> Break early with !vis.failed!
+            assert_eq!(vis.should_continue(5), ControlFlow::Break(()));
+            assert!(!vis.failed);
+            assert_eq!(vis.next_rule_idx, 2);
+        }
     }
 }

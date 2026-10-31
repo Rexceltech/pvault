@@ -1640,6 +1640,102 @@ fn eval_u8_range_mask64_exact_wasm(col: &[u8; 64], lo: u8, hi: u8) -> u64 {
     }
 }
 
+/// Evaluates a closed byte interval `[lo, hi]` (`lo <= hi`) across an exact 16-byte slice
+/// `col: &[u8; 16]`, returning a `u16` bitmask (`bit k == 1` iff `lo <= col[k] <= hi`,
+/// `INV-SORT-U8-SIMD16-TAIL-13`).
+///
+/// Caller precondition: `lo <= hi`.
+#[inline]
+#[must_use]
+#[cfg_attr(
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ),
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm_loadu_si128 and v128_load support arbitrary unaligned byte addresses"
+    )
+)]
+pub fn eval_u8_range_mask16_exact(col: &[u8; 16], lo: u8, hi: u8) -> u16 {
+    debug_assert!(lo <= hi);
+    if lo == 0 && hi == u8::MAX {
+        return u16::MAX;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_min_epu8,
+            _mm_movemask_epi8, _mm_set1_epi8,
+        };
+        // SAFETY: `col` is `&[u8; 16]`, guaranteeing a 16-byte readable span at `col.as_ptr()`.
+        let bits = unsafe {
+            let raw = _mm_loadu_si128(col.as_ptr().cast::<__m128i>());
+            let eq = if lo == hi {
+                _mm_cmpeq_epi8(raw, _mm_set1_epi8(lo.cast_signed()))
+            } else if lo == 0 {
+                _mm_cmpeq_epi8(_mm_min_epu8(raw, _mm_set1_epi8(hi.cast_signed())), raw)
+            } else if hi == u8::MAX {
+                _mm_cmpeq_epi8(_mm_max_epu8(raw, _mm_set1_epi8(lo.cast_signed())), raw)
+            } else {
+                let v_lo = _mm_set1_epi8(lo.cast_signed());
+                let v_hi = _mm_set1_epi8(hi.cast_signed());
+                _mm_cmpeq_epi8(_mm_min_epu8(_mm_max_epu8(raw, v_lo), v_hi), raw)
+            };
+            _mm_movemask_epi8(eq).cast_unsigned()
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "_mm_movemask_epi8 produces a 16-bit bitmask in [0, 0xFFFF]"
+        )]
+        let mask = bits as u16;
+        mask
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            u8x16_bitmask, u8x16_eq, u8x16_ge, u8x16_le, u8x16_max, u8x16_min, u8x16_splat, v128,
+            v128_load,
+        };
+        // SAFETY: `col` is `&[u8; 16]`, guaranteeing a 16-byte readable span at `col.as_ptr()`.
+        unsafe {
+            let raw = v128_load(col.as_ptr().cast::<v128>());
+            let cmp = if lo == hi {
+                u8x16_eq(raw, u8x16_splat(lo))
+            } else if lo == 0 {
+                u8x16_le(raw, u8x16_splat(hi))
+            } else if hi == u8::MAX {
+                u8x16_ge(raw, u8x16_splat(lo))
+            } else {
+                u8x16_eq(
+                    u8x16_min(u8x16_max(raw, u8x16_splat(lo)), u8x16_splat(hi)),
+                    raw,
+                )
+            };
+            u8x16_bitmask(cmp)
+        }
+    }
+
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        let span = hi.wrapping_sub(lo);
+        let mut mask = 0u16;
+        let mut idx = 0usize;
+        while idx < 16 {
+            if col[idx].wrapping_sub(lo) <= span {
+                mask |= 1u16 << idx;
+            }
+            idx += 1;
+        }
+        mask
+    }
+}
+
 /// Evaluates a closed byte interval `[lo, hi]` (`lo <= hi`) across an exact 64-byte slice
 /// `col: &[u8; 64]`, returning a `u64` bitmask (`bit k == 1` iff `lo <= col[k] <= hi`,
 /// `INV-SOA-CHUNK64-EXACT64-FASTPATH`).
@@ -1746,6 +1842,11 @@ pub fn eval_u8_range_mask64(col: &[u8], lo: u8, hi: u8) -> u64 {
         }
     }
 
+    while let Some(chunk16) = col.get(idx..n).and_then(|s| s.first_chunk::<16>()) {
+        mask |= u64::from(eval_u8_range_mask16_exact(chunk16, lo, hi)) << idx;
+        idx += 16;
+    }
+
     let span = hi.wrapping_sub(lo);
     while idx < n {
         if col[idx].wrapping_sub(lo) <= span {
@@ -1754,6 +1855,117 @@ pub fn eval_u8_range_mask64(col: &[u8], lo: u8, hi: u8) -> u64 {
         idx += 1;
     }
     mask
+}
+
+/// Evaluates a closed `u16` interval `[lo, hi]` (`lo <= hi`) across an exact 16-element slice
+/// `slice: &[u16; 16]`, returning a `u16` bitmask (`bit k == 1` iff `lo <= slice[k] <= hi`,
+/// `INV-SORT-U16-SIMD16-TAIL-14`).
+///
+/// Caller precondition: `lo <= hi`.
+#[inline]
+#[must_use]
+#[cfg_attr(
+    any(
+        all(target_arch = "x86_64", target_feature = "sse4.1"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ),
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm_loadu_si128 and v128_load support arbitrary unaligned byte addresses"
+    )
+)]
+pub fn eval_u16_range_mask16_exact(slice: &[u16; 16], lo: u16, hi: u16) -> u16 {
+    debug_assert!(lo <= hi);
+    if lo == 0 && hi == u16::MAX {
+        return u16::MAX;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        use core::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_max_epu16, _mm_min_epu16,
+            _mm_movemask_epi8, _mm_packs_epi16, _mm_set1_epi16,
+        };
+        let ptr = slice.as_ptr();
+        // SAFETY: `slice` is `&[u16; 16]`, guaranteeing two 16-byte (`8 x u16`) readable spans at `ptr` and `ptr.add(8)`.
+        let bits = unsafe {
+            let v_lo = _mm_set1_epi16(lo.cast_signed());
+            let v_hi = _mm_set1_epi16(hi.cast_signed());
+            let raw0 = _mm_loadu_si128(ptr.cast::<__m128i>());
+            let raw1 = _mm_loadu_si128(ptr.add(8).cast::<__m128i>());
+            let (eq0, eq1) = if lo == hi {
+                (_mm_cmpeq_epi16(raw0, v_lo), _mm_cmpeq_epi16(raw1, v_lo))
+            } else if lo == 0 {
+                (
+                    _mm_cmpeq_epi16(_mm_min_epu16(raw0, v_hi), raw0),
+                    _mm_cmpeq_epi16(_mm_min_epu16(raw1, v_hi), raw1),
+                )
+            } else if hi == u16::MAX {
+                (
+                    _mm_cmpeq_epi16(_mm_max_epu16(raw0, v_lo), raw0),
+                    _mm_cmpeq_epi16(_mm_max_epu16(raw1, v_lo), raw1),
+                )
+            } else {
+                (
+                    _mm_cmpeq_epi16(_mm_min_epu16(_mm_max_epu16(raw0, v_lo), v_hi), raw0),
+                    _mm_cmpeq_epi16(_mm_min_epu16(_mm_max_epu16(raw1, v_lo), v_hi), raw1),
+                )
+            };
+            _mm_movemask_epi8(_mm_packs_epi16(eq0, eq1)).cast_unsigned()
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "_mm_movemask_epi8 produces a 16-bit bitmask in [0, 0xFFFF]"
+        )]
+        let mask = bits as u16;
+        mask
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            i8x16_bitmask, i8x16_narrow_i16x8, u16x8_eq, u16x8_ge, u16x8_le, u16x8_max, u16x8_min,
+            u16x8_splat, v128, v128_load,
+        };
+        let ptr = slice.as_ptr();
+        let v_lo = u16x8_splat(lo);
+        let v_hi = u16x8_splat(hi);
+        // SAFETY: `slice` is `&[u16; 16]`, guaranteeing two 16-byte (`8 x u16`) readable spans at `ptr` and `ptr.add(8)`.
+        unsafe {
+            let raw0 = v128_load(ptr.cast::<v128>());
+            let raw1 = v128_load(ptr.add(8).cast::<v128>());
+            let (eq0, eq1) = if lo == hi {
+                (u16x8_eq(raw0, v_lo), u16x8_eq(raw1, v_lo))
+            } else if lo == 0 {
+                (u16x8_le(raw0, v_hi), u16x8_le(raw1, v_hi))
+            } else if hi == u16::MAX {
+                (u16x8_ge(raw0, v_lo), u16x8_ge(raw1, v_lo))
+            } else {
+                (
+                    u16x8_eq(u16x8_min(u16x8_max(raw0, v_lo), v_hi), raw0),
+                    u16x8_eq(u16x8_min(u16x8_max(raw1, v_lo), v_hi), raw1),
+                )
+            };
+            i8x16_bitmask(i8x16_narrow_i16x8(eq0, eq1))
+        }
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse4.1"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        let span = hi.wrapping_sub(lo);
+        let mut mask = 0u16;
+        let mut i = 0usize;
+        while i < 16 {
+            if slice[i].wrapping_sub(lo) <= span {
+                mask |= 1u16 << i;
+            }
+            i += 1;
+        }
+        mask
+    }
 }
 
 /// Scalar reference implementation for [`eval_u16_range_mask64`].
@@ -1979,13 +2191,6 @@ fn eval_u16_range_mask64_avx2_prefix(slice: &[u16], n: usize, lo: u16, hi: u16) 
 /// - On `wasm32` with `simd128`, evaluates 16 `u16` lanes per iteration.
 #[inline]
 #[must_use]
-#[cfg_attr(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    expect(
-        clippy::cast_ptr_alignment,
-        reason = "v128_load supports arbitrary unaligned byte addresses"
-    )
-)]
 pub fn eval_u16_range_mask64(slice: &[u16], lo: u16, hi: u16) -> u64 {
     if lo > hi || slice.is_empty() {
         return 0;
@@ -2002,37 +2207,9 @@ pub fn eval_u16_range_mask64(slice: &[u16], lo: u16, hi: u16) -> u64 {
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     let (mut mask, mut idx) = (0u64, 0usize);
 
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::{
-            i8x16_bitmask, i8x16_narrow_i16x8, u16x8_eq, u16x8_ge, u16x8_le, u16x8_max, u16x8_min,
-            u16x8_splat, v128, v128_load,
-        };
-        let v_lo = u16x8_splat(lo);
-        let v_hi = u16x8_splat(hi);
-        let ptr = slice.as_ptr();
-        while idx + 16 <= n {
-            // SAFETY: `idx + 16 <= n <= slice.len()` guarantees 16 readable `u16`s (`32` bytes) at `ptr.add(idx)`.
-            let chunk_mask = unsafe {
-                let raw0 = v128_load(ptr.add(idx).cast::<v128>());
-                let raw1 = v128_load(ptr.add(idx + 8).cast::<v128>());
-                let (eq0, eq1) = if lo == hi {
-                    (u16x8_eq(raw0, v_lo), u16x8_eq(raw1, v_lo))
-                } else if lo == 0 {
-                    (u16x8_le(raw0, v_hi), u16x8_le(raw1, v_hi))
-                } else if hi == u16::MAX {
-                    (u16x8_ge(raw0, v_lo), u16x8_ge(raw1, v_lo))
-                } else {
-                    (
-                        u16x8_eq(u16x8_min(u16x8_max(raw0, v_lo), v_hi), raw0),
-                        u16x8_eq(u16x8_min(u16x8_max(raw1, v_lo), v_hi), raw1),
-                    )
-                };
-                i8x16_bitmask(i8x16_narrow_i16x8(eq0, eq1))
-            };
-            mask |= u64::from(chunk_mask) << idx;
-            idx += 16;
-        }
+    while let Some(chunk16) = slice.get(idx..n).and_then(|s| s.first_chunk::<16>()) {
+        mask |= u64::from(eval_u16_range_mask16_exact(chunk16, lo, hi)) << idx;
+        idx += 16;
     }
 
     let span = hi.wrapping_sub(lo);
@@ -3130,6 +3307,70 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn eval_u8_and_u16_range_mask16_exact_match_scalar_across_all_boundaries() {
+        let chunk_u8: [u8; 16] = [
+            0, 1, 2, 42, 43, 127, 128, 129, 200, 250, 254, 255, 0, 128, 42, 255,
+        ];
+        let u8_intervals = [
+            (0u8, 0u8),
+            (42, 42),
+            (128, 128),
+            (255, 255),
+            (0, 42),
+            (0, 127),
+            (0, 254),
+            (0, 255),
+            (1, 255),
+            (42, 255),
+            (128, 255),
+            (1, 254),
+            (42, 128),
+        ];
+        for &(lo, hi) in &u8_intervals {
+            let mut expected = 0u16;
+            for (k, &b) in chunk_u8.iter().enumerate() {
+                if b >= lo && b <= hi {
+                    expected |= 1u16 << k;
+                }
+            }
+            assert_eq!(
+                eval_u8_range_mask16_exact(&chunk_u8, lo, hi),
+                expected,
+                "u8 mask16 mismatch at lo={lo}, hi={hi}"
+            );
+        }
+
+        let chunk_u16: [u16; 16] = [
+            0, 1, 80, 81, 350, 351, 32_767, 32_768, 32_769, 60_000, 65_534, 65_535, 0, 350, 32_768,
+            65_535,
+        ];
+        let u16_intervals = [
+            (0u16, 0u16),
+            (350, 350),
+            (65_535, 65_535),
+            (0, 1),
+            (0, 32_767),
+            (80, 350),
+            (32_767, 32_768),
+            (32_768, 65_535),
+            (0, 65_535),
+        ];
+        for &(lo, hi) in &u16_intervals {
+            let mut expected = 0u16;
+            for (k, &v) in chunk_u16.iter().enumerate() {
+                if v >= lo && v <= hi {
+                    expected |= 1u16 << k;
+                }
+            }
+            assert_eq!(
+                eval_u16_range_mask16_exact(&chunk_u16, lo, hi),
+                expected,
+                "u16 mask16 mismatch at lo={lo}, hi={hi}"
+            );
         }
     }
 }

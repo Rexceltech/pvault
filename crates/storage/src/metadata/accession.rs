@@ -947,16 +947,7 @@ impl crate::metadata::MetadataIndex {
 
         let mut ranked_counts: Vec<(usize, u32)> = if has_sidecar {
             if members.len() <= 4_096 {
-                let mut map: std::collections::HashMap<usize, u32> =
-                    std::collections::HashMap::with_capacity(
-                        usize::try_from(members.len()).unwrap_or(64).min(256),
-                    );
-                for seq_raw in members {
-                    if let Some(rank_idx) = self.seq_tax_rank_idx(seq_raw) {
-                        *map.entry(rank_idx).or_insert(0) += 1;
-                    }
-                }
-                map.into_iter().collect()
+                self.collect_small_bitmap_tax_counts(members)
             } else if members.len() >= 262_144 {
                 self.accumulate_seq_tax_counts_parallel(members, tax_dir_count)
             } else {
@@ -1002,6 +993,39 @@ impl crate::metadata::MetadataIndex {
                 out.push((tid, self.taxon_display_label(tid), cnt));
             }
         }
+        out
+    }
+
+    #[inline]
+    fn collect_small_bitmap_tax_counts(
+        &self,
+        members: &roaring::RoaringBitmap,
+    ) -> Vec<(usize, u32)> {
+        let mut ranks: Vec<u32> = Vec::with_capacity(usize::try_from(members.len()).unwrap_or(0));
+        for seq_raw in members {
+            if let Some(rank_idx) = self.seq_tax_rank_idx(seq_raw)
+                && let Ok(rank_u32) = u32::try_from(rank_idx)
+            {
+                ranks.push(rank_u32);
+            }
+        }
+        if ranks.is_empty() {
+            return Vec::new();
+        }
+        ranks.sort_unstable();
+        let mut out = Vec::with_capacity(ranks.len());
+        let mut cur_rank = ranks[0];
+        let mut cur_cnt = 1u32;
+        for &r in &ranks[1..] {
+            if r == cur_rank {
+                cur_cnt = cur_cnt.saturating_add(1);
+            } else {
+                out.push((cur_rank as usize, cur_cnt));
+                cur_rank = r;
+                cur_cnt = 1;
+            }
+        }
+        out.push((cur_rank as usize, cur_cnt));
         out
     }
 

@@ -274,7 +274,7 @@ impl DeltaOpVisitor for SpanPreservingSequenceVisitor<'_> {
     }
 
     #[inline]
-    fn should_continue(&self, _c_pos: usize) -> ControlFlow<()> {
+    fn should_continue(&mut self, _c_pos: usize) -> ControlFlow<()> {
         if self.preserved_early_exit {
             ControlFlow::Break(())
         } else {
@@ -604,7 +604,7 @@ impl DeltaOpVisitor for SlicedA3mVisitor<'_> {
     }
 
     #[inline]
-    fn should_continue(&self, c_pos: usize) -> ControlFlow<()> {
+    fn should_continue(&mut self, c_pos: usize) -> ControlFlow<()> {
         if c_pos > self.win.end {
             ControlFlow::Break(())
         } else {
@@ -746,7 +746,7 @@ impl DeltaOpVisitor for CentroidColVisitor<'_> {
     }
 
     #[inline]
-    fn should_continue(&self, c_pos: usize) -> ControlFlow<()> {
+    fn should_continue(&mut self, c_pos: usize) -> ControlFlow<()> {
         if c_pos >= self.horizon {
             ControlFlow::Break(())
         } else {
@@ -1130,7 +1130,7 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
     }
 
     #[inline]
-    fn should_continue(&self, _c_pos: usize) -> ControlFlow<()> {
+    fn should_continue(&mut self, _c_pos: usize) -> ControlFlow<()> {
         if self.win_end < self.query_len && self.q_pos > self.win_end {
             ControlFlow::Break(())
         } else {

@@ -18,7 +18,8 @@ use crate::simd::{
     eval_u8_range_mask64, packed_8x_5bit_has_lane_eq,
 };
 pub use crate::simd::{
-    eval_u8_range_mask64_exact, eval_u16_range_mask64, eval_u16_range_mask64_exact,
+    eval_u8_range_mask16_exact, eval_u8_range_mask64_exact, eval_u16_range_mask16_exact,
+    eval_u16_range_mask64, eval_u16_range_mask64_exact,
 };
 use crate::types::{
     BiophysicsColumnId, PVSOA_BIOPHYS_MAGIC, RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry,

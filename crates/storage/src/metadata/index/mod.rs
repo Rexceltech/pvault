@@ -307,7 +307,7 @@ pub struct MetadataMadviseSpans {
 
 static NEXT_METADATA_INDEX_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-const MAX_TLS_TAX_COUNTS_CAP: usize = 524_288;
+const MAX_TLS_TAX_COUNTS_CAP: usize = 1_048_576;
 
 struct TaxAccumScratch {
     counts: Vec<u32>,

@@ -256,20 +256,15 @@ fn accumulate_hse_and_coord_8a_unmapped(frames: &mut [ResidueHseFrame]) {
             if d_sq > 100.0 || d_sq <= 1e-8 {
                 continue;
             }
-            if dot(d, frame_i.unit_dir) >= 0.0 {
-                up_i = up_i.saturating_add(1);
-            } else {
-                down_i = down_i.saturating_add(1);
-            }
-            if dot(d, frame_j.unit_dir) <= 0.0 {
-                frame_j.up = frame_j.up.saturating_add(1);
-            } else {
-                frame_j.down = frame_j.down.saturating_add(1);
-            }
-            if d_sq <= 64.0 {
-                c8_i = c8_i.saturating_add(1);
-                frame_j.c8 = frame_j.c8.saturating_add(1);
-            }
+            let up_i_inc = u8::from(dot(d, frame_i.unit_dir) >= 0.0);
+            up_i = up_i.saturating_add(up_i_inc);
+            down_i = down_i.saturating_add(1 - up_i_inc);
+            let up_j_inc = u8::from(dot(d, frame_j.unit_dir) <= 0.0);
+            frame_j.up = frame_j.up.saturating_add(up_j_inc);
+            frame_j.down = frame_j.down.saturating_add(1 - up_j_inc);
+            let is_8a = u8::from(d_sq <= 64.0);
+            c8_i = c8_i.saturating_add(is_8a);
+            frame_j.c8 = frame_j.c8.saturating_add(is_8a);
         }
         head[i].up = up_i;
         head[i].down = down_i;
@@ -300,16 +295,12 @@ fn accumulate_hse_and_coord_8a_mapped(
             if d_sq > 100.0 || d_sq <= 1e-8 {
                 continue;
             }
-            if dot(d, frame_i.unit_dir) >= 0.0 {
-                up_i = up_i.saturating_add(1);
-            } else {
-                down_i = down_i.saturating_add(1);
-            }
-            if dot(d, frame_j.unit_dir) <= 0.0 {
-                frame_j.up = frame_j.up.saturating_add(1);
-            } else {
-                frame_j.down = frame_j.down.saturating_add(1);
-            }
+            let up_i_inc = u8::from(dot(d, frame_i.unit_dir) >= 0.0);
+            up_i = up_i.saturating_add(up_i_inc);
+            down_i = down_i.saturating_add(1 - up_i_inc);
+            let up_j_inc = u8::from(dot(d, frame_j.unit_dir) <= 0.0);
+            frame_j.up = frame_j.up.saturating_add(up_j_inc);
+            frame_j.down = frame_j.down.saturating_add(1 - up_j_inc);
             if d_sq <= 64.0 {
                 c8_i = c8_i.saturating_add(1);
                 frame_j.c8 = frame_j.c8.saturating_add(1);

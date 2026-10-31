@@ -115,7 +115,7 @@ pub trait DeltaOpVisitor {
     /// Invoked before decoding the next operation at `c_pos`. Returning `ControlFlow::Break(())`
     /// terminates the rANS decode loop early (used by `SlicedA3mVisitor` once `c_pos >= win.end`).
     #[inline]
-    fn should_continue(&self, _c_pos: usize) -> ControlFlow<()> {
+    fn should_continue(&mut self, _c_pos: usize) -> ControlFlow<()> {
         ControlFlow::Continue(())
     }
 
