@@ -355,7 +355,7 @@ impl ZeroCopyStringTable {
 
     #[inline]
     #[must_use]
-    pub fn get<'a>(&self, raw_bytes: &'a [u8], idx: usize) -> Option<&'a str> {
+    pub fn get_bytes<'a>(&self, raw_bytes: &'a [u8], idx: usize) -> Option<&'a [u8]> {
         match self {
             Self::Empty => None,
             Self::Csr64 {
@@ -384,9 +384,15 @@ impl ZeroCopyStringTable {
                 if abs_end > bytes_span.end {
                     return None;
                 }
-                let slice = raw_bytes.get(abs_start..abs_end)?;
-                std::str::from_utf8(slice).ok()
+                raw_bytes.get(abs_start..abs_end)
             }
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get<'a>(&self, raw_bytes: &'a [u8], idx: usize) -> Option<&'a str> {
+        let slice = self.get_bytes(raw_bytes, idx)?;
+        std::str::from_utf8(slice).ok()
     }
 }

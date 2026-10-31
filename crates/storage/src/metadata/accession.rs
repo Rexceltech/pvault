@@ -5,7 +5,6 @@
 //! and `u24`/`u32` `SeqId`s (with 100% lossless fallback for arbitrary string IDs).
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::num::NonZeroU16;
 
 /// Maximum number of distinct species mnemonics interned into `species_dict` (`1..=32,767`,
@@ -89,41 +88,60 @@ pub struct DecomposedAccession<'a> {
     pub range: Option<AccessionRange>,
 }
 
+#[inline]
+fn parse_u16_decimal_non_zero_lead(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() || bytes.len() > 5 || bytes[0] == b'0' {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + u32::from(d);
+    }
+    u16::try_from(acc).ok()
+}
+
+/// Strips a canonical `/<START>-<END>` coordinate suffix (`1 <= start <= end <= u16::MAX`)
+/// from `bytes`, returning `(base_bytes, Optional<AccessionRange>)`.
+#[inline]
+#[must_use]
+pub fn strip_canonical_accession_range_bytes(bytes: &[u8]) -> (&[u8], Option<AccessionRange>) {
+    if let Some(rel_slash) = bytes.iter().rev().position(|&b| b == b'/') {
+        let slash_pos = bytes.len() - 1 - rel_slash;
+        if slash_pos > 0 {
+            let rng_bytes = &bytes[slash_pos + 1..];
+            if let Some(dash_pos) = rng_bytes.iter().position(|&b| b == b'-')
+                && let (Some(start), Some(end)) = (
+                    parse_u16_decimal_non_zero_lead(&rng_bytes[..dash_pos]),
+                    parse_u16_decimal_non_zero_lead(&rng_bytes[dash_pos + 1..]),
+                )
+                && start >= 1
+                && end >= start
+            {
+                return (
+                    &bytes[..slash_pos],
+                    Some(AccessionRange {
+                        start,
+                        span: end - start,
+                    }),
+                );
+            }
+        }
+    }
+    (bytes, None)
+}
+
 /// Losslessly decomposes an accession of the form `<STEM>[_<SPECIES>][/<START>-<END>]`.
 /// Any string that does not strictly match canonical formatting rules falls back to storing
 /// the literal bytes in `stem` so reconstruction is a 100% byte-for-byte bijection.
 #[must_use]
 pub fn decompose_accession(acc: &str) -> DecomposedAccession<'_> {
     let bytes = acc.as_bytes();
-    let (base, range) = if let Some(slash_pos) = acc.rfind('/') {
-        let rng_str = &acc[slash_pos + 1..];
-        let parsed_range = if slash_pos > 0
-            && let Some((s_str, e_str)) = rng_str.split_once('-')
-            && !s_str.is_empty()
-            && !e_str.is_empty()
-            && !s_str.starts_with('0')
-            && !e_str.starts_with('0')
-            && s_str.bytes().all(|b| b.is_ascii_digit())
-            && e_str.bytes().all(|b| b.is_ascii_digit())
-            && let (Ok(start), Ok(end)) = (s_str.parse::<u16>(), e_str.parse::<u16>())
-            && start >= 1
-            && end >= start
-        {
-            Some(AccessionRange {
-                start,
-                span: end - start,
-            })
-        } else {
-            None
-        };
-        if parsed_range.is_some() {
-            (&acc[..slash_pos], parsed_range)
-        } else {
-            (acc, None)
-        }
-    } else {
-        (acc, None)
-    };
+    let (base_bytes, range) = strip_canonical_accession_range_bytes(bytes);
+    let base = &acc[..base_bytes.len()];
 
     if let Some(us_pos) = base.rfind('_') {
         let sp = &base[us_pos + 1..];
@@ -144,10 +162,18 @@ pub fn decompose_accession(acc: &str) -> DecomposedAccession<'_> {
     }
 
     DecomposedAccession {
-        stem: base.as_bytes(),
+        stem: base_bytes,
         species: None,
         range,
     }
+}
+
+/// Returns the `<STEM>[_<SPECIES>]` byte slice of `acc` (stripping any canonical `/<START>-<END>`
+/// coordinate suffix recognized by [`decompose_accession`]).
+#[inline]
+#[must_use]
+pub fn accession_stem_with_species_bytes(acc: &[u8]) -> &[u8] {
+    strip_canonical_accession_range_bytes(acc).0
 }
 
 /// Returns the `<STEM>[_<SPECIES>]` slice of `acc` (stripping any canonical `/<START>-<END>`
@@ -155,13 +181,8 @@ pub fn decompose_accession(acc: &str) -> DecomposedAccession<'_> {
 #[inline]
 #[must_use]
 pub fn accession_stem_with_species_slice(acc: &str) -> &str {
-    let dec = decompose_accession(acc);
-    if let Some(sp) = dec.species {
-        let total_len = dec.stem.len() + 1 + sp.len();
-        &acc[..total_len]
-    } else {
-        std::str::from_utf8(dec.stem).unwrap_or(acc)
-    }
+    let base_len = strip_canonical_accession_range_bytes(acc.as_bytes()).0.len();
+    &acc[..base_len]
 }
 
 /// Encodes a single sorted accession entry into `buf` using front-coding against `prev_stem`,
@@ -324,6 +345,77 @@ fn format_range_ascii_stack(range: AccessionRange, buf: &mut [u8; 16]) -> &[u8] 
     &buf[..pos]
 }
 
+/// Compares the first `common = a.len().min(b.len())` bytes of `a` and `b` in registers
+/// via big-endian `movbe` loads for `0..=24` byte slices (covering bare stems, `sp|...|` prefixes,
+/// and `UniRef100_<accession>` identifiers) without calling `libc::memcmp`.
+#[inline]
+pub(crate) fn cmp_short_ascii_prefix(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let common = a.len().min(b.len());
+    if common >= 8 {
+        let a0 = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+        let b0 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        if a0 != b0 {
+            return a0.cmp(&b0);
+        }
+        if common > 16 {
+            let a1 = u64::from_be_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
+            let b1 = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+            if a1 != b1 {
+                return a1.cmp(&b1);
+            }
+            if common > 24 {
+                return a[16..common].cmp(&b[16..common]);
+            }
+        }
+        let off = common - 8;
+        let a_tail = u64::from_be_bytes([
+            a[off],
+            a[off + 1],
+            a[off + 2],
+            a[off + 3],
+            a[off + 4],
+            a[off + 5],
+            a[off + 6],
+            a[off + 7],
+        ]);
+        let b_tail = u64::from_be_bytes([
+            b[off],
+            b[off + 1],
+            b[off + 2],
+            b[off + 3],
+            b[off + 4],
+            b[off + 5],
+            b[off + 6],
+            b[off + 7],
+        ]);
+        return a_tail.cmp(&b_tail);
+    }
+    if common >= 4 {
+        let a0 = u32::from_be_bytes([a[0], a[1], a[2], a[3]]);
+        let b0 = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        if a0 != b0 {
+            return a0.cmp(&b0);
+        }
+        let off = common - 4;
+        let a1 = u32::from_be_bytes([a[off], a[off + 1], a[off + 2], a[off + 3]]);
+        let b1 = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        return a1.cmp(&b1);
+    }
+    for i in 0..common {
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Compares `a` and `b` in exact lexicographical byte order using register `movbe` loads
+/// for short `0..=16` byte ASCII slices.
+#[inline]
+pub(crate) fn cmp_short_ascii_slices(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    cmp_short_ascii_prefix(a, b).then_with(|| a.len().cmp(&b.len()))
+}
+
 /// Lazily compares `<stem_bytes>[_<species>]` against `target` in lexicographical ASCII byte order,
 /// returning `(ord_vs_target, starts_with_target, resolved_species_opt)`.
 ///
@@ -338,14 +430,14 @@ pub fn cmp_stem_and_species_bytes<'a, F>(
 where
     F: Fn(usize) -> Option<&'a str>,
 {
+    let prefix_ord = cmp_short_ascii_prefix(stem_bytes, target);
     if sp_id == 0 {
-        let ord = stem_bytes.cmp(target);
-        let starts = stem_bytes.starts_with(target);
+        let ord = prefix_ord.then_with(|| stem_bytes.len().cmp(&target.len()));
+        let starts = prefix_ord.is_eq() && stem_bytes.len() >= target.len();
         return (ord, starts, None);
     }
 
-    let common = stem_bytes.len().min(target.len());
-    match stem_bytes[..common].cmp(&target[..common]) {
+    match prefix_ord {
         std::cmp::Ordering::Less => return (std::cmp::Ordering::Less, false, None),
         std::cmp::Ordering::Greater => return (std::cmp::Ordering::Greater, false, None),
         std::cmp::Ordering::Equal => {}
@@ -357,8 +449,8 @@ where
     }
 
     let Some(sp) = species_lookup((sp_id - 1) as usize) else {
-        let ord = stem_bytes.cmp(target);
-        return (ord, stem_bytes.starts_with(target), None);
+        let ord = stem_bytes.len().cmp(&target.len());
+        return (ord, stem_bytes.len() >= target.len(), None);
     };
 
     if target.len() == stem_bytes.len() {
@@ -371,8 +463,9 @@ where
         std::cmp::Ordering::Equal => {
             let target_after_us = &target[stem_bytes.len() + 1..];
             let sp_bytes = sp.as_bytes();
-            let ord = sp_bytes.cmp(target_after_us);
-            let starts = sp_bytes.starts_with(target_after_us);
+            let sp_pref = cmp_short_ascii_prefix(sp_bytes, target_after_us);
+            let ord = sp_pref.then_with(|| sp_bytes.len().cmp(&target_after_us.len()));
+            let starts = sp_pref.is_eq() && sp_bytes.len() >= target_after_us.len();
             (ord, starts, Some(sp))
         }
     }
@@ -484,37 +577,52 @@ impl<'a> RawAccessionSlotRef<'a> {
         F: Fn(usize) -> Option<&'s str>,
     {
         let target_bytes = target.as_bytes();
-        if self.range.is_none() {
-            return cmp_stem_and_species_bytes(
-                self.stem_bytes,
-                self.sp_id,
-                species_lookup,
-                target_bytes,
-            )
-            .0;
+        match cmp_short_ascii_prefix(self.stem_bytes, target_bytes) {
+            std::cmp::Ordering::Less => return std::cmp::Ordering::Less,
+            std::cmp::Ordering::Greater => return std::cmp::Ordering::Greater,
+            std::cmp::Ordering::Equal => {}
+        }
+        if target_bytes.len() < self.stem_bytes.len() {
+            return std::cmp::Ordering::Greater;
+        }
+        let mut rem = &target_bytes[self.stem_bytes.len()..];
+
+        if self.sp_id != 0
+            && let Some(sp) = species_lookup((self.sp_id - 1) as usize)
+        {
+            let Some(&first) = rem.first() else {
+                return std::cmp::Ordering::Greater;
+            };
+            match b'_'.cmp(&first) {
+                std::cmp::Ordering::Less => return std::cmp::Ordering::Less,
+                std::cmp::Ordering::Greater => return std::cmp::Ordering::Greater,
+                std::cmp::Ordering::Equal => {}
+            }
+            rem = &rem[1..];
+            let sp_bytes = sp.as_bytes();
+            match cmp_short_ascii_prefix(sp_bytes, rem) {
+                std::cmp::Ordering::Less => return std::cmp::Ordering::Less,
+                std::cmp::Ordering::Greater => return std::cmp::Ordering::Greater,
+                std::cmp::Ordering::Equal => {}
+            }
+            if rem.len() < sp_bytes.len() {
+                return std::cmp::Ordering::Greater;
+            }
+            rem = &rem[sp_bytes.len()..];
         }
 
-        let sp_opt = if self.sp_id != 0 {
-            species_lookup((self.sp_id - 1) as usize)
-        } else {
-            None
-        };
-        let mut range_buf = [0u8; 16];
-        let range_bytes: &[u8] = match self.range {
-            Some(r) => format_range_ascii_stack(r, &mut range_buf),
-            None => &[],
-        };
-        let us_slice: &[u8] = if sp_opt.is_some() { b"_" } else { &[] };
-        let sp_bytes: &[u8] = sp_opt.map_or(&[], str::as_bytes);
-
-        let full_iter = self
-            .stem_bytes
-            .iter()
-            .chain(us_slice.iter())
-            .chain(sp_bytes.iter())
-            .chain(range_bytes.iter())
-            .copied();
-        full_iter.cmp(target_bytes.iter().copied())
+        match self.range {
+            None => if rem.is_empty() {
+                std::cmp::Ordering::Equal
+            } else {
+                std::cmp::Ordering::Less
+            },
+            Some(r) => {
+                let mut range_buf = [0u8; 16];
+                let range_bytes = format_range_ascii_stack(r, &mut range_buf);
+                cmp_short_ascii_slices(range_bytes, rem)
+            }
+        }
     }
 }
 
@@ -656,9 +764,40 @@ where
         full_str,
     )?;
     if let Some(r) = range {
-        let _ = write!(full_str, "/{}-{}", r.start, r.end());
+        let mut range_buf = [0u8; 16];
+        let range_bytes = format_range_ascii_stack(r, &mut range_buf);
+        if let Ok(range_str) = std::str::from_utf8(range_bytes) {
+            full_str.push_str(range_str);
+        }
     }
     Some(seq_id_raw)
+}
+
+/// Formats a [`RawDecodedSlot`] and its reconstructed `stem_buf` into a full accession string.
+#[inline]
+pub fn format_decoded_accession_slot<'a, F>(
+    stem_buf: &[u8],
+    slot: RawDecodedSlot,
+    species_lookup: F,
+    full_str: &mut String,
+) where
+    F: Fn(usize) -> Option<&'a str>,
+{
+    full_str.clear();
+    full_str.push_str(std::str::from_utf8(stem_buf).unwrap_or(""));
+    if slot.sp_id != 0
+        && let Some(sp) = species_lookup((slot.sp_id - 1) as usize)
+    {
+        full_str.push('_');
+        full_str.push_str(sp);
+    }
+    if let Some(r) = slot.range {
+        let mut range_buf = [0u8; 16];
+        let range_bytes = format_range_ascii_stack(r, &mut range_buf);
+        if let Ok(range_str) = std::str::from_utf8(range_bytes) {
+            full_str.push_str(range_str);
+        }
+    }
 }
 
 /// Decodes a single front-coded accession entry from `slice[*cur..]`, populating `stem_with_species_buf`

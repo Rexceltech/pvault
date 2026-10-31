@@ -884,10 +884,13 @@ impl MetadataIndex {
 
     #[inline]
     #[must_use]
-    pub(in crate::metadata) fn superblock_first_acc(&self, sb: SuperblockIdx) -> Option<&str> {
+    pub(in crate::metadata) fn superblock_first_acc_bytes(
+        &self,
+        sb: SuperblockIdx,
+    ) -> Option<&[u8]> {
         self.data
             .sb_first_keys
-            .get(&self.data.raw_bytes, sb.as_usize())
+            .get_bytes(&self.data.raw_bytes, sb.as_usize())
     }
 
     #[inline]
@@ -1127,15 +1130,28 @@ impl MetadataIndex {
         let (bucket_idx, target_slot) = self
             .seq_to_acc_slot_entry(idx)
             .ok_or_else(|| anyhow::anyhow!("Missing seq_to_acc_slot for SeqId {}", seq_id.get()))?;
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |i: usize| self.data.species_dict.get(raw_all, i);
         let mut resolved = None;
-        self.scan_bucket(bucket_idx, target_slot + 1, |slot, acc_str, _| {
-            if slot == target_slot {
-                resolved = Some(acc_str.to_string());
-                false
-            } else {
-                true
-            }
-        });
+        self.scan_bucket_raw(
+            bucket_idx,
+            target_slot + 1,
+            |slot, stem_bytes, raw_slot| {
+                if slot == target_slot {
+                    let mut full_str = String::with_capacity(32);
+                    crate::metadata::accession::format_decoded_accession_slot(
+                        stem_bytes,
+                        raw_slot,
+                        sp_lookup,
+                        &mut full_str,
+                    );
+                    resolved = Some(full_str);
+                    false
+                } else {
+                    true
+                }
+            },
+        );
         resolved.ok_or_else(|| {
             anyhow::anyhow!(
                 "Failed to decode accession slot {target_slot} in bucket {bucket_idx} for SeqId {}",

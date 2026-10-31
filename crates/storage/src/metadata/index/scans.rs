@@ -4,13 +4,21 @@ use super::{
     DecodedAccessionStemEntry, MetadataIndex, UniProtPipePrefixPresence, UniRef100PrefixPresence,
 };
 use crate::metadata::accession::{
-    RawAccessionSlotRef, accession_stem_with_species_slice, cmp_stem_and_species_bytes,
-    decode_accession_entry, decode_raw_accession_slot,
+    RawAccessionSlotRef, RawDecodedSlot, accession_stem_with_species_bytes,
+    cmp_short_ascii_slices, cmp_stem_and_species_bytes, decode_raw_accession_slot,
+    format_decoded_accession_slot,
 };
 use crate::metadata::{ACC_BUCKET_SIZE, SuperblockIdx, SuperblockProbeOutcome};
 use pvault_core::types::SeqId;
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
+
+struct TlsAccBucketScratch {
+    inst_id: u64,
+    bucket_idx: usize,
+    decompressed: Vec<u8>,
+    stem_buf: Vec<u8>,
+}
 
 pub(super) struct BucketStemScanState<'a> {
     pub(super) stem_buf: &'a mut Vec<u8>,
@@ -49,17 +57,18 @@ impl MetadataIndex {
         if bucket_idx >= self.bucket_count() {
             return false;
         }
+        let target_bytes = target.as_bytes();
         let sb = SuperblockIdx::from_bucket_idx(bucket_idx);
-        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+        let Some(sb_acc) = self.superblock_first_acc_bytes(sb) else {
             return false;
         };
         if bucket_idx == sb.first_bucket_idx() {
-            return sb_acc <= target;
+            return cmp_short_ascii_slices(sb_acc, target_bytes).is_le();
         }
         let lcp_len = self.superblock_lcp_len(sb);
-        let sb_stem = accession_stem_with_species_slice(sb_acc);
-        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
-        match SuperblockProbeOutcome::evaluate(sb_prefix, target.as_bytes(), lcp_len) {
+        let sb_stem = accession_stem_with_species_bytes(sb_acc);
+        let sb_prefix = &sb_stem[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target_bytes, lcp_len) {
             SuperblockProbeOutcome::DivergedBeforeLcp { ordering, .. } => ordering.is_lt(),
             SuperblockProbeOutcome::Matched { target_fence, .. } => {
                 let fence = self.bucket_fence(bucket_idx);
@@ -79,17 +88,18 @@ impl MetadataIndex {
         if bucket_idx >= self.bucket_count() {
             return false;
         }
+        let target_bytes = target.as_bytes();
         let sb = SuperblockIdx::from_bucket_idx(bucket_idx);
-        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+        let Some(sb_acc) = self.superblock_first_acc_bytes(sb) else {
             return false;
         };
         if bucket_idx == sb.first_bucket_idx() {
-            return sb_acc < target;
+            return cmp_short_ascii_slices(sb_acc, target_bytes).is_lt();
         }
         let lcp_len = self.superblock_lcp_len(sb);
-        let sb_stem = accession_stem_with_species_slice(sb_acc);
-        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
-        match SuperblockProbeOutcome::evaluate(sb_prefix, target.as_bytes(), lcp_len) {
+        let sb_stem = accession_stem_with_species_bytes(sb_acc);
+        let sb_prefix = &sb_stem[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target_bytes, lcp_len) {
             SuperblockProbeOutcome::DivergedBeforeLcp { ordering, .. } => ordering.is_lt(),
             SuperblockProbeOutcome::Matched { target_fence, .. } => {
                 let fence = self.bucket_fence(bucket_idx);
@@ -115,17 +125,19 @@ impl MetadataIndex {
         if bucket_idx >= self.bucket_count() {
             return true;
         }
+        let target_bytes = target_stem.as_bytes();
         let sb = SuperblockIdx::from_bucket_idx(bucket_idx);
-        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+        let Some(sb_acc) = self.superblock_first_acc_bytes(sb) else {
             return true;
         };
-        let sb_stem = accession_stem_with_species_slice(sb_acc);
+        let sb_stem = accession_stem_with_species_bytes(sb_acc);
         if bucket_idx == sb.first_bucket_idx() {
-            return sb_stem > target_stem && !sb_stem.starts_with(target_stem);
+            return cmp_short_ascii_slices(sb_stem, target_bytes).is_gt()
+                && !sb_stem.starts_with(target_bytes);
         }
         let lcp_len = self.superblock_lcp_len(sb);
-        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
-        match SuperblockProbeOutcome::evaluate(sb_prefix, target_stem.as_bytes(), lcp_len) {
+        let sb_prefix = &sb_stem[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target_bytes, lcp_len) {
             SuperblockProbeOutcome::DivergedBeforeLcp {
                 ordering,
                 sb_starts_with_target,
@@ -167,12 +179,18 @@ impl MetadataIndex {
         )
     }
 
-    /// Visits up to `max_entries` inside `bucket_idx`, calling `visitor(slot_idx, full_accession_str, seq_id_raw)`.
+    /// Visits up to `max_entries` inside `bucket_idx`, calling `visitor(slot_idx, stem_bytes, raw_slot)`
+    /// without formatting strings or looking up `species_dict` on skipped slots.
     #[inline]
-    pub(crate) fn scan_bucket<F>(&self, bucket_idx: usize, max_entries: usize, mut visitor: F)
+    pub(crate) fn scan_bucket_raw<F>(&self, bucket_idx: usize, max_entries: usize, mut visitor: F)
     where
-        F: FnMut(usize, &str, u32) -> bool,
+        F: FnMut(usize, &[u8], RawDecodedSlot) -> bool,
     {
+        thread_local! {
+            static TLS_DECOMPRESSED_ACC_BUCKET: std::cell::Cell<Option<TlsAccBucketScratch>> =
+                const { std::cell::Cell::new(None) };
+        }
+
         let Some(raw_bucket) = self
             .raw_bucket_slice(bucket_idx)
             .filter(|_| max_entries > 0)
@@ -180,47 +198,76 @@ impl MetadataIndex {
             return;
         };
         let use_u24 = self.use_u24_seq_id();
+        let mut scratch = TLS_DECOMPRESSED_ACC_BUCKET
+            .with(std::cell::Cell::take)
+            .unwrap_or_else(|| TlsAccBucketScratch {
+                inst_id: 0,
+                bucket_idx: usize::MAX,
+                decompressed: Vec::with_capacity(4096),
+                stem_buf: Vec::with_capacity(64),
+            });
+        let mut cur0 = 0usize;
+        if let Some(slot0) =
+            decode_raw_accession_slot(raw_bucket, &mut cur0, use_u24, &mut scratch.stem_buf)
+            && visitor(0, &scratch.stem_buf, slot0)
+            && max_entries > 1
+            && cur0 < raw_bucket.len()
+        {
+            let inst_id = self.data.instance_id;
+            let cache_ok = if inst_id == 0
+                || scratch.inst_id != inst_id
+                || scratch.bucket_idx != bucket_idx
+            {
+                scratch.inst_id = 0;
+                if self
+                    .data
+                    .page_codec
+                    .decompress_into(&raw_bucket[cur0..], 16 * 1024, &mut scratch.decompressed)
+                    .is_ok()
+                {
+                    scratch.inst_id = inst_id;
+                    scratch.bucket_idx = bucket_idx;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if cache_ok {
+                let (mut cur_tail, mut slot_idx) = (0usize, 1usize);
+                while cur_tail < scratch.decompressed.len() && slot_idx < max_entries {
+                    let Some(raw_slot) = decode_raw_accession_slot(
+                        &scratch.decompressed,
+                        &mut cur_tail,
+                        use_u24,
+                        &mut scratch.stem_buf,
+                    ) else {
+                        break;
+                    };
+                    if !visitor(slot_idx, &scratch.stem_buf, raw_slot) {
+                        break;
+                    }
+                    slot_idx += 1;
+                }
+            }
+        }
+        TLS_DECOMPRESSED_ACC_BUCKET.with(|c| c.set(Some(scratch)));
+    }
+
+    /// Visits up to `max_entries` inside `bucket_idx`, calling `visitor(slot_idx, full_accession_str, seq_id_raw)`.
+    #[inline]
+    pub(crate) fn scan_bucket<F>(&self, bucket_idx: usize, max_entries: usize, mut visitor: F)
+    where
+        F: FnMut(usize, &str, u32) -> bool,
+    {
         let raw_all = &self.data.raw_bytes[..];
         let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
-        let (mut stem_buf, mut full_str, mut cur0) =
-            (Vec::with_capacity(64), String::with_capacity(64), 0usize);
-        let Some(seq0) = decode_accession_entry(
-            raw_bucket,
-            &mut cur0,
-            sp_lookup,
-            use_u24,
-            &mut stem_buf,
-            &mut full_str,
-        ) else {
-            return;
-        };
-        if !visitor(0, &full_str, seq0) || max_entries == 1 || cur0 >= raw_bucket.len() {
-            return;
-        }
-        let Ok(tail_cow) = self
-            .data
-            .page_codec
-            .decompress(&raw_bucket[cur0..], 16 * 1024)
-        else {
-            return;
-        };
-        let (mut cur_tail, mut slot) = (0usize, 1usize);
-        while cur_tail < tail_cow.len() && slot < max_entries {
-            let Some(seq_id_raw) = decode_accession_entry(
-                &tail_cow,
-                &mut cur_tail,
-                sp_lookup,
-                use_u24,
-                &mut stem_buf,
-                &mut full_str,
-            ) else {
-                break;
-            };
-            if !visitor(slot, &full_str, seq_id_raw) {
-                break;
-            }
-            slot += 1;
-        }
+        let mut full_str = String::with_capacity(64);
+        self.scan_bucket_raw(bucket_idx, max_entries, |slot_idx, stem_bytes, raw_slot| {
+            format_decoded_accession_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str);
+            visitor(slot_idx, &full_str, raw_slot.seq_id_raw)
+        });
     }
 
     /// Decompresses front-coded accession bucket `bucket_idx` once and invokes `visitor(SeqId, full_accession)`
@@ -247,6 +294,7 @@ impl MetadataIndex {
         if total_buckets == 0 || sb_count == 0 {
             return 0;
         }
+        let target_bytes = target.as_bytes();
         let (mut sb_left, mut sb_right) = (0usize, sb_count);
         while sb_left < sb_right {
             let mid = sb_left + (sb_right - sb_left) / 2;
@@ -255,9 +303,9 @@ impl MetadataIndex {
                 reason = "mid < sb_count <= u32::MAX"
             )]
             let sb_acc = self
-                .superblock_first_acc(SuperblockIdx(mid as u32))
-                .unwrap_or("");
-            if sb_acc <= target {
+                .superblock_first_acc_bytes(SuperblockIdx(mid as u32))
+                .unwrap_or(&[]);
+            if cmp_short_ascii_slices(sb_acc, target_bytes).is_le() {
                 sb_left = mid + 1;
             } else {
                 sb_right = mid;
@@ -275,13 +323,13 @@ impl MetadataIndex {
         if range.len() <= 1 {
             return range.start;
         }
-        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+        let Some(sb_acc) = self.superblock_first_acc_bytes(sb) else {
             return range.start;
         };
         let lcp_len = self.superblock_lcp_len(sb);
-        let sb_stem = accession_stem_with_species_slice(sb_acc);
-        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
-        match SuperblockProbeOutcome::evaluate(sb_prefix, target.as_bytes(), lcp_len) {
+        let sb_stem = accession_stem_with_species_bytes(sb_acc);
+        let sb_prefix = &sb_stem[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target_bytes, lcp_len) {
             SuperblockProbeOutcome::DivergedBeforeLcp { ordering, .. } => {
                 if ordering.is_lt() {
                     range.end - 1
@@ -324,6 +372,7 @@ impl MetadataIndex {
         if total_buckets == 0 || sb_count == 0 {
             return 0;
         }
+        let target_bytes = target_stem.as_bytes();
         let (mut sb_left, mut sb_right) = (0usize, sb_count);
         while sb_left < sb_right {
             let mid = sb_left + (sb_right - sb_left) / 2;
@@ -332,10 +381,10 @@ impl MetadataIndex {
                 reason = "mid < sb_count <= u32::MAX"
             )]
             let sb_acc = self
-                .superblock_first_acc(SuperblockIdx(mid as u32))
-                .unwrap_or("");
-            let sb_stem = accession_stem_with_species_slice(sb_acc);
-            if sb_stem < target_stem {
+                .superblock_first_acc_bytes(SuperblockIdx(mid as u32))
+                .unwrap_or(&[]);
+            let sb_stem = accession_stem_with_species_bytes(sb_acc);
+            if cmp_short_ascii_slices(sb_stem, target_bytes).is_lt() {
                 sb_left = mid + 1;
             } else {
                 sb_right = mid;
@@ -353,13 +402,13 @@ impl MetadataIndex {
         if range.len() <= 1 {
             return range.start;
         }
-        let Some(sb_acc) = self.superblock_first_acc(sb) else {
+        let Some(sb_acc) = self.superblock_first_acc_bytes(sb) else {
             return range.start;
         };
         let lcp_len = self.superblock_lcp_len(sb);
-        let sb_stem = accession_stem_with_species_slice(sb_acc);
-        let sb_prefix = &sb_stem.as_bytes()[..lcp_len.as_usize().min(sb_stem.len())];
-        match SuperblockProbeOutcome::evaluate(sb_prefix, target_stem.as_bytes(), lcp_len) {
+        let sb_stem = accession_stem_with_species_bytes(sb_acc);
+        let sb_prefix = &sb_stem[..lcp_len.as_usize().min(sb_stem.len())];
+        match SuperblockProbeOutcome::evaluate(sb_prefix, target_bytes, lcp_len) {
             SuperblockProbeOutcome::DivergedBeforeLcp { ordering, .. } => {
                 if ordering.is_lt() {
                     range.end - 1
@@ -407,19 +456,26 @@ impl MetadataIndex {
             return None;
         }
         let b_idx = self.find_candidate_bucket(accession);
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
         let mut found = None;
-        self.scan_bucket(
-            b_idx,
-            ACC_BUCKET_SIZE,
-            |_, acc_str, seq_id_raw| match acc_str.cmp(accession) {
+        self.scan_bucket_raw(b_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
+            let slot_ref = RawAccessionSlotRef {
+                stem_bytes,
+                sp_id: raw_slot.sp_id,
+                range: raw_slot.range,
+                seq_id_raw: raw_slot.seq_id_raw,
+                next_cursor: 0,
+            };
+            match slot_ref.cmp_full_accession(sp_lookup, accession) {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Equal => {
-                    found = SeqId::new(seq_id_raw);
+                    found = SeqId::new(raw_slot.seq_id_raw);
                     false
                 }
                 std::cmp::Ordering::Greater => false,
-            },
-        );
+            }
+        });
         found
     }
 

@@ -42,13 +42,14 @@ fn p53_fixture() -> &'static P53Fixture {
     FIXTURE.get_or_init(|| {
         let p3d_arc = common::swissprot_p3d_reader();
         let chains = p3d_arc.resolve_join(CrossTableJoinKey::ByAccession("P04637"));
-        let cid = chains
-            .first()
-            .copied()
-            .expect("P04637 chain_id in afdb_swissprot.p3d");
-        let residues = p3d_arc
-            .unpack_chain_residues(cid)
-            .expect("unpack_chain_residues");
+        let (cid, residues) = chains
+            .into_iter()
+            .filter_map(|c| {
+                let res = p3d_arc.unpack_chain_residues(c).ok()?;
+                (res.len() >= 288).then_some((c, res))
+            })
+            .max_by_key(|(_, res)| res.len())
+            .expect("full-length P04637 chain_id in afdb_swissprot.p3d / structures.p3d");
         let hash = SeqHash64::compute(&residues);
         let resolved = p3d_arc.load_chain(cid).expect("load_chain");
         let ensemble = resolved.ensemble;
