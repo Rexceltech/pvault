@@ -23,8 +23,7 @@ pub struct SpeciesMnemonic {
 impl SpeciesMnemonic {
     #[inline]
     #[must_use]
-    pub fn from_ascii_str(s: &str) -> Option<Self> {
-        let b = s.as_bytes();
+    pub fn from_ascii_bytes(b: &[u8]) -> Option<Self> {
         if b.is_empty() || b.len() > 8 {
             return None;
         }
@@ -36,6 +35,12 @@ impl SpeciesMnemonic {
         )]
         let len = b.len() as u8;
         Some(Self { bytes, len })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_ascii_str(s: &str) -> Option<Self> {
+        Self::from_ascii_bytes(s.as_bytes())
     }
 
     #[inline]
@@ -187,32 +192,50 @@ pub fn accession_stem_with_species_slice(acc: &str) -> &str {
     &acc[..base_len]
 }
 
-/// Encodes a single sorted accession entry into `buf` using front-coding against `prev_stem`,
+#[inline]
+fn decompose_accession_bytes(bytes: &[u8]) -> (&[u8], Option<&[u8]>, Option<AccessionRange>) {
+    let (base_bytes, range) = strip_canonical_accession_range_bytes(bytes);
+    if let Some(us_pos) = base_bytes.iter().rposition(|&b| b == b'_') {
+        let sp = &base_bytes[us_pos + 1..];
+        if us_pos > 0
+            && !sp.is_empty()
+            && sp.len() <= 8
+            && sp
+                .iter()
+                .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && sp.iter().any(u8::is_ascii_uppercase)
+        {
+            return (&bytes[..us_pos], Some(sp), range);
+        }
+    }
+    (base_bytes, None, range)
+}
+
+/// Encodes a single sorted accession entry from raw bytes into `buf` using front-coding against `prev_stem`,
 /// $O(1)$ species dictionary lookup, compact `AccessionRange` coordinate packing,
 /// and 24-bit/32-bit `SeqId`, returning the new stem slice for the next entry's LCP.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "LCP is clamped to <= 255, short suffix_len is < 16, and compact range span is <= 255"
 )]
-pub fn encode_accession_entry<'a, S: std::hash::BuildHasher>(
-    acc: &'a str,
+pub fn encode_accession_entry_bytes<'a, S: std::hash::BuildHasher>(
+    acc_bytes: &'a [u8],
     seq_id_u32: u32,
     prev_stem: &[u8],
     species_map: &HashMap<SpeciesMnemonic, NonZeroU16, S>,
     use_u24_seq_id: bool,
     buf: &mut Vec<u8>,
 ) -> &'a [u8] {
-    let mut dec = decompose_accession(acc);
+    let (mut stem, species_bytes, range) = decompose_accession_bytes(acc_bytes);
 
-    let sp_id: u16 = if let Some(sp) = dec.species {
-        if let Some(mnemonic) = SpeciesMnemonic::from_ascii_str(sp)
+    let sp_id: u16 = if let Some(sp) = species_bytes {
+        if let Some(mnemonic) = SpeciesMnemonic::from_ascii_bytes(sp)
             && let Some(&id) = species_map.get(&mnemonic)
         {
             id.get()
         } else {
-            // Species overflowed 32,767 dict: keep species attached to stem
-            let stem_with_sp_len = dec.stem.len() + 1 + sp.len();
-            dec.stem = &acc.as_bytes()[..stem_with_sp_len];
+            let stem_with_sp_len = stem.len() + 1 + sp.len();
+            stem = &acc_bytes[..stem_with_sp_len];
             0
         }
     } else {
@@ -221,14 +244,14 @@ pub fn encode_accession_entry<'a, S: std::hash::BuildHasher>(
 
     let lcp = prev_stem
         .iter()
-        .zip(dec.stem.iter())
+        .zip(stem.iter())
         .take_while(|(a, b)| a == b)
         .count()
         .min(255) as u8;
-    let suffix = &dec.stem[lcp as usize..];
+    let suffix = &stem[lcp as usize..];
     let suffix_len = suffix.len();
 
-    let range_mode: u8 = match dec.range {
+    let range_mode: u8 = match range {
         None => 0,
         Some(r) if r.span <= 255 => 1,
         Some(_) => 2,
@@ -252,7 +275,7 @@ pub fn encode_accession_entry<'a, S: std::hash::BuildHasher>(
         buf.extend_from_slice(&sp_id.to_le_bytes());
     }
 
-    if let Some(r) = dec.range {
+    if let Some(r) = range {
         buf.extend_from_slice(&r.start.to_le_bytes());
         if r.span <= 255 {
             buf.push(r.span as u8);
@@ -268,7 +291,29 @@ pub fn encode_accession_entry<'a, S: std::hash::BuildHasher>(
         buf.extend_from_slice(&seq_id_u32.to_le_bytes());
     }
 
-    dec.stem
+    stem
+}
+
+/// Encodes a single sorted accession entry into `buf` using front-coding against `prev_stem`,
+/// $O(1)$ species dictionary lookup, compact `AccessionRange` coordinate packing,
+/// and 24-bit/32-bit `SeqId`, returning the new stem slice for the next entry's LCP.
+#[inline]
+pub fn encode_accession_entry<'a, S: std::hash::BuildHasher>(
+    acc: &'a str,
+    seq_id_u32: u32,
+    prev_stem: &[u8],
+    species_map: &HashMap<SpeciesMnemonic, NonZeroU16, S>,
+    use_u24_seq_id: bool,
+    buf: &mut Vec<u8>,
+) -> &'a [u8] {
+    encode_accession_entry_bytes(
+        acc.as_bytes(),
+        seq_id_u32,
+        prev_stem,
+        species_map,
+        use_u24_seq_id,
+        buf,
+    )
 }
 
 /// Domain state indicating whether a `.pvault` [`crate::metadata::MetadataIndex`] contains any

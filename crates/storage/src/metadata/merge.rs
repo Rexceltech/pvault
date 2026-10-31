@@ -6,33 +6,31 @@ use crate::spool::{
 use rayon::prelude::*;
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::marker::PhantomData;
 use std::path::Path;
 
-/// Single-consumer `Read` wrapper over an owned transient `O_TMPFILE` run file that punches holes
-/// (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`) across completed `64 MiB` windows as they are consumed.
+/// Single-consumer `BufRead` wrapper over an owned transient `O_TMPFILE` run file that uses
+/// `BufReader<File>` directly (preserving `std::fs::File::read_buf` uninitialized buffer reads without
+/// `default_read_buf` zero-fill overhead) and punches holes across completed `64 MiB` windows.
 struct OwnedSpoolReader {
-    file: File,
+    inner: BufReader<File>,
     bytes_read: u64,
     last_punched_offset: u64,
 }
 
 impl OwnedSpoolReader {
     #[inline]
-    const fn new(file: File) -> Self {
+    fn with_capacity(cap: usize, file: File) -> Self {
         Self {
-            file,
+            inner: BufReader::with_capacity(cap, file),
             bytes_read: 0,
             last_punched_offset: 0,
         }
     }
-}
 
-impl Read for OwnedSpoolReader {
     #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.file.read(buf)?;
+    fn record_consumed(&mut self, n: usize) {
         if n > 0 {
             self.bytes_read += n as u64;
             let win = DEFAULT_SPOOL_EVICT_WINDOW_BYTES;
@@ -40,7 +38,7 @@ impl Read for OwnedSpoolReader {
                 let punch_end = (self.bytes_read / win) * win;
                 if punch_end > self.last_punched_offset {
                     punch_or_evict_owned_spool_range(
-                        &self.file,
+                        self.inner.get_ref(),
                         self.last_punched_offset,
                         punch_end - self.last_punched_offset,
                     );
@@ -48,12 +46,55 @@ impl Read for OwnedSpoolReader {
                 }
             }
         }
+    }
+}
+
+impl Read for OwnedSpoolReader {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.record_consumed(n);
         Ok(n)
+    }
+}
+
+impl BufRead for OwnedSpoolReader {
+    #[inline]
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+        self.record_consumed(amt);
     }
 }
 
 const MULTIKEY_INSERTION_THRESHOLD: usize = 24;
 const PAR_MULTIKEY_THRESHOLD: usize = 4_096;
+
+#[inline]
+fn read_pod_into_buf<T: bytemuck::Pod, B: BufRead>(
+    dst: &mut T,
+    reader: &mut B,
+) -> std::io::Result<bool> {
+    let n = core::mem::size_of::<T>();
+    let buf = reader.fill_buf()?;
+    if buf.is_empty() {
+        return Ok(false);
+    }
+    if buf.len() >= n {
+        bytemuck::bytes_of_mut(dst).copy_from_slice(&buf[..n]);
+        reader.consume(n);
+        return Ok(true);
+    }
+    match reader.read_exact(bytemuck::bytes_of_mut(dst)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 
 /// Trait implemented by external sort run items (`AccRunRecord`, `TaxSeqPair`, `FamilySeqInterval`)
 /// so a single generic `ExternalKWayMerger<T>` consolidates all min-heap streaming merge and
@@ -72,6 +113,16 @@ pub trait ExternalRunItem: Sized + Clone {
             }
             None => Ok(false),
         }
+    }
+    /// Buffered fast path reading the next item from a [`BufRead`] source.
+    #[inline]
+    fn read_from_buf<B: BufRead>(reader: &mut B) -> std::io::Result<Option<Self>> {
+        Self::read_from(reader)
+    }
+    /// Buffered fast path reading the next item in-place into `self` from a [`BufRead`] source.
+    #[inline]
+    fn read_into_buf<B: BufRead>(&mut self, reader: &mut B) -> std::io::Result<bool> {
+        self.read_into(reader)
     }
     /// Writes `self` into `writer`.
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()>;
@@ -120,12 +171,12 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
     where
         F: FnMut(&T) -> anyhow::Result<()>,
     {
-        let mut readers: Vec<BufReader<OwnedSpoolReader>> = Vec::with_capacity(run_files.len());
+        let mut readers: Vec<OwnedSpoolReader> = Vec::with_capacity(run_files.len());
         let mut heap: BinaryHeap<HeapNode<T>> = BinaryHeap::with_capacity(run_files.len());
 
         for (run_idx, file) in run_files.into_iter().enumerate() {
-            let mut reader = BufReader::with_capacity(buf_cap, OwnedSpoolReader::new(file));
-            if let Some(item) = T::read_from(&mut reader)? {
+            let mut reader = OwnedSpoolReader::with_capacity(buf_cap, file);
+            if let Some(item) = T::read_from_buf(&mut reader)? {
                 heap.push(HeapNode { item, run_idx });
             }
             readers.push(reader);
@@ -134,7 +185,7 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
         while let Some(mut top) = heap.peek_mut() {
             visit(&top.item)?;
             let r_idx = top.run_idx;
-            if !top.item.read_into(&mut readers[r_idx])? {
+            if !top.item.read_into_buf(&mut readers[r_idx])? {
                 std::collections::binary_heap::PeekMut::pop(top);
             }
         }
@@ -180,18 +231,18 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
 }
 
 #[inline]
-fn compute_acc_sort_prefix(acc: &[u8]) -> u64 {
-    let mut b = [0u8; 8];
-    let n = acc.len().min(8);
+fn compute_acc_sort_prefix(acc: &[u8]) -> u128 {
+    let mut b = [0u8; 16];
+    let n = acc.len().min(16);
     b[..n].copy_from_slice(&acc[..n]);
-    u64::from_be_bytes(b)
+    u128::from_be_bytes(b)
 }
 
-/// External sort run record for `(accession_bytes, seq_id)` with an inline 8-byte big-endian prefix
-/// (`sort_prefix`) for $O(1)$ register comparisons in the min-heap.
+/// External sort run record for `(accession_bytes, seq_id)` with an inline 16-byte big-endian prefix
+/// (`sort_prefix`) for $O(1)$ register comparisons in the min-heap (covering `UniRef100_A0Axxx`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct AccRunRecord {
-    pub sort_prefix: u64,
+    pub sort_prefix: u128,
     pub acc: Vec<u8>,
     pub seq_id: u32,
 }
@@ -244,6 +295,42 @@ impl ExternalRunItem for AccRunRecord {
         Ok(true)
     }
 
+    #[inline]
+    fn read_from_buf<B: BufRead>(reader: &mut B) -> std::io::Result<Option<Self>> {
+        let mut rec = Self {
+            sort_prefix: 0,
+            acc: Vec::new(),
+            seq_id: 0,
+        };
+        if rec.read_into_buf(reader)? {
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn read_into_buf<B: BufRead>(&mut self, reader: &mut B) -> std::io::Result<bool> {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(false);
+        }
+        if buf.len() >= 6 {
+            let acc_len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+            let total = 6 + acc_len;
+            if buf.len() >= total {
+                self.seq_id = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
+                let acc_slice = &buf[6..total];
+                self.sort_prefix = compute_acc_sort_prefix(acc_slice);
+                self.acc.clear();
+                self.acc.extend_from_slice(acc_slice);
+                reader.consume(total);
+                return Ok(true);
+            }
+        }
+        self.read_into(reader)
+    }
+
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         let len_u16 = u16::try_from(self.acc.len()).map_err(std::io::Error::other)?;
         if self.acc.len() <= 58 {
@@ -266,7 +353,13 @@ impl ExternalRunItem for AccRunRecord {
     fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
         self.sort_prefix
             .cmp(&other.sort_prefix)
-            .then_with(|| self.acc.cmp(&other.acc))
+            .then_with(|| {
+                if self.acc.len() >= 16 && other.acc.len() >= 16 {
+                    self.acc[16..].cmp(&other.acc[16..])
+                } else {
+                    self.acc.cmp(&other.acc)
+                }
+            })
             .then_with(|| self.seq_id.cmp(&other.seq_id))
     }
 }
@@ -290,6 +383,24 @@ impl ExternalRunItem for TaxSeqPair {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    #[inline]
+    fn read_from_buf<B: BufRead>(reader: &mut B) -> std::io::Result<Option<Self>> {
+        let mut pair = Self {
+            tax_id: 0,
+            seq_id: 0,
+        };
+        if read_pod_into_buf(&mut pair, reader)? {
+            Ok(Some(pair))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn read_into_buf<B: BufRead>(&mut self, reader: &mut B) -> std::io::Result<bool> {
+        read_pod_into_buf(self, reader)
     }
 
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
@@ -325,6 +436,25 @@ impl ExternalRunItem for FamilySeqInterval {
         }
     }
 
+    #[inline]
+    fn read_from_buf<B: BufRead>(reader: &mut B) -> std::io::Result<Option<Self>> {
+        let mut item = Self {
+            family_id: 0,
+            start: 0,
+            end: 0,
+        };
+        if read_pod_into_buf(&mut item, reader)? {
+            Ok(Some(item))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn read_into_buf<B: BufRead>(&mut self, reader: &mut B) -> std::io::Result<bool> {
+        read_pod_into_buf(self, reader)
+    }
+
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         writer.write_all(bytemuck::bytes_of(self))
     }
@@ -338,11 +468,28 @@ impl ExternalRunItem for FamilySeqInterval {
 /// 24-byte `#[repr(C)]` `bytemuck::Pod` half-open `SeqId` interval `[start..end)` tagged with
 /// a 16-byte NUL-padded uppercase ASCII `gene_bytes` key (`INV-P3-GENE-PE-INDEX`).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GeneSeqInterval {
     pub gene_bytes: [u8; 16],
     pub start: u32,
     pub end: u32,
+}
+
+impl Ord for GeneSeqInterval {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        u128::from_be_bytes(self.gene_bytes)
+            .cmp(&u128::from_be_bytes(other.gene_bytes))
+            .then_with(|| self.start.cmp(&other.start))
+            .then_with(|| self.end.cmp(&other.end))
+    }
+}
+
+impl PartialOrd for GeneSeqInterval {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl GeneSeqInterval {
@@ -355,6 +502,85 @@ impl GeneSeqInterval {
             .position(|&b| b == 0)
             .unwrap_or(self.gene_bytes.len());
         core::str::from_utf8(&self.gene_bytes[..len]).unwrap_or("")
+    }
+
+    /// Stable LSB-to-MSB radix sort over `gene_bytes[0..16]` for monotonic `(start, end)` arrival buffers.
+    pub fn sort_arrival_buffer(slice: &mut [Self]) {
+        if slice.len() <= 64 {
+            slice.sort_unstable();
+            return;
+        }
+        let first_key = u128::from_be_bytes(slice[0].gene_bytes);
+        let mut prev_item = slice[0];
+        let mut diff_bits = 0u128;
+        let mut already_sorted = true;
+        let mut monotonic_starts = true;
+
+        for &item in &slice[1..] {
+            if item < prev_item {
+                already_sorted = false;
+            }
+            if item.start < prev_item.start
+                || (item.start == prev_item.start && item.end < prev_item.end)
+            {
+                monotonic_starts = false;
+            }
+            prev_item = item;
+            diff_bits |= u128::from_be_bytes(item.gene_bytes) ^ first_key;
+        }
+        if already_sorted {
+            return;
+        }
+        if !monotonic_starts || slice.len() > 16_384 {
+            slice.sort_unstable();
+            return;
+        }
+
+        let diff_bytes = diff_bits.to_be_bytes();
+        let mut tmp = vec![slice[0]; slice.len()];
+        let mut in_tmp = false;
+
+        for pos in (0..16).rev() {
+            if diff_bytes[pos] == 0 {
+                continue;
+            }
+            let mut counts = [0u32; 256];
+            if in_tmp {
+                for item in &tmp {
+                    counts[usize::from(item.gene_bytes[pos])] += 1;
+                }
+            } else {
+                for item in slice.iter() {
+                    counts[usize::from(item.gene_bytes[pos])] += 1;
+                }
+            }
+            let mut running = 0u32;
+            for c in &mut counts {
+                let cnt = *c;
+                *c = running;
+                running += cnt;
+            }
+            if in_tmp {
+                for &item in &tmp {
+                    let b = usize::from(item.gene_bytes[pos]);
+                    let out_idx = counts[b] as usize;
+                    slice[out_idx] = item;
+                    counts[b] += 1;
+                }
+            } else {
+                for &item in slice.iter() {
+                    let b = usize::from(item.gene_bytes[pos]);
+                    let out_idx = counts[b] as usize;
+                    tmp[out_idx] = item;
+                    counts[b] += 1;
+                }
+            }
+            in_tmp = !in_tmp;
+        }
+
+        if in_tmp {
+            slice.copy_from_slice(&tmp);
+        }
     }
 }
 
@@ -370,6 +596,25 @@ impl ExternalRunItem for GeneSeqInterval {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    #[inline]
+    fn read_from_buf<B: BufRead>(reader: &mut B) -> std::io::Result<Option<Self>> {
+        let mut item = Self {
+            gene_bytes: [0u8; 16],
+            start: 0,
+            end: 0,
+        };
+        if read_pod_into_buf(&mut item, reader)? {
+            Ok(Some(item))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn read_into_buf<B: BufRead>(&mut self, reader: &mut B) -> std::io::Result<bool> {
+        read_pod_into_buf(self, reader)
     }
 
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
@@ -435,12 +680,27 @@ fn compute_corpus_lcp_depth(arena: &[u8], offsets: &[u32], num_seqs: u32) -> usi
         let cur = acc_slice_at(arena, offsets, idx);
         let max_k = lcp.min(cur.len());
         let mut k = 0usize;
-        while k < max_k && first[k] == cur[k] {
-            k += 1;
+        while k + 8 <= max_k {
+            let w1 = u64::from_be_bytes(first[k..k + 8].try_into().unwrap_or([0; 8]));
+            let w2 = u64::from_be_bytes(cur[k..k + 8].try_into().unwrap_or([0; 8]));
+            if w1 != w2 {
+                k += ((w1 ^ w2).leading_zeros() / 8) as usize;
+                lcp = k;
+                if lcp == 0 {
+                    return 0;
+                }
+                break;
+            }
+            k += 8;
         }
-        lcp = k;
-        if lcp == 0 {
-            return 0;
+        if k + 8 > max_k {
+            while k < max_k && first[k] == cur[k] {
+                k += 1;
+            }
+            lcp = k;
+            if lcp == 0 {
+                return 0;
+            }
         }
     }
     lcp
@@ -709,6 +969,66 @@ fn sort_accession_bucket_multikey(
     }
 }
 
+/// Stack-allocated 256-bucket (1-byte) radix sort for small accession batches (`n <= 4,096`),
+/// avoiding `3 x 256 KiB` heap allocations and `196,608` bucket loop iterations per run flush.
+fn sort_accessions_radix_8bit_small(
+    arena: &[u8],
+    offsets: &[u32],
+    num_seqs: u32,
+    lcp_depth: usize,
+) -> Vec<u32> {
+    let n = num_seqs as usize;
+    let mut counts = [0u32; 256];
+    for idx in 0..num_seqs {
+        let s = acc_slice_at(arena, offsets, idx);
+        let b = if lcp_depth < s.len() {
+            s[lcp_depth] as usize
+        } else {
+            0
+        };
+        counts[b] += 1;
+    }
+
+    let mut bucket_starts = [0u32; 257];
+    let mut sum = 0u32;
+    for i in 0..256 {
+        bucket_starts[i] = sum;
+        sum += counts[i];
+    }
+    bucket_starts[256] = sum;
+
+    let mut write_cursors = [0u32; 256];
+    write_cursors.copy_from_slice(&bucket_starts[..256]);
+    let mut order = vec![0u32; n];
+    for idx in 0..num_seqs {
+        let s = acc_slice_at(arena, offsets, idx);
+        let b = if lcp_depth < s.len() {
+            s[lcp_depth] as usize
+        } else {
+            0
+        };
+        let pos = write_cursors[b] as usize;
+        order[pos] = idx;
+        write_cursors[b] += 1;
+    }
+
+    let next_depth = lcp_depth + 1;
+    for b_idx in 0..256 {
+        let start = bucket_starts[b_idx] as usize;
+        let end = bucket_starts[b_idx + 1] as usize;
+        if end - start <= 1 {
+            continue;
+        }
+        let b_slice = &mut order[start..end];
+        if b_idx == 0 {
+            sort_terminal_equal_prefix_slice(b_slice, arena, offsets);
+        } else {
+            sort_accession_bucket_multikey(b_slice, arena, offsets, next_depth);
+        }
+    }
+    order
+}
+
 /// Partitions `num_seqs` accession strings into 65,536 2-byte radix buckets in a single $O(N)$ pass
 /// starting at the corpus longest common prefix (`lcp_depth`), then sorts all non-empty buckets
 /// in parallel via inline-key 64-bit word multi-key sorting.
@@ -723,6 +1043,9 @@ pub fn sort_accessions_radix_multikey(arena: &[u8], offsets: &[u32], num_seqs: u
     }
 
     let lcp_depth = compute_corpus_lcp_depth(arena, offsets, num_seqs);
+    if n <= PAR_MULTIKEY_THRESHOLD {
+        return sort_accessions_radix_8bit_small(arena, offsets, num_seqs, lcp_depth);
+    }
 
     let mut counts = vec![0u32; 65_536];
     for idx in 0..num_seqs {

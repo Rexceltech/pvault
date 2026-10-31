@@ -13,7 +13,164 @@ use roaring::RoaringBitmap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+const SPILL_ARENA_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bounded-RAM byte sink that buffers up to `4 MiB` in memory (`0` temp-file syscalls for small/medium
+/// sections) and automatically spills to a transient `O_TMPFILE` [`BufTempFile`] if the payload exceeds `4 MiB`.
+pub(crate) struct SpillByteSink {
+    mem: Vec<u8>,
+    spool: Option<BufTempFile>,
+    spool_dir: Option<PathBuf>,
+    total_bytes: u64,
+}
+
+impl SpillByteSink {
+    #[inline]
+    pub fn new(spool_dir: Option<&Path>, init_cap: usize) -> Self {
+        Self {
+            mem: Vec::with_capacity(init_cap.min(SPILL_ARENA_THRESHOLD_BYTES)),
+            spool: None,
+            spool_dir: spool_dir.map(Path::to_path_buf),
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn byte_len(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub fn copy_raw_into<W: Write>(self, out: &mut W) -> std::io::Result<()> {
+        if let Some(spool) = self.spool {
+            let mut reader = spool.into_reader()?;
+            std::io::copy(&mut reader, out)?;
+            Ok(())
+        } else {
+            out.write_all(&self.mem)
+        }
+    }
+
+    pub fn write_u64_prefixed_into<W: Write>(self, out: &mut W) -> std::io::Result<()> {
+        if let Some(spool) = self.spool {
+            let mut reader = spool.into_reader()?;
+            write_u64_io(out, self.total_bytes)?;
+            std::io::copy(&mut reader, out)?;
+            Ok(())
+        } else {
+            write_byte_slice_u64_io(out, &self.mem)
+        }
+    }
+}
+
+impl Write for SpillByteSink {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::other("SpillByteSink byte length overflow"))?;
+        if let Some(spool) = &mut self.spool {
+            return spool.writer.write_all(buf);
+        }
+        if self.mem.len() + buf.len() <= SPILL_ARENA_THRESHOLD_BYTES || self.spool_dir.is_none() {
+            self.mem.extend_from_slice(buf);
+            return Ok(());
+        }
+        if let Some(dir) = &self.spool_dir {
+            let mut spool = BufTempFile::create(dir)?;
+            if !self.mem.is_empty() {
+                spool.writer.write_all(&self.mem)?;
+                self.mem = Vec::new();
+            }
+            spool.writer.write_all(buf)?;
+            self.spool = Some(spool);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(spool) = &mut self.spool {
+            spool.writer.flush()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct TaxRankLookup<'a> {
+    dense_min: u32,
+    dense_max: u32,
+    dense_lut: Vec<u32>,
+    fallback_keys: &'a [u32],
+}
+
+impl<'a> TaxRankLookup<'a> {
+    fn new(tax_keys: &'a [u32]) -> Self {
+        let split_idx = tax_keys.partition_point(|&k| k < 4_000_000);
+        let dense_keys = &tax_keys[..split_idx];
+        if let (Some(&min_k), Some(&max_k)) = (dense_keys.first(), dense_keys.last()) {
+            let span = (max_k - min_k + 1) as usize;
+            if span <= 65_536 || span <= dense_keys.len().saturating_mul(16) {
+                let mut dense_lut = vec![0u32; span];
+                for (idx, &k) in dense_keys.iter().enumerate() {
+                    if let Ok(rank) = u32::try_from(idx + 1) {
+                        dense_lut[(k - min_k) as usize] = rank;
+                    }
+                }
+                return Self {
+                    dense_min: min_k,
+                    dense_max: max_k,
+                    dense_lut,
+                    fallback_keys: tax_keys,
+                };
+            }
+        }
+        Self {
+            dense_min: 1,
+            dense_max: 0,
+            dense_lut: Vec::new(),
+            fallback_keys: tax_keys,
+        }
+    }
+
+    #[inline]
+    fn rank_u32(&self, raw_tax: u32) -> u32 {
+        if raw_tax == 0 {
+            return 0;
+        }
+        if raw_tax >= self.dense_min && raw_tax <= self.dense_max {
+            return self.dense_lut[(raw_tax - self.dense_min) as usize];
+        }
+        self.fallback_keys
+            .binary_search(&raw_tax)
+            .ok()
+            .and_then(|idx| u32::try_from(idx + 1).ok())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn rank_u16(&self, raw_tax: u32) -> u16 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "rank_u16 is only called when tax_keys.len() < u16::MAX"
+        )]
+        {
+            self.rank_u32(raw_tax) as u16
+        }
+    }
+}
 
 /// External-merge builder for `seq_tax_u16`/`seq_tax_u32`, `tax_dir`, `family_dir`,
 /// and the normalized `TaxId -> OrganismName` CSR dictionary.
@@ -161,29 +318,12 @@ impl FacetSpooler {
         spool_dir: Option<&Path>,
         run_budget: ExternalRunBudget,
     ) -> anyhow::Result<()> {
-        if self.tax_pairs_buf.is_empty() {
-            return Ok(());
-        }
-        let Some(dir) = spool_dir else {
-            return Ok(());
-        };
-        pvault_core::sort::stable_radix_sort_by_u32_key(&mut self.tax_pairs_buf, |p| p.tax_id);
-        let mut run_file = BufTempFile::create(dir)?;
-        run_file
-            .writer
-            .write_all(bytemuck::cast_slice(&self.tax_pairs_buf))?;
-        self.tax_runs.push(run_file.into_file()?);
-        self.tax_pairs_buf.clear();
-
-        let cap = usize::from(run_budget.max_open_runs_per_kind.get()).max(2);
-        if self.tax_runs.len() >= cap {
-            ExternalKWayMerger::<TaxSeqPair>::compact_runs_in_place(
-                &mut self.tax_runs,
-                dir,
-                |_, _| false,
-            )?;
-        }
-        Ok(())
+        flush_tax_run_buf(
+            &mut self.tax_pairs_buf,
+            &mut self.tax_runs,
+            spool_dir,
+            run_budget,
+        )
     }
 
     fn flush_family_run(
@@ -191,38 +331,12 @@ impl FacetSpooler {
         spool_dir: Option<&Path>,
         run_budget: ExternalRunBudget,
     ) -> anyhow::Result<()> {
-        if self.family_intervals_buf.is_empty() {
-            return Ok(());
-        }
-        let Some(dir) = spool_dir else {
-            return Ok(());
-        };
-        pvault_core::sort::stable_radix_sort_by_u32_key(&mut self.family_intervals_buf, |i| {
-            i.family_id
-        });
-        let mut run_file = BufTempFile::create(dir)?;
-        run_file
-            .writer
-            .write_all(bytemuck::cast_slice(&self.family_intervals_buf))?;
-        self.family_runs.push(run_file.into_file()?);
-        self.family_intervals_buf.clear();
-
-        let cap = usize::from(run_budget.max_open_runs_per_kind.get()).max(2);
-        if self.family_runs.len() >= cap {
-            ExternalKWayMerger::<FamilySeqInterval>::compact_runs_in_place(
-                &mut self.family_runs,
-                dir,
-                |cur, next| {
-                    if cur.family_id == next.family_id && cur.end >= next.start {
-                        cur.end = cur.end.max(next.end);
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )?;
-        }
-        Ok(())
+        flush_family_run_buf(
+            &mut self.family_intervals_buf,
+            &mut self.family_runs,
+            spool_dir,
+            run_budget,
+        )
     }
 
     fn flush_gene_run(
@@ -230,36 +344,41 @@ impl FacetSpooler {
         spool_dir: Option<&Path>,
         run_budget: ExternalRunBudget,
     ) -> anyhow::Result<()> {
-        if self.gene_intervals_buf.is_empty() {
-            return Ok(());
-        }
-        let Some(dir) = spool_dir else {
-            return Ok(());
-        };
-        self.gene_intervals_buf.par_sort_unstable();
-        let mut run_file = BufTempFile::create(dir)?;
-        run_file
-            .writer
-            .write_all(bytemuck::cast_slice(&self.gene_intervals_buf))?;
-        self.gene_runs.push(run_file.into_file()?);
-        self.gene_intervals_buf.clear();
+        flush_gene_run_buf(
+            &mut self.gene_intervals_buf,
+            &mut self.gene_runs,
+            spool_dir,
+            run_budget,
+        )
+    }
 
-        let cap = usize::from(run_budget.max_open_runs_per_kind.get()).max(2);
-        if self.gene_runs.len() >= cap {
-            ExternalKWayMerger::<GeneSeqInterval>::compact_runs_in_place(
-                &mut self.gene_runs,
-                dir,
-                |cur, next| {
-                    if cur.gene_bytes == next.gene_bytes && cur.end >= next.start {
-                        cur.end = cur.end.max(next.end);
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )?;
-        }
-        Ok(())
+    /// Splits `self` into disjoint mutable borrows for parallel Section 4 sub-section finalization.
+    pub(crate) fn split_for_parallel_finalize(
+        &mut self,
+    ) -> (
+        Vec<u32>,
+        SeqTaxFinalizer<'_>,
+        TaxFamilyBitmapFinalizer<'_>,
+        GeneIndexFinalizer<'_>,
+    ) {
+        let tax_keys: Vec<u32> = std::mem::take(&mut self.tax_keys_bitmap).iter().collect();
+        let seq_tax = SeqTaxFinalizer {
+            raw_tax_mem: &mut self.raw_tax_mem,
+            tax_seq_spool: &mut self.tax_seq_spool,
+        };
+        let tax_fam = TaxFamilyBitmapFinalizer {
+            tax_organisms: &mut self.tax_organisms,
+            taxonomy_fallback: &self.taxonomy_fallback,
+            tax_pairs_buf: &mut self.tax_pairs_buf,
+            tax_runs: &mut self.tax_runs,
+            family_intervals_buf: &mut self.family_intervals_buf,
+            family_runs: &mut self.family_runs,
+        };
+        let gene_idx = GeneIndexFinalizer {
+            gene_intervals_buf: &mut self.gene_intervals_buf,
+            gene_runs: &mut self.gene_runs,
+        };
+        (tax_keys, seq_tax, tax_fam, gene_idx)
     }
 
     pub fn write_seq_tax_section<W: Write>(
@@ -268,38 +387,190 @@ impl FacetSpooler {
         out: &mut W,
     ) -> anyhow::Result<Vec<u32>> {
         let tax_keys: Vec<u32> = std::mem::take(&mut self.tax_keys_bitmap).iter().collect();
-        let use_u16_tax = tax_keys.len() < usize::from(u16::MAX);
-        let rank_u32_of = |raw_tax: u32| -> u32 {
-            if raw_tax == 0 {
-                0
-            } else {
-                tax_keys
-                    .binary_search(&raw_tax)
-                    .ok()
-                    .and_then(|idx| u32::try_from(idx + 1).ok())
-                    .unwrap_or(0)
-            }
+        let mut finalizer = SeqTaxFinalizer {
+            raw_tax_mem: &mut self.raw_tax_mem,
+            tax_seq_spool: &mut self.tax_seq_spool,
         };
-        let rank_of = |raw_tax: u32| -> u16 { u16::try_from(rank_u32_of(raw_tax)).unwrap_or(0) };
+        finalizer.write_into(num_seqs, &tax_keys, out)?;
+        Ok(tax_keys)
+    }
+
+    pub fn write_bitmap_and_tax_org_sections<W: Write>(
+        &mut self,
+        tax_keys: &[u32],
+        family_mapping_mode: FamilyMappingMode,
+        spool_dir: Option<&Path>,
+        run_budget: ExternalRunBudget,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        let mut finalizer = TaxFamilyBitmapFinalizer {
+            tax_organisms: &mut self.tax_organisms,
+            taxonomy_fallback: &self.taxonomy_fallback,
+            tax_pairs_buf: &mut self.tax_pairs_buf,
+            tax_runs: &mut self.tax_runs,
+            family_intervals_buf: &mut self.family_intervals_buf,
+            family_runs: &mut self.family_runs,
+        };
+        finalizer.write_into(tax_keys, family_mapping_mode, spool_dir, run_budget, out)
+    }
+
+    /// Hard safety ceiling on distinct gene symbols in Section 4 (`GeneIndex`, `Plan §3 Failure Domain 3`).
+    pub const MAX_INTERNED_GENES: usize = 262_144;
+
+    pub fn write_gene_index_section<W: Write>(
+        &mut self,
+        spool_dir: Option<&Path>,
+        run_budget: ExternalRunBudget,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        let mut finalizer = GeneIndexFinalizer {
+            gene_intervals_buf: &mut self.gene_intervals_buf,
+            gene_runs: &mut self.gene_runs,
+        };
+        finalizer.write_into(spool_dir, run_budget, out)
+    }
+}
+
+fn flush_tax_run_buf(
+    tax_pairs_buf: &mut Vec<TaxSeqPair>,
+    tax_runs: &mut Vec<File>,
+    spool_dir: Option<&Path>,
+    run_budget: ExternalRunBudget,
+) -> anyhow::Result<()> {
+    if tax_pairs_buf.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = spool_dir else {
+        return Ok(());
+    };
+    pvault_core::sort::stable_radix_sort_by_u32_key(tax_pairs_buf, |p| p.tax_id);
+    let mut run_file = BufTempFile::create(dir)?;
+    run_file
+        .writer
+        .write_all(bytemuck::cast_slice(tax_pairs_buf))?;
+    tax_runs.push(run_file.into_file()?);
+    tax_pairs_buf.clear();
+
+    let cap = usize::from(run_budget.max_open_runs_per_kind.get()).max(2);
+    if tax_runs.len() >= cap {
+        ExternalKWayMerger::<TaxSeqPair>::compact_runs_in_place(tax_runs, dir, |_, _| false)?;
+    }
+    Ok(())
+}
+
+fn flush_family_run_buf(
+    family_intervals_buf: &mut Vec<FamilySeqInterval>,
+    family_runs: &mut Vec<File>,
+    spool_dir: Option<&Path>,
+    run_budget: ExternalRunBudget,
+) -> anyhow::Result<()> {
+    if family_intervals_buf.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = spool_dir else {
+        return Ok(());
+    };
+    pvault_core::sort::stable_radix_sort_by_u32_key(family_intervals_buf, |i| i.family_id);
+    let mut run_file = BufTempFile::create(dir)?;
+    run_file
+        .writer
+        .write_all(bytemuck::cast_slice(family_intervals_buf))?;
+    family_runs.push(run_file.into_file()?);
+    family_intervals_buf.clear();
+
+    let cap = usize::from(run_budget.max_open_runs_per_kind.get()).max(2);
+    if family_runs.len() >= cap {
+        ExternalKWayMerger::<FamilySeqInterval>::compact_runs_in_place(
+            family_runs,
+            dir,
+            |cur, next| {
+                if cur.family_id == next.family_id && cur.end >= next.start {
+                    cur.end = cur.end.max(next.end);
+                    true
+                } else {
+                    false
+                }
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn flush_gene_run_buf(
+    gene_intervals_buf: &mut Vec<GeneSeqInterval>,
+    gene_runs: &mut Vec<File>,
+    spool_dir: Option<&Path>,
+    run_budget: ExternalRunBudget,
+) -> anyhow::Result<()> {
+    if gene_intervals_buf.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = spool_dir else {
+        return Ok(());
+    };
+    if gene_intervals_buf.len() >= 16_384 && rayon::current_num_threads() > 1 {
+        gene_intervals_buf.par_sort_unstable();
+    } else {
+        GeneSeqInterval::sort_arrival_buffer(gene_intervals_buf);
+    }
+    let mut run_file = BufTempFile::create(dir)?;
+    run_file
+        .writer
+        .write_all(bytemuck::cast_slice(gene_intervals_buf))?;
+    gene_runs.push(run_file.into_file()?);
+    gene_intervals_buf.clear();
+
+    let cap = usize::from(run_budget.max_open_runs_per_kind.get()).max(2);
+    if gene_runs.len() >= cap {
+        ExternalKWayMerger::<GeneSeqInterval>::compact_runs_in_place(
+            gene_runs,
+            dir,
+            |cur, next| {
+                if cur.gene_bytes == next.gene_bytes && cur.end >= next.start {
+                    cur.end = cur.end.max(next.end);
+                    true
+                } else {
+                    false
+                }
+            },
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) struct SeqTaxFinalizer<'a> {
+    raw_tax_mem: &'a mut Vec<u32>,
+    tax_seq_spool: &'a mut Option<BufTempFile>,
+}
+
+impl SeqTaxFinalizer<'_> {
+    pub fn write_into<W: Write>(
+        &mut self,
+        num_seqs: u32,
+        tax_keys: &[u32],
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        let use_u16_tax = tax_keys.len() < usize::from(u16::MAX);
+        let lut = TaxRankLookup::new(tax_keys);
 
         if let Some(mut spool) = self.tax_seq_spool.take() {
             if !self.raw_tax_mem.is_empty() {
                 spool
                     .writer
-                    .write_all(bytemuck::cast_slice(&self.raw_tax_mem))?;
+                    .write_all(bytemuck::cast_slice(self.raw_tax_mem))?;
                 self.raw_tax_mem.clear();
             }
             let mut reader = spool.into_reader()?;
             if use_u16_tax {
                 write_u32_io(out, num_seqs)?;
-                let mut raw_buf = vec![0u32; 16_384];
-                let mut u16_buf = Vec::with_capacity(16_384);
+                let mut raw_buf = vec![0u32; 65_536];
+                let mut u16_buf = Vec::with_capacity(65_536);
                 let mut remaining = num_seqs as usize;
                 while remaining > 0 {
                     let chunk = remaining.min(raw_buf.len());
                     reader.read_exact(bytemuck::cast_slice_mut(&mut raw_buf[..chunk]))?;
                     u16_buf.clear();
-                    u16_buf.extend(raw_buf[..chunk].iter().map(|&t| rank_of(t)));
+                    u16_buf.extend(raw_buf[..chunk].iter().map(|&t| lut.rank_u16(t)));
                     out.write_all(bytemuck::cast_slice(&u16_buf))?;
                     remaining -= chunk;
                 }
@@ -307,34 +578,66 @@ impl FacetSpooler {
             } else {
                 write_u32_io(out, 0)?;
                 write_u32_io(out, num_seqs)?;
-                let mut raw_buf = vec![0u32; 16_384];
-                let mut u32_buf = Vec::with_capacity(16_384);
+                let mut raw_buf = vec![0u32; 65_536];
+                let mut u32_buf = Vec::with_capacity(65_536);
                 let mut remaining = num_seqs as usize;
                 while remaining > 0 {
                     let chunk = remaining.min(raw_buf.len());
                     reader.read_exact(bytemuck::cast_slice_mut(&mut raw_buf[..chunk]))?;
                     u32_buf.clear();
-                    u32_buf.extend(raw_buf[..chunk].iter().map(|&t| rank_u32_of(t)));
+                    u32_buf.extend(raw_buf[..chunk].iter().map(|&t| lut.rank_u32(t)));
                     out.write_all(bytemuck::cast_slice(&u32_buf))?;
                     remaining -= chunk;
                 }
             }
         } else {
-            let raw_tax = std::mem::take(&mut self.raw_tax_mem);
+            let raw_tax = std::mem::take(self.raw_tax_mem);
             if use_u16_tax {
                 write_u32_io(out, u32::try_from(raw_tax.len())?)?;
-                let u16_vec: Vec<u16> = raw_tax.into_iter().map(rank_of).collect();
+                let u16_vec: Vec<u16> =
+                    if raw_tax.len() >= 16_384 && rayon::current_num_threads() > 1 {
+                        raw_tax.par_iter().map(|&t| lut.rank_u16(t)).collect()
+                    } else {
+                        raw_tax.iter().map(|&t| lut.rank_u16(t)).collect()
+                    };
                 out.write_all(bytemuck::cast_slice(&u16_vec))?;
                 write_u32_io(out, 0)?;
             } else {
                 write_u32_io(out, 0)?;
-                let u32_vec: Vec<u32> = raw_tax.into_iter().map(rank_u32_of).collect();
+                let u32_vec: Vec<u32> =
+                    if raw_tax.len() >= 16_384 && rayon::current_num_threads() > 1 {
+                        raw_tax.par_iter().map(|&t| lut.rank_u32(t)).collect()
+                    } else {
+                        raw_tax.iter().map(|&t| lut.rank_u32(t)).collect()
+                    };
                 write_pod_slice_io(out, &u32_vec)?;
             }
         }
-        Ok(tax_keys)
+        Ok(())
     }
+}
 
+pub(crate) struct TaxFamilyBitmapFinalizer<'a> {
+    tax_organisms: &'a mut HashMap<u32, String>,
+    taxonomy_fallback: &'a Option<std::sync::Arc<crate::taxonomy::TaxPvtaxView>>,
+    tax_pairs_buf: &'a mut Vec<TaxSeqPair>,
+    tax_runs: &'a mut Vec<File>,
+    family_intervals_buf: &'a mut Vec<FamilySeqInterval>,
+    family_runs: &'a mut Vec<File>,
+}
+
+#[inline]
+fn insert_monotonic_interval(bm: &mut RoaringBitmap, start: u32, end: u32) {
+    if end == start + 1 {
+        if bm.try_push(start).is_err() {
+            bm.insert(start);
+        }
+    } else if end > start {
+        bm.insert_range(start..end);
+    }
+}
+
+impl TaxFamilyBitmapFinalizer<'_> {
     fn emit_tax_bitmaps<F>(
         &mut self,
         spool_dir: Option<&Path>,
@@ -346,7 +649,7 @@ impl FacetSpooler {
     {
         let mut reusable_bm = MonotonicRunBitmap::new();
         if self.tax_runs.is_empty() {
-            let mut pairs = std::mem::take(&mut self.tax_pairs_buf);
+            let mut pairs = std::mem::take(self.tax_pairs_buf);
             pvault_core::sort::stable_radix_sort_by_u32_key(&mut pairs, |p| p.tax_id);
             let mut cur_tax = None;
             for pair in pairs {
@@ -364,10 +667,10 @@ impl FacetSpooler {
             }
         } else {
             if !self.tax_pairs_buf.is_empty() {
-                self.flush_tax_run(spool_dir, run_budget)?;
+                flush_tax_run_buf(self.tax_pairs_buf, self.tax_runs, spool_dir, run_budget)?;
             }
-            self.tax_pairs_buf = Vec::new();
-            let run_files = std::mem::take(&mut self.tax_runs);
+            *self.tax_pairs_buf = Vec::new();
+            let run_files = std::mem::take(self.tax_runs);
             let mut cur_tax = None;
             ExternalKWayMerger::<TaxSeqPair>::merge_runs(run_files, 128 * 1024, |pair| {
                 if cur_tax != Some(pair.tax_id) {
@@ -398,7 +701,7 @@ impl FacetSpooler {
     {
         let mut reusable_bm = RoaringBitmap::new();
         if self.family_runs.is_empty() {
-            let mut intervals = std::mem::take(&mut self.family_intervals_buf);
+            let mut intervals = std::mem::take(self.family_intervals_buf);
             pvault_core::sort::stable_radix_sort_by_u32_key(&mut intervals, |i| i.family_id);
             let mut cur_fam = None;
             for item in intervals {
@@ -409,17 +712,22 @@ impl FacetSpooler {
                     }
                     cur_fam = Some(item.family_id);
                 }
-                reusable_bm.insert_range(item.start..item.end);
+                insert_monotonic_interval(&mut reusable_bm, item.start, item.end);
             }
             if let Some(last_key) = cur_fam {
                 emit(last_key, &reusable_bm)?;
             }
         } else {
             if !self.family_intervals_buf.is_empty() {
-                self.flush_family_run(spool_dir, run_budget)?;
+                flush_family_run_buf(
+                    self.family_intervals_buf,
+                    self.family_runs,
+                    spool_dir,
+                    run_budget,
+                )?;
             }
-            self.family_intervals_buf = Vec::new();
-            let run_files = std::mem::take(&mut self.family_runs);
+            *self.family_intervals_buf = Vec::new();
+            let run_files = std::mem::take(self.family_runs);
             let mut cur_fam = None;
             ExternalKWayMerger::<FamilySeqInterval>::merge_runs(run_files, 128 * 1024, |item| {
                 if cur_fam != Some(item.family_id) {
@@ -429,7 +737,7 @@ impl FacetSpooler {
                     }
                     cur_fam = Some(item.family_id);
                 }
-                reusable_bm.insert_range(item.start..item.end);
+                insert_monotonic_interval(&mut reusable_bm, item.start, item.end);
                 Ok(())
             })?;
             if let Some(last_key) = cur_fam {
@@ -439,7 +747,7 @@ impl FacetSpooler {
         Ok(())
     }
 
-    pub fn write_bitmap_and_tax_org_sections<W: Write>(
+    pub fn write_into<W: Write>(
         &mut self,
         tax_keys: &[u32],
         family_mapping_mode: FamilyMappingMode,
@@ -449,28 +757,16 @@ impl FacetSpooler {
     ) -> anyhow::Result<()> {
         let mut tax_dir = Vec::with_capacity(tax_keys.len());
         let mut family_dir = Vec::new();
-        let mut bitmap_arena_mem = Vec::new();
-        let mut bitmap_arena_spool = match spool_dir {
-            Some(dir) => Some(BufTempFile::create(dir)?),
-            None => None,
-        };
-        let mut arena_offset = 0u64;
+        let mut bitmap_arena = SpillByteSink::new(spool_dir, tax_keys.len() * 32);
 
         {
             let mut emit_bitmap = |key_id: u32,
                                    bm: &RoaringBitmap,
                                    dir_vec: &mut Vec<BitmapIndexEntryV2>|
              -> anyhow::Result<()> {
-                let byte_len = u32::try_from(bm.serialized_size())?;
-                let offset = arena_offset;
-                arena_offset = arena_offset
-                    .checked_add(u64::from(byte_len))
-                    .ok_or_else(|| anyhow::anyhow!("bitmap_arena overflow"))?;
-                if let Some(spool) = &mut bitmap_arena_spool {
-                    bm.serialize_into(&mut spool.writer)?;
-                } else {
-                    bm.serialize_into(&mut bitmap_arena_mem)?;
-                }
+                let offset = bitmap_arena.byte_len();
+                bm.serialize_into(&mut bitmap_arena)?;
+                let byte_len = u32::try_from(bitmap_arena.byte_len() - offset)?;
                 dir_vec.push(BitmapIndexEntryV2 {
                     offset,
                     key_id,
@@ -483,14 +779,13 @@ impl FacetSpooler {
                 emit_bitmap(key_id, bm, &mut tax_dir)
             })?;
 
-            // Only serialize `family_dir` bitmaps in `GeneralDisjointBitmaps` mode.
             if family_mapping_mode == FamilyMappingMode::GeneralDisjointBitmaps {
                 self.emit_family_bitmaps(spool_dir, run_budget, |fam_id, bm| {
                     emit_bitmap(fam_id, bm, &mut family_dir)
                 })?;
             } else {
-                self.family_intervals_buf = Vec::new();
-                self.family_runs = Vec::new();
+                *self.family_intervals_buf = Vec::new();
+                *self.family_runs = Vec::new();
             }
         }
 
@@ -498,14 +793,7 @@ impl FacetSpooler {
         drop(tax_dir);
         write_pod_slice_io(out, &family_dir)?;
         drop(family_dir);
-
-        if let Some(spool) = bitmap_arena_spool {
-            let mut reader = spool.into_reader()?;
-            write_u64_io(out, arena_offset)?;
-            std::io::copy(&mut reader, out)?;
-        } else {
-            write_byte_slice_u64_io(out, &bitmap_arena_mem)?;
-        }
+        bitmap_arena.write_u64_prefixed_into(out)?;
 
         // Write `tax_organism_names` CSR dictionary aligned 1:1 with `tax_dir` (`tax_keys`)
         let mut tax_org_spool = CsrStringSpool::new();
@@ -528,7 +816,14 @@ impl FacetSpooler {
 
         Ok(())
     }
+}
 
+pub(crate) struct GeneIndexFinalizer<'a> {
+    gene_intervals_buf: &'a mut Vec<GeneSeqInterval>,
+    gene_runs: &'a mut Vec<File>,
+}
+
+impl GeneIndexFinalizer<'_> {
     fn emit_gene_bitmaps<F>(
         &mut self,
         spool_dir: Option<&Path>,
@@ -540,8 +835,12 @@ impl FacetSpooler {
     {
         let mut reusable_bm = RoaringBitmap::new();
         if self.gene_runs.is_empty() {
-            let mut intervals = std::mem::take(&mut self.gene_intervals_buf);
-            intervals.par_sort_unstable();
+            let mut intervals = std::mem::take(self.gene_intervals_buf);
+            if intervals.len() >= 16_384 && rayon::current_num_threads() > 1 {
+                intervals.par_sort_unstable();
+            } else {
+                GeneSeqInterval::sort_arrival_buffer(&mut intervals);
+            }
             let mut cur_gene: Option<[u8; 16]> = None;
             for item in intervals {
                 if cur_gene != Some(item.gene_bytes) {
@@ -551,17 +850,22 @@ impl FacetSpooler {
                     }
                     cur_gene = Some(item.gene_bytes);
                 }
-                reusable_bm.insert_range(item.start..item.end);
+                insert_monotonic_interval(&mut reusable_bm, item.start, item.end);
             }
             if let Some(last_key) = cur_gene {
                 emit(last_key, &reusable_bm)?;
             }
         } else {
             if !self.gene_intervals_buf.is_empty() {
-                self.flush_gene_run(spool_dir, run_budget)?;
+                flush_gene_run_buf(
+                    self.gene_intervals_buf,
+                    self.gene_runs,
+                    spool_dir,
+                    run_budget,
+                )?;
             }
-            self.gene_intervals_buf = Vec::new();
-            let run_files = std::mem::take(&mut self.gene_runs);
+            *self.gene_intervals_buf = Vec::new();
+            let run_files = std::mem::take(self.gene_runs);
             let mut cur_gene: Option<[u8; 16]> = None;
             ExternalKWayMerger::<GeneSeqInterval>::merge_runs(run_files, 128 * 1024, |item| {
                 if cur_gene != Some(item.gene_bytes) {
@@ -571,7 +875,7 @@ impl FacetSpooler {
                     }
                     cur_gene = Some(item.gene_bytes);
                 }
-                reusable_bm.insert_range(item.start..item.end);
+                insert_monotonic_interval(&mut reusable_bm, item.start, item.end);
                 Ok(())
             })?;
             if let Some(last_key) = cur_gene {
@@ -581,10 +885,7 @@ impl FacetSpooler {
         Ok(())
     }
 
-    /// Hard safety ceiling on distinct gene symbols in Section 4 (`GeneIndex`, `Plan §3 Failure Domain 3`).
-    pub const MAX_INTERNED_GENES: usize = 262_144;
-
-    pub fn write_gene_index_section<W: Write>(
+    pub fn write_into<W: Write>(
         &mut self,
         spool_dir: Option<&Path>,
         run_budget: ExternalRunBudget,
@@ -592,15 +893,10 @@ impl FacetSpooler {
     ) -> anyhow::Result<()> {
         let mut gene_names = CsrStringSpool::new();
         let mut gene_bitmap_offsets = vec![0u64];
-        let mut gene_bitmap_arena_mem = Vec::new();
-        let mut gene_bitmap_arena_spool = match spool_dir {
-            Some(dir) => Some(BufTempFile::create(dir)?),
-            None => None,
-        };
-        let mut arena_offset = 0u64;
+        let mut gene_bitmap_arena = SpillByteSink::new(spool_dir, 4096);
 
         self.emit_gene_bitmaps(spool_dir, run_budget, |gene_bytes, bm| {
-            if gene_bitmap_offsets.len() > Self::MAX_INTERNED_GENES {
+            if gene_bitmap_offsets.len() > FacetSpooler::MAX_INTERNED_GENES {
                 return Ok(());
             }
             let len = gene_bytes
@@ -609,29 +905,15 @@ impl FacetSpooler {
                 .unwrap_or(gene_bytes.len());
             let gene_str = core::str::from_utf8(&gene_bytes[..len]).unwrap_or("");
             let _ = gene_names.push(gene_str, spool_dir)?;
-            let byte_len = u64::try_from(bm.serialized_size())?;
-            arena_offset = arena_offset
-                .checked_add(byte_len)
-                .ok_or_else(|| anyhow::anyhow!("gene_bitmap_arena overflow"))?;
-            if let Some(spool) = &mut gene_bitmap_arena_spool {
-                bm.serialize_into(&mut spool.writer)?;
-            } else {
-                bm.serialize_into(&mut gene_bitmap_arena_mem)?;
-            }
-            gene_bitmap_offsets.push(arena_offset);
+            bm.serialize_into(&mut gene_bitmap_arena)?;
+            gene_bitmap_offsets.push(gene_bitmap_arena.byte_len());
             Ok(())
         })?;
 
         gene_names.write_v2_csr_into(out)?;
         write_pod_slice_io(out, &gene_bitmap_offsets)?;
         drop(gene_bitmap_offsets);
-        if let Some(spool) = gene_bitmap_arena_spool {
-            let mut reader = spool.into_reader()?;
-            write_u64_io(out, arena_offset)?;
-            std::io::copy(&mut reader, out)?;
-        } else {
-            write_byte_slice_u64_io(out, &gene_bitmap_arena_mem)?;
-        }
+        gene_bitmap_arena.write_u64_prefixed_into(out)?;
         Ok(())
     }
 }

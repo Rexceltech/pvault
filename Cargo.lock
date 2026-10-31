@@ -1149,6 +1149,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "crc32c",
+ "criterion",
  "flate2",
  "lz4_flex",
  "memmap2",

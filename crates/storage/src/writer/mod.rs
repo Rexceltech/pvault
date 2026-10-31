@@ -82,7 +82,6 @@ struct FinalizeWriteContext<'a> {
     dataset_uuid: [u8; 16],
     num_seqs: usize,
     metadata_section: &'a MetadataSectionOutput,
-    spool_dir: Option<&'a Path>,
 }
 
 /// Builder / writer for 7-section `.pvault` v2.0 archives (`core.p1d` + `.pvpack` + optional `.pdom`).
@@ -547,9 +546,17 @@ impl VaultWriter {
             biophys_index: &mut state.assembled.biophys_index,
             spool_dir,
         };
-        let (sec4_res, syncmer_res) = rayon::join(|| sec4_ctx.execute(), || syncmer_job.execute());
-        let metadata_section = sec4_res?;
-        syncmer_res?;
+        let metadata_section = if rayon::current_num_threads() <= 1 {
+            let meta = sec4_ctx.execute()?;
+            syncmer_job.execute()?;
+            meta
+        } else {
+            let (sec4_res, syncmer_res) =
+                rayon::join(|| sec4_ctx.execute(), || syncmer_job.execute());
+            let meta = sec4_res?;
+            syncmer_res?;
+            meta
+        };
 
         let ctx = FinalizeWriteContext {
             tables: &tables,
@@ -557,7 +564,6 @@ impl VaultWriter {
             dataset_uuid,
             num_seqs: state.current_seq_id as usize,
             metadata_section: &metadata_section,
-            spool_dir: state.spool_dir.as_deref(),
         };
 
         Self::write_monolithic(target_path, &ctx, &mut state.assembled)
@@ -748,12 +754,6 @@ impl VaultWriter {
         let num_non_centroids = (multi_member_seq_end - (num_multi_clusters as u64)) as usize;
         let raw_aa_bytes = assembled.centroid_arena.raw_aa_byte_len();
 
-        assembled.raw_clusters.finalize_section()?;
-        assembled.seq_dir.finalize_section()?;
-        assembled.centroid_arena.finalize_section()?;
-        assembled.syncmer_index.finalize_section(ctx.spool_dir)?;
-        assembled.biophys_index.finalize_section()?;
-
         let index_total_bytes = Self::compute_pinned_index_len(
             num_multi_clusters,
             ctx.num_seqs,
@@ -887,11 +887,41 @@ struct SyncmerShardFinalizeJob<'a> {
 
 impl SyncmerShardFinalizeJob<'_> {
     fn execute(self) -> anyhow::Result<()> {
-        self.raw_clusters.finalize_section()?;
-        self.seq_dir.finalize_section()?;
-        self.centroid_arena.finalize_section()?;
-        self.syncmer_index.finalize_section(self.spool_dir)?;
-        self.biophys_index.finalize_section()?;
-        Ok(())
+        let Self {
+            raw_clusters,
+            seq_dir,
+            centroid_arena,
+            syncmer_index,
+            biophys_index,
+            spool_dir,
+        } = self;
+        if rayon::current_num_threads() <= 1 {
+            raw_clusters.finalize_section()?;
+            seq_dir.finalize_section()?;
+            centroid_arena.finalize_section()?;
+            biophys_index.finalize_section()?;
+            syncmer_index.finalize_section(spool_dir)
+        } else {
+            let ((res_core, res_biophys), res_syncmer) = rayon::join(
+                || {
+                    rayon::join(
+                        || -> anyhow::Result<()> {
+                            raw_clusters.finalize_section()?;
+                            seq_dir.finalize_section()?;
+                            centroid_arena.finalize_section()?;
+                            Ok(())
+                        },
+                        || -> anyhow::Result<()> {
+                            biophys_index.finalize_section()?;
+                            Ok(())
+                        },
+                    )
+                },
+                || syncmer_index.finalize_section(spool_dir),
+            );
+            res_core?;
+            res_biophys?;
+            res_syncmer
+        }
     }
 }

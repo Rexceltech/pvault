@@ -32,5 +32,10 @@ rayon.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 pvault-query.workspace = true
 pvault-test-utils.workspace = true
+
+[[bench]]
+name = "ingest_bench"
+harness = false

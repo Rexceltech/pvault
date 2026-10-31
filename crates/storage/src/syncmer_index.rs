@@ -460,7 +460,7 @@ impl SyncmerIndexSink {
         }
 
         let has_spools = self.partition_spools.iter().any(Option::is_some);
-        if !has_spools && spool_dir.is_none() {
+        if !has_spools {
             let bytes = self.build_single_shard_in_memory()?;
             self.finalized = FinalizedSyncmerSection::InMemory(bytes);
             return Ok(());
@@ -621,28 +621,66 @@ impl SyncmerIndexSink {
         Ok(())
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "SyncmerIndex section byte length fits in 64-bit usize and shard/bucket counts fit in u32"
+    )]
     fn build_single_shard_in_memory(&mut self) -> anyhow::Result<Vec<u8>> {
         if self.cur_shard_count > 0 {
             let _ = self.push_active_shard_meta()?;
         }
-        let bucket_starts = self.sort_and_dedup_active_shard_postings();
-        self.bucket_byte_lens = vec![0u32; SyncmerBucketId::SPACE];
+        if self.cur_shard_postings.len() >= 65_536 {
+            self.cur_shard_postings.par_sort_unstable();
+        } else {
+            self.cur_shard_postings.sort_unstable();
+        }
+        self.cur_shard_postings.dedup();
 
         let postings = &self.cur_shard_postings[..];
-        for b_idx in 0..SyncmerBucketId::SPACE {
-            let count = bucket_starts[b_idx + 1] - bucket_starts[b_idx];
-            if count > 0 {
-                self.bucket_byte_lens[b_idx] = u32::try_from((2 + count) * 2)?;
+        let mut bucket_offsets = vec![0u64; SyncmerBucketId::SPACE + 1];
+        let mut running_bytes = 0u64;
+        let mut prev_b = 0usize;
+        let mut i = 0usize;
+        while i < postings.len() {
+            let b_idx = postings[i].0 as usize;
+            let mut j = i + 1;
+            while j < postings.len() && (postings[j].0 as usize) == b_idx {
+                j += 1;
             }
+            bucket_offsets[prev_b + 1..=b_idx].fill(running_bytes);
+            let count = j - i;
+            running_bytes += ((2 + count) * 2) as u64;
+            prev_b = b_idx;
+            i = j;
         }
+        bucket_offsets[prev_b + 1..=SyncmerBucketId::SPACE].fill(running_bytes);
 
-        let SyncmerIndexLayout {
-            header,
-            shards_padded_len,
-            boff_padded_len,
-            bucket_offsets,
-            total_section_len,
-        } = self.compute_layout_and_header();
+        let hdr_size = core::mem::size_of::<RawSyncmerIndexHeader>();
+        let shards_padded_len = align_up(
+            self.shards_meta.len() * core::mem::size_of::<RawSyncmerShardMeta>(),
+            CACHE_LINE_ALIGN,
+        );
+        let boff_padded_len = align_up(
+            (SyncmerBucketId::SPACE + 1) * core::mem::size_of::<u64>(),
+            CACHE_LINE_ALIGN,
+        );
+        let shard_meta_offset = hdr_size as u64;
+        let bucket_offsets_offset = shard_meta_offset + (shards_padded_len as u64);
+        let postings_offset = bucket_offsets_offset + (boff_padded_len as u64);
+        let total_section_len =
+            align_up((postings_offset + running_bytes) as usize, CACHE_LINE_ALIGN);
+        let header = RawSyncmerIndexHeader {
+            magic: PVSYNC_MAGIC,
+            num_clusters: self.num_clusters,
+            num_shards: self.shards_meta.len() as u32,
+            num_buckets: SyncmerBucketId::SPACE as u32,
+            shard_meta_offset,
+            bucket_offsets_offset,
+            postings_offset,
+            postings_byte_len: running_bytes,
+            reserved: 0,
+        };
+
         let mut out = Vec::with_capacity(total_section_len);
         out.extend_from_slice(bytemuck::bytes_of(&header));
         let shards_bytes: &[u8] = bytemuck::cast_slice(&self.shards_meta);
@@ -651,19 +689,22 @@ impl SyncmerIndexSink {
         let boff_bytes: &[u8] = bytemuck::cast_slice(&bucket_offsets);
         out.extend_from_slice(boff_bytes);
         out.resize(out.len() + (boff_padded_len - boff_bytes.len()), 0);
+        drop(bucket_offsets);
 
-        for b_idx in 0..SyncmerBucketId::SPACE {
-            let i = bucket_starts[b_idx];
-            let j = bucket_starts[b_idx + 1];
-            if i == j {
-                continue;
+        let mut cur = 0usize;
+        while cur < postings.len() {
+            let b_u32 = postings[cur].0;
+            let mut end = cur + 1;
+            while end < postings.len() && postings[end].0 == b_u32 {
+                end += 1;
             }
-            let count_minus_1 = u16::try_from((j - i) - 1)?;
+            let count_minus_1 = u16::try_from((end - cur) - 1)?;
             out.extend_from_slice(&0u16.to_le_bytes()); // shard_id = 0
             out.extend_from_slice(&count_minus_1.to_le_bytes());
-            for &(_, local_cid) in &postings[i..j] {
+            for &(_, local_cid) in &postings[cur..end] {
                 out.extend_from_slice(&local_cid.to_le_bytes());
             }
+            cur = end;
         }
         out.resize(total_section_len, 0);
         debug_assert_eq!(out.len(), total_section_len);

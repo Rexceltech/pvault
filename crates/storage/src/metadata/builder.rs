@@ -1,11 +1,11 @@
 //! Bounded-Memory Streaming Metadata Builder (`pvault_storage::metadata::builder`).
 
 use crate::metadata::accession::{
-    MAX_INTERNED_SPECIES, SpeciesMnemonic, accession_stem_with_species_slice,
-    encode_accession_entry,
+    MAX_INTERNED_SPECIES, SpeciesMnemonic, accession_stem_with_species_bytes,
+    encode_accession_entry_bytes,
 };
 pub use crate::metadata::csr::CsrStringSpool;
-use crate::metadata::facet_builder::FacetSpooler;
+use crate::metadata::facet_builder::{FacetSpooler, SpillByteSink};
 use crate::metadata::io::{
     write_bitmap_io, write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
 };
@@ -474,61 +474,19 @@ impl StreamingMetadataBuilder {
     }
 
     fn flush_accession_run(&mut self) -> anyhow::Result<()> {
-        let run_len = self.acc_run_len();
-        if run_len == 0 {
-            return Ok(());
-        }
-        let dir = self
-            .spool_dir
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Missing spool_dir for accession run"))?;
-        let mut run_file = BufTempFile::create(dir)?;
-
-        let arena = self.accession_arena.as_bytes();
-        let offsets = &self.accession_offsets;
-        let base_seq_id = self.acc_run_base_seq_id;
-        let run_len_u32 = u32::try_from(run_len)?;
-        let order = sort_accessions_radix_multikey(arena, offsets, run_len_u32);
-
-        let chunk_bufs: Vec<Vec<u8>> = order
-            .par_chunks(ACC_RUN_WRITE_CHUNK)
-            .map(|chunk| -> anyhow::Result<Vec<u8>> {
-                let mut buf = Vec::with_capacity(chunk.len() * 24);
-                for &local_idx in chunk {
-                    let bytes = acc_slice_at(arena, offsets, local_idx);
-                    let len_u16 = u16::try_from(bytes.len())?;
-                    let seq_id = base_seq_id + local_idx;
-                    buf.extend_from_slice(&len_u16.to_le_bytes());
-                    buf.extend_from_slice(&seq_id.to_le_bytes());
-                    buf.extend_from_slice(bytes);
-                }
-                Ok(buf)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        for chunk_buf in chunk_bufs {
-            run_file.writer.write_all(&chunk_buf)?;
-        }
-        self.acc_runs.push(run_file.into_file()?);
-
-        self.accession_arena.clear();
-        self.accession_offsets.clear();
-        self.accession_offsets.push(0);
-        self.acc_run_base_seq_id = self.num_seqs;
-
-        let cap = usize::from(self.run_budget.max_open_runs_per_kind.get()).max(2);
-        if self.acc_runs.len() >= cap {
-            ExternalKWayMerger::<AccRunRecord>::compact_runs_in_place(
-                &mut self.acc_runs,
-                dir,
-                |_, _| false,
-            )?;
-        }
-        Ok(())
+        flush_accession_run_parts(
+            self.spool_dir.as_deref(),
+            self.run_budget,
+            self.num_seqs,
+            &mut self.acc_run_base_seq_id,
+            &mut self.accession_arena,
+            &mut self.accession_offsets,
+            &mut self.acc_runs,
+        )
     }
 
     fn encode_bucket_batch(
-        arena: &str,
+        arena: &[u8],
         offsets: &[u32],
         sorted_indices: &[u32],
         seq_ids: Option<&[u32]>,
@@ -552,7 +510,7 @@ impl StreamingMetadataBuilder {
                     let idx = idx_u32 as usize;
                     let acc = &arena[offsets[idx] as usize..offsets[idx + 1] as usize];
                     let seq_id_u32 = seq_ids.map_or(idx_u32, |ids| ids[idx]);
-                    prev_stem = encode_accession_entry(
+                    prev_stem = encode_accession_entry_bytes(
                         acc,
                         seq_id_u32,
                         prev_stem,
@@ -569,122 +527,6 @@ impl StreamingMetadataBuilder {
                 Ok(first_entry_buf)
             })
             .collect()
-    }
-
-    fn write_accession_section<W: Write>(&mut self, out: &mut W) -> anyhow::Result<()> {
-        let species_dict = std::mem::take(&mut self.species_vec);
-        let species_map = std::mem::take(&mut self.species_map);
-        let use_u24_seq_id = (self.num_seqs as usize) <= 0x00FF_FFFF;
-
-        if self.acc_runs.is_empty() {
-            self.write_accession_in_memory(&species_map, use_u24_seq_id, out)?;
-        } else {
-            self.write_accession_external_merge(&species_map, use_u24_seq_id, out)?;
-        }
-        drop(species_map);
-
-        let mut sp_offsets = Vec::with_capacity(species_dict.len() + 1);
-        let mut sp_bytes = Vec::with_capacity(species_dict.len() * 6);
-        sp_offsets.push(0u64);
-        for sp in &species_dict {
-            sp_bytes.extend_from_slice(sp.as_bytes());
-            sp_offsets.push(sp_bytes.len() as u64);
-        }
-        write_pod_slice_io(out, &sp_offsets)?;
-        write_byte_slice_u64_io(out, &sp_bytes)?;
-        Ok(())
-    }
-
-    fn write_accession_in_memory<W: Write>(
-        &mut self,
-        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
-        use_u24_seq_id: bool,
-        out: &mut W,
-    ) -> anyhow::Result<()> {
-        let arena = std::mem::take(&mut self.accession_arena);
-        let offsets = std::mem::take(&mut self.accession_offsets);
-        let sorted_indices =
-            sort_accessions_radix_multikey(arena.as_bytes(), &offsets, self.num_seqs);
-
-        let mut seq_to_acc_slot = vec![0u32; self.num_seqs as usize];
-        for (sorted_rank, &seq_id) in sorted_indices.iter().enumerate() {
-            let bucket_idx = sorted_rank / ACC_BUCKET_SIZE;
-            let slot_in_bucket = sorted_rank % ACC_BUCKET_SIZE;
-            if let Ok(b_u32) = u32::try_from(bucket_idx)
-                && let Ok(s_u32) = u32::try_from(slot_in_bucket)
-                && let Some(slot_ref) = seq_to_acc_slot.get_mut(seq_id as usize)
-            {
-                *slot_ref = (b_u32 << 7) | (s_u32 & 0x7F);
-            }
-        }
-
-        let num_buckets = sorted_indices.len().div_ceil(ACC_BUCKET_SIZE);
-        let mut fence_builder = SuperblockFenceBuilder::with_bucket_capacity(num_buckets);
-        for bucket_slots in sorted_indices.chunks(ACC_BUCKET_SIZE) {
-            let idx = bucket_slots[0] as usize;
-            let acc = &arena[offsets[idx] as usize..offsets[idx + 1] as usize];
-            fence_builder.push_bucket_slot0(acc);
-        }
-
-        let encoded_buckets = Self::encode_bucket_batch(
-            &arena,
-            &offsets,
-            &sorted_indices,
-            None,
-            species_map,
-            use_u24_seq_id,
-            self.page_codec,
-        )?;
-        drop(sorted_indices);
-        drop(arena);
-        drop(offsets);
-
-        let total_bucket_bytes: u64 = encoded_buckets.iter().map(|b| b.len() as u64).sum();
-        let mut acc_bucket_offsets = Vec::with_capacity(encoded_buckets.len() + 1);
-        let mut cur_off = 0u64;
-        for b in &encoded_buckets {
-            acc_bucket_offsets.push(cur_off);
-            cur_off = cur_off
-                .checked_add(b.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("acc_bucket_arena overflow"))?;
-        }
-        acc_bucket_offsets.push(cur_off);
-
-        write_pod_slice_io(out, &acc_bucket_offsets)?;
-        drop(acc_bucket_offsets);
-        fence_builder.write_into(out)?;
-        write_u64_io(out, total_bucket_bytes)?;
-        for b in encoded_buckets {
-            out.write_all(&b)?;
-        }
-        write_pod_slice_io(out, &seq_to_acc_slot)?;
-        Ok(())
-    }
-
-    fn write_accession_external_merge<W: Write>(
-        &mut self,
-        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
-        use_u24_seq_id: bool,
-        out: &mut W,
-    ) -> anyhow::Result<()> {
-        if self.acc_run_len() > 0 {
-            self.flush_accession_run()?;
-        }
-        self.accession_arena = String::new();
-        self.accession_offsets = Vec::new();
-
-        let dir = self
-            .spool_dir
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Missing spool_dir during accession merge"))?;
-        let mut state =
-            ExternalAccMergeBatchState::new(dir, self.num_seqs as usize, self.page_codec)?;
-        let run_files = std::mem::take(&mut self.acc_runs);
-
-        ExternalKWayMerger::<AccRunRecord>::merge_runs(run_files, 128 * 1024, |rec| {
-            state.push_record(rec, species_map, use_u24_seq_id)
-        })?;
-        state.finish_into(species_map, use_u24_seq_id, out)
     }
 
     /// Streams the complete serialized Section 4 (`MetadataIndex` `V2Csr64`) binary representation directly into `out`.
@@ -705,42 +547,104 @@ impl StreamingMetadataBuilder {
         out: &mut W,
     ) -> anyhow::Result<()> {
         // 0. Header: num_seqs (u32) + versioned page_codec (u8) + family_mapping_mode (u8)
-        write_u32_io(out, self.num_seqs)?;
-        out.write_all(&[
-            self.page_codec.as_v2_tag_u8(),
-            self.family_mapping_mode.as_u8(),
-        ])?;
+        let num_seqs = self.num_seqs;
+        let page_codec = self.page_codec;
+        let family_mapping_mode = self.family_mapping_mode;
+        let run_budget = self.run_budget;
+        write_u32_io(out, num_seqs)?;
+        out.write_all(&[page_codec.as_v2_tag_u8(), family_mapping_mode.as_u8()])?;
 
-        // 1. Front-coded accession bucket directory (u64 offsets), arena (u64 len), and CSR species dictionary
-        self.write_accession_section(out)?;
-
-        // 2. Dense seq_tax_u16 (or fallback seq_tax_u32)
-        let tax_keys = self.facets.write_seq_tax_section(self.num_seqs, out)?;
-
-        // 3. Tax & Family bitmap directories (BitmapIndexEntryV2), shared bitmap arena (u64 len), and `tax_organism_names` CSR
         let spool_dir = self.spool_dir.as_deref();
-        self.facets.write_bitmap_and_tax_org_sections(
-            &tax_keys,
-            self.family_mapping_mode,
+        let (tax_keys, mut seq_tax_part, mut tax_fam_part, mut gene_idx_part) =
+            self.facets.split_for_parallel_finalize();
+        let mut acc_part = AccessionSectionFinalizer {
+            num_seqs,
+            page_codec,
             spool_dir,
-            self.run_budget,
-            out,
-        )?;
+            run_budget,
+            acc_run_base_seq_id: &mut self.acc_run_base_seq_id,
+            accession_arena: &mut self.accession_arena,
+            accession_offsets: &mut self.accession_offsets,
+            acc_runs: &mut self.acc_runs,
+            species_vec: &mut self.species_vec,
+            species_map: &mut self.species_map,
+        };
+        let length_bitmaps = &mut self.length_bitmaps;
+        let pe_bitmaps = &mut self.pe_bitmaps;
+        let reviewed_bitmap = &mut self.reviewed_bitmap;
 
-        // 4. Length bitmaps (5 buckets) + PE bitmaps (6 buckets: PE=0..=5) + reviewed bitmap + GeneIndex
-        for bm in &mut self.length_bitmaps {
-            write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+        // Execute the 4 independent Section 4 sub-sections concurrently across Rayon workers:
+        //   Task A: Front-coded accession bucket directory + arena + species dictionary
+        //   Task B: Dense seq_tax_u16 / seq_tax_u32
+        //   Task C: Tax & Family bitmap directories + bitmap arena + tax_organism_names CSR
+        //   Task D: Length bitmaps + PE bitmaps + reviewed bitmap + GeneIndex
+        if rayon::current_num_threads() <= 1 {
+            acc_part.write_into(out)?;
+            seq_tax_part.write_into(num_seqs, &tax_keys, out)?;
+            tax_fam_part.write_into(&tax_keys, family_mapping_mode, spool_dir, run_budget, out)?;
+            for bm in length_bitmaps.iter_mut() {
+                write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+            }
+            for bm in pe_bitmaps.iter_mut() {
+                write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+            }
+            write_bitmap_io(out, reviewed_bitmap.flush_and_as_bitmap())?;
+            gene_idx_part.write_into(spool_dir, run_budget, out)?;
+        } else {
+            let ((res_acc, res_seq_tax), (res_tax_fam, res_gene)) = rayon::join(
+                || {
+                    rayon::join(
+                        || -> anyhow::Result<SpillByteSink> {
+                            let mut sink = SpillByteSink::new(spool_dir, (num_seqs as usize) * 8);
+                            acc_part.write_into(&mut sink)?;
+                            Ok(sink)
+                        },
+                        || -> anyhow::Result<SpillByteSink> {
+                            let mut sink =
+                                SpillByteSink::new(spool_dir, (num_seqs as usize) * 2 + 8);
+                            seq_tax_part.write_into(num_seqs, &tax_keys, &mut sink)?;
+                            Ok(sink)
+                        },
+                    )
+                },
+                || {
+                    rayon::join(
+                        || -> anyhow::Result<SpillByteSink> {
+                            let mut sink = SpillByteSink::new(spool_dir, tax_keys.len() * 48 + 64);
+                            tax_fam_part.write_into(
+                                &tax_keys,
+                                family_mapping_mode,
+                                spool_dir,
+                                run_budget,
+                                &mut sink,
+                            )?;
+                            Ok(sink)
+                        },
+                        || -> anyhow::Result<SpillByteSink> {
+                            let mut sink = SpillByteSink::new(spool_dir, 8192);
+                            for bm in length_bitmaps.iter_mut() {
+                                write_bitmap_io(&mut sink, bm.flush_and_as_bitmap())?;
+                            }
+                            for bm in pe_bitmaps.iter_mut() {
+                                write_bitmap_io(&mut sink, bm.flush_and_as_bitmap())?;
+                            }
+                            write_bitmap_io(&mut sink, reviewed_bitmap.flush_and_as_bitmap())?;
+                            gene_idx_part.write_into(spool_dir, run_budget, &mut sink)?;
+                            Ok(sink)
+                        },
+                    )
+                },
+            );
+
+            res_acc?.copy_raw_into(out)?;
+            res_seq_tax?.copy_raw_into(out)?;
+            res_tax_fam?.copy_raw_into(out)?;
+            res_gene?.copy_raw_into(out)?;
         }
-        for bm in &mut self.pe_bitmaps {
-            write_bitmap_io(out, bm.flush_and_as_bitmap())?;
-        }
-        write_bitmap_io(out, self.reviewed_bitmap.flush_and_as_bitmap())?;
-        self.facets
-            .write_gene_index_section(spool_dir, self.run_budget, out)?;
 
         // 5. Family names CSR string table + sorted `family_name_order` (`[u32]`)
         //    In `IdentityClusterCentroid` mode, elide `family_names` completely (`0` strings, `-2.60 GiB` on UniRef30).
-        if self.family_mapping_mode == FamilyMappingMode::IdentityClusterCentroid {
+        if family_mapping_mode == FamilyMappingMode::IdentityClusterCentroid {
             drop(family_names);
             CsrStringSpool::new().write_v2_csr_with_sorted_order_into(out)?;
         } else {
@@ -794,12 +698,226 @@ impl StreamingMetadataBuilder {
     }
 }
 
+fn flush_accession_run_parts(
+    spool_dir: Option<&std::path::Path>,
+    run_budget: ExternalRunBudget,
+    num_seqs: u32,
+    acc_run_base_seq_id: &mut u32,
+    accession_arena: &mut String,
+    accession_offsets: &mut Vec<u32>,
+    acc_runs: &mut Vec<File>,
+) -> anyhow::Result<()> {
+    let run_len = accession_offsets.len().saturating_sub(1);
+    if run_len == 0 {
+        return Ok(());
+    }
+    let dir = spool_dir.ok_or_else(|| anyhow::anyhow!("Missing spool_dir for accession run"))?;
+    let mut run_file = BufTempFile::create(dir)?;
+
+    let arena = accession_arena.as_bytes();
+    let offsets = &accession_offsets[..];
+    let base_seq_id = *acc_run_base_seq_id;
+    let run_len_u32 = u32::try_from(run_len)?;
+    let order = sort_accessions_radix_multikey(arena, offsets, run_len_u32);
+
+    if order.len() <= ACC_RUN_WRITE_CHUNK {
+        for &local_idx in &order {
+            let bytes = acc_slice_at(arena, offsets, local_idx);
+            let len_u16 = u16::try_from(bytes.len())?;
+            let seq_id = base_seq_id + local_idx;
+            if bytes.len() <= 58 {
+                let mut stack_buf = [0u8; 64];
+                stack_buf[0..2].copy_from_slice(&len_u16.to_le_bytes());
+                stack_buf[2..6].copy_from_slice(&seq_id.to_le_bytes());
+                let total = 6 + bytes.len();
+                stack_buf[6..total].copy_from_slice(bytes);
+                run_file.writer.write_all(&stack_buf[..total])?;
+            } else {
+                run_file.writer.write_all(&len_u16.to_le_bytes())?;
+                run_file.writer.write_all(&seq_id.to_le_bytes())?;
+                run_file.writer.write_all(bytes)?;
+            }
+        }
+    } else {
+        let chunk_bufs: Vec<Vec<u8>> = order
+            .par_chunks(ACC_RUN_WRITE_CHUNK)
+            .map(|chunk| -> anyhow::Result<Vec<u8>> {
+                let mut buf = Vec::with_capacity(chunk.len() * 24);
+                for &local_idx in chunk {
+                    let bytes = acc_slice_at(arena, offsets, local_idx);
+                    let len_u16 = u16::try_from(bytes.len())?;
+                    let seq_id = base_seq_id + local_idx;
+                    buf.extend_from_slice(&len_u16.to_le_bytes());
+                    buf.extend_from_slice(&seq_id.to_le_bytes());
+                    buf.extend_from_slice(bytes);
+                }
+                Ok(buf)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        for chunk_buf in chunk_bufs {
+            run_file.writer.write_all(&chunk_buf)?;
+        }
+    }
+    acc_runs.push(run_file.into_file()?);
+
+    accession_arena.clear();
+    accession_offsets.clear();
+    accession_offsets.push(0);
+    *acc_run_base_seq_id = num_seqs;
+
+    let cap = usize::from(run_budget.max_open_runs_per_kind.get()).max(2);
+    if acc_runs.len() >= cap {
+        ExternalKWayMerger::<AccRunRecord>::compact_runs_in_place(acc_runs, dir, |_, _| false)?;
+    }
+    Ok(())
+}
+
+struct AccessionSectionFinalizer<'a> {
+    num_seqs: u32,
+    page_codec: HeaderPageCodec,
+    spool_dir: Option<&'a std::path::Path>,
+    run_budget: ExternalRunBudget,
+    acc_run_base_seq_id: &'a mut u32,
+    accession_arena: &'a mut String,
+    accession_offsets: &'a mut Vec<u32>,
+    acc_runs: &'a mut Vec<File>,
+    species_vec: &'a mut Vec<SpeciesMnemonic>,
+    species_map: &'a mut HashMap<SpeciesMnemonic, NonZeroU16>,
+}
+
+impl AccessionSectionFinalizer<'_> {
+    fn write_into<W: Write>(&mut self, out: &mut W) -> anyhow::Result<()> {
+        let species_dict = std::mem::take(self.species_vec);
+        let species_map = std::mem::take(self.species_map);
+        let use_u24_seq_id = (self.num_seqs as usize) <= 0x00FF_FFFF;
+
+        if self.acc_runs.is_empty() {
+            self.write_in_memory(&species_map, use_u24_seq_id, out)?;
+        } else {
+            self.write_external_merge(&species_map, use_u24_seq_id, out)?;
+        }
+        drop(species_map);
+
+        let mut sp_offsets = Vec::with_capacity(species_dict.len() + 1);
+        let mut sp_bytes = Vec::with_capacity(species_dict.len() * 6);
+        sp_offsets.push(0u64);
+        for sp in &species_dict {
+            sp_bytes.extend_from_slice(sp.as_bytes());
+            sp_offsets.push(sp_bytes.len() as u64);
+        }
+        write_pod_slice_io(out, &sp_offsets)?;
+        write_byte_slice_u64_io(out, &sp_bytes)?;
+        Ok(())
+    }
+
+    fn write_in_memory<W: Write>(
+        &mut self,
+        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        use_u24_seq_id: bool,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        let arena = std::mem::take(self.accession_arena);
+        let arena_bytes = arena.as_bytes();
+        let offsets = std::mem::take(self.accession_offsets);
+        let sorted_indices = sort_accessions_radix_multikey(arena_bytes, &offsets, self.num_seqs);
+
+        let mut seq_to_acc_slot = vec![0u32; self.num_seqs as usize];
+        for (sorted_rank, &seq_id) in sorted_indices.iter().enumerate() {
+            let bucket_idx = sorted_rank / ACC_BUCKET_SIZE;
+            let slot_in_bucket = sorted_rank % ACC_BUCKET_SIZE;
+            if let Ok(b_u32) = u32::try_from(bucket_idx)
+                && let Ok(s_u32) = u32::try_from(slot_in_bucket)
+                && let Some(slot_ref) = seq_to_acc_slot.get_mut(seq_id as usize)
+            {
+                *slot_ref = (b_u32 << 7) | (s_u32 & 0x7F);
+            }
+        }
+
+        let num_buckets = sorted_indices.len().div_ceil(ACC_BUCKET_SIZE);
+        let mut fence_builder = SuperblockFenceBuilder::with_bucket_capacity(num_buckets);
+        for bucket_slots in sorted_indices.chunks(ACC_BUCKET_SIZE) {
+            let idx = bucket_slots[0] as usize;
+            let acc = &arena_bytes[offsets[idx] as usize..offsets[idx + 1] as usize];
+            fence_builder.push_bucket_slot0(acc);
+        }
+
+        let encoded_buckets = StreamingMetadataBuilder::encode_bucket_batch(
+            arena_bytes,
+            &offsets,
+            &sorted_indices,
+            None,
+            species_map,
+            use_u24_seq_id,
+            self.page_codec,
+        )?;
+        drop(sorted_indices);
+        drop(arena);
+        drop(offsets);
+
+        let total_bucket_bytes: u64 = encoded_buckets.iter().map(|b| b.len() as u64).sum();
+        let mut acc_bucket_offsets = Vec::with_capacity(encoded_buckets.len() + 1);
+        let mut cur_off = 0u64;
+        for b in &encoded_buckets {
+            acc_bucket_offsets.push(cur_off);
+            cur_off = cur_off
+                .checked_add(b.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("acc_bucket_arena overflow"))?;
+        }
+        acc_bucket_offsets.push(cur_off);
+
+        write_pod_slice_io(out, &acc_bucket_offsets)?;
+        drop(acc_bucket_offsets);
+        fence_builder.write_into(out)?;
+        write_u64_io(out, total_bucket_bytes)?;
+        for b in encoded_buckets {
+            out.write_all(&b)?;
+        }
+        write_pod_slice_io(out, &seq_to_acc_slot)?;
+        Ok(())
+    }
+
+    fn write_external_merge<W: Write>(
+        &mut self,
+        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        use_u24_seq_id: bool,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        if self.accession_offsets.len() > 1 {
+            flush_accession_run_parts(
+                self.spool_dir,
+                self.run_budget,
+                self.num_seqs,
+                self.acc_run_base_seq_id,
+                self.accession_arena,
+                self.accession_offsets,
+                self.acc_runs,
+            )?;
+        }
+        *self.accession_arena = String::new();
+        *self.accession_offsets = Vec::new();
+
+        let dir = self
+            .spool_dir
+            .ok_or_else(|| anyhow::anyhow!("Missing spool_dir during accession merge"))?;
+        let mut state =
+            ExternalAccMergeBatchState::new(dir, self.num_seqs as usize, self.page_codec);
+        let run_files = std::mem::take(self.acc_runs);
+
+        ExternalKWayMerger::<AccRunRecord>::merge_runs(run_files, 128 * 1024, |rec| {
+            state.push_record(rec, species_map, use_u24_seq_id)
+        })?;
+        state.finish_into(species_map, use_u24_seq_id, out)
+    }
+}
+
 struct SuperblockFenceBuilder {
     sb_lcp_lens: Vec<LcpSkipLen>,
     sb_first_offsets: Vec<u64>,
     sb_first_bytes: Vec<u8>,
     acc_bucket_fences: Vec<AsciiFenceKey64>,
-    pending_slot0_accs: Vec<String>,
+    pending_slot0_bytes: Vec<u8>,
+    pending_slot0_offsets: Vec<usize>,
 }
 
 impl SuperblockFenceBuilder {
@@ -807,42 +925,58 @@ impl SuperblockFenceBuilder {
         let num_sb = num_buckets.div_ceil(SUPERBLOCK_BUCKETS);
         let mut sb_first_offsets = Vec::with_capacity(num_sb + 1);
         sb_first_offsets.push(0u64);
+        let mut pending_slot0_offsets = Vec::with_capacity(SUPERBLOCK_BUCKETS + 1);
+        pending_slot0_offsets.push(0);
         Self {
             sb_lcp_lens: Vec::with_capacity(num_sb),
             sb_first_offsets,
             sb_first_bytes: Vec::with_capacity(num_sb * 20),
             acc_bucket_fences: Vec::with_capacity(num_buckets),
-            pending_slot0_accs: Vec::with_capacity(SUPERBLOCK_BUCKETS),
+            pending_slot0_bytes: Vec::with_capacity(SUPERBLOCK_BUCKETS * 24),
+            pending_slot0_offsets,
         }
     }
 
-    fn push_bucket_slot0(&mut self, acc: &str) {
-        self.pending_slot0_accs.push(acc.to_owned());
-        if self.pending_slot0_accs.len() == SUPERBLOCK_BUCKETS {
+    #[inline]
+    fn pending_count(&self) -> usize {
+        self.pending_slot0_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn pending_slice(&self, idx: usize) -> &[u8] {
+        &self.pending_slot0_bytes
+            [self.pending_slot0_offsets[idx]..self.pending_slot0_offsets[idx + 1]]
+    }
+
+    fn push_bucket_slot0(&mut self, acc: &[u8]) {
+        self.pending_slot0_bytes.extend_from_slice(acc);
+        self.pending_slot0_offsets
+            .push(self.pending_slot0_bytes.len());
+        if self.pending_count() == SUPERBLOCK_BUCKETS {
             self.flush_superblock();
         }
     }
 
     fn flush_superblock(&mut self) {
-        if self.pending_slot0_accs.is_empty() {
+        let count = self.pending_count();
+        if count == 0 {
             return;
         }
-        let first_acc = &self.pending_slot0_accs[0];
-        self.sb_first_bytes.extend_from_slice(first_acc.as_bytes());
+        let first_end = self.pending_slot0_offsets[1];
+        self.sb_first_bytes
+            .extend_from_slice(&self.pending_slot0_bytes[0..first_end]);
         self.sb_first_offsets.push(self.sb_first_bytes.len() as u64);
 
-        let first_stem = accession_stem_with_species_slice(first_acc).as_bytes();
-        let last_stem = self.pending_slot0_accs.last().map_or(first_stem, |s| {
-            accession_stem_with_species_slice(s).as_bytes()
-        });
+        let first_stem = accession_stem_with_species_bytes(self.pending_slice(0));
+        let last_stem = accession_stem_with_species_bytes(self.pending_slice(count - 1));
         let mut lcp = first_stem
             .iter()
             .zip(last_stem.iter())
             .take_while(|(a, b)| a == b)
             .count()
             .min(255);
-        for acc in &self.pending_slot0_accs {
-            let st = accession_stem_with_species_slice(acc).as_bytes();
+        for i in 0..count {
+            let st = accession_stem_with_species_bytes(self.pending_slice(i));
             lcp = lcp.min(
                 first_stem[..lcp]
                     .iter()
@@ -856,12 +990,15 @@ impl SuperblockFenceBuilder {
             reason = "lcp is explicitly clamped to <= 255"
         )]
         self.sb_lcp_lens.push(LcpSkipLen(lcp as u8));
-        for acc in self.pending_slot0_accs.drain(..) {
-            let stem = accession_stem_with_species_slice(&acc).as_bytes();
+        for i in 0..count {
+            let stem = accession_stem_with_species_bytes(self.pending_slice(i));
             let suffix = stem.get(lcp..).unwrap_or(&[]);
             self.acc_bucket_fences
                 .push(AsciiFenceKey64::from_suffix(suffix));
         }
+        self.pending_slot0_bytes.clear();
+        self.pending_slot0_offsets.clear();
+        self.pending_slot0_offsets.push(0);
     }
 
     fn write_into<W: Write>(mut self, out: &mut W) -> anyhow::Result<()> {
@@ -875,12 +1012,12 @@ impl SuperblockFenceBuilder {
 }
 
 struct ExternalAccMergeBatchState {
-    acc_arena_spool: BufTempFile,
+    acc_arena_sink: SpillByteSink,
     acc_bucket_offsets: Vec<u64>,
     fence_builder: SuperblockFenceBuilder,
     acc_arena_bytes: u64,
     page_codec: HeaderPageCodec,
-    batch_arena: String,
+    batch_arena: Vec<u8>,
     batch_offsets: Vec<u32>,
     batch_seq_ids: Vec<u32>,
     batch_indices: Vec<u32>,
@@ -889,33 +1026,30 @@ struct ExternalAccMergeBatchState {
 }
 
 impl ExternalAccMergeBatchState {
-    fn new(
-        dir: &std::path::Path,
-        num_seqs: usize,
-        page_codec: HeaderPageCodec,
-    ) -> anyhow::Result<Self> {
-        let acc_arena_spool = BufTempFile::create(dir)?;
+    fn new(dir: &std::path::Path, num_seqs: usize, page_codec: HeaderPageCodec) -> Self {
+        let acc_arena_sink = SpillByteSink::new(Some(dir), num_seqs * 8);
         let num_buckets = num_seqs.div_ceil(ACC_BUCKET_SIZE);
-        let mut batch_offsets = Vec::with_capacity(MERGE_BATCH_SEQS + 1);
+        let batch_cap = num_seqs.clamp(1, MERGE_BATCH_SEQS);
+        let mut batch_offsets = Vec::with_capacity(batch_cap + 1);
         batch_offsets.push(0u32);
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "MERGE_BATCH_SEQS is 262,144 (< u32::MAX)"
+            reason = "batch_cap <= MERGE_BATCH_SEQS (131,072 < u32::MAX)"
         )]
-        let batch_indices: Vec<u32> = (0..(MERGE_BATCH_SEQS as u32)).collect();
-        Ok(Self {
-            acc_arena_spool,
+        let batch_indices: Vec<u32> = (0..(batch_cap as u32)).collect();
+        Self {
+            acc_arena_sink,
             acc_bucket_offsets: Vec::with_capacity(num_buckets + 1),
             fence_builder: SuperblockFenceBuilder::with_bucket_capacity(num_buckets),
             acc_arena_bytes: 0,
             page_codec,
-            batch_arena: String::with_capacity(MERGE_BATCH_SEQS * 20),
+            batch_arena: Vec::with_capacity(batch_cap * 20),
             batch_offsets,
-            batch_seq_ids: Vec::with_capacity(MERGE_BATCH_SEQS),
+            batch_seq_ids: Vec::with_capacity(batch_cap),
             batch_indices,
             seq_to_acc_slot: vec![0u32; num_seqs],
             sorted_rank: 0,
-        })
+        }
     }
 
     fn flush_batch(
@@ -948,7 +1082,7 @@ impl ExternalAccMergeBatchState {
                 .acc_arena_bytes
                 .checked_add(b.len() as u64)
                 .ok_or_else(|| anyhow::anyhow!("acc_bucket_arena overflow"))?;
-            self.acc_arena_spool.writer.write_all(&b)?;
+            self.acc_arena_sink.write_all(&b)?;
         }
         self.batch_arena.clear();
         self.batch_offsets.clear();
@@ -973,9 +1107,7 @@ impl ExternalAccMergeBatchState {
         }
         self.sorted_rank += 1;
 
-        if let Ok(acc_str) = std::str::from_utf8(&rec.acc) {
-            self.batch_arena.push_str(acc_str);
-        }
+        self.batch_arena.extend_from_slice(&rec.acc);
         self.batch_offsets
             .push(u32::try_from(self.batch_arena.len())?);
         self.batch_seq_ids.push(rec.seq_id);
@@ -1000,9 +1132,7 @@ impl ExternalAccMergeBatchState {
         drop(self.acc_bucket_offsets);
         self.fence_builder.write_into(out)?;
 
-        let mut arena_reader = self.acc_arena_spool.into_reader()?;
-        write_u64_io(out, self.acc_arena_bytes)?;
-        std::io::copy(&mut arena_reader, out)?;
+        self.acc_arena_sink.write_u64_prefixed_into(out)?;
         write_pod_slice_io(out, &self.seq_to_acc_slot)?;
         Ok(())
     }

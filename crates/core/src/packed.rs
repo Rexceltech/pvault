@@ -9,11 +9,28 @@ use std::sync::LazyLock;
 use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
 use crate::types::{CentroidPos, EntropyBin, Residue, State3Di};
 
+/// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_SMALL_LUT`] (`2 KiB` L1d-resident table covering `< 256`-member columns).
+const C_LOG2_C_SMALL_LUT_LEN: usize = 256;
+
 /// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_F64_LUT`] (`64 Ki` entries, covers all `u16` counts with zero bounds checks).
 const C_LOG2_C_LUT_LEN: usize = 65_536;
 
+/// L1d-resident `2 KiB` (`[f64; 256]`) `c * log2(c)` lookup table for columns with `< 256` residues.
+static C_LOG2_C_SMALL_LUT: LazyLock<[f64; C_LOG2_C_SMALL_LUT_LEN]> = LazyLock::new(|| {
+    let mut lut = [0.0f64; C_LOG2_C_SMALL_LUT_LEN];
+    for (k, slot) in lut.iter_mut().enumerate().skip(2) {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "k < 256 fits exactly in f64 mantissa"
+        )]
+        let kf = k as f64;
+        *slot = kf * kf.log2();
+    }
+    lut
+});
+
 /// Precomputed `c * log2(c)` lookup table for branchless MSA column Shannon entropy
-/// calculation (`H = (N * log2(N) - sum(c_i * log2(c_i))) / N`).
+/// calculation (`H = (N * log2(N) - sum(c_i * log2(c_i))) / N`) on large clusters (`256..65_536` members).
 /// Entries `0` and `1` are `0.0`, eliminating `if c > 0` branches and `libm::__log2_fma` calls
 /// across all 26 amino acid counts whenever `total < 65_536`.
 static C_LOG2_C_F64_LUT: LazyLock<Box<[f64; C_LOG2_C_LUT_LEN]>> = LazyLock::new(|| {
@@ -391,7 +408,7 @@ pub fn compute_column_entropy_bins_u16_into(
 ) {
     assert_eq!(centroid_len, col_counts.len());
     out_bins.resize(centroid_len, EntropyBin::Conserved);
-    let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
+    let small_lut: &[f64; C_LOG2_C_SMALL_LUT_LEN] = &C_LOG2_C_SMALL_LUT;
     for (dst, counts) in out_bins.iter_mut().zip(col_counts) {
         let (canon_counts, non_canon_counts) = counts.split_at(20);
         let has_non_canon = (non_canon_counts[0]
@@ -421,23 +438,37 @@ pub fn compute_column_entropy_bins_u16_into(
             *dst = EntropyBin::Conserved;
             continue;
         }
-        let mut sum_c_log2_c = 0.0f64;
-        for &c in canon_counts {
-            sum_c_log2_c += lut[usize::from(c)];
-        }
-        if has_non_canon {
-            for &c in non_canon_counts {
+        let total_usize = total as usize;
+        let h = if total_usize < C_LOG2_C_SMALL_LUT_LEN {
+            let mut sum_c_log2_c = 0.0f64;
+            for &c in canon_counts {
+                sum_c_log2_c += small_lut[usize::from(c) & (C_LOG2_C_SMALL_LUT_LEN - 1)];
+            }
+            if has_non_canon {
+                for &c in non_canon_counts {
+                    sum_c_log2_c += small_lut[usize::from(c) & (C_LOG2_C_SMALL_LUT_LEN - 1)];
+                }
+            }
+            ((small_lut[total_usize] - sum_c_log2_c) / f64::from(total)).max(0.0)
+        } else {
+            let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
+            let mut sum_c_log2_c = 0.0f64;
+            for &c in canon_counts {
                 sum_c_log2_c += lut[usize::from(c)];
             }
-        }
-        let total_usize = total as usize;
-        let total_log2_total = if total_usize < C_LOG2_C_LUT_LEN {
-            lut[total_usize]
-        } else {
-            let tf = f64::from(total);
-            tf * tf.log2()
+            if has_non_canon {
+                for &c in non_canon_counts {
+                    sum_c_log2_c += lut[usize::from(c)];
+                }
+            }
+            let total_log2_total = if total_usize < C_LOG2_C_LUT_LEN {
+                lut[total_usize]
+            } else {
+                let tf = f64::from(total);
+                tf * tf.log2()
+            };
+            ((total_log2_total - sum_c_log2_c) / f64::from(total)).max(0.0)
         };
-        let h = ((total_log2_total - sum_c_log2_c) / f64::from(total)).max(0.0);
         *dst = quantize_entropy_bin_from_bits(h);
     }
 }
@@ -458,7 +489,7 @@ pub fn compute_column_entropy_bins_into(
 ) {
     assert_eq!(centroid_len, col_counts.len());
     out_bins.resize(centroid_len, EntropyBin::Conserved);
-    let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
+    let small_lut: &[f64; C_LOG2_C_SMALL_LUT_LEN] = &C_LOG2_C_SMALL_LUT;
     for (dst, counts) in out_bins.iter_mut().zip(col_counts) {
         let (canon_counts, non_canon_counts) = counts.split_at(20);
         let has_non_canon = (non_canon_counts[0]
@@ -494,13 +525,21 @@ pub fn compute_column_entropy_bins_into(
             canon_counts
         };
         let total_usize = total as usize;
-        let h = if total_usize < C_LOG2_C_LUT_LEN {
+        let h = if total_usize < C_LOG2_C_SMALL_LUT_LEN {
+            let mut sum_c_log2_c = 0.0f64;
+            for &c in active_slice {
+                sum_c_log2_c += small_lut[(c as usize) & (C_LOG2_C_SMALL_LUT_LEN - 1)];
+            }
+            ((small_lut[total_usize] - sum_c_log2_c) / f64::from(total)).max(0.0)
+        } else if total_usize < C_LOG2_C_LUT_LEN {
+            let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
             let mut sum_c_log2_c = 0.0f64;
             for &c in active_slice {
                 sum_c_log2_c += lut[(c as usize) & (C_LOG2_C_LUT_LEN - 1)];
             }
             ((lut[total_usize] - sum_c_log2_c) / f64::from(total)).max(0.0)
         } else {
+            let lut: &[f64; C_LOG2_C_LUT_LEN] = &C_LOG2_C_F64_LUT;
             let total_f64 = f64::from(total);
             let mut sum_c_log2_c = 0.0f64;
             for &c in active_slice {

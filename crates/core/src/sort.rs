@@ -355,21 +355,95 @@ where
     sort_by_u64_key_with_tie_break_in_place(slice, &mut key_fn, |_, _| Ordering::Equal);
 }
 
-/// Linear-time $O(N)$ stable 2-pass 16-bit LSB radix sort over `u32` keys (`I1`).
+fn stable_radix_sort_by_u32_key_8bit_small<T, K>(slice: &mut [T], key_fn: &K)
+where
+    T: Copy,
+    K: Fn(&T) -> u32,
+{
+    let first_key = key_fn(&slice[0]);
+    let mut prev_key = first_key;
+    let mut diff_bits = 0u32;
+    let mut already_sorted = true;
+
+    for item in &slice[1..] {
+        let k = key_fn(item);
+        if k < prev_key {
+            already_sorted = false;
+        }
+        prev_key = k;
+        diff_bits |= k ^ first_key;
+    }
+    if already_sorted || diff_bits == 0 {
+        return;
+    }
+
+    let mut tmp = vec![slice[0]; slice.len()];
+    let mut in_tmp = false;
+
+    for (shift, diff_b) in [0u32, 8, 16, 24].into_iter().zip(diff_bits.to_le_bytes()) {
+        if diff_b == 0 {
+            continue;
+        }
+        let mut counts = [0u32; 256];
+        if in_tmp {
+            for item in &tmp {
+                let b = ((key_fn(item) >> shift) & 0xFF) as usize;
+                counts[b] += 1;
+            }
+        } else {
+            for item in slice.iter() {
+                let b = ((key_fn(item) >> shift) & 0xFF) as usize;
+                counts[b] += 1;
+            }
+        }
+        let mut running = 0u32;
+        for c in &mut counts {
+            let cnt = *c;
+            *c = running;
+            running += cnt;
+        }
+        if in_tmp {
+            for &item in &tmp {
+                let b = ((key_fn(&item) >> shift) & 0xFF) as usize;
+                let pos = counts[b] as usize;
+                slice[pos] = item;
+                counts[b] += 1;
+            }
+        } else {
+            for &item in slice.iter() {
+                let b = ((key_fn(&item) >> shift) & 0xFF) as usize;
+                let pos = counts[b] as usize;
+                tmp[pos] = item;
+                counts[b] += 1;
+            }
+        }
+        in_tmp = !in_tmp;
+    }
+
+    if in_tmp {
+        slice.copy_from_slice(&tmp);
+    }
+}
+
+/// Linear-time $O(N)$ stable LSB radix sort over `u32` keys (`I1`).
 ///
 /// Preserves the relative arrival order of elements with equal `key_fn(item)` (matching
 /// `slice.sort_by_key(key_fn)` bit-for-bit):
-/// - For small slices (`slice.len() <= 256`), delegates directly to `slice.sort_by_key`.
-/// - If `max(key) < 65_536` (`max_hi == 0`), completes in a single 16-bit counting-sort pass.
-/// - Otherwise, completes in two 16-bit LSB passes (`slice -> tmp` on bits `0..16`, then
-///   `tmp -> slice` on bits `16..32` without an extra copy).
+/// - For small slices (`slice.len() <= 128`), delegates directly to `slice.sort_by_key`.
+/// - For medium slices (`128 < slice.len() <= 16_384`), uses a stack-allocated 256-bucket
+///   (`1 KiB` L1d-resident) 8-bit LSB radix sort that skips byte passes with zero bit variance.
+/// - For large slices (`slice.len() > 16_384`), uses a 16-bit LSB radix sort (`1` or `2` passes).
 pub fn stable_radix_sort_by_u32_key<T, K>(slice: &mut [T], key_fn: K)
 where
     T: Copy,
     K: Fn(&T) -> u32,
 {
-    if slice.len() <= 256 {
+    if slice.len() <= 128 {
         slice.sort_by_key(&key_fn);
+        return;
+    }
+    if slice.len() <= 16_384 {
+        stable_radix_sort_by_u32_key_8bit_small(slice, &key_fn);
         return;
     }
 

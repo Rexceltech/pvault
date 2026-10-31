@@ -1077,26 +1077,26 @@ fn reassemble_and_index_columnar_frame_in_cache(
 }
 
 const ARENA_PREFIX_BUCKETS: usize = 65_536;
+const ARENA_DIRECT_BINARY_SEARCH_MAX_SLOTS: usize = 256;
 
 #[inline]
-const fn compute_arena_prefix_shift(max_mid: u32) -> u32 {
+const fn compute_arena_prefix_shift(max_mid: u32, num_buckets: usize) -> u32 {
     let span = (max_mid as u64) + 1;
-    let per_bucket = span.div_ceil(ARENA_PREFIX_BUCKETS as u64);
-    if per_bucket <= (1u64 << 13) {
-        13
+    let per_bucket = span.div_ceil(num_buckets as u64);
+    if per_bucket <= 1 {
+        0
     } else {
-        let shift = per_bucket.next_power_of_two().trailing_zeros();
-        if shift < 13 { 13 } else { shift }
+        per_bucket.next_power_of_two().trailing_zeros()
     }
 }
 
 #[inline]
-const fn arena_prefix_idx(mid: MemberSeqId, shift: u32) -> usize {
+const fn arena_prefix_idx(mid: MemberSeqId, shift: u32, num_buckets: usize) -> usize {
     let shifted = (mid.0 as usize) >> shift;
-    if shifted < ARENA_PREFIX_BUCKETS {
+    if shifted < num_buckets {
         shifted
     } else {
-        ARENA_PREFIX_BUCKETS - 1
+        num_buckets - 1
     }
 }
 
@@ -1149,10 +1149,18 @@ impl BucketRecordArena {
         payload_arena.reserve_exact(max_payload_bytes);
         let mut slots = Vec::new();
         slots.reserve_exact(max_records);
+        let init_buckets = if max_records <= ARENA_DIRECT_BINARY_SEARCH_MAX_SLOTS {
+            0
+        } else {
+            (max_records / 8)
+                .next_power_of_two()
+                .clamp(64, ARENA_PREFIX_BUCKETS)
+                + 1
+        };
         Self {
             payload_arena,
             slots,
-            prefix_offsets: vec![0u32; ARENA_PREFIX_BUCKETS + 1],
+            prefix_offsets: Vec::with_capacity(init_buckets),
             prefix_shift: 13,
         }
     }
@@ -1243,32 +1251,41 @@ impl BucketRecordArena {
 
     pub(crate) fn rebuild_prefix_directory(&mut self) {
         self.prefix_offsets.clear();
-        self.prefix_offsets.resize(ARENA_PREFIX_BUCKETS + 1, 0);
+        if self.slots.len() <= ARENA_DIRECT_BINARY_SEARCH_MAX_SLOTS {
+            self.prefix_shift = 13;
+            return;
+        }
         let Some(last_slot) = self.slots.last() else {
             self.prefix_shift = 13;
             return;
         };
-        let shift = compute_arena_prefix_shift(last_slot.mid.0);
+        let num_buckets = (self.slots.len() / 8)
+            .next_power_of_two()
+            .clamp(64, ARENA_PREFIX_BUCKETS);
+        self.prefix_offsets.resize(num_buckets + 1, 0);
+        let shift = compute_arena_prefix_shift(last_slot.mid.0, num_buckets);
         self.prefix_shift = shift;
         if self.slots.len() >= ARENA_PREFIX_BUCKETS && self.slots.is_sorted_by_key(|s| s.mid) {
             let slots = &self.slots[..];
-            self.prefix_offsets[1..=ARENA_PREFIX_BUCKETS]
+            self.prefix_offsets[1..=num_buckets]
                 .par_chunks_mut(4096)
                 .enumerate()
                 .for_each(|(chunk_idx, out_chunk)| {
                     let p_start = chunk_idx * 4096;
                     let p_end = p_start + out_chunk.len();
-                    let mut cur_slot =
-                        slots.partition_point(|s| arena_prefix_idx(s.mid, shift) < p_start);
-                    let slot_end = if p_end >= ARENA_PREFIX_BUCKETS {
+                    let mut cur_slot = slots
+                        .partition_point(|s| arena_prefix_idx(s.mid, shift, num_buckets) < p_start);
+                    let slot_end = if p_end >= num_buckets {
                         slots.len()
                     } else {
-                        slots.partition_point(|s| arena_prefix_idx(s.mid, shift) < p_end)
+                        slots.partition_point(|s| {
+                            arena_prefix_idx(s.mid, shift, num_buckets) < p_end
+                        })
                     };
                     for (local_i, out_val) in out_chunk.iter_mut().enumerate() {
                         let p = p_start + local_i;
                         while cur_slot < slot_end
-                            && arena_prefix_idx(slots[cur_slot].mid, shift) <= p
+                            && arena_prefix_idx(slots[cur_slot].mid, shift, num_buckets) <= p
                         {
                             cur_slot += 1;
                         }
@@ -1284,7 +1301,7 @@ impl BucketRecordArena {
             return;
         }
         for slot in &self.slots {
-            let p = arena_prefix_idx(slot.mid, shift);
+            let p = arena_prefix_idx(slot.mid, shift, num_buckets);
             self.prefix_offsets[p + 1] += 1;
         }
         let mut running = 0u32;
@@ -1296,8 +1313,9 @@ impl BucketRecordArena {
 
     #[inline]
     pub(crate) fn get_raw_record(&self, mid: MemberSeqId) -> Option<&[u8]> {
-        let window = if self.prefix_offsets.len() == ARENA_PREFIX_BUCKETS + 1 {
-            let p = arena_prefix_idx(mid, self.prefix_shift);
+        let window = if self.prefix_offsets.len() > 1 {
+            let num_buckets = self.prefix_offsets.len() - 1;
+            let p = arena_prefix_idx(mid, self.prefix_shift, num_buckets);
             let start = self.prefix_offsets[p] as usize;
             let end = self.prefix_offsets[p + 1] as usize;
             self.slots.get(start..end)?
@@ -2119,13 +2137,28 @@ mod tests {
 
     #[test]
     fn dynamic_prefix_shift_scales_past_536m_cliff() {
-        assert_eq!(compute_arena_prefix_shift(0), 13);
-        assert_eq!(compute_arena_prefix_shift(238_429_350), 13);
-        assert_eq!(compute_arena_prefix_shift(536_870_911), 13);
+        assert_eq!(compute_arena_prefix_shift(0, ARENA_PREFIX_BUCKETS), 0);
+        assert_eq!(
+            compute_arena_prefix_shift(238_429_350, ARENA_PREFIX_BUCKETS),
+            12
+        );
+        assert_eq!(
+            compute_arena_prefix_shift(536_870_911, ARENA_PREFIX_BUCKETS),
+            13
+        );
         // 536,870,912 and colabfold_envdb_202108 (738.69M) shift by 14 bits -> < 65,536 buckets
-        assert_eq!(compute_arena_prefix_shift(536_870_912), 14);
-        assert_eq!(compute_arena_prefix_shift(738_695_000), 14);
-        assert!(arena_prefix_idx(MemberSeqId(738_695_000), 14) < ARENA_PREFIX_BUCKETS - 1);
+        assert_eq!(
+            compute_arena_prefix_shift(536_870_912, ARENA_PREFIX_BUCKETS),
+            14
+        );
+        assert_eq!(
+            compute_arena_prefix_shift(738_695_000, ARENA_PREFIX_BUCKETS),
+            14
+        );
+        assert!(
+            arena_prefix_idx(MemberSeqId(738_695_000), 14, ARENA_PREFIX_BUCKETS)
+                < ARENA_PREFIX_BUCKETS - 1
+        );
 
         let mut arena = BucketRecordArena::with_capacity(64, 4);
         let mids = [10u32, 536_870_912u32, 738_695_000u32, 1_000_000_000u32];
@@ -2138,7 +2171,8 @@ mod tests {
             ));
         }
         arena.rebuild_prefix_directory();
-        assert_eq!(arena.prefix_shift, 14);
+        // <= 256 slots uses direct L1d binary search without allocating prefix_offsets
+        assert!(arena.prefix_offsets.is_empty());
         for &m in &mids {
             let slice = arena.get_raw_record(MemberSeqId(m)).unwrap();
             assert_eq!(slice, &m.to_le_bytes());
