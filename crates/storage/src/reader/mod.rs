@@ -25,7 +25,7 @@ use pvault_core::types::{
     RawClusterMeta, RawSeqBiophys, RawSeqEntry, Residue, SeqId, SequenceDelta, TaxId, ZoneMatch,
 };
 use rayon::prelude::*;
-use roaring::RoaringBitmap;
+use roaring::{MultiOps, RoaringBitmap};
 use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
@@ -1005,20 +1005,20 @@ impl<S: VaultStorage> VaultReader<S> {
                     .map(|(chunk_idx, cluster_chunk)| {
                         filter_cluster_slice_full(cluster_chunk, chunk_idx * chunk_len, &pred)
                     })
-                    .reduce(RoaringBitmap::new, |mut a, b| {
-                        a |= b;
-                        a
-                    })
+                    .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
             } else {
                 filter_cluster_slice_full(clusters, 0, &pred)
             };
             if multi_end < num_seqs {
-                bm |= filter_singletons_cluster_full(
-                    seq_lens,
-                    multi_end as usize,
-                    num_seqs as usize,
-                    num_multi,
-                    &pred,
+                bm = merge_disjoint_roaring_pair(
+                    bm,
+                    filter_singletons_cluster_full(
+                        seq_lens,
+                        multi_end as usize,
+                        num_seqs as usize,
+                        num_multi,
+                        &pred,
+                    ),
                 );
             }
             return bm;
@@ -1064,16 +1064,16 @@ impl<S: VaultStorage> VaultReader<S> {
                             &pred,
                         )
                     })
-                    .reduce(RoaringBitmap::new, |mut a, b| {
-                        a |= b;
-                        a
-                    })
+                    .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
             } else {
                 filter_cluster_slice_gallop(clusters, 0, stride, base_bm, 0, multi_end, &pred)
             };
         if multi_end < num_seqs {
-            matching |= filter_singletons_cluster_candidates(
-                seq_lens, base_bm, multi_end, num_seqs, num_multi, &pred,
+            matching = merge_disjoint_roaring_pair(
+                matching,
+                filter_singletons_cluster_candidates(
+                    seq_lens, base_bm, multi_end, num_seqs, num_multi, &pred,
+                ),
             );
         }
         base_bm & &matching
@@ -1143,21 +1143,21 @@ impl<S: VaultStorage> VaultReader<S> {
                         seq_pred,
                     )
                 })
-                .reduce(RoaringBitmap::new, |mut a, b| {
-                    a |= b;
-                    a
-                })
+                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
         } else {
             filter_cluster_and_seq_slice_full(clusters, 0, view, cluster_pred, seq_pred)
         };
         if multi_end < num_seqs {
-            bm |= filter_singletons_cluster_and_seq_full(
-                seq_lens,
-                multi_end as usize,
-                num_seqs as usize,
-                num_multi,
-                cluster_pred,
-                seq_pred,
+            bm = merge_disjoint_roaring_pair(
+                bm,
+                filter_singletons_cluster_and_seq_full(
+                    seq_lens,
+                    multi_end as usize,
+                    num_seqs as usize,
+                    num_multi,
+                    cluster_pred,
+                    seq_pred,
+                ),
             );
         }
         bm
@@ -1227,10 +1227,7 @@ impl<S: VaultStorage> VaultReader<S> {
                             seq_pred,
                         )
                     })
-                    .reduce(RoaringBitmap::new, |mut a, b| {
-                        a |= b;
-                        a
-                    })
+                    .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
             } else {
                 filter_cluster_and_seq_slice_gallop(
                     ClusterOnlyGallopSlice {
@@ -1247,14 +1244,17 @@ impl<S: VaultStorage> VaultReader<S> {
                 )
             };
         if multi_end < num_seqs {
-            bm |= filter_singletons_cluster_and_seq_candidates(
-                seq_lens,
-                base_bm,
-                multi_end,
-                num_seqs,
-                num_multi,
-                cluster_pred,
-                seq_pred,
+            bm = merge_disjoint_roaring_pair(
+                bm,
+                filter_singletons_cluster_and_seq_candidates(
+                    seq_lens,
+                    base_bm,
+                    multi_end,
+                    num_seqs,
+                    num_multi,
+                    cluster_pred,
+                    seq_pred,
+                ),
             );
         }
         bm
@@ -1337,15 +1337,15 @@ impl<S: VaultStorage> VaultReader<S> {
                         seq_pred,
                     )
                 })
-                .reduce(RoaringBitmap::new, |mut a, b| {
-                    a |= b;
-                    a
-                })
+                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
         } else {
             filter_cluster_zone_and_seq_slice_full(clusters, zones, 0, ctx, cluster_pred, seq_pred)
         };
         if cfg.include_singletons() && multi_end < num_seqs {
-            bm |= filter_singletons_zone_and_seq_full(ctx, cluster_pred, seq_pred);
+            bm = merge_disjoint_roaring_pair(
+                bm,
+                filter_singletons_zone_and_seq_full(ctx, cluster_pred, seq_pred),
+            );
         }
         bm
     }
@@ -1423,10 +1423,7 @@ impl<S: VaultStorage> VaultReader<S> {
                         seq_pred,
                     )
                 })
-                .reduce(RoaringBitmap::new, |mut a, b| {
-                    a |= b;
-                    a
-                })
+                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
         } else {
             let slice = ClusterGallopSlice {
                 cluster_slice: clusters,
@@ -1439,7 +1436,10 @@ impl<S: VaultStorage> VaultReader<S> {
             filter_cluster_zone_and_seq_slice_gallop(slice, ctx, base_bm, cluster_pred, seq_pred)
         };
         if cfg.include_singletons() && multi_end < num_seqs {
-            bm |= filter_singletons_zone_and_seq_candidates(ctx, base_bm, cluster_pred, seq_pred);
+            bm = merge_disjoint_roaring_pair(
+                bm,
+                filter_singletons_zone_and_seq_candidates(ctx, base_bm, cluster_pred, seq_pred),
+            );
         }
         bm
     }
@@ -2158,21 +2158,20 @@ where
     let num_singletons = num_seqs.saturating_sub(multi_end);
     if num_singletons >= 65_536 {
         let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-        let chunk_len = num_singletons
+        let base_aligned = multi_end & !0xFFFF;
+        let total_span = num_seqs - base_aligned;
+        let chunk_len = total_span
             .div_ceil(target_chunks)
-            .max(4_096)
-            .next_multiple_of(64);
-        (0..num_singletons.div_ceil(chunk_len))
+            .max(65_536)
+            .next_multiple_of(65_536);
+        (0..total_span.div_ceil(chunk_len))
             .into_par_iter()
             .map(|c_idx| {
-                let s = multi_end + c_idx * chunk_len;
-                let e = (s + chunk_len).min(num_seqs);
+                let s = (base_aligned + c_idx * chunk_len).max(multi_end);
+                let e = (base_aligned + (c_idx + 1) * chunk_len).min(num_seqs);
                 filter_singletons_cluster_shard(seq_lens, s, e, multi_end, num_multi_clusters, pred)
             })
-            .reduce(RoaringBitmap::new, |mut a, b| {
-                a |= b;
-                a
-            })
+            .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
     } else {
         filter_singletons_cluster_shard(
             seq_lens,
@@ -2313,15 +2312,17 @@ where
     let num_singletons = num_seqs.saturating_sub(multi_end);
     if num_singletons >= 65_536 {
         let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-        let chunk_len = num_singletons
+        let base_aligned = multi_end & !0xFFFF;
+        let total_span = num_seqs - base_aligned;
+        let chunk_len = total_span
             .div_ceil(target_chunks)
-            .max(4_096)
-            .next_multiple_of(64);
-        (0..num_singletons.div_ceil(chunk_len))
+            .max(65_536)
+            .next_multiple_of(65_536);
+        (0..total_span.div_ceil(chunk_len))
             .into_par_iter()
             .map(|c_idx| {
-                let s = multi_end + c_idx * chunk_len;
-                let e = (s + chunk_len).min(num_seqs);
+                let s = (base_aligned + c_idx * chunk_len).max(multi_end);
+                let e = (base_aligned + (c_idx + 1) * chunk_len).min(num_seqs);
                 filter_singletons_cluster_and_seq_shard(
                     seq_lens,
                     s,
@@ -2332,10 +2333,7 @@ where
                     seq_pred,
                 )
             })
-            .reduce(RoaringBitmap::new, |mut a, b| {
-                a |= b;
-                a
-            })
+            .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
     } else {
         filter_singletons_cluster_and_seq_shard(
             seq_lens,
@@ -2414,18 +2412,65 @@ where
     local_bm
 }
 
+/// Reduces a vector of pairwise-disjoint `RoaringBitmap` shards ordered by ascending `SeqId`
+/// into a single `RoaringBitmap` via `roaring::MultiOps::symmetric_difference` (`INV-MONOTONIC-SHARD-REDUCE`).
+///
+/// Because the shards cover mutually disjoint sequence ID intervals (`S_i \cap S_j = \emptyset`),
+/// their symmetric difference is mathematically identical to their union while preserving iterator
+/// order and appending containers at the tail in amortized $O(1)$ without $O(C)$ cardinality scans
+/// or $O(K \cdot M)$ front-insertion container shifts.
+#[cfg(test)]
+#[inline]
+fn reduce_disjoint_roaring_shards(shards: Vec<RoaringBitmap>) -> RoaringBitmap {
+    shards
+        .into_iter()
+        .fold(RoaringBitmap::new(), merge_disjoint_roaring_pair)
+}
+
+#[inline]
+fn merge_disjoint_roaring_pair(mut lhs: RoaringBitmap, rhs: RoaringBitmap) -> RoaringBitmap {
+    if lhs.is_empty() {
+        return rhs;
+    }
+    if rhs.is_empty() {
+        return lhs;
+    }
+    let has_boundary_overlap = lhs
+        .max()
+        .zip(rhs.min())
+        .is_some_and(|(max_a, min_b)| (max_a >> 16) == (min_b >> 16));
+    let lhs_containers = lhs
+        .max()
+        .zip(lhs.min())
+        .map_or(1, |(hi, lo)| u64::from((hi >> 16) - (lo >> 16)) + 1);
+    if !has_boundary_overlap || lhs.len() > lhs_containers * 4_096 {
+        [lhs, rhs].symmetric_difference()
+    } else if lhs.len() >= rhs.len() {
+        lhs |= rhs;
+        lhs
+    } else {
+        lhs |= &rhs;
+        lhs
+    }
+}
+
 /// Coalesces contiguous `SeqId` intervals (`[run_start..run_end)`) and 64-sequence SIMD bitmasks
 /// into an L1-resident `65,536`-bit (`[u64; 1024]` = `8 KiB`) 16-bit Roaring container buffer
-/// flushed via `RoaringBitmap::from_lsb0_bytes` (`INV-ROARING-LSB0-BLOCK-FLUSH`).
+/// flushed via `RoaringBitmap::from_lsb0_bytes` (`INV-ROARING-LSB0-BLOCK-FLUSH`,
+/// `INV-ROARING-INTRA-BLOCK-COALESCE`, & `INV-ROARING-DIRTY-WORD-BOUNDS`).
 ///
-/// This eliminates per-run `RoaringBitmap::try_push` -> `BitmapStore::max()` ($O(1024)$ reverse
-/// word scans) and per-run container binary searches when scanning dense or medium-density spans.
+/// Guarantees that each `65,536`-sequence container key `(seq_id >> 16) as u16` is flushed at most
+/// once in strictly ascending container-key order, scanning and zeroing only the active dirty word
+/// slice `block_words[dirty_word_min..=dirty_word_max]`.
 struct RoaringRunAccumulator {
-    bm: RoaringBitmap,
+    fragments: Vec<RoaringBitmap>,
+    run_bm: RoaringBitmap,
     run_start: u32,
     run_end: u32,
     block_key: u16,
     block_dirty: bool,
+    dirty_word_min: usize,
+    dirty_word_max: usize,
     block_words: [u64; 1024],
 }
 
@@ -2433,19 +2478,65 @@ impl RoaringRunAccumulator {
     #[inline]
     fn new() -> Self {
         Self {
-            bm: RoaringBitmap::new(),
+            fragments: Vec::new(),
+            run_bm: RoaringBitmap::new(),
             run_start: 0,
             run_end: 0,
             block_key: 0,
             block_dirty: false,
+            dirty_word_min: 1024,
+            dirty_word_max: 0,
             block_words: [0u64; 1024],
+        }
+    }
+
+    #[inline]
+    fn mark_dirty_range(&mut self, first_word: usize, last_word: usize) {
+        if self.block_dirty {
+            self.dirty_word_min = self.dirty_word_min.min(first_word);
+            self.dirty_word_max = self.dirty_word_max.max(last_word);
+        } else {
+            self.dirty_word_min = first_word;
+            self.dirty_word_max = last_word;
+            self.block_dirty = true;
+        }
+    }
+
+    #[inline]
+    fn or_block_word(&mut self, word_idx: usize, bits: u64) {
+        self.block_words[word_idx] |= bits;
+        self.mark_dirty_range(word_idx, word_idx);
+    }
+
+    #[inline]
+    fn set_block_bit_range(&mut self, bit_start: usize, bit_end: usize) {
+        if bit_start >= bit_end || bit_end > 65_536 {
+            return;
+        }
+        let first_word = bit_start >> 6;
+        let last_word = (bit_end - 1) >> 6;
+        self.mark_dirty_range(first_word, last_word);
+        let start_bit = bit_start & 63;
+        let end_bit = bit_end & 63;
+        let first_mask = u64::MAX << start_bit;
+        let last_mask = if end_bit == 0 {
+            u64::MAX
+        } else {
+            (1u64 << end_bit) - 1
+        };
+        if first_word == last_word {
+            self.block_words[first_word] |= first_mask & last_mask;
+        } else {
+            self.block_words[first_word] |= first_mask;
+            self.block_words[first_word + 1..last_word].fill(u64::MAX);
+            self.block_words[last_word] |= last_mask;
         }
     }
 
     #[inline]
     fn flush_pending_run(&mut self) {
         if self.run_start < self.run_end {
-            flush_monotonic_run(&mut self.bm, self.run_start, self.run_end);
+            flush_monotonic_run(&mut self.run_bm, self.run_start, self.run_end);
             self.run_start = 0;
             self.run_end = 0;
         }
@@ -2456,16 +2547,54 @@ impl RoaringRunAccumulator {
         if !self.block_dirty {
             return;
         }
-        let base_seq = u32::from(self.block_key) << 16;
-        let bytes: &[u8] = bytemuck::cast_slice(&self.block_words);
+        let min_w = self.dirty_word_min;
+        let max_w = self.dirty_word_max;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "min_w < 1024 fits in u32 without truncation"
+        )]
+        let base_seq = (u32::from(self.block_key) << 16) + (min_w as u32) * 64;
+        let dirty_words = &mut self.block_words[min_w..=max_w];
+        let bytes: &[u8] = bytemuck::cast_slice(dirty_words);
         let block_bm = RoaringBitmap::from_lsb0_bytes(base_seq, bytes);
-        if self.bm.is_empty() {
-            self.bm = block_bm;
-        } else {
-            self.bm |= block_bm;
+        if !block_bm.is_empty() {
+            self.fragments.push(block_bm);
         }
-        self.block_words.fill(0);
+        dirty_words.fill(0);
         self.block_dirty = false;
+        self.dirty_word_min = 1024;
+        self.dirty_word_max = 0;
+    }
+
+    #[inline]
+    fn prepare_block_for_key(&mut self, key: u16) {
+        let key_base_seq = u32::from(key) << 16;
+        let mut fold_range: Option<(usize, usize)> = None;
+        if self.run_start < self.run_end {
+            if self.run_start < key_base_seq {
+                let prefix_end = self.run_end.min(key_base_seq);
+                flush_monotonic_run(&mut self.run_bm, self.run_start, prefix_end);
+            }
+            if self.run_end > key_base_seq {
+                let in_key_start = self.run_start.max(key_base_seq);
+                let bit_start = (in_key_start - key_base_seq) as usize;
+                let bit_end = ((self.run_end - key_base_seq) as usize).min(65_536);
+                if bit_start < bit_end {
+                    fold_range = Some((bit_start, bit_end));
+                }
+            }
+            self.run_start = 0;
+            self.run_end = 0;
+        }
+        if self.block_dirty && self.block_key != key {
+            self.flush_active_block();
+        }
+        if !self.block_dirty {
+            self.block_key = key;
+        }
+        if let Some((bit_start, bit_end)) = fold_range {
+            self.set_block_bit_range(bit_start, bit_end);
+        }
     }
 
     #[inline]
@@ -2474,20 +2603,53 @@ impl RoaringRunAccumulator {
     }
 
     #[inline]
-    fn push_range(&mut self, start: u32, end: u32) {
+    fn push_range(&mut self, mut start: u32, end: u32) {
         if start >= end {
             return;
         }
         if self.block_dirty {
+            let block_start_seq = u32::from(self.block_key) << 16;
+            let block_end_seq = (u32::from(self.block_key) + 1) << 16;
+            if start >= block_start_seq && start < block_end_seq {
+                let in_block_end = end.min(block_end_seq);
+                self.set_block_bit_range(
+                    (start - block_start_seq) as usize,
+                    (in_block_end - block_start_seq) as usize,
+                );
+                if end <= block_end_seq {
+                    return;
+                }
+                start = block_end_seq;
+            }
             self.flush_active_block();
         }
-        extend_or_flush_run(
-            &mut self.bm,
-            &mut self.run_start,
-            &mut self.run_end,
-            start,
-            end,
-        );
+        if self.run_start < self.run_end {
+            if start == self.run_end {
+                self.run_end = end;
+                return;
+            }
+            let start_key = (start >> 16) as u16;
+            let prev_end_key = ((self.run_end - 1) >> 16) as u16;
+            if start_key == prev_end_key {
+                self.prepare_block_for_key(start_key);
+                let block_start_seq = u32::from(start_key) << 16;
+                let block_end_seq = (u32::from(start_key) + 1) << 16;
+                let in_block_end = end.min(block_end_seq);
+                self.set_block_bit_range(
+                    (start - block_start_seq) as usize,
+                    (in_block_end - block_start_seq) as usize,
+                );
+                if end <= block_end_seq {
+                    return;
+                }
+                start = block_end_seq;
+                self.flush_active_block();
+            } else {
+                flush_monotonic_run(&mut self.run_bm, self.run_start, self.run_end);
+            }
+        }
+        self.run_start = start;
+        self.run_end = end;
     }
 
     #[inline]
@@ -2495,38 +2657,28 @@ impl RoaringRunAccumulator {
         if mask == 0 {
             return;
         }
-        self.flush_pending_run();
         #[expect(
             clippy::cast_possible_truncation,
             reason = "SeqDir count is bounded by u32::MAX, so (cur >> 16) fits in u16"
         )]
         let key = (cur >> 16) as u16;
+        self.prepare_block_for_key(key);
         let bit_in_container = cur & 0xFFFF;
         let word_idx = bit_in_container >> 6;
         let bit_shift = bit_in_container & 63;
 
-        if !self.block_dirty {
-            self.block_key = key;
-        } else if self.block_key != key {
-            self.flush_active_block();
-            self.block_key = key;
-        }
-
         if bit_shift == 0 {
-            self.block_words[word_idx] |= mask;
-            self.block_dirty = true;
+            self.or_block_word(word_idx, mask);
         } else {
-            self.block_words[word_idx] |= mask << bit_shift;
-            self.block_dirty = true;
+            self.or_block_word(word_idx, mask << bit_shift);
             let hi_bits = mask >> (64 - bit_shift);
             if hi_bits != 0 {
                 if word_idx + 1 < 1024 {
-                    self.block_words[word_idx + 1] |= hi_bits;
+                    self.or_block_word(word_idx + 1, hi_bits);
                 } else {
                     self.flush_active_block();
                     self.block_key = key.wrapping_add(1);
-                    self.block_words[0] |= hi_bits;
-                    self.block_dirty = true;
+                    self.or_block_word(0, hi_bits);
                 }
             }
         }
@@ -2604,7 +2756,17 @@ impl RoaringRunAccumulator {
     fn finish(mut self) -> RoaringBitmap {
         self.flush_pending_run();
         self.flush_active_block();
-        self.bm
+        if self.fragments.is_empty() {
+            return self.run_bm;
+        }
+        let mut bm = match self.fragments.len() {
+            1 => self.fragments.pop().unwrap_or_default(),
+            _ => self.fragments.symmetric_difference(),
+        };
+        if !self.run_bm.is_empty() {
+            bm |= self.run_bm;
+        }
+        bm
     }
 }
 
@@ -2741,21 +2903,20 @@ where
     let num_singletons = num_seqs.saturating_sub(multi_end);
     if num_singletons >= 65_536 {
         let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-        let chunk_len = num_singletons
+        let base_aligned = multi_end & !0xFFFF;
+        let total_span = num_seqs - base_aligned;
+        let chunk_len = total_span
             .div_ceil(target_chunks)
-            .max(4_096)
-            .next_multiple_of(64);
-        (0..num_singletons.div_ceil(chunk_len))
+            .max(65_536)
+            .next_multiple_of(65_536);
+        (0..total_span.div_ceil(chunk_len))
             .into_par_iter()
             .map(|c_idx| {
-                let s = multi_end + c_idx * chunk_len;
-                let e = (s + chunk_len).min(num_seqs);
+                let s = (base_aligned + c_idx * chunk_len).max(multi_end);
+                let e = (base_aligned + (c_idx + 1) * chunk_len).min(num_seqs);
                 filter_singletons_zone_and_seq_shard(ctx, s, e, cluster_pred, seq_pred)
             })
-            .reduce(RoaringBitmap::new, |mut a, b| {
-                a |= b;
-                a
-            })
+            .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
     } else {
         filter_singletons_zone_and_seq_shard(ctx, multi_end, num_seqs, cluster_pred, seq_pred)
     }
@@ -3781,5 +3942,80 @@ mod tests {
         // Large cluster [68..300) (remaining = 232 > 64, advance_to path).
         let next_after_large = advance_iter_past_cluster_from(&mut iter_small, 68, 300);
         assert_eq!(next_after_large, Some(500));
+    }
+
+    #[test]
+    fn roaring_run_accumulator_intra_container_alternation_and_dirty_bounds_preserve_bits() {
+        let mut acc = RoaringRunAccumulator::new();
+        let mut expected = RoaringBitmap::new();
+
+        // Within container 0 (0..65_536), alternate disjoint AllMatch ranges and SomeMayMatch masks.
+        acc.push_range(3, 19);
+        expected.insert_range(3..19);
+
+        acc.push_range(70, 210);
+        expected.insert_range(70..210);
+
+        acc.push_chunk64_mask(256, 0x8000_0000_0000_0001);
+        expected.insert(256);
+        expected.insert(256 + 63);
+
+        acc.push_range(310, 420);
+        expected.insert_range(310..420);
+
+        // Straddle container 0 -> container 1 -> container 2 with a multi-container range,
+        // then follow with a chunk64 mask and another range inside container 2.
+        acc.push_range(65_500, 131_100);
+        expected.insert_range(65_500..131_100);
+
+        acc.push_chunk64_mask(131_200, 0x5555_AAAA_5555_AAAA);
+        for bit in 0..64u32 {
+            if (0x5555_AAAA_5555_AAAAu64 >> bit) & 1 != 0 {
+                expected.insert(131_200 + bit);
+            }
+        }
+
+        acc.push_range(131_300, 131_900);
+        expected.insert_range(131_300..131_900);
+
+        let actual = acc.finish();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn reduce_disjoint_roaring_shards_matches_bitor_even_with_increasing_cardinality() {
+        let mut s0 = RoaringBitmap::new();
+        s0.insert(12);
+
+        let mut s1 = RoaringBitmap::new();
+        s1.insert_range(65_536..65_600);
+
+        let mut s2 = RoaringBitmap::new();
+        s2.insert_range(131_072..140_000);
+
+        let mut s3 = RoaringBitmap::new();
+        for id in (200_000..260_000).step_by(3) {
+            s3.insert(id);
+        }
+
+        let mut expected = RoaringBitmap::new();
+        for bm in [&s0, &s1, &s2, &s3] {
+            expected |= bm;
+        }
+
+        let actual = reduce_disjoint_roaring_shards(vec![
+            s0.clone(),
+            RoaringBitmap::new(),
+            s1.clone(),
+            s2.clone(),
+            s3.clone(),
+        ]);
+        assert_eq!(actual, expected);
+
+        let pair_ab = merge_disjoint_roaring_pair(
+            s0,
+            merge_disjoint_roaring_pair(s1, merge_disjoint_roaring_pair(s2, s3)),
+        );
+        assert_eq!(pair_ab, expected);
     }
 }

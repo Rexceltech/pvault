@@ -635,6 +635,44 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("pfam_seed_where_acidic_eval_only", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let acidic_spec = MetadataFilterSpec::parse_where(Some(
+                "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
+            ))
+            .expect("parse acidic where")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            let _ = seed_svc
+                .evaluate_filter_expr(&acidic_spec.expr)
+                .expect("warm acidic evaluate_filter_expr");
+            b.iter(|| {
+                let bm = seed_svc
+                    .evaluate_filter_expr(black_box(&acidic_spec.expr))
+                    .expect("acidic evaluate_filter_expr");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_where_acidic_page50_with_summary", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let acidic_spec = MetadataFilterSpec::parse_where(Some(
+                "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
+            ))
+            .expect("parse acidic where")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            let _ = seed_svc
+                .filter_metadata_with_summary(&acidic_spec)
+                .expect("warm acidic filter_metadata_with_summary");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&acidic_spec))
+                    .expect("acidic filter_metadata_with_summary");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+
         c.bench_function(
             "pfam_seed_4tier_where_motif_deglyco_biophysics_page50",
             |b| {

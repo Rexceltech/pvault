@@ -1801,24 +1801,7 @@ impl CompiledBiophysPredicate {
             };
         }
 
-        let col_id = match metric {
-            BiophysicsMetric::IsoelectricPoint => BiophysicsColumnId::IsoelectricPoint,
-            BiophysicsMetric::Gravy => BiophysicsColumnId::Gravy,
-            BiophysicsMetric::NetChargePh74 => BiophysicsColumnId::NetChargePh74,
-            BiophysicsMetric::ShannonEntropyBits => BiophysicsColumnId::ShannonEntropyBits,
-            BiophysicsMetric::AliphaticIndex => BiophysicsColumnId::AliphaticIndex,
-            BiophysicsMetric::CysCount => BiophysicsColumnId::CysCount,
-            BiophysicsMetric::ProCount => BiophysicsColumnId::ProCount,
-            BiophysicsMetric::TrpTyrCount => BiophysicsColumnId::TrpTyrCount,
-            BiophysicsMetric::AromaticPct => BiophysicsColumnId::AromaticPct,
-            BiophysicsMetric::FractionChargedResidues => {
-                BiophysicsColumnId::FractionChargedResidues
-            }
-            BiophysicsMetric::Uv280Extinction => BiophysicsColumnId::Uv280Extinction,
-            BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
-            BiophysicsMetric::CysPct => BiophysicsColumnId::CysPct,
-            BiophysicsMetric::MolecularWeightDa => unreachable!(),
-        };
+        let col_id = Self::u8_column_id(metric);
         let (idx_lo, idx_hi) = col_id.valid_raw_u8_domain();
 
         let domain_mask = bitmask_256_range(idx_lo, idx_hi);
@@ -1844,6 +1827,107 @@ impl CompiledBiophysPredicate {
             reason = "total_ones is bounded by 0..=256, which fits in u16"
         )]
         let active_bins = total_ones as u16;
+
+        Self {
+            metric,
+            repr: CompiledBiophysRepr::ByteLut {
+                lut,
+                domain_mask,
+                single_interval,
+                active_bins,
+                col_id,
+            },
+        }
+    }
+
+    /// Maps any of the 13 `1 B/seq` [`BiophysicsMetric`] variants to its [`BiophysicsColumnId`].
+    #[inline]
+    #[must_use]
+    pub const fn u8_column_id(metric: BiophysicsMetric) -> BiophysicsColumnId {
+        match metric {
+            BiophysicsMetric::IsoelectricPoint => BiophysicsColumnId::IsoelectricPoint,
+            BiophysicsMetric::Gravy => BiophysicsColumnId::Gravy,
+            BiophysicsMetric::NetChargePh74 => BiophysicsColumnId::NetChargePh74,
+            BiophysicsMetric::ShannonEntropyBits => BiophysicsColumnId::ShannonEntropyBits,
+            BiophysicsMetric::AliphaticIndex => BiophysicsColumnId::AliphaticIndex,
+            BiophysicsMetric::CysCount => BiophysicsColumnId::CysCount,
+            BiophysicsMetric::ProCount => BiophysicsColumnId::ProCount,
+            BiophysicsMetric::TrpTyrCount => BiophysicsColumnId::TrpTyrCount,
+            BiophysicsMetric::AromaticPct => BiophysicsColumnId::AromaticPct,
+            BiophysicsMetric::FractionChargedResidues => {
+                BiophysicsColumnId::FractionChargedResidues
+            }
+            BiophysicsMetric::Uv280Extinction => BiophysicsColumnId::Uv280Extinction,
+            BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
+            BiophysicsMetric::CysPct | BiophysicsMetric::MolecularWeightDa => {
+                BiophysicsColumnId::CysPct
+            }
+        }
+    }
+
+    /// Constructs a `ByteLut` [`CompiledBiophysPredicate`] for a `1 B/seq` `metric` directly from a
+    /// positive (`negated = false`) or negated (`negated = true`) inclusive byte interval `interval`
+    /// in $O(1)$ without scanning `0..=255` (`INV-U8-BIOPHYS-MONOTONIC-COMPILE`).
+    #[must_use]
+    pub fn from_u8_interval(
+        metric: BiophysicsMetric,
+        interval: Option<(u8, u8)>,
+        negated: bool,
+    ) -> Self {
+        let col_id = Self::u8_column_id(metric);
+        let (idx_lo, idx_hi) = col_id.valid_raw_u8_domain();
+        let domain_mask = bitmask_256_range(idx_lo, idx_hi);
+        let clamped = interval.and_then(|(lo, hi)| {
+            let c_lo = lo.max(idx_lo);
+            let c_hi = hi.min(idx_hi);
+            (c_lo <= c_hi).then_some((c_lo, c_hi))
+        });
+
+        let (lut, single_interval, active_bins) = if negated {
+            match clamped {
+                None => (
+                    domain_mask,
+                    Some((idx_lo, idx_hi)),
+                    u16::from(idx_hi - idx_lo) + 1,
+                ),
+                Some((lo, hi)) if lo == idx_lo && hi == idx_hi => ([0u64; 4], None, 0),
+                Some((lo, hi)) if lo == idx_lo => {
+                    let comp_lo = hi + 1;
+                    (
+                        bitmask_256_range(comp_lo, idx_hi),
+                        Some((comp_lo, idx_hi)),
+                        u16::from(idx_hi - comp_lo) + 1,
+                    )
+                }
+                Some((lo, hi)) if hi == idx_hi => {
+                    let comp_hi = lo - 1;
+                    (
+                        bitmask_256_range(idx_lo, comp_hi),
+                        Some((idx_lo, comp_hi)),
+                        u16::from(comp_hi - idx_lo) + 1,
+                    )
+                }
+                Some((lo, hi)) => {
+                    let ex = bitmask_256_range(lo, hi);
+                    let comp_lut = [
+                        domain_mask[0] & !ex[0],
+                        domain_mask[1] & !ex[1],
+                        domain_mask[2] & !ex[2],
+                        domain_mask[3] & !ex[3],
+                    ];
+                    let active = (u16::from(idx_hi - idx_lo) + 1) - (u16::from(hi - lo) + 1);
+                    (comp_lut, None, active)
+                }
+            }
+        } else if let Some((lo, hi)) = clamped {
+            (
+                bitmask_256_range(lo, hi),
+                Some((lo, hi)),
+                u16::from(hi - lo) + 1,
+            )
+        } else {
+            ([0u64; 4], None, 0)
+        };
 
         Self {
             metric,
@@ -2015,8 +2099,10 @@ impl CompiledBiophysPredicate {
         }
     }
 
+    /// Dequantizes a raw `u8` byte bin `idx` (`0..=255`) for `metric` into its exact `f32` value.
     #[inline]
-    fn dequantize_byte_idx(metric: BiophysicsMetric, idx: u8) -> f32 {
+    #[must_use]
+    pub fn dequantize_byte_idx(metric: BiophysicsMetric, idx: u8) -> f32 {
         match metric {
             BiophysicsMetric::IsoelectricPoint => 2.0 + 0.05 * f32::from(idx),
             BiophysicsMetric::Gravy | BiophysicsMetric::MaxHydropathyWindow19 => {

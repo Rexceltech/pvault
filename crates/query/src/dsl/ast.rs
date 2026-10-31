@@ -533,14 +533,17 @@ impl NumericPredicate<f32> {
 
     /// Compiles this `f32` predicate into a quantized [`CompiledBiophysPredicate`] for `metric`.
     ///
-    /// For [`BiophysicsMetric::MolecularWeightDa`] (`u16` deca-Dalton units `0..=65535`), exploits
-    /// the strict monotonicity of `f32::from(q) * 10.0` via a 16-step binary search per interval
-    /// instead of scanning all $65,536$ values linearly, while preserving 100% bit-exact IEEE-754
-    /// equivalence with [`Self::matches_f32`].
+    /// - For [`BiophysicsMetric::MolecularWeightDa`] (`u16` deca-Dalton units `0..=65535`), exploits
+    ///   the strict monotonicity of `f32::from(q) * 10.0` via a 16-step binary search per interval
+    ///   instead of scanning all $65,536$ values linearly.
+    /// - For all 13 `1 B/seq` metrics (`INV-U8-BIOPHYS-MONOTONIC-COMPILE`), exploits the strict
+    ///   monotonicity of [`CompiledBiophysPredicate::dequantize_byte_idx`] via an 8-step binary
+    ///   search over `valid_raw_u8_domain()` and $O(1)$ 256-bit mask construction for `Compare`
+    ///   and `Between`, preserving 100% bit-exact IEEE-754 equivalence with [`Self::matches_f32`].
     #[must_use]
     pub fn compile_biophys_predicate(&self, metric: BiophysicsMetric) -> CompiledBiophysPredicate {
         if metric != BiophysicsMetric::MolecularWeightDa {
-            return CompiledBiophysPredicate::from_predicate(metric, |v| self.matches_f32(v));
+            return self.compile_u8_biophys_predicate(metric);
         }
         let ivs = match self {
             Self::Compare { op, val } => compile_mw_compare(*op, *val),
@@ -561,6 +564,154 @@ impl NumericPredicate<f32> {
         };
         CompiledBiophysPredicate::from_mw_deca_intervals(ivs)
     }
+
+    fn compile_u8_biophys_predicate(&self, metric: BiophysicsMetric) -> CompiledBiophysPredicate {
+        match self {
+            Self::Compare { op, val } => compile_u8_compare(metric, *op, *val),
+            Self::Between { min, max, polarity } => {
+                let pos_iv = if min.is_nan() || max.is_nan() {
+                    None
+                } else {
+                    u8_biophys_single_interval(metric, |v| v >= *min - 1e-5, |v| v <= *max + 1e-5)
+                };
+                CompiledBiophysPredicate::from_u8_interval(
+                    metric,
+                    pos_iv,
+                    *polarity == PredicatePolarity::Negated,
+                )
+            }
+            Self::InSet { .. } => {
+                CompiledBiophysPredicate::from_predicate(metric, |v| self.matches_f32(v))
+            }
+        }
+    }
+}
+
+fn compile_u8_compare(metric: BiophysicsMetric, op: CompOp, val: f32) -> CompiledBiophysPredicate {
+    match op {
+        CompOp::Eq => {
+            let iv = if val.is_finite() {
+                u8_biophys_single_interval(metric, |v| v - val >= -1e-4, |v| v - val <= 1e-4)
+            } else {
+                None
+            };
+            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
+        }
+        CompOp::Ne => {
+            if val.is_nan() {
+                CompiledBiophysPredicate::from_u8_interval(metric, None, false)
+            } else if !val.is_finite() {
+                CompiledBiophysPredicate::from_u8_interval(metric, None, true)
+            } else {
+                let eq_iv =
+                    u8_biophys_single_interval(metric, |v| v - val >= -1e-4, |v| v - val <= 1e-4);
+                CompiledBiophysPredicate::from_u8_interval(metric, eq_iv, true)
+            }
+        }
+        CompOp::Lt => {
+            let iv = if val.is_nan() {
+                None
+            } else {
+                u8_biophys_single_interval(metric, |_| true, |v| v < val)
+            };
+            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
+        }
+        CompOp::Le => {
+            let iv = if val.is_nan() {
+                None
+            } else {
+                u8_biophys_single_interval(metric, |_| true, |v| v <= val + 1e-5)
+            };
+            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
+        }
+        CompOp::Gt => {
+            let iv = if val.is_nan() {
+                None
+            } else {
+                u8_biophys_single_interval(metric, |v| v > val, |_| true)
+            };
+            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
+        }
+        CompOp::Ge => {
+            let iv = if val.is_nan() {
+                None
+            } else {
+                u8_biophys_single_interval(metric, |v| v >= val - 1e-5, |_| true)
+            };
+            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
+        }
+    }
+}
+
+/// Binary-searches the monotonic domain `idx in idx_lo..=idx_hi` for `metric` in $2 \times 8$
+/// steps to find the inclusive `(lo_idx, hi_idx)` interval where `lo_cond(v) && hi_cond(v)` holds.
+#[inline]
+fn u8_biophys_single_interval<L, H>(
+    metric: BiophysicsMetric,
+    lo_cond: L,
+    hi_cond: H,
+) -> Option<(u8, u8)>
+where
+    L: Fn(f32) -> bool,
+    H: Fn(f32) -> bool,
+{
+    let (idx_lo, idx_hi) = CompiledBiophysPredicate::u8_column_id(metric).valid_raw_u8_domain();
+    if !lo_cond(CompiledBiophysPredicate::dequantize_byte_idx(
+        metric, idx_hi,
+    )) {
+        return None;
+    }
+    let mut lo = u16::from(idx_lo);
+    let mut hi = u16::from(idx_hi);
+    while lo < hi {
+        let mid = u16::midpoint(lo, hi);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "mid is bounded within idx_lo..=idx_hi (0..=255)"
+        )]
+        let mid_u8 = mid as u8;
+        if lo_cond(CompiledBiophysPredicate::dequantize_byte_idx(
+            metric, mid_u8,
+        )) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "lo is bounded within idx_lo..=idx_hi (0..=255)"
+    )]
+    let first_idx = lo as u8;
+    if !hi_cond(CompiledBiophysPredicate::dequantize_byte_idx(
+        metric, first_idx,
+    )) {
+        return None;
+    }
+
+    let mut r_lo = u16::from(first_idx);
+    let mut r_hi = u16::from(idx_hi);
+    while r_lo < r_hi {
+        let mid = (r_lo + r_hi).div_ceil(2);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "mid is bounded within idx_lo..=idx_hi (0..=255)"
+        )]
+        let mid_u8 = mid as u8;
+        if hi_cond(CompiledBiophysPredicate::dequantize_byte_idx(
+            metric, mid_u8,
+        )) {
+            r_lo = mid;
+        } else {
+            r_hi = mid - 1;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "r_lo is bounded within idx_lo..=idx_hi (0..=255)"
+    )]
+    let last_idx = r_lo as u8;
+    Some((first_idx, last_idx))
 }
 
 fn compile_mw_compare(op: CompOp, val: f32) -> Vec<(u16, u16)> {
@@ -1380,6 +1531,78 @@ mod tests {
                 fast, reference,
                 "Mismatch between binary-searched and exhaustive MolecularWeightDa compilation for {np:?}"
             );
+        }
+    }
+
+    #[test]
+    fn compile_biophys_predicate_u8_metrics_match_exhaustive_256_scan() {
+        let u8_metrics = [
+            BiophysicsMetric::IsoelectricPoint,
+            BiophysicsMetric::Gravy,
+            BiophysicsMetric::NetChargePh74,
+            BiophysicsMetric::ShannonEntropyBits,
+            BiophysicsMetric::AliphaticIndex,
+            BiophysicsMetric::CysCount,
+            BiophysicsMetric::ProCount,
+            BiophysicsMetric::TrpTyrCount,
+            BiophysicsMetric::AromaticPct,
+            BiophysicsMetric::FractionChargedResidues,
+            BiophysicsMetric::Uv280Extinction,
+            BiophysicsMetric::MaxHydropathyWindow19,
+            BiophysicsMetric::CysPct,
+        ];
+        let test_vals = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -100.0,
+            -63.5,
+            -5.08,
+            -1.0,
+            -0.2,
+            0.0,
+            0.005,
+            0.5,
+            2.0,
+            4.32,
+            5.5,
+            14.75,
+            100.0,
+            255.0,
+            390.0,
+            500.0,
+        ];
+        let mut preds = Vec::new();
+        for &val in &test_vals {
+            for op in [
+                CompOp::Eq,
+                CompOp::Ne,
+                CompOp::Lt,
+                CompOp::Le,
+                CompOp::Gt,
+                CompOp::Ge,
+            ] {
+                preds.push(NumericPredicate::Compare { op, val });
+            }
+        }
+        for &min in &test_vals {
+            for &max in &test_vals {
+                for polarity in [PredicatePolarity::Positive, PredicatePolarity::Negated] {
+                    preds.push(NumericPredicate::Between { min, max, polarity });
+                }
+            }
+        }
+
+        for metric in u8_metrics {
+            for np in &preds {
+                let fast = np.compile_biophys_predicate(metric);
+                let reference =
+                    CompiledBiophysPredicate::from_predicate(metric, |v| np.matches_f32(v));
+                assert_eq!(
+                    fast, reference,
+                    "Mismatch between binary-searched and exhaustive compilation for {metric:?} {np:?}"
+                );
+            }
         }
     }
 }

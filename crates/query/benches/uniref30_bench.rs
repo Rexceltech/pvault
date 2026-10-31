@@ -705,6 +705,47 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
     });
     u30_bio_group.finish();
 
+    let mut u30_acidic_group = c.benchmark_group("uniref30_where_acidic_3col_345m");
+    MeasurementTier::LargeCorpus.configure_group(
+        &mut u30_acidic_group,
+        Some(Throughput::Elements(345_238_555)),
+    );
+    u30_acidic_group.bench_function("eval_only", |b| {
+        common::ensure_rayon_pool();
+        let svc = common::uniref30_service_plain();
+        let spec =
+            MetadataFilterSpec::parse_where(Some("pi <= 5.5 AND charge < -1.0 AND gravy < -0.2"))
+                .expect("u30_acidic_spec")
+                .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        let _ = svc
+            .evaluate_filter_expr(&spec.expr)
+            .expect("warm u30 acidic evaluate_filter_expr");
+        b.iter(|| {
+            let hits = svc
+                .evaluate_filter_expr(black_box(&spec.expr))
+                .expect("u30 acidic evaluate_filter_expr");
+            black_box(hits.len())
+        });
+    });
+    u30_acidic_group.bench_function("page50_with_summary", |b| {
+        common::ensure_rayon_pool();
+        let svc = common::uniref30_service_plain();
+        let spec =
+            MetadataFilterSpec::parse_where(Some("pi <= 5.5 AND charge < -1.0 AND gravy < -0.2"))
+                .expect("u30_acidic_spec")
+                .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        let _ = svc
+            .filter_metadata_with_summary(&spec)
+            .expect("warm u30 acidic filter_metadata_with_summary");
+        b.iter(|| {
+            let rep = svc
+                .filter_metadata_with_summary(black_box(&spec))
+                .expect("u30 acidic filter_metadata_with_summary");
+            black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+        });
+    });
+    u30_acidic_group.finish();
+
     let mut u30_new4_group = c.benchmark_group("uniref30_where_new4_biophysics_345m");
     MeasurementTier::LargeCorpus
         .configure_group(&mut u30_new4_group, Some(Throughput::Elements(345_238_555)));

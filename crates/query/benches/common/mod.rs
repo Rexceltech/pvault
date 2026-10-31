@@ -73,12 +73,27 @@ pub fn workspace_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("PVAULT_DATA_DIR") {
         return PathBuf::from(dir);
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        for cand in [
+            cwd.join("data"),
+            cwd.parent().map(|p| p.join("data")).unwrap_or_default(),
+        ] {
+            if cand.join("uniref30_2601.pvault").exists()
+                || cand.join("uniref30_2302.pvault").exists()
+                || cand.join("pfam_a.pvault").exists()
+                || cand.join("pfam_a_seed.pvault").exists()
+            {
+                return cand;
+            }
+        }
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("workspace root");
     let local_data = root.join("data");
-    if local_data.join("uniref30_2302.pvault").exists()
+    if local_data.join("uniref30_2601.pvault").exists()
+        || local_data.join("uniref30_2302.pvault").exists()
         || local_data.join("pfam_a.pvault").exists()
         || local_data.join("pfam_a_seed.pvault").exists()
     {
@@ -86,7 +101,8 @@ pub fn workspace_data_dir() -> PathBuf {
     }
     if let Some(parent) = root.parent() {
         let parent_data = parent.join("data");
-        if parent_data.join("uniref30_2302.pvault").exists()
+        if parent_data.join("uniref30_2601.pvault").exists()
+            || parent_data.join("uniref30_2302.pvault").exists()
             || parent_data.join("pfam_a.pvault").exists()
             || parent_data.join("pfam_a_seed.pvault").exists()
         {
@@ -104,14 +120,30 @@ pub fn workspace_data_dir() -> PathBuf {
 
 pub fn uniref30_vault_path() -> PathBuf {
     std::env::var("PVAULT_BENCH_UNIREF30_PATH").map_or_else(
-        |_| workspace_data_dir().join("uniref30_2302.pvault"),
+        |_| {
+            let dir = workspace_data_dir();
+            let u2601 = dir.join("uniref30_2601.pvault");
+            if u2601.exists() {
+                u2601
+            } else {
+                dir.join("uniref30_2302.pvault")
+            }
+        },
         PathBuf::from,
     )
 }
 
 pub fn swissprot_p3d_path() -> PathBuf {
     std::env::var("PVAULT_BENCH_P3D_PATH").map_or_else(
-        |_| workspace_data_dir().join("afdb_swissprot.p3d"),
+        |_| {
+            let dir = workspace_data_dir();
+            let structures = dir.join("structures.p3d");
+            if structures.exists() {
+                structures
+            } else {
+                dir.join("afdb_swissprot.p3d")
+            }
+        },
         PathBuf::from,
     )
 }
