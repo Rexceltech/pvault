@@ -1536,11 +1536,26 @@ impl MetadataIndex {
             }
         }
 
-        let plan = match matching_ranks.len() {
-            0 => crate::taxonomy::CladeEvalPlan::Empty,
-            1 => crate::taxonomy::CladeEvalPlan::SingleTaxon(matching_ranks[0]),
-            2..=512 => crate::taxonomy::CladeEvalPlan::SparseMultiUnion(matching_ranks),
-            _ => crate::taxonomy::CladeEvalPlan::DensePlanarScan(euler),
+        let use_dense_scan = matching_ranks.len() > 512 && self.has_seq_tax_sidecar();
+        let mut rank_bitset = if use_dense_scan {
+            let mut bits = vec![0u64; (n_tax + 1).div_ceil(64)];
+            for &rank_idx in &matching_ranks {
+                let r1 = rank_idx + 1;
+                bits[r1 >> 6] |= 1u64 << (r1 & 63);
+            }
+            bits
+        } else {
+            Vec::new()
+        };
+
+        let plan = if matching_ranks.is_empty() {
+            crate::taxonomy::CladeEvalPlan::Empty
+        } else if matching_ranks.len() == 1 {
+            crate::taxonomy::CladeEvalPlan::SingleTaxon(matching_ranks[0])
+        } else if use_dense_scan {
+            crate::taxonomy::CladeEvalPlan::DensePlanarScan(euler)
+        } else {
+            crate::taxonomy::CladeEvalPlan::SparseMultiUnion(matching_ranks)
         };
 
         let bm = match plan {
@@ -1549,26 +1564,19 @@ impl MetadataIndex {
                 self.bitmap_for_tax_rank(rank_idx).unwrap_or_default()
             }
             crate::taxonomy::CladeEvalPlan::SparseMultiUnion(ranks) => {
-                let mut out = RoaringBitmap::new();
-                for r in ranks {
-                    if let Some(b) = self.bitmap_for_tax_rank(r) {
-                        out |= b;
-                    }
+                use roaring::MultiOps;
+                let mut bitmaps: Vec<RoaringBitmap> = ranks
+                    .into_iter()
+                    .filter_map(|r| self.bitmap_for_tax_rank(r))
+                    .collect();
+                match bitmaps.len() {
+                    0 => RoaringBitmap::new(),
+                    1 => bitmaps.pop().unwrap_or_default(),
+                    _ => bitmaps.symmetric_difference(),
                 }
-                out
             }
             crate::taxonomy::CladeEvalPlan::DensePlanarScan(_interval) => {
-                let mut rank_bitset = vec![0u64; (n_tax + 1).div_ceil(64)];
-                for rank_idx in 0..n_tax {
-                    if let Some(entry) = self.tax_dir_entry(rank_idx)
-                        && let Some(tid) = TaxId::new(entry.key_id)
-                        && let Some(dfs) = pvtax.dfs_rank(tid)
-                        && euler.contains(dfs)
-                    {
-                        let r1 = rank_idx + 1;
-                        rank_bitset[r1 >> 6] |= 1u64 << (r1 & 63);
-                    }
-                }
+                let _ = &mut rank_bitset;
                 let mut run_bm = crate::metadata::builder::MonotonicRunBitmap::new();
                 if self.data.seq_tax_u16_count > 0 {
                     if let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone())

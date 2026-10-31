@@ -2002,6 +2002,29 @@ pub(crate) fn parse_colabfold_tsv_quartet_into_sink_with_limits<S: QuartetCluste
                     break;
                 }
             }
+            batch.clear();
+            direct.seq_dir().for_each_entry(|mid, span| {
+                if !direct.is_visited(mid)
+                    && let Some(raw_seq) = direct.raw_seq_slice(span)
+                {
+                    let seq_len = raw_seq
+                        .iter()
+                        .filter(|&&b| Residue::from_ascii(b).is_some())
+                        .count();
+                    if seq_len > 0 {
+                        batch.push_singleton_identity(mid, seq_len);
+                        if batch.should_flush() {
+                            cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+                            batch.clear();
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            if !batch.is_empty() {
+                cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+                batch.clear();
+            }
             return Ok(cluster_count);
         }
     } else if let Some(in_mem) =

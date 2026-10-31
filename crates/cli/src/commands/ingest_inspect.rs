@@ -536,25 +536,67 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn inspect_standalone_pvtax(args: &InspectArgs) -> anyhow::Result<()> {
+    let pvtax = pvault_storage::taxonomy::TaxPvtaxView::open(
+        &args.vault,
+        pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+    )?;
+    let prov = pvtax.provenance()?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "vault": args.vault.display().to_string(),
+                "format": "PVTAX10",
+                "num_nodes": pvtax.num_nodes(),
+                "num_internal_clades": pvtax.num_internal_clades(),
+                "max_tax_id": pvtax.max_tax_id(),
+                "provenance": prov,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "Taxonomy Side-Table (PVTAX10): {}\n  Nodes:           {}\n  Internal Clades: {}\n  Max TaxId:       {}",
+        args.vault.display(),
+        pvtax.num_nodes(),
+        pvtax.num_internal_clades(),
+        pvtax.max_tax_id(),
+    );
+    if let Some(ref p) = prov {
+        print!("{}", format_provenance_block_text(p));
+    }
+    Ok(())
+}
+
 fn inspect_vault_overview(
     args: &InspectArgs,
     service: &VaultService<LocalMmapStorage>,
 ) -> anyhow::Result<()> {
     let overview = service.vault_overview();
     let res_cfg = pvault_storage::config::PvaultResourceConfig::global();
+    let meta = service.reader().metadata();
+    let sb_count = meta.superblock_count();
+    let bucket_count = meta.bucket_count();
     if args.json {
         let mut val = serde_json::to_value(&overview)?;
         val["resource_config"] = serde_json::to_value(res_cfg)?;
+        val["superblock_fences"] = serde_json::json!({
+            "superblock_count": sb_count,
+            "bucket_count": bucket_count,
+        });
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
     }
     println!(
-        "Vault: {}\n  TopologyMode: {}\n  Clusters:     {}\n  Sequences:    {}\n  Residues:     {}",
+        "Vault: {}\n  TopologyMode: {}\n  Clusters:     {}\n  Sequences:    {}\n  Residues:     {}\n  Superblock-LCP Fences: superblocks={}, buckets={}",
         args.vault.display(),
         overview.topology_mode,
         overview.total_clusters,
         overview.total_sequences,
-        overview.total_residues
+        overview.total_residues,
+        sb_count,
+        bucket_count,
     );
     println!(
         "  Resource Governance (physical_cores={}, effective_mem={}, encode_batch={} [{}], syncmer_transpose={} [{}]):",
@@ -603,6 +645,14 @@ pub(crate) fn cmd_inspect(
         .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
     {
         return inspect_standalone_p3d(args);
+    }
+    if args
+        .vault
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pvtax"))
+    {
+        return inspect_standalone_pvtax(args);
     }
     let service = open_vault_service(&args.vault, explicit_p3d)?;
 

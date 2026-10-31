@@ -205,6 +205,7 @@ pub(crate) struct DirectFfindexCorpus {
     seq_mmap: Option<memmap2::Mmap>,
     seq_dir: FfindexSpanDirectory,
     tax_mapping: Option<TaxMappingLookup>,
+    visited_words: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl DirectFfindexCorpus {
@@ -215,38 +216,70 @@ impl DirectFfindexCorpus {
         seq_index: &Path,
         limits: QuartetCorpusLimits,
     ) -> anyhow::Result<Option<Self>> {
-        let seq_len = std::fs::metadata(seq_data).map_or(0, |m| m.len());
-        let hdr_len = std::fs::metadata(header_data).map_or(0, |m| m.len());
-        let total_len = seq_len.saturating_add(hdr_len);
-        if total_len > limits.max_in_memory_arena_bytes as u64 {
+        if limits.max_in_memory_arena_bytes == 0 || limits.max_dense_mem_id == 0 {
             return Ok(None);
         }
+        let seq_len = std::fs::metadata(seq_data).map_or(0, |m| m.len());
+        let hdr_len = std::fs::metadata(header_data).map_or(0, |m| m.len());
         let seq_mmap = map_readonly_optional(seq_data)?;
         let hdr_mmap = map_readonly_optional(header_data)?;
+        if let Some(ref m) = seq_mmap {
+            let _ = m.advise(memmap2::Advice::Random);
+        }
+        if let Some(ref m) = hdr_mmap {
+            let _ = m.advise(memmap2::Advice::Random);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "MAX_DENSE_ROUTER_MID is 536_870_912 (< u32::MAX)"
+        )]
+        let max_dense = super::MAX_DENSE_ROUTER_MID as u32;
         let (seq_res, hdr_res) = rayon::join(
-            || FfindexSpanDirectory::parse_from_index(seq_index, seq_len, limits.max_dense_mem_id),
-            || {
-                FfindexSpanDirectory::parse_from_index(
-                    header_index,
-                    hdr_len,
-                    limits.max_dense_mem_id,
-                )
-            },
+            || FfindexSpanDirectory::parse_from_index(seq_index, seq_len, max_dense),
+            || FfindexSpanDirectory::parse_from_index(header_index, hdr_len, max_dense),
         );
         let seq_dir = seq_res?;
         let hdr_dir = hdr_res?;
-        let tax_mapping = TaxMappingLookup::open_optional(header_data);
+        let tax_mapping = TaxMappingLookup::open_optional(header_data)?;
+        let num_words = seq_dir.max_member_id_bound().div_ceil(64);
+        let visited_words = (0..num_words)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
         Ok(Some(Self {
             hdr_mmap,
             hdr_dir,
             seq_mmap,
             seq_dir,
             tax_mapping,
+            visited_words,
         }))
     }
 
     #[inline]
-    fn raw_seq_slice(&self, span: PackedFfindexSpan) -> Option<&[u8]> {
+    pub(crate) fn mark_visited(&self, mid: MemberSeqId) {
+        let word_idx = (mid.0 as usize) >> 6;
+        let bit = 1u64 << (mid.0 & 63);
+        if let Some(w) = self.visited_words.get(word_idx) {
+            w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_visited(&self, mid: MemberSeqId) -> bool {
+        let word_idx = (mid.0 as usize) >> 6;
+        let bit = 1u64 << (mid.0 & 63);
+        self.visited_words
+            .get(word_idx)
+            .is_some_and(|w| (w.load(std::sync::atomic::Ordering::Relaxed) & bit) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn seq_dir(&self) -> &FfindexSpanDirectory {
+        &self.seq_dir
+    }
+
+    #[inline]
+    pub(crate) fn raw_seq_slice(&self, span: PackedFfindexSpan) -> Option<&[u8]> {
         let mmap = self.seq_mmap.as_ref()?;
         let start = span.offset();
         let end = start.checked_add(span.byte_len())?;
@@ -485,6 +518,7 @@ impl BatchRecordSource<'_> {
         if seq_out.is_empty() {
             return None;
         }
+        corpus.mark_visited(mid);
         let mapped_tax = corpus
             .tax_mapping
             .as_ref()
@@ -609,6 +643,32 @@ impl CigarClusterBatch {
         self.cluster_offsets.push(0);
         self.rows.clear();
         self.cigar_arena.clear();
+    }
+
+    pub(crate) fn push_singleton_identity(&mut self, mid: MemberSeqId, seq_len: usize) {
+        use std::io::Write as _;
+        if seq_len == 0 {
+            return;
+        }
+        let Ok(cigar_offset) = u32::try_from(self.cigar_arena.len()) else {
+            return;
+        };
+        let _ = write!(&mut self.cigar_arena, "{seq_len}M");
+        let cigar_bytes = self.cigar_arena.len().saturating_sub(cigar_offset as usize);
+        let Some(cigar_len) = u16::try_from(cigar_bytes).ok().and_then(NonZeroU16::new) else {
+            return;
+        };
+        let t_end = u16::try_from(seq_len.saturating_sub(1)).unwrap_or(u16::MAX);
+        self.rows.push(CompactCigarRow {
+            mid,
+            cigar_offset,
+            q_start: CentroidPos(0),
+            t_start: 0,
+            t_end,
+            cigar_len,
+            _pad: 0,
+        });
+        self.finish_cluster(mid);
     }
 }
 
@@ -1878,6 +1938,35 @@ mod tests {
         assert_eq!(bin_direct[1].members[0].tax_id, TaxId::new(6610));
         assert_eq!(bin_direct[1].members[1].tax_id, TaxId::new(9606));
         assert_eq!(bin_spool[1].members[1].tax_id, TaxId::new(9606));
+
+        // Also test inline 5-byte TAXM magic header (5 + 3*8 = 29 bytes, no .dbtype file)
+        let _ = std::fs::remove_file(dir.join("testdb_mapping.dbtype"));
+        let mut inline_map = vec![0x13u8, 0x00, 0x17, 0x0c, 0x00];
+        inline_map.extend_from_slice(&bin_map);
+        std::fs::write(dir.join("testdb_mapping"), &inline_map)?;
+
+        let mut inline_direct = Vec::new();
+        parse_colabfold_tsv_quartet_with_limits(
+            quartet,
+            dir,
+            QuartetCorpusLimits::default(),
+            |c| {
+                inline_direct.push(c);
+                Ok(())
+            },
+        )?;
+        assert_eq!(inline_direct[1].members[1].tax_id, TaxId::new(9606));
+
+        // Truncated inline TAXM file ((len - 5) % 8 != 0) must return an explicit Err
+        inline_map.push(0xFF);
+        std::fs::write(dir.join("testdb_mapping"), &inline_map)?;
+        let trunc_res = parse_colabfold_tsv_quartet_with_limits(
+            quartet,
+            dir,
+            QuartetCorpusLimits::default(),
+            |_| Ok(()),
+        );
+        assert!(trunc_res.is_err());
         Ok(())
     }
 }

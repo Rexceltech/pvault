@@ -661,10 +661,6 @@ impl StreamingMetadataBuilder {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single-pass external K-way tournament merge over spooled front-coded accession runs and seq_to_acc_slot emission"
-    )]
     fn write_accession_external_merge<W: Write>(
         &mut self,
         species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
@@ -681,120 +677,14 @@ impl StreamingMetadataBuilder {
             .spool_dir
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Missing spool_dir during accession merge"))?;
-        let mut acc_arena_spool = BufTempFile::create(dir)?;
-        let num_buckets = (self.num_seqs as usize).div_ceil(ACC_BUCKET_SIZE);
-        let mut acc_bucket_offsets = Vec::with_capacity(num_buckets + 1);
-        let mut fence_builder = SuperblockFenceBuilder::with_bucket_capacity(num_buckets);
-        let mut acc_arena_bytes = 0u64;
-
+        let mut state =
+            ExternalAccMergeBatchState::new(dir, self.num_seqs as usize, self.page_codec)?;
         let run_files = std::mem::take(&mut self.acc_runs);
-        let page_codec = self.page_codec;
-
-        let mut batch_arena = String::with_capacity(MERGE_BATCH_SEQS * 20);
-        let mut batch_offsets = Vec::with_capacity(MERGE_BATCH_SEQS + 1);
-        batch_offsets.push(0u32);
-        let mut batch_seq_ids = Vec::with_capacity(MERGE_BATCH_SEQS);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "MERGE_BATCH_SEQS is 262,144 (< u32::MAX)"
-        )]
-        let batch_indices: Vec<u32> = (0..(MERGE_BATCH_SEQS as u32)).collect();
-        let mut seq_to_acc_slot = vec![0u32; self.num_seqs as usize];
-        let mut sorted_rank = 0usize;
-
-        let flush_batch = |batch_arena: &mut String,
-                           batch_offsets: &mut Vec<u32>,
-                           batch_seq_ids: &mut Vec<u32>,
-                           acc_bucket_offsets: &mut Vec<u64>,
-                           fence_builder: &mut SuperblockFenceBuilder,
-                           acc_arena_bytes: &mut u64,
-                           acc_arena_spool: &mut BufTempFile|
-         -> anyhow::Result<()> {
-            let count = batch_seq_ids.len();
-            if count == 0 {
-                return Ok(());
-            }
-            for bucket_slots in batch_indices[..count].chunks(ACC_BUCKET_SIZE) {
-                let idx = bucket_slots[0] as usize;
-                let acc =
-                    &batch_arena[batch_offsets[idx] as usize..batch_offsets[idx + 1] as usize];
-                fence_builder.push_bucket_slot0(acc);
-            }
-            let encoded = Self::encode_bucket_batch(
-                batch_arena,
-                batch_offsets,
-                &batch_indices[..count],
-                Some(batch_seq_ids),
-                species_map,
-                use_u24_seq_id,
-                page_codec,
-            )?;
-            for b in encoded {
-                acc_bucket_offsets.push(*acc_arena_bytes);
-                *acc_arena_bytes = acc_arena_bytes
-                    .checked_add(b.len() as u64)
-                    .ok_or_else(|| anyhow::anyhow!("acc_bucket_arena overflow"))?;
-                acc_arena_spool.writer.write_all(&b)?;
-            }
-            batch_arena.clear();
-            batch_offsets.clear();
-            batch_offsets.push(0);
-            batch_seq_ids.clear();
-            Ok(())
-        };
 
         ExternalKWayMerger::<AccRunRecord>::merge_runs(run_files, 128 * 1024, |rec| {
-            let bucket_idx = sorted_rank / ACC_BUCKET_SIZE;
-            let slot_in_bucket = sorted_rank % ACC_BUCKET_SIZE;
-            if let Ok(b_u32) = u32::try_from(bucket_idx)
-                && let Ok(s_u32) = u32::try_from(slot_in_bucket)
-                && let Some(slot_ref) = seq_to_acc_slot.get_mut(rec.seq_id as usize)
-            {
-                *slot_ref = (b_u32 << 7) | (s_u32 & 0x7F);
-            }
-            sorted_rank += 1;
-
-            if let Ok(acc_str) = std::str::from_utf8(&rec.acc) {
-                batch_arena.push_str(acc_str);
-            }
-            batch_offsets.push(u32::try_from(batch_arena.len())?);
-            batch_seq_ids.push(rec.seq_id);
-            if batch_seq_ids.len() == MERGE_BATCH_SEQS {
-                flush_batch(
-                    &mut batch_arena,
-                    &mut batch_offsets,
-                    &mut batch_seq_ids,
-                    &mut acc_bucket_offsets,
-                    &mut fence_builder,
-                    &mut acc_arena_bytes,
-                    &mut acc_arena_spool,
-                )?;
-            }
-            Ok(())
+            state.push_record(rec, species_map, use_u24_seq_id)
         })?;
-
-        if !batch_seq_ids.is_empty() {
-            flush_batch(
-                &mut batch_arena,
-                &mut batch_offsets,
-                &mut batch_seq_ids,
-                &mut acc_bucket_offsets,
-                &mut fence_builder,
-                &mut acc_arena_bytes,
-                &mut acc_arena_spool,
-            )?;
-        }
-        acc_bucket_offsets.push(acc_arena_bytes);
-
-        write_pod_slice_io(out, &acc_bucket_offsets)?;
-        drop(acc_bucket_offsets);
-        fence_builder.write_into(out)?;
-
-        let mut arena_reader = acc_arena_spool.into_reader()?;
-        write_u64_io(out, acc_arena_bytes)?;
-        std::io::copy(&mut arena_reader, out)?;
-        write_pod_slice_io(out, &seq_to_acc_slot)?;
-        Ok(())
+        state.finish_into(species_map, use_u24_seq_id, out)
     }
 
     /// Streams the complete serialized Section 4 (`MetadataIndex` `V2Csr64`) binary representation directly into `out`.
@@ -980,6 +870,140 @@ impl SuperblockFenceBuilder {
         write_pod_slice_io(out, &self.sb_first_offsets)?;
         write_byte_slice_u64_io(out, &self.sb_first_bytes)?;
         write_pod_slice_io(out, &self.acc_bucket_fences)?;
+        Ok(())
+    }
+}
+
+struct ExternalAccMergeBatchState {
+    acc_arena_spool: BufTempFile,
+    acc_bucket_offsets: Vec<u64>,
+    fence_builder: SuperblockFenceBuilder,
+    acc_arena_bytes: u64,
+    page_codec: HeaderPageCodec,
+    batch_arena: String,
+    batch_offsets: Vec<u32>,
+    batch_seq_ids: Vec<u32>,
+    batch_indices: Vec<u32>,
+    seq_to_acc_slot: Vec<u32>,
+    sorted_rank: usize,
+}
+
+impl ExternalAccMergeBatchState {
+    fn new(
+        dir: &std::path::Path,
+        num_seqs: usize,
+        page_codec: HeaderPageCodec,
+    ) -> anyhow::Result<Self> {
+        let acc_arena_spool = BufTempFile::create(dir)?;
+        let num_buckets = num_seqs.div_ceil(ACC_BUCKET_SIZE);
+        let mut batch_offsets = Vec::with_capacity(MERGE_BATCH_SEQS + 1);
+        batch_offsets.push(0u32);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "MERGE_BATCH_SEQS is 262,144 (< u32::MAX)"
+        )]
+        let batch_indices: Vec<u32> = (0..(MERGE_BATCH_SEQS as u32)).collect();
+        Ok(Self {
+            acc_arena_spool,
+            acc_bucket_offsets: Vec::with_capacity(num_buckets + 1),
+            fence_builder: SuperblockFenceBuilder::with_bucket_capacity(num_buckets),
+            acc_arena_bytes: 0,
+            page_codec,
+            batch_arena: String::with_capacity(MERGE_BATCH_SEQS * 20),
+            batch_offsets,
+            batch_seq_ids: Vec::with_capacity(MERGE_BATCH_SEQS),
+            batch_indices,
+            seq_to_acc_slot: vec![0u32; num_seqs],
+            sorted_rank: 0,
+        })
+    }
+
+    fn flush_batch(
+        &mut self,
+        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        use_u24_seq_id: bool,
+    ) -> anyhow::Result<()> {
+        let count = self.batch_seq_ids.len();
+        if count == 0 {
+            return Ok(());
+        }
+        for bucket_slots in self.batch_indices[..count].chunks(ACC_BUCKET_SIZE) {
+            let idx = bucket_slots[0] as usize;
+            let acc = &self.batch_arena
+                [self.batch_offsets[idx] as usize..self.batch_offsets[idx + 1] as usize];
+            self.fence_builder.push_bucket_slot0(acc);
+        }
+        let encoded = StreamingMetadataBuilder::encode_bucket_batch(
+            &self.batch_arena,
+            &self.batch_offsets,
+            &self.batch_indices[..count],
+            Some(&self.batch_seq_ids),
+            species_map,
+            use_u24_seq_id,
+            self.page_codec,
+        )?;
+        for b in encoded {
+            self.acc_bucket_offsets.push(self.acc_arena_bytes);
+            self.acc_arena_bytes = self
+                .acc_arena_bytes
+                .checked_add(b.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("acc_bucket_arena overflow"))?;
+            self.acc_arena_spool.writer.write_all(&b)?;
+        }
+        self.batch_arena.clear();
+        self.batch_offsets.clear();
+        self.batch_offsets.push(0);
+        self.batch_seq_ids.clear();
+        Ok(())
+    }
+
+    fn push_record(
+        &mut self,
+        rec: &AccRunRecord,
+        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        use_u24_seq_id: bool,
+    ) -> anyhow::Result<()> {
+        let bucket_idx = self.sorted_rank / ACC_BUCKET_SIZE;
+        let slot_in_bucket = self.sorted_rank % ACC_BUCKET_SIZE;
+        if let Ok(b_u32) = u32::try_from(bucket_idx)
+            && let Ok(s_u32) = u32::try_from(slot_in_bucket)
+            && let Some(slot_ref) = self.seq_to_acc_slot.get_mut(rec.seq_id as usize)
+        {
+            *slot_ref = (b_u32 << 7) | (s_u32 & 0x7F);
+        }
+        self.sorted_rank += 1;
+
+        if let Ok(acc_str) = std::str::from_utf8(&rec.acc) {
+            self.batch_arena.push_str(acc_str);
+        }
+        self.batch_offsets
+            .push(u32::try_from(self.batch_arena.len())?);
+        self.batch_seq_ids.push(rec.seq_id);
+        if self.batch_seq_ids.len() == MERGE_BATCH_SEQS {
+            self.flush_batch(species_map, use_u24_seq_id)?;
+        }
+        Ok(())
+    }
+
+    fn finish_into<W: Write>(
+        mut self,
+        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        use_u24_seq_id: bool,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        if !self.batch_seq_ids.is_empty() {
+            self.flush_batch(species_map, use_u24_seq_id)?;
+        }
+        self.acc_bucket_offsets.push(self.acc_arena_bytes);
+
+        write_pod_slice_io(out, &self.acc_bucket_offsets)?;
+        drop(self.acc_bucket_offsets);
+        self.fence_builder.write_into(out)?;
+
+        let mut arena_reader = self.acc_arena_spool.into_reader()?;
+        write_u64_io(out, self.acc_arena_bytes)?;
+        std::io::copy(&mut arena_reader, out)?;
+        write_pod_slice_io(out, &self.seq_to_acc_slot)?;
         Ok(())
     }
 }

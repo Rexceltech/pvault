@@ -614,8 +614,25 @@ impl PackedFfindexSpan {
 pub enum FfindexSpanDirectory {
     /// Dense `0..N` `MemberSeqId` layout (`O(1)` direct array indexing, 8 bytes/record).
     DenseByMemberRank(Vec<Option<PackedFfindexSpan>>),
-    /// Sparse or non-contiguous `MemberSeqId` layout (`O(log N)` binary search).
-    SparseSorted(Vec<(MemberSeqId, PackedFfindexSpan)>),
+    /// Sparse or non-contiguous `MemberSeqId` layout (`O(log N)` binary search, 12 bytes/record `SoA`).
+    SparseSorted {
+        mids: Vec<u32>,
+        spans: Vec<PackedFfindexSpan>,
+    },
+}
+
+fn peek_last_ffindex_record_id(bytes: &[u8]) -> Option<u32> {
+    let trimmed = trim_ascii_slice(bytes);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_line_start = trimmed
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |pos| pos + 1);
+    let last_line = trim_ascii_slice(&trimmed[last_line_start..]);
+    let first_col = last_line.split(|&b| b == b'\t').next()?;
+    parse_ascii_u32(first_col)
 }
 
 impl FfindexSpanDirectory {
@@ -628,10 +645,15 @@ impl FfindexSpanDirectory {
             return Ok(Self::DenseByMemberRank(Vec::new()));
         };
         let bytes = &idx_mmap[..];
-        let est_records = (bytes.len() / 16).max(64).min(max_dense_mem_id as usize);
+        let est_records = peek_last_ffindex_record_id(bytes)
+            .filter(|&id| id <= max_dense_mem_id)
+            .map_or_else(
+                || (bytes.len() / 16).max(64).min(max_dense_mem_id as usize),
+                |id| (id as usize).saturating_add(1),
+            );
         let mut dense: Option<Vec<Option<PackedFfindexSpan>>> =
             Some(Vec::with_capacity(est_records));
-        let mut sparse: Vec<(MemberSeqId, PackedFfindexSpan)> = Vec::new();
+        let mut sparse_pairs: Vec<(u32, PackedFfindexSpan)> = Vec::new();
         let mut cursor = 0usize;
 
         while cursor < bytes.len() {
@@ -652,30 +674,34 @@ impl FfindexSpanDirectory {
             else {
                 anyhow::bail!("Malformed ffindex line in {}", index_path.display());
             };
-            let Some(record_id) = parse_ascii_u32(id_s) else {
-                continue;
-            };
-            let Some(offset) = parse_ascii_u64(off_s) else {
-                continue;
-            };
-            let Some(length) = parse_ascii_u64(len_s) else {
-                continue;
+            let (Some(record_id), Some(offset), Some(length)) = (
+                parse_ascii_u32(id_s),
+                parse_ascii_u64(off_s),
+                parse_ascii_u64(len_s),
+            ) else {
+                anyhow::bail!("Malformed numeric ffindex span in {}", index_path.display());
             };
             if offset
                 .checked_add(length)
                 .is_none_or(|end| end > data_file_len)
             {
                 anyhow::bail!(
-                    "ffindex span {offset}..+{length} exceeds data length {data_file_len}"
+                    "ffindex span {offset}..+{length} exceeds data length {data_file_len} in {}",
+                    index_path.display()
                 );
             }
             let Some(span) = PackedFfindexSpan::new(offset, length) else {
-                continue;
+                anyhow::bail!(
+                    "Invalid ffindex span offset={offset} length={length} in {}",
+                    index_path.display()
+                );
             };
 
             if let Some(ref mut d_vec) = dense {
                 let id_usize = record_id as usize;
-                let dense_limit = d_vec.len().saturating_add(4096).saturating_mul(2);
+                let dense_limit = d_vec
+                    .capacity()
+                    .max(d_vec.len().saturating_add(4096).saturating_mul(2));
                 if record_id <= max_dense_mem_id && id_usize <= dense_limit {
                     if d_vec.len() <= id_usize {
                         d_vec.resize(id_usize + 1, None);
@@ -687,21 +713,27 @@ impl FfindexSpanDirectory {
                     if let Some(sp) = opt
                         && let Ok(idx_u32) = u32::try_from(idx)
                     {
-                        sparse.push((MemberSeqId(idx_u32), sp));
+                        sparse_pairs.push((idx_u32, sp));
                     }
                 }
                 dense = None;
             }
-            sparse.push((MemberSeqId(record_id), span));
+            sparse_pairs.push((record_id, span));
         }
 
         if let Some(d_vec) = dense {
             Ok(Self::DenseByMemberRank(d_vec))
         } else {
-            if !sparse.is_sorted_by_key(|&(mid, _)| mid) {
-                sparse.sort_unstable_by_key(|&(mid, _)| mid);
+            if !sparse_pairs.is_sorted_by_key(|&(mid, _)| mid) {
+                sparse_pairs.sort_unstable_by_key(|&(mid, _)| mid);
             }
-            Ok(Self::SparseSorted(sparse))
+            let mut mids = Vec::with_capacity(sparse_pairs.len());
+            let mut spans = Vec::with_capacity(sparse_pairs.len());
+            for (m, s) in sparse_pairs {
+                mids.push(m);
+                spans.push(s);
+            }
+            Ok(Self::SparseSorted { mids, spans })
         }
     }
 
@@ -710,11 +742,45 @@ impl FfindexSpanDirectory {
     pub fn get(&self, mid: MemberSeqId) -> Option<PackedFfindexSpan> {
         match self {
             Self::DenseByMemberRank(slots) => slots.get(mid.0 as usize).copied().flatten(),
-            Self::SparseSorted(entries) => {
-                let idx = entries.binary_search_by_key(&mid, |&(k, _)| k).ok()?;
-                Some(entries[idx].1)
+            Self::SparseSorted { mids, spans } => {
+                let idx = mids.binary_search(&mid.0).ok()?;
+                spans.get(idx).copied()
             }
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn max_member_id_bound(&self) -> usize {
+        match self {
+            Self::DenseByMemberRank(slots) => slots.len(),
+            Self::SparseSorted { mids, .. } => {
+                mids.last().map_or(0, |&m| (m as usize).saturating_add(1))
+            }
+        }
+    }
+
+    pub fn for_each_entry<F>(&self, mut f: F) -> anyhow::Result<()>
+    where
+        F: FnMut(MemberSeqId, PackedFfindexSpan) -> anyhow::Result<()>,
+    {
+        match self {
+            Self::DenseByMemberRank(slots) => {
+                for (idx, &opt) in slots.iter().enumerate() {
+                    if let Some(sp) = opt
+                        && let Ok(mid) = u32::try_from(idx)
+                    {
+                        f(MemberSeqId(mid), sp)?;
+                    }
+                }
+            }
+            Self::SparseSorted { mids, spans } => {
+                for (&mid, &sp) in mids.iter().zip(spans.iter()) {
+                    f(MemberSeqId(mid), sp)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

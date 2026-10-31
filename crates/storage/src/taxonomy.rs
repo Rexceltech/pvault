@@ -327,10 +327,12 @@ pub enum TaxonomyInputSource {
     MmseqsBinaryDump(PathBuf),
     /// Standard NCBI `taxdump` directory containing `nodes.dmp`, `names.dmp`, and optional `merged.dmp`.
     NcbiTaxdumpDir(PathBuf),
+    /// Gzipped NCBI `taxdump.tar.gz` / `.tgz` archive containing `nodes.dmp`, `names.dmp`, and optional `merged.dmp`.
+    NcbiTaxdumpTarGz(PathBuf),
 }
 
 impl TaxonomyInputSource {
-    /// Auto-detects whether `path` is an NCBI `taxdump` directory or an `MMseqs2` binary `*_taxonomy` file.
+    /// Auto-detects whether `path` is an NCBI `taxdump` directory, `.tar.gz` archive, or `MMseqs2` binary `*_taxonomy` file.
     ///
     /// # Errors
     /// Returns an error if `path` does not exist or cannot be classified.
@@ -359,6 +361,13 @@ impl TaxonomyInputSource {
                 "Directory {} contains neither nodes.dmp nor a *_taxonomy binary dump",
                 p.display()
             );
+        }
+        let has_tgz_ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz") || ext.eq_ignore_ascii_case("gz"));
+        if has_tgz_ext {
+            return Ok(Self::NcbiTaxdumpTarGz(p.to_path_buf()));
         }
         Ok(Self::MmseqsBinaryDump(p.to_path_buf()))
     }
@@ -534,6 +543,7 @@ impl TaxPvtaxBuilder {
         let (nodes, merged_lookup, max_tax_id, artifact) = match source {
             TaxonomyInputSource::MmseqsBinaryDump(p) => Self::parse_mmseqs_binary(p)?,
             TaxonomyInputSource::NcbiTaxdumpDir(p) => Self::parse_ncbi_taxdump_dir(p)?,
+            TaxonomyInputSource::NcbiTaxdumpTarGz(p) => Self::parse_ncbi_taxdump_tar_gz(p)?,
         };
         let bytes = Self::compile_bytes(
             &nodes,
@@ -582,6 +592,7 @@ impl TaxPvtaxBuilder {
         let (nodes, merged_lookup, max_tax_id, artifact) = match source {
             TaxonomyInputSource::MmseqsBinaryDump(p) => Self::parse_mmseqs_binary(p)?,
             TaxonomyInputSource::NcbiTaxdumpDir(p) => Self::parse_ncbi_taxdump_dir(p)?,
+            TaxonomyInputSource::NcbiTaxdumpTarGz(p) => Self::parse_ncbi_taxdump_tar_gz(p)?,
         };
         let bytes = Self::compile_bytes(
             &nodes,
@@ -700,10 +711,10 @@ impl TaxPvtaxBuilder {
         Ok((parsed_nodes, lookup, layout.max_tax_id, artifact))
     }
 
-    fn parse_ncbi_names_dmp(names_path: &Path) -> Result<std::collections::HashMap<u32, String>> {
+    fn parse_ncbi_names_dmp<R: BufRead>(
+        reader: R,
+    ) -> Result<std::collections::HashMap<u32, String>> {
         let mut sci_names = std::collections::HashMap::<u32, String>::new();
-        let f = File::open(names_path)?;
-        let reader = BufReader::new(f);
         for line in reader.lines() {
             let line = line?;
             let mut parts = line.split('|').map(str::trim);
@@ -726,63 +737,52 @@ impl TaxPvtaxBuilder {
         Ok(sci_names)
     }
 
-    fn parse_ncbi_taxdump_dir(
-        dir: &Path,
+    fn parse_ncbi_taxdump_readers<R1: BufRead, R2: BufRead, R3: BufRead>(
+        source_label: &Path,
+        nodes_reader: R1,
+        names_reader: R2,
+        merged_reader: Option<R3>,
+        artifact: OwnedInputArtifact,
     ) -> Result<(Vec<ParsedTaxNode>, Vec<u32>, u32, OwnedInputArtifact)> {
-        let nodes_path = dir.join("nodes.dmp");
-        let names_path = dir.join("names.dmp");
-        let merged_path = dir.join("merged.dmp");
-        ensure!(
-            nodes_path.is_file() && names_path.is_file(),
-            "NCBI taxdump directory {} must contain nodes.dmp and names.dmp",
-            dir.display()
-        );
-
-        let mut sci_names = Self::parse_ncbi_names_dmp(&names_path)?;
+        let mut sci_names = Self::parse_ncbi_names_dmp(names_reader)?;
         let mut nodes = Vec::<ParsedTaxNode>::new();
         let mut max_tax_id = 0u32;
-        {
-            let f = File::open(&nodes_path)?;
-            let reader = BufReader::new(f);
-            for line in reader.lines() {
-                let line = line?;
-                let mut parts = line.split('|').map(str::trim);
-                let Some(tid_str) = parts.next() else {
-                    continue;
-                };
-                let Some(parent_str) = parts.next() else {
-                    continue;
-                };
-                let Some(rank_str) = parts.next() else {
-                    continue;
-                };
-                let Ok(tax_id) = tid_str.parse::<u32>() else {
-                    continue;
-                };
-                let parent_tax_id = parent_str.parse::<u32>().unwrap_or(tax_id);
-                max_tax_id = max_tax_id.max(tax_id);
-                let scientific_name = sci_names
-                    .remove(&tax_id)
-                    .unwrap_or_else(|| format!("Taxon {tax_id}"));
-                nodes.push(ParsedTaxNode {
-                    tax_id,
-                    parent_tax_id,
-                    rank: TaxRankKind::from_rank_str(rank_str),
-                    scientific_name,
-                });
-            }
+        for line in nodes_reader.lines() {
+            let line = line?;
+            let mut parts = line.split('|').map(str::trim);
+            let Some(tid_str) = parts.next() else {
+                continue;
+            };
+            let Some(parent_str) = parts.next() else {
+                continue;
+            };
+            let Some(rank_str) = parts.next() else {
+                continue;
+            };
+            let Ok(tax_id) = tid_str.parse::<u32>() else {
+                continue;
+            };
+            let parent_tax_id = parent_str.parse::<u32>().unwrap_or(tax_id);
+            max_tax_id = max_tax_id.max(tax_id);
+            let scientific_name = sci_names
+                .remove(&tax_id)
+                .unwrap_or_else(|| format!("Taxon {tax_id}"));
+            nodes.push(ParsedTaxNode {
+                tax_id,
+                parent_tax_id,
+                rank: TaxRankKind::from_rank_str(rank_str),
+                scientific_name,
+            });
         }
         ensure!(
             !nodes.is_empty(),
             "No taxonomy nodes parsed from {}",
-            nodes_path.display()
+            source_label.display()
         );
 
         let mut merged_pairs = Vec::<(u32, u32)>::new();
-        if merged_path.is_file() {
-            let f = File::open(&merged_path)?;
-            let reader = BufReader::new(f);
-            for line in reader.lines() {
+        if let Some(m_reader) = merged_reader {
+            for line in m_reader.lines() {
                 let line = line?;
                 let mut parts = line.split('|').map(str::trim);
                 if let (Some(old_s), Some(new_s)) = (parts.next(), parts.next())
@@ -810,10 +810,110 @@ impl TaxPvtaxBuilder {
                 lookup[old_id as usize] = target;
             }
         }
+        Ok((nodes, lookup, max_tax_id, artifact))
+    }
 
+    fn parse_ncbi_taxdump_dir(
+        dir: &Path,
+    ) -> Result<(Vec<ParsedTaxNode>, Vec<u32>, u32, OwnedInputArtifact)> {
+        let nodes_path = dir.join("nodes.dmp");
+        let names_path = dir.join("names.dmp");
+        let merged_path = dir.join("merged.dmp");
+        ensure!(
+            nodes_path.is_file() && names_path.is_file(),
+            "NCBI taxdump directory {} must contain nodes.dmp and names.dmp",
+            dir.display()
+        );
         let nodes_len = std::fs::metadata(&nodes_path)?.len();
         let artifact = OwnedInputArtifact::new("nodes.dmp", nodes_len, None);
-        Ok((nodes, lookup, max_tax_id, artifact))
+        let nodes_reader = BufReader::new(File::open(&nodes_path)?);
+        let names_reader = BufReader::new(File::open(&names_path)?);
+        let merged_reader = if merged_path.is_file() {
+            Some(BufReader::new(File::open(&merged_path)?))
+        } else {
+            None
+        };
+        Self::parse_ncbi_taxdump_readers(dir, nodes_reader, names_reader, merged_reader, artifact)
+    }
+
+    fn parse_ncbi_taxdump_tar_gz(
+        tar_gz_path: &Path,
+    ) -> Result<(Vec<ParsedTaxNode>, Vec<u32>, u32, OwnedInputArtifact)> {
+        use std::io::Read as _;
+        let file = File::open(tar_gz_path)
+            .with_context(|| format!("Failed to open {}", tar_gz_path.display()))?;
+        let file_len = file.metadata()?.len();
+        let mut gz = flate2::read::GzDecoder::new(BufReader::new(file));
+        let mut nodes_bytes = Vec::<u8>::new();
+        let mut names_bytes = Vec::<u8>::new();
+        let mut merged_bytes = Vec::<u8>::new();
+        let mut hdr = [0u8; 512];
+
+        loop {
+            match gz.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            if hdr.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let entry_name = std::str::from_utf8(&hdr[..name_end]).unwrap_or("");
+            let base_name = Path::new(entry_name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(entry_name);
+            let size_end = hdr[124..136]
+                .iter()
+                .position(|&b| b == 0 || b == b' ')
+                .unwrap_or(12);
+            let size_str = std::str::from_utf8(&hdr[124..124 + size_end])
+                .unwrap_or("0")
+                .trim();
+            let entry_size = usize::from_str_radix(size_str, 8).unwrap_or(0);
+            let padded_size = (entry_size + 511) & !511;
+
+            match base_name {
+                "nodes.dmp" => {
+                    nodes_bytes.resize(entry_size, 0);
+                    gz.read_exact(&mut nodes_bytes)?;
+                }
+                "names.dmp" => {
+                    names_bytes.resize(entry_size, 0);
+                    gz.read_exact(&mut names_bytes)?;
+                }
+                "merged.dmp" => {
+                    merged_bytes.resize(entry_size, 0);
+                    gz.read_exact(&mut merged_bytes)?;
+                }
+                _ => {
+                    std::io::copy(&mut (&mut gz).take(entry_size as u64), &mut std::io::sink())?;
+                }
+            }
+            let rem_pad = padded_size.saturating_sub(entry_size);
+            if rem_pad > 0 {
+                std::io::copy(&mut (&mut gz).take(rem_pad as u64), &mut std::io::sink())?;
+            }
+        }
+        ensure!(
+            !nodes_bytes.is_empty() && !names_bytes.is_empty(),
+            "Archive {} is missing nodes.dmp or names.dmp",
+            tar_gz_path.display()
+        );
+        let file_name = tar_gz_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("taxdump.tar.gz");
+        let artifact = OwnedInputArtifact::new(file_name, file_len, None);
+        let merged_opt = (!merged_bytes.is_empty()).then(|| std::io::Cursor::new(merged_bytes));
+        Self::parse_ncbi_taxdump_readers(
+            tar_gz_path,
+            std::io::Cursor::new(nodes_bytes),
+            std::io::Cursor::new(names_bytes),
+            merged_opt,
+            artifact,
+        )
     }
 
     fn compute_euler_tour(nodes: &[ParsedTaxNode], lookup: &[u32]) -> EulerTourState {
@@ -896,7 +996,7 @@ impl TaxPvtaxBuilder {
         tour
     }
 
-    fn build_sec4_names_bytes(nodes: &[ParsedTaxNode]) -> Vec<u8> {
+    fn build_sec4_names_bytes(nodes: &[ParsedTaxNode], tour: &EulerTourState) -> Vec<u8> {
         let n_nodes = nodes.len();
         let mut sec4_bytes = Vec::<u8>::with_capacity(n_nodes * 28);
         sec4_bytes.extend_from_slice(&(n_nodes as u64).to_le_bytes());
@@ -915,11 +1015,13 @@ impl TaxPvtaxBuilder {
         #[expect(clippy::cast_possible_truncation, reason = "n_nodes < 2^24")]
         let mut name_order: Vec<u32> = (0..n_nodes as u32).collect();
         name_order.sort_unstable_by(|&a, &b| {
-            cmp_ascii_case_insensitive(
-                &nodes[a as usize].scientific_name,
-                &nodes[b as usize].scientific_name,
-            )
-            .then_with(|| nodes[a as usize].tax_id.cmp(&nodes[b as usize].tax_id))
+            let ua = a as usize;
+            let ub = b as usize;
+            let span_a = tour.dfs_end[ua].saturating_sub(tour.dfs_start[ua]);
+            let span_b = tour.dfs_end[ub].saturating_sub(tour.dfs_start[ub]);
+            cmp_ascii_case_insensitive(&nodes[ua].scientific_name, &nodes[ub].scientific_name)
+                .then_with(|| span_b.cmp(&span_a))
+                .then_with(|| nodes[ua].tax_id.cmp(&nodes[ub].tax_id))
         });
         for idx in &name_order {
             sec4_bytes.extend_from_slice(&idx.to_le_bytes());
@@ -957,7 +1059,7 @@ impl TaxPvtaxBuilder {
             });
         }
 
-        let sec4_bytes = Self::build_sec4_names_bytes(nodes);
+        let sec4_bytes = Self::build_sec4_names_bytes(nodes, &tour);
 
         let sec1_slice: &[u8] = bytemuck::cast_slice(&tour.clade_nodes);
         let sec2_slice: &[u8] = bytemuck::cast_slice(&raw_nodes);
@@ -1610,6 +1712,10 @@ impl TaxPvtaxView {
     }
 
     /// Resolves a case-insensitive scientific name (`"Mammalia"`, `"Homo sapiens"`) to its canonical `TaxId` in $O(\log N)$ time.
+    ///
+    /// When NCBI homonyms share the same scientific name (e.g., `"Bacteria"` for superkingdom `TaxId(2)`
+    /// vs. walking-stick genus `TaxId(629395)`), the lower-bound entry in `name_order` is returned,
+    /// which deterministically selects the largest clade subtree.
     #[must_use]
     pub fn resolve_name_to_tax_id(&self, query_name: &str) -> Option<TaxId> {
         let target = query_name.trim();
@@ -1625,16 +1731,20 @@ impl TaxPvtaxView {
                 .sci_names
                 .get(self.backing.as_bytes(), node_idx)
                 .unwrap_or("");
-            match cmp_ascii_case_insensitive(cand, target) {
-                std::cmp::Ordering::Less => left = mid + 1,
-                std::cmp::Ordering::Greater => right = mid,
-                std::cmp::Ordering::Equal => {
-                    let raw = self.raw_nodes().get(node_idx)?;
-                    return TaxId::new(u32::from_le(raw.tax_id_le));
-                }
+            if cmp_ascii_case_insensitive(cand, target) == std::cmp::Ordering::Less {
+                left = mid + 1;
+            } else {
+                right = mid;
             }
         }
-        None
+        let &raw_idx = order.get(left)?;
+        let node_idx = u32::from_le(raw_idx) as usize;
+        let cand = self.sci_names.get(self.backing.as_bytes(), node_idx)?;
+        if cmp_ascii_case_insensitive(cand, target) != std::cmp::Ordering::Equal {
+            return None;
+        }
+        let raw = self.raw_nodes().get(node_idx)?;
+        TaxId::new(u32::from_le(raw.tax_id_le))
     }
 
     /// Resolves a [`CladeSelector`] (`ByTaxId` or `ByName`) into `(canonical_tax_id, EulerInterval, scientific_name)`.
@@ -1729,25 +1839,27 @@ mod tests {
         std::fs::write(
             taxdump_dir.join("nodes.dmp"),
             "1\t|\t1\t|\tno rank\t|\n\
-             2\t|\t1\t|\tsuperkingdom\t|\n\
-             562\t|\t2\t|\tspecies\t|\n\
-             83333\t|\t562\t|\tstrain\t|\n\
-             2759\t|\t1\t|\tsuperkingdom\t|\n\
-             40674\t|\t2759\t|\tclass\t|\n\
-             9606\t|\t40674\t|\tspecies\t|\n\
-             10090\t|\t40674\t|\tspecies\t|\n",
+              2\t|\t1\t|\tsuperkingdom\t|\n\
+              562\t|\t2\t|\tspecies\t|\n\
+              83333\t|\t562\t|\tstrain\t|\n\
+              2759\t|\t1\t|\tsuperkingdom\t|\n\
+              40674\t|\t2759\t|\tclass\t|\n\
+              9606\t|\t40674\t|\tspecies\t|\n\
+              10090\t|\t40674\t|\tspecies\t|\n\
+              629395\t|\t2759\t|\tgenus\t|\n",
         )
         .unwrap();
         std::fs::write(
             taxdump_dir.join("names.dmp"),
             "1\t|\troot\t|\t\t|\tscientific name\t|\n\
-             2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
-             562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
-             83333\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|\n\
-             2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
-             40674\t|\tMammalia\t|\t\t|\tscientific name\t|\n\
-             9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
-             10090\t|\tMus musculus\t|\t\t|\tscientific name\t|\n",
+              2\t|\tBacteria\t|\tBacteria <bacteria>\t|\tscientific name\t|\n\
+              562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+              83333\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|\n\
+              2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+              40674\t|\tMammalia\t|\t\t|\tscientific name\t|\n\
+              9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
+              10090\t|\tMus musculus\t|\t\t|\tscientific name\t|\n\
+              629395\t|\tBacteria\t|\tBacteria <walking sticks>\t|\tscientific name\t|\n",
         )
         .unwrap();
         std::fs::write(taxdump_dir.join("merged.dmp"), "99999\t|\t9606\t|\n").unwrap();
@@ -1755,10 +1867,13 @@ mod tests {
         let source = TaxonomyInputSource::detect(&taxdump_dir).unwrap();
         let pvtax_path = tmp.path().join("tax.pvtax");
         let stats = TaxPvtaxBuilder::build_to_file(&source, &pvtax_path, "2026_01").unwrap();
-        assert_eq!(stats.num_nodes, 8);
+        assert_eq!(stats.num_nodes, 9);
         assert_eq!(stats.num_internal_clades, 5);
 
         let view = TaxPvtaxView::open(&pvtax_path, IntegrityPolicy::VerifyAllCrc32c).unwrap();
+        // Homonym "Bacteria" must resolve to superkingdom TaxId(2), not walking-stick genus TaxId(629395)
+        assert_eq!(view.resolve_name_to_tax_id("Bacteria"), TaxId::new(2));
+        assert_eq!(view.resolve_name_to_tax_id("bacteria"), TaxId::new(2));
         let prov = view.provenance().unwrap().unwrap();
         assert_eq!(prov.preset, ProvenancePreset::NcbiTaxonomy);
         assert_eq!(prov.release_version, "2026_01");

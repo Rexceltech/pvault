@@ -380,122 +380,56 @@ impl<'a> Parser<'a> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "maps all 14 biophysics metric aliases plus motif predicates"
-    )]
+    fn resolve_tier3a_biophysics_metric(field_lower: &str) -> Option<(BiophysicsMetric, bool)> {
+        match field_lower {
+            "pi" | "isoelectric_point" => Some((BiophysicsMetric::IsoelectricPoint, false)),
+            "charge" | "net_charge" | "charge_ph74" => {
+                Some((BiophysicsMetric::NetChargePh74, false))
+            }
+            "gravy" | "hydropathy" => Some((BiophysicsMetric::Gravy, false)),
+            "cys" | "cysteines" | "cys_count" => Some((BiophysicsMetric::CysCount, false)),
+            "cys_pct" | "cysteine_pct" => Some((BiophysicsMetric::CysPct, true)),
+            "aromatic_pct" | "aromaticity" => Some((BiophysicsMetric::AromaticPct, true)),
+            "trp_tyr" | "wy_count" => Some((BiophysicsMetric::TrpTyrCount, false)),
+            "seq_entropy" | "entropy" | "composition_entropy" => {
+                Some((BiophysicsMetric::ShannonEntropyBits, false))
+            }
+            "mw" | "mol_weight" | "da" => Some((BiophysicsMetric::MolecularWeightDa, false)),
+            "aliphatic_index" | "aliphatic" | "ai" => {
+                Some((BiophysicsMetric::AliphaticIndex, false))
+            }
+            "pro" | "prolines" | "pro_count" => Some((BiophysicsMetric::ProCount, false)),
+            "a280" | "uv280" | "ext_coeff_280" => Some((BiophysicsMetric::Uv280Extinction, false)),
+            "fcr" | "charged_fraction" | "charged_pct" => {
+                Some((BiophysicsMetric::FractionChargedResidues, false))
+            }
+            "max_hydro_19" | "tm_hydropathy" | "max_hydro" | "hydro_window_19" => {
+                Some((BiophysicsMetric::MaxHydropathyWindow19, false))
+            }
+            _ => None,
+        }
+    }
+
     fn parse_tier3a_field_predicate(
         &mut self,
         field_lower: &str,
         field_raw: &'a str,
         field_offset: usize,
     ) -> anyhow::Result<FieldPredicate> {
-        match field_lower {
-            "motif" | "prosite" | "pattern" | "elm" | "slim" => {
-                self.parse_motif_predicate(field_raw, false)
-            }
-            "pi" | "isoelectric_point" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::IsoelectricPoint,
-                    pred: np,
-                })
-            }
-            "charge" | "net_charge" | "charge_ph74" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::NetChargePh74,
-                    pred: np,
-                })
-            }
-            "gravy" | "hydropathy" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::Gravy,
-                    pred: np,
-                })
-            }
-            "cys" | "cysteines" | "cys_count" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::CysCount,
-                    pred: np,
-                })
-            }
-            "cys_pct" | "cysteine_pct" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_pct_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::CysPct,
-                    pred: np,
-                })
-            }
-            "aromatic_pct" | "aromaticity" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_pct_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::AromaticPct,
-                    pred: np,
-                })
-            }
-            "trp_tyr" | "wy_count" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::TrpTyrCount,
-                    pred: np,
-                })
-            }
-            "seq_entropy" | "entropy" | "composition_entropy" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::ShannonEntropyBits,
-                    pred: np,
-                })
-            }
-            "mw" | "mol_weight" | "da" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::MolecularWeightDa,
-                    pred: np,
-                })
-            }
-            "aliphatic_index" | "aliphatic" | "ai" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::AliphaticIndex,
-                    pred: np,
-                })
-            }
-            "pro" | "prolines" | "pro_count" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::ProCount,
-                    pred: np,
-                })
-            }
-            "a280" | "uv280" | "ext_coeff_280" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::Uv280Extinction,
-                    pred: np,
-                })
-            }
-            "fcr" | "charged_fraction" | "charged_pct" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::FractionChargedResidues,
-                    pred: np,
-                })
-            }
-            "max_hydro_19" | "tm_hydropathy" | "max_hydro" | "hydro_window_19" => {
-                let np = self.parse_numeric_predicate(field_raw, parse_f32)?;
-                Ok(FieldPredicate::Biophysics1d {
-                    metric: BiophysicsMetric::MaxHydropathyWindow19,
-                    pred: np,
-                })
-            }
-            _ => anyhow::bail!(
-                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, clade, clade_id, species, family, tier, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, min_plddt, resolution, source, license, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
-            ),
+        if matches!(
+            field_lower,
+            "motif" | "prosite" | "pattern" | "elm" | "slim"
+        ) {
+            return self.parse_motif_predicate(field_raw, false);
         }
+        if let Some((metric, is_pct)) = Self::resolve_tier3a_biophysics_metric(field_lower) {
+            let parser_fn = if is_pct { parse_pct_f32 } else { parse_f32 };
+            let pred = self.parse_numeric_predicate(field_raw, parser_fn)?;
+            return Ok(FieldPredicate::Biophysics1d { metric, pred });
+        }
+        anyhow::bail!(
+            "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, clade, clade_id, species, family, tier, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, min_plddt, resolution, source, license, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
+        )
     }
 }
 

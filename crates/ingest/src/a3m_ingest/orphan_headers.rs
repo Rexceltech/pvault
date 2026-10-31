@@ -107,84 +107,154 @@ pub(crate) struct RawTaxmEntry {
 
 const _: () = assert!(core::mem::size_of::<RawTaxmEntry>() == 8);
 
-fn is_binary_taxm_mapping(map_path: &Path, file_len: u64, head: &[u8]) -> bool {
-    if file_len == 0 || !file_len.is_multiple_of(8) {
-        return false;
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct BinaryTaxmHeaderSpec {
+    header_offset: usize,
+    entries: usize,
+}
+
+fn classify_taxm_mapping(
+    map_path: &Path,
+    file_len: u64,
+    head: &[u8],
+) -> anyhow::Result<Option<BinaryTaxmHeaderSpec>> {
+    if file_len == 0 {
+        return Ok(None);
     }
+    if let Some(first4) = head.get(..4)
+        && u32::from_le_bytes([first4[0], first4[1], first4[2], first4[3]]) == MMSEQS_DBTYPE_TAXM
+    {
+        if file_len < 5 || !(file_len - 5).is_multiple_of(8) {
+            anyhow::bail!(
+                "Truncated MMseqs2 binary TAXM mapping file '{}' ({} bytes: (len - 5) is not a multiple of 8)",
+                map_path.display(),
+                file_len
+            );
+        }
+        return Ok(Some(BinaryTaxmHeaderSpec {
+            header_offset: 5,
+            entries: usize::try_from((file_len - 5) / 8)?,
+        }));
+    }
+
     let mut dbtype_os = map_path.as_os_str().to_os_string();
     dbtype_os.push(".dbtype");
     let dbtype_path = std::path::PathBuf::from(dbtype_os);
-    if let Ok(bytes) = std::fs::read(&dbtype_path)
-        && let Some(first4) = bytes.get(..4)
-        && u32::from_le_bytes([first4[0], first4[1], first4[2], first4[3]]) == MMSEQS_DBTYPE_TAXM
-    {
-        return true;
+    let has_taxm_dbtype = std::fs::read(&dbtype_path)
+        .ok()
+        .and_then(|bytes| {
+            let first4 = bytes.get(..4)?;
+            Some(
+                u32::from_le_bytes([first4[0], first4[1], first4[2], first4[3]])
+                    == MMSEQS_DBTYPE_TAXM,
+            )
+        })
+        .unwrap_or(false);
+
+    if has_taxm_dbtype {
+        if !file_len.is_multiple_of(8) {
+            anyhow::bail!(
+                "Truncated MMseqs2 binary TAXM mapping file '{}' ({} bytes: len is not a multiple of 8)",
+                map_path.display(),
+                file_len
+            );
+        }
+        return Ok(Some(BinaryTaxmHeaderSpec {
+            header_offset: 0,
+            entries: usize::try_from(file_len / 8)?,
+        }));
     }
-    head.contains(&0)
+
+    if file_len.is_multiple_of(8) && head.contains(&0) {
+        return Ok(Some(BinaryTaxmHeaderSpec {
+            header_offset: 0,
+            entries: usize::try_from(file_len / 8)?,
+        }));
+    }
+    Ok(None)
 }
 
 #[inline]
-fn decode_taxm_entry_at(mmap: &memmap2::Mmap, idx: usize) -> Option<RawTaxmEntry> {
-    let byte_off = idx.checked_mul(8)?;
-    let slice = mmap.get(byte_off..byte_off + 8)?;
-    Some(*bytemuck::from_bytes::<RawTaxmEntry>(slice))
+fn decode_taxm_entry_at(
+    mmap: &memmap2::Mmap,
+    header_offset: usize,
+    idx: usize,
+) -> Option<RawTaxmEntry> {
+    let byte_off = header_offset.checked_add(idx.checked_mul(8)?)?;
+    let s = mmap.get(byte_off..byte_off + 8)?;
+    Some(RawTaxmEntry {
+        mid_le: u32::from_le_bytes([s[0], s[1], s[2], s[3]]).to_le(),
+        tax_id_le: u32::from_le_bytes([s[4], s[5], s[6], s[7]]).to_le(),
+    })
 }
 
 #[inline]
 fn lookup_binary_taxm_by_mid(
     mmap: &memmap2::Mmap,
+    header_offset: usize,
     entries: usize,
     target_mid: u32,
 ) -> Option<TaxId> {
     let direct_idx = target_mid as usize;
     if direct_idx < entries
-        && let Some(e) = decode_taxm_entry_at(mmap, direct_idx)
+        && let Some(e) = decode_taxm_entry_at(mmap, header_offset, direct_idx)
         && u32::from_le(e.mid_le) == target_mid
     {
         return Some(u32::from_le(e.tax_id_le))
             .filter(|&v| v > 0)
             .and_then(TaxId::new);
     }
-    let slice: &[RawTaxmEntry] = bytemuck::try_cast_slice(&mmap[..entries * 8]).ok()?;
-    let pos = slice
-        .binary_search_by_key(&target_mid, |e| u32::from_le(e.mid_le))
+    let end_byte = header_offset.checked_add(entries.checked_mul(8)?)?;
+    let (chunks, _) = mmap.get(header_offset..end_byte)?.as_chunks::<8>();
+    let pos = chunks
+        .binary_search_by_key(&target_mid, |c| {
+            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+        })
         .ok()?;
-    Some(u32::from_le(slice[pos].tax_id_le))
+    let c = &chunks[pos];
+    Some(u32::from_le_bytes([c[4], c[5], c[6], c[7]]))
         .filter(|&v| v > 0)
         .and_then(TaxId::new)
 }
 
 /// Random-access taxonomy mapping table used by [`super::cigar_batch::DirectFfindexCorpus`].
 pub(crate) enum TaxMappingLookup {
-    BinaryTaxmMmap { mmap: memmap2::Mmap, entries: usize },
+    BinaryTaxmMmap {
+        mmap: memmap2::Mmap,
+        header_offset: usize,
+        entries: usize,
+    },
     AsciiMap(std::collections::HashMap<u32, TaxId>),
 }
 
 impl TaxMappingLookup {
-    pub(crate) fn open_optional(path_in_dir: &Path) -> Option<Self> {
-        let map_path = resolve_tax_mapping_path(path_in_dir)?;
-        let file = File::open(&map_path).ok()?;
-        let file_len = file.metadata().ok()?.len();
+    pub(crate) fn open_optional(path_in_dir: &Path) -> anyhow::Result<Option<Self>> {
+        let Some(map_path) = resolve_tax_mapping_path(path_in_dir) else {
+            return Ok(None);
+        };
+        let file = File::open(&map_path)?;
+        let file_len = file.metadata()?.len();
         if file_len == 0 {
-            return None;
+            return Ok(None);
         }
         #[expect(
             unsafe_code,
             reason = "read-only mmap over immutable MMseqs2 _mapping file"
         )]
         // SAFETY: `file` is an immutable on-disk `_mapping` input file opened read-only.
-        let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
-        let head_end = mmap.len().min(8);
-        if is_binary_taxm_mapping(&map_path, file_len, &mmap[..head_end]) {
-            return Some(Self::BinaryTaxmMmap {
-                entries: mmap.len() / 8,
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let head_end = mmap.len().min(16);
+        if let Some(spec) = classify_taxm_mapping(&map_path, file_len, &mmap[..head_end])? {
+            return Ok(Some(Self::BinaryTaxmMmap {
+                header_offset: spec.header_offset,
+                entries: spec.entries,
                 mmap,
-            });
+            }));
         }
         drop(mmap);
-        let mut stream = KeyedRecordStream::open(&map_path).ok()?;
+        let mut stream = KeyedRecordStream::open(&map_path)?;
         let mut map = std::collections::HashMap::new();
-        while let Ok(Some((mid, payload))) = stream.next_record() {
+        while let Some((mid, payload)) = stream.next_record()? {
             if let Some(tax) = parse_ascii_u32(payload)
                 .filter(|&v| v > 0)
                 .and_then(TaxId::new)
@@ -192,15 +262,17 @@ impl TaxMappingLookup {
                 map.insert(mid, tax);
             }
         }
-        Some(Self::AsciiMap(map))
+        Ok(Some(Self::AsciiMap(map)))
     }
 
     #[inline]
     pub(crate) fn lookup_by_mid(&self, target_mid: u32) -> Option<TaxId> {
         match self {
-            Self::BinaryTaxmMmap { mmap, entries } => {
-                lookup_binary_taxm_by_mid(mmap, *entries, target_mid)
-            }
+            Self::BinaryTaxmMmap {
+                mmap,
+                header_offset,
+                entries,
+            } => lookup_binary_taxm_by_mid(mmap, *header_offset, *entries, target_mid),
             Self::AsciiMap(map) => map.get(&target_mid).copied(),
         }
     }
@@ -211,6 +283,7 @@ pub(crate) enum TaxMappingBackend {
     BinaryTaxmMmap {
         file: File,
         mmap: memmap2::Mmap,
+        header_offset: usize,
         entries: usize,
         cursor: usize,
         evicted_bytes: usize,
@@ -226,40 +299,43 @@ pub(crate) struct TaxMappingStream {
 }
 
 impl TaxMappingStream {
-    pub(crate) fn open_optional(header_path: &Path) -> Option<Self> {
-        let map_path = resolve_tax_mapping_path(header_path)?;
-        let file = File::open(&map_path).ok()?;
-        let file_len = file.metadata().ok()?.len();
+    pub(crate) fn open_optional(header_path: &Path) -> anyhow::Result<Option<Self>> {
+        let Some(map_path) = resolve_tax_mapping_path(header_path) else {
+            return Ok(None);
+        };
+        let file = File::open(&map_path)?;
+        let file_len = file.metadata()?.len();
         if file_len == 0 {
-            return None;
+            return Ok(None);
         }
         #[expect(
             unsafe_code,
             reason = "read-only mmap over immutable MMseqs2 _mapping file"
         )]
         // SAFETY: `file` is an immutable on-disk `_mapping` input file opened read-only.
-        let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
-        let head_end = mmap.len().min(8);
-        if is_binary_taxm_mapping(&map_path, file_len, &mmap[..head_end]) {
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let head_end = mmap.len().min(16);
+        if let Some(spec) = classify_taxm_mapping(&map_path, file_len, &mmap[..head_end])? {
             let _ = mmap.advise(memmap2::Advice::Sequential);
-            return Some(Self {
+            return Ok(Some(Self {
                 backend: TaxMappingBackend::BinaryTaxmMmap {
-                    entries: mmap.len() / 8,
+                    header_offset: spec.header_offset,
+                    entries: spec.entries,
                     file,
                     mmap,
                     cursor: 0,
                     evicted_bytes: 0,
                 },
-            });
+            }));
         }
         drop(mmap);
-        let stream = KeyedRecordStream::open(&map_path).ok()?;
-        Some(Self {
+        let stream = KeyedRecordStream::open(&map_path)?;
+        Ok(Some(Self {
             backend: TaxMappingBackend::AsciiTsv {
                 stream,
                 peeked: None,
             },
-        })
+        }))
     }
 
     pub(crate) fn lookup_lockstep(&mut self, target_mid: u32) -> Option<TaxId> {
@@ -267,19 +343,20 @@ impl TaxMappingStream {
             TaxMappingBackend::BinaryTaxmMmap {
                 file,
                 mmap,
+                header_offset,
                 entries,
                 cursor,
                 evicted_bytes,
             } => {
                 while *cursor < *entries {
-                    let Some(entry) = decode_taxm_entry_at(mmap, *cursor) else {
+                    let Some(entry) = decode_taxm_entry_at(mmap, *header_offset, *cursor) else {
                         break;
                     };
                     let mid = u32::from_le(entry.mid_le);
                     let tax = Some(u32::from_le(entry.tax_id_le))
                         .filter(|&v| v > 0)
                         .and_then(TaxId::new);
-                    let cur_byte = (*cursor) * 8;
+                    let cur_byte = header_offset.saturating_add((*cursor) * 8);
                     if cur_byte.saturating_sub(*evicted_bytes) >= TAXM_EVICT_WINDOW_BYTES {
                         let page_end = cur_byte & !4095;
                         if page_end > *evicted_bytes {
@@ -300,11 +377,16 @@ impl TaxMappingStream {
                             return tax;
                         }
                         std::cmp::Ordering::Greater => {
-                            return lookup_binary_taxm_by_mid(mmap, *entries, target_mid);
+                            return lookup_binary_taxm_by_mid(
+                                mmap,
+                                *header_offset,
+                                *entries,
+                                target_mid,
+                            );
                         }
                     }
                 }
-                lookup_binary_taxm_by_mid(mmap, *entries, target_mid)
+                lookup_binary_taxm_by_mid(mmap, *header_offset, *entries, target_mid)
             }
             TaxMappingBackend::AsciiTsv { stream, peeked } => loop {
                 if let Some((mid, tax)) = *peeked {
@@ -340,7 +422,7 @@ fn stream_headers_to_channel_with_mode(
 ) {
     let run = || -> anyhow::Result<()> {
         let mut reader = KeyedRecordStream::open(header_path)?;
-        let mut tax_mapping = TaxMappingStream::open_optional(header_path);
+        let mut tax_mapping = TaxMappingStream::open_optional(header_path)?;
         let mut batch = HeaderStreamBatch::new();
         while let Some((mid, hdr_bytes)) = reader.next_record()? {
             let mapped_tax = tax_mapping.as_mut().and_then(|m| m.lookup_lockstep(mid));
