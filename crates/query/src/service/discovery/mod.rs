@@ -391,17 +391,33 @@ impl<S: VaultStorage> VaultService<S> {
             .reader
             .search_homologous_clusters_with_params(&residues, &merged_params);
 
+        let view = self.reader.index_view();
+        let mut ranges: Vec<core::ops::Range<u32>> = hits
+            .iter()
+            .map(|hit| view.cluster_seq_id_range(hit.cluster_id))
+            .filter(|r| !r.is_empty())
+            .collect();
+        ranges.sort_unstable_by_key(|r| r.start);
+
         let mut matched_bitmap = RoaringBitmap::new();
-        for hit in &hits {
-            if let Some(meta) = self.reader.cluster_meta(hit.cluster_id) {
-                let range = meta.seq_id_range();
-                match active_mask {
-                    Some(mask) => matched_bitmap.extend(range.filter(|&s| mask.contains(s))),
-                    None => {
-                        matched_bitmap.insert_range(range);
-                    }
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
+        for r in ranges {
+            if run_start < run_end && r.start <= run_end {
+                run_end = run_end.max(r.end);
+            } else {
+                if run_start < run_end {
+                    matched_bitmap.insert_range(run_start..run_end);
                 }
+                run_start = r.start;
+                run_end = r.end;
             }
+        }
+        if run_start < run_end {
+            matched_bitmap.insert_range(run_start..run_end);
+        }
+        if let Some(mask) = active_mask {
+            matched_bitmap &= mask;
         }
 
         let total_homolog_seqs: u64 = hits.iter().map(|h| u64::from(h.member_count)).sum();

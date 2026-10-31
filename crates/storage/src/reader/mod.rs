@@ -773,6 +773,8 @@ impl<S: VaultStorage> VaultReader<S> {
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
         let mut pending_seq = iter.next();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
         while let Some(raw_seq_id) = pending_seq {
             if u64::from(raw_seq_id) >= multi_end {
                 break;
@@ -784,7 +786,14 @@ impl<S: VaultStorage> VaultReader<S> {
                     clippy::cast_possible_truncation,
                     reason = "ClusterDir count is bounded by u32::MAX"
                 )]
-                cluster_bitmap.insert(c as u32);
+                let cid = c as u32;
+                extend_or_flush_run(
+                    &mut cluster_bitmap,
+                    &mut run_start,
+                    &mut run_end,
+                    cid,
+                    cid.saturating_add(1),
+                );
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
                 pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
             } else {
@@ -795,8 +804,6 @@ impl<S: VaultStorage> VaultReader<S> {
             let mut s_iter = seed_members.iter();
             if let Ok(start_u32) = u32::try_from(multi_end) {
                 s_iter.advance_to(start_u32);
-                let mut run_start = 0u32;
-                let mut run_end = 0u32;
                 for raw_seq_id in s_iter {
                     if u64::from(raw_seq_id) >= num_seqs {
                         break;
@@ -813,10 +820,10 @@ impl<S: VaultStorage> VaultReader<S> {
                         cid.saturating_add(1),
                     );
                 }
-                if run_start < run_end {
-                    cluster_bitmap.insert_range(run_start..run_end);
-                }
             }
+        }
+        if run_start < run_end {
+            cluster_bitmap.insert_range(run_start..run_end);
         }
         cluster_bitmap
     }
@@ -840,6 +847,8 @@ impl<S: VaultStorage> VaultReader<S> {
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
         let mut pending_seq = iter.next();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
         while let Some(raw_seq_id) = pending_seq {
             if u64::from(raw_seq_id) >= multi_end {
                 break;
@@ -847,7 +856,14 @@ impl<S: VaultStorage> VaultReader<S> {
             if let Some((_, meta)) =
                 advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
             {
-                expanded.insert_range(meta.seq_id_range());
+                let range = meta.seq_id_range();
+                extend_or_flush_run(
+                    &mut expanded,
+                    &mut run_start,
+                    &mut run_end,
+                    range.start,
+                    range.end,
+                );
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
                 pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
             } else {
@@ -859,8 +875,6 @@ impl<S: VaultStorage> VaultReader<S> {
         {
             let mut s_iter = seed_members.iter();
             s_iter.advance_to(start_u32);
-            let mut run_start = 0u32;
-            let mut run_end = 0u32;
             for raw_seq_id in s_iter {
                 if u64::from(raw_seq_id) >= num_seqs {
                     break;
@@ -873,9 +887,9 @@ impl<S: VaultStorage> VaultReader<S> {
                     raw_seq_id.saturating_add(1),
                 );
             }
-            if run_start < run_end {
-                expanded.insert_range(run_start..run_end);
-            }
+        }
+        if run_start < run_end {
+            expanded.insert_range(run_start..run_end);
         }
         expanded
     }
@@ -2427,8 +2441,12 @@ fn reduce_disjoint_roaring_shards(shards: Vec<RoaringBitmap>) -> RoaringBitmap {
         .fold(RoaringBitmap::new(), merge_disjoint_roaring_pair)
 }
 
+/// Merges two disjoint `RoaringBitmap` shards (`lhs` and `rhs` with strictly non-overlapping
+/// value ranges or disjoint sets) while avoiding quadratic `Vec::insert` shifts on non-overlapping
+/// container keys (`INV-DISJOINT-SHARD-MERGE-2`).
 #[inline]
-fn merge_disjoint_roaring_pair(mut lhs: RoaringBitmap, rhs: RoaringBitmap) -> RoaringBitmap {
+#[must_use]
+pub fn merge_disjoint_roaring_pair(mut lhs: RoaringBitmap, rhs: RoaringBitmap) -> RoaringBitmap {
     if lhs.is_empty() {
         return rhs;
     }

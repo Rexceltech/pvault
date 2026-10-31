@@ -303,10 +303,6 @@ pub trait VaultConservationExt<S: VaultStorage> {
 }
 
 impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Sequential parallel fold-reduce + Neff normalization over cluster delta block"
-    )]
     fn compute_filtered_column_profile(
         &self,
         cluster_id: ClusterId,
@@ -321,7 +317,7 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
 
         let seq_range = meta.seq_id_range();
         let matched_ids: Vec<u32> = match filtered_seqs {
-            Some(bm) => seq_range.filter(|&id| bm.contains(id)).collect(),
+            Some(bm) => bm.range(seq_range).collect(),
             None => seq_range.collect(),
         };
 
@@ -352,63 +348,8 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             bucket_counts[b] = bucket_counts[b].saturating_add(1);
         }
 
-        let extent = meta
-            .delta_extent()
-            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-        let block_bytes = self.storage().fetch_extent(extent)?;
-        let tables = &view.header().global_rans_cdfs;
-        let luts = self.decode_luts();
-
-        let min_grain = crate::config::PvaultResourceConfig::global()
-            .query
-            .rayon_grain_for_centroid_len(c_len);
-
-        let (match_diff, mut col_counts) = matched_ids
-            .par_iter()
-            .with_min_len(min_grain)
-            .fold(
-                || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
-                |(mut diff, mut counts), &raw_id| {
-                    if let Some(seq_id) = SeqId::new(raw_id)
-                        && let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id)
-                    {
-                        match role {
-                            ClusterMemberRole::Centroid => {
-                                diff[0] += 1;
-                                diff[c_len] -= 1;
-                            }
-                            ClusterMemberRole::DeltaRecord { .. } => {
-                                if let Some(rec) = role.slice_from_block(&block_bytes) {
-                                    let ctx = DeltaDecodeContext {
-                                        tables,
-                                        luts,
-                                        centroid: &profile.residues,
-                                        col_entropy_bins: &profile.entropy_bins,
-                                        pct_id_to_centroid: entry.pct_id_to_centroid,
-                                    };
-                                    let _ = accumulate_record_column_counts_with_lut(
-                                        &ctx,
-                                        rec,
-                                        &mut diff,
-                                        &mut counts,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    (diff, counts)
-                },
-            )
-            .reduce(
-                || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
-                |(mut diff_a, mut counts_a), (diff_b, counts_b)| {
-                    diff_a.iter_mut().zip(&diff_b).for_each(|(a, b)| *a += *b);
-                    for (ca, cb) in counts_a.iter_mut().zip(&counts_b) {
-                        ca.iter_mut().zip(cb).for_each(|(x, y)| *x += *y);
-                    }
-                    (diff_a, counts_a)
-                },
-            );
+        let (match_diff, mut col_counts) =
+            fold_reduce_cluster_column_counts(self, &view, &meta, &profile, &matched_ids)?;
 
         let mut running_matches: i32 = 0;
         let mut columns = Vec::with_capacity(c_len);
@@ -446,6 +387,73 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             columns,
         })
     }
+}
+
+fn fold_reduce_cluster_column_counts<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    meta: &pvault_core::types::RawClusterMeta,
+    profile: &crate::reader::CentroidProfile,
+    matched_ids: &[u32],
+) -> anyhow::Result<(Vec<i32>, Vec<[u32; Residue::COUNT]>)> {
+    let c_len = profile.residues.len();
+    let extent = meta
+        .delta_extent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+    let block_bytes = reader.storage().fetch_extent(extent)?;
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+
+    let min_grain = crate::config::PvaultResourceConfig::global()
+        .query
+        .rayon_grain_for_centroid_len(c_len);
+
+    Ok(matched_ids
+        .par_iter()
+        .with_min_len(min_grain)
+        .fold(
+            || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
+            |(mut diff, mut counts), &raw_id| {
+                if let Some(seq_id) = SeqId::new(raw_id)
+                    && let Some((entry, role)) = view.resolve_cluster_member(meta, seq_id)
+                {
+                    match role {
+                        ClusterMemberRole::Centroid => {
+                            diff[0] += 1;
+                            diff[c_len] -= 1;
+                        }
+                        ClusterMemberRole::DeltaRecord { .. } => {
+                            if let Some(rec) = role.slice_from_block(&block_bytes) {
+                                let ctx = DeltaDecodeContext {
+                                    tables,
+                                    luts,
+                                    centroid: &profile.residues,
+                                    col_entropy_bins: &profile.entropy_bins,
+                                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                                };
+                                let _ = accumulate_record_column_counts_with_lut(
+                                    &ctx,
+                                    rec,
+                                    &mut diff,
+                                    &mut counts,
+                                );
+                            }
+                        }
+                    }
+                }
+                (diff, counts)
+            },
+        )
+        .reduce(
+            || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
+            |(mut diff_a, mut counts_a), (diff_b, counts_b)| {
+                diff_a.iter_mut().zip(&diff_b).for_each(|(a, b)| *a += *b);
+                for (ca, cb) in counts_a.iter_mut().zip(&counts_b) {
+                    ca.iter_mut().zip(cb).for_each(|(x, y)| *x += *y);
+                }
+                (diff_a, counts_a)
+            },
+        ))
 }
 
 #[cfg(test)]

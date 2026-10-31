@@ -249,17 +249,18 @@ impl MetadataIndex {
     /// Prefix scan over sorted accessions returning a `RoaringBitmap` of matching `SeqId`s.
     #[must_use]
     pub fn lookup_accession_prefix(&self, prefix: &str) -> RoaringBitmap {
-        let (mut bm, n_buckets) = (RoaringBitmap::new(), self.bucket_count());
+        let n_buckets = self.bucket_count();
         if n_buckets == 0 {
-            return bm;
+            return RoaringBitmap::new();
         }
+        let mut ids = Vec::new();
         for b_idx in self.find_first_candidate_bucket(prefix)..n_buckets {
             let mut keep_going = true;
             self.scan_bucket(b_idx, ACC_BUCKET_SIZE, |_, acc_str, seq_id_raw| {
                 if acc_str < prefix {
                     true
                 } else if acc_str.starts_with(prefix) {
-                    bm.insert(seq_id_raw);
+                    ids.push(seq_id_raw);
                     true
                 } else {
                     keep_going = false;
@@ -270,7 +271,9 @@ impl MetadataIndex {
                 break;
             }
         }
-        bm
+        ids.sort_unstable();
+        ids.dedup();
+        RoaringBitmap::from_sorted_iter(ids).unwrap_or_default()
     }
 
     /// Bounded prefix scan over sorted front-coded accession buckets.

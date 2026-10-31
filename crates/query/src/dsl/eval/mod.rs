@@ -160,17 +160,22 @@ impl<S: VaultStorage> VaultService<S> {
                     Self::clamp_bitmap_to_vault(&mut out, num_seqs);
                     return Ok(out);
                 }
-                let base = candidates
-                    .cloned()
-                    .unwrap_or_else(|| self.full_universe_bitmap());
                 if let FilterExpr::ClustersOf(seed_expr) = inner.as_ref() {
                     let seed = self.eval_expr_with_candidates(seed_expr, None)?;
-                    let mut out = base;
+                    let mut out = candidates
+                        .cloned()
+                        .unwrap_or_else(|| self.full_universe_bitmap());
                     self.remove_clusters_containing(&mut out, &seed);
                     return Ok(out);
                 }
-                let matched_in_base = self.eval_expr_with_candidates(inner, Some(&base))?;
-                Ok(base - matched_in_base)
+                if let Some(c) = candidates {
+                    let matched_in_base = self.eval_expr_with_candidates(inner, Some(c))?;
+                    Ok(c - matched_in_base)
+                } else {
+                    let base = self.full_universe_bitmap();
+                    let matched_in_base = self.eval_expr_with_candidates(inner, Some(&base))?;
+                    Ok(base - matched_in_base)
+                }
             }
             FilterExpr::And(children) => self.eval_fused_and(children, candidates),
             FilterExpr::Or(children) => self.eval_or_children(children, candidates, num_seqs),
@@ -295,7 +300,7 @@ impl<S: VaultStorage> VaultService<S> {
                 let meta_idx = reader.metadata();
                 let stride_first_seq = match sort {
                     FilterSortOrder::ClusterSizeDesc | FilterSortOrder::ClusterSizeAsc
-                        if bitmap.len() >= 4_096 =>
+                        if total >= 4_096 =>
                     {
                         reader.cluster_stride_first_seq(view.clusters())
                     }

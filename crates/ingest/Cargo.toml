@@ -21,7 +21,6 @@ bytemuck.workspace = true
 memmap2.workspace = true
 bytes.workspace = true
 nonmax.workspace = true
-roaring.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
 flate2.workspace = true

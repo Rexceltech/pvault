@@ -534,18 +534,39 @@ pub fn build_dom_sidecar_bytes(
     let mut seed_bm = roaring::RoaringBitmap::new();
     let mut rp15_bm = roaring::RoaringBitmap::new();
     let mut rp35_bm = roaring::RoaringBitmap::new();
+    let mut seed_run: Option<(u32, u32)> = None;
+    let mut rp15_run: Option<(u32, u32)> = None;
+    let mut rp35_run: Option<(u32, u32)> = None;
+    let push_run =
+        |bm: &mut roaring::RoaringBitmap, run: &mut Option<(u32, u32)>, seq_id: u32| match run {
+            Some((_, end)) if *end + 1 == seq_id => *end = seq_id,
+            Some((start, end)) => {
+                bm.insert_range(*start..=*end);
+                *run = Some((seq_id, seq_id));
+            }
+            None => *run = Some((seq_id, seq_id)),
+        };
     for (idx, &mask) in tier_masks.iter().enumerate() {
         #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
         let seq_id = idx as u32;
         if PfamTier::Seed.matches_mask(mask) {
-            seed_bm.insert(seq_id);
+            push_run(&mut seed_bm, &mut seed_run, seq_id);
         }
         if PfamTier::Rp15.matches_mask(mask) {
-            rp15_bm.insert(seq_id);
+            push_run(&mut rp15_bm, &mut rp15_run, seq_id);
         }
         if PfamTier::Rp35.matches_mask(mask) {
-            rp35_bm.insert(seq_id);
+            push_run(&mut rp35_bm, &mut rp35_run, seq_id);
         }
+    }
+    if let Some((start, end)) = seed_run {
+        seed_bm.insert_range(start..=end);
+    }
+    if let Some((start, end)) = rp15_run {
+        rp15_bm.insert_range(start..=end);
+    }
+    if let Some((start, end)) = rp35_run {
+        rp35_bm.insert_range(start..=end);
     }
     let mut seed_bytes = Vec::with_capacity(seed_bm.serialized_size());
     let _ = seed_bm.serialize_into(&mut seed_bytes);

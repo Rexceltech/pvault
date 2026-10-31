@@ -615,24 +615,35 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
             },
         };
         let mut matched = RoaringBitmap::new();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
+        let mut push_matched = |raw_id: u32| {
+            if run_start < run_end && raw_id == run_end {
+                run_end = raw_id.saturating_add(1);
+            } else {
+                if run_start < run_end {
+                    matched.insert_range(run_start..run_end);
+                }
+                run_start = raw_id;
+                run_end = raw_id.saturating_add(1);
+            }
+        };
 
         if candidates.range_cardinality(seq_range.clone()) == u64::from(meta.member_count) {
             for raw_id in seq_range {
                 if eval.matches_member(raw_id) {
-                    matched.insert(raw_id);
+                    push_matched(raw_id);
                 }
             }
         } else {
-            let mut it = candidates.iter();
-            it.advance_to(seq_range.start);
-            for raw_id in it {
-                if raw_id >= seq_range.end {
-                    break;
-                }
+            for raw_id in candidates.range(seq_range) {
                 if eval.matches_member(raw_id) {
-                    matched.insert(raw_id);
+                    push_matched(raw_id);
                 }
             }
+        }
+        if run_start < run_end {
+            matched.insert_range(run_start..run_end);
         }
 
         Ok(matched)

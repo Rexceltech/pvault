@@ -179,56 +179,22 @@ impl<S: VaultStorage> VaultService<S> {
             && base.len() < 4_096
         {
             let mut refined = RoaringBitmap::new();
+            let mut run_start = 0u32;
+            let mut run_end = 0u32;
             for raw_id in base {
                 if let Some(cid) = P3dChainId::new(raw_id)
                     && split.matches_single_chain(p3d, &soa, cid)
                 {
-                    refined.insert(raw_id);
+                    append_contiguous_seq_id(&mut refined, &mut run_start, &mut run_end, raw_id);
                 }
+            }
+            if run_start < run_end {
+                flush_contiguous_seq_run(&mut refined, run_start, run_end);
             }
             return refined;
         }
         let bs = ChainPassBitset::from_split(p3d, &soa, &split, true);
-        let mut matched = RoaringBitmap::new();
-        let mut run_start = 0u32;
-        let mut run_end = 0u32;
-        for (w_idx, &w) in bs.words.iter().enumerate() {
-            if w == 0 {
-                if run_start < run_end {
-                    flush_contiguous_seq_run(&mut matched, run_start, run_end);
-                    run_start = 0;
-                    run_end = 0;
-                }
-                continue;
-            }
-            let base_cid = w_idx * 64;
-            let mut rem = w;
-            while rem != 0 {
-                let bit = rem.trailing_zeros();
-                let ones = (rem >> bit).trailing_ones();
-                if bit + ones >= 64 {
-                    rem = 0;
-                } else {
-                    rem &= !(((1u64 << ones) - 1) << bit);
-                }
-                let Ok(start_id) = u32::try_from(base_cid + bit as usize) else {
-                    break;
-                };
-                let end_id = start_id.saturating_add(ones);
-                if run_start < run_end && start_id == run_end {
-                    run_end = end_id;
-                } else {
-                    if run_start < run_end {
-                        flush_contiguous_seq_run(&mut matched, run_start, run_end);
-                    }
-                    run_start = start_id;
-                    run_end = end_id;
-                }
-            }
-        }
-        if run_start < run_end {
-            flush_contiguous_seq_run(&mut matched, run_start, run_end);
-        }
+        let matched = bs.into_roaring_bitmap(soa.num_chains());
         if let Some(base) = candidates {
             base & &matched
         } else {
@@ -257,6 +223,8 @@ impl<S: VaultStorage> VaultService<S> {
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::new();
         let mut refined = RoaringBitmap::new();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
 
         for raw_id in base {
             let Some(seq_id) = SeqId::new(raw_id) else {
@@ -291,8 +259,11 @@ impl<S: VaultStorage> VaultService<S> {
                 .iter()
                 .any(|&cid| split.matches_single_chain(p3d, &soa, cid));
             if matched {
-                refined.insert(raw_id);
+                append_contiguous_seq_id(&mut refined, &mut run_start, &mut run_end, raw_id);
             }
+        }
+        if run_start < run_end {
+            flush_contiguous_seq_run(&mut refined, run_start, run_end);
         }
         refined
     }
@@ -322,10 +293,10 @@ fn project_decoded_entries_pre_evaluated(
             return slices
                 .into_par_iter()
                 .map(|slice| project_seq_to_chain_slice_pre_evaluated(bs, slice))
-                .reduce(RoaringBitmap::new, |mut a, b| {
-                    a |= b;
-                    a
-                });
+                .reduce(
+                    RoaringBitmap::new,
+                    pvault_storage::reader::merge_disjoint_roaring_pair,
+                );
         }
     }
     project_seq_to_chain_slice_pre_evaluated(bs, decoded)
@@ -341,10 +312,10 @@ fn project_raw_chunks_entries_pre_evaluated(
             return slices
                 .into_par_iter()
                 .map(|slice| project_raw_chunks_slice_pre_evaluated(bs, slice))
-                .reduce(RoaringBitmap::new, |mut a, b| {
-                    a |= b;
-                    a
-                });
+                .reduce(
+                    RoaringBitmap::new,
+                    pvault_storage::reader::merge_disjoint_roaring_pair,
+                );
         }
     }
     project_raw_chunks_slice_pre_evaluated(bs, chunks)
@@ -533,7 +504,7 @@ fn gallop_find_seq_id_raw(rem: &[[u8; 12]], raw_id: u32) -> usize {
 }
 
 #[inline]
-fn flush_contiguous_seq_run(out: &mut RoaringBitmap, start: u32, end: u32) {
+pub(super) fn flush_contiguous_seq_run(out: &mut RoaringBitmap, start: u32, end: u32) {
     if start.saturating_add(1) == end {
         if out.try_push(start).is_err() {
             out.insert(start);
@@ -544,7 +515,7 @@ fn flush_contiguous_seq_run(out: &mut RoaringBitmap, start: u32, end: u32) {
 }
 
 #[inline]
-fn append_contiguous_seq_id(
+pub(super) fn append_contiguous_seq_id(
     out: &mut RoaringBitmap,
     run_start: &mut u32,
     run_end: &mut u32,

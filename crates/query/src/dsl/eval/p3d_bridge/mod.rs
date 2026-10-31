@@ -152,6 +152,8 @@ impl<S: VaultStorage> VaultService<S> {
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::new();
         let mut refined = RoaringBitmap::new();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
 
         for raw_id in base {
             if let Some(seq_id) = SeqId::new(raw_id)
@@ -181,9 +183,17 @@ impl<S: VaultStorage> VaultService<S> {
                             &seq_scratch,
                         ))));
                 if conf_filter.matches(actual_3d) {
-                    refined.insert(raw_id);
+                    join_eval::append_contiguous_seq_id(
+                        &mut refined,
+                        &mut run_start,
+                        &mut run_end,
+                        raw_id,
+                    );
                 }
             }
+        }
+        if run_start < run_end {
+            join_eval::flush_contiguous_seq_run(&mut refined, run_start, run_end);
         }
         refined
     }

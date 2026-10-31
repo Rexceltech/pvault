@@ -132,12 +132,17 @@ impl<S: VaultStorage> VaultService<S> {
             }
         } else if !covers_all_buckets && !matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12)
         {
-            let mut bucket_union = meta
-                .bitmap_for_length_bucket(LengthBucket::ALL[min_b])
-                .clone();
-            for b_idx in (min_b + 1)..=max_b {
-                bucket_union |= meta.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
-            }
+            use roaring::MultiOps;
+
+            let bucket_union = if min_b == max_b {
+                meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b])
+                    .clone()
+            } else {
+                LengthBucket::ALL[min_b..=max_b]
+                    .iter()
+                    .map(|&b| meta.bitmap_for_length_bucket(b))
+                    .symmetric_difference()
+            };
             if bucket_union.is_empty() {
                 return false;
             }

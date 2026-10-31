@@ -363,8 +363,10 @@ impl PhylogeneticTree {
     /// Materializes the `RoaringBitmap` of all cluster `SeqId`s belonging to `node_id`'s clade.
     #[must_use]
     pub fn clade_bitmap(&self, node_id: TreeNodeId) -> Option<RoaringBitmap> {
-        let slice = self.clade_seq_ids(node_id)?;
-        Some(slice.iter().copied().collect::<RoaringBitmap>())
+        let mut ids = self.clade_seq_ids(node_id)?.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(RoaringBitmap::from_sorted_iter(ids).unwrap_or_default())
     }
 
     /// Updates `selected_col_residue` across all leaf nodes for a newly selected `CentroidPos`

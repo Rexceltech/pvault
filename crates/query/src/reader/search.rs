@@ -888,10 +888,10 @@ impl<'a> CentroidMotifScanner<'a> {
                 }
                 local_bm
             })
-            .reduce(RoaringBitmap::new, |mut a, b| {
-                a |= b;
-                a
-            });
+            .reduce(
+                RoaringBitmap::new,
+                pvault_storage::reader::merge_disjoint_roaring_pair,
+            );
         if expand && let Some(filter_bm) = self.candidate_seqs {
             out &= filter_bm;
         }
@@ -1072,10 +1072,10 @@ fn scan_centroids_prosite_with_mode<S: VaultStorage>(
                 let end_c = (start_c + chunk_len).min(total_clusters);
                 scanner.scan_chunk(start_c, end_c)
             })
-            .reduce(RoaringBitmap::new, |mut a, b| {
-                a |= b;
-                a
-            })
+            .reduce(
+                RoaringBitmap::new,
+                pvault_storage::reader::merge_disjoint_roaring_pair,
+            )
     };
 
     if mode.expands_cluster_members()
@@ -1299,6 +1299,8 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         }
 
         let mut refined = RoaringBitmap::new();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
         for raw_id in candidates {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
@@ -1317,7 +1319,16 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             {
                 continue;
             }
-            refined.insert(raw_id);
+            append_contiguous_range(
+                &mut refined,
+                &mut run_start,
+                &mut run_end,
+                raw_id,
+                raw_id.saturating_add(1),
+            );
+        }
+        if run_start < run_end {
+            refined.insert_range(run_start..run_end);
         }
 
         Ok(refined)

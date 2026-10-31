@@ -1159,7 +1159,6 @@ dependencies = [
  "pvault-storage",
  "pvault-test-utils",
  "rayon",
- "roaring",
  "rustix",
  "serde",
  "tempfile",

@@ -560,6 +560,46 @@ impl ChainPassBitset {
             false
         }
     }
+
+    /// Materializes `self` into a `RoaringBitmap` by slicing `self.words` into 1,024-word
+    /// (`65,536`-bit) 16-bit Roaring container blocks, trimming zero margins `[dirty_min..=dirty_max]`,
+    /// converting each non-zero block via `RoaringBitmap::from_lsb0_bytes`, and merging disjoint
+    /// container fragments via `roaring::MultiOps::symmetric_difference` (`INV-ROARING-BITSET-CONTAINER-BRIDGE-1`).
+    pub(super) fn into_roaring_bitmap(mut self, num_chains: usize) -> roaring::RoaringBitmap {
+        use roaring::{MultiOps, RoaringBitmap};
+
+        let word_len = num_chains.div_ceil(64).min(self.words.len());
+        if word_len == 0 {
+            return RoaringBitmap::new();
+        }
+        let rem_bits = num_chains & 63;
+        if rem_bits != 0
+            && let Some(tail) = self.words.get_mut(num_chains >> 6)
+        {
+            *tail &= (1u64 << rem_bits) - 1;
+        }
+        let active_words = &self.words[..word_len];
+        let mut fragments = Vec::with_capacity(active_words.len().div_ceil(1024));
+        for (block_idx, block) in active_words.chunks(1024).enumerate() {
+            let Some(min_w) = block.iter().position(|&w| w != 0) else {
+                continue;
+            };
+            let max_w = block.iter().rposition(|&w| w != 0).unwrap_or(min_w);
+            let Ok(base_seq) = u32::try_from((block_idx << 16) + (min_w * 64)) else {
+                break;
+            };
+            let bytes: &[u8] = bytemuck::cast_slice(&block[min_w..=max_w]);
+            let bm = RoaringBitmap::from_lsb0_bytes(base_seq, bytes);
+            if !bm.is_empty() {
+                fragments.push(bm);
+            }
+        }
+        match fragments.len() {
+            0 => RoaringBitmap::new(),
+            1 => fragments.pop().unwrap_or_default(),
+            _ => fragments.symmetric_difference(),
+        }
+    }
 }
 
 #[inline]
@@ -674,5 +714,36 @@ fn matches_p3d_metric(
             };
             num_pred.matches_f32(rmsd)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_pass_bitset_into_roaring_bitmap_multi_container_and_tail_mask() {
+        let num_chains = 135_019usize;
+        let word_len = num_chains.div_ceil(64);
+        let mut words = vec![0u64; word_len];
+        let mut expected = roaring::RoaringBitmap::new();
+
+        for id in [
+            0u32, 1, 63, 64, 1_024, 65_535, 65_536, 65_537, 90_000, 131_071, 131_072, 135_018,
+        ] {
+            let w_idx = (id as usize) >> 6;
+            let bit = (id as usize) & 63;
+            words[w_idx] |= 1u64 << bit;
+            expected.insert(id);
+        }
+        // Set out-of-bounds trailing bits in the final word to verify masking at `num_chains`.
+        words[word_len - 1] |= u64::MAX << (num_chains & 63);
+
+        let bs = ChainPassBitset {
+            words,
+            cold_evaluated: Vec::new(),
+        };
+        let actual = bs.into_roaring_bitmap(num_chains);
+        assert_eq!(actual, expected);
     }
 }

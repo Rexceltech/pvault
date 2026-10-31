@@ -163,5 +163,5 @@ pub fn read_str(bytes: &[u8], cursor: &mut usize) -> anyhow::Result<String> {
 #[inline]
 pub fn read_bitmap(bytes: &[u8], cursor: &mut usize) -> anyhow::Result<RoaringBitmap> {
     let slice = read_slice(bytes, cursor)?;
-    Ok(RoaringBitmap::deserialize_from(slice)?)
+    Ok(RoaringBitmap::deserialize_unchecked_from(slice)?)
 }

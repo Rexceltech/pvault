@@ -1004,8 +1004,7 @@ impl<S: VaultStorage> VaultService<S> {
         if defer_uniref_anchoring {
             self.anchor_uniref_join_entries(chains, &mut matched_pairs);
         }
-        let mut acc_matches = RoaringBitmap::new();
-        acc_matches.extend(matched_pairs.iter().map(|e| e.pvault_seq_id));
+        let acc_matches = Self::build_sorted_acc_matches_bitmap(&matched_pairs);
         let has_multi_chain_seqs = (matched_pairs.len() as u64) > acc_matches.len();
         P3dJoinIndex {
             acc_matches,
@@ -1013,6 +1012,31 @@ impl<S: VaultStorage> VaultService<S> {
             seq_to_chain: P3dJoinEntries::from_boxed(matched_pairs.into_boxed_slice()),
             has_multi_chain_seqs,
         }
+    }
+
+    fn build_sorted_acc_matches_bitmap(matched_pairs: &[P3dJoinEntry]) -> RoaringBitmap {
+        let mut acc_matches = RoaringBitmap::new();
+        let mut run_start = 0u32;
+        let mut run_end = 0u32;
+        for e in matched_pairs {
+            let sid = e.pvault_seq_id;
+            if run_start < run_end {
+                if sid == run_end.saturating_sub(1) {
+                    continue;
+                }
+                if sid == run_end {
+                    run_end = sid.saturating_add(1);
+                    continue;
+                }
+                acc_matches.insert_range(run_start..run_end);
+            }
+            run_start = sid;
+            run_end = sid.saturating_add(1);
+        }
+        if run_start < run_end {
+            acc_matches.insert_range(run_start..run_end);
+        }
+        acc_matches
     }
 
     fn push_uniref_join_match(

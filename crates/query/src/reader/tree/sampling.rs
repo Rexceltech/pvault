@@ -41,7 +41,7 @@ pub(super) fn collect_active_cluster_seq_ids(
 ) -> Vec<u32> {
     let seq_range = meta.seq_id_range();
     match filtered_seqs {
-        Some(bm) => seq_range.filter(|&id| bm.contains(id)).collect(),
+        Some(bm) => bm.range(seq_range).collect(),
         None => seq_range.collect(),
     }
 }

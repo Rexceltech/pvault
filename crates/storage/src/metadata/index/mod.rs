@@ -246,7 +246,7 @@ pub(in crate::metadata) fn roaring_serialized_cardinality_header_only(bytes: &[u
 #[must_use]
 pub(in crate::metadata) fn roaring_serialized_cardinality(bytes: &[u8]) -> Option<u64> {
     roaring_serialized_cardinality_header_only(bytes).or_else(|| {
-        RoaringBitmap::deserialize_from(bytes)
+        RoaringBitmap::deserialize_unchecked_from(bytes)
             .ok()
             .map(|bm| bm.len())
     })
@@ -1773,6 +1773,24 @@ impl MetadataIndex {
         self.data.raw_bytes.get(start..end)
     }
 
+    /// Decodes the `RoaringBitmap` for the gene at sorted directory index `idx` in $O(1)$ lookup
+    /// time, pre-gating its serialized Roaring header against `key_range` when provided.
+    #[inline]
+    #[must_use]
+    pub fn bitmap_for_gene_index(
+        &self,
+        idx: usize,
+        key_range: Option<RoaringKeyRange>,
+    ) -> Option<RoaringBitmap> {
+        let slice = self.gene_bitmap_slice_at(idx)?;
+        if let Some(kr) = key_range
+            && !roaring_serialized_has_key_in_range(slice, kr)
+        {
+            return Some(RoaringBitmap::new());
+        }
+        RoaringBitmap::deserialize_unchecked_from(slice).ok()
+    }
+
     /// Resolves an exact gene symbol (case-insensitive, e.g. `"TP53"` or `"dnaK"`) in $O(\log G)$
     /// zero-allocation binary search time over `gene_names` and decodes its `RoaringBitmap`
     /// (`INV-P3-GENE-PE-INDEX`).
@@ -1794,13 +1812,7 @@ impl MetadataIndex {
                 std::cmp::Ordering::Less => left = mid + 1,
                 std::cmp::Ordering::Greater => right = mid,
                 std::cmp::Ordering::Equal => {
-                    let slice = self.gene_bitmap_slice_at(mid)?;
-                    if let Some(kr) = key_range
-                        && !roaring_serialized_has_key_in_range(slice, kr)
-                    {
-                        return Some(RoaringBitmap::new());
-                    }
-                    return RoaringBitmap::deserialize_unchecked_from(slice).ok();
+                    return self.bitmap_for_gene_index(mid, key_range);
                 }
             }
         }
@@ -1816,6 +1828,8 @@ impl MetadataIndex {
         prefix: &str,
         key_range: Option<RoaringKeyRange>,
     ) -> RoaringBitmap {
+        use roaring::MultiOps;
+
         let Some(query) = GeneSymbol::from_ascii_token(prefix.trim()) else {
             return RoaringBitmap::new();
         };
@@ -1834,7 +1848,7 @@ impl MetadataIndex {
                 right = mid;
             }
         }
-        let mut union = RoaringBitmap::new();
+        let mut bitmaps = Vec::new();
         for idx in left..count {
             let Some(cand) = self.data.gene_names.get(raw_all, idx) else {
                 break;
@@ -1842,19 +1856,17 @@ impl MetadataIndex {
             if !cand.as_bytes().starts_with(prefix_bytes) {
                 break;
             }
-            let Some(slice) = self.gene_bitmap_slice_at(idx) else {
-                continue;
-            };
-            if let Some(kr) = key_range
-                && !roaring_serialized_has_key_in_range(slice, kr)
+            if let Some(bm) = self.bitmap_for_gene_index(idx, key_range)
+                && !bm.is_empty()
             {
-                continue;
-            }
-            if let Ok(bm) = RoaringBitmap::deserialize_unchecked_from(slice) {
-                union |= bm;
+                bitmaps.push(bm);
             }
         }
-        union
+        match bitmaps.len() {
+            0 => RoaringBitmap::new(),
+            1 => bitmaps.pop().unwrap_or_default(),
+            _ => bitmaps.symmetric_difference(),
+        }
     }
 
     /// Returns the family name for a `FamilyId` in $O(1)$ zero-copy time.

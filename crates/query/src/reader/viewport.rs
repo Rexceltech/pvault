@@ -282,28 +282,16 @@ fn select_viewport_seq_ids(
 ) -> (u32, Vec<u32>) {
     if let Some(bm) = filtered_seqs {
         let seq_range = meta.seq_id_range();
-        let already_scoped = bm.min().is_none_or(|lo| lo >= seq_range.start)
-            && bm.max().is_none_or(|hi| hi < seq_range.end);
-        if already_scoped {
-            let total = u32::try_from(bm.len()).unwrap_or(u32::MAX);
-            let start_rank = rows.offset.min(total);
-            let end_rank = rows.end_offset().min(total);
-            let ids: Vec<u32> = (start_rank..end_rank)
-                .filter_map(|rank| bm.select(rank))
-                .collect();
-            (total, ids)
-        } else {
-            let mut cluster_bm = RoaringBitmap::new();
-            cluster_bm.insert_range(seq_range);
-            cluster_bm &= bm;
-            let total = u32::try_from(cluster_bm.len()).unwrap_or(u32::MAX);
-            let start_rank = rows.offset.min(total);
-            let end_rank = rows.end_offset().min(total);
-            let ids: Vec<u32> = (start_rank..end_rank)
-                .filter_map(|rank| cluster_bm.select(rank))
-                .collect();
-            (total, ids)
-        }
+        let total = u32::try_from(bm.range_cardinality(seq_range.clone())).unwrap_or(u32::MAX);
+        let start_rank = rows.offset.min(total);
+        let end_rank = rows.end_offset().min(total);
+        let window_len = (end_rank - start_rank) as usize;
+        let ids: Vec<u32> = bm
+            .range(seq_range)
+            .skip(start_rank as usize)
+            .take(window_len)
+            .collect();
+        (total, ids)
     } else {
         let total = meta.member_count;
         let start_rank = rows.offset.min(total);

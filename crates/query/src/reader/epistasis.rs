@@ -191,10 +191,8 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
     /// across up to `max_active_cols` variable columns of `cluster_id`, annotating 3D $C_\alpha - C_\alpha$
     /// distances from Section 6/7 when available.
     #[expect(
-        clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
-        clippy::too_many_lines,
-        reason = "Mutual information and APC contingency table probabilities fit in f32/f64"
+        reason = "Active column count m <= 128 and evaluated_seqs <= 512 fit in u16/u32"
     )]
     fn compute_column_epistasis(
         &self,
@@ -214,20 +212,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             });
         }
 
-        let cap_cols = max_active_cols.clamp(2, 128).min(c_len);
-        // Rank columns by evolutionary co-variation potential: occupancy * min(entropy, 2.5)
-        let ranked_cols: Vec<usize> = if c_len <= cap_cols {
-            (0..c_len).collect()
-        } else {
-            let mut col_sel = pvault_core::sort::TopKU64Selector::with_capacity(cap_cols);
-            for (col_idx, col) in clade.columns.iter().enumerate() {
-                let s = (col.occupancy * col.shannon_entropy_bits.min(2.5)).max(0.0);
-                let s_bits = if s.is_finite() { s.to_bits() } else { 0 };
-                let idx_u32 = u32::try_from(col_idx).unwrap_or(u32::MAX);
-                col_sel.push(!s_bits, idx_u32);
-            }
-            col_sel.into_id_sorted_usize_vec()
-        };
+        let ranked_cols = select_ranked_epistasis_columns(&clade, max_active_cols);
         let m = ranked_cols.len();
 
         let view = self.index_view();
@@ -238,7 +223,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
 
         let seq_range = meta.seq_id_range();
         let matched_ids: Vec<u32> = match filtered_seqs {
-            Some(bm) => seq_range.filter(|&id| bm.contains(id)).take(512).collect(),
+            Some(bm) => bm.range(seq_range).take(512).collect(),
             None => seq_range.take(512).collect(),
         };
         let n_eval = matched_ids.len();
@@ -268,10 +253,9 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         let luts = self.decode_luts();
 
         for &raw_id in &matched_ids {
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
+            let Some((entry, role)) =
+                SeqId::new(raw_id).and_then(|seq_id| view.resolve_cluster_member(&meta, seq_id))
+            else {
                 continue;
             };
             match role {
@@ -281,135 +265,42 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
                     }
                 }
                 ClusterMemberRole::DeltaRecord { .. } => {
-                    let Some(rec) = role.slice_from_block(&block_bytes) else {
-                        continue;
-                    };
-                    let ctx = DeltaDecodeContext {
-                        tables,
-                        luts,
-                        centroid: &profile.residues,
-                        col_entropy_bins: &profile.entropy_bins,
-                        pct_id_to_centroid: entry.pct_id_to_centroid,
-                    };
-                    if decode_record_to_centroid_columns_prefix_with_lut_into(
-                        &ctx,
-                        rec,
-                        &mut col_bytes_buf,
-                        max_active_col,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    for &c in &ranked_cols {
-                        let byte = col_bytes_buf[c];
-                        let st = if byte == CENTROID_GAP_BYTE {
-                            20u8
-                        } else {
-                            byte.min(20)
+                    if let Some(rec) = role.slice_from_block(&block_bytes) {
+                        let ctx = DeltaDecodeContext {
+                            tables,
+                            luts,
+                            centroid: &profile.residues,
+                            col_entropy_bins: &profile.entropy_bins,
+                            pct_id_to_centroid: entry.pct_id_to_centroid,
                         };
-                        active_matrix.push(st);
+                        if decode_record_to_centroid_columns_prefix_with_lut_into(
+                            &ctx,
+                            rec,
+                            &mut col_bytes_buf,
+                            max_active_col,
+                        )
+                        .is_ok()
+                        {
+                            for &c in &ranked_cols {
+                                let byte = col_bytes_buf[c];
+                                active_matrix.push(if byte == CENTROID_GAP_BYTE {
+                                    20u8
+                                } else {
+                                    byte.min(20)
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
 
         let rows = active_matrix.len() / m;
-        if rows == 0 {
-            return Ok(ColumnEpistasisReport {
-                cluster_id,
-                evaluated_seqs: 0,
-                active_columns: m as u16,
-                top_couplings: Vec::new(),
-            });
-        }
-
-        let mi_matrix = compute_non_gap_damped_mi_matrix(&active_matrix, rows, m);
-
-        // Average Product Correction (APC, Dunn et al. 2008)
-        let mut mean_col = vec![0.0f64; m];
-        let mut total_mi = 0.0f64;
-        let denom_col = (m.saturating_sub(1)).max(1) as f64;
-        for a in 0..m {
-            let sum_a: f64 = (0..m)
-                .filter(|&b| b != a)
-                .map(|b| mi_matrix[a * m + b])
-                .sum();
-            mean_col[a] = sum_a / denom_col;
-            total_mi += sum_a;
-        }
-        let mean_all = total_mi / ((m * m.saturating_sub(1)).max(1) as f64);
-
-        let total_pairs = (m * m.saturating_sub(1)) / 2;
-        let effective_k = if top_k == 0 {
-            total_pairs
+        let couplings = if rows == 0 {
+            Vec::new()
         } else {
-            top_k.min(total_pairs)
+            select_top_apc_couplings(&active_matrix, rows, &ranked_cols, top_k)
         };
-        if effective_k == 0 {
-            return Ok(ColumnEpistasisReport {
-                cluster_id,
-                evaluated_seqs: rows as u32,
-                active_columns: m as u16,
-                top_couplings: Vec::new(),
-            });
-        }
-
-        let buf_cap = effective_k
-            .saturating_mul(2)
-            .max(128)
-            .min(total_pairs.max(1));
-        let mut pair_buf: Vec<(u64, u32)> = Vec::with_capacity(buf_cap);
-        let mut threshold: (u64, u32) = (u64::MAX, u32::MAX);
-
-        for a in 0..m {
-            for b in (a + 1)..m {
-                let raw_mi = mi_matrix[a * m + b].max(0.0);
-                let apc = if mean_all > 1e-12 {
-                    (mean_col[a] * mean_col[b]) / mean_all
-                } else {
-                    0.0
-                };
-                let mi_apc_bits = ((raw_mi - apc).max(0.0)) as f32;
-                let raw_mi_bits = raw_mi as f32;
-                let score_rank =
-                    (u64::from(!mi_apc_bits.to_bits()) << 32) | u64::from(!raw_mi_bits.to_bits());
-                let ab_packed = ((a as u32) << 16) | (b as u32);
-                let key = (score_rank, ab_packed);
-                if key >= threshold {
-                    continue;
-                }
-                pair_buf.push(key);
-                if pair_buf.len() >= buf_cap && effective_k < total_pairs {
-                    pair_buf.select_nth_unstable(effective_k - 1);
-                    threshold = pair_buf[effective_k - 1];
-                    pair_buf.truncate(effective_k);
-                }
-            }
-        }
-
-        if pair_buf.len() > effective_k {
-            pair_buf.select_nth_unstable(effective_k - 1);
-            pair_buf.truncate(effective_k);
-        }
-        pair_buf.sort_unstable();
-
-        let couplings: Vec<ColumnEpistasisCoupling> = pair_buf
-            .into_iter()
-            .map(|(score_rank, ab_packed)| {
-                let a = (ab_packed >> 16) as usize;
-                let b = (ab_packed & 0xFFFF) as usize;
-                let mi_apc_bits = f32::from_bits(!((score_rank >> 32) as u32));
-                let raw_mi_bits = f32::from_bits(!((score_rank & 0xFFFF_FFFF) as u32));
-                ColumnEpistasisCoupling {
-                    col_i: CentroidPos(ranked_cols[a] as u16),
-                    col_j: CentroidPos(ranked_cols[b] as u16),
-                    raw_mi_bits,
-                    mi_apc_bits,
-                    distance_angstroms: None,
-                }
-            })
-            .collect();
 
         Ok(ColumnEpistasisReport {
             cluster_id,
@@ -592,6 +483,121 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             effect_class,
         })
     }
+}
+
+fn select_ranked_epistasis_columns(
+    clade: &CladeConservationProfile,
+    max_active_cols: usize,
+) -> Vec<usize> {
+    let c_len = clade.columns.len();
+    let cap_cols = max_active_cols.clamp(2, 128).min(c_len);
+    if c_len <= cap_cols {
+        (0..c_len).collect()
+    } else {
+        let mut col_sel = pvault_core::sort::TopKU64Selector::with_capacity(cap_cols);
+        for (col_idx, col) in clade.columns.iter().enumerate() {
+            let s = (col.occupancy * col.shannon_entropy_bits.min(2.5)).max(0.0);
+            let s_bits = if s.is_finite() { s.to_bits() } else { 0 };
+            let idx_u32 = u32::try_from(col_idx).unwrap_or(u32::MAX);
+            col_sel.push(!s_bits, idx_u32);
+        }
+        col_sel.into_id_sorted_usize_vec()
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Mutual information and APC contingency table probabilities fit in f32/f64 and column indices <= 128 fit in u16/u32"
+)]
+fn select_top_apc_couplings(
+    active_matrix: &[u8],
+    rows: usize,
+    ranked_cols: &[usize],
+    top_k: usize,
+) -> Vec<ColumnEpistasisCoupling> {
+    let m = ranked_cols.len();
+    let mi_matrix = compute_non_gap_damped_mi_matrix(active_matrix, rows, m);
+
+    // Average Product Correction (APC, Dunn et al. 2008)
+    let mut mean_col = vec![0.0f64; m];
+    let mut total_mi = 0.0f64;
+    let denom_col = (m.saturating_sub(1)).max(1) as f64;
+    for a in 0..m {
+        let sum_a: f64 = (0..m)
+            .filter(|&b| b != a)
+            .map(|b| mi_matrix[a * m + b])
+            .sum();
+        mean_col[a] = sum_a / denom_col;
+        total_mi += sum_a;
+    }
+    let mean_all = total_mi / ((m * m.saturating_sub(1)).max(1) as f64);
+
+    let total_pairs = (m * m.saturating_sub(1)) / 2;
+    let effective_k = if top_k == 0 {
+        total_pairs
+    } else {
+        top_k.min(total_pairs)
+    };
+    if effective_k == 0 {
+        return Vec::new();
+    }
+
+    let buf_cap = effective_k
+        .saturating_mul(2)
+        .max(128)
+        .min(total_pairs.max(1));
+    let mut pair_buf: Vec<(u64, u32)> = Vec::with_capacity(buf_cap);
+    let mut threshold: (u64, u32) = (u64::MAX, u32::MAX);
+
+    for a in 0..m {
+        for b in (a + 1)..m {
+            let raw_mi = mi_matrix[a * m + b].max(0.0);
+            let apc = if mean_all > 1e-12 {
+                (mean_col[a] * mean_col[b]) / mean_all
+            } else {
+                0.0
+            };
+            let mi_apc_bits = ((raw_mi - apc).max(0.0)) as f32;
+            let raw_mi_bits = raw_mi as f32;
+            let score_rank =
+                (u64::from(!mi_apc_bits.to_bits()) << 32) | u64::from(!raw_mi_bits.to_bits());
+            let ab_packed = ((a as u32) << 16) | (b as u32);
+            let key = (score_rank, ab_packed);
+            if key >= threshold {
+                continue;
+            }
+            pair_buf.push(key);
+            if pair_buf.len() >= buf_cap && effective_k < total_pairs {
+                pair_buf.select_nth_unstable(effective_k - 1);
+                threshold = pair_buf[effective_k - 1];
+                pair_buf.truncate(effective_k);
+            }
+        }
+    }
+
+    if pair_buf.len() > effective_k {
+        pair_buf.select_nth_unstable(effective_k - 1);
+        pair_buf.truncate(effective_k);
+    }
+    pair_buf.sort_unstable();
+
+    pair_buf
+        .into_iter()
+        .map(|(score_rank, ab_packed)| {
+            let a = (ab_packed >> 16) as usize;
+            let b = (ab_packed & 0xFFFF) as usize;
+            let mi_apc_bits = f32::from_bits(!((score_rank >> 32) as u32));
+            let raw_mi_bits = f32::from_bits(!((score_rank & 0xFFFF_FFFF) as u32));
+            ColumnEpistasisCoupling {
+                col_i: CentroidPos(ranked_cols[a] as u16),
+                col_j: CentroidPos(ranked_cols[b] as u16),
+                raw_mi_bits,
+                mi_apc_bits,
+                distance_angstroms: None,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
