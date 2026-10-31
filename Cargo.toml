@@ -38,7 +38,7 @@ memmap2 = "0.9"
 bytes = "1.8"
 object_store = "0.14"
 nonmax = "0.5"
-roaring = "0.11"
+roaring = "0.12"
 lz4_flex = "0.14"
 zstd = "0.14"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
