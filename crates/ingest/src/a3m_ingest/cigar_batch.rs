@@ -221,22 +221,26 @@ impl DirectFfindexCorpus {
         }
         let seq_len = std::fs::metadata(seq_data).map_or(0, |m| m.len());
         let hdr_len = std::fs::metadata(header_data).map_or(0, |m| m.len());
+        let seq_idx_len = std::fs::metadata(seq_index).map_or(0, |m| m.len());
+        let hdr_idx_len = std::fs::metadata(header_index).map_or(0, |m| m.len());
+        let working_set_bytes = seq_len
+            .saturating_add(hdr_len)
+            .saturating_add(seq_idx_len)
+            .saturating_add(hdr_idx_len);
+        if working_set_bytes > limits.max_in_memory_arena_bytes as u64 {
+            return Ok(None);
+        }
         let seq_mmap = map_readonly_optional(seq_data)?;
         let hdr_mmap = map_readonly_optional(header_data)?;
-        if let Some(ref m) = seq_mmap {
-            let _ = m.advise(memmap2::Advice::Random);
-        }
-        if let Some(ref m) = hdr_mmap {
-            let _ = m.advise(memmap2::Advice::Random);
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "MAX_DENSE_ROUTER_MID is 536_870_912 (< u32::MAX)"
-        )]
-        let max_dense = super::MAX_DENSE_ROUTER_MID as u32;
         let (seq_res, hdr_res) = rayon::join(
-            || FfindexSpanDirectory::parse_from_index(seq_index, seq_len, max_dense),
-            || FfindexSpanDirectory::parse_from_index(header_index, hdr_len, max_dense),
+            || FfindexSpanDirectory::parse_from_index(seq_index, seq_len, limits.max_dense_mem_id),
+            || {
+                FfindexSpanDirectory::parse_from_index(
+                    header_index,
+                    hdr_len,
+                    limits.max_dense_mem_id,
+                )
+            },
         );
         let seq_dir = seq_res?;
         let hdr_dir = hdr_res?;
