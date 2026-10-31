@@ -738,10 +738,33 @@ impl VaultWriter {
         )
     }
 
+    fn write_optional_pdom_sidecar(
+        target_path: &Path,
+        written_header: &RawHeader,
+        assembled: &AssembledClusterSections,
+    ) -> anyhow::Result<()> {
+        if !assembled.has_tier_masks {
+            return Ok(());
+        }
+        let pdom_path = dom_sidecar_companion_path(target_path);
+        let pdom_tmp = staging_path(&pdom_path);
+        let pdom_guard = StagingTargetGuard::new_file(pdom_tmp.clone());
+        let pdom_bytes = build_dom_sidecar_bytes(
+            written_header,
+            &assembled.domain_bounds,
+            &assembled.dom_family_ids,
+            &assembled.tier_masks,
+        );
+        fs::write(&pdom_tmp, &pdom_bytes)?;
+        fs::rename(&pdom_tmp, &pdom_path)?;
+        crate::spool::sync_parent_dir(&pdom_path);
+        pdom_guard.disarm();
+        Ok(())
+    }
+
     #[expect(
-        clippy::too_many_lines,
         clippy::cast_possible_truncation,
-        reason = "cohesive monolithic container finalizer emitting core.p1d, .pvpack, and optional .pdom sidecar on 64-bit host"
+        reason = "num_non_centroids fits in usize on 64-bit host (multi_member_seq_end <= u32::MAX)"
     )]
     fn write_monolithic(
         target_path: &Path,
@@ -841,21 +864,7 @@ impl VaultWriter {
             bio_digest,
         )?;
 
-        if assembled.has_tier_masks {
-            let pdom_path = dom_sidecar_companion_path(target_path);
-            let pdom_tmp = staging_path(&pdom_path);
-            let pdom_guard = StagingTargetGuard::new_file(pdom_tmp.clone());
-            let pdom_bytes = build_dom_sidecar_bytes(
-                &written_header,
-                &assembled.domain_bounds,
-                &assembled.dom_family_ids,
-                &assembled.tier_masks,
-            );
-            fs::write(&pdom_tmp, &pdom_bytes)?;
-            fs::rename(&pdom_tmp, &pdom_path)?;
-            crate::spool::sync_parent_dir(&pdom_path);
-            pdom_guard.disarm();
-        }
+        Self::write_optional_pdom_sidecar(target_path, &written_header, assembled)?;
 
         fs::rename(&tmp_path, target_path)?;
         crate::spool::sync_parent_dir(target_path);

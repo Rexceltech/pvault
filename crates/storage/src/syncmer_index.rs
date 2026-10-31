@@ -460,7 +460,7 @@ impl SyncmerIndexSink {
         }
 
         let has_spools = self.partition_spools.iter().any(Option::is_some);
-        if !has_spools {
+        if !has_spools && self.shards_meta.is_empty() {
             let bytes = self.build_single_shard_in_memory()?;
             self.finalized = FinalizedSyncmerSection::InMemory(bytes);
             return Ok(());
@@ -626,9 +626,11 @@ impl SyncmerIndexSink {
         reason = "SyncmerIndex section byte length fits in 64-bit usize and shard/bucket counts fit in u32"
     )]
     fn build_single_shard_in_memory(&mut self) -> anyhow::Result<Vec<u8>> {
-        if self.cur_shard_count > 0 {
-            let _ = self.push_active_shard_meta()?;
-        }
+        let active_shard_id = if self.cur_shard_count > 0 {
+            self.push_active_shard_meta()?
+        } else {
+            0
+        };
         if self.cur_shard_postings.len() >= 65_536 {
             self.cur_shard_postings.par_sort_unstable();
         } else {
@@ -699,7 +701,7 @@ impl SyncmerIndexSink {
                 end += 1;
             }
             let count_minus_1 = u16::try_from((end - cur) - 1)?;
-            out.extend_from_slice(&0u16.to_le_bytes()); // shard_id = 0
+            out.extend_from_slice(&active_shard_id.to_le_bytes());
             out.extend_from_slice(&count_minus_1.to_le_bytes());
             for &(_, local_cid) in &postings[cur..end] {
                 out.extend_from_slice(&local_cid.to_le_bytes());
