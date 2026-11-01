@@ -232,8 +232,9 @@ fn append_member_header_and_digest(
     header_arena: &mut String,
     cluster_bio_digest: &mut BiologicalContentAccumulator,
 ) -> anyhow::Result<EncodedMemberMetaRecord> {
-    let pre =
-        PreDecomposedMemberMeta::from_member(&member.accession, &member.description, member.tax_id);
+    let pre = member.pre_meta.unwrap_or_else(|| {
+        PreDecomposedMemberMeta::from_member(&member.accession, &member.description, member.tax_id)
+    });
     let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(&member.accession);
     let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(&member.description);
     let acc_offset = if m_idx == 0 && member.accession == cluster.family_accession {
@@ -297,8 +298,12 @@ fn encode_non_centroid_member_delta_and_biophys(
         cluster_delta_buf,
     );
     let rec_len = cluster_delta_buf.len() - rec_start;
-    decode_sequence_into(&cluster.centroid, delta, member_seq_scratch)?;
-    let bio = RawSeqBiophys::from_residues(member_seq_scratch);
+    let bio = if let Some(pre_bio) = member.pre_biophys {
+        pre_bio
+    } else {
+        decode_sequence_into(&cluster.centroid, delta, member_seq_scratch)?;
+        RawSeqBiophys::from_residues(member_seq_scratch)
+    };
     Ok((
         ClusterDeltaOffset(u32::try_from(rec_start)?),
         u16::try_from(rec_len)?,
@@ -370,7 +375,9 @@ fn encode_single_cluster(
             (
                 ClusterDeltaOffset::ZERO,
                 0u16,
-                RawSeqBiophys::from_residues(&cluster.centroid),
+                member
+                    .pre_biophys
+                    .unwrap_or_else(|| RawSeqBiophys::from_residues(&cluster.centroid)),
             )
         } else {
             encode_non_centroid_member_delta_and_biophys(

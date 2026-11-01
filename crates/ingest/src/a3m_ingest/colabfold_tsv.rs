@@ -57,6 +57,8 @@ fn build_cluster_from_unaligned_tsv(
             pct_id_to_centroid: aln.pct_id,
             cov_to_centroid: aln.cov_query,
             delta_from_centroid: Some(aln.query_to_centroid),
+            pre_meta: None,
+            pre_biophys: None,
         });
     }
 

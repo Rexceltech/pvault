@@ -42,9 +42,8 @@ const PARALLEL_PAGE_BATCH_LIMIT: usize = 64;
 pub struct ResolvedPageSlotInput<'a> {
     pub accession: &'a str,
     pub description: &'a str,
-    pub species_id: Option<NonZeroU16>,
+    pub desc_meta: PreDecomposedDescMeta,
     pub tax_canonical_match: bool,
-    pub meta: PreDecomposedMemberMeta,
 }
 
 /// Borrowed pre-decomposed sequence header input for single-sequence header page pushes.
@@ -515,7 +514,7 @@ impl HeaderPageSpooler {
             append_resolved_description(
                 slot.accession,
                 slot.description,
-                slot.meta.desc,
+                slot.desc_meta,
                 slot.tax_canonical_match,
                 &mut self.desc_scratch,
             );
@@ -630,7 +629,7 @@ impl HeaderPageSpooler {
                 append_resolved_description(
                     slot.accession,
                     slot.description,
-                    slot.meta.desc,
+                    slot.desc_meta,
                     slot.tax_canonical_match,
                     desc_scratch,
                 );

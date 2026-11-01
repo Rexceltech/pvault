@@ -40,6 +40,7 @@ struct DeferredSingletonRecord {
     tax_id: Option<TaxId>,
     family_hash: u64,
     biophys: RawSeqBiophys,
+    pre: PreDecomposedMemberMeta,
     packed_centroid_aa: Vec<u8>,
     syncmer_buckets: Vec<SyncmerBucketId>,
     family_acc: String,
@@ -65,6 +66,7 @@ impl SingletonSpool {
         let fam_len = u16::try_from(family_acc.len()).unwrap_or(0);
         let acc_len = u16::try_from(acc.len()).unwrap_or(0);
         let desc_len = u16::try_from(desc.len()).unwrap_or(0);
+        let pre_wire = m.pre.to_wire_bytes();
 
         out.extend_from_slice(&encoded.centroid_len.to_le_bytes());
         out.push(tier_mask);
@@ -77,6 +79,7 @@ impl SingletonSpool {
         out.extend_from_slice(&fam_len.to_le_bytes());
         out.extend_from_slice(&acc_len.to_le_bytes());
         out.extend_from_slice(&desc_len.to_le_bytes());
+        out.extend_from_slice(&pre_wire);
         out.extend_from_slice(&encoded.packed_centroid_aa[..aa_len as usize]);
         for &b in &encoded.syncmer_buckets[..sync_count as usize] {
             out.extend_from_slice(&b.get().to_le_bytes());
@@ -87,7 +90,7 @@ impl SingletonSpool {
     }
 
     fn read_record<R: Read>(reader: &mut R) -> std::io::Result<DeferredSingletonRecord> {
-        let mut hdr = [0u8; 42];
+        let mut hdr = [0u8; 42 + PreDecomposedMemberMeta::WIRE_BYTES];
         reader.read_exact(&mut hdr)?;
         let centroid_len = u16::from_le_bytes([hdr[0], hdr[1]]);
         let tier_mask = hdr[2];
@@ -103,6 +106,8 @@ impl SingletonSpool {
         let fam_len = u16::from_le_bytes([hdr[36], hdr[37]]) as usize;
         let acc_len = u16::from_le_bytes([hdr[38], hdr[39]]) as usize;
         let desc_len = u16::from_le_bytes([hdr[40], hdr[41]]) as usize;
+        let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
+        pre_wire.copy_from_slice(&hdr[42..42 + PreDecomposedMemberMeta::WIRE_BYTES]);
 
         let mut packed_centroid_aa = vec![0u8; aa_len];
         reader.read_exact(&mut packed_centroid_aa)?;
@@ -121,6 +126,7 @@ impl SingletonSpool {
         let family_acc = String::from_utf8_lossy(&str_buf[..fam_len]).into_owned();
         let acc = String::from_utf8_lossy(&str_buf[fam_len..fam_len + acc_len]).into_owned();
         let desc = String::from_utf8_lossy(&str_buf[fam_len + acc_len..]).into_owned();
+        let pre = PreDecomposedMemberMeta::from_wire_bytes(&acc, &pre_wire);
 
         Ok(DeferredSingletonRecord {
             centroid_len,
@@ -129,6 +135,7 @@ impl SingletonSpool {
             tax_id,
             family_hash,
             biophys,
+            pre,
             packed_centroid_aa,
             syncmer_buckets,
             family_acc,
@@ -277,7 +284,7 @@ impl CommitSinkState {
 
         self.assembled.biophys_index.append_cluster_biophys(
             &encoded.member_biophys[..1],
-            &[centroid_len],
+            core::iter::once(centroid_len),
             encoded.cluster_biophys_zone.mean_res_mass_q,
             None,
             spool_dir,
@@ -314,10 +321,117 @@ impl CommitSinkState {
         Ok(slot_input)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "cohesive batch commit pipeline partitioning multi-member clusters into Range A and deferring singletons to SingletonSpool"
-    )]
+    fn commit_multi_member_cluster<'a>(
+        &mut self,
+        encoded: &'a EncodedCluster,
+        cluster_tiers: &[u8],
+        resolved_page_inputs: &mut Vec<ResolvedPageSlotInput<'a>>,
+    ) -> anyhow::Result<()> {
+        let cluster_idx = u32::try_from(self.assembled.raw_clusters.len())?;
+        let first_seq_id = self.current_seq_id;
+        let member_count = u32::try_from(encoded.member_meta.len())?;
+        let centroid_len = encoded.centroid_len;
+
+        let first_acc = encoded
+            .member_meta
+            .first()
+            .map_or("", |m| encoded.member_acc_desc(m).0);
+        let fam_id = self.resolve_family_id_by_parts(
+            encoded.family_accession(),
+            first_acc,
+            encoded.family_hash,
+            cluster_idx,
+        )?;
+        let spool_dir = self.spool_dir.as_deref();
+
+        let c_offset = self.assembled.centroid_arena.append(
+            &encoded.packed_centroid_aa,
+            &encoded.packed_centroid_ent,
+            true,
+            spool_dir,
+            self.centroid_spool_threshold_bytes,
+        )?;
+
+        self.assembled.total_residues = self
+            .assembled
+            .total_residues
+            .saturating_add(encoded.cluster_residues);
+
+        self.assembled.seq_dir.append_cluster_entries(
+            &encoded.seq_entries,
+            &encoded.local_delta_offsets,
+            spool_dir,
+        )?;
+
+        self.assembled.syncmer_index.append_cluster(
+            first_seq_id,
+            centroid_len,
+            &encoded.syncmer_buckets,
+            spool_dir,
+        )?;
+
+        self.assembled.biophys_index.append_cluster_biophys(
+            &encoded.member_biophys,
+            encoded.seq_entries.iter().map(|e| e.seq_len),
+            encoded.cluster_biophys_zone.mean_res_mass_q,
+            Some(encoded.cluster_biophys_zone),
+            spool_dir,
+        )?;
+
+        self.assembled.meta_builder.record_cluster_family_interval(
+            fam_id,
+            first_seq_id,
+            member_count,
+        )?;
+
+        for (m_idx, m) in encoded.member_meta.iter().enumerate() {
+            let (acc, desc) = encoded.member_acc_desc(m);
+            let mut pre = m.pre;
+            if self.assembled.has_tier_masks {
+                let t_mask = cluster_tiers.get(m_idx).copied().unwrap_or(0);
+                if (t_mask & 0x01) != 0 {
+                    pre.reviewed = true;
+                }
+                self.assembled.tier_masks.push(t_mask);
+                self.assembled
+                    .domain_bounds
+                    .push(extract_domain_bounds(acc, pre.range, m.seq_len));
+                self.assembled
+                    .dom_family_ids
+                    .push(fam_id.map_or(0, FamilyId::get));
+            }
+            let slot_input = self
+                .assembled
+                .meta_builder
+                .stage_cluster_member_for_page_batch(acc, &pre, desc, m.tax_id, m.seq_len)?;
+            resolved_page_inputs.push(slot_input);
+        }
+
+        let (delta_block_offset, delta_block_len) =
+            self.assembled
+                .delta_arena
+                .append_aligned(&encoded.cluster_delta_buf, 1, spool_dir)?;
+
+        self.assembled.raw_clusters.append(
+            RawClusterMeta {
+                first_seq_id,
+                member_count,
+                centroid_len,
+                delta_shard_id: ShardId::MONOLITHIC.get(),
+                delta_block_len,
+                delta_block_offset,
+                centroid_data_offset: c_offset,
+            },
+            spool_dir,
+            self.cluster_dir_spool_threshold,
+        )?;
+
+        self.current_seq_id += member_count;
+        self.assembled.total_clusters += 1;
+        self.assembled.multi_member_seq_end = u64::from(self.current_seq_id);
+        Ok(())
+    }
+
     pub(super) fn commit_batch(&mut self, job: &CommitBatchJob) -> anyhow::Result<()> {
         if !job.batch_tiers.is_empty() {
             self.assembled.has_tier_masks = true;
@@ -326,7 +440,6 @@ impl CommitSinkState {
         self.assembled
             .meta_builder
             .reserve_for_page_batch(job.batch_seqs);
-        let mut seq_lens_scratch = Vec::new();
 
         for (c_pos, encoded) in job.encoded_batch.iter().enumerate() {
             let cluster_tiers = job.batch_tiers.cluster_tiers(c_pos);
@@ -355,106 +468,7 @@ impl CommitSinkState {
                     encoded.member_meta.len()
                 );
             }
-
-            let cluster_idx = u32::try_from(self.assembled.raw_clusters.len())?;
-            let first_seq_id = self.current_seq_id;
-            let member_count = u32::try_from(encoded.member_meta.len())?;
-            let centroid_len = encoded.centroid_len;
-
-            let first_acc = encoded
-                .member_meta
-                .first()
-                .map_or("", |m| encoded.member_acc_desc(m).0);
-            let fam_id = self.resolve_family_id_by_parts(
-                encoded.family_accession(),
-                first_acc,
-                encoded.family_hash,
-                cluster_idx,
-            )?;
-            let spool_dir = self.spool_dir.as_deref();
-
-            let c_offset = self.assembled.centroid_arena.append(
-                &encoded.packed_centroid_aa,
-                &encoded.packed_centroid_ent,
-                true,
-                spool_dir,
-                self.centroid_spool_threshold_bytes,
-            )?;
-
-            self.assembled.total_residues = self
-                .assembled
-                .total_residues
-                .saturating_add(encoded.cluster_residues);
-
-            self.assembled.seq_dir.append_cluster_entries(
-                &encoded.seq_entries,
-                &encoded.local_delta_offsets,
-                spool_dir,
-            )?;
-
-            self.assembled.syncmer_index.append_cluster(
-                first_seq_id,
-                centroid_len,
-                &encoded.syncmer_buckets,
-                spool_dir,
-            )?;
-
-            seq_lens_scratch.clear();
-            seq_lens_scratch.extend(encoded.seq_entries.iter().map(|e| e.seq_len));
-            self.assembled.biophys_index.append_cluster_biophys(
-                &encoded.member_biophys,
-                &seq_lens_scratch,
-                encoded.cluster_biophys_zone.mean_res_mass_q,
-                Some(encoded.cluster_biophys_zone),
-                spool_dir,
-            )?;
-
-            for (m_idx, m) in encoded.member_meta.iter().enumerate() {
-                let (acc, desc) = encoded.member_acc_desc(m);
-                let mut pre = m.pre;
-                if self.assembled.has_tier_masks {
-                    let t_mask = cluster_tiers.get(m_idx).copied().unwrap_or(0);
-                    if (t_mask & 0x01) != 0 {
-                        pre.reviewed = true;
-                    }
-                    self.assembled.tier_masks.push(t_mask);
-                    self.assembled
-                        .domain_bounds
-                        .push(extract_domain_bounds(acc, pre.range, m.seq_len));
-                    self.assembled
-                        .dom_family_ids
-                        .push(fam_id.map_or(0, FamilyId::get));
-                }
-                let slot_input = self
-                    .assembled
-                    .meta_builder
-                    .stage_sequence_for_page_batch(acc, &pre, desc, m.tax_id, fam_id, m.seq_len)?;
-                resolved_page_inputs.push(slot_input);
-            }
-
-            let (delta_block_offset, delta_block_len) = self.assembled.delta_arena.append_aligned(
-                &encoded.cluster_delta_buf,
-                1,
-                spool_dir,
-            )?;
-
-            self.assembled.raw_clusters.append(
-                RawClusterMeta {
-                    first_seq_id,
-                    member_count,
-                    centroid_len,
-                    delta_shard_id: ShardId::MONOLITHIC.get(),
-                    delta_block_len,
-                    delta_block_offset,
-                    centroid_data_offset: c_offset,
-                },
-                spool_dir,
-                self.cluster_dir_spool_threshold,
-            )?;
-
-            self.current_seq_id += member_count;
-            self.assembled.total_clusters += 1;
-            self.assembled.multi_member_seq_end = u64::from(self.current_seq_id);
+            self.commit_multi_member_cluster(encoded, cluster_tiers, &mut resolved_page_inputs)?;
         }
 
         if !resolved_page_inputs.is_empty() {
@@ -469,10 +483,85 @@ impl CommitSinkState {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "cohesive Range B singleton flush pipeline appending canonical sequences, seq_lens, syncmers, and SoA biophysics"
-    )]
+    fn append_deferred_singleton_record(
+        &mut self,
+        rec: &mut DeferredSingletonRecord,
+    ) -> anyhow::Result<Option<FamilyId>> {
+        let cluster_idx = u32::try_from(self.assembled.total_clusters)?;
+        let first_seq_id = self.current_seq_id;
+
+        let fam_id = self.resolve_family_id_by_parts(
+            &rec.family_acc,
+            &rec.acc,
+            rec.family_hash,
+            cluster_idx,
+        )?;
+        let spool_dir = self.spool_dir.as_deref();
+
+        self.assembled.centroid_arena.append(
+            &rec.packed_centroid_aa,
+            &[],
+            false,
+            spool_dir,
+            self.centroid_spool_threshold_bytes,
+        )?;
+
+        self.assembled.total_residues = self
+            .assembled
+            .total_residues
+            .saturating_add(u64::from(rec.centroid_len));
+
+        let single_entry = RawSeqEntry {
+            local_delta_len: 0,
+            seq_len: rec.centroid_len,
+            pct_id_to_centroid: 100,
+            cov_to_centroid: 100,
+        };
+        self.assembled.seq_dir.append_cluster_entries(
+            &[single_entry],
+            &[ClusterDeltaOffset::ZERO],
+            spool_dir,
+        )?;
+
+        self.assembled.syncmer_index.append_cluster(
+            first_seq_id,
+            rec.centroid_len,
+            &rec.syncmer_buckets,
+            spool_dir,
+        )?;
+
+        self.assembled.biophys_index.append_cluster_biophys(
+            &[rec.biophys],
+            core::iter::once(rec.centroid_len),
+            rec.mean_res_mass_q,
+            None,
+            spool_dir,
+        )?;
+
+        if rec.pre.gene_symbol.is_none() && !rec.family_acc.is_empty() {
+            rec.pre.gene_symbol =
+                pvault_core::types::GeneSymbol::extract_from_header(&rec.family_acc, "");
+        }
+        if self.assembled.has_tier_masks {
+            if (rec.tier_mask & 0x01) != 0 {
+                rec.pre.reviewed = true;
+            }
+            self.assembled.tier_masks.push(rec.tier_mask);
+            self.assembled.domain_bounds.push(extract_domain_bounds(
+                &rec.acc,
+                rec.pre.range,
+                rec.centroid_len,
+            ));
+            self.assembled
+                .dom_family_ids
+                .push(fam_id.map_or(0, FamilyId::get));
+        }
+
+        self.current_seq_id += 1;
+        self.assembled.total_clusters += 1;
+        Ok(fam_id)
+    }
+
     pub(super) fn flush_deferred_singletons(&mut self) -> anyhow::Result<()> {
         let total_singletons = self.singleton_spool.count;
         if total_singletons == 0 {
@@ -489,105 +578,26 @@ impl CommitSinkState {
             Vec::with_capacity(total_singletons.min(SINGLETON_FLUSH_BATCH_SIZE));
         let mut batch_fam_ids =
             Vec::with_capacity(total_singletons.min(SINGLETON_FLUSH_BATCH_SIZE));
-        let mut batch_pre = Vec::with_capacity(total_singletons.min(SINGLETON_FLUSH_BATCH_SIZE));
         while remaining > 0 {
             let chunk_len = remaining.min(SINGLETON_FLUSH_BATCH_SIZE);
             batch_records.clear();
             batch_fam_ids.clear();
-            batch_pre.clear();
             self.assembled
                 .meta_builder
                 .reserve_for_page_batch(chunk_len);
 
             for _ in 0..chunk_len {
-                let rec = SingletonSpool::read_record(&mut reader)?;
-                let cluster_idx = u32::try_from(self.assembled.total_clusters)?;
-                let first_seq_id = self.current_seq_id;
-
-                let fam_id = self.resolve_family_id_by_parts(
-                    &rec.family_acc,
-                    &rec.acc,
-                    rec.family_hash,
-                    cluster_idx,
-                )?;
-                let spool_dir = self.spool_dir.as_deref();
-
-                self.assembled.centroid_arena.append(
-                    &rec.packed_centroid_aa,
-                    &[],
-                    false,
-                    spool_dir,
-                    self.centroid_spool_threshold_bytes,
-                )?;
-
-                self.assembled.total_residues = self
-                    .assembled
-                    .total_residues
-                    .saturating_add(u64::from(rec.centroid_len));
-
-                let single_entry = RawSeqEntry {
-                    local_delta_len: 0,
-                    seq_len: rec.centroid_len,
-                    pct_id_to_centroid: 100,
-                    cov_to_centroid: 100,
-                };
-                self.assembled.seq_dir.append_cluster_entries(
-                    &[single_entry],
-                    &[ClusterDeltaOffset::ZERO],
-                    spool_dir,
-                )?;
-
-                self.assembled.syncmer_index.append_cluster(
-                    first_seq_id,
-                    rec.centroid_len,
-                    &rec.syncmer_buckets,
-                    spool_dir,
-                )?;
-
-                self.assembled.biophys_index.append_cluster_biophys(
-                    &[rec.biophys],
-                    &[rec.centroid_len],
-                    rec.mean_res_mass_q,
-                    None,
-                    spool_dir,
-                )?;
-
-                let mut pre = PreDecomposedMemberMeta::from_member(&rec.acc, &rec.desc, rec.tax_id);
-                if pre.gene_symbol.is_none() && !rec.family_acc.is_empty() {
-                    pre.gene_symbol =
-                        pvault_core::types::GeneSymbol::extract_from_header(&rec.family_acc, "");
-                }
-                if self.assembled.has_tier_masks {
-                    if (rec.tier_mask & 0x01) != 0 {
-                        pre.reviewed = true;
-                    }
-                    self.assembled.tier_masks.push(rec.tier_mask);
-                    self.assembled.domain_bounds.push(extract_domain_bounds(
-                        &rec.acc,
-                        pre.range,
-                        rec.centroid_len,
-                    ));
-                    self.assembled
-                        .dom_family_ids
-                        .push(fam_id.map_or(0, FamilyId::get));
-                }
+                let mut rec = SingletonSpool::read_record(&mut reader)?;
+                let fam_id = self.append_deferred_singleton_record(&mut rec)?;
                 batch_fam_ids.push(fam_id);
-                batch_pre.push(pre);
                 batch_records.push(rec);
-
-                self.current_seq_id += 1;
-                self.assembled.total_clusters += 1;
             }
 
             let mut resolved_page_inputs = Vec::with_capacity(chunk_len);
-            for ((rec, pre), &fam_id) in batch_records
-                .iter()
-                .zip(batch_pre.iter())
-                .zip(batch_fam_ids.iter())
-            {
+            for (rec, &fam_id) in batch_records.iter().zip(batch_fam_ids.iter()) {
                 let slot_input = self.assembled.meta_builder.stage_sequence_for_page_batch(
                     &rec.acc,
-                    pre,
+                    &rec.pre,
                     &rec.desc,
                     rec.tax_id,
                     fam_id,

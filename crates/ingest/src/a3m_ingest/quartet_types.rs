@@ -8,7 +8,8 @@ use super::{
 };
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use memmap2::{Advice, Mmap};
-use pvault_core::types::{Residue, TaxId};
+use pvault_core::types::{RawSeqBiophys, Residue, TaxId};
+use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::spool::BufTempFile;
 use std::fs::File;
 use std::io::{BufRead, Write};
@@ -1142,12 +1143,22 @@ impl CompactIdIndex {
     }
 }
 
-/// Fixed prefix size (`14 bytes`: `[mid: u32][tax_id: u32][acc_len: u16][desc_len: u16][seq_len: u16]`)
-/// of a self-indexing `UnifiedSpoolRecord`.
-pub(crate) const UNIFIED_SPOOL_RECORD_PREFIX_BYTES: usize = 14;
+/// Fixed prefix size (`75 bytes`: `[local_ordinal: u32][orig_mid: u32][tax_id: u32][acc_len: u16][desc_len: u16][seq_len: u16][full_biophys: 12B][pre_meta: 45B]`)
+/// of a self-indexing `UnifiedSpoolRecord` (`INV-INGEST-UNIFIED-SPOOL-META`).
+pub(crate) const UNIFIED_SPOOL_RECORD_PREFIX_BYTES: usize = 75;
 
-/// Encodes a single co-located `UnifiedSpoolRecord` (`[14B prefix: mid, tax_id, acc_len, desc_len, seq_len][acc][desc][5-bit packed seq]`)
-/// into `record_scratch`, resolving `TaxId` in parallel on Rayon worker threads.
+/// Decoded metadata and optional header view from a `UnifiedSpoolRecord`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedUnifiedSpoolRecord<'a> {
+    pub orig_mid: MemberSeqId,
+    pub seq_len: u16,
+    pub full_biophys: RawSeqBiophys,
+    pub header: Option<BorrowedHeaderView<'a>>,
+}
+
+/// Encodes a single co-located `UnifiedSpoolRecord`
+/// (`[75B prefix: local_ordinal, orig_mid, tax_id, acc_len, desc_len, seq_len, full_biophys (12B), pre_meta (45B)][acc][desc][5-bit packed seq]`)
+/// into `record_scratch`, computing `RawSeqBiophys` and `PreDecomposedMemberMeta` once in parallel on Rayon worker threads.
 pub(crate) fn encode_unified_spool_payload(
     record_scratch: &mut Vec<u8>,
     packed_seq_scratch: &mut Vec<u8>,
@@ -1165,16 +1176,17 @@ pub(crate) fn encode_unified_spool_payload(
     let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
     let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
 
-    let tax_id = if let Some(tid) = maybe_tax_id {
-        Some(tid)
-    } else if acc_len > 0 {
+    let (tax_id, pre_meta_wire) = if acc_len > 0 {
         let acc_str = std::str::from_utf8(&acc_bytes[..usize::from(acc_len)]).unwrap_or("");
         let desc_str = std::str::from_utf8(&desc_bytes[..usize::from(desc_len)]).unwrap_or("");
-        super::resolve_header_tax_id(acc_str, desc_str)
+        let tid = maybe_tax_id.or_else(|| super::resolve_header_tax_id(acc_str, desc_str));
+        let pre = PreDecomposedMemberMeta::from_member(acc_str, desc_str, tid);
+        (tid, pre.to_wire_bytes())
     } else {
-        None
+        (maybe_tax_id, [0u8; PreDecomposedMemberMeta::WIRE_BYTES])
     };
 
+    let full_biophys = RawSeqBiophys::from_residues(residues);
     pack_residues_5bit(residues, packed_seq_scratch);
 
     let total_byte_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES
@@ -1184,24 +1196,27 @@ pub(crate) fn encode_unified_spool_payload(
     record_scratch.clear();
     record_scratch.reserve(total_byte_len);
     record_scratch.extend_from_slice(&mid.to_le_bytes());
+    record_scratch.extend_from_slice(&mid.to_le_bytes());
     record_scratch.extend_from_slice(&tax_id.map_or(0u32, TaxId::get).to_le_bytes());
     record_scratch.extend_from_slice(&acc_len.to_le_bytes());
     record_scratch.extend_from_slice(&desc_len.to_le_bytes());
     record_scratch.extend_from_slice(&seq_len.to_le_bytes());
+    record_scratch.extend_from_slice(bytemuck::bytes_of(&full_biophys));
+    record_scratch.extend_from_slice(&pre_meta_wire);
     record_scratch.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
     record_scratch.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
     record_scratch.extend_from_slice(packed_seq_scratch);
     Ok(true)
 }
 
-/// Validated 14-byte prefix summary of a self-indexing `UnifiedSpoolRecord`.
+/// Validated 75-byte prefix summary of a self-indexing `UnifiedSpoolRecord`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnifiedSpoolRecordHeader {
     pub mid: u32,
     pub total_byte_len: usize,
 }
 
-/// Inspects the `14-byte` self-indexing prefix of a `UnifiedSpoolRecord` at the front of `buf`
+/// Inspects the `75-byte` self-indexing prefix of a `UnifiedSpoolRecord` at the front of `buf`
 /// in `O(1)` time (`0` copies) and returns its [`UnifiedSpoolRecordHeader`].
 #[inline]
 pub(crate) fn inspect_unified_spool_record_header(
@@ -1209,14 +1224,14 @@ pub(crate) fn inspect_unified_spool_record_header(
 ) -> anyhow::Result<UnifiedSpoolRecordHeader> {
     if buf.len() < UNIFIED_SPOOL_RECORD_PREFIX_BYTES {
         anyhow::bail!(
-            "Truncated UnifiedSpoolRecord 14-byte prefix: {} bytes",
+            "Truncated UnifiedSpoolRecord 75-byte prefix: {} bytes",
             buf.len()
         );
     }
     let mid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    let acc_len = usize::from(u16::from_le_bytes([buf[8], buf[9]]));
-    let desc_len = usize::from(u16::from_le_bytes([buf[10], buf[11]]));
-    let seq_residues = usize::from(u16::from_le_bytes([buf[12], buf[13]]));
+    let acc_len = usize::from(u16::from_le_bytes([buf[12], buf[13]]));
+    let desc_len = usize::from(u16::from_le_bytes([buf[14], buf[15]]));
+    let seq_residues = usize::from(u16::from_le_bytes([buf[16], buf[17]]));
     if seq_residues == 0 {
         anyhow::bail!("Corrupt UnifiedSpoolRecord for mid={mid}: zero seq_len");
     }
@@ -1232,22 +1247,22 @@ pub(crate) fn inspect_unified_spool_record_header(
     })
 }
 
-/// Decodes a `UnifiedSpoolRecord` slice into `seq_out` and returns the inline `(acc, desc, tax_id, pre_meta: None)` if `acc_len > 0`.
 #[inline]
-pub(crate) fn decode_unified_spool_record<'a>(
-    raw: &'a [u8],
-    seq_out: &mut Vec<Residue>,
-) -> anyhow::Result<Option<BorrowedHeaderView<'a>>> {
+fn parse_unified_spool_record_meta(
+    raw: &[u8],
+) -> anyhow::Result<(DecodedUnifiedSpoolRecord<'_>, &[u8])> {
     if raw.len() < UNIFIED_SPOOL_RECORD_PREFIX_BYTES {
         anyhow::bail!(
             "Truncated UnifiedSpoolRecord header prefix: {} bytes",
             raw.len()
         );
     }
-    let tax_raw = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-    let acc_len = usize::from(u16::from_le_bytes([raw[8], raw[9]]));
-    let desc_len = usize::from(u16::from_le_bytes([raw[10], raw[11]]));
-    let seq_len = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+    let orig_mid = MemberSeqId(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]));
+    let tax_raw = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let acc_len = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+    let desc_len = usize::from(u16::from_le_bytes([raw[14], raw[15]]));
+    let seq_len_u16 = u16::from_le_bytes([raw[16], raw[17]]);
+    let seq_len = usize::from(seq_len_u16);
     let packed_len = packed_5bit_byte_len(seq_len);
     let expected_total = UNIFIED_SPOOL_RECORD_PREFIX_BYTES + acc_len + desc_len + packed_len;
     if raw.len() < expected_total {
@@ -1256,19 +1271,92 @@ pub(crate) fn decode_unified_spool_record<'a>(
             raw.len()
         );
     }
+    let mut biophys_bytes = [0u8; 12];
+    biophys_bytes.copy_from_slice(&raw[18..30]);
+    let full_biophys: RawSeqBiophys = bytemuck::cast(biophys_bytes);
+
     let acc_start = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
     let desc_start = acc_start + acc_len;
     let seq_start = desc_start + desc_len;
-    unpack_residues_5bit(&raw[seq_start..seq_start + packed_len], seq_len, seq_out)?;
-    if acc_len == 0 {
+    let packed_slice = &raw[seq_start..seq_start + packed_len];
+
+    let header = if acc_len == 0 {
+        None
+    } else {
+        let acc = std::str::from_utf8(&raw[acc_start..desc_start]).unwrap_or("");
+        let desc = std::str::from_utf8(&raw[desc_start..seq_start]).unwrap_or("");
+        let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
+        pre_wire.copy_from_slice(&raw[30..75]);
+        let pre_meta = PreDecomposedMemberMeta::from_wire_bytes(acc, &pre_wire);
+        Some(BorrowedHeaderView {
+            accession: acc,
+            description: desc,
+            tax_id: (tax_raw > 0).then(|| TaxId::new(tax_raw)).flatten(),
+            pre_meta: Some(pre_meta),
+        })
+    };
+
+    Ok((
+        DecodedUnifiedSpoolRecord {
+            orig_mid,
+            seq_len: seq_len_u16,
+            full_biophys,
+            header,
+        },
+        packed_slice,
+    ))
+}
+
+/// Decodes a `UnifiedSpoolRecord` slice into `seq_out` and returns the inline [`BorrowedHeaderView`]
+/// (including pre-decomposed `pre_meta: Some(...)`) if `acc_len > 0`.
+#[inline]
+pub(crate) fn decode_unified_spool_record<'a>(
+    raw: &'a [u8],
+    seq_out: &mut Vec<Residue>,
+) -> anyhow::Result<Option<BorrowedHeaderView<'a>>> {
+    Ok(decode_unified_spool_record_full(raw, seq_out)?.header)
+}
+
+/// Decodes a full `UnifiedSpoolRecord` slice into `seq_out` along with its [`DecodedUnifiedSpoolRecord`]
+/// (`orig_mid`, `seq_len`, precomputed `full_biophys`, and optional [`BorrowedHeaderView`]).
+#[inline]
+pub(crate) fn decode_unified_spool_record_full<'a>(
+    raw: &'a [u8],
+    seq_out: &mut Vec<Residue>,
+) -> anyhow::Result<DecodedUnifiedSpoolRecord<'a>> {
+    let (decoded, packed_slice) = parse_unified_spool_record_meta(raw)?;
+    unpack_residues_5bit(packed_slice, usize::from(decoded.seq_len), seq_out)?;
+    Ok(decoded)
+}
+
+/// Decodes only the `[t_start..=t_end]` aligned residue window of a `UnifiedSpoolRecord` into `seq_out`
+/// using 5-byte-aligned SWAR block unpacking (`unpack_residues_5bit_window`), returning the exact
+/// borrowed sub-slice and its [`DecodedUnifiedSpoolRecord`].
+#[inline]
+pub(crate) fn decode_unified_spool_record_window<'a, 'b>(
+    raw: &'a [u8],
+    t_start: usize,
+    t_end: usize,
+    seq_out: &'b mut Vec<Residue>,
+) -> anyhow::Result<Option<(&'b [Residue], DecodedUnifiedSpoolRecord<'a>)>> {
+    let (decoded, packed_slice) = parse_unified_spool_record_meta(raw)?;
+    let seq_len = usize::from(decoded.seq_len);
+    if t_end >= seq_len || t_start > t_end {
         return Ok(None);
     }
-    let acc = std::str::from_utf8(&raw[acc_start..desc_start]).unwrap_or("");
-    let desc = std::str::from_utf8(&raw[desc_start..seq_start]).unwrap_or("");
-    Ok(Some(BorrowedHeaderView {
-        accession: acc,
-        description: desc,
-        tax_id: (tax_raw > 0).then(|| TaxId::new(tax_raw)).flatten(),
-        pre_meta: None,
-    }))
+    if t_start == 0 && t_end + 1 == seq_len {
+        unpack_residues_5bit(packed_slice, seq_len, seq_out)?;
+        Ok(Some((seq_out.as_slice(), decoded)))
+    } else {
+        let Some(window_slice) = pvault_core::packed::unpack_residues_5bit_window(
+            packed_slice,
+            seq_len,
+            t_start,
+            t_end,
+            seq_out,
+        ) else {
+            anyhow::bail!("Invalid 5-bit residue discriminant in windowed sequence slice");
+        };
+        Ok(Some((window_slice, decoded)))
+    }
 }

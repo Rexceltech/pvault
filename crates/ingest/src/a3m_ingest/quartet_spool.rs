@@ -110,11 +110,50 @@ const _: () = {
     assert!(core::mem::size_of::<MidBucketSlot>() == 1);
 };
 
-/// Routes each `MemberSeqId` to the exact subset of the 128 cluster buckets that reference it.
+/// Compact 32-bit `(ClusterBucketId: 7b, BucketLocalOrdinal: 25b)` routing entry for Pass 1/Pass 2
+/// (`INV-INGEST-ORDINAL-ROUTER`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct MidOrdinalSlot(u32);
+
+impl MidOrdinalSlot {
+    const UNASSIGNED: Self = Self(u32::MAX);
+    const MULTI: Self = Self(u32::MAX - 1);
+    const ORDINAL_BITS: u32 = 25;
+    const MAX_ORDINAL: u32 = (1u32 << Self::ORDINAL_BITS) - 1;
+
+    #[inline]
+    const fn single(bucket: ClusterBucketId, local_ordinal: u32) -> Option<Self> {
+        if local_ordinal <= Self::MAX_ORDINAL {
+            let raw = (local_ordinal << 7) | (bucket.as_u8() as u32);
+            if raw < Self::MULTI.0 {
+                return Some(Self(raw));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    const fn as_single(self) -> Option<(ClusterBucketId, u32)> {
+        if self.0 < Self::MULTI.0 {
+            let b_raw = (self.0 & 0x7F) as u8;
+            if let Some(b) = ClusterBucketId::new(b_raw) {
+                return Some((b, self.0 >> 7));
+            }
+        }
+        None
+    }
+}
+
+/// Routes each `MemberSeqId` to the exact subset of the 128 cluster buckets that reference it,
+/// optionally carrying dense bucket-local ordinals (`0..ordinal_count_in_bucket`) assigned in
+/// Pass 1 cluster-consumption order (`INV-INGEST-ORDINAL-ROUTER`).
 #[derive(Default)]
 pub struct MidBucketRouter {
     slots: Vec<MidBucketSlot>,
     overflow_masks: std::collections::HashMap<MemberSeqId, u128>,
+    ordinal_slots: Vec<MidOrdinalSlot>,
+    overflow_ordinals: std::collections::HashMap<MemberSeqId, Vec<(ClusterBucketId, u32)>>,
 }
 
 impl MidBucketRouter {
@@ -147,9 +186,108 @@ impl MidBucketRouter {
         }
     }
 
+    /// Assigns `mid` to `bucket` and returns its dense 0-based `BucketLocalOrdinal` within `bucket`.
+    /// If `mid` was already assigned to `bucket` by an earlier cluster in the same bucket, returns
+    /// the existing `BucketLocalOrdinal` without incrementing `bucket_ordinals[bucket]`.
+    #[inline]
+    pub(crate) fn assign_with_ordinal(
+        &mut self,
+        mid: MemberSeqId,
+        bucket: ClusterBucketId,
+        bucket_ordinals: &mut [u32; ClusterBucketId::COUNT],
+    ) -> anyhow::Result<u32> {
+        let idx = mid.0 as usize;
+        let b_idx = bucket.as_usize();
+        if idx <= MAX_DENSE_ROUTER_MID {
+            if self.ordinal_slots.len() <= idx {
+                self.ordinal_slots
+                    .resize(idx + 1, MidOrdinalSlot::UNASSIGNED);
+            }
+            let cur = self.ordinal_slots[idx];
+            if cur == MidOrdinalSlot::UNASSIGNED {
+                let ord = bucket_ordinals[b_idx];
+                bucket_ordinals[b_idx] = ord
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("Bucket {b_idx} ordinal overflow"))?;
+                if let Some(single_slot) = MidOrdinalSlot::single(bucket, ord) {
+                    self.ordinal_slots[idx] = single_slot;
+                } else {
+                    self.ordinal_slots[idx] = MidOrdinalSlot::MULTI;
+                    self.overflow_ordinals.insert(mid, vec![(bucket, ord)]);
+                }
+                return Ok(ord);
+            } else if let Some((first_b, first_ord)) = cur.as_single() {
+                if first_b == bucket {
+                    return Ok(first_ord);
+                }
+                let ord = bucket_ordinals[b_idx];
+                bucket_ordinals[b_idx] = ord
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("Bucket {b_idx} ordinal overflow"))?;
+                self.ordinal_slots[idx] = MidOrdinalSlot::MULTI;
+                self.overflow_ordinals
+                    .insert(mid, vec![(first_b, first_ord), (bucket, ord)]);
+                return Ok(ord);
+            }
+        }
+        let list = self.overflow_ordinals.entry(mid).or_default();
+        if let Some(&(_, existing_ord)) = list.iter().find(|&&(b, _)| b == bucket) {
+            return Ok(existing_ord);
+        }
+        let ord = bucket_ordinals[b_idx];
+        bucket_ordinals[b_idx] = ord
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Bucket {b_idx} ordinal overflow"))?;
+        list.push((bucket, ord));
+        Ok(ord)
+    }
+
+    #[inline]
+    pub(crate) fn has_ordinal_routing(&self, mid: MemberSeqId) -> bool {
+        let idx = mid.0 as usize;
+        if let Some(&slot) = self.ordinal_slots.get(idx) {
+            slot != MidOrdinalSlot::UNASSIGNED
+        } else {
+            self.overflow_ordinals.contains_key(&mid)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn for_each_bucket_ordinal<F>(
+        &self,
+        mid: MemberSeqId,
+        mut f: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(ClusterBucketId, u32) -> anyhow::Result<()>,
+    {
+        let idx = mid.0 as usize;
+        if let Some(&slot) = self.ordinal_slots.get(idx) {
+            if slot == MidOrdinalSlot::UNASSIGNED {
+                return Ok(());
+            } else if let Some((b, ord)) = slot.as_single() {
+                return f(b, ord);
+            }
+        }
+        if let Some(list) = self.overflow_ordinals.get(&mid) {
+            for &(b, ord) in list {
+                f(b, ord)?;
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     #[must_use]
     pub fn bucket_mask(&self, mid: MemberSeqId) -> u128 {
+        if !self.ordinal_slots.is_empty() || !self.overflow_ordinals.is_empty() {
+            let mut mask = 0u128;
+            let _ = self.for_each_bucket_ordinal(mid, |b, _| {
+                mask |= b.bit_mask();
+                Ok(())
+            });
+            return mask;
+        }
         let idx = mid.0 as usize;
         if let Some(&slot) = self.slots.get(idx) {
             if slot == MidBucketSlot::UNASSIGNED {
@@ -165,10 +303,11 @@ impl MidBucketRouter {
     }
 }
 
-/// Sequential binary alignment spool for one of the 64 cluster buckets.
+/// Sequential binary alignment spool for one of the 128 cluster buckets.
 struct BucketAlnSpool {
     spool: Option<pvault_storage::spool::BufTempFile>,
     cluster_count: usize,
+    ordinal_count: usize,
 }
 
 impl BucketAlnSpool {
@@ -176,6 +315,7 @@ impl BucketAlnSpool {
         Self {
             spool: None,
             cluster_count: 0,
+            ordinal_count: 0,
         }
     }
 
@@ -670,8 +810,8 @@ impl BucketSeqSpool {
                 anyhow::bail!("BucketSeqSpool::stage_batch cursor out of bounds");
             };
             let hdr = super::quartet_types::inspect_unified_spool_record_header(rem)?;
-            let acc_len = usize::from(u16::from_le_bytes([rem[8], rem[9]]));
-            let desc_len = usize::from(u16::from_le_bytes([rem[10], rem[11]]));
+            let acc_len = usize::from(u16::from_le_bytes([rem[12], rem[13]]));
+            let desc_len = usize::from(u16::from_le_bytes([rem[14], rem[15]]));
             let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
             let rec_ascii_len = acc_len + desc_len;
             let rec_total_len = hdr.total_byte_len;
@@ -1075,9 +1215,9 @@ fn reassemble_and_index_columnar_frame_in_cache(
         };
         let hdr = super::quartet_types::inspect_unified_spool_record_header(m_rem)?;
         let mid = hdr.mid;
-        let acc_len = usize::from(u16::from_le_bytes([m_rem[8], m_rem[9]]));
-        let desc_len = usize::from(u16::from_le_bytes([m_rem[10], m_rem[11]]));
-        let seq_residues = usize::from(u16::from_le_bytes([m_rem[12], m_rem[13]]));
+        let acc_len = usize::from(u16::from_le_bytes([m_rem[12], m_rem[13]]));
+        let desc_len = usize::from(u16::from_le_bytes([m_rem[14], m_rem[15]]));
+        let seq_residues = usize::from(u16::from_le_bytes([m_rem[16], m_rem[17]]));
         let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
         let rec_ascii_len = acc_len + desc_len;
         let rec_seq_len = packed_5bit_byte_len(seq_residues);
@@ -1171,6 +1311,7 @@ impl BucketArenaSlot {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     const fn offset(self) -> u64 {
         self.raw_span >> PackedRecordSpan::LEN_BITS
@@ -1186,6 +1327,7 @@ impl BucketArenaSlot {
 pub(crate) struct BucketRecordArena {
     payload_arena: Vec<u8>,
     slots: Vec<BucketArenaSlot>,
+    ordinal_spans: Vec<u64>,
     prefix_offsets: Vec<u32>,
     prefix_shift: u32,
 }
@@ -1196,6 +1338,8 @@ impl BucketRecordArena {
         payload_arena.reserve_exact(max_payload_bytes);
         let mut slots = Vec::new();
         slots.reserve_exact(max_records);
+        let mut ordinal_spans = Vec::new();
+        ordinal_spans.reserve_exact(max_records);
         let init_buckets = if max_records <= ARENA_DIRECT_BINARY_SEARCH_MAX_SLOTS {
             0
         } else {
@@ -1207,6 +1351,7 @@ impl BucketRecordArena {
         Self {
             payload_arena,
             slots,
+            ordinal_spans,
             prefix_offsets: Vec::with_capacity(init_buckets),
             prefix_shift: 13,
         }
@@ -1219,6 +1364,7 @@ impl BucketRecordArena {
         expected_records: usize,
         soft_max_bytes: usize,
     ) {
+        self.ordinal_spans.clear();
         self.prefix_offsets.clear();
         self.prefix_shift = 13;
         if self.payload_arena.capacity() > soft_max_bytes
@@ -1239,7 +1385,7 @@ impl BucketRecordArena {
 
     /// Decompresses all `LZ4` frames from `comp_slab` directly into `self.payload_arena` and
     /// populates `self.slots` in parallel across Rayon worker threads using safe divide-and-conquer
-    /// slice splitting and in-cache 14-byte header hops.
+    /// slice splitting and in-cache 75-byte header hops.
     fn decompress_and_index_from_slab_parallel(
         &mut self,
         comp_slab: &CompressedBucketSlab,
@@ -1275,9 +1421,27 @@ impl BucketRecordArena {
         )
     }
 
+    /// Populates the direct $O(1)$ `ordinal_spans` directory (`INV-INGEST-DIRECT-ORDINAL-ARENA`)
+    /// from `self.slots` in a single linear pass without radix sorting or prefix directory building.
+    ///
+    /// First-wins semantics are preserved (`ordinal_spans[ord] == 0`) if duplicate sequence rows exist.
+    pub(crate) fn index_by_ordinal(&mut self, ordinal_count: usize) {
+        self.ordinal_spans.clear();
+        self.ordinal_spans.resize(ordinal_count, 0);
+        for slot in &self.slots {
+            let ord = slot.mid.0 as usize;
+            if let Some(cell) = self.ordinal_spans.get_mut(ord)
+                && *cell == 0
+            {
+                *cell = slot.raw_span;
+            }
+        }
+    }
+
     /// Sorts `self.slots` by `(mid, offset)` using linear-time $O(N)$ stable radix sort, deduplicates any
     /// duplicate `mid` rows deterministically, and builds the 65,536-entry prefix directory in a
     /// single linear pass.
+    #[cfg(test)]
     pub(crate) fn sort_and_build_prefix_directory(&mut self) {
         if !self.slots.is_sorted_by_key(|s| (s.mid, s.offset())) {
             pvault_core::sort::stable_radix_sort_by_u32_key(&mut self.slots, |s| s.mid.0);
@@ -1360,6 +1524,13 @@ impl BucketRecordArena {
 
     #[inline]
     pub(crate) fn get_raw_record(&self, mid: MemberSeqId) -> Option<&[u8]> {
+        if !self.ordinal_spans.is_empty() {
+            let raw_span = *self.ordinal_spans.get(mid.0 as usize)?;
+            let span = PackedRecordSpan::from_raw_u64(raw_span)?;
+            let s = usize::try_from(span.offset()).ok()?;
+            let e = s.checked_add(span.byte_len())?;
+            return self.payload_arena.get(s..e);
+        }
         let window = if self.prefix_offsets.len() > 1 {
             let num_buckets = self.prefix_offsets.len() - 1;
             let p = arena_prefix_idx(mid, self.prefix_shift, num_buckets);
@@ -1390,6 +1561,7 @@ fn partition_aln_into_buckets(
     let mut router = MidBucketRouter::new();
     let mut aln_spools: [BucketAlnSpool; ClusterBucketId::COUNT] =
         core::array::from_fn(|_| BucketAlnSpool::new());
+    let mut bucket_ordinals = [0u32; ClusterBucketId::COUNT];
     let mut cluster_ordinal = 0usize;
     let mut write_scratch = Vec::with_capacity(64 * 1024);
 
@@ -1401,14 +1573,19 @@ fn partition_aln_into_buckets(
             cluster_ordinal += 1;
             let s = batch.cluster_offsets[c_idx] as usize;
             let e = batch.cluster_offsets[c_idx + 1] as usize;
-            let rows = &batch.rows[s..e];
-            router.assign(cid, bucket);
-            for row in rows {
-                router.assign(row.mid, bucket);
+            let rows = &mut batch.rows[s..e];
+            let cid_ord = router.assign_with_ordinal(cid, bucket, &mut bucket_ordinals)?;
+            for row in rows.iter_mut() {
+                let row_ord = if row.mid == cid {
+                    cid_ord
+                } else {
+                    router.assign_with_ordinal(row.mid, bucket, &mut bucket_ordinals)?
+                };
+                row.mid = MemberSeqId(row_ord);
             }
             aln_spools[bucket.as_usize()].write_cluster(
                 spool_dir,
-                cid,
+                MemberSeqId(cid_ord),
                 rows,
                 &batch.cigar_arena,
                 &mut write_scratch,
@@ -1417,6 +1594,9 @@ fn partition_aln_into_buckets(
         if eof {
             break;
         }
+    }
+    for (b_idx, spool) in aln_spools.iter_mut().enumerate() {
+        spool.ordinal_count = bucket_ordinals[b_idx] as usize;
     }
 
     Ok((router, aln_spools, cluster_ordinal))
@@ -1428,7 +1608,6 @@ const PASS2_CHUNK_ROWS: usize = 4_096;
 #[derive(Copy, Clone)]
 struct Pass2StagedRow {
     mid: u32,
-    mask: u128,
     seq_start: u32,
     seq_end: u32,
     acc_start: u32,
@@ -1492,6 +1671,7 @@ fn encode_staged_pass2_row(
 fn flush_pass2_batch(
     staged_rows: &[Pass2StagedRow],
     staged_bytes: &[u8],
+    router: &MidBucketRouter,
     seq_spools: &mut [BucketSeqSpool; ClusterBucketId::COUNT],
     spool_writer: &mut Pass2SpoolWriter,
 ) -> anyhow::Result<()> {
@@ -1514,12 +1694,10 @@ fn flush_pass2_batch(
             else {
                 continue;
             };
-            let mut mask = row.mask;
-            while mask != 0 {
-                let b_idx = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                seq_spools[b_idx].stage_record_slice(&record_scratch, ascii_len)?;
-            }
+            router.for_each_bucket_ordinal(MemberSeqId(row.mid), |bucket, local_ord| {
+                record_scratch[0..4].copy_from_slice(&local_ord.to_le_bytes());
+                seq_spools[bucket.as_usize()].stage_record_slice(&record_scratch, ascii_len)
+            })?;
         }
     } else {
         let chunk_rows = (staged_rows.len() / (num_threads * 2)).clamp(256, PASS2_CHUNK_ROWS);
@@ -1542,13 +1720,13 @@ fn flush_pass2_batch(
                     {
                         continue;
                     }
-                    let mut mask = row.mask;
-                    while mask != 0 {
-                        let b_idx = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
+                    router.for_each_bucket_ordinal(MemberSeqId(row.mid), |bucket, local_ord| {
+                        let b_idx = bucket.as_usize();
+                        record_scratch[0..4].copy_from_slice(&local_ord.to_le_bytes());
                         out.payloads[b_idx].extend_from_slice(&record_scratch);
                         out.rec_counts[b_idx] += 1;
-                    }
+                        Ok(())
+                    })?;
                 }
                 Ok(out)
             })
@@ -1667,8 +1845,7 @@ fn route_sequences_and_headers_into_buckets(
                     |stashed_mid, view| orphan_headers.insert(stashed_mid, view, spool_dir),
                 )?;
 
-                let mask = router.bucket_mask(MemberSeqId(mid));
-                if mask == 0 || seq_raw.is_empty() {
+                if !router.has_ordinal_routing(MemberSeqId(mid)) || seq_raw.is_empty() {
                     staged_bytes.truncate(row_byte_start);
                     continue;
                 }
@@ -1688,7 +1865,6 @@ fn route_sequences_and_headers_into_buckets(
 
                 staged_rows.push(Pass2StagedRow {
                     mid,
-                    mask,
                     seq_start,
                     seq_end,
                     acc_start,
@@ -1703,6 +1879,7 @@ fn route_sequences_and_headers_into_buckets(
                     flush_pass2_batch(
                         &staged_rows,
                         &staged_bytes,
+                        router,
                         &mut seq_spools,
                         &mut spool_writer,
                     )?;
@@ -1715,6 +1892,7 @@ fn route_sequences_and_headers_into_buckets(
                 flush_pass2_batch(
                     &staged_rows,
                     &staged_bytes,
+                    router,
                     &mut seq_spools,
                     &mut spool_writer,
                 )?;
@@ -1942,8 +2120,8 @@ impl QuartetClusterSink for VaultWriter {
         source: &BatchRecordSource<'_>,
         batch: &CigarClusterBatch,
     ) -> anyhow::Result<usize> {
-        if let Some(&tables) = self.calibrated_tables() {
-            let encoded = encode_cigar_batch_directly_parallel(source, batch, &tables)?;
+        if let Some(tables) = self.calibrated_tables() {
+            let encoded = encode_cigar_batch_directly_parallel(source, batch, tables)?;
             let count = encoded.len();
             self.submit_encoded_batch(encoded)?;
             return Ok(count);
@@ -1959,9 +2137,9 @@ impl QuartetClusterSink for VaultWriter {
                 0,
                 VaultWriter::CALIBRATION_MIN_CLUSTERS,
             )?;
-            self.set_calibrated_tables(tables);
             let encoded = encode_cigar_batch_directly_parallel(source, batch, &tables)?;
             let count = encoded.len();
+            self.set_calibrated_tables(tables);
             self.submit_encoded_batch(encoded)?;
             return Ok(count);
         }
@@ -1986,17 +2164,19 @@ impl QuartetClusterSink for VaultWriter {
             cursor = split_end;
         }
 
-        if let Some(&tables) = self.calibrated_tables() {
+        if self.has_calibrated_tables() {
             if self.pending_cluster_count() > 0 {
                 self.flush_pending_now()?;
             }
-            if cursor < total_in_batch {
+            if cursor < total_in_batch
+                && let Some(tables) = self.calibrated_tables()
+            {
                 let encoded = encode_cigar_batch_range_directly_parallel(
                     source,
                     batch,
                     cursor,
                     total_in_batch,
-                    &tables,
+                    tables,
                 )?;
                 count += encoded.len();
                 self.submit_encoded_batch(encoded)?;
@@ -2063,10 +2243,10 @@ fn parse_colabfold_tsv_quartet_bucketed_sequential_into_sink<S: QuartetClusterSi
     {
         bucket_arena.decompress_and_index_from_slab_parallel(&comp_slab, soft_max_bytes)?;
         // Return `comp_slab` immediately after
-        // parallel LZ4 decompression + in-cache 14-byte header hop (~100 ms) so `"pvault-bkt-pre"`
-        // can read bucket `b + 1` while the 8 Rayon threads sort slots and encode clusters for `b`.
+        // parallel zstd decompression + in-cache 75-byte header hop so `"pvault-bkt-pre"`
+        // can read bucket `b + 1` while the 8 Rayon threads index ordinals and encode clusters for `b`.
         prefetcher.recycle_comp_slab(comp_slab);
-        bucket_arena.sort_and_build_prefix_directory();
+        bucket_arena.index_by_ordinal(aln_spool.ordinal_count);
         let bucket_cluster_count = aln_spool.cluster_count;
         if let Some(mut aln_reader) = aln_spool.into_reader()? {
             let source = BatchRecordSource::BucketArena {
@@ -2374,31 +2554,58 @@ mod tests {
 
         let mut decoded_seq = Vec::new();
         for i in [0u32, 17, 7999, 8000, 12345, 15999] {
-            let raw = arena.get_raw_record(MemberSeqId(i)).unwrap();
-            let view =
-                super::super::quartet_types::decode_unified_spool_record(raw, &mut decoded_seq)
-                    .unwrap()
-                    .unwrap();
-            let expected_acc = format!("UniRef100_A0A{i:05}_ECOLI/10-50");
-            let expected_desc = format!(
-                "Cluster: Kinase {i} n=1 Tax=Escherichia coli TaxID=562 RepID=A0A{i:05}_ECOLI"
-            );
-            assert_eq!(view.accession, expected_acc);
-            assert_eq!(view.description, expected_desc);
-            assert_eq!(view.tax_id, pvault_core::types::TaxId::new(562));
-            assert_eq!(decoded_seq, seq);
-            assert!(view.pre_meta.is_none());
+            assert_arena_record_matches(&arena, i, &seq, &mut decoded_seq);
         }
+
+        // Verify direct O(1) ordinal indexing (`index_by_ordinal`) matches binary-searched `get_raw_record`
+        arena.index_by_ordinal(16_000);
+        for i in [0u32, 17, 7999, 8000, 12345, 15999] {
+            assert_arena_record_matches(&arena, i, &seq, &mut decoded_seq);
+        }
+        assert!(arena.get_raw_record(MemberSeqId(16_000)).is_none());
+    }
+
+    fn assert_arena_record_matches(
+        arena: &BucketRecordArena,
+        i: u32,
+        expected_seq: &[Residue],
+        decoded_seq: &mut Vec<Residue>,
+    ) {
+        let raw = arena.get_raw_record(MemberSeqId(i)).unwrap();
+        let decoded_full =
+            super::super::quartet_types::decode_unified_spool_record_full(raw, decoded_seq)
+                .unwrap();
+        let view = decoded_full.header.unwrap();
+        let expected_acc = format!("UniRef100_A0A{i:05}_ECOLI/10-50");
+        let expected_desc =
+            format!("Cluster: Kinase {i} n=1 Tax=Escherichia coli TaxID=562 RepID=A0A{i:05}_ECOLI");
+        assert_eq!(decoded_full.orig_mid, MemberSeqId(i));
+        assert_eq!(view.accession, expected_acc);
+        assert_eq!(view.description, expected_desc);
+        assert_eq!(view.tax_id, pvault_core::types::TaxId::new(562));
+        assert_eq!(decoded_seq.as_slice(), expected_seq);
+        assert_eq!(
+            view.pre_meta.expect("pre_meta must be populated in Pass 2"),
+            pvault_storage::metadata::PreDecomposedMemberMeta::from_member(
+                &expected_acc,
+                &expected_desc,
+                view.tax_id,
+            )
+        );
+        assert_eq!(
+            decoded_full.full_biophys,
+            pvault_core::types::RawSeqBiophys::from_residues(expected_seq)
+        );
     }
 
     #[test]
     fn test_corrupt_lz4_frame_header_and_decompress_fail_closed() {
         // Header claims comp_len = 100 inside a 20-byte buffer -> must fail closed
         let hdr = SpoolFrameHeader {
-            uncomp_len: 64,
+            uncomp_len: 128,
             comp_len: 100,
             rec_count: 1,
-            meta_len: 14,
+            meta_len: 75,
             ascii_len: 10,
         };
         let mut slab = CompressedBucketSlab {
@@ -2407,14 +2614,14 @@ mod tests {
             uncomp_total_bytes: 0,
             total_records: 0,
         };
-        assert!(slab.parse_frame_index(64, 1, 1).is_err());
+        assert!(slab.parse_frame_index(128, 1, 1).is_err());
 
         // Valid 20-byte header bounds but invalid zstd payload -> must fail closed during parallel decode
         let bad_hdr = SpoolFrameHeader {
-            uncomp_len: 64,
+            uncomp_len: 128,
             comp_len: 4,
             rec_count: 1,
-            meta_len: 14,
+            meta_len: 75,
             ascii_len: 10,
         };
         let mut raw_bytes = Vec::with_capacity(24);
@@ -2426,8 +2633,8 @@ mod tests {
             uncomp_total_bytes: 0,
             total_records: 0,
         };
-        bad_slab.parse_frame_index(64, 1, 1).unwrap();
-        let mut arena = BucketRecordArena::with_capacity(64, 1);
+        bad_slab.parse_frame_index(128, 1, 1).unwrap();
+        let mut arena = BucketRecordArena::with_capacity(128, 1);
         assert!(
             arena
                 .decompress_and_index_from_slab_parallel(&bad_slab, usize::MAX)

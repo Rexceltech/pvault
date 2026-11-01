@@ -5,9 +5,12 @@
 //!   and all subsequent members (`1..member_count`) are aligned relative to `C_k` via `SequenceDelta`.
 //! - Blocks are parsed and delta-extracted in deterministic parallel batches via `rayon`.
 
+use crate::metadata::PreDecomposedMemberMeta;
 use pvault_core::delta::{DeltaEncoder, EncodedMemberDelta};
 use pvault_core::packed::compute_column_entropy_bins;
-use pvault_core::types::{CentroidPos, EntropyBin, PfamTier, Residue, SequenceDelta, TaxId};
+use pvault_core::types::{
+    CentroidPos, EntropyBin, PfamTier, RawSeqBiophys, Residue, SequenceDelta, TaxId,
+};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -27,6 +30,10 @@ pub struct IngestMember {
     pub cov_to_centroid: u8,
     /// `None` for the Centroid (`member_idx == 0`), `Some(SequenceDelta)` for members `1..member_count`.
     pub delta_from_centroid: Option<SequenceDelta>,
+    /// Optional pre-decomposed header metadata (e.g. from Pass 2 unified spool).
+    pub pre_meta: Option<PreDecomposedMemberMeta>,
+    /// Optional pre-computed sequence biophysics (e.g. from Pass 2 unified spool or aligned slice).
+    pub pre_biophys: Option<RawSeqBiophys>,
 }
 
 /// Complete self-contained cluster ready for `VaultWriter` ingestion.
@@ -567,6 +574,8 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
         pct_id_to_centroid: 100,
         cov_to_centroid: 100,
         delta_from_centroid: None,
+        pre_meta: None,
+        pre_biophys: None,
     });
 
     for pos in 1..num_seqs {
@@ -590,6 +599,8 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
             pct_id_to_centroid: encoded.pct_id,
             cov_to_centroid: encoded.cov,
             delta_from_centroid: Some(encoded.delta),
+            pre_meta: None,
+            pre_biophys: None,
         });
     }
 
@@ -809,6 +820,8 @@ fn build_multi_tier_cluster(
         pct_id_to_centroid: 100,
         cov_to_centroid: 100,
         delta_from_centroid: None,
+        pre_meta: None,
+        pre_biophys: None,
     });
     member_tiers.push(primary_bit);
 
@@ -837,6 +850,8 @@ fn build_multi_tier_cluster(
             pct_id_to_centroid: encoded.pct_id,
             cov_to_centroid: encoded.cov,
             delta_from_centroid: Some(encoded.delta),
+            pre_meta: None,
+            pre_biophys: None,
         });
         member_tiers.push(primary_bit);
     }
@@ -890,6 +905,8 @@ fn build_multi_tier_cluster(
                 pct_id_to_centroid: encoded.pct_id,
                 cov_to_centroid: encoded.cov,
                 delta_from_centroid: Some(encoded.delta),
+                pre_meta: None,
+                pre_biophys: None,
             });
             member_tiers.push(tier_bit);
         }

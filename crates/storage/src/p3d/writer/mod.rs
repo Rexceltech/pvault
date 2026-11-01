@@ -658,6 +658,8 @@ impl StructureVaultWriter {
                 pct_id_to_centroid: 100,
                 cov_to_centroid: 100,
                 delta_from_centroid: None,
+                pre_meta: None,
+                pre_biophys: None,
             };
             p1d_writer.add_cluster(IngestCluster {
                 family_accession,
@@ -1070,6 +1072,8 @@ mod tests {
                     pct_id_to_centroid: 100,
                     cov_to_centroid: 100,
                     delta_from_centroid: None,
+                    pre_meta: None,
+                    pre_biophys: None,
                 },
                 IngestMember {
                     accession: "SEQ_2".to_owned(),
@@ -1079,6 +1083,8 @@ mod tests {
                     pct_id_to_centroid: 100,
                     cov_to_centroid: 100,
                     delta_from_centroid: None,
+                    pre_meta: None,
+                    pre_biophys: None,
                 },
             ],
         });

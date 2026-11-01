@@ -10,7 +10,8 @@ use super::quartet_spool::BucketRecordArena;
 use super::quartet_types::{
     CompactIdIndex, CorpusSeqSpan, FfindexRecordStream, FfindexSpanDirectory, KeyedRecordStream,
     MemberSeqId, PackedFfindexSpan, QuartetCorpusLimits, SpanSlot, decode_unified_spool_record,
-    ffindex_companion_path, map_readonly_optional, trim_ffindex_record_bytes,
+    decode_unified_spool_record_full, decode_unified_spool_record_window, ffindex_companion_path,
+    map_readonly_optional, trim_ffindex_record_bytes,
 };
 use super::{
     BorrowedHeaderView, BufferedFileStream, PARALLEL_CIGAR_CLUSTER_BATCH, PARALLEL_CIGAR_ROW_BATCH,
@@ -334,6 +335,19 @@ pub(crate) enum BatchRecordSource<'a> {
     },
 }
 
+struct ResolvedCentroidRecord<'s, 'hr> {
+    seq: &'s [Residue],
+    view: BorrowedHeaderView<'hr>,
+    precomputed_biophys: Option<RawSeqBiophys>,
+}
+
+struct ResolvedMemberSliceRecord<'s, 'hr, 'c> {
+    seq_slice: &'s [Residue],
+    cigar_bytes: &'c [u8],
+    view: BorrowedHeaderView<'hr>,
+    precomputed_biophys: Option<RawSeqBiophys>,
+}
+
 impl BatchRecordSource<'_> {
     #[inline]
     fn peek_seq_len(&self, mid: MemberSeqId) -> Option<u16> {
@@ -354,10 +368,10 @@ impl BatchRecordSource<'_> {
             }
             Self::BucketArena { arena, .. } => {
                 let raw = arena.get_raw_record(mid)?;
-                if raw.len() < 14 {
+                if raw.len() < 18 {
                     return None;
                 }
-                Some(u16::from_le_bytes([raw[12], raw[13]]))
+                Some(u16::from_le_bytes([raw[16], raw[17]]))
             }
         }
     }
@@ -490,25 +504,151 @@ impl BatchRecordSource<'_> {
                 let Some(raw) = arena.get_raw_record(mid) else {
                     return Ok(None);
                 };
-                if let Some(inline_view) = decode_unified_spool_record(raw, seq_out)? {
-                    Ok(Some((seq_out.as_slice(), inline_view)))
-                } else if let Some(orphan) = orphan_headers.resolve_borrowed(mid, hdr_scratch)? {
-                    Ok(Some((seq_out.as_slice(), orphan)))
-                } else {
-                    fallback_acc.clear();
-                    let _ = write!(fallback_acc, "seq_{}", mid.0);
-                    Ok(Some((
-                        seq_out.as_slice(),
-                        BorrowedHeaderView {
-                            accession: fallback_acc.as_str(),
-                            description: "",
-                            tax_id: None,
-                            pre_meta: None,
-                        },
-                    )))
-                }
+                let decoded = decode_unified_spool_record_full(raw, seq_out)?;
+                let view = Self::resolve_bucket_header_view(
+                    decoded.orig_mid,
+                    decoded.header,
+                    orphan_headers,
+                    hdr_scratch,
+                    fallback_acc,
+                )?;
+                Ok(Some((seq_out.as_slice(), view)))
             }
         }
+    }
+
+    #[inline]
+    fn resolve_bucket_header_view<'hr>(
+        orig_mid: MemberSeqId,
+        inline_header: Option<BorrowedHeaderView<'hr>>,
+        orphan_headers: &'hr OrphanHeaderStore,
+        hdr_scratch: &'hr mut Vec<u8>,
+        fallback_acc: &'hr mut String,
+    ) -> anyhow::Result<BorrowedHeaderView<'hr>> {
+        if let Some(inline_view) = inline_header {
+            Ok(inline_view)
+        } else if let Some(orphan) = orphan_headers.resolve_borrowed(orig_mid, hdr_scratch)? {
+            Ok(orphan)
+        } else {
+            fallback_acc.clear();
+            let _ = write!(fallback_acc, "seq_{}", orig_mid.0);
+            Ok(BorrowedHeaderView {
+                accession: fallback_acc.as_str(),
+                description: "",
+                tax_id: None,
+                pre_meta: None,
+            })
+        }
+    }
+
+    #[inline]
+    fn resolve_centroid_and_biophys_borrowed<'s, 'hr>(
+        &'s self,
+        cid: MemberSeqId,
+        seq_out: &'s mut Vec<Residue>,
+        hdr_scratch: &'hr mut Vec<u8>,
+        fallback_acc: &'hr mut String,
+    ) -> anyhow::Result<Option<ResolvedCentroidRecord<'s, 'hr>>>
+    where
+        's: 'hr,
+    {
+        if let Self::BucketArena {
+            arena,
+            orphan_headers,
+        } = self
+        {
+            let Some(raw) = arena.get_raw_record(cid) else {
+                return Ok(None);
+            };
+            let decoded = decode_unified_spool_record_full(raw, seq_out)?;
+            let view = Self::resolve_bucket_header_view(
+                decoded.orig_mid,
+                decoded.header,
+                orphan_headers,
+                hdr_scratch,
+                fallback_acc,
+            )?;
+            return Ok(Some(ResolvedCentroidRecord {
+                seq: seq_out.as_slice(),
+                view,
+                precomputed_biophys: Some(decoded.full_biophys),
+            }));
+        }
+        Ok(self
+            .resolve_seq_and_header_borrowed(cid, seq_out, hdr_scratch, fallback_acc)?
+            .map(|(seq, view)| ResolvedCentroidRecord {
+                seq,
+                view,
+                precomputed_biophys: None,
+            }))
+    }
+
+    #[inline]
+    fn resolve_member_slice_and_biophys_borrowed<'s, 'hr, 'c>(
+        &'s self,
+        cid: MemberSeqId,
+        row: &CompactCigarRow,
+        cigar_arena: &'c [u8],
+        seq_out: &'s mut Vec<Residue>,
+        hdr_scratch: &'hr mut Vec<u8>,
+        fallback_acc: &'hr mut String,
+    ) -> anyhow::Result<Option<ResolvedMemberSliceRecord<'s, 'hr, 'c>>>
+    where
+        's: 'hr,
+    {
+        if row.mid == cid {
+            return Ok(None);
+        }
+        let c_off = row.cigar_offset as usize;
+        let c_end = c_off + usize::from(row.cigar_len.get());
+        let cigar_bytes = &cigar_arena[c_off..c_end];
+        if let Self::BucketArena {
+            arena,
+            orphan_headers,
+        } = self
+        {
+            let Some(raw) = arena.get_raw_record(row.mid) else {
+                return Ok(None);
+            };
+            let t_s = usize::from(row.t_start);
+            let t_e = usize::from(row.t_end);
+            let Some((window_slice, decoded)) =
+                decode_unified_spool_record_window(raw, t_s, t_e, seq_out)?
+            else {
+                return Ok(None);
+            };
+            let view = Self::resolve_bucket_header_view(
+                decoded.orig_mid,
+                decoded.header,
+                orphan_headers,
+                hdr_scratch,
+                fallback_acc,
+            )?;
+            let precomputed_biophys = (t_s == 0 && t_e + 1 == usize::from(decoded.seq_len))
+                .then_some(decoded.full_biophys);
+            return Ok(Some(ResolvedMemberSliceRecord {
+                seq_slice: window_slice,
+                cigar_bytes,
+                view,
+                precomputed_biophys,
+            }));
+        }
+        let Some((m_seq, m_view)) =
+            self.resolve_seq_and_header_borrowed(row.mid, seq_out, hdr_scratch, fallback_acc)?
+        else {
+            return Ok(None);
+        };
+        let t_s = usize::from(row.t_start);
+        let t_e = usize::from(row.t_end);
+        if t_e >= m_seq.len() || t_s > t_e {
+            return Ok(None);
+        }
+        Ok(Some(ResolvedMemberSliceRecord {
+            seq_slice: &m_seq[t_s..=t_e],
+            cigar_bytes,
+            view: m_view,
+            precomputed_biophys: None,
+        }))
     }
 
     #[inline]
@@ -683,26 +823,6 @@ impl CigarClusterBatch {
     }
 }
 
-#[inline]
-fn slice_cigar_member<'a>(
-    cid: MemberSeqId,
-    row: &CompactCigarRow,
-    member_seq: &'a [Residue],
-    cigar_arena: &'a [u8],
-) -> Option<(&'a [Residue], &'a [u8])> {
-    if row.mid == cid {
-        return None;
-    }
-    let t_s = usize::from(row.t_start);
-    let t_e = usize::from(row.t_end);
-    if t_e >= member_seq.len() || t_s > t_e {
-        return None;
-    }
-    let c_off = row.cigar_offset as usize;
-    let c_end = c_off + usize::from(row.cigar_len.get());
-    Some((&member_seq[t_s..=t_e], &cigar_arena[c_off..c_end]))
-}
-
 /// Threshold (`row_count * centroid_len >= 65,536`, equivalent to 256 members x 256 residues)
 /// above which a cluster is scheduled as an isolated front-loaded LPT heavy singleton.
 const HEAVY_CIGAR_CLUSTER_WEIGHT_THRESHOLD: u64 = 65_536;
@@ -874,7 +994,7 @@ fn build_cluster_from_cigar_slice(
     cigar_arena: &[u8],
     scratch: &mut QuartetWorkerScratch,
 ) -> anyhow::Result<Option<IngestCluster>> {
-    let Some((c_seq, c_view)) = source.resolve_seq_and_header_borrowed(
+    let Some(c_resolved) = source.resolve_centroid_and_biophys_borrowed(
         cid,
         &mut scratch.centroid_seq,
         &mut scratch.header_bytes,
@@ -883,10 +1003,16 @@ fn build_cluster_from_cigar_slice(
     else {
         return Ok(None);
     };
-    let c_acc = c_view.accession.to_owned();
-    let c_desc = c_view.description.to_owned();
-    let c_tax = c_view.tax_id;
-    let centroid = c_seq.to_vec();
+    let c_acc = c_resolved.view.accession.to_owned();
+    let c_desc = c_resolved.view.description.to_owned();
+    let c_tax = c_resolved.view.tax_id;
+    let c_pre_meta = c_resolved.view.pre_meta;
+    let c_pre_biophys = Some(
+        c_resolved
+            .precomputed_biophys
+            .unwrap_or_else(|| RawSeqBiophys::from_residues(c_resolved.seq)),
+    );
+    let centroid = c_resolved.seq.to_vec();
     let centroid_len = centroid.len();
     let centroid_len_u16 = u16::try_from(centroid_len)?;
     let fam_name = c_acc.clone();
@@ -904,14 +1030,18 @@ fn build_cluster_from_cigar_slice(
         pct_id_to_centroid: 100,
         cov_to_centroid: 100,
         delta_from_centroid: None,
+        pre_meta: c_pre_meta,
+        pre_biophys: c_pre_biophys,
     });
 
     for row in rows {
         if row.mid == cid {
             continue;
         }
-        let Some((m_seq, m_view)) = source.resolve_seq_and_header_borrowed(
-            row.mid,
+        let Some(resolved) = source.resolve_member_slice_and_biophys_borrowed(
+            cid,
+            row,
+            cigar_arena,
             &mut scratch.member_seq,
             &mut scratch.header_bytes,
             &mut scratch.fallback_acc,
@@ -919,25 +1049,28 @@ fn build_cluster_from_cigar_slice(
         else {
             continue;
         };
-        let Some((mem_slice, cigar_bytes)) = slice_cigar_member(cid, row, m_seq, cigar_arena)
-        else {
-            continue;
-        };
         let encoded = scratch.col_counts.decode_cigar_member(
             &centroid,
-            mem_slice,
+            resolved.seq_slice,
             row.q_start,
-            cigar_bytes,
+            resolved.cigar_bytes,
             width,
         )?;
+        let m_pre_biophys = Some(
+            resolved
+                .precomputed_biophys
+                .unwrap_or_else(|| RawSeqBiophys::from_residues(resolved.seq_slice)),
+        );
         members.push(IngestMember {
-            accession: m_view.accession.to_owned(),
-            description: m_view.description.to_owned(),
-            tax_id: m_view.tax_id,
+            accession: resolved.view.accession.to_owned(),
+            description: resolved.view.description.to_owned(),
+            tax_id: resolved.view.tax_id,
             seq_len: encoded.seq_len,
             pct_id_to_centroid: encoded.pct_id,
             cov_to_centroid: encoded.cov,
             delta_from_centroid: Some(encoded.delta),
+            pre_meta: resolved.view.pre_meta,
+            pre_biophys: m_pre_biophys,
         });
     }
 
@@ -1220,17 +1353,24 @@ fn calibrate_single_cigar_cluster(
         if row.mid == cid {
             continue;
         }
-        let Some(m_seq) = source.resolve_seq_borrowed(row.mid, &mut scratch.member_seq)? else {
-            continue;
-        };
-        let Some((mem_slice, cigar_bytes)) =
-            slice_cigar_member(cid, row, m_seq, &batch.cigar_arena)
+        let Some(resolved) = source.resolve_member_slice_and_biophys_borrowed(
+            cid,
+            row,
+            &batch.cigar_arena,
+            &mut scratch.member_seq,
+            &mut scratch.header_bytes,
+            &mut scratch.fallback_acc,
+        )?
         else {
             continue;
         };
-        scratch
-            .acc
-            .decode_and_stage_member(c_seq, mem_slice, row.q_start, cigar_bytes, width)?;
+        scratch.acc.decode_and_stage_member(
+            c_seq,
+            resolved.seq_slice,
+            row.q_start,
+            resolved.cigar_bytes,
+            width,
+        )?;
     }
 
     if scratch.acc.member_deltas.is_empty() {
@@ -1268,6 +1408,7 @@ impl StagedClusterMetadata {
         centroid_seq: &[Residue],
         centroid_len: u16,
         c_view: &BorrowedHeaderView<'_>,
+        precomputed_biophys: Option<RawSeqBiophys>,
         cap_members: usize,
     ) -> Self {
         let family_hash = if c_view.accession.is_empty() {
@@ -1281,7 +1422,9 @@ impl StagedClusterMetadata {
         let mut member_meta = Vec::with_capacity(cap_members);
         let mut member_biophys = Vec::with_capacity(cap_members);
 
-        member_biophys.push(RawSeqBiophys::from_residues(centroid_seq));
+        member_biophys.push(
+            precomputed_biophys.unwrap_or_else(|| RawSeqBiophys::from_residues(centroid_seq)),
+        );
 
         let (c_acc_str, family_acc_len) = clamp_str_to_u16_char_boundary(c_view.accession);
         let (c_desc_str, c_desc_len) = clamp_str_to_u16_char_boundary(c_view.description);
@@ -1327,10 +1470,11 @@ impl StagedClusterMetadata {
         &mut self,
         mem_slice: &[Residue],
         m_view: &BorrowedHeaderView<'_>,
+        precomputed_biophys: Option<RawSeqBiophys>,
         stats: &pvault_core::delta::DecodedCompactCigarStats,
     ) -> anyhow::Result<()> {
         self.member_biophys
-            .push(RawSeqBiophys::from_residues(mem_slice));
+            .push(precomputed_biophys.unwrap_or_else(|| RawSeqBiophys::from_residues(mem_slice)));
         self.cluster_residues += u64::from(stats.seq_len);
 
         let mut m_pre = m_view.pre_meta.unwrap_or_else(|| {
@@ -1379,7 +1523,7 @@ fn encode_cluster_from_cigar_slice_directly(
     tables: &FrozenStaticCdfTables,
     scratch: &mut FusedCigarWorkerScratch,
 ) -> anyhow::Result<Option<EncodedCluster>> {
-    let Some((centroid_seq, c_view)) = source.resolve_seq_and_header_borrowed(
+    let Some(c_resolved) = source.resolve_centroid_and_biophys_borrowed(
         cid,
         &mut scratch.centroid_seq,
         &mut scratch.header_bytes,
@@ -1388,10 +1532,16 @@ fn encode_cluster_from_cigar_slice_directly(
     else {
         return Ok(None);
     };
+    let centroid_seq = c_resolved.seq;
     let centroid_len = u16::try_from(centroid_seq.len())?;
     let centroid_len_usize = usize::from(centroid_len);
-    let mut meta =
-        StagedClusterMetadata::from_centroid(centroid_seq, centroid_len, &c_view, rows.len() + 1);
+    let mut meta = StagedClusterMetadata::from_centroid(
+        centroid_seq,
+        centroid_len,
+        &c_resolved.view,
+        c_resolved.precomputed_biophys,
+        rows.len() + 1,
+    );
 
     let width = ColumnCountWidth::from_row_count(rows.len());
     if rows.iter().any(|r| r.mid != cid) {
@@ -1404,8 +1554,10 @@ fn encode_cluster_from_cigar_slice_directly(
         if row.mid == cid {
             continue;
         }
-        let Some((m_seq, m_view)) = source.resolve_seq_and_header_borrowed(
-            row.mid,
+        let Some(m_resolved) = source.resolve_member_slice_and_biophys_borrowed(
+            cid,
+            row,
+            cigar_arena,
             &mut scratch.member_seq,
             &mut scratch.header_bytes,
             &mut scratch.fallback_acc,
@@ -1413,18 +1565,19 @@ fn encode_cluster_from_cigar_slice_directly(
         else {
             continue;
         };
-        let Some((mem_slice, cigar_bytes)) = slice_cigar_member(cid, row, m_seq, cigar_arena)
-        else {
-            continue;
-        };
         let stats = scratch.acc.decode_and_stage_member(
             centroid_seq,
-            mem_slice,
+            m_resolved.seq_slice,
             row.q_start,
-            cigar_bytes,
+            m_resolved.cigar_bytes,
             width,
         )?;
-        meta.record_member(mem_slice, &m_view, &stats)?;
+        meta.record_member(
+            m_resolved.seq_slice,
+            &m_resolved.view,
+            m_resolved.precomputed_biophys,
+            &stats,
+        )?;
     }
 
     let packed_centroid_aa = pack_residues_5bit(centroid_seq);

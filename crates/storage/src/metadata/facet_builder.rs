@@ -246,6 +246,25 @@ impl FacetSpooler {
         spool_dir: Option<&Path>,
         run_budget: ExternalRunBudget,
     ) -> anyhow::Result<()> {
+        self.push_sequence_tax_and_gene_facets(
+            seq_id_u32,
+            tax_id,
+            gene_symbol,
+            spool_dir,
+            run_budget,
+        )?;
+        self.push_family_interval(family_id, seq_id_u32, 1, spool_dir, run_budget)
+    }
+
+    #[inline]
+    pub fn push_sequence_tax_and_gene_facets(
+        &mut self,
+        seq_id_u32: u32,
+        tax_id: Option<TaxId>,
+        gene_symbol: Option<GeneSymbol>,
+        spool_dir: Option<&Path>,
+        run_budget: ExternalRunBudget,
+    ) -> anyhow::Result<()> {
         let raw_tax = tax_id.map_or(0, TaxId::get);
         self.push_raw_tax(raw_tax, spool_dir)?;
         if raw_tax != 0 {
@@ -261,27 +280,6 @@ impl FacetSpooler {
                 && self.tax_pairs_buf.len() >= run_budget.tax_run_pairs.get() as usize
             {
                 self.flush_tax_run(spool_dir, run_budget)?;
-            }
-        }
-
-        if let Some(fam) = family_id {
-            let fid = fam.get();
-            if let Some(last) = self.family_intervals_buf.last_mut()
-                && last.family_id == fid
-                && last.end == seq_id_u32
-            {
-                last.end = seq_id_u32 + 1;
-            } else {
-                self.family_intervals_buf.push(FamilySeqInterval {
-                    family_id: fid,
-                    start: seq_id_u32,
-                    end: seq_id_u32 + 1,
-                });
-                if spool_dir.is_some()
-                    && self.family_intervals_buf.len() >= run_budget.tax_run_pairs.get() as usize
-                {
-                    self.flush_family_run(spool_dir, run_budget)?;
-                }
             }
         }
 
@@ -305,6 +303,43 @@ impl FacetSpooler {
                 {
                     self.flush_gene_run(spool_dir, run_budget)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn push_family_interval(
+        &mut self,
+        family_id: Option<FamilyId>,
+        start_seq_id: u32,
+        count: u32,
+        spool_dir: Option<&Path>,
+        run_budget: ExternalRunBudget,
+    ) -> anyhow::Result<()> {
+        let Some(fam) = family_id else {
+            return Ok(());
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        let fid = fam.get();
+        let end_seq_id = start_seq_id.saturating_add(count);
+        if let Some(last) = self.family_intervals_buf.last_mut()
+            && last.family_id == fid
+            && last.end == start_seq_id
+        {
+            last.end = end_seq_id;
+        } else {
+            self.family_intervals_buf.push(FamilySeqInterval {
+                family_id: fid,
+                start: start_seq_id,
+                end: end_seq_id,
+            });
+            if spool_dir.is_some()
+                && self.family_intervals_buf.len() >= run_budget.tax_run_pairs.get() as usize
+            {
+                self.flush_family_run(spool_dir, run_budget)?;
             }
         }
         Ok(())

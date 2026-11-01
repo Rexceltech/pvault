@@ -826,6 +826,8 @@ impl ClusterProfileAccumulator {
             pct_id_to_centroid: 100,
             cov_to_centroid: 100,
             delta_from_centroid: None,
+            pre_meta: None,
+            pre_biophys: None,
         });
         Ok(Self {
             centroid,
@@ -849,6 +851,8 @@ impl ClusterProfileAccumulator {
             pct_id_to_centroid: encoded.pct_id,
             cov_to_centroid: encoded.cov,
             delta_from_centroid: Some(encoded.delta),
+            pre_meta: None,
+            pre_biophys: None,
         });
     }
 

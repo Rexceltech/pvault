@@ -544,14 +544,17 @@ impl BiophysIndexSink {
         }
     }
 
-    pub(super) fn append_cluster_biophys(
+    pub(super) fn append_cluster_biophys<I>(
         &mut self,
         member_biophys: &[RawSeqBiophys],
-        member_seq_lens: &[u16],
+        member_seq_lens: I,
         mean_res_mass_q: u8,
         zone: Option<RawClusterBiophysZone>,
         spool_dir: Option<&Path>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        I: ExactSizeIterator<Item = u16>,
+    {
         debug_assert_eq!(member_biophys.len(), member_seq_lens.len());
         if member_biophys.is_empty() {
             return Ok(());
@@ -590,7 +593,7 @@ impl BiophysIndexSink {
 
         match &mut self.backing {
             BiophysIndexBacking::InMemory { columns, zones, .. } => {
-                for (b, &seq_len) in member_biophys.iter().zip(member_seq_lens.iter()) {
+                for (b, seq_len) in member_biophys.iter().zip(member_seq_lens) {
                     let vals = SoaBiophysView::extract_column_values(b, seq_len, mean_res_mass_q);
                     for (col_idx, &val) in vals.iter().enumerate() {
                         columns[col_idx].push(val);
@@ -607,7 +610,7 @@ impl BiophysIndexSink {
                 ..
             } => {
                 if let Some(spools) = col_spools {
-                    for (b, &seq_len) in member_biophys.iter().zip(member_seq_lens.iter()) {
+                    for (b, seq_len) in member_biophys.iter().zip(member_seq_lens) {
                         let vals =
                             SoaBiophysView::extract_column_values(b, seq_len, mean_res_mass_q);
                         for (col_idx, &val) in vals.iter().enumerate() {

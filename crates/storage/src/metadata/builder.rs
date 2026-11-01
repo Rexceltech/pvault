@@ -132,6 +132,7 @@ pub struct StreamingMetadataBuilder {
     family_mapping_mode: FamilyMappingMode,
     spool_dir: Option<PathBuf>,
     run_budget: ExternalRunBudget,
+    max_acc_run_bytes: u64,
     acc_run_base_seq_id: u32,
     accession_arena: String,
     accession_offsets: Vec<u32>,
@@ -156,6 +157,11 @@ impl StreamingMetadataBuilder {
             family_mapping_mode: FamilyMappingMode::GeneralDisjointBitmaps,
             spool_dir: None,
             run_budget: ExternalRunBudget::DEFAULT,
+            max_acc_run_bytes: crate::config::PvaultResourceConfig::global()
+                .ingest
+                .accession_run_sort_bytes
+                .get()
+                .as_u64(),
             acc_run_base_seq_id: 0,
             accession_arena: String::new(),
             accession_offsets: vec![0],
@@ -225,15 +231,10 @@ impl StreamingMetadataBuilder {
         if entries >= self.run_budget.acc_run_seqs.get() as usize {
             return true;
         }
-        let max_bytes = crate::config::PvaultResourceConfig::global()
-            .ingest
-            .accession_run_sort_bytes
-            .get()
-            .as_u64();
         // Each buffered accession consumes its string bytes + 4B offset + 4B sort index.
         let buffered_bytes = (self.accession_arena.len() as u64)
             .saturating_add((self.accession_offsets.len() as u64) * 8);
-        entries > 0 && buffered_bytes >= max_bytes
+        entries > 0 && buffered_bytes >= self.max_acc_run_bytes
     }
 
     #[inline]
@@ -393,17 +394,34 @@ impl StreamingMetadataBuilder {
         self.accession_arena.reserve(batch_seqs.saturating_mul(16));
     }
 
-    /// Phase A of two-phase deterministic `HeaderPageSpooler` encoding:
-    /// registers the sequence's accession, facets, length bucket, species ID, and canonical
-    /// taxonomy organism match in strict `SeqId` order, returning a `ResolvedPageSlotInput`
-    /// ready for Phase B parallel 128-sequence `PageSlot` formatting.
-    pub fn stage_sequence_for_page_batch<'a>(
+    /// Registers a multi-member cluster's contiguous `[first_seq_id, first_seq_id + member_count)`
+    /// `FamilyId` interval once per cluster rather than once per member sequence.
+    #[inline]
+    pub fn record_cluster_family_interval(
+        &mut self,
+        family_id: Option<FamilyId>,
+        first_seq_id: u32,
+        member_count: u32,
+    ) -> anyhow::Result<()> {
+        let spool_dir = self.spool_dir.as_deref();
+        self.facets.push_family_interval(
+            family_id,
+            first_seq_id,
+            member_count,
+            spool_dir,
+            self.run_budget,
+        )
+    }
+
+    /// Phase A of two-phase deterministic `HeaderPageSpooler` encoding for a cluster member whose
+    /// `FamilyId` interval was already registered at the cluster level via [`Self::record_cluster_family_interval`].
+    #[inline]
+    pub fn stage_cluster_member_for_page_batch<'a>(
         &mut self,
         accession: &'a str,
         meta: &PreDecomposedMemberMeta,
         description: &'a str,
         tax_id: Option<TaxId>,
-        family_id: Option<FamilyId>,
         seq_len: u16,
     ) -> anyhow::Result<ResolvedPageSlotInput<'a>> {
         let seq_id_u32 = self.num_seqs;
@@ -416,17 +434,18 @@ impl StreamingMetadataBuilder {
         self.accession_offsets
             .push(u32::try_from(self.accession_arena.len())?);
 
-        let species_id = meta.species_mnemonic.and_then(|m| self.intern_species(m));
+        if let Some(m) = meta.species_mnemonic {
+            let _ = self.intern_species(m);
+        }
 
         if self.should_flush_accession_run() {
             self.flush_accession_run()?;
         }
 
         let spool_dir = self.spool_dir.as_deref();
-        self.facets.push_sequence_facets(
+        self.facets.push_sequence_tax_and_gene_facets(
             seq_id_u32,
             tax_id,
-            family_id,
             meta.gene_symbol,
             spool_dir,
             self.run_budget,
@@ -449,10 +468,34 @@ impl StreamingMetadataBuilder {
         Ok(ResolvedPageSlotInput {
             accession,
             description,
-            species_id,
+            desc_meta: meta.desc,
             tax_canonical_match,
-            meta: *meta,
         })
+    }
+
+    /// Phase A of two-phase deterministic `HeaderPageSpooler` encoding:
+    /// registers the sequence's accession, facets, length bucket, species ID, and canonical
+    /// taxonomy organism match in strict `SeqId` order, returning a `ResolvedPageSlotInput`
+    /// ready for Phase B parallel 128-sequence `PageSlot` formatting.
+    pub fn stage_sequence_for_page_batch<'a>(
+        &mut self,
+        accession: &'a str,
+        meta: &PreDecomposedMemberMeta,
+        description: &'a str,
+        tax_id: Option<TaxId>,
+        family_id: Option<FamilyId>,
+        seq_len: u16,
+    ) -> anyhow::Result<ResolvedPageSlotInput<'a>> {
+        let first_seq_id = self.num_seqs;
+        let slot = self.stage_cluster_member_for_page_batch(
+            accession,
+            meta,
+            description,
+            tax_id,
+            seq_len,
+        )?;
+        self.record_cluster_family_interval(family_id, first_seq_id, 1)?;
+        Ok(slot)
     }
 
     /// Phase B of two-phase deterministic `HeaderPageSpooler` encoding:

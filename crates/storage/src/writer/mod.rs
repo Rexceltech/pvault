@@ -97,7 +97,7 @@ pub struct VaultWriter {
     pending_seqs: usize,
     pending_residues: u64,
     pending_raw_bytes: u64,
-    tables: Option<FrozenStaticCdfTables>,
+    tables: Option<Box<FrozenStaticCdfTables>>,
     sink_state: Option<CommitSinkState>,
     commit_pipe: Option<BackgroundCommitPipe>,
     provenance: Option<DatasetProvenance>,
@@ -215,13 +215,13 @@ impl VaultWriter {
 
     #[inline]
     #[must_use]
-    pub const fn calibrated_tables(&self) -> Option<&FrozenStaticCdfTables> {
-        self.tables.as_ref()
+    pub fn calibrated_tables(&self) -> Option<&FrozenStaticCdfTables> {
+        self.tables.as_deref()
     }
 
     #[inline]
     pub fn set_calibrated_tables(&mut self, tables: FrozenStaticCdfTables) {
-        self.tables = Some(tables);
+        self.tables = Some(Box::new(tables));
     }
 
     #[inline]
@@ -447,10 +447,10 @@ impl VaultWriter {
         if self.pending_clusters.is_empty() {
             return Ok(());
         }
-        let tables = *self
+        let tables = self
             .tables
-            .get_or_insert_with(|| Self::calibrate_tables(&self.pending_clusters));
-        let encoded_batch = encode_clusters_parallel(&self.pending_clusters, &tables)?;
+            .get_or_insert_with(|| Box::new(Self::calibrate_tables(&self.pending_clusters)));
+        let encoded_batch = encode_clusters_parallel(&self.pending_clusters, tables)?;
         let batch_tiers = std::mem::take(&mut self.pending_tiers);
         self.pending_clusters.clear();
         self.pending_seqs = 0;
@@ -513,10 +513,10 @@ impl VaultWriter {
             state.spool_dir = Some(dir.clone());
         }
 
-        let tables = *self
-            .tables
-            .get_or_insert_with(FrozenStaticCdfTables::default_biological);
         let prov_block = self.build_provenance_block()?;
+        let tables = self
+            .tables
+            .get_or_insert_with(|| Box::new(FrozenStaticCdfTables::default_biological()));
         let bio_digest = self.bio_accumulator.finalize().map_or(
             prov_block.biological_content_digest,
             pvault_core::types::BiologicalContentDigest::to_bytes,
@@ -559,7 +559,7 @@ impl VaultWriter {
         };
 
         let ctx = FinalizeWriteContext {
-            tables: &tables,
+            tables,
             prov_block: &prov_block,
             dataset_uuid,
             num_seqs: state.current_seq_id as usize,

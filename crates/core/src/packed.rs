@@ -253,6 +253,37 @@ pub fn unpack_residues_5bit(packed: &[u8], len: usize) -> Option<Vec<Residue>> {
     unpack_residues_5bit_into(packed, len, &mut out).then_some(out)
 }
 
+/// Unpacks the inclusive residue sub-slice `start..=end_inclusive` from a 5-bit packed buffer of
+/// total length `seq_len` into `out` (aligned down to the nearest 8-residue / 5-byte group boundary)
+/// and returns the exact sub-slice `&out[start - aligned_start..=end_inclusive - aligned_start]`.
+///
+/// Returns `None` if `start > end_inclusive`, `end_inclusive >= seq_len`, `packed` is shorter than
+/// `packed_5bit_byte_len(seq_len)`, or the window contains an invalid 5-bit residue code.
+#[inline]
+pub fn unpack_residues_5bit_window<'a>(
+    packed: &[u8],
+    seq_len: usize,
+    start: usize,
+    end_inclusive: usize,
+    out: &'a mut Vec<Residue>,
+) -> Option<&'a [Residue]> {
+    if start > end_inclusive
+        || end_inclusive >= seq_len
+        || packed.len() < packed_5bit_byte_len(seq_len)
+    {
+        return None;
+    }
+    let aligned_start = start & !7;
+    let byte_start = (aligned_start >> 3) * 5;
+    let window_len = (end_inclusive + 1) - aligned_start;
+    if !unpack_residues_5bit_into(&packed[byte_start..], window_len, out) {
+        return None;
+    }
+    let rel_start = start - aligned_start;
+    let rel_end = end_inclusive - aligned_start;
+    out.get(rel_start..=rel_end)
+}
+
 /// Packs a slice of `State3Di` into a solid 5-bit/residue byte buffer.
 #[must_use]
 pub fn pack_3di_5bit(states: &[State3Di]) -> Vec<u8> {
@@ -672,6 +703,26 @@ mod tests {
             let unpacked = unpack_residues_5bit(&packed, len).expect("valid 5-bit residue buffer");
             assert_eq!(unpacked, seq);
         }
+
+        // Verify windowed 5-bit unpacking across 8-residue / 5-byte boundaries and out-of-bounds guards
+        let full_seq: Vec<Residue> = (0..73usize)
+            .map(|i| Residue::from_u8(u8::try_from(i % Residue::COUNT).unwrap()).unwrap())
+            .collect();
+        let packed = pack_residues_5bit(&full_seq);
+        let mut scratch = Vec::new();
+        for start in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 72] {
+            for end in [start, (start + 3).min(72), (start + 17).min(72), 72] {
+                let win = unpack_residues_5bit_window(&packed, 73, start, end, &mut scratch)
+                    .expect("valid window");
+                assert_eq!(win, &full_seq[start..=end]);
+            }
+        }
+        assert!(unpack_residues_5bit_window(&packed, 73, 10, 9, &mut scratch).is_none());
+        assert!(unpack_residues_5bit_window(&packed, 73, 0, 73, &mut scratch).is_none());
+        assert!(
+            unpack_residues_5bit_window(&packed[..packed.len() - 1], 73, 0, 10, &mut scratch)
+                .is_none()
+        );
     }
 
     #[test]
