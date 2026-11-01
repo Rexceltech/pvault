@@ -334,12 +334,8 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         spec: &MetadataFilterSpec,
     ) -> anyhow::Result<MetadataFilterReport> {
-        let bitmap = self.evaluate_filter_expr(&spec.expr)?;
-        let cluster_count_source = if spec.expr.is_centroid_subset() {
-            crate::dsl::eval::ClusterCountSource::Precomputed(bitmap.len())
-        } else {
-            crate::dsl::eval::ClusterCountSource::ComputeFromClusterDir
-        };
+        let (bitmap, cluster_count_source) =
+            self.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
         self.build_filter_report_from_bitmap_with_cluster_count(
             bitmap,
             cluster_count_source,

@@ -312,6 +312,21 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
+    pub(super) const fn is_pure_cluster_pass1(&self) -> bool {
+        self.has_cluster_pass1()
+            && self.tier0_exprs.is_empty()
+            && !self.has_3d_with_ensemble
+            && self.tier1_other_exprs.is_empty()
+            && !self.has_seq_dir_pass2()
+            && self.tier2_other_exprs.is_empty()
+            && self.p3d_preds.is_empty()
+            && self.tier3b_other_exprs.is_empty()
+            && self.exact_biophys_preds.is_empty()
+            && self.exact_motif_preds.is_empty()
+            && self.tier3a_other_exprs.is_empty()
+    }
+
+    #[inline]
     pub(super) const fn has_seq_dir_pass2(&self) -> bool {
         self.role_filter.is_some()
             || !self.seq_len_preds.is_empty()

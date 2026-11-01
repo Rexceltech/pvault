@@ -2595,3 +2595,93 @@ fn test_centroid_subset_cluster_count_fastpath_and_non_run_bitmaps() -> anyhow::
 
     Ok(())
 }
+
+#[test]
+fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_count()
+-> anyhow::Result<()> {
+    use crate::reader::SingletonScanPolicy;
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxonomyInputSource};
+
+    let tmp = tempfile::tempdir()?;
+    let taxdump_dir = tmp.path().join("taxdump");
+    std::fs::create_dir_all(&taxdump_dir)?;
+    std::fs::write(
+        taxdump_dir.join("nodes.dmp"),
+        "1\t|\t1\t|\tno rank\t|\n2\t|\t1\t|\tsuperkingdom\t|\n562\t|\t2\t|\tspecies\t|\n\
+         2759\t|\t1\t|\tsuperkingdom\t|\n9606\t|\t2759\t|\tspecies\t|\n10090\t|\t2759\t|\tspecies\t|\n",
+    )?;
+    std::fs::write(
+        taxdump_dir.join("names.dmp"),
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+         562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+         9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n10090\t|\tMus musculus\t|\t\t|\tscientific name\t|\n",
+    )?;
+    TaxPvtaxBuilder::build_to_file(
+        &TaxonomyInputSource::detect(&taxdump_dir)?,
+        &tmp.path().join("tax.pvtax"),
+        "2026_01",
+    )?;
+
+    let sto = "# STOCKHOLM 1.0\n#=GF ID FamFive\n#=GF AC PF00010.1\n\
+        #=GS F1 DE TaxID=9606\n#=GS F2 DE TaxID=9606\n#=GS F3 DE TaxID=9606\n#=GS F4 DE TaxID=10090\n#=GS F5 DE TaxID=562\n\
+        F1 ACDEFGHIKLMN\nF2 ACDEFGHIKLMP\nF3 ACDEFGHIKLMQ\nF4 ACDEFGHIKLMR\nF5 ACDEFGHIKLMS\n//\n\
+        # STOCKHOLM 1.0\n#=GF ID FamTwo\n#=GF AC PF00020.1\n#=GS T1 DE TaxID=9606\n#=GS T2 DE TaxID=562\n\
+        T1 WVPQRSTVWYAC\nT2 WVPQRSTVWYAD\n//\n\
+        # STOCKHOLM 1.0\n#=GF ID SingOne\n#=GF AC PF00030.1\n#=GS S1 DE TaxID=10090\nS1 MNPQRSTVWYAC\n//\n\
+        # STOCKHOLM 1.0\n#=GF ID SingTwo\n#=GF AC PF00040.1\n#=GS S2 DE TaxID=562\nS2 HIKLMNPQRSTV\n//\n";
+
+    let pvault_path = tmp.path().join("cluster_opt.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(tmp.path());
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    assert_eq!(reader.index_view().header().num_clusters, 4);
+    assert_eq!(reader.index_view().header().num_multi_clusters, 2);
+
+    let out_inc = reader.filter_by_cluster_predicate_with_policy_opt(
+        None,
+        SingletonScanPolicy::IncludeSingletons,
+        |_cid, cmeta| cmeta.member_count >= 2,
+    );
+    let out_skip = reader.filter_by_cluster_predicate_with_policy_opt(
+        None,
+        SingletonScanPolicy::SkipSingletons,
+        |_cid, cmeta| cmeta.member_count >= 2,
+    );
+    assert_eq!(out_skip.bitmap, out_inc.bitmap);
+    assert_eq!(out_skip.matched_cluster_count, 2);
+    assert_eq!(
+        out_skip.matched_cluster_count,
+        reader.count_clusters_for_bitmap(&out_skip.bitmap)
+    );
+
+    let service = VaultService::new(Arc::clone(&reader));
+    for (q, expected_seqs, expected_clusters) in [
+        ("cluster_size >= 5", 5, 1),
+        ("cluster_size >= 2", 7, 2),
+        ("cluster_size = 1", 2, 2),
+        ("cluster_size >= 2 AND pct_id >= 50", 7, 2),
+    ] {
+        let rep =
+            service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(q))?)?;
+        assert_eq!(rep.summary.matched_seq_count, expected_seqs);
+        assert_eq!(rep.summary.matched_cluster_count, expected_clusters);
+        assert_eq!(
+            rep.summary.matched_cluster_count,
+            reader.count_clusters_for_bitmap(&rep.bitmap)
+        );
+        assert!(!rep.bitmap.clone().remove_run_compression());
+    }
+
+    let ge5_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(
+        "cluster_size >= 5",
+    ))?)?;
+    assert_eq!(ge5_rep.summary.top_superkingdoms.len(), 2);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[0].tax_id, 2759);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[0].count, 4);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[1].tax_id, 2);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[1].count, 1);
+
+    Ok(())
+}

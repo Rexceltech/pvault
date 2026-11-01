@@ -35,6 +35,16 @@ impl<S: VaultStorage> VaultService<S> {
         children: &[FilterExpr],
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
+        let mut ignored_cluster_count = None;
+        self.eval_fused_and_with_cluster_count(children, candidates, &mut ignored_cluster_count)
+    }
+
+    pub(super) fn eval_fused_and_with_cluster_count(
+        &self,
+        children: &[FilterExpr],
+        candidates: Option<&RoaringBitmap>,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<RoaringBitmap> {
         let mut flat = Vec::with_capacity(children.len());
         collect_and_conjuncts(children, &mut flat);
         if flat.is_empty() {
@@ -52,36 +62,21 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         if candidates.is_some_and(RoaringBitmap::is_empty) {
+            *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         }
         let plan = FusedAndPlan::from_flat_conjuncts(flat);
         if plan.is_contradictory() {
+            *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         }
         let mut running: Option<RoaringBitmap> = None;
 
-        let p3d_num_chains = self
-            .structure_vault()
-            .map_or(0, |p3d| p3d.index_view().header().num_chains);
-        let has_large_p3d = !plan.p3d_preds.is_empty() && p3d_num_chains > 256;
-        let has_selective_pass0 = candidates
-            .is_some_and(|c| c.len() <= p3d_num_chains.saturating_mul(4))
-            || !plan.tier0_exprs.is_empty();
-        let defer_p3d_after_pass12 = has_large_p3d
-            && has_selective_pass0
-            && !self.is_coindexed_p3d()
-            && self.p3d_join_bitmaps().is_some()
-            && (plan.has_pass1_or_pass2() || !plan.compiled_exact_biophys.is_empty());
-        let p3d_schedule = if defer_p3d_after_pass12 {
-            P3dPassSchedule::SeedAccInPass0ThenDefer
-        } else if has_large_p3d {
-            P3dPassSchedule::HoistBeforePass12
-        } else {
-            P3dPassSchedule::StandardPass3B
-        };
+        let (p3d_schedule, has_large_p3d) = self.choose_p3d_pass_schedule(&plan, candidates);
 
         // Pass 0: Tier-0 Bitmaps & Hoisted Coarse LengthBucket Unions
         if !self.run_fused_pass0(&plan, &mut running, candidates, p3d_schedule)? {
+            *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         }
 
@@ -116,12 +111,19 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             } else {
                 // Pass 1: Fused Cluster-Level Pass (Tier-1 over surviving clusters)
-                if !self.run_fused_pass1_clusters(&plan, &mut running, candidates)? {
+                if !self.run_fused_pass1_clusters(
+                    &plan,
+                    &mut running,
+                    candidates,
+                    precomputed_cluster_count,
+                )? {
+                    *precomputed_cluster_count = Some(0);
                     return Ok(RoaringBitmap::new());
                 }
 
                 // Pass 2: Fused Tier-2 SeqDir Pass (single RawSeqEntry lookup per candidate)
                 if !self.run_fused_pass2_seq_dir(&plan, &mut running, candidates)? {
+                    *precomputed_cluster_count = Some(0);
                     return Ok(RoaringBitmap::new());
                 }
             }
@@ -140,6 +142,33 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(running
             .or_else(|| candidates.cloned())
             .unwrap_or_else(|| self.full_universe_bitmap()))
+    }
+
+    fn choose_p3d_pass_schedule(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        candidates: Option<&RoaringBitmap>,
+    ) -> (P3dPassSchedule, bool) {
+        let p3d_num_chains = self
+            .structure_vault()
+            .map_or(0, |p3d| p3d.index_view().header().num_chains);
+        let has_large_p3d = !plan.p3d_preds.is_empty() && p3d_num_chains > 256;
+        let has_selective_pass0 = candidates
+            .is_some_and(|c| c.len() <= p3d_num_chains.saturating_mul(4))
+            || !plan.tier0_exprs.is_empty();
+        let defer_p3d_after_pass12 = has_large_p3d
+            && has_selective_pass0
+            && !self.is_coindexed_p3d()
+            && self.p3d_join_bitmaps().is_some()
+            && (plan.has_pass1_or_pass2() || !plan.compiled_exact_biophys.is_empty());
+        let schedule = if defer_p3d_after_pass12 {
+            P3dPassSchedule::SeedAccInPass0ThenDefer
+        } else if has_large_p3d {
+            P3dPassSchedule::HoistBeforePass12
+        } else {
+            P3dPassSchedule::StandardPass3B
+        };
+        (schedule, has_large_p3d)
     }
 
     fn run_fused_pass3_remaining(

@@ -4,7 +4,10 @@ mod cluster_ops;
 mod scan_kernels;
 mod sequence_decode;
 
-pub use scan_kernels::{SoaBiophysScanConfig, SoaScanFlags, merge_disjoint_roaring_pair};
+pub use scan_kernels::{
+    ClusterFilterOutcome, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
+    merge_disjoint_roaring_pair,
+};
 pub use sequence_decode::{
     AlignedA3mRow, CentroidProfile, ResolvedMemberDecodeTarget, TransitiveQueryContext,
 };

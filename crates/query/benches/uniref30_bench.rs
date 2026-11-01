@@ -821,6 +821,49 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
     });
     u30_new4_group.finish();
 
+    let mut u30_cluster_ge5_group = c.benchmark_group("uniref30_where_cluster_size_ge_5_345m");
+    MeasurementTier::LargeCorpus.configure_group(
+        &mut u30_cluster_ge5_group,
+        Some(Throughput::Elements(345_238_555)),
+    );
+    u30_cluster_ge5_group.bench_function("eval_only", |b| {
+        common::ensure_rayon_pool();
+        let svc = common::uniref30_service_plain();
+        let spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))
+            .expect("u30_cluster_size_ge_5_spec")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        let _ = svc
+            .evaluate_filter_expr(&spec.expr)
+            .expect("warm u30 cluster_size >= 5 evaluate_filter_expr");
+        b.iter(|| {
+            let hits = svc
+                .evaluate_filter_expr(black_box(&spec.expr))
+                .expect("u30 cluster_size >= 5 evaluate_filter_expr");
+            black_box(hits.len())
+        });
+    });
+    u30_cluster_ge5_group.bench_function("page50_with_summary", |b| {
+        common::ensure_rayon_pool();
+        let svc = common::uniref30_service_plain();
+        let spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))
+            .expect("u30_cluster_size_ge_5_spec")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+        let _ = svc
+            .filter_metadata_with_summary(&spec)
+            .expect("warm u30 cluster_size >= 5 filter_metadata_with_summary");
+        b.iter(|| {
+            let rep = svc
+                .filter_metadata_with_summary(black_box(&spec))
+                .expect("u30 cluster_size >= 5 filter_metadata_with_summary");
+            black_box((
+                rep.summary.matched_seq_count,
+                rep.summary.matched_cluster_count,
+                rep.summary.records.len(),
+            ))
+        });
+    });
+    u30_cluster_ge5_group.finish();
+
     // Cross-vault join benchmarks (`uniref30_2302.pvault` × `afdb_swissprot.p3d`)
     if common::swissprot_p3d_path().exists() {
         c.bench_function("p3d_swissprot_high_conf_3d_plddt85_uniref30", |b| {

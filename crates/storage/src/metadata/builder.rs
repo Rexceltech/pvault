@@ -73,15 +73,18 @@ const SHORT_RUN_PUSH_MAX_LEN: u32 = 32;
 
 /// Inserts the half-open interval `[start, end)` into `bm` while strictly preserving
 /// `Store::Array` ($\le 4,096$) and `Store::Bitmap` ($> 4,096$) container representations
-/// (`INV-ROARING-INMEM-NONRUN-1`, `INV-MONOTONIC-RUN-NONRUN-2`).
+/// (`INV-ROARING-INMEM-NONRUN-1`, `INV-MONOTONIC-RUN-NONRUN-2`, `INV-ROARING-RANGE-INSERT-4`).
 ///
 /// - For short runs ($\text{end} - \text{start} \le 32$), appends each element via $O(1)$
 ///   `RoaringBitmap::try_push` (with `insert` fallback when non-monotonic), avoiding container
 ///   binary searches and `std::vec::Splice`.
-/// - For longer runs, partitions `[start, end)` along 65,536-element container boundaries,
-///   seeds `chunk_start` via `try_push`/`insert` so `Container::new_with_range` is never invoked,
-///   holds back `last = chunk_end - 1` during `insert_range((chunk_start + 1)..last)` so container
-///   union cardinality stays $\le 65,535 < 65,536$, and finally inserts `last` via `try_push`/`insert`.
+/// - For longer runs, partitions `[start, end)` along 65,536-element container boundaries and
+///   seeds `chunk_start` via `try_push`/`insert` so `Container::new_with_range` (which always
+///   creates `Store::Run`) is never invoked. When monotonic and `chunk_end_u64` does not reach the
+///   65,536 container boundary (`chunk_end_u64 & 0xFFFF != 0`), `bm.insert_range((chunk_start + 1)..=last)`
+///   is invoked directly without a trailing `try_push(last)`. When reaching the 65,536 boundary or
+///   inserting non-monotonically, `last` is held back during `insert_range((chunk_start + 1)..last)`
+///   so container union cardinality stays $\le 65,535 < 65,536$.
 #[inline]
 pub fn insert_range_non_run(bm: &mut RoaringBitmap, start: u32, end: u32) {
     if start >= end {
@@ -121,15 +124,19 @@ pub fn insert_range_non_run(bm: &mut RoaringBitmap, start: u32, end: u32) {
             }
         } else {
             let monotonic = bm.try_push(chunk_start).is_ok();
-            if !monotonic {
-                bm.insert(chunk_start);
-                bm.remove(last);
-            }
-            if chunk_start + 1 < last {
-                bm.insert_range((chunk_start + 1)..last);
-            }
-            if bm.try_push(last).is_err() {
-                bm.insert(last);
+            if monotonic && (chunk_end_u64 & 0xFFFF != 0) {
+                bm.insert_range((chunk_start + 1)..=last);
+            } else {
+                if !monotonic {
+                    bm.insert(chunk_start);
+                    bm.remove(last);
+                }
+                if chunk_start + 1 < last {
+                    bm.insert_range((chunk_start + 1)..last);
+                }
+                if bm.try_push(last).is_err() {
+                    bm.insert(last);
+                }
             }
         }
         cur = chunk_end_u64;

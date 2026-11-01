@@ -5,12 +5,14 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use pvault_core::types::TaxId;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use super::{MetadataIndex, RoaringKeyRange};
+use crate::reader::merge_disjoint_roaring_pair;
 
 const MAX_TLS_TAX_COUNTS_CAP: usize = 1_048_576;
 
@@ -167,6 +169,102 @@ where
     pairs
 }
 
+#[inline]
+fn accumulate_u16_span(
+    slice: &[u8],
+    start_idx: usize,
+    end_idx: usize,
+    tax_dir_count: usize,
+    counts: &mut [u32],
+    touched_ranks: &mut Vec<u32>,
+) {
+    let Some(sub) = slice.get(start_idx * 2..end_idx * 2) else {
+        return;
+    };
+    for &pair in sub.as_chunks::<2>().0 {
+        let rank = u16::from_le_bytes(pair);
+        if rank > 0 {
+            let rank_idx = usize::from(rank - 1);
+            if rank_idx < tax_dir_count {
+                let prev = counts[rank_idx];
+                if prev == 0 {
+                    touched_ranks.push(u32::from(rank - 1));
+                }
+                counts[rank_idx] = prev.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[inline]
+fn accumulate_u32_span(
+    slice: &[u8],
+    start_idx: usize,
+    end_idx: usize,
+    tax_dir_count: usize,
+    counts: &mut [u32],
+    touched_ranks: &mut Vec<u32>,
+) {
+    let Some(sub) = slice.get(start_idx * 4..end_idx * 4) else {
+        return;
+    };
+    for &quad in sub.as_chunks::<4>().0 {
+        let rank = u32::from_le_bytes(quad);
+        if rank > 0 {
+            let rank_u32 = rank - 1;
+            let rank_idx = rank_u32 as usize;
+            if rank_idx < tax_dir_count {
+                let prev = counts[rank_idx];
+                if prev == 0 {
+                    touched_ranks.push(rank_u32);
+                }
+                counts[rank_idx] = prev.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[inline]
+fn for_each_contiguous_bitmap_span<F>(
+    members: &RoaringBitmap,
+    chunk_start_seq: u32,
+    chunk_end_seq: u64,
+    max_idx: usize,
+    mut on_span: F,
+) where
+    F: FnMut(usize, usize),
+{
+    let mut iter = members.iter();
+    if chunk_start_seq > 0 {
+        iter.advance_to(chunk_start_seq);
+    }
+    let Some(first_raw) = iter.next() else {
+        return;
+    };
+    if u64::from(first_raw) >= chunk_end_seq || (first_raw as usize) >= max_idx {
+        return;
+    }
+    let mut run_start = first_raw as usize;
+    let mut run_end = run_start + 1;
+    for seq_raw in iter {
+        if u64::from(seq_raw) >= chunk_end_seq {
+            break;
+        }
+        let idx = seq_raw as usize;
+        if idx >= max_idx {
+            break;
+        }
+        if idx == run_end {
+            run_end = idx + 1;
+        } else {
+            on_span(run_start, run_end);
+            run_start = idx;
+            run_end = idx + 1;
+        }
+    }
+    on_span(run_start, run_end);
+}
+
 impl MetadataIndex {
     pub(in crate::metadata) fn accumulate_seq_tax_counts(
         &self,
@@ -180,51 +278,43 @@ impl MetadataIndex {
                 return;
             };
             let max_idx = self.data.seq_tax_u16_count;
-            for seq_raw in members {
-                let idx = seq_raw as usize;
-                if idx < max_idx {
-                    let pos = idx * 2;
-                    let rank = u16::from_le_bytes([slice[pos], slice[pos + 1]]);
-                    if rank > 0 {
-                        let rank_idx = usize::from(rank - 1);
-                        if rank_idx < tax_dir_count {
-                            let prev = counts[rank_idx];
-                            if prev == 0 {
-                                touched_ranks.push(u32::from(rank - 1));
-                            }
-                            counts[rank_idx] = prev.saturating_add(1);
-                        }
-                    }
-                }
-            }
+            for_each_contiguous_bitmap_span(
+                members,
+                0,
+                max_idx as u64,
+                max_idx,
+                |run_start, run_end| {
+                    accumulate_u16_span(
+                        slice,
+                        run_start,
+                        run_end,
+                        tax_dir_count,
+                        counts,
+                        touched_ranks,
+                    );
+                },
+            );
         } else if self.data.seq_tax_u32_count > 0 {
             let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone()) else {
                 return;
             };
             let max_idx = self.data.seq_tax_u32_count;
-            for seq_raw in members {
-                let idx = seq_raw as usize;
-                if idx < max_idx {
-                    let pos = idx * 4;
-                    let rank = u32::from_le_bytes([
-                        slice[pos],
-                        slice[pos + 1],
-                        slice[pos + 2],
-                        slice[pos + 3],
-                    ]);
-                    if rank > 0 {
-                        let rank_u32 = rank - 1;
-                        let rank_idx = rank_u32 as usize;
-                        if rank_idx < tax_dir_count {
-                            let prev = counts[rank_idx];
-                            if prev == 0 {
-                                touched_ranks.push(rank_u32);
-                            }
-                            counts[rank_idx] = prev.saturating_add(1);
-                        }
-                    }
-                }
-            }
+            for_each_contiguous_bitmap_span(
+                members,
+                0,
+                max_idx as u64,
+                max_idx,
+                |run_start, run_end| {
+                    accumulate_u32_span(
+                        slice,
+                        run_start,
+                        run_end,
+                        tax_dir_count,
+                        counts,
+                        touched_ranks,
+                    );
+                },
+            );
         }
     }
 
@@ -266,52 +356,40 @@ impl MetadataIndex {
                 };
                 let chunk_end_seq = end_idx as u64;
                 collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched_ranks| {
-                    let mut iter = members.iter();
-                    if chunk_start_seq > 0 {
-                        iter.advance_to(chunk_start_seq);
-                    }
                     if is_u16 {
-                        for seq_raw in iter {
-                            if u64::from(seq_raw) >= chunk_end_seq {
-                                break;
-                            }
-                            let pos = (seq_raw as usize) * 2;
-                            let rank = u16::from_le_bytes([slice[pos], slice[pos + 1]]);
-                            if rank > 0 {
-                                let rank_idx = usize::from(rank - 1);
-                                if rank_idx < tax_dir_count {
-                                    let prev = counts[rank_idx];
-                                    if prev == 0 {
-                                        touched_ranks.push(u32::from(rank - 1));
-                                    }
-                                    counts[rank_idx] = prev.saturating_add(1);
-                                }
-                            }
-                        }
+                        for_each_contiguous_bitmap_span(
+                            members,
+                            chunk_start_seq,
+                            chunk_end_seq,
+                            max_idx,
+                            |run_start, run_end| {
+                                accumulate_u16_span(
+                                    slice,
+                                    run_start,
+                                    run_end,
+                                    tax_dir_count,
+                                    counts,
+                                    touched_ranks,
+                                );
+                            },
+                        );
                     } else {
-                        for seq_raw in iter {
-                            if u64::from(seq_raw) >= chunk_end_seq {
-                                break;
-                            }
-                            let pos = (seq_raw as usize) * 4;
-                            let rank = u32::from_le_bytes([
-                                slice[pos],
-                                slice[pos + 1],
-                                slice[pos + 2],
-                                slice[pos + 3],
-                            ]);
-                            if rank > 0 {
-                                let rank_u32 = rank - 1;
-                                let rank_idx = rank_u32 as usize;
-                                if rank_idx < tax_dir_count {
-                                    let prev = counts[rank_idx];
-                                    if prev == 0 {
-                                        touched_ranks.push(rank_u32);
-                                    }
-                                    counts[rank_idx] = prev.saturating_add(1);
-                                }
-                            }
-                        }
+                        for_each_contiguous_bitmap_span(
+                            members,
+                            chunk_start_seq,
+                            chunk_end_seq,
+                            max_idx,
+                            |run_start, run_end| {
+                                accumulate_u32_span(
+                                    slice,
+                                    run_start,
+                                    run_end,
+                                    tax_dir_count,
+                                    counts,
+                                    touched_ranks,
+                                );
+                            },
+                        );
                     }
                 })
             })
@@ -644,6 +722,172 @@ impl MetadataIndex {
         acc
     }
 
+    fn build_superkingdom_bitmaps_from_planar(
+        &self,
+        n_sk: usize,
+        rank_to_sk_slot: &[u8],
+    ) -> Vec<RoaringBitmap> {
+        let is_u16 = self.data.seq_tax_u16_count > 0;
+        let max_idx = if is_u16 {
+            self.data.seq_tax_u16_count
+        } else {
+            self.data.seq_tax_u32_count
+        };
+        let span = if is_u16 {
+            self.data.seq_tax_u16_span.clone()
+        } else {
+            self.data.seq_tax_u32_span.clone()
+        };
+        let Some(slice) = self.data.raw_bytes.get(span) else {
+            return vec![RoaringBitmap::new(); n_sk];
+        };
+
+        let target_chunks = (rayon::current_num_threads() * 2).clamp(4, 32);
+        let blocks_per_chunk = max_idx.div_ceil(65_536).div_ceil(target_chunks).max(1);
+        let chunk_len = blocks_per_chunk * 65_536;
+        let num_chunks = max_idx.div_ceil(chunk_len);
+
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let start_idx = chunk_idx * chunk_len;
+                let end_idx = (start_idx + chunk_len).min(max_idx);
+                let mut local_runs: Vec<crate::metadata::MonotonicRunBitmap> = (0..n_sk)
+                    .map(|_| crate::metadata::MonotonicRunBitmap::new())
+                    .collect();
+                if is_u16 {
+                    if let Some(sub) = slice.get(start_idx * 2..end_idx * 2) {
+                        for (rel, &pair) in sub.as_chunks::<2>().0.iter().enumerate() {
+                            let r1 = usize::from(u16::from_le_bytes(pair));
+                            if let Some(&slot) = rank_to_sk_slot.get(r1)
+                                && slot > 0
+                                && let Ok(seq_id) = u32::try_from(start_idx + rel)
+                            {
+                                local_runs[usize::from(slot - 1)].push_monotonic(seq_id);
+                            }
+                        }
+                    }
+                } else if let Some(sub) = slice.get(start_idx * 4..end_idx * 4) {
+                    for (rel, &quad) in sub.as_chunks::<4>().0.iter().enumerate() {
+                        let r1 = u32::from_le_bytes(quad) as usize;
+                        if let Some(&slot) = rank_to_sk_slot.get(r1)
+                            && slot > 0
+                            && let Ok(seq_id) = u32::try_from(start_idx + rel)
+                        {
+                            local_runs[usize::from(slot - 1)].push_monotonic(seq_id);
+                        }
+                    }
+                }
+                local_runs
+                    .into_iter()
+                    .map(crate::metadata::MonotonicRunBitmap::into_bitmap)
+                    .collect::<Vec<RoaringBitmap>>()
+            })
+            .reduce(
+                || (0..n_sk).map(|_| RoaringBitmap::new()).collect(),
+                |mut lhs, rhs| {
+                    for (a, b) in lhs.iter_mut().zip(rhs) {
+                        *a = merge_disjoint_roaring_pair(core::mem::take(a), b);
+                    }
+                    lhs
+                },
+            )
+    }
+
+    fn superkingdom_bitmaps(&self) -> &[(TaxId, RoaringBitmap)] {
+        self.superkingdom_bitmaps.get_or_init(|| {
+            let Some(pvtax) = self.data.taxonomy.as_ref() else {
+                return Arc::from([]);
+            };
+            let n_tax = self.tax_dir_count();
+            if n_tax == 0 {
+                return Arc::from([]);
+            }
+            let max_real_tax_id = pvtax.max_tax_id();
+            let mut sk_ids: Vec<TaxId> = Vec::with_capacity(8);
+            let mut sk_ranks: Vec<Vec<usize>> = Vec::with_capacity(8);
+            let mut rank_to_sk_slot = vec![0u8; n_tax + 1];
+
+            for rank_idx in 0..n_tax {
+                let Some(entry) = self.tax_dir_entry(rank_idx) else {
+                    break;
+                };
+                if entry.key_id > max_real_tax_id {
+                    break;
+                }
+                if let Some(tid) = TaxId::new(entry.key_id)
+                    && let Some(sk_id) = pvtax.superkingdom_tax_id(tid)
+                {
+                    let slot_idx = if let Some(pos) = sk_ids.iter().position(|&id| id == sk_id) {
+                        pos
+                    } else if sk_ids.len() < 254 {
+                        let pos = sk_ids.len();
+                        sk_ids.push(sk_id);
+                        sk_ranks.push(Vec::new());
+                        pos
+                    } else {
+                        continue;
+                    };
+                    sk_ranks[slot_idx].push(rank_idx);
+                    if let Ok(slot_u8) = u8::try_from(slot_idx + 1) {
+                        rank_to_sk_slot[rank_idx + 1] = slot_u8;
+                    }
+                }
+            }
+            if sk_ids.is_empty() {
+                return Arc::from([]);
+            }
+
+            let bitmaps = if self.has_seq_tax_sidecar() && n_tax > 512 {
+                self.build_superkingdom_bitmaps_from_planar(sk_ids.len(), &rank_to_sk_slot)
+            } else {
+                use roaring::MultiOps;
+                sk_ranks
+                    .into_iter()
+                    .map(|ranks| {
+                        let bms: Vec<RoaringBitmap> = ranks
+                            .into_iter()
+                            .filter_map(|r| self.bitmap_for_tax_rank(r))
+                            .collect();
+                        match bms.len() {
+                            0 => RoaringBitmap::new(),
+                            1 => bms.into_iter().next().unwrap_or_default(),
+                            _ => bms.union(),
+                        }
+                    })
+                    .collect()
+            };
+
+            let mut out: Vec<(TaxId, RoaringBitmap)> = sk_ids
+                .into_iter()
+                .zip(bitmaps)
+                .filter(|(_, bm)| !bm.is_empty())
+                .collect();
+            out.sort_unstable_by(|a, b| {
+                b.1.len()
+                    .cmp(&a.1.len())
+                    .then_with(|| a.0.get().cmp(&b.0.get()))
+            });
+            Arc::from(out)
+        })
+    }
+
+    fn superkingdom_entries_from_cached_bitmaps(
+        &self,
+        pvtax: &crate::taxonomy::TaxPvtaxView,
+        members: &RoaringBitmap,
+        limit: usize,
+    ) -> Vec<(TaxId, String, u64)> {
+        let mut sk_counts = HashMap::<TaxId, u64>::new();
+        for (sk_id, sk_bm) in self.superkingdom_bitmaps() {
+            let cnt = sk_bm.intersection_len(members);
+            if cnt > 0 {
+                sk_counts.insert(*sk_id, cnt);
+            }
+        }
+        Self::finalize_superkingdom_counts(pvtax, sk_counts, limit)
+    }
+
     /// Aggregates sequence counts by superkingdom/domain (`Bacteria`, `Eukaryota`, `Archaea`, `Viruses`)
     /// when a companion `tax.pvtax` side-table is attached (`RM-89`).
     #[must_use]
@@ -667,8 +911,8 @@ impl MetadataIndex {
         if is_full_vault {
             return self.superkingdom_entries_for_full_vault(pvtax, n_tax, limit);
         }
-        if !self.has_seq_tax_sidecar() {
-            return Vec::new();
+        if members_len >= 65_536 || !self.has_seq_tax_sidecar() {
+            return self.superkingdom_entries_from_cached_bitmaps(pvtax, members, limit);
         }
         let sparse = self.collect_sidecar_tax_rank_counts(members, members_len, n_tax);
         self.superkingdom_entries_from_sparse(pvtax, &sparse, limit)
@@ -756,6 +1000,7 @@ impl MetadataIndex {
 
         if let Some(pvtax) = self.data.taxonomy.as_ref()
             && !is_full_vault
+            && members_len < 65_536
             && self.has_seq_tax_sidecar()
             && sk_limit > 0
         {

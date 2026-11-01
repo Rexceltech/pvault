@@ -300,13 +300,15 @@ pub(super) fn advance_iter_past_cluster(
 #[inline]
 pub(super) fn advance_iter_past_cluster_from(
     iter: &mut roaring::bitmap::Iter<'_>,
-    _cur_seq: u32,
+    cur_seq: u32,
     next_seq: u64,
 ) -> Option<u32> {
-    for _ in 0..2 {
-        let next_cand = iter.next()?;
-        if u64::from(next_cand) >= next_seq {
-            return Some(next_cand);
+    if next_seq.saturating_sub(u64::from(cur_seq)) <= 3 {
+        for _ in 0..2 {
+            let next_cand = iter.next()?;
+            if u64::from(next_cand) >= next_seq {
+                return Some(next_cand);
+            }
         }
     }
     let next_u32 = u32::try_from(next_seq).ok()?;

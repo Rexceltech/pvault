@@ -4,7 +4,7 @@ use pvault_core::types::{LengthBucket, SeqLenInterval};
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
-use crate::reader::{SoaBiophysScanConfig, SoaScanFlags};
+use crate::reader::{SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags};
 use crate::service::{ConformationFilter, VaultService};
 
 use super::P3dPassSchedule;
@@ -201,8 +201,11 @@ impl<S: VaultStorage> VaultService<S> {
                 |_, entry| plan.matches_seq_dir_pass2(*entry),
             )
         } else {
-            reader.filter_by_cluster_and_seq_predicate_opt(
+            let singleton_policy =
+                SingletonScanPolicy::from_can_match(plan.can_match_any_singleton());
+            reader.filter_by_cluster_and_seq_predicate_with_policy_opt(
                 base_cands,
+                singleton_policy,
                 |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
                 |_, entry| plan.matches_seq_dir_pass2(*entry),
             )
@@ -228,6 +231,7 @@ impl<S: VaultStorage> VaultService<S> {
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
         initial_candidates: Option<&RoaringBitmap>,
+        precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
         if plan.has_cluster_pass1() {
             let base_cands = running.as_ref().or(initial_candidates);
@@ -238,13 +242,20 @@ impl<S: VaultStorage> VaultService<S> {
             let view = reader.index_view();
             let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
                 .then(|| reader.scoped_sequential_centroid_entropy());
-            let next = reader.filter_by_cluster_predicate_opt(base_cands, |cid, cmeta| {
-                plan.matches_cluster_pass1(&view, cid, cmeta)
-            });
-            if next.is_empty() {
+            let singleton_policy =
+                SingletonScanPolicy::from_can_match(plan.can_match_any_singleton());
+            let outcome = reader.filter_by_cluster_predicate_with_policy_opt(
+                base_cands,
+                singleton_policy,
+                |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
+            );
+            if outcome.bitmap.is_empty() {
                 return Ok(false);
             }
-            *running = Some(next);
+            if plan.is_pure_cluster_pass1() {
+                *precomputed_cluster_count = Some(outcome.matched_cluster_count);
+            }
+            *running = Some(outcome.bitmap);
         }
 
         for expr in &plan.tier1_other_exprs {

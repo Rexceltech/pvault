@@ -674,6 +674,30 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
         });
 
         c.bench_function(
+            "pfam_seed_where_cluster_size_ge_5_page50_with_summary",
+            |b| {
+                common::ensure_rayon_pool();
+                let seed_svc = common::pfam_seed_service_plain();
+                let cluster_ge5_spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))
+                    .expect("parse cluster_size >= 5 where")
+                    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+                let _ = seed_svc
+                    .filter_metadata_with_summary(&cluster_ge5_spec)
+                    .expect("warm cluster_size >= 5 filter_metadata_with_summary");
+                b.iter(|| {
+                    let rep = seed_svc
+                        .filter_metadata_with_summary(black_box(&cluster_ge5_spec))
+                        .expect("cluster_size >= 5 filter_metadata_with_summary");
+                    black_box((
+                        rep.summary.matched_seq_count,
+                        rep.summary.matched_cluster_count,
+                        rep.summary.records.len(),
+                    ))
+                });
+            },
+        );
+
+        c.bench_function(
             "pfam_seed_4tier_where_motif_deglyco_biophysics_page50",
             |b| {
                 common::ensure_rayon_pool();

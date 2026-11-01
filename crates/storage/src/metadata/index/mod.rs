@@ -411,6 +411,7 @@ pub struct MetadataIndex {
     reviewed_bitmap: OnceLock<RoaringBitmap>,
     tax_desc_cardinality_order: OnceLock<Arc<[(u32, u32)]>>,
     top_tax_bitmaps: OnceLock<Arc<[OnceLock<RoaringBitmap>]>>,
+    pub(super) superkingdom_bitmaps: OnceLock<Arc<[(TaxId, RoaringBitmap)]>>,
     hot_bitmaps: BoundedBitmapCache,
 }
 
@@ -423,6 +424,7 @@ impl Default for MetadataIndex {
             reviewed_bitmap: OnceLock::new(),
             tax_desc_cardinality_order: OnceLock::new(),
             top_tax_bitmaps: OnceLock::new(),
+            superkingdom_bitmaps: OnceLock::new(),
             hot_bitmaps: BoundedBitmapCache::new(),
         }
     }
@@ -437,6 +439,10 @@ impl Clone for MetadataIndex {
         let top_tax_bitmaps = OnceLock::new();
         if let Some(top) = self.top_tax_bitmaps.get() {
             let _ = top_tax_bitmaps.set(Arc::clone(top));
+        }
+        let superkingdom_bitmaps = OnceLock::new();
+        if let Some(sk) = self.superkingdom_bitmaps.get() {
+            let _ = superkingdom_bitmaps.set(Arc::clone(sk));
         }
         let reviewed_bitmap = OnceLock::new();
         if let Some(bm) = self.reviewed_bitmap.get() {
@@ -461,6 +467,7 @@ impl Clone for MetadataIndex {
             reviewed_bitmap,
             tax_desc_cardinality_order,
             top_tax_bitmaps,
+            superkingdom_bitmaps,
             hot_bitmaps: BoundedBitmapCache::new(),
         }
     }
@@ -490,6 +497,7 @@ impl MetadataIndex {
             reviewed_bitmap: OnceLock::new(),
             tax_desc_cardinality_order: OnceLock::new(),
             top_tax_bitmaps: OnceLock::new(),
+            superkingdom_bitmaps: OnceLock::new(),
             hot_bitmaps: BoundedBitmapCache::new(),
         })
     }
@@ -625,6 +633,7 @@ impl MetadataIndex {
     #[inline]
     pub fn set_taxonomy(&mut self, pvtax: Arc<crate::taxonomy::TaxPvtaxView>) {
         self.data.taxonomy = Some(pvtax);
+        self.superkingdom_bitmaps = OnceLock::new();
     }
 
     /// Builder-style attachment for a companion [`crate::taxonomy::TaxPvtaxView`] side-table (`RM-89`).
@@ -632,6 +641,7 @@ impl MetadataIndex {
     #[must_use]
     pub fn with_taxonomy(mut self, pvtax: Arc<crate::taxonomy::TaxPvtaxView>) -> Self {
         self.data.taxonomy = Some(pvtax);
+        self.superkingdom_bitmaps = OnceLock::new();
         self
     }
 

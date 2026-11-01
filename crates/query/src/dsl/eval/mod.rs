@@ -120,15 +120,65 @@ impl<S: VaultStorage> VaultService<S> {
     /// Evaluates a [`FilterExpr`] with exact member semantics, returning the matching
     /// `RoaringBitmap` of sequence IDs.
     pub fn evaluate_filter_expr(&self, expr: &FilterExpr) -> anyhow::Result<RoaringBitmap> {
+        Ok(self.evaluate_filter_expr_with_cluster_count(expr)?.0)
+    }
+
+    pub(crate) fn evaluate_filter_expr_with_cluster_count(
+        &self,
+        expr: &FilterExpr,
+    ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
         let base_cands = self.universe_mask.as_deref();
         if !expr_needs_ast_optimizer(expr) {
-            return self.eval_expr_with_candidates(expr, base_cands);
+            return self.eval_top_expr_with_cluster_count(expr, base_cands);
         }
         let plan = optimize_filter_expr(expr);
         if plan.short_circuited_empty {
-            return Ok(RoaringBitmap::new());
+            return Ok((RoaringBitmap::new(), ClusterCountSource::Precomputed(0)));
         }
-        self.eval_expr_with_candidates(&plan.expr, base_cands)
+        self.eval_top_expr_with_cluster_count(&plan.expr, base_cands)
+    }
+
+    fn eval_top_expr_with_cluster_count(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
+        if expr.is_centroid_subset() {
+            let bm = self.eval_expr_with_candidates(expr, candidates)?;
+            let len = bm.len();
+            return Ok((bm, ClusterCountSource::Precomputed(len)));
+        }
+        if matches!(expr, FilterExpr::All) && candidates.is_none() && self.universe_mask.is_none() {
+            let bm = self.full_universe_bitmap();
+            let total_clusters = self.reader().index_view().header().num_clusters;
+            return Ok((bm, ClusterCountSource::Precomputed(total_clusters)));
+        }
+        if matches!(expr, FilterExpr::Empty) {
+            return Ok((RoaringBitmap::new(), ClusterCountSource::Precomputed(0)));
+        }
+        let mut precomputed_cluster_count = None;
+        let bm = match expr {
+            FilterExpr::And(children) => self.eval_fused_and_with_cluster_count(
+                children,
+                candidates,
+                &mut precomputed_cluster_count,
+            )?,
+            FilterExpr::Pred(pred)
+                if pred.eval_route() == super::ast::PredEvalRoute::FusedPipeline =>
+            {
+                self.eval_fused_and_with_cluster_count(
+                    std::slice::from_ref(expr),
+                    candidates,
+                    &mut precomputed_cluster_count,
+                )?
+            }
+            _ => self.eval_expr_with_candidates(expr, candidates)?,
+        };
+        let source = match precomputed_cluster_count {
+            Some(cnt) => ClusterCountSource::Precomputed(cnt),
+            None => ClusterCountSource::ComputeFromClusterDir,
+        };
+        Ok((bm, source))
     }
 
     pub(crate) fn eval_expr_with_candidates(
