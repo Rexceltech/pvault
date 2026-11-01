@@ -576,7 +576,7 @@ pub(super) fn append_resolved_description(
                         out_buf,
                     );
                 } else {
-                    append_rep_id_normalized(accession, description, out_buf);
+                    append_pre_decomposed_rep_tail(description, 0, rep_match, out_buf);
                 }
             }
             PreDecomposedTaxSpan::SwissProtOs { .. } | PreDecomposedTaxSpan::None => {

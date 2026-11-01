@@ -331,7 +331,7 @@ fn encode_single_cluster(
     let centroid_hash = SeqHash64::compute(&cluster.centroid);
     let mut cluster_bio_digest = BiologicalContentAccumulator::new();
 
-    let mut cluster_delta_buf = Vec::new();
+    let mut cluster_delta_buf = Vec::with_capacity(cluster.members.len().saturating_sub(1) * 8);
     let mut seq_entries = Vec::with_capacity(cluster.members.len());
     let mut local_delta_offsets = Vec::with_capacity(cluster.members.len());
     let mut member_biophys = Vec::with_capacity(cluster.members.len());
@@ -421,15 +421,40 @@ pub(super) fn encode_clusters_parallel(
     clusters: &[IngestCluster],
     tables: &FrozenStaticCdfTables,
 ) -> anyhow::Result<Vec<EncodedCluster>> {
+    if clusters.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clusters.len() <= 1 {
+        let mut rans_scratch = DeltaEncodeScratch::default();
+        let mut member_seq_scratch = Vec::with_capacity(1024);
+        let mut out = Vec::with_capacity(clusters.len());
+        for cluster in clusters {
+            out.push(encode_single_cluster(
+                cluster,
+                tables,
+                &mut rans_scratch,
+                &mut member_seq_scratch,
+            )?);
+        }
+        return Ok(out);
+    }
+
+    let max_threads = rayon::current_num_threads().max(1);
+
     let order: Vec<(usize, u64)> = clusters
         .iter()
         .enumerate()
         .map(|(idx, c)| (idx, c.work_weight()))
         .collect();
-    let stripes = partition_work_balanced_stripes(order, 65_536);
+    let heavy_threshold = if clusters.len() <= max_threads.saturating_mul(16) {
+        0
+    } else {
+        65_536
+    };
+    let stripes = partition_work_balanced_stripes(order, heavy_threshold);
 
     let next_stripe = std::sync::atomic::AtomicUsize::new(0);
-    let worker_count = rayon::current_num_threads().max(1).min(stripes.len());
+    let worker_count = max_threads.min(stripes.len());
     let stripe_results = (0..worker_count)
         .into_par_iter()
         .with_max_len(1)

@@ -1,6 +1,6 @@
 //! Taxon & Family Facet Bitmap Spooler (`pvault_storage::metadata::facet_builder`).
 
-use crate::metadata::builder::{CsrStringSpool, ExternalRunBudget, MonotonicRunBitmap};
+use crate::metadata::builder::{CsrStringSpool, ExternalRunBudget};
 use crate::metadata::io::{
     write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
 };
@@ -61,17 +61,23 @@ impl SpillByteSink {
             write_byte_slice_u64_io(out, &self.mem)
         }
     }
-}
 
-impl Write for SpillByteSink {
     #[inline]
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.write_all(buf)?;
-        Ok(buf.len())
+    pub fn write_two_slices(&mut self, a: &[u8], b: &[u8]) -> std::io::Result<()> {
+        let total = a.len() + b.len();
+        if self.spool.is_none() && self.mem.len() + total <= SPILL_ARENA_THRESHOLD_BYTES {
+            self.total_bytes += total as u64;
+            self.mem.extend_from_slice(a);
+            self.mem.extend_from_slice(b);
+            return Ok(());
+        }
+        self.write_all_slow(a)?;
+        self.write_all_slow(b)
     }
 
-    #[inline]
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+    #[cold]
+    #[inline(never)]
+    fn write_all_slow(&mut self, buf: &[u8]) -> std::io::Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
@@ -96,6 +102,24 @@ impl Write for SpillByteSink {
             self.spool = Some(spool);
         }
         Ok(())
+    }
+}
+
+impl Write for SpillByteSink {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if self.spool.is_none() && self.mem.len() + buf.len() <= SPILL_ARENA_THRESHOLD_BYTES {
+            self.total_bytes += buf.len() as u64;
+            self.mem.extend_from_slice(buf);
+            return Ok(());
+        }
+        self.write_all_slow(buf)
     }
 
     #[inline]
@@ -625,14 +649,151 @@ pub(crate) struct TaxFamilyBitmapFinalizer<'a> {
     family_runs: &'a mut Vec<File>,
 }
 
-#[inline]
-fn insert_monotonic_interval(bm: &mut RoaringBitmap, start: u32, end: u32) {
-    if end == start + 1 {
-        if bm.try_push(start).is_err() {
-            bm.insert(start);
+struct SortedRoaringEmitter {
+    u16_vals: Vec<u16>,
+    single_hi16: Option<u16>,
+    spilled_to_bm: bool,
+    fallback_bm: RoaringBitmap,
+}
+
+impl SortedRoaringEmitter {
+    fn new() -> Self {
+        Self {
+            u16_vals: Vec::with_capacity(4096),
+            single_hi16: None,
+            spilled_to_bm: false,
+            fallback_bm: RoaringBitmap::new(),
         }
-    } else if end > start {
-        bm.insert_range(start..end);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_to_fallback_bm(&mut self) {
+        if self.spilled_to_bm {
+            return;
+        }
+        self.spilled_to_bm = true;
+        self.fallback_bm.clear();
+        if let Some(hi) = self.single_hi16.take() {
+            let prefix = u32::from(hi) << 16;
+            for &lo in &self.u16_vals {
+                let _ = self.fallback_bm.try_push(prefix | u32::from(lo));
+            }
+            self.u16_vals.clear();
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "hi and lo decompose a u32 into its high and low 16-bit halves"
+    )]
+    fn push_monotonic(&mut self, seq_id: u32) {
+        if !self.spilled_to_bm {
+            let hi = (seq_id >> 16) as u16;
+            let lo = seq_id as u16;
+            match self.single_hi16 {
+                None => {
+                    self.single_hi16 = Some(hi);
+                    self.u16_vals.push(lo);
+                    return;
+                }
+                Some(prev_hi) if prev_hi == hi && self.u16_vals.len() < 4096 => {
+                    if self.u16_vals.last().copied() < Some(lo) {
+                        self.u16_vals.push(lo);
+                        return;
+                    } else if self.u16_vals.last() == Some(&lo) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            self.spill_to_fallback_bm();
+        }
+        if self.fallback_bm.try_push(seq_id).is_err() {
+            self.fallback_bm.insert(seq_id);
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "hi and lo decompose u32 interval bounds into 16-bit container coordinates"
+    )]
+    fn insert_monotonic_interval(&mut self, start: u32, end: u32) {
+        if end <= start {
+            return;
+        }
+        if end == start + 1 {
+            self.push_monotonic(start);
+            return;
+        }
+        let span = (end - start) as usize;
+        if !self.spilled_to_bm && span <= 4096 {
+            let hi_start = (start >> 16) as u16;
+            let hi_last = ((end - 1) >> 16) as u16;
+            if hi_start == hi_last
+                && self.u16_vals.len() + span <= 4096
+                && self.single_hi16.is_none_or(|h| h == hi_start)
+                && self
+                    .u16_vals
+                    .last()
+                    .is_none_or(|&last| last < (start as u16))
+            {
+                self.single_hi16 = Some(hi_start);
+                self.u16_vals.extend((start as u16)..=((end - 1) as u16));
+                return;
+            }
+        }
+        self.spill_to_fallback_bm();
+        self.fallback_bm.insert_range(start..end);
+    }
+
+    #[inline]
+    fn serialize_and_clear(&mut self, sink: &mut SpillByteSink) -> anyhow::Result<u32> {
+        if !self.spilled_to_bm
+            && let Some(hi16) = self.single_hi16.take()
+            && !self.u16_vals.is_empty()
+        {
+            #[cfg(target_endian = "little")]
+            {
+                let k = self.u16_vals.len();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "single-container fast path guarantees 1 <= k <= 4096"
+                )]
+                let card_m1 = (k - 1) as u16;
+                let mut hdr = [0u8; 16];
+                hdr[0..4].copy_from_slice(&12346u32.to_le_bytes());
+                hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+                hdr[8..10].copy_from_slice(&hi16.to_le_bytes());
+                hdr[10..12].copy_from_slice(&card_m1.to_le_bytes());
+                hdr[12..16].copy_from_slice(&16u32.to_le_bytes());
+                sink.write_two_slices(&hdr, bytemuck::cast_slice(&self.u16_vals))?;
+                self.u16_vals.clear();
+                return Ok(u32::try_from(16 + k * 2)?);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                self.single_hi16 = Some(hi16);
+                self.spill_to_fallback_bm();
+            }
+        }
+        let start = sink.byte_len();
+        self.fallback_bm.serialize_into(&mut *sink)?;
+        let byte_len = u32::try_from(sink.byte_len() - start)?;
+        self.clear();
+        Ok(byte_len)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.u16_vals.clear();
+        self.single_hi16 = None;
+        if self.spilled_to_bm {
+            self.fallback_bm.clear();
+            self.spilled_to_bm = false;
+        }
     }
 }
 
@@ -644,9 +805,9 @@ impl TaxFamilyBitmapFinalizer<'_> {
         mut emit: F,
     ) -> anyhow::Result<()>
     where
-        F: FnMut(u32, &RoaringBitmap) -> anyhow::Result<()>,
+        F: FnMut(u32, &mut SortedRoaringEmitter) -> anyhow::Result<()>,
     {
-        let mut reusable_bm = MonotonicRunBitmap::new();
+        let mut emitter = SortedRoaringEmitter::new();
         if self.tax_runs.is_empty() {
             let mut pairs = std::mem::take(self.tax_pairs_buf);
             pvault_core::sort::stable_radix_sort_by_u32_key(&mut pairs, |p| p.tax_id);
@@ -654,15 +815,14 @@ impl TaxFamilyBitmapFinalizer<'_> {
             for pair in pairs {
                 if cur_tax != Some(pair.tax_id) {
                     if let Some(prev_key) = cur_tax {
-                        emit(prev_key, reusable_bm.flush_and_as_bitmap())?;
-                        reusable_bm.clear();
+                        emit(prev_key, &mut emitter)?;
                     }
                     cur_tax = Some(pair.tax_id);
                 }
-                reusable_bm.push_monotonic(pair.seq_id);
+                emitter.push_monotonic(pair.seq_id);
             }
             if let Some(last_key) = cur_tax {
-                emit(last_key, reusable_bm.flush_and_as_bitmap())?;
+                emit(last_key, &mut emitter)?;
             }
         } else {
             if !self.tax_pairs_buf.is_empty() {
@@ -674,16 +834,15 @@ impl TaxFamilyBitmapFinalizer<'_> {
             ExternalKWayMerger::<TaxSeqPair>::merge_runs(run_files, 128 * 1024, |pair| {
                 if cur_tax != Some(pair.tax_id) {
                     if let Some(prev_key) = cur_tax {
-                        emit(prev_key, reusable_bm.flush_and_as_bitmap())?;
-                        reusable_bm.clear();
+                        emit(prev_key, &mut emitter)?;
                     }
                     cur_tax = Some(pair.tax_id);
                 }
-                reusable_bm.push_monotonic(pair.seq_id);
+                emitter.push_monotonic(pair.seq_id);
                 Ok(())
             })?;
             if let Some(last_key) = cur_tax {
-                emit(last_key, reusable_bm.flush_and_as_bitmap())?;
+                emit(last_key, &mut emitter)?;
             }
         }
         Ok(())
@@ -696,9 +855,9 @@ impl TaxFamilyBitmapFinalizer<'_> {
         mut emit: F,
     ) -> anyhow::Result<()>
     where
-        F: FnMut(u32, &RoaringBitmap) -> anyhow::Result<()>,
+        F: FnMut(u32, &mut SortedRoaringEmitter) -> anyhow::Result<()>,
     {
-        let mut reusable_bm = RoaringBitmap::new();
+        let mut emitter = SortedRoaringEmitter::new();
         if self.family_runs.is_empty() {
             let mut intervals = std::mem::take(self.family_intervals_buf);
             pvault_core::sort::stable_radix_sort_by_u32_key(&mut intervals, |i| i.family_id);
@@ -706,15 +865,14 @@ impl TaxFamilyBitmapFinalizer<'_> {
             for item in intervals {
                 if cur_fam != Some(item.family_id) {
                     if let Some(prev_key) = cur_fam {
-                        emit(prev_key, &reusable_bm)?;
-                        reusable_bm.clear();
+                        emit(prev_key, &mut emitter)?;
                     }
                     cur_fam = Some(item.family_id);
                 }
-                insert_monotonic_interval(&mut reusable_bm, item.start, item.end);
+                emitter.insert_monotonic_interval(item.start, item.end);
             }
             if let Some(last_key) = cur_fam {
-                emit(last_key, &reusable_bm)?;
+                emit(last_key, &mut emitter)?;
             }
         } else {
             if !self.family_intervals_buf.is_empty() {
@@ -731,16 +889,15 @@ impl TaxFamilyBitmapFinalizer<'_> {
             ExternalKWayMerger::<FamilySeqInterval>::merge_runs(run_files, 128 * 1024, |item| {
                 if cur_fam != Some(item.family_id) {
                     if let Some(prev_key) = cur_fam {
-                        emit(prev_key, &reusable_bm)?;
-                        reusable_bm.clear();
+                        emit(prev_key, &mut emitter)?;
                     }
                     cur_fam = Some(item.family_id);
                 }
-                insert_monotonic_interval(&mut reusable_bm, item.start, item.end);
+                emitter.insert_monotonic_interval(item.start, item.end);
                 Ok(())
             })?;
             if let Some(last_key) = cur_fam {
-                emit(last_key, &reusable_bm)?;
+                emit(last_key, &mut emitter)?;
             }
         }
         Ok(())
@@ -760,12 +917,11 @@ impl TaxFamilyBitmapFinalizer<'_> {
 
         {
             let mut emit_bitmap = |key_id: u32,
-                                   bm: &RoaringBitmap,
+                                   emitter: &mut SortedRoaringEmitter,
                                    dir_vec: &mut Vec<BitmapIndexEntryV2>|
              -> anyhow::Result<()> {
                 let offset = bitmap_arena.byte_len();
-                bm.serialize_into(&mut bitmap_arena)?;
-                let byte_len = u32::try_from(bitmap_arena.byte_len() - offset)?;
+                let byte_len = emitter.serialize_and_clear(&mut bitmap_arena)?;
                 dir_vec.push(BitmapIndexEntryV2 {
                     offset,
                     key_id,
@@ -774,13 +930,13 @@ impl TaxFamilyBitmapFinalizer<'_> {
                 Ok(())
             };
 
-            self.emit_tax_bitmaps(spool_dir, run_budget, |key_id, bm| {
-                emit_bitmap(key_id, bm, &mut tax_dir)
+            self.emit_tax_bitmaps(spool_dir, run_budget, |key_id, emitter| {
+                emit_bitmap(key_id, emitter, &mut tax_dir)
             })?;
 
             if family_mapping_mode == FamilyMappingMode::GeneralDisjointBitmaps {
-                self.emit_family_bitmaps(spool_dir, run_budget, |fam_id, bm| {
-                    emit_bitmap(fam_id, bm, &mut family_dir)
+                self.emit_family_bitmaps(spool_dir, run_budget, |fam_id, emitter| {
+                    emit_bitmap(fam_id, emitter, &mut family_dir)
                 })?;
             } else {
                 *self.family_intervals_buf = Vec::new();
@@ -830,9 +986,9 @@ impl GeneIndexFinalizer<'_> {
         mut emit: F,
     ) -> anyhow::Result<()>
     where
-        F: FnMut([u8; 16], &RoaringBitmap) -> anyhow::Result<()>,
+        F: FnMut([u8; 16], &mut SortedRoaringEmitter) -> anyhow::Result<()>,
     {
-        let mut reusable_bm = RoaringBitmap::new();
+        let mut emitter = SortedRoaringEmitter::new();
         if self.gene_runs.is_empty() {
             let mut intervals = std::mem::take(self.gene_intervals_buf);
             if intervals.len() >= 16_384 && rayon::current_num_threads() > 1 {
@@ -844,15 +1000,14 @@ impl GeneIndexFinalizer<'_> {
             for item in intervals {
                 if cur_gene != Some(item.gene_bytes) {
                     if let Some(prev_key) = cur_gene {
-                        emit(prev_key, &reusable_bm)?;
-                        reusable_bm.clear();
+                        emit(prev_key, &mut emitter)?;
                     }
                     cur_gene = Some(item.gene_bytes);
                 }
-                insert_monotonic_interval(&mut reusable_bm, item.start, item.end);
+                emitter.insert_monotonic_interval(item.start, item.end);
             }
             if let Some(last_key) = cur_gene {
-                emit(last_key, &reusable_bm)?;
+                emit(last_key, &mut emitter)?;
             }
         } else {
             if !self.gene_intervals_buf.is_empty() {
@@ -869,16 +1024,15 @@ impl GeneIndexFinalizer<'_> {
             ExternalKWayMerger::<GeneSeqInterval>::merge_runs(run_files, 128 * 1024, |item| {
                 if cur_gene != Some(item.gene_bytes) {
                     if let Some(prev_key) = cur_gene {
-                        emit(prev_key, &reusable_bm)?;
-                        reusable_bm.clear();
+                        emit(prev_key, &mut emitter)?;
                     }
                     cur_gene = Some(item.gene_bytes);
                 }
-                insert_monotonic_interval(&mut reusable_bm, item.start, item.end);
+                emitter.insert_monotonic_interval(item.start, item.end);
                 Ok(())
             })?;
             if let Some(last_key) = cur_gene {
-                emit(last_key, &reusable_bm)?;
+                emit(last_key, &mut emitter)?;
             }
         }
         Ok(())
@@ -894,8 +1048,9 @@ impl GeneIndexFinalizer<'_> {
         let mut gene_bitmap_offsets = vec![0u64];
         let mut gene_bitmap_arena = SpillByteSink::new(spool_dir, 4096);
 
-        self.emit_gene_bitmaps(spool_dir, run_budget, |gene_bytes, bm| {
+        self.emit_gene_bitmaps(spool_dir, run_budget, |gene_bytes, emitter| {
             if gene_bitmap_offsets.len() > FacetSpooler::MAX_INTERNED_GENES {
+                emitter.clear();
                 return Ok(());
             }
             let len = gene_bytes
@@ -904,7 +1059,7 @@ impl GeneIndexFinalizer<'_> {
                 .unwrap_or(gene_bytes.len());
             let gene_str = core::str::from_utf8(&gene_bytes[..len]).unwrap_or("");
             let _ = gene_names.push(gene_str, spool_dir)?;
-            bm.serialize_into(&mut gene_bitmap_arena)?;
+            let _ = emitter.serialize_and_clear(&mut gene_bitmap_arena)?;
             gene_bitmap_offsets.push(gene_bitmap_arena.byte_len());
             Ok(())
         })?;

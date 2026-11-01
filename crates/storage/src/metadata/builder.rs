@@ -122,13 +122,6 @@ impl MonotonicRunBitmap {
         self.flush_run();
         &self.bm
     }
-
-    #[inline]
-    pub fn clear(&mut self) {
-        self.run_start = 0;
-        self.run_end = 0;
-        self.bm.clear();
-    }
 }
 
 /// Bounded-memory ($O(1)$ sequence & cluster RAM when `spool_dir` is set), zero-per-sequence-allocation
@@ -508,18 +501,17 @@ impl StreamingMetadataBuilder {
         use_u24_seq_id: bool,
         page_codec: HeaderPageCodec,
     ) -> anyhow::Result<Vec<Vec<u8>>> {
-        sorted_indices
-            .par_chunks(ACC_BUCKET_SIZE)
-            .map(|bucket_slots| {
+        let encode_one =
+            |bucket_slots: &[u32], tail_buf: &mut Vec<u8>| -> anyhow::Result<Vec<u8>> {
                 let mut first_entry_buf = Vec::with_capacity(32);
-                let mut tail_buf = Vec::with_capacity(bucket_slots.len() * 14);
+                tail_buf.clear();
                 let mut prev_stem: &[u8] = &[];
 
                 for (slot_idx, &idx_u32) in bucket_slots.iter().enumerate() {
                     let buf = if slot_idx == 0 {
                         &mut first_entry_buf
                     } else {
-                        &mut tail_buf
+                        &mut *tail_buf
                     };
                     let idx = idx_u32 as usize;
                     let acc = &arena[offsets[idx] as usize..offsets[idx + 1] as usize];
@@ -535,12 +527,27 @@ impl StreamingMetadataBuilder {
                 }
 
                 if !tail_buf.is_empty() {
-                    let comp = page_codec.compress(&tail_buf)?;
+                    let comp = page_codec.compress(tail_buf)?;
                     first_entry_buf.extend_from_slice(&comp);
                 }
                 Ok(first_entry_buf)
-            })
-            .collect()
+            };
+
+        if sorted_indices.len() <= ACC_BUCKET_SIZE {
+            let mut tail_buf = Vec::with_capacity(ACC_BUCKET_SIZE * 14);
+            sorted_indices
+                .chunks(ACC_BUCKET_SIZE)
+                .map(|bucket_slots| encode_one(bucket_slots, &mut tail_buf))
+                .collect()
+        } else {
+            sorted_indices
+                .par_chunks(ACC_BUCKET_SIZE)
+                .map(|bucket_slots| {
+                    let mut tail_buf = Vec::with_capacity(bucket_slots.len() * 14);
+                    encode_one(bucket_slots, &mut tail_buf)
+                })
+                .collect()
+        }
     }
 
     /// Streams the complete serialized Section 4 (`MetadataIndex` `V2Csr64`) binary representation directly into `out`.

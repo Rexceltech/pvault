@@ -1165,12 +1165,14 @@ pub(crate) fn encode_unified_spool_payload(
     let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
     let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
 
-    let tax_id = if acc_len > 0 {
+    let tax_id = if let Some(tid) = maybe_tax_id {
+        Some(tid)
+    } else if acc_len > 0 {
         let acc_str = std::str::from_utf8(&acc_bytes[..usize::from(acc_len)]).unwrap_or("");
         let desc_str = std::str::from_utf8(&desc_bytes[..usize::from(desc_len)]).unwrap_or("");
-        maybe_tax_id.or_else(|| super::resolve_header_tax_id(acc_str, desc_str))
+        super::resolve_header_tax_id(acc_str, desc_str)
     } else {
-        maybe_tax_id
+        None
     };
 
     pack_residues_5bit(residues, packed_seq_scratch);

@@ -387,6 +387,18 @@ pub fn extract_tax_id(text: &str) -> Option<TaxId> {
             break;
         };
         let pos = i + rel;
+        let next_idx = pos + 1;
+        if next_idx >= bytes.len() {
+            break;
+        }
+        let next_b = bytes[next_idx];
+        let prev_b = bytes[pos - 1];
+        if (!next_b.is_ascii_digit() && !next_b.is_ascii_whitespace())
+            || (prev_b != b'X' && prev_b != b'D' && prev_b != b'd')
+        {
+            i = next_idx;
+            continue;
+        }
         let b = bytes[pos];
         let matched = if b == b'=' {
             &bytes[pos - 2..pos] == b"OX"

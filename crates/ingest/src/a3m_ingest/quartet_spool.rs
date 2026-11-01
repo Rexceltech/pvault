@@ -625,6 +625,30 @@ impl BucketSeqSpool {
         Ok(())
     }
 
+    #[inline]
+    fn stage_record_slice(&mut self, rec_slice: &[u8], ascii_len: usize) -> anyhow::Result<()> {
+        let rec_meta_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
+        self.staging_meta
+            .extend_from_slice(&rec_slice[..rec_meta_len]);
+        self.staging_ascii
+            .extend_from_slice(&rec_slice[rec_meta_len..rec_meta_len + ascii_len]);
+        self.staging_seqs
+            .extend_from_slice(&rec_slice[rec_meta_len + ascii_len..]);
+        self.record_count = self
+            .record_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool record count overflow"))?;
+        self.payload_bytes = self
+            .payload_bytes
+            .checked_add(rec_slice.len())
+            .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool payload byte count overflow"))?;
+        self.staging_rec_count = self
+            .staging_rec_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("BucketSeqSpool staging record count overflow"))?;
+        Ok(())
+    }
+
     /// Demultiplexes `batch_payload` (`UnifiedSpoolRecord` slices) into the bucket's 3 columnar
     /// staging streams (`staging_meta`, `staging_ascii`, `staging_seqs`) in RAM without touching
     /// `Pass2SpoolWriter`.
@@ -637,18 +661,8 @@ impl BucketSeqSpool {
             );
             return Ok(());
         }
-        if self.staging_meta.capacity() < 256 * 1024 {
-            self.staging_meta
-                .reserve(256 * 1024 - self.staging_meta.len());
-        }
-        if self.staging_ascii.capacity() < BUCKET_BLOCK_TARGET_BYTES {
-            self.staging_ascii
-                .reserve(BUCKET_BLOCK_TARGET_BYTES - self.staging_ascii.len());
-        }
-        if self.staging_seqs.capacity() < BUCKET_BLOCK_TARGET_BYTES {
-            self.staging_seqs
-                .reserve(BUCKET_BLOCK_TARGET_BYTES - self.staging_seqs.len());
-        }
+        self.staging_meta
+            .reserve(batch_rec_count * UNIFIED_SPOOL_RECORD_PREFIX_BYTES);
 
         let mut cur = 0usize;
         for _ in 0..batch_rec_count {
@@ -1439,6 +1453,42 @@ impl Pass2ChunkBuckets {
     }
 }
 
+fn encode_staged_pass2_row(
+    row: &Pass2StagedRow,
+    staged_bytes: &[u8],
+    row_seq_scratch: &mut Vec<Residue>,
+    packed_seq_scratch: &mut Vec<u8>,
+    record_scratch: &mut Vec<u8>,
+) -> anyhow::Result<Option<usize>> {
+    let seq_raw = &staged_bytes[row.seq_start as usize..row.seq_end as usize];
+    row_seq_scratch.clear();
+    row_seq_scratch.reserve(seq_raw.len());
+    row_seq_scratch.extend(seq_raw.iter().filter_map(|&b| Residue::from_ascii(b)));
+    if row_seq_scratch.is_empty() || u16::try_from(row_seq_scratch.len()).is_err() {
+        return Ok(None);
+    }
+    let (hdr_ref, ascii_len) = if row.has_hdr {
+        let acc = &staged_bytes[row.acc_start as usize..row.acc_end as usize];
+        let desc = &staged_bytes[row.desc_start as usize..row.desc_end as usize];
+        let a_len = usize::from(u16::try_from(acc.len()).unwrap_or(u16::MAX));
+        let d_len = usize::from(u16::try_from(desc.len()).unwrap_or(u16::MAX));
+        (Some((acc, desc, row.tax_id)), a_len + d_len)
+    } else {
+        (None, 0)
+    };
+    if !encode_unified_spool_payload(
+        record_scratch,
+        packed_seq_scratch,
+        row.mid,
+        hdr_ref,
+        row_seq_scratch,
+    )? {
+        return Ok(None);
+    }
+    let _ = PackedRecordSpan::new(0, record_scratch.len())?;
+    Ok(Some(ascii_len))
+}
+
 fn flush_pass2_batch(
     staged_rows: &[Pass2StagedRow],
     staged_bytes: &[u8],
@@ -1448,59 +1498,71 @@ fn flush_pass2_batch(
     if staged_rows.is_empty() {
         return Ok(());
     }
-    let chunk_outputs: Vec<Pass2ChunkBuckets> = staged_rows
-        .par_chunks(PASS2_CHUNK_ROWS)
-        .map(|chunk| -> anyhow::Result<Pass2ChunkBuckets> {
-            let mut out = Pass2ChunkBuckets::new();
-            let mut row_seq_scratch = Vec::with_capacity(1024);
-            let mut packed_seq_scratch = Vec::with_capacity(512);
-            let mut record_scratch = Vec::with_capacity(1024);
-            for row in chunk {
-                let seq_raw = &staged_bytes[row.seq_start as usize..row.seq_end as usize];
-                row_seq_scratch.clear();
-                row_seq_scratch.reserve(seq_raw.len());
-                row_seq_scratch.extend(seq_raw.iter().filter_map(|&b| Residue::from_ascii(b)));
-                if row_seq_scratch.is_empty() || u16::try_from(row_seq_scratch.len()).is_err() {
-                    continue;
-                }
-                let hdr_ref = if row.has_hdr {
-                    let acc = &staged_bytes[row.acc_start as usize..row.acc_end as usize];
-                    let desc = &staged_bytes[row.desc_start as usize..row.desc_end as usize];
-                    Some((acc, desc, row.tax_id))
-                } else {
-                    None
-                };
-                if !encode_unified_spool_payload(
-                    &mut record_scratch,
-                    &mut packed_seq_scratch,
-                    row.mid,
-                    hdr_ref,
-                    &row_seq_scratch,
-                )? {
-                    continue;
-                }
-                let _ = PackedRecordSpan::new(0, record_scratch.len())?;
-                let mut mask = row.mask;
-                while mask != 0 {
-                    let b_idx = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    out.payloads[b_idx].extend_from_slice(&record_scratch);
-                    out.rec_counts[b_idx] += 1;
-                }
+    let num_threads = rayon::current_num_threads().max(1);
+    if staged_rows.len() < 256 {
+        let mut row_seq_scratch = Vec::with_capacity(1024);
+        let mut packed_seq_scratch = Vec::with_capacity(512);
+        let mut record_scratch = Vec::with_capacity(1024);
+        for row in staged_rows {
+            let Some(ascii_len) = encode_staged_pass2_row(
+                row,
+                staged_bytes,
+                &mut row_seq_scratch,
+                &mut packed_seq_scratch,
+                &mut record_scratch,
+            )?
+            else {
+                continue;
+            };
+            let mut mask = row.mask;
+            while mask != 0 {
+                let b_idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                seq_spools[b_idx].stage_record_slice(&record_scratch, ascii_len)?;
             }
-            Ok(out)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        }
+    } else {
+        let chunk_rows = (staged_rows.len() / (num_threads * 2)).clamp(256, PASS2_CHUNK_ROWS);
+        let chunk_outputs: Vec<Pass2ChunkBuckets> = staged_rows
+            .par_chunks(chunk_rows)
+            .map(|chunk| -> anyhow::Result<Pass2ChunkBuckets> {
+                let mut out = Pass2ChunkBuckets::new();
+                let mut row_seq_scratch = Vec::with_capacity(1024);
+                let mut packed_seq_scratch = Vec::with_capacity(512);
+                let mut record_scratch = Vec::with_capacity(1024);
+                for row in chunk {
+                    if encode_staged_pass2_row(
+                        row,
+                        staged_bytes,
+                        &mut row_seq_scratch,
+                        &mut packed_seq_scratch,
+                        &mut record_scratch,
+                    )?
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    let mut mask = row.mask;
+                    while mask != 0 {
+                        let b_idx = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        out.payloads[b_idx].extend_from_slice(&record_scratch);
+                        out.rec_counts[b_idx] += 1;
+                    }
+                }
+                Ok(out)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-    seq_spools
-        .par_iter_mut()
-        .enumerate()
-        .try_for_each(|(b_idx, spool)| -> anyhow::Result<()> {
-            for chunk in &chunk_outputs {
-                spool.stage_batch(&chunk.payloads[b_idx], chunk.rec_counts[b_idx])?;
-            }
-            Ok(())
-        })?;
+        seq_spools.par_iter_mut().enumerate().try_for_each(
+            |(b_idx, spool)| -> anyhow::Result<()> {
+                for chunk in &chunk_outputs {
+                    spool.stage_batch(&chunk.payloads[b_idx], chunk.rec_counts[b_idx])?;
+                }
+                Ok(())
+            },
+        )?;
+    }
 
     if seq_spools.iter().any(BucketSeqSpool::should_flush_frame) {
         let mut io_batch = spool_writer.checkout_batch()?;

@@ -4,7 +4,6 @@ use crate::spool::{
     BufTempFile, DEFAULT_SPOOL_EVICT_WINDOW_BYTES, punch_or_evict_owned_spool_range,
 };
 use rayon::prelude::*;
-use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::marker::PhantomData;
@@ -126,79 +125,133 @@ pub trait ExternalRunItem: Sized + Clone {
     }
     /// Writes `self` into `writer`.
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()>;
-    /// Total ordering key used for ascending min-heap merge.
+    /// Inline 24-byte (`u128` high + `u64` low) primary sort keys cached inside tournament loser-tree nodes.
+    fn loser_keys(&self) -> (u128, u64);
+    /// Total ordering fallback used only when two records share identical 24-byte `loser_keys()`.
     fn cmp_key(&self, other: &Self) -> std::cmp::Ordering;
 }
 
-struct HeapNode<T> {
-    item: T,
-    run_idx: usize,
+/// 32-byte register-comparable tournament loser-tree node caching a 24-byte (`u128` + `u64`)
+/// primary sort key alongside `run_idx` (`u32::MAX` sentinel for exhausted runs).
+#[derive(Copy, Clone, Debug)]
+struct LoserNode {
+    key_hi: u128,
+    key_lo: u64,
+    run_idx: u32,
 }
 
-impl<T: ExternalRunItem> PartialEq for HeapNode<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
+impl LoserNode {
+    const EXHAUSTED: Self = Self {
+        key_hi: u128::MAX,
+        key_lo: u64::MAX,
+        run_idx: u32::MAX,
+    };
+}
+
+#[inline]
+fn loser_gt<T: ExternalRunItem>(a: LoserNode, b: LoserNode, items: &[T]) -> bool {
+    if a.key_hi != b.key_hi {
+        return a.key_hi > b.key_hi;
     }
-}
-
-impl<T: ExternalRunItem> Eq for HeapNode<T> {}
-
-impl<T: ExternalRunItem> Ord for HeapNode<T> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reverse order for min-heap behavior on `BinaryHeap`
-        other
-            .item
-            .cmp_key(&self.item)
-            .then_with(|| other.run_idx.cmp(&self.run_idx))
+    if a.key_lo != b.key_lo {
+        return a.key_lo > b.key_lo;
     }
-}
-
-impl<T: ExternalRunItem> PartialOrd for HeapNode<T> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+    if b.run_idx == u32::MAX {
+        return false;
     }
+    if a.run_idx == u32::MAX {
+        return true;
+    }
+    items[a.run_idx as usize]
+        .cmp_key(&items[b.run_idx as usize])
+        .then_with(|| a.run_idx.cmp(&b.run_idx))
+        == std::cmp::Ordering::Greater
 }
 
-/// Canonical $k$-way min-heap external merge engine.
+/// Canonical $k$-way tournament loser-tree external merge engine.
 pub struct ExternalKWayMerger<T>(PhantomData<T>);
 
 impl<T: ExternalRunItem> ExternalKWayMerger<T> {
     /// Streams all sorted `run_files` in ascending `cmp_key` order, invoking `visit(&item)` for each record
-    /// while keeping the active winning run node outside `BinaryHeap` so consecutive keys from the same
-    /// run (and the final remaining run) bypass `PeekMut` sift-downs entirely.
+    /// using a cache-resident tournament loser tree (`LoserNode`) that keeps `T` items stationary in a flat
+    /// slice and performs `ceil(log2(k))` register comparisons per record.
     pub fn merge_runs<F>(run_files: Vec<File>, buf_cap: usize, mut visit: F) -> anyhow::Result<()>
     where
         F: FnMut(&T) -> anyhow::Result<()>,
     {
         let mut readers: Vec<OwnedSpoolReader> = Vec::with_capacity(run_files.len());
-        let mut heap: BinaryHeap<HeapNode<T>> = BinaryHeap::with_capacity(run_files.len());
+        let mut items: Vec<T> = Vec::with_capacity(run_files.len());
 
-        for (run_idx, file) in run_files.into_iter().enumerate() {
+        for file in run_files {
             let mut reader = OwnedSpoolReader::with_capacity(buf_cap, file);
             if let Some(item) = T::read_from_buf(&mut reader)? {
-                heap.push(HeapNode { item, run_idx });
+                items.push(item);
+                readers.push(reader);
             }
-            readers.push(reader);
         }
 
-        let Some(mut active) = heap.pop() else {
+        if items.is_empty() {
             return Ok(());
-        };
-        loop {
-            visit(&active.item)?;
-            if !active.item.read_into_buf(&mut readers[active.run_idx])? {
-                let Some(next) = heap.pop() else {
+        }
+        if let [reader] = readers.as_mut_slice()
+            && let Some(mut item) = items.pop()
+        {
+            loop {
+                visit(&item)?;
+                if !item.read_into_buf(reader)? {
                     break;
-                };
-                active = next;
-                continue;
+                }
             }
-            if let Some(mut top) = heap.peek_mut()
-                && active.cmp(&top) == std::cmp::Ordering::Less
-            {
-                std::mem::swap(&mut active, &mut *top);
+            return Ok(());
+        }
+
+        let p = items.len().next_power_of_two();
+        let mut winners = vec![LoserNode::EXHAUSTED; p * 2];
+        let mut tree = vec![LoserNode::EXHAUSTED; p];
+
+        for (i, item) in items.iter().enumerate() {
+            let (key_hi, key_lo) = item.loser_keys();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Active external merge runs are bounded by max_open_runs_per_kind (<= u16::MAX < u32::MAX)"
+            )]
+            let run_idx = i as u32;
+            winners[p + i] = LoserNode {
+                key_hi,
+                key_lo,
+                run_idx,
+            };
+        }
+
+        for idx in (1..p).rev() {
+            let left = winners[2 * idx];
+            let right = winners[2 * idx + 1];
+            if loser_gt(left, right, &items) {
+                tree[idx] = left;
+                winners[idx] = right;
+            } else {
+                tree[idx] = right;
+                winners[idx] = left;
+            }
+        }
+
+        let mut cur = winners[1];
+        while cur.run_idx != u32::MAX {
+            let win_idx = cur.run_idx as usize;
+            visit(&items[win_idx])?;
+            if items[win_idx].read_into_buf(&mut readers[win_idx])? {
+                let (key_hi, key_lo) = items[win_idx].loser_keys();
+                cur.key_hi = key_hi;
+                cur.key_lo = key_lo;
+            } else {
+                cur = LoserNode::EXHAUSTED;
+            }
+            let mut idx = usize::midpoint(p, win_idx);
+            while idx > 0 {
+                if loser_gt(cur, tree[idx], &items) {
+                    core::mem::swap(&mut cur, &mut tree[idx]);
+                }
+                idx >>= 1;
             }
         }
         Ok(())
@@ -243,18 +296,100 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
 }
 
 #[inline]
-fn compute_acc_sort_prefix(acc: &[u8]) -> u128 {
-    let mut b = [0u8; 16];
-    let n = acc.len().min(16);
-    b[..n].copy_from_slice(&acc[..n]);
-    u128::from_be_bytes(b)
+fn load_be_u128_prefix(bytes: &[u8]) -> u128 {
+    if let Some(first_16) = bytes.first_chunk::<16>() {
+        return u128::from_be_bytes(*first_16);
+    }
+    let len = bytes.len();
+    if len >= 8 {
+        let hi = u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let lo = if len > 8 {
+            let tail = u64::from_be_bytes([
+                bytes[len - 8],
+                bytes[len - 7],
+                bytes[len - 6],
+                bytes[len - 5],
+                bytes[len - 4],
+                bytes[len - 3],
+                bytes[len - 2],
+                bytes[len - 1],
+            ]);
+            tail << ((16 - len) * 8)
+        } else {
+            0
+        };
+        (u128::from(hi) << 64) | u128::from(lo)
+    } else if len >= 4 {
+        let hi = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let lo = if len > 4 {
+            let tail = u32::from_be_bytes([
+                bytes[len - 4],
+                bytes[len - 3],
+                bytes[len - 2],
+                bytes[len - 1],
+            ]);
+            tail << ((8 - len) * 8)
+        } else {
+            0
+        };
+        (u128::from(hi) << 96) | (u128::from(lo) << 64)
+    } else {
+        let mut w = 0u128;
+        for (i, &b) in bytes.iter().enumerate() {
+            w |= u128::from(b) << (120 - i * 8);
+        }
+        w
+    }
 }
 
-/// External sort run record for `(accession_bytes, seq_id)` with an inline 16-byte big-endian prefix
-/// (`sort_prefix`) for $O(1)$ register comparisons in the min-heap (covering `UniRef100_A0Axxx`).
+#[inline]
+fn compute_acc_loser_keys(acc: &[u8]) -> (u128, u64) {
+    if let Some(first_24) = acc.first_chunk::<24>() {
+        let hi = u128::from_be_bytes([
+            first_24[0],
+            first_24[1],
+            first_24[2],
+            first_24[3],
+            first_24[4],
+            first_24[5],
+            first_24[6],
+            first_24[7],
+            first_24[8],
+            first_24[9],
+            first_24[10],
+            first_24[11],
+            first_24[12],
+            first_24[13],
+            first_24[14],
+            first_24[15],
+        ]);
+        let lo = u64::from_be_bytes([
+            first_24[16],
+            first_24[17],
+            first_24[18],
+            first_24[19],
+            first_24[20],
+            first_24[21],
+            first_24[22],
+            first_24[23],
+        ]);
+        return (hi, lo);
+    }
+    if let Some(first_16) = acc.first_chunk::<16>() {
+        let hi = u128::from_be_bytes(*first_16);
+        let mut lo_buf = [0u8; 8];
+        let rem = &acc[16..];
+        lo_buf[..rem.len()].copy_from_slice(rem);
+        return (hi, u64::from_be_bytes(lo_buf));
+    }
+    (load_be_u128_prefix(acc), 0)
+}
+
+/// External sort run record for `(accession_bytes, seq_id)`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AccRunRecord {
-    pub sort_prefix: u128,
     pub acc: Vec<u8>,
     pub seq_id: u32,
 }
@@ -263,7 +398,6 @@ impl Clone for AccRunRecord {
     #[inline]
     fn clone(&self) -> Self {
         Self {
-            sort_prefix: self.sort_prefix,
             acc: self.acc.clone(),
             seq_id: self.seq_id,
         }
@@ -271,7 +405,6 @@ impl Clone for AccRunRecord {
 
     #[inline]
     fn clone_from(&mut self, source: &Self) {
-        self.sort_prefix = source.sort_prefix;
         self.acc.clone_from(&source.acc);
         self.seq_id = source.seq_id;
     }
@@ -280,7 +413,6 @@ impl Clone for AccRunRecord {
 impl ExternalRunItem for AccRunRecord {
     fn read_from<R: Read>(reader: &mut R) -> std::io::Result<Option<Self>> {
         let mut rec = Self {
-            sort_prefix: 0,
             acc: Vec::new(),
             seq_id: 0,
         };
@@ -303,14 +435,12 @@ impl ExternalRunItem for AccRunRecord {
         self.seq_id = u32::from_le_bytes([header[2], header[3], header[4], header[5]]);
         self.acc.resize(acc_len, 0);
         reader.read_exact(&mut self.acc)?;
-        self.sort_prefix = compute_acc_sort_prefix(&self.acc);
         Ok(true)
     }
 
     #[inline]
     fn read_from_buf<B: BufRead>(reader: &mut B) -> std::io::Result<Option<Self>> {
         let mut rec = Self {
-            sort_prefix: 0,
             acc: Vec::new(),
             seq_id: 0,
         };
@@ -332,10 +462,8 @@ impl ExternalRunItem for AccRunRecord {
             let total = 6 + acc_len;
             if buf.len() >= total {
                 self.seq_id = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
-                let acc_slice = &buf[6..total];
-                self.sort_prefix = compute_acc_sort_prefix(acc_slice);
                 self.acc.clear();
-                self.acc.extend_from_slice(acc_slice);
+                self.acc.extend_from_slice(&buf[6..total]);
                 reader.consume(total);
                 return Ok(true);
             }
@@ -362,17 +490,19 @@ impl ExternalRunItem for AccRunRecord {
     }
 
     #[inline]
+    fn loser_keys(&self) -> (u128, u64) {
+        compute_acc_loser_keys(&self.acc)
+    }
+
+    #[inline]
     fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
-        self.sort_prefix
-            .cmp(&other.sort_prefix)
-            .then_with(|| {
-                if self.acc.len() >= 16 && other.acc.len() >= 16 {
-                    self.acc[16..].cmp(&other.acc[16..])
-                } else {
-                    self.acc.cmp(&other.acc)
-                }
-            })
-            .then_with(|| self.seq_id.cmp(&other.seq_id))
+        let ord =
+            if self.acc.len() >= 24 && other.acc.len() >= 24 && self.acc[..24] == other.acc[..24] {
+                self.acc[24..].cmp(&other.acc[24..])
+            } else {
+                self.acc.cmp(&other.acc)
+            };
+        ord.then_with(|| self.seq_id.cmp(&other.seq_id))
     }
 }
 
@@ -417,6 +547,11 @@ impl ExternalRunItem for TaxSeqPair {
 
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         writer.write_all(bytemuck::bytes_of(self))
+    }
+
+    #[inline]
+    fn loser_keys(&self) -> (u128, u64) {
+        ((u128::from(self.tax_id) << 32) | u128::from(self.seq_id), 0)
     }
 
     #[inline]
@@ -472,6 +607,16 @@ impl ExternalRunItem for FamilySeqInterval {
     }
 
     #[inline]
+    fn loser_keys(&self) -> (u128, u64) {
+        (
+            (u128::from(self.family_id) << 64)
+                | (u128::from(self.start) << 32)
+                | u128::from(self.end),
+            0,
+        )
+    }
+
+    #[inline]
     fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
         self.cmp(other)
     }
@@ -504,6 +649,58 @@ impl PartialOrd for GeneSeqInterval {
     }
 }
 
+thread_local! {
+    static TLS_GENE_SORT_SCRATCH: std::cell::RefCell<Vec<GeneSeqInterval>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn sort_gene_sub_bucket_into_dst(
+    sub: &[GeneSeqInterval],
+    dst: &mut [GeneSeqInterval],
+    sub_diff: u128,
+) {
+    let next_pos = (sub_diff.leading_zeros() / 8) as usize;
+    let mut counts = [0u32; 256];
+    let mut min_b = 255usize;
+    let mut max_b = 0usize;
+    for item in sub {
+        let b = usize::from(item.gene_bytes[next_pos]);
+        counts[b] += 1;
+        min_b = min_b.min(b);
+        max_b = max_b.max(b);
+    }
+    let mut bucket_starts = [0u32; 256];
+    let mut running = 0u32;
+    for b in min_b..=max_b {
+        bucket_starts[b] = running;
+        running += counts[b];
+        counts[b] = bucket_starts[b];
+    }
+    for &item in sub {
+        let b = usize::from(item.gene_bytes[next_pos]);
+        let out_idx = counts[b] as usize;
+        dst[out_idx] = item;
+        counts[b] += 1;
+    }
+    for b in min_b..=max_b {
+        let s = bucket_starts[b] as usize;
+        let e = counts[b] as usize;
+        if e - s <= 1 {
+            continue;
+        }
+        let leaf = &mut dst[s..e];
+        let mut prev_k = u128::from_be_bytes(leaf[0].gene_bytes);
+        for item in &leaf[1..] {
+            let k = u128::from_be_bytes(item.gene_bytes);
+            if k < prev_k {
+                leaf.sort_unstable();
+                break;
+            }
+            prev_k = k;
+        }
+    }
+}
+
 impl GeneSeqInterval {
     #[inline]
     #[must_use]
@@ -516,82 +713,106 @@ impl GeneSeqInterval {
         core::str::from_utf8(&self.gene_bytes[..len]).unwrap_or("")
     }
 
-    /// Stable LSB-to-MSB radix sort over `gene_bytes[0..16]` for monotonic `(start, end)` arrival buffers.
+    /// Two-level MSB bucket partition over `gene_bytes[0..16]` for arrival buffers,
+    /// reusing thread-local scratch memory with zero per-flush heap allocations.
     pub fn sort_arrival_buffer(slice: &mut [Self]) {
-        if slice.len() <= 64 {
+        let n = slice.len();
+        if n <= 64 {
             slice.sort_unstable();
             return;
         }
         let first_key = u128::from_be_bytes(slice[0].gene_bytes);
-        let mut prev_item = slice[0];
+        let mut prev_key = first_key;
+        let mut prev_start = slice[0].start;
+        let mut prev_end = slice[0].end;
         let mut diff_bits = 0u128;
         let mut already_sorted = true;
         let mut monotonic_starts = true;
 
-        for &item in &slice[1..] {
-            if item < prev_item {
-                already_sorted = false;
-            }
-            if item.start < prev_item.start
-                || (item.start == prev_item.start && item.end < prev_item.end)
-            {
-                monotonic_starts = false;
-            }
-            prev_item = item;
-            diff_bits |= u128::from_be_bytes(item.gene_bytes) ^ first_key;
+        for item in &slice[1..] {
+            let key = u128::from_be_bytes(item.gene_bytes);
+            let mono = (item.start, item.end) >= (prev_start, prev_end);
+            monotonic_starts &= mono;
+            already_sorted &= key > prev_key || (key == prev_key && mono);
+            diff_bits |= key ^ first_key;
+            prev_key = key;
+            prev_start = item.start;
+            prev_end = item.end;
         }
         if already_sorted {
             return;
         }
-        if !monotonic_starts || slice.len() > 16_384 {
+        if !monotonic_starts || n > 16_384 || diff_bits == 0 {
             slice.sort_unstable();
             return;
         }
 
-        let diff_bytes = diff_bits.to_be_bytes();
-        let mut tmp = vec![slice[0]; slice.len()];
-        let mut in_tmp = false;
-
-        for pos in (0..16).rev() {
-            if diff_bytes[pos] == 0 {
-                continue;
-            }
-            let mut counts = [0u32; 256];
-            if in_tmp {
-                for item in &tmp {
-                    counts[usize::from(item.gene_bytes[pos])] += 1;
-                }
-            } else {
-                for item in slice.iter() {
-                    counts[usize::from(item.gene_bytes[pos])] += 1;
-                }
-            }
-            let mut running = 0u32;
-            for c in &mut counts {
-                let cnt = *c;
-                *c = running;
-                running += cnt;
-            }
-            if in_tmp {
-                for &item in &tmp {
-                    let b = usize::from(item.gene_bytes[pos]);
-                    let out_idx = counts[b] as usize;
-                    slice[out_idx] = item;
-                    counts[b] += 1;
-                }
-            } else {
-                for &item in slice.iter() {
-                    let b = usize::from(item.gene_bytes[pos]);
-                    let out_idx = counts[b] as usize;
-                    tmp[out_idx] = item;
-                    counts[b] += 1;
-                }
-            }
-            in_tmp = !in_tmp;
+        let first_diff_pos = (diff_bits.leading_zeros() / 8) as usize;
+        let mut counts = [0u32; 256];
+        let mut min_b = 255usize;
+        let mut max_b = 0usize;
+        for item in slice.iter() {
+            let b = usize::from(item.gene_bytes[first_diff_pos]);
+            counts[b] += 1;
+            min_b = min_b.min(b);
+            max_b = max_b.max(b);
+        }
+        let mut bucket_starts = [0u32; 256];
+        let mut running = 0u32;
+        for b in min_b..=max_b {
+            bucket_starts[b] = running;
+            running += counts[b];
+            counts[b] = bucket_starts[b];
         }
 
-        if in_tmp {
-            slice.copy_from_slice(&tmp);
+        let used_tls = TLS_GENE_SORT_SCRATCH.with(|cell| {
+            let Ok(mut tmp) = cell.try_borrow_mut() else {
+                return false;
+            };
+            if tmp.len() < n {
+                tmp.resize(n, slice[0]);
+            }
+            let tmp_slice = &mut tmp[..n];
+            for &item in slice.iter() {
+                let b = usize::from(item.gene_bytes[first_diff_pos]);
+                let out_idx = counts[b] as usize;
+                tmp_slice[out_idx] = item;
+                counts[b] += 1;
+            }
+            for b in min_b..=max_b {
+                let start = bucket_starts[b] as usize;
+                let end = counts[b] as usize;
+                if start == end {
+                    continue;
+                }
+                if end - start == 1 {
+                    slice[start] = tmp_slice[start];
+                    continue;
+                }
+                let sub = &tmp_slice[start..end];
+                let first_k = u128::from_be_bytes(sub[0].gene_bytes);
+                let mut prev_k = first_k;
+                let mut sub_diff = 0u128;
+                let mut sub_sorted = true;
+                for item in &sub[1..] {
+                    let k = u128::from_be_bytes(item.gene_bytes);
+                    sub_sorted &= k >= prev_k;
+                    sub_diff |= k ^ first_k;
+                    prev_k = k;
+                }
+                if sub_sorted {
+                    slice[start..end].copy_from_slice(sub);
+                } else {
+                    sort_gene_sub_bucket_into_dst(sub, &mut slice[start..end], sub_diff);
+                }
+            }
+            if tmp.capacity() > 16_384 {
+                tmp.shrink_to(16_384);
+            }
+            true
+        });
+        if !used_tls {
+            slice.sort_unstable();
         }
     }
 }
@@ -631,6 +852,14 @@ impl ExternalRunItem for GeneSeqInterval {
 
     fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         writer.write_all(bytemuck::bytes_of(self))
+    }
+
+    #[inline]
+    fn loser_keys(&self) -> (u128, u64) {
+        (
+            u128::from_be_bytes(self.gene_bytes),
+            (u64::from(self.start) << 32) | u64::from(self.end),
+        )
     }
 
     #[inline]

@@ -605,6 +605,21 @@ impl HeaderPageSpooler {
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let mut page_buf = Vec::with_capacity(4096);
         let mut desc_scratch = Vec::with_capacity(256);
+        Self::format_and_compress_full_page_with_scratch(
+            page_slots,
+            codec,
+            &mut page_buf,
+            &mut desc_scratch,
+        )
+    }
+
+    fn format_and_compress_full_page_with_scratch(
+        page_slots: &[ResolvedPageSlotInput<'_>],
+        codec: HeaderPageCodec,
+        page_buf: &mut Vec<u8>,
+        desc_scratch: &mut Vec<u8>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        page_buf.clear();
         let mut non_empty = false;
         for slot in page_slots {
             if !slot.description.is_empty() {
@@ -617,13 +632,13 @@ impl HeaderPageSpooler {
                     slot.description,
                     slot.meta.desc,
                     slot.tax_canonical_match,
-                    &mut desc_scratch,
+                    desc_scratch,
                 );
             }
-            encode_page_slot_parts(&desc_scratch, &mut page_buf);
+            encode_page_slot_parts(desc_scratch, page_buf);
         }
         if non_empty {
-            Ok(Some(codec.compress(&page_buf)?))
+            Ok(Some(codec.compress(page_buf)?))
         } else {
             Ok(None)
         }
@@ -668,12 +683,16 @@ impl HeaderPageSpooler {
         let codec = self.page_codec;
         let pages = std::mem::take(&mut self.queued_pages);
         let compressed_batch: Vec<Option<Vec<u8>>> = if pages.len() == 1 {
-            let page = &pages[0];
-            vec![if page.non_empty {
-                Some(codec.compress(&page.bytes)?)
-            } else {
-                None
-            }]
+            pages
+                .iter()
+                .map(|page| {
+                    if page.non_empty {
+                        Ok(Some(codec.compress(&page.bytes)?))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect::<anyhow::Result<Vec<Option<Vec<u8>>>>>()?
         } else {
             pages
                 .par_iter()

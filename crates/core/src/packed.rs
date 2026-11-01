@@ -64,12 +64,15 @@ pub const fn packed_2bit_byte_len(len: usize) -> usize {
 /// Trait unifying 5-bit alphabet symbols (`Residue` and `State3Di`) for zero-cost generic
 /// 8-symbol (`40-bit` inside a `u64` register -> 5 bytes) branchless word packing/unpacking.
 trait PackedSymbol5Bit: Copy {
+    const ZERO: Self;
     fn to_u5(self) -> u8;
     fn from_u5(code: u8) -> Option<Self>;
     fn decode_8_swar(w: u64) -> Option<[Self; 8]>;
 }
 
 impl PackedSymbol5Bit for Residue {
+    const ZERO: Self = Self::A;
+
     #[inline]
     fn to_u5(self) -> u8 {
         self.as_u8()
@@ -87,6 +90,8 @@ impl PackedSymbol5Bit for Residue {
 }
 
 impl PackedSymbol5Bit for State3Di {
+    const ZERO: Self = Self::S0;
+
     #[inline]
     fn to_u5(self) -> u8 {
         self.as_u8()
@@ -108,8 +113,9 @@ fn pack_5bit_symbols_into<T: PackedSymbol5Bit>(seq: &[T], out: &mut [u8]) {
     let needed = packed_5bit_byte_len(seq.len());
     assert!(out.len() >= needed);
     let (chunks, rem) = seq.as_chunks::<8>();
-    let mut dst_off = 0usize;
-    for chunk in chunks {
+    let full_bytes = chunks.len() * 5;
+    let (out_chunks, _) = out[..full_bytes].as_chunks_mut::<5>();
+    for (chunk, dst) in chunks.iter().zip(out_chunks.iter_mut()) {
         let w: u64 = u64::from(chunk[0].to_u5() & 0x1F)
             | (u64::from(chunk[1].to_u5() & 0x1F) << 5)
             | (u64::from(chunk[2].to_u5() & 0x1F) << 10)
@@ -119,11 +125,10 @@ fn pack_5bit_symbols_into<T: PackedSymbol5Bit>(seq: &[T], out: &mut [u8]) {
             | (u64::from(chunk[6].to_u5() & 0x1F) << 30)
             | (u64::from(chunk[7].to_u5() & 0x1F) << 35);
         let le = w.to_le_bytes();
-        out[dst_off..dst_off + 5].copy_from_slice(&le[..5]);
-        dst_off += 5;
+        *dst = [le[0], le[1], le[2], le[3], le[4]];
     }
     if !rem.is_empty() {
-        pack_5bit_symbols_tail(rem, &mut out[dst_off..needed]);
+        pack_5bit_symbols_tail(rem, &mut out[full_bytes..needed]);
     }
 }
 
@@ -167,23 +172,24 @@ fn unpack_5bit_symbols_into<T: PackedSymbol5Bit>(
     if packed.len() < needed {
         return false;
     }
-    out.clear();
-    out.reserve(len);
-
     let full_groups = len / 8;
-    let mut src_off = 0usize;
-    for _ in 0..full_groups {
-        let b = &packed[src_off..src_off + 5];
+    let full_syms = full_groups * 8;
+    let full_bytes = full_groups * 5;
+    out.clear();
+    out.resize(full_syms, T::ZERO);
+
+    let (src_chunks, _) = packed[..full_bytes].as_chunks::<5>();
+    let (dst_chunks, _) = out.as_chunks_mut::<8>();
+    for (b, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
         let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
         let Some(block) = T::decode_8_swar(w) else {
             out.clear();
             return false;
         };
-        out.extend_from_slice(&block);
-        src_off += 5;
+        *dst = block;
     }
     let rem = len % 8;
-    if rem > 0 && !unpack_5bit_symbols_tail(&packed[src_off..needed], rem, out) {
+    if rem > 0 && !unpack_5bit_symbols_tail(&packed[full_bytes..needed], rem, out) {
         out.clear();
         return false;
     }

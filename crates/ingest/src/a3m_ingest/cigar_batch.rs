@@ -890,8 +890,11 @@ fn build_cluster_from_cigar_slice(
     let centroid_len = centroid.len();
     let centroid_len_u16 = u16::try_from(centroid_len)?;
     let fam_name = c_acc.clone();
+    let has_non_centroid = rows.iter().any(|r| r.mid != cid);
     let width = ColumnCountWidth::from_row_count(rows.len());
-    scratch.col_counts.reset(&centroid, width);
+    if has_non_centroid {
+        scratch.col_counts.reset(&centroid, width);
+    }
     let mut members = Vec::with_capacity(rows.len() + 1);
     members.push(IngestMember {
         accession: c_acc,
@@ -938,7 +941,11 @@ fn build_cluster_from_cigar_slice(
         });
     }
 
-    let col_entropy_bins = scratch.col_counts.compute_entropy_bins(centroid_len, width);
+    let col_entropy_bins = if members.len() <= 1 {
+        vec![EntropyBin::Conserved; centroid_len]
+    } else {
+        scratch.col_counts.compute_entropy_bins(centroid_len, width)
+    };
 
     Ok(Some(IngestCluster {
         family_accession: fam_name.clone(),
