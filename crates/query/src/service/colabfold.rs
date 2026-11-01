@@ -155,7 +155,7 @@ impl<S: VaultStorage> VaultService<S> {
                 max_seqs,
                 pairing_strategy,
                 subsampling,
-                pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+                pass_mode: HomologSearchPassMode::TwoPassForced,
             },
         )
     }
@@ -676,15 +676,7 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             hit.accession.as_str()
         };
-        let mut template_id: String = raw_id_src
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .take(12)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if template_id.is_empty() {
-            template_id = format!("p3d{}", hit.chain_id);
-        }
+        let template_id = normalize_colabfold_template_id(raw_id_src, hit.chain_id);
 
         let cif_filename = format!("{template_id}.cif");
         if !template_cifs.iter().any(|(name, _)| name == &cif_filename)
@@ -714,13 +706,39 @@ impl<S: VaultStorage> VaultService<S> {
         let q_end = hit.query_end.max(q_start);
         let t_start = hit.target_start.max(1);
         let t_end = hit.target_end.max(t_start);
+        let fallback_cigar;
+        let cigar_str = if hit.cigar.is_empty() {
+            fallback_cigar = format!("{aln_len}M");
+            fallback_cigar.as_str()
+        } else {
+            hit.cigar.as_str()
+        };
 
         let _ = writeln!(
             m8_text,
-            "{q_id}\t{template_id}_A\t{fident:.3}\t{aln_len}\t{mismatches}\t0\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{:.1}",
+            "{q_id}\t{template_id}_A\t{fident:.3}\t{aln_len}\t{mismatches}\t0\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{:.1}\t{cigar_str}",
             hit.e_value, hit.bit_score
         );
         true
+    }
+}
+
+/// Normalizes a `.p3d` chain accession (e.g. `"1APS_A"`, `"2LZM:A"`, or `"P0A6F5"`) into a lowercase
+/// `ColabFold`-compatible template stem (`"1aps"`, `"2lzm"`, `"p0a6f5"`) by stripping `<pdb>_<chain>` / `<pdb>:<chain>`
+/// suffixes prior to alphanumeric filtering (`INV-CF-M8-FORMAT-4`).
+#[must_use]
+pub fn normalize_colabfold_template_id(raw_id_src: &str, fallback_chain_id: u32) -> String {
+    let base_stem = raw_id_src.split(['_', ':']).next().unwrap_or(raw_id_src);
+    let template_id: String = base_stem
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if template_id.is_empty() {
+        format!("p3d{fallback_chain_id}")
+    } else {
+        template_id
     }
 }
 
@@ -773,5 +791,13 @@ mod tests {
         }
         let top4: Vec<u32> = buf4.finalize(4).into_iter().map(P3dChainId::get).collect();
         assert_eq!(top4, vec![0, 2, 3, 1]);
+    }
+
+    #[test]
+    fn normalize_colabfold_template_id_strips_pdb_chain_suffix() {
+        assert_eq!(normalize_colabfold_template_id("1APS_A", 7), "1aps");
+        assert_eq!(normalize_colabfold_template_id("2LZM:B", 7), "2lzm");
+        assert_eq!(normalize_colabfold_template_id("P0A6F5", 7), "p0a6f5");
+        assert_eq!(normalize_colabfold_template_id("___", 42), "p3d42");
     }
 }

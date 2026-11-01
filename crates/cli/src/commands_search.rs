@@ -435,11 +435,8 @@ pub(crate) fn cmd_colabfold(
     };
     let cf_mode = ColabFoldSearchMode::from_wire_mode(wire_mode, chains.len());
     let env_mode = ColabFoldEnvMode::from_wire_mode(wire_mode, !service.env_vaults().is_empty());
-    let pass_mode = if args.two_pass {
-        HomologSearchPassMode::TwoPassForced
-    } else {
-        HomologSearchPassMode::TwoPassAdaptive
-    };
+    let pass_mode = HomologSearchPassMode::TwoPassForced;
+    let _ = args.two_pass;
     let subsampling = args
         .subsample
         .as_deref()

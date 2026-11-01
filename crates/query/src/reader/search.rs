@@ -481,12 +481,12 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         match self.params.pass_mode {
             HomologSearchPassMode::SinglePassFast => false,
             HomologSearchPassMode::TwoPassAdaptive => {
-                hits.len() < 8
+                hits.len() < 64
                     || hits
                         .iter()
-                        .take(8)
+                        .take(64)
                         .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
-                        < 512
+                        < 3_000
             }
             HomologSearchPassMode::TwoPassForced => true,
         }

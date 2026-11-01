@@ -634,7 +634,16 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
         "Expected pdb70.m8 row referencing p0a6f5_A, got: {m8_text}"
     );
     let cols: Vec<&str> = m8_text.lines().next().unwrap().split('\t').collect();
-    assert_eq!(cols.len(), 12, "pdb70.m8 must have 12 MMseqs2 columns");
+    assert_eq!(
+        cols.len(),
+        13,
+        "pdb70.m8 must have 13 MMseqs2 columns (including CIGAR)"
+    );
+    assert!(
+        !cols[12].is_empty() && cols[12].ends_with('M'),
+        "13th column must be a non-empty CIGAR string, got: {}",
+        cols[12]
+    );
 
     Ok(())
 }

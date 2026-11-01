@@ -42,20 +42,20 @@ pub const MAX_COLABFOLD_CHAINS: usize = 8;
 /// Hard ceiling on decoded MSA rows returned by a single `ColabFold` synthesis call (`4,096`).
 pub const MAX_COLABFOLD_MSA_ROWS: u32 = 4_096;
 
-/// Default top-$K$ homologous clusters merged per chain (`8`).
-pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(8) {
+/// Default top-$K$ homologous clusters merged per chain (`512`, retaining 100% of Pass 1 + Pass 2 aligned clusters).
+pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(512) {
     Some(v) => v,
     None => unreachable!(),
 };
 
-/// Default per-cluster row cap (`512`).
-pub const DEFAULT_MAX_SEQS_PER_CLUSTER: NonZeroU32 = match NonZeroU32::new(512) {
+/// Default per-cluster row cap (`256`, preventing any single large cluster from monopolizing the 3,000-row budget).
+pub const DEFAULT_MAX_SEQS_PER_CLUSTER: NonZeroU32 = match NonZeroU32::new(256) {
     Some(v) => v,
     None => unreachable!(),
 };
 
-/// Default total row cap across merged clusters (`1,024`).
-pub const DEFAULT_MAX_TOTAL_SEQS: NonZeroU32 = match NonZeroU32::new(1_024) {
+/// Default total row cap across merged clusters (`3,000`, matching `DIFF=3000` in `api.colabfold.com`'s `msa.sh`).
+pub const DEFAULT_MAX_TOTAL_SEQS: NonZeroU32 = match NonZeroU32::new(3_000) {
     Some(v) => v,
     None => unreachable!(),
 };
@@ -203,7 +203,7 @@ impl<'a> MultiClusterMsaQuery<'a> {
             filter: ClusterFacetFilter::default(),
             header_format: MsaHeaderFormat::Accession,
             subsampling: MsaSubsamplingMode::default(),
-            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+            pass_mode: HomologSearchPassMode::TwoPassForced,
         }
     }
 }
@@ -249,11 +249,11 @@ impl SynthesizedMsaBundle {
         out
     }
 
-    /// Formats a 12-column BLAST-tab (`pdb70.m8`) template summary table from the matched cluster hits,
-    /// emitting Karlin-Altschul `e_value` and `bit_score`.
+    /// Formats a 13-column `MMseqs2` / `ColabFold` (`pdb70.m8`) template summary table from the matched cluster hits,
+    /// emitting Karlin-Altschul `e_value`, `bit_score`, and the 13th `cigar` column (`INV-CF-M8-FORMAT-4`).
     #[must_use]
     pub fn to_pdb70_m8_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.matched_clusters.len() * 88);
+        let mut out = Vec::with_capacity(self.matched_clusters.len() * 96);
         let q_len = self.query_ascii.len();
         for hit in &self.matched_clusters {
             let fident = f32::from(hit.pct_id_to_query) / 100.0;
@@ -262,8 +262,15 @@ impl SynthesizedMsaBundle {
             let q_end = hit.query_end.max(q_start);
             let t_start = hit.centroid_start.max(1);
             let t_end = hit.centroid_end.max(t_start);
+            let fallback_cigar;
+            let cigar_str = if hit.cigar.is_empty() {
+                fallback_cigar = format!("{aln_len}M");
+                fallback_cigar.as_str()
+            } else {
+                hit.cigar.as_str()
+            };
             let line = format!(
-                "{}\tcluster_{}_seq_{}\t{:.3}\t{}\t0\t0\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}\n",
+                "{}\tcluster_{}_seq_{}\t{:.3}\t{}\t0\t0\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}\t{}\n",
                 self.query_header,
                 hit.cluster_id.get(),
                 hit.centroid_seq_id.get(),
@@ -274,7 +281,8 @@ impl SynthesizedMsaBundle {
                 t_start,
                 t_end,
                 hit.e_value,
-                hit.bit_score.max(1.0)
+                hit.bit_score.max(1.0),
+                cigar_str,
             );
             out.extend_from_slice(line.as_bytes());
         }
@@ -520,56 +528,15 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
 
         let max_total = query.max_total_seqs.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
         let max_per_cluster = query.max_seqs_per_cluster.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
-        let mut emitted_seq_ids = RoaringBitmap::new();
-        let mut member_rows = Vec::with_capacity(max_total.min(256));
-        let mut total_candidate_seqs = 0u32;
-
-        let view = self.index_view();
-        let is_unconstrained = query.filter.is_unconstrained();
-
-        for hit in &matched_clusters {
-            if member_rows.len() >= max_total {
-                break;
-            }
-            let Some(meta) = view.cluster_meta(hit.cluster_id) else {
-                continue;
-            };
-            total_candidate_seqs = total_candidate_seqs.saturating_add(meta.member_count);
-
-            let remaining_budget = max_total.saturating_sub(member_rows.len());
-            let cluster_budget = remaining_budget.min(max_per_cluster);
-
-            let selected_raw_ids: Vec<u32> = if is_unconstrained {
-                (meta.first_seq_id..meta.first_seq_id + meta.member_count)
-                    .filter(|&raw_id| !emitted_seq_ids.contains(raw_id))
-                    .take(cluster_budget)
-                    .collect()
-            } else {
-                let bm = self.filter_cluster_members(hit.cluster_id, &query.filter)?;
-                bm.iter()
-                    .filter(|&raw_id| !emitted_seq_ids.contains(raw_id))
-                    .take(cluster_budget)
-                    .collect()
-            };
-
-            if selected_raw_ids.is_empty() {
-                continue;
-            }
-            for &raw_id in &selected_raw_ids {
-                emitted_seq_ids.insert(raw_id);
-            }
-
-            let decoded_cluster_rows = decode_projected_cluster_members(
-                self,
-                hit.cluster_id,
-                &meta,
-                q_res,
-                &selected_raw_ids,
-                query.header_format,
-            )?;
-            member_rows.extend(decoded_cluster_rows);
-        }
-
+        let (mut member_rows, total_candidate_seqs) = select_and_decode_stratified_members(
+            self,
+            q_res,
+            &matched_clusters,
+            &query.filter,
+            query.header_format,
+            max_total,
+            max_per_cluster,
+        )?;
         member_rows = subsample_exported_a3m_rows(member_rows, query.subsampling);
 
         Ok(SynthesizedMsaBundle {
@@ -588,6 +555,228 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
     ) -> anyhow::Result<SynthesizedPairedMsa> {
         multimer::synthesize_paired_msa_impl(self, query)
     }
+}
+
+struct PreparedClusterCandidate {
+    cluster_id: ClusterId,
+    meta: RawClusterMeta,
+    filtered_bitmap: Option<RoaringBitmap>,
+    capacity: usize,
+}
+
+fn prepare_cluster_candidates<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    matched_clusters: &[TransitiveClusterHit],
+    filter: &ClusterFacetFilter<'_>,
+    max_per_cluster: usize,
+) -> anyhow::Result<(Vec<PreparedClusterCandidate>, u32)> {
+    let view = reader.index_view();
+    let is_unconstrained = filter.is_unconstrained();
+    let mut prepared = Vec::with_capacity(matched_clusters.len());
+    let mut total_candidate_seqs = 0u32;
+
+    for hit in matched_clusters {
+        let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+            continue;
+        };
+        total_candidate_seqs = total_candidate_seqs.saturating_add(meta.member_count);
+        let (avail, filtered_bitmap) = if is_unconstrained {
+            (meta.member_count as usize, None)
+        } else {
+            let bm = reader.filter_cluster_members(hit.cluster_id, filter)?;
+            let len = usize::try_from(bm.len()).unwrap_or(usize::MAX);
+            (len, Some(bm))
+        };
+        prepared.push(PreparedClusterCandidate {
+            cluster_id: hit.cluster_id,
+            meta,
+            filtered_bitmap,
+            capacity: avail.min(max_per_cluster),
+        });
+    }
+    Ok((prepared, total_candidate_seqs))
+}
+
+fn select_and_decode_stratified_members<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    q_res: &[Residue],
+    matched_clusters: &[TransitiveClusterHit],
+    filter: &ClusterFacetFilter<'_>,
+    header_format: MsaHeaderFormat,
+    max_total: usize,
+    max_per_cluster: usize,
+) -> anyhow::Result<(Vec<ExportedA3mRow>, u32)> {
+    let (prepared, total_candidate_seqs) =
+        prepare_cluster_candidates(reader, matched_clusters, filter, max_per_cluster)?;
+    let capacities: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
+    let quotas = compute_stratified_cluster_quotas(&capacities, max_total);
+
+    let mut emitted_seq_ids = RoaringBitmap::new();
+    let mut member_rows = Vec::with_capacity(max_total.min(512));
+
+    for (cand, quota) in prepared.iter().zip(quotas) {
+        if quota == 0 || member_rows.len() >= max_total {
+            continue;
+        }
+        let effective_quota = quota.min(max_total.saturating_sub(member_rows.len()));
+        let selected_raw_ids = if let Some(ref bm) = cand.filtered_bitmap {
+            let candidates: Vec<u32> = bm
+                .iter()
+                .filter(|&raw_id| !emitted_seq_ids.contains(raw_id))
+                .collect();
+            select_strided_slice_ids(&candidates, effective_quota)
+        } else {
+            select_strided_range_ids(
+                cand.meta.first_seq_id,
+                cand.meta.member_count,
+                effective_quota,
+                &emitted_seq_ids,
+            )
+        };
+        if selected_raw_ids.is_empty() {
+            continue;
+        }
+        for &raw_id in &selected_raw_ids {
+            emitted_seq_ids.insert(raw_id);
+        }
+        let decoded_cluster_rows = decode_projected_cluster_members(
+            reader,
+            cand.cluster_id,
+            &cand.meta,
+            q_res,
+            &selected_raw_ids,
+            header_format,
+        )?;
+        member_rows.extend(decoded_cluster_rows);
+    }
+
+    Ok((member_rows, total_candidate_seqs))
+}
+
+/// Allocates a global row budget (`max_total`) across $K$ clusters with upper bounds `capacities[k]`
+/// using pre-decode stratified water-filling (`INV-CF-STRATIFIED-SELECT-2`):
+/// 1. Every non-empty cluster (`capacities[k] >= 1`) receives `1` base row (its centroid) up to `max_total`.
+/// 2. Any remaining budget is water-filled evenly across clusters with spare capacity (`quotas[k] < capacities[k]`),
+///    giving priority to higher-ranked (earlier) clusters on remainder ties.
+#[must_use]
+pub fn compute_stratified_cluster_quotas(capacities: &[usize], max_total: usize) -> Vec<usize> {
+    let mut quotas = vec![0usize; capacities.len()];
+    if max_total == 0 || capacities.is_empty() {
+        return quotas;
+    }
+
+    let mut remaining = max_total;
+    for (q, &cap) in quotas.iter_mut().zip(capacities.iter()) {
+        if remaining == 0 {
+            break;
+        }
+        if cap > 0 {
+            *q = 1;
+            remaining -= 1;
+        }
+    }
+
+    while remaining > 0 {
+        let active_count = quotas
+            .iter()
+            .zip(capacities.iter())
+            .filter(|(q, cap)| **q < **cap)
+            .count();
+        if active_count == 0 {
+            break;
+        }
+        let step = (remaining / active_count).max(1);
+        for (q, &cap) in quotas.iter_mut().zip(capacities.iter()) {
+            if remaining == 0 {
+                break;
+            }
+            if *q < cap {
+                let add = step.min(cap - *q).min(remaining);
+                *q += add;
+                remaining -= add;
+            }
+        }
+    }
+    quotas
+}
+
+/// Selects up to `quota` evenly strided `SeqId`s from a contiguous cluster range
+/// `[first_seq_id .. first_seq_id + member_count)`, always anchoring `idx_0 = first_seq_id` (the centroid)
+/// and spanning the full identity gradient `(i * (m - 1)) / (q - 1)` (`INV-CF-STRATIFIED-SELECT-2`).
+#[must_use]
+pub fn select_strided_range_ids(
+    first_seq_id: u32,
+    member_count: u32,
+    quota: usize,
+    emitted_seq_ids: &RoaringBitmap,
+) -> Vec<u32> {
+    let m = member_count as usize;
+    let q = quota.min(m);
+    if q == 0 {
+        return Vec::new();
+    }
+    let end_seq_id = first_seq_id.saturating_add(member_count);
+    let mut out = Vec::with_capacity(q);
+    if q == 1 {
+        for cand in first_seq_id..end_seq_id {
+            if !emitted_seq_ids.contains(cand) {
+                out.push(cand);
+                break;
+            }
+        }
+        return out;
+    }
+
+    let m_minus_1 = (m - 1) as u64;
+    let q_minus_1 = (q - 1) as u64;
+    for i in 0..q {
+        let rel_offset = ((i as u64) * m_minus_1) / q_minus_1;
+        let rel_u32 = u32::try_from(rel_offset).unwrap_or(member_count.saturating_sub(1));
+        let mut cand = first_seq_id.saturating_add(rel_u32);
+        if let Some(&prev) = out.last()
+            && cand <= prev
+        {
+            cand = prev.saturating_add(1);
+        }
+        while cand < end_seq_id && emitted_seq_ids.contains(cand) {
+            cand = cand.saturating_add(1);
+        }
+        if cand >= end_seq_id {
+            break;
+        }
+        out.push(cand);
+    }
+    out
+}
+
+/// Selects up to `quota` evenly strided `SeqId`s from a pre-filtered sorted slice of candidate IDs.
+#[must_use]
+pub fn select_strided_slice_ids(candidates: &[u32], quota: usize) -> Vec<u32> {
+    let m = candidates.len();
+    let q = quota.min(m);
+    if q == 0 {
+        return Vec::new();
+    }
+    if q == m {
+        return candidates.to_vec();
+    }
+    if q == 1 {
+        return vec![candidates[0]];
+    }
+    let mut out = Vec::with_capacity(q);
+    let m_minus_1 = (m - 1) as u64;
+    let q_minus_1 = (q - 1) as u64;
+    let mut last_idx: Option<usize> = None;
+    for i in 0..q {
+        let raw_idx = usize::try_from(((i as u64) * m_minus_1) / q_minus_1).unwrap_or(m - 1);
+        let idx = last_idx.map_or(raw_idx, |prev| raw_idx.max(prev + 1));
+        if idx >= m {
+            break;
+        }
+        out.push(candidates[idx]);
+        last_idx = Some(idx);
+    }
+    out
 }
 
 fn decode_projected_cluster_members<S: VaultStorage>(
@@ -641,7 +830,11 @@ fn decode_projected_cluster_members<S: VaultStorage>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ParalogPairingStrategy, parse_colabfold_fasta};
+    use super::{
+        ParalogPairingStrategy, compute_stratified_cluster_quotas, parse_colabfold_fasta,
+        select_strided_range_ids, select_strided_slice_ids,
+    };
+    use roaring::RoaringBitmap;
     use std::num::NonZeroU32;
 
     #[test]
@@ -686,6 +879,38 @@ mod tests {
             ParalogPairingStrategy::OperonProximity {
                 max_rank_delta: NonZeroU32::new(35).unwrap(),
             }
+        );
+    }
+
+    #[test]
+    fn test_stratified_water_filling_cluster_quotas() {
+        // 4 clusters with capacities [256, 256, 10, 1] and total budget 100:
+        // Base pass: [1, 1, 1, 1] (rem 96) -> water-filled across remaining capacities:
+        // Cluster 3 caps at 1, Cluster 2 caps at 10, Clusters 0 and 1 split the rest (45 and 44).
+        let quotas = compute_stratified_cluster_quotas(&[256, 256, 10, 1], 100);
+        assert_eq!(quotas, vec![45, 44, 10, 1]);
+        assert_eq!(quotas.iter().sum::<usize>(), 100);
+
+        // When total budget is smaller than the number of clusters, top-ranked clusters get 1 row each.
+        let tight = compute_stratified_cluster_quotas(&[50, 50, 50, 50, 50], 3);
+        assert_eq!(tight, vec![1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn test_strided_range_and_slice_member_selection() {
+        let empty_bm = RoaringBitmap::new();
+        // Quota 1 always picks the centroid (first_seq_id)
+        assert_eq!(select_strided_range_ids(100, 50, 1, &empty_bm), vec![100]);
+        // Quota 5 across [100..109) (m = 9): i * 8 / 4 -> offsets 0, 2, 4, 6, 8
+        assert_eq!(
+            select_strided_range_ids(100, 9, 5, &empty_bm),
+            vec![100, 102, 104, 106, 108]
+        );
+        // Slice variant matches range variant
+        let cands: Vec<u32> = (100..109).collect();
+        assert_eq!(
+            select_strided_slice_ids(&cands, 5),
+            vec![100, 102, 104, 106, 108]
         );
     }
 }

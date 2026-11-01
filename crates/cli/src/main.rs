@@ -655,7 +655,7 @@ pub(crate) struct ColabfoldArgs {
     #[arg(long, value_enum, default_value_t = CliColabFoldMode::All)]
     pub(crate) mode: CliColabFoldMode,
     /// Maximum sequences per synthesized MSA
-    #[arg(long, default_value = "512")]
+    #[arg(long, default_value = "3000")]
     pub(crate) max_seqs: NonZeroU32,
     /// Taxonomic paralog pairing strategy (`greedy` [alias: `best`] or `operon`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliPairingStrategy::Greedy)]
