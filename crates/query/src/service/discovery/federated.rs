@@ -391,7 +391,7 @@ fn merge_federated_homolog_dtos(
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
     });
 
-    let cap = (cluster_limit.get() as usize).min(256);
+    let cap = (cluster_limit.get() as usize).min(crate::dsl::MAX_EXPORT_ROWS);
     let mut clusters = Vec::with_capacity(all_clusters.len().min(cap));
     let mut seen: HashSet<(String, u16)> = HashSet::new();
     for hit in all_clusters {

@@ -249,6 +249,120 @@ fn verify_materialization_and_lookup_turns(
     Ok(())
 }
 
+fn verify_search_homologs_3di_where_and_ranked_exports(
+    server: &mut McpServer<LocalMmapStorage>,
+    tmp_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    // 1. Unfiltered 3Di search returns both chains (SEQ_0_0/1-40 with tax_id=9606 and SEQ_1_1/1-40 with tax_id=562)
+    let all_3di = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "mode": "structural_3di",
+            "query": "SEQ_0_0/1-40",
+            "include": ["sequence", "description"]
+        }),
+    )?;
+    assert_eq!(all_3di["returned_count"].as_u64(), Some(2));
+
+    // 2. 3Di search with where = "tax_id = 9606" filters top_hits to only SEQ_0_0/1-40
+    let human_3di = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "mode": "structural_3di",
+            "query": "SEQ_0_0/1-40",
+            "where": "tax_id = 9606"
+        }),
+    )?;
+    assert_eq!(human_3di["matched_seq_count"].as_u64(), Some(1));
+    assert_eq!(human_3di["returned_count"].as_u64(), Some(1));
+    assert_eq!(
+        human_3di["top_hits"][0]["accession"].as_str(),
+        Some("SEQ_0_0/1-40")
+    );
+
+    // 3. 3Di search with where = "tax_id = 562" filters top_hits to only SEQ_1_1/1-40
+    let ecoli_3di = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "mode": "structural_3di",
+            "query": "SEQ_0_0/1-40",
+            "where": "tax_id = 562"
+        }),
+    )?;
+    assert_eq!(ecoli_3di["matched_seq_count"].as_u64(), Some(1));
+    assert_eq!(ecoli_3di["returned_count"].as_u64(), Some(1));
+    assert_eq!(
+        ecoli_3di["top_hits"][0]["accession"].as_str(),
+        Some("SEQ_1_1/1-40")
+    );
+
+    // 4. Ranked homolog_align exports (.tsv, .jsonl, .fasta) preserve alignment metrics and full sequences
+    let hom_tsv = tmp_dir.join("homolog_ranked.tsv");
+    let hom_exp = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "mode": "homolog_align",
+            "query": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+            "sort": "score_desc",
+            "output_path": hom_tsv.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(hom_exp["exported_rows"].as_u64(), Some(3));
+    assert_eq!(hom_exp["sort"].as_str(), Some("score_desc"));
+    let hom_tsv_text = std::fs::read_to_string(&hom_tsv)?;
+    assert_eq!(hom_tsv_text.lines().count(), 4);
+    assert!(
+        hom_tsv_text
+            .lines()
+            .next()
+            .unwrap()
+            .contains("\tbit_score\te_value\t")
+    );
+    assert!(
+        hom_tsv_text
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("ACDEFGHIKLMNPQRSTVWY")
+    );
+
+    let hom_jsonl = tmp_dir.join("homolog_ranked.jsonl");
+    server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "mode": "homolog_align",
+            "query": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+            "output_path": hom_jsonl.to_str().unwrap()
+        }),
+    )?;
+    let first_jsonl: Value =
+        serde_json::from_str(std::fs::read_to_string(&hom_jsonl)?.lines().next().unwrap())?;
+    assert!(first_jsonl["bit_score"].as_f64().is_some());
+    assert!(
+        first_jsonl["sequence"]
+            .as_str()
+            .is_some_and(|s| s.len() >= 40 && s.starts_with("ACDEFGHIKLMNPQRSTVWY"))
+    );
+
+    // 5. Ranked structural_3di export (.fasta and .tsv)
+    let s3di_fasta = tmp_dir.join("struct_3di.fasta");
+    let s3di_exp = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "mode": "structural_3di",
+            "query": "SEQ_0_0/1-40",
+            "where": "tax_id = 9606",
+            "output_path": s3di_fasta.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(s3di_exp["exported_rows"].as_u64(), Some(1));
+    let fasta_str = std::fs::read_to_string(&s3di_fasta)?;
+    assert!(fasta_str.starts_with(">SEQ_0_0/1-40 "));
+    assert!(fasta_str.contains("tm_score="));
+    assert!(fasta_str.contains("ACDEFGHIKLMNPQRSTVWY"));
+    Ok(())
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -306,19 +420,33 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
             secondary_accession: None,
             description: "Sample protein 0".to_owned(),
             tax_id: TaxId::new(9606),
-            residues: seq0_res,
+            residues: seq0_res.clone(),
             span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(u16::try_from(len)?).unwrap()),
             resolution: None,
             source: StructureSource::Af3OrBoltz2,
             mean_plddt: 92,
-            states_3di,
-            state0_frame: frame0,
+            states_3di: states_3di.clone(),
+            state0_frame: frame0.clone(),
             variants: vec![P3dVariantInput {
                 delta: delta1,
                 condition_dict_id: 1,
                 source: StructureSource::Af3OrBoltz2,
                 mean_plddt: 90,
             }],
+        })?;
+        p3d_writer.add_chain(P3dChainInput {
+            accession: "SEQ_1_1/1-40".to_owned(),
+            secondary_accession: None,
+            description: "Sample protein 1".to_owned(),
+            tax_id: TaxId::new(562),
+            residues: seq0_res,
+            span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(u16::try_from(len)?).unwrap()),
+            resolution: None,
+            source: StructureSource::Af3OrBoltz2,
+            mean_plddt: 89,
+            states_3di,
+            state0_frame: frame0,
+            variants: Vec::new(),
         })?;
         p3d_writer.finish(&p3d_path)?;
     }
@@ -330,6 +458,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     let handle_2 = verify_handshake_and_scoped_search(&mut server)?;
     verify_inspect_and_geometry_turns(&mut server)?;
     verify_materialization_and_lookup_turns(&mut server, &tmp_dir, &handle_2)?;
+    verify_search_homologs_3di_where_and_ranked_exports(&mut server, &tmp_dir)?;
 
     // Verify pvault_vault_overview, pvault_synthesize_multimer_msa, and dedicated ASR/epistasis/construct tools
     let notif_outcome = server.dispatch_jsonrpc(JsonRpcRequest {
@@ -775,5 +904,28 @@ fn verify_wide_file_exports<S: pvault_storage::backend::VaultStorage>(
     assert_eq!(lookup_exp["format"].as_str(), Some("fasta"));
     let fasta_text = std::fs::read_to_string(&fasta_path)?;
     assert!(fasta_text.starts_with(">SEQ_0_0/1-40"));
+
+    let fed_search_tsv = tmp_dir.join("fed_search.tsv");
+    let fed_exp = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "vault": "sprot2503,pfam_a",
+            "mode": "homolog_align",
+            "query": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+            "sort": "members_desc",
+            "output_path": fed_search_tsv.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(fed_exp["format"].as_str(), Some("tsv"));
+    assert_eq!(fed_exp["sort"].as_str(), Some("members_desc"));
+    assert!(fed_exp["exported_rows"].as_u64().is_some_and(|n| n >= 2));
+    let fed_tsv_text = std::fs::read_to_string(&fed_search_tsv)?;
+    assert!(
+        fed_tsv_text
+            .lines()
+            .next()
+            .unwrap()
+            .contains("\tbit_score\te_value\t")
+    );
     Ok(())
 }

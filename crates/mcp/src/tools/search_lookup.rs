@@ -3,14 +3,14 @@
 use super::{cap_inline_sequence, decode_seq_string, is_pvault_lookup_record};
 use crate::McpServer;
 use crate::protocol::{
-    LookupAccessionParams, LookupProjectionMask, McpExportFormat, McpExportSpec, McpLookupMode,
-    SearchHomologsParams, SearchMode, SearchProjectionMask, Structural3DiSortOrder,
+    LookupAccessionParams, LookupProjectionMask, MAX_MCP_EXPORT_ROWS, McpExportFormat,
+    McpExportSpec, McpLookupMode, SearchHomologsParams, SearchMode, SearchProjectionMask,
+    Structural3DiSortOrder,
 };
 use pvault_core::search::{
     CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
 };
 use pvault_core::types::{P3dChainId, Residue, SeqId};
-use pvault_query::dsl::FilterSortOrder;
 use pvault_query::reader::{HomologSearchParams as QueryHomologSearchParams, LookupQuery};
 use pvault_query::service::{
     FederatedDedupMode, HomologClusterHitDto, HomologSortOrder, MetadataFilterSpec,
@@ -23,6 +23,51 @@ use roaring::RoaringBitmap;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::num::NonZeroU32;
+
+struct RankedHomologHit {
+    dto: HomologClusterHitDto,
+    sequence: Option<String>,
+}
+
+struct Ranked3DiHit {
+    dto: P3dStructuralSearchHitDto,
+    sequence: Option<String>,
+}
+
+enum RankedSearchHits {
+    HomologClusters(Vec<RankedHomologHit>),
+    Structural3DiChains(Vec<Ranked3DiHit>),
+}
+
+impl RankedSearchHits {
+    fn len(&self) -> usize {
+        match self {
+            Self::HomologClusters(v) => v.len(),
+            Self::Structural3DiChains(v) => v.len(),
+        }
+    }
+
+    fn into_inline_values(self, mask: SearchProjectionMask) -> Vec<Value> {
+        match self {
+            Self::HomologClusters(items) => items
+                .into_iter()
+                .map(|item| format_homolog_cluster_hit(item, mask))
+                .collect(),
+            Self::Structural3DiChains(items) => items
+                .into_iter()
+                .map(|item| format_3di_search_hit(&item, mask))
+                .collect(),
+        }
+    }
+}
+
+struct SearchExecutionOutcome {
+    matched_seqs: RoaringBitmap,
+    matched_seq_count: u64,
+    matched_cluster_count: u64,
+    sort_str: &'static str,
+    hits: RankedSearchHits,
+}
 
 fn resolve_homolog_sort(raw: Option<&str>) -> anyhow::Result<HomologSortOrder> {
     let Some(s) = raw else {
@@ -74,11 +119,8 @@ fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSea
     }
 }
 
-fn format_homolog_cluster_hit<S: VaultStorage>(
-    reader: Option<&pvault_storage::reader::VaultReader<S>>,
-    c: HomologClusterHitDto,
-    mask: SearchProjectionMask,
-) -> Value {
+fn format_homolog_cluster_hit(item: RankedHomologHit, mask: SearchProjectionMask) -> Value {
+    let c = item.dto;
     let mut obj = json!({
         "cluster_id": c.cluster_id,
         "centroid_seq_id": c.centroid_seq_id,
@@ -101,19 +143,15 @@ fn format_homolog_cluster_hit<S: VaultStorage>(
         obj["description"] = json!(c.centroid_description);
     }
     if mask.has_sequence()
-        && let Some(r) = reader
+        && let Some(seq) = item.sequence
     {
-        let seq = cap_inline_sequence(decode_seq_string(r, c.centroid_seq_id));
-        obj["sequence"] = json!(seq);
+        obj["sequence"] = json!(cap_inline_sequence(seq));
     }
     obj
 }
 
-fn format_3di_search_hit<S: VaultStorage>(
-    svc: Option<&VaultService<S>>,
-    h: &P3dStructuralSearchHitDto,
-    mask: SearchProjectionMask,
-) -> Value {
+fn format_3di_search_hit(item: &Ranked3DiHit, mask: SearchProjectionMask) -> Value {
+    let h = &item.dto;
     let mut obj = json!({
         "chain_id": h.chain_id,
         "accession": h.accession,
@@ -135,19 +173,59 @@ fn format_3di_search_hit<S: VaultStorage>(
         obj["description"] = json!(h.description);
     }
     if mask.has_sequence()
-        && let Some(s) = svc
-        && let Some(p3d) = s.structure_vault()
+        && let Some(ref seq) = item.sequence
+    {
+        obj["sequence"] = json!(cap_inline_sequence(seq.clone()));
+    }
+    obj
+}
+
+fn decode_3di_hit_sequence<S: VaultStorage>(
+    svc: &VaultService<S>,
+    h: &P3dStructuralSearchHitDto,
+) -> Option<String> {
+    if let Some(p3d) = svc.structure_vault()
         && let Some(cid) = P3dChainId::new(h.chain_id)
         && let Ok(chain) = p3d.load_chain(cid)
+        && (h.accession.is_empty() || chain.accession == h.accession)
     {
         let seq_str: String = chain
             .residues
             .iter()
             .map(|r| char::from(r.to_ascii_upper()))
             .collect();
-        obj["sequence"] = json!(cap_inline_sequence(seq_str));
+        return Some(seq_str);
     }
-    obj
+    svc.lookup(LookupQuery::ExactAccession(&h.accession))
+        .ok()
+        .and_then(|recs| recs.into_iter().next().map(|r| r.sequence))
+}
+
+fn collect_3di_hit_pvault_seq_ids<S: VaultStorage>(
+    svc: &VaultService<S>,
+    hit: &P3dStructuralSearchHitDto,
+    scope_bm: Option<&RoaringBitmap>,
+) -> Vec<u32> {
+    let mut seq_ids = Vec::new();
+    if svc.is_coindexed_p3d()
+        && SeqId::new(hit.chain_id)
+            .and_then(|sid| svc.reader().seq_entry(sid))
+            .is_some()
+        && scope_bm.is_none_or(|scope| scope.contains(hit.chain_id))
+    {
+        seq_ids.push(hit.chain_id);
+    }
+    if let Ok(records) = svc.lookup(LookupQuery::ExactAccession(&hit.accession)) {
+        for rec in &records {
+            if is_pvault_lookup_record(svc.reader(), rec)
+                && scope_bm.is_none_or(|scope| scope.contains(rec.seq_id))
+                && !seq_ids.contains(&rec.seq_id)
+            {
+                seq_ids.push(rec.seq_id);
+            }
+        }
+    }
+    seq_ids
 }
 
 fn run_mcp_search_homolog<S: VaultStorage>(
@@ -155,20 +233,31 @@ fn run_mcp_search_homolog<S: VaultStorage>(
     params: &SearchHomologsParams,
     filter: &MetadataFilterSpec,
     top_limit: NonZeroU32,
-    mask: SearchProjectionMask,
-) -> anyhow::Result<(RoaringBitmap, Vec<Value>, &'static str)> {
+    need_sequences: bool,
+) -> anyhow::Result<SearchExecutionOutcome> {
     let sort_order = resolve_homolog_sort(params.sort.as_deref())?;
     let search_params = build_homolog_search_params(params);
     let mut res =
         svc.search_homologs_with_params(&params.query, &search_params, filter, top_limit)?;
     sort_order.sort_clusters(&mut res.dto.clusters);
-    let hits: Vec<Value> = res
+    let items: Vec<RankedHomologHit> = res
         .dto
         .clusters
         .into_iter()
-        .map(|c| format_homolog_cluster_hit(Some(svc.reader()), c, mask))
+        .map(|c| {
+            let sequence =
+                need_sequences.then(|| decode_seq_string(svc.reader(), c.centroid_seq_id));
+            RankedHomologHit { dto: c, sequence }
+        })
         .collect();
-    Ok((res.matched_bitmap, hits, sort_order.as_str()))
+    let matched_seq_count = res.matched_bitmap.len();
+    Ok(SearchExecutionOutcome {
+        matched_seqs: res.matched_bitmap,
+        matched_seq_count,
+        matched_cluster_count: res.dto.matched_cluster_count as u64,
+        sort_str: sort_order.as_str(),
+        hits: RankedSearchHits::HomologClusters(items),
+    })
 }
 
 fn run_mcp_search_3di<S: VaultStorage>(
@@ -176,29 +265,216 @@ fn run_mcp_search_3di<S: VaultStorage>(
     params: &SearchHomologsParams,
     filter: &MetadataFilterSpec,
     top_limit: NonZeroU32,
-    mask: SearchProjectionMask,
-) -> anyhow::Result<(RoaringBitmap, Vec<Value>, &'static str)> {
+    need_sequences: bool,
+) -> anyhow::Result<SearchExecutionOutcome> {
     let sort_order = resolve_3di_sort(params.sort.as_deref())?;
-    let mut hits_dto = svc.search_3di_by_query_str(&params.query, 0, top_limit)?;
-    sort_order.sort_hits(&mut hits_dto);
+    let scope_bm = svc.resolve_candidate_bitmap(filter)?;
+    let fetch_limit = if scope_bm.is_some() {
+        NonZeroU32::new(64).unwrap_or(top_limit)
+    } else {
+        top_limit
+    };
+    let hits_dto = svc.search_3di_by_query_str(&params.query, 0, fetch_limit)?;
     let mut bm = RoaringBitmap::new();
-    for hit in &hits_dto {
-        if let Ok(records) = svc.lookup(LookupQuery::ExactAccession(&hit.accession)) {
-            for rec in &records {
-                if is_pvault_lookup_record(svc.reader(), rec) {
-                    bm.insert(rec.seq_id);
+    let mut surviving = Vec::with_capacity(hits_dto.len());
+    for hit in hits_dto {
+        let matched_ids = collect_3di_hit_pvault_seq_ids(svc, &hit, scope_bm.as_ref());
+        if scope_bm.is_some() && matched_ids.is_empty() {
+            continue;
+        }
+        for sid in matched_ids {
+            bm.insert(sid);
+        }
+        surviving.push(hit);
+    }
+    sort_order.sort_hits(&mut surviving);
+    surviving.truncate(top_limit.get() as usize);
+    let items: Vec<Ranked3DiHit> = surviving
+        .into_iter()
+        .map(|dto| {
+            let sequence = if need_sequences {
+                decode_3di_hit_sequence(svc, &dto)
+            } else {
+                None
+            };
+            Ranked3DiHit { dto, sequence }
+        })
+        .collect();
+    let matched_seq_count = if scope_bm.is_some() {
+        bm.len()
+    } else {
+        bm.len().max(items.len() as u64)
+    };
+    Ok(SearchExecutionOutcome {
+        matched_seqs: bm,
+        matched_seq_count,
+        matched_cluster_count: 0,
+        sort_str: sort_order.as_str(),
+        hits: RankedSearchHits::Structural3DiChains(items),
+    })
+}
+
+fn serialize_ranked_homolog_hits(
+    items: &[RankedHomologHit],
+    format: McpExportFormat,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(items.len().saturating_mul(256));
+    match format {
+        McpExportFormat::Fasta => {
+            for item in items {
+                let c = &item.dto;
+                writeln!(
+                    buf,
+                    ">{} {} cluster_id={} centroid_seq_id={} score={} bit_score={:.2} e_value={:.3e} pct_id={} cov_query={} members={}",
+                    c.centroid_accession,
+                    c.centroid_description,
+                    c.cluster_id,
+                    c.centroid_seq_id,
+                    c.alignment_score,
+                    c.bit_score,
+                    c.e_value,
+                    c.pct_id_to_query,
+                    c.cov_query,
+                    c.member_count
+                )?;
+                writeln!(buf, "{}", item.sequence.as_deref().unwrap_or(""))?;
+            }
+        }
+        McpExportFormat::Jsonl => {
+            for item in items {
+                let mut val = serde_json::to_value(&item.dto)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "sequence".to_owned(),
+                        json!(item.sequence.as_deref().unwrap_or("")),
+                    );
                 }
+                serde_json::to_writer(&mut buf, &val)?;
+                buf.push(b'\n');
+            }
+        }
+        McpExportFormat::Tsv => {
+            writeln!(
+                buf,
+                "cluster_id\tcentroid_seq_id\tcentroid_accession\tdescription\tfamily_name\ttax_id\talignment_score\tbit_score\te_value\tpct_id_to_query\tcore_pct_id\tcov_query\tcov_target\tcentroid_len\tmember_count\thas_3d\tcigar\tsequence"
+            )?;
+            for item in items {
+                let c = &item.dto;
+                writeln!(
+                    buf,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    c.cluster_id,
+                    c.centroid_seq_id,
+                    c.centroid_accession,
+                    c.centroid_description.replace(['\t', '\n', '\r'], " "),
+                    c.family_name.as_deref().unwrap_or(""),
+                    c.centroid_tax_id
+                        .map_or_else(String::new, |v| v.to_string()),
+                    c.alignment_score,
+                    c.bit_score,
+                    c.e_value,
+                    c.pct_id_to_query,
+                    c.core_pct_id,
+                    c.cov_query,
+                    c.cov_target,
+                    c.centroid_len,
+                    c.member_count,
+                    c.has_3d,
+                    c.cigar,
+                    item.sequence.as_deref().unwrap_or("")
+                )?;
             }
         }
     }
-    if let Some(scope_bm) = svc.resolve_candidate_bitmap(filter)? {
-        bm &= &scope_bm;
+    Ok(buf)
+}
+
+fn serialize_ranked_3di_hits(
+    items: &[Ranked3DiHit],
+    format: McpExportFormat,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(items.len().saturating_mul(256));
+    match format {
+        McpExportFormat::Fasta => {
+            for item in items {
+                let h = &item.dto;
+                writeln!(
+                    buf,
+                    ">{} {} chain_id={} tm_score={:.4} lddt={} bit_score={:.2} e_value={:.3e} pct_id_3di={} pct_id_1d={} cov_query={}",
+                    h.accession,
+                    h.description,
+                    h.chain_id,
+                    h.tm_score,
+                    h.lddt
+                        .map_or_else(|| "NA".to_owned(), |v| format!("{v:.4}")),
+                    h.bit_score,
+                    h.e_value,
+                    h.pct_id_3di,
+                    h.pct_id_1d,
+                    h.cov_query
+                )?;
+                writeln!(buf, "{}", item.sequence.as_deref().unwrap_or(""))?;
+            }
+        }
+        McpExportFormat::Jsonl => {
+            for item in items {
+                let mut val = serde_json::to_value(&item.dto)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "sequence".to_owned(),
+                        json!(item.sequence.as_deref().unwrap_or("")),
+                    );
+                }
+                serde_json::to_writer(&mut buf, &val)?;
+                buf.push(b'\n');
+            }
+        }
+        McpExportFormat::Tsv => {
+            writeln!(
+                buf,
+                "chain_id\taccession\tsecondary_accession\tdescription\ttax_id\tspan_len\tmean_plddt\tsource\tlicense\talignment_score\tbit_score\te_value\tpct_id_1d\tpct_id_3di\tcov_query\tcov_target\ttm_score\trmsd\tlddt\tsequence"
+            )?;
+            for item in items {
+                let h = &item.dto;
+                writeln!(
+                    buf,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}",
+                    h.chain_id,
+                    h.accession,
+                    h.secondary_accession.as_deref().unwrap_or(""),
+                    h.description.replace(['\t', '\n', '\r'], " "),
+                    h.tax_id.map_or_else(String::new, |v| v.to_string()),
+                    h.span_len,
+                    h.mean_plddt,
+                    h.source,
+                    h.license,
+                    h.alignment_score,
+                    h.bit_score,
+                    h.e_value,
+                    h.pct_id_1d,
+                    h.pct_id_3di,
+                    h.cov_query,
+                    h.cov_target,
+                    h.tm_score,
+                    h.superposed_rmsd_angstroms
+                        .map_or_else(String::new, |v| format!("{v:.4}")),
+                    h.lddt.map_or_else(String::new, |v| format!("{v:.4}")),
+                    item.sequence.as_deref().unwrap_or("")
+                )?;
+            }
+        }
     }
-    let hits: Vec<Value> = hits_dto
-        .iter()
-        .map(|h| format_3di_search_hit(Some(svc), h, mask))
-        .collect();
-    Ok((bm, hits, sort_order.as_str()))
+    Ok(buf)
+}
+
+fn serialize_ranked_search_hits(
+    hits: &RankedSearchHits,
+    format: McpExportFormat,
+) -> anyhow::Result<Vec<u8>> {
+    match hits {
+        RankedSearchHits::HomologClusters(items) => serialize_ranked_homolog_hits(items, format),
+        RankedSearchHits::Structural3DiChains(items) => serialize_ranked_3di_hits(items, format),
+    }
 }
 
 fn format_lookup_record_inline(
@@ -307,23 +583,175 @@ fn serialize_wide_lookup_records(
     Ok(buf)
 }
 
+fn run_federated_search_homolog<S: VaultStorage>(
+    targets: &[(String, VaultService<S>)],
+    borrowed: &[(&str, VaultService<S>)],
+    params: &SearchHomologsParams,
+    filter: &MetadataFilterSpec,
+    top_limit: NonZeroU32,
+    need_sequences: bool,
+) -> anyhow::Result<SearchExecutionOutcome> {
+    let sort_order = resolve_homolog_sort(params.sort.as_deref())?;
+    let search_params = build_homolog_search_params(params);
+    let mut dto = federated_search_homologs(
+        borrowed,
+        &params.query,
+        &search_params,
+        filter,
+        top_limit,
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+    )?;
+    sort_order.sort_clusters(&mut dto.clusters);
+    let items: Vec<RankedHomologHit> = dto
+        .clusters
+        .into_iter()
+        .map(|c| {
+            let sequence = if need_sequences {
+                c.vault
+                    .as_deref()
+                    .and_then(|vn| targets.iter().find(|(n, _)| n == vn))
+                    .map(|(_, s)| decode_seq_string(s.reader(), c.centroid_seq_id))
+            } else {
+                None
+            };
+            RankedHomologHit { dto: c, sequence }
+        })
+        .collect();
+    Ok(SearchExecutionOutcome {
+        matched_seqs: RoaringBitmap::new(),
+        matched_seq_count: dto.total_homolog_seqs,
+        matched_cluster_count: dto.matched_cluster_count as u64,
+        sort_str: sort_order.as_str(),
+        hits: RankedSearchHits::HomologClusters(items),
+    })
+}
+
+fn run_federated_search_3di<S: VaultStorage>(
+    targets: &[(String, VaultService<S>)],
+    borrowed: &[(&str, VaultService<S>)],
+    params: &SearchHomologsParams,
+    filter: &MetadataFilterSpec,
+    top_limit: NonZeroU32,
+    need_sequences: bool,
+) -> anyhow::Result<SearchExecutionOutcome> {
+    if filter.expr.has_vault_local_ordinals() {
+        anyhow::bail!(
+            "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target (use symbolic `family` or `accession` for federated search)"
+        );
+    }
+    let sort_order = resolve_3di_sort(params.sort.as_deref())?;
+    let has_where = !filter.expr.is_all();
+    let fetch_limit = if has_where {
+        NonZeroU32::new(64).unwrap_or(top_limit)
+    } else {
+        top_limit
+    };
+    let mut hits_dto = federated_search_3di_by_query_str(borrowed, &params.query, 0, fetch_limit)?;
+    if has_where {
+        let mut scopes = Vec::with_capacity(targets.len());
+        for (_, svc) in targets {
+            scopes.push((svc, svc.resolve_candidate_bitmap(filter)?));
+        }
+        hits_dto.retain(|hit| {
+            scopes.iter().any(|(svc, scope_opt)| {
+                !collect_3di_hit_pvault_seq_ids(svc, hit, scope_opt.as_ref()).is_empty()
+            })
+        });
+    }
+    sort_order.sort_hits(&mut hits_dto);
+    hits_dto.truncate(top_limit.get() as usize);
+    let items: Vec<Ranked3DiHit> = hits_dto
+        .into_iter()
+        .map(|dto| {
+            let sequence = if need_sequences {
+                targets
+                    .iter()
+                    .find_map(|(_, svc)| decode_3di_hit_sequence(svc, &dto))
+            } else {
+                None
+            };
+            Ranked3DiHit { dto, sequence }
+        })
+        .collect();
+    let matched_seq_count = items.len() as u64;
+    Ok(SearchExecutionOutcome {
+        matched_seqs: RoaringBitmap::new(),
+        matched_seq_count,
+        matched_cluster_count: 0,
+        sort_str: sort_order.as_str(),
+        hits: RankedSearchHits::Structural3DiChains(items),
+    })
+}
+
 impl<S: VaultStorage> McpServer<S> {
+    fn finalize_search_response(
+        &self,
+        handle_id: Option<crate::handle_store::ResultSetHandleId>,
+        vault_label: &str,
+        mode: SearchMode,
+        outcome: SearchExecutionOutcome,
+        mask: SearchProjectionMask,
+        export_spec: Option<&McpExportSpec>,
+    ) -> anyhow::Result<Value> {
+        if let Some(exp) = export_spec {
+            let exported_rows = outcome.hits.len();
+            let payload_bytes = serialize_ranked_search_hits(&outcome.hits, exp.format)?;
+            let (output_path, download_url) =
+                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+            return Ok(json!({
+                "handle_id": handle_id,
+                "vault": vault_label,
+                "mode": mode.as_str(),
+                "sort": outcome.sort_str,
+                "matched_seq_count": outcome.matched_seq_count,
+                "matched_cluster_count": outcome.matched_cluster_count,
+                "exported_rows": exported_rows,
+                "format": exp.format.as_str(),
+                "output_path": output_path,
+                "download_url": download_url,
+            }));
+        }
+        let top_hits = outcome.hits.into_inline_values(mask);
+        Ok(json!({
+            "handle_id": handle_id,
+            "vault": vault_label,
+            "mode": mode.as_str(),
+            "sort": outcome.sort_str,
+            "matched_seq_count": outcome.matched_seq_count,
+            "matched_cluster_count": outcome.matched_cluster_count,
+            "returned_count": top_hits.len(),
+            "top_hits": top_hits,
+        }))
+    }
+
     /// Tool 2: `pvault_search_homologs`
     pub(crate) fn tool_search_homologs(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: SearchHomologsParams = serde_json::from_value(args.clone())?;
         let mask = params.projection_mask();
         let export_spec = params.export_spec()?;
-        let top_limit = NonZeroU32::new(params.limit.map_or(10, |l| l.get().min(32)))
-            .unwrap_or(NonZeroU32::MIN);
+        let need_sequences = mask.has_sequence() || export_spec.is_some();
+        let max_limit = if export_spec.is_some() {
+            u32::try_from(MAX_MCP_EXPORT_ROWS).unwrap_or(5_000)
+        } else {
+            32
+        };
+        let default_limit = if export_spec.is_some() { 256 } else { 10 };
+        let top_limit = NonZeroU32::new(
+            params
+                .limit
+                .map_or(default_limit, |l| l.get().min(max_limit)),
+        )
+        .unwrap_or(NonZeroU32::MIN);
 
         let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
         if resolved.targets.len() > 1 {
-            return Self::search_homologs_federated(
+            return self.search_homologs_federated(
                 &resolved.target_label,
                 &resolved.targets,
                 &params,
                 top_limit,
                 mask,
+                export_spec.as_ref(),
             );
         }
 
@@ -340,109 +768,66 @@ impl<S: VaultStorage> McpServer<S> {
             concrete_vault_opt,
         )?;
 
-        let (matched_seqs, top_hits, sort_str) = match params.mode {
+        let mut outcome = match params.mode {
             SearchMode::HomologAlign => {
-                run_mcp_search_homolog(&svc, &params, &filter, top_limit, mask)?
+                run_mcp_search_homolog(&svc, &params, &filter, top_limit, need_sequences)?
             }
             SearchMode::Structural3Di => {
-                run_mcp_search_3di(&svc, &params, &filter, top_limit, mask)?
+                run_mcp_search_3di(&svc, &params, &filter, top_limit, need_sequences)?
             }
         };
 
-        let entry =
-            self.store_handle_for_vault(svc.reader(), concrete_vault_opt, matched_seqs.clone());
-        if let Some(ref exp) = export_spec {
-            return self.export_filter_bitmap_records(
-                &svc,
-                &entry,
-                &matched_seqs,
-                FilterSortOrder::SeqIdAsc,
-                exp,
-            );
-        }
-        Ok(json!({
-            "handle_id": entry.handle_id,
-            "vault": entry.vault_name,
-            "mode": params.mode.as_str(),
-            "sort": sort_str,
-            "matched_seq_count": entry.seq_bitmap.len(),
-            "matched_cluster_count": entry.cluster_bitmap.len(),
-            "returned_count": top_hits.len(),
-            "top_hits": top_hits,
-        }))
+        let entry = self.store_handle_for_vault(
+            svc.reader(),
+            concrete_vault_opt,
+            outcome.matched_seqs.clone(),
+        );
+        outcome.matched_cluster_count = entry.cluster_bitmap.len();
+        self.finalize_search_response(
+            Some(entry.handle_id),
+            &entry.vault_name,
+            params.mode,
+            outcome,
+            mask,
+            export_spec.as_ref(),
+        )
     }
 
     fn search_homologs_federated(
+        &self,
         target_label: &str,
         targets: &[(String, VaultService<S>)],
         params: &SearchHomologsParams,
         top_limit: NonZeroU32,
         mask: SearchProjectionMask,
+        export_spec: Option<&McpExportSpec>,
     ) -> anyhow::Result<Value> {
         let borrowed: Vec<(&str, VaultService<S>)> = targets
             .iter()
             .map(|(n, s)| (n.as_str(), s.clone()))
             .collect();
         let filter = MetadataFilterSpec::parse_where(params.where_clause.as_deref())?;
+        let need_sequences = mask.has_sequence() || export_spec.is_some();
 
-        match params.mode {
-            SearchMode::HomologAlign => {
-                let sort_order = resolve_homolog_sort(params.sort.as_deref())?;
-                let search_params = build_homolog_search_params(params);
-                let mut dto = federated_search_homologs(
-                    &borrowed,
-                    &params.query,
-                    &search_params,
-                    &filter,
-                    top_limit,
-                    FederatedDedupMode::DeduplicateByAccessionAndLength,
-                )?;
-                sort_order.sort_clusters(&mut dto.clusters);
-                let top_hits: Vec<Value> = dto
-                    .clusters
-                    .into_iter()
-                    .map(|c| {
-                        let v_reader = c.vault.as_deref().and_then(|vn| {
-                            targets
-                                .iter()
-                                .find(|(n, _)| n == vn)
-                                .map(|(_, s)| s.reader().as_ref())
-                        });
-                        format_homolog_cluster_hit(v_reader, c, mask)
-                    })
-                    .collect();
-                Ok(json!({
-                    "handle_id": Value::Null,
-                    "vault": target_label,
-                    "mode": params.mode.as_str(),
-                    "sort": sort_order.as_str(),
-                    "matched_seq_count": dto.total_homolog_seqs,
-                    "matched_cluster_count": dto.matched_cluster_count,
-                    "returned_count": top_hits.len(),
-                    "top_hits": top_hits,
-                }))
-            }
-            SearchMode::Structural3Di => {
-                let sort_order = resolve_3di_sort(params.sort.as_deref())?;
-                let mut hits_dto =
-                    federated_search_3di_by_query_str(&borrowed, &params.query, 0, top_limit)?;
-                sort_order.sort_hits(&mut hits_dto);
-                let first_svc = targets.first().map(|(_, s)| s);
-                let top_hits: Vec<Value> = hits_dto
-                    .iter()
-                    .map(|h| format_3di_search_hit(first_svc, h, mask))
-                    .collect();
-                Ok(json!({
-                    "handle_id": Value::Null,
-                    "vault": target_label,
-                    "mode": params.mode.as_str(),
-                    "sort": sort_order.as_str(),
-                    "matched_seq_count": top_hits.len(),
-                    "returned_count": top_hits.len(),
-                    "top_hits": top_hits,
-                }))
-            }
-        }
+        let outcome = match params.mode {
+            SearchMode::HomologAlign => run_federated_search_homolog(
+                targets,
+                &borrowed,
+                params,
+                &filter,
+                top_limit,
+                need_sequences,
+            )?,
+            SearchMode::Structural3Di => run_federated_search_3di(
+                targets,
+                &borrowed,
+                params,
+                &filter,
+                top_limit,
+                need_sequences,
+            )?,
+        };
+        self.finalize_search_response(None, target_label, params.mode, outcome, mask, export_spec)
     }
 
     /// Tool 1: `pvault_lookup_accession`

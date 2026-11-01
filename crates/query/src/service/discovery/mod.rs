@@ -341,7 +341,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let total_homolog_seqs: u64 = hits.iter().map(|h| u64::from(h.member_count)).sum();
         let matched_cluster_count = hits.len();
-        let cap = (cluster_limit.get() as usize).min(256);
+        let cap = (cluster_limit.get() as usize).min(crate::dsl::MAX_EXPORT_ROWS);
 
         let clusters: Vec<HomologClusterHitDto> = hits
             .into_iter()

@@ -1,19 +1,24 @@
 # MCP Server & Agent Integration (`pvault-mcp`)
 
-`pvault` includes a native **Model Context Protocol (MCP)** server over `stdio` (`JSON-RPC 2.0`), accessible either via `pvault serve-mcp` or the standalone `pvault-mcp` binary.
+`pvault` includes a native **Model Context Protocol (MCP)** server (`JSON-RPC 2.0`), accessible either over `stdio` (`pvault serve-mcp` or `pvault-mcp`) or over Streamable HTTP (`POST /mcp` and `POST /api/v1/mcp` on `pvault-server`).
 
 ---
 
 ## 1. Key Design Principles for AI Agents
 
-- **Hard `< 4096 B` Response Ceiling**: Every JSON-RPC response from `pvault-mcp` is strictly bounded under `4,096` bytes so large MSAs or millions of sequence hits never overflow an LLM's context window.
-- **Stateful Handle Chaining (`RoaringBitmap`)**: Filtering and search tools store their full `SeqId` result sets in an in-memory LRU handle store and return a compact `handle_id` (e.g., `h_1`) plus top summary hits. Downstream tools accept `scope_handle` or `intersect_handle` to narrow searches or materialize `.a3m` files to disk without passing sequence lists through the LLM prompt.
-- **Multi-Vault Routing**: Attach multiple named `--vault-entry <name>=<path>` and `--p3d-entry <name>=<path>` archives to a single MCP server process.
+- **Lean 8-Tool Surface (`< 8,192 B` `tools/list`)**: The entire `tools/list` schema fits under `8 KiB`, minimizing baseline system-prompt token overhead across agent turns.
+- **Hard `< 4,096 B` Response Ceiling (`INV-5.1`)**: Every `tools/call` JSON-RPC response from `pvault-mcp` is strictly bounded under `4,096` bytes via 3-stage adaptive compaction so large MSAs or millions of sequence hits never overflow an LLM's context window.
+- **Narrow Inline Defaults vs. Wide File Exports (`include` & `output_path`)**:
+  - **Inline previews**: `pvault_lookup_accession` returns full untruncated sequences inline by default (falling back from exact accession to UniProt stem automatically). Discovery tools (`pvault_filter_metadata`, `pvault_search_homologs`, `pvault_vault_overview`) return narrow core projections by default (~100 B/row) and accept an explicit `include` array (e.g., `["sequence", "biophysics", "description", "histograms"]`) when richer inline fields are needed.
+  - **Wide file exports (`output_path`)**: Passing `output_path` (`*.tsv`, `*.jsonl`, or `*.fasta`) to `pvault_lookup_accession`, `pvault_filter_metadata`, or `pvault_search_homologs` writes up to `5,000` complete records (including full untruncated sequences, alignment/3Di metrics, and all 14 biophysical metrics) directly to disk on `stdio` or returns a `/result/download/{ticket_id}` URL over Streamable HTTP.
+- **Stateful Handle Chaining (`RoaringBitmap`)**: Filtering, search, and phylogenetic subclade slicing store their full `SeqId` result sets in an in-memory LRU handle store and return a compact `handle_id` (e.g., `@h_0001`). Downstream tools accept `@h_0001` in `where`, `scope_handle`, or `handle_id_or_cluster_id` to narrow searches or materialize `.a3m` files without passing sequence lists through the LLM prompt.
+- **Multi-Vault Routing & Streamable HTTP Sessions**: Attach multiple named `--vault-entry <name>=<path>` and `--p3d-entry <name>=<path>` archives to a single MCP server process. Over HTTP (`POST /mcp` or `POST /api/v1/mcp`), pass the `Mcp-Session-Id` header returned by `initialize` to isolate per-agent handle state (clients that omit `Mcp-Session-Id` route deterministically to a shared stateless fallback session).
 
 ---
 
 ## 2. Client Configuration (Claude Desktop / Cursor / Gemini CLI)
 
+### Local `stdio` Transport
 Add the following entry to your `mcpServers` configuration:
 
 ```json
@@ -24,10 +29,23 @@ Add the following entry to your `mcpServers` configuration:
       "args": [
         "serve-mcp",
         "--vault",
-        "/path/to/pfam_seed.pvault",
+        "/path/to/pfam_a.pvault",
         "--p3d",
-        "/path/to/afdb_swissprot.p3d"
+        "/path/to/uniprot_swissprot_3d.p3d"
       ]
+    }
+  }
+}
+```
+
+### Remote Streamable HTTP Transport
+Point any Streamable HTTP MCP client at `/mcp` (or `/api/v1/mcp`):
+
+```json
+{
+  "mcpServers": {
+    "pvault": {
+      "url": "https://pvault.example.com/mcp"
     }
   }
 }
@@ -35,19 +53,15 @@ Add the following entry to your `mcpServers` configuration:
 
 ---
 
-## 3. Exposed MCP Tools (11 Tools)
+## 3. Exposed MCP Tools (8 Consolidated Tools)
 
 | Tool Name | Purpose |
 | :--- | :--- |
-| `pvault_vault_overview` | Vault-wide summary (cluster/sequence counts, compression bits/residue, section layout, provenance, and registered vault names). |
-| `pvault_lookup_accession` | Sub-millisecond exact accession, prefix, UniProt stem, `SeqHash64`, or 1D N-to-C domain architecture lookup. |
-| `pvault_filter_metadata` | Intersect taxonomy, species mnemonic, family, length, and `.p3d` structural quality (`pLDDT`, resolution, conformational states) into a reusable `handle_id`. |
-| `pvault_search_motif_or_homologs` | Two-stage Open Syncmer + SWAR Gotoh sequence homology search or PROSITE NFA motif scan (optionally scoped to a prior `handle_id`). |
-| `pvault_search_3d_structures` | Foldseek-style `State3Di` structural homology search against the attached `.p3d` Structure Vault. |
-| `pvault_inspect_cluster` | Clade conservation profile, Shannon entropy histogram, $N_{\text{eff}}$, and top $\text{MI}_{\text{APC}}$ epistatic couplings for a cluster. |
-| `pvault_evaluate_construct_violations` | Flag conserved-column mutations/deletions and evaluate epistatic fitness ($\Delta E$) for a candidate construct sequence. |
-| `pvault_compute_epistatic_rescue` | Rank compensatory second-site rescue mutations using APC-corrected Mutual Information ($\text{MI}_{\text{APC}}$). |
-| `pvault_slice_phylogenetic_subclade` | Compute Neighbor-Joining / UPGMA phylogeny, reconstruct ancestral sequences (ASR) at `node_id`, and emit a sub-clade `handle_id`. |
-| `pvault_measure_3d_geometry` | Compute local anchored NeRF $C_\alpha / C_\beta$ pair distances, `3Di` states, Kabsch TM-score, and $C_\alpha$-lDDT. |
-| `pvault_materialize_msa` | Export filtered/sliced/subsampled `.a3m` alignments to disk from a `handle_id`, `ClusterId`, or family accession. |
-| `pvault_synthesize_multimer_msa` | Synthesize a ColabFold-compatible `.tar.gz` bundle (`uniref.a3m`, `pair.a3m`, `pdb70.m8`) for monomer or multimer FASTA queries. |
+| `pvault_vault_overview` | Vault-wide summary (cluster/sequence counts, residue totals, 3D availability, registered vaults, and optional `include: ["sections", "provenance"]`). |
+| `pvault_lookup_accession` | Sub-millisecond exact accession (with automatic stem fallback), prefix, UniProt stem, `SeqHash64`, or 1D N-to-C domain architecture lookup; returns full untruncated sequences inline and supports `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
+| `pvault_filter_metadata` | Unified metadata + biophysical + 3D structural quality (`where` DSL) + PROSITE motif (`motif` + `scan_mode`) filter returning a reusable `@h_xxxx` handle, narrow/expanded inline preview rows (`include`), or wide `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
+| `pvault_search_homologs` | Unified 1D sequence homology (`mode: "homolog_align"`, Open Syncmer + SWAR Gotoh) and 3D structural homology (`mode: "structural_3di"`, Foldseek-style `State3Di` + Kabsch TM-score / $C_\alpha$-lDDT) search with `where` scoping and alignment-ranked `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
+| `pvault_inspect_cluster` | Clade conservation profile, Shannon entropy, $N_{\text{eff}}$, top $\text{MI}_{\text{APC}}$ epistatic couplings, and optional phylogenetic subclade slicing + Ancestral Sequence Reconstruction (`node_id`, `algorithm`, `asr_model`, `column_constraints`). |
+| `pvault_measure_3d_geometry` | Local anchored NeRF $C_\alpha / C_\beta$ residue contact distances, `3Di` states, conformational hinge RMSD, spatial entropy pooling, and optional atomistic `.pdb` export (`output_path`). |
+| `pvault_materialize_msa` | Unified `.a3m` monomer MSA export (from a `@h_xxxx` handle, `ClusterId`, or family accession with column slicing, subsampling, and SDP `column_constraints`) and ColabFold multimer `.tar.gz` synthesis (`fasta_query` + `pairing_strategy`). |
+| `pvault_evaluate_construct` | Unified construct sequence audit flagging conserved-column mutations/deletions, epistatic fitness ($\Delta E$), and optional compensatory second-site $\text{MI}_{\text{APC}}$ rescue rankings (`include_epistasis`, `focal_pos`, `mutated_aa`). |
