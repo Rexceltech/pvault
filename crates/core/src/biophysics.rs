@@ -104,6 +104,13 @@ pub const KYTE_DOOLITTLE_TENTHS: [i16; 20] = [
     -13, // Y (19)
 ];
 
+/// 32-entry branchless lookup table (`0..20` = [`KYTE_DOOLITTLE_TENTHS`], `20..32` = `0`)
+/// indexed by `r.as_usize() & 0x1F` with zero bounds checks.
+const KYTE_DOOLITTLE_TENTHS_32: [i16; 32] = [
+    18, 25, -35, -35, 28, -4, -32, 45, -39, 38, 19, -35, -16, -35, -45, -8, -7, 42, -9, -13, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 const C_LOG2_C_LUT_LEN: usize = 4096;
 
 /// L1-resident (`16 KiB`) lookup table of `c * log2(c)` for `c in 0..4096`, computed in `f64`
@@ -509,7 +516,12 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn net_charge_ph74(&self) -> f32 {
-        if self.total_len() == 0 {
+        self.net_charge_ph74_with_total(self.total_len())
+    }
+
+    #[inline]
+    fn net_charge_ph74_with_total(&self, total_len: u32) -> f32 {
+        if total_len == 0 {
             return 0.0;
         }
         let n_k = f32::from(self.counts[Residue::K.as_usize()]);
@@ -765,6 +777,64 @@ impl AaComposition {
         )]
         let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
         eps / mw
+    }
+
+    /// Fuses the three 20-element `counts` reductions (`GRAVY`, `shannon_entropy_bits`, and `uv280_extinction`
+    /// molecular weight denominator) into a single pass over `self.counts[0..20]` when `canon_len < 4096`.
+    #[inline]
+    fn gravy_entropy_and_a280_with_totals(
+        &self,
+        canon_len: u32,
+        total_len: u32,
+    ) -> (f32, f32, f32) {
+        let canon_usize = canon_len as usize;
+        if canon_usize == 0 || canon_usize >= C_LOG2_C_LUT_LEN {
+            return (
+                self.gravy(),
+                self.shannon_entropy_bits_with_canon(canon_len),
+                self.uv280_extinction_with_total(total_len),
+            );
+        }
+        let lut: &[f32; C_LOG2_C_LUT_LEN] = &C_LOG2_C_LUT;
+        let mut sum_tenths = 0i32;
+        let mut sum_c_log2_c = 0.0_f32;
+        let mut mass =
+            TERMINAL_WATER_MASS_DA + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
+        for i in 0..20 {
+            let cnt = self.counts[i];
+            sum_tenths += i32::from(cnt) * i32::from(KYTE_DOOLITTLE_TENTHS[i]);
+            sum_c_log2_c += lut[usize::from(cnt) & (C_LOG2_C_LUT_LEN - 1)];
+            mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canon_len < 4096 and sum_tenths in [-184_320, 184_320] are exact in f32"
+        )]
+        let canon_f32 = canon_len as f32;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sum_tenths in [-184_320, 184_320] is exact in f32"
+        )]
+        let gravy = (sum_tenths as f32) / (canon_f32 * 10.0);
+        let entropy_bits = if canon_len <= 1 {
+            0.0
+        } else {
+            ((lut[canon_usize] - sum_c_log2_c) / canon_f32).max(0.0)
+        };
+        let n_w = u32::from(self.counts[Residue::W.as_usize()]);
+        let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
+        let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
+        let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mass <= 0.0 {
+            0.0
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "residue counts < 4096 are exact in f32"
+            )]
+            let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
+            eps / mass
+        };
+        (gravy, entropy_bits, a280)
     }
 
     /// Computes Das-Pappu fraction of charged residues (`FCR`, $(n_{\text{Asp}} + n_{\text{Glu}} + n_{\text{Lys}} + n_{\text{Arg}}) / L_{\text{total}} \in [0.0, 1.0]$).
@@ -1359,141 +1429,95 @@ fn quantize_pi_q_with_total(comp: &AaComposition, total_len: u32) -> u8 {
     }
 }
 
-#[inline]
-fn scan_composition_and_hydro_w19_ring_tail(
-    residues: &[Residue],
-    idx_pos: usize,
-    counts: &mut [u16; 20],
-    non_canonical: &mut u16,
-    canon_len: &mut u32,
-    window_sum: &mut i32,
-    max_sum_19: &mut i32,
-) {
-    let mut ring = [0i16; 19];
-    let mut ring_pos = 0usize;
-    if *canon_len < 19 {
-        for &r in &residues[..idx_pos] {
-            ring[ring_pos] = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
-            ring_pos += 1;
-        }
-    } else {
-        for &r in &residues[idx_pos - 19..idx_pos] {
-            ring[ring_pos] = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
-            ring_pos += 1;
-        }
-        ring_pos = 0;
-    }
-
-    for &r in &residues[idx_pos..] {
-        let idx = r.as_usize();
-        if idx < 20 {
-            counts[idx] = counts[idx].saturating_add(1);
-            let kd10 = KYTE_DOOLITTLE_TENTHS[idx];
-            if *canon_len < 19 {
-                ring[ring_pos] = kd10;
-                *window_sum += i32::from(kd10);
-                ring_pos += 1;
-                if ring_pos == 19 {
-                    ring_pos = 0;
-                    *max_sum_19 = *window_sum;
-                }
-            } else {
-                *window_sum += i32::from(kd10) - i32::from(ring[ring_pos]);
-                ring[ring_pos] = kd10;
-                ring_pos += 1;
-                if ring_pos == 19 {
-                    ring_pos = 0;
-                }
-                if *window_sum > *max_sum_19 {
-                    *max_sum_19 = *window_sum;
-                }
-            }
-            *canon_len += 1;
-        } else {
-            *non_canonical = non_canonical.saturating_add(1);
-        }
-    }
-}
-
-/// Scans `residues` to populate `(AaComposition, canon_len, max_hydro_19)` using a direct
-/// lookback fast path (`residues[i - 19]`) on canonical prefixes (`idx < 20` and `len < u16::MAX`),
-/// falling back to a 19-entry circular ring buffer only if non-canonical residues (`idx >= 20`)
-/// or `>= 65,535` residues are encountered.
+/// Scans `residues` to populate `(AaComposition, canon_len, max_hydro_19)` using a branchless
+/// 32-bin stack histogram (`r.as_usize() & 0x1F`) and a zero-bounds-check `tail.iter().zip(residues)`
+/// 19-residue sliding window when `residues.len() < u16::MAX` and `non_canonical == 0`.
 #[inline]
 fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposition, u32, f32) {
-    let mut counts = [0u16; 20];
-    let mut non_canonical = 0u16;
-    let mut canon_len = 0u32;
-    let mut window_sum = 0i32;
-    let mut max_sum_19 = i32::MIN;
-
-    let mut idx_pos = 0usize;
     if residues.len() < usize::from(u16::MAX) {
-        let init_limit = residues.len().min(19);
-        while idx_pos < init_limit {
-            let r_idx = residues[idx_pos].as_usize();
-            if r_idx >= 20 {
-                break;
+        let mut bins = [0u16; 32];
+        let mut window_sum = 0i32;
+        if residues.len() <= 19 {
+            for &r in residues {
+                let idx = r.as_usize() & 0x1F;
+                bins[idx] += 1;
+                window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
             }
-            counts[r_idx] += 1;
-            window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
-            canon_len += 1;
-            idx_pos += 1;
+            let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "residues.len() <= 19 fits in u32"
+            )]
+            let canon_len = (residues.len() as u32) - u32::from(non_canonical);
+            let mut counts = [0u16; 20];
+            counts.copy_from_slice(&bins[..20]);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "window_sum and canon_len * 10 <= 855 are exact in f32"
+            )]
+            let max_hydro_19 = if canon_len == 0 {
+                0.0
+            } else {
+                (window_sum as f32) / ((canon_len * 10) as f32)
+            };
+            return (
+                AaComposition {
+                    counts,
+                    non_canonical,
+                },
+                canon_len,
+                max_hydro_19,
+            );
         }
-        if idx_pos == init_limit && canon_len == 19 {
-            max_sum_19 = window_sum;
-            while idx_pos < residues.len() {
-                let in_idx = residues[idx_pos].as_usize();
-                if in_idx >= 20 {
-                    break;
-                }
-                counts[in_idx] += 1;
-                let out_idx = residues[idx_pos - 19].as_usize();
-                window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[in_idx])
-                    - i32::from(KYTE_DOOLITTLE_TENTHS[out_idx]);
-                if window_sum > max_sum_19 {
-                    max_sum_19 = window_sum;
-                }
-                canon_len += 1;
-                idx_pos += 1;
-            }
-        }
-    }
 
-    if idx_pos < residues.len() {
-        scan_composition_and_hydro_w19_ring_tail(
-            residues,
-            idx_pos,
-            &mut counts,
-            &mut non_canonical,
-            &mut canon_len,
-            &mut window_sum,
-            &mut max_sum_19,
+        let (head, tail) = residues.split_at(19);
+        for &r in head {
+            let idx = r.as_usize() & 0x1F;
+            bins[idx] += 1;
+            window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
+        }
+        let mut max_sum_19 = window_sum;
+        for (&r_in, &r_out) in tail.iter().zip(residues) {
+            let in_idx = r_in.as_usize() & 0x1F;
+            let out_idx = r_out.as_usize() & 0x1F;
+            bins[in_idx] += 1;
+            window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[in_idx])
+                - i32::from(KYTE_DOOLITTLE_TENTHS_32[out_idx]);
+            if window_sum > max_sum_19 {
+                max_sum_19 = window_sum;
+            }
+        }
+        let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "residues.len() < u16::MAX fits in u32"
+        )]
+        let canon_len = (residues.len() as u32) - u32::from(non_canonical);
+        let mut counts = [0u16; 20];
+        counts.copy_from_slice(&bins[..20]);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "max_sum_19 in [-855, 855] is exact in f32"
+        )]
+        let max_hydro_19 = if non_canonical == 0 {
+            (max_sum_19 as f32) / 190.0
+        } else {
+            max_hydropathy_window_19(residues)
+        };
+        return (
+            AaComposition {
+                counts,
+                non_canonical,
+            },
+            canon_len,
+            max_hydro_19,
         );
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "window_sum and max_sum_19 are <= 855, exact in f32"
-    )]
-    let max_hydro_19 = if canon_len == 0 {
-        0.0
-    } else if canon_len < 19 {
-        (window_sum as f32) / ((canon_len * 10) as f32)
-    } else {
-        (max_sum_19 as f32) / 190.0
-    };
-
-    let comp = AaComposition {
-        counts,
-        non_canonical,
-    };
-    let clamped_canon_len = if residues.len() < usize::from(u16::MAX) {
-        canon_len
-    } else {
-        comp.canonical_len()
-    };
-    (comp, clamped_canon_len, max_hydro_19)
+    let comp = AaComposition::from_residues(residues);
+    let canon_len = comp.canonical_len();
+    let max_hydro_19 = max_hydropathy_window_19(residues);
+    (comp, canon_len, max_hydro_19)
 }
 
 /// Quantizes a Kyte-Doolittle hydropathy value (`GRAVY` or `MaxHydropathyWindow19`) into a
@@ -1513,7 +1537,12 @@ fn quantize_i8_sign_preserving(val: f32, scale: f32) -> i8 {
     if !val.is_finite() || val == 0.0 {
         return 0;
     }
-    let q = (val * scale).round().clamp(-127.0, 127.0) as i32;
+    let prod = f64::from(val * scale);
+    let q = if prod >= 0.0 {
+        (prod + 0.5).min(127.0) as i32
+    } else {
+        (prod - 0.5).max(-127.0) as i32
+    };
     if q == 0 {
         if val < 0.0 { -1 } else { 1 }
     } else {
@@ -1527,14 +1556,15 @@ fn quantize_i8_sign_preserving(val: f32, scale: f32) -> i8 {
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "clamped to 0..=max_q (<= 255) before converting to u8"
+    reason = "clamped to 1..=max_q (<= 255) before converting to u8"
 )]
 pub fn quantize_u8_sign_preserving(val: f32, scale: f32, max_q: u8) -> u8 {
     if !val.is_finite() || val <= 0.0 {
         return 0;
     }
-    let max_f = f32::from(max_q);
-    (val * scale).round().clamp(1.0, max_f) as u8
+    let prod = f64::from(val * scale);
+    let max_f = f64::from(max_q);
+    (prod + 0.5).clamp(1.0, max_f) as u8
 }
 
 /// Computes the quantized cluster centroid mean residue mass `mean_res_mass_q: u8`
@@ -1559,7 +1589,7 @@ pub fn quantize_centroid_mean_res_mass(centroid: &[Residue]) -> u8 {
         reason = "clamped to [0.0, 255.0] before converting to u8"
     )]
     {
-        ((mean_mass - 57.0) * 1.95).round().clamp(0.0, 255.0) as u8
+        (f64::from((mean_mass - 57.0) * 1.95) + 0.5).clamp(0.0, 255.0) as u8
     }
 }
 
@@ -1624,16 +1654,14 @@ impl RawSeqBiophys {
         let cys = u8::try_from(comp.cys_count()).unwrap_or(255);
         let pro = u8::try_from(comp.pro_count()).unwrap_or(255);
         let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
+        let (gravy, entropy_bits, a280) =
+            comp.gravy_entropy_and_a280_with_totals(canon_len, total_len);
 
         Self {
             pi_q: quantize_pi_q_with_total(&comp, total_len),
-            gravy_q: quantize_i8_sign_preserving(comp.gravy(), 25.0),
-            charge_q: quantize_i8_sign_preserving(comp.net_charge_ph74(), 2.0),
-            entropy_q: quantize_u8_sign_preserving(
-                comp.shannon_entropy_bits_with_canon(canon_len),
-                50.0,
-                216,
-            ),
+            gravy_q: quantize_i8_sign_preserving(gravy, 25.0),
+            charge_q: quantize_i8_sign_preserving(comp.net_charge_ph74_with_total(total_len), 2.0),
+            entropy_q: quantize_u8_sign_preserving(entropy_bits, 50.0, 216),
             ai_q: quantize_u8_sign_preserving(comp.aliphatic_index_with_canon(canon_len), 0.5, 195),
             cys,
             pro,
@@ -1648,11 +1676,7 @@ impl RawSeqBiophys {
                 200.0,
                 200,
             ),
-            a280_q: quantize_u8_sign_preserving(
-                comp.uv280_extinction_with_total(total_len),
-                50.0,
-                255,
-            ),
+            a280_q: quantize_u8_sign_preserving(a280, 50.0, 255),
             max_hydro_19_q: quantize_i8_sign_preserving(max_hydro_19, 25.0),
         }
     }

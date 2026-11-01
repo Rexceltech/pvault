@@ -144,7 +144,9 @@ pub struct StreamingMetadataBuilder {
     accession_offsets: Vec<u32>,
     pub(crate) acc_runs: Vec<File>,
     species_vec: Vec<SpeciesMnemonic>,
-    species_map: HashMap<SpeciesMnemonic, NonZeroU16>,
+    species_map:
+        HashMap<SpeciesMnemonic, NonZeroU16, crate::metadata::accession::SpeciesBuildHasher>,
+    last_species: Option<(SpeciesMnemonic, NonZeroU16)>,
     pub(crate) facets: FacetSpooler,
     length_bitmaps: [MonotonicRunBitmap; LengthBucket::COUNT],
     pe_bitmaps: [MonotonicRunBitmap; ProteinExistence::COUNT],
@@ -166,7 +168,8 @@ impl StreamingMetadataBuilder {
             accession_offsets: vec![0],
             acc_runs: Vec::new(),
             species_vec: Vec::new(),
-            species_map: HashMap::new(),
+            species_map: HashMap::default(),
+            last_species: None,
             facets: FacetSpooler::new(),
             length_bitmaps: core::array::from_fn(|_| MonotonicRunBitmap::new()),
             pe_bitmaps: core::array::from_fn(|_| MonotonicRunBitmap::new()),
@@ -242,7 +245,13 @@ impl StreamingMetadataBuilder {
 
     #[inline]
     fn intern_species(&mut self, mnemonic: SpeciesMnemonic) -> Option<NonZeroU16> {
+        if let Some((last_m, last_id)) = self.last_species
+            && last_m == mnemonic
+        {
+            return Some(last_id);
+        }
         if let Some(&id) = self.species_map.get(&mnemonic) {
+            self.last_species = Some((mnemonic, id));
             return Some(id);
         }
         if self.species_vec.len() >= MAX_INTERNED_SPECIES {
@@ -253,6 +262,7 @@ impl StreamingMetadataBuilder {
             .ok()
             .and_then(NonZeroU16::new)?;
         self.species_map.insert(mnemonic, id);
+        self.last_species = Some((mnemonic, id));
         Some(id)
     }
 
@@ -490,7 +500,11 @@ impl StreamingMetadataBuilder {
         offsets: &[u32],
         sorted_indices: &[u32],
         seq_ids: Option<&[u32]>,
-        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        species_map: &HashMap<
+            SpeciesMnemonic,
+            NonZeroU16,
+            crate::metadata::accession::SpeciesBuildHasher,
+        >,
         use_u24_seq_id: bool,
         page_codec: HeaderPageCodec,
     ) -> anyhow::Result<Vec<Vec<u8>>> {
@@ -783,7 +797,11 @@ struct AccessionSectionFinalizer<'a> {
     accession_offsets: &'a mut Vec<u32>,
     acc_runs: &'a mut Vec<File>,
     species_vec: &'a mut Vec<SpeciesMnemonic>,
-    species_map: &'a mut HashMap<SpeciesMnemonic, NonZeroU16>,
+    species_map: &'a mut HashMap<
+        SpeciesMnemonic,
+        NonZeroU16,
+        crate::metadata::accession::SpeciesBuildHasher,
+    >,
 }
 
 impl AccessionSectionFinalizer<'_> {
@@ -813,7 +831,11 @@ impl AccessionSectionFinalizer<'_> {
 
     fn write_in_memory<W: Write>(
         &mut self,
-        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        species_map: &HashMap<
+            SpeciesMnemonic,
+            NonZeroU16,
+            crate::metadata::accession::SpeciesBuildHasher,
+        >,
         use_u24_seq_id: bool,
         out: &mut W,
     ) -> anyhow::Result<()> {
@@ -879,7 +901,11 @@ impl AccessionSectionFinalizer<'_> {
 
     fn write_external_merge<W: Write>(
         &mut self,
-        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        species_map: &HashMap<
+            SpeciesMnemonic,
+            NonZeroU16,
+            crate::metadata::accession::SpeciesBuildHasher,
+        >,
         use_u24_seq_id: bool,
         out: &mut W,
     ) -> anyhow::Result<()> {
@@ -1054,7 +1080,11 @@ impl ExternalAccMergeBatchState {
 
     fn flush_batch(
         &mut self,
-        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        species_map: &HashMap<
+            SpeciesMnemonic,
+            NonZeroU16,
+            crate::metadata::accession::SpeciesBuildHasher,
+        >,
         use_u24_seq_id: bool,
     ) -> anyhow::Result<()> {
         let count = self.batch_seq_ids.len();
@@ -1094,7 +1124,11 @@ impl ExternalAccMergeBatchState {
     fn push_record(
         &mut self,
         rec: &AccRunRecord,
-        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        species_map: &HashMap<
+            SpeciesMnemonic,
+            NonZeroU16,
+            crate::metadata::accession::SpeciesBuildHasher,
+        >,
         use_u24_seq_id: bool,
     ) -> anyhow::Result<()> {
         let bucket_idx = self.sorted_rank / ACC_BUCKET_SIZE;
@@ -1119,7 +1153,11 @@ impl ExternalAccMergeBatchState {
 
     fn finish_into<W: Write>(
         mut self,
-        species_map: &HashMap<SpeciesMnemonic, NonZeroU16>,
+        species_map: &HashMap<
+            SpeciesMnemonic,
+            NonZeroU16,
+            crate::metadata::accession::SpeciesBuildHasher,
+        >,
         use_u24_seq_id: bool,
         out: &mut W,
     ) -> anyhow::Result<()> {

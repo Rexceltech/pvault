@@ -397,6 +397,44 @@ fn quantize_entropy_bin_from_bits(h: f64) -> EntropyBin {
     }
 }
 
+#[inline]
+fn sum_and_max_u16_20(canon: &[u16]) -> (u32, u16) {
+    let mut s = [0u32; 4];
+    let mut m = [0u16; 4];
+    for chunk in canon.as_chunks::<4>().0 {
+        s[0] += u32::from(chunk[0]);
+        s[1] += u32::from(chunk[1]);
+        s[2] += u32::from(chunk[2]);
+        s[3] += u32::from(chunk[3]);
+        m[0] = m[0].max(chunk[0]);
+        m[1] = m[1].max(chunk[1]);
+        m[2] = m[2].max(chunk[2]);
+        m[3] = m[3].max(chunk[3]);
+    }
+    let total = (s[0] + s[1]) + (s[2] + s[3]);
+    let max_count = m[0].max(m[1]).max(m[2].max(m[3]));
+    (total, max_count)
+}
+
+#[inline]
+fn sum_and_max_u32_20(canon: &[u32]) -> (u32, u32) {
+    let mut s = [0u32; 4];
+    let mut m = [0u32; 4];
+    for chunk in canon.as_chunks::<4>().0 {
+        s[0] += chunk[0];
+        s[1] += chunk[1];
+        s[2] += chunk[2];
+        s[3] += chunk[3];
+        m[0] = m[0].max(chunk[0]);
+        m[1] = m[1].max(chunk[1]);
+        m[2] = m[2].max(chunk[2]);
+        m[3] = m[3].max(chunk[3]);
+    }
+    let total = (s[0] + s[1]) + (s[2] + s[3]);
+    let max_count = m[0].max(m[1]).max(m[2].max(m[3]));
+    (total, max_count)
+}
+
 /// Computes the 2-bit quantized Shannon `EntropyBin` for each centroid column across a cluster
 /// from compact `[u16; 26]` column counts (used when cluster member count `< 65,535`),
 /// reusing `out_bins` (`0` per-cluster heap allocations after warmup) and indexing
@@ -418,20 +456,11 @@ pub fn compute_column_entropy_bins_u16_into(
             | non_canon_counts[4]
             | non_canon_counts[5])
             != 0;
-        let mut total = 0u32;
-        let mut max_count = 0u16;
-        for &c in canon_counts {
-            total += u32::from(c);
-            if c > max_count {
-                max_count = c;
-            }
-        }
+        let (mut total, mut max_count) = sum_and_max_u16_20(canon_counts);
         if has_non_canon {
             for &c in non_canon_counts {
                 total += u32::from(c);
-                if c > max_count {
-                    max_count = c;
-                }
+                max_count = max_count.max(c);
             }
         }
         if total <= 1 || u32::from(max_count) == total {
@@ -499,20 +528,11 @@ pub fn compute_column_entropy_bins_into(
             | non_canon_counts[4]
             | non_canon_counts[5])
             != 0;
-        let mut total = 0u32;
-        let mut max_count = 0u32;
-        for &c in canon_counts {
-            total += c;
-            if c > max_count {
-                max_count = c;
-            }
-        }
+        let (mut total, mut max_count) = sum_and_max_u32_20(canon_counts);
         if has_non_canon {
             for &c in non_canon_counts {
                 total += c;
-                if c > max_count {
-                    max_count = c;
-                }
+                max_count = max_count.max(c);
             }
         }
         if total <= 1 || max_count == total {

@@ -156,7 +156,6 @@ impl PreDecomposedMemberMeta {
             accession,
             PreDecomposedDescMeta::Fallback,
             ProteinExistence::Unknown,
-            ProteinExistence::is_reviewed_accession(accession),
             GeneSymbol::extract_from_header(accession, ""),
         )
     }
@@ -166,18 +165,22 @@ impl PreDecomposedMemberMeta {
     #[must_use]
     pub fn from_member(accession: &str, description: &str, tax_id: Option<TaxId>) -> Self {
         let (desc, pe, gene_symbol) = parse_pre_decomposed_all(accession, description, tax_id);
-        let reviewed = ProteinExistence::is_reviewed_accession(accession);
-        Self::from_member_inner(accession, desc, pe, reviewed, gene_symbol)
+        Self::from_member_inner(accession, desc, pe, gene_symbol)
     }
 
     fn from_member_inner(
         accession: &str,
         desc: PreDecomposedDescMeta,
         pe: ProteinExistence,
-        reviewed: bool,
         gene_symbol: Option<GeneSymbol>,
     ) -> Self {
         let (prefix_kind, rest) = PagePrefixKind::split_prefix(accession);
+        let reviewed = rest.starts_with("sp|")
+            || (accession
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_whitespace)
+                && ProteinExistence::is_reviewed_accession(accession));
         let prefix_len = accession.len() - rest.len();
         let dec = decompose_accession(rest);
         let stem_start = u16::try_from(prefix_len).unwrap_or(0);

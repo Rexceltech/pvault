@@ -189,6 +189,7 @@ struct SinglePassDescTags {
     pe: pvault_core::types::ProteinExistence,
     gn_sym: Option<pvault_core::types::GeneSymbol>,
     rep_gene_sym: Option<pvault_core::types::GeneSymbol>,
+    has_sentinel: bool,
 }
 
 impl SinglePassDescTags {
@@ -198,6 +199,10 @@ impl SinglePassDescTags {
 
         let bytes = description.as_bytes();
         let mut tags = Self::default();
+        if bytes.iter().any(|&b| b.wrapping_sub(1) < 4) {
+            tags.has_sentinel = true;
+            return tags;
+        }
         if bytes.len() < 3 {
             return tags;
         }
@@ -315,20 +320,14 @@ pub(super) fn parse_pre_decomposed_all(
         );
     }
     let bytes = description.as_bytes();
-    if bytes.iter().any(|&b| {
-        b == TAX_ORGANISM_SENTINEL_BYTE
-            || b == REP_ID_EXACT_SENTINEL_BYTE
-            || b == REP_ID_STRIPPED_SENTINEL_BYTE
-            || b == TAX_N1_ORGANISM_SENTINEL_BYTE
-    }) {
+    let tags = SinglePassDescTags::scan(description, tax_id.is_some());
+    if tags.has_sentinel {
         return (
             PreDecomposedDescMeta::Verbatim,
             ProteinExistence::extract_from_description(description),
             GeneSymbol::extract_from_header(accession, description),
         );
     }
-
-    let tags = SinglePassDescTags::scan(description, tax_id.is_some());
     let mut tax_span = PreDecomposedTaxSpan::None;
     let mut tail_start = 0usize;
 
@@ -388,10 +387,13 @@ pub(super) fn parse_pre_decomposed_all(
         None => None,
     };
 
-    let gene_symbol = tags
-        .gn_sym
-        .or(tags.rep_gene_sym)
-        .or_else(|| GeneSymbol::extract_from_accession_only(accession));
+    let gene_symbol = tags.gn_sym.or(tags.rep_gene_sym).or_else(|| {
+        if tags.first_rep_pos.is_some() && rep_match.is_some() {
+            None
+        } else {
+            GeneSymbol::extract_from_accession_only(accession)
+        }
+    });
 
     (
         PreDecomposedDescMeta::Parsed {

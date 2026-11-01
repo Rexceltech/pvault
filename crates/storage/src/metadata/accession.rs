@@ -14,11 +14,52 @@ pub const MAX_INTERNED_SPECIES: usize = 32_767;
 /// Stack-inline (`9-byte` `Copy`) representation of a `1..=8` byte uppercase ASCII species mnemonic
 /// (e.g. `"HUMAN"`, `"ECOLI"`, `"9BACT"`), eliminating heap `String` allocations in `species_set`
 /// and `species_dict`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SpeciesMnemonic {
     bytes: [u8; 8],
     len: u8,
 }
+
+impl std::hash::Hash for SpeciesMnemonic {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // `bytes[len..8]` is guaranteed zero-padded on construction (`from_ascii_bytes`),
+        // so `u64::from_ne_bytes(self.bytes)` uniquely identifies every `1..=8` byte non-NUL ASCII mnemonic.
+        state.write_u64(u64::from_ne_bytes(self.bytes));
+    }
+}
+
+/// Fast 64-bit `SplitMix64` mixer for [`SpeciesMnemonic`] keys (`species_map`).
+#[derive(Default, Clone, Copy)]
+pub struct SpeciesHasher(u64);
+
+impl std::hash::Hasher for SpeciesHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = z ^ (z >> 31);
+    }
+}
+
+/// Zero-overhead `BuildHasher` for `HashMap<SpeciesMnemonic, NonZeroU16, SpeciesBuildHasher>`.
+pub type SpeciesBuildHasher = std::hash::BuildHasherDefault<SpeciesHasher>;
 
 impl SpeciesMnemonic {
     #[inline]

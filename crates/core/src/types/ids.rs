@@ -980,17 +980,36 @@ impl GeneSymbol {
 
     #[inline]
     fn from_uniprot_entry_name(entry_name: &str) -> Option<Self> {
-        let base = entry_name.split('/').next().unwrap_or(entry_name);
-        let base = base.split('.').next().unwrap_or(base);
-        let last_seg = base.rsplit('|').next().unwrap_or(base);
-        let (entry, species) = last_seg.rsplit_once('_')?;
-        if entry.is_empty()
-            || entry.len() > 5
-            || species.is_empty()
-            || species.len() > 5
-            || !species.bytes().all(|b| b.is_ascii_alphanumeric())
-            || Self::is_uniprot_accession_stem(entry)
-        {
+        let bytes = entry_name.as_bytes();
+        let mut base_end = bytes.len();
+        let mut last_pipe = 0usize;
+        let mut last_underscore: Option<usize> = None;
+
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'/' || b == b'.' {
+                base_end = i;
+                break;
+            }
+            if b == b'|' {
+                last_pipe = i + 1;
+                last_underscore = None;
+            } else if b == b'_' {
+                last_underscore = Some(i);
+            }
+        }
+
+        let us_pos = last_underscore?;
+        let entry_len = us_pos.saturating_sub(last_pipe);
+        let sp_len = base_end.saturating_sub(us_pos + 1);
+        if entry_len == 0 || entry_len > 5 || sp_len == 0 || sp_len > 5 {
+            return None;
+        }
+        let species = &bytes[us_pos + 1..base_end];
+        if !species.iter().all(u8::is_ascii_alphanumeric) {
+            return None;
+        }
+        let entry = &entry_name[last_pipe..us_pos];
+        if Self::is_uniprot_accession_stem(entry) {
             return None;
         }
         Self::from_ascii_token(entry)

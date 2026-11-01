@@ -581,7 +581,7 @@ pub(crate) struct CigarClusterBatch {
     pub(crate) cluster_offsets: Vec<u32>,
     pub(crate) rows: Vec<CompactCigarRow>,
     pub(crate) cigar_arena: Vec<u8>,
-    max_clusters: usize,
+    pub(crate) max_clusters: usize,
     max_rows: usize,
     max_bytes: usize,
 }
@@ -717,6 +717,21 @@ where
         return Ok(Vec::new());
     }
     let num_clusters = end_cluster - start_cluster;
+    let max_threads = rayon::current_num_threads().max(1);
+    if num_clusters == 1 || max_threads == 1 {
+        let mut scratch = S::default();
+        let mut slots = Vec::with_capacity(num_clusters);
+        for rel_idx in 0..num_clusters {
+            let c_idx = start_cluster + rel_idx;
+            let cid = batch.cluster_cids[c_idx];
+            let s = batch.cluster_offsets[c_idx] as usize;
+            let e = batch.cluster_offsets[c_idx + 1] as usize;
+            let res = map_cluster(&mut scratch, cid, &batch.rows[s..e], &batch.cigar_arena)?;
+            slots.push(res);
+        }
+        return Ok(slots);
+    }
+
     let order: Vec<(usize, u64)> = (0..num_clusters)
         .map(|rel_idx| {
             let c_idx = start_cluster + rel_idx;
@@ -731,13 +746,15 @@ where
             (rel_idx, weight)
         })
         .collect();
-    let stripes = pvault_storage::writer::partition_work_balanced_stripes(
-        order,
-        HEAVY_CIGAR_CLUSTER_WEIGHT_THRESHOLD,
-    );
+    let heavy_threshold = if num_clusters <= max_threads.saturating_mul(16) {
+        0
+    } else {
+        HEAVY_CIGAR_CLUSTER_WEIGHT_THRESHOLD
+    };
+    let stripes = pvault_storage::writer::partition_work_balanced_stripes(order, heavy_threshold);
 
     let next_stripe = std::sync::atomic::AtomicUsize::new(0);
-    let worker_count = rayon::current_num_threads().max(1).min(stripes.len());
+    let worker_count = max_threads.min(stripes.len());
     let stripe_res = (0..worker_count)
         .into_par_iter()
         .with_max_len(1)

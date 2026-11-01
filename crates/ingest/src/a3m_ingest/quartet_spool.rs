@@ -1958,6 +1958,8 @@ fn parse_colabfold_tsv_quartet_bucketed_sequential_into_sink<S: QuartetClusterSi
 
     let prefetcher = BucketArenaPrefetcher::spawn(active_buckets, comp_slab, soft_max_bytes)?;
     let mut cluster_count = 0usize;
+    let mut single_batch = CigarClusterBatch::new();
+    let mut raw_rows_scratch = Vec::with_capacity(64 * 1024);
 
     while let Some(PrefetchedBucket {
         aln_spool,
@@ -1970,15 +1972,33 @@ fn parse_colabfold_tsv_quartet_bucketed_sequential_into_sink<S: QuartetClusterSi
         // can read bucket `b + 1` while the 8 Rayon threads sort slots and encode clusters for `b`.
         prefetcher.recycle_comp_slab(comp_slab);
         bucket_arena.sort_and_build_prefix_directory();
-        if let Some(aln_reader) = aln_spool.into_reader()? {
+        let bucket_cluster_count = aln_spool.cluster_count;
+        if let Some(mut aln_reader) = aln_spool.into_reader()? {
             let source = BatchRecordSource::BucketArena {
                 arena: &bucket_arena,
                 orphan_headers: &orphan_headers,
             };
-            let batch_reader = BucketAlnBatchReader::spawn(aln_reader)?;
-            while let Some(batch) = batch_reader.next_batch()? {
-                cluster_count += sink.emit_batch_from_source(&source, &batch)?;
-                batch_reader.recycle_batch(batch);
+            if bucket_cluster_count <= single_batch.max_clusters {
+                loop {
+                    single_batch.clear();
+                    let eof = read_next_bucket_aln_batch_with_scratch(
+                        &mut aln_reader,
+                        &mut single_batch,
+                        &mut raw_rows_scratch,
+                    )?;
+                    if !single_batch.is_empty() {
+                        cluster_count += sink.emit_batch_from_source(&source, &single_batch)?;
+                    }
+                    if eof {
+                        break;
+                    }
+                }
+            } else {
+                let batch_reader = BucketAlnBatchReader::spawn(aln_reader)?;
+                while let Some(batch) = batch_reader.next_batch()? {
+                    cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+                    batch_reader.recycle_batch(batch);
+                }
             }
         }
     }
