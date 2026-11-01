@@ -272,7 +272,9 @@ impl FilterSortOrder {
             Self::MwDesc => b.biophysics.mw_da.total_cmp(&a.biophysics.mw_da),
             Self::A280Desc => b.biophysics.a280.total_cmp(&a.biophysics.a280),
         };
-        primary.then_with(|| a.seq_id.cmp(&b.seq_id))
+        primary
+            .then_with(|| a.vault.cmp(&b.vault))
+            .then_with(|| a.seq_id.cmp(&b.seq_id))
     }
 }
 
@@ -1413,6 +1415,8 @@ impl FilterPageRequest {
 /// Paginated sequence record materialized via `RoaringBitmap::select(rank)` with 1D biophysical metrics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FilteredSeqRecordDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
     pub seq_id: u32,
     pub cluster_id: u32,
     pub is_centroid: bool,
@@ -1487,11 +1491,35 @@ impl FilterClusterSortOrder {
             Self::CentroidLenAsc => "len_asc",
         }
     }
+
+    /// Compares two materialized [`FilteredClusterRecordDto`] records with deterministic
+    /// `(primary_metric, vault, cluster_id)` tie-breaking (`INV-FED-SORT-ORDER-2`).
+    #[inline]
+    #[must_use]
+    pub fn compare_records(
+        self,
+        a: &FilteredClusterRecordDto,
+        b: &FilteredClusterRecordDto,
+    ) -> core::cmp::Ordering {
+        let primary = match self {
+            Self::ClusterIdAsc => a.cluster_id.cmp(&b.cluster_id),
+            Self::MatchedMembersDesc => b.matched_member_count.cmp(&a.matched_member_count),
+            Self::MatchedMembersAsc => a.matched_member_count.cmp(&b.matched_member_count),
+            Self::MembersDesc => b.member_count.cmp(&a.member_count),
+            Self::CentroidLenDesc => b.centroid_len.cmp(&a.centroid_len),
+            Self::CentroidLenAsc => a.centroid_len.cmp(&b.centroid_len),
+        };
+        primary
+            .then_with(|| a.vault.cmp(&b.vault))
+            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+    }
 }
 
 /// Paginated cluster record materialized for `WHERE` filter queries with $\ge 1$ matching member sequence (`INV-WHERE-CLUSTER-PROJECTION-2`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilteredClusterRecordDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
     pub cluster_id: u32,
     pub family_id: Option<u32>,
     pub family_name: Option<String>,

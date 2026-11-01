@@ -514,6 +514,7 @@ impl<S: VaultStorage> VaultService<S> {
                 let has_3d = self.has_3d_for_seq(seq_id);
 
                 records.push(FilteredSeqRecordDto {
+                    vault: None,
                     seq_id: raw_id,
                     cluster_id: cluster_id.get(),
                     is_centroid: entry.local_delta_len == 0,

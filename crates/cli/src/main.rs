@@ -488,9 +488,9 @@ pub(crate) struct LookupArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct FilterArgs {
-    /// Path to the `.pvault` file
-    #[arg(short, long)]
-    pub(crate) vault: PathBuf,
+    /// Path(s) to `.pvault` file(s) (accepts comma-separated paths or repeated `--vault`)
+    #[arg(short, long, value_delimiter = ',', required = true)]
+    pub(crate) vault: Vec<PathBuf>,
     /// SQL-style 4-tier filter expression (e.g. `"tax_id = 9606 AND len IN 150..350 AND gravy < 0 AND plddt >= 85"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,

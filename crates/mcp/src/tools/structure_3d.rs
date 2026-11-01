@@ -121,7 +121,7 @@ impl<S: VaultStorage> McpServer<S> {
     /// and superposition-free Cα lDDT, with optional PDB file export (`output_pdb_path`, `state_idx`).
     pub(crate) fn tool_measure_3d_geometry(&self, args: &Value) -> anyhow::Result<Value> {
         let params: Measure3dGeometryParams = serde_json::from_value(args.clone())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
+        let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
         let mut contact_pairs = Vec::with_capacity(params.residue_pairs.len().min(16));
         for &[r1, r2] in params.residue_pairs.iter().take(16) {
             let p1 =
@@ -131,14 +131,41 @@ impl<S: VaultStorage> McpServer<S> {
             contact_pairs.push(ResidueContactQuery::new(MemberPos(p1), MemberPos(p2)));
         }
         let target = params.resolve_target()?;
-        let mut dto = match target {
+        let (svc, mut dto) = match target {
             pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
+                if resolved.targets.len() > 1 {
+                    anyhow::bail!(
+                        "Vault-local numeric seq_id selector requires a single concrete .pvault target"
+                    );
+                }
+                let svc = self.service_for_vault(params.vault.as_deref())?;
                 let query =
                     Geometry3dQuery::new(seq_id, contact_pairs, DEFAULT_HINGE_AMPLITUDE_RAD);
-                svc.measure_3d_geometry(&query)?
+                let dto = svc.measure_3d_geometry(&query)?;
+                (svc, dto)
             }
             pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
-                svc.measure_3d_by_accession(acc, contact_pairs, DEFAULT_HINGE_AMPLITUDE_RAD)?
+                let mut found = None;
+                let mut last_err = None;
+                for (_, cand_svc) in &resolved.targets {
+                    match cand_svc.measure_3d_by_accession(
+                        acc,
+                        contact_pairs.clone(),
+                        DEFAULT_HINGE_AMPLITUDE_RAD,
+                    ) {
+                        Ok(d) => {
+                            found = Some((cand_svc.clone(), d));
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(pair) = found {
+                    pair
+                } else {
+                    return Err(last_err
+                        .unwrap_or_else(|| anyhow::anyhow!("3D structure not found for '{acc}'")));
+                }
             }
         };
         if let Some(ref mut sc) = dto.spatial_conservation {

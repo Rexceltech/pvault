@@ -24,7 +24,7 @@ use pvault_query::dsl::{
 use pvault_query::reader::{ClusterSelector, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
     FederatedDedupMode, MetadataFilterSpec, MotifSpanDto, PrositeSampleHitDto, VaultService,
-    federated_search_prosite,
+    federated_filter_metadata_with_summary, federated_search_prosite,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -567,11 +567,11 @@ impl<S: VaultStorage> McpServer<S> {
         sort_order: FilterSortOrder,
     ) -> anyhow::Result<Value> {
         let expr = FilterExpr::parse_opt(params.where_clause.as_deref())?;
+        let borrowed: Vec<(&str, VaultService<S>)> = targets
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.clone()))
+            .collect();
         if let Some((motif_raw, rest_expr)) = extract_standalone_prosite_query(&expr) {
-            let borrowed: Vec<(&str, VaultService<S>)> = targets
-                .iter()
-                .map(|(n, s)| (n.as_str(), s.clone()))
-                .collect();
             let top_limit = NonZeroU32::new(u32::from(params.limit.unwrap_or(10).clamp(1, 32)))
                 .unwrap_or(NonZeroU32::MIN);
             let filter = MetadataFilterSpec::new(rest_expr)
@@ -605,46 +605,55 @@ impl<S: VaultStorage> McpServer<S> {
 
         let mask = params.projection_mask();
         let page_limit = params.limit.map_or(8, |l| l.min(16));
-        let page = FilterPageRequest::new_interactive(0, Some(page_limit)).with_sort(sort_order);
-        let mut total_matched_seqs = 0u64;
-        let mut total_matched_clusters = 0u64;
-        let mut combined_records = Vec::new();
-        for (v_name, svc) in targets {
-            let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
-            let Ok(report) = svc.filter_metadata_with_summary(&spec) else {
+        let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
+            .with_sort(sort_order);
+        let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
+        let summary = federated_filter_metadata_with_summary(&borrowed, &spec)?;
+
+        let mut motif_patterns = Vec::new();
+        extract_positive_prosite_patterns(&expr, &mut motif_patterns);
+        let mut combined_records = Vec::with_capacity(summary.records.len());
+        for rec in &summary.records {
+            let Some((_, svc)) = targets
+                .iter()
+                .find(|(n, _)| rec.vault.as_deref() == Some(n.as_str()))
+                .or_else(|| targets.first())
+            else {
                 continue;
             };
-            total_matched_seqs = total_matched_seqs.saturating_add(report.bitmap.len());
-            total_matched_clusters =
-                total_matched_clusters.saturating_add(report.summary.matched_cluster_count);
-            let mut motif_patterns = Vec::new();
-            extract_positive_prosite_patterns(&expr, &mut motif_patterns);
-            for rec in &report.summary.records {
-                let mut formatted = format_filter_record_inline(
-                    svc.reader(),
-                    rec,
-                    mask,
-                    sort_order,
-                    &motif_patterns,
-                );
-                if let Some(obj) = formatted.as_object_mut() {
-                    obj.insert("vault".to_owned(), json!(v_name));
-                }
-                combined_records.push(formatted);
-                if combined_records.len() >= usize::from(page_limit) {
-                    break;
-                }
+            let mut formatted =
+                format_filter_record_inline(svc.reader(), rec, mask, sort_order, &motif_patterns);
+            if let (Some(obj), Some(v_name)) = (formatted.as_object_mut(), rec.vault.as_deref()) {
+                obj.insert("vault".to_owned(), json!(v_name));
             }
+            combined_records.push(formatted);
         }
-        Ok(json!({
+        let returned_count = combined_records.len();
+        let mut out = json!({
             "handle_id": Value::Null,
             "vault": target_label,
-            "matched_seq_count": total_matched_seqs,
-            "matched_cluster_count": total_matched_clusters,
-            "returned_count": combined_records.len(),
-            "sort": sort_order.as_str(),
+            "matched_seq_count": summary.matched_seq_count,
+            "matched_cluster_count": summary.matched_cluster_count,
+            "offset": summary.offset,
+            "limit": summary.limit,
+            "returned_count": returned_count,
+            "sort": summary.sort.as_str(),
+            "has_more": summary.has_more,
             "records": combined_records,
-        }))
+        });
+        if mask.has_histograms() {
+            out["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
+            out["top_tax_ids"] = json!(summary.top_tax_ids);
+            out["top_superkingdoms"] = json!(summary.top_superkingdoms);
+        }
+        if summary.has_more {
+            out["next_offset"] = json!(
+                summary
+                    .offset
+                    .saturating_add(u64::try_from(returned_count).unwrap_or(0))
+            );
+        }
+        Ok(out)
     }
 
     pub(super) fn export_filter_bitmap_records(
@@ -752,7 +761,11 @@ impl<S: VaultStorage> McpServer<S> {
         let mask = params.projection_mask();
 
         let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
-        if resolved.targets.len() > 1 {
+        let has_handle_vault = FilterExpr::parse_opt(params.where_clause.as_deref())
+            .ok()
+            .and_then(|e| self.find_handle_vault_in_expr(&e))
+            .is_some();
+        if resolved.targets.len() > 1 && !has_handle_vault {
             return Self::filter_metadata_federated(
                 &resolved.target_label,
                 &resolved.targets,

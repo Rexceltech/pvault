@@ -805,19 +805,7 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
     assert!(ov["vault_groups"]["curated"].is_array());
 
     // 2. Smart default vault routing on pvault_inspect_cluster(family_name: "PF00001") + where scoping
-    let insp_all = server.call_tool(
-        "pvault_inspect_cluster",
-        &json!({ "family_name": "PF00001" }),
-    )?;
-    assert_eq!(insp_all["vault"].as_str(), Some("pfam_a"));
-    assert_eq!(insp_all["member_count"].as_u64(), Some(16));
-
-    let insp_human = server.call_tool(
-        "pvault_inspect_cluster",
-        &json!({ "family_name": "PF00001", "where": "tax_id = 9606" }),
-    )?;
-    assert_eq!(insp_human["vault"].as_str(), Some("pfam_a"));
-    assert_eq!(insp_human["member_count"].as_u64(), Some(8));
+    verify_federated_group_mcp_routing(&mut server)?;
 
     // 3. Smart default vault routing on pvault_filter_metadata(where: "family = 'PF00002'")
     let filt = server.call_tool(
@@ -869,6 +857,52 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
     verify_wide_file_exports(&mut server, &tmp_dir)?;
 
     std::fs::remove_dir_all(&tmp_dir)?;
+    Ok(())
+}
+
+fn verify_federated_group_mcp_routing<S: pvault_storage::backend::VaultStorage>(
+    server: &mut McpServer<S>,
+) -> anyhow::Result<()> {
+    let insp_all = server.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "family_name": "PF00001" }),
+    )?;
+    assert_eq!(insp_all["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(insp_all["member_count"].as_u64(), Some(16));
+
+    let insp_group = server.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "curated", "family_name": "PF00001" }),
+    )?;
+    assert_eq!(insp_group["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(insp_group["member_count"].as_u64(), Some(16));
+
+    let fed_meta = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "curated",
+            "where": "tax_id = 9606",
+            "offset": 1,
+            "limit": 3,
+            "include": ["histograms"]
+        }),
+    )?;
+    assert_eq!(fed_meta["vault"].as_str(), Some("curated"));
+    assert_eq!(fed_meta["matched_seq_count"].as_u64(), Some(25));
+    assert_eq!(fed_meta["matched_cluster_count"].as_u64(), Some(4));
+    assert_eq!(fed_meta["offset"].as_u64(), Some(1));
+    assert_eq!(fed_meta["returned_count"].as_u64(), Some(3));
+    assert_eq!(fed_meta["has_more"].as_bool(), Some(true));
+    assert_eq!(fed_meta["next_offset"].as_u64(), Some(4));
+    assert!(fed_meta["length_bucket_histogram"].is_array());
+    assert!(fed_meta["top_tax_ids"].is_array());
+
+    let insp_human = server.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "family_name": "PF00001", "where": "tax_id = 9606" }),
+    )?;
+    assert_eq!(insp_human["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(insp_human["member_count"].as_u64(), Some(8));
     Ok(())
 }
 

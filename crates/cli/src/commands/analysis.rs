@@ -11,7 +11,8 @@ use pvault_query::reader::{
 };
 use pvault_query::service::{
     FederatedDedupMode, MetadataFilterSpec, SequenceLookupRecordDto, VaultService,
-    federated_lookup, federated_resolve_domain_architecture,
+    federated_export_filtered_fasta, federated_filter_metadata_with_summary, federated_lookup,
+    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use std::fs::File;
@@ -199,11 +200,68 @@ pub(crate) fn cmd_lookup(
     write_lookup_records(&records, args.format, &mut out)
 }
 
+fn cmd_filter_federated(
+    args: &FilterArgs,
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let services = open_vault_services(&args.vault, explicit_p3d)?;
+    let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.clone()))
+        .collect();
+    let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
+    let page = FilterPageRequest::new_interactive(args.offset, Some(page_limit));
+    let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
+    let export_limit = if args.all { u16::MAX } else { page_limit };
+    let export_page = FilterPageRequest {
+        offset: args.offset,
+        limit: export_limit,
+        sort: spec.page.sort,
+    };
+    let mut out = std::io::stdout().lock();
+
+    match args.format {
+        CliOutputFormat::Json => {
+            let mut summary = federated_filter_metadata_with_summary(&refs, &spec)?;
+            if args.all {
+                let all_records =
+                    federated_materialize_filtered_seq_page(&refs, &spec, export_page)?;
+                summary.offset = args.offset;
+                summary.limit = u16::try_from(all_records.len()).unwrap_or(u16::MAX);
+                summary.has_more = false;
+                summary.records = all_records;
+            }
+            writeln!(out, "{}", serde_json::to_string_pretty(&summary)?)?;
+        }
+        CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
+            let records = federated_materialize_filtered_seq_page(&refs, &spec, export_page)?;
+            for rec in records {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}",
+                    rec.seq_id, rec.accession, rec.description
+                )?;
+            }
+        }
+        CliOutputFormat::Fasta | CliOutputFormat::A3m => {
+            let fasta = federated_export_filtered_fasta(&refs, &spec, export_page)?;
+            out.write_all(&fasta)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn cmd_filter(
     args: &FilterArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    if args.vault.len() > 1 {
+        return cmd_filter_federated(args, explicit_p3d);
+    }
+    let Some(first_vault) = args.vault.first() else {
+        anyhow::bail!("At least one --vault path is required");
+    };
+    let service = open_vault_service(first_vault, explicit_p3d)?;
     let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
     let page = if matches!(args.format, CliOutputFormat::Json) && !args.all {
         FilterPageRequest::new_interactive(args.offset, Some(page_limit))

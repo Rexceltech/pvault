@@ -378,10 +378,18 @@ impl<S: VaultStorage> McpServer<S> {
         family_name: Option<&str>,
         where_clause: Option<&str>,
     ) -> anyhow::Result<(String, VaultService<S>)> {
+        let resolved_targets = self.resolve_vault_targets(vault_name)?.targets;
+        let is_default_req = Self::is_default_vault_request(vault_name);
         let (primary_name, primary_svc) = self.resolve_primary_vault(vault_name)?;
-        if !Self::is_default_vault_request(vault_name) {
+        if !is_default_req && resolved_targets.len() <= 1 {
             return Ok((primary_name, primary_svc));
         }
+
+        let candidates: Vec<(String, VaultService<S>)> = if resolved_targets.len() > 1 {
+            resolved_targets
+        } else {
+            self.sorted_named_vault_candidates()
+        };
 
         if let Some(fam) = family_name.map(str::trim).filter(|s| !s.is_empty())
             && primary_svc
@@ -389,13 +397,13 @@ impl<S: VaultStorage> McpServer<S> {
                 .resolve_cluster(ClusterSelector::ByFamily(fam))
                 .is_err()
         {
-            for (cand_name, cand_svc) in self.sorted_named_vault_candidates() {
+            for (cand_name, cand_svc) in &candidates {
                 if cand_svc
                     .reader()
                     .resolve_cluster(ClusterSelector::ByFamily(fam))
                     .is_ok()
                 {
-                    return Ok((cand_name, cand_svc));
+                    return Ok((cand_name.clone(), cand_svc.clone()));
                 }
             }
         }
@@ -410,9 +418,9 @@ impl<S: VaultStorage> McpServer<S> {
                 return Ok(resolved);
             }
             if Self::expr_has_tier_pred(&expr) && primary_svc.reader().domain_sidecar().is_none() {
-                for (cand_name, cand_svc) in self.sorted_named_vault_candidates() {
+                for (cand_name, cand_svc) in &candidates {
                     if cand_svc.reader().domain_sidecar().is_some() {
-                        return Ok((cand_name, cand_svc));
+                        return Ok((cand_name.clone(), cand_svc.clone()));
                     }
                 }
             }
@@ -420,12 +428,12 @@ impl<S: VaultStorage> McpServer<S> {
                 && let Ok(primary_bm) = primary_svc.evaluate_filter_expr(&fam_pred)
                 && primary_bm.is_empty()
             {
-                for (cand_name, cand_svc) in self.sorted_named_vault_candidates() {
+                for (cand_name, cand_svc) in &candidates {
                     if cand_svc
                         .evaluate_filter_expr(&fam_pred)
                         .is_ok_and(|bm| !bm.is_empty())
                     {
-                        return Ok((cand_name, cand_svc));
+                        return Ok((cand_name.clone(), cand_svc.clone()));
                     }
                 }
             }
@@ -434,7 +442,7 @@ impl<S: VaultStorage> McpServer<S> {
         Ok((primary_name, primary_svc))
     }
 
-    fn find_handle_vault_in_expr(&self, expr: &FilterExpr) -> Option<String> {
+    pub(crate) fn find_handle_vault_in_expr(&self, expr: &FilterExpr) -> Option<String> {
         match expr {
             FilterExpr::Handle(raw) => self
                 .handles
