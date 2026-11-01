@@ -2541,3 +2541,57 @@ fn test_companion_pvtax_clade_predicates_and_superkingdom_summary() -> anyhow::R
 
     Ok(())
 }
+
+#[test]
+fn test_centroid_subset_cluster_count_fastpath_and_non_run_bitmaps() -> anyhow::Result<()> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamA\n",
+        "#=GF AC PF00001.1\n",
+        "A1_HUMAN/1-12  ACDEFGHIKLMN\n",
+        "A2_HUMAN/1-12  ACDEFGHIKLMP\n",
+        "A3_MOUSE/1-12  ACDEFGHIKLMQ\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamB\n",
+        "#=GF AC PF00002.1\n",
+        "B1_HUMAN/1-12  WVPQRSTVWYAC\n",
+        "B2_ECOLI/1-12  WVPQRSTVWYAD\n",
+        "//\n",
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("centroid_fastpath.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let service = VaultService::new(Arc::clone(&reader));
+
+    let centroid_spec = MetadataFilterSpec::parse_where(Some("is_centroid = true AND len >= 10"))?;
+    assert!(centroid_spec.expr.is_centroid_subset());
+    let centroid_rep = service.filter_metadata_with_summary(&centroid_spec)?;
+    assert_eq!(centroid_rep.summary.matched_seq_count, 2);
+    assert_eq!(
+        centroid_rep.summary.matched_cluster_count,
+        reader.count_clusters_for_bitmap(&centroid_rep.bitmap)
+    );
+    assert!(!centroid_rep.bitmap.clone().remove_run_compression());
+
+    let motif_centroid_spec =
+        MetadataFilterSpec::parse_where(Some("is_centroid = true AND motif = 'A-C-D'"))?;
+    assert!(motif_centroid_spec.expr.is_centroid_subset());
+    let motif_rep = service.filter_metadata_with_summary(&motif_centroid_spec)?;
+    assert_eq!(motif_rep.summary.matched_seq_count, 1);
+    assert_eq!(motif_rep.summary.matched_cluster_count, 1);
+
+    let non_centroid_spec = MetadataFilterSpec::parse_where(Some("len >= 10"))?;
+    assert!(!non_centroid_spec.expr.is_centroid_subset());
+    let all_rep = service.filter_metadata_with_summary(&non_centroid_spec)?;
+    assert_eq!(all_rep.summary.matched_seq_count, 5);
+    assert_eq!(all_rep.summary.matched_cluster_count, 2);
+    assert!(!all_rep.bitmap.clone().remove_run_compression());
+
+    Ok(())
+}

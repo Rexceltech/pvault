@@ -20,7 +20,9 @@ pub mod page_builder;
 pub mod page_slot_codec;
 
 pub use crate::spool::CrcFileWriter;
-pub use builder::{ExternalRunBudget, MonotonicRunBitmap, StreamingMetadataBuilder};
+pub use builder::{
+    ExternalRunBudget, MonotonicRunBitmap, StreamingMetadataBuilder, insert_range_non_run,
+};
 pub use csr::{CsrStringSpool, ZeroCopyStringTable};
 pub use index::{
     DecodedAccessionStemEntry, MetadataIndex, MetadataMadviseSpans, RoaringKeyRange,

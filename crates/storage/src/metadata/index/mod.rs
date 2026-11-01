@@ -1422,8 +1422,15 @@ impl MetadataIndex {
     }
 
     #[inline]
+    fn deserialize_non_run_bitmap(slice: &[u8]) -> Option<RoaringBitmap> {
+        let mut bm = RoaringBitmap::deserialize_unchecked_from(slice).ok()?;
+        bm.remove_run_compression();
+        Some(bm)
+    }
+
+    #[inline]
     fn deserialize_entry_bitmap(&self, entry: BitmapIndexEntryV2) -> Option<RoaringBitmap> {
-        RoaringBitmap::deserialize_unchecked_from(self.bitmap_slice_for_entry(entry)?).ok()
+        Self::deserialize_non_run_bitmap(self.bitmap_slice_for_entry(entry)?)
     }
 
     fn deserialize_dir_bitmap_arc_cached(
@@ -1438,7 +1445,7 @@ impl MetadataIndex {
         }
         let (entry, _) = self.binary_search_bitmap_dir_with_rank(dir_span, dir_count, key)?;
         let raw_slice = self.bitmap_slice_for_entry(entry)?;
-        let bm = Arc::new(RoaringBitmap::deserialize_unchecked_from(raw_slice).ok()?);
+        let bm = Arc::new(Self::deserialize_non_run_bitmap(raw_slice)?);
         if raw_slice.len() <= BoundedBitmapCache::MAX_CACHEABLE_SERIALIZED_BYTES {
             self.hot_bitmaps.insert(cache_key, Arc::clone(&bm));
         }
@@ -1731,7 +1738,7 @@ impl MetadataIndex {
                 .raw_bytes
                 .get(self.data.length_bitmap_spans[idx].clone())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| RoaringBitmap::deserialize_unchecked_from(s).ok())
+                .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
         })
     }
@@ -1746,7 +1753,7 @@ impl MetadataIndex {
                 .raw_bytes
                 .get(self.data.pe_bitmap_spans[idx].clone())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| RoaringBitmap::deserialize_unchecked_from(s).ok())
+                .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
         })
     }
@@ -1760,7 +1767,7 @@ impl MetadataIndex {
                 .raw_bytes
                 .get(self.data.reviewed_bitmap_span.clone())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| RoaringBitmap::deserialize_unchecked_from(s).ok())
+                .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
         })
     }
@@ -1815,7 +1822,7 @@ impl MetadataIndex {
         {
             return Some(RoaringBitmap::new());
         }
-        RoaringBitmap::deserialize_unchecked_from(slice).ok()
+        Self::deserialize_non_run_bitmap(slice)
     }
 
     /// Resolves an exact gene symbol (case-insensitive, e.g. `"TP53"` or `"dnaK"`) in $O(\log G)$

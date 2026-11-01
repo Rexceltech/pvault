@@ -9,7 +9,7 @@ use roaring::RoaringBitmap;
 
 pub(super) const PARALLEL_CANDIDATE_GALLOP_MIN_SEQS: u64 = 4_096;
 
-const MAX_LINEAR_CLUSTER_SKIP_SEQS: u64 = 64;
+const PARALLEL_CLUSTER_COUNT_MIN_SEQS: u64 = 32_768;
 
 impl<S: VaultStorage> VaultReader<S> {
     /// Counts the number of unique clusters containing at least one sequence from `seed_members`
@@ -20,8 +20,9 @@ impl<S: VaultStorage> VaultReader<S> {
     /// disjoint `ClusterDir` shards when both `seed_members` and `ClusterDir` are large.
     #[must_use]
     pub fn count_clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> u64 {
-        if seed_members.is_empty() {
-            return 0;
+        let seed_len = seed_members.len();
+        if seed_len <= 1 {
+            return seed_len;
         }
         let view = self.index_view();
         let clusters = view.clusters();
@@ -38,7 +39,7 @@ impl<S: VaultStorage> VaultReader<S> {
             return singleton_count;
         }
         let stride = self.cluster_stride_first_seq(clusters);
-        if seed_members.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
+        if seed_len >= PARALLEL_CLUSTER_COUNT_MIN_SEQS && clusters.len() >= 4_096 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = clusters
                 .len()
@@ -299,19 +300,10 @@ pub(super) fn advance_iter_past_cluster(
 #[inline]
 pub(super) fn advance_iter_past_cluster_from(
     iter: &mut roaring::bitmap::Iter<'_>,
-    cur_seq: u32,
+    _cur_seq: u32,
     next_seq: u64,
 ) -> Option<u32> {
-    let remaining = next_seq.saturating_sub(u64::from(cur_seq));
-    if remaining <= MAX_LINEAR_CLUSTER_SKIP_SEQS {
-        loop {
-            let next_cand = iter.next()?;
-            if u64::from(next_cand) >= next_seq {
-                return Some(next_cand);
-            }
-        }
-    }
-    for _ in 0..8 {
+    for _ in 0..2 {
         let next_cand = iter.next()?;
         if u64::from(next_cand) >= next_seq {
             return Some(next_cand);
@@ -452,5 +444,49 @@ mod tests {
         // Large cluster [68..300) (remaining = 232 > 64, advance_to path).
         let next_after_large = advance_iter_past_cluster_from(&mut iter_small, 68, 300);
         assert_eq!(next_after_large, Some(500));
+    }
+
+    #[test]
+    fn insert_range_non_run_and_monotonic_run_bitmap_never_create_run_containers() {
+        use crate::metadata::{MonotonicRunBitmap, insert_range_non_run};
+
+        // Short runs (<= 32), medium runs (<= 4096), dense (> 4096), full container (65,536),
+        // multi-container spans, and non-monotonic overlapping ranges.
+        let mut bm = RoaringBitmap::new();
+        insert_range_non_run(&mut bm, 10, 12); // len 2
+        insert_range_non_run(&mut bm, 20, 52); // len 32
+        insert_range_non_run(&mut bm, 100, 300); // len 200 (Array)
+        insert_range_non_run(&mut bm, 1_000, 6_000); // len 5,000 (Bitmap)
+        insert_range_non_run(&mut bm, 65_536, 131_072); // exact full 65,536 container
+        insert_range_non_run(&mut bm, 131_000, 200_100); // cross-boundary + overlapping non-monotonic
+        insert_range_non_run(&mut bm, 50, 150); // non-monotonic overlap into container 0
+
+        let mut expected = RoaringBitmap::new();
+        expected.insert_range(10..12);
+        expected.insert_range(20..52);
+        expected.insert_range(100..300);
+        expected.insert_range(1_000..6_000);
+        expected.insert_range(65_536..131_072);
+        expected.insert_range(131_000..200_100);
+        expected.insert_range(50..150);
+
+        assert_eq!(bm, expected);
+        assert!(
+            !bm.clone().remove_run_compression(),
+            "insert_range_non_run must never leave Store::Run containers in memory"
+        );
+
+        let mut run_builder = MonotonicRunBitmap::new();
+        for id in 5..8 {
+            run_builder.push_monotonic(id);
+        }
+        run_builder.push_monotonic_range(100..5_000);
+        run_builder.push_monotonic_range(65_536..131_072);
+        let built = run_builder.into_bitmap();
+        assert!(
+            !built.clone().remove_run_compression(),
+            "MonotonicRunBitmap must never leave Store::Run containers in memory"
+        );
+        assert_eq!(built.len(), 3 + 4_900 + 65_536);
     }
 }

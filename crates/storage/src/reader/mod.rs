@@ -314,8 +314,9 @@ impl<S: VaultStorage> VaultReader<S> {
             FamilyMappingMode::IdentityClusterCentroid | FamilyMappingMode::ExplicitFamilyNames => {
                 let cid = ClusterId::new(family_id.get())?;
                 let meta = self.cluster_meta(cid)?;
+                let range = meta.seq_id_range();
                 let mut bm = RoaringBitmap::new();
-                bm.insert_range(meta.seq_id_range());
+                crate::metadata::insert_range_non_run(&mut bm, range.start, range.end);
                 Some(bm)
             }
             FamilyMappingMode::GeneralDisjointBitmaps => self.metadata.bitmap_for_family(family_id),
@@ -482,7 +483,7 @@ impl<S: VaultStorage> VaultReader<S> {
 
         current.unwrap_or_else(|| {
             let mut all = RoaringBitmap::new();
-            all.insert_range(0..total_seqs);
+            crate::metadata::insert_range_non_run(&mut all, 0, total_seqs);
             all
         })
     }

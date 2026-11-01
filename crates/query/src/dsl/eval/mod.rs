@@ -74,6 +74,24 @@ impl FilterExpr {
             }
         }
     }
+
+    /// Returns `true` when every sequence satisfying `self` is guaranteed to be a cluster
+    /// centroid (`is_centroid == true`), which implies a 1-to-1 bijection between matched
+    /// sequences and matched clusters (`matched_cluster_count == bitmap.len()`, `INV-CLUSTER-COUNT-FASTPATH-3`).
+    #[must_use]
+    pub fn is_centroid_subset(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::All | Self::Handle(_) | Self::Bitmap(_) | Self::ClustersOf(_) | Self::Not(_) => {
+                false
+            }
+            Self::Pred(p) => matches!(p, FieldPredicate::IsCentroid(true)),
+            Self::And(children) => children.iter().any(Self::is_centroid_subset),
+            Self::Or(children) => {
+                !children.is_empty() && children.iter().all(Self::is_centroid_subset)
+            }
+        }
+    }
 }
 
 fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
@@ -95,7 +113,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let num_seqs = self.reader().metadata().num_seqs();
         let mut all = RoaringBitmap::new();
-        all.insert_range(0..num_seqs);
+        pvault_storage::metadata::insert_range_non_run(&mut all, 0, num_seqs);
         all
     }
 
@@ -234,11 +252,15 @@ impl<S: VaultStorage> VaultService<S> {
             }
             let branch = self.eval_expr_with_candidates(child, branch_cands)?;
             if !branch.is_empty() {
-                union_bm |= &branch;
                 if idx + 1 < sorted.len()
                     && let Some(rem) = &mut remaining
                 {
                     *rem -= &branch;
+                }
+                if union_bm.is_empty() {
+                    union_bm = branch;
+                } else {
+                    union_bm |= branch;
                 }
             }
         }
@@ -539,6 +561,9 @@ impl<S: VaultStorage> VaultService<S> {
                 (cluster_cnt, buckets, tax_sum, records_res?)
             } else {
                 let cluster_cnt = match cluster_count_source {
+                    ClusterCountSource::ComputeFromClusterDir if matched_seq_count <= 1 => {
+                        matched_seq_count
+                    }
                     ClusterCountSource::ComputeFromClusterDir => {
                         reader.count_clusters_for_bitmap(&bitmap)
                     }

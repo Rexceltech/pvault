@@ -1188,7 +1188,11 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         let seq_range = meta.seq_id_range();
 
         let mut candidates = RoaringBitmap::new();
-        candidates.insert_range(seq_range);
+        pvault_storage::metadata::insert_range_non_run(
+            &mut candidates,
+            seq_range.start,
+            seq_range.end,
+        );
 
         if let Some(cand_bm) = filter.candidate_seqs {
             candidates &= cand_bm;

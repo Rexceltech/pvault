@@ -1282,13 +1282,7 @@ impl RoaringRunAccumulator {
 
 #[inline]
 fn flush_monotonic_run(bm: &mut RoaringBitmap, start: u32, end: u32) {
-    if start.saturating_add(1) == end {
-        if bm.try_push(start).is_err() {
-            bm.insert(start);
-        }
-    } else if start < end {
-        bm.insert_range(start..end);
-    }
+    crate::metadata::insert_range_non_run(bm, start, end);
 }
 
 /// Shared read-only index and planar [`SoaBiophysView`] context for two-level cluster zone + `SeqDir` scans.

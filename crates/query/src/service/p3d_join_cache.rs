@@ -523,7 +523,8 @@ pub fn try_load_p3djoin_sidecar(
         return None;
     }
 
-    let acc_matches = RoaringBitmap::deserialize_unchecked_from(bitmap_bytes).ok()?;
+    let mut acc_matches = RoaringBitmap::deserialize_unchecked_from(bitmap_bytes).ok()?;
+    acc_matches.remove_run_compression();
     let seq_to_chain = match validate_p3djoin_entries(entries_bytes, hdr.entries_crc32c, stamp)? {
         ValidatedP3dJoinEntries::SmallDecoded(boxed) => P3dJoinEntries::from_boxed(boxed),
         ValidatedP3dJoinEntries::LargeMmapBoundsVerified => {

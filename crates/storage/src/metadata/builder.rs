@@ -69,6 +69,73 @@ impl Default for ExternalRunBudget {
     }
 }
 
+const SHORT_RUN_PUSH_MAX_LEN: u32 = 32;
+
+/// Inserts the half-open interval `[start, end)` into `bm` while strictly preserving
+/// `Store::Array` ($\le 4,096$) and `Store::Bitmap` ($> 4,096$) container representations
+/// (`INV-ROARING-INMEM-NONRUN-1`, `INV-MONOTONIC-RUN-NONRUN-2`).
+///
+/// - For short runs ($\text{end} - \text{start} \le 32$), appends each element via $O(1)$
+///   `RoaringBitmap::try_push` (with `insert` fallback when non-monotonic), avoiding container
+///   binary searches and `std::vec::Splice`.
+/// - For longer runs, partitions `[start, end)` along 65,536-element container boundaries,
+///   seeds `chunk_start` via `try_push`/`insert` so `Container::new_with_range` is never invoked,
+///   holds back `last = chunk_end - 1` during `insert_range((chunk_start + 1)..last)` so container
+///   union cardinality stays $\le 65,535 < 65,536$, and finally inserts `last` via `try_push`/`insert`.
+#[inline]
+pub fn insert_range_non_run(bm: &mut RoaringBitmap, start: u32, end: u32) {
+    if start >= end {
+        return;
+    }
+    let total_len = end - start;
+    if total_len <= SHORT_RUN_PUSH_MAX_LEN {
+        for seq_id in start..end {
+            if bm.try_push(seq_id).is_err() {
+                bm.insert(seq_id);
+            }
+        }
+        return;
+    }
+
+    let mut cur = u64::from(start);
+    let end_u64 = u64::from(end);
+    while cur < end_u64 {
+        let next_container_boundary = ((cur >> 16) + 1) << 16;
+        let chunk_end_u64 = end_u64.min(next_container_boundary);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cur < end_u64 <= u64::from(u32::MAX) fits in u32"
+        )]
+        let chunk_start = cur as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "chunk_end_u64 - 1 < end_u64 <= u64::from(u32::MAX) fits in u32"
+        )]
+        let last = (chunk_end_u64 - 1) as u32;
+        let chunk_len = chunk_end_u64 - cur;
+        if chunk_len <= u64::from(SHORT_RUN_PUSH_MAX_LEN) {
+            for seq_id in chunk_start..=last {
+                if bm.try_push(seq_id).is_err() {
+                    bm.insert(seq_id);
+                }
+            }
+        } else {
+            let monotonic = bm.try_push(chunk_start).is_ok();
+            if !monotonic {
+                bm.insert(chunk_start);
+                bm.remove(last);
+            }
+            if chunk_start + 1 < last {
+                bm.insert_range((chunk_start + 1)..last);
+            }
+            if bm.try_push(last).is_err() {
+                bm.insert(last);
+            }
+        }
+        cur = chunk_end_u64;
+    }
+}
+
 /// Coalesces monotonically increasing `SeqId` insertions into contiguous `[run_start, run_end)`
 /// intervals before flushing into the underlying [`RoaringBitmap`].
 #[derive(Clone, Debug, Default)]
@@ -91,7 +158,8 @@ impl MonotonicRunBitmap {
 
     #[inline]
     #[must_use]
-    pub fn with_bitmap(bm: RoaringBitmap) -> Self {
+    pub fn with_bitmap(mut bm: RoaringBitmap) -> Self {
+        bm.remove_run_compression();
         Self {
             bm,
             run_start: 0,
@@ -136,11 +204,13 @@ impl MonotonicRunBitmap {
     pub fn flush_run(&mut self) {
         let len = self.run_end - self.run_start;
         if len == 1 {
-            let _ = self.bm.try_push(self.run_start);
+            if self.bm.try_push(self.run_start).is_err() {
+                self.bm.insert(self.run_start);
+            }
             self.run_start = 0;
             self.run_end = 0;
         } else if len > 1 {
-            self.bm.insert_range(self.run_start..self.run_end);
+            insert_range_non_run(&mut self.bm, self.run_start, self.run_end);
             self.run_start = 0;
             self.run_end = 0;
         }

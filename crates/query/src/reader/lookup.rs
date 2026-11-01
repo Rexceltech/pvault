@@ -614,39 +614,22 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
                 Vec::new()
             },
         };
-        let mut matched = RoaringBitmap::new();
-        let mut run_start = 0u32;
-        let mut run_end = 0u32;
-        let mut push_matched = |raw_id: u32| {
-            if run_start < run_end && raw_id == run_end {
-                run_end = raw_id.saturating_add(1);
-            } else {
-                if run_start < run_end {
-                    matched.insert_range(run_start..run_end);
-                }
-                run_start = raw_id;
-                run_end = raw_id.saturating_add(1);
-            }
-        };
-
+        let mut matched = pvault_storage::metadata::MonotonicRunBitmap::new();
         if candidates.range_cardinality(seq_range.clone()) == u64::from(meta.member_count) {
             for raw_id in seq_range {
                 if eval.matches_member(raw_id) {
-                    push_matched(raw_id);
+                    matched.push_monotonic(raw_id);
                 }
             }
         } else {
             for raw_id in candidates.range(seq_range) {
                 if eval.matches_member(raw_id) {
-                    push_matched(raw_id);
+                    matched.push_monotonic(raw_id);
                 }
             }
         }
-        if run_start < run_end {
-            matched.insert_range(run_start..run_end);
-        }
 
-        Ok(matched)
+        Ok(matched.into_bitmap())
     }
 
     /// Stitches all domain bricks sharing a `UniProt` accession stem across the vault.

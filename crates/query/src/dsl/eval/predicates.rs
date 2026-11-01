@@ -338,7 +338,7 @@ impl<S: VaultStorage> VaultService<S> {
                         return RoaringBitmap::new();
                     }
                     let mut bm = RoaringBitmap::new();
-                    bm.insert_range(r);
+                    pvault_storage::metadata::insert_range_non_run(&mut bm, r.start, r.end);
                     return match candidates {
                         Some(c) => c & &bm,
                         None => bm,
@@ -557,7 +557,7 @@ impl<S: VaultStorage> VaultService<S> {
             } => {
                 let r = view.cluster_seq_id_range(*val);
                 if !r.is_empty() {
-                    cluster_bm.insert_range(r);
+                    pvault_storage::metadata::insert_range_non_run(&mut cluster_bm, r.start, r.end);
                 }
             }
             NumericPredicate::InSet {
@@ -610,7 +610,11 @@ impl<S: VaultStorage> VaultService<S> {
                 let lo = min.get().min(num_seqs);
                 let hi = max.get().min(num_seqs.saturating_sub(1));
                 if lo <= hi && num_seqs > 0 {
-                    seq_bm.insert_range(lo..=hi);
+                    pvault_storage::metadata::insert_range_non_run(
+                        &mut seq_bm,
+                        lo,
+                        hi.saturating_add(1),
+                    );
                 }
             }
             NumericPredicate::InSet {

@@ -508,8 +508,9 @@ impl<S: VaultStorage> VaultService<S> {
                 .reader
                 .cluster_meta(cluster_id)
                 .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
+            let range = meta.seq_id_range();
             let mut bm = RoaringBitmap::new();
-            bm.insert_range(meta.seq_id_range());
+            pvault_storage::metadata::insert_range_non_run(&mut bm, range.start, range.end);
             owned_bm = bm;
             &owned_bm
         };
