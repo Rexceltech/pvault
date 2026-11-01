@@ -441,13 +441,13 @@ impl HeaderPageSpooler {
     }
 
     /// Appends a sequence's `(accession, description)` into the active 128-sequence binary page buffer.
-    pub fn push_sequence_header(
+    pub fn push_sequence_header<S: std::hash::BuildHasher>(
         &mut self,
         accession: &str,
         description: &str,
         tax_id: Option<TaxId>,
         _species_id: Option<NonZeroU16>,
-        tax_organisms: &mut HashMap<u32, String>,
+        tax_organisms: &mut HashMap<u32, String, S>,
         spool_dir: Option<&Path>,
     ) -> anyhow::Result<()> {
         let meta = PreDecomposedMemberMeta::from_member(accession, description, tax_id);
@@ -464,10 +464,10 @@ impl HeaderPageSpooler {
     }
 
     /// Appends a pre-decomposed sequence's header into the active 128-sequence binary page buffer.
-    pub fn push_pre_decomposed_header(
+    pub fn push_pre_decomposed_header<S: std::hash::BuildHasher>(
         &mut self,
         input: PreDecomposedHeaderInput<'_>,
-        tax_organisms: &mut HashMap<u32, String>,
+        tax_organisms: &mut HashMap<u32, String, S>,
         spool_dir: Option<&Path>,
     ) -> anyhow::Result<()> {
         self.push_pre_decomposed_header_with_pack(input, tax_organisms, spool_dir, None)
@@ -475,10 +475,10 @@ impl HeaderPageSpooler {
 
     /// Appends a pre-decomposed sequence's header into the active 128-sequence binary page buffer,
     /// flushing full page batches into `cold_pack` when `Some`.
-    pub fn push_pre_decomposed_header_with_pack(
+    pub fn push_pre_decomposed_header_with_pack<S: std::hash::BuildHasher>(
         &mut self,
         input: PreDecomposedHeaderInput<'_>,
-        tax_organisms: &mut HashMap<u32, String>,
+        tax_organisms: &mut HashMap<u32, String, S>,
         spool_dir: Option<&Path>,
         cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {

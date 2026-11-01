@@ -166,7 +166,8 @@ pub struct ExternalKWayMerger<T>(PhantomData<T>);
 
 impl<T: ExternalRunItem> ExternalKWayMerger<T> {
     /// Streams all sorted `run_files` in ascending `cmp_key` order, invoking `visit(&item)` for each record
-    /// while reusing heap node buffers in-place via `BinaryHeap::peek_mut()`.
+    /// while keeping the active winning run node outside `BinaryHeap` so consecutive keys from the same
+    /// run (and the final remaining run) bypass `PeekMut` sift-downs entirely.
     pub fn merge_runs<F>(run_files: Vec<File>, buf_cap: usize, mut visit: F) -> anyhow::Result<()>
     where
         F: FnMut(&T) -> anyhow::Result<()>,
@@ -182,11 +183,22 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
             readers.push(reader);
         }
 
-        while let Some(mut top) = heap.peek_mut() {
-            visit(&top.item)?;
-            let r_idx = top.run_idx;
-            if !top.item.read_into_buf(&mut readers[r_idx])? {
-                std::collections::binary_heap::PeekMut::pop(top);
+        let Some(mut active) = heap.pop() else {
+            return Ok(());
+        };
+        loop {
+            visit(&active.item)?;
+            if !active.item.read_into_buf(&mut readers[active.run_idx])? {
+                let Some(next) = heap.pop() else {
+                    break;
+                };
+                active = next;
+                continue;
+            }
+            if let Some(mut top) = heap.peek_mut()
+                && active.cmp(&top) == std::cmp::Ordering::Less
+            {
+                std::mem::swap(&mut active, &mut *top);
             }
         }
         Ok(())

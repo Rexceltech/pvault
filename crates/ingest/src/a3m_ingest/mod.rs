@@ -41,10 +41,10 @@ pub use tar::{parse_a3m_tar_stream, parse_mmseqs_ffindex};
 
 use flate2::read::MultiGzDecoder;
 use pvault_core::blosum::decode_sub_rank;
-use pvault_core::delta::EncodedMemberDelta;
-use pvault_core::packed::compute_column_entropy_bins;
+use pvault_core::delta::{ColumnCountSlice, EncodedMemberDelta};
+use pvault_core::packed::{compute_column_entropy_bins_into, compute_column_entropy_bins_u16_into};
 use pvault_core::types::{
-    DeltaOp, OwnedInputLineageTopology, PairedInputKind, Residue, SequenceDelta, TaxId,
+    DeltaOp, EntropyBin, OwnedInputLineageTopology, PairedInputKind, Residue, SequenceDelta, TaxId,
 };
 pub use pvault_storage::spool::{
     BufferedFileStream, STREAM_BUF_CAPACITY, lookup_or_hash_input_artifact,
@@ -747,11 +747,62 @@ fn extract_pipe_or_direct_mnemonic_tax_id(accession: &str) -> Option<TaxId> {
     extract_uniprot_mnemonic_tax_id(accession)
 }
 
+/// Width-adaptive MSA column residue counter that uses `[u16; 26]` (`52 B/col` + `u16x8` SIMD reduction)
+/// for clusters with `< 65,535` members and automatically widens to `[u32; 26]` if a cluster reaches
+/// `>= 65,535` members.
+pub(crate) enum AdaptiveColumnCounts {
+    U16(Vec<[u16; Residue::COUNT]>),
+    U32(Vec<[u32; Residue::COUNT]>),
+}
+
+impl AdaptiveColumnCounts {
+    pub(crate) fn new(centroid: &[Residue], member_cap: usize) -> Self {
+        let centroid_len = centroid.len();
+        if member_cap < usize::from(u16::MAX) {
+            let mut counts = vec![[0u16; Residue::COUNT]; centroid_len];
+            for (c_idx, &res) in centroid.iter().enumerate() {
+                counts[c_idx][res.as_usize()] += 1;
+            }
+            Self::U16(counts)
+        } else {
+            let mut counts = vec![[0u32; Residue::COUNT]; centroid_len];
+            for (c_idx, &res) in centroid.iter().enumerate() {
+                counts[c_idx][res.as_usize()] += 1;
+            }
+            Self::U32(counts)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_capacity_for_next_member(&mut self, current_members: usize) {
+        if current_members >= usize::from(u16::MAX) - 1
+            && let Self::U16(counts16) = self
+        {
+            let counts32 = counts16.iter().map(|row| row.map(u32::from)).collect();
+            *self = Self::U32(counts32);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_entropy_bins(self, centroid_len: usize) -> Vec<EntropyBin> {
+        let mut bins = Vec::with_capacity(centroid_len);
+        match self {
+            Self::U16(counts16) => {
+                compute_column_entropy_bins_u16_into(centroid_len, &counts16, &mut bins);
+            }
+            Self::U32(counts32) => {
+                compute_column_entropy_bins_into(centroid_len, &counts32, &mut bins);
+            }
+        }
+        bins
+    }
+}
+
 /// Canonical accumulator for cluster centroid initialization, column residue frequency tracking,
 /// and `IngestCluster` assembly.
 pub(crate) struct ClusterProfileAccumulator {
     pub(crate) centroid: Vec<Residue>,
-    pub(crate) col_counts: Vec<[u32; Residue::COUNT]>,
+    pub(crate) col_counts: AdaptiveColumnCounts,
     pub(crate) members: Vec<IngestMember>,
 }
 
@@ -765,10 +816,7 @@ impl ClusterProfileAccumulator {
     ) -> anyhow::Result<Self> {
         let centroid_len = centroid.len();
         let centroid_len_u16 = u16::try_from(centroid_len)?;
-        let mut col_counts = vec![[0u32; Residue::COUNT]; centroid_len];
-        for (c_idx, &res) in centroid.iter().enumerate() {
-            col_counts[c_idx][res.as_usize()] += 1;
-        }
+        let col_counts = AdaptiveColumnCounts::new(&centroid, member_cap);
         let mut members = Vec::with_capacity(member_cap.max(1));
         members.push(IngestMember {
             accession: c_acc,
@@ -809,7 +857,7 @@ impl ClusterProfileAccumulator {
         family_accession: String,
         family_id_name: String,
     ) -> IngestCluster {
-        let col_entropy_bins = compute_column_entropy_bins(self.centroid.len(), &self.col_counts);
+        let col_entropy_bins = self.col_counts.into_entropy_bins(self.centroid.len());
         IngestCluster {
             family_accession,
             family_id_name,
@@ -820,10 +868,25 @@ impl ClusterProfileAccumulator {
     }
 }
 
-pub(crate) fn accumulate_col_counts_from_delta(
+pub(crate) fn accumulate_col_counts_from_delta_adaptive(
     centroid: &[Residue],
     delta: &SequenceDelta,
-    col_counts: &mut [[u32; Residue::COUNT]],
+    col_counts: &mut AdaptiveColumnCounts,
+) {
+    match col_counts {
+        AdaptiveColumnCounts::U16(c) => {
+            accumulate_col_counts_from_delta(centroid, delta, c.as_mut_slice());
+        }
+        AdaptiveColumnCounts::U32(c) => {
+            accumulate_col_counts_from_delta(centroid, delta, c.as_mut_slice());
+        }
+    }
+}
+
+pub(crate) fn accumulate_col_counts_from_delta<C: ColumnCountSlice + ?Sized>(
+    centroid: &[Residue],
+    delta: &SequenceDelta,
+    col_counts: &mut C,
 ) {
     let mut c_pos = delta.start_pos.0 as usize;
     for op in &delta.ops {
@@ -832,7 +895,7 @@ pub(crate) fn accumulate_col_counts_from_delta(
                 let n = len.get() as usize;
                 let end = (c_pos + n).min(centroid.len());
                 for (c, &aa) in centroid[c_pos..end].iter().enumerate() {
-                    col_counts[c_pos + c][aa.as_usize()] += 1;
+                    col_counts.increment_col(c_pos + c, aa.as_usize());
                 }
                 c_pos += n;
             }
@@ -842,7 +905,7 @@ pub(crate) fn accumulate_col_counts_from_delta(
                     centroid[c_pos..end].iter().zip(ranks.iter()).enumerate()
                 {
                     let mut_aa = decode_sub_rank(ref_aa, rank);
-                    col_counts[c_pos + offset][mut_aa.as_usize()] += 1;
+                    col_counts.increment_col(c_pos + offset, mut_aa.as_usize());
                 }
                 c_pos += ranks.len();
             }

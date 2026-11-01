@@ -133,7 +133,7 @@ impl VaultWriter {
                 cluster_dir_spool_threshold: CLUSTER_DIR_SPOOL_THRESHOLD,
                 centroid_spool_threshold_bytes: CENTROID_SPOOL_THRESHOLD_BYTES,
                 assembled: AssembledClusterSections::new(),
-                family_map: HashMap::new(),
+                family_map: HashMap::default(),
                 current_seq_id: 0,
                 singleton_spool: SingletonSpool::new(),
             }),

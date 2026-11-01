@@ -434,11 +434,11 @@ fn append_pre_decomposed_rep_tail(
 /// updates `tax_organisms` in strict `SeqId` order and returns `true` when the sequence's
 /// `Tax=<Organism> TaxID=<id>` span matches the canonical organism name for `tax_id`.
 #[inline]
-pub(crate) fn resolve_tax_canonical_match(
+pub(crate) fn resolve_tax_canonical_match<S: std::hash::BuildHasher>(
     description: &str,
     tax_id: Option<TaxId>,
     desc_meta: PreDecomposedDescMeta,
-    tax_organisms: &mut HashMap<u32, String>,
+    tax_organisms: &mut HashMap<u32, String, S>,
 ) -> bool {
     match desc_meta {
         PreDecomposedDescMeta::Empty | PreDecomposedDescMeta::Verbatim => false,
@@ -462,10 +462,11 @@ pub(crate) fn resolve_tax_canonical_match(
                         && !id_str.starts_with('0')
                         && id_str.parse::<u32>().ok() == Some(raw_tax)
                     {
-                        let canonical = tax_organisms
-                            .entry(raw_tax)
-                            .or_insert_with(|| org_name.to_string());
-                        return canonical == org_name;
+                        if let Some(canonical) = tax_organisms.get(&raw_tax) {
+                            return canonical == org_name;
+                        }
+                        tax_organisms.insert(raw_tax, org_name.to_string());
+                        return true;
                     }
                 }
             }
@@ -488,10 +489,12 @@ pub(crate) fn resolve_tax_canonical_match(
             } => {
                 let raw_tax = tax_id.map_or(0, TaxId::get);
                 let org_name = &description[org_start as usize..org_end as usize];
-                let canonical = tax_organisms
-                    .entry(raw_tax)
-                    .or_insert_with(|| org_name.to_string());
-                canonical == org_name
+                if let Some(canonical) = tax_organisms.get(&raw_tax) {
+                    canonical == org_name
+                } else {
+                    tax_organisms.insert(raw_tax, org_name.to_string());
+                    true
+                }
             }
             PreDecomposedTaxSpan::SwissProtOs { org_start, org_end } => {
                 let raw_tax = tax_id.map_or(0, TaxId::get);
@@ -583,12 +586,12 @@ pub(super) fn append_resolved_description(
     }
 }
 
-pub(super) fn append_pre_decomposed_description(
+pub(super) fn append_pre_decomposed_description<S: std::hash::BuildHasher>(
     accession: &str,
     description: &str,
     tax_id: Option<TaxId>,
     desc_meta: PreDecomposedDescMeta,
-    tax_organisms: &mut HashMap<u32, String>,
+    tax_organisms: &mut HashMap<u32, String, S>,
     out_buf: &mut Vec<u8>,
 ) {
     let tax_canonical_match =

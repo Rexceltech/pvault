@@ -504,6 +504,8 @@ impl BucketSeqSpool {
         }
     }
 
+    const SPOOL_FRAME_MIN_ZSTD_BYTES: usize = 16 * 1024;
+
     #[inline]
     const fn staged_uncomp_bytes(&self) -> usize {
         self.staging_meta.len() + self.staging_ascii.len() + self.staging_seqs.len()
@@ -512,6 +514,20 @@ impl BucketSeqSpool {
     #[inline]
     const fn should_flush_frame(&self) -> bool {
         self.staged_uncomp_bytes() >= self.next_flush_target_bytes
+    }
+
+    #[inline]
+    fn append_raw_staging_slices(&self, out_bucket: &mut Pass2IoBucketBuf, uncomp_len: usize) {
+        out_bucket.comp_payload.reserve(uncomp_len);
+        out_bucket
+            .comp_payload
+            .extend_from_slice(&self.staging_meta);
+        out_bucket
+            .comp_payload
+            .extend_from_slice(&self.staging_ascii);
+        out_bucket
+            .comp_payload
+            .extend_from_slice(&self.staging_seqs);
     }
 
     /// Compresses the 3-way columnar staging buffers (`[staging_meta][staging_ascii][staging_seqs]`)
@@ -554,7 +570,11 @@ impl BucketSeqSpool {
         out_bucket
             .comp_payload
             .resize(start + SPOOL_FRAME_HEADER_BYTES, 0);
-        {
+        // Bypass Zstd streaming context setup on small/tail blocks (`< 16 KiB`) or incompressible
+        // blocks (`comp_len >= uncomp_len`), storing the 3-way columnar slices raw (`comp_len == uncomp_len`).
+        if uncomp_len < Self::SPOOL_FRAME_MIN_ZSTD_BYTES {
+            self.append_raw_staging_slices(out_bucket, uncomp_len);
+        } else {
             let mut enc = zstd::stream::write::Encoder::new(&mut out_bucket.comp_payload, 1)
                 .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd encoder init failed: {e}"))?;
             let _ = enc.set_pledged_src_size(Some(uncomp_len as u64));
@@ -567,6 +587,13 @@ impl BucketSeqSpool {
             let _ = enc
                 .finish()
                 .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd finish failed: {e}"))?;
+            let zstd_len = out_bucket.comp_payload.len() - (start + SPOOL_FRAME_HEADER_BYTES);
+            if zstd_len >= uncomp_len {
+                out_bucket
+                    .comp_payload
+                    .truncate(start + SPOOL_FRAME_HEADER_BYTES);
+                self.append_raw_staging_slices(out_bucket, uncomp_len);
+            }
         }
         let comp_len = out_bucket.comp_payload.len() - (start + SPOOL_FRAME_HEADER_BYTES);
         let comp_u32 = u32::try_from(comp_len).map_err(|_| {
@@ -838,6 +865,7 @@ impl CompressedBucketSlab {
             };
             if uncomp_len == 0
                 || comp_len == 0
+                || comp_len > uncomp_len
                 || rec_count == 0
                 || meta_len != rec_count.saturating_mul(UNIFIED_SPOOL_RECORD_PREFIX_BYTES)
                 || meta_plus_ascii >= uncomp_len
@@ -943,19 +971,24 @@ fn decompress_and_index_lz4_frames_dc(
             let Some(dst_slots) = out_slots.get_mut(local_rec_start..local_rec_end) else {
                 anyhow::bail!("zstd frame destination slot slice out of bounds");
             };
-            frame_scratch.resize(frame.uncomp_len, 0);
-            let written = zstd::bulk::decompress_to_buffer(comp_slice, &mut frame_scratch)
-                .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd decompress failed: {e}"))?;
-            if written != frame.uncomp_len {
-                anyhow::bail!(
-                    "BucketSeqSpool zstd decompressed length mismatch: expected {}, got {written}",
-                    frame.uncomp_len
-                );
-            }
+            let raw_columnar: &[u8] = if frame.comp_len == frame.uncomp_len {
+                comp_slice
+            } else {
+                frame_scratch.resize(frame.uncomp_len, 0);
+                let written = zstd::bulk::decompress_to_buffer(comp_slice, &mut frame_scratch)
+                    .map_err(|e| anyhow::anyhow!("BucketSeqSpool zstd decompress failed: {e}"))?;
+                if written != frame.uncomp_len {
+                    anyhow::bail!(
+                        "BucketSeqSpool zstd decompressed length mismatch: expected {}, got {written}",
+                        frame.uncomp_len
+                    );
+                }
+                &frame_scratch[..frame.uncomp_len]
+            };
             let ascii_end = frame.meta_len + frame.ascii_len;
-            let meta_slice = &frame_scratch[..frame.meta_len];
-            let ascii_slice = &frame_scratch[frame.meta_len..ascii_end];
-            let seqs_slice = &frame_scratch[ascii_end..frame.uncomp_len];
+            let meta_slice = &raw_columnar[..frame.meta_len];
+            let ascii_slice = &raw_columnar[frame.meta_len..ascii_end];
+            let seqs_slice = &raw_columnar[ascii_end..frame.uncomp_len];
             reassemble_and_index_columnar_frame_in_cache(
                 meta_slice,
                 ascii_slice,

@@ -174,7 +174,7 @@ pub(super) struct CommitSinkState {
     pub(super) cluster_dir_spool_threshold: usize,
     pub(super) centroid_spool_threshold_bytes: usize,
     pub(super) assembled: AssembledClusterSections,
-    pub(super) family_map: HashMap<u64, FamilyId>,
+    pub(super) family_map: HashMap<u64, FamilyId, crate::metadata::accession::SpeciesBuildHasher>,
     pub(super) current_seq_id: u32,
     pub(super) singleton_spool: SingletonSpool,
 }

@@ -13,9 +13,9 @@ use super::quartet_types::{
     ffindex_companion_path, map_readonly_optional, trim_ffindex_record_bytes,
 };
 use super::{
-    BorrowedHeaderView, BufferedFileStream, ClusterProfileAccumulator,
-    PARALLEL_CIGAR_CLUSTER_BATCH, PARALLEL_CIGAR_ROW_BATCH, has_ext_ci, open_buffered_stream,
-    parse_ascii_u16, parse_ascii_u32, parse_fasta_header_view, trim_ascii_slice,
+    BorrowedHeaderView, BufferedFileStream, PARALLEL_CIGAR_CLUSTER_BATCH, PARALLEL_CIGAR_ROW_BATCH,
+    has_ext_ci, open_buffered_stream, parse_ascii_u16, parse_ascii_u32, parse_fasta_header_view,
+    trim_ascii_slice,
 };
 use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{
@@ -33,7 +33,7 @@ use pvault_core::types::{
     RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
-use pvault_storage::stockholm::IngestCluster;
+use pvault_storage::stockholm::{IngestCluster, IngestMember};
 use pvault_storage::writer::{
     EncodedCluster, EncodedMemberMetaRecord, clamp_str_to_u16_char_boundary, hash_family_accession,
 };
@@ -302,11 +302,18 @@ impl DirectFfindexCorpus {
 }
 
 #[derive(Default)]
+struct QuartetColumnCountScratch {
+    u16_counts: Vec<[u16; Residue::COUNT]>,
+    u32_counts: Vec<[u32; Residue::COUNT]>,
+}
+
+#[derive(Default)]
 struct QuartetWorkerScratch {
     centroid_seq: Vec<Residue>,
     member_seq: Vec<Residue>,
     header_bytes: Vec<u8>,
     fallback_acc: String,
+    col_counts: QuartetColumnCountScratch,
 }
 
 pub(crate) enum BatchRecordSource<'a> {
@@ -788,6 +795,78 @@ where
     Ok(slots)
 }
 
+impl QuartetColumnCountScratch {
+    #[inline]
+    fn reset(&mut self, centroid: &[Residue], width: ColumnCountWidth) {
+        let centroid_len = centroid.len();
+        match width {
+            ColumnCountWidth::U16 => {
+                self.u16_counts.clear();
+                self.u16_counts.resize(centroid_len, [0u16; Residue::COUNT]);
+                for (c_idx, &res) in centroid.iter().enumerate() {
+                    self.u16_counts[c_idx][res.as_usize()] += 1;
+                }
+            }
+            ColumnCountWidth::U32 => {
+                self.u32_counts.clear();
+                self.u32_counts.resize(centroid_len, [0u32; Residue::COUNT]);
+                for (c_idx, &res) in centroid.iter().enumerate() {
+                    self.u32_counts[c_idx][res.as_usize()] += 1;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn decode_cigar_member(
+        &mut self,
+        centroid: &[Residue],
+        mem_slice: &[Residue],
+        q_start: CentroidPos,
+        cigar_bytes: &[u8],
+        width: ColumnCountWidth,
+    ) -> anyhow::Result<pvault_core::delta::EncodedMemberDelta> {
+        match width {
+            ColumnCountWidth::U16 => decode_cigar_to_delta(
+                centroid,
+                mem_slice,
+                q_start,
+                cigar_bytes,
+                self.u16_counts.as_mut_slice(),
+            ),
+            ColumnCountWidth::U32 => decode_cigar_to_delta(
+                centroid,
+                mem_slice,
+                q_start,
+                cigar_bytes,
+                self.u32_counts.as_mut_slice(),
+            ),
+        }
+    }
+
+    #[inline]
+    fn compute_entropy_bins(
+        &self,
+        centroid_len: usize,
+        width: ColumnCountWidth,
+    ) -> Vec<EntropyBin> {
+        let mut col_entropy_bins = Vec::with_capacity(centroid_len);
+        match width {
+            ColumnCountWidth::U16 => compute_column_entropy_bins_u16_into(
+                centroid_len,
+                &self.u16_counts,
+                &mut col_entropy_bins,
+            ),
+            ColumnCountWidth::U32 => compute_column_entropy_bins_into(
+                centroid_len,
+                &self.u32_counts,
+                &mut col_entropy_bins,
+            ),
+        }
+        col_entropy_bins
+    }
+}
+
 fn build_cluster_from_cigar_slice(
     source: &BatchRecordSource<'_>,
     cid: MemberSeqId,
@@ -808,8 +887,21 @@ fn build_cluster_from_cigar_slice(
     let c_desc = c_view.description.to_owned();
     let c_tax = c_view.tax_id;
     let centroid = c_seq.to_vec();
+    let centroid_len = centroid.len();
+    let centroid_len_u16 = u16::try_from(centroid_len)?;
     let fam_name = c_acc.clone();
-    let mut acc = ClusterProfileAccumulator::new(centroid, c_acc, c_desc, c_tax, rows.len() + 1)?;
+    let width = ColumnCountWidth::from_row_count(rows.len());
+    scratch.col_counts.reset(&centroid, width);
+    let mut members = Vec::with_capacity(rows.len() + 1);
+    members.push(IngestMember {
+        accession: c_acc,
+        description: c_desc,
+        tax_id: c_tax,
+        seq_len: centroid_len_u16,
+        pct_id_to_centroid: 100,
+        cov_to_centroid: 100,
+        delta_from_centroid: None,
+    });
 
     for row in rows {
         if row.mid == cid {
@@ -828,22 +920,33 @@ fn build_cluster_from_cigar_slice(
         else {
             continue;
         };
-        let encoded = decode_cigar_to_delta(
-            &acc.centroid,
+        let encoded = scratch.col_counts.decode_cigar_member(
+            &centroid,
             mem_slice,
             row.q_start,
             cigar_bytes,
-            &mut acc.col_counts,
+            width,
         )?;
-        acc.push_encoded_member(
-            m_view.accession.to_owned(),
-            m_view.description.to_owned(),
-            m_view.tax_id,
-            encoded,
-        );
+        members.push(IngestMember {
+            accession: m_view.accession.to_owned(),
+            description: m_view.description.to_owned(),
+            tax_id: m_view.tax_id,
+            seq_len: encoded.seq_len,
+            pct_id_to_centroid: encoded.pct_id,
+            cov_to_centroid: encoded.cov,
+            delta_from_centroid: Some(encoded.delta),
+        });
     }
 
-    Ok(Some(acc.into_cluster(fam_name.clone(), fam_name)))
+    let col_entropy_bins = scratch.col_counts.compute_entropy_bins(centroid_len, width);
+
+    Ok(Some(IngestCluster {
+        family_accession: fam_name.clone(),
+        family_id_name: fam_name,
+        centroid,
+        col_entropy_bins,
+        members,
+    }))
 }
 
 pub(crate) fn build_cigar_batch_clusters_from_source(

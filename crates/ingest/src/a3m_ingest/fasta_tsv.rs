@@ -1,7 +1,7 @@
 //! Unaligned FASTA + `cluster.tsv` CSR Graph Ingest (`pvault_ingest::a3m_ingest::fasta_tsv`).
 
 use super::{
-    BorrowedHeaderView, ClusterProfileAccumulator, accumulate_col_counts_from_delta,
+    BorrowedHeaderView, ClusterProfileAccumulator, accumulate_col_counts_from_delta_adaptive,
     parse_fasta_header_view, trim_ascii_slice,
 };
 use pvault_core::search::{AlignerScratch, align_query_to_centroid_with_threshold};
@@ -350,7 +350,9 @@ fn build_cluster_from_csr_slice(
                     m_hdr.accession
                 )
             })?;
-        accumulate_col_counts_from_delta(
+        acc.col_counts
+            .ensure_capacity_for_next_member(acc.members.len());
+        accumulate_col_counts_from_delta_adaptive(
             &acc.centroid,
             &aln.query_to_centroid,
             &mut acc.col_counts,

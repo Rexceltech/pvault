@@ -2,7 +2,7 @@
 
 use super::{
     ClusterProfileAccumulator, PARALLEL_BLOCK_BATCH, PARALLEL_BYTE_BUDGET, PARALLEL_SEQ_BATCH,
-    ParsedFastaHeader, PendingRawA3mBlock, accumulate_col_counts_from_delta,
+    ParsedFastaHeader, PendingRawA3mBlock, accumulate_col_counts_from_delta_adaptive,
     build_cluster_from_a3m_bytes, count_fasta_headers, parse_fasta_header, trim_ascii_slice,
 };
 use pvault_core::search::{AlignerScratch, align_query_to_centroid_with_threshold};
@@ -42,7 +42,9 @@ fn build_cluster_from_unaligned_tsv(
                     m_hdr.accession
                 )
             })?;
-        accumulate_col_counts_from_delta(
+        acc.col_counts
+            .ensure_capacity_for_next_member(acc.members.len());
+        accumulate_col_counts_from_delta_adaptive(
             &acc.centroid,
             &aln.query_to_centroid,
             &mut acc.col_counts,

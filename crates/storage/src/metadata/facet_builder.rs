@@ -10,7 +10,6 @@ use crate::spool::BufTempFile;
 use pvault_core::types::{FamilyId, GeneSymbol, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -177,7 +176,7 @@ impl<'a> TaxRankLookup<'a> {
 pub struct FacetSpooler {
     tax_keys_bitmap: RoaringBitmap,
     last_inserted_tax: u32,
-    pub(crate) tax_organisms: HashMap<u32, String>,
+    pub(crate) tax_organisms: crate::metadata::accession::TaxOrganismMap,
     pub(crate) taxonomy_fallback: Option<std::sync::Arc<crate::taxonomy::TaxPvtaxView>>,
     raw_tax_mem: Vec<u32>,
     tax_seq_spool: Option<BufTempFile>,
@@ -201,7 +200,7 @@ impl FacetSpooler {
         Self {
             tax_keys_bitmap: RoaringBitmap::new(),
             last_inserted_tax: 0,
-            tax_organisms: HashMap::new(),
+            tax_organisms: crate::metadata::accession::TaxOrganismMap::default(),
             taxonomy_fallback: None,
             raw_tax_mem: Vec::new(),
             tax_seq_spool: None,
@@ -618,7 +617,7 @@ impl SeqTaxFinalizer<'_> {
 }
 
 pub(crate) struct TaxFamilyBitmapFinalizer<'a> {
-    tax_organisms: &'a mut HashMap<u32, String>,
+    tax_organisms: &'a mut crate::metadata::accession::TaxOrganismMap,
     taxonomy_fallback: &'a Option<std::sync::Arc<crate::taxonomy::TaxPvtaxView>>,
     tax_pairs_buf: &'a mut Vec<TaxSeqPair>,
     tax_runs: &'a mut Vec<File>,

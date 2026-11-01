@@ -50,6 +50,11 @@ impl std::hash::Hasher for SpeciesHasher {
     }
 
     #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -60,6 +65,9 @@ impl std::hash::Hasher for SpeciesHasher {
 
 /// Zero-overhead `BuildHasher` for `HashMap<SpeciesMnemonic, NonZeroU16, SpeciesBuildHasher>`.
 pub type SpeciesBuildHasher = std::hash::BuildHasherDefault<SpeciesHasher>;
+
+/// Fast `SplitMix64`-hashed map from raw NCBI `TaxId` (`u32`) to canonical organism name.
+pub type TaxOrganismMap = HashMap<u32, String, SpeciesBuildHasher>;
 
 impl SpeciesMnemonic {
     #[inline]

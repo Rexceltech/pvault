@@ -92,6 +92,20 @@ impl ColumnCountSlice for [[u32; Residue::COUNT]] {
     }
 }
 
+impl ColumnCountSlice for Vec<[u16; Residue::COUNT]> {
+    #[inline]
+    fn increment_col(&mut self, col: usize, aa_idx: usize) {
+        self.as_mut_slice().increment_col(col, aa_idx);
+    }
+}
+
+impl ColumnCountSlice for Vec<[u32; Residue::COUNT]> {
+    #[inline]
+    fn increment_col(&mut self, col: usize, aa_idx: usize) {
+        self.as_mut_slice().increment_col(col, aa_idx);
+    }
+}
+
 /// Closed sum type representing a single run-length operation in an `MMseqs2` `tsv2exprofiledb` CIGAR string.
 ///
 /// Every variant wraps a [`NonZeroU16`], making zero-length CIGAR operations unrepresentable at the type level
@@ -375,11 +389,11 @@ impl DeltaEncoder {
     /// Emits an aligned `MatchOrSub` slice of length `ref_slice.len()` while updating column amino-acid counts
     /// in a single tight register-coalesced loop.
     #[inline]
-    pub fn emit_match_or_sub_slice(
+    pub fn emit_match_or_sub_slice<C: ColumnCountSlice + ?Sized>(
         &mut self,
         ref_slice: &[Residue],
         target_slice: &[Residue],
-        col_counts: &mut [[u32; Residue::COUNT]],
+        col_counts: &mut C,
         c_offset: usize,
     ) -> anyhow::Result<()> {
         debug_assert_eq!(ref_slice.len(), target_slice.len());
@@ -401,7 +415,7 @@ impl DeltaEncoder {
             let eq_len = first_residue_mismatch_offset(&ref_slice[pos..], &target_slice[pos..]);
             if eq_len > 0 {
                 for (c, &aa) in ref_slice[pos..pos + eq_len].iter().enumerate() {
-                    col_counts[c_offset + pos + c][aa.as_usize()] += 1;
+                    col_counts.increment_col(c_offset + pos + c, aa.as_usize());
                 }
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -417,7 +431,7 @@ impl DeltaEncoder {
             }
             let ref_aa = ref_slice[pos];
             let target_aa = target_slice[pos];
-            col_counts[c_offset + pos][target_aa.as_usize()] += 1;
+            col_counts.increment_col(c_offset + pos, target_aa.as_usize());
             if let Some(rank) = encode_sub_rank(ref_aa, target_aa) {
                 if match_run > 0 {
                     push_match(&mut self.ops, match_run);
@@ -480,12 +494,12 @@ pub struct DecodedCigarStats {
 
 /// Decodes an `MMseqs2` `tsv2exprofiledb` CIGAR string into a caller-supplied reusable `ops_out` buffer
 /// and updates `col_counts` in a single pass with zero `Vec<DeltaOp>` heap allocations once warmed up.
-pub fn decode_cigar_to_delta_into(
+pub fn decode_cigar_to_delta_into<C: ColumnCountSlice + ?Sized>(
     centroid: &[Residue],
     member_slice: &[Residue],
     q_start: CentroidPos,
     cigar_bytes: &[u8],
-    col_counts: &mut [[u32; Residue::COUNT]],
+    col_counts: &mut C,
     ops_out: &mut Vec<DeltaOp>,
 ) -> anyhow::Result<DecodedCigarStats> {
     ops_out.clear();
@@ -930,12 +944,12 @@ pub fn decode_cigar_to_compact_delta_into<C: ColumnCountSlice + ?Sized>(
 
 /// Decodes an `MMseqs2` `tsv2exprofiledb` CIGAR string directly into an [`EncodedMemberDelta`] and updates
 /// `col_counts` in a single pass with zero intermediate `Vec<AlignedCol>` allocations.
-pub fn decode_cigar_to_delta(
+pub fn decode_cigar_to_delta<C: ColumnCountSlice + ?Sized>(
     centroid: &[Residue],
     member_slice: &[Residue],
     q_start: CentroidPos,
     cigar_bytes: &[u8],
-    col_counts: &mut [[u32; Residue::COUNT]],
+    col_counts: &mut C,
 ) -> anyhow::Result<EncodedMemberDelta> {
     let mut ops = Vec::with_capacity(8);
     let stats = decode_cigar_to_delta_into(

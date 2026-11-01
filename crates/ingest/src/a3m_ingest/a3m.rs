@@ -170,24 +170,42 @@ pub fn build_cluster_from_a3m_bytes(
     )?;
 
     for (m_hdr, m_slices) in records_iter {
-        let encoded = if has_centroid_gaps {
-            encode_member_delta_gapped_master(
+        let centroid_ref = &acc.centroid;
+        acc.col_counts
+            .ensure_capacity_for_next_member(acc.members.len());
+        let encoded = match (has_centroid_gaps, &mut acc.col_counts) {
+            (true, super::AdaptiveColumnCounts::U16(c)) => encode_member_delta_gapped_master(
                 &master_cols,
                 &m_slices,
                 &m_hdr.accession,
                 default_family,
                 centroid_len,
-                &mut acc.col_counts,
-            )?
-        } else {
-            encode_member_delta_gapless_centroid(
-                &acc.centroid,
+                c.as_mut_slice(),
+            )?,
+            (true, super::AdaptiveColumnCounts::U32(c)) => encode_member_delta_gapped_master(
+                &master_cols,
+                &m_slices,
+                &m_hdr.accession,
+                default_family,
+                centroid_len,
+                c.as_mut_slice(),
+            )?,
+            (false, super::AdaptiveColumnCounts::U16(c)) => encode_member_delta_gapless_centroid(
+                centroid_ref,
                 &centroid_upper,
                 &m_slices,
                 &m_hdr.accession,
                 default_family,
-                &mut acc.col_counts,
-            )?
+                c.as_mut_slice(),
+            )?,
+            (false, super::AdaptiveColumnCounts::U32(c)) => encode_member_delta_gapless_centroid(
+                centroid_ref,
+                &centroid_upper,
+                &m_slices,
+                &m_hdr.accession,
+                default_family,
+                c.as_mut_slice(),
+            )?,
         };
         acc.push_encoded_member(m_hdr.accession, m_hdr.description, m_hdr.tax_id, encoded);
     }
@@ -209,13 +227,13 @@ pub fn build_cluster_from_a3m_bytes(
 }
 
 #[inline]
-fn encode_member_delta_gapless_centroid(
+fn encode_member_delta_gapless_centroid<C: pvault_core::delta::ColumnCountSlice + ?Sized>(
     centroid: &[Residue],
     centroid_upper: &[u8],
     m_slices: &[&[u8]],
     member_acc: &str,
     cluster_name: &str,
-    col_counts: &mut [[u32; Residue::COUNT]],
+    col_counts: &mut C,
 ) -> anyhow::Result<EncodedMemberDelta> {
     let centroid_len = centroid.len();
     let mut c_idx = 0usize;
@@ -231,7 +249,7 @@ fn encode_member_delta_gapless_centroid(
                     && let Some(nz_len) = NonZeroU16::new(eq_u16)
                 {
                     for (offset, &aa) in centroid[c_idx..c_idx + eq_len].iter().enumerate() {
-                        col_counts[c_idx + offset][aa.as_usize()] += 1;
+                        col_counts.increment_col(c_idx + offset, aa.as_usize());
                     }
                     encoder.emit_match_run(nz_len)?;
                     c_idx += eq_len;
@@ -277,7 +295,7 @@ fn encode_member_delta_gapless_centroid(
                             b as char
                         )
                     })?;
-                    col_counts[c_idx][target_aa.as_usize()] += 1;
+                    col_counts.increment_col(c_idx, target_aa.as_usize());
                     c_idx += 1;
                     encoder.emit_match_or_sub_one(ref_aa, target_aa)?;
                 }
@@ -300,13 +318,13 @@ fn encode_member_delta_gapless_centroid(
 }
 
 #[inline]
-fn encode_member_delta_gapped_master(
+fn encode_member_delta_gapped_master<C: pvault_core::delta::ColumnCountSlice + ?Sized>(
     master_cols: &[MasterCentroidCol],
     m_slices: &[&[u8]],
     member_acc: &str,
     cluster_name: &str,
     centroid_len: usize,
-    col_counts: &mut [[u32; Residue::COUNT]],
+    col_counts: &mut C,
 ) -> anyhow::Result<EncodedMemberDelta> {
     let master_len = master_cols.len();
     let mut m_idx = 0usize;
@@ -352,7 +370,7 @@ fn encode_member_delta_gapped_master(
                     m_idx += 1;
                     match mc {
                         MasterCentroidCol::CentroidResidue { c_idx, ref_aa } => {
-                            col_counts[c_idx][target_aa.as_usize()] += 1;
+                            col_counts.increment_col(c_idx, target_aa.as_usize());
                             encoder.emit_match_or_sub_one(ref_aa, target_aa)?;
                         }
                         MasterCentroidCol::CentroidGap => {
