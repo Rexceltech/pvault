@@ -1,0 +1,224 @@
+//! Deterministic Three-Stage MCP Response Compaction & Paging Handoff (`pvault_mcp::compaction`).
+//!
+//! Enforces `INV-5.1` (`< MAX_MCP_RESPONSE_BYTES` = 4,096 UTF-8 bytes on all runtime JSON-RPC
+//! frames) and `MAX_MCP_TOOLS_LIST_BYTES` (16,384 UTF-8 bytes on the static `tools/list` schema
+//! discovery handshake) without discarding computed `ResultSetHandleId` references or scalar
+//! summary telemetry.
+
+use crate::protocol::JsonRpcResponse;
+use serde_json::{Map, Value, json};
+
+/// Hard upper bound on any runtime MCP JSON-RPC response (`tools/call`, `initialize`, `ping`, errors).
+pub const MAX_MCP_RESPONSE_BYTES: usize = 4096;
+
+/// Static schema discovery ceiling for `tools/list` so all 11 tools carry explicit JSON Schema
+/// parameter types and self-contained usage descriptions.
+pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 16_384;
+
+/// Ordered list of preview array keys eligible for progressive tail trimming in Stage B.
+const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
+    "records",
+    "top_hits",
+    "matches",
+    "domains",
+    "most_conserved_columns",
+    "top_tax_ids",
+    "sample_members",
+    "violations",
+    "top_couplings",
+    "pair_distances",
+];
+
+/// Closed ADT describing the envelope representation for a `tools/call` result.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ToolEnvelopeMode {
+    /// Includes both `content[0].text` and `structuredContent` (Stage A fast path).
+    DualContentAndStructured,
+    /// Includes only `content[0].text` to avoid the 2x payload duplication tax (Stage B).
+    TextContentOnly,
+}
+
+impl ToolEnvelopeMode {
+    pub fn wrap_tool_payload(
+        self,
+        id: Value,
+        tool_payload: &Value,
+    ) -> anyhow::Result<JsonRpcResponse> {
+        let text_json = serde_json::to_string(tool_payload)?;
+        let result = match self {
+            Self::DualContentAndStructured => json!({
+                "content": [{
+                    "type": "text",
+                    "text": text_json
+                }],
+                "structuredContent": tool_payload,
+                "isError": false
+            }),
+            Self::TextContentOnly => json!({
+                "content": [{
+                    "type": "text",
+                    "text": text_json
+                }],
+                "isError": false
+            }),
+        };
+        Ok(JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(result),
+            error: None,
+        })
+    }
+}
+
+/// Packages a successful `tools/call` payload using the deterministic three-stage budget-fitting
+/// pipeline (`Stage A -> Stage B -> Stage C`), guaranteeing the returned JSON-RPC string is
+/// strictly `< MAX_MCP_RESPONSE_BYTES`.
+pub fn fit_tool_call_response(id: Value, mut tool_payload: Value) -> anyhow::Result<String> {
+    // Stage A: Dual-Envelope Fast Path (`content[0].text` + `structuredContent`).
+    let dual_resp =
+        ToolEnvelopeMode::DualContentAndStructured.wrap_tool_payload(id.clone(), &tool_payload)?;
+    let dual_str = serde_json::to_string(&dual_resp)?;
+    if dual_str.len() < MAX_MCP_RESPONSE_BYTES {
+        return Ok(dual_str);
+    }
+
+    // Stage B.1: Deduplicate envelope (`content[0].text` only) before trimming any preview elements.
+    let single_resp =
+        ToolEnvelopeMode::TextContentOnly.wrap_tool_payload(id.clone(), &tool_payload)?;
+    let single_str = serde_json::to_string(&single_resp)?;
+    if single_str.len() < MAX_MCP_RESPONSE_BYTES {
+        return Ok(single_str);
+    }
+
+    // Stage B.2: Progressive preview array trimming with paging continuation handoff.
+    if let Some(fitted) = progressively_trim_tool_payload(&id, &mut tool_payload)? {
+        return Ok(fitted);
+    }
+
+    // Stage C: Irreducible fallback sentinel.
+    build_irreducible_truncated_response(id, single_str.len(), MAX_MCP_RESPONSE_BYTES)
+}
+
+/// Enforces `max_bytes` on a non-`tools/call` JSON-RPC response (`initialize`, `ping`, `tools/list`, or errors).
+pub fn enforce_frame_budget(resp: JsonRpcResponse, max_bytes: usize) -> anyhow::Result<String> {
+    let serialized = serde_json::to_string(&resp)?;
+    if serialized.len() < max_bytes {
+        return Ok(serialized);
+    }
+    build_irreducible_truncated_response(resp.id, serialized.len(), max_bytes)
+}
+
+fn progressively_trim_tool_payload(
+    id: &Value,
+    tool_payload: &mut Value,
+) -> anyhow::Result<Option<String>> {
+    let base_offset = tool_payload
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    while let Some((target_key, new_len)) = pop_one_from_largest_preview_array(tool_payload) {
+        stamp_paging_continuation(tool_payload, target_key, new_len, base_offset);
+
+        let candidate_resp =
+            ToolEnvelopeMode::TextContentOnly.wrap_tool_payload(id.clone(), tool_payload)?;
+        let candidate_str = serde_json::to_string(&candidate_resp)?;
+        if candidate_str.len() < MAX_MCP_RESPONSE_BYTES {
+            return Ok(Some(candidate_str));
+        }
+    }
+    Ok(None)
+}
+
+fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'static str, usize)> {
+    let obj = tool_payload.as_object_mut()?;
+    let mut best_key: Option<&'static str> = None;
+    let mut best_len: usize = 0;
+
+    for &key in TRIMMABLE_PREVIEW_ARRAY_KEYS {
+        if let Some(arr_len) = obj.get(key).and_then(Value::as_array).map(Vec::len)
+            && arr_len > best_len
+        {
+            best_len = arr_len;
+            best_key = Some(key);
+        }
+    }
+
+    if let Some(key) = best_key
+        && let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut)
+    {
+        arr.pop();
+        return Some((key, arr.len()));
+    }
+
+    // Also check nested `spatial_conservation.top_surface_hotspots` if top-level arrays are empty.
+    if let Some(hotspots) = obj
+        .get_mut("spatial_conservation")
+        .and_then(Value::as_object_mut)
+        .and_then(|sc| sc.get_mut("top_surface_hotspots"))
+        .and_then(Value::as_array_mut)
+        && !hotspots.is_empty()
+    {
+        hotspots.pop();
+        return Some(("top_surface_hotspots", hotspots.len()));
+    }
+
+    None
+}
+
+fn stamp_paging_continuation(
+    tool_payload: &mut Value,
+    trimmed_key: &'static str,
+    remaining_len: usize,
+    base_offset: u64,
+) {
+    let Some(obj) = tool_payload.as_object_mut() else {
+        return;
+    };
+    obj.insert("preview_truncated".to_owned(), Value::Bool(true));
+    if matches!(trimmed_key, "records" | "top_hits" | "matches" | "domains") {
+        insert_paging_window_fields(obj, remaining_len, base_offset);
+    }
+}
+
+fn insert_paging_window_fields(
+    obj: &mut Map<String, Value>,
+    remaining_len: usize,
+    base_offset: u64,
+) {
+    let remaining_u64 = u64::try_from(remaining_len).unwrap_or(0);
+    obj.insert("returned_count".to_owned(), json!(remaining_len));
+    obj.insert("has_more".to_owned(), Value::Bool(true));
+    obj.insert(
+        "next_offset".to_owned(),
+        json!(base_offset.saturating_add(remaining_u64)),
+    );
+}
+
+fn build_irreducible_truncated_response(
+    id: Value,
+    original_bytes: usize,
+    max_bytes: usize,
+) -> anyhow::Result<String> {
+    let truncated_resp = JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: Some(json!({
+            "content": [{
+                "type": "text",
+                "text": format!(
+                    "Response payload ({original_bytes} bytes) exceeded MAX_MCP_RESPONSE_BYTES ({max_bytes}); use a narrower limit or pvault_materialize_msa."
+                )
+            }],
+            "structuredContent": {
+                "truncated": true,
+                "original_bytes": original_bytes,
+                "max_bytes": max_bytes
+            },
+            "isError": false
+        })),
+        error: None,
+    };
+    Ok(serde_json::to_string(&truncated_resp)?)
+}

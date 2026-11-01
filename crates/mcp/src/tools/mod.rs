@@ -101,8 +101,23 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 0: `pvault_vault_overview`
     pub(crate) fn tool_vault_overview(&self, args: &Value) -> anyhow::Result<Value> {
         let params: VaultOverviewParams = serde_json::from_value(args.clone())?;
-        let svc = self.service_for_vault(params.vault.as_deref())?;
-        compact_vault_overview_for_mcp(svc.vault_overview())
+        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let mut val = compact_vault_overview_for_mcp(svc.vault_overview())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("vault".to_owned(), json!(concrete_vname));
+            obj.insert("default_vault".to_owned(), json!(self.default_vault_name()));
+            obj.insert(
+                "registered_vaults".to_owned(),
+                json!(self.registered_vault_names()),
+            );
+            if !self.registered_vault_groups().is_empty() {
+                obj.insert(
+                    "vault_groups".to_owned(),
+                    json!(self.registered_vault_groups()),
+                );
+            }
+        }
+        Ok(val)
     }
 
     pub(super) fn resolve_where_spec(
@@ -213,7 +228,12 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 1: `pvault_filter_metadata`
     pub(crate) fn tool_filter_metadata(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: FilterMetadataParams = serde_json::from_value(args.clone())?;
-        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let sort_order = params.resolved_sort()?;
+        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+            params.vault.as_deref(),
+            None,
+            params.where_clause.as_deref(),
+        )?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
         let (mut spec, bare_handle_id) = self.resolve_where_spec(
             params.where_clause.as_deref(),
@@ -221,9 +241,9 @@ impl<S: VaultStorage> McpServer<S> {
             concrete_vault_opt,
         )?;
 
-        let page_limit = params.limit.map_or(0, |l| l.min(6));
+        let page_limit = params.limit.map_or(0, |l| l.min(16));
         let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
-            .with_sort(params.sort);
+            .with_sort(sort_order);
         spec = spec.with_page(page);
 
         // Zero-recomputation paging when `where` is a bare `@h_xxxx` handle reference
@@ -235,46 +255,67 @@ impl<S: VaultStorage> McpServer<S> {
                 .cloned()
         {
             let report = svc.build_filter_report_from_bitmap(entry.seq_bitmap.clone(), page)?;
-            return Ok(json!({
+            let returned_count = report.summary.records.len();
+            let mut out = json!({
                 "handle_id": entry.handle_id,
                 "vault": entry.vault_name,
                 "matched_seq_count": entry.seq_bitmap.len(),
                 "matched_cluster_count": entry.cluster_bitmap.len(),
                 "offset": report.summary.offset,
                 "limit": report.summary.limit,
+                "returned_count": returned_count,
                 "sort": report.summary.sort.as_str(),
                 "has_more": report.summary.has_more,
                 "length_bucket_histogram": report.summary.length_bucket_histogram,
                 "top_tax_ids": report.summary.top_tax_ids,
                 "top_superkingdoms": report.summary.top_superkingdoms,
                 "records": report.summary.records,
-            }));
+            });
+            if report.summary.has_more {
+                out["next_offset"] = json!(
+                    report
+                        .summary
+                        .offset
+                        .saturating_add(u64::try_from(returned_count).unwrap_or(0))
+                );
+            }
+            return Ok(out);
         }
 
         let report = svc.filter_metadata_with_summary(&spec)?;
         let entry = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, report.bitmap);
-
-        Ok(json!({
+        let returned_count = report.summary.records.len();
+        let mut out = json!({
             "handle_id": entry.handle_id,
             "vault": entry.vault_name,
             "matched_seq_count": entry.seq_bitmap.len(),
             "matched_cluster_count": entry.cluster_bitmap.len(),
             "offset": report.summary.offset,
             "limit": report.summary.limit,
+            "returned_count": returned_count,
             "sort": report.summary.sort.as_str(),
             "has_more": report.summary.has_more,
             "length_bucket_histogram": report.summary.length_bucket_histogram,
             "top_tax_ids": report.summary.top_tax_ids,
             "top_superkingdoms": report.summary.top_superkingdoms,
             "records": report.summary.records,
-        }))
+        });
+        if report.summary.has_more {
+            out["next_offset"] = json!(
+                report
+                    .summary
+                    .offset
+                    .saturating_add(u64::try_from(returned_count).unwrap_or(0))
+            );
+        }
+        Ok(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::MAX_MCP_RESPONSE_BYTES;
     use crate::protocol::list_tools_payload;
+    use crate::{MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES};
     use std::collections::BTreeSet;
 
     const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
@@ -301,11 +342,13 @@ mod tests {
                 "scoring_mode",
                 "prosite_scan_mode",
                 "two_pass",
+                "limit",
+                "sort",
             ],
         ),
         (
             "pvault_inspect_cluster",
-            &["vault", "cluster_id", "family_name"],
+            &["vault", "cluster_id", "family_name", "where"],
         ),
         (
             "pvault_measure_3d_geometry",
@@ -316,6 +359,7 @@ mod tests {
                 "residue_pairs",
                 "export_pdb",
                 "output_pdb_path",
+                "state_idx",
             ],
         ),
         (
@@ -391,8 +435,8 @@ mod tests {
         let payload = list_tools_payload();
         let serialized_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
         assert!(
-            serialized_len > 0 && serialized_len + 64 < MAX_MCP_RESPONSE_BYTES,
-            "tools/list serialized length ({serialized_len}) must fit comfortably inside MAX_MCP_RESPONSE_BYTES ({MAX_MCP_RESPONSE_BYTES})"
+            serialized_len > 0 && serialized_len + 64 < MAX_MCP_TOOLS_LIST_BYTES,
+            "tools/list serialized length ({serialized_len}) must fit comfortably inside MAX_MCP_TOOLS_LIST_BYTES ({MAX_MCP_TOOLS_LIST_BYTES})"
         );
 
         let Some(tools) = payload["tools"].as_array() else {
@@ -420,6 +464,18 @@ mod tests {
                 actual_set, expected_set,
                 "Schema key mismatch on tool {tool_name}"
             );
+            for (prop_name, prop_schema) in props {
+                let ty = prop_schema["type"].as_str().unwrap_or("");
+                let desc = prop_schema["description"].as_str().unwrap_or("");
+                assert!(
+                    !ty.is_empty(),
+                    "Property {tool_name}.{prop_name} must declare a non-empty JSON Schema 'type'"
+                );
+                assert!(
+                    !desc.is_empty(),
+                    "Property {tool_name}.{prop_name} must declare a non-empty JSON Schema 'description'"
+                );
+            }
         }
     }
 

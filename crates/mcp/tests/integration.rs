@@ -7,7 +7,9 @@
 )]
 
 use pvault_core::types::TopologyMode;
-use pvault_mcp::{JsonRpcRequest, MAX_MCP_RESPONSE_BYTES, McpDispatchOutcome, McpServer};
+use pvault_mcp::{
+    JsonRpcRequest, MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES, McpDispatchOutcome, McpServer,
+};
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
@@ -61,7 +63,7 @@ fn verify_handshake_and_scoped_search(
         method: "tools/list".to_string(),
         params: json!({}),
     })?;
-    assert!(list_resp.len() < MAX_MCP_RESPONSE_BYTES);
+    assert!(list_resp.len() < MAX_MCP_TOOLS_LIST_BYTES);
     let list_val: Value = serde_json::from_str(&list_resp)?;
     assert_eq!(
         list_val["result"]["tools"].as_array().map(Vec::len),
@@ -531,6 +533,192 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         trunc_val["result"]["structuredContent"]["truncated"].as_bool(),
         Some(true)
     );
+
+    std::fs::remove_dir_all(&tmp_dir)?;
+    Ok(())
+}
+
+#[test]
+fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
+    let raw_sto = build_sample_stockholm();
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(raw_sto.as_bytes()), |cluster| {
+        writer.add_cluster(cluster)
+    })?;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("pvault_mcp_compaction_test_{}", std::process::id()));
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir)?;
+    }
+    std::fs::create_dir_all(&tmp_dir)?;
+    let vault_path = tmp_dir.join("compaction.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let mut server = McpServer::new(reader);
+
+    // Request limit=16 so dual-envelope (and raw 16-record array) exceeds 4096 bytes,
+    // triggering Stage B envelope deduplication + progressive array tail trimming.
+    let resp_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(101),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_filter_metadata",
+            "arguments": {
+                "limit": 16,
+                "sort": "soluble"
+            }
+        }),
+    })?;
+    assert!(
+        resp_str.len() < MAX_MCP_RESPONSE_BYTES,
+        "Stage B compacted frame ({}) must be strictly < {MAX_MCP_RESPONSE_BYTES}",
+        resp_str.len()
+    );
+    let resp_val: Value = serde_json::from_str(&resp_str)?;
+    assert!(
+        resp_val["result"]["structuredContent"].is_null(),
+        "Stage B must omit duplicate structuredContent"
+    );
+    let inner_text = resp_val["result"]["content"][0]["text"]
+        .as_str()
+        .expect("content[0].text present");
+    let payload: Value = serde_json::from_str(inner_text)?;
+    let handle_id = payload["handle_id"].as_str().expect("handle_id preserved");
+    assert_eq!(payload["matched_seq_count"].as_u64(), Some(48));
+    assert_eq!(payload["sort"].as_str(), Some("gravy_asc"));
+    assert_eq!(payload["preview_truncated"].as_bool(), Some(true));
+    assert_eq!(payload["has_more"].as_bool(), Some(true));
+    let returned = payload["returned_count"].as_u64().expect("returned_count");
+    assert!(returned > 0 && returned < 16);
+    assert_eq!(
+        payload["records"].as_array().map(Vec::len),
+        Some(usize::try_from(returned).unwrap())
+    );
+    assert_eq!(payload["next_offset"].as_u64(), Some(returned));
+
+    // Page continuation via @handle_id and next_offset
+    let page2_val = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "where": format!("@{handle_id}"),
+            "offset": returned,
+            "limit": 4,
+            "sort": "soluble"
+        }),
+    )?;
+    assert_eq!(page2_val["handle_id"].as_str(), Some(handle_id));
+    assert_eq!(page2_val["offset"].as_u64(), Some(returned));
+    assert_eq!(page2_val["returned_count"].as_u64(), Some(4));
+
+    std::fs::remove_dir_all(&tmp_dir)?;
+    Ok(())
+}
+
+#[test]
+fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> anyhow::Result<()> {
+    let raw_sto = build_sample_stockholm();
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(raw_sto.as_bytes()), |cluster| {
+        writer.add_cluster(cluster)
+    })?;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("pvault_mcp_routing_test_{}", std::process::id()));
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir)?;
+    }
+    std::fs::create_dir_all(&tmp_dir)?;
+    let pfam_path = tmp_dir.join("pfam_a.pvault");
+    writer.finish(&pfam_path)?;
+
+    // Build a second vault without PF00001..PF00003 family names as the primary default vault
+    let mut sprot_sto = String::new();
+    sprot_sto.push_str("# STOCKHOLM 1.0\n#=GF ID SprotCluster\n");
+    sprot_sto.push_str("#=GS SP_0/1-40 DE TaxID=9606 Human kinase\n");
+    sprot_sto.push_str("SP_0/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n//\n");
+    let mut sprot_writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sprot_sto.as_bytes()), |c| {
+        sprot_writer.add_cluster(c)
+    })?;
+    let sprot_path = tmp_dir.join("sprot2503.pvault");
+    sprot_writer.finish(&sprot_path)?;
+
+    let sprot_reader =
+        std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path)?)?);
+    let pfam_reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+
+    let mut server = McpServer::with_shared(std::sync::Arc::clone(&sprot_reader))
+        .with_default_vault_name("sprot2503")
+        .with_named_vault("sprot2503", VaultService::new(sprot_reader))
+        .with_named_vault("pfam_a", VaultService::new(pfam_reader))
+        .with_vault_group("curated", vec!["sprot2503".to_owned(), "pfam_a".to_owned()]);
+
+    // 1. Registered vault discovery in pvault_vault_overview
+    let ov = server.call_tool("pvault_vault_overview", &json!({}))?;
+    assert_eq!(ov["vault"].as_str(), Some("sprot2503"));
+    assert_eq!(ov["default_vault"].as_str(), Some("sprot2503"));
+    assert_eq!(ov["registered_vaults"], json!(["pfam_a", "sprot2503"]));
+    assert!(ov["vault_groups"]["curated"].is_array());
+
+    // 2. Smart default vault routing on pvault_inspect_cluster(family_name: "PF00001") + where scoping
+    let insp_all = server.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "family_name": "PF00001" }),
+    )?;
+    assert_eq!(insp_all["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(insp_all["member_count"].as_u64(), Some(16));
+
+    let insp_human = server.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "family_name": "PF00001", "where": "tax_id = 9606" }),
+    )?;
+    assert_eq!(insp_human["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(insp_human["member_count"].as_u64(), Some(8));
+
+    // 3. Smart default vault routing on pvault_filter_metadata(where: "family = 'PF00002'")
+    let filt = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "where": "family = 'PF00002'", "limit": 3, "sort": "len_asc" }),
+    )?;
+    assert_eq!(filt["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(filt["matched_seq_count"].as_u64(), Some(16));
+    assert_eq!(filt["sort"].as_str(), Some("seq_len_asc"));
+
+    // 4. Federated multi-vault search + PROSITE accession field + homolog sorting
+    let fed_prosite = server.call_tool(
+        "pvault_search_motif_or_homologs",
+        &json!({
+            "vault": "all",
+            "mode": "prosite_motif",
+            "pattern_or_query_seq": "A-C-D-E",
+            "limit": 4,
+            "sort": "len_desc"
+        }),
+    )?;
+    assert_eq!(fed_prosite["vault"].as_str(), Some("all"));
+    assert!(fed_prosite["handle_id"].is_null());
+    assert_eq!(fed_prosite["sort"].as_str(), Some("seq_len_desc"));
+    let hits = fed_prosite["top_hits"].as_array().expect("top_hits array");
+    assert!(!hits.is_empty());
+    assert!(hits[0]["accession"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(hits[0]["vault"].as_str().is_some());
+
+    let fed_homolog = server.call_tool(
+        "pvault_search_motif_or_homologs",
+        &json!({
+            "vault": "sprot2503,pfam_a",
+            "mode": "homolog_align",
+            "pattern_or_query_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+            "limit": 3,
+            "sort": "members_desc"
+        }),
+    )?;
+    assert_eq!(fed_homolog["vault"].as_str(), Some("sprot2503,pfam_a"));
+    assert_eq!(fed_homolog["sort"].as_str(), Some("members_desc"));
+    assert!(!fed_homolog["top_hits"].as_array().unwrap().is_empty());
 
     std::fs::remove_dir_all(&tmp_dir)?;
     Ok(())

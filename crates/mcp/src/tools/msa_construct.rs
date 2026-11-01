@@ -85,7 +85,22 @@ impl<S: VaultStorage> McpServer<S> {
     pub(crate) fn tool_materialize_msa(&self, args: &Value) -> anyhow::Result<Value> {
         let start = Instant::now();
         let params: MaterializeMsaParams = serde_json::from_value(args.clone())?;
-        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let target_trimmed = params.handle_id_or_cluster_id.trim();
+        let handle_hint = self
+            .handles
+            .get_by_str(target_trimmed.trim_start_matches('@'))
+            .map(|_| format!("@{}", target_trimmed.trim_start_matches('@')));
+        let family_hint = (handle_hint.is_none()
+            && target_trimmed
+                .trim_start_matches("cluster_")
+                .parse::<u32>()
+                .is_err())
+        .then_some(target_trimmed);
+        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+            params.vault.as_deref(),
+            family_hint,
+            params.where_clause.as_deref().or(handle_hint.as_deref()),
+        )?;
         let cluster_ids = self.resolve_mcp_cluster_ids(
             &svc,
             Some(concrete_vname.as_str()),
@@ -279,7 +294,11 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 8: `pvault_evaluate_construct_violations`
     pub(crate) fn tool_evaluate_construct_violations(&self, args: &Value) -> anyhow::Result<Value> {
         let params: EvaluateConstructViolationsParams = serde_json::from_value(args.clone())?;
-        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+            params.vault.as_deref(),
+            params.family_name.as_deref(),
+            params.where_clause.as_deref(),
+        )?;
         let reader = svc.reader();
         let selector =
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
@@ -341,6 +360,7 @@ impl<S: VaultStorage> McpServer<S> {
             .collect();
 
         Ok(json!({
+            "vault": concrete_vname,
             "cluster_id": cluster_id.get(),
             "evaluated_seqs": clade_profile.matched_seq_count,
             "construct_len": construct_res.len(),
@@ -355,7 +375,11 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 9: `pvault_compute_epistatic_rescue`
     pub(crate) fn tool_compute_epistatic_rescue(&self, args: &Value) -> anyhow::Result<Value> {
         let params: ComputeEpistaticRescueParams = serde_json::from_value(args.clone())?;
-        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+            params.vault.as_deref(),
+            params.family_name.as_deref(),
+            params.where_clause.as_deref(),
+        )?;
         let reader = svc.reader();
         let selector =
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
@@ -376,6 +400,7 @@ impl<S: VaultStorage> McpServer<S> {
         )?;
 
         let mut out = json!({
+            "vault": concrete_vname,
             "cluster_id": report.cluster_id.get(),
             "evaluated_seqs": report.evaluated_seqs,
             "active_columns": report.active_columns,
@@ -406,7 +431,11 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<Value> {
         let params: SlicePhylogeneticSubcladeParams = serde_json::from_value(args.clone())?;
         let asr_model = AsrSubstitutionModel::try_parse_opt(params.asr_model.as_deref())?;
-        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+            params.vault.as_deref(),
+            params.family_name.as_deref(),
+            params.where_clause.as_deref(),
+        )?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
         let reader = svc.reader();
         let selector =

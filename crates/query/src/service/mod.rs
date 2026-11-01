@@ -40,7 +40,7 @@ pub use p3d_join_cache::{
 
 use crate::backend::VaultStorage;
 use crate::p3d::{CrossTableJoinKey, LocalP3dMmapStorage, StructureVaultReader};
-use crate::reader::{ClusterSelector, VaultConservationExt, VaultReader};
+use crate::reader::{CladeConservationProfile, ClusterSelector, VaultConservationExt, VaultReader};
 use core::num::{NonZeroU16, NonZeroU32};
 use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::{
@@ -1538,14 +1538,21 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Inspects a single cluster using $O(1)$ per-`DeltaOp::Match` difference-array column profiles,
     /// completely eliminating full `.a3m` string allocation.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Cohesive cluster inspection DTO assembly across conservation profile and taxonomy facets"
-    )]
     pub fn inspect_cluster(
         &self,
         selector: ClusterSelector<'_>,
         top_k_cols: usize,
+    ) -> anyhow::Result<ClusterInspectionDto> {
+        self.inspect_cluster_filtered(selector, top_k_cols, None)
+    }
+
+    /// Inspects a single cluster (optionally scoped to `candidate_seqs` via a `WHERE` filter or subclade handle)
+    /// using $O(1)$ per-`DeltaOp::Match` difference-array column profiles.
+    pub fn inspect_cluster_filtered(
+        &self,
+        selector: ClusterSelector<'_>,
+        top_k_cols: usize,
+        candidate_seqs: Option<&RoaringBitmap>,
     ) -> anyhow::Result<ClusterInspectionDto> {
         let cluster_id = self.reader.resolve_cluster(selector)?;
         let meta = self
@@ -1555,7 +1562,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let profile = self
             .reader
-            .compute_filtered_column_profile(cluster_id, None)?;
+            .compute_filtered_column_profile(cluster_id, candidate_seqs)?;
 
         let consensus_preview: String = profile
             .columns
@@ -1564,6 +1571,47 @@ impl<S: VaultStorage> VaultService<S> {
             .map(|c| char::from(c.dominant_residue.to_ascii_upper()))
             .collect();
 
+        let col_dtos = Self::build_most_conserved_columns(&profile, top_k_cols);
+        let taxon_summary = self.collect_cluster_taxon_summary(meta.seq_id_range(), candidate_seqs);
+        let meta_index = self.reader.metadata();
+
+        let (family_id, family_name) = match self.reader.family_for_cluster(cluster_id) {
+            Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
+            None => (None, None),
+        };
+        let centroid_seq_id = meta.first_seq_id;
+        let (centroid_accession, centroid_description) = SeqId::new(centroid_seq_id)
+            .and_then(|sid| meta_index.get_header(sid).ok())
+            .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()));
+
+        let spatial_conservation = self.compute_cluster_spatial_conservation(cluster_id, &profile);
+
+        Ok(ClusterInspectionDto {
+            cluster_id: cluster_id.get(),
+            family_id,
+            family_name,
+            centroid_seq_id,
+            centroid_accession,
+            centroid_description,
+            member_count: taxon_summary.evaluated_member_count,
+            centroid_len: meta.centroid_len,
+            mean_pct_id: taxon_summary.mean_pct_id,
+            distinct_tax_count: taxon_summary.distinct_tax_count,
+            neff: profile.neff,
+            neff_per_sqrt_len: profile.neff_per_sqrt_len,
+            foldability_tier: profile.foldability_tier.as_str().to_owned(),
+            most_conserved_columns: col_dtos,
+            top_tax_ids: taxon_summary.top_tax_ids,
+            consensus_preview,
+            spatial_conservation,
+        })
+    }
+
+    fn build_most_conserved_columns(
+        profile: &CladeConservationProfile,
+        top_k_cols: usize,
+    ) -> Vec<ConservedColumnDto> {
+        let denom = profile.matched_seq_count.max(1) as f32;
         let mut col_dtos: Vec<ConservedColumnDto> = profile
             .columns
             .iter()
@@ -1571,7 +1619,7 @@ impl<S: VaultStorage> VaultService<S> {
                 let col_idx = c.col_idx.0 as usize;
                 let non_gap: u32 = c.top_residues.iter().map(|r| r.count).sum();
                 let conservation = if non_gap > 0 {
-                    (c.top_residues[0].count as f32) / (profile.matched_seq_count.max(1) as f32)
+                    (c.top_residues[0].count as f32) / denom
                 } else {
                     0.0
                 };
@@ -1594,12 +1642,24 @@ impl<S: VaultStorage> VaultService<S> {
                 .then_with(|| a.col.cmp(&b.col))
         });
         col_dtos.truncate(top_k_cols.clamp(1, 64));
+        col_dtos
+    }
 
+    fn collect_cluster_taxon_summary(
+        &self,
+        seq_range: core::ops::Range<u32>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> ClusterTaxonSummary {
         let mut tax_counts: HashMap<TaxId, u64> = HashMap::new();
         let mut sum_pct_id = 0u64;
+        let mut evaluated_members = 0u32;
         let meta_index = self.reader.metadata();
-        for s_raw in meta.seq_id_range() {
+        for s_raw in seq_range {
+            if candidate_seqs.is_some_and(|bm| !bm.contains(s_raw)) {
+                continue;
+            }
             if let Some(seq_id) = SeqId::new(s_raw) {
+                evaluated_members = evaluated_members.saturating_add(1);
                 if let Some(entry) = self.reader.seq_entry(seq_id) {
                     sum_pct_id += u64::from(entry.pct_id_to_centroid);
                 }
@@ -1624,62 +1684,50 @@ impl<S: VaultStorage> VaultService<S> {
                 entry.taxon_label = meta_index.taxon_display_label(tid);
             }
         }
-
-        let mean_pct_id = if meta.member_count > 0 {
-            sum_pct_id / u64::from(meta.member_count)
+        let mean_pct_id = if evaluated_members > 0 {
+            sum_pct_id / u64::from(evaluated_members)
         } else {
             100
         };
-
-        let (family_id, family_name) = match self.reader.family_for_cluster(cluster_id) {
-            Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
-            None => (None, None),
-        };
-        let centroid_seq_id = meta.first_seq_id;
-        let (centroid_accession, centroid_description) = SeqId::new(centroid_seq_id)
-            .and_then(|sid| meta_index.get_header(sid).ok())
-            .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()));
-
-        let spatial_conservation = self.first_3d_seq_in_cluster(cluster_id).and_then(|sid| {
-            let residues = self.reader.decode_sequence(sid).ok()?;
-            let resolved_3d = self
-                .resolve_sequence_ensemble_3d(sid, &residues, DEFAULT_HINGE_AMPLITUDE_RAD)
-                .ok()?;
-            let atoms0 = resolved_3d
-                .ensemble
-                .state0
-                .reconstruct_full(&residues)
-                .ok()?;
-            let col_entropies: Vec<f32> = profile
-                .columns
-                .iter()
-                .map(|c| c.shannon_entropy_bits)
-                .collect();
-            let (_, summary) =
-                pvault_3d::compute_spatial_conservation_and_hse(&atoms0, Some(&col_entropies));
-            Some(summary)
-        });
-
-        Ok(ClusterInspectionDto {
-            cluster_id: cluster_id.get(),
-            family_id,
-            family_name,
-            centroid_seq_id,
-            centroid_accession,
-            centroid_description,
-            member_count: meta.member_count,
-            centroid_len: meta.centroid_len,
+        ClusterTaxonSummary {
+            evaluated_member_count: evaluated_members,
             mean_pct_id,
             distinct_tax_count,
-            neff: profile.neff,
-            neff_per_sqrt_len: profile.neff_per_sqrt_len,
-            foldability_tier: profile.foldability_tier.as_str().to_owned(),
-            most_conserved_columns: col_dtos,
             top_tax_ids,
-            consensus_preview,
-            spatial_conservation,
-        })
+        }
     }
+
+    fn compute_cluster_spatial_conservation(
+        &self,
+        cluster_id: ClusterId,
+        profile: &CladeConservationProfile,
+    ) -> Option<pvault_3d::SpatialConservationSummaryDto> {
+        let sid = self.first_3d_seq_in_cluster(cluster_id)?;
+        let residues = self.reader.decode_sequence(sid).ok()?;
+        let resolved_3d = self
+            .resolve_sequence_ensemble_3d(sid, &residues, DEFAULT_HINGE_AMPLITUDE_RAD)
+            .ok()?;
+        let atoms0 = resolved_3d
+            .ensemble
+            .state0
+            .reconstruct_full(&residues)
+            .ok()?;
+        let col_entropies: Vec<f32> = profile
+            .columns
+            .iter()
+            .map(|c| c.shannon_entropy_bits)
+            .collect();
+        let (_, summary) =
+            pvault_3d::compute_spatial_conservation_and_hse(&atoms0, Some(&col_entropies));
+        Some(summary)
+    }
+}
+
+struct ClusterTaxonSummary {
+    evaluated_member_count: u32,
+    mean_pct_id: u64,
+    distinct_tax_count: usize,
+    top_tax_ids: Vec<TaxonCountDto>,
 }
 
 #[cfg(test)]

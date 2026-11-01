@@ -1,7 +1,9 @@
 //! Agentic Model Context Protocol (MCP) Server for `pvault`.
 //!
-//! Architecture & Invariants://! 1. No MCP tool call may ever return unbounded raw sequence lists, full FASTA dumps, or raw 3D
+//! Architecture & Invariants:
+//! 1. No MCP `tools/call` response may ever return unbounded raw sequence lists, full FASTA dumps, or raw 3D
 //!    coordinate arrays exceeding **4096 bytes** (`MAX_MCP_RESPONSE_BYTES`) into the LLM context window.
+//!    Static `tools/list` schema discovery is bounded by `MAX_MCP_TOOLS_LIST_BYTES` (`16,384` bytes).
 //! 2. Multi-record queries return:
 //!    - A lightweight `ResultSetHandleId` (backed by a bounded `ResultSetStore` of `RoaringBitmap`s,
 //!      capped at `MAX_ACTIVE_HANDLES = 256` with FIFO eviction),
@@ -9,10 +11,12 @@
 //!      Shannon entropy), and
 //!    - Local file paths for materialized `.a3m` artifacts written to disk on demand.
 
+pub mod compaction;
 pub mod handle_store;
 pub mod protocol;
 pub mod tools;
 
+pub use compaction::{MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES, ToolEnvelopeMode};
 pub use handle_store::{MAX_ACTIVE_HANDLES, ResultSetEntry, ResultSetHandleId, ResultSetStore};
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpDispatchOutcome, McpProtocolVersion,
@@ -20,6 +24,8 @@ pub use protocol::{
 pub use pvault_query::service::StoredEnsemble3D;
 
 use crate::protocol::list_tools_payload;
+use pvault_query::dsl::{FieldPredicate, FilterExpr};
+use pvault_query::reader::ClusterSelector;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
@@ -29,9 +35,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::Arc;
-
-/// Hard upper bound on any serialized MCP JSON-RPC response.
-pub const MAX_MCP_RESPONSE_BYTES: usize = 4096;
 
 /// Callback invoked when `pvault_materialize_msa` or `pvault_synthesize_multimer_msa` omits `output_path`
 /// over remote Streamable HTTP MCP, returning a downloadable relative URL (`/result/download/{ticket_id}`).
@@ -117,6 +120,50 @@ impl<S: VaultStorage> McpServer<S> {
         self
     }
 
+    /// Returns the configured default vault name.
+    #[inline]
+    #[must_use]
+    pub fn default_vault_name(&self) -> &str {
+        &self.default_vault_name
+    }
+
+    /// Returns a sorted, deduplicated list of registered canonical vault names (preferring bare stems
+    /// over `.pvault` suffixed duplicates when both are registered).
+    #[must_use]
+    pub fn registered_vault_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .named_vaults
+            .keys()
+            .filter(|k| {
+                if let Some(stem) = k.strip_suffix(".pvault") {
+                    !self.named_vaults.contains_key(stem)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        if names.is_empty()
+            || (self.default_vault_name != "default"
+                && !names.iter().any(|n| {
+                    n == &self.default_vault_name
+                        || n.strip_suffix(".pvault") == Some(self.default_vault_name.as_str())
+                }))
+        {
+            names.push(self.default_vault_name.clone());
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Returns the configured vault groups map.
+    #[inline]
+    #[must_use]
+    pub const fn registered_vault_groups(&self) -> &HashMap<String, Vec<String>> {
+        &self.vault_groups
+    }
+
     /// Returns a canonical [`VaultService`] handle over the default `VaultReader<S>` and optional `.p3d` vault.
     #[inline]
     #[must_use]
@@ -127,6 +174,23 @@ impl<S: VaultStorage> McpServer<S> {
             svc = svc.with_structure_vault(Arc::clone(p3d));
         }
         svc
+    }
+
+    #[inline]
+    pub(crate) fn is_default_vault_request(vault_name: Option<&str>) -> bool {
+        vault_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|s| s.eq_ignore_ascii_case("default"))
+    }
+
+    pub(crate) fn sorted_named_vault_candidates(&self) -> Vec<(String, VaultService<S>)> {
+        let mut names = self.registered_vault_names();
+        names.sort();
+        names
+            .into_iter()
+            .filter_map(|name| self.resolve_single_named_vault(&name))
+            .collect()
     }
 
     fn resolve_single_named_vault(&self, raw_name: &str) -> Option<(String, VaultService<S>)> {
@@ -205,12 +269,7 @@ impl<S: VaultStorage> McpServer<S> {
         if (effective.eq_ignore_ascii_case("all") || effective == "*")
             && !self.named_vaults.is_empty()
         {
-            let mut keys: Vec<&String> = self.named_vaults.keys().collect();
-            keys.sort();
-            let out: Vec<(String, VaultService<S>)> = keys
-                .into_iter()
-                .filter_map(|k| self.named_vaults.get(k).cloned().map(|s| (k.clone(), s)))
-                .collect();
+            let out = self.sorted_named_vault_candidates();
             return Ok(pvault_query::service::ResolvedVaultTargets {
                 target_label: "all".to_owned(),
                 targets: out,
@@ -267,6 +326,139 @@ impl<S: VaultStorage> McpServer<S> {
         Ok((primary_name, primary_svc))
     }
 
+    /// Resolves a single concrete `(concrete_vault_name, VaultService<S>)`, automatically routing
+    /// to the first registered vault with a `.pdom` domain sidecar when `vault_name` is omitted
+    /// (`None` or `"default"`) and the default vault lacks `.pdom`.
+    pub fn resolve_domain_capable_vault(
+        &self,
+        vault_name: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>)> {
+        let (primary_name, primary_svc) = self.resolve_primary_vault(vault_name)?;
+        if Self::is_default_vault_request(vault_name)
+            && primary_svc.reader().domain_sidecar().is_none()
+        {
+            for (cand_name, cand_svc) in self.sorted_named_vault_candidates() {
+                if cand_svc.reader().domain_sidecar().is_some() {
+                    return Ok((cand_name, cand_svc));
+                }
+            }
+        }
+        Ok((primary_name, primary_svc))
+    }
+
+    /// Resolves a single concrete `(concrete_vault_name, VaultService<S>)`, automatically routing
+    /// to a registered vault when `vault_name` is omitted (`None` or `"default"`) and:
+    /// - `family_name` is provided and resolves in a registered vault (e.g. `pfam_a`) when absent in default, or
+    /// - `where_clause` references a `@h_xxxx` handle owned by a registered vault or a `family` / `tier` predicate
+    ///   supported by a registered vault when unsupported by the default vault.
+    pub fn resolve_smart_primary_vault(
+        &self,
+        vault_name: Option<&str>,
+        family_name: Option<&str>,
+        where_clause: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>)> {
+        let (primary_name, primary_svc) = self.resolve_primary_vault(vault_name)?;
+        if !Self::is_default_vault_request(vault_name) {
+            return Ok((primary_name, primary_svc));
+        }
+
+        if let Some(fam) = family_name.map(str::trim).filter(|s| !s.is_empty())
+            && primary_svc
+                .reader()
+                .resolve_cluster(ClusterSelector::ByFamily(fam))
+                .is_err()
+        {
+            for (cand_name, cand_svc) in self.sorted_named_vault_candidates() {
+                if cand_svc
+                    .reader()
+                    .resolve_cluster(ClusterSelector::ByFamily(fam))
+                    .is_ok()
+                {
+                    return Ok((cand_name, cand_svc));
+                }
+            }
+        }
+
+        if let Some(w_str) = where_clause.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(expr) = FilterExpr::parse(w_str)
+        {
+            if let Some(handle_vault) = self.find_handle_vault_in_expr(&expr)
+                && handle_vault != primary_name
+                && let Some(resolved) = self.resolve_single_named_vault(&handle_vault)
+            {
+                return Ok(resolved);
+            }
+            if Self::expr_has_tier_pred(&expr) && primary_svc.reader().domain_sidecar().is_none() {
+                for (cand_name, cand_svc) in self.sorted_named_vault_candidates() {
+                    if cand_svc.reader().domain_sidecar().is_some() {
+                        return Ok((cand_name, cand_svc));
+                    }
+                }
+            }
+            if let Some(fam_pred) = Self::first_family_pred(&expr)
+                && let Ok(primary_bm) = primary_svc.evaluate_filter_expr(&fam_pred)
+                && primary_bm.is_empty()
+            {
+                for (cand_name, cand_svc) in self.sorted_named_vault_candidates() {
+                    if cand_svc
+                        .evaluate_filter_expr(&fam_pred)
+                        .is_ok_and(|bm| !bm.is_empty())
+                    {
+                        return Ok((cand_name, cand_svc));
+                    }
+                }
+            }
+        }
+
+        Ok((primary_name, primary_svc))
+    }
+
+    fn find_handle_vault_in_expr(&self, expr: &FilterExpr) -> Option<String> {
+        match expr {
+            FilterExpr::Handle(raw) => self
+                .handles
+                .get_by_str(raw)
+                .map(|entry| entry.vault_name.clone()),
+            FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
+                self.find_handle_vault_in_expr(inner)
+            }
+            FilterExpr::And(children) | FilterExpr::Or(children) => children
+                .iter()
+                .find_map(|c| self.find_handle_vault_in_expr(c)),
+            FilterExpr::All | FilterExpr::Empty | FilterExpr::Pred(_) | FilterExpr::Bitmap(_) => {
+                None
+            }
+        }
+    }
+
+    fn expr_has_tier_pred(expr: &FilterExpr) -> bool {
+        match expr {
+            FilterExpr::Pred(FieldPredicate::Tier { .. }) => true,
+            FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
+                Self::expr_has_tier_pred(inner)
+            }
+            FilterExpr::And(children) | FilterExpr::Or(children) => {
+                children.iter().any(Self::expr_has_tier_pred)
+            }
+            _ => false,
+        }
+    }
+
+    fn first_family_pred(expr: &FilterExpr) -> Option<FilterExpr> {
+        match expr {
+            FilterExpr::Pred(p @ (FieldPredicate::FamilyName(_) | FieldPredicate::FamilyId(_))) => {
+                Some(FilterExpr::Pred(p.clone()))
+            }
+            FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
+                Self::first_family_pred(inner)
+            }
+            FilterExpr::And(children) | FilterExpr::Or(children) => {
+                children.iter().find_map(Self::first_family_pred)
+            }
+            _ => None,
+        }
+    }
+
     /// Resolves a [`VaultService`] by optional vault name (`None` or `"default"` returns `self.service()`).
     pub fn service_for_vault(&self, vault_name: Option<&str>) -> anyhow::Result<VaultService<S>> {
         Ok(self.resolve_primary_vault(vault_name)?.1)
@@ -289,7 +481,7 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     /// Dispatches a JSON-RPC 2.0 frame, discriminating notifications (`McpDispatchOutcome::NotificationAccepted`)
-    /// from request-response frames (`McpDispatchOutcome::Response(String)` `< 4096` bytes).
+    /// from request-response frames (`McpDispatchOutcome::Response(String)`).
     pub fn dispatch_jsonrpc(&mut self, req: JsonRpcRequest) -> anyhow::Result<McpDispatchOutcome> {
         if req.is_notification() {
             return Ok(McpDispatchOutcome::NotificationAccepted);
@@ -298,18 +490,42 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(McpDispatchOutcome::Response(resp_str))
     }
 
-    /// Dispatches a JSON-RPC 2.0 request and enforces the hard `< 4096 bytes` serialized payload gate.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "JSON-RPC method router with hard 4096-byte payload truncation gate"
-    )]
+    fn handle_tools_call(&mut self, id: Value, params: &Value) -> anyhow::Result<String> {
+        let tool_name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        match self.call_tool(tool_name, &args) {
+            Ok(tool_payload) => compaction::fit_tool_call_response(id, tool_payload),
+            Err(e) => {
+                let err_resp = JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32000,
+                        message: e.to_string(),
+                    }),
+                };
+                compaction::enforce_frame_budget(err_resp, MAX_MCP_RESPONSE_BYTES)
+            }
+        }
+    }
+
+    /// Dispatches a JSON-RPC 2.0 request, enforcing `< MAX_MCP_RESPONSE_BYTES` (`4096 B`) on `tools/call`
+    /// and `< MAX_MCP_TOOLS_LIST_BYTES` (`16384 B`) on static `tools/list` schema discovery.
     pub fn handle_jsonrpc(&mut self, req: JsonRpcRequest) -> anyhow::Result<String> {
-        let resp = match req.method.as_str() {
+        match req.method.as_str() {
             "initialize" => {
                 let negotiated = McpProtocolVersion::negotiate(
                     req.params.get("protocolVersion").and_then(Value::as_str),
                 );
-                JsonRpcResponse {
+                let resp = JsonRpcResponse {
                     jsonrpc: "2.0".to_string(),
                     id: req.id,
                     result: Some(json!({
@@ -323,93 +539,41 @@ impl<S: VaultStorage> McpServer<S> {
                         }
                     })),
                     error: None,
-                }
+                };
+                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
             }
-            "ping" => JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id: req.id,
-                result: Some(json!({})),
-                error: None,
-            },
-            "tools/list" => JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id: req.id,
-                result: Some(list_tools_payload()),
-                error: None,
-            },
-            "tools/call" => {
-                let tool_name = req
-                    .params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let args = req
-                    .params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-
-                match self.call_tool(tool_name, &args) {
-                    Ok(tool_payload) => JsonRpcResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id,
-                        result: Some(json!({
-                            "content": [{
-                                "type": "text",
-                                "text": serde_json::to_string(&tool_payload)?
-                            }],
-                            "structuredContent": tool_payload,
-                            "isError": false
-                        })),
-                        error: None,
-                    },
-                    Err(e) => JsonRpcResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id,
-                        result: None,
-                        error: Some(JsonRpcError {
-                            code: -32000,
-                            message: e.to_string(),
-                        }),
-                    },
-                }
+            "ping" => {
+                let resp = JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: req.id,
+                    result: Some(json!({})),
+                    error: None,
+                };
+                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
             }
-            other => JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id: req.id,
-                result: None,
-                error: Some(JsonRpcError {
-                    code: -32601,
-                    message: format!("Unsupported MCP method: {other}"),
-                }),
-            },
-        };
-
-        let serialized = serde_json::to_string(&resp)?;
-        if serialized.len() >= MAX_MCP_RESPONSE_BYTES {
-            let truncated_resp = JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id: resp.id,
-                result: Some(json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!(
-                            "Response payload ({} bytes) exceeded MAX_MCP_RESPONSE_BYTES ({MAX_MCP_RESPONSE_BYTES}); use a narrower limit or pvault_materialize_msa.",
-                            serialized.len()
-                        )
-                    }],
-                    "structuredContent": {
-                        "truncated": true,
-                        "original_bytes": serialized.len(),
-                        "max_bytes": MAX_MCP_RESPONSE_BYTES
-                    },
-                    "isError": false
-                })),
-                error: None,
-            };
-            return Ok(serde_json::to_string(&truncated_resp)?);
+            "tools/list" => {
+                let resp = JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: req.id,
+                    result: Some(list_tools_payload()),
+                    error: None,
+                };
+                compaction::enforce_frame_budget(resp, MAX_MCP_TOOLS_LIST_BYTES)
+            }
+            "tools/call" => self.handle_tools_call(req.id, &req.params),
+            other => {
+                let resp = JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: req.id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32601,
+                        message: format!("Unsupported MCP method: {other}"),
+                    }),
+                };
+                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
+            }
         }
-        Ok(serialized)
     }
 
     /// Executes one of the 11 `pvault_*` MCP tools.
