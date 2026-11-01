@@ -200,6 +200,7 @@ impl<'a> TaxRankLookup<'a> {
 pub struct FacetSpooler {
     tax_keys_bitmap: RoaringBitmap,
     last_inserted_tax: u32,
+    leading_zero_tax_count: u64,
     pub(crate) tax_organisms: crate::metadata::accession::TaxOrganismMap,
     pub(crate) taxonomy_fallback: Option<std::sync::Arc<crate::taxonomy::TaxPvtaxView>>,
     raw_tax_mem: Vec<u32>,
@@ -224,6 +225,7 @@ impl FacetSpooler {
         Self {
             tax_keys_bitmap: RoaringBitmap::new(),
             last_inserted_tax: 0,
+            leading_zero_tax_count: 0,
             tax_organisms: crate::metadata::accession::TaxOrganismMap::default(),
             taxonomy_fallback: None,
             raw_tax_mem: Vec::new(),
@@ -346,6 +348,35 @@ impl FacetSpooler {
     }
 
     fn push_raw_tax(&mut self, raw_tax: u32, spool_dir: Option<&Path>) -> std::io::Result<()> {
+        if raw_tax == 0 && self.raw_tax_mem.is_empty() && self.tax_seq_spool.is_none() {
+            self.leading_zero_tax_count = self.leading_zero_tax_count.saturating_add(1);
+            return Ok(());
+        }
+        if self.leading_zero_tax_count > 0 {
+            let zeros = self.leading_zero_tax_count;
+            self.leading_zero_tax_count = 0;
+            if let Some(dir) = spool_dir
+                && zeros.saturating_add(1) >= 65_536
+            {
+                if self.tax_seq_spool.is_none() {
+                    self.tax_seq_spool = Some(BufTempFile::create(dir)?);
+                }
+                if let Some(spool) = &mut self.tax_seq_spool {
+                    const ZERO_CHUNK: [u8; 8192] = [0u8; 8192];
+                    let mut rem_bytes = zeros.saturating_mul(4);
+                    while rem_bytes > 0 {
+                        let step = usize::try_from(rem_bytes.min(ZERO_CHUNK.len() as u64))
+                            .unwrap_or(ZERO_CHUNK.len());
+                        spool.writer.write_all(&ZERO_CHUNK[..step])?;
+                        rem_bytes -= step as u64;
+                    }
+                }
+            } else {
+                let zero_len = usize::try_from(zeros)
+                    .map_err(|_| std::io::Error::other("leading_zero_tax_count overflow"))?;
+                self.raw_tax_mem.resize(zero_len, 0u32);
+            }
+        }
         self.raw_tax_mem.push(raw_tax);
         if let Some(dir) = spool_dir
             && self.raw_tax_mem.len() >= 65_536
@@ -608,6 +639,16 @@ impl SeqTaxFinalizer<'_> {
         tax_keys: &[u32],
         out: &mut W,
     ) -> anyhow::Result<()> {
+        // INV-META-ELIDE-EMPTY-TAX: When zero taxonomy annotations exist across the vault
+        // (e.g., colabfold_envdb), elide both seq_tax_u16 and seq_tax_u32 payloads completely.
+        if tax_keys.is_empty() {
+            *self.tax_seq_spool = None;
+            self.raw_tax_mem.clear();
+            write_u32_io(out, 0)?;
+            write_u32_io(out, 0)?;
+            return Ok(());
+        }
+
         let use_u16_tax = tax_keys.len() < usize::from(u16::MAX);
         let lut = TaxRankLookup::new(tax_keys);
 

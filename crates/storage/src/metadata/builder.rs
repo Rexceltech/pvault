@@ -252,6 +252,7 @@ pub struct StreamingMetadataBuilder {
     pub(crate) facets: FacetSpooler,
     length_bitmaps: [MonotonicRunBitmap; LengthBucket::COUNT],
     pe_bitmaps: [MonotonicRunBitmap; ProteinExistence::COUNT],
+    known_pe_count: u64,
     reviewed_bitmap: MonotonicRunBitmap,
     pages: HeaderPageSpooler,
 }
@@ -280,6 +281,7 @@ impl StreamingMetadataBuilder {
             facets: FacetSpooler::new(),
             length_bitmaps: core::array::from_fn(|_| MonotonicRunBitmap::new()),
             pe_bitmaps: core::array::from_fn(|_| MonotonicRunBitmap::new()),
+            known_pe_count: 0,
             reviewed_bitmap: MonotonicRunBitmap::new(),
             pages: HeaderPageSpooler::new(page_codec),
         }
@@ -479,7 +481,12 @@ impl StreamingMetadataBuilder {
 
         let len_bucket = LengthBucket::from_len(seq_len);
         self.length_bitmaps[len_bucket.as_usize()].push_monotonic(seq_id_u32);
-        self.pe_bitmaps[meta.pe.as_usize()].push_monotonic(seq_id_u32);
+        record_pe_bitmap(
+            &mut self.pe_bitmaps,
+            &mut self.known_pe_count,
+            meta.pe,
+            seq_id_u32,
+        );
         if meta.reviewed {
             self.reviewed_bitmap.push_monotonic(seq_id_u32);
         }
@@ -561,7 +568,12 @@ impl StreamingMetadataBuilder {
 
         let len_bucket = LengthBucket::from_len(seq_len);
         self.length_bitmaps[len_bucket.as_usize()].push_monotonic(seq_id_u32);
-        self.pe_bitmaps[meta.pe.as_usize()].push_monotonic(seq_id_u32);
+        record_pe_bitmap(
+            &mut self.pe_bitmaps,
+            &mut self.known_pe_count,
+            meta.pe,
+            seq_id_u32,
+        );
         if meta.reviewed {
             self.reviewed_bitmap.push_monotonic(seq_id_u32);
         }
@@ -720,6 +732,9 @@ impl StreamingMetadataBuilder {
     ) -> anyhow::Result<()> {
         // 0. Header: num_seqs (u32) + versioned page_codec (u8) + family_mapping_mode (u8)
         let num_seqs = self.num_seqs;
+        if self.known_pe_count == 0 && num_seqs > 0 {
+            self.pe_bitmaps[ProteinExistence::Unknown.as_usize()].push_monotonic_range(0..num_seqs);
+        }
         let page_codec = self.page_codec;
         let family_mapping_mode = self.family_mapping_mode;
         let run_budget = self.run_budget;
@@ -754,13 +769,7 @@ impl StreamingMetadataBuilder {
             acc_part.write_into(out)?;
             seq_tax_part.write_into(num_seqs, &tax_keys, out)?;
             tax_fam_part.write_into(&tax_keys, family_mapping_mode, spool_dir, run_budget, out)?;
-            for bm in length_bitmaps.iter_mut() {
-                write_bitmap_io(out, bm.flush_and_as_bitmap())?;
-            }
-            for bm in pe_bitmaps.iter_mut() {
-                write_bitmap_io(out, bm.flush_and_as_bitmap())?;
-            }
-            write_bitmap_io(out, reviewed_bitmap.flush_and_as_bitmap())?;
+            write_attribute_bitmaps_into(length_bitmaps, pe_bitmaps, reviewed_bitmap, out)?;
             gene_idx_part.write_into(spool_dir, run_budget, out)?;
         } else {
             let ((res_acc, res_seq_tax), (res_tax_fam, res_gene)) = rayon::join(
@@ -772,8 +781,12 @@ impl StreamingMetadataBuilder {
                             Ok(sink)
                         },
                         || -> anyhow::Result<SpillByteSink> {
-                            let mut sink =
-                                SpillByteSink::new(spool_dir, (num_seqs as usize) * 2 + 8);
+                            let seq_tax_cap = if tax_keys.is_empty() {
+                                8
+                            } else {
+                                (num_seqs as usize) * 2 + 8
+                            };
+                            let mut sink = SpillByteSink::new(spool_dir, seq_tax_cap);
                             seq_tax_part.write_into(num_seqs, &tax_keys, &mut sink)?;
                             Ok(sink)
                         },
@@ -794,13 +807,12 @@ impl StreamingMetadataBuilder {
                         },
                         || -> anyhow::Result<SpillByteSink> {
                             let mut sink = SpillByteSink::new(spool_dir, 8192);
-                            for bm in length_bitmaps.iter_mut() {
-                                write_bitmap_io(&mut sink, bm.flush_and_as_bitmap())?;
-                            }
-                            for bm in pe_bitmaps.iter_mut() {
-                                write_bitmap_io(&mut sink, bm.flush_and_as_bitmap())?;
-                            }
-                            write_bitmap_io(&mut sink, reviewed_bitmap.flush_and_as_bitmap())?;
+                            write_attribute_bitmaps_into(
+                                length_bitmaps,
+                                pe_bitmaps,
+                                reviewed_bitmap,
+                                &mut sink,
+                            )?;
                             gene_idx_part.write_into(spool_dir, run_budget, &mut sink)?;
                             Ok(sink)
                         },
@@ -868,6 +880,43 @@ impl StreamingMetadataBuilder {
             Ok(MetadataSectionOutput::Bytes(out))
         }
     }
+}
+
+fn write_attribute_bitmaps_into<W: Write>(
+    length_bitmaps: &mut [MonotonicRunBitmap; LengthBucket::COUNT],
+    pe_bitmaps: &mut [MonotonicRunBitmap; ProteinExistence::COUNT],
+    reviewed_bitmap: &mut MonotonicRunBitmap,
+    out: &mut W,
+) -> anyhow::Result<()> {
+    for bm in length_bitmaps.iter_mut() {
+        write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+    }
+    for bm in pe_bitmaps.iter_mut() {
+        write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+    }
+    write_bitmap_io(out, reviewed_bitmap.flush_and_as_bitmap())?;
+    Ok(())
+}
+
+#[inline]
+fn record_pe_bitmap(
+    pe_bitmaps: &mut [MonotonicRunBitmap; ProteinExistence::COUNT],
+    known_pe_count: &mut u64,
+    pe: ProteinExistence,
+    seq_id_u32: u32,
+) {
+    if *known_pe_count == 0 {
+        if pe == ProteinExistence::Unknown {
+            return;
+        }
+        if seq_id_u32 > 0 {
+            pe_bitmaps[ProteinExistence::Unknown.as_usize()].push_monotonic_range(0..seq_id_u32);
+        }
+    }
+    if pe != ProteinExistence::Unknown {
+        *known_pe_count = known_pe_count.saturating_add(1);
+    }
+    pe_bitmaps[pe.as_usize()].push_monotonic(seq_id_u32);
 }
 
 fn flush_accession_run_parts(
@@ -1719,6 +1768,121 @@ mod tests {
         assert_eq!(p04637_hits.len(), 135);
         let expected_p04637: Vec<SeqId> = (131..266).filter_map(SeqId::new).collect();
         assert_eq!(p04637_hits, expected_p04637);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_taxonomy_elision_empty_desc_and_lazy_pe_unknown() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+
+        // 1. All-unannotated vault: 0 taxonomy keys, 0 descriptions, 100% ProteinExistence::Unknown
+        let mut empty_b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        empty_b.set_spool_dir(tmp.path());
+        for i in 0..1_500u32 {
+            empty_b.push_sequence(&format!("MGYP{i:08}"), "", None, None, 120)?;
+        }
+        let empty_bytes = empty_b.finish(CsrStringSpool::new())?;
+        let empty_idx = MetadataIndex::from_bytes(&empty_bytes)?;
+        assert!(!empty_idx.has_seq_tax_sidecar());
+        assert_eq!(empty_idx.tax_dir_count(), 0);
+        for i in [0u32, 1, 127, 128, 1_499] {
+            let sid = SeqId::new(i).expect("valid SeqId");
+            assert_eq!(empty_idx.seq_tax_rank_idx(i), None);
+            assert_eq!(empty_idx.seq_tax_id(sid), None);
+            assert_eq!(empty_idx.get_description(sid)?, "");
+        }
+        assert_eq!(
+            empty_idx.bitmap_for_pe(ProteinExistence::Unknown).len(),
+            1_500
+        );
+
+        // 2. Mid-stream transition from leading empty pages / leading zero TaxId / Unknown PE
+        let mut mixed_b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        mixed_b.set_spool_dir(tmp.path());
+        for i in 0..300u32 {
+            mixed_b.push_sequence(&format!("ENV{i:06}"), "", None, None, 100)?;
+        }
+        mixed_b.push_sequence(
+            "sp|P04637|P53_HUMAN",
+            "Cellular tumor antigen p53 OS=Homo sapiens OX=9606 GN=TP53 PE=1 SV=4",
+            TaxId::new(9606),
+            None,
+            393,
+        )?;
+        for i in 301..450u32 {
+            mixed_b.push_sequence(&format!("ENV{i:06}"), "", None, None, 100)?;
+        }
+        let mixed_bytes = mixed_b.finish(CsrStringSpool::new())?;
+        let mixed_idx = MetadataIndex::from_bytes(&mixed_bytes)?;
+        assert!(mixed_idx.has_seq_tax_sidecar());
+        assert_eq!(mixed_idx.tax_dir_count(), 1);
+        for i in 0..300u32 {
+            let sid = SeqId::new(i).expect("valid SeqId");
+            assert_eq!(mixed_idx.seq_tax_id(sid), None);
+            assert_eq!(mixed_idx.get_description(sid)?, "");
+        }
+        let p53_sid = SeqId::new(300).expect("valid SeqId");
+        assert_eq!(mixed_idx.seq_tax_id(p53_sid), TaxId::new(9606));
+        assert_eq!(
+            mixed_idx.get_description(p53_sid)?,
+            "Cellular tumor antigen p53 OS=Homo sapiens OX=9606 GN=TP53 PE=1 SV=4"
+        );
+        assert!(
+            mixed_idx
+                .bitmap_for_pe(ProteinExistence::ProteinLevel)
+                .contains(300)
+        );
+        let unknown_bm = mixed_idx.bitmap_for_pe(ProteinExistence::Unknown);
+        assert_eq!(unknown_bm.len(), 449);
+        assert!(unknown_bm.contains(0));
+        assert!(unknown_bm.contains(299));
+        assert!(!unknown_bm.contains(300));
+        assert!(unknown_bm.contains(301));
+        assert!(unknown_bm.contains(449));
+        Ok(())
+    }
+
+    #[test]
+    fn test_facet_spooler_leading_zero_tax_backfill_across_spool_threshold() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut large_b = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        large_b.set_spool_dir(tmp.path());
+        let batch_accs: Vec<String> = (0..66_000u32).map(|i| format!("S{i:06}")).collect();
+        let mut resolved_slots = Vec::with_capacity(batch_accs.len());
+        let empty_meta = PreDecomposedMemberMeta::from_member("S000000", "", None);
+        for acc in &batch_accs {
+            resolved_slots.push(large_b.stage_sequence_for_page_batch(
+                acc,
+                &empty_meta,
+                "",
+                None,
+                None,
+                100,
+            )?);
+        }
+        large_b.flush_resolved_page_batch(&resolved_slots)?;
+        large_b.push_sequence(
+            "sp|P00533|EGFR_HUMAN",
+            "Epidermal growth factor receptor OS=Homo sapiens OX=9606 GN=EGFR PE=1 SV=2",
+            TaxId::new(9606),
+            None,
+            1210,
+        )?;
+        let large_bytes = large_b.finish(CsrStringSpool::new())?;
+        let large_idx = MetadataIndex::from_bytes(&large_bytes)?;
+        assert!(large_idx.has_seq_tax_sidecar());
+        assert_eq!(large_idx.seq_tax_id(SeqId::new(0).unwrap()), None);
+        assert_eq!(large_idx.seq_tax_id(SeqId::new(65_999).unwrap()), None);
+        assert_eq!(
+            large_idx.seq_tax_id(SeqId::new(66_000).unwrap()),
+            TaxId::new(9606)
+        );
+        assert_eq!(large_idx.get_description(SeqId::new(0).unwrap())?, "");
+        assert_eq!(large_idx.get_description(SeqId::new(65_999).unwrap())?, "");
+        assert_eq!(
+            large_idx.get_description(SeqId::new(66_000).unwrap())?,
+            "Epidermal growth factor receptor OS=Homo sapiens OX=9606 GN=EGFR PE=1 SV=2"
+        );
         Ok(())
     }
 }

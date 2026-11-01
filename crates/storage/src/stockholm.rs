@@ -429,6 +429,7 @@ pub fn extract_tax_id(text: &str) -> Option<TaxId> {
                 j += 1;
             }
             if digits > 0
+                && val > 0
                 && let Some(t) = TaxId::new(val)
             {
                 return Some(t);
@@ -565,7 +566,10 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
 
     let centroid_name = std::mem::take(&mut seq_order[medoid_idx]);
     let (c_desc, c_tax) = gs_descriptions.remove(&centroid_name).unwrap_or_default();
-    let c_tax = c_tax.or_else(|| extract_uniprot_mnemonic_tax_id(&centroid_name));
+    let c_tax = c_tax
+        .filter(|t| t.get() > 0)
+        .or_else(|| extract_tax_id(&c_desc))
+        .or_else(|| extract_uniprot_mnemonic_tax_id(&centroid_name));
     members.push(IngestMember {
         accession: centroid_name,
         description: c_desc,
@@ -589,7 +593,10 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
             encode_stockholm_member_delta(c_cols, &centroid, m_cols, m_res, &mut col_counts)?;
         let name = std::mem::take(&mut seq_order[orig_idx]);
         let (desc, tax) = gs_descriptions.remove(&name).unwrap_or_default();
-        let tax = tax.or_else(|| extract_uniprot_mnemonic_tax_id(&name));
+        let tax = tax
+            .filter(|t| t.get() > 0)
+            .or_else(|| extract_tax_id(&desc))
+            .or_else(|| extract_uniprot_mnemonic_tax_id(&name));
 
         members.push(IngestMember {
             accession: name,
@@ -810,7 +817,10 @@ fn build_multi_tier_cluster(
 
     let centroid_name = std::mem::take(&mut seq_order[medoid_idx]);
     let (c_desc, c_tax) = gs_descriptions.remove(&centroid_name).unwrap_or_default();
-    let c_tax = c_tax.or_else(|| extract_uniprot_mnemonic_tax_id(&centroid_name));
+    let c_tax = c_tax
+        .filter(|t| t.get() > 0)
+        .or_else(|| extract_tax_id(&c_desc))
+        .or_else(|| extract_uniprot_mnemonic_tax_id(&centroid_name));
     acc_to_idx.insert(centroid_name.clone(), 0);
     members.push(IngestMember {
         accession: centroid_name.clone(),
@@ -839,7 +849,10 @@ fn build_multi_tier_cluster(
         let encoded =
             encode_stockholm_member_delta(&c_cols, &centroid, m_cols, m_res, &mut col_counts)?;
         let (desc, tax) = gs_descriptions.remove(&name).unwrap_or_default();
-        let tax = tax.or_else(|| extract_uniprot_mnemonic_tax_id(&name));
+        let tax = tax
+            .filter(|t| t.get() > 0)
+            .or_else(|| extract_tax_id(&desc))
+            .or_else(|| extract_uniprot_mnemonic_tax_id(&name));
         let idx = members.len();
         acc_to_idx.insert(name.clone(), idx);
         members.push(IngestMember {
@@ -894,7 +907,10 @@ fn build_multi_tier_cluster(
                 &mut col_counts,
             )?;
             let (desc, tax) = sec_block.gs_descriptions.remove(&name).unwrap_or_default();
-            let tax = tax.or_else(|| extract_uniprot_mnemonic_tax_id(&name));
+            let tax = tax
+                .filter(|t| t.get() > 0)
+                .or_else(|| extract_tax_id(&desc))
+                .or_else(|| extract_uniprot_mnemonic_tax_id(&name));
             let idx = members.len();
             acc_to_idx.insert(name.clone(), idx);
             members.push(IngestMember {
@@ -1035,10 +1051,10 @@ fn serialize_raw_block(block: &RawStockholmBlock, out: &mut Vec<u8>) -> anyhow::
         put_str(out, seq_name)?;
         if let Some((desc, tax)) = block.gs_descriptions.get(seq_name) {
             put_str(out, desc)?;
-            put_u32(out, tax.map_or(0, TaxId::get));
+            put_u32(out, tax.map_or(u32::MAX, TaxId::get));
         } else {
             put_u32(out, 0);
-            put_u32(out, 0);
+            put_u32(out, u32::MAX);
         }
     }
     put_u32(out, u32::try_from(block.row_offsets.len())?);
@@ -1089,7 +1105,7 @@ fn deserialize_raw_block(bytes: &[u8]) -> anyhow::Result<RawStockholmBlock> {
         let seq_name = take_str(&mut pos)?;
         let desc = take_str(&mut pos)?;
         let raw_tax = take_u32(&mut pos)?;
-        let tax = TaxId::new(raw_tax);
+        let tax = (raw_tax > 0).then(|| TaxId::new(raw_tax)).flatten();
         if !desc.is_empty() || tax.is_some() {
             gs_descriptions.insert(seq_name.clone(), (desc, tax));
         }
@@ -1282,4 +1298,64 @@ where
 
     flush_multi_tier_batch(&mut ready_batch, &mut on_cluster, &mut cluster_count)?;
     Ok(cluster_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_multi_tier_spooled_stockholm_preserves_mnemonic_tax_ids() -> anyhow::Result<()> {
+        let seed_sto = "\
+# STOCKHOLM 1.0
+#=GF ID 7tm_1
+#=GF AC PF00001.24
+#=GS OPRD_MOUSE/66-318 DE P32300.1
+#=GS OPRM_HUMAN/70-322 DE P35372.2
+OPRD_MOUSE/66-318 ACDEFGHIKLMNPQRSTVWY
+OPRM_HUMAN/70-322 ACDEFGHIKLMNPQRSTVWY
+//
+";
+        let rp15_sto = "\
+# STOCKHOLM 1.0
+#=GF ID 7tm_1
+#=GF AC PF00001.24
+#=GS OPRD_MOUSE/66-318 DE P32300.1
+#=GS Q9BXC0_HUMAN/42-298 DE Q9BXC0.1
+OPRD_MOUSE/66-318 ACDEFGHIKLMNPQRSTVWY
+Q9BXC0_HUMAN/42-298 ACDEFGHIKLMNPQRSTVWY
+//
+";
+        let rp35_sto = "\
+# STOCKHOLM 1.0
+#=GF ID 7tm_1
+#=GF AC PF00001.24
+A0A3P6HNI8.1/186-212 ACDEFGHIKLMNPQRSTVWY
+//
+";
+        let mut clusters = Vec::new();
+        let count = parse_pfam_multi_tier_stockholm(
+            Cursor::new(seed_sto.as_bytes()),
+            Some(Cursor::new(rp15_sto.as_bytes())),
+            Some(Cursor::new(rp35_sto.as_bytes())),
+            |cluster, tiers| {
+                clusters.push((cluster, tiers));
+                Ok(())
+            },
+        )?;
+        assert_eq!(count, 1);
+        assert_eq!(clusters.len(), 1);
+        let (cluster, _tiers) = &clusters[0];
+        let by_acc: HashMap<&str, Option<TaxId>> = cluster
+            .members
+            .iter()
+            .map(|m| (m.accession.as_str(), m.tax_id))
+            .collect();
+        assert_eq!(by_acc.get("OPRD_MOUSE/66-318"), Some(&TaxId::new(10090)));
+        assert_eq!(by_acc.get("OPRM_HUMAN/70-322"), Some(&TaxId::new(9606)));
+        assert_eq!(by_acc.get("Q9BXC0_HUMAN/42-298"), Some(&TaxId::new(9606)));
+        assert_eq!(by_acc.get("A0A3P6HNI8.1/186-212"), Some(&None));
+        Ok(())
+    }
 }

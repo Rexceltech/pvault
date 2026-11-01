@@ -60,7 +60,7 @@ impl SingletonSpool {
         let m = &encoded.member_meta[0];
         let (acc, desc) = encoded.member_acc_desc(m);
         let family_acc = encoded.family_accession();
-        let tax_raw = m.tax_id.map_or(0u32, TaxId::get);
+        let tax_raw = m.tax_id.map_or(u32::MAX, TaxId::get);
         let aa_len = u32::try_from(encoded.packed_centroid_aa.len()).unwrap_or(0);
         let sync_count = u32::try_from(encoded.syncmer_buckets.len()).unwrap_or(0);
         let fam_len = u16::try_from(family_acc.len()).unwrap_or(0);
@@ -96,7 +96,7 @@ impl SingletonSpool {
         let tier_mask = hdr[2];
         let mean_res_mass_q = hdr[3];
         let tax_raw = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let tax_id = TaxId::new(tax_raw);
+        let tax_id = (tax_raw > 0).then(|| TaxId::new(tax_raw)).flatten();
         let family_hash = u64::from_le_bytes([
             hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
         ]);
@@ -698,4 +698,70 @@ fn extract_domain_bounds(
         return [s, e];
     }
     [1, seq_len.max(1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stockholm::{IngestCluster, IngestMember};
+    use crate::writer::VaultWriter;
+    use crate::writer::parallel_encode::encode_clusters_parallel;
+    use pvault_core::types::{EntropyBin, Residue};
+    use std::io::Cursor;
+
+    #[test]
+    fn test_singleton_spool_preserves_none_tax_id_niche() -> anyhow::Result<()> {
+        let centroid = vec![Residue::A, Residue::C, Residue::D, Residue::E, Residue::F];
+        let bins = vec![EntropyBin::from_u2(0); 5];
+        let clusters = vec![
+            IngestCluster {
+                family_accession: "FAM_NONE".to_string(),
+                family_id_name: "FAM_NONE".to_string(),
+                centroid: centroid.clone(),
+                col_entropy_bins: bins.clone(),
+                members: vec![IngestMember {
+                    accession: "MGYP0001".to_string(),
+                    description: String::new(),
+                    tax_id: None,
+                    seq_len: 5,
+                    pct_id_to_centroid: 100,
+                    cov_to_centroid: 100,
+                    delta_from_centroid: None,
+                    pre_meta: None,
+                    pre_biophys: None,
+                }],
+            },
+            IngestCluster {
+                family_accession: "FAM_HUMAN".to_string(),
+                family_id_name: "FAM_HUMAN".to_string(),
+                centroid,
+                col_entropy_bins: bins,
+                members: vec![IngestMember {
+                    accession: "P04637_HUMAN".to_string(),
+                    description: "TP53".to_string(),
+                    tax_id: TaxId::new(9606),
+                    seq_len: 5,
+                    pct_id_to_centroid: 100,
+                    cov_to_centroid: 100,
+                    delta_from_centroid: None,
+                    pre_meta: None,
+                    pre_biophys: None,
+                }],
+            },
+        ];
+        let tables = VaultWriter::calibrate_tables(&clusters);
+        let encoded = encode_clusters_parallel(&clusters, &tables)?;
+        let mut buf = Vec::new();
+        SingletonSpool::serialize_record(&encoded[0], 0, &mut buf);
+        SingletonSpool::serialize_record(&encoded[1], 1, &mut buf);
+
+        let mut cursor = Cursor::new(buf);
+        let rec0 = SingletonSpool::read_record(&mut cursor)?;
+        let rec1 = SingletonSpool::read_record(&mut cursor)?;
+        assert_eq!(rec0.acc, "MGYP0001");
+        assert_eq!(rec0.tax_id, None);
+        assert_eq!(rec1.acc, "P04637_HUMAN");
+        assert_eq!(rec1.tax_id, TaxId::new(9606));
+        Ok(())
+    }
 }

@@ -1629,9 +1629,11 @@ impl TaxPvtaxView {
             start: DfsRank::new(u32::from_le(raw.dfs_start_le))?,
             end: DfsRank::new(u32::from_le(raw.dfs_end_le))?,
         };
-        let species_tax_id = TaxId::new(u32::from_le(raw.species_tax_id_le));
-        let genus_tax_id = TaxId::new(u32::from_le(raw.genus_tax_id_le));
-        let superkingdom_tax_id = TaxId::new(u32::from_le(raw.superkingdom_tax_id_le));
+        let species_tax_id =
+            TaxId::new(u32::from_le(raw.species_tax_id_le)).filter(|t| t.get() > 0);
+        let genus_tax_id = TaxId::new(u32::from_le(raw.genus_tax_id_le)).filter(|t| t.get() > 0);
+        let superkingdom_tax_id =
+            TaxId::new(u32::from_le(raw.superkingdom_tax_id_le)).filter(|t| t.get() > 0);
         let packed = u32::from_le(raw.clade_u24_and_rank_u8);
         let clade_idx = CladeNodeIdx::new(packed & 0x00FF_FFFF);
         let rank = TaxRankKind::from_raw_u8((packed >> 24) as u8);
@@ -1692,7 +1694,7 @@ impl TaxPvtaxView {
     pub fn normalize_to_species(&self, tax_id: TaxId) -> Option<TaxId> {
         let idx = self.resolve_node_idx(tax_id)?;
         let raw = self.raw_nodes().get(idx)?;
-        TaxId::new(u32::from_le(raw.species_tax_id_le))
+        TaxId::new(u32::from_le(raw.species_tax_id_le)).filter(|t| t.get() > 0)
     }
 
     /// Returns the superkingdom/domain `TaxId` (`2` Bacteria, `2157` Archaea, `2759` Eukaryota, `10239` Viruses) for `tax_id`.
@@ -1701,7 +1703,7 @@ impl TaxPvtaxView {
     pub fn superkingdom_tax_id(&self, tax_id: TaxId) -> Option<TaxId> {
         let idx = self.resolve_node_idx(tax_id)?;
         let raw = self.raw_nodes().get(idx)?;
-        TaxId::new(u32::from_le(raw.superkingdom_tax_id_le))
+        TaxId::new(u32::from_le(raw.superkingdom_tax_id_le)).filter(|t| t.get() > 0)
     }
 
     /// Returns a zero-copy slice of Section 1 internal clades.
@@ -1894,6 +1896,15 @@ mod tests {
         assert_eq!(view.normalize_to_species(ecoli), Some(ecoli));
         assert_eq!(view.superkingdom_tax_id(k12), TaxId::new(2));
         assert_eq!(view.superkingdom_tax_id(hs), TaxId::new(2759));
+
+        // Verify root / unclassified taxa without species/genus/superkingdom ancestors return None, never Some(TaxId(0))
+        let root_tax = TaxId::new(1).unwrap();
+        assert_eq!(view.normalize_to_species(root_tax), None);
+        assert_eq!(view.superkingdom_tax_id(root_tax), None);
+        let root_node = view.resolve_tax_id(root_tax).unwrap();
+        assert_eq!(root_node.species_tax_id, None);
+        assert_eq!(root_node.genus_tax_id, None);
+        assert_eq!(root_node.superkingdom_tax_id, None);
 
         // Verify Euler-tour interval containment for Mammalia (40674)
         let (mam_id, mam_euler, mam_name) = view

@@ -91,21 +91,6 @@ where
     anyhow::bail!("Target slot {target_slot} not reached in prose header page")
 }
 
-/// Legacy compatibility stub; in Phase 2 (`PVAULT20`), accessions are stored exclusively in
-/// `acc_bucket_arena` + `seq_to_acc_slot` (`INV-P2-PROSE-DESC`).
-pub fn decode_page_slots_accessions<'a, FSp, F>(
-    _page_bytes: &'a [u8],
-    _slot_count: usize,
-    _sp_lookup: FSp,
-    _visitor: F,
-) -> anyhow::Result<()>
-where
-    FSp: Fn(usize) -> Option<&'a str>,
-    F: FnMut(usize, &str),
-{
-    Ok(())
-}
-
 #[inline]
 fn strip_uniref_prefix(acc: &str) -> Option<&str> {
     acc.strip_prefix("UniRef100_")

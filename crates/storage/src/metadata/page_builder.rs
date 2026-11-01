@@ -28,7 +28,7 @@ pub use crate::metadata::page_slot_codec::{
     REP_ID_EXACT_SENTINEL_BYTE, REP_ID_EXACT_SENTINEL_STR, REP_ID_STRIPPED_SENTINEL_BYTE,
     REP_ID_STRIPPED_SENTINEL_STR, TAX_N1_ORGANISM_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_STR,
     TAX_ORGANISM_SENTINEL_BYTE, TAX_ORGANISM_SENTINEL_STR, decode_page_slot_with,
-    decode_page_slots_accessions, expand_normalized_description,
+    expand_normalized_description,
 };
 use crate::metadata::page_slot_codec::{
     append_pre_decomposed_description, append_resolved_description, encode_page_slot_parts,
@@ -401,6 +401,7 @@ pub struct HeaderPageSpooler {
     page_codec: HeaderPageCodec,
     arena_dest: PageArenaDestination,
     page_count: u32,
+    leading_empty_page_count: u32,
     page_arena_byte_len: u64,
     page_offsets_mem: Vec<u64>,
     page_arena_mem: Vec<u8>,
@@ -421,16 +422,17 @@ impl HeaderPageSpooler {
             page_codec,
             arena_dest: PageArenaDestination::InlineSection4,
             page_count: 0,
+            leading_empty_page_count: 0,
             page_arena_byte_len: 0,
             page_offsets_mem: Vec::new(),
             page_arena_mem: Vec::new(),
             page_offsets_spool: None,
             page_arena_spool: None,
-            pending_page_buf: Vec::with_capacity(4096),
+            pending_page_buf: Vec::new(),
             pending_page_count: 0,
             pending_page_non_empty: false,
             has_non_empty_pages: false,
-            desc_scratch: Vec::with_capacity(256),
+            desc_scratch: Vec::new(),
             queued_pages: Vec::with_capacity(PARALLEL_PAGE_BATCH_LIMIT),
         }
     }
@@ -481,7 +483,15 @@ impl HeaderPageSpooler {
         spool_dir: Option<&Path>,
         cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {
-        if !input.description.is_empty() {
+        if input.description.is_empty() && !self.pending_page_non_empty {
+            self.pending_page_count += 1;
+            if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
+                self.seal_current_page_with_pack(spool_dir, cold_pack)?;
+            }
+            return Ok(());
+        }
+        if !self.pending_page_non_empty {
+            self.pending_page_buf.resize(self.pending_page_count, 0u8);
             self.pending_page_non_empty = true;
         }
         self.desc_scratch.clear();
@@ -506,7 +516,12 @@ impl HeaderPageSpooler {
 
     #[inline]
     fn append_resolved_slot(&mut self, slot: &ResolvedPageSlotInput<'_>) {
-        if !slot.description.is_empty() {
+        if slot.description.is_empty() && !self.pending_page_non_empty {
+            self.pending_page_count += 1;
+            return;
+        }
+        if !self.pending_page_non_empty {
+            self.pending_page_buf.resize(self.pending_page_count, 0u8);
             self.pending_page_non_empty = true;
         }
         self.desc_scratch.clear();
@@ -543,6 +558,27 @@ impl HeaderPageSpooler {
         mut cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {
         if inputs.is_empty() {
+            return Ok(());
+        }
+        if !self.pending_page_non_empty
+            && !self.has_non_empty_pages
+            && self.queued_pages.is_empty()
+            && inputs.iter().all(|slot| slot.description.is_empty())
+        {
+            if cold_pack.is_some() {
+                self.arena_dest = PageArenaDestination::ExternalColdPack;
+            }
+            let total_slots = self.pending_page_count + inputs.len();
+            let full_pages = u32::try_from(total_slots / MetadataIndex::SEQS_PER_HEADER_PAGE)?;
+            self.pending_page_count = total_slots % MetadataIndex::SEQS_PER_HEADER_PAGE;
+            self.leading_empty_page_count =
+                self.leading_empty_page_count
+                    .checked_add(full_pages)
+                    .ok_or_else(|| anyhow::anyhow!("Header page count overflow"))?;
+            self.page_count = self
+                .page_count
+                .checked_add(full_pages)
+                .ok_or_else(|| anyhow::anyhow!("Header page count overflow"))?;
             return Ok(());
         }
         let mut cursor = 0usize;
@@ -602,6 +638,9 @@ impl HeaderPageSpooler {
         page_slots: &[ResolvedPageSlotInput<'_>],
         codec: HeaderPageCodec,
     ) -> anyhow::Result<Option<Vec<u8>>> {
+        if page_slots.iter().all(|slot| slot.description.is_empty()) {
+            return Ok(None);
+        }
         let mut page_buf = Vec::with_capacity(4096);
         let mut desc_scratch = Vec::with_capacity(256);
         Self::format_and_compress_full_page_with_scratch(
@@ -618,6 +657,9 @@ impl HeaderPageSpooler {
         page_buf: &mut Vec<u8>,
         desc_scratch: &mut Vec<u8>,
     ) -> anyhow::Result<Option<Vec<u8>>> {
+        if page_slots.iter().all(|slot| slot.description.is_empty()) {
+            return Ok(None);
+        }
         page_buf.clear();
         let mut non_empty = false;
         for slot in page_slots {
@@ -651,8 +693,29 @@ impl HeaderPageSpooler {
         if self.pending_page_count == 0 {
             return Ok(());
         }
-        let bytes = std::mem::replace(&mut self.pending_page_buf, Vec::with_capacity(4096));
+        if !self.pending_page_non_empty && !self.has_non_empty_pages && self.queued_pages.is_empty()
+        {
+            if cold_pack.is_some() {
+                self.arena_dest = PageArenaDestination::ExternalColdPack;
+            }
+            self.pending_page_count = 0;
+            self.leading_empty_page_count = self
+                .leading_empty_page_count
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Header page count overflow"))?;
+            self.page_count = self
+                .page_count
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Header page count overflow"))?;
+            return Ok(());
+        }
         let non_empty = self.pending_page_non_empty;
+        let bytes = if non_empty {
+            std::mem::replace(&mut self.pending_page_buf, Vec::with_capacity(4096))
+        } else {
+            self.pending_page_buf.clear();
+            Vec::new()
+        };
         self.pending_page_count = 0;
         self.pending_page_non_empty = false;
 
@@ -713,6 +776,22 @@ impl HeaderPageSpooler {
         spool_dir: Option<&Path>,
         cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {
+        if !self.has_non_empty_pages && compressed_batch.iter().all(Option::is_none) {
+            if cold_pack.is_some() {
+                self.arena_dest = PageArenaDestination::ExternalColdPack;
+            }
+            let batch_pages = u32::try_from(compressed_batch.len())?;
+            self.leading_empty_page_count = self
+                .leading_empty_page_count
+                .checked_add(batch_pages)
+                .ok_or_else(|| anyhow::anyhow!("Header page count overflow"))?;
+            self.page_count = self
+                .page_count
+                .checked_add(batch_pages)
+                .ok_or_else(|| anyhow::anyhow!("Header page count overflow"))?;
+            return Ok(());
+        }
+
         if let Some(dir) = spool_dir
             && self.page_offsets_spool.is_none()
         {
@@ -731,6 +810,24 @@ impl HeaderPageSpooler {
                     self.page_arena_mem = Vec::new();
                 }
                 self.page_arena_spool = Some(a_spool);
+            }
+        }
+
+        if self.leading_empty_page_count > 0 {
+            let empty_pages = self.leading_empty_page_count;
+            self.leading_empty_page_count = 0;
+            if let Some(d_spool) = &mut self.page_offsets_spool {
+                const ZERO_CHUNK: [u8; 4096] = [0u8; 4096];
+                let mut rem_bytes = u64::from(empty_pages) * 8;
+                while rem_bytes > 0 {
+                    let step = usize::try_from(rem_bytes.min(ZERO_CHUNK.len() as u64))
+                        .unwrap_or(ZERO_CHUNK.len());
+                    d_spool.writer.write_all(&ZERO_CHUNK[..step])?;
+                    rem_bytes -= step as u64;
+                }
+            } else {
+                self.page_offsets_mem
+                    .resize(self.page_offsets_mem.len() + empty_pages as usize, 0u64);
             }
         }
 
