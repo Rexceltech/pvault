@@ -27,13 +27,19 @@ use roaring::RoaringBitmap;
 
 const SHORTLIST_CAP_SINGLE_PASS: usize = 256;
 const SHORTLIST_CAP_TWO_PASS: usize = 2_048;
-const MAX_PASS1_PROFILE_POOL: usize = 128;
+const MAX_PASS1_PROFILE_POOL: usize = 512;
 const MAX_PASS1_PROFILE_SEEDS: usize = 32;
 const MAX_PASS2_SYNCMER_SEEDS: usize = 24;
 const MAX_PASS2_KMER_SCORERS: usize = 8;
 const PASS2_TWILIGHT_MIN_PCT_ID: u8 = 10;
 const PASS2_TWILIGHT_MIN_COV: u8 = 50;
 const PASS2_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-2;
+
+#[inline]
+#[must_use]
+pub(crate) fn select_strided_indices_pub(len: usize, quota: usize) -> Vec<usize> {
+    select_strided_indices(len, quota)
+}
 
 #[inline]
 fn select_strided_indices(len: usize, quota: usize) -> Vec<usize> {
@@ -422,9 +428,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     const fn shortlist_cap(&self) -> usize {
         match self.params.pass_mode {
             HomologSearchPassMode::SinglePassFast => SHORTLIST_CAP_SINGLE_PASS,
-            HomologSearchPassMode::TwoPassAdaptive | HomologSearchPassMode::TwoPassForced => {
-                SHORTLIST_CAP_TWO_PASS
-            }
+            HomologSearchPassMode::TwoPassAdaptive
+            | HomologSearchPassMode::TwoPassForced
+            | HomologSearchPassMode::ThreePassIterative => SHORTLIST_CAP_TWO_PASS,
         }
     }
 
@@ -612,7 +618,27 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                         .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
                         < 6_000
             }
-            HomologSearchPassMode::TwoPassForced => true,
+            HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative => {
+                true
+            }
+        }
+    }
+
+    fn should_run_pass3(&self, hits: &[TransitiveClusterHit], pass2_added: usize) -> bool {
+        if pass2_added == 0 || self.query.len() < 5 || hits.is_empty() {
+            return false;
+        }
+        match self.params.pass_mode {
+            HomologSearchPassMode::SinglePassFast | HomologSearchPassMode::TwoPassAdaptive => false,
+            HomologSearchPassMode::TwoPassForced => {
+                hits.len() < 512
+                    || hits
+                        .iter()
+                        .take(512)
+                        .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
+                        < 10_000
+            }
+            HomologSearchPassMode::ThreePassIterative => true,
         }
     }
 
@@ -764,18 +790,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     )]
     fn build_pass2_shortlist(
         &self,
-        hits: &[TransitiveClusterHit],
+        seen_clusters: &RoaringBitmap,
         seed_centroids: &[SeedCentroidEntry],
     ) -> Vec<usize> {
         let view = self.reader.index_view();
         let total_clusters = view.num_clusters();
         let candidate_seqs = self.params.candidate_seqs;
         let shortlist_cap = self.shortlist_cap();
-
-        let mut seen_clusters = RoaringBitmap::new();
-        for hit in hits {
-            seen_clusters.insert(hit.cluster_id.get());
-        }
 
         if total_clusters <= shortlist_cap {
             let mut pass2_shortlist = Vec::new();
@@ -803,7 +824,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             let cand_ids = self.collect_pass2_syncmer_candidates(
                 syncmer_view,
                 &view,
-                &seen_clusters,
+                seen_clusters,
                 seed_centroids,
             );
             let merged_sel = cand_ids
@@ -865,14 +886,21 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         clippy::cast_possible_truncation,
         reason = "c_idx fits in u32 ClusterId"
     )]
-    fn run_pass2(&self, hits: &mut Vec<TransitiveClusterHit>) {
+    fn run_profile_pass(
+        &self,
+        hits: &mut Vec<TransitiveClusterHit>,
+        seen_clusters: &mut RoaringBitmap,
+    ) -> usize {
         let seed_centroids = self.collect_pass2_seed_centroids(hits);
         if seed_centroids.is_empty() {
-            return;
+            return 0;
         }
-        let pass2_shortlist = self.build_pass2_shortlist(hits, &seed_centroids);
+        let pass2_shortlist = self.build_pass2_shortlist(seen_clusters, &seed_centroids);
         if pass2_shortlist.is_empty() {
-            return;
+            return 0;
+        }
+        for &c_idx in &pass2_shortlist {
+            seen_clusters.insert(c_idx as u32);
         }
 
         let seed_refs: Vec<(&[Residue], &SequenceDelta, u8)> = seed_centroids
@@ -918,10 +946,12 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             })
             .collect();
 
-        if !pass2_hits.is_empty() {
+        let added = pass2_hits.len();
+        if added > 0 {
             hits.extend(pass2_hits);
             sort_homolog_hits(hits);
         }
+        added
     }
 }
 
@@ -1447,7 +1477,14 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         let mut hits = ctx.run_pass1();
         sort_homolog_hits(&mut hits);
         if ctx.should_run_pass2(&hits) {
-            ctx.run_pass2(&mut hits);
+            let mut seen_clusters = RoaringBitmap::new();
+            for hit in &hits {
+                seen_clusters.insert(hit.cluster_id.get());
+            }
+            let pass2_added = ctx.run_profile_pass(&mut hits, &mut seen_clusters);
+            if ctx.should_run_pass3(&hits, pass2_added) {
+                let _ = ctx.run_profile_pass(&mut hits, &mut seen_clusters);
+            }
         }
         hits
     }

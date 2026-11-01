@@ -49,6 +49,8 @@ pub enum HomologSearchPassMode {
     TwoPassAdaptive = 2,
     /// Unconditional two-pass profile-guided (PSSM) expansion using Pass-1 aligned centroids.
     TwoPassForced = 3,
+    /// Three-pass iterative profile-guided (PSSM) refinement (`Query -> Profile 1 -> Profile 2 -> Target`, `Mirdita et al. 2022`).
+    ThreePassIterative = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<HomologSearchPassMode>>() == 1);
@@ -76,6 +78,9 @@ impl HomologSearchPassMode {
                 }
                 "2" | "true" | "two" | "two_pass" | "two_pass_forced" | "forced" | "pssm" => {
                     return Self::TwoPassForced;
+                }
+                "3" | "three" | "three_pass" | "three_pass_iterative" | "iterative" => {
+                    return Self::ThreePassIterative;
                 }
                 "auto" | "adaptive" | "two_pass_adaptive" => {
                     return Self::TwoPassAdaptive;

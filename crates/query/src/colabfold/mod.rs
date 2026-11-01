@@ -485,6 +485,17 @@ fn push_parsed_chain(
 }
 
 pub trait VaultColabFoldExt<S: VaultStorage> {
+    fn search_chain_homologous_clusters(
+        &self,
+        query: &MultiClusterMsaQuery<'_>,
+    ) -> anyhow::Result<Vec<TransitiveClusterHit>>;
+
+    fn synthesize_query_msa_from_clusters(
+        &self,
+        query: &MultiClusterMsaQuery<'_>,
+        matched_clusters: Vec<TransitiveClusterHit>,
+    ) -> anyhow::Result<SynthesizedMsaBundle>;
+
     fn synthesize_query_msa(
         &self,
         query: &MultiClusterMsaQuery<'_>,
@@ -497,13 +508,10 @@ pub trait VaultColabFoldExt<S: VaultStorage> {
 }
 
 impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
-    /// Synthesizes a multi-cluster transitive MSA projected onto `query.query_residues` (`[0..|Q|)`),
-    /// deduplicating `SeqId`s via a `RoaringBitmap` and applying `ClusterFacetFilter` and row caps
-    /// *before* fetching Section 5 extents or decoding rANS streams.
-    fn synthesize_query_msa(
+    fn search_chain_homologous_clusters(
         &self,
         query: &MultiClusterMsaQuery<'_>,
-    ) -> anyhow::Result<SynthesizedMsaBundle> {
+    ) -> anyhow::Result<Vec<TransitiveClusterHit>> {
         let q_res = query.query_residues;
         if q_res.is_empty() {
             anyhow::bail!("Query sequence cannot be empty");
@@ -514,15 +522,6 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                 q_res.len()
             );
         }
-
-        let query_ascii: Vec<u8> = q_res.iter().map(|r| r.to_ascii_upper()).collect();
-        let cardinality_header = format!("#{}\t1", q_res.len());
-        let query_header = if query.query_header.is_empty() {
-            "101".to_owned()
-        } else {
-            query.query_header.to_owned()
-        };
-
         let max_clusters_usize = usize::from(query.max_clusters.get());
         let mut matched_clusters = self.search_homologous_clusters_with_params(
             q_res,
@@ -530,7 +529,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                 min_pct_id: query.min_centroid_pct_id.get(),
                 min_cov: 0,
                 max_e_value: None,
-                comp_bias: CompositionBiasMode::Disabled,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
                 scoring_mode: ScoringMode::StandardBlosum62,
                 pass_mode: query.pass_mode,
                 candidate_seqs: None,
@@ -538,6 +537,22 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             },
         );
         matched_clusters.truncate(max_clusters_usize);
+        Ok(matched_clusters)
+    }
+
+    fn synthesize_query_msa_from_clusters(
+        &self,
+        query: &MultiClusterMsaQuery<'_>,
+        matched_clusters: Vec<TransitiveClusterHit>,
+    ) -> anyhow::Result<SynthesizedMsaBundle> {
+        let q_res = query.query_residues;
+        let query_ascii: Vec<u8> = q_res.iter().map(|r| r.to_ascii_upper()).collect();
+        let cardinality_header = format!("#{}\t1", q_res.len());
+        let query_header = if query.query_header.is_empty() {
+            "101".to_owned()
+        } else {
+            query.query_header.to_owned()
+        };
 
         if matched_clusters.is_empty() {
             return Ok(SynthesizedMsaBundle {
@@ -552,15 +567,19 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
 
         let max_total = query.max_total_seqs.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
         let max_per_cluster = query.max_seqs_per_cluster.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
+        let decode_budget = max_total
+            .saturating_mul(2)
+            .min((MAX_COLABFOLD_MSA_ROWS as usize).saturating_mul(2));
         let (mut member_rows, total_candidate_seqs) = select_and_decode_stratified_members(
             self,
             q_res,
             &matched_clusters,
             &query.filter,
             query.header_format,
-            max_total,
+            decode_budget,
             max_per_cluster,
         )?;
+        member_rows = filter_and_stratify_projected_rows(&query_ascii, member_rows, max_total);
         member_rows = subsample_exported_a3m_rows(member_rows, query.subsampling);
 
         Ok(SynthesizedMsaBundle {
@@ -571,6 +590,17 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             matched_clusters,
             total_candidate_seqs,
         })
+    }
+
+    /// Synthesizes a multi-cluster transitive MSA projected onto `query.query_residues` (`[0..|Q|)`),
+    /// deduplicating `SeqId`s via a `RoaringBitmap` and applying `ClusterFacetFilter` and row caps
+    /// *before* fetching Section 5 extents or decoding rANS streams.
+    fn synthesize_query_msa(
+        &self,
+        query: &MultiClusterMsaQuery<'_>,
+    ) -> anyhow::Result<SynthesizedMsaBundle> {
+        let matched_clusters = self.search_chain_homologous_clusters(query)?;
+        self.synthesize_query_msa_from_clusters(query, matched_clusters)
     }
 
     fn synthesize_paired_msa(
@@ -584,6 +614,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
 struct PreparedClusterCandidate {
     cluster_id: ClusterId,
     meta: RawClusterMeta,
+    hit_cov_query: u8,
     filtered_bitmap: Option<RoaringBitmap>,
     capacity: usize,
 }
@@ -614,6 +645,7 @@ fn prepare_cluster_candidates<S: VaultStorage>(
         prepared.push(PreparedClusterCandidate {
             cluster_id: hit.cluster_id,
             meta,
+            hit_cov_query: hit.cov_query,
             filtered_bitmap,
             capacity: avail.min(max_per_cluster),
         });
@@ -650,9 +682,11 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
                 .collect();
             select_strided_slice_ids(&candidates, effective_quota)
         } else {
-            select_strided_range_ids(
-                cand.meta.first_seq_id,
-                cand.meta.member_count,
+            select_coverage_aware_range_ids(
+                reader,
+                cand.cluster_id,
+                &cand.meta,
+                cand.hit_cov_query,
                 effective_quota,
                 &emitted_seq_ids,
             )
@@ -803,6 +837,169 @@ pub fn select_strided_slice_ids(candidates: &[u32], quota: usize) -> Vec<u32> {
     out
 }
 
+fn select_coverage_aware_range_ids<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    meta: &RawClusterMeta,
+    hit_cov_query: u8,
+    quota: usize,
+    emitted_seq_ids: &RoaringBitmap,
+) -> Vec<u32> {
+    let m = meta.member_count as usize;
+    let q = quota.min(m);
+    if q == 0 {
+        return Vec::new();
+    }
+    if m <= q {
+        return select_strided_range_ids(meta.first_seq_id, meta.member_count, q, emitted_seq_ids);
+    }
+    let view = reader.index_view();
+    let end_seq_id = meta.first_seq_id.saturating_add(meta.member_count);
+    let mut high_cov = Vec::with_capacity(m.min(1024));
+    let mut low_cov = Vec::new();
+    for raw_id in meta.first_seq_id..end_seq_id {
+        if emitted_seq_ids.contains(raw_id) {
+            continue;
+        }
+        if raw_id == meta.first_seq_id {
+            high_cov.push(raw_id);
+            continue;
+        }
+        let cov_ok = SeqId::new(raw_id)
+            .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
+            .is_none_or(|e| {
+                if hit_cov_query >= 50 {
+                    ((u16::from(hit_cov_query) * u16::from(e.cov_to_centroid)) / 100) >= 50
+                } else {
+                    e.cov_to_centroid >= 50
+                }
+            });
+        if cov_ok {
+            high_cov.push(raw_id);
+        } else {
+            low_cov.push(raw_id);
+        }
+    }
+    if high_cov.len() >= q {
+        return select_strided_slice_ids(&high_cov, q);
+    }
+    let mut combined = high_cov;
+    let rem = q.saturating_sub(combined.len());
+    combined.extend(select_strided_slice_ids(&low_cov, rem));
+    combined.sort_unstable();
+    combined
+}
+
+/// Evaluates exact `(query_coverage_pct, query_identity_pct)` for a projected `.a3m` row against `query_ascii`.
+#[inline]
+#[must_use]
+pub fn compute_projected_a3m_cov_and_qid(query_ascii: &[u8], a3m_ascii: &[u8]) -> (u8, u8) {
+    let q_len = query_ascii.len();
+    if q_len == 0 {
+        return (0, 0);
+    }
+    let mut q_idx = 0usize;
+    let mut non_gap = 0usize;
+    let mut identical = 0usize;
+    for &b in a3m_ascii {
+        if b.is_ascii_lowercase() {
+            continue;
+        }
+        if q_idx >= q_len {
+            break;
+        }
+        if b != b'-' && b != b'.' && b != b'X' {
+            non_gap += 1;
+            if b.to_ascii_uppercase() == query_ascii[q_idx] {
+                identical += 1;
+            }
+        }
+        q_idx += 1;
+    }
+    let qcov = u8::try_from(((non_gap * 100) / q_len).min(100)).unwrap_or(100);
+    let qid = non_gap.checked_div(1).filter(|&n| n > 0).map_or(0, |n| {
+        u8::try_from(((identical * 100) / n).min(100)).unwrap_or(100)
+    });
+    (qcov, qid)
+}
+
+/// Filters projected `.a3m` rows by member-level query coverage (`>= 50%` with graceful fallback
+/// on fragment-only families) and stratifies them across the 10 sequence-identity buckets
+/// (`[0.0-0.1] .. (0.9-1.0]`, `Mirdita et al. 2022` Methods §2.2.2) (`INV-CF-DIVERSITY-BUCKET-1`).
+#[must_use]
+pub fn filter_and_stratify_projected_rows(
+    query_ascii: &[u8],
+    rows: Vec<ExportedA3mRow>,
+    max_total: usize,
+) -> Vec<ExportedA3mRow> {
+    if rows.is_empty() || max_total == 0 || query_ascii.is_empty() {
+        return Vec::new();
+    }
+    let stats: Vec<(u8, u8)> = rows
+        .iter()
+        .map(|r| compute_projected_a3m_cov_and_qid(query_ascii, &r.a3m_ascii))
+        .collect();
+
+    let count_ge_50 = stats.iter().filter(|&&(cov, _)| cov >= 50).count();
+    let count_ge_35 = stats.iter().filter(|&&(cov, _)| cov >= 35).count();
+    let min_cov_floor: u8 = if count_ge_50 >= 64 || count_ge_50 * 2 >= rows.len() {
+        50
+    } else if count_ge_35 >= 32 || count_ge_35 * 2 >= rows.len() {
+        35
+    } else {
+        20
+    };
+
+    let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
+    let mut fallback_indices: Vec<usize> = Vec::new();
+
+    for (idx, &(cov, qid)) in stats.iter().enumerate() {
+        if cov >= min_cov_floor {
+            let b = (usize::from(qid) / 10).min(9);
+            buckets[b].push(idx);
+        } else if cov >= 20 {
+            fallback_indices.push(idx);
+        }
+    }
+
+    let bucket_caps: [usize; 10] = core::array::from_fn(|b| buckets[b].len());
+    let total_passing: usize = bucket_caps.iter().sum();
+
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(max_total.min(rows.len()));
+    if total_passing <= max_total {
+        for bucket in &buckets {
+            selected_indices.extend_from_slice(bucket);
+        }
+        // Only backfill lower-coverage fragments if total high-coverage rows are very sparse (< 64)
+        if selected_indices.len() < 64 && !fallback_indices.is_empty() {
+            let need = (64usize.min(max_total)).saturating_sub(selected_indices.len());
+            selected_indices.extend(fallback_indices.into_iter().take(need));
+        }
+    } else {
+        let bucket_quotas = compute_stratified_cluster_quotas(&bucket_caps, max_total);
+        for (bucket, quota) in buckets.iter().zip(bucket_quotas) {
+            if quota == 0 {
+                continue;
+            }
+            let strided_pos =
+                crate::reader::search::select_strided_indices_pub(bucket.len(), quota);
+            for pos in strided_pos {
+                selected_indices.push(bucket[pos]);
+            }
+        }
+    }
+
+    selected_indices.sort_unstable();
+    let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(selected_indices.len());
+    for idx in selected_indices {
+        if let Some(row) = opt_rows.get_mut(idx).and_then(Option::take) {
+            out.push(row);
+        }
+    }
+    out
+}
+
 fn decode_projected_cluster_members<S: VaultStorage>(
     reader: &VaultReader<S>,
     cluster_id: ClusterId,
@@ -855,9 +1052,11 @@ fn decode_projected_cluster_members<S: VaultStorage>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ColabFoldSearchMode, ParalogPairingStrategy, compute_stratified_cluster_quotas,
+        ColabFoldSearchMode, ParalogPairingStrategy, SeqId, compute_projected_a3m_cov_and_qid,
+        compute_stratified_cluster_quotas, filter_and_stratify_projected_rows,
         parse_colabfold_fasta, select_strided_range_ids, select_strided_slice_ids,
     };
+    use crate::reader::ExportedA3mRow;
     use roaring::RoaringBitmap;
     use std::num::NonZeroU32;
 
@@ -969,5 +1168,52 @@ mod tests {
             select_strided_slice_ids(&cands, 5),
             vec![100, 102, 104, 106, 108]
         );
+    }
+
+    #[test]
+    fn test_compute_projected_a3m_cov_and_qid_with_insertions_and_gaps() {
+        let q = b"ACDEFGHIKL";
+        // Exact match with lowercase insertions -> 100% cov, 100% qid
+        assert_eq!(
+            compute_projected_a3m_cov_and_qid(q, b"ACDEvvFGHIKL"),
+            (100, 100)
+        );
+        // 50% coverage (5 aligned, 5 gaps), 3/5 = 60% identity
+        assert_eq!(
+            compute_projected_a3m_cov_and_qid(q, b"ACDPP-----"),
+            (50, 60)
+        );
+        // 30% coverage fragment
+        assert_eq!(
+            compute_projected_a3m_cov_and_qid(q, b"ACD-------"),
+            (30, 100)
+        );
+    }
+
+    #[test]
+    fn test_filter_and_stratify_projected_rows_drops_short_fragments_when_full_length_present() {
+        let q = b"ACDEFGHIKL";
+        let rows = vec![
+            ExportedA3mRow {
+                seq_id: SeqId::new(1),
+                header: ">full1".to_string(),
+                a3m_ascii: b"ACDEFGHIKL".to_vec(),
+            },
+            ExportedA3mRow {
+                seq_id: SeqId::new(2),
+                header: ">full2".to_string(),
+                a3m_ascii: b"ACDEF-----".to_vec(), // 50% cov
+            },
+            ExportedA3mRow {
+                seq_id: SeqId::new(3),
+                header: ">frag".to_string(),
+                a3m_ascii: b"ACD-------".to_vec(), // 30% cov (< 50% floor, since 2/3 >= 50%)
+            },
+        ];
+        // When max_total = 2, only the two >= 50% coverage rows should be retained
+        let filtered = filter_and_stratify_projected_rows(q, rows, 2);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].header, ">full1");
+        assert_eq!(filtered[1].header, ">full2");
     }
 }

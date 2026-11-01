@@ -574,6 +574,18 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         query_residues: &[Residue],
         candidate_cids: &[P3dChainId],
     ) -> Vec<P3dStructuralSearchHitDto> {
+        self.evaluate_direct_template_candidates_with_3di(query_residues, None, candidate_cids)
+    }
+
+    /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
+    /// and an optional seed `query_3di` profile without scanning the full `State3DiArena` (`INV-CF-TEMPLATE-RERANK-4`).
+    #[must_use]
+    pub fn evaluate_direct_template_candidates_with_3di(
+        &self,
+        query_residues: &[Residue],
+        query_3di: Option<&[State3Di]>,
+        candidate_cids: &[P3dChainId],
+    ) -> Vec<P3dStructuralSearchHitDto> {
         if query_residues.is_empty() || candidate_cids.is_empty() {
             return Vec::new();
         }
@@ -583,7 +595,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let confs = view.confs();
         let db_total_residues = view.header().num_chains.max(1).saturating_mul(300);
         let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
-        let dummy_query_3di = vec![State3Di::Unknown; query_residues.len()];
+        let has_real_3di = query_3di.is_some_and(|s| s.len() == query_residues.len());
+        let fallback_3di;
+        let active_query_3di: &[State3Di] = if let Some(s3di) = query_3di
+            && s3di.len() == query_residues.len()
+        {
+            s3di
+        } else {
+            fallback_3di = vec![State3Di::Unknown; query_residues.len()];
+            &fallback_3di
+        };
         let mut out = Vec::with_capacity(candidate_cids.len());
 
         with_tls_aligner_scratch(|scratch| {
@@ -599,21 +620,22 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     continue;
                 }
                 let target_aa = self.unpack_chain_residues(cid).unwrap_or_default();
-                let (w_1d, w_3di) = if target_aa.is_empty() {
-                    (0i32, 2i32)
-                } else {
-                    (2i32, 0i32)
+                let (w_1d, w_3di) = match (!target_aa.is_empty(), has_real_3di) {
+                    (true, true) => (1i32, 2i32),
+                    (true, false) => (2i32, 0i32),
+                    (false, _) => (0i32, 2i32),
                 };
+                let weight_denom = (w_1d + w_3di).max(1);
                 let aln = align_joint_1d_3di_into_scratch(
                     query_residues,
-                    &dummy_query_3di,
+                    active_query_3di,
                     &target_aa,
                     &target_3di,
                     w_1d,
                     w_3di,
                     scratch,
                 );
-                let norm_score = (aln.score / 2).max(1);
+                let norm_score = (aln.score / weight_denom).max(1);
                 let ka = compute_karlin_altschul_stats(
                     norm_score,
                     query_len_u16,

@@ -170,13 +170,9 @@ pub(super) fn synthesize_paired_msa_impl<S: VaultStorage>(
 
     let view = reader.index_view();
     let meta_index = reader.metadata();
-    let use_operon = matches!(
-        query.strategy,
-        ParalogPairingStrategy::OperonProximity { .. }
-    );
 
     // Stage 1: For each chain, gather pre-decode candidates into a flat 1D CSR grouped by TaxId.
-    let per_chain_tax_csr = build_per_chain_tax_csrs(reader, &view, meta_index, query, use_operon);
+    let per_chain_tax_csr = build_per_chain_tax_csrs(reader, &view, meta_index, query);
 
     // Stage 2: Intersect TaxIds present in all M chains via monotonic CSR cursors and pick the winning paralog tuple per species.
     let mut winning =
@@ -214,7 +210,6 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
     view: &pvault_storage::format::PinnedIndexView<'_>,
     meta_index: &pvault_storage::metadata::MetadataIndex,
     query: &PairedMsaQuery<'_>,
-    use_operon: bool,
 ) -> Vec<ChainTaxCsr> {
     let mut per_chain_tax_csr = Vec::with_capacity(query.chains.len());
     for chain in query.chains {
@@ -224,7 +219,7 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
                 min_pct_id: query.min_centroid_pct_id.get(),
                 min_cov: 0,
                 max_e_value: None,
-                comp_bias: CompositionBiasMode::Disabled,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
                 scoring_mode: ScoringMode::StandardBlosum62,
                 pass_mode: query.pass_mode,
                 candidate_seqs: None,
@@ -234,10 +229,13 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
         hits.truncate(usize::from(query.max_clusters_per_chain.get()));
 
         let mut pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
+        let mut fallback_pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
         for hit in &hits {
             let Some(meta) = view.cluster_meta(hit.cluster_id) else {
                 continue;
             };
+            let hit_qid = u16::from(hit.pct_id_to_query.max(hit.pct_id_aligned));
+            let hit_qcov = u16::from(hit.cov_query.max(1));
             for raw_id in meta.seq_id_range() {
                 let Some(seq_id) = SeqId::new(raw_id) else {
                     continue;
@@ -252,21 +250,34 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
                 let Some(entry) = view.seq_entry(seq_id) else {
                     continue;
                 };
-                let acc_rank = if use_operon {
-                    meta_index.accession_rank(seq_id).unwrap_or(raw_id)
+                let (mem_id, mem_cov) = if raw_id == meta.first_seq_id {
+                    (100u16, 100u16)
                 } else {
-                    raw_id
+                    (
+                        u16::from(entry.pct_id_to_centroid),
+                        u16::from(entry.cov_to_centroid),
+                    )
                 };
-                pairs.push((
-                    tax_id,
-                    ChainTaxCandidate {
-                        seq_id,
-                        cluster_id: hit.cluster_id,
-                        pct_id: entry.pct_id_to_centroid,
-                        acc_rank,
-                    },
-                ));
+                let composite_qid =
+                    u8::try_from(((hit_qid * mem_id) / 100).clamp(1, 100)).unwrap_or(100);
+                let composite_qcov =
+                    u8::try_from(((hit_qcov * mem_cov) / 100).min(100)).unwrap_or(100);
+                let acc_rank = meta_index.accession_rank(seq_id).unwrap_or(raw_id);
+                let cand = ChainTaxCandidate {
+                    seq_id,
+                    cluster_id: hit.cluster_id,
+                    pct_id: composite_qid,
+                    acc_rank,
+                };
+                if composite_qcov >= 50 {
+                    pairs.push((tax_id, cand));
+                } else if composite_qcov >= 25 {
+                    fallback_pairs.push((tax_id, cand));
+                }
             }
+        }
+        if pairs.len() < 32 && !fallback_pairs.is_empty() {
+            pairs.extend(fallback_pairs);
         }
         per_chain_tax_csr.push(ChainTaxCsr::from_pairs(pairs));
     }
@@ -475,15 +486,27 @@ fn append_winning_paralog_tuple(
     match strategy {
         ParalogPairingStrategy::BestIdentity => {
             let mut sum_pct = 0u32;
+            let mut prev_rank: Option<u32> = None;
             for (slot, list) in chosen[..num_chains].iter_mut().zip(chain_lists.iter()) {
                 let Some(best) = list.iter().copied().max_by(|a, b| {
+                    let bonus_a = u8::from(
+                        prev_rank
+                            .is_some_and(|pr| a.acc_rank != pr && a.acc_rank.abs_diff(pr) <= 20),
+                    ) * 5;
+                    let bonus_b = u8::from(
+                        prev_rank
+                            .is_some_and(|pr| b.acc_rank != pr && b.acc_rank.abs_diff(pr) <= 20),
+                    ) * 5;
                     a.pct_id
-                        .cmp(&b.pct_id)
+                        .saturating_add(bonus_a)
+                        .cmp(&b.pct_id.saturating_add(bonus_b))
+                        .then_with(|| a.pct_id.cmp(&b.pct_id))
                         .then_with(|| b.seq_id.get().cmp(&a.seq_id.get()))
                 }) else {
                     return;
                 };
                 sum_pct += u32::from(best.pct_id);
+                prev_rank = Some(best.acc_rank);
                 *slot = best;
             }
             let n_chains = u32::try_from(num_chains).unwrap_or(1).max(1);
