@@ -793,7 +793,10 @@ impl VaultWriter {
         let guard = StagingTargetGuard::new_file(tmp_path.clone());
         let (header_crc, written_header) = {
             let file = File::create(&tmp_path)?;
-            preallocate_file(&file, total_file_bytes);
+            preallocate_file(
+                &file,
+                total_file_bytes.min(crate::spool::DEFAULT_SPOOL_EVICT_WINDOW_BYTES),
+            );
             let mut writer = BufWriter::with_capacity(1024 * 1024, file);
             let (_, header_crc, written_header) = {
                 let (

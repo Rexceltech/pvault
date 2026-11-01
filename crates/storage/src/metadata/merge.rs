@@ -1,74 +1,11 @@
 //! Generic External $k$-Way Min-Heap Merger & 16-Bit Radix + 64-Bit Multi-Key Quicksort (`pvault_storage::metadata::merge`).
 
-use crate::spool::{
-    BufTempFile, DEFAULT_SPOOL_EVICT_WINDOW_BYTES, punch_or_evict_owned_spool_range,
-};
+use crate::spool::{BufTempFile, OwnedSpoolReader};
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::marker::PhantomData;
 use std::path::Path;
-
-/// Single-consumer `BufRead` wrapper over an owned transient `O_TMPFILE` run file that uses
-/// `BufReader<File>` directly (preserving `std::fs::File::read_buf` uninitialized buffer reads without
-/// `default_read_buf` zero-fill overhead) and punches holes across completed `64 MiB` windows.
-struct OwnedSpoolReader {
-    inner: BufReader<File>,
-    bytes_read: u64,
-    last_punched_offset: u64,
-}
-
-impl OwnedSpoolReader {
-    #[inline]
-    fn with_capacity(cap: usize, file: File) -> Self {
-        Self {
-            inner: BufReader::with_capacity(cap, file),
-            bytes_read: 0,
-            last_punched_offset: 0,
-        }
-    }
-
-    #[inline]
-    fn record_consumed(&mut self, n: usize) {
-        if n > 0 {
-            self.bytes_read += n as u64;
-            let win = DEFAULT_SPOOL_EVICT_WINDOW_BYTES;
-            if self.bytes_read.saturating_sub(self.last_punched_offset) >= win {
-                let punch_end = (self.bytes_read / win) * win;
-                if punch_end > self.last_punched_offset {
-                    punch_or_evict_owned_spool_range(
-                        self.inner.get_ref(),
-                        self.last_punched_offset,
-                        punch_end - self.last_punched_offset,
-                    );
-                    self.last_punched_offset = punch_end;
-                }
-            }
-        }
-    }
-}
-
-impl Read for OwnedSpoolReader {
-    #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.record_consumed(n);
-        Ok(n)
-    }
-}
-
-impl BufRead for OwnedSpoolReader {
-    #[inline]
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        self.inner.fill_buf()
-    }
-
-    #[inline]
-    fn consume(&mut self, amt: usize) {
-        self.inner.consume(amt);
-        self.record_consumed(amt);
-    }
-}
 
 const MULTIKEY_INSERTION_THRESHOLD: usize = 24;
 const PAR_MULTIKEY_THRESHOLD: usize = 4_096;

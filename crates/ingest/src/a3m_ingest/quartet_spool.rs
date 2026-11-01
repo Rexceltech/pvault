@@ -22,8 +22,7 @@ use pvault_core::types::Residue;
 use pvault_storage::stockholm::IngestCluster;
 use pvault_storage::writer::VaultWriter;
 use rayon::prelude::*;
-use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 
 /// Strongly-typed 7-bit cluster partition bucket identifier (`0..128`).
@@ -369,7 +368,7 @@ impl BucketAlnSpool {
         Ok(())
     }
 
-    fn into_reader(self) -> anyhow::Result<Option<BufReader<File>>> {
+    fn into_reader(self) -> anyhow::Result<Option<pvault_storage::spool::OwnedSpoolReader>> {
         let Some(spool) = self.spool else {
             return Ok(None);
         };
@@ -2013,7 +2012,7 @@ struct BucketAlnBatchReader {
 }
 
 impl BucketAlnBatchReader {
-    fn spawn(mut reader: BufReader<File>) -> anyhow::Result<Self> {
+    fn spawn(mut reader: pvault_storage::spool::OwnedSpoolReader) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) =
             std::sync::mpsc::sync_channel::<anyhow::Result<CigarClusterBatch>>(2);
         let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<CigarClusterBatch>(3);
@@ -2640,5 +2639,137 @@ mod tests {
                 .decompress_and_index_from_slab_parallel(&bad_slab, usize::MAX)
                 .is_err()
         );
+    }
+
+    fn write_synthetic_envdb_quartet(
+        p: &Path,
+        num_clusters: u32,
+        members_per_cluster: u32,
+    ) -> ColabFoldTsvQuartet {
+        let mut seq_data = Vec::new();
+        let mut seq_idx = Vec::new();
+        let mut hdr_data = Vec::new();
+        let mut hdr_idx = Vec::new();
+        let mut aln_data = Vec::new();
+        let mut aln_idx = Vec::new();
+        let base_aa = b"ACDEFGHIKLMNPQRSTVWY";
+        let total_seqs = num_clusters * members_per_cluster;
+
+        for mid in 0..total_seqs {
+            let s_off = seq_data.len();
+            let seq_len = 80 + ((mid % 7) as usize) * 5;
+            for pos in 0..seq_len {
+                seq_data.push(base_aa[(pos + (mid as usize)) % 20]);
+            }
+            if mid % 11 == 0 {
+                seq_data.push(b'*');
+            }
+            seq_data.extend_from_slice(b"\n\0");
+            seq_idx.extend_from_slice(
+                format!("{mid}\t{s_off}\t{}\n", seq_data.len() - s_off).as_bytes(),
+            );
+            let h_off = hdr_data.len();
+            hdr_data.extend_from_slice(
+                format!("MGYP00{mid:08} synthetic metagenomic protein {mid} TaxID=562\n\0")
+                    .as_bytes(),
+            );
+            hdr_idx.extend_from_slice(
+                format!("{mid}\t{h_off}\t{}\n", hdr_data.len() - h_off).as_bytes(),
+            );
+        }
+        for cid in 0..num_clusters {
+            let a_off = aln_data.len();
+            let c_mid = cid * members_per_cluster;
+            let c_len = 80 + ((c_mid % 7) as usize) * 5;
+            aln_data.extend_from_slice(
+                format!(
+                    "{c_mid}\t250\t1.00\t0.00E+00\t0\t{}\t{c_len}\t0\t{}\t{c_len}\t{c_len}M\n",
+                    c_len - 1,
+                    c_len - 1
+                )
+                .as_bytes(),
+            );
+            for m_off in 1..members_per_cluster {
+                let m_mid = c_mid + m_off;
+                let m_len = 80 + ((m_mid % 7) as usize) * 5;
+                let overlap = c_len.min(m_len);
+                aln_data.extend_from_slice(
+                    format!(
+                        "{m_mid}\t180\t0.85\t1.00E-30\t0\t{}\t{c_len}\t0\t{}\t{m_len}\t{overlap}M\n",
+                        overlap - 1,
+                        overlap - 1
+                    )
+                    .as_bytes(),
+                );
+            }
+            aln_data.push(0);
+            aln_idx.extend_from_slice(
+                format!("{cid}\t{a_off}\t{}\n", aln_data.len() - a_off).as_bytes(),
+            );
+        }
+        std::fs::write(p.join("colabfold_envdb_2023_seq"), &seq_data).unwrap();
+        std::fs::write(p.join("colabfold_envdb_2023_seq.index"), &seq_idx).unwrap();
+        std::fs::write(p.join("colabfold_envdb_2023_seq_h"), &hdr_data).unwrap();
+        std::fs::write(p.join("colabfold_envdb_2023_seq_h.index"), &hdr_idx).unwrap();
+        std::fs::write(p.join("colabfold_envdb_2023_aln"), &aln_data).unwrap();
+        std::fs::write(p.join("colabfold_envdb_2023_aln.index"), &aln_idx).unwrap();
+        ColabFoldTsvQuartet {
+            header: p.join("colabfold_envdb_2023_seq_h"),
+            aln: p.join("colabfold_envdb_2023_aln"),
+            seq: p.join("colabfold_envdb_2023_seq"),
+        }
+    }
+
+    #[test]
+    fn test_bucketed_pass1_to_pass3_matches_direct_ffindex_on_synthetic_quartet() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let num_clusters = 300u32;
+        let members_per_cluster = 4u32;
+        let total_seqs = num_clusters * members_per_cluster;
+        let quartet = write_synthetic_envdb_quartet(p, num_clusters, members_per_cluster);
+
+        let spooled_vault = p.join("spooled.pvault");
+        let mut writer_spooled =
+            VaultWriter::new(pvault_core::types::TopologyMode::Monolithic).with_spool_dir(p);
+        let spooled_clusters = parse_colabfold_tsv_quartet_into_writer_with_limits(
+            &quartet,
+            p,
+            QuartetCorpusLimits {
+                max_in_memory_arena_bytes: 0,
+                max_dense_mem_id: 0,
+            },
+            &mut writer_spooled,
+        )
+        .unwrap();
+        assert_eq!(spooled_clusters, num_clusters as usize);
+        writer_spooled.finish(&spooled_vault).unwrap();
+
+        let direct_vault = p.join("direct.pvault");
+        let mut writer_direct =
+            VaultWriter::new(pvault_core::types::TopologyMode::Monolithic).with_spool_dir(p);
+        let direct_clusters = parse_colabfold_tsv_quartet_into_writer_with_limits(
+            &quartet,
+            p,
+            QuartetCorpusLimits::default(),
+            &mut writer_direct,
+        )
+        .unwrap();
+        assert_eq!(direct_clusters, num_clusters as usize);
+        writer_direct.finish(&direct_vault).unwrap();
+
+        let reader_spooled = pvault_storage::reader::VaultReader::open(
+            pvault_storage::backend::LocalMmapStorage::open(&spooled_vault).unwrap(),
+        )
+        .unwrap();
+        let reader_direct = pvault_storage::reader::VaultReader::open(
+            pvault_storage::backend::LocalMmapStorage::open(&direct_vault).unwrap(),
+        )
+        .unwrap();
+        let hdr_spooled = reader_spooled.index_view().header();
+        let hdr_direct = reader_direct.index_view().header();
+        assert_eq!(hdr_spooled.num_clusters, u64::from(num_clusters));
+        assert_eq!(hdr_spooled.num_seqs, u64::from(total_seqs));
+        assert_eq!(hdr_spooled.dataset_uuid, hdr_direct.dataset_uuid);
     }
 }

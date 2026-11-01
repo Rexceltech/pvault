@@ -455,10 +455,19 @@ pub fn resolve_source_input_lineage(source: &IngestSource<'_>) -> OwnedInputLine
         },
         IngestSource::ColabFoldTsv { path } => {
             if let Some(quartet) = quartet_types::resolve_colabfold_tsv_quartet(path) {
+                let (seq_tsv, (header_tsv, aln_tsv)) = rayon::join(
+                    || lookup_or_hash_input_artifact(&quartet.seq),
+                    || {
+                        rayon::join(
+                            || lookup_or_hash_input_artifact(&quartet.header),
+                            || lookup_or_hash_input_artifact(&quartet.aln),
+                        )
+                    },
+                );
                 OwnedInputLineageTopology::ColabFoldQuartet {
-                    seq_tsv: lookup_or_hash_input_artifact(&quartet.seq),
-                    header_tsv: lookup_or_hash_input_artifact(&quartet.header),
-                    aln_tsv: lookup_or_hash_input_artifact(&quartet.aln),
+                    seq_tsv,
+                    header_tsv,
+                    aln_tsv,
                     cluster_tsv: None,
                     parent_tarball: None,
                 }

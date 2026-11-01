@@ -465,17 +465,93 @@ impl BufTempFile {
         Ok(file)
     }
 
-    /// Flushes the `BufWriter`, rewinds the underlying `File` cursor to `0`, and wraps it in a `BufReader`.
-    pub fn into_reader(self) -> std::io::Result<BufReader<File>> {
+    /// Flushes the `BufWriter`, rewinds the underlying `File` cursor to `0`, and wraps it in an [`OwnedSpoolReader`]
+    /// that punches `64 MiB` holes as the transient spool is consumed and truncates to `0` on drop.
+    pub fn into_reader(self) -> std::io::Result<OwnedSpoolReader> {
         let file = self.into_file()?;
-        Ok(BufReader::with_capacity(128 * 1024, file))
+        Ok(OwnedSpoolReader::with_capacity(128 * 1024, file))
     }
 }
 
-/// Flushes `writer`, rewinds `spool_file` to offset `0`, and executes a direct `File`-to-`File`
-/// `std::io::copy` (`copy_file_range(2)` on Linux) into `writer.get_mut()`, verifying that
-/// exactly `expected_len` bytes were spliced and releasing clean source page-cache pages via
-/// non-destructive `POSIX_FADV_DONTNEED`.
+/// Single-consumer `BufRead` wrapper over an owned transient `O_TMPFILE` spool that uses
+/// `BufReader<File>` directly (preserving `std::fs::File::read_buf` uninitialized buffer reads without
+/// `default_read_buf` zero-fill overhead), punches holes across completed `64 MiB` windows, and
+/// truncates the underlying inode to `0` bytes when dropped.
+pub struct OwnedSpoolReader {
+    inner: BufReader<File>,
+    bytes_read: u64,
+    last_punched_offset: u64,
+}
+
+impl OwnedSpoolReader {
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(cap: usize, file: File) -> Self {
+        Self {
+            inner: BufReader::with_capacity(cap, file),
+            bytes_read: 0,
+            last_punched_offset: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn file_ref(&self) -> &File {
+        self.inner.get_ref()
+    }
+
+    #[inline]
+    fn record_consumed(&mut self, n: usize) {
+        if n > 0 {
+            self.bytes_read += n as u64;
+            let win = DEFAULT_SPOOL_EVICT_WINDOW_BYTES;
+            if self.bytes_read.saturating_sub(self.last_punched_offset) >= win {
+                let punch_end = (self.bytes_read / win) * win;
+                if punch_end > self.last_punched_offset {
+                    punch_or_evict_owned_spool_range(
+                        self.inner.get_ref(),
+                        self.last_punched_offset,
+                        punch_end - self.last_punched_offset,
+                    );
+                    self.last_punched_offset = punch_end;
+                }
+            }
+        }
+    }
+}
+
+impl Read for OwnedSpoolReader {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.record_consumed(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for OwnedSpoolReader {
+    #[inline]
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+        self.record_consumed(amt);
+    }
+}
+
+impl Drop for OwnedSpoolReader {
+    fn drop(&mut self) {
+        let _ = self.inner.get_ref().set_len(0);
+    }
+}
+
+/// Flushes `writer`, rewinds `spool_file` to offset `0`, and splices `expected_len` bytes into
+/// `writer.get_mut()` in bounded `64 MiB` (`DEFAULT_SPOOL_EVICT_WINDOW_BYTES`) windows via
+/// `std::io::copy` (`copy_file_range(2)` on Linux), punching filesystem holes (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`)
+/// across each completed window and truncating `spool_file` to `0` bytes upon completion.
 pub fn splice_file_to_writer(
     mut spool_file: &File,
     expected_len: u64,
@@ -483,14 +559,21 @@ pub fn splice_file_to_writer(
 ) -> std::io::Result<()> {
     writer.flush()?;
     spool_file.rewind()?;
-    let copied = std::io::copy(&mut spool_file, writer.get_mut())?;
-    if copied != expected_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!("short spool splice: expected {expected_len} bytes, copied {copied}"),
-        ));
+    let dst_file = writer.get_mut();
+    let mut spliced = 0u64;
+    while spliced < expected_len {
+        let window_len = (expected_len - spliced).min(DEFAULT_SPOOL_EVICT_WINDOW_BYTES);
+        let copied = std::io::copy(&mut (&mut spool_file).take(window_len), dst_file)?;
+        if copied == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("short spool splice: expected {expected_len} bytes, copied {spliced}"),
+            ));
+        }
+        punch_or_evict_owned_spool_range(spool_file, spliced, copied);
+        spliced += copied;
     }
-    advise_dontneed_range(spool_file, 0, expected_len);
+    let _ = spool_file.set_len(0);
     Ok(())
 }
 
@@ -755,7 +838,10 @@ impl ColdPackSink {
                 if !linked {
                     let out_file = File::create(&tmp_pack_path)?;
                     let total_file_bytes = payload_total_bytes + 64;
-                    preallocate_file(&out_file, total_file_bytes);
+                    preallocate_file(
+                        &out_file,
+                        total_file_bytes.min(DEFAULT_SPOOL_EVICT_WINDOW_BYTES),
+                    );
                     let mut out_writer = BufWriter::with_capacity(256 * 1024, out_file);
                     splice_file_to_writer(file, total_file_bytes, &mut out_writer)?;
                     out_writer.flush()?;
@@ -850,6 +936,7 @@ pub fn lookup_or_hash_input_artifact(path: &Path) -> OwnedInputArtifact {
     };
     let mut hasher = Sha256Hasher::new();
     let mut byte_len = 0u64;
+    let mut last_evicted_offset = 0u64;
     let mut buf = vec![0u8; STREAM_BUF_CAPACITY];
     loop {
         match file.read(&mut buf) {
@@ -857,11 +944,27 @@ pub fn lookup_or_hash_input_artifact(path: &Path) -> OwnedInputArtifact {
             Ok(n) => {
                 hasher.update(&buf[..n]);
                 byte_len += n as u64;
+                if byte_len.saturating_sub(last_evicted_offset) >= DEFAULT_SPOOL_EVICT_WINDOW_BYTES
+                {
+                    let evict_end = (byte_len / DEFAULT_SPOOL_EVICT_WINDOW_BYTES)
+                        * DEFAULT_SPOOL_EVICT_WINDOW_BYTES;
+                    if evict_end > last_evicted_offset {
+                        advise_dontneed_range(
+                            &file,
+                            last_evicted_offset,
+                            evict_end - last_evicted_offset,
+                        );
+                        last_evicted_offset = evict_end;
+                    }
+                }
             }
             Err(_) => {
                 return OwnedInputArtifact::new(file_name, byte_len, None);
             }
         }
+    }
+    if byte_len > last_evicted_offset {
+        advise_dontneed_range(&file, last_evicted_offset, byte_len - last_evicted_offset);
     }
     let artifact = OwnedInputArtifact::new(file_name, byte_len, Some(hasher.finalize()));
     record_completed_artifact(
@@ -1260,6 +1363,83 @@ mod tests {
             &disk_bytes[off_b_usize..off_b_usize + len_b as usize],
             block_b.as_slice()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_rolling_spool_hole_punch_and_owned_spool_reader_reclaim_blocks() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let spool_dir = temp_dir.path();
+
+        // Write 140 MiB (> 2 * 64 MiB windows) to both CrcSpool and BufTempFile
+        let chunk_size = 4 * 1024 * 1024;
+        let num_chunks = 35usize; // 140 MiB
+        let total_expected_bytes = (chunk_size * num_chunks) as u64;
+
+        let mut crc_spool = CrcSpool::create(spool_dir)?;
+        let mut buf_temp = BufTempFile::create(spool_dir)?;
+        let mut expected_crc = 0u32;
+
+        for i in 0..num_chunks {
+            #[expect(clippy::cast_possible_truncation, reason = "i < 35 fits in u8")]
+            let fill_byte = (i as u8).wrapping_mul(37).wrapping_add(11);
+            let chunk = vec![fill_byte; chunk_size];
+            expected_crc = crc32c::crc32c_append(expected_crc, &chunk);
+            crc_spool.writer_mut().write_all(&chunk)?;
+            buf_temp.writer.write_all(&chunk)?;
+        }
+
+        let (byte_len, actual_crc) = crc_spool.flush_stats()?;
+        assert_eq!(byte_len, total_expected_bytes);
+        assert_eq!(actual_crc, expected_crc);
+
+        // 1. Verify OwnedSpoolReader (via BufTempFile::into_reader) punches holes across 64 MiB windows
+        //    and truncates to 0 on drop while streaming all 140 MiB accurately.
+        let mut reader = buf_temp.into_reader()?;
+        let mut stream_crc = 0u32;
+        let mut stream_bytes = 0u64;
+        let mut read_buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = reader.read(&mut read_buf)?;
+            if n == 0 {
+                break;
+            }
+            stream_crc = crc32c::crc32c_append(stream_crc, &read_buf[..n]);
+            stream_bytes += n as u64;
+        }
+        assert_eq!(stream_bytes, total_expected_bytes);
+        assert_eq!(stream_crc, expected_crc);
+        let reader_fd_clone = reader.file_ref().try_clone()?;
+        drop(reader);
+        assert_eq!(reader_fd_clone.metadata()?.len(), 0);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(reader_fd_clone.metadata()?.blocks(), 0);
+        }
+
+        // 2. Verify splice_file_to_writer splices across 64 MiB windows, truncates the source spool
+        //    to 0 bytes, and produces an exact CRC-verified output file.
+        let out_path = spool_dir.join("spliced_140m.bin");
+        let out_file = File::create(&out_path)?;
+        let mut out_writer = BufWriter::with_capacity(256 * 1024, out_file);
+        splice_file_to_writer(
+            &crc_spool.writer_ref().file,
+            total_expected_bytes,
+            &mut out_writer,
+        )?;
+        out_writer.flush()?;
+
+        assert_eq!(crc_spool.writer_ref().file.metadata()?.len(), 0);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(crc_spool.writer_ref().file.metadata()?.blocks(), 0);
+        }
+
+        let artifact = lookup_or_hash_input_artifact(&out_path);
+        assert_eq!(artifact.byte_len.get(), total_expected_bytes);
+        assert!(artifact.sha256.is_some());
         Ok(())
     }
 }
