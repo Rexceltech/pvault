@@ -16,7 +16,7 @@ mod multimer;
 
 use crate::backend::VaultStorage;
 use crate::reader::export::{VaultExportExt, subsample_exported_a3m_rows};
-use crate::reader::search::{HomologSearchParams, VaultSearchExt};
+use crate::reader::search::{HomologSearchParams, SeedCentroidEntry, VaultSearchExt};
 use crate::reader::{
     ClusterFacetFilter, ExportedA3mRow, MsaHeaderFormat, MsaSubsamplingMode, TransitiveClusterHit,
     VaultReader,
@@ -79,19 +79,39 @@ impl ColabFoldSearchMode {
     #[must_use]
     pub fn from_wire_mode(raw: &str, num_chains: usize) -> Self {
         let lower = raw.trim().to_ascii_lowercase();
-        if lower.contains("unpaired") && lower.contains("paired") {
+        let has_unpaired = lower.contains("unpaired");
+        let without_unpaired = lower.replace("unpaired", "");
+        let has_paired = without_unpaired.contains("paired") || without_unpaired.contains("pair");
+        let has_all_or_full = lower.contains("all") || lower.contains("full");
+
+        if has_unpaired && has_paired {
             Self::UnpairedAndPaired
-        } else if lower.contains("paired") && !lower.contains("unpaired") {
+        } else if has_paired && !has_unpaired && !lower.contains("env") && !has_all_or_full {
             Self::PairedOnly
-        } else if lower.contains("unpaired") {
-            Self::UnpairedOnly
-        } else if num_chains >= 2 && (lower.contains("all") || lower.contains("env")) {
+        } else if num_chains >= 2 && (has_all_or_full || has_paired) {
             Self::UnpairedAndPaired
         } else {
             Self::UnpairedOnly
         }
     }
 }
+
+/// Closed sum type governing `pdb70.m8` and `.cif` 3D template synthesis in `ColabFold` archives
+/// (`size_of::<Option<ColabFoldTemplateMode>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabFoldTemplateMode {
+    /// Omits both `pdb70.m8` and `.cif` templates (e.g., `POST /ticket/pair`).
+    Disabled = 1,
+    /// Emits 13-column `pdb70.m8` template summary without rendering `.cif` files (`POST /ticket/msa` default).
+    M8Only = 2,
+    /// Emits both `pdb70.m8` and rendered `<id>.cif` coordinates (`POST /api/v1/colabfold/msa` and `bundle=full`).
+    #[default]
+    M8AndCif = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ColabFoldTemplateMode>>() == 1);
 
 /// Closed sum type governing whether environmental metagenomic databases (`bfd.mgnify30.metaeuk30.smag30.a3m`)
 /// are synthesized in parallel alongside `uniref.a3m` (`size_of::<Option<ColabFoldEnvMode>>() == 1`).
@@ -187,6 +207,7 @@ pub struct MultiClusterMsaQuery<'a> {
     pub header_format: MsaHeaderFormat,
     pub subsampling: MsaSubsamplingMode,
     pub pass_mode: HomologSearchPassMode,
+    pub external_seed_centroids: &'a [SeedCentroidEntry],
 }
 
 impl<'a> MultiClusterMsaQuery<'a> {
@@ -204,6 +225,7 @@ impl<'a> MultiClusterMsaQuery<'a> {
             header_format: MsaHeaderFormat::Accession,
             subsampling: MsaSubsamplingMode::default(),
             pass_mode: HomologSearchPassMode::TwoPassForced,
+            external_seed_centroids: &[],
         }
     }
 }
@@ -512,6 +534,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                 scoring_mode: ScoringMode::StandardBlosum62,
                 pass_mode: query.pass_mode,
                 candidate_seqs: None,
+                external_seed_centroids: query.external_seed_centroids,
             },
         );
         matched_clusters.truncate(max_clusters_usize);
@@ -832,11 +855,44 @@ fn decode_projected_cluster_members<S: VaultStorage>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ParalogPairingStrategy, compute_stratified_cluster_quotas, parse_colabfold_fasta,
-        select_strided_range_ids, select_strided_slice_ids,
+        ColabFoldSearchMode, ParalogPairingStrategy, compute_stratified_cluster_quotas,
+        parse_colabfold_fasta, select_strided_range_ids, select_strided_slice_ids,
     };
     use roaring::RoaringBitmap;
     use std::num::NonZeroU32;
+
+    #[test]
+    fn test_colabfold_search_mode_from_wire_mode_strict_msa_vs_pair() {
+        assert_eq!(
+            ColabFoldSearchMode::from_wire_mode("env", 1),
+            ColabFoldSearchMode::UnpairedOnly
+        );
+        assert_eq!(
+            ColabFoldSearchMode::from_wire_mode("env", 2),
+            ColabFoldSearchMode::UnpairedOnly,
+            "mode=env on multimer /ticket/msa must default to UnpairedOnly"
+        );
+        assert_eq!(
+            ColabFoldSearchMode::from_wire_mode("unpaired", 2),
+            ColabFoldSearchMode::UnpairedOnly
+        );
+        assert_eq!(
+            ColabFoldSearchMode::from_wire_mode("paired", 2),
+            ColabFoldSearchMode::PairedOnly
+        );
+        assert_eq!(
+            ColabFoldSearchMode::from_wire_mode("all", 2),
+            ColabFoldSearchMode::UnpairedAndPaired
+        );
+        assert_eq!(
+            ColabFoldSearchMode::from_wire_mode("full", 2),
+            ColabFoldSearchMode::UnpairedAndPaired
+        );
+        assert_eq!(
+            ColabFoldSearchMode::from_wire_mode("unpaired+paired", 2),
+            ColabFoldSearchMode::UnpairedAndPaired
+        );
+    }
 
     #[test]
     fn test_parse_colabfold_fasta_inline_escaped_newlines() {

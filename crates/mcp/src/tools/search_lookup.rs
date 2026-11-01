@@ -116,6 +116,7 @@ fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSea
         scoring_mode,
         pass_mode,
         candidate_seqs: None,
+        external_seed_centroids: &[],
     }
 }
 

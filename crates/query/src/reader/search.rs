@@ -26,11 +26,14 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 const SHORTLIST_CAP_SINGLE_PASS: usize = 256;
-const SHORTLIST_CAP_TWO_PASS: usize = 1_024;
-const MAX_PASS1_PROFILE_POOL: usize = 64;
-const MAX_PASS1_PROFILE_SEEDS: usize = 16;
-const MAX_PASS2_SYNCMER_SEEDS: usize = 8;
-const MAX_PASS2_KMER_SCORERS: usize = 4;
+const SHORTLIST_CAP_TWO_PASS: usize = 2_048;
+const MAX_PASS1_PROFILE_POOL: usize = 128;
+const MAX_PASS1_PROFILE_SEEDS: usize = 32;
+const MAX_PASS2_SYNCMER_SEEDS: usize = 24;
+const MAX_PASS2_KMER_SCORERS: usize = 8;
+const PASS2_TWILIGHT_MIN_PCT_ID: u8 = 10;
+const PASS2_TWILIGHT_MIN_COV: u8 = 50;
+const PASS2_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-2;
 
 #[inline]
 fn select_strided_indices(len: usize, quota: usize) -> Vec<usize> {
@@ -82,6 +85,15 @@ pub struct TransitiveClusterHit {
     pub cigar: String,
 }
 
+/// Pre-aligned homologous centroid seed (`(residues, query_to_centroid_delta, pct_id_aligned)`)
+/// extracted from Section 3 `CentroidArena` for cross-vault Pass 2 profile transfer (`INV-CF-CROSS-VAULT-PROFILE-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedCentroidEntry {
+    pub residues: Vec<Residue>,
+    pub query_to_centroid: SequenceDelta,
+    pub pct_id_aligned: u8,
+}
+
 /// Parameters controlling statistical & entropy-weighted homology search.
 #[derive(Clone, Debug)]
 pub struct HomologSearchParams<'a> {
@@ -92,6 +104,7 @@ pub struct HomologSearchParams<'a> {
     pub scoring_mode: ScoringMode,
     pub pass_mode: HomologSearchPassMode,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
+    pub external_seed_centroids: &'a [SeedCentroidEntry],
 }
 
 impl Default for HomologSearchParams<'_> {
@@ -104,6 +117,7 @@ impl Default for HomologSearchParams<'_> {
             scoring_mode: ScoringMode::StandardBlosum62,
             pass_mode: HomologSearchPassMode::SinglePassFast,
             candidate_seqs: None,
+            external_seed_centroids: &[],
         }
     }
 }
@@ -207,6 +221,13 @@ pub trait VaultSearchExt<S: VaultStorage> {
         params: &HomologSearchParams<'_>,
     ) -> Vec<TransitiveClusterHit>;
 
+    fn extract_seed_centroids(
+        &self,
+        query: &[Residue],
+        hits: &[TransitiveClusterHit],
+        max_seeds: usize,
+    ) -> Vec<SeedCentroidEntry>;
+
     fn filter_cluster_members(
         &self,
         cluster_id: ClusterId,
@@ -279,33 +300,30 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     }
 
     #[inline]
+    const fn pass2_min_pct_id(&self) -> u8 {
+        if self.params.min_pct_id >= 15 {
+            if self.params.min_pct_id < PASS2_TWILIGHT_MIN_PCT_ID {
+                self.params.min_pct_id
+            } else {
+                PASS2_TWILIGHT_MIN_PCT_ID
+            }
+        } else {
+            self.params.min_pct_id
+        }
+    }
+
+    #[inline]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "c_idx fits in u32 ClusterId"
     )]
-    fn finalize_hit(
+    fn build_transitive_hit(
         &self,
         c_idx: usize,
         meta: &RawClusterMeta,
         aln: &CentroidAlignment,
+        ka: pvault_core::search::KarlinAltschulStats,
     ) -> Option<TransitiveClusterHit> {
-        if self.params.min_pct_id > 0 && aln.score <= 0 {
-            return None;
-        }
-        if aln.cov_query < self.params.min_cov && aln.cov_target < self.params.min_cov {
-            return None;
-        }
-        let ka = compute_karlin_altschul_stats(
-            aln.score,
-            self.query_len_u16,
-            meta.centroid_len,
-            self.db_total_residues,
-        );
-        if let Some(max_ev) = self.params.max_e_value
-            && ka.e_value > max_ev.get()
-        {
-            return None;
-        }
         let len = meta.centroid_len as usize;
         let (query_start, query_end, centroid_start, centroid_end) = aln.alignment_span_1based();
         let cigar = aln.to_cigar_string();
@@ -336,6 +354,68 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             member_count: meta.member_count,
             cigar,
         })
+    }
+
+    #[inline]
+    fn finalize_hit(
+        &self,
+        c_idx: usize,
+        meta: &RawClusterMeta,
+        aln: &CentroidAlignment,
+    ) -> Option<TransitiveClusterHit> {
+        if self.params.min_pct_id > 0 && aln.score <= 0 {
+            return None;
+        }
+        if aln.cov_query < self.params.min_cov && aln.cov_target < self.params.min_cov {
+            return None;
+        }
+        let ka = compute_karlin_altschul_stats(
+            aln.score,
+            self.query_len_u16,
+            meta.centroid_len,
+            self.db_total_residues,
+        );
+        if let Some(max_ev) = self.params.max_e_value
+            && ka.e_value > max_ev.get()
+        {
+            return None;
+        }
+        self.build_transitive_hit(c_idx, meta, aln, ka)
+    }
+
+    #[inline]
+    fn finalize_pass2_hit(
+        &self,
+        c_idx: usize,
+        meta: &RawClusterMeta,
+        aln: &CentroidAlignment,
+    ) -> Option<TransitiveClusterHit> {
+        if aln.pct_id >= self.params.min_pct_id {
+            return self.finalize_hit(c_idx, meta, aln);
+        }
+        if aln.pct_id < PASS2_TWILIGHT_MIN_PCT_ID || aln.score <= 0 {
+            return None;
+        }
+        let req_cov = self.params.min_cov.max(PASS2_TWILIGHT_MIN_COV);
+        if aln.cov_query < req_cov && aln.cov_target < req_cov {
+            return None;
+        }
+        let ka = compute_karlin_altschul_stats(
+            aln.score,
+            self.query_len_u16,
+            meta.centroid_len,
+            self.db_total_residues,
+        );
+        let max_ev = self
+            .params
+            .max_e_value
+            .map_or(PASS2_TWILIGHT_MAX_E_VALUE, |ev| {
+                ev.get().min(PASS2_TWILIGHT_MAX_E_VALUE)
+            });
+        if ka.e_value > max_ev {
+            return None;
+        }
+        self.build_transitive_hit(c_idx, meta, aln, ka)
     }
 
     #[inline]
@@ -517,7 +597,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     }
 
     fn should_run_pass2(&self, hits: &[TransitiveClusterHit]) -> bool {
-        if hits.is_empty() || self.query.len() < 5 {
+        if self.query.len() < 5
+            || (hits.is_empty() && self.params.external_seed_centroids.is_empty())
+        {
             return false;
         }
         match self.params.pass_mode {
@@ -541,13 +623,19 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     fn collect_pass2_seed_centroids(
         &self,
         hits: &[TransitiveClusterHit],
-    ) -> Vec<(Vec<Residue>, SequenceDelta, u8)> {
+    ) -> Vec<SeedCentroidEntry> {
         let view = self.reader.index_view();
         let arena = view.centroid_arena();
         let pool_len = hits.len().min(MAX_PASS1_PROFILE_POOL);
         let seed_indices = select_strided_indices(pool_len, MAX_PASS1_PROFILE_SEEDS);
+        let ext_len = self
+            .params
+            .external_seed_centroids
+            .len()
+            .min(MAX_PASS1_PROFILE_SEEDS);
         with_tls_aligner_scratch(|profile_scratch| {
-            let mut seed_centroids = Vec::with_capacity(seed_indices.len());
+            let mut seed_centroids = Vec::with_capacity(ext_len + seed_indices.len());
+            seed_centroids.extend_from_slice(&self.params.external_seed_centroids[..ext_len]);
 
             for idx in seed_indices {
                 let hit = &hits[idx];
@@ -573,7 +661,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                     None,
                     profile_scratch,
                 ) {
-                    seed_centroids.push((centroid_aa, aln.query_to_centroid, hit.pct_id_aligned));
+                    seed_centroids.push(SeedCentroidEntry {
+                        residues: centroid_aa,
+                        query_to_centroid: aln.query_to_centroid,
+                        pct_id_aligned: hit.pct_id_aligned,
+                    });
                 }
             }
             seed_centroids
@@ -582,13 +674,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
     fn build_pass2_kmer_scorers(
         &self,
-        seed_centroids: &[(Vec<Residue>, SequenceDelta, u8)],
+        seed_centroids: &[SeedCentroidEntry],
     ) -> Vec<QueryKmerScorer> {
         let kmer_indices = select_strided_indices(seed_centroids.len(), MAX_PASS2_KMER_SCORERS);
         let mut scorers = Vec::with_capacity(1 + kmer_indices.len());
         scorers.push(QueryKmerScorer::new(self.query));
         for idx in kmer_indices {
-            scorers.push(QueryKmerScorer::new(&seed_centroids[idx].0));
+            scorers.push(QueryKmerScorer::new(&seed_centroids[idx].residues));
         }
         scorers
     }
@@ -612,10 +704,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let off = meta.centroid_data_offset as usize;
         let aa_bytes = packed_5bit_byte_len(len as usize);
         let slice = arena.get(off..off + aa_bytes)?;
+        let pssm_min_pct_id = self.pass2_min_pct_id();
         let mut best_score = PrefilterScore::default();
         let mut accepted = false;
         for scorer in scorers {
-            let outcome = scorer.evaluate_packed_centroid(slice, len, self.params.min_pct_id);
+            let outcome = scorer.evaluate_packed_centroid(slice, len, pssm_min_pct_id);
             if outcome.is_candidate() {
                 accepted = true;
                 let s = outcome.score();
@@ -631,10 +724,48 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         clippy::cast_possible_truncation,
         reason = "c_idx fits in u32 ClusterId"
     )]
+    fn collect_pass2_syncmer_candidates(
+        &self,
+        syncmer_view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        seen_clusters: &RoaringBitmap,
+        seed_centroids: &[SeedCentroidEntry],
+    ) -> Vec<u32> {
+        let candidate_seqs = self.params.candidate_seqs;
+        let syncmer_indices = select_strided_indices(seed_centroids.len(), MAX_PASS2_SYNCMER_SEEDS);
+        let mut union_bm = RoaringBitmap::new();
+        if let Some(query_cands) =
+            query_syncmer_shortlist(syncmer_view, self.query, view, candidate_seqs)
+        {
+            for c_idx in query_cands {
+                if !seen_clusters.contains(c_idx as u32) {
+                    union_bm.insert(c_idx as u32);
+                }
+            }
+        }
+        for idx in syncmer_indices {
+            let seed_res = &seed_centroids[idx].residues;
+            if let Some(cands) =
+                query_syncmer_shortlist(syncmer_view, seed_res, view, candidate_seqs)
+            {
+                for c_idx in cands {
+                    if !seen_clusters.contains(c_idx as u32) {
+                        union_bm.insert(c_idx as u32);
+                    }
+                }
+            }
+        }
+        union_bm.into_iter().collect()
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_idx fits in u32 ClusterId"
+    )]
     fn build_pass2_shortlist(
         &self,
         hits: &[TransitiveClusterHit],
-        seed_centroids: &[(Vec<Residue>, SequenceDelta, u8)],
+        seed_centroids: &[SeedCentroidEntry],
     ) -> Vec<usize> {
         let view = self.reader.index_view();
         let total_clusters = view.num_clusters();
@@ -669,22 +800,12 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let scorers = self.build_pass2_kmer_scorers(seed_centroids);
 
         if let Some(syncmer_view) = view.syncmer_index() {
-            let syncmer_indices =
-                select_strided_indices(seed_centroids.len(), MAX_PASS2_SYNCMER_SEEDS);
-            let mut union_bm = RoaringBitmap::new();
-            for idx in syncmer_indices {
-                let seed_res = &seed_centroids[idx].0;
-                if let Some(cands) =
-                    query_syncmer_shortlist(syncmer_view, seed_res, &view, candidate_seqs)
-                {
-                    for c_idx in cands {
-                        if !seen_clusters.contains(c_idx as u32) {
-                            union_bm.insert(c_idx as u32);
-                        }
-                    }
-                }
-            }
-            let cand_ids: Vec<u32> = union_bm.into_iter().collect();
+            let cand_ids = self.collect_pass2_syncmer_candidates(
+                syncmer_view,
+                &view,
+                &seen_clusters,
+                seed_centroids,
+            );
             let merged_sel = cand_ids
                 .into_par_iter()
                 .fold(
@@ -756,9 +877,16 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
         let seed_refs: Vec<(&[Residue], &SequenceDelta, u8)> = seed_centroids
             .iter()
-            .map(|(res, delta, pct)| (res.as_slice(), delta, *pct))
+            .map(|entry| {
+                (
+                    entry.residues.as_slice(),
+                    &entry.query_to_centroid,
+                    entry.pct_id_aligned,
+                )
+            })
             .collect();
         let pssm = QueryPssmProfile::from_pass1_centroids(self.query, &seed_refs);
+        let pssm_min_pct_id = self.pass2_min_pct_id();
         let view = self.reader.index_view();
 
         let pass2_hits: Vec<TransitiveClusterHit> = pass2_shortlist
@@ -779,13 +907,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                     let aln = align_pssm_to_scratch_target_with_options(
                         self.query,
                         &pssm,
-                        self.params.min_pct_id,
+                        pssm_min_pct_id,
                         self.params.comp_bias,
                         self.params.scoring_mode,
                         ent_bins.as_deref(),
                         scratch,
                     )?;
-                    self.finalize_hit(c_idx, &meta, &aln)
+                    self.finalize_pass2_hit(c_idx, &meta, &aln)
                 })
             })
             .collect();
@@ -1304,6 +1432,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 scoring_mode: ScoringMode::StandardBlosum62,
                 pass_mode: HomologSearchPassMode::SinglePassFast,
                 candidate_seqs,
+                external_seed_centroids: &[],
             },
         )
     }
@@ -1321,6 +1450,62 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             ctx.run_pass2(&mut hits);
         }
         hits
+    }
+
+    /// Extracts up to `max_seeds` strided seed centroids from `hits` aligned to `query`
+    /// for cross-vault profile-to-sequence search (`Mirdita et al., 2022`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit slice"
+    )]
+    fn extract_seed_centroids(
+        &self,
+        query: &[Residue],
+        hits: &[TransitiveClusterHit],
+        max_seeds: usize,
+    ) -> Vec<SeedCentroidEntry> {
+        if hits.is_empty() || query.len() < 5 || max_seeds == 0 {
+            return Vec::new();
+        }
+        let view = self.index_view();
+        let arena = view.centroid_arena();
+        let pool_len = hits.len().min(MAX_PASS1_PROFILE_POOL);
+        let seed_indices = select_strided_indices(pool_len, max_seeds.min(MAX_PASS1_PROFILE_SEEDS));
+        with_tls_aligner_scratch(|profile_scratch| {
+            let mut seed_centroids = Vec::with_capacity(seed_indices.len());
+            for idx in seed_indices {
+                let hit = &hits[idx];
+                let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+                    continue;
+                };
+                let len = meta.centroid_len as usize;
+                let off = meta.centroid_data_offset as usize;
+                let aa_bytes = packed_5bit_byte_len(len);
+                let Some(slice) = arena.get(off..off + aa_bytes) else {
+                    continue;
+                };
+                let mut centroid_aa = Vec::with_capacity(len);
+                if !unpack_residues_5bit_into(slice, len, &mut centroid_aa) {
+                    continue;
+                }
+                if let Some(aln) = align_query_to_centroid_with_options(
+                    query,
+                    &centroid_aa,
+                    0,
+                    CompositionBiasMode::Disabled,
+                    ScoringMode::StandardBlosum62,
+                    None,
+                    profile_scratch,
+                ) {
+                    seed_centroids.push(SeedCentroidEntry {
+                        residues: centroid_aa,
+                        query_to_centroid: aln.query_to_centroid,
+                        pct_id_aligned: hit.pct_id_aligned,
+                    });
+                }
+            }
+            seed_centroids
+        })
     }
 
     /// Live Facet Filter (`< 1 ms`), including negative taxonomy exclusion (`exclude_tax_ids`).

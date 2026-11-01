@@ -3,7 +3,7 @@
 use super::VaultService;
 use crate::backend::VaultStorage;
 use crate::colabfold::{
-    ChainQuery, ColabFoldEnvMode, ColabFoldSearchMode, DEFAULT_MAX_CLUSTERS,
+    ChainQuery, ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS,
     DEFAULT_MAX_SEQS_PER_CLUSTER, MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery,
     ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle, TarArchiveEntry,
     VaultColabFoldExt, build_colabfold_tar_gz, parse_colabfold_fasta,
@@ -13,6 +13,7 @@ use crate::p3d::{
     StructureVaultReader,
 };
 use crate::reader::export::subsample_exported_a3m_rows;
+use crate::reader::search::{SeedCentroidEntry, VaultSearchExt};
 use crate::reader::{MsaHeaderFormat, MsaSubsamplingMode};
 use bytes::Bytes;
 use core::fmt::Write as _;
@@ -30,6 +31,45 @@ pub const MAX_COLABFOLD_TEMPLATES_PER_CHAIN: u32 = 4;
 const MAX_DIRECT_MEMBER_TEMPLATE_PROBES: usize = 64;
 
 type PrimaryChainArtifacts = (Vec<u8>, Vec<u8>, Vec<(String, Vec<u8>)>);
+
+/// Flat 1D CSR slab storing per-chain [`SeedCentroidEntry`] slices without jagged `Vec<Vec<T>>` heap indirection.
+#[derive(Default)]
+struct ChainSeedCentroidCsr {
+    offsets: Vec<u32>,
+    entries: Vec<SeedCentroidEntry>,
+}
+
+impl ChainSeedCentroidCsr {
+    fn with_chain_capacity(num_chains: usize) -> Self {
+        let mut offsets = Vec::with_capacity(num_chains + 1);
+        offsets.push(0);
+        Self {
+            offsets,
+            entries: Vec::with_capacity(num_chains * 32),
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "total seed entries across <= 8 chains * 32 seeds <= 256 fits in u32"
+    )]
+    fn push_chain_seeds(&mut self, seeds: impl IntoIterator<Item = SeedCentroidEntry>) {
+        self.entries.extend(seeds);
+        self.offsets.push(self.entries.len() as u32);
+    }
+
+    fn seeds_for_chain(&self, chain_idx: usize) -> &[SeedCentroidEntry] {
+        let Some(&start) = self.offsets.get(chain_idx) else {
+            return &[];
+        };
+        let Some(&end) = self.offsets.get(chain_idx + 1) else {
+            return &[];
+        };
+        self.entries
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
+    }
+}
 
 /// Domain seed for fallback `search_3di_homologs` template resolution.
 enum ColabFoldTemplateSearchSeed {
@@ -57,6 +97,7 @@ pub struct ColabFoldArchiveBundle {
 pub struct ColabFoldSynthesisOptions {
     pub mode: ColabFoldSearchMode,
     pub env_mode: ColabFoldEnvMode,
+    pub template_mode: ColabFoldTemplateMode,
     pub max_seqs: NonZeroU32,
     pub pairing_strategy: ParalogPairingStrategy,
     pub subsampling: MsaSubsamplingMode,
@@ -152,6 +193,7 @@ impl<S: VaultStorage> VaultService<S> {
             ColabFoldSynthesisOptions {
                 mode,
                 env_mode,
+                template_mode: ColabFoldTemplateMode::M8AndCif,
                 max_seqs,
                 pairing_strategy,
                 subsampling,
@@ -169,6 +211,7 @@ impl<S: VaultStorage> VaultService<S> {
         let ColabFoldSynthesisOptions {
             mode,
             env_mode,
+            template_mode,
             max_seqs,
             pairing_strategy,
             subsampling,
@@ -187,35 +230,50 @@ impl<S: VaultStorage> VaultService<S> {
             && env_mode == ColabFoldEnvMode::IncludeEnvDb
             && !self.env_vaults.is_empty();
 
-        let (primary_res, env_res) = if want_env {
+        let (primary_bundles, per_chain_seeds) = if want_unpaired {
+            self.synthesize_primary_chain_bundles(
+                &parsed_chains,
+                want_env,
+                capped_max_seqs,
+                subsampling,
+                pass_mode,
+            )?
+        } else {
+            (Vec::new(), ChainSeedCentroidCsr::default())
+        };
+
+        let ((mut uniref_a3m, pdb70_m8, template_cifs), env_res) = if want_env {
             rayon::join(
                 || {
-                    self.synthesize_primary_chain_artifacts(
+                    self.finalize_primary_chain_artifacts(
                         &parsed_chains,
+                        &primary_bundles,
                         want_unpaired,
+                        template_mode,
+                    )
+                },
+                || {
+                    self.synthesize_env_a3m(
+                        &parsed_chains,
+                        &per_chain_seeds,
                         capped_max_seqs,
                         subsampling,
                         pass_mode,
                     )
-                },
-                || {
-                    self.synthesize_env_a3m(&parsed_chains, capped_max_seqs, subsampling, pass_mode)
-                        .map(Some)
+                    .map(Some)
                 },
             )
         } else {
             (
-                self.synthesize_primary_chain_artifacts(
+                self.finalize_primary_chain_artifacts(
                     &parsed_chains,
+                    &primary_bundles,
                     want_unpaired,
-                    capped_max_seqs,
-                    subsampling,
-                    pass_mode,
+                    template_mode,
                 ),
                 Ok(None),
             )
         };
-        let (mut uniref_a3m, pdb70_m8, template_cifs) = primary_res?;
         let env_a3m = env_res?;
 
         // Synthesize paired MSA strictly on the primary reader (`INV-PAIRING-PRIMARY-ONLY`)
@@ -257,67 +315,99 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
-    fn synthesize_primary_chain_artifacts(
+    fn synthesize_primary_chain_bundles(
         &self,
         parsed_chains: &[ParsedFastaChain],
-        want_unpaired: bool,
+        extract_seeds: bool,
         capped_max_seqs: NonZeroU32,
         subsampling: MsaSubsamplingMode,
         pass_mode: HomologSearchPassMode,
-    ) -> anyhow::Result<PrimaryChainArtifacts> {
+    ) -> anyhow::Result<(Vec<SynthesizedMsaBundle>, ChainSeedCentroidCsr)> {
+        let mut bundles = Vec::with_capacity(parsed_chains.len());
+        let mut seeds = if extract_seeds {
+            ChainSeedCentroidCsr::with_chain_capacity(parsed_chains.len())
+        } else {
+            ChainSeedCentroidCsr::default()
+        };
+        for chain in parsed_chains {
+            let mut q_spec = MultiClusterMsaQuery::new(&chain.header, &chain.residues);
+            q_spec.max_total_seqs = capped_max_seqs;
+            q_spec.max_seqs_per_cluster = DEFAULT_MAX_SEQS_PER_CLUSTER;
+            q_spec.max_clusters = DEFAULT_MAX_CLUSTERS;
+            q_spec.subsampling = subsampling;
+            q_spec.pass_mode = pass_mode;
+            let bundle = self.reader.synthesize_query_msa(&q_spec)?;
+            if extract_seeds {
+                seeds.push_chain_seeds(self.reader.extract_seed_centroids(
+                    &chain.residues,
+                    &bundle.matched_clusters,
+                    32,
+                ));
+            }
+            bundles.push(bundle);
+        }
+        Ok((bundles, seeds))
+    }
+
+    fn finalize_primary_chain_artifacts(
+        &self,
+        parsed_chains: &[ParsedFastaChain],
+        primary_bundles: &[SynthesizedMsaBundle],
+        want_unpaired: bool,
+        template_mode: ColabFoldTemplateMode,
+    ) -> PrimaryChainArtifacts {
         let mut uniref_a3m = Vec::new();
         let mut pdb70_m8 = Vec::new();
         let mut template_cifs: Vec<(String, Vec<u8>)> = Vec::new();
 
         if want_unpaired {
-            for chain in parsed_chains {
-                let mut q_spec = MultiClusterMsaQuery::new(&chain.header, &chain.residues);
-                q_spec.max_total_seqs = capped_max_seqs;
-                q_spec.max_seqs_per_cluster = DEFAULT_MAX_SEQS_PER_CLUSTER;
-                q_spec.max_clusters = DEFAULT_MAX_CLUSTERS;
-                q_spec.subsampling = subsampling;
-                q_spec.pass_mode = pass_mode;
-                let bundle = self.reader.synthesize_query_msa(&q_spec)?;
+            for (chain, bundle) in parsed_chains.iter().zip(primary_bundles.iter()) {
                 let chain_a3m = bundle.to_a3m_bytes();
                 if !uniref_a3m.is_empty() {
                     uniref_a3m.push(b'\0');
                 }
                 uniref_a3m.extend_from_slice(&chain_a3m);
 
-                if !self.append_p3d_templates_for_chain(
-                    &chain.header,
-                    &chain.residues,
-                    Some(&bundle),
-                    &mut pdb70_m8,
-                    &mut template_cifs,
-                ) {
+                if template_mode != ColabFoldTemplateMode::Disabled
+                    && !self.append_p3d_templates_for_chain(
+                        &chain.header,
+                        &chain.residues,
+                        Some(bundle),
+                        template_mode,
+                        &mut pdb70_m8,
+                        &mut template_cifs,
+                    )
+                {
                     pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes());
                 }
             }
-        } else {
+        } else if template_mode != ColabFoldTemplateMode::Disabled {
             for chain in parsed_chains {
                 let _ = self.append_p3d_templates_for_chain(
                     &chain.header,
                     &chain.residues,
                     None,
+                    template_mode,
                     &mut pdb70_m8,
                     &mut template_cifs,
                 );
             }
         }
-        Ok((uniref_a3m, pdb70_m8, template_cifs))
+        (uniref_a3m, pdb70_m8, template_cifs)
     }
 
     fn synthesize_env_a3m(
         &self,
         parsed_chains: &[ParsedFastaChain],
+        per_chain_seeds: &ChainSeedCentroidCsr,
         capped_max_seqs: NonZeroU32,
         subsampling: MsaSubsamplingMode,
         pass_mode: HomologSearchPassMode,
     ) -> anyhow::Result<Vec<u8>> {
         let max_env_rows = capped_max_seqs.get() as usize;
         let mut env_a3m = Vec::new();
-        for chain in parsed_chains {
+        for (chain_idx, chain) in parsed_chains.iter().enumerate() {
+            let ext_seeds = per_chain_seeds.seeds_for_chain(chain_idx);
             let mut merged_bundle: Option<SynthesizedMsaBundle> = None;
             let mut seen_headers: HashSet<String> = HashSet::new();
             for env_reader in &self.env_vaults {
@@ -327,6 +417,7 @@ impl<S: VaultStorage> VaultService<S> {
                 q_spec.max_clusters = DEFAULT_MAX_CLUSTERS;
                 q_spec.subsampling = MsaSubsamplingMode::TopIdentity;
                 q_spec.pass_mode = pass_mode;
+                q_spec.external_seed_centroids = ext_seeds;
                 let part = env_reader.synthesize_query_msa(&q_spec)?;
                 match &mut merged_bundle {
                     None => {
@@ -445,16 +536,20 @@ impl<S: VaultStorage> VaultService<S> {
         build_colabfold_tar_gz(&tar_entries)
     }
 
-    /// Resolves top `.p3d` structural templates for a single query chain, appending 12-column `pdb70.m8` rows and domain-sliced `<id>.cif`
+    /// Resolves top `.p3d` structural templates for a single query chain, appending 13-column `pdb70.m8` rows and optional domain-sliced `<id>.cif`
     /// coordinate files. Returns `true` if at least 1 `.p3d` template was emitted.
     fn append_p3d_templates_for_chain(
         &self,
         query_header: &str,
         query_residues: &[Residue],
         msa_bundle: Option<&SynthesizedMsaBundle>,
+        template_mode: ColabFoldTemplateMode,
         pdb70_m8: &mut Vec<u8>,
         template_cifs: &mut Vec<(String, Vec<u8>)>,
     ) -> bool {
+        if template_mode == ColabFoldTemplateMode::Disabled {
+            return false;
+        }
         let Some(ref p3d) = self.structure_vault else {
             return false;
         };
@@ -470,7 +565,14 @@ impl<S: VaultStorage> VaultService<S> {
         let mut m8_text = String::new();
         let mut emitted_any = false;
         for hit in hits {
-            if Self::emit_p3d_template_hit(p3d, q_id, &hit, &mut m8_text, template_cifs) {
+            if Self::emit_p3d_template_hit(
+                p3d,
+                q_id,
+                &hit,
+                template_mode,
+                &mut m8_text,
+                template_cifs,
+            ) {
                 emitted_any = true;
             }
         }
@@ -642,38 +744,13 @@ impl<S: VaultStorage> VaultService<S> {
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         q_id: &str,
         hit: &P3dStructuralSearchHitDto,
+        template_mode: ColabFoldTemplateMode,
         m8_text: &mut String,
         template_cifs: &mut Vec<(String, Vec<u8>)>,
     ) -> bool {
         let Some(cid) = P3dChainId::new(hit.chain_id) else {
             return false;
         };
-        let Ok((full_frame, mean_plddt, _src)) = p3d.load_state0_frame(cid) else {
-            return false;
-        };
-        let full_len = full_frame.len();
-        if full_len == 0 {
-            return false;
-        }
-        let full_res = p3d
-            .unpack_chain_residues(cid)
-            .ok()
-            .filter(|v| v.len() == full_len)
-            .unwrap_or_else(|| vec![Residue::A; full_len]);
-
-        let t_start_1 = hit.target_start.max(1) as usize;
-        let t_end_1 = (hit.target_end as usize).clamp(t_start_1, full_len);
-        let slice_range = (t_start_1 - 1)..t_end_1;
-
-        let (sliced_res, sliced_frame, span_start_1based) = if slice_range.len() >= 3
-            && slice_range.len() < full_len
-            && let Ok((sr, sf)) = full_frame.slice_domain(&full_res, slice_range)
-        {
-            (sr, sf, hit.target_start.max(1))
-        } else {
-            (full_res, full_frame, 1u16)
-        };
-
         let raw_id_src = if hit.accession.is_empty() {
             hit.secondary_accession.as_deref().unwrap_or("")
         } else {
@@ -681,20 +758,55 @@ impl<S: VaultStorage> VaultService<S> {
         };
         let template_id = normalize_colabfold_template_id(raw_id_src, hit.chain_id);
 
-        let cif_filename = format!("{template_id}.cif");
-        if !template_cifs.iter().any(|(name, _)| name == &cif_filename)
-            && let Ok(cif_str) = format_mmcif_template(&MmcifTemplateExportSpec {
-                template_id: &template_id,
-                chain_id: "A",
-                accession: &hit.accession,
-                description: &hit.description,
-                residues: &sliced_res,
-                frame: &sliced_frame,
-                span_start_1based,
-                mean_plddt,
-            })
+        if template_mode == ColabFoldTemplateMode::M8AndCif {
+            let Ok((full_frame, mean_plddt, _src)) = p3d.load_state0_frame(cid) else {
+                return false;
+            };
+            let full_len = full_frame.len();
+            if full_len == 0 {
+                return false;
+            }
+            let full_res = p3d
+                .unpack_chain_residues(cid)
+                .ok()
+                .filter(|v| v.len() == full_len)
+                .unwrap_or_else(|| vec![Residue::A; full_len]);
+
+            let t_start_1 = hit.target_start.max(1) as usize;
+            let t_end_1 = (hit.target_end as usize).clamp(t_start_1, full_len);
+            let slice_range = (t_start_1 - 1)..t_end_1;
+
+            let (sliced_res, sliced_frame, span_start_1based) = if slice_range.len() >= 3
+                && slice_range.len() < full_len
+                && let Ok((sr, sf)) = full_frame.slice_domain(&full_res, slice_range)
+            {
+                (sr, sf, hit.target_start.max(1))
+            } else {
+                (full_res, full_frame, 1u16)
+            };
+
+            let cif_filename = format!("{template_id}.cif");
+            if !template_cifs.iter().any(|(name, _)| name == &cif_filename)
+                && let Ok(cif_str) = format_mmcif_template(&MmcifTemplateExportSpec {
+                    template_id: &template_id,
+                    chain_id: "A",
+                    accession: &hit.accession,
+                    description: &hit.description,
+                    residues: &sliced_res,
+                    frame: &sliced_frame,
+                    span_start_1based,
+                    mean_plddt,
+                })
+            {
+                template_cifs.push((cif_filename, cif_str.into_bytes()));
+            }
+        } else if p3d
+            .index_view()
+            .chains()
+            .get(hit.chain_id as usize)
+            .is_none_or(|e| e.span_len == 0)
         {
-            template_cifs.push((cif_filename, cif_str.into_bytes()));
+            return false;
         }
 
         let fident = f32::from(hit.pct_id_1d.max(hit.pct_id_3di)) / 100.0;

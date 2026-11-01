@@ -300,6 +300,7 @@ fn run_search_sequence(
             HomologSearchPassMode::SinglePassFast
         },
         candidate_seqs: None,
+        external_seed_centroids: &[],
     };
     let dto = if services.len() == 1 {
         services[0]
@@ -448,6 +449,7 @@ pub(crate) fn cmd_colabfold(
         ColabFoldSynthesisOptions {
             mode: cf_mode,
             env_mode,
+            template_mode: pvault_query::colabfold::ColabFoldTemplateMode::M8AndCif,
             max_seqs: args.max_seqs,
             pairing_strategy: args.pairing.into(),
             subsampling,

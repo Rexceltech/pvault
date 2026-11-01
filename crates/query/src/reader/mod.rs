@@ -28,7 +28,7 @@ pub use pvault_storage::reader::{
     TransitiveQueryContext, VaultReader,
 };
 pub use search::{
-    ClusterFacetFilter, HomologSearchParams, PrositeMemberHit, PrositeScanMode,
+    ClusterFacetFilter, HomologSearchParams, PrositeMemberHit, PrositeScanMode, SeedCentroidEntry,
     TransitiveClusterHit, VaultSearchExt,
 };
 pub use tree::{

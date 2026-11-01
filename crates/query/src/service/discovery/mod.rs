@@ -323,6 +323,7 @@ impl<S: VaultStorage> VaultService<S> {
             scoring_mode: params.scoring_mode,
             pass_mode: params.pass_mode,
             candidate_seqs: active_mask,
+            external_seed_centroids: params.external_seed_centroids,
         };
         let hits = self
             .reader

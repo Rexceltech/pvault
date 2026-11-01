@@ -228,6 +228,7 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
                 scoring_mode: ScoringMode::StandardBlosum62,
                 pass_mode: query.pass_mode,
                 candidate_seqs: None,
+                external_seed_centroids: &[],
             },
         );
         hits.truncate(usize::from(query.max_clusters_per_chain.get()));
