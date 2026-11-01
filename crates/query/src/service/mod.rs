@@ -10,11 +10,12 @@ pub mod p3d_join_cache;
 pub mod structure3d;
 
 pub use crate::dsl::{
-    CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate, FilterClusterSortOrder,
-    FilterExpr, FilterPageRequest, FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    MAX_EXACT_BIOPHYSICS_CANDIDATES, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES,
-    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
-    MAX_WHERE_LEN, NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    ClusterCountSource, CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate,
+    FilterClusterSortOrder, FilterExpr, FilterPageRequest, FilterSortOrder,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES,
+    MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
+    MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate,
+    PredicatePolarity, StringMatchPredicate, Structure3dMetric,
 };
 pub use crate::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 pub use crate::reader::PrositeScanMode;
@@ -318,6 +319,12 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let bm = self.evaluate_filter_expr(&spec.expr)?;
         Ok(Some(bm))
+    }
+
+    /// Executes 4-tier metadata & biophysical filtering (`spec.expr`) and returns the matched
+    /// `RoaringBitmap` without computing summary histograms or materializing a page.
+    pub fn filter_metadata(&self, spec: &MetadataFilterSpec) -> anyhow::Result<RoaringBitmap> {
+        self.evaluate_filter_expr(&spec.expr)
     }
 
     /// Executes 4-tier metadata & biophysical filtering (`spec.expr`) and
@@ -1233,28 +1240,11 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn build_sorted_acc_matches_bitmap(matched_pairs: &[P3dJoinEntry]) -> RoaringBitmap {
-        let mut acc_matches = RoaringBitmap::new();
-        let mut run_start = 0u32;
-        let mut run_end = 0u32;
+        let mut acc_matches = pvault_storage::metadata::MonotonicRunBitmap::new();
         for e in matched_pairs {
-            let sid = e.pvault_seq_id;
-            if run_start < run_end {
-                if sid == run_end.saturating_sub(1) {
-                    continue;
-                }
-                if sid == run_end {
-                    run_end = sid.saturating_add(1);
-                    continue;
-                }
-                acc_matches.insert_range(run_start..run_end);
-            }
-            run_start = sid;
-            run_end = sid.saturating_add(1);
+            acc_matches.push_monotonic(e.pvault_seq_id);
         }
-        if run_start < run_end {
-            acc_matches.insert_range(run_start..run_end);
-        }
-        acc_matches
+        acc_matches.into_bitmap()
     }
 
     fn push_uniref_join_match(

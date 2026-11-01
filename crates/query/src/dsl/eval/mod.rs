@@ -29,6 +29,16 @@ use crate::backend::VaultStorage;
 use crate::reader::CentroidProfile;
 use crate::service::{MetadataFilterReport, MetadataFilterSummaryDto, TaxonCountDto, VaultService};
 
+/// Indicates whether [`VaultService::build_filter_report_from_bitmap_with_cluster_count`]
+/// should compute the matched cluster count from `ClusterDir` or reuse a caller-supplied count.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ClusterCountSource {
+    /// Scan `ClusterDir` against the sequence bitmap to count unique clusters.
+    ComputeFromClusterDir,
+    /// Reuse a precomputed unique cluster count (e.g., from an MCP `ResultSetStore` handle).
+    Precomputed(u64),
+}
+
 impl FilterExpr {
     /// Returns `true` if this expression contains vault-local ordinal or handle predicates
     /// (`family_id`, `cluster_id`, `seq_id`, `@handle`, or raw `Bitmap`) that cannot be fan-out
@@ -172,14 +182,21 @@ impl<S: VaultStorage> VaultService<S> {
                     let matched_in_base = self.eval_expr_with_candidates(inner, Some(c))?;
                     Ok(c - matched_in_base)
                 } else {
-                    let base = self.full_universe_bitmap();
-                    let matched_in_base = self.eval_expr_with_candidates(inner, Some(&base))?;
-                    Ok(base - matched_in_base)
+                    let matched =
+                        self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())?;
+                    Ok(self.full_universe_bitmap() - matched)
                 }
             }
             FilterExpr::And(children) => self.eval_fused_and(children, candidates),
             FilterExpr::Or(children) => self.eval_or_children(children, candidates, num_seqs),
-            FilterExpr::Pred(pred) => self.eval_field_predicate(pred, candidates),
+            FilterExpr::Pred(pred) => match pred.eval_route() {
+                super::ast::PredEvalRoute::Tier0Direct => {
+                    self.eval_tier0_field_predicate(pred, candidates)
+                }
+                super::ast::PredEvalRoute::FusedPipeline => {
+                    self.eval_fused_and(std::slice::from_ref(expr), candidates)
+                }
+            },
         }
     }
 
@@ -479,51 +496,75 @@ impl<S: VaultStorage> VaultService<S> {
         bitmap: RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<MetadataFilterReport> {
+        self.build_filter_report_from_bitmap_with_cluster_count(
+            bitmap,
+            ClusterCountSource::ComputeFromClusterDir,
+            page,
+        )
+    }
+
+    /// Computes a [`MetadataFilterReport`] from a pre-evaluated `RoaringBitmap`, optionally
+    /// reusing a precomputed `matched_cluster_count` via [`ClusterCountSource`].
+    pub fn build_filter_report_from_bitmap_with_cluster_count(
+        &self,
+        bitmap: RoaringBitmap,
+        cluster_count_source: ClusterCountSource,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<MetadataFilterReport> {
         let reader = self.reader();
         let meta_index = reader.metadata();
         let matched_seq_count = bitmap.len();
 
-        let (matched_cluster_count, len_buckets, top_tax_pairs, records) =
+        let (matched_cluster_count, len_buckets, tax_summary, records) =
             if matched_seq_count >= 16_384 {
-                let ((cluster_cnt, records_res), (buckets, tax_pairs)) = rayon::join(
+                let ((cluster_cnt, records_res), (buckets, tax_sum)) = rayon::join(
                     || {
                         rayon::join(
-                            || reader.count_clusters_for_bitmap(&bitmap),
+                            || match cluster_count_source {
+                                ClusterCountSource::ComputeFromClusterDir => {
+                                    reader.count_clusters_for_bitmap(&bitmap)
+                                }
+                                ClusterCountSource::Precomputed(cnt) => cnt,
+                            },
                             || self.materialize_filter_page(&bitmap, page),
                         )
                     },
                     || {
                         rayon::join(
                             || self.compute_length_bucket_histogram(&bitmap),
-                            || meta_index.list_tax_counts_for_bitmap(&bitmap, 5),
+                            || meta_index.tax_and_superkingdom_summary_for_bitmap(&bitmap, 5, 4),
                         )
                     },
                 );
-                (cluster_cnt, buckets, tax_pairs, records_res?)
+                (cluster_cnt, buckets, tax_sum, records_res?)
             } else {
-                let cluster_cnt = reader.count_clusters_for_bitmap(&bitmap);
+                let cluster_cnt = match cluster_count_source {
+                    ClusterCountSource::ComputeFromClusterDir => {
+                        reader.count_clusters_for_bitmap(&bitmap)
+                    }
+                    ClusterCountSource::Precomputed(cnt) => cnt,
+                };
                 let buckets = self.compute_length_bucket_histogram(&bitmap);
-                let tax_pairs = meta_index.list_tax_counts_for_bitmap(&bitmap, 5);
+                let tax_sum = meta_index.tax_and_superkingdom_summary_for_bitmap(&bitmap, 5, 4);
                 let records = self.materialize_filter_page(&bitmap, page)?;
-                (cluster_cnt, buckets, tax_pairs, records)
+                (cluster_cnt, buckets, tax_sum, records)
             };
 
-        let mut top_tax = Vec::with_capacity(top_tax_pairs.len());
-        for (tid, taxon_label, count) in top_tax_pairs {
+        let mut top_tax = Vec::with_capacity(tax_summary.top_taxa.len());
+        for entry in tax_summary.top_taxa {
             top_tax.push(TaxonCountDto {
-                tax_id: tid.get(),
-                taxon_label,
-                count: u64::from(count),
+                tax_id: entry.tax_id.get(),
+                taxon_label: entry.label,
+                count: entry.count,
             });
         }
 
-        let sk_pairs = meta_index.top_superkingdoms_for_bitmap(&bitmap, 4);
-        let mut top_superkingdoms = Vec::with_capacity(sk_pairs.len());
-        for (tid, taxon_label, count) in sk_pairs {
+        let mut top_superkingdoms = Vec::with_capacity(tax_summary.top_superkingdoms.len());
+        for entry in tax_summary.top_superkingdoms {
             top_superkingdoms.push(TaxonCountDto {
-                tax_id: tid.get(),
-                taxon_label,
-                count,
+                tax_id: entry.tax_id.get(),
+                taxon_label: entry.label,
+                count: entry.count,
             });
         }
 

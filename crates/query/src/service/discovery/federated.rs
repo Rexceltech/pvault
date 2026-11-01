@@ -111,44 +111,13 @@ fn fallback_p3d_lookup<S: VaultStorage>(
         let (candidate_chain_ids, limit) =
             VaultService::<S>::resolve_p3d_lookup_candidates(&p3d, query);
         for cid in candidate_chain_ids.into_iter().take(limit.get() as usize) {
-            if let Ok(resolved) = p3d.load_chain(cid) {
-                let seq_len = resolved.span.len.get();
+            if let Some(dto) = VaultService::<S>::load_p3d_chain_lookup_dto(&p3d, cid) {
                 if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
-                    && !seen.insert((resolved.accession.clone(), seq_len))
+                    && !seen.insert((dto.accession.clone(), dto.seq_len))
                 {
                     continue;
                 }
-                let biophysics = pvault_core::biophysics::BiophysicsSummaryDto::from_residues(
-                    &resolved.residues,
-                );
-                let sequence: String = resolved
-                    .residues
-                    .iter()
-                    .map(|r| char::from(r.to_ascii_upper()))
-                    .collect();
-                let tax_id = resolved.tax_id.map(TaxId::get);
-                let taxon_label = resolved
-                    .tax_id
-                    .map(|tid| p3d.metadata().taxon_display_label(tid));
-                merged.push(SequenceLookupRecordDto {
-                    vault: None,
-                    seq_id: cid.get(),
-                    cluster_id: 0,
-                    is_centroid: true,
-                    accession: resolved.accession,
-                    description: resolved.description,
-                    tax_id,
-                    taxon_label,
-                    family_id: None,
-                    family_name: resolved.secondary_accession,
-                    pct_id_to_centroid: 100,
-                    cov_to_centroid: 100,
-                    seq_len,
-                    conf_count: u16::try_from(resolved.state_roles.len()).unwrap_or(1),
-                    has_3d: true,
-                    sequence,
-                    biophysics,
-                });
+                merged.push(dto);
                 if merged.len() >= limit_cap {
                     return merged;
                 }

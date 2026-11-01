@@ -213,7 +213,6 @@ pub(crate) fn cmd_filter(
 
     let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
 
-    let mut report = service.filter_metadata_with_summary(&spec)?;
     let mut out = std::io::stdout().lock();
 
     let start_rank = usize::try_from(args.offset).unwrap_or(usize::MAX);
@@ -225,6 +224,7 @@ pub(crate) fn cmd_filter(
 
     match args.format {
         CliOutputFormat::Json => {
+            let mut report = service.filter_metadata_with_summary(&spec)?;
             if args.all {
                 let mut all_records = Vec::new();
                 let mut cur_off = args.offset;
@@ -247,7 +247,8 @@ pub(crate) fn cmd_filter(
             writeln!(out, "{}", serde_json::to_string_pretty(&report.summary)?)?;
         }
         CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
-            for raw_id in report.bitmap.iter().skip(start_rank).take(max_take) {
+            let bitmap = service.filter_metadata(&spec)?;
+            for raw_id in bitmap.iter().skip(start_rank).take(max_take) {
                 if let Some(sid) = SeqId::new(raw_id)
                     && let Ok((acc, desc)) = service.reader().metadata().get_header(sid)
                 {
@@ -256,9 +257,10 @@ pub(crate) fn cmd_filter(
             }
         }
         CliOutputFormat::Fasta | CliOutputFormat::A3m => {
+            let bitmap = service.filter_metadata(&spec)?;
             let mut cluster_cache = None;
             let mut seq_scratch = Vec::new();
-            for raw_id in report.bitmap.iter().skip(start_rank).take(max_take) {
+            for raw_id in bitmap.iter().skip(start_rank).take(max_take) {
                 if let Some(sid) = SeqId::new(raw_id)
                     && let Ok((acc, desc)) = service.reader().metadata().get_header(sid)
                     && service

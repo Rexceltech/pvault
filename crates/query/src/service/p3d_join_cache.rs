@@ -243,40 +243,31 @@ impl P3dJoinEntries {
                 if start >= s.len() {
                     return s.len();
                 }
-                let rem = &s[start..];
-                if rem[0].pvault_seq_id >= raw_id {
-                    return start;
-                }
-                let mut step = 1usize;
-                let mut lo = 0usize;
-                while step < rem.len() && rem[step].pvault_seq_id < raw_id {
-                    lo = step;
-                    step <<= 1;
-                }
-                let hi = step.min(rem.len());
-                start + lo + rem[lo..hi].partition_point(|e| e.pvault_seq_id < raw_id)
+                start + Self::gallop_find_decoded_slice(&s[start..], raw_id)
             }
             P3dJoinEntriesView::RawChunks(c) => {
                 if start >= c.len() {
                     return c.len();
                 }
-                let rem = &c[start..];
-                if P3dJoinEntry::seq_id_from_le_chunk(rem[0]) >= raw_id {
-                    return start;
-                }
-                let mut step = 1usize;
-                let mut lo = 0usize;
-                while step < rem.len() && P3dJoinEntry::seq_id_from_le_chunk(rem[step]) < raw_id {
-                    lo = step;
-                    step <<= 1;
-                }
-                let hi = step.min(rem.len());
-                start
-                    + lo
-                    + rem[lo..hi]
-                        .partition_point(|&ch| P3dJoinEntry::seq_id_from_le_chunk(ch) < raw_id)
+                start + Self::gallop_find_raw_chunks(&c[start..], raw_id)
             }
         }
+    }
+
+    /// Advances within a non-empty decoded [`P3dJoinEntry`] sub-slice via $O(1)$ amortized exponential
+    /// gallop + binary search to the relative offset of the first entry with `pvault_seq_id >= raw_id`.
+    #[inline]
+    #[must_use]
+    pub fn gallop_find_decoded_slice(rem: &[P3dJoinEntry], raw_id: u32) -> usize {
+        gallop_find_slice_by(rem, raw_id, |e| e.pvault_seq_id)
+    }
+
+    /// Advances within a non-empty raw 12-byte little-endian `.p3djoin` chunk sub-slice via $O(1)$
+    /// amortized exponential gallop + binary search to the relative offset of the first entry with `pvault_seq_id >= raw_id`.
+    #[inline]
+    #[must_use]
+    pub fn gallop_find_raw_chunks(rem: &[[u8; 12]], raw_id: u32) -> usize {
+        gallop_find_slice_by(rem, raw_id, |&ch| P3dJoinEntry::seq_id_from_le_chunk(ch))
     }
 
     #[inline]
@@ -299,6 +290,21 @@ impl P3dJoinEntries {
             }),
         }
     }
+}
+
+#[inline]
+fn gallop_find_slice_by<T>(rem: &[T], raw_id: u32, key_of: impl Fn(&T) -> u32) -> usize {
+    if rem.is_empty() || key_of(&rem[0]) >= raw_id {
+        return 0;
+    }
+    let mut step = 1usize;
+    let mut lo = 0usize;
+    while step < rem.len() && key_of(&rem[step]) < raw_id {
+        lo = step;
+        step <<= 1;
+    }
+    let hi = step.min(rem.len());
+    lo + 1 + rem[lo + 1..hi].partition_point(|item| key_of(item) < raw_id)
 }
 
 impl Deref for P3dJoinEntries {

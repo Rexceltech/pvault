@@ -669,6 +669,109 @@ impl LengthBucket {
     }
 }
 
+/// Inclusive sequence length interval `[min, max]` (`u16`) with the compile-time type invariant `min <= max`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SeqLenInterval {
+    min: u16,
+    max: u16,
+}
+
+impl SeqLenInterval {
+    /// Unconstrained `[0, u16::MAX]` sequence length interval.
+    pub const FULL: Self = Self {
+        min: 0,
+        max: u16::MAX,
+    };
+
+    /// Constructs a [`SeqLenInterval`] if `min <= max`, returning `None` if contradictory (`min > max`).
+    #[inline]
+    #[must_use]
+    pub const fn try_new(min: u16, max: u16) -> Option<Self> {
+        if min <= max {
+            Some(Self { min, max })
+        } else {
+            None
+        }
+    }
+
+    /// Inclusive lower sequence length bound.
+    #[inline]
+    #[must_use]
+    pub const fn min(self) -> u16 {
+        self.min
+    }
+
+    /// Inclusive upper sequence length bound.
+    #[inline]
+    #[must_use]
+    pub const fn max(self) -> u16 {
+        self.max
+    }
+
+    /// Returns `(min, max)` as a tuple for boundary interoperability.
+    #[inline]
+    #[must_use]
+    pub const fn as_tuple(self) -> (u16, u16) {
+        (self.min, self.max)
+    }
+
+    /// Returns `true` if `len` lies within `[self.min, self.max]`.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, len: u16) -> bool {
+        len >= self.min && len <= self.max
+    }
+
+    /// Returns `true` if the interval is unconstrained (`0..=u16::MAX`).
+    #[inline]
+    #[must_use]
+    pub const fn is_full(self) -> bool {
+        self.min == 0 && self.max == u16::MAX
+    }
+
+    /// Returns `true` if `self.max < u16::MAX`.
+    #[inline]
+    #[must_use]
+    pub const fn has_upper_bound(self) -> bool {
+        self.max < u16::MAX
+    }
+
+    /// Intersects `self` and `other`, returning `None` if the intersection is empty.
+    #[inline]
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        let lo = if self.min > other.min {
+            self.min
+        } else {
+            other.min
+        };
+        let hi = if self.max < other.max {
+            self.max
+        } else {
+            other.max
+        };
+        Self::try_new(lo, hi)
+    }
+
+    /// Returns the inclusive `(min_bucket, max_bucket)` [`LengthBucket`] range spanned by this interval.
+    #[inline]
+    #[must_use]
+    pub const fn spanning_length_buckets(self) -> (LengthBucket, LengthBucket) {
+        (
+            LengthBucket::from_len(self.min),
+            LengthBucket::from_len(self.max),
+        )
+    }
+
+    /// Returns `true` if this interval spans all 5 [`LengthBucket`]s (`Tiny..=Giant`).
+    #[inline]
+    #[must_use]
+    pub const fn covers_all_length_buckets(self) -> bool {
+        let (min_b, max_b) = self.spanning_length_buckets();
+        min_b.as_usize() == 0 && max_b.as_usize() + 1 == LengthBucket::COUNT
+    }
+}
+
 /// Physical container topology mode (Monolithic `.pvault` hot index + `.pvpack` cold page pack).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum TopologyMode {

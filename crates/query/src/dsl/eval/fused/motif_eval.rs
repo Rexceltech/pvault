@@ -1,22 +1,20 @@
 //! Pass 3A exact-member 5-bit PROSITE motif and biophysics evaluators (`pvault_query::dsl::eval::fused::motif_eval`).
 
 use bytes::Bytes;
-use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate};
+use pvault_core::biophysics::CompiledBiophysPredicate;
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::PrositePattern;
-use pvault_core::types::{ClusterId, ClusterMemberRole, Residue, SeqId};
+use pvault_core::types::{ClusterId, ClusterMemberRole, Residue, SeqId, SeqLenInterval};
+use pvault_storage::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
 use crate::dsl::ast::{
-    MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, NumericPredicate,
-    PredicatePolarity,
+    MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, PredicatePolarity,
 };
 use crate::reader::{CentroidProfile, SoaBiophysScanConfig, SoaScanFlags, VaultSearchExt};
 use crate::service::VaultService;
-
-use super::plan::compile_biophys_and_motif_bounds;
 
 /// Candidate scope invariants propagated into Pass 3A exact-member motif evaluation (`INV-MOTIF-P3D-SUBSET-PROVEN-3`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -61,28 +59,6 @@ impl MotifP3dBridgePolicy {
 }
 
 impl<S: VaultStorage> VaultService<S> {
-    pub(in crate::dsl::eval) fn eval_fused_biophysics_and_motifs(
-        &self,
-        candidates: Option<&RoaringBitmap>,
-        biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
-        motif_preds: &[(&PrositePattern, PredicatePolarity)],
-    ) -> anyhow::Result<RoaringBitmap> {
-        if candidates.is_some_and(RoaringBitmap::is_empty)
-            || (biophys_preds.is_empty() && motif_preds.is_empty())
-        {
-            return Ok(RoaringBitmap::new());
-        }
-        let compiled_biophys = compile_biophys_and_motif_bounds(biophys_preds, motif_preds);
-        let seq_len_bounds = positive_motif_len_bounds(motif_preds);
-        self.eval_exact_member_biophysics_and_motifs_with_len_bounds(
-            candidates,
-            &compiled_biophys,
-            motif_preds,
-            ExactMotifScanScope::default(),
-            seq_len_bounds,
-        )
-    }
-
     pub(crate) fn eval_exact_member_biophysics_and_motifs(
         &self,
         candidates: Option<&RoaringBitmap>,
@@ -106,7 +82,7 @@ impl<S: VaultStorage> VaultService<S> {
         compiled_biophys: &[CompiledBiophysPredicate],
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
         scope: ExactMotifScanScope,
-        seq_len_bounds: Option<(u16, u16)>,
+        seq_len_bounds: Option<SeqLenInterval>,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         if compiled_biophys.is_empty()
@@ -116,7 +92,7 @@ impl<S: VaultStorage> VaultService<S> {
         {
             return self.eval_unfiltered_centroid_motifs(motif_preds, seq_len_bounds);
         }
-        let has_upper_len_bound = seq_len_bounds.is_some_and(|(_, hi)| hi < u16::MAX);
+        let has_upper_len_bound = seq_len_bounds.is_some_and(SeqLenInterval::has_upper_bound);
         let active_base: std::borrow::Cow<'_, RoaringBitmap> =
             if compiled_biophys.is_empty() && !has_upper_len_bound {
                 if let Some(bm) = candidates {
@@ -208,7 +184,7 @@ impl<S: VaultStorage> VaultService<S> {
     fn eval_unfiltered_centroid_motifs(
         &self,
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
-        seq_len_bounds: Option<(u16, u16)>,
+        seq_len_bounds: Option<SeqLenInterval>,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         let total_clusters = reader.index_view().num_clusters() as u64;
@@ -383,10 +359,9 @@ impl<S: VaultStorage> VaultService<S> {
         bridge_policy: MotifP3dBridgePolicy,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
-        let mut out = RoaringBitmap::new();
-        let (mut run_start, mut run_end) = (0u32, 0u32);
+        let mut out = MonotonicRunBitmap::new();
         let (min_positive_len, max_positive_len) =
-            positive_motif_len_bounds(motif_preds).unwrap_or((0, u16::MAX));
+            positive_motif_len_bounds(motif_preds).map_or((0, u16::MAX), SeqLenInterval::as_tuple);
         let view = reader.index_view();
         let multi_end = view.header().multi_member_seq_end;
         let arena = view.centroid_aa_arena();
@@ -425,7 +400,7 @@ impl<S: VaultStorage> VaultService<S> {
                     )
                 {
                     if p3d_hit {
-                        append_run_id(&mut out, &mut run_start, &mut run_end, raw_id);
+                        out.push_monotonic(raw_id);
                     }
                     continue;
                 }
@@ -454,13 +429,10 @@ impl<S: VaultStorage> VaultService<S> {
                     )?
                 };
                 if matched {
-                    append_run_id(&mut out, &mut run_start, &mut run_end, raw_id);
+                    out.push_monotonic(raw_id);
                 }
             }
-            if run_start < run_end {
-                flush_run_ids(&mut out, run_start, run_end);
-            }
-            Ok(out)
+            Ok(out.into_bitmap())
         })
     }
 }
@@ -717,7 +689,7 @@ fn try_eval_p3d_motif_fast_path(
 #[inline]
 fn positive_motif_len_bounds(
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
-) -> Option<(u16, u16)> {
+) -> Option<SeqLenInterval> {
     let mut min_len = 0u16;
     let mut max_len = u16::MAX;
     for &(pat, pol) in motif_preds {
@@ -729,32 +701,10 @@ fn positive_motif_len_bounds(
             }
         }
     }
-    (min_len > 0 || max_len < u16::MAX).then_some((min_len, max_len))
-}
-
-#[inline]
-fn flush_run_ids(out: &mut RoaringBitmap, start: u32, end: u32) {
-    if end.saturating_sub(start) <= 8 {
-        for v in start..end {
-            if out.try_push(v).is_err() {
-                out.insert(v);
-            }
-        }
+    if min_len > 0 || max_len < u16::MAX {
+        SeqLenInterval::try_new(min_len, max_len)
     } else {
-        out.insert_range(start..end);
-    }
-}
-
-#[inline]
-fn append_run_id(out: &mut RoaringBitmap, run_start: &mut u32, run_end: &mut u32, raw_id: u32) {
-    if *run_start < *run_end && raw_id == *run_end {
-        *run_end = raw_id.saturating_add(1);
-    } else {
-        if *run_start < *run_end {
-            flush_run_ids(out, *run_start, *run_end);
-        }
-        *run_start = raw_id;
-        *run_end = raw_id.saturating_add(1);
+        None
     }
 }
 

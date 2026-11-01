@@ -13,12 +13,50 @@
 use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, inferred_len_bounds_for_mw,
 };
-use pvault_core::types::{ClusterId, Percentage, SeqId, TaxId};
+use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
 
 use super::ast::{
     CompOp, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity, Structure3dMetric,
 };
 use crate::service::ConformationFilter;
+
+/// Whether the optimizer should emit a synthetic `SeqLen` or `CentroidLen` predicate into the AST.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SyntheticLenAction {
+    /// Do not inject a synthetic length predicate (either no tightening occurred, or tightening
+    /// came exclusively from `PrositeMotif`, which already enforces its own length bounds).
+    Omit,
+    /// Inject a tightened length predicate (`mw -> len` or `is_centroid` cross-tier propagation).
+    EmitTightened,
+}
+
+impl SyntheticLenAction {
+    #[inline]
+    const fn from_bool(emit: bool) -> Self {
+        if emit {
+            Self::EmitTightened
+        } else {
+            Self::Omit
+        }
+    }
+
+    #[inline]
+    const fn should_emit(self) -> bool {
+        matches!(self, Self::EmitTightened)
+    }
+}
+
+/// Outcome of cross-tier domain propagation inside a conjunctive `AND` group.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CrossTierPropagationOutcome {
+    /// Conjunction is statically unsatisfiable (`FilterExpr::Empty`).
+    Contradiction,
+    /// Conjunction is satisfiable with explicit synthetic length emission actions.
+    Satisfiable {
+        seq_len: SyntheticLenAction,
+        centroid_len: SyntheticLenAction,
+    },
+}
 
 /// Result of running [`optimize_filter_expr`] on a [`FilterExpr`].
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +66,7 @@ pub struct OptimizedFilterPlan {
     /// `true` if `expr` simplified to [`FilterExpr::Empty`].
     pub short_circuited_empty: bool,
     /// Tightest `[min_len, max_len]` sequence length bounds inferred at the top level.
-    pub inferred_len_bounds: Option<(u16, u16)>,
+    pub inferred_len_bounds: Option<SeqLenInterval>,
     /// Number of algebraic/domain rewrite steps applied during optimization.
     pub applied_rewrites: u16,
 }
@@ -37,7 +75,7 @@ pub struct OptimizedFilterPlan {
 #[must_use]
 pub fn optimize_filter_expr(expr: &FilterExpr) -> OptimizedFilterPlan {
     let mut rewrites = 0u16;
-    let mut top_len_bounds: Option<(u16, u16)> = None;
+    let mut top_len_bounds: Option<SeqLenInterval> = None;
     let optimized = optimize_node(expr, &mut rewrites, &mut top_len_bounds);
     let short_circuited_empty = optimized.is_empty();
     OptimizedFilterPlan {
@@ -55,7 +93,7 @@ fn bump_rewrite(rewrites: &mut u16) {
 fn optimize_node(
     expr: &FilterExpr,
     rewrites: &mut u16,
-    out_len_bounds: &mut Option<(u16, u16)>,
+    out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
     match expr {
         FilterExpr::All => FilterExpr::All,
@@ -94,7 +132,7 @@ fn optimize_node(
 fn optimize_not(
     inner: &FilterExpr,
     rewrites: &mut u16,
-    out_len_bounds: &mut Option<(u16, u16)>,
+    out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
     match inner {
         FilterExpr::All => {
@@ -201,7 +239,7 @@ fn optimize_not(
 fn optimize_single_pred(
     pred: &FieldPredicate,
     rewrites: &mut u16,
-    out_len_bounds: &mut Option<(u16, u16)>,
+    out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
     // When evaluating a single standalone predicate, treat it as a 1-element AND group so all
     // domain bounds and tautology/contradiction rules apply uniformly.
@@ -210,6 +248,35 @@ fn optimize_single_pred(
         rewrites,
         out_len_bounds,
     )
+}
+
+trait DiscreteDomainVal: Copy + Ord + Eq {
+    fn checked_increment(self) -> Option<Self>;
+    fn checked_decrement(self) -> Option<Self>;
+}
+
+impl DiscreteDomainVal for u16 {
+    #[inline]
+    fn checked_increment(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+
+    #[inline]
+    fn checked_decrement(self) -> Option<Self> {
+        self.checked_sub(1)
+    }
+}
+
+impl DiscreteDomainVal for u32 {
+    #[inline]
+    fn checked_increment(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+
+    #[inline]
+    fn checked_decrement(self) -> Option<Self> {
+        self.checked_sub(1)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -267,7 +334,7 @@ impl<T: Copy + Ord> DiscreteInterval<T> {
     }
 }
 
-fn trim_u16_interval_exclusions(iv: &mut DiscreteInterval<u16>) -> bool {
+fn trim_interval_exclusions<T: DiscreteDomainVal>(iv: &mut DiscreteInterval<T>) -> bool {
     let mut changed = false;
     loop {
         if iv.is_contradictory() {
@@ -275,18 +342,18 @@ fn trim_u16_interval_exclusions(iv: &mut DiscreteInterval<u16>) -> bool {
         }
         let mut step_changed = false;
         if iv.not_eq.contains(&iv.lo) {
-            if iv.lo == u16::MAX {
-                iv.excluded = true;
+            if let Some(next_lo) = iv.lo.checked_increment() {
+                iv.lo = next_lo;
             } else {
-                iv.lo += 1;
+                iv.excluded = true;
             }
             step_changed = true;
         }
         if !iv.is_contradictory() && iv.not_eq.contains(&iv.hi) {
-            if iv.hi == 0 {
-                iv.excluded = true;
+            if let Some(prev_hi) = iv.hi.checked_decrement() {
+                iv.hi = prev_hi;
             } else {
-                iv.hi -= 1;
+                iv.excluded = true;
             }
             step_changed = true;
         }
@@ -302,12 +369,20 @@ fn trim_u16_interval_exclusions(iv: &mut DiscreteInterval<u16>) -> bool {
                 step_changed = true;
                 break;
             }
-            if min <= iv.lo && max >= iv.lo && max < iv.hi {
-                iv.lo = max + 1;
+            if min <= iv.lo
+                && max >= iv.lo
+                && max < iv.hi
+                && let Some(next_lo) = max.checked_increment()
+            {
+                iv.lo = next_lo;
                 step_changed = true;
             }
-            if max >= iv.hi && min <= iv.hi && min > iv.lo {
-                iv.hi = min - 1;
+            if max >= iv.hi
+                && min <= iv.hi
+                && min > iv.lo
+                && let Some(prev_hi) = min.checked_decrement()
+            {
+                iv.hi = prev_hi;
                 step_changed = true;
             }
         }
@@ -319,7 +394,10 @@ fn trim_u16_interval_exclusions(iv: &mut DiscreteInterval<u16>) -> bool {
     changed
 }
 
-fn tighten_u16_interval(iv: &mut DiscreteInterval<u16>, np: &NumericPredicate<u16>) -> bool {
+fn tighten_interval<T: DiscreteDomainVal>(
+    iv: &mut DiscreteInterval<T>,
+    np: &NumericPredicate<T>,
+) -> bool {
     let mut changed = false;
     match np {
         NumericPredicate::Compare { op, val } => match op {
@@ -333,22 +411,22 @@ fn tighten_u16_interval(iv: &mut DiscreteInterval<u16>, np: &NumericPredicate<u1
                 }
             }
             CompOp::Lt => {
-                if *val == 0 {
+                if let Some(prev) = val.checked_decrement() {
+                    changed |= iv.tighten_hi(prev);
+                } else {
                     iv.excluded = true;
                     changed = true;
-                } else {
-                    changed |= iv.tighten_hi(val.saturating_sub(1));
                 }
             }
             CompOp::Le => {
                 changed |= iv.tighten_hi(*val);
             }
             CompOp::Gt => {
-                if *val == u16::MAX {
+                if let Some(next) = val.checked_increment() {
+                    changed |= iv.tighten_lo(next);
+                } else {
                     iv.excluded = true;
                     changed = true;
-                } else {
-                    changed |= iv.tighten_lo(val.saturating_add(1));
                 }
             }
             CompOp::Ge => {
@@ -401,145 +479,7 @@ fn tighten_u16_interval(iv: &mut DiscreteInterval<u16>, np: &NumericPredicate<u1
             }
         }
     }
-    changed |= trim_u16_interval_exclusions(iv);
-    changed
-}
-
-fn trim_u32_interval_exclusions(iv: &mut DiscreteInterval<u32>) -> bool {
-    let mut changed = false;
-    loop {
-        if iv.is_contradictory() {
-            break;
-        }
-        let mut step_changed = false;
-        if iv.not_eq.contains(&iv.lo) {
-            if iv.lo == u32::MAX {
-                iv.excluded = true;
-            } else {
-                iv.lo += 1;
-            }
-            step_changed = true;
-        }
-        if !iv.is_contradictory() && iv.not_eq.contains(&iv.hi) {
-            if iv.hi == 0 {
-                iv.excluded = true;
-            } else {
-                iv.hi -= 1;
-            }
-            step_changed = true;
-        }
-        for &(min, max) in &iv.not_between {
-            if iv.is_contradictory() {
-                break;
-            }
-            if min > max {
-                continue;
-            }
-            if iv.lo >= min && iv.hi <= max {
-                iv.excluded = true;
-                step_changed = true;
-                break;
-            }
-            if min <= iv.lo && max >= iv.lo && max < iv.hi {
-                iv.lo = max + 1;
-                step_changed = true;
-            }
-            if max >= iv.hi && min <= iv.hi && min > iv.lo {
-                iv.hi = min - 1;
-                step_changed = true;
-            }
-        }
-        if !step_changed {
-            break;
-        }
-        changed = true;
-    }
-    changed
-}
-
-fn tighten_u32_interval(iv: &mut DiscreteInterval<u32>, np: &NumericPredicate<u32>) -> bool {
-    let mut changed = false;
-    match np {
-        NumericPredicate::Compare { op, val } => match op {
-            CompOp::Eq => {
-                changed |= iv.tighten_lo(*val);
-                changed |= iv.tighten_hi(*val);
-            }
-            CompOp::Ne => {
-                if !iv.not_eq.contains(val) {
-                    iv.not_eq.push(*val);
-                }
-            }
-            CompOp::Lt => {
-                if *val == 0 {
-                    iv.excluded = true;
-                    changed = true;
-                } else {
-                    changed |= iv.tighten_hi(val.saturating_sub(1));
-                }
-            }
-            CompOp::Le => {
-                changed |= iv.tighten_hi(*val);
-            }
-            CompOp::Gt => {
-                if *val == u32::MAX {
-                    iv.excluded = true;
-                    changed = true;
-                } else {
-                    changed |= iv.tighten_lo(val.saturating_add(1));
-                }
-            }
-            CompOp::Ge => {
-                changed |= iv.tighten_lo(*val);
-            }
-        },
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Positive,
-        } => {
-            if min > max {
-                iv.excluded = true;
-                changed = true;
-            } else {
-                changed |= iv.tighten_lo(*min);
-                changed |= iv.tighten_hi(*max);
-            }
-        }
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Negated,
-        } => {
-            let pair = (*min, *max);
-            if !iv.not_between.contains(&pair) {
-                iv.not_between.push(pair);
-            }
-        }
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Positive,
-        } => {
-            if let (Some(&lo), Some(&hi)) = (values.iter().min(), values.iter().max()) {
-                changed |= iv.tighten_lo(lo);
-                changed |= iv.tighten_hi(hi);
-            } else {
-                iv.excluded = true;
-                changed = true;
-            }
-        }
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Negated,
-        } => {
-            for &v in values {
-                if !iv.not_eq.contains(&v) {
-                    iv.not_eq.push(v);
-                }
-            }
-        }
-    }
-    changed |= trim_u32_interval_exclusions(iv);
+    changed |= trim_interval_exclusions(iv);
     changed
 }
 
@@ -716,7 +656,7 @@ struct AndConjunctionState {
     max_a280_q: u8,
     max_entropy_q: u8,
     max_hydro_19_q: i8,
-    max_mw_inferred_len: Option<(u16, u16)>,
+    max_mw_inferred_len: Option<SeqLenInterval>,
     max_motif_min_len: u16,
     min_motif_max_len: Option<u16>,
     max_conformations_allowed: f32,
@@ -772,7 +712,7 @@ impl AndConjunctionState {
         match &pred {
             FieldPredicate::SeqLen(np) => {
                 self.seq_len_pred_count += 1;
-                tighten_u16_interval(&mut self.seq_len_iv, np);
+                tighten_interval(&mut self.seq_len_iv, np);
                 if self.seq_len_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
@@ -781,7 +721,7 @@ impl AndConjunctionState {
             }
             FieldPredicate::CentroidLen(np) => {
                 self.centroid_len_pred_count += 1;
-                tighten_u16_interval(&mut self.centroid_len_iv, np);
+                tighten_interval(&mut self.centroid_len_iv, np);
                 if self.centroid_len_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
@@ -790,7 +730,7 @@ impl AndConjunctionState {
             }
             FieldPredicate::ClusterSize(np) => {
                 self.cluster_size_pred_count += 1;
-                tighten_u32_interval(&mut self.cluster_size_iv, np);
+                tighten_interval(&mut self.cluster_size_iv, np);
                 if self.cluster_size_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
@@ -799,7 +739,7 @@ impl AndConjunctionState {
             }
             FieldPredicate::ClusterId(np) => {
                 let u32_np = map_numeric_to_u32(np, ClusterId::get);
-                tighten_u32_interval(&mut self.cluster_id_iv, &u32_np);
+                tighten_interval(&mut self.cluster_id_iv, &u32_np);
                 if self.cluster_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
@@ -808,7 +748,7 @@ impl AndConjunctionState {
             }
             FieldPredicate::SeqId(np) => {
                 let u32_np = map_numeric_to_u32(np, SeqId::get);
-                tighten_u32_interval(&mut self.seq_id_iv, &u32_np);
+                tighten_interval(&mut self.seq_id_iv, &u32_np);
                 if self.seq_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
@@ -817,7 +757,7 @@ impl AndConjunctionState {
             }
             FieldPredicate::TaxId(np) => {
                 let u32_np = map_numeric_to_u32(np, TaxId::get);
-                tighten_u32_interval(&mut self.tax_id_iv, &u32_np);
+                tighten_interval(&mut self.tax_id_iv, &u32_np);
                 if self.tax_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
@@ -825,7 +765,7 @@ impl AndConjunctionState {
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::FamilyId(np) => {
-                tighten_u32_interval(&mut self.family_id_iv, np);
+                tighten_interval(&mut self.family_id_iv, np);
                 if self.family_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
@@ -1031,15 +971,19 @@ impl AndConjunctionState {
             BiophysicsMetric::MolecularWeightDa => {
                 if let Some((lo, hi)) = np.positive_bounds_f32(0.0, f32::MAX) {
                     let (min_l, max_l) = inferred_len_bounds_for_mw(lo, hi);
-                    if min_l > max_l {
-                        DomainVerdict::AlwaysFalse
-                    } else {
-                        self.max_mw_inferred_len = Some(match self.max_mw_inferred_len {
-                            Some((prev_lo, prev_hi)) => (prev_lo.max(min_l), prev_hi.min(max_l)),
-                            None => (min_l, max_l),
-                        });
-                        check_f32_domain_bounds(np, 0.0, 12_500_000.0)
-                    }
+                    let Some(mw_iv) = SeqLenInterval::try_new(min_l, max_l) else {
+                        return DomainVerdict::AlwaysFalse;
+                    };
+                    self.max_mw_inferred_len = match self.max_mw_inferred_len {
+                        Some(prev) => {
+                            let Some(merged) = prev.intersect(mw_iv) else {
+                                return DomainVerdict::AlwaysFalse;
+                            };
+                            Some(merged)
+                        }
+                        None => Some(mw_iv),
+                    };
+                    check_f32_domain_bounds(np, 0.0, 12_500_000.0)
                 } else {
                     check_f32_domain_bounds(np, 0.0, 12_500_000.0)
                 }
@@ -1060,14 +1004,14 @@ impl AndConjunctionState {
         }
     }
 
-    fn propagate_cross_tier_bounds(&mut self, rewrites: &mut u16) -> Option<(bool, bool)> {
+    fn propagate_cross_tier_bounds(&mut self, rewrites: &mut u16) -> CrossTierPropagationOutcome {
         if self.has_p3d_pred && self.has_3d_val == Some(ConformationFilter::Without3dEnsemble) {
             bump_rewrite(rewrites);
-            return None;
+            return CrossTierPropagationOutcome::Contradiction;
         }
         if self.implies_multi_conformation && self.max_conformations_allowed < 2.0 - 1e-4 {
             bump_rewrite(rewrites);
-            return None;
+            return CrossTierPropagationOutcome::Contradiction;
         }
 
         let max_wy_u8 = u8::try_from(self.max_trp_tyr_count.min(255)).unwrap_or(255);
@@ -1096,7 +1040,9 @@ impl AndConjunctionState {
                 if impossible_by_counts || impossible_by_len {
                     bump_rewrite(rewrites);
                     match polarity {
-                        PredicatePolarity::Positive => return None,
+                        PredicatePolarity::Positive => {
+                            return CrossTierPropagationOutcome::Contradiction;
+                        }
                         PredicatePolarity::Negated => continue,
                     }
                 }
@@ -1108,20 +1054,9 @@ impl AndConjunctionState {
         let mut inject_centroid_len_bound = false;
         let mut inject_seq_len_bound = false;
 
-        if let Some((mw_lo, mw_hi)) = self.max_mw_inferred_len {
-            if mw_lo > mw_hi {
-                bump_rewrite(rewrites);
-                return None;
-            }
-            inject_seq_len_bound |= self.seq_len_iv.tighten_lo(mw_lo);
-            inject_seq_len_bound |= self.seq_len_iv.tighten_hi(mw_hi);
-        }
-
-        if self.max_motif_min_len > 0 {
-            inject_seq_len_bound |= self.seq_len_iv.tighten_lo(self.max_motif_min_len);
-        }
-        if let Some(m_max) = self.min_motif_max_len {
-            inject_seq_len_bound |= self.seq_len_iv.tighten_hi(m_max);
+        if let Some(mw_iv) = self.max_mw_inferred_len {
+            inject_seq_len_bound |= self.seq_len_iv.tighten_lo(mw_iv.min());
+            inject_seq_len_bound |= self.seq_len_iv.tighten_hi(mw_iv.max());
         }
 
         if !self.propagate_centroid_equivalence(
@@ -1129,21 +1064,41 @@ impl AndConjunctionState {
             &mut inject_seq_len_bound,
             &mut inject_centroid_len_bound,
         ) {
-            return None;
+            return CrossTierPropagationOutcome::Contradiction;
         }
 
-        trim_u16_interval_exclusions(&mut self.seq_len_iv);
-        trim_u16_interval_exclusions(&mut self.centroid_len_iv);
-        trim_u32_interval_exclusions(&mut self.cluster_size_iv);
+        // Tighten length intervals from `PrositeMotif` composition bounds for static contradiction
+        // detection and `OptimizedFilterPlan::inferred_len_bounds`, WITHOUT emitting synthetic
+        // `SeqLen` / `CentroidLen` AST nodes (`PERF-1`: `CentroidSoaPrefilter` and `eval_motif_pass`
+        // already enforce `motif.min_len` / `motif.max_len`).
+        if self.max_motif_min_len > 0 {
+            self.seq_len_iv.tighten_lo(self.max_motif_min_len);
+            if self.is_centroid_val == Some(true) {
+                self.centroid_len_iv.tighten_lo(self.max_motif_min_len);
+            }
+        }
+        if let Some(m_max) = self.min_motif_max_len {
+            self.seq_len_iv.tighten_hi(m_max);
+            if self.is_centroid_val == Some(true) {
+                self.centroid_len_iv.tighten_hi(m_max);
+            }
+        }
+
+        trim_interval_exclusions(&mut self.seq_len_iv);
+        trim_interval_exclusions(&mut self.centroid_len_iv);
+        trim_interval_exclusions(&mut self.cluster_size_iv);
 
         if self.seq_len_iv.is_contradictory()
             || self.centroid_len_iv.is_contradictory()
             || self.cluster_size_iv.is_contradictory()
         {
             bump_rewrite(rewrites);
-            return None;
+            return CrossTierPropagationOutcome::Contradiction;
         }
-        Some((inject_seq_len_bound, inject_centroid_len_bound))
+        CrossTierPropagationOutcome::Satisfiable {
+            seq_len: SyntheticLenAction::from_bool(inject_seq_len_bound),
+            centroid_len: SyntheticLenAction::from_bool(inject_centroid_len_bound),
+        }
     }
 
     fn propagate_centroid_equivalence(
@@ -1196,10 +1151,10 @@ impl AndConjunctionState {
 
     fn finalize_conjunction(
         mut self,
-        inject_seq_len_bound: bool,
-        inject_centroid_len_bound: bool,
+        seq_len_action: SyntheticLenAction,
+        centroid_len_action: SyntheticLenAction,
         rewrites: &mut u16,
-        out_len_bounds: &mut Option<(u16, u16)>,
+        out_len_bounds: &mut Option<SeqLenInterval>,
     ) -> FilterExpr {
         let can_replace_seq_len = self.seq_len_pred_count > 1
             && self.seq_len_iv.not_eq.is_empty()
@@ -1217,7 +1172,8 @@ impl AndConjunctionState {
                 .push(FilterExpr::Pred(FieldPredicate::SeqLen(
                     interval_to_u16_pred(self.seq_len_iv.lo, self.seq_len_iv.hi),
                 )));
-        } else if inject_seq_len_bound && (self.seq_len_iv.lo > 0 || self.seq_len_iv.hi < u16::MAX)
+        } else if seq_len_action.should_emit()
+            && (self.seq_len_iv.lo > 0 || self.seq_len_iv.hi < u16::MAX)
         {
             bump_rewrite(rewrites);
             self.kept_exprs
@@ -1242,7 +1198,7 @@ impl AndConjunctionState {
                 .push(FilterExpr::Pred(FieldPredicate::CentroidLen(
                     interval_to_u16_pred(self.centroid_len_iv.lo, self.centroid_len_iv.hi),
                 )));
-        } else if inject_centroid_len_bound
+        } else if centroid_len_action.should_emit()
             && (self.centroid_len_iv.lo > 0 || self.centroid_len_iv.hi < u16::MAX)
         {
             bump_rewrite(rewrites);
@@ -1271,9 +1227,10 @@ impl AndConjunctionState {
         }
 
         if self.seq_len_iv.lo > 0 || self.seq_len_iv.hi < u16::MAX {
-            *out_len_bounds = Some((self.seq_len_iv.lo, self.seq_len_iv.hi));
+            *out_len_bounds = SeqLenInterval::try_new(self.seq_len_iv.lo, self.seq_len_iv.hi);
         } else if self.centroid_len_iv.lo > 0 || self.centroid_len_iv.hi < u16::MAX {
-            *out_len_bounds = Some((self.centroid_len_iv.lo, self.centroid_len_iv.hi));
+            *out_len_bounds =
+                SeqLenInterval::try_new(self.centroid_len_iv.lo, self.centroid_len_iv.hi);
         }
 
         match self.kept_exprs.len() {
@@ -1321,7 +1278,7 @@ fn is_positive_interval_pred<T>(np: &NumericPredicate<T>) -> bool {
 fn optimize_and(
     children: &[FilterExpr],
     rewrites: &mut u16,
-    out_len_bounds: &mut Option<(u16, u16)>,
+    out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
     let mut flat_raw = Vec::with_capacity(children.len());
     flatten_and_into(children, &mut flat_raw, rewrites);
@@ -1362,15 +1319,17 @@ fn optimize_and(
         }
     }
 
-    let Some((inject_seq_len_bound, inject_centroid_len_bound)) =
-        state.propagate_cross_tier_bounds(rewrites)
+    let CrossTierPropagationOutcome::Satisfiable {
+        seq_len: seq_len_action,
+        centroid_len: centroid_len_action,
+    } = state.propagate_cross_tier_bounds(rewrites)
     else {
         return FilterExpr::Empty;
     };
 
     state.finalize_conjunction(
-        inject_seq_len_bound,
-        inject_centroid_len_bound,
+        seq_len_action,
+        centroid_len_action,
         rewrites,
         out_len_bounds,
     )
@@ -1447,7 +1406,7 @@ fn extract_branch_conjuncts(branch: &FilterExpr) -> Vec<FilterExpr> {
 fn optimize_or(
     children: &[FilterExpr],
     rewrites: &mut u16,
-    out_len_bounds: &mut Option<(u16, u16)>,
+    out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
     let mut flat_raw = Vec::with_capacity(children.len());
     flatten_or_into(children, &mut flat_raw, rewrites);
@@ -1587,7 +1546,7 @@ mod tests {
             .expect("valid len conjunction");
         let plan = optimize_filter_expr(&expr);
         assert!(!plan.short_circuited_empty);
-        assert_eq!(plan.inferred_len_bounds, Some((200, 400)));
+        assert_eq!(plan.inferred_len_bounds, SeqLenInterval::try_new(200, 400));
         assert_eq!(
             plan.expr,
             FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Between {
@@ -1595,6 +1554,32 @@ mod tests {
                 max: 400,
                 polarity: PredicatePolarity::Positive,
             }))
+        );
+    }
+
+    #[test]
+    fn test_pure_centroid_motif_omits_synthetic_len_preds() {
+        let expr = FilterExpr::parse("is_centroid = true AND motif = 'C-x(2)-C'").unwrap();
+        let plan = optimize_filter_expr(&expr);
+        assert!(!plan.short_circuited_empty);
+        assert_eq!(
+            plan.inferred_len_bounds,
+            SeqLenInterval::try_new(4, u16::MAX)
+        );
+        let FilterExpr::And(items) = &plan.expr else {
+            panic!("expected And in plan.expr, got {:?}", plan.expr);
+        };
+        assert_eq!(
+            items.len(),
+            2,
+            "expected only IsCentroid and PrositeMotif without synthetic SeqLen/CentroidLen, got {items:?}"
+        );
+        assert!(
+            !items.iter().any(|e| matches!(
+                e,
+                FilterExpr::Pred(FieldPredicate::SeqLen(_) | FieldPredicate::CentroidLen(_))
+            )),
+            "unexpected synthetic length predicate in {items:?}"
         );
     }
 

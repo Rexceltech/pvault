@@ -1012,6 +1012,19 @@ impl Structure3dMetric {
 const _: () = assert!(core::mem::size_of::<Structure3dMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<Structure3dMetric>>() == 1);
 
+/// Execution routing strategy for a [`FieldPredicate`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PredEvalRoute {
+    /// Direct Tier-0 index/bitmap lookup (`TaxId`, `Clade`, `Species`, `FamilyId`, `FamilyName`,
+    /// `ClusterId`, `SeqId`, `Accession`, `Gene`, `Pe`, `Reviewed`, `Has3d`, `Tier`).
+    Tier0Direct = 1,
+    /// Multi-pass fused `AND` pipeline (`FusedAndPlan`: Tier 1, Tier 2, Tier 3A, Tier 3B).
+    FusedPipeline = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<PredEvalRoute>>() == 1);
+
 /// Closed sum type of all 32 filterable fields across Cost Tiers 0–3B.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldPredicate {
@@ -1110,6 +1123,19 @@ impl FieldPredicate {
             Self::Biophysics1d { .. } | Self::PrositeMotif { .. } => {
                 EvalCostTier::Tier3ABiophysics1D
             }
+        }
+    }
+
+    /// Returns the execution routing strategy (`Tier0Direct` vs `FusedPipeline`) for this predicate (`ARCH-1`).
+    #[inline]
+    #[must_use]
+    pub const fn eval_route(&self) -> PredEvalRoute {
+        match self.cost_tier() {
+            EvalCostTier::Tier0IndexBitmap => PredEvalRoute::Tier0Direct,
+            EvalCostTier::Tier1ClusterDir
+            | EvalCostTier::Tier2SeqDir
+            | EvalCostTier::Tier3ABiophysics1D
+            | EvalCostTier::Tier3BStructure3D => PredEvalRoute::FusedPipeline,
         }
     }
 

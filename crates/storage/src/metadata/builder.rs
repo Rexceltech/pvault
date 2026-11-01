@@ -72,7 +72,7 @@ impl Default for ExternalRunBudget {
 /// Coalesces monotonically increasing `SeqId` insertions into contiguous `[run_start, run_end)`
 /// intervals before flushing into the underlying [`RoaringBitmap`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MonotonicRunBitmap {
+pub struct MonotonicRunBitmap {
     bm: RoaringBitmap,
     run_start: u32,
     run_end: u32,
@@ -90,16 +90,45 @@ impl MonotonicRunBitmap {
     }
 
     #[inline]
+    #[must_use]
+    pub fn with_bitmap(bm: RoaringBitmap) -> Self {
+        Self {
+            bm,
+            run_start: 0,
+            run_end: 0,
+        }
+    }
+
+    #[inline]
     pub fn push_monotonic(&mut self, seq_id: u32) {
         if self.run_start == self.run_end {
             self.run_start = seq_id;
-            self.run_end = seq_id + 1;
+            self.run_end = seq_id.saturating_add(1);
         } else if seq_id == self.run_end {
-            self.run_end = seq_id + 1;
+            self.run_end = seq_id.saturating_add(1);
+        } else if seq_id >= self.run_start && seq_id < self.run_end {
+            // Consecutive duplicate ID within the active run; keep coalescing.
         } else {
             self.flush_run();
             self.run_start = seq_id;
-            self.run_end = seq_id + 1;
+            self.run_end = seq_id.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn push_monotonic_range(&mut self, range: core::ops::Range<u32>) {
+        if range.start >= range.end {
+            return;
+        }
+        if self.run_start == self.run_end {
+            self.run_start = range.start;
+            self.run_end = range.end;
+        } else if range.start >= self.run_start && range.start <= self.run_end {
+            self.run_end = self.run_end.max(range.end);
+        } else {
+            self.flush_run();
+            self.run_start = range.start;
+            self.run_end = range.end;
         }
     }
 
@@ -121,6 +150,15 @@ impl MonotonicRunBitmap {
     pub fn flush_and_as_bitmap(&mut self) -> &RoaringBitmap {
         self.flush_run();
         &self.bm
+    }
+
+    /// Consumes the builder, flushing any active trailing `[run_start, run_end)` run and returning
+    /// the completed [`RoaringBitmap`].
+    #[inline]
+    #[must_use]
+    pub fn into_bitmap(mut self) -> RoaringBitmap {
+        self.flush_run();
+        self.bm
     }
 }
 

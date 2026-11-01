@@ -19,6 +19,7 @@ use pvault_core::types::{
     PercentageRange, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
+use pvault_storage::metadata::MonotonicRunBitmap;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::syncmer_index::{query_prosite_candidate_clusters, query_syncmer_shortlist};
 use rayon::prelude::*;
@@ -669,28 +670,6 @@ impl CentroidScanOutputMode {
     }
 }
 
-#[inline]
-fn append_contiguous_range(
-    bm: &mut RoaringBitmap,
-    run_start: &mut u32,
-    run_end: &mut u32,
-    start: u32,
-    end: u32,
-) {
-    if start >= end {
-        return;
-    }
-    if *run_start < *run_end && start == *run_end {
-        *run_end = end;
-    } else {
-        if *run_start < *run_end {
-            bm.insert_range(*run_start..*run_end);
-        }
-        *run_start = start;
-        *run_end = end;
-    }
-}
-
 #[derive(Copy, Clone)]
 struct CentroidSoaPrefilter<'a> {
     min_len_u16: u16,
@@ -844,8 +823,7 @@ impl<'a> CentroidMotifScanner<'a> {
         let mut out = shortlist
             .par_chunks(1024)
             .map(|cid_chunk| {
-                let mut local_bm = RoaringBitmap::new();
-                let (mut run_start, mut run_end) = (0u32, 0u32);
+                let mut local_bm = MonotonicRunBitmap::new();
                 for &c_idx in cid_chunk {
                     #[expect(
                         clippy::cast_possible_truncation,
@@ -869,24 +847,14 @@ impl<'a> CentroidMotifScanner<'a> {
                     )]
                     let off = meta.centroid_data_offset as usize;
                     if self.test_centroid_at(off, meta.centroid_len, meta.first_seq_id) {
-                        let range = if expand {
-                            meta.seq_id_range()
+                        if expand {
+                            local_bm.push_monotonic_range(meta.seq_id_range());
                         } else {
-                            meta.first_seq_id..meta.first_seq_id.saturating_add(1)
-                        };
-                        append_contiguous_range(
-                            &mut local_bm,
-                            &mut run_start,
-                            &mut run_end,
-                            range.start,
-                            range.end,
-                        );
+                            local_bm.push_monotonic(meta.first_seq_id);
+                        }
                     }
                 }
-                if run_start < run_end {
-                    local_bm.insert_range(run_start..run_end);
-                }
-                local_bm
+                local_bm.into_bitmap()
             })
             .reduce(
                 RoaringBitmap::new,
@@ -916,40 +884,23 @@ impl<'a> CentroidMotifScanner<'a> {
             }
         }
 
-        let mut local_bm = RoaringBitmap::new();
-        let (mut run_start, mut run_end) = (0u32, 0u32);
+        let mut local_bm = MonotonicRunBitmap::new();
         let num_multi_clusters = self.view.num_multi_clusters();
         let multi_end_c = end_c.min(num_multi_clusters);
         if start_c < multi_end_c {
-            self.scan_range_a_slice(
-                &self.view.clusters()[start_c..multi_end_c],
-                &mut local_bm,
-                &mut run_start,
-                &mut run_end,
-            );
+            self.scan_range_a_slice(&self.view.clusters()[start_c..multi_end_c], &mut local_bm);
         }
         let single_start_c = start_c.max(num_multi_clusters);
         if single_start_c < end_c {
-            self.scan_range_b_slice(
-                single_start_c,
-                end_c,
-                &mut local_bm,
-                &mut run_start,
-                &mut run_end,
-            );
+            self.scan_range_b_slice(single_start_c, end_c, &mut local_bm);
         }
-        if run_start < run_end {
-            local_bm.insert_range(run_start..run_end);
-        }
-        local_bm
+        local_bm.into_bitmap()
     }
 
     fn scan_range_a_slice(
         &self,
         cluster_slice: &[RawClusterMeta],
-        local_bm: &mut RoaringBitmap,
-        run_start: &mut u32,
-        run_end: &mut u32,
+        local_bm: &mut MonotonicRunBitmap,
     ) {
         let expand = self.mode.expands_cluster_members();
         for cmeta in cluster_slice {
@@ -975,12 +926,11 @@ impl<'a> CentroidMotifScanner<'a> {
             )]
             let off = cmeta.centroid_data_offset as usize;
             if self.test_centroid_at(off, len, first_seq_id) {
-                let hit_end = if expand {
-                    seq_range.end
+                if expand {
+                    local_bm.push_monotonic_range(seq_range);
                 } else {
-                    first_seq_id.saturating_add(1)
-                };
-                append_contiguous_range(local_bm, run_start, run_end, first_seq_id, hit_end);
+                    local_bm.push_monotonic(first_seq_id);
+                }
             }
         }
     }
@@ -989,9 +939,7 @@ impl<'a> CentroidMotifScanner<'a> {
         &self,
         single_start_c: usize,
         end_c: usize,
-        local_bm: &mut RoaringBitmap,
-        run_start: &mut u32,
-        run_end: &mut u32,
+        local_bm: &mut MonotonicRunBitmap,
     ) {
         let num_multi_clusters = self.view.num_multi_clusters();
         #[expect(
@@ -1028,13 +976,7 @@ impl<'a> CentroidMotifScanner<'a> {
                 continue;
             }
             if self.test_centroid_at(off, len, first_seq_id) {
-                append_contiguous_range(
-                    local_bm,
-                    run_start,
-                    run_end,
-                    first_seq_id,
-                    first_seq_id.saturating_add(1),
-                );
+                local_bm.push_monotonic(first_seq_id);
             }
         }
     }
@@ -1298,9 +1240,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             return Ok(candidates);
         }
 
-        let mut refined = RoaringBitmap::new();
-        let mut run_start = 0u32;
-        let mut run_end = 0u32;
+        let mut refined = MonotonicRunBitmap::new();
         for raw_id in candidates {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
@@ -1319,18 +1259,9 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             {
                 continue;
             }
-            append_contiguous_range(
-                &mut refined,
-                &mut run_start,
-                &mut run_end,
-                raw_id,
-                raw_id.saturating_add(1),
-            );
-        }
-        if run_start < run_end {
-            refined.insert_range(run_start..run_end);
+            refined.push_monotonic(raw_id);
         }
 
-        Ok(refined)
+        Ok(refined.into_bitmap())
     }
 }

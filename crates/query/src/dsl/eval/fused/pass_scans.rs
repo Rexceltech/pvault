@@ -1,6 +1,6 @@
 //! Pass 0 (Index Bitmaps), Pass 1 (`ClusterDir`), and Pass 2 (`SeqDir` + `SeqBiophys`) scan evaluators (`pvault_query::dsl::eval::fused::pass_scans`).
 
-use pvault_core::types::LengthBucket;
+use pvault_core::types::{LengthBucket, SeqLenInterval};
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
@@ -65,13 +65,17 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         // Skip materializing a coarse LengthBucket union over the full vault when the query will
-        // either restrict to `.p3d` chains (`p3d_schedule != StandardPass3B` or `has_3d_with_ensemble`) or
+        // either restrict to `.p3d` chains (`p3d_schedule != StandardPass3B` or `has_3d_with_ensemble`),
+        // execute without a SeqDir Pass 2 scan (or as a pure centroid motif scan using `SyncmerIndex`), or
         // immediately run a pipelined cluster/zone + SeqDir scan that checks `entry.seq_len` directly
         // without allocating a multi-hundred-million-bit intermediate bitmap.
         let has_tier0_candidates = running.is_some();
         let has_large_p3d = !matches!(p3d_schedule, P3dPassSchedule::StandardPass3B);
         let skip_full_vault_len_bucket_union = has_large_p3d
             || plan.has_3d_with_ensemble
+            || (!has_tier0_candidates
+                && initial_candidates.is_none()
+                && (!plan.has_seq_dir_pass2() || plan.is_pure_centroid_motif_scan()))
             || (!has_tier0_candidates
                 && plan.p3d_preds.is_empty()
                 && plan.tier1_other_exprs.is_empty()
@@ -99,32 +103,31 @@ impl<S: VaultStorage> VaultService<S> {
         p3d_schedule: P3dPassSchedule,
         skip_full_vault_len_bucket_union: bool,
     ) -> bool {
-        let mut merged_min = 0u16;
-        let mut merged_max = u16::MAX;
-        for &(lo, hi) in &plan.hoisted_len_bounds {
-            merged_min = merged_min.max(lo);
-            merged_max = merged_max.min(hi);
-        }
-        if merged_min > merged_max {
-            return false;
+        let mut merged_iv = SeqLenInterval::FULL;
+        for &iv in &plan.hoisted_len_bounds {
+            let Some(next_iv) = merged_iv.intersect(iv) else {
+                return false;
+            };
+            merged_iv = next_iv;
         }
         if skip_full_vault_len_bucket_union {
             return true;
         }
         let meta = self.reader().metadata();
-        let min_b = LengthBucket::from_len(merged_min).as_usize();
-        let max_b = LengthBucket::from_len(merged_max).as_usize();
-        let covers_all_buckets = min_b == 0 && max_b + 1 == LengthBucket::COUNT;
+        let (b_lo, b_hi) = merged_iv.spanning_length_buckets();
+        let min_b = b_lo.as_usize();
+        let max_b = b_hi.as_usize();
+        let covers_all_buckets = merged_iv.covers_all_length_buckets();
         if let Some(cur) = running {
             if min_b == max_b {
-                *cur &= meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
+                *cur &= meta.bitmap_for_length_bucket(b_lo);
                 if cur.is_empty() {
                     return false;
                 }
             }
         } else if let Some(init) = initial_candidates {
             if min_b == max_b {
-                let intersected = init & meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b]);
+                let intersected = init & meta.bitmap_for_length_bucket(b_lo);
                 if intersected.is_empty() {
                     return false;
                 }
@@ -135,8 +138,7 @@ impl<S: VaultStorage> VaultService<S> {
             use roaring::MultiOps;
 
             let bucket_union = if min_b == max_b {
-                meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b])
-                    .clone()
+                meta.bitmap_for_length_bucket(b_lo).clone()
             } else {
                 LengthBucket::ALL[min_b..=max_b]
                     .iter()

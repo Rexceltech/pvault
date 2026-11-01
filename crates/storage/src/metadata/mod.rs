@@ -20,12 +20,12 @@ pub mod page_builder;
 pub mod page_slot_codec;
 
 pub use crate::spool::CrcFileWriter;
-pub use builder::{ExternalRunBudget, StreamingMetadataBuilder};
+pub use builder::{ExternalRunBudget, MonotonicRunBitmap, StreamingMetadataBuilder};
 pub use csr::{CsrStringSpool, ZeroCopyStringTable};
 pub use index::{
     DecodedAccessionStemEntry, MetadataIndex, MetadataMadviseSpans, RoaringKeyRange,
-    SeqTaxRankCache, SortedStemJoinCursor, SpeciesNamespacePresence, UniProtPipePrefixPresence,
-    UniRef100PrefixPresence,
+    SeqTaxRankCache, SortedStemJoinCursor, SpeciesNamespacePresence, TaxRankCount,
+    TaxonSummaryEntry, TaxonomicSummary, UniProtPipePrefixPresence, UniRef100PrefixPresence,
 };
 pub use merge::{
     ExternalKWayMerger, ExternalRunItem, RadixBucket16, sort_accessions_radix_multikey,

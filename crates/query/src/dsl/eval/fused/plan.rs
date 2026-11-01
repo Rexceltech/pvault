@@ -4,18 +4,167 @@ use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, member_cys_pct_q, quantize_u8_sign_preserving,
 };
 use pvault_core::search::{MotifCompositionBounds, PrositePattern};
-use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry};
+use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, SeqLenInterval};
 use pvault_storage::format::PinnedIndexView;
 
 use crate::dsl::ast::{
-    EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity,
+    CompOp, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity,
+    StringMatchPredicate,
 };
 use crate::service::ConformationFilter;
+
+/// Sub-cost ordering for Tier-0 index/bitmap predicates (`PERF-3`, `Option<Tier0SubCost>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Tier0SubCost {
+    /// $O(1)$ precomputed bitmap or direct ID (`SeqId(Eq/Between/InSet)`, `ClusterId(Eq/Between/InSet)`,
+    /// `TaxId(Eq/InSet)`, `FamilyId(Eq/InSet)`, `Reviewed`, `Pe`, `Tier`, `Handle`, `Bitmap`).
+    PrecomputedBitmapOrId = 1,
+    /// $O(\log B)$ single-key dictionary or bucket lookup (`Accession(Exact)`, `FamilyName(Exact)`).
+    SingleKeyDictLookup = 2,
+    /// Bounded multi-key or prefix range union (`TaxId(Range)`, `Clade`, `Accession(Prefix/InSet)`,
+    /// `FamilyName(Prefix/InSet)`, `Gene(Exact/Prefix/InSet)`, `ClustersOf`).
+    BoundedRangeUnion = 3,
+    /// Linear dictionary scan (`Species(*)`, `FamilyName(Contains)`, `Gene(Contains)`).
+    DictionaryLinearScan = 4,
+    /// Full accession arena scan (`Accession(Contains)` — pushed last within Tier 0 so `running`
+    /// is populated before scanning accession strings).
+    AccessionArenaScan = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<Tier0SubCost>>() == 1);
+
+impl Tier0SubCost {
+    #[inline]
+    pub(super) fn of_expr(expr: &FilterExpr) -> Self {
+        match expr {
+            FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
+                Self::PrecomputedBitmapOrId
+            }
+            FilterExpr::ClustersOf(_) => Self::BoundedRangeUnion,
+            FilterExpr::Not(inner) => Self::of_expr(inner),
+            FilterExpr::And(children) | FilterExpr::Or(children) => children
+                .iter()
+                .map(Self::of_expr)
+                .max()
+                .unwrap_or(Self::PrecomputedBitmapOrId),
+            FilterExpr::Pred(pred) => Self::of_pred(pred),
+        }
+    }
+
+    #[inline]
+    fn of_pred(pred: &FieldPredicate) -> Self {
+        match pred {
+            FieldPredicate::Reviewed(_)
+            | FieldPredicate::Pe(_)
+            | FieldPredicate::Tier { .. }
+            | FieldPredicate::Has3d(_)
+            | FieldPredicate::SeqId(
+                NumericPredicate::Compare {
+                    op: CompOp::Eq | CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge,
+                    ..
+                }
+                | NumericPredicate::Between {
+                    polarity: PredicatePolarity::Positive,
+                    ..
+                }
+                | NumericPredicate::InSet {
+                    polarity: PredicatePolarity::Positive,
+                    ..
+                },
+            )
+            | FieldPredicate::ClusterId(
+                NumericPredicate::Compare { op: CompOp::Eq, .. }
+                | NumericPredicate::Between {
+                    polarity: PredicatePolarity::Positive,
+                    ..
+                }
+                | NumericPredicate::InSet {
+                    polarity: PredicatePolarity::Positive,
+                    ..
+                },
+            )
+            | FieldPredicate::TaxId(
+                NumericPredicate::Compare { op: CompOp::Eq, .. }
+                | NumericPredicate::InSet {
+                    polarity: PredicatePolarity::Positive,
+                    ..
+                },
+            )
+            | FieldPredicate::FamilyId(
+                NumericPredicate::Compare { op: CompOp::Eq, .. }
+                | NumericPredicate::InSet {
+                    polarity: PredicatePolarity::Positive,
+                    ..
+                },
+            ) => Self::PrecomputedBitmapOrId,
+            FieldPredicate::Accession(StringMatchPredicate::Exact {
+                polarity: PredicatePolarity::Positive,
+                ..
+            })
+            | FieldPredicate::FamilyName(StringMatchPredicate::Exact {
+                polarity: PredicatePolarity::Positive,
+                ..
+            }) => Self::SingleKeyDictLookup,
+            FieldPredicate::FamilyName(StringMatchPredicate::Contains { .. })
+            | FieldPredicate::Gene(StringMatchPredicate::Contains { .. })
+            | FieldPredicate::Species(_) => Self::DictionaryLinearScan,
+            FieldPredicate::Accession(StringMatchPredicate::Contains { .. }) => {
+                Self::AccessionArenaScan
+            }
+            _ => Self::BoundedRangeUnion,
+        }
+    }
+}
+
+/// Cluster member role constraint inside a [`FusedAndPlan`] (`Option<CentroidRoleFilter>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum CentroidRoleFilter {
+    /// Only cluster centroids (`is_centroid = true`, `local_delta_len == 0`).
+    CentroidOnly = 1,
+    /// Only non-centroid delta members (`is_centroid = false`, `local_delta_len > 0`).
+    DeltaMemberOnly = 2,
+    /// Conflicting `is_centroid = true AND is_centroid = false` in an unoptimized conjunction.
+    Contradictory = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CentroidRoleFilter>>() == 1);
+
+impl CentroidRoleFilter {
+    #[inline]
+    pub(super) const fn from_bool(want_centroid: bool) -> Self {
+        if want_centroid {
+            Self::CentroidOnly
+        } else {
+            Self::DeltaMemberOnly
+        }
+    }
+
+    #[inline]
+    pub(super) const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::CentroidOnly, Self::CentroidOnly) => Self::CentroidOnly,
+            (Self::DeltaMemberOnly, Self::DeltaMemberOnly) => Self::DeltaMemberOnly,
+            _ => Self::Contradictory,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn matches_entry(self, entry: RawSeqEntry) -> bool {
+        let is_centroid = entry.local_delta_len == 0;
+        match self {
+            Self::CentroidOnly => is_centroid,
+            Self::DeltaMemberOnly => !is_centroid,
+            Self::Contradictory => false,
+        }
+    }
+}
 
 /// Partitioned 5-pass execution plan for a flattened `FilterExpr::And` conjunction.
 pub(super) struct FusedAndPlan<'a> {
     pub(super) tier0_exprs: Vec<&'a FilterExpr>,
-    pub(super) hoisted_len_bounds: Vec<(u16, u16)>,
+    pub(super) hoisted_len_bounds: Vec<SeqLenInterval>,
     pub(super) has_3d_with_ensemble: bool,
 
     pub(super) cluster_size_preds: Vec<&'a NumericPredicate<u32>>,
@@ -23,7 +172,7 @@ pub(super) struct FusedAndPlan<'a> {
     pub(super) conserved_pct_preds: Vec<&'a NumericPredicate<f32>>,
     pub(super) tier1_other_exprs: Vec<&'a FilterExpr>,
 
-    pub(super) is_centroid_preds: Vec<bool>,
+    pub(super) role_filter: Option<CentroidRoleFilter>,
     pub(super) seq_len_preds: Vec<&'a NumericPredicate<u16>>,
     pub(super) pct_id_preds: Vec<&'a NumericPredicate<Percentage>>,
     pub(super) cov_preds: Vec<&'a NumericPredicate<Percentage>>,
@@ -48,7 +197,7 @@ impl<'a> FusedAndPlan<'a> {
             centroid_len_preds: Vec::new(),
             conserved_pct_preds: Vec::new(),
             tier1_other_exprs: Vec::new(),
-            is_centroid_preds: Vec::new(),
+            role_filter: None,
             seq_len_preds: Vec::new(),
             pct_id_preds: Vec::new(),
             cov_preds: Vec::new(),
@@ -75,7 +224,7 @@ impl<'a> FusedAndPlan<'a> {
         }
 
         plan.tier0_exprs
-            .sort_by_key(|e| matches!(e, FilterExpr::Not(_)));
+            .sort_by_key(|e| (matches!(e, FilterExpr::Not(_)), Tier0SubCost::of_expr(e)));
         plan.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
         plan.exact_motif_preds.sort_by_key(|(pat, pol)| {
@@ -88,7 +237,7 @@ impl<'a> FusedAndPlan<'a> {
         let max_len_opt = plan
             .hoisted_len_bounds
             .iter()
-            .map(|&(_, hi)| hi)
+            .map(|iv| iv.max())
             .min()
             .filter(|&hi| hi < u16::MAX);
         plan.compiled_exact_biophys = compile_biophys_and_motif_bounds_with_len(
@@ -105,10 +254,18 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::ClusterSize(np) => self.cluster_size_preds.push(np),
             FieldPredicate::CentroidLen(np) => self.centroid_len_preds.push(np),
             FieldPredicate::ConservedPct(np) => self.conserved_pct_preds.push(np),
-            FieldPredicate::IsCentroid(want) => self.is_centroid_preds.push(*want),
+            FieldPredicate::IsCentroid(want) => {
+                let next = CentroidRoleFilter::from_bool(*want);
+                self.role_filter = Some(match self.role_filter {
+                    Some(existing) => existing.merge(next),
+                    None => next,
+                });
+            }
             FieldPredicate::SeqLen(np) => {
-                if let Some(bounds) = np.positive_bounds(0, u16::MAX) {
-                    self.hoisted_len_bounds.push(bounds);
+                if let Some((lo, hi)) = np.positive_bounds(0, u16::MAX)
+                    && let Some(iv) = SeqLenInterval::try_new(lo, hi)
+                {
+                    self.hoisted_len_bounds.push(iv);
                 }
                 self.seq_len_preds.push(np);
             }
@@ -129,8 +286,10 @@ impl<'a> FusedAndPlan<'a> {
                 if matches!(polarity, PredicatePolarity::Positive) {
                     let cb = pattern.composition_bounds();
                     let max_l = cb.max_len.unwrap_or(u16::MAX);
-                    if cb.min_len > 1 || cb.max_len.is_some() {
-                        self.hoisted_len_bounds.push((cb.min_len, max_l));
+                    if (cb.min_len > 1 || cb.max_len.is_some())
+                        && let Some(iv) = SeqLenInterval::try_new(cb.min_len, max_l)
+                    {
+                        self.hoisted_len_bounds.push(iv);
                     }
                 }
                 self.exact_motif_preds.push((pattern, *polarity));
@@ -154,14 +313,14 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) const fn has_seq_dir_pass2(&self) -> bool {
-        !self.is_centroid_preds.is_empty()
+        self.role_filter.is_some()
             || !self.seq_len_preds.is_empty()
             || !self.pct_id_preds.is_empty()
             || !self.cov_preds.is_empty()
     }
 
     #[inline]
-    pub(super) fn fused_soa_seq_len_bounds(&self) -> Option<(u16, u16)> {
+    pub(super) fn fused_soa_seq_len_bounds(&self) -> Option<SeqLenInterval> {
         if self.hoisted_len_bounds.is_empty()
             || !self
                 .seq_len_preds
@@ -170,20 +329,18 @@ impl<'a> FusedAndPlan<'a> {
         {
             return None;
         }
-        let mut merged_min = 0u16;
-        let mut merged_max = u16::MAX;
-        for &(lo, hi) in &self.hoisted_len_bounds {
-            merged_min = merged_min.max(lo);
-            merged_max = merged_max.min(hi);
+        let mut merged = SeqLenInterval::FULL;
+        for &iv in &self.hoisted_len_bounds {
+            merged = merged.intersect(iv)?;
         }
-        if self.seq_len_preds.is_empty() && self.only_centroids() && merged_max == u16::MAX {
+        if self.seq_len_preds.is_empty() && self.only_centroids() && !merged.has_upper_bound() {
             return None;
         }
-        Some((merged_min, merged_max))
+        Some(merged)
     }
 
     #[inline]
-    pub(super) fn is_pure_centroid_motif_scan(&self) -> bool {
+    pub(super) const fn is_pure_centroid_motif_scan(&self) -> bool {
         self.only_centroids()
             && !self.exact_motif_preds.is_empty()
             && self.exact_biophys_preds.is_empty()
@@ -199,7 +356,7 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) const fn has_residual_seq_dir_pass2(&self, fuse_seq_len_into_soa: bool) -> bool {
-        !self.is_centroid_preds.is_empty()
+        self.role_filter.is_some()
             || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
             || !self.pct_id_preds.is_empty()
             || !self.cov_preds.is_empty()
@@ -225,7 +382,10 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
-    pub(super) fn can_fuse_exact_biophys_with_pass1_or_pass2(&self, has_large_p3d: bool) -> bool {
+    pub(super) const fn can_fuse_exact_biophys_with_pass1_or_pass2(
+        &self,
+        has_large_p3d: bool,
+    ) -> bool {
         !self.compiled_exact_biophys.is_empty()
             && self.tier1_other_exprs.is_empty()
             && self.tier2_other_exprs.is_empty()
@@ -235,15 +395,18 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
-    pub(super) fn only_centroids(&self) -> bool {
-        self.is_centroid_preds.contains(&true) && !self.is_centroid_preds.contains(&false)
+    pub(super) const fn is_contradictory(&self) -> bool {
+        matches!(self.role_filter, Some(CentroidRoleFilter::Contradictory))
+    }
+
+    #[inline]
+    pub(super) const fn only_centroids(&self) -> bool {
+        matches!(self.role_filter, Some(CentroidRoleFilter::CentroidOnly))
     }
 
     #[inline]
     pub(super) const fn needs_member_deltas(&self) -> bool {
-        !self.is_centroid_preds.is_empty()
-            || !self.pct_id_preds.is_empty()
-            || !self.cov_preds.is_empty()
+        self.role_filter.is_some() || !self.pct_id_preds.is_empty() || !self.cov_preds.is_empty()
     }
 
     #[inline]
@@ -256,7 +419,10 @@ impl<'a> FusedAndPlan<'a> {
                 .conserved_pct_preds
                 .iter()
                 .all(|np| np.matches_f32(100.0))
-            && self.is_centroid_preds.iter().all(|&want| want)
+            && !matches!(
+                self.role_filter,
+                Some(CentroidRoleFilter::DeltaMemberOnly | CentroidRoleFilter::Contradictory)
+            )
             && self.pct_id_preds.iter().all(|np| np.matches_ord(p100))
             && self.cov_preds.iter().all(|np| np.matches_ord(p100))
     }
@@ -299,10 +465,8 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) fn matches_seq_dir_pass2(&self, entry: RawSeqEntry) -> bool {
-        if !self
-            .is_centroid_preds
-            .iter()
-            .all(|&want| (entry.local_delta_len == 0) == want)
+        if let Some(role) = self.role_filter
+            && !role.matches_entry(entry)
         {
             return false;
         }
@@ -331,13 +495,6 @@ impl<'a> FusedAndPlan<'a> {
         }
         true
     }
-}
-
-pub(super) fn compile_biophys_and_motif_bounds(
-    biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
-    motif_preds: &[(&PrositePattern, PredicatePolarity)],
-) -> Vec<CompiledBiophysPredicate> {
-    compile_biophys_and_motif_bounds_with_len(biophys_preds, motif_preds, None)
 }
 
 pub(super) fn compile_biophys_and_motif_bounds_with_len(

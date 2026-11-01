@@ -10,8 +10,10 @@ pub use ast::{
     FilterExpr, FilterPageRequest, FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
     MAX_EXACT_BIOPHYSICS_CANDIDATES, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES,
     MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
-    MAX_WHERE_LEN, NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    MAX_WHERE_LEN, NumericPredicate, PredEvalRoute, PredicatePolarity, StringMatchPredicate,
+    Structure3dMetric,
 };
+pub use eval::ClusterCountSource;
 pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
 
 #[cfg(test)]

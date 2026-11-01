@@ -1,0 +1,456 @@
+//! Cluster Galloping, Expansion, Counting, and Set-Difference Kernels (`pvault_storage::reader::cluster_ops`).
+
+use super::{CLUSTER_STRIDE_STEP, VaultReader};
+use crate::backend::VaultStorage;
+use crate::metadata::MonotonicRunBitmap;
+use pvault_core::types::RawClusterMeta;
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+
+pub(super) const PARALLEL_CANDIDATE_GALLOP_MIN_SEQS: u64 = 4_096;
+
+const MAX_LINEAR_CLUSTER_SKIP_SEQS: u64 = 64;
+
+impl<S: VaultStorage> VaultReader<S> {
+    /// Counts the number of unique clusters containing at least one sequence from `seed_members`
+    /// without allocating an intermediate `RoaringBitmap`.
+    ///
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging and an L1-cache
+    /// exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`), parallelizing across
+    /// disjoint `ClusterDir` shards when both `seed_members` and `ClusterDir` are large.
+    #[must_use]
+    pub fn count_clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> u64 {
+        if seed_members.is_empty() {
+            return 0;
+        }
+        let view = self.index_view();
+        let clusters = view.clusters();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_seqs = view.header().num_seqs;
+        let singleton_count = if multi_end < num_seqs
+            && let (Ok(start), Ok(end)) = (u32::try_from(multi_end), u32::try_from(num_seqs))
+        {
+            seed_members.range_cardinality(start..end)
+        } else {
+            0
+        };
+        if clusters.is_empty() {
+            return singleton_count;
+        }
+        let stride = self.cluster_stride_first_seq(clusters);
+        if seed_members.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let chunk_len = clusters
+                .len()
+                .div_ceil(target_chunks)
+                .max(1_024)
+                .next_multiple_of(CLUSTER_STRIDE_STEP);
+            let multi_count: u64 = clusters
+                .par_chunks(chunk_len)
+                .enumerate()
+                .map(|(chunk_idx, cluster_chunk)| {
+                    let (Some(first_meta), Some(last_meta)) =
+                        (cluster_chunk.first(), cluster_chunk.last())
+                    else {
+                        return 0u64;
+                    };
+                    let chunk_start_seq = first_meta.first_seq_id;
+                    let chunk_end_seq =
+                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                    if !chunk_has_candidates(seed_members, chunk_start_seq, chunk_end_seq) {
+                        return 0u64;
+                    }
+                    let base_c = chunk_idx * chunk_len;
+                    let stride_start = base_c / CLUSTER_STRIDE_STEP;
+                    let stride_end = (stride_start
+                        + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
+                    .min(stride.len());
+                    let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
+                    let mut count = 0u64;
+                    let mut cur_rel_c = 0usize;
+                    let mut iter = seed_members.iter();
+                    iter.advance_to(chunk_start_seq);
+                    let mut pending_seq = iter.next();
+                    while let Some(raw_seq_id) = pending_seq {
+                        if u64::from(raw_seq_id) >= chunk_end_seq {
+                            break;
+                        }
+                        if let Some((_, meta)) = advance_cluster_gallop(
+                            cluster_chunk,
+                            chunk_stride,
+                            &mut cur_rel_c,
+                            raw_seq_id,
+                        ) {
+                            count += 1;
+                            let next_seq =
+                                u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                            pending_seq =
+                                advance_iter_past_cluster_from(&mut iter, raw_seq_id, next_seq);
+                        } else {
+                            break;
+                        }
+                    }
+                    count
+                })
+                .sum();
+            return multi_count + singleton_count;
+        }
+
+        let mut count = 0u64;
+        let mut cur_c = 0usize;
+        let mut iter = seed_members.iter();
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
+            if u64::from(raw_seq_id) >= multi_end {
+                break;
+            }
+            if let Some((_, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
+                count += 1;
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                pending_seq = advance_iter_past_cluster_from(&mut iter, raw_seq_id, next_seq);
+            } else {
+                break;
+            }
+        }
+        count + singleton_count
+    }
+
+    /// Visits each matched Range A multi-member cluster (`0..num_multi_clusters`) containing at least
+    /// one sequence from `seed_members` in ascending `ClusterId` order, passing `(raw_cid, meta)` to `f`.
+    ///
+    /// Stops early if `f` returns `core::ops::ControlFlow::Break(())`.
+    pub fn try_for_each_matched_multi_cluster<F>(&self, seed_members: &RoaringBitmap, mut f: F)
+    where
+        F: FnMut(u32, RawClusterMeta) -> core::ops::ControlFlow<()>,
+    {
+        if seed_members.is_empty() {
+            return;
+        }
+        let view = self.index_view();
+        let clusters = view.clusters();
+        let multi_end = view.header().multi_member_seq_end;
+        let stride = self.cluster_stride_first_seq(clusters);
+        let mut cur_c = 0usize;
+        let mut iter = seed_members.iter();
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
+            if u64::from(raw_seq_id) >= multi_end {
+                break;
+            }
+            if let Some((c, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ClusterDir count is bounded by u32::MAX"
+                )]
+                let raw_cid = c as u32;
+                if f(raw_cid, *meta).is_break() {
+                    break;
+                }
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                pending_seq = advance_iter_past_cluster_from(&mut iter, raw_seq_id, next_seq);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Resolves the set of unique `ClusterId`s (as a `RoaringBitmap` of 0-based cluster indices)
+    /// containing at least one sequence from `seed_members`.
+    ///
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging and an L1-cache
+    /// exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
+    #[must_use]
+    pub fn clusters_for_bitmap(&self, seed_members: &RoaringBitmap) -> RoaringBitmap {
+        if seed_members.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let view = self.index_view();
+        let clusters = view.clusters();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_multi = view.header().num_multi_clusters;
+        let num_seqs = view.header().num_seqs;
+        let stride = self.cluster_stride_first_seq(clusters);
+        let mut cluster_runs = MonotonicRunBitmap::default();
+        let mut cur_c = 0usize;
+        let mut iter = seed_members.iter();
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
+            if u64::from(raw_seq_id) >= multi_end {
+                break;
+            }
+            if let Some((c, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ClusterDir count is bounded by u32::MAX"
+                )]
+                let cid = c as u32;
+                cluster_runs.push_monotonic(cid);
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
+            } else {
+                break;
+            }
+        }
+        if multi_end < num_seqs {
+            let mut s_iter = seed_members.iter();
+            if let Ok(start_u32) = u32::try_from(multi_end) {
+                s_iter.advance_to(start_u32);
+                for raw_seq_id in s_iter {
+                    if u64::from(raw_seq_id) >= num_seqs {
+                        break;
+                    }
+                    let Ok(cid) = u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                    else {
+                        break;
+                    };
+                    cluster_runs.push_monotonic(cid);
+                }
+            }
+        }
+        cluster_runs.into_bitmap()
+    }
+
+    /// Expands `seed_members` to the union of all complete cluster member ranges
+    /// `[first_seq_id .. first_seq_id + member_count)` for every cluster represented in `seed_members`.
+    ///
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging and an
+    /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`).
+    #[must_use]
+    pub fn expand_bitmap_to_clusters(&self, seed_members: &RoaringBitmap) -> RoaringBitmap {
+        if seed_members.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let view = self.index_view();
+        let clusters = view.clusters();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_seqs = view.header().num_seqs;
+        let stride = self.cluster_stride_first_seq(clusters);
+        let mut expanded_runs = MonotonicRunBitmap::default();
+        let mut cur_c = 0usize;
+        let mut iter = seed_members.iter();
+        let mut pending_seq = iter.next();
+        while let Some(raw_seq_id) = pending_seq {
+            if u64::from(raw_seq_id) >= multi_end {
+                break;
+            }
+            if let Some((_, meta)) =
+                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+            {
+                expanded_runs.push_monotonic_range(meta.seq_id_range());
+                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
+            } else {
+                break;
+            }
+        }
+        if multi_end < num_seqs
+            && let Ok(start_u32) = u32::try_from(multi_end)
+        {
+            let mut s_iter = seed_members.iter();
+            s_iter.advance_to(start_u32);
+            for raw_seq_id in s_iter {
+                if u64::from(raw_seq_id) >= num_seqs {
+                    break;
+                }
+                expanded_runs.push_monotonic(raw_seq_id);
+            }
+        }
+        expanded_runs.into_bitmap()
+    }
+
+    /// Subtracts the complete member range `[first_seq_id .. first_seq_id + member_count)` of every
+    /// cluster represented in `seed_members` from `target` in place (`RM-42` cluster-level `NOT`).
+    ///
+    /// Exploits `RoaringBitmap::iter().advance_to(...)` container leapfrogging, an
+    /// L1-cache exponential (galloping) cursor (`O(K_unique_clusters log(Δc))`), coalesced
+    /// `[run_start..run_end)` range insertion, and a single linear container-level batch
+    /// subtraction (`*target -= excluded`).
+    pub fn remove_clusters_containing(
+        &self,
+        target: &mut RoaringBitmap,
+        seed_members: &RoaringBitmap,
+    ) {
+        if target.is_empty() || seed_members.is_empty() {
+            return;
+        }
+        let excluded = self.expand_bitmap_to_clusters(seed_members);
+        *target -= excluded;
+    }
+}
+
+#[inline]
+pub(super) fn advance_iter_past_cluster(
+    iter: &mut roaring::bitmap::Iter<'_>,
+    next_seq: u64,
+) -> Option<u32> {
+    let first_cand = iter.next()?;
+    if u64::from(first_cand) >= next_seq {
+        return Some(first_cand);
+    }
+    advance_iter_past_cluster_from(iter, first_cand, next_seq)
+}
+
+#[inline]
+pub(super) fn advance_iter_past_cluster_from(
+    iter: &mut roaring::bitmap::Iter<'_>,
+    cur_seq: u32,
+    next_seq: u64,
+) -> Option<u32> {
+    let remaining = next_seq.saturating_sub(u64::from(cur_seq));
+    if remaining <= MAX_LINEAR_CLUSTER_SKIP_SEQS {
+        loop {
+            let next_cand = iter.next()?;
+            if u64::from(next_cand) >= next_seq {
+                return Some(next_cand);
+            }
+        }
+    }
+    for _ in 0..8 {
+        let next_cand = iter.next()?;
+        if u64::from(next_cand) >= next_seq {
+            return Some(next_cand);
+        }
+    }
+    let next_u32 = u32::try_from(next_seq).ok()?;
+    iter.advance_to(next_u32);
+    iter.next()
+}
+
+#[inline]
+pub(super) fn chunk_has_candidates(
+    base_bm: &RoaringBitmap,
+    chunk_start_seq: u32,
+    chunk_end_seq: u64,
+) -> bool {
+    let end_u32 = u32::try_from(chunk_end_seq).unwrap_or(u32::MAX);
+    chunk_start_seq < end_u32 && base_bm.range_cardinality(chunk_start_seq..end_u32) > 0
+}
+
+/// Resolves the cluster containing `raw_seq_id` starting from the monotonic cursor `*cur_c`
+/// using L1-cache exponential (galloping) search (`O(log(Δc))`).
+///
+/// Advances `*cur_c` to `c + 1` upon match so subsequent unskipped `raw_seq_id`s in the
+/// immediately adjacent cluster `c + 1` resolve on the very first comparison (`O(1)`).
+#[inline]
+pub(super) fn advance_cluster_gallop<'a>(
+    clusters: &'a [RawClusterMeta],
+    stride_first_seq: &[u32],
+    cur_c: &mut usize,
+    raw_seq_id: u32,
+) -> Option<(usize, &'a RawClusterMeta)> {
+    if *cur_c >= clusters.len() {
+        return None;
+    }
+    let first_meta = &clusters[*cur_c];
+    if raw_seq_id < first_meta.first_seq_id {
+        let idx = clusters.partition_point(|m| m.first_seq_id <= raw_seq_id);
+        let c = idx.checked_sub(1)?;
+        let meta = &clusters[c];
+        let end = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+        if u64::from(raw_seq_id) < end {
+            *cur_c = c + 1;
+            return Some((c, meta));
+        }
+        return None;
+    }
+    let first_end = u64::from(first_meta.first_seq_id) + u64::from(first_meta.member_count);
+    if u64::from(raw_seq_id) < first_end {
+        let c = *cur_c;
+        *cur_c = c + 1;
+        return Some((c, first_meta));
+    }
+    let next_c = *cur_c + 1;
+    if let Some(second_meta) = clusters.get(next_c) {
+        let second_end = u64::from(second_meta.first_seq_id) + u64::from(second_meta.member_count);
+        if u64::from(raw_seq_id) < second_end {
+            *cur_c = next_c + 1;
+            return Some((next_c, second_meta));
+        }
+    }
+
+    let c = if stride_first_seq.is_empty() {
+        let mut lo = *cur_c;
+        let mut step = 1usize;
+        let mut hi = (lo + step).min(clusters.len());
+        while hi < clusters.len() && clusters[hi].first_seq_id <= raw_seq_id {
+            lo = hi;
+            step <<= 1;
+            hi = (lo + step).min(clusters.len());
+        }
+        let rel = clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+        lo + rel
+    } else {
+        let next_stride_idx = (*cur_c / CLUSTER_STRIDE_STEP) + 1;
+        if next_stride_idx < stride_first_seq.len()
+            && stride_first_seq[next_stride_idx] <= raw_seq_id
+        {
+            let mut s_lo = next_stride_idx;
+            let mut s_step = 1usize;
+            let mut s_hi = (s_lo + s_step).min(stride_first_seq.len());
+            while s_hi < stride_first_seq.len() && stride_first_seq[s_hi] <= raw_seq_id {
+                s_lo = s_hi;
+                s_step <<= 1;
+                s_hi = (s_lo + s_step).min(stride_first_seq.len());
+            }
+            let s_rel = stride_first_seq[s_lo + 1..s_hi]
+                .partition_point(|&first_id| first_id <= raw_seq_id);
+            let target_stride = s_lo + s_rel;
+            let c_lo = target_stride * CLUSTER_STRIDE_STEP;
+            let c_hi = (c_lo + CLUSTER_STRIDE_STEP).min(clusters.len());
+            let rel = clusters[c_lo + 1..c_hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+            c_lo + rel
+        } else {
+            let mut lo = *cur_c;
+            let bound = (next_stride_idx * CLUSTER_STRIDE_STEP).min(clusters.len());
+            let mut step = 1usize;
+            let mut hi = (lo + step).min(bound);
+            while hi < bound && clusters[hi].first_seq_id <= raw_seq_id {
+                lo = hi;
+                step <<= 1;
+                hi = (lo + step).min(bound);
+            }
+            let rel = clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+            lo + rel
+        }
+    };
+
+    let meta = &clusters[c];
+    let end = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+    if u64::from(raw_seq_id) < end {
+        *cur_c = c + 1;
+        Some((c, meta))
+    } else {
+        *cur_c = clusters.len();
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advance_iter_past_cluster_skips_small_and_large_clusters_identically() {
+        let mut bm = RoaringBitmap::new();
+        for id in [5u32, 6, 7, 19, 42, 60, 68, 200, 205, 500] {
+            bm.insert(id);
+        }
+
+        // Small cluster [5..65) (remaining = 60 <= 64, linear drain path).
+        let mut iter_small = bm.iter();
+        let first = iter_small.next().expect("has first");
+        assert_eq!(first, 5);
+        let next_after_small = advance_iter_past_cluster_from(&mut iter_small, first, 65);
+        assert_eq!(next_after_small, Some(68));
+
+        // Large cluster [68..300) (remaining = 232 > 64, advance_to path).
+        let next_after_large = advance_iter_past_cluster_from(&mut iter_small, 68, 300);
+        assert_eq!(next_after_large, Some(500));
+    }
+}

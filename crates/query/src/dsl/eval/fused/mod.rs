@@ -42,7 +42,12 @@ impl<S: VaultStorage> VaultService<S> {
                 .cloned()
                 .unwrap_or_else(|| self.full_universe_bitmap()));
         }
-        if flat.len() == 1 {
+        if flat.len() == 1
+            && !matches!(
+                flat[0],
+                FilterExpr::Pred(p) if p.eval_route() == crate::dsl::ast::PredEvalRoute::FusedPipeline
+            )
+        {
             return self.eval_expr_with_candidates(flat[0], candidates);
         }
 
@@ -50,6 +55,9 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(RoaringBitmap::new());
         }
         let plan = FusedAndPlan::from_flat_conjuncts(flat);
+        if plan.is_contradictory() {
+            return Ok(RoaringBitmap::new());
+        }
         let mut running: Option<RoaringBitmap> = None;
 
         let p3d_num_chains = self

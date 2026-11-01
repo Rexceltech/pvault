@@ -1,10 +1,8 @@
-//! Single-Predicate 4-Tier Domain Evaluators (`pvault_query::dsl::eval::predicates`).
+//! Single-Predicate Tier-0 Domain Evaluators (`pvault_query::dsl::eval::predicates`).
 
 use core::num::NonZeroU32;
-use pvault_core::types::{
-    ClusterId, FamilyId, LengthBucket, Percentage, PfamTier, ProteinExistence, SeqId, TaxId,
-};
-use pvault_storage::metadata::{FamilyMappingMode, RoaringKeyRange};
+use pvault_core::types::{ClusterId, FamilyId, PfamTier, ProteinExistence, SeqId, TaxId};
+use pvault_storage::metadata::{FamilyMappingMode, MonotonicRunBitmap, RoaringKeyRange};
 use roaring::{MultiOps, RoaringBitmap};
 
 use crate::backend::VaultStorage;
@@ -14,13 +12,12 @@ use crate::dsl::ast::{
 use crate::service::VaultService;
 
 impl<S: VaultStorage> VaultService<S> {
-    pub(super) fn eval_field_predicate(
+    pub(super) fn eval_tier0_field_predicate(
         &self,
         pred: &FieldPredicate,
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
         match pred {
-            // Tier 0: Index & Bitmap Operations
             FieldPredicate::TaxId(np) => Ok(self.eval_tax_id_predicate(np, candidates)),
             FieldPredicate::Clade {
                 selectors,
@@ -41,39 +38,7 @@ impl<S: VaultStorage> VaultService<S> {
             FieldPredicate::Tier { tiers, polarity } => {
                 Ok(self.eval_pfam_tier_predicate(tiers, *polarity, candidates))
             }
-
-            // Tier 1: ClusterDir & CentroidEntropyArena (`O(K_active_clusters)`)
-            FieldPredicate::ClusterSize(_)
-            | FieldPredicate::CentroidLen(_)
-            | FieldPredicate::ConservedPct(_) => {
-                Ok(self.eval_tier1_cluster_predicate(pred, candidates))
-            }
-
-            // Tier 2: SeqDir (`RawSeqEntry`) + Auto-Injected Tier-0 LengthBucket Union
-            FieldPredicate::SeqLen(np) => Ok(self.eval_seq_len_predicate(np, candidates)),
-            FieldPredicate::PctId(_) | FieldPredicate::Cov(_) | FieldPredicate::IsCentroid(_) => {
-                Ok(self.eval_tier2_seq_entry_predicate(pred, candidates))
-            }
-
-            // Tier 3B: .p3d 3D Structural, 3Di Motif, Secondary Structure & Hinge Dynamics
-            FieldPredicate::StructureSource { .. }
-            | FieldPredicate::StructureLicense { .. }
-            | FieldPredicate::Structure3diMotif { .. }
-            | FieldPredicate::Structure3d { .. } => {
-                Ok(self.eval_fused_p3d_predicates(candidates, &[pred]))
-            }
-
-            // Tier 3A: 1D Biophysical Properties & PROSITE Sequence Motifs
-            FieldPredicate::Biophysics1d { metric, pred } => {
-                self.eval_fused_biophysics_and_motifs(candidates, &[(*metric, pred)], &[])
-            }
-            FieldPredicate::PrositeMotif {
-                pattern, polarity, ..
-            } => self.eval_fused_biophysics_and_motifs(
-                candidates,
-                &[],
-                &[(pattern.as_ref(), *polarity)],
-            ),
+            _ => Ok(RoaringBitmap::new()),
         }
     }
 
@@ -427,23 +392,15 @@ impl<S: VaultStorage> VaultService<S> {
         let reader = self.reader();
         if is_identity_cluster_family {
             let view = reader.index_view();
-            let mut u = RoaringBitmap::new();
-            let mut run_start = 0u32;
-            let mut run_end = 0u32;
+            let mut u = MonotonicRunBitmap::new();
             for raw_f in 0..total_fams {
                 if np.matches_ord(raw_f)
                     && let Some(cid) = ClusterId::new(raw_f)
                 {
-                    let r = view.cluster_seq_id_range(cid);
-                    if !r.is_empty() {
-                        append_or_flush_seq_range(&mut u, &mut run_start, &mut run_end, r);
-                    }
+                    u.push_monotonic_range(view.cluster_seq_id_range(cid));
                 }
             }
-            if run_start < run_end {
-                u.insert_range(run_start..run_end);
-            }
-            return u;
+            return u.into_bitmap();
         }
         let arcs: Vec<std::sync::Arc<RoaringBitmap>> = (0..total_fams)
             .filter(|&raw_f| np.matches_ord(raw_f))
@@ -492,26 +449,13 @@ impl<S: VaultStorage> VaultService<S> {
                     FamilyMappingMode::IdentityClusterCentroid
                     | FamilyMappingMode::ExplicitFamilyNames => {
                         let view = reader.index_view();
-                        let mut bm = RoaringBitmap::new();
-                        let mut run_start = 0u32;
-                        let mut run_end = 0u32;
+                        let mut bm = MonotonicRunBitmap::new();
                         for fid in fids {
                             if let Some(cid) = ClusterId::new(fid.get()) {
-                                let r = view.cluster_seq_id_range(cid);
-                                if !r.is_empty() {
-                                    append_or_flush_seq_range(
-                                        &mut bm,
-                                        &mut run_start,
-                                        &mut run_end,
-                                        r,
-                                    );
-                                }
+                                bm.push_monotonic_range(view.cluster_seq_id_range(cid));
                             }
                         }
-                        if run_start < run_end {
-                            bm.insert_range(run_start..run_end);
-                        }
-                        bm
+                        bm.into_bitmap()
                     }
                     FamilyMappingMode::GeneralDisjointBitmaps => {
                         let arcs: Vec<std::sync::Arc<RoaringBitmap>> = fids
@@ -555,9 +499,7 @@ impl<S: VaultStorage> VaultService<S> {
         let meta = reader.metadata();
         match meta.family_mapping_mode() {
             FamilyMappingMode::ExplicitFamilyNames => {
-                let mut u = RoaringBitmap::new();
-                let mut run_start = 0u32;
-                let mut run_end = 0u32;
+                let mut u = MonotonicRunBitmap::new();
                 let count = meta.family_count().min(view.num_clusters());
                 for idx in 0..count {
                     if meta
@@ -565,16 +507,10 @@ impl<S: VaultStorage> VaultService<S> {
                         .is_some_and(|fname| positive_sp.matches_str(fname))
                         && let Some(cid) = u32::try_from(idx).ok().and_then(ClusterId::new)
                     {
-                        let r = view.cluster_seq_id_range(cid);
-                        if !r.is_empty() {
-                            append_or_flush_seq_range(&mut u, &mut run_start, &mut run_end, r);
-                        }
+                        u.push_monotonic_range(view.cluster_seq_id_range(cid));
                     }
                 }
-                if run_start < run_end {
-                    u.insert_range(run_start..run_end);
-                }
-                u
+                u.into_bitmap()
             }
             FamilyMappingMode::GeneralDisjointBitmaps => {
                 let arcs: Vec<std::sync::Arc<RoaringBitmap>> = (0..meta.family_count())
@@ -590,25 +526,17 @@ impl<S: VaultStorage> VaultService<S> {
                     .symmetric_difference()
             }
             FamilyMappingMode::IdentityClusterCentroid => {
-                let mut u = RoaringBitmap::new();
-                let mut run_start = 0u32;
-                let mut run_end = 0u32;
+                let mut u = MonotonicRunBitmap::new();
                 let num_clusters = view.num_clusters();
                 for c_idx in 0..num_clusters {
                     if let Some(cid) = u32::try_from(c_idx).ok().and_then(ClusterId::new)
                         && let Some((_, fname)) = reader.family_for_cluster(cid)
                         && positive_sp.matches_str(&fname)
                     {
-                        let r = view.cluster_seq_id_range(cid);
-                        if !r.is_empty() {
-                            append_or_flush_seq_range(&mut u, &mut run_start, &mut run_end, r);
-                        }
+                        u.push_monotonic_range(view.cluster_seq_id_range(cid));
                     }
                 }
-                if run_start < run_end {
-                    u.insert_range(run_start..run_end);
-                }
-                u
+                u.into_bitmap()
             }
         }
     }
@@ -639,17 +567,11 @@ impl<S: VaultStorage> VaultService<S> {
                 let mut cids = values.clone();
                 cids.sort_unstable();
                 cids.dedup();
-                let mut run_start = 0u32;
-                let mut run_end = 0u32;
+                let mut run_bm = MonotonicRunBitmap::with_bitmap(cluster_bm);
                 for cid in cids {
-                    let r = view.cluster_seq_id_range(cid);
-                    if !r.is_empty() {
-                        append_or_flush_seq_range(&mut cluster_bm, &mut run_start, &mut run_end, r);
-                    }
+                    run_bm.push_monotonic_range(view.cluster_seq_id_range(cid));
                 }
-                if run_start < run_end {
-                    cluster_bm.insert_range(run_start..run_end);
-                }
+                cluster_bm = run_bm.into_bitmap();
             }
             _ => {
                 return reader
@@ -759,20 +681,13 @@ impl<S: VaultStorage> VaultService<S> {
                 self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
             }
             StringMatchPredicate::Contains { .. } => {
-                let mut out = RoaringBitmap::new();
-                let mut run_start = 0u32;
-                let mut run_end = 0u32;
+                let mut out = MonotonicRunBitmap::new();
                 let mut test_and_append = |raw_id: u32| {
                     if let Some(sid) = SeqId::new(raw_id)
                         && let Ok(acc) = meta.get_accession(sid)
                         && sp.matches_str(&acc)
                     {
-                        append_or_flush_seq_range(
-                            &mut out,
-                            &mut run_start,
-                            &mut run_end,
-                            raw_id..raw_id.saturating_add(1),
-                        );
+                        out.push_monotonic(raw_id);
                     }
                 };
                 if let Some(c) = candidates {
@@ -788,116 +703,8 @@ impl<S: VaultStorage> VaultService<S> {
                         test_and_append(raw_id);
                     }
                 }
-                if run_start < run_end {
-                    out.insert_range(run_start..run_end);
-                }
-                out
+                out.into_bitmap()
             }
         }
-    }
-
-    #[inline]
-    fn eval_tier1_cluster_predicate(
-        &self,
-        pred: &FieldPredicate,
-        candidates: Option<&RoaringBitmap>,
-    ) -> RoaringBitmap {
-        let reader = self.reader();
-        let view = reader.index_view();
-        match pred {
-            FieldPredicate::ClusterSize(np) => reader
-                .filter_by_cluster_predicate_opt(candidates, |_, cmeta| {
-                    np.matches_ord(cmeta.member_count)
-                }),
-            FieldPredicate::CentroidLen(np) => reader
-                .filter_by_cluster_predicate_opt(candidates, |_, cmeta| {
-                    np.matches_ord(cmeta.centroid_len)
-                }),
-            FieldPredicate::ConservedPct(np) => {
-                let _ent_guard = candidates
-                    .is_none()
-                    .then(|| reader.scoped_sequential_centroid_entropy());
-                reader.filter_by_cluster_predicate_opt(candidates, |cid, _| {
-                    view.cluster_conserved_pct(cid)
-                        .is_some_and(|pct| np.matches_f32(pct))
-                })
-            }
-            _ => RoaringBitmap::new(),
-        }
-    }
-
-    #[inline]
-    fn eval_seq_len_predicate(
-        &self,
-        np: &NumericPredicate<u16>,
-        candidates: Option<&RoaringBitmap>,
-    ) -> RoaringBitmap {
-        let reader = self.reader();
-        let meta = reader.metadata();
-        let coarse_opt = np
-            .positive_bounds(0, u16::MAX)
-            .and_then(|(min_len, max_len)| {
-                let min_b = LengthBucket::from_len(min_len).as_usize();
-                let max_b = LengthBucket::from_len(max_len).as_usize();
-                if min_b == 0 && max_b + 1 == LengthBucket::COUNT {
-                    return None;
-                }
-                let bucket_union = if min_b == max_b {
-                    meta.bitmap_for_length_bucket(LengthBucket::ALL[min_b])
-                        .clone()
-                } else {
-                    LengthBucket::ALL[min_b..=max_b]
-                        .iter()
-                        .map(|&b| meta.bitmap_for_length_bucket(b))
-                        .symmetric_difference()
-                };
-                Some(match candidates {
-                    Some(c) => c & &bucket_union,
-                    None => bucket_union,
-                })
-            });
-        let base_ref = coarse_opt.as_ref().or(candidates);
-        reader.filter_by_seq_entry_predicate(base_ref, |_, e| np.matches_ord(e.seq_len))
-    }
-
-    #[inline]
-    fn eval_tier2_seq_entry_predicate(
-        &self,
-        pred: &FieldPredicate,
-        candidates: Option<&RoaringBitmap>,
-    ) -> RoaringBitmap {
-        let reader = self.reader();
-        match pred {
-            FieldPredicate::PctId(np) => reader
-                .filter_by_seq_entry_predicate(candidates, |_, e| {
-                    Percentage::new(e.pct_id_to_centroid).is_some_and(|pct| np.matches_ord(pct))
-                }),
-            FieldPredicate::Cov(np) => reader.filter_by_seq_entry_predicate(candidates, |_, e| {
-                Percentage::new(e.cov_to_centroid).is_some_and(|cov| np.matches_ord(cov))
-            }),
-            FieldPredicate::IsCentroid(want_centroid) => reader
-                .filter_by_seq_entry_predicate(candidates, |_, e| {
-                    (e.local_delta_len == 0) == *want_centroid
-                }),
-            _ => RoaringBitmap::new(),
-        }
-    }
-}
-
-#[inline]
-fn append_or_flush_seq_range(
-    bm: &mut RoaringBitmap,
-    run_start: &mut u32,
-    run_end: &mut u32,
-    range: core::ops::Range<u32>,
-) {
-    if *run_start < *run_end && range.start == *run_end {
-        *run_end = range.end;
-    } else {
-        if *run_start < *run_end {
-            bm.insert_range(*run_start..*run_end);
-        }
-        *run_start = range.start;
-        *run_end = range.end;
     }
 }

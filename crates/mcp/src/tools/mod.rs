@@ -18,8 +18,8 @@ use crate::protocol::{
 use pvault_core::search::PrositePattern;
 use pvault_core::types::{ClusterId, Residue, SeqId};
 use pvault_query::dsl::{
-    FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto,
-    PredicatePolarity,
+    ClusterCountSource, FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder,
+    FilteredSeqRecordDto, PredicatePolarity,
 };
 use pvault_query::reader::{ClusterSelector, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
@@ -790,21 +790,17 @@ impl<S: VaultStorage> McpServer<S> {
             .with_sort(sort_order);
         spec = spec.with_page(page);
 
-        let (entry, report) = if let Some(existing_hid) = bare_handle_id
+        let entry = if let Some(existing_hid) = bare_handle_id
             && let Some(existing_entry) = self
                 .handles
                 .get_for_vault(existing_hid, svc.reader(), concrete_vault_opt)
                 .ok()
                 .cloned()
         {
-            let rep =
-                svc.build_filter_report_from_bitmap(existing_entry.seq_bitmap.clone(), page)?;
-            (existing_entry, rep)
+            existing_entry
         } else {
-            let rep = svc.filter_metadata_with_summary(&spec)?;
-            let new_entry =
-                self.store_handle_for_vault(svc.reader(), concrete_vault_opt, rep.bitmap.clone());
-            (new_entry, rep)
+            let bitmap = svc.filter_metadata(&spec)?;
+            self.store_handle_for_vault(svc.reader(), concrete_vault_opt, bitmap)
         };
 
         if let Some(ref exp) = export_spec {
@@ -816,6 +812,12 @@ impl<S: VaultStorage> McpServer<S> {
                 exp,
             );
         }
+
+        let report = svc.build_filter_report_from_bitmap_with_cluster_count(
+            entry.seq_bitmap.clone(),
+            ClusterCountSource::Precomputed(entry.cluster_bitmap.len()),
+            page,
+        )?;
 
         Ok(Self::format_filter_metadata_response(
             svc.reader(),

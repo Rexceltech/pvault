@@ -155,35 +155,32 @@ impl<'a> Parser<'a> {
         Ok(NumericPredicate::Between { min, max, polarity })
     }
 
-    fn parse_numeric_in_set<T, F>(
+    fn parse_comma_separated_in_list<F>(
         &mut self,
         field_name: &str,
         in_off: usize,
-        polarity: PredicatePolarity,
-        parse_val: &F,
-    ) -> anyhow::Result<NumericPredicate<T>>
+        mut push_item: F,
+    ) -> anyhow::Result<()>
     where
-        T: PartialOrd + Copy,
-        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+        F: FnMut(&str, SpannedToken<'a>) -> anyhow::Result<()>,
     {
-        self.next();
-        let mut values = Vec::new();
+        if !matches!(
+            self.next(),
+            Some(SpannedToken {
+                tok: Token::LParen,
+                ..
+            })
+        ) {
+            anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
+        }
         loop {
             let item_sp = self.next().ok_or_else(|| {
                 anyhow::anyhow!(
                     "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
                 )
             })?;
-            let (Token::Number(val_str) | Token::Ident(val_str) | Token::Quoted(val_str)) =
-                item_sp.tok
-            else {
-                anyhow::bail!(
-                    "Expected numeric value in '{field_name} IN (...)' at byte offset {}",
-                    item_sp.offset
-                );
-            };
             self.bump_nodes(1, item_sp.offset)?;
-            values.push(parse_val(field_name, val_str, item_sp.offset)?);
+            push_item(field_name, item_sp)?;
             match self.peek() {
                 Some(SpannedToken {
                     tok: Token::Comma, ..
@@ -206,6 +203,33 @@ impl<'a> Parser<'a> {
                 ),
             }
         }
+        Ok(())
+    }
+
+    fn parse_numeric_in_set<T, F>(
+        &mut self,
+        field_name: &str,
+        in_off: usize,
+        polarity: PredicatePolarity,
+        parse_val: &F,
+    ) -> anyhow::Result<NumericPredicate<T>>
+    where
+        T: PartialOrd + Copy,
+        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+    {
+        let mut values = Vec::new();
+        self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+            let (Token::Number(val_str) | Token::Ident(val_str) | Token::Quoted(val_str)) =
+                item_sp.tok
+            else {
+                anyhow::bail!(
+                    "Expected numeric value in '{fname} IN (...)' at byte offset {}",
+                    item_sp.offset
+                );
+            };
+            values.push(parse_val(fname, val_str, item_sp.offset)?);
+            Ok(())
+        })?;
         Ok(NumericPredicate::InSet { values, polarity })
     }
 
@@ -358,49 +382,11 @@ impl<'a> Parser<'a> {
         in_off: usize,
         polarity: PredicatePolarity,
     ) -> anyhow::Result<StringMatchPredicate> {
-        if !matches!(
-            self.next(),
-            Some(SpannedToken {
-                tok: Token::LParen,
-                ..
-            })
-        ) {
-            anyhow::bail!(
-                "Expected '(' after 'IN' for string field '{field_name}' at byte offset {in_off}"
-            );
-        }
         let mut values = Vec::new();
-        loop {
-            let item_sp = self.next().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                )
-            })?;
-            let s = extract_string_token(field_name, item_sp)?;
-            self.bump_nodes(1, item_sp.offset)?;
-            values.push(s);
-            match self.peek() {
-                Some(SpannedToken {
-                    tok: Token::Comma, ..
-                }) => {
-                    self.next();
-                }
-                Some(SpannedToken {
-                    tok: Token::RParen, ..
-                }) => {
-                    self.next();
-                    break;
-                }
-                Some(other) => anyhow::bail!(
-                    "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
-                    other.offset,
-                    other.tok
-                ),
-                None => anyhow::bail!(
-                    "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                ),
-            }
-        }
+        self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+            values.push(extract_string_token(fname, item_sp)?);
+            Ok(())
+        })?;
         Ok(StringMatchPredicate::InSet { values, polarity })
     }
 
@@ -524,51 +510,16 @@ impl<'a> Parser<'a> {
             polarity = PredicatePolarity::Negated;
         }
         if let Some(in_off) = self.consume_ident_eq("IN") {
-            if !matches!(
-                self.next(),
-                Some(SpannedToken {
-                    tok: Token::LParen,
-                    ..
-                })
-            ) {
-                anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
-            }
             let mut sources = Vec::new();
-            loop {
-                let item_sp = self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                    )
-                })?;
-                let raw = extract_string_token(field_name, item_sp)?;
-                self.bump_nodes(1, item_sp.offset)?;
+            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
                 for src in parse_structure_source_set(&raw, item_sp.offset)? {
                     if !sources.contains(&src) {
                         sources.push(src);
                     }
                 }
-                match self.peek() {
-                    Some(SpannedToken {
-                        tok: Token::Comma, ..
-                    }) => {
-                        self.next();
-                    }
-                    Some(SpannedToken {
-                        tok: Token::RParen, ..
-                    }) => {
-                        self.next();
-                        break;
-                    }
-                    Some(other) => anyhow::bail!(
-                        "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
-                        other.offset,
-                        other.tok
-                    ),
-                    None => anyhow::bail!(
-                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                    ),
-                }
-            }
+                Ok(())
+            })?;
             return Ok(FieldPredicate::StructureSource { sources, polarity });
         }
 
@@ -613,51 +564,16 @@ impl<'a> Parser<'a> {
             polarity = PredicatePolarity::Negated;
         }
         if let Some(in_off) = self.consume_ident_eq("IN") {
-            if !matches!(
-                self.next(),
-                Some(SpannedToken {
-                    tok: Token::LParen,
-                    ..
-                })
-            ) {
-                anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
-            }
             let mut licenses = Vec::new();
-            loop {
-                let item_sp = self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                    )
-                })?;
-                let raw = extract_string_token(field_name, item_sp)?;
-                self.bump_nodes(1, item_sp.offset)?;
+            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
                 for lic in parse_structure_license_set(&raw, item_sp.offset)? {
                     if !licenses.contains(&lic) {
                         licenses.push(lic);
                     }
                 }
-                match self.peek() {
-                    Some(SpannedToken {
-                        tok: Token::Comma, ..
-                    }) => {
-                        self.next();
-                    }
-                    Some(SpannedToken {
-                        tok: Token::RParen, ..
-                    }) => {
-                        self.next();
-                        break;
-                    }
-                    Some(other) => anyhow::bail!(
-                        "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
-                        other.offset,
-                        other.tok
-                    ),
-                    None => anyhow::bail!(
-                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                    ),
-                }
-            }
+                Ok(())
+            })?;
             return Ok(FieldPredicate::StructureLicense { licenses, polarity });
         }
 
@@ -703,50 +619,15 @@ impl<'a> Parser<'a> {
         }
 
         if let Some(in_off) = self.consume_ident_eq("IN") {
-            if !matches!(
-                self.next(),
-                Some(SpannedToken {
-                    tok: Token::LParen,
-                    ..
-                })
-            ) {
-                anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
-            }
             let mut tiers = Vec::new();
-            loop {
-                let item_sp = self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                    )
-                })?;
-                let raw = extract_string_token(field_name, item_sp)?;
-                self.bump_nodes(1, item_sp.offset)?;
+            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
                 let tier = parse_pfam_tier_str(&raw, item_sp.offset)?;
                 if !tiers.contains(&tier) {
                     tiers.push(tier);
                 }
-                match self.peek() {
-                    Some(SpannedToken {
-                        tok: Token::Comma, ..
-                    }) => {
-                        self.next();
-                    }
-                    Some(SpannedToken {
-                        tok: Token::RParen, ..
-                    }) => {
-                        self.next();
-                        break;
-                    }
-                    Some(other) => anyhow::bail!(
-                        "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
-                        other.offset,
-                        other.tok
-                    ),
-                    None => anyhow::bail!(
-                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                    ),
-                }
-            }
+                Ok(())
+            })?;
             return Ok(FieldPredicate::Tier { tiers, polarity });
         }
 
@@ -792,50 +673,15 @@ impl<'a> Parser<'a> {
         }
 
         if let Some(in_off) = self.consume_ident_eq("IN") {
-            if !matches!(
-                self.next(),
-                Some(SpannedToken {
-                    tok: Token::LParen,
-                    ..
-                })
-            ) {
-                anyhow::bail!("Expected '(' after 'IN' for '{field_name}' at byte offset {in_off}");
-            }
             let mut selectors = Vec::new();
-            loop {
-                let item_sp = self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                    )
-                })?;
-                let raw = extract_string_token(field_name, item_sp)?;
-                self.bump_nodes(1, item_sp.offset)?;
+            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
                 let sel = pvault_storage::taxonomy::CladeSelector::parse(&raw);
                 if !selectors.contains(&sel) {
                     selectors.push(sel);
                 }
-                match self.peek() {
-                    Some(SpannedToken {
-                        tok: Token::Comma, ..
-                    }) => {
-                        self.next();
-                    }
-                    Some(SpannedToken {
-                        tok: Token::RParen, ..
-                    }) => {
-                        self.next();
-                        break;
-                    }
-                    Some(other) => anyhow::bail!(
-                        "Expected ',' or ')' in '{field_name} IN (...)' at byte offset {}, found {:?}",
-                        other.offset,
-                        other.tok
-                    ),
-                    None => anyhow::bail!(
-                        "Unclosed 'IN (...)' list for '{field_name}' starting at byte offset {in_off}"
-                    ),
-                }
-            }
+                Ok(())
+            })?;
             return Ok(FieldPredicate::Clade {
                 selectors,
                 polarity,
