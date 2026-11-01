@@ -186,6 +186,7 @@ struct SinglePassDescTags {
     first_os_pos: Option<usize>,
     first_ox_pos: Option<usize>,
     first_rep_pos: Option<usize>,
+    rep_gene_sym_pos: Option<usize>,
     pe: pvault_core::types::ProteinExistence,
     gn_sym: Option<pvault_core::types::GeneSymbol>,
     rep_gene_sym: Option<pvault_core::types::GeneSymbol>,
@@ -261,7 +262,7 @@ impl SinglePassDescTags {
                     tags.first_rep_pos = Some(tag_start);
                 }
                 if tags.gn_sym.is_none()
-                    && tags.rep_gene_sym.is_none()
+                    && tags.rep_gene_sym_pos.is_none()
                     && (tag_start == 0 || bytes[tag_start - 1].is_ascii_whitespace())
                 {
                     let start = pos_eq + 1;
@@ -269,6 +270,7 @@ impl SinglePassDescTags {
                         .iter()
                         .take_while(|b| !b.is_ascii_whitespace())
                         .count();
+                    tags.rep_gene_sym_pos = Some(tag_start);
                     tags.rep_gene_sym = GeneSymbol::extract_from_accession_only(
                         &description[start..start + tok_len],
                     );
@@ -388,7 +390,11 @@ pub(super) fn parse_pre_decomposed_all(
     };
 
     let gene_symbol = tags.gn_sym.or(tags.rep_gene_sym).or_else(|| {
-        if tags.first_rep_pos.is_some() && rep_match.is_some() {
+        let rep_gene_evaluated_at_matched_rep = rep_match.is_some()
+            && tags
+                .rep_gene_sym_pos
+                .is_some_and(|p| p >= tail_start && Some(p) == tags.first_rep_pos);
+        if rep_gene_evaluated_at_matched_rep {
             None
         } else {
             GeneSymbol::extract_from_accession_only(accession)
