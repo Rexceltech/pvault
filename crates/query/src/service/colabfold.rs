@@ -224,6 +224,7 @@ impl<S: VaultStorage> VaultService<S> {
             mode,
             capped_max_seqs,
             pairing_strategy,
+            pass_mode,
             &mut uniref_a3m,
         )?;
 
@@ -365,6 +366,7 @@ impl<S: VaultStorage> VaultService<S> {
         mode: ColabFoldSearchMode,
         capped_max_seqs: NonZeroU32,
         pairing_strategy: ParalogPairingStrategy,
+        pass_mode: HomologSearchPassMode,
         uniref_a3m: &mut Vec<u8>,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         if parsed_chains.len() < 2
@@ -390,6 +392,7 @@ impl<S: VaultStorage> VaultService<S> {
             max_paired_rows: capped_max_seqs,
             strategy: pairing_strategy,
             header_format: MsaHeaderFormat::Accession,
+            pass_mode,
         };
         let paired = self.reader.synthesize_paired_msa(&pair_spec)?;
         let pair_bytes = paired.to_a3m_bytes();

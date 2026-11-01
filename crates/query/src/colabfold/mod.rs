@@ -39,23 +39,23 @@ pub const MAX_COLABFOLD_QUERY_RESIDUES: usize = 4_096;
 /// Maximum number of polypeptide chains in a multimer request (`8`).
 pub const MAX_COLABFOLD_CHAINS: usize = 8;
 
-/// Hard ceiling on decoded MSA rows returned by a single `ColabFold` synthesis call (`4,096`).
-pub const MAX_COLABFOLD_MSA_ROWS: u32 = 4_096;
+/// Hard ceiling on decoded MSA rows returned by a single `ColabFold` synthesis call (`16,384`).
+pub const MAX_COLABFOLD_MSA_ROWS: u32 = 16_384;
 
-/// Default top-$K$ homologous clusters merged per chain (`512`, retaining 100% of Pass 1 + Pass 2 aligned clusters).
-pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(512) {
+/// Default top-$K$ homologous clusters merged per chain (`2,048`, retaining 100% of Pass 1 + Pass 2 aligned clusters).
+pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(2_048) {
     Some(v) => v,
     None => unreachable!(),
 };
 
-/// Default per-cluster row cap (`256`, preventing any single large cluster from monopolizing the 3,000-row budget).
-pub const DEFAULT_MAX_SEQS_PER_CLUSTER: NonZeroU32 = match NonZeroU32::new(256) {
+/// Default per-cluster row cap (`1,024`, preventing any single large cluster from monopolizing the 10,000-row budget).
+pub const DEFAULT_MAX_SEQS_PER_CLUSTER: NonZeroU32 = match NonZeroU32::new(1_024) {
     Some(v) => v,
     None => unreachable!(),
 };
 
-/// Default total row cap across merged clusters (`3,000`, matching `DIFF=3000` in `api.colabfold.com`'s `msa.sh`).
-pub const DEFAULT_MAX_TOTAL_SEQS: NonZeroU32 = match NonZeroU32::new(3_000) {
+/// Default total row cap across merged clusters (`10,000`, matching full-depth `api.colabfold.com` MSAs).
+pub const DEFAULT_MAX_TOTAL_SEQS: NonZeroU32 = match NonZeroU32::new(10_000) {
     Some(v) => v,
     None => unreachable!(),
 };
@@ -315,6 +315,7 @@ pub struct PairedMsaQuery<'a> {
     pub max_paired_rows: NonZeroU32,
     pub strategy: ParalogPairingStrategy,
     pub header_format: MsaHeaderFormat,
+    pub pass_mode: HomologSearchPassMode,
 }
 
 /// Single species-paired ortholog row across all $M$ query chains.
@@ -612,7 +613,7 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
     let quotas = compute_stratified_cluster_quotas(&capacities, max_total);
 
     let mut emitted_seq_ids = RoaringBitmap::new();
-    let mut member_rows = Vec::with_capacity(max_total.min(512));
+    let mut member_rows = Vec::with_capacity(max_total.min(1024));
 
     for (cand, quota) in prepared.iter().zip(quotas) {
         if quota == 0 || member_rows.len() >= max_total {

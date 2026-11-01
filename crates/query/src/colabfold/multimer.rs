@@ -6,12 +6,12 @@ use super::{
 };
 use crate::backend::VaultStorage;
 use crate::reader::export::VaultExportExt;
-use crate::reader::search::VaultSearchExt;
+use crate::reader::search::{HomologSearchParams, VaultSearchExt};
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use pvault_core::search::align_query_to_centroid;
+use pvault_core::search::{CompositionBiasMode, ScoringMode, align_query_to_centroid};
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, SeqId, SequenceDelta, TaxId};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -218,10 +218,17 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
 ) -> Vec<ChainTaxCsr> {
     let mut per_chain_tax_csr = Vec::with_capacity(query.chains.len());
     for chain in query.chains {
-        let mut hits = reader.search_homologous_clusters(
+        let mut hits = reader.search_homologous_clusters_with_params(
             chain.residues,
-            query.min_centroid_pct_id.get(),
-            None,
+            &HomologSearchParams {
+                min_pct_id: query.min_centroid_pct_id.get(),
+                min_cov: 0,
+                max_e_value: None,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                pass_mode: query.pass_mode,
+                candidate_seqs: None,
+            },
         );
         hits.truncate(usize::from(query.max_clusters_per_chain.get()));
 

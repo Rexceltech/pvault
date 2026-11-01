@@ -4,14 +4,15 @@
 )]
 
 use flate2::read::GzDecoder;
-use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
+use pvault_core::search::{HomologSearchPassMode, SyncmerBucketId, extract_open_syncmers_residues};
 use pvault_core::types::{
     Percentage, RawClusterMeta, Residue, SYNCMER_SHARD_CLUSTERS, TopologyMode,
 };
 use pvault_query::backend::{LocalMmapStorage, VaultStorage};
 use pvault_query::colabfold::{
-    ChainQuery, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_TOTAL_SEQS, MultiClusterMsaQuery, PairedMsaQuery,
-    ParalogPairingStrategy, TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz,
+    ChainQuery, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER, DEFAULT_MAX_TOTAL_SEQS,
+    MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery, ParalogPairingStrategy,
+    TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz,
 };
 use pvault_query::reader::{MsaHeaderFormat, VaultReader, VaultSearchExt};
 use pvault_query::spool::SectionPayload;
@@ -141,6 +142,7 @@ fn test_multimer_species_and_operon_pairing() {
         max_paired_rows: DEFAULT_MAX_TOTAL_SEQS,
         strategy: ParalogPairingStrategy::BestIdentity,
         header_format: MsaHeaderFormat::Accession,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
     };
     let paired = reader.synthesize_paired_msa(&pair_q).expect("paired");
     assert_eq!(paired.cardinality_header, "#40,40\t1,1");
@@ -813,6 +815,11 @@ fn test_fused_pass3_quartet_into_writer_bit_identical_and_duplicate_mid_last_win
         bytes_cb, bytes_fused,
         "Fused Pass 3 VaultWriter sink and callback sink must produce bit-for-bit identical .pvault archives"
     );
+
+    assert_eq!(DEFAULT_MAX_CLUSTERS.get(), 2_048);
+    assert_eq!(DEFAULT_MAX_TOTAL_SEQS.get(), 10_000);
+    assert_eq!(DEFAULT_MAX_SEQS_PER_CLUSTER.get(), 1_024);
+    assert_eq!(MAX_COLABFOLD_MSA_ROWS, 16_384);
 
     Ok(())
 }

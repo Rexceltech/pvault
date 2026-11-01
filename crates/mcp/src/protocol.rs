@@ -839,8 +839,8 @@ pub struct MaterializeMsaParams {
     pub fasta_query: Option<String>,
     #[serde(default)]
     pub output_path: Option<String>,
-    #[serde(default = "default_max_sequences")]
-    pub max_sequences: usize,
+    #[serde(default)]
+    pub max_sequences: Option<usize>,
     #[serde(default)]
     pub min_pct_id: Option<u8>,
     #[serde(default)]
@@ -964,10 +964,6 @@ impl MaterializeMsaParams {
             (None, None) => Ok(None),
         }
     }
-}
-
-const fn default_max_sequences() -> usize {
-    1000
 }
 
 fn schema_vault_overview() -> Value {
@@ -1130,7 +1126,7 @@ fn schema_materialize_msa() -> Value {
                 "handle_id_or_cluster_id": { "type": "string", "description": "Handle ('h_0001'), cluster_id ('0'), or family ('PF00001')." },
                 "fasta_query": { "type": "string", "description": "FASTA query for ColabFold multimer bundle." },
                 "output_path": { "type": "string", "description": "Output path (.a3m or .tar.gz)." },
-                "max_sequences": { "type": "integer", "description": "Max sequences (default 1000)." },
+                "max_sequences": { "type": "integer", "description": "Max sequences (1000 or 10000)." },
                 "min_pct_id": { "type": "integer", "description": "Min % identity 0..=100." },
                 "min_cov": { "type": "integer", "description": "Min % coverage 0..=100." },
                 "where": { "type": "string", "description": "WHERE filter scope." },

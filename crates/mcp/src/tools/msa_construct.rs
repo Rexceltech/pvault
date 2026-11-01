@@ -11,7 +11,8 @@ use pvault_core::types::{
     RowWindow,
 };
 use pvault_query::colabfold::{
-    ColabFoldSearchMode, MultiClusterMsaQuery, ParalogPairingStrategy, VaultColabFoldExt,
+    ColabFoldSearchMode, DEFAULT_MAX_TOTAL_SEQS, MultiClusterMsaQuery, ParalogPairingStrategy,
+    VaultColabFoldExt,
 };
 use pvault_query::reader::{
     ClusterFacetFilter, ClusterSelector, ColumnConstraint, MsaExportQuery, MsaHeaderFormat,
@@ -48,8 +49,9 @@ impl<S: VaultStorage> McpServer<S> {
         cluster_ids: &[ClusterId],
     ) -> anyhow::Result<Value> {
         let reader = ctx.svc.reader();
-        let max_rows = NonZeroU32::new(u32::try_from(ctx.params.max_sequences).unwrap_or(1000))
-            .unwrap_or(NonZeroU32::MIN);
+        let raw_max = ctx.params.max_sequences.unwrap_or(1_000);
+        let max_rows =
+            NonZeroU32::new(u32::try_from(raw_max).unwrap_or(1_000)).unwrap_or(NonZeroU32::MIN);
         let mut mc_query = MultiClusterMsaQuery::new("query", ctx.query_residues);
         mc_query.min_centroid_pct_id = ctx.min_pct;
         mc_query.max_clusters =
@@ -92,8 +94,11 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<Value> {
         let svc = self.service_for_vault(params.vault.as_deref())?;
         let subsampling = parse_subsampling_mode(params.subsampling.as_deref());
-        let max_seqs = NonZeroU32::new(u32::try_from(params.max_sequences).unwrap_or(1000))
-            .unwrap_or(NonZeroU32::MIN);
+        let max_seqs = params
+            .max_sequences
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(NonZeroU32::new)
+            .unwrap_or(DEFAULT_MAX_TOTAL_SEQS);
 
         let bundle = svc.synthesize_colabfold_with_subsampling(
             fasta_query,
@@ -240,7 +245,7 @@ impl<S: VaultStorage> McpServer<S> {
         } else {
             MsaProjectionMode::QueryProjected(ctx.query_residues)
         };
-        let max_rows = u32::try_from(ctx.params.max_sequences)
+        let max_rows = u32::try_from(ctx.params.max_sequences.unwrap_or(1_000))
             .ok()
             .and_then(NonZeroU32::new);
         let header_format = match ctx.header_format {
