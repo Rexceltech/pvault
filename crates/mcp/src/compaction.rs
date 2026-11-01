@@ -1,7 +1,7 @@
 //! Deterministic Three-Stage MCP Response Compaction & Paging Handoff (`pvault_mcp::compaction`).
 //!
 //! Enforces `INV-5.1` (`< MAX_MCP_RESPONSE_BYTES` = 4,096 UTF-8 bytes on all runtime JSON-RPC
-//! frames) and `MAX_MCP_TOOLS_LIST_BYTES` (16,384 UTF-8 bytes on the static `tools/list` schema
+//! frames) and `MAX_MCP_TOOLS_LIST_BYTES` (8,192 UTF-8 bytes on the static `tools/list` schema
 //! discovery handshake) without discarding computed `ResultSetHandleId` references or scalar
 //! summary telemetry.
 
@@ -11,9 +11,9 @@ use serde_json::{Map, Value, json};
 /// Hard upper bound on any runtime MCP JSON-RPC response (`tools/call`, `initialize`, `ping`, errors).
 pub const MAX_MCP_RESPONSE_BYTES: usize = 4096;
 
-/// Static schema discovery ceiling for `tools/list` so all 11 tools carry explicit JSON Schema
-/// parameter types and self-contained usage descriptions.
-pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 16_384;
+/// Static schema discovery ceiling for `tools/list` (`8 KiB`, `INV-MCP-SURFACE-8`) so all 8 tools
+/// carry explicit JSON Schema parameter types and self-contained usage descriptions.
+pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 8_192;
 
 /// Ordered list of preview array keys eligible for progressive tail trimming in Stage B.
 const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[

@@ -67,7 +67,7 @@ fn verify_handshake_and_scoped_search(
     let list_val: Value = serde_json::from_str(&list_resp)?;
     assert_eq!(
         list_val["result"]["tools"].as_array().map(Vec::len),
-        Some(11)
+        Some(8)
     );
 
     let turn1_str = server.handle_jsonrpc(JsonRpcRequest {
@@ -97,11 +97,9 @@ fn verify_handshake_and_scoped_search(
         id: json!(4),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_search_motif_or_homologs",
+            "name": "pvault_filter_metadata",
             "arguments": {
-                "pattern_or_query_seq": "[AC]-C-D-x(2)-G-H",
-                "mode": "prosite_motif",
-                "where": format!("@{handle_1}")
+                "where": format!("@{handle_1} AND motif = '[AC]-C-D-x(2)-G-H'")
             }
         }),
     })?;
@@ -114,6 +112,10 @@ fn verify_handshake_and_scoped_search(
     assert_eq!(
         turn2_val["result"]["structuredContent"]["matched_seq_count"].as_u64(),
         Some(24)
+    );
+    assert!(
+        turn2_val["result"]["structuredContent"]["records"][0]["motif_spans"].is_array(),
+        "motif_spans must be attached when motif = '...' is present in where"
     );
     Ok(handle_2)
 }
@@ -213,6 +215,12 @@ fn verify_materialization_and_lookup_turns(
     assert_eq!(
         turn6_val["result"]["structuredContent"]["matched_count"].as_u64(),
         Some(4)
+    );
+    assert!(
+        turn6_val["result"]["structuredContent"]["matches"][0]["sequence"]
+            .as_str()
+            .is_some_and(|s| s.len() >= 30),
+        "pvault_lookup_accession must return full sequence by default"
     );
 
     let sliced_a3m = tmp_dir.join("sliced_pf00002.a3m");
@@ -353,7 +361,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         id: json!(21),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_evaluate_construct_violations",
+            "name": "pvault_evaluate_construct",
             "arguments": {
                 "cluster_id": 0,
                 "construct_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
@@ -370,10 +378,11 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         id: json!(210),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_compute_epistatic_rescue",
+            "name": "pvault_evaluate_construct",
             "arguments": {
                 "cluster_id": 0,
-                "construct_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+                "construct_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+                "include_epistasis": true
             }
         }),
     })?;
@@ -387,9 +396,10 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         id: json!(211),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_slice_phylogenetic_subclade",
+            "name": "pvault_inspect_cluster",
             "arguments": {
                 "cluster_id": 0,
+                "slice_subclade": true,
                 "node_id": 0
             }
         }),
@@ -405,7 +415,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         id: json!(22),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_synthesize_multimer_msa",
+            "name": "pvault_materialize_msa",
             "arguments": {
                 "fasta_query": ">A\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n>B\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
                 "output_path": multimer_path.to_str().unwrap(),
@@ -558,7 +568,8 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
     let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
     let mut server = McpServer::new(reader);
 
-    // Request limit=16 so dual-envelope (and raw 16-record array) exceeds 4096 bytes,
+    // Request limit=16 with wide inline fields (`include: ["sequence", "biophysics", "description", "histograms"]`)
+    // so dual-envelope (and raw 16-record array) exceeds 4096 bytes,
     // triggering Stage B envelope deduplication + progressive array tail trimming.
     let resp_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -568,7 +579,8 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
             "name": "pvault_filter_metadata",
             "arguments": {
                 "limit": 16,
-                "sort": "soluble"
+                "sort": "soluble",
+                "include": ["sequence", "biophysics", "description", "histograms"]
             }
         }),
     })?;
@@ -687,13 +699,12 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
     assert_eq!(filt["matched_seq_count"].as_u64(), Some(16));
     assert_eq!(filt["sort"].as_str(), Some("seq_len_asc"));
 
-    // 4. Federated multi-vault search + PROSITE accession field + homolog sorting
+    // 4. Federated multi-vault motif filter + homolog sorting + wide output_path export
     let fed_prosite = server.call_tool(
-        "pvault_search_motif_or_homologs",
+        "pvault_filter_metadata",
         &json!({
             "vault": "all",
-            "mode": "prosite_motif",
-            "pattern_or_query_seq": "A-C-D-E",
+            "where": "motif = 'A-C-D-E'",
             "limit": 4,
             "sort": "len_desc"
         }),
@@ -701,25 +712,68 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
     assert_eq!(fed_prosite["vault"].as_str(), Some("all"));
     assert!(fed_prosite["handle_id"].is_null());
     assert_eq!(fed_prosite["sort"].as_str(), Some("seq_len_desc"));
-    let hits = fed_prosite["top_hits"].as_array().expect("top_hits array");
+    let hits = fed_prosite["records"].as_array().expect("records array");
     assert!(!hits.is_empty());
     assert!(hits[0]["accession"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(hits[0]["vault"].as_str().is_some());
+    assert!(hits[0]["motif_spans"].is_array());
 
     let fed_homolog = server.call_tool(
-        "pvault_search_motif_or_homologs",
+        "pvault_search_homologs",
         &json!({
             "vault": "sprot2503,pfam_a",
             "mode": "homolog_align",
-            "pattern_or_query_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+            "query": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
             "limit": 3,
-            "sort": "members_desc"
+            "sort": "members_desc",
+            "include": ["sequence", "description"]
         }),
     )?;
     assert_eq!(fed_homolog["vault"].as_str(), Some("sprot2503,pfam_a"));
     assert_eq!(fed_homolog["sort"].as_str(), Some("members_desc"));
-    assert!(!fed_homolog["top_hits"].as_array().unwrap().is_empty());
+    let hom_hits = fed_homolog["top_hits"].as_array().unwrap();
+    assert!(!hom_hits.is_empty());
+    assert!(hom_hits[0]["sequence"].as_str().is_some());
+    assert!(hom_hits[0]["description"].as_str().is_some());
+
+    // 5. Wide file export (.tsv, .jsonl, .fasta) on pvault_filter_metadata and pvault_lookup_accession
+    verify_wide_file_exports(&mut server, &tmp_dir)?;
 
     std::fs::remove_dir_all(&tmp_dir)?;
+    Ok(())
+}
+
+fn verify_wide_file_exports<S: pvault_storage::backend::VaultStorage>(
+    server: &mut McpServer<S>,
+    tmp_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let tsv_path = tmp_dir.join("pf00001_wide.tsv");
+    let export_res = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "pfam_a",
+            "where": "family = 'PF00001'",
+            "output_path": tsv_path.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(export_res["exported_rows"].as_u64(), Some(16));
+    assert_eq!(export_res["format"].as_str(), Some("tsv"));
+    let tsv_text = std::fs::read_to_string(&tsv_path)?;
+    assert_eq!(tsv_text.lines().count(), 17); // header + 16 rows
+    assert!(tsv_text.lines().next().unwrap().ends_with("\tsequence"));
+
+    let fasta_path = tmp_dir.join("lookup.fasta");
+    let lookup_exp = server.call_tool(
+        "pvault_lookup_accession",
+        &json!({
+            "vault": "pfam_a",
+            "query": "SEQ_0_0",
+            "output_path": fasta_path.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(lookup_exp["exported_rows"].as_u64(), Some(1));
+    assert_eq!(lookup_exp["format"].as_str(), Some("fasta"));
+    let fasta_text = std::fs::read_to_string(&fasta_path)?;
+    assert!(fasta_text.starts_with(">SEQ_0_0/1-40"));
     Ok(())
 }

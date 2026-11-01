@@ -1,30 +1,107 @@
-//! Cluster Inspection and 3D Backbone Geometry MCP Tools (`pvault_mcp::tools::structure_3d`).
+//! Cluster Inspection, Phylogenetic Subclade Slicing, and 3D Backbone Geometry MCP Tools (`pvault_mcp::tools::structure_3d`).
 
 use crate::McpServer;
 use crate::protocol::{InspectClusterParams, Measure3dGeometryParams};
 use pvault_core::types::MemberPos;
+use pvault_query::reader::{ClusterSelector, TreeBuildQuery, TreeNodeId, VaultTreeExt};
 use pvault_query::service::{DEFAULT_HINGE_AMPLITUDE_RAD, Geometry3dQuery, ResidueContactQuery};
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
 
 impl<S: VaultStorage> McpServer<S> {
-    /// Tool 3: `pvault_inspect_cluster`
+    /// Tool 4: `pvault_inspect_cluster`
     /// Uses `VaultService::inspect_cluster_filtered` backed by $O(1)$ per-`DeltaOp::Match` difference-array
-    /// column profiles.
-    pub(crate) fn tool_inspect_cluster(&self, args: &Value) -> anyhow::Result<Value> {
+    /// column profiles, and optionally slices a phylogenetic subclade (`slice_subclade`, `node_id`,
+    /// `algorithm`, `asr_model`, `sdp_rules`, `max_leaves`) to mint a subclade `@h_xxxx` handle and
+    /// reconstruct the ancestral sequence.
+    pub(crate) fn tool_inspect_cluster(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: InspectClusterParams = serde_json::from_value(args.clone())?;
+        let phy_opt = params.resolve_phylogeny_spec()?;
         let (concrete_vname, svc) = self.resolve_smart_primary_vault(
             params.vault.as_deref(),
             params.family_name.as_deref(),
             params.where_clause.as_deref(),
         )?;
+        let concrete_vault_opt = Some(concrete_vname.as_str());
         let selector =
             Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
-        let where_bm = self.resolve_optional_where_bitmap(
+        let mut where_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
             &svc,
-            Some(concrete_vname.as_str()),
+            concrete_vault_opt,
         )?;
+
+        if let Some(phy) = phy_opt {
+            let reader = svc.reader();
+            let cluster_id = reader.resolve_cluster(selector)?;
+            if !phy.sdp_constraints.is_empty() {
+                let sdp_bm = svc.filter_cluster_by_column_constraints(
+                    ClusterSelector::ById(cluster_id),
+                    where_bm.as_ref(),
+                    &phy.sdp_constraints,
+                )?;
+                where_bm = Some(sdp_bm);
+            }
+            let mut tree_query = TreeBuildQuery::new(cluster_id);
+            tree_query.filtered_seqs = where_bm.as_ref();
+            tree_query.algorithm = phy.algorithm;
+            tree_query.max_leaves = phy.max_leaves;
+
+            let tree = reader.compute_cluster_phylogeny(&tree_query)?;
+            let target_node = phy.node_id.or(tree.root).unwrap_or(TreeNodeId::ROOT_ZERO);
+            let clade_bm = tree
+                .clade_bitmap(target_node)
+                .ok_or_else(|| anyhow::anyhow!("Invalid phylogenetic TreeNodeId"))?;
+            let asr = tree.reconstruct_ancestral_node(target_node, phy.asr_model)?;
+            let seq_preview = if asr.ancestral_fasta_sequence.len() > 160 {
+                format!("{}...", &asr.ancestral_fasta_sequence[..160])
+            } else {
+                asr.ancestral_fasta_sequence.clone()
+            };
+            let newick_preview = if tree.newick.len() > 240 {
+                format!("{}...", &tree.newick[..240])
+            } else {
+                tree.newick.clone()
+            };
+            let entry = self.store_handle_for_vault(reader, concrete_vault_opt, clade_bm.clone());
+
+            let mut dto = svc.inspect_cluster_filtered(
+                ClusterSelector::ById(cluster_id),
+                3,
+                Some(&clade_bm),
+            )?;
+            dto.top_tax_ids.truncate(3);
+            if let Some(ref mut sc) = dto.spatial_conservation {
+                sc.top_surface_hotspots.truncate(2);
+            }
+            let mut val = serde_json::to_value(dto)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("vault".to_owned(), json!(concrete_vname));
+                obj.insert("handle_id".to_owned(), json!(entry.handle_id));
+                obj.insert("algorithm".to_owned(), json!(phy.algorithm.as_str()));
+                obj.insert(
+                    "sampled_leaf_count".to_owned(),
+                    json!(tree.sampled_leaf_count),
+                );
+                obj.insert("node_id".to_owned(), json!(target_node.get()));
+                obj.insert(
+                    "subclade_seq_count".to_owned(),
+                    json!(entry.seq_bitmap.len()),
+                );
+                obj.insert("newick_preview".to_owned(), json!(newick_preview));
+                obj.insert(
+                    "ancestral_reconstruction".to_owned(),
+                    json!({
+                        "node_id": asr.node_id.get(),
+                        "model": asr.model.as_str(),
+                        "mean_posterior_prob": asr.mean_posterior_prob,
+                        "ambiguous_column_count": asr.ambiguous_column_count,
+                        "ancestral_sequence_preview": seq_preview,
+                    }),
+                );
+            }
+            return Ok(val);
+        }
 
         let mut dto = svc.inspect_cluster_filtered(selector, 5, where_bm.as_ref())?;
         dto.top_tax_ids.truncate(5);
@@ -38,7 +115,7 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(val)
     }
 
-    /// Tool 4: `pvault_measure_3d_geometry`
+    /// Tool 5: `pvault_measure_3d_geometry`
     /// Uses local anchored `NeRF` segment reconstruction
     /// via `VaultService::measure_3d_geometry` or `measure_3d_by_accession`, returning Kabsch TM-score
     /// and superposition-free Cα lDDT, with optional PDB file export (`output_pdb_path`, `state_idx`).

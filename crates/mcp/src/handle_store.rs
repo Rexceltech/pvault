@@ -100,6 +100,13 @@ impl ResultSetEntry {
     }
 }
 
+/// Snapshot of active handle count and total byte footprint in a [`ResultSetStore`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandleStoreStats {
+    pub active_handles: usize,
+    pub total_bytes: u64,
+}
+
 /// Bounded FIFO store for active `ResultSetEntry` handles (`MAX_ACTIVE_HANDLES = 256`, `MAX_TOTAL_HANDLE_BYTES`).
 #[derive(Debug)]
 pub struct ResultSetStore {
@@ -141,8 +148,29 @@ impl ResultSetStore {
 
     #[inline]
     #[must_use]
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn stats(&self) -> HandleStoreStats {
+        HandleStoreStats {
+            active_handles: self.handles.len(),
+            total_bytes: self.total_bytes,
+        }
     }
 
     /// Allocates and stores a bounded `ResultSetEntry`, evicting the oldest handle(s) if either

@@ -17,13 +17,16 @@ pub mod protocol;
 pub mod tools;
 
 pub use compaction::{MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES, ToolEnvelopeMode};
-pub use handle_store::{MAX_ACTIVE_HANDLES, ResultSetEntry, ResultSetHandleId, ResultSetStore};
+pub use handle_store::{
+    HandleStoreStats, MAX_ACTIVE_HANDLES, ResultSetEntry, ResultSetHandleId, ResultSetStore,
+};
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpDispatchOutcome, McpProtocolVersion,
 };
 pub use pvault_query::service::StoredEnsemble3D;
 
 use crate::protocol::list_tools_payload;
+use pvault_core::types::{ByteBudget, ItemCountCeiling};
 use pvault_query::dsl::{FieldPredicate, FilterExpr};
 use pvault_query::reader::ClusterSelector;
 use pvault_query::service::VaultService;
@@ -118,6 +121,24 @@ impl<S: VaultStorage> McpServer<S> {
     pub fn with_artifact_sink(mut self, sink: ArtifactUrlSink) -> Self {
         self.artifact_sink = Some(sink);
         self
+    }
+
+    /// Overrides the per-session `ResultSetStore` handle count and byte ceilings (`INV-MCP-DAU-MEM-BOUND`).
+    #[must_use]
+    pub fn with_handle_limits(
+        mut self,
+        max_handles: ItemCountCeiling,
+        max_bytes: ByteBudget,
+    ) -> Self {
+        self.handles = ResultSetStore::with_limits(max_handles, max_bytes);
+        self
+    }
+
+    /// Returns a snapshot of active `ResultSetHandleId` count and total byte usage in this session.
+    #[inline]
+    #[must_use]
+    pub fn handle_store_stats(&self) -> HandleStoreStats {
+        self.handles.stats()
     }
 
     /// Returns the configured default vault name.
@@ -576,20 +597,17 @@ impl<S: VaultStorage> McpServer<S> {
         }
     }
 
-    /// Executes one of the 11 `pvault_*` MCP tools.
+    /// Executes one of the 8 consolidated `pvault_*` MCP tools (`INV-MCP-SURFACE-8`).
     pub fn call_tool(&mut self, name: &str, args: &Value) -> anyhow::Result<Value> {
         match name {
             "pvault_vault_overview" => self.tool_vault_overview(args),
-            "pvault_filter_metadata" => self.tool_filter_metadata(args),
             "pvault_lookup_accession" => self.tool_lookup_accession(args),
-            "pvault_search_motif_or_homologs" => self.tool_search_motif_or_homologs(args),
+            "pvault_filter_metadata" => self.tool_filter_metadata(args),
+            "pvault_search_homologs" => self.tool_search_homologs(args),
             "pvault_inspect_cluster" => self.tool_inspect_cluster(args),
             "pvault_measure_3d_geometry" => self.tool_measure_3d_geometry(args),
             "pvault_materialize_msa" => self.tool_materialize_msa(args),
-            "pvault_synthesize_multimer_msa" => self.tool_synthesize_multimer_msa(args),
-            "pvault_evaluate_construct_violations" => self.tool_evaluate_construct_violations(args),
-            "pvault_compute_epistatic_rescue" => self.tool_compute_epistatic_rescue(args),
-            "pvault_slice_phylogenetic_subclade" => self.tool_slice_phylogenetic_subclade(args),
+            "pvault_evaluate_construct" => self.tool_evaluate_construct(args),
             _ => anyhow::bail!("Unknown tool: {name}"),
         }
     }
