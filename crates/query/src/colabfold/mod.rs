@@ -668,13 +668,14 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
     let quotas = compute_stratified_cluster_quotas(&capacities, max_total);
 
     let mut emitted_seq_ids = RoaringBitmap::new();
-    let mut member_rows = Vec::with_capacity(max_total.min(1024));
+    let mut cluster_iters = Vec::with_capacity(prepared.len());
+    let mut total_decoded = 0usize;
 
     for (cand, quota) in prepared.iter().zip(quotas) {
-        if quota == 0 || member_rows.len() >= max_total {
+        if quota == 0 || total_decoded >= max_total {
             continue;
         }
-        let effective_quota = quota.min(max_total.saturating_sub(member_rows.len()));
+        let effective_quota = quota.min(max_total.saturating_sub(total_decoded));
         let selected_raw_ids = if let Some(ref bm) = cand.filtered_bitmap {
             let candidates: Vec<u32> = bm
                 .iter()
@@ -705,7 +706,22 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
             &selected_raw_ids,
             header_format,
         )?;
-        member_rows.extend(decoded_cluster_rows);
+        total_decoded += decoded_cluster_rows.len();
+        cluster_iters.push(decoded_cluster_rows.into_iter());
+    }
+
+    let mut member_rows = Vec::with_capacity(total_decoded);
+    loop {
+        let mut progressed = false;
+        for iter in &mut cluster_iters {
+            if let Some(row) = iter.next() {
+                member_rows.push(row);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
     }
 
     Ok((member_rows, total_candidate_seqs))
