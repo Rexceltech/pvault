@@ -1764,17 +1764,60 @@ const fn i8_to_u8_biased(v: i8) -> u8 {
     v.cast_unsigned() ^ 0x80
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ZoneByteAccessor {
+    min_offset: u8,
+    max_offset: u8,
+    xor_bias: u8,
+}
+
+impl ZoneByteAccessor {
+    #[inline]
+    const fn for_metric(metric: BiophysicsMetric) -> Self {
+        let (min_offset, max_offset, xor_bias) = match metric {
+            BiophysicsMetric::IsoelectricPoint | BiophysicsMetric::MolecularWeightDa => (0, 12, 0),
+            BiophysicsMetric::Gravy => (1, 13, 0x80),
+            BiophysicsMetric::NetChargePh74 => (2, 14, 0x80),
+            BiophysicsMetric::ShannonEntropyBits => (3, 15, 0),
+            BiophysicsMetric::AliphaticIndex => (4, 16, 0),
+            BiophysicsMetric::CysCount => (5, 17, 0),
+            BiophysicsMetric::ProCount => (6, 18, 0),
+            BiophysicsMetric::TrpTyrCount => (7, 19, 0),
+            BiophysicsMetric::AromaticPct => (8, 20, 0),
+            BiophysicsMetric::FractionChargedResidues => (9, 21, 0),
+            BiophysicsMetric::Uv280Extinction => (10, 22, 0),
+            BiophysicsMetric::MaxHydropathyWindow19 => (11, 23, 0x80),
+            BiophysicsMetric::CysPct => (28, 29, 0),
+        };
+        Self {
+            min_offset,
+            max_offset,
+            xor_bias,
+        }
+    }
+
+    #[inline]
+    fn extract_zone_bounds(self, zone: &RawClusterBiophysZone) -> (u8, u8) {
+        let bytes: &[u8; 32] = bytemuck::cast_ref(zone);
+        let lo = bytes[(self.min_offset & 31) as usize] ^ self.xor_bias;
+        let hi = bytes[(self.max_offset & 31) as usize] ^ self.xor_bias;
+        (lo, hi)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CompiledBiophysRepr {
     /// 256-bit lookup table over quantized byte index `0..=255`, paired with the pre-resolved
-    /// `SoA` column ID, valid domain mask, optional closed contiguous interval `(p_lo, p_hi)`,
-    /// and total active quantized bins (`0..=256`).
+    /// `SoA` column ID, direct `RawClusterBiophysZone` byte offsets (`INV-ZONE-OFFSET-DIRECT-LUT`),
+    /// valid domain mask, optional closed contiguous interval `(p_lo, p_hi)`, and total active
+    /// quantized bins (`0..=256`).
     ByteLut {
         lut: [u64; 4],
         domain_mask: [u64; 4],
         single_interval: Option<(u8, u8)>,
         active_bins: u16,
         col_id: BiophysicsColumnId,
+        zone_acc: ZoneByteAccessor,
     },
     /// Sorted, non-overlapping inclusive intervals `(lo, hi)` of deca-Daltons (`0..=65535`) for `MolecularWeightDa`.
     MwDecaIntervals(Vec<(u16, u16)>),
@@ -1860,6 +1903,7 @@ impl CompiledBiophysPredicate {
                 single_interval,
                 active_bins,
                 col_id,
+                zone_acc: ZoneByteAccessor::for_metric(metric),
             },
         }
     }
@@ -1961,6 +2005,7 @@ impl CompiledBiophysPredicate {
                 single_interval,
                 active_bins,
                 col_id,
+                zone_acc: ZoneByteAccessor::for_metric(metric),
             },
         }
     }
@@ -1997,6 +2042,7 @@ impl CompiledBiophysPredicate {
             | BiophysicsMetric::MaxHydropathyWindow19
             | BiophysicsMetric::MolecularWeightDa => (255, BiophysicsColumnId::CysCount),
         };
+        let zone_acc = ZoneByteAccessor::for_metric(metric);
         let domain_mask = bitmask_256_range(0, idx_hi);
         if min_bin > idx_hi {
             return Self {
@@ -2007,6 +2053,7 @@ impl CompiledBiophysPredicate {
                     single_interval: None,
                     active_bins: 0,
                     col_id,
+                    zone_acc,
                 },
             };
         }
@@ -2020,6 +2067,7 @@ impl CompiledBiophysPredicate {
                 single_interval: Some((min_bin, idx_hi)),
                 active_bins,
                 col_id,
+                zone_acc,
             },
         }
     }
@@ -2045,6 +2093,7 @@ impl CompiledBiophysPredicate {
                 single_interval: Some((lo_biased, 255)),
                 active_bins,
                 col_id,
+                zone_acc: ZoneByteAccessor::for_metric(metric),
             },
         }
     }
@@ -2227,7 +2276,7 @@ impl CompiledBiophysPredicate {
     }
 
     /// Classifies a cluster's [`RawClusterBiophysZone`] into [`ZoneMatch::AllMatch`],
-    /// [`ZoneMatch::NoneMatch`], or [`ZoneMatch::SomeMayMatch`] in $O(1)$.
+    /// [`ZoneMatch::NoneMatch`], or [`ZoneMatch::SomeMayMatch`] in $O(1)$ (`INV-ZONE-OFFSET-DIRECT-LUT`).
     #[inline]
     #[must_use]
     pub fn evaluate_zone(&self, zone: &RawClusterBiophysZone) -> ZoneMatch {
@@ -2235,37 +2284,10 @@ impl CompiledBiophysPredicate {
             CompiledBiophysRepr::ByteLut {
                 lut,
                 single_interval,
+                zone_acc,
                 ..
             } => {
-                let (lo, hi) = match self.metric {
-                    BiophysicsMetric::IsoelectricPoint => (zone.min.pi_q, zone.max.pi_q),
-                    BiophysicsMetric::Gravy => (
-                        i8_to_u8_biased(zone.min.gravy_q),
-                        i8_to_u8_biased(zone.max.gravy_q),
-                    ),
-                    BiophysicsMetric::NetChargePh74 => (
-                        i8_to_u8_biased(zone.min.charge_q),
-                        i8_to_u8_biased(zone.max.charge_q),
-                    ),
-                    BiophysicsMetric::ShannonEntropyBits => {
-                        (zone.min.entropy_q, zone.max.entropy_q)
-                    }
-                    BiophysicsMetric::AliphaticIndex => (zone.min.ai_q, zone.max.ai_q),
-                    BiophysicsMetric::CysCount => (zone.min.cys, zone.max.cys),
-                    BiophysicsMetric::ProCount => (zone.min.pro, zone.max.pro),
-                    BiophysicsMetric::TrpTyrCount => (zone.min.trp_tyr, zone.max.trp_tyr),
-                    BiophysicsMetric::AromaticPct => {
-                        (zone.min.aromatic_pct_q, zone.max.aromatic_pct_q)
-                    }
-                    BiophysicsMetric::FractionChargedResidues => (zone.min.fcr_q, zone.max.fcr_q),
-                    BiophysicsMetric::Uv280Extinction => (zone.min.a280_q, zone.max.a280_q),
-                    BiophysicsMetric::MaxHydropathyWindow19 => (
-                        i8_to_u8_biased(zone.min.max_hydro_19_q),
-                        i8_to_u8_biased(zone.max.max_hydro_19_q),
-                    ),
-                    BiophysicsMetric::CysPct => (zone.min_cys_pct_q, zone.max_cys_pct_q),
-                    BiophysicsMetric::MolecularWeightDa => unreachable!(),
-                };
+                let (lo, hi) = zone_acc.extract_zone_bounds(zone);
                 if lo > hi {
                     return ZoneMatch::NoneMatch;
                 }
@@ -2278,19 +2300,32 @@ impl CompiledBiophysPredicate {
                         ZoneMatch::SomeMayMatch
                     };
                 }
-                let mask = bitmask_256_range(lo, hi);
-                let h0 = lut[0] & mask[0];
-                let h1 = lut[1] & mask[1];
-                let h2 = lut[2] & mask[2];
-                let h3 = lut[3] & mask[3];
-                if (h0 | h1 | h2 | h3) == 0 {
-                    ZoneMatch::NoneMatch
-                } else if h0 == mask[0] && h1 == mask[1] && h2 == mask[2] && h3 == mask[3] {
-                    ZoneMatch::AllMatch
-                } else {
-                    ZoneMatch::SomeMayMatch
-                }
+                Self::evaluate_zone_byte_lut_multirange(lut, lo, hi)
             }
+            CompiledBiophysRepr::MwDecaIntervals(_)
+            | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => self.evaluate_zone_complex(zone),
+        }
+    }
+
+    #[inline(never)]
+    fn evaluate_zone_byte_lut_multirange(lut: &[u64; 4], lo: u8, hi: u8) -> ZoneMatch {
+        let mask = bitmask_256_range(lo, hi);
+        let h0 = lut[0] & mask[0];
+        let h1 = lut[1] & mask[1];
+        let h2 = lut[2] & mask[2];
+        let h3 = lut[3] & mask[3];
+        if (h0 | h1 | h2 | h3) == 0 {
+            ZoneMatch::NoneMatch
+        } else if h0 == mask[0] && h1 == mask[1] && h2 == mask[2] && h3 == mask[3] {
+            ZoneMatch::AllMatch
+        } else {
+            ZoneMatch::SomeMayMatch
+        }
+    }
+
+    #[inline(never)]
+    fn evaluate_zone_complex(&self, zone: &RawClusterBiophysZone) -> ZoneMatch {
+        match &self.repr {
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 let z_min = zone.min_mw_deca_da;
                 let z_max = zone.max_mw_deca_da;
@@ -2330,6 +2365,7 @@ impl CompiledBiophysPredicate {
                     ZoneMatch::SomeMayMatch
                 }
             }
+            CompiledBiophysRepr::ByteLut { .. } => ZoneMatch::NoneMatch,
         }
     }
 
@@ -2806,7 +2842,7 @@ impl<'a> SoaBiophysView<'a> {
     }
 
     /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s for a single sequence `seq_idx`
-    /// touching only the referenced `1 B/seq` columns (`INV-CENTROID-ZONE-SHORTCIRCUIT`).
+    /// touching only the referenced `1 B/seq` columns (`INV-CENTROID-ZONE-SHORTCIRCUIT` & `INV-EVAL-MEMBER-HOT-BYTELUT`).
     #[inline]
     #[must_use]
     pub fn evaluate_member(
@@ -2815,6 +2851,9 @@ impl<'a> SoaBiophysView<'a> {
         seq_idx: usize,
         seq_len: u16,
     ) -> bool {
+        if seq_idx >= self.num_seqs {
+            return false;
+        }
         for cp in preds {
             let matched = match &cp.repr {
                 CompiledBiophysRepr::ByteLut {
@@ -2823,35 +2862,16 @@ impl<'a> SoaBiophysView<'a> {
                     col_id,
                     ..
                 } => {
-                    let Some(&val) = self.columns[col_id.as_usize()].get(seq_idx) else {
-                        return false;
-                    };
+                    let val = self.columns[col_id.as_usize()][seq_idx];
                     if let Some((lo, hi)) = *single_interval {
                         val.wrapping_sub(lo) <= hi.wrapping_sub(lo)
                     } else {
                         (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
                     }
                 }
-                CompiledBiophysRepr::MwDecaIntervals(ivs) => {
-                    let Some(&mass_q) =
-                        self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()].get(seq_idx)
-                    else {
-                        return false;
-                    };
-                    let mw_deca = member_mw_deca_da(seq_len, mass_q);
-                    ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
-                }
-                CompiledBiophysRepr::CoupledHydro19TrpTyr {
-                    req_biased_by_wy, ..
-                } => {
-                    let (Some(&hydro_b), Some(&wy)) = (
-                        self.columns[BiophysicsColumnId::MaxHydropathyWindow19.as_usize()]
-                            .get(seq_idx),
-                        self.columns[BiophysicsColumnId::TrpTyrCount.as_usize()].get(seq_idx),
-                    ) else {
-                        return false;
-                    };
-                    hydro_b >= req_biased_by_wy[(wy as usize).min(31)]
+                CompiledBiophysRepr::MwDecaIntervals(_)
+                | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => {
+                    self.evaluate_member_complex(cp, seq_idx, seq_len)
                 }
             };
             if !matched {
@@ -2859,6 +2879,38 @@ impl<'a> SoaBiophysView<'a> {
             }
         }
         true
+    }
+
+    #[inline(never)]
+    fn evaluate_member_complex(
+        &self,
+        cp: &CompiledBiophysPredicate,
+        seq_idx: usize,
+        seq_len: u16,
+    ) -> bool {
+        match &cp.repr {
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                let Some(&mass_q) =
+                    self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()].get(seq_idx)
+                else {
+                    return false;
+                };
+                let mw_deca = member_mw_deca_da(seq_len, mass_q);
+                ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
+            }
+            CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy, ..
+            } => {
+                let (Some(&hydro_b), Some(&wy)) = (
+                    self.columns[BiophysicsColumnId::MaxHydropathyWindow19.as_usize()].get(seq_idx),
+                    self.columns[BiophysicsColumnId::TrpTyrCount.as_usize()].get(seq_idx),
+                ) else {
+                    return false;
+                };
+                hydro_b >= req_biased_by_wy[(wy as usize).min(31)]
+            }
+            CompiledBiophysRepr::ByteLut { .. } => false,
+        }
     }
 }
 
@@ -3253,6 +3305,78 @@ mod tests {
                 };
                 assert_eq!(member_mw_deca_da(seq_len, q), expected);
             }
+        }
+    }
+
+    #[test]
+    fn test_zone_byte_accessor_matches_raw_cluster_biophys_zone_fields() {
+        let zone = RawClusterBiophysZone {
+            min: RawSeqBiophys {
+                pi_q: 11,
+                gravy_q: -42,
+                charge_q: -17,
+                entropy_q: 88,
+                ai_q: 33,
+                cys: 2,
+                pro: 4,
+                trp_tyr: 3,
+                aromatic_pct_q: 19,
+                fcr_q: 27,
+                a280_q: 54,
+                max_hydro_19_q: -9,
+            },
+            max: RawSeqBiophys {
+                pi_q: 211,
+                gravy_q: 64,
+                charge_q: 35,
+                entropy_q: 199,
+                ai_q: 144,
+                cys: 12,
+                pro: 18,
+                trp_tyr: 15,
+                aromatic_pct_q: 95,
+                fcr_q: 110,
+                a280_q: 180,
+                max_hydro_19_q: 72,
+            },
+            min_mw_deca_da: 1200,
+            max_mw_deca_da: 4800,
+            min_cys_pct_q: 7,
+            max_cys_pct_q: 43,
+            mean_res_mass_q: 105,
+            reserved: 0,
+        };
+        let cases = [
+            (BiophysicsMetric::IsoelectricPoint, (11, 211)),
+            (
+                BiophysicsMetric::Gravy,
+                (i8_to_u8_biased(-42), i8_to_u8_biased(64)),
+            ),
+            (
+                BiophysicsMetric::NetChargePh74,
+                (i8_to_u8_biased(-17), i8_to_u8_biased(35)),
+            ),
+            (BiophysicsMetric::ShannonEntropyBits, (88, 199)),
+            (BiophysicsMetric::AliphaticIndex, (33, 144)),
+            (BiophysicsMetric::CysCount, (2, 12)),
+            (BiophysicsMetric::ProCount, (4, 18)),
+            (BiophysicsMetric::TrpTyrCount, (3, 15)),
+            (BiophysicsMetric::AromaticPct, (19, 95)),
+            (BiophysicsMetric::FractionChargedResidues, (27, 110)),
+            (BiophysicsMetric::Uv280Extinction, (54, 180)),
+            (
+                BiophysicsMetric::MaxHydropathyWindow19,
+                (i8_to_u8_biased(-9), i8_to_u8_biased(72)),
+            ),
+            (BiophysicsMetric::CysPct, (7, 43)),
+        ];
+        for (metric, expected) in cases {
+            let acc = ZoneByteAccessor::for_metric(metric);
+            assert_eq!(
+                acc.extract_zone_bounds(&zone),
+                expected,
+                "mismatch for {metric:?}"
+            );
         }
     }
 }

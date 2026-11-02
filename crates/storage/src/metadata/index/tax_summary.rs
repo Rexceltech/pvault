@@ -135,6 +135,7 @@ pub struct TaxonomicSummary {
 struct TaxAccumScratch {
     counts: Vec<u32>,
     touched_ranks: Vec<u32>,
+    dirty_prefix_len: usize,
 }
 
 impl TaxAccumScratch {
@@ -143,11 +144,17 @@ impl TaxAccumScratch {
         Self {
             counts: Vec::new(),
             touched_ranks: Vec::new(),
+            dirty_prefix_len: 0,
         }
     }
 
     #[inline]
     fn reset_and_trim_high_water(&mut self) {
+        if self.dirty_prefix_len > 0 {
+            let end = self.dirty_prefix_len.min(self.counts.len());
+            self.counts[..end].fill(0);
+            self.dirty_prefix_len = 0;
+        }
         for &rank_u32 in &self.touched_ranks {
             if let Some(slot) = self.counts.get_mut(rank_u32 as usize) {
                 *slot = 0;
@@ -174,14 +181,15 @@ struct TlsTaxAccumGuard {
 
 impl TlsTaxAccumGuard {
     #[inline]
-    fn acquire(tax_dir_count: usize) -> Self {
+    fn acquire(required_len: usize) -> Self {
         let mut scratch = TLS_TAX_ACCUM
             .with(std::cell::Cell::take)
             .unwrap_or_else(TaxAccumScratch::new);
-        if scratch.counts.len() < tax_dir_count {
-            scratch.counts.resize(tax_dir_count, 0);
+        if scratch.counts.len() < required_len {
+            scratch.counts.resize(required_len, 0);
         }
         scratch.touched_ranks.clear();
+        scratch.dirty_prefix_len = 0;
         Self {
             scratch: Some(scratch),
         }
@@ -308,6 +316,55 @@ fn accumulate_u32_span(
 }
 
 #[inline]
+fn accumulate_u16_span_direct_1based(
+    slice: &[u8],
+    start_idx: usize,
+    end_idx: usize,
+    counts_1based: &mut [u32; 65_536],
+) {
+    let Some(sub) = slice.get(start_idx * 2..end_idx * 2) else {
+        return;
+    };
+    for &pair in sub.as_chunks::<2>().0 {
+        let rank = u16::from_le_bytes(pair) as usize;
+        counts_1based[rank] = counts_1based[rank].saturating_add(1);
+    }
+}
+
+#[inline]
+fn accumulate_u32_span_direct_1based(
+    slice: &[u8],
+    start_idx: usize,
+    end_idx: usize,
+    counts_1based: &mut [u32],
+) {
+    let Some(sub) = slice.get(start_idx * 4..end_idx * 4) else {
+        return;
+    };
+    for &quad in sub.as_chunks::<4>().0 {
+        let rank = u32::from_le_bytes(quad) as usize;
+        if let Some(slot) = counts_1based.get_mut(rank) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+}
+
+#[inline]
+fn push_bounded_top_k_tax(top_k: &mut Vec<TaxRankCount>, candidate: TaxRankCount, limit: usize) {
+    if limit == 0 {
+        return;
+    }
+    if top_k.len() == limit && !candidate.cmp_desc_count_then_rank(top_k[limit - 1]).is_lt() {
+        return;
+    }
+    let pos = top_k.partition_point(|&x| x.cmp_desc_count_then_rank(candidate).is_le());
+    top_k.insert(pos, candidate);
+    if top_k.len() > limit {
+        top_k.truncate(limit);
+    }
+}
+
+#[inline]
 fn for_each_contiguous_bitmap_span<F>(
     members: &RoaringBitmap,
     chunk_start_seq: u32,
@@ -395,11 +452,48 @@ impl MetadataIndex {
         }
     }
 
-    pub(in crate::metadata) fn accumulate_seq_tax_counts_parallel(
+    #[inline]
+    fn accumulate_chunk_direct_1based(
+        slice: &[u8],
+        members: &RoaringBitmap,
+        chunk_start_seq: u32,
+        chunk_end_seq: u64,
+        max_idx: usize,
+        is_u16: bool,
+        counts_1based: &mut [u32],
+    ) {
+        if is_u16 && let Some(counts_u16) = counts_1based.first_chunk_mut::<65_536>() {
+            for_each_contiguous_bitmap_span(
+                members,
+                chunk_start_seq,
+                chunk_end_seq,
+                max_idx,
+                |run_start, run_end| {
+                    accumulate_u16_span_direct_1based(slice, run_start, run_end, counts_u16);
+                },
+            );
+        } else {
+            for_each_contiguous_bitmap_span(
+                members,
+                chunk_start_seq,
+                chunk_end_seq,
+                max_idx,
+                |run_start, run_end| {
+                    accumulate_u32_span_direct_1based(slice, run_start, run_end, counts_1based);
+                },
+            );
+        }
+    }
+
+    fn accumulate_dense_1based_with_tls<R, F>(
         &self,
         members: &RoaringBitmap,
         tax_dir_count: usize,
-    ) -> Vec<TaxRankCount> {
+        consume: F,
+    ) -> R
+    where
+        F: FnOnce(&mut [u32]) -> R,
+    {
         let is_u16 = self.data.seq_tax_u16_count > 0;
         let max_idx = if is_u16 {
             self.data.seq_tax_u16_count
@@ -407,7 +501,7 @@ impl MetadataIndex {
             self.data.seq_tax_u32_count
         };
         if max_idx == 0 || tax_dir_count == 0 {
-            return Vec::new();
+            return consume(&mut []);
         }
         let span = if is_u16 {
             self.data.seq_tax_u16_span.clone()
@@ -415,7 +509,12 @@ impl MetadataIndex {
             self.data.seq_tax_u32_span.clone()
         };
         let Some(slice) = self.data.raw_bytes.get(span) else {
-            return Vec::new();
+            return consume(&mut []);
+        };
+        let dense_len = if is_u16 {
+            65_536usize.max(tax_dir_count + 1)
+        } else {
+            tax_dir_count + 1
         };
 
         let target_chunks = rayon::current_num_threads().clamp(4, 16);
@@ -423,68 +522,80 @@ impl MetadataIndex {
         let chunk_len = blocks_per_chunk * 65_536;
         let num_chunks = max_idx.div_ceil(chunk_len);
 
-        let chunk_sparse: Vec<Vec<TaxRankCount>> = (0..num_chunks)
+        let mut merged_guard = (0..num_chunks)
             .into_par_iter()
-            .map(|chunk_idx| {
-                let start_idx = chunk_idx * chunk_len;
-                let end_idx = (start_idx + chunk_len).min(max_idx);
-                let Ok(chunk_start_seq) = u32::try_from(start_idx) else {
-                    return Vec::new();
-                };
-                let chunk_end_seq = end_idx as u64;
-                collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched_ranks| {
-                    if is_u16 {
-                        for_each_contiguous_bitmap_span(
+            .fold(
+                || {
+                    let mut g = TlsTaxAccumGuard::acquire(dense_len);
+                    g.get_mut().dirty_prefix_len = dense_len;
+                    g
+                },
+                |mut g, chunk_idx| {
+                    let start_idx = chunk_idx * chunk_len;
+                    let end_idx = (start_idx + chunk_len).min(max_idx);
+                    if let Ok(chunk_start_seq) = u32::try_from(start_idx) {
+                        let counts_1based = &mut g.get_mut().counts[..dense_len];
+                        Self::accumulate_chunk_direct_1based(
+                            slice,
                             members,
                             chunk_start_seq,
-                            chunk_end_seq,
+                            end_idx as u64,
                             max_idx,
-                            |run_start, run_end| {
-                                accumulate_u16_span(
-                                    slice,
-                                    run_start,
-                                    run_end,
-                                    tax_dir_count,
-                                    counts,
-                                    touched_ranks,
-                                );
-                            },
-                        );
-                    } else {
-                        for_each_contiguous_bitmap_span(
-                            members,
-                            chunk_start_seq,
-                            chunk_end_seq,
-                            max_idx,
-                            |run_start, run_end| {
-                                accumulate_u32_span(
-                                    slice,
-                                    run_start,
-                                    run_end,
-                                    tax_dir_count,
-                                    counts,
-                                    touched_ranks,
-                                );
-                            },
+                            is_u16,
+                            counts_1based,
                         );
                     }
-                })
+                    g
+                },
+            )
+            .reduce_with(|mut g_a, mut g_b| {
+                let active_end = tax_dir_count + 1;
+                let dst = &mut g_a.get_mut().counts[1..active_end];
+                let src = &mut g_b.get_mut().counts[1..active_end];
+                for (d, s) in dst.iter_mut().zip(src.iter_mut()) {
+                    *d = d.saturating_add(*s);
+                    *s = 0;
+                }
+                g_b.get_mut().counts[0] = 0;
+                g_b.get_mut().dirty_prefix_len = 0;
+                g_a
             })
-            .collect();
+            .unwrap_or_else(|| {
+                let mut g = TlsTaxAccumGuard::acquire(dense_len);
+                g.get_mut().dirty_prefix_len = dense_len;
+                g
+            });
 
-        collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched_ranks| {
-            for pairs in &chunk_sparse {
-                for &rc in pairs {
-                    let rank_idx = rc.rank_usize();
-                    if rank_idx < tax_dir_count {
-                        let prev = counts[rank_idx];
-                        if prev == 0 {
-                            touched_ranks.push(rc.rank_idx);
-                        }
-                        counts[rank_idx] = prev.saturating_add(rc.count.get());
+        let scratch = merged_guard.get_mut();
+        let active_end = tax_dir_count + 1;
+        scratch.counts[0] = 0;
+        let res = consume(&mut scratch.counts[..active_end]);
+        scratch.dirty_prefix_len = 0;
+        res
+    }
+
+    pub(in crate::metadata) fn accumulate_seq_tax_counts_parallel(
+        &self,
+        members: &RoaringBitmap,
+        tax_dir_count: usize,
+    ) -> Vec<TaxRankCount> {
+        self.accumulate_dense_1based_with_tls(members, tax_dir_count, |counts_1based| {
+            if counts_1based.len() <= 1 {
+                return Vec::new();
+            }
+            let mut pairs = Vec::new();
+            for (rank_idx, slot) in counts_1based[1..].iter_mut().enumerate() {
+                let cnt = *slot;
+                if cnt > 0 {
+                    *slot = 0;
+                    if let Ok(rank_u32) = u32::try_from(rank_idx)
+                        && let Some(rc) = TaxRankCount::try_new(rank_u32, cnt)
+                    {
+                        pairs.push(rc);
                     }
                 }
             }
+            pairs
         })
     }
 
@@ -772,6 +883,42 @@ impl MetadataIndex {
             return out;
         }
 
+        if has_sidecar && limit > 0 && members_len >= 131_072 {
+            let top_k =
+                self.accumulate_dense_1based_with_tls(members, tax_dir_count, |counts_1based| {
+                    let mut top_k = Vec::with_capacity(limit + 1);
+                    if counts_1based.len() <= 1 {
+                        return top_k;
+                    }
+                    let mut min_top_k_cnt = 0u32;
+                    for (rank_idx, slot) in counts_1based[1..].iter_mut().enumerate() {
+                        let cnt = *slot;
+                        if cnt > 0 {
+                            *slot = 0;
+                            if (cnt >= min_top_k_cnt || top_k.len() < limit)
+                                && let Ok(rank_u32) = u32::try_from(rank_idx)
+                                && let Some(rc) = TaxRankCount::try_new(rank_u32, cnt)
+                            {
+                                push_bounded_top_k_tax(&mut top_k, rc, limit);
+                                if top_k.len() == limit {
+                                    min_top_k_cnt = top_k[limit - 1].count.get();
+                                }
+                            }
+                        }
+                    }
+                    top_k
+                });
+            let mut out = Vec::with_capacity(top_k.len());
+            for rc in top_k {
+                if let Some(entry) = self.tax_dir_entry(rc.rank_usize())
+                    && let Some(tid) = TaxId::new(entry.key_id)
+                {
+                    out.push((tid, self.taxon_display_label(tid), rc.count.get()));
+                }
+            }
+            return out;
+        }
+
         let ranked_counts = if has_sidecar {
             self.collect_sidecar_tax_rank_counts(members, members_len, tax_dir_count)
         } else {
@@ -894,6 +1041,26 @@ impl MetadataIndex {
         if is_full_vault {
             return self.superkingdom_entries_for_full_vault(pvtax, lut, n_tax, limit);
         }
+        if self.has_seq_tax_sidecar() && members_len >= 131_072 {
+            let sk_counts =
+                self.accumulate_dense_1based_with_tls(members, n_tax, |counts_1based| {
+                    let mut sk_counts = [0u64; MAX_SUPERKINGDOM_SLOTS];
+                    if counts_1based.len() <= 1 {
+                        return sk_counts;
+                    }
+                    for (rank_idx, slot) in counts_1based[1..].iter_mut().enumerate() {
+                        let cnt = *slot;
+                        if cnt > 0 {
+                            *slot = 0;
+                            if let Some(sk_slot) = lut.slot_for_zero_based_rank(rank_idx) {
+                                sk_counts[sk_slot.zero_based_index()] += u64::from(cnt);
+                            }
+                        }
+                    }
+                    sk_counts
+                });
+            return Self::finalize_superkingdom_slot_counts(pvtax, lut, &sk_counts, limit);
+        }
         let sparse = if self.has_seq_tax_sidecar() {
             self.collect_sidecar_tax_rank_counts(members, members_len, n_tax)
         } else {
@@ -988,22 +1155,14 @@ impl MetadataIndex {
             && !is_full_vault
             && sk_limit > 0
         {
-            let lut = self.superkingdom_rank_lut();
-            let sparse = if self.has_seq_tax_sidecar() {
-                self.collect_sidecar_tax_rank_counts(members, members_len, n_tax)
-            } else {
-                self.collect_bitmap_intersection_tax_rank_counts(members, n_tax)
-            };
-            let top_superkingdoms = if lut.is_empty() {
-                Vec::new()
-            } else {
-                Self::superkingdom_entries_from_sparse(pvtax, lut, &sparse, sk_limit)
-            };
-            let top_taxa = self.select_top_k_tax_entries(sparse, top_tax_limit);
-            return TaxonomicSummary {
-                top_taxa,
-                top_superkingdoms,
-            };
+            return self.tax_and_superkingdom_summary_from_sidecar_or_bitmaps(
+                pvtax,
+                members,
+                members_len,
+                n_tax,
+                top_tax_limit,
+                sk_limit,
+            );
         }
 
         let top_taxa = self
@@ -1016,6 +1175,74 @@ impl MetadataIndex {
             })
             .collect();
         let top_superkingdoms = self.top_superkingdom_entries_for_bitmap(members, sk_limit);
+        TaxonomicSummary {
+            top_taxa,
+            top_superkingdoms,
+        }
+    }
+
+    fn tax_and_superkingdom_summary_from_sidecar_or_bitmaps(
+        &self,
+        pvtax: &crate::taxonomy::TaxPvtaxView,
+        members: &RoaringBitmap,
+        members_len: u64,
+        n_tax: usize,
+        top_tax_limit: usize,
+        sk_limit: usize,
+    ) -> TaxonomicSummary {
+        let lut = self.superkingdom_rank_lut();
+        if self.has_seq_tax_sidecar() && members_len >= 131_072 {
+            let (top_k_ranks, sk_counts) =
+                self.accumulate_dense_1based_with_tls(members, n_tax, |counts_1based| {
+                    let mut top_k = Vec::with_capacity(top_tax_limit + 1);
+                    let mut sk_counts = [0u64; MAX_SUPERKINGDOM_SLOTS];
+                    if counts_1based.len() <= 1 {
+                        return (top_k, sk_counts);
+                    }
+                    let mut min_top_k_cnt = 0u32;
+                    for (rank_idx, slot) in counts_1based[1..].iter_mut().enumerate() {
+                        let cnt = *slot;
+                        if cnt > 0 {
+                            *slot = 0;
+                            if let Some(sk_slot) = lut.slot_for_zero_based_rank(rank_idx) {
+                                sk_counts[sk_slot.zero_based_index()] += u64::from(cnt);
+                            }
+                            if top_tax_limit > 0
+                                && (cnt >= min_top_k_cnt || top_k.len() < top_tax_limit)
+                                && let Ok(rank_u32) = u32::try_from(rank_idx)
+                                && let Some(rc) = TaxRankCount::try_new(rank_u32, cnt)
+                            {
+                                push_bounded_top_k_tax(&mut top_k, rc, top_tax_limit);
+                                if top_k.len() == top_tax_limit {
+                                    min_top_k_cnt = top_k[top_tax_limit - 1].count.get();
+                                }
+                            }
+                        }
+                    }
+                    (top_k, sk_counts)
+                });
+            let top_superkingdoms = if lut.is_empty() {
+                Vec::new()
+            } else {
+                Self::finalize_superkingdom_slot_counts(pvtax, lut, &sk_counts, sk_limit)
+            };
+            let top_taxa = self.select_top_k_tax_entries(top_k_ranks, top_tax_limit);
+            return TaxonomicSummary {
+                top_taxa,
+                top_superkingdoms,
+            };
+        }
+        let sparse = if self.has_seq_tax_sidecar() {
+            self.collect_sidecar_tax_rank_counts(members, members_len, n_tax)
+        } else {
+            self.collect_bitmap_intersection_tax_rank_counts(members, n_tax)
+        };
+        let top_superkingdoms = if lut.is_empty() {
+            Vec::new()
+        } else {
+            Self::superkingdom_entries_from_sparse(pvtax, lut, &sparse, sk_limit)
+        };
+        let top_taxa = self.select_top_k_tax_entries(sparse, top_tax_limit);
         TaxonomicSummary {
             top_taxa,
             top_superkingdoms,
@@ -1102,5 +1329,61 @@ mod tests {
                 "mismatch for window ({start}, {end}, {max_idx})"
             );
         }
+    }
+
+    #[test]
+    fn direct_1based_accumulation_and_bounded_top_k_match_sparse_rle_reference() {
+        let tax_dir_count = 512usize;
+        let mut raw_u16 = Vec::with_capacity(2048 * 2);
+        let mut raw_u32 = Vec::with_capacity(2048 * 4);
+        for i in 0..2048u32 {
+            // Mix unassigned (0), high-frequency ties, and out-of-range corrupted ranks (> tax_dir_count)
+            let rank = match i % 7 {
+                0 => 0,
+                1 | 2 => 17,
+                3 | 4 => 42,
+                5 => (i % 400) + 1,
+                _ => 600,
+            };
+            raw_u16.extend_from_slice(&u16::try_from(rank).expect("fits in u16").to_le_bytes());
+            raw_u32.extend_from_slice(&rank.to_le_bytes());
+        }
+
+        let sparse_u16 = collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched| {
+            accumulate_u16_span(&raw_u16, 13, 1999, tax_dir_count, counts, touched);
+        });
+        let sparse_u32 = collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched| {
+            accumulate_u32_span(&raw_u32, 13, 1999, tax_dir_count, counts, touched);
+        });
+
+        let mut counts_u16: Box<[u32; 65_536]> = vec![0u32; 65_536]
+            .into_boxed_slice()
+            .try_into()
+            .expect("65_536 elements");
+        accumulate_u16_span_direct_1based(&raw_u16, 13, 1999, &mut counts_u16);
+        let mut counts_u32 = vec![0u32; tax_dir_count + 1];
+        accumulate_u32_span_direct_1based(&raw_u32, 13, 1999, &mut counts_u32);
+
+        let mut direct_top5 = Vec::new();
+        for rank_idx in 0..tax_dir_count {
+            let c16 = counts_u16[rank_idx + 1];
+            let c32 = counts_u32[rank_idx + 1];
+            assert_eq!(c16, c32, "u16 vs u32 mismatch at rank_idx={rank_idx}");
+            let expected = sparse_u32
+                .iter()
+                .find(|rc| rc.rank_usize() == rank_idx)
+                .map_or(0, |rc| rc.count.get());
+            assert_eq!(
+                c32, expected,
+                "direct vs sparse mismatch at rank_idx={rank_idx}"
+            );
+            if let Some(rc) = TaxRankCount::try_new(u32::try_from(rank_idx).expect("u32"), c32) {
+                push_bounded_top_k_tax(&mut direct_top5, rc, 5);
+            }
+        }
+        let mut ref_sorted = sparse_u16;
+        ref_sorted.sort_unstable_by(|&a, &b| a.cmp_desc_count_then_rank(b));
+        ref_sorted.truncate(5);
+        assert_eq!(direct_top5, ref_sorted);
     }
 }

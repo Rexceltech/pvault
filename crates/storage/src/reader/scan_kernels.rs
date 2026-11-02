@@ -1419,7 +1419,14 @@ impl RoaringRunAccumulator {
     }
 
     #[inline]
-    fn prepare_block_for_key(&mut self, key: u16) {
+    fn ensure_block_for_key(&mut self, key: u16) {
+        if !self.block_dirty || self.block_key != key || self.run_start < self.run_end {
+            self.prepare_block_for_key_cold(key);
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_block_for_key_cold(&mut self, key: u16) {
         let key_base_seq = u32::from(key) << 16;
         let mut fold_range: Option<(usize, usize)> = None;
         if self.run_start < self.run_end {
@@ -1451,7 +1458,10 @@ impl RoaringRunAccumulator {
 
     #[inline]
     fn push_id(&mut self, raw_id: u32) {
-        self.push_range(raw_id, raw_id.saturating_add(1));
+        let key = (raw_id >> 16) as u16;
+        self.ensure_block_for_key(key);
+        let bit = (raw_id & 0xFFFF) as usize;
+        self.or_block_word(bit >> 6, 1u64 << (bit & 63));
     }
 
     #[inline]
@@ -1483,7 +1493,7 @@ impl RoaringRunAccumulator {
             let start_key = (start >> 16) as u16;
             let prev_end_key = ((self.run_end - 1) >> 16) as u16;
             if start_key == prev_end_key {
-                self.prepare_block_for_key(start_key);
+                self.prepare_block_for_key_cold(start_key);
                 let block_start_seq = u32::from(start_key) << 16;
                 let block_end_seq = (u32::from(start_key) + 1) << 16;
                 let in_block_end = end.min(block_end_seq);
@@ -1514,7 +1524,7 @@ impl RoaringRunAccumulator {
             reason = "SeqDir count is bounded by u32::MAX, so (cur >> 16) fits in u16"
         )]
         let key = (cur >> 16) as u16;
-        self.prepare_block_for_key(key);
+        self.ensure_block_for_key(key);
         let bit_in_container = cur & 0xFFFF;
         let word_idx = bit_in_container >> 6;
         let bit_shift = bit_in_container & 63;
@@ -1988,7 +1998,7 @@ const DUMMY_SEQ_ENTRY: RawSeqEntry = RawSeqEntry {
     cov_to_centroid: 100,
 };
 
-#[inline]
+#[inline(never)]
 fn scan_cluster_zone_centroids_only<FC, FS>(
     cluster_slice: &[RawClusterMeta],
     base_c: usize,
@@ -2012,6 +2022,7 @@ where
     let mut acc = RoaringRunAccumulator::new();
     let has_cluster_pred = cfg.has_cluster_pred();
     let has_seq_pred = cfg.has_seq_pred();
+
     for (rel_idx, cmeta) in cluster_slice.iter().enumerate() {
         if !bounds.matches(cmeta) {
             continue;
@@ -2109,6 +2120,185 @@ fn scan_cluster_zone_member_chunks64<FS>(
     }
 }
 
+#[inline(never)]
+fn filter_cluster_seq_len_only_slice_full<FC>(
+    cluster_slice: &[RawClusterMeta],
+    base_c: usize,
+    ctx: ClusterZoneScanCtx<'_>,
+    cluster_pred: &FC,
+) -> RoaringBitmap
+where
+    FC: Fn(ClusterId, &RawClusterMeta) -> bool,
+{
+    let cfg = ctx.cfg;
+    let bounds = cfg.cluster_bounds;
+    let has_cluster_pred = cfg.has_cluster_pred();
+    let mut acc = RoaringRunAccumulator::new();
+    let mut len_start = 0usize;
+    let mut len_end = 0usize;
+    let flush_pending_len = |acc: &mut RoaringRunAccumulator, s: &mut usize, e: &mut usize| {
+        if *s < *e {
+            if let Some(iv) = cfg.seq_len_bounds {
+                acc.flush_seq_len_bounds_span(ctx.seq_lens, iv, *s, *e);
+            }
+            *s = 0;
+            *e = 0;
+        }
+    };
+
+    for (rel_idx, cmeta) in cluster_slice.iter().enumerate() {
+        if !bounds.matches(cmeta) {
+            continue;
+        }
+        if has_cluster_pred {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "ClusterDir count is bounded by u32::MAX"
+            )]
+            let Some(cluster_id) = ClusterId::new((base_c + rel_idx) as u32) else {
+                continue;
+            };
+            if !cluster_pred(cluster_id, cmeta) {
+                continue;
+            }
+        }
+        if cmeta.member_count == 1 {
+            flush_pending_len(&mut acc, &mut len_start, &mut len_end);
+            if cfg.matches_seq_len(cmeta.centroid_len) {
+                acc.push_id(cmeta.first_seq_id);
+            }
+            continue;
+        }
+        let range = cmeta.seq_id_range();
+        if cfg.seq_len_bounds.is_some() {
+            let start_idx = range.start as usize;
+            let end_idx = (range.end as usize).min(ctx.seq_lens.len());
+            if start_idx < end_idx {
+                if len_start < len_end && start_idx == len_end {
+                    len_end = end_idx;
+                } else {
+                    flush_pending_len(&mut acc, &mut len_start, &mut len_end);
+                    len_start = start_idx;
+                    len_end = end_idx;
+                }
+            }
+        } else {
+            acc.push_range(range.start, range.end);
+        }
+    }
+    flush_pending_len(&mut acc, &mut len_start, &mut len_end);
+    acc.finish()
+}
+
+struct ZoneCoalesceState {
+    acc: RoaringRunAccumulator,
+    some_start: usize,
+    some_end: usize,
+    all_len_start: usize,
+    all_len_end: usize,
+}
+
+impl ZoneCoalesceState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            acc: RoaringRunAccumulator::new(),
+            some_start: 0,
+            some_end: 0,
+            all_len_start: 0,
+            all_len_end: 0,
+        }
+    }
+
+    #[inline]
+    fn flush_some(&mut self, ctx: ClusterZoneScanCtx<'_>) {
+        if self.some_start < self.some_end {
+            self.acc.flush_soa_biophys_span(
+                ctx.soa,
+                ctx.seq_lens,
+                ctx.cfg,
+                self.some_start,
+                self.some_end,
+            );
+            self.some_start = 0;
+            self.some_end = 0;
+        }
+    }
+
+    #[inline]
+    fn flush_all_len(&mut self, ctx: ClusterZoneScanCtx<'_>) {
+        if self.all_len_start < self.all_len_end {
+            if let Some(iv) = ctx.cfg.seq_len_bounds {
+                self.acc.flush_seq_len_bounds_span(
+                    ctx.seq_lens,
+                    iv,
+                    self.all_len_start,
+                    self.all_len_end,
+                );
+            }
+            self.all_len_start = 0;
+            self.all_len_end = 0;
+        }
+    }
+
+    #[inline]
+    fn flush_all(&mut self, ctx: ClusterZoneScanCtx<'_>) {
+        self.flush_all_len(ctx);
+        self.flush_some(ctx);
+    }
+
+    #[inline]
+    fn push_all_match(&mut self, cmeta: &RawClusterMeta, ctx: ClusterZoneScanCtx<'_>) {
+        self.flush_some(ctx);
+        if cmeta.member_count == 1 {
+            self.flush_all_len(ctx);
+            if ctx.cfg.matches_seq_len(cmeta.centroid_len) {
+                self.acc.push_id(cmeta.first_seq_id);
+            }
+            return;
+        }
+        let range = cmeta.seq_id_range();
+        if ctx.cfg.seq_len_bounds.is_some() {
+            let start_idx = range.start as usize;
+            let end_idx = (range.end as usize).min(ctx.seq_lens.len());
+            if start_idx < end_idx {
+                if self.all_len_start < self.all_len_end && start_idx == self.all_len_end {
+                    self.all_len_end = end_idx;
+                } else {
+                    self.flush_all_len(ctx);
+                    self.all_len_start = start_idx;
+                    self.all_len_end = end_idx;
+                }
+            }
+        } else {
+            self.acc.push_range(range.start, range.end);
+        }
+    }
+
+    #[inline]
+    fn push_some_may_match(&mut self, cmeta: &RawClusterMeta, ctx: ClusterZoneScanCtx<'_>) {
+        self.flush_all_len(ctx);
+        let range = cmeta.seq_id_range();
+        let start_idx = range.start as usize;
+        let end_idx = (range.end as usize).min(ctx.seq_lens.len());
+        if start_idx < end_idx {
+            if self.some_start < self.some_end && start_idx == self.some_end {
+                self.some_end = end_idx;
+            } else {
+                self.flush_some(ctx);
+                self.some_start = start_idx;
+                self.some_end = end_idx;
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(mut self, ctx: ClusterZoneScanCtx<'_>) -> RoaringBitmap {
+        self.flush_all(ctx);
+        self.acc.finish()
+    }
+}
+
 #[inline]
 fn filter_cluster_zone_and_seq_slice_full<FC, FS>(
     cluster_slice: &[RawClusterMeta],
@@ -2132,24 +2322,17 @@ where
             seq_pred,
         );
     }
+    let has_seq_pred = cfg.has_seq_pred();
+    if cfg.compiled_biophys.is_empty() && !has_seq_pred {
+        return filter_cluster_seq_len_only_slice_full(cluster_slice, base_c, ctx, cluster_pred);
+    }
 
-    let mut acc = RoaringRunAccumulator::new();
-    let mut some_start = 0usize;
-    let mut some_end = 0usize;
-    let flush_pending_some = |acc: &mut RoaringRunAccumulator, s: &mut usize, e: &mut usize| {
-        if *s < *e {
-            acc.flush_soa_biophys_span(ctx.soa, ctx.seq_lens, cfg, *s, *e);
-            *s = 0;
-            *e = 0;
-        }
-    };
+    let mut state = ZoneCoalesceState::new();
     let bounds = cfg.cluster_bounds;
     let has_cluster_pred = cfg.has_cluster_pred();
-    let has_seq_pred = cfg.has_seq_pred();
 
     for (rel_idx, (cmeta, zone)) in cluster_slice.iter().zip(zone_slice.iter()).enumerate() {
         if !bounds.matches(cmeta) {
-            flush_pending_some(&mut acc, &mut some_start, &mut some_end);
             continue;
         }
         if has_cluster_pred {
@@ -2161,44 +2344,16 @@ where
                 continue;
             };
             if !cluster_pred(cluster_id, cmeta) {
-                flush_pending_some(&mut acc, &mut some_start, &mut some_end);
                 continue;
             }
         }
         let zmatch = SoaBiophysView::evaluate_zone_conjunction(cfg.compiled_biophys, zone);
         match zmatch {
-            ZoneMatch::NoneMatch => {
-                flush_pending_some(&mut acc, &mut some_start, &mut some_end);
-            }
-            ZoneMatch::AllMatch if !has_seq_pred => {
-                flush_pending_some(&mut acc, &mut some_start, &mut some_end);
-                let range = cmeta.seq_id_range();
-                if let Some(iv) = cfg.seq_len_bounds {
-                    let start_idx = range.start as usize;
-                    let end_idx = (range.end as usize).min(ctx.seq_lens.len());
-                    if start_idx < end_idx {
-                        acc.flush_seq_len_bounds_span(ctx.seq_lens, iv, start_idx, end_idx);
-                    }
-                } else {
-                    acc.push_range(range.start, range.end);
-                }
-            }
-            ZoneMatch::SomeMayMatch if !has_seq_pred => {
-                let range = cmeta.seq_id_range();
-                let start_idx = range.start as usize;
-                let end_idx = (range.end as usize).min(ctx.seq_lens.len());
-                if start_idx < end_idx {
-                    if some_start < some_end && start_idx == some_end {
-                        some_end = end_idx;
-                    } else {
-                        flush_pending_some(&mut acc, &mut some_start, &mut some_end);
-                        some_start = start_idx;
-                        some_end = end_idx;
-                    }
-                }
-            }
+            ZoneMatch::NoneMatch => {}
+            ZoneMatch::AllMatch if !has_seq_pred => state.push_all_match(cmeta, ctx),
+            ZoneMatch::SomeMayMatch if !has_seq_pred => state.push_some_may_match(cmeta, ctx),
             ZoneMatch::AllMatch | ZoneMatch::SomeMayMatch => {
-                flush_pending_some(&mut acc, &mut some_start, &mut some_end);
+                state.flush_all(ctx);
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "ClusterDir count is bounded by u32::MAX"
@@ -2212,13 +2367,12 @@ where
                     zmatch == ZoneMatch::AllMatch,
                     ctx,
                     seq_pred,
-                    &mut acc,
+                    &mut state.acc,
                 );
             }
         }
     }
-    flush_pending_some(&mut acc, &mut some_start, &mut some_end);
-    acc.finish()
+    state.finish(ctx)
 }
 
 #[derive(Copy, Clone)]
