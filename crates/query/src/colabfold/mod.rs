@@ -939,39 +939,61 @@ fn select_coverage_aware_range_ids<S: VaultStorage>(
     }
     let view = reader.index_view();
     let end_seq_id = meta.first_seq_id.saturating_add(meta.member_count);
-    let mut high_cov = Vec::with_capacity(m.min(1024));
+    let mut selected = Vec::with_capacity(q);
+    let mut high_cov_deciles: [Vec<u32>; 10] = core::array::from_fn(|_| Vec::new());
+    let mut high_cov_total = 0usize;
     let mut low_cov = Vec::new();
+
     for raw_id in meta.first_seq_id..end_seq_id {
         if emitted_seq_ids.contains(raw_id) {
             continue;
         }
         if raw_id == meta.first_seq_id {
-            high_cov.push(raw_id);
+            selected.push(raw_id);
             continue;
         }
-        let cov_ok = SeqId::new(raw_id)
+        let (cov_ok, decile) = SeqId::new(raw_id)
             .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
-            .is_none_or(|e| {
-                if hit_cov_query >= 70 {
+            .map_or((true, 9usize), |e| {
+                let ok = if hit_cov_query >= 70 {
                     ((u16::from(hit_cov_query) * u16::from(e.cov_to_centroid)) / 100) >= 45
                 } else {
                     e.cov_to_centroid >= 35
-                }
+                };
+                let d = (usize::from(e.pct_id_to_centroid) / 10).min(9);
+                (ok, d)
             });
         if cov_ok {
-            high_cov.push(raw_id);
+            high_cov_deciles[decile].push(raw_id);
+            high_cov_total += 1;
         } else {
             low_cov.push(raw_id);
         }
     }
-    if high_cov.len() >= q {
-        return select_strided_slice_ids(&high_cov, q);
+
+    let rem_quota = q.saturating_sub(selected.len());
+    if rem_quota == 0 {
+        return selected;
     }
-    let mut combined = high_cov;
-    let rem = q.saturating_sub(combined.len());
-    combined.extend(select_strided_slice_ids(&low_cov, rem));
-    combined.sort_unstable();
-    combined
+    if high_cov_total >= rem_quota {
+        let decile_caps: [usize; 10] = core::array::from_fn(|b| high_cov_deciles[b].len());
+        let decile_quotas = compute_stratified_cluster_quotas(&decile_caps, rem_quota);
+        for (bucket, dq) in high_cov_deciles.iter().zip(decile_quotas) {
+            if dq > 0 {
+                selected.extend(select_strided_slice_ids(bucket, dq));
+            }
+        }
+        selected.sort_unstable();
+        return selected;
+    }
+
+    for bucket in &high_cov_deciles {
+        selected.extend_from_slice(bucket);
+    }
+    let low_rem = q.saturating_sub(selected.len());
+    selected.extend(select_strided_slice_ids(&low_cov, low_rem));
+    selected.sort_unstable();
+    selected
 }
 
 /// Evaluates exact `(query_coverage_pct, query_identity_pct)` for a projected `.a3m` row against `query_ascii`.
@@ -1074,14 +1096,101 @@ pub fn filter_and_stratify_projected_rows(
     }
 
     selected_indices.sort_unstable();
+    let ordered_indices =
+        front_load_diverse_projected_indices(query_ascii.len(), &rows, selected_indices);
     let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(selected_indices.len());
-    for idx in selected_indices {
+    let mut out = Vec::with_capacity(ordered_indices.len());
+    for idx in ordered_indices {
         if let Some(row) = opt_rows.get_mut(idx).and_then(Option::take) {
             out.push(row);
         }
     }
     out
+}
+
+/// Maximum number of `< 80%` mutually non-redundant Tier-1 lineages tracked during
+/// `HHfilter`-style diversity front-loading (`INV-CF-HHFILTER-FRONTLOAD-2`).
+const MAX_FRONT_LOADED_DIVERSE_REPS: usize = 1_024;
+
+/// Reorders `selected_indices` into 3 priority tiers without dropping any rows:
+/// 1. **Tier 1 (`< 80%` column identity to all prior Tier-1 reps, up to `1,024` reps)**:
+///    Mutually non-redundant evolutionary lineages placed at the front of the `.a3m`
+///    alignment (`Meff_80 @ 1,000` window).
+/// 2. **Tier 2 (`80%..90%` column identity to a prior Tier-1 rep, or remaining rows after cap)**:
+///    Moderately diverse clade variants placed immediately after Tier 1.
+/// 3. **Tier 3 (`>= 90%` column identity to a prior Tier-1 rep)**:
+///    Near-duplicate isolates moved to the tail of the `.a3m`.
+fn front_load_diverse_projected_indices(
+    query_len: usize,
+    rows: &[ExportedA3mRow],
+    selected_indices: Vec<usize>,
+) -> Vec<usize> {
+    if selected_indices.len() <= 1 || query_len == 0 {
+        return selected_indices;
+    }
+
+    let n_sel = selected_indices.len();
+    let mut ref_slab: Vec<u8> = Vec::with_capacity(n_sel.saturating_mul(query_len));
+    for &row_idx in &selected_indices {
+        let mut written = 0usize;
+        if let Some(row) = rows.get(row_idx) {
+            for &b in &row.a3m_ascii {
+                if !b.is_ascii_lowercase() {
+                    ref_slab.push(b.to_ascii_uppercase());
+                    written += 1;
+                    if written == query_len {
+                        break;
+                    }
+                }
+            }
+        }
+        while written < query_len {
+            ref_slab.push(b'-');
+            written += 1;
+        }
+    }
+
+    let mut tier1_rep_slots: Vec<usize> =
+        Vec::with_capacity(n_sel.min(MAX_FRONT_LOADED_DIVERSE_REPS));
+    let mut tier1_indices: Vec<usize> =
+        Vec::with_capacity(n_sel.min(MAX_FRONT_LOADED_DIVERSE_REPS));
+    let mut tier2_indices: Vec<usize> = Vec::new();
+    let mut tier3_indices: Vec<usize> = Vec::new();
+
+    for (slot, &row_idx) in selected_indices.iter().enumerate() {
+        if tier1_rep_slots.len() >= MAX_FRONT_LOADED_DIVERSE_REPS {
+            tier2_indices.push(row_idx);
+            continue;
+        }
+        let cand_cols = &ref_slab[slot * query_len..(slot + 1) * query_len];
+        let mut max_matches = 0usize;
+        for &rep_slot in &tier1_rep_slots {
+            let rep_cols = &ref_slab[rep_slot * query_len..(rep_slot + 1) * query_len];
+            let matches = cand_cols
+                .iter()
+                .zip(rep_cols.iter())
+                .filter(|&(&a, &b)| a == b && a != b'-')
+                .count();
+            if matches > max_matches {
+                max_matches = matches;
+                if max_matches * 10 >= query_len * 9 {
+                    break;
+                }
+            }
+        }
+        if max_matches * 5 < query_len * 4 {
+            tier1_rep_slots.push(slot);
+            tier1_indices.push(row_idx);
+        } else if max_matches * 10 < query_len * 9 {
+            tier2_indices.push(row_idx);
+        } else {
+            tier3_indices.push(row_idx);
+        }
+    }
+
+    tier1_indices.extend(tier2_indices);
+    tier1_indices.extend(tier3_indices);
+    tier1_indices
 }
 
 fn align_centroid_for_projection(
@@ -1389,5 +1498,55 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].header, ">full1");
         assert_eq!(filtered[1].header, ">full2");
+    }
+
+    #[test]
+    fn test_filter_and_stratify_projected_rows_front_loads_diverse_lineages() {
+        let q = b"ACDEFGHIKL";
+        let rows = vec![
+            ExportedA3mRow {
+                seq_id: SeqId::new(1),
+                header: ">rep1_100pct".to_string(),
+                a3m_ascii: b"ACDEFGHIKL".to_vec(),
+            },
+            ExportedA3mRow {
+                seq_id: SeqId::new(2),
+                header: ">dup1_90pct_to_rep1".to_string(),
+                // 9/10 matches to rep1 -> Tier 3 (>= 90% redundant)
+                a3m_ascii: b"ACDEFGHIKV".to_vec(),
+            },
+            ExportedA3mRow {
+                seq_id: SeqId::new(3),
+                header: ">mod1_80pct_to_rep1".to_string(),
+                // 8/10 matches to rep1 -> Tier 2 (80%..90% redundant)
+                a3m_ascii: b"ACDEFGHIVW".to_vec(),
+            },
+            ExportedA3mRow {
+                seq_id: SeqId::new(4),
+                header: ">rep2_60pct_to_rep1".to_string(),
+                // 6/10 matches to rep1 -> Tier 1 (< 80% redundant, new diverse lineage)
+                a3m_ascii: b"ACDEFGMNPQ".to_vec(),
+            },
+            ExportedA3mRow {
+                seq_id: SeqId::new(5),
+                header: ">rep3_40pct_to_rep1_and_rep2".to_string(),
+                // 4/10 matches to rep1 and 4/10 to rep2 -> Tier 1 (< 80% redundant)
+                a3m_ascii: b"ACDEQRSTVW".to_vec(),
+            },
+        ];
+
+        let ordered = filter_and_stratify_projected_rows(q, rows, 10);
+        let headers: Vec<&str> = ordered.iter().map(|r| r.header.as_str()).collect();
+        assert_eq!(
+            headers,
+            vec![
+                ">rep1_100pct",
+                ">rep2_60pct_to_rep1",
+                ">rep3_40pct_to_rep1_and_rep2",
+                ">mod1_80pct_to_rep1",
+                ">dup1_90pct_to_rep1",
+            ],
+            "Tier 1 (<80% mutually diverse) must precede Tier 2 (80..90%) and Tier 3 (>=90%) without dropping rows"
+        );
     }
 }
