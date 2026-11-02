@@ -2,9 +2,9 @@
 //! (`pvault_core::search::align_dp::joint_3di_dp`).
 
 use super::{
-    AlignerScratch, DpTraceState, GAP_EXTEND, GAP_OPEN, NEG_INF, TRACE_EXTEND_E, TRACE_EXTEND_F,
-    TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_MATCH_OR_SUB, TRACE_PREDECESSOR_MASK, TraceRowState,
-    init_trace_first_row, pack_trace_byte,
+    AlignerScratch, DpTraceState, GAP_EXTEND, GAP_OPEN, NEG_INF, OverhangMode, TRACE_EXTEND_E,
+    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_MATCH_OR_SUB, TRACE_PREDECESSOR_MASK,
+    TraceRowState, init_trace_first_row, pack_trace_byte,
 };
 use crate::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
 use crate::types::{Residue, State3Di};
@@ -483,8 +483,13 @@ fn fill_joint_1d_3di_dp_trace(
     let h_row = &mut scratch.h_row[..stride];
     let f_row = &mut scratch.f_row[..stride];
     let free_query_overhang = query_len > target_len;
+    let overhang = if free_query_overhang {
+        OverhangMode::FreeQueryOverhang
+    } else {
+        OverhangMode::EqualLength
+    };
 
-    init_trace_first_row(h_row, trace, target_len, free_query_overhang);
+    init_trace_first_row(h_row, trace, target_len, overhang);
 
     for q_idx in 1..=query_len {
         let is_last_q = q_idx == query_len;

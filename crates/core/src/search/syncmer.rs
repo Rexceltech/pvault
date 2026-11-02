@@ -14,14 +14,16 @@ use core::ops::ControlFlow;
 /// bypass directly to Stage 1 (`QueryKmerScorer`) to guarantee zero false negatives on short peptides.
 pub const SYNCMER_BYPASS_QUERY_LEN: usize = 16;
 
-/// Returns the inclusive `(min_centroid_len, max_centroid_len)` bounds compatible with global
-/// query-to-centroid homology search for a query of length `query_len`.
+/// Returns the inclusive `(min_centroid_len, max_centroid_len)` bounds compatible with semi-global
+/// query-to-centroid homology search for a query of length `query_len` (`INV-CF-PASS2-STATISTICAL-GATE-2`).
 ///
-/// Because `align_query_to_centroid` computes a global Needleman-Wunsch alignment across
-/// `(0..query_len) x (0..centroid_len)` and `DiagonalHistogram` buckets diagonals modulo 512,
-/// centroids more than 2x shorter or 2x longer than `query_len` cannot form global homologs without
-/// `>= 50%` gap columns and are pruned before Stage 1/2 to eliminate giant-centroid (`10,000..45,000 aa`)
-/// random $k$-mer sponge collisions.
+/// - For single-domain/globular queries (`query_len <= 350`), requires `min_centroid_len >= 40%` of
+///   `query_len` (floored at `20` for `40..50 aa` queries and `query_len / 2` for `< 40 aa` peptides)
+///   so short `< 40%`-coverage peptide fragments cannot saturate Stage-0/1 shortlists.
+/// - For multi-domain full-length queries (`query_len > 350`), retains `min_centroid_len = 20` so
+///   single-domain Pfam centroids (`>= 20 aa`) remain searchable.
+/// - Caps `max_centroid_len` at `2 * query_len` (floored at `16`) to eliminate giant-centroid
+///   (`10,000..45,000 aa`) random $k$-mer sponge collisions.
 #[inline]
 #[must_use]
 #[expect(
@@ -30,8 +32,20 @@ pub const SYNCMER_BYPASS_QUERY_LEN: usize = 16;
 )]
 pub const fn homolog_centroid_len_bounds(query_len: usize) -> (u16, u16) {
     let half = query_len / 2;
-    // Allow multi-domain full-length queries (`800+ aa`) to match single-domain Pfam centroids (`>= 20 aa`)
-    let min_domain = if half > 20 { 20 } else { half };
+    let min_domain = if query_len <= 350 {
+        let two_fifths = (query_len * 2) / 5;
+        if two_fifths > 20 {
+            if two_fifths < half { two_fifths } else { half }
+        } else if half > 20 {
+            20
+        } else {
+            half
+        }
+    } else if half > 20 {
+        20
+    } else {
+        half
+    };
     let min_len = if min_domain < 1 { 1 } else { min_domain };
     let twice = query_len.saturating_mul(2);
     let max_len = if twice < 16 { 16 } else { twice };
@@ -801,5 +815,13 @@ mod tests {
             shared_expanded > shared_base,
             "Expected PSSM syncmer expansion to increase overlap with mutated homolog ({shared_expanded} vs {shared_base})"
         );
+    }
+
+    #[test]
+    fn test_homolog_centroid_len_bounds_enforces_40pct_floor_for_globular_queries() {
+        assert_eq!(homolog_centroid_len_bounds(46), (20, 92));
+        assert_eq!(homolog_centroid_len_bounds(98), (39, 196));
+        assert_eq!(homolog_centroid_len_bounds(164), (65, 328));
+        assert_eq!(homolog_centroid_len_bounds(800), (20, 1600));
     }
 }

@@ -2,12 +2,12 @@
 //! (`pvault_core::search::align_dp::pssm_dp`).
 
 use super::{
-    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_OPEN, NEG_INF, NEG_INF_PACKED,
-    Pass1RowQuery, Pass1RowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery,
-    TraceRowState, align_query_to_centroid_with_options, empty_centroid_alignment,
-    init_trace_first_row, pack_dp_score_only, step_pass1_row_entropy_weighted,
-    step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted, step_trace_row_uniform_gaps,
-    traceback_affine_dp, unpack_dp_stats,
+    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, NEG_INF, NEG_INF_PACKED,
+    OverhangMode, Pass1RowQuery, Pass1RowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY,
+    TraceRowQuery, TraceRowState, align_query_to_centroid_with_options, empty_centroid_alignment,
+    init_pass1_first_row, init_trace_first_row, pack_dp_score_only,
+    step_pass1_row_entropy_weighted, step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted,
+    step_trace_row_uniform_gaps, traceback_affine_dp, unpack_dp_stats,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
@@ -262,18 +262,8 @@ fn score_and_stats_pass1_pssm_with_options(
     let h_packed = &mut scratch.h_packed[..stride];
     let f_packed = &mut scratch.f_packed[..stride];
     let comp_bias = &scratch.comp_bias;
-    let free_query_overhang = query_len > centroid_len;
-
-    h_packed[0] = 0;
-    for (c_idx, h_cell) in h_packed.iter_mut().enumerate().skip(1) {
-        let c_i32 = i32::try_from(c_idx).unwrap_or(i32::MAX);
-        let row0_score = if free_query_overhang {
-            GAP_OPEN + (c_i32 - 1) * GAP_EXTEND
-        } else {
-            c_i32 * GAP_EXTEND
-        };
-        *h_cell = pack_dp_score_only(row0_score);
-    }
+    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
+    init_pass1_first_row(h_packed, centroid_len, overhang);
 
     for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
         let is_last_q = q_idx + 1 == query_len;
@@ -282,7 +272,7 @@ fn score_and_stats_pass1_pssm_with_options(
         let scores_q = pssm.row(q_idx);
         let prev_h_diag = h_packed[0];
 
-        if free_query_overhang {
+        if overhang.free_query_overhang() {
             h_packed[0] = 0;
         } else {
             let q_row_i32 = i32::try_from(q_idx + 1).unwrap_or(i32::MAX);
@@ -295,7 +285,7 @@ fn score_and_stats_pass1_pssm_with_options(
             q_aa,
             q_bias,
             is_last_q,
-            free_query_overhang,
+            overhang,
         };
         let row_state = Pass1RowState {
             prev_h_diag,
@@ -337,16 +327,16 @@ fn align_pssm_with_trace_into_scratch_with_options(
     let h_row = &mut scratch.h_row[..stride];
     let f_row = &mut scratch.f_row[..stride];
     let comp_bias = &scratch.comp_bias;
-    let free_query_overhang = query_len > centroid_len;
+    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
 
-    init_trace_first_row(h_row, trace, centroid_len, free_query_overhang);
+    init_trace_first_row(h_row, trace, centroid_len, overhang);
 
     for q_idx in 1..=query_len {
         let is_last_q = q_idx == query_len;
         let q_bias = comp_bias.get(q_idx - 1).copied().unwrap_or(0);
         let scores_q = pssm.row(q_idx - 1);
         let prev_h_diag = h_row[0];
-        h_row[0] = if free_query_overhang {
+        h_row[0] = if overhang.free_query_overhang() {
             0
         } else {
             i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
@@ -363,7 +353,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
             scores_q,
             q_bias,
             is_last_q,
-            free_query_overhang,
+            overhang,
         };
         let row_state = TraceRowState {
             prev_h_diag,
