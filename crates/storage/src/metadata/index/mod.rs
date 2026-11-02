@@ -1435,8 +1435,14 @@ impl MetadataIndex {
 
     #[inline]
     fn deserialize_non_run_bitmap(slice: &[u8]) -> Option<RoaringBitmap> {
+        const ROARING_SERIAL_COOKIE_WITH_RUNS: u16 = 12347;
         let mut bm = RoaringBitmap::deserialize_unchecked_from(slice).ok()?;
-        bm.remove_run_compression();
+        let has_runs = slice
+            .first_chunk::<2>()
+            .is_none_or(|&lo| u16::from_le_bytes(lo) == ROARING_SERIAL_COOKIE_WITH_RUNS);
+        if has_runs {
+            bm.remove_run_compression();
+        }
         Some(bm)
     }
 

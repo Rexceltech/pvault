@@ -472,6 +472,81 @@ impl<T: Ord + Copy> NumericPredicate<T> {
     }
 }
 
+/// Exact discrete integer interval classification for `NumericPredicate<u16>` and `NumericPredicate<u32>`
+/// (`INV-FUSED-CLUSTER-BOUNDS-HOIST`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DiscreteBounds<T> {
+    /// The predicate is mathematically equivalent to the inclusive interval `[min, max]`.
+    Interval { min: T, max: T },
+    /// The predicate is unsatisfiable over `[domain_min, domain_max]` (e.g., `< 0` on unsigned).
+    Empty,
+    /// The predicate is non-contiguous (`!=`, `NOT IN`, or multi-value `IN`) and requires per-element evaluation.
+    NonContiguous,
+}
+
+macro_rules! impl_exact_discrete_bounds {
+    ($int_ty:ty) => {
+        impl NumericPredicate<$int_ty> {
+            /// classifies this discrete integer predicate into an exact inclusive `[min, max]` interval,
+            /// an empty (contradictory) set, or a non-contiguous predicate requiring residual evaluation.
+            #[inline]
+            #[must_use]
+            pub fn exact_discrete_bounds(
+                &self,
+                domain_min: $int_ty,
+                domain_max: $int_ty,
+            ) -> DiscreteBounds<$int_ty> {
+                let raw_bounds = match self {
+                    Self::Compare { op, val } => match op {
+                        CompOp::Eq => Some((*val, *val)),
+                        CompOp::Lt => match val.checked_sub(1) {
+                            Some(hi) => Some((domain_min, hi)),
+                            None => return DiscreteBounds::Empty,
+                        },
+                        CompOp::Le => Some((domain_min, *val)),
+                        CompOp::Gt => match val.checked_add(1) {
+                            Some(lo) => Some((lo, domain_max)),
+                            None => return DiscreteBounds::Empty,
+                        },
+                        CompOp::Ge => Some((*val, domain_max)),
+                        CompOp::Ne => None,
+                    },
+                    Self::Between {
+                        min,
+                        max,
+                        polarity: PredicatePolarity::Positive,
+                    } => Some((*min, *max)),
+                    Self::InSet {
+                        values,
+                        polarity: PredicatePolarity::Positive,
+                    } => match (values.iter().min(), values.iter().max()) {
+                        (Some(&lo), Some(&hi)) if lo == hi => Some((lo, hi)),
+                        (Some(_), Some(_)) => None,
+                        _ => return DiscreteBounds::Empty,
+                    },
+                    _ => None,
+                };
+                let Some((lo, hi)) = raw_bounds else {
+                    return DiscreteBounds::NonContiguous;
+                };
+                let clamped_lo = lo.max(domain_min);
+                let clamped_hi = hi.min(domain_max);
+                if clamped_lo <= clamped_hi {
+                    DiscreteBounds::Interval {
+                        min: clamped_lo,
+                        max: clamped_hi,
+                    }
+                } else {
+                    DiscreteBounds::Empty
+                }
+            }
+        }
+    };
+}
+
+impl_exact_discrete_bounds!(u16);
+impl_exact_discrete_bounds!(u32);
+
 impl NumericPredicate<f32> {
     /// Evaluates this predicate against an `f32` metric (using `1e-4` tolerance on `=` / `!=`).
     #[inline]

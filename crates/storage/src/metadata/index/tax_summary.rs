@@ -233,6 +233,27 @@ where
 }
 
 #[inline]
+fn flush_tax_rank_run(
+    rank: u32,
+    run_len: u32,
+    tax_dir_count: usize,
+    counts: &mut [u32],
+    touched_ranks: &mut Vec<u32>,
+) {
+    if rank > 0 && run_len > 0 {
+        let rank_u32 = rank - 1;
+        let rank_idx = rank_u32 as usize;
+        if rank_idx < tax_dir_count {
+            let prev = counts[rank_idx];
+            if prev == 0 {
+                touched_ranks.push(rank_u32);
+            }
+            counts[rank_idx] = prev.saturating_add(run_len);
+        }
+    }
+}
+
+#[inline]
 fn accumulate_u16_span(
     slice: &[u8],
     start_idx: usize,
@@ -244,19 +265,19 @@ fn accumulate_u16_span(
     let Some(sub) = slice.get(start_idx * 2..end_idx * 2) else {
         return;
     };
+    let mut cur_rank = 0u32;
+    let mut cur_len = 0u32;
     for &pair in sub.as_chunks::<2>().0 {
-        let rank = u16::from_le_bytes(pair);
-        if rank > 0 {
-            let rank_idx = usize::from(rank - 1);
-            if rank_idx < tax_dir_count {
-                let prev = counts[rank_idx];
-                if prev == 0 {
-                    touched_ranks.push(u32::from(rank - 1));
-                }
-                counts[rank_idx] = prev.saturating_add(1);
-            }
+        let rank = u32::from(u16::from_le_bytes(pair));
+        if rank == cur_rank {
+            cur_len = cur_len.saturating_add(1);
+        } else {
+            flush_tax_rank_run(cur_rank, cur_len, tax_dir_count, counts, touched_ranks);
+            cur_rank = rank;
+            cur_len = 1;
         }
     }
+    flush_tax_rank_run(cur_rank, cur_len, tax_dir_count, counts, touched_ranks);
 }
 
 #[inline]
@@ -271,20 +292,19 @@ fn accumulate_u32_span(
     let Some(sub) = slice.get(start_idx * 4..end_idx * 4) else {
         return;
     };
+    let mut cur_rank = 0u32;
+    let mut cur_len = 0u32;
     for &quad in sub.as_chunks::<4>().0 {
         let rank = u32::from_le_bytes(quad);
-        if rank > 0 {
-            let rank_u32 = rank - 1;
-            let rank_idx = rank_u32 as usize;
-            if rank_idx < tax_dir_count {
-                let prev = counts[rank_idx];
-                if prev == 0 {
-                    touched_ranks.push(rank_u32);
-                }
-                counts[rank_idx] = prev.saturating_add(1);
-            }
+        if rank == cur_rank {
+            cur_len = cur_len.saturating_add(1);
+        } else {
+            flush_tax_rank_run(cur_rank, cur_len, tax_dir_count, counts, touched_ranks);
+            cur_rank = rank;
+            cur_len = 1;
         }
     }
+    flush_tax_rank_run(cur_rank, cur_len, tax_dir_count, counts, touched_ranks);
 }
 
 #[inline]
@@ -297,35 +317,29 @@ fn for_each_contiguous_bitmap_span<F>(
 ) where
     F: FnMut(usize, usize),
 {
+    let limit_u64 = chunk_end_seq.min(max_idx as u64);
+    let limit = usize::try_from(limit_u64).unwrap_or(max_idx);
+    if (chunk_start_seq as usize) >= limit {
+        return;
+    }
     let mut iter = members.iter();
     if chunk_start_seq > 0 {
         iter.advance_to(chunk_start_seq);
     }
-    let Some(first_raw) = iter.next() else {
-        return;
-    };
-    if u64::from(first_raw) >= chunk_end_seq || (first_raw as usize) >= max_idx {
-        return;
-    }
-    let mut run_start = first_raw as usize;
-    let mut run_end = run_start + 1;
-    for seq_raw in iter {
-        if u64::from(seq_raw) >= chunk_end_seq {
+    while let Some(range) = iter.next_range() {
+        let start = *range.start() as usize;
+        if start >= limit {
             break;
         }
-        let idx = seq_raw as usize;
-        if idx >= max_idx {
+        let end_excl_u64 = (u64::from(*range.end()) + 1).min(limit_u64);
+        let end_excl = usize::try_from(end_excl_u64).unwrap_or(limit);
+        if start < end_excl {
+            on_span(start, end_excl);
+        }
+        if end_excl >= limit {
             break;
         }
-        if idx == run_end {
-            run_end = idx + 1;
-        } else {
-            on_span(run_start, run_end);
-            run_start = idx;
-            run_end = idx + 1;
-        }
     }
-    on_span(run_start, run_end);
 }
 
 impl MetadataIndex {
@@ -1005,6 +1019,88 @@ impl MetadataIndex {
         TaxonomicSummary {
             top_taxa,
             top_superkingdoms,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_reference_spans(
+        members: &RoaringBitmap,
+        chunk_start_seq: u32,
+        chunk_end_seq: u64,
+        max_idx: usize,
+    ) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut iter = members.iter();
+        if chunk_start_seq > 0 {
+            iter.advance_to(chunk_start_seq);
+        }
+        let Some(first_raw) = iter.next() else {
+            return out;
+        };
+        if u64::from(first_raw) >= chunk_end_seq || (first_raw as usize) >= max_idx {
+            return out;
+        }
+        let mut run_start = first_raw as usize;
+        let mut run_end = run_start + 1;
+        for seq_raw in iter {
+            if u64::from(seq_raw) >= chunk_end_seq {
+                break;
+            }
+            let idx = seq_raw as usize;
+            if idx >= max_idx {
+                break;
+            }
+            if idx == run_end {
+                run_end = idx + 1;
+            } else {
+                out.push((run_start, run_end));
+                run_start = idx;
+                run_end = idx + 1;
+            }
+        }
+        out.push((run_start, run_end));
+        out
+    }
+
+    #[test]
+    fn for_each_contiguous_bitmap_span_matches_reference_across_sparse_dense_and_boundary_runs() {
+        let mut bm = RoaringBitmap::new();
+        // Sparse bits in first 512-subblock ending at 500 (gap 500..512 before full 512..1024 block)
+        bm.insert(3);
+        bm.insert_range(10..500);
+        // Full 512-subblock [512..1024) that must NOT coalesce with 10..500
+        bm.insert_range(512..1_024);
+        // Sparse subblock [1024..1536) starting at boundary 1024 and ending at 1536 (adjacent to [1536..2048))
+        bm.insert(1_024);
+        bm.insert_range(1_030..1_536);
+        // Full 512-subblock [1536..2048) that MUST coalesce with 1030..1536 -> 1030..2048
+        bm.insert_range(1_536..2_048);
+        // Full 65536 container [65536..131072) preceded by a tail run [65500..65536)
+        bm.insert_range(65_500..131_072);
+        // Non-adjacent full 65536 container [196608..262144) followed by boundary bit 262144 and 262146
+        bm.insert_range(196_608..262_144);
+        bm.insert(262_144);
+        bm.insert(262_146);
+
+        for &(start, end, max_idx) in &[
+            (0u32, 300_000u64, 300_000usize),
+            (0u32, 131_072u64, 300_000usize),
+            (512u32, 2_000u64, 300_000usize),
+            (65_536u32, 262_145u64, 262_145usize),
+        ] {
+            let expected = collect_reference_spans(&bm, start, end, max_idx);
+            let mut actual = Vec::new();
+            for_each_contiguous_bitmap_span(&bm, start, end, max_idx, |s, e| {
+                actual.push((s, e));
+            });
+            assert_eq!(
+                actual, expected,
+                "mismatch for window ({start}, {end}, {max_idx})"
+            );
         }
     }
 }

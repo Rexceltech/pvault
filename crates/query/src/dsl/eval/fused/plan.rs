@@ -8,9 +8,10 @@ use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, Seq
 use pvault_storage::format::PinnedIndexView;
 
 use crate::dsl::ast::{
-    CompOp, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity,
-    StringMatchPredicate,
+    CompOp, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate,
+    PredicatePolarity, StringMatchPredicate,
 };
+use crate::reader::ClusterMetaBounds;
 use crate::service::ConformationFilter;
 
 /// Sub-cost ordering for Tier-0 index/bitmap predicates (`PERF-3`, `Option<Tier0SubCost>` is 1 byte).
@@ -161,12 +162,26 @@ impl CentroidRoleFilter {
     }
 }
 
+/// Pre-fused cluster bounds classification for [`FusedAndPlan`] (`INV-FUSED-CLUSTER-BOUNDS-HOIST`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClusterBoundsStatus {
+    /// All cluster predicates are fully represented by `cluster_bounds: ClusterMetaBounds`.
+    ExactOnly = 0,
+    /// At least one residual cluster predicate (`!=`, `NOT IN`, multi-value `IN`, or `conserved_pct`) must run.
+    HasResidualPreds = 1,
+    /// One or more discrete bounds (`cluster_size`, `centroid_len`, or `seq_len`) are unsatisfiable (`Empty`).
+    Contradictory = 2,
+}
+
 /// Partitioned 5-pass execution plan for a flattened `FilterExpr::And` conjunction.
 pub(super) struct FusedAndPlan<'a> {
     pub(super) tier0_exprs: Vec<&'a FilterExpr>,
     pub(super) hoisted_len_bounds: Vec<SeqLenInterval>,
     pub(super) has_3d_with_ensemble: bool,
 
+    pub(super) cluster_bounds: ClusterMetaBounds,
+    pub(super) cluster_bounds_status: ClusterBoundsStatus,
     pub(super) cluster_size_preds: Vec<&'a NumericPredicate<u32>>,
     pub(super) centroid_len_preds: Vec<&'a NumericPredicate<u16>>,
     pub(super) conserved_pct_preds: Vec<&'a NumericPredicate<f32>>,
@@ -193,6 +208,8 @@ impl<'a> FusedAndPlan<'a> {
             tier0_exprs: Vec::new(),
             hoisted_len_bounds: Vec::new(),
             has_3d_with_ensemble: false,
+            cluster_bounds: ClusterMetaBounds::FULL,
+            cluster_bounds_status: ClusterBoundsStatus::ExactOnly,
             cluster_size_preds: Vec::new(),
             centroid_len_preds: Vec::new(),
             conserved_pct_preds: Vec::new(),
@@ -223,6 +240,7 @@ impl<'a> FusedAndPlan<'a> {
             }
         }
 
+        plan.finalize_cluster_and_len_bounds();
         plan.tier0_exprs
             .sort_by_key(|e| (matches!(e, FilterExpr::Not(_)), Tier0SubCost::of_expr(e)));
         plan.exact_biophys_preds
@@ -249,6 +267,62 @@ impl<'a> FusedAndPlan<'a> {
         plan
     }
 
+    fn finalize_cluster_and_len_bounds(&mut self) {
+        let mut bounds = ClusterMetaBounds::FULL;
+        let mut has_residual = !self.conserved_pct_preds.is_empty();
+        let mut contradictory = false;
+
+        for np in &self.cluster_size_preds {
+            match np.exact_discrete_bounds(0, u32::MAX) {
+                DiscreteBounds::Interval { min, max } => {
+                    bounds.min_members = bounds.min_members.max(min);
+                    bounds.max_members = bounds.max_members.min(max);
+                }
+                DiscreteBounds::Empty => contradictory = true,
+                DiscreteBounds::NonContiguous => has_residual = true,
+            }
+        }
+        for np in &self.centroid_len_preds {
+            match np.exact_discrete_bounds(0, u16::MAX) {
+                DiscreteBounds::Interval { min, max } => {
+                    bounds.min_centroid_len = bounds.min_centroid_len.max(min);
+                    bounds.max_centroid_len = bounds.max_centroid_len.min(max);
+                }
+                DiscreteBounds::Empty => contradictory = true,
+                DiscreteBounds::NonContiguous => has_residual = true,
+            }
+        }
+        for np in &self.seq_len_preds {
+            match np.exact_discrete_bounds(0, u16::MAX) {
+                DiscreteBounds::Interval { min, max } => {
+                    if self.only_centroids() {
+                        bounds.min_centroid_len = bounds.min_centroid_len.max(min);
+                        bounds.max_centroid_len = bounds.max_centroid_len.min(max);
+                    }
+                }
+                DiscreteBounds::Empty => contradictory = true,
+                DiscreteBounds::NonContiguous => {}
+            }
+        }
+        if self.only_centroids()
+            && (bounds.min_centroid_len > 0 || bounds.max_centroid_len < u16::MAX)
+            && let Some(c_iv) = bounds.centroid_len_interval()
+        {
+            self.hoisted_len_bounds.push(c_iv);
+        }
+        if bounds.is_empty() {
+            contradictory = true;
+        }
+        self.cluster_bounds = bounds;
+        self.cluster_bounds_status = if contradictory {
+            ClusterBoundsStatus::Contradictory
+        } else if has_residual {
+            ClusterBoundsStatus::HasResidualPreds
+        } else {
+            ClusterBoundsStatus::ExactOnly
+        };
+    }
+
     fn push_field_predicate(&mut self, expr: &'a FilterExpr, p: &'a FieldPredicate) {
         match p {
             FieldPredicate::ClusterSize(np) => self.cluster_size_preds.push(np),
@@ -262,8 +336,8 @@ impl<'a> FusedAndPlan<'a> {
                 });
             }
             FieldPredicate::SeqLen(np) => {
-                if let Some((lo, hi)) = np.positive_bounds(0, u16::MAX)
-                    && let Some(iv) = SeqLenInterval::try_new(lo, hi)
+                if let DiscreteBounds::Interval { min, max } = np.exact_discrete_bounds(0, u16::MAX)
+                    && let Some(iv) = SeqLenInterval::try_new(min, max)
                 {
                     self.hoisted_len_bounds.push(iv);
                 }
@@ -313,6 +387,14 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
+    pub(super) const fn has_residual_cluster_pass1(&self) -> bool {
+        matches!(
+            self.cluster_bounds_status,
+            ClusterBoundsStatus::HasResidualPreds
+        )
+    }
+
+    #[inline]
     pub(super) const fn is_pure_cluster_pass1(&self) -> bool {
         self.has_cluster_pass1()
             && self.tier0_exprs.is_empty()
@@ -337,17 +419,19 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) fn fused_soa_seq_len_bounds(&self) -> Option<SeqLenInterval> {
-        if self.hoisted_len_bounds.is_empty()
-            || !self
-                .seq_len_preds
-                .iter()
-                .all(|np| np.positive_bounds(0, u16::MAX).is_some())
-        {
+        if self.hoisted_len_bounds.is_empty() {
             return None;
         }
         let mut merged = SeqLenInterval::FULL;
         for &iv in &self.hoisted_len_bounds {
             merged = merged.intersect(iv)?;
+        }
+        for np in &self.seq_len_preds {
+            let DiscreteBounds::Interval { min, max } = np.exact_discrete_bounds(0, u16::MAX)
+            else {
+                return None;
+            };
+            merged = merged.intersect(SeqLenInterval::try_new(min, max)?)?;
         }
         if self.seq_len_preds.is_empty() && self.only_centroids() && !merged.has_upper_bound() {
             return None;
@@ -372,15 +456,17 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) const fn has_residual_seq_dir_pass2(&self, fuse_seq_len_into_soa: bool) -> bool {
-        self.role_filter.is_some()
-            || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
+        matches!(
+            self.role_filter,
+            Some(CentroidRoleFilter::DeltaMemberOnly | CentroidRoleFilter::Contradictory)
+        ) || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
             || !self.pct_id_preds.is_empty()
             || !self.cov_preds.is_empty()
     }
 
     #[inline]
     pub(super) const fn singleton_needs_residual_pred(&self, fuse_seq_len_into_soa: bool) -> bool {
-        !self.centroid_len_preds.is_empty()
+        self.has_residual_cluster_pass1()
             || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
     }
 
@@ -413,6 +499,10 @@ impl<'a> FusedAndPlan<'a> {
     #[inline]
     pub(super) const fn is_contradictory(&self) -> bool {
         matches!(self.role_filter, Some(CentroidRoleFilter::Contradictory))
+            || matches!(
+                self.cluster_bounds_status,
+                ClusterBoundsStatus::Contradictory
+            )
     }
 
     #[inline]
@@ -422,7 +512,11 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) const fn needs_member_deltas(&self) -> bool {
-        self.role_filter.is_some() || !self.pct_id_preds.is_empty() || !self.cov_preds.is_empty()
+        matches!(
+            self.role_filter,
+            Some(CentroidRoleFilter::DeltaMemberOnly | CentroidRoleFilter::Contradictory)
+        ) || !self.pct_id_preds.is_empty()
+            || !self.cov_preds.is_empty()
     }
 
     #[inline]
@@ -430,7 +524,9 @@ impl<'a> FusedAndPlan<'a> {
         let Some(p100) = Percentage::new(100) else {
             return false;
         };
-        self.cluster_size_preds.iter().all(|np| np.matches_ord(1))
+        self.cluster_bounds
+            .matches_singleton_bounds(self.fused_soa_seq_len_bounds())
+            && self.cluster_size_preds.iter().all(|np| np.matches_ord(1))
             && self
                 .conserved_pct_preds
                 .iter()
@@ -655,5 +751,62 @@ pub(super) fn collect_and_conjuncts<'a>(children: &'a [FilterExpr], out: &mut Ve
         } else {
             out.push(child);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::optimize_filter_expr;
+
+    fn build_plan(expr: &FilterExpr) -> FusedAndPlan<'_> {
+        let mut flat = Vec::new();
+        collect_and_conjuncts(core::slice::from_ref(expr), &mut flat);
+        FusedAndPlan::from_flat_conjuncts(flat)
+    }
+
+    #[test]
+    fn centroid_biophys_plan_elides_residual_cluster_seq_and_singleton_closures() {
+        let raw =
+            FilterExpr::parse("is_centroid = true AND len = 100..300 AND cys = 0 AND gravy < -0.2")
+                .expect("parse filter");
+        let opt = optimize_filter_expr(&raw);
+        let plan = build_plan(&opt.expr);
+        assert!(plan.only_centroids());
+        assert_eq!(plan.cluster_bounds.min_centroid_len, 100);
+        assert_eq!(plan.cluster_bounds.max_centroid_len, 300);
+        let seq_bounds = plan.fused_soa_seq_len_bounds().expect("fused seq len");
+        assert_eq!(seq_bounds.min(), 100);
+        assert_eq!(seq_bounds.max(), 300);
+        assert!(!plan.has_residual_cluster_pass1());
+        assert!(!plan.has_residual_seq_dir_pass2(true));
+        assert!(!plan.needs_member_deltas());
+        assert!(!plan.singleton_needs_residual_pred(true));
+        assert!(plan.can_match_any_singleton());
+    }
+
+    #[test]
+    fn strict_inequalities_and_non_contiguous_sets_classify_discrete_bounds_exact() {
+        let strict_expr =
+            FilterExpr::parse("cluster_size > 50 AND centroid_len < 300").expect("parse");
+        let strict_plan = build_plan(&strict_expr);
+        assert_eq!(strict_plan.cluster_bounds.min_members, 51);
+        assert_eq!(strict_plan.cluster_bounds.max_centroid_len, 299);
+        assert!(!strict_plan.has_residual_cluster_pass1());
+        assert!(!strict_plan.can_match_any_singleton());
+
+        let inset_expr = FilterExpr::parse("cluster_size IN (1, 50)").expect("parse");
+        let inset_plan = build_plan(&inset_expr);
+        assert!(inset_plan.has_residual_cluster_pass1());
+        assert!(inset_plan.singleton_needs_residual_pred(true));
+    }
+
+    #[test]
+    fn disjoint_centroid_and_member_len_rejects_singletons_without_contradicting_multi_clusters() {
+        let expr =
+            FilterExpr::parse("centroid_len <= 100 AND len >= 200 AND cys = 0").expect("parse");
+        let plan = build_plan(&expr);
+        assert!(!plan.is_contradictory());
+        assert!(!plan.can_match_any_singleton());
     }
 }

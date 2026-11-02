@@ -4,7 +4,9 @@ use pvault_core::types::{LengthBucket, SeqLenInterval};
 use roaring::RoaringBitmap;
 
 use crate::backend::VaultStorage;
-use crate::reader::{SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags};
+use crate::reader::{
+    ClusterPass1ScanConfig, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
+};
 use crate::service::{ConformationFilter, VaultService};
 
 use super::P3dPassSchedule;
@@ -174,7 +176,10 @@ impl<S: VaultStorage> VaultService<S> {
             let fuse_seq_len = seq_len_bounds.is_some();
             let has_seq_pred = plan.has_residual_seq_dir_pass2(fuse_seq_len);
             let flags = SoaScanFlags::empty()
-                .with_flag_if(SoaScanFlags::HAS_CLUSTER_PRED, plan.has_cluster_pass1())
+                .with_flag_if(
+                    SoaScanFlags::HAS_CLUSTER_PRED,
+                    plan.has_residual_cluster_pass1(),
+                )
                 .with_flag_if(SoaScanFlags::HAS_SEQ_PRED, has_seq_pred)
                 .with_flag_if(
                     SoaScanFlags::NEEDS_MEMBER_DELTAS,
@@ -191,6 +196,7 @@ impl<S: VaultStorage> VaultService<S> {
                 );
             let cfg = SoaBiophysScanConfig {
                 compiled_biophys: &plan.compiled_exact_biophys,
+                cluster_bounds: plan.cluster_bounds,
                 seq_len_bounds,
                 flags,
             };
@@ -244,9 +250,13 @@ impl<S: VaultStorage> VaultService<S> {
                 .then(|| reader.scoped_sequential_centroid_entropy());
             let singleton_policy =
                 SingletonScanPolicy::from_can_match(plan.can_match_any_singleton());
-            let outcome = reader.filter_by_cluster_predicate_with_policy_opt(
+            let outcome = reader.filter_by_cluster_bounds_and_predicate_with_policy_opt(
                 base_cands,
-                singleton_policy,
+                ClusterPass1ScanConfig {
+                    cluster_bounds: plan.cluster_bounds,
+                    has_residual_pred: plan.has_residual_cluster_pass1(),
+                    singleton_policy,
+                },
                 |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
             );
             if outcome.bitmap.is_empty() {

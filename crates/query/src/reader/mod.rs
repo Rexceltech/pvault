@@ -23,9 +23,9 @@ pub use lookup::{
     VaultLookupExt, evaluate_column_constraint, project_delta_columns,
 };
 pub use pvault_storage::reader::{
-    AlignedA3mRow, CentroidProfile, ClusterFilterOutcome, ClusterSelector,
-    RangeAClusterScanStrategy, ResolvedMemberDecodeTarget, SingletonScanPolicy,
-    SoaBiophysScanConfig, SoaScanFlags, TransitiveQueryContext, VaultReader,
+    AlignedA3mRow, CentroidProfile, ClusterFilterOutcome, ClusterMetaBounds,
+    ClusterPass1ScanConfig, ClusterSelector, RangeAClusterScanStrategy, ResolvedMemberDecodeTarget,
+    SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags, TransitiveQueryContext, VaultReader,
 };
 pub use search::{
     ClusterFacetFilter, HomologSearchParams, PrositeMemberHit, PrositeScanMode, SeedCentroidEntry,

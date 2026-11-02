@@ -6,8 +6,8 @@ mod sequence_decode;
 
 pub use cluster_ops::RangeAClusterScanStrategy;
 pub use scan_kernels::{
-    ClusterFilterOutcome, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
-    merge_disjoint_roaring_pair,
+    ClusterFilterOutcome, ClusterMetaBounds, ClusterPass1ScanConfig, SingletonScanPolicy,
+    SoaBiophysScanConfig, SoaScanFlags, merge_disjoint_roaring_pair,
 };
 pub use sequence_decode::{
     AlignedA3mRow, CentroidProfile, ResolvedMemberDecodeTarget, TransitiveQueryContext,

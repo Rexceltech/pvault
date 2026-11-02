@@ -13,7 +13,9 @@ use crate::backend::VaultStorage;
 use crate::dsl::ast::{
     MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, PredicatePolarity,
 };
-use crate::reader::{CentroidProfile, SoaBiophysScanConfig, SoaScanFlags, VaultSearchExt};
+use crate::reader::{
+    CentroidProfile, ClusterMetaBounds, SoaBiophysScanConfig, SoaScanFlags, VaultSearchExt,
+};
 use crate::service::VaultService;
 
 /// Candidate scope invariants propagated into Pass 3A exact-member motif evaluation (`INV-MOTIF-P3D-SUBSET-PROVEN-3`).
@@ -103,6 +105,7 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 let cfg = SoaBiophysScanConfig {
                     compiled_biophys,
+                    cluster_bounds: ClusterMetaBounds::FULL,
                     seq_len_bounds,
                     flags: SoaScanFlags::INCLUDE_SINGLETONS
                         .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, scope.only_centroids),
@@ -208,6 +211,7 @@ impl<S: VaultStorage> VaultService<S> {
                             None,
                             SoaBiophysScanConfig {
                                 compiled_biophys: &[],
+                                cluster_bounds: ClusterMetaBounds::FULL,
                                 seq_len_bounds,
                                 flags: SoaScanFlags::INCLUDE_SINGLETONS
                                     .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, true),
