@@ -313,15 +313,23 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
     ) -> anyhow::Result<(MetadataFilterSummaryDto, Vec<FilteredClusterRecordDto>)> {
         if self.omit_single_vault_tag() {
             let svc = &self.targets[0].1;
-            let summary_spec = MetadataFilterSpec::new(spec.expr.clone())
-                .with_page(FilterPageRequest::summary_only());
-            let mut report = svc.filter_metadata_with_summary(&summary_spec)?;
-            let clusters = svc.materialize_filtered_cluster_page(
-                &report.bitmap,
+            let (bitmap, cluster_count_source) =
+                svc.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
+            let (clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_and_count(
+                &bitmap,
                 cluster_page.offset,
                 cluster_page.limit,
                 cluster_page.sort,
             );
+            let effective_source = exact_cnt_opt.map_or(
+                cluster_count_source,
+                crate::dsl::ClusterCountSource::Precomputed,
+            );
+            let mut report = svc.build_filter_report_from_bitmap_with_cluster_count(
+                bitmap,
+                effective_source,
+                FilterPageRequest::summary_only().with_histograms(spec.page.histograms),
+            )?;
             report.summary.offset = cluster_page.offset;
             report.summary.limit = cluster_page.limit;
             report.summary.has_more = cluster_page.limit > 0

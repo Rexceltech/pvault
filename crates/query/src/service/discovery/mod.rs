@@ -191,11 +191,7 @@ impl<S: VaultStorage> VaultService<S> {
         };
         let ordered_raw_ids = self.select_sorted_page_raw_ids(
             &hits_bm,
-            FilterPageRequest {
-                offset: 0,
-                limit: scan_window_limit,
-                sort: filter.page.sort,
-            },
+            FilterPageRequest::new(0, scan_window_limit, filter.page.sort),
         )?;
 
         for raw_id in ordered_raw_ids {

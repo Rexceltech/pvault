@@ -21,7 +21,9 @@ use crate::protocol::{
     McpPrositeScanMode, VaultOverviewParams,
 };
 use pvault_core::types::{ClusterId, SeqId};
-use pvault_query::dsl::{ClusterCountSource, FilterExpr, FilterPageRequest, FilterSortOrder};
+use pvault_query::dsl::{
+    ClusterCountSource, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
+};
 use pvault_query::reader::{ClusterSelector, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
     FederatedDedupMode, MetadataFilterSpec, VaultService, federated_filter_metadata_with_summary,
@@ -252,9 +254,15 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         let mask = params.projection_mask();
+        let histogram_policy = if mask.has_histograms() {
+            FilterHistogramPolicy::IncludeHistograms
+        } else {
+            FilterHistogramPolicy::SkipHistograms
+        };
         let page_limit = params.limit.map_or(8, |l| l.min(16));
         let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
-            .with_sort(sort_order);
+            .with_sort(sort_order)
+            .with_histograms(histogram_policy);
         let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
         let summary = federated_filter_metadata_with_summary(targets, &spec)?;
 
@@ -447,8 +455,14 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         let page_limit = params.limit.map_or(8, |l| l.min(16));
+        let histogram_policy = if mask.has_histograms() {
+            FilterHistogramPolicy::IncludeHistograms
+        } else {
+            FilterHistogramPolicy::SkipHistograms
+        };
         let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
-            .with_sort(sort_order);
+            .with_sort(sort_order)
+            .with_histograms(histogram_policy);
         spec = spec.with_page(page);
 
         let entry = if let Some(existing_hid) = bare_handle_id

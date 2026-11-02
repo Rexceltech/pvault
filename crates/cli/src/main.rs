@@ -723,6 +723,9 @@ pub(crate) struct IngestTaxonomyArgs {
     /// Output `.pvtax` file path (e.g. `data/tax.pvtax`)
     #[arg(short, long)]
     pub(crate) output: PathBuf,
+    /// Optional explicit `.pvault` path(s) to pre-index Section 5 superkingdom bitmaps for (defaults to auto-discovering `*.pvault` in `--output` directory)
+    #[arg(short, long, value_delimiter = ',')]
+    pub(crate) vault: Vec<PathBuf>,
     /// Upstream NCBI Taxonomy release version (e.g. `2026_01`)
     #[arg(long, default_value = "2026_01")]
     pub(crate) release: String,

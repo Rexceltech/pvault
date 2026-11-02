@@ -23,7 +23,8 @@ use pvault_core::types::provenance::{
 };
 
 use crate::format::IntegrityPolicy;
-use crate::metadata::ZeroCopyStringTable;
+use crate::metadata::{MetadataIndex, ZeroCopyStringTable};
+use roaring::RoaringBitmap;
 
 #[inline]
 fn map_readonly_file(file: &File) -> Result<Mmap> {
@@ -39,8 +40,8 @@ fn map_readonly_file(file: &File) -> Result<Mmap> {
 /// 8-byte magic header for `.pvtax` taxonomy side-tables (`"PVTAX10\0"`).
 pub const PVTAX_MAGIC: [u8; 8] = *b"PVTAX10\0";
 
-/// Current wire version for `.pvtax` side-tables (`1`).
-pub const PVTAX_VERSION: u32 = 1;
+/// Current wire version for `.pvtax` side-tables (`2`, with Section 5 `VaultSuperkingdomBitmaps`).
+pub const PVTAX_VERSION: u32 = 2;
 
 /// Section 0 total size: 128-byte `RawPvtaxHeader` + 1024-byte `RawProvenanceBlock` (`1,152` bytes, 18 cache lines).
 pub const PVTAX_SECTION0_BYTES: usize = 128 + PROVENANCE_BLOCK_BYTES;
@@ -416,6 +417,7 @@ pub enum CladeEvalPlan {
 pub struct RawPvtaxHeader {
     pub magic: [u8; 8],
     pub version: u32,
+    /// Number of embedded vault superkingdom bitmap tables in Section 5 (`0` if none).
     pub flags: u32,
     pub num_nodes: u32,
     pub num_internal_clades: u32,
@@ -433,11 +435,43 @@ pub struct RawPvtaxHeader {
     pub sec2_nodes_crc32c: u32,
     pub sec3_lookup_crc32c: u32,
     pub sec4_names_crc32c: u32,
-    pub reserved: [u32; 3],
+    /// Section 5 (`VaultSuperkingdomBitmaps`) byte offset divided by 64 (`0` if empty).
+    pub sec5_vault_sk_offset_div64: u32,
+    /// Section 5 (`VaultSuperkingdomBitmaps`) total byte length (`0` if empty).
+    pub sec5_vault_sk_len: u32,
+    /// Section 5 (`VaultSuperkingdomBitmaps`) CRC32C checksum (`0` if empty).
+    pub sec5_vault_sk_crc32c: u32,
     pub header_crc32c: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<RawPvtaxHeader>() == 128);
+
+/// 24-byte directory header for a single `.pvault` database's pre-materialized superkingdom bitmaps
+/// in Section 5 (`VaultSuperkingdomBitmaps`, `#[repr(C)]`, `Pod`, `Zeroable`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct RawPvtaxVaultSkDirEntry {
+    pub num_seqs_le: u32,
+    pub tax_dir_count_le: u32,
+    pub tax_dir_crc32c_le: u32,
+    pub num_slots_le: u32,
+    pub vault_block_byte_len_le: u32,
+    pub block_crc32c_le: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RawPvtaxVaultSkDirEntry>() == 24);
+
+/// 16-byte slot descriptor for a single superkingdom `RoaringBitmap` inside a Section 5 vault block.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct RawPvtaxSkBitmapEntry {
+    pub superkingdom_tax_id_le: u32,
+    pub bitmap_rel_offset_le: u32,
+    pub bitmap_byte_len_le: u32,
+    pub bitmap_crc32c_le: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RawPvtaxSkBitmapEntry>() == 16);
 
 /// 16-byte POD entry in Section 1 (`InternalCladeTable`, 4 entries per 64B cache line).
 #[repr(C)]
@@ -529,7 +563,8 @@ const fn align_up_64(offset: usize) -> usize {
 pub struct TaxPvtaxBuilder;
 
 impl TaxPvtaxBuilder {
-    /// Compiles `source` into `output_path` with embedded Section 0 `ProvenancePreset::NcbiTaxonomy`.
+    /// Compiles `source` into `output_path` with embedded Section 0 `ProvenancePreset::NcbiTaxonomy`
+    /// and auto-discovered sibling `*.pvault` Section 5 superkingdom bitmaps.
     ///
     /// Writes atomically via a sibling `.tmp_<name>` file and renames onto `output_path`.
     ///
@@ -540,6 +575,27 @@ impl TaxPvtaxBuilder {
         output_path: &Path,
         release_version: &str,
     ) -> Result<TaxPvtaxBuildStats> {
+        let discovered = Self::discover_sibling_pvault_paths(output_path);
+        Self::build_to_file_with_vaults(source, output_path, release_version, &discovered)
+    }
+
+    /// Compiles `source` into `output_path` with explicit `.pvault` paths for Section 5
+    /// (`VaultSuperkingdomBitmaps`). If `explicit_vaults` is empty, auto-discovers `*.pvault` files
+    /// in `output_path.parent()`.
+    ///
+    /// # Errors
+    /// Returns an error if the input taxonomy source is malformed or cannot be written.
+    pub fn build_to_file_with_vaults(
+        source: &TaxonomyInputSource,
+        output_path: &Path,
+        release_version: &str,
+        explicit_vaults: &[PathBuf],
+    ) -> Result<TaxPvtaxBuildStats> {
+        let vault_paths = if explicit_vaults.is_empty() {
+            Self::discover_sibling_pvault_paths(output_path)
+        } else {
+            explicit_vaults.to_vec()
+        };
         let (nodes, merged_lookup, max_tax_id, artifact) = match source {
             TaxonomyInputSource::MmseqsBinaryDump(p) => Self::parse_mmseqs_binary(p)?,
             TaxonomyInputSource::NcbiTaxdumpDir(p) => Self::parse_ncbi_taxdump_dir(p)?,
@@ -551,6 +607,7 @@ impl TaxPvtaxBuilder {
             max_tax_id,
             release_version,
             artifact,
+            &vault_paths,
         )?;
         let parent_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
         let file_name = output_path
@@ -577,8 +634,41 @@ impl TaxPvtaxBuilder {
             num_nodes: view.num_nodes(),
             num_internal_clades: view.num_internal_clades(),
             max_tax_id: view.max_tax_id(),
+            num_vault_superkingdom_tables: view.num_vault_superkingdom_tables(),
             total_bytes: bytes.len() as u64,
         })
+    }
+
+    fn discover_sibling_pvault_paths(output_path: &Path) -> Vec<PathBuf> {
+        let Some(parent_dir) = output_path.parent() else {
+            return Vec::new();
+        };
+        let dir = if parent_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent_dir
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pvault"))
+                && !path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| name.starts_with(".tmp_"))
+            {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths
     }
 
     /// Compiles `source` directly into an in-memory `.pvtax` buffer (useful for unit tests).
@@ -600,6 +690,7 @@ impl TaxPvtaxBuilder {
             max_tax_id,
             release_version,
             artifact,
+            &[],
         )?;
         Ok(Arc::from(bytes))
     }
@@ -1029,12 +1120,239 @@ impl TaxPvtaxBuilder {
         sec4_bytes
     }
 
+    fn build_sec5_vault_superkingdom_bytes(
+        vault_paths: &[PathBuf],
+        lookup: &[u32],
+        superkingdom_by_node: &[u32],
+        max_tax_id: u32,
+    ) -> Result<(Vec<u8>, u32)> {
+        let mut sec5 = Vec::<u8>::new();
+        let mut num_tables = 0u32;
+        for vault_path in vault_paths {
+            let Some(block_bytes) = Self::build_single_vault_sk_block(
+                vault_path,
+                lookup,
+                superkingdom_by_node,
+                max_tax_id,
+            )?
+            else {
+                continue;
+            };
+            sec5.extend_from_slice(&block_bytes);
+            num_tables = num_tables.saturating_add(1);
+        }
+        Ok((sec5, num_tables))
+    }
+
+    fn open_vault_metadata_for_sk_block(vault_path: &Path) -> Option<MetadataIndex> {
+        let file = File::open(vault_path).ok()?;
+        let mmap_raw = map_readonly_file(&file).ok()?;
+        let mmap = Arc::new(mmap_raw);
+        let view = crate::format::PinnedIndexView::parse_and_validate(
+            &mmap,
+            IntegrityPolicy::HeaderOnlyFastOpen,
+        )
+        .ok()?;
+        let meta_desc = view
+            .header()
+            .descriptor(pvault_core::types::SectionKind::MetadataArena);
+        let meta_off = usize::try_from(meta_desc.offset).ok()?;
+        let meta_len = usize::try_from(meta_desc.byte_len).ok()?;
+        if meta_len == 0 || meta_off.saturating_add(meta_len) > mmap.len() {
+            return None;
+        }
+        let meta_bytes = crate::backend::MmapSliceOwner::slice_bytes(&mmap, meta_off, meta_len);
+        let meta = MetadataIndex::from_owned_bytes(meta_bytes).ok()?;
+        (meta.tax_count() > 0).then_some(meta)
+    }
+
+    fn populate_vault_sk_builders(
+        meta: &MetadataIndex,
+        slot_by_rank1: &[u8],
+        num_slots: usize,
+    ) -> Vec<crate::metadata::MonotonicRunBitmap> {
+        use roaring::MultiOps;
+        let mut builders: Vec<crate::metadata::MonotonicRunBitmap> = (0..num_slots)
+            .map(|_| crate::metadata::MonotonicRunBitmap::new())
+            .collect();
+        if let Some(u16_slice) = meta.seq_tax_u16_raw_slice() {
+            for (seq_idx, chunk) in u16_slice.as_chunks::<2>().0.iter().enumerate() {
+                let r1 = usize::from(u16::from_le_bytes(*chunk));
+                if let Some(&slot) = slot_by_rank1.get(r1)
+                    && slot != u8::MAX
+                {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "seq_idx < num_seqs <= u32::MAX"
+                    )]
+                    builders[slot as usize].push_monotonic(seq_idx as u32);
+                }
+            }
+        } else if let Some(u32_slice) = meta.seq_tax_u32_raw_slice() {
+            for (seq_idx, chunk) in u32_slice.as_chunks::<4>().0.iter().enumerate() {
+                let r1 = u32::from_le_bytes(*chunk) as usize;
+                if let Some(&slot) = slot_by_rank1.get(r1)
+                    && slot != u8::MAX
+                {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "seq_idx < num_seqs <= u32::MAX"
+                    )]
+                    builders[slot as usize].push_monotonic(seq_idx as u32);
+                }
+            }
+        } else {
+            let n_tax = meta.tax_count();
+            let mut slot_bms: Vec<Vec<RoaringBitmap>> = vec![Vec::new(); num_slots];
+            for rank_idx in 0..n_tax {
+                let slot = slot_by_rank1[rank_idx + 1];
+                if slot != u8::MAX
+                    && let Some(bm) = meta.bitmap_for_tax_rank(rank_idx)
+                {
+                    slot_bms[slot as usize].push(bm);
+                }
+            }
+            for (slot_idx, bms) in slot_bms.into_iter().enumerate() {
+                let merged = match bms.len() {
+                    0 => RoaringBitmap::new(),
+                    1 => bms.into_iter().next().unwrap_or_default(),
+                    _ => bms.union(),
+                };
+                builders[slot_idx] = crate::metadata::MonotonicRunBitmap::with_bitmap(merged);
+            }
+        }
+        builders
+    }
+
+    fn build_single_vault_sk_block(
+        vault_path: &Path,
+        lookup: &[u32],
+        superkingdom_by_node: &[u32],
+        max_tax_id: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(meta) = Self::open_vault_metadata_for_sk_block(vault_path) else {
+            return Ok(None);
+        };
+        let n_tax = meta.tax_count();
+        let mut sk_ids: Vec<u32> = Vec::with_capacity(8);
+        let mut slot_by_rank1 = vec![u8::MAX; n_tax + 1];
+        for rank_idx in 0..n_tax {
+            let Some((tid, _)) = meta.tax_entry_by_index(rank_idx) else {
+                break;
+            };
+            let raw_tid = tid.get();
+            if raw_tid > max_tax_id {
+                break;
+            }
+            let Some(&node_slot) = lookup.get(raw_tid as usize) else {
+                continue;
+            };
+            if node_slot == 0 {
+                continue;
+            }
+            let sk_raw = superkingdom_by_node
+                .get((node_slot as usize) - 1)
+                .copied()
+                .unwrap_or(0);
+            if sk_raw == 0 {
+                continue;
+            }
+            let slot_idx = if let Some(pos) = sk_ids.iter().position(|&id| id == sk_raw) {
+                pos
+            } else if sk_ids.len() < 8 {
+                let pos = sk_ids.len();
+                sk_ids.push(sk_raw);
+                pos
+            } else {
+                continue;
+            };
+            #[expect(clippy::cast_possible_truncation, reason = "slot_idx < 8 fits in u8")]
+            {
+                slot_by_rank1[rank_idx + 1] = slot_idx as u8;
+            }
+        }
+        if sk_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let num_slots = sk_ids.len();
+        let builders = Self::populate_vault_sk_builders(&meta, &slot_by_rank1, num_slots);
+        let dir_and_slots_len = std::mem::size_of::<RawPvtaxVaultSkDirEntry>()
+            + num_slots * std::mem::size_of::<RawPvtaxSkBitmapEntry>();
+        let mut block = vec![0u8; dir_and_slots_len];
+        let mut slot_entries = Vec::<RawPvtaxSkBitmapEntry>::with_capacity(num_slots);
+
+        for (slot_idx, builder) in builders.into_iter().enumerate() {
+            let mut bm = builder.into_bitmap();
+            bm.remove_run_compression();
+            let rel_off = u32::try_from(block.len()).context("vault sk block offset overflow")?;
+            bm.serialize_into(&mut block)?;
+            let byte_len =
+                u32::try_from(block.len() - (rel_off as usize)).context("bitmap len overflow")?;
+            let bm_crc = crc32c(&block[rel_off as usize..]);
+            slot_entries.push(RawPvtaxSkBitmapEntry {
+                superkingdom_tax_id_le: sk_ids[slot_idx].to_le(),
+                bitmap_rel_offset_le: rel_off.to_le(),
+                bitmap_byte_len_le: byte_len.to_le(),
+                bitmap_crc32c_le: bm_crc.to_le(),
+            });
+        }
+        let aligned_block_len = align_up_64(block.len());
+        block.resize(aligned_block_len, 0);
+
+        let slots_slice: &[u8] = bytemuck::cast_slice(&slot_entries);
+        block[24..dir_and_slots_len].copy_from_slice(slots_slice);
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "n_tax <= num_seqs <= u32::MAX and num_slots <= 8"
+        )]
+        let mut dir_entry = RawPvtaxVaultSkDirEntry {
+            num_seqs_le: meta.num_seqs().to_le(),
+            tax_dir_count_le: (n_tax as u32).to_le(),
+            tax_dir_crc32c_le: meta.tax_dir_crc32c().to_le(),
+            num_slots_le: (num_slots as u32).to_le(),
+            vault_block_byte_len_le: u32::try_from(aligned_block_len)
+                .context("vault_block_byte_len overflow")?
+                .to_le(),
+            block_crc32c_le: 0,
+        };
+        block[..24].copy_from_slice(bytemuck::bytes_of(&dir_entry));
+        let block_crc = crc32c(&block[24..]);
+        dir_entry.block_crc32c_le = block_crc.to_le();
+        block[..24].copy_from_slice(bytemuck::bytes_of(&dir_entry));
+        Ok(Some(block))
+    }
+
+    fn build_raw_provenance_block(
+        release_version: &str,
+        artifact: OwnedInputArtifact,
+        sec1_slice: &[u8],
+    ) -> Result<RawProvenanceBlock> {
+        let mut prov =
+            DatasetProvenance::from_preset(ProvenancePreset::NcbiTaxonomy, release_version);
+        prov.ingested_at_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let topo = OwnedInputLineageTopology::SingleStream(artifact);
+        prov.merkle_root_sha256 = topo.compute_merkle_root();
+        prov.topology = Some(topo);
+
+        let sha = Sha256Hasher::digest(sec1_slice);
+        let digest_bytes = sha.to_bytes();
+        prov.biological_content_digest = Some(
+            BiologicalContentDigest::from_bytes_lossless_non_zero(digest_bytes),
+        );
+        RawProvenanceBlock::encode(&prov)
+    }
+
     fn compile_bytes(
         nodes: &[ParsedTaxNode],
         lookup: &[u32],
         max_tax_id: u32,
         release_version: &str,
         artifact: OwnedInputArtifact,
+        vault_paths: &[PathBuf],
     ) -> Result<Vec<u8>> {
         let n_nodes = nodes.len();
         ensure!(
@@ -1060,38 +1378,42 @@ impl TaxPvtaxBuilder {
         }
 
         let sec4_bytes = Self::build_sec4_names_bytes(nodes, &tour);
+        let (sec5_bytes, num_vault_sk_tables) = Self::build_sec5_vault_superkingdom_bytes(
+            vault_paths,
+            lookup,
+            &tour.superkingdom_tax_id,
+            max_tax_id,
+        )?;
 
         let sec1_slice: &[u8] = bytemuck::cast_slice(&tour.clade_nodes);
         let sec2_slice: &[u8] = bytemuck::cast_slice(&raw_nodes);
         let sec3_slice: &[u8] = bytemuck::cast_slice(lookup);
         let sec4_slice: &[u8] = &sec4_bytes;
+        let sec5_slice: &[u8] = &sec5_bytes;
 
         let sec1_crc = crc32c(sec1_slice);
         let sec2_crc = crc32c(sec2_slice);
         let sec3_crc = crc32c(sec3_slice);
         let sec4_crc = crc32c(sec4_slice);
+        let sec5_crc = if sec5_slice.is_empty() {
+            0
+        } else {
+            crc32c(sec5_slice)
+        };
 
         let sec1_off = align_up_64(PVTAX_SECTION0_BYTES);
         let sec2_off = align_up_64(sec1_off + sec1_slice.len());
         let sec3_off = align_up_64(sec2_off + sec2_slice.len());
         let sec4_off = align_up_64(sec3_off + sec3_slice.len());
-        let total_len = align_up_64(sec4_off + sec4_slice.len());
-
-        let mut prov =
-            DatasetProvenance::from_preset(ProvenancePreset::NcbiTaxonomy, release_version);
-        prov.ingested_at_unix_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let topo = OwnedInputLineageTopology::SingleStream(artifact);
-        prov.merkle_root_sha256 = topo.compute_merkle_root();
-        prov.topology = Some(topo);
-
-        let sha = Sha256Hasher::digest(sec1_slice);
-        let digest_bytes = sha.to_bytes();
-        prov.biological_content_digest = Some(
-            BiologicalContentDigest::from_bytes_lossless_non_zero(digest_bytes),
-        );
-        let raw_prov = RawProvenanceBlock::encode(&prov)?;
+        let sec5_off = align_up_64(sec4_off + sec4_slice.len());
+        let total_len = align_up_64(sec5_off + sec5_slice.len());
+        let sec5_off_div64 = if sec5_slice.is_empty() {
+            0u32
+        } else {
+            u32::try_from(sec5_off / 64).context("sec5_off_div64 overflow")?
+        };
+        let sec5_len_u32 = u32::try_from(sec5_slice.len()).context("sec5_len overflow")?;
+        let raw_prov = Self::build_raw_provenance_block(release_version, artifact, sec1_slice)?;
 
         #[expect(
             clippy::cast_possible_truncation,
@@ -1100,7 +1422,7 @@ impl TaxPvtaxBuilder {
         let mut hdr = RawPvtaxHeader {
             magic: PVTAX_MAGIC,
             version: PVTAX_VERSION.to_le(),
-            flags: 0,
+            flags: num_vault_sk_tables.to_le(),
             num_nodes: (n_nodes as u32).to_le(),
             num_internal_clades: (tour.clade_nodes.len() as u32).to_le(),
             max_tax_id: max_tax_id.to_le(),
@@ -1117,7 +1439,9 @@ impl TaxPvtaxBuilder {
             sec2_nodes_crc32c: sec2_crc.to_le(),
             sec3_lookup_crc32c: sec3_crc.to_le(),
             sec4_names_crc32c: sec4_crc.to_le(),
-            reserved: [0; 3],
+            sec5_vault_sk_offset_div64: sec5_off_div64.to_le(),
+            sec5_vault_sk_len: sec5_len_u32.to_le(),
+            sec5_vault_sk_crc32c: sec5_crc.to_le(),
             header_crc32c: 0,
         };
         let hdr_bytes_pre = bytemuck::bytes_of(&hdr);
@@ -1130,6 +1454,9 @@ impl TaxPvtaxBuilder {
         out[sec2_off..sec2_off + sec2_slice.len()].copy_from_slice(sec2_slice);
         out[sec3_off..sec3_off + sec3_slice.len()].copy_from_slice(sec3_slice);
         out[sec4_off..sec4_off + sec4_slice.len()].copy_from_slice(sec4_slice);
+        if !sec5_slice.is_empty() {
+            out[sec5_off..sec5_off + sec5_slice.len()].copy_from_slice(sec5_slice);
+        }
         Ok(out)
     }
 }
@@ -1323,6 +1650,7 @@ pub struct TaxPvtaxBuildStats {
     pub num_nodes: u32,
     pub num_internal_clades: u32,
     pub max_tax_id: u32,
+    pub num_vault_superkingdom_tables: u32,
     pub total_bytes: u64,
 }
 
@@ -1352,6 +1680,7 @@ pub struct TaxPvtaxView {
     sec3_range: std::ops::Range<usize>,
     sci_names: ZeroCopyStringTable,
     name_order_range: std::ops::Range<usize>,
+    sec5_range: std::ops::Range<usize>,
 }
 
 impl TaxPvtaxView {
@@ -1437,6 +1766,23 @@ impl TaxPvtaxView {
             integrity,
         )?;
 
+        let sec5_len = u32::from_le(header.sec5_vault_sk_len);
+        let sec5_range = if sec5_len == 0 {
+            0..0
+        } else {
+            let off_u64 = u64::from(u32::from_le(header.sec5_vault_sk_offset_div64))
+                .checked_mul(64)
+                .context(".pvtax Section 5 offset overflow")?;
+            Self::validate_section_range(
+                bytes,
+                off_u64.to_le(),
+                u64::from(sec5_len).to_le(),
+                header.sec5_vault_sk_crc32c,
+                "Section 5 (VaultSuperkingdomBitmaps)",
+                integrity,
+            )?
+        };
+
         let num_nodes = u32::from_le(header.num_nodes) as usize;
         let num_clades = u32::from_le(header.num_internal_clades) as usize;
         let max_tax_id = u32::from_le(header.max_tax_id) as usize;
@@ -1463,6 +1809,7 @@ impl TaxPvtaxView {
             sec3_range,
             sci_names,
             name_order_range,
+            sec5_range,
         })
     }
 
@@ -1582,6 +1929,71 @@ impl TaxPvtaxView {
     #[must_use]
     pub const fn max_tax_id(&self) -> u32 {
         u32::from_le(self.header.max_tax_id)
+    }
+
+    /// Number of embedded vault superkingdom bitmap tables in Section 5 (`0` if none).
+    #[inline]
+    #[must_use]
+    pub const fn num_vault_superkingdom_tables(&self) -> u32 {
+        u32::from_le(self.header.flags)
+    }
+
+    /// Looks up the pre-materialized Section 5 superkingdom bitmaps for a `.pvault` matching
+    /// `(num_seqs, tax_dir_count, tax_dir_crc32c)` in $O(V)$ block header hops (`INV-PVTAX-V2-SUPERKINGDOM-BITMAPS-1`).
+    #[must_use]
+    pub fn lookup_vault_superkingdom_bitmaps(
+        &self,
+        num_seqs: u32,
+        tax_dir_count: u32,
+        tax_dir_crc32c: u32,
+    ) -> Option<Vec<(TaxId, Arc<RoaringBitmap>)>> {
+        if self.sec5_range.is_empty() {
+            return None;
+        }
+        let sec5 = self.backing.as_bytes().get(self.sec5_range.clone())?;
+        let mut cursor = 0usize;
+        while cursor + 24 <= sec5.len() {
+            let dir: RawPvtaxVaultSkDirEntry = *bytemuck::from_bytes(&sec5[cursor..cursor + 24]);
+            let block_len = u32::from_le(dir.vault_block_byte_len_le) as usize;
+            if block_len < 24
+                || !block_len.is_multiple_of(64)
+                || cursor.checked_add(block_len)? > sec5.len()
+            {
+                break;
+            }
+            if u32::from_le(dir.num_seqs_le) == num_seqs
+                && u32::from_le(dir.tax_dir_count_le) == tax_dir_count
+                && u32::from_le(dir.tax_dir_crc32c_le) == tax_dir_crc32c
+            {
+                let block = &sec5[cursor..cursor + block_len];
+                if crc32c(&block[24..]) != u32::from_le(dir.block_crc32c_le) {
+                    return None;
+                }
+                let num_slots = u32::from_le(dir.num_slots_le) as usize;
+                let slots_end = 24usize.checked_add(num_slots.checked_mul(16)?)?;
+                if slots_end > block.len() {
+                    return None;
+                }
+                let slots: &[RawPvtaxSkBitmapEntry] = bytemuck::cast_slice(&block[24..slots_end]);
+                let mut out = Vec::with_capacity(num_slots);
+                for slot in slots {
+                    let sk_id = TaxId::new(u32::from_le(slot.superkingdom_tax_id_le))?;
+                    let rel_off = u32::from_le(slot.bitmap_rel_offset_le) as usize;
+                    let byte_len = u32::from_le(slot.bitmap_byte_len_le) as usize;
+                    let end = rel_off.checked_add(byte_len)?;
+                    let bm_slice = block.get(rel_off..end)?;
+                    if crc32c(bm_slice) != u32::from_le(slot.bitmap_crc32c_le) {
+                        return None;
+                    }
+                    let mut bm = RoaringBitmap::deserialize_unchecked_from(bm_slice).ok()?;
+                    bm.remove_run_compression();
+                    out.push((sk_id, Arc::new(bm)));
+                }
+                return Some(out);
+            }
+            cursor += block_len;
+        }
+        None
     }
 
     #[inline]
@@ -1915,5 +2327,102 @@ mod tests {
         assert!(mam_euler.contains(view.dfs_rank(hs).unwrap()));
         assert!(mam_euler.contains(view.dfs_rank(TaxId::new(10090).unwrap()).unwrap()));
         assert!(!mam_euler.contains(view.dfs_rank(k12).unwrap()));
+    }
+
+    #[test]
+    fn test_pvtax_v2_sec5_vault_superkingdom_bitmaps_roundtrip() {
+        use crate::backend::LocalMmapStorage;
+        use crate::reader::VaultReader;
+        use crate::writer::{IngestCluster, IngestMember, VaultWriter};
+        use pvault_core::types::{EntropyBin, Residue, SequenceDelta, TopologyMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let taxdump_dir = tmp.path().join("taxdump");
+        std::fs::create_dir_all(&taxdump_dir).unwrap();
+        std::fs::write(
+            taxdump_dir.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+              2\t|\t1\t|\tsuperkingdom\t|\n\
+              562\t|\t2\t|\tspecies\t|\n\
+              2759\t|\t1\t|\tsuperkingdom\t|\n\
+              9606\t|\t2759\t|\tspecies\t|\n",
+        )
+        .unwrap();
+        std::fs::write(
+            taxdump_dir.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+              2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+              562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+              2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+              9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+        )
+        .unwrap();
+
+        let vault_path = tmp.path().join("test_sk.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        let cluster = IngestCluster {
+            family_accession: "PF00001".to_string(),
+            family_id_name: "FamTest".to_string(),
+            centroid: vec![Residue::A; 16],
+            col_entropy_bins: vec![EntropyBin::Conserved; 16],
+            members: vec![
+                IngestMember::centroid(
+                    "S0".to_string(),
+                    "TaxID=9606".to_string(),
+                    TaxId::new(9606),
+                    16,
+                ),
+                IngestMember::aligned_member(
+                    "S1".to_string(),
+                    "TaxID=562".to_string(),
+                    TaxId::new(562),
+                    16,
+                    100,
+                    100,
+                    SequenceDelta {
+                        start_pos: pvault_core::types::CentroidPos(0),
+                        ops: Vec::new(),
+                    },
+                ),
+                IngestMember::aligned_member(
+                    "S2".to_string(),
+                    "TaxID=9606".to_string(),
+                    TaxId::new(9606),
+                    16,
+                    100,
+                    100,
+                    SequenceDelta {
+                        start_pos: pvault_core::types::CentroidPos(0),
+                        ops: Vec::new(),
+                    },
+                ),
+            ],
+        };
+        writer.add_cluster(cluster).unwrap();
+        writer.finish(&vault_path).unwrap();
+
+        let source = TaxonomyInputSource::detect(&taxdump_dir).unwrap();
+        let pvtax_path = tmp.path().join("tax.pvtax");
+        let stats = TaxPvtaxBuilder::build_to_file(&source, &pvtax_path, "2026_02").unwrap();
+        assert_eq!(stats.num_vault_superkingdom_tables, 1);
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap();
+        let meta = reader.metadata();
+        let pvtax = meta.taxonomy().expect("auto-discovered tax.pvtax");
+        assert_eq!(pvtax.num_vault_superkingdom_tables(), 1);
+        let sk_bms = meta.superkingdom_bitmaps();
+        assert_eq!(sk_bms.len(), 2);
+        let euk = sk_bms
+            .iter()
+            .find(|(tid, _)| tid.get() == 2759)
+            .map(|(_, bm)| bm.iter().collect::<Vec<_>>())
+            .unwrap();
+        let bac = sk_bms
+            .iter()
+            .find(|(tid, _)| tid.get() == 2)
+            .map(|(_, bm)| bm.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(euk, vec![0, 2]);
+        assert_eq!(bac, vec![1]);
     }
 }

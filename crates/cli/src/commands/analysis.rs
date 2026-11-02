@@ -186,11 +186,7 @@ fn cmd_filter_federated(
     let page = FilterPageRequest::new_interactive(args.offset, Some(page_limit));
     let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
     let export_limit = if args.all { u16::MAX } else { page_limit };
-    let export_page = FilterPageRequest {
-        offset: args.offset,
-        limit: export_limit,
-        sort: spec.page.sort,
-    };
+    let export_page = FilterPageRequest::new(args.offset, export_limit, spec.page.sort);
     let mut out = std::io::stdout().lock();
 
     match args.format {

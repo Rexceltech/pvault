@@ -788,5 +788,22 @@ fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_
     assert_eq!(ge5_rep.summary.top_superkingdoms[1].tax_id, 2);
     assert_eq!(ge5_rep.summary.top_superkingdoms[1].count, 1);
 
+    // Verify FilterHistogramPolicy::SkipHistograms skips length_bucket_histogram, top_tax_ids,
+    // and top_superkingdoms while preserving matched_seq_count, matched_cluster_count, and records.
+    let skip_spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))?.with_page(
+        FilterPageRequest::new_interactive(0, Some(10))
+            .with_histograms(crate::dsl::FilterHistogramPolicy::SkipHistograms),
+    );
+    let skip_rep = service.filter_metadata_with_summary(&skip_spec)?;
+    assert_eq!(skip_rep.summary.matched_seq_count, 5);
+    assert_eq!(skip_rep.summary.matched_cluster_count, 1);
+    assert_eq!(skip_rep.summary.records.len(), 5);
+    assert_eq!(
+        skip_rep.summary.length_bucket_histogram,
+        [0; pvault_core::types::LengthBucket::COUNT]
+    );
+    assert!(skip_rep.summary.top_tax_ids.is_empty());
+    assert!(skip_rep.summary.top_superkingdoms.is_empty());
+
     Ok(())
 }

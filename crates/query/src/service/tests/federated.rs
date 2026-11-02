@@ -131,11 +131,7 @@ fn test_all_24_filter_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result
         expected_all.sort_by_key(|&id| oracle_key(sort, id));
 
         for &(offset, limit) in &[(0u64, 9u16), (0, 4), (2, 4), (5, 10), (0, 0), (9, 5)] {
-            let page = FilterPageRequest {
-                offset,
-                limit,
-                sort,
-            };
+            let page = FilterPageRequest::new(offset, limit, sort);
             let actual = service.select_sorted_page_raw_ids(&all_bm, page)?;
             let start = usize::try_from(offset).unwrap().min(expected_all.len());
             let end = start

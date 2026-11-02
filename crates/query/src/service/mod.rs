@@ -14,7 +14,7 @@ pub mod structure3d;
 
 pub use crate::dsl::{
     ClusterCountSource, CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate,
-    FilterClusterSortOrder, FilterExpr, FilterPageRequest, FilterSortOrder,
+    FilterClusterSortOrder, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
     FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES,
     MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
     MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate,

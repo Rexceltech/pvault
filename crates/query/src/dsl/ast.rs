@@ -1441,6 +1441,21 @@ impl FilterExpr {
     }
 }
 
+/// Controls whether [`FilterPageRequest`] computes summary length-bucket and top-taxon/superkingdom histograms
+/// during [`crate::service::VaultService::build_filter_report_from_bitmap_with_cluster_count`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterHistogramPolicy {
+    /// Compute length-bucket, top-taxa, and top-superkingdom histograms (default for Web UI, CLI, and `include: ["histograms"]`).
+    #[default]
+    IncludeHistograms = 1,
+    /// Skip histogram computation (`[0; LengthBucket::COUNT]`, empty `top_tax_ids` and `top_superkingdoms`) when the caller does not project them.
+    SkipHistograms = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterHistogramPolicy>>() == 1);
+
 /// Bounded pagination and sort parameters (`offset` + `limit` + `sort`) for lazy `RoaringBitmap` materialization.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterPageRequest {
@@ -1448,6 +1463,8 @@ pub struct FilterPageRequest {
     pub limit: u16,
     #[serde(default)]
     pub sort: FilterSortOrder,
+    #[serde(default)]
+    pub histograms: FilterHistogramPolicy,
 }
 
 impl Default for FilterPageRequest {
@@ -1456,11 +1473,24 @@ impl Default for FilterPageRequest {
             offset: 0,
             limit: DEFAULT_FILTER_PAGE_LIMIT,
             sort: FilterSortOrder::SeqIdAsc,
+            histograms: FilterHistogramPolicy::IncludeHistograms,
         }
     }
 }
 
 impl FilterPageRequest {
+    /// Creates an exact page request without clamping `limit` (used for internal/batch exports).
+    #[inline]
+    #[must_use]
+    pub const fn new(offset: u64, limit: u16, sort: FilterSortOrder) -> Self {
+        Self {
+            offset,
+            limit,
+            sort,
+            histograms: FilterHistogramPolicy::IncludeHistograms,
+        }
+    }
+
     /// Creates a bounded interactive page request, clamping `limit` to `0..=MAX_FILTER_PAGE_LIMIT` (`500`).
     #[inline]
     #[must_use]
@@ -1472,6 +1502,7 @@ impl FilterPageRequest {
             offset,
             limit: clamped,
             sort: FilterSortOrder::SeqIdAsc,
+            histograms: FilterHistogramPolicy::IncludeHistograms,
         }
     }
 
@@ -1483,6 +1514,7 @@ impl FilterPageRequest {
             offset: 0,
             limit: 0,
             sort: FilterSortOrder::SeqIdAsc,
+            histograms: FilterHistogramPolicy::IncludeHistograms,
         }
     }
 
@@ -1491,6 +1523,14 @@ impl FilterPageRequest {
     #[must_use]
     pub const fn with_sort(mut self, sort: FilterSortOrder) -> Self {
         self.sort = sort;
+        self
+    }
+
+    /// Overrides the histogram policy for this page request.
+    #[inline]
+    #[must_use]
+    pub const fn with_histograms(mut self, histograms: FilterHistogramPolicy) -> Self {
+        self.histograms = histograms;
         self
     }
 }

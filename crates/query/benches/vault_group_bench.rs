@@ -95,13 +95,15 @@ fn warm_vg_metadata_caches() {
     WARMED.get_or_init(|| {
         let u30 = common::uniref30_reader();
         let env = common::envdb_reader();
-        let seed_bm = roaring::RoaringBitmap::from([0u32]);
         for reader in [&u30, &env] {
             let meta = reader.metadata();
             for bucket in pvault_core::types::LengthBucket::ALL {
                 let _ = meta.bitmap_for_length_bucket(bucket);
             }
-            let _ = meta.tax_and_superkingdom_summary_for_bitmap(&seed_bm, 5, 4);
+            let mut full_bm = roaring::RoaringBitmap::new();
+            let n_seqs = u32::try_from(reader.index_view().header().num_seqs).unwrap_or(u32::MAX);
+            full_bm.insert_range(0..n_seqs);
+            let _ = meta.tax_and_superkingdom_summary_for_bitmap(&full_bm, 5, 4);
         }
     });
 }

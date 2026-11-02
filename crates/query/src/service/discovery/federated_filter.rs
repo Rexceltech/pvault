@@ -3,8 +3,8 @@
 
 use crate::backend::VaultStorage;
 use crate::dsl::{
-    FilterClusterSortOrder, FilterPageRequest, FilterSortOrder, FilteredClusterRecordDto,
-    FilteredSeqRecordDto, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
+    ClusterCountSource, FilterClusterSortOrder, FilterPageRequest, FilterSortOrder,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
 };
 use crate::reader::CentroidProfile;
 use crate::service::{
@@ -74,8 +74,11 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage, N: AsRef<str> + S
         );
     }
 
-    let summary_only_spec = MetadataFilterSpec::new(spec.expr.clone())
-        .with_page(FilterPageRequest::summary_only().with_sort(spec.page.sort));
+    let summary_only_spec = MetadataFilterSpec::new(spec.expr.clone()).with_page(
+        FilterPageRequest::summary_only()
+            .with_sort(spec.page.sort)
+            .with_histograms(spec.page.histograms),
+    );
     let per_vault: Vec<(&str, &VaultService<S>, MetadataFilterReport)> = services
         .par_iter()
         .map(|(vname, svc)| {
@@ -94,6 +97,46 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage, N: AsRef<str> + S
     Ok(summary)
 }
 
+struct PerVaultClusterEval<'a, S: VaultStorage> {
+    vname: &'a str,
+    svc: &'a VaultService<S>,
+    report: MetadataFilterReport,
+    top_k_batch: Vec<(usize, FilteredClusterRecordDto)>,
+}
+
+fn filter_single_vault_clusters_with_summary<S: VaultStorage>(
+    vname_str: &str,
+    svc: &VaultService<S>,
+    spec: &MetadataFilterSpec,
+    cluster_page: FederatedClusterFilterPageRequest,
+) -> anyhow::Result<(MetadataFilterSummaryDto, Vec<FilteredClusterRecordDto>)> {
+    let (bitmap, cluster_count_source) = svc.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
+    let (mut clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_and_count(
+        &bitmap,
+        cluster_page.offset,
+        cluster_page.limit,
+        cluster_page.sort,
+    );
+    let effective_source =
+        exact_cnt_opt.map_or(cluster_count_source, ClusterCountSource::Precomputed);
+    let mut report = svc.build_filter_report_from_bitmap_with_cluster_count(
+        bitmap,
+        effective_source,
+        FilterPageRequest::summary_only().with_histograms(spec.page.histograms),
+    )?;
+    for c in &mut clusters {
+        c.vault = Some(vname_str.to_owned());
+    }
+    report.summary.offset = cluster_page.offset;
+    report.summary.limit = cluster_page.limit;
+    let next_end = cluster_page
+        .offset
+        .saturating_add(u64::try_from(clusters.len()).unwrap_or(0));
+    report.summary.has_more =
+        cluster_page.limit > 0 && next_end < report.summary.matched_cluster_count;
+    Ok((report.summary, clusters))
+}
+
 /// Evaluates a 4-tier [`MetadataFilterSpec`] across one or more named `.pvault` services and projects
 /// the matching clusters into a paginated slice of [`FilteredClusterRecordDto`] alongside the merged
 /// [`MetadataFilterSummaryDto`] (`INV-WHERE-CLUSTER-PROJECTION-2`).
@@ -108,20 +151,7 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage, N: AsRef<str> + S
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
-        let vname_str = vname.as_ref();
-        let summary_spec =
-            MetadataFilterSpec::new(spec.expr.clone()).with_page(FilterPageRequest::summary_only());
-        let report = svc.filter_metadata_with_summary(&summary_spec)?;
-        let mut clusters = svc.materialize_filtered_cluster_page(
-            &report.bitmap,
-            cluster_page.offset,
-            cluster_page.limit,
-            cluster_page.sort,
-        );
-        for c in &mut clusters {
-            c.vault = Some(vname_str.to_owned());
-        }
-        return Ok((report.summary, clusters));
+        return filter_single_vault_clusters_with_summary(vname.as_ref(), svc, spec, cluster_page);
     }
     if spec.expr.has_vault_local_ordinals() {
         anyhow::bail!(
@@ -129,25 +159,89 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage, N: AsRef<str> + S
         );
     }
 
-    let summary_only_spec =
-        MetadataFilterSpec::new(spec.expr.clone()).with_page(FilterPageRequest::summary_only());
-    let per_vault: Vec<(&str, &VaultService<S>, MetadataFilterReport)> = services
+    let window = cluster_page
+        .offset
+        .saturating_add(u64::from(cluster_page.limit));
+    if cluster_page.sort != FilterClusterSortOrder::ClusterIdAsc
+        && cluster_page.limit > 0
+        && window > MAX_SORT_WINDOW
+    {
+        anyhow::bail!(
+            "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
+            cluster_page.offset,
+            cluster_page.limit,
+            window,
+            MAX_SORT_WINDOW,
+            cluster_page.sort.as_str()
+        );
+    }
+
+    let summary_page = FilterPageRequest::summary_only().with_histograms(spec.page.histograms);
+    let per_vault_evals: Vec<PerVaultClusterEval<'_, S>> = services
         .par_iter()
-        .map(|(vname, svc)| {
-            let report = svc.filter_metadata_with_summary(&summary_only_spec)?;
-            Ok((vname.as_ref(), svc, report))
+        .enumerate()
+        .map(|(v_rank, (vname, svc))| {
+            let vname_str = vname.as_ref();
+            let (bitmap, cluster_count_source) =
+                svc.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
+            let (top_k_batch, exact_cnt_opt) = if cluster_page.limit > 0
+                && cluster_page.sort != FilterClusterSortOrder::ClusterIdAsc
+                && !bitmap.is_empty()
+            {
+                materialize_vault_top_k_clusters_with_count(
+                    &VaultClusterRankSource {
+                        v_rank,
+                        vname: vname_str,
+                        svc,
+                        bitmap: &bitmap,
+                    },
+                    cluster_page,
+                )
+            } else {
+                (Vec::new(), None)
+            };
+            let effective_source =
+                exact_cnt_opt.map_or(cluster_count_source, ClusterCountSource::Precomputed);
+            let report = svc.build_filter_report_from_bitmap_with_cluster_count(
+                bitmap,
+                effective_source,
+                summary_page,
+            )?;
+            Ok(PerVaultClusterEval {
+                vname: vname_str,
+                svc,
+                report,
+                top_k_batch,
+            })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
+    let per_vault: Vec<(&str, &VaultService<S>, MetadataFilterReport)> = per_vault_evals
+        .iter()
+        .map(|e| (e.vname, e.svc, e.report.clone()))
+        .collect();
     let mut summary = aggregate_federated_filter_summaries(
         &per_vault,
-        FilterPageRequest {
-            offset: cluster_page.offset,
-            limit: cluster_page.limit,
-            sort: FilterSortOrder::SeqIdAsc,
-        },
+        FilterPageRequest::new(
+            cluster_page.offset,
+            cluster_page.limit,
+            FilterSortOrder::SeqIdAsc,
+        )
+        .with_histograms(spec.page.histograms),
     );
-    let clusters = materialize_federated_cluster_page(&per_vault, cluster_page)?;
+    let clusters = if cluster_page.limit == 0 {
+        Vec::new()
+    } else if cluster_page.sort == FilterClusterSortOrder::ClusterIdAsc {
+        materialize_ordinal_cluster_page(
+            &per_vault,
+            cluster_page.offset,
+            usize::from(cluster_page.limit.min(MAX_FILTER_PAGE_LIMIT)),
+        )
+    } else {
+        let batches: Vec<Vec<(usize, FilteredClusterRecordDto)>> =
+            per_vault_evals.into_iter().map(|e| e.top_k_batch).collect();
+        merge_federated_ranked_cluster_batches(batches, cluster_page)
+    };
     let next_end = cluster_page
         .offset
         .saturating_add(u64::try_from(clusters.len()).unwrap_or(0));
@@ -379,11 +473,7 @@ where
         }
         let local_limit =
             u16::try_from(remaining_take.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-        let local_page = FilterPageRequest {
-            offset: remaining_skip,
-            limit: local_limit,
-            sort,
-        };
+        let local_page = FilterPageRequest::new(remaining_skip, local_limit, sort);
         remaining_skip = 0;
         let mut recs = svc.materialize_filter_page(bm, local_page)?;
         for r in &mut recs {
@@ -413,11 +503,7 @@ fn materialize_metric_seq_page<S: VaultStorage>(
         );
     }
     let local_k = u16::try_from(window.min(u64::from(u16::MAX))).unwrap_or(u16::MAX);
-    let local_page = FilterPageRequest {
-        offset: 0,
-        limit: local_k,
-        sort,
-    };
+    let local_page = FilterPageRequest::new(0, local_k, sort);
     let batches: Vec<Vec<(usize, u32, FilteredSeqRecordDto)>> = per_vault
         .par_iter()
         .enumerate()
@@ -537,11 +623,7 @@ where
             u16::try_from(remaining_take.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
         let ids = svc.select_sorted_page_raw_ids(
             bm,
-            FilterPageRequest {
-                offset: remaining_skip,
-                limit: local_limit,
-                sort,
-            },
+            FilterPageRequest::new(remaining_skip, local_limit, sort),
         )?;
         remaining_skip = 0;
         remaining_take = remaining_take.saturating_sub(ids.len());
@@ -587,54 +669,11 @@ fn materialize_ordinal_cluster_page<S: VaultStorage>(
     out
 }
 
-fn materialize_federated_cluster_page<S: VaultStorage>(
-    per_vault: &[(&str, &VaultService<S>, MetadataFilterReport)],
+fn merge_federated_ranked_cluster_batches(
+    batches: Vec<Vec<(usize, FilteredClusterRecordDto)>>,
     page: FederatedClusterFilterPageRequest,
-) -> anyhow::Result<Vec<FilteredClusterRecordDto>> {
+) -> Vec<FilteredClusterRecordDto> {
     let clamped_limit = usize::from(page.limit.min(MAX_FILTER_PAGE_LIMIT));
-    if clamped_limit == 0 {
-        return Ok(Vec::new());
-    }
-
-    if page.sort == FilterClusterSortOrder::ClusterIdAsc {
-        return Ok(materialize_ordinal_cluster_page(
-            per_vault,
-            page.offset,
-            clamped_limit,
-        ));
-    }
-
-    let window = page.offset.saturating_add(u64::from(page.limit));
-    if window > MAX_SORT_WINDOW {
-        anyhow::bail!(
-            "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
-            page.offset,
-            page.limit,
-            window,
-            MAX_SORT_WINDOW,
-            page.sort.as_str()
-        );
-    }
-
-    let batches: Vec<Vec<(usize, FilteredClusterRecordDto)>> = per_vault
-        .par_iter()
-        .enumerate()
-        .map(|(v_rank, (vname, svc, report))| {
-            if report.bitmap.is_empty() {
-                return Vec::new();
-            }
-            materialize_vault_top_k_clusters(
-                &VaultClusterRankSource {
-                    v_rank,
-                    vname,
-                    svc,
-                    bitmap: &report.bitmap,
-                },
-                page,
-            )
-        })
-        .collect();
-
     let mut merged: Vec<(usize, FilteredClusterRecordDto)> =
         batches.into_iter().flatten().collect();
     merged.sort_by(|(rank_a, a), (rank_b, b)| {
@@ -659,12 +698,12 @@ fn materialize_federated_cluster_page<S: VaultStorage>(
         .unwrap_or(usize::MAX)
         .min(merged.len());
     let end = start.saturating_add(clamped_limit).min(merged.len());
-    Ok(merged
+    merged
         .into_iter()
         .skip(start)
         .take(end.saturating_sub(start))
         .map(|(_, c)| c)
-        .collect())
+        .collect()
 }
 
 struct VaultClusterRankSource<'a, S: VaultStorage> {
@@ -674,21 +713,25 @@ struct VaultClusterRankSource<'a, S: VaultStorage> {
     bitmap: &'a RoaringBitmap,
 }
 
-fn materialize_vault_top_k_clusters<S: VaultStorage>(
+fn materialize_vault_top_k_clusters_with_count<S: VaultStorage>(
     src: &VaultClusterRankSource<'_, S>,
     page: FederatedClusterFilterPageRequest,
-) -> Vec<(usize, FilteredClusterRecordDto)> {
+) -> (Vec<(usize, FilteredClusterRecordDto)>, Option<u64>) {
     let target_k = usize::try_from(page.offset.saturating_add(u64::from(page.limit)))
         .unwrap_or(usize::from(MAX_FILTER_PAGE_LIMIT));
     let mut collected = Vec::with_capacity(target_k.min(512));
     let mut cur_offset = 0u64;
+    let mut exact_cnt_opt = None;
     while collected.len() < target_k {
         let rem = target_k.saturating_sub(collected.len());
         let step_limit = u16::try_from(rem.min(usize::from(MAX_FILTER_PAGE_LIMIT)))
             .unwrap_or(MAX_FILTER_PAGE_LIMIT);
-        let batch = src
-            .svc
-            .materialize_filtered_cluster_page(src.bitmap, cur_offset, step_limit, page.sort);
+        let (batch, cnt_opt) = src.svc.materialize_filtered_cluster_page_and_count(
+            src.bitmap, cur_offset, step_limit, page.sort,
+        );
+        if exact_cnt_opt.is_none() {
+            exact_cnt_opt = cnt_opt;
+        }
         if batch.is_empty() {
             break;
         }
@@ -702,7 +745,7 @@ fn materialize_vault_top_k_clusters<S: VaultStorage>(
             break;
         }
     }
-    collected
+    (collected, exact_cnt_opt)
 }
 
 #[cfg(test)]
@@ -800,11 +843,7 @@ mod tests {
         assert_eq!(cluster_records[1].matched_member_count, 2);
 
         // 3. FASTA and TSV page materialization across vault boundary
-        let sub_page = FilterPageRequest {
-            offset: 1,
-            limit: 2,
-            sort: FilterSortOrder::SeqIdAsc,
-        };
+        let sub_page = FilterPageRequest::new(1, 2, FilterSortOrder::SeqIdAsc);
         let fasta_bytes = federated_export_filtered_fasta(&services, &spec, sub_page)?;
         let fasta = String::from_utf8(fasta_bytes)?;
         assert!(fasta.contains(">A2/1-20"));

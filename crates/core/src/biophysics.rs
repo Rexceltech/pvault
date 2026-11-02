@@ -2950,6 +2950,110 @@ impl<'a> SoaBiophysView<'a> {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+enum PreboundBytePred<'a> {
+    SingleInterval { col: &'a [u8], lo: u8, span: u8 },
+    BitLut { col: &'a [u8], lut: [u64; 4] },
+}
+
+/// Pre-bound centroid/member biophysics evaluator that resolves `&'a [u8]` column slices once
+/// outside hot loops, eliminating per-centroid enum dispatch and 2D column table indexing
+/// (`INV-CENTROID-PREBOUND-BIOPHYS-3`).
+#[derive(Clone, Debug)]
+pub struct CentroidBiophysEvaluator<'a> {
+    soa: &'a SoaBiophysView<'a>,
+    num_seqs: usize,
+    byte_preds: Vec<PreboundBytePred<'a>>,
+    complex_preds: Vec<&'a CompiledBiophysPredicate>,
+}
+
+impl<'a> CentroidBiophysEvaluator<'a> {
+    /// Pre-binds `preds` against the 14 `1 B/seq` planar columns of `soa`.
+    #[inline]
+    #[must_use]
+    pub fn new(soa: &'a SoaBiophysView<'a>, preds: &'a [CompiledBiophysPredicate]) -> Self {
+        let mut byte_preds = Vec::with_capacity(preds.len());
+        let mut complex_preds = Vec::new();
+        for cp in preds {
+            match &cp.repr {
+                CompiledBiophysRepr::ByteLut {
+                    lut,
+                    single_interval,
+                    col_id,
+                    ..
+                } => {
+                    let col = soa.column(*col_id);
+                    if let Some((lo, hi)) = *single_interval {
+                        byte_preds.push(PreboundBytePred::SingleInterval {
+                            col,
+                            lo,
+                            span: hi.wrapping_sub(lo),
+                        });
+                    } else {
+                        byte_preds.push(PreboundBytePred::BitLut { col, lut: *lut });
+                    }
+                }
+                CompiledBiophysRepr::MwDecaIntervals(_)
+                | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => {
+                    complex_preds.push(cp);
+                }
+            }
+        }
+        Self {
+            soa,
+            num_seqs: soa.num_seqs(),
+            byte_preds,
+            complex_preds,
+        }
+    }
+
+    /// Returns `true` if no biophysical predicates are active.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.byte_preds.is_empty() && self.complex_preds.is_empty()
+    }
+
+    /// Evaluates all pre-bound predicates for sequence `seq_idx` (`seq_len`), short-circuiting
+    /// on the first non-matching column.
+    #[inline]
+    #[must_use]
+    pub fn matches(&self, seq_idx: usize, seq_len: u16) -> bool {
+        if seq_idx >= self.num_seqs {
+            return false;
+        }
+        for bp in &self.byte_preds {
+            match bp {
+                PreboundBytePred::SingleInterval { col, lo, span } => {
+                    if col[seq_idx].wrapping_sub(*lo) > *span {
+                        return false;
+                    }
+                }
+                PreboundBytePred::BitLut { col, lut } => {
+                    let val = col[seq_idx];
+                    if (lut[(val >> 6) as usize] & (1u64 << (val & 63))) == 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        if !self.complex_preds.is_empty() {
+            return self.matches_complex_slow(seq_idx, seq_len);
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn matches_complex_slow(&self, seq_idx: usize, seq_len: u16) -> bool {
+        for &cp in &self.complex_preds {
+            if !self.soa.evaluate_member_complex(cp, seq_idx, seq_len) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

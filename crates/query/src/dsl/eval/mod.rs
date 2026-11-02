@@ -21,8 +21,8 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use super::ast::{
-    FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto,
-    MAX_SORT_WINDOW,
+    FieldPredicate, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
+    FilteredSeqRecordDto, MAX_SORT_WINDOW,
 };
 use super::optimizer::optimize_filter_expr;
 use crate::backend::VaultStorage;
@@ -617,9 +617,10 @@ impl<S: VaultStorage> VaultService<S> {
         let reader = self.reader();
         let meta_index = reader.metadata();
         let matched_seq_count = bitmap.len();
+        let include_histograms = page.histograms == FilterHistogramPolicy::IncludeHistograms;
 
         let (matched_cluster_count, len_buckets, tax_summary, records) =
-            if matched_seq_count >= 16_384 {
+            if include_histograms && matched_seq_count >= 16_384 {
                 let ((cluster_cnt, records_res), (buckets, tax_sum)) = rayon::join(
                     || {
                         rayon::join(
@@ -641,19 +642,40 @@ impl<S: VaultStorage> VaultService<S> {
                 );
                 (cluster_cnt, buckets, tax_sum, records_res?)
             } else {
-                let cluster_cnt = match cluster_count_source {
-                    ClusterCountSource::ComputeFromClusterDir if matched_seq_count <= 1 => {
-                        matched_seq_count
-                    }
-                    ClusterCountSource::ComputeFromClusterDir => {
-                        reader.count_clusters_for_bitmap(&bitmap)
-                    }
-                    ClusterCountSource::Precomputed(cnt) => cnt,
+                let (cluster_cnt, records_res) = if matched_seq_count >= 16_384 {
+                    rayon::join(
+                        || match cluster_count_source {
+                            ClusterCountSource::ComputeFromClusterDir => {
+                                reader.count_clusters_for_bitmap(&bitmap)
+                            }
+                            ClusterCountSource::Precomputed(cnt) => cnt,
+                        },
+                        || self.materialize_filter_page(&bitmap, page),
+                    )
+                } else {
+                    let cnt = match cluster_count_source {
+                        ClusterCountSource::ComputeFromClusterDir if matched_seq_count <= 1 => {
+                            matched_seq_count
+                        }
+                        ClusterCountSource::ComputeFromClusterDir => {
+                            reader.count_clusters_for_bitmap(&bitmap)
+                        }
+                        ClusterCountSource::Precomputed(cnt) => cnt,
+                    };
+                    (cnt, self.materialize_filter_page(&bitmap, page))
                 };
-                let buckets = self.compute_length_bucket_histogram(&bitmap);
-                let tax_sum = meta_index.tax_and_superkingdom_summary_for_bitmap(&bitmap, 5, 4);
-                let records = self.materialize_filter_page(&bitmap, page)?;
-                (cluster_cnt, buckets, tax_sum, records)
+                let (buckets, tax_sum) = if include_histograms {
+                    (
+                        self.compute_length_bucket_histogram(&bitmap),
+                        meta_index.tax_and_superkingdom_summary_for_bitmap(&bitmap, 5, 4),
+                    )
+                } else {
+                    (
+                        [0u32; LengthBucket::COUNT],
+                        pvault_storage::metadata::TaxonomicSummary::default(),
+                    )
+                };
+                (cluster_cnt, buckets, tax_sum, records_res?)
             };
 
         let mut top_tax = Vec::with_capacity(tax_summary.top_taxa.len());

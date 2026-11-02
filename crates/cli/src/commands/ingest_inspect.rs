@@ -76,10 +76,11 @@ pub(crate) fn cmd_ingest(
 pub(crate) fn cmd_ingest_taxonomy(args: &IngestTaxonomyArgs) -> anyhow::Result<()> {
     let t0 = Instant::now();
     let source = pvault_storage::taxonomy::TaxonomyInputSource::detect(&args.input)?;
-    let stats = pvault_storage::taxonomy::TaxPvtaxBuilder::build_to_file(
+    let stats = pvault_storage::taxonomy::TaxPvtaxBuilder::build_to_file_with_vaults(
         &source,
         &args.output,
         &args.release,
+        &args.vault,
     )?;
     let elapsed = t0.elapsed();
     let peak_rss = read_proc_status_mib("VmHWM:");
@@ -90,6 +91,7 @@ pub(crate) fn cmd_ingest_taxonomy(args: &IngestTaxonomyArgs) -> anyhow::Result<(
             "num_nodes": stats.num_nodes,
             "num_internal_clades": stats.num_internal_clades,
             "max_tax_id": stats.max_tax_id,
+            "num_vault_superkingdom_tables": stats.num_vault_superkingdom_tables,
             "output_bytes": stats.total_bytes,
             "elapsed_secs": elapsed.as_secs_f64(),
             "peak_rss_mib": peak_rss,
@@ -97,10 +99,11 @@ pub(crate) fn cmd_ingest_taxonomy(args: &IngestTaxonomyArgs) -> anyhow::Result<(
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
         println!(
-            "Ingested {} NCBI taxonomy nodes ({} internal clades, max_tax_id={}) into {} ({:.2} MiB)\n  Total Time: {:.2?} (Peak RSS: {:.1} MiB)",
+            "Ingested {} NCBI taxonomy nodes ({} internal clades, max_tax_id={}, {} vault superkingdom tables) into {} ({:.2} MiB)\n  Total Time: {:.2?} (Peak RSS: {:.1} MiB)",
             stats.num_nodes,
             stats.num_internal_clades,
             stats.max_tax_id,
+            stats.num_vault_superkingdom_tables,
             args.output.display(),
             (stats.total_bytes as f64) / (1024.0 * 1024.0),
             elapsed,

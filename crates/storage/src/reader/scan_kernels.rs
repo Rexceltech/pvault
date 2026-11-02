@@ -2074,8 +2074,30 @@ where
     let mut acc = RoaringRunAccumulator::new();
     let has_cluster_pred = cfg.has_cluster_pred();
     let has_seq_pred = cfg.has_seq_pred();
+    let biophys_eval =
+        pvault_core::biophysics::CentroidBiophysEvaluator::new(ctx.soa, cfg.compiled_biophys);
+    let has_biophys = !biophys_eval.is_empty();
 
     let mut eval_block = |block: &[RawClusterMeta], block_base_c: usize| {
+        if !has_cluster_pred && !has_seq_pred {
+            if has_biophys {
+                for cmeta in block {
+                    if bounds.matches(cmeta) {
+                        let raw_id = cmeta.first_seq_id;
+                        if biophys_eval.matches(raw_id as usize, cmeta.centroid_len) {
+                            acc.push_id(raw_id);
+                        }
+                    }
+                }
+            } else {
+                for cmeta in block {
+                    if bounds.matches(cmeta) {
+                        acc.push_id(cmeta.first_seq_id);
+                    }
+                }
+            }
+            return;
+        }
         for (rel_idx, cmeta) in block.iter().enumerate() {
             if !bounds.matches(cmeta) {
                 continue;
@@ -2101,12 +2123,7 @@ where
                     continue;
                 }
             }
-            let abs_idx = raw_id as usize;
-            if cfg.compiled_biophys.is_empty()
-                || ctx
-                    .soa
-                    .evaluate_member(cfg.compiled_biophys, abs_idx, cmeta.centroid_len)
-            {
+            if !has_biophys || biophys_eval.matches(raw_id as usize, cmeta.centroid_len) {
                 acc.push_id(raw_id);
             }
         }

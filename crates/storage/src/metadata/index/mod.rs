@@ -403,6 +403,8 @@ pub(super) struct MetadataIndexData {
     pub(super) taxonomy: Option<Arc<crate::taxonomy::TaxPvtaxView>>,
 }
 
+pub(super) type SuperkingdomBitmapList = Arc<[(TaxId, Arc<RoaringBitmap>)]>;
+
 /// Zero-copy view over Section 4 (`Metadata & Bitmap Index Arena`) that opens in `< 5 µs`
 /// without copying byte arenas, scanning UTF-8 strings, or allocating inverse permutation tables.
 #[derive(Debug)]
@@ -414,6 +416,7 @@ pub struct MetadataIndex {
     tax_desc_cardinality_order: OnceLock<Arc<[(u32, u32)]>>,
     top_tax_bitmaps: OnceLock<Arc<[OnceLock<RoaringBitmap>]>>,
     pub(super) superkingdom_rank_lut: OnceLock<Arc<SuperkingdomRankLut>>,
+    pub(super) superkingdom_bitmaps: OnceLock<SuperkingdomBitmapList>,
     hot_bitmaps: BoundedBitmapCache,
 }
 
@@ -427,6 +430,7 @@ impl Default for MetadataIndex {
             tax_desc_cardinality_order: OnceLock::new(),
             top_tax_bitmaps: OnceLock::new(),
             superkingdom_rank_lut: OnceLock::new(),
+            superkingdom_bitmaps: OnceLock::new(),
             hot_bitmaps: BoundedBitmapCache::new(),
         }
     }
@@ -445,6 +449,10 @@ impl Clone for MetadataIndex {
         let superkingdom_rank_lut = OnceLock::new();
         if let Some(lut) = self.superkingdom_rank_lut.get() {
             let _ = superkingdom_rank_lut.set(Arc::clone(lut));
+        }
+        let superkingdom_bitmaps = OnceLock::new();
+        if let Some(sk) = self.superkingdom_bitmaps.get() {
+            let _ = superkingdom_bitmaps.set(Arc::clone(sk));
         }
         let reviewed_bitmap = OnceLock::new();
         if let Some(bm) = self.reviewed_bitmap.get() {
@@ -470,6 +478,7 @@ impl Clone for MetadataIndex {
             tax_desc_cardinality_order,
             top_tax_bitmaps,
             superkingdom_rank_lut,
+            superkingdom_bitmaps,
             hot_bitmaps: BoundedBitmapCache::new(),
         }
     }
@@ -477,7 +486,7 @@ impl Clone for MetadataIndex {
 
 impl MetadataIndex {
     pub const SEQS_PER_HEADER_PAGE: usize = 128;
-    pub(in crate::metadata) const CACHED_TOP_TAX_BITMAPS: usize = 256;
+    pub(in crate::metadata) const CACHED_TOP_TAX_BITMAPS: usize = 4_096;
 
     /// Deserializes `MetadataIndex` from a Section 4 byte slice.
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
@@ -500,6 +509,7 @@ impl MetadataIndex {
             tax_desc_cardinality_order: OnceLock::new(),
             top_tax_bitmaps: OnceLock::new(),
             superkingdom_rank_lut: OnceLock::new(),
+            superkingdom_bitmaps: OnceLock::new(),
             hot_bitmaps: BoundedBitmapCache::new(),
         })
     }
@@ -636,6 +646,7 @@ impl MetadataIndex {
     pub fn set_taxonomy(&mut self, pvtax: Arc<crate::taxonomy::TaxPvtaxView>) {
         self.data.taxonomy = Some(pvtax);
         self.superkingdom_rank_lut = OnceLock::new();
+        self.superkingdom_bitmaps = OnceLock::new();
     }
 
     /// Builder-style attachment for a companion [`crate::taxonomy::TaxPvtaxView`] side-table (`RM-89`).
@@ -644,6 +655,7 @@ impl MetadataIndex {
     pub fn with_taxonomy(mut self, pvtax: Arc<crate::taxonomy::TaxPvtaxView>) -> Self {
         self.data.taxonomy = Some(pvtax);
         self.superkingdom_rank_lut = OnceLock::new();
+        self.superkingdom_bitmaps = OnceLock::new();
         self
     }
 
@@ -847,6 +859,30 @@ impl MetadataIndex {
     #[inline]
     pub(in crate::metadata) const fn tax_dir_count(&self) -> usize {
         self.data.tax_dir_count
+    }
+
+    /// Computes the CRC32C checksum over the raw `tax_dir` bytes for Section 5 vault identity matching.
+    #[inline]
+    #[must_use]
+    pub fn tax_dir_crc32c(&self) -> u32 {
+        self.data
+            .raw_bytes
+            .get(self.data.tax_dir_span.clone())
+            .map_or(0, crc32c::crc32c)
+    }
+
+    #[inline]
+    pub(crate) fn seq_tax_u16_raw_slice(&self) -> Option<&[u8]> {
+        (self.data.seq_tax_u16_count > 0)
+            .then(|| self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone()))
+            .flatten()
+    }
+
+    #[inline]
+    pub(crate) fn seq_tax_u32_raw_slice(&self) -> Option<&[u8]> {
+        (self.data.seq_tax_u32_count > 0)
+            .then(|| self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone()))
+            .flatten()
     }
 
     #[inline]
@@ -1281,6 +1317,11 @@ impl MetadataIndex {
         let Some((clade_tax_id, euler, _sci_name)) = pvtax.resolve_clade(selector) else {
             return Ok(Arc::new(RoaringBitmap::new()));
         };
+        for (sk_id, sk_bm) in self.superkingdom_bitmaps() {
+            if *sk_id == clade_tax_id {
+                return Ok(Arc::clone(sk_bm));
+            }
+        }
         let cache_key = BitmapCacheKey::for_clade(clade_tax_id);
         if let Some(cached) = self.hot_bitmaps.get(cache_key) {
             return Ok(cached);

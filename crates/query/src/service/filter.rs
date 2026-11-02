@@ -60,9 +60,26 @@ impl<S: VaultStorage> VaultService<S> {
         limit: u16,
         sort: FilterClusterSortOrder,
     ) -> Vec<FilteredClusterRecordDto> {
-        let winner_pairs = self.select_filtered_cluster_page_winners(bitmap, offset, limit, sort);
+        self.materialize_filtered_cluster_page_and_count(bitmap, offset, limit, sort)
+            .0
+    }
+
+    /// Projects a pre-evaluated `RoaringBitmap` of matched `SeqId`s into a paginated slice of
+    /// [`FilteredClusterRecordDto`] entries, returning `(records, exact_matched_cluster_count_opt)`
+    /// (`Some(total_matched_clusters)` when a full `ClusterDir` scan was already executed for a
+    /// non-`ClusterIdAsc` sort order, avoiding a duplicate `count_clusters_for_bitmap` walk).
+    #[must_use]
+    pub fn materialize_filtered_cluster_page_and_count(
+        &self,
+        bitmap: &RoaringBitmap,
+        offset: u64,
+        limit: u16,
+        sort: FilterClusterSortOrder,
+    ) -> (Vec<FilteredClusterRecordDto>, Option<u64>) {
+        let (winner_pairs, exact_cluster_cnt_opt) =
+            self.select_filtered_cluster_page_winners_with_count(bitmap, offset, limit, sort);
         if winner_pairs.is_empty() {
-            return Vec::new();
+            return (Vec::new(), exact_cluster_cnt_opt);
         }
         let meta_idx = self.reader.metadata();
         let mut out = Vec::with_capacity(winner_pairs.len());
@@ -96,28 +113,39 @@ impl<S: VaultStorage> VaultService<S> {
                 has_3d,
             });
         }
-        out
+        (out, exact_cluster_cnt_opt)
     }
 
-    fn select_filtered_cluster_page_winners(
+    fn select_filtered_cluster_page_winners_with_count(
         &self,
         bitmap: &RoaringBitmap,
         offset: u64,
         limit: u16,
         sort: FilterClusterSortOrder,
-    ) -> Vec<(u32, u32)> {
+    ) -> (Vec<(u32, u32)>, Option<u64>) {
+        if bitmap.is_empty() {
+            return (Vec::new(), Some(0));
+        }
         let clamped_limit = usize::from(limit.min(MAX_FILTER_PAGE_LIMIT));
-        if clamped_limit == 0 || bitmap.is_empty() {
-            return Vec::new();
+        if clamped_limit == 0 {
+            return (Vec::new(), None);
         }
         let Ok(offset_usize) = usize::try_from(offset) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
 
         if sort == FilterClusterSortOrder::ClusterIdAsc {
-            return self.select_cluster_id_asc_winners(bitmap, offset_usize, clamped_limit);
+            return (
+                self.select_cluster_id_asc_winners(bitmap, offset_usize, clamped_limit),
+                None,
+            );
         }
-        self.select_ranked_cluster_page_winners(bitmap, offset_usize, clamped_limit, sort)
+        self.select_ranked_cluster_page_winners_with_count(
+            bitmap,
+            offset_usize,
+            clamped_limit,
+            sort,
+        )
     }
 
     fn select_cluster_id_asc_winners(
@@ -172,22 +200,22 @@ impl<S: VaultStorage> VaultService<S> {
         pairs
     }
 
-    fn select_ranked_cluster_page_winners(
+    fn select_ranked_cluster_page_winners_with_count(
         &self,
         bitmap: &RoaringBitmap,
         offset_usize: usize,
         clamped_limit: usize,
         sort: FilterClusterSortOrder,
-    ) -> Vec<(u32, u32)> {
+    ) -> (Vec<(u32, u32)>, Option<u64>) {
         let max_sort_window = usize::try_from(MAX_SORT_WINDOW).unwrap_or(usize::MAX);
         if offset_usize >= max_sort_window {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let window_k = offset_usize
             .saturating_add(clamped_limit)
             .min(max_sort_window);
         if window_k == 0 {
-            return Vec::new();
+            return (Vec::new(), None);
         }
 
         let mut sel = TopKU64Selector::with_capacity(window_k);
@@ -227,16 +255,30 @@ impl<S: VaultStorage> VaultService<S> {
 
         self.append_ranked_singleton_candidates(bitmap, sort, window_k, range_a_count, &mut sel);
 
+        let view = self.reader.index_view();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_seqs = view.header().num_seqs;
+        let range_b_count = if multi_end < num_seqs
+            && let Ok(start_u32) = u32::try_from(multi_end)
+            && let Ok(end_u32) = u32::try_from(num_seqs)
+        {
+            bitmap.range_cardinality(start_u32..end_u32)
+        } else {
+            0
+        };
+        let exact_total = u64::try_from(range_a_count)
+            .unwrap_or(u64::MAX)
+            .saturating_add(range_b_count);
+
         let winning_cids = sel.into_page(offset_usize, clamped_limit);
         if winning_cids.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Some(exact_total));
         }
 
-        let view = self.reader.index_view();
         let num_multi = view.header().num_multi_clusters;
         let clusters = view.clusters();
 
-        winning_cids
+        let pairs = winning_cids
             .into_iter()
             .map(|raw_cid| {
                 let matched_cnt = if u64::from(raw_cid) < num_multi
@@ -250,7 +292,8 @@ impl<S: VaultStorage> VaultService<S> {
                 };
                 (raw_cid, matched_cnt)
             })
-            .collect()
+            .collect();
+        (pairs, Some(exact_total))
     }
 
     fn append_ranked_singleton_candidates(
