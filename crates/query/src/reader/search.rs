@@ -38,7 +38,7 @@ const MAX_PASS1_PROFILE_SEEDS: usize = 64;
 const MAX_PASS2_SYNCMER_SEEDS: usize = 32;
 const MAX_PASS2_COHORT_SIZE: usize = 8;
 const MAX_PASS2_COHORT_BUCKETS: usize = 256;
-const MAX_PASS2_STAGE1_CANDIDATES: usize = 65_536;
+const MAX_PASS2_STAGE1_CANDIDATES: usize = 131_072;
 const MAX_PASS2_KMER_SCORERS: usize = 15;
 const PASS2_TWILIGHT_MIN_PCT_ID: u8 = 10;
 const PASS2_TWILIGHT_MIN_QUERY_COV: u8 = 40;
@@ -406,6 +406,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         {
             return None;
         }
+        if meta.centroid_len > self.query_len_u16
+            && self.params.min_pct_id > 0
+            && self.query.len() >= 40
+            && (aln.cov_query < PASS2_TWILIGHT_MIN_COV || ka.e_value > PASS2_TWILIGHT_MAX_E_VALUE)
+        {
+            return None;
+        }
         self.build_transitive_hit(c_idx, meta, aln, ka)
     }
 
@@ -453,12 +460,18 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         } else {
             PASS2_DEEP_TWILIGHT_MAX_E_VALUE
         };
-        let max_ev = self
-            .params
-            .max_e_value
-            .map_or(twilight_ev_cap, |ev| ev.get().min(twilight_ev_cap));
-        if ka.e_value > max_ev {
-            return None;
+        if let Some(user_max_ev) = self.params.max_e_value {
+            if ka.e_value > user_max_ev.get() {
+                return None;
+            }
+        } else {
+            let min_len_scaled_score = i32::from(self.query_len_u16 / 3).max(28);
+            let passes_len_scaled_homolog = aln.cov_query >= 60
+                && effective_pct >= self.params.min_pct_id
+                && aln.score >= min_len_scaled_score;
+            if !passes_len_scaled_homolog && ka.e_value > twilight_ev_cap {
+                return None;
+            }
         }
         self.build_transitive_hit(c_idx, meta, aln, ka)
     }
@@ -784,21 +797,21 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 }
             }
         }
-        if !accepted
-            && (stage0_votes >= 2 || matches!(policy, TwilightAcceptancePolicy::PssmShortlistFloor))
+        if accepted {
+            best_score.best_diagonal_hits = best_score.best_diagonal_hits.max(1);
+            best_score.exact_3mer_hits = best_score
+                .exact_3mer_hits
+                .saturating_add(u16::from(stage0_votes.min(4)));
+        } else if stage0_votes >= 2
+            || matches!(policy, TwilightAcceptancePolicy::PssmShortlistFloor)
         {
-            accepted = true;
             best_score = PrefilterScore {
                 best_diagonal_hits: 0,
-                exact_3mer_hits: 1,
+                exact_3mer_hits: u16::from(stage0_votes.min(4)).max(1),
             };
-        }
-        if !accepted {
+        } else {
             return None;
         }
-        best_score.exact_3mer_hits = best_score
-            .exact_3mer_hits
-            .saturating_add(u16::from(stage0_votes.min(4)));
         Some(best_score.pack_desc_u64(c_idx))
     }
 
@@ -811,11 +824,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         pssm: &QueryPssmProfile,
     ) -> Vec<(u32, u8)> {
         let candidate_seqs = self.params.candidate_seqs;
-        let mut raw_cands: Vec<u32> = Vec::with_capacity(32_768);
+        let mut raw_cands: Vec<u32> = Vec::with_capacity(65_536);
         if let Some(q_cands) =
             query_syncmer_shortlist(syncmer_view, self.query, view, candidate_seqs)
         {
-            push_unseen_stage0_candidates(&q_cands, seen_clusters, &mut raw_cands, 2);
+            push_unseen_stage0_candidates(&q_cands, seen_clusters, &mut raw_cands, 3);
         }
         let syncmer_indices = select_strided_indices(seed_centroids.len(), MAX_PASS2_SYNCMER_SEEDS);
         for &idx in &syncmer_indices {
@@ -825,7 +838,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 view,
                 candidate_seqs,
             ) {
-                push_unseen_stage0_candidates(&cands, seen_clusters, &mut raw_cands, 1);
+                push_unseen_stage0_candidates(&cands, seen_clusters, &mut raw_cands, 2);
             }
         }
         let mut cohort_buckets: Vec<SyncmerBucketId> = Vec::with_capacity(512);
@@ -866,7 +879,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             Some(seen_clusters),
             SYNCMER_SHORTLIST_GATE,
         ) {
-            push_unseen_stage0_candidates(&pssm_cands, seen_clusters, &mut raw_cands, 1);
+            push_unseen_stage0_candidates(&pssm_cands, seen_clusters, &mut raw_cands, 2);
         }
         coalesce_and_cap_stage0_votes(raw_cands)
     }
