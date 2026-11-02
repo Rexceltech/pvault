@@ -5,8 +5,8 @@ mod federated;
 mod federated_filter;
 
 pub use federated::{
-    federated_lookup, federated_resolve_domain_architecture, federated_search_3di_by_query_str,
-    federated_search_homologs, federated_search_prosite,
+    CrossVaultDedupSet, federated_lookup, federated_resolve_domain_architecture,
+    federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
 };
 pub use federated_filter::{
     FederatedClusterFilterPageRequest, federated_export_filtered_fasta,

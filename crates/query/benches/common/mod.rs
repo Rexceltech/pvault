@@ -14,7 +14,7 @@ use pvault_core::search::{
 };
 use pvault_core::types::{ClusterId, Residue, SeqId};
 use pvault_query::reader::{TransitiveClusterHit, VaultReader};
-use pvault_query::service::VaultService;
+use pvault_query::service::{VaultGroup, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::runtime::init_rayon_pool;
@@ -133,6 +133,21 @@ pub fn uniref30_vault_path() -> PathBuf {
     )
 }
 
+pub fn envdb_vault_path() -> PathBuf {
+    std::env::var("PVAULT_BENCH_ENVDB_PATH").map_or_else(
+        |_| {
+            let dir = workspace_data_dir();
+            let env2023 = dir.join("colabfold_envdb_2023.pvault");
+            if env2023.exists() {
+                env2023
+            } else {
+                dir.join("colabfold_envdb_202108.pvault")
+            }
+        },
+        PathBuf::from,
+    )
+}
+
 pub fn swissprot_p3d_path() -> PathBuf {
     std::env::var("PVAULT_BENCH_P3D_PATH").map_or_else(
         |_| {
@@ -210,6 +225,76 @@ pub fn uniref30_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
     SVC.get_or_init(|| {
         VaultService::new(Arc::clone(uniref30_reader()))
             .with_structure_vault(Arc::clone(swissprot_p3d_reader()))
+    })
+}
+
+pub fn envdb_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
+    static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
+    READER.get_or_init(|| {
+        let path = envdb_vault_path();
+        let storage = LocalMmapStorage::open(&path)
+            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+        let reader = VaultReader::open(storage)
+            .unwrap_or_else(|e| panic!("failed to open VaultReader on {}: {e}", path.display()));
+        if std::env::var("PVAULT_BENCH_REPORT").as_deref() == Ok("1") {
+            print_vault_section_report("colabfold_envdb_2023.pvault", &reader);
+        }
+        Arc::new(reader)
+    })
+}
+
+pub fn envdb_service_plain() -> &'static VaultService<LocalMmapStorage> {
+    static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
+    SVC.get_or_init(|| VaultService::new(Arc::clone(envdb_reader())))
+}
+
+pub fn uniref30_single_group() -> &'static VaultGroup<LocalMmapStorage> {
+    static GRP: OnceLock<VaultGroup<LocalMmapStorage>> = OnceLock::new();
+    GRP.get_or_init(|| VaultGroup::single("uniref30_2601.pvault", uniref30_service_plain().clone()))
+}
+
+pub fn envdb_single_group() -> &'static VaultGroup<LocalMmapStorage> {
+    static GRP: OnceLock<VaultGroup<LocalMmapStorage>> = OnceLock::new();
+    GRP.get_or_init(|| {
+        VaultGroup::single("colabfold_envdb_2023.pvault", envdb_service_plain().clone())
+    })
+}
+
+pub fn u30_envdb_group() -> &'static VaultGroup<LocalMmapStorage> {
+    static GRP: OnceLock<VaultGroup<LocalMmapStorage>> = OnceLock::new();
+    GRP.get_or_init(|| {
+        VaultGroup::new(
+            "colabfold",
+            vec![
+                (
+                    "uniref30_2601.pvault".to_owned(),
+                    uniref30_service_plain().clone(),
+                ),
+                (
+                    "colabfold_envdb_2023.pvault".to_owned(),
+                    envdb_service_plain().clone(),
+                ),
+            ],
+        )
+    })
+}
+
+pub fn u30_envdb_group_with_3d() -> &'static VaultGroup<LocalMmapStorage> {
+    static GRP: OnceLock<VaultGroup<LocalMmapStorage>> = OnceLock::new();
+    GRP.get_or_init(|| {
+        VaultGroup::new(
+            "colabfold",
+            vec![
+                (
+                    "uniref30_2601.pvault".to_owned(),
+                    uniref30_service_with_3d().clone(),
+                ),
+                (
+                    "colabfold_envdb_2023.pvault".to_owned(),
+                    envdb_service_plain().clone(),
+                ),
+            ],
+        )
     })
 }
 

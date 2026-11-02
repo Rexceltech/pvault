@@ -3,8 +3,7 @@
 //! Co-locates top-$K$ taxon rank branch-and-bound probing, planar `seq_tax_u16`/`seq_tax_u32`
 //! sidecar accumulation, and single-pass `tax_and_superkingdom_summary_for_bitmap` fusion.
 
-use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::Arc;
 
 use pvault_core::types::TaxId;
@@ -12,9 +11,73 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use super::{MetadataIndex, RoaringKeyRange};
-use crate::reader::merge_disjoint_roaring_pair;
 
 const MAX_TLS_TAX_COUNTS_CAP: usize = 1_048_576;
+const MAX_SUPERKINGDOM_SLOTS: usize = 8;
+
+/// 1-based superkingdom slot index (`1..=8`, representing `Bacteria`, `Eukaryota`, `Archaea`,
+/// `Viruses`, etc.) with 1-byte `NonZeroU8` niche optimization (`size_of::<Option<SuperkingdomSlot>>() == 1`,
+/// `INV-TAX-SUPERKINGDOM-ROLLUP-2`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SuperkingdomSlot(NonZeroU8);
+
+const _: () = assert!(core::mem::size_of::<SuperkingdomSlot>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SuperkingdomSlot>>() == 1);
+
+impl SuperkingdomSlot {
+    #[inline]
+    #[must_use]
+    pub const fn from_zero_based(idx: usize) -> Option<Self> {
+        if idx >= MAX_SUPERKINGDOM_SLOTS {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "idx < MAX_SUPERKINGDOM_SLOTS (8) guarantees idx + 1 fits in u8"
+        )]
+        match NonZeroU8::new((idx as u8) + 1) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn zero_based_index(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
+
+/// Compact `1 B/taxon` lookup table mapping `1-based tax_rank` (`1..=n_tax`, with `0` unmapped)
+/// to its [`SuperkingdomSlot`] (`INV-TAX-SUPERKINGDOM-ROLLUP-2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SuperkingdomRankLut {
+    /// Indexed by `rank_idx + 1` (`0..=n_tax`); `slots_by_rank[0]` is always `None`.
+    pub slots_by_rank: Box<[Option<SuperkingdomSlot>]>,
+    /// Distinct superkingdom `TaxId`s (`<= 8` entries) ordered by discovery rank.
+    pub superkingdom_ids: Box<[TaxId]>,
+}
+
+impl SuperkingdomRankLut {
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.superkingdom_ids.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn slot_for_zero_based_rank(&self, rank_idx: usize) -> Option<SuperkingdomSlot> {
+        self.slots_by_rank.get(rank_idx + 1).copied().flatten()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn slot_for_one_based_rank(&self, rank_1based: usize) -> Option<SuperkingdomSlot> {
+        self.slots_by_rank.get(rank_1based).copied().flatten()
+    }
+}
 
 /// Niche-optimized 8-byte sparse taxonomic rank counter (`size_of::<Option<TaxRankCount>>() == 8`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -637,7 +700,7 @@ impl MetadataIndex {
         &self,
         mut ranked_counts: Vec<TaxRankCount>,
         limit: usize,
-    ) -> Vec<(TaxId, String, u32)> {
+    ) -> Vec<TaxonSummaryEntry> {
         if limit > 0 && ranked_counts.len() > limit {
             ranked_counts.select_nth_unstable_by(limit - 1, |&a, &b| a.cmp_desc_count_then_rank(b));
             ranked_counts.truncate(limit);
@@ -647,9 +710,13 @@ impl MetadataIndex {
         let mut out = Vec::with_capacity(ranked_counts.len());
         for rc in ranked_counts {
             if let Some(entry) = self.tax_dir_entry(rc.rank_usize())
-                && let Some(tid) = TaxId::new(entry.key_id)
+                && let Some(tax_id) = TaxId::new(entry.key_id)
             {
-                out.push((tid, self.taxon_display_label(tid), rc.count.get()));
+                out.push(TaxonSummaryEntry {
+                    tax_id,
+                    label: self.taxon_display_label(tax_id),
+                    count: u64::from(rc.count.get()),
+                });
             }
         }
         out
@@ -697,6 +764,15 @@ impl MetadataIndex {
             self.collect_bitmap_intersection_tax_rank_counts(members, tax_dir_count)
         };
         self.select_top_k_tax_entries(ranked_counts, limit)
+            .into_iter()
+            .map(|e| {
+                (
+                    e.tax_id,
+                    e.label,
+                    u32::try_from(e.count).unwrap_or(u32::MAX),
+                )
+            })
+            .collect()
     }
 
     fn collect_bitmap_intersection_tax_rank_counts(
@@ -722,91 +798,20 @@ impl MetadataIndex {
         acc
     }
 
-    fn build_superkingdom_bitmaps_from_planar(
-        &self,
-        n_sk: usize,
-        rank_to_sk_slot: &[u8],
-    ) -> Vec<RoaringBitmap> {
-        let is_u16 = self.data.seq_tax_u16_count > 0;
-        let max_idx = if is_u16 {
-            self.data.seq_tax_u16_count
-        } else {
-            self.data.seq_tax_u32_count
-        };
-        let span = if is_u16 {
-            self.data.seq_tax_u16_span.clone()
-        } else {
-            self.data.seq_tax_u32_span.clone()
-        };
-        let Some(slice) = self.data.raw_bytes.get(span) else {
-            return vec![RoaringBitmap::new(); n_sk];
-        };
-
-        let target_chunks = (rayon::current_num_threads() * 2).clamp(4, 32);
-        let blocks_per_chunk = max_idx.div_ceil(65_536).div_ceil(target_chunks).max(1);
-        let chunk_len = blocks_per_chunk * 65_536;
-        let num_chunks = max_idx.div_ceil(chunk_len);
-
-        (0..num_chunks)
-            .into_par_iter()
-            .map(|chunk_idx| {
-                let start_idx = chunk_idx * chunk_len;
-                let end_idx = (start_idx + chunk_len).min(max_idx);
-                let mut local_runs: Vec<crate::metadata::MonotonicRunBitmap> = (0..n_sk)
-                    .map(|_| crate::metadata::MonotonicRunBitmap::new())
-                    .collect();
-                if is_u16 {
-                    if let Some(sub) = slice.get(start_idx * 2..end_idx * 2) {
-                        for (rel, &pair) in sub.as_chunks::<2>().0.iter().enumerate() {
-                            let r1 = usize::from(u16::from_le_bytes(pair));
-                            if let Some(&slot) = rank_to_sk_slot.get(r1)
-                                && slot > 0
-                                && let Ok(seq_id) = u32::try_from(start_idx + rel)
-                            {
-                                local_runs[usize::from(slot - 1)].push_monotonic(seq_id);
-                            }
-                        }
-                    }
-                } else if let Some(sub) = slice.get(start_idx * 4..end_idx * 4) {
-                    for (rel, &quad) in sub.as_chunks::<4>().0.iter().enumerate() {
-                        let r1 = u32::from_le_bytes(quad) as usize;
-                        if let Some(&slot) = rank_to_sk_slot.get(r1)
-                            && slot > 0
-                            && let Ok(seq_id) = u32::try_from(start_idx + rel)
-                        {
-                            local_runs[usize::from(slot - 1)].push_monotonic(seq_id);
-                        }
-                    }
-                }
-                local_runs
-                    .into_iter()
-                    .map(crate::metadata::MonotonicRunBitmap::into_bitmap)
-                    .collect::<Vec<RoaringBitmap>>()
-            })
-            .reduce(
-                || (0..n_sk).map(|_| RoaringBitmap::new()).collect(),
-                |mut lhs, rhs| {
-                    for (a, b) in lhs.iter_mut().zip(rhs) {
-                        *a = merge_disjoint_roaring_pair(core::mem::take(a), b);
-                    }
-                    lhs
-                },
-            )
-    }
-
-    fn superkingdom_bitmaps(&self) -> &[(TaxId, RoaringBitmap)] {
-        self.superkingdom_bitmaps.get_or_init(|| {
+    /// Lazily builds and caches the `1 B/taxon` [`SuperkingdomRankLut`] from `tax_dir` and `tax.pvtax`
+    /// in $O(N_{\text{taxa}})$ time (`< 2 ms`, zero `seq_tax_u32` touches, `INV-TAX-SUPERKINGDOM-ROLLUP-2`).
+    pub(in crate::metadata) fn superkingdom_rank_lut(&self) -> &SuperkingdomRankLut {
+        self.superkingdom_rank_lut.get_or_init(|| {
             let Some(pvtax) = self.data.taxonomy.as_ref() else {
-                return Arc::from([]);
+                return Arc::new(SuperkingdomRankLut::default());
             };
             let n_tax = self.tax_dir_count();
             if n_tax == 0 {
-                return Arc::from([]);
+                return Arc::new(SuperkingdomRankLut::default());
             }
             let max_real_tax_id = pvtax.max_tax_id();
-            let mut sk_ids: Vec<TaxId> = Vec::with_capacity(8);
-            let mut sk_ranks: Vec<Vec<usize>> = Vec::with_capacity(8);
-            let mut rank_to_sk_slot = vec![0u8; n_tax + 1];
+            let mut sk_ids: Vec<TaxId> = Vec::with_capacity(MAX_SUPERKINGDOM_SLOTS);
+            let mut slots_by_rank = vec![None; n_tax + 1];
 
             for rank_idx in 0..n_tax {
                 let Some(entry) = self.tax_dir_entry(rank_idx) else {
@@ -820,72 +825,21 @@ impl MetadataIndex {
                 {
                     let slot_idx = if let Some(pos) = sk_ids.iter().position(|&id| id == sk_id) {
                         pos
-                    } else if sk_ids.len() < 254 {
+                    } else if sk_ids.len() < MAX_SUPERKINGDOM_SLOTS {
                         let pos = sk_ids.len();
                         sk_ids.push(sk_id);
-                        sk_ranks.push(Vec::new());
                         pos
                     } else {
                         continue;
                     };
-                    sk_ranks[slot_idx].push(rank_idx);
-                    if let Ok(slot_u8) = u8::try_from(slot_idx + 1) {
-                        rank_to_sk_slot[rank_idx + 1] = slot_u8;
-                    }
+                    slots_by_rank[rank_idx + 1] = SuperkingdomSlot::from_zero_based(slot_idx);
                 }
             }
-            if sk_ids.is_empty() {
-                return Arc::from([]);
-            }
-
-            let bitmaps = if self.has_seq_tax_sidecar() && n_tax > 512 {
-                self.build_superkingdom_bitmaps_from_planar(sk_ids.len(), &rank_to_sk_slot)
-            } else {
-                use roaring::MultiOps;
-                sk_ranks
-                    .into_iter()
-                    .map(|ranks| {
-                        let bms: Vec<RoaringBitmap> = ranks
-                            .into_iter()
-                            .filter_map(|r| self.bitmap_for_tax_rank(r))
-                            .collect();
-                        match bms.len() {
-                            0 => RoaringBitmap::new(),
-                            1 => bms.into_iter().next().unwrap_or_default(),
-                            _ => bms.union(),
-                        }
-                    })
-                    .collect()
-            };
-
-            let mut out: Vec<(TaxId, RoaringBitmap)> = sk_ids
-                .into_iter()
-                .zip(bitmaps)
-                .filter(|(_, bm)| !bm.is_empty())
-                .collect();
-            out.sort_unstable_by(|a, b| {
-                b.1.len()
-                    .cmp(&a.1.len())
-                    .then_with(|| a.0.get().cmp(&b.0.get()))
-            });
-            Arc::from(out)
+            Arc::new(SuperkingdomRankLut {
+                slots_by_rank: slots_by_rank.into_boxed_slice(),
+                superkingdom_ids: sk_ids.into_boxed_slice(),
+            })
         })
-    }
-
-    fn superkingdom_entries_from_cached_bitmaps(
-        &self,
-        pvtax: &crate::taxonomy::TaxPvtaxView,
-        members: &RoaringBitmap,
-        limit: usize,
-    ) -> Vec<(TaxId, String, u64)> {
-        let mut sk_counts = HashMap::<TaxId, u64>::new();
-        for (sk_id, sk_bm) in self.superkingdom_bitmaps() {
-            let cnt = sk_bm.intersection_len(members);
-            if cnt > 0 {
-                sk_counts.insert(*sk_id, cnt);
-            }
-        }
-        Self::finalize_superkingdom_counts(pvtax, sk_counts, limit)
     }
 
     /// Aggregates sequence counts by superkingdom/domain (`Bacteria`, `Eukaryota`, `Archaea`, `Viruses`)
@@ -896,6 +850,17 @@ impl MetadataIndex {
         members: &RoaringBitmap,
         limit: usize,
     ) -> Vec<(TaxId, String, u64)> {
+        self.top_superkingdom_entries_for_bitmap(members, limit)
+            .into_iter()
+            .map(|e| (e.tax_id, e.label, e.count))
+            .collect()
+    }
+
+    fn top_superkingdom_entries_for_bitmap(
+        &self,
+        members: &RoaringBitmap,
+        limit: usize,
+    ) -> Vec<TaxonSummaryEntry> {
         if limit == 0 || members.is_empty() {
             return Vec::new();
         }
@@ -906,76 +871,83 @@ impl MetadataIndex {
         if n_tax == 0 {
             return Vec::new();
         }
+        let lut = self.superkingdom_rank_lut();
+        if lut.is_empty() {
+            return Vec::new();
+        }
         let members_len = members.len();
         let is_full_vault = members_len == u64::from(self.data.num_seqs);
         if is_full_vault {
-            return self.superkingdom_entries_for_full_vault(pvtax, n_tax, limit);
+            return self.superkingdom_entries_for_full_vault(pvtax, lut, n_tax, limit);
         }
-        if members_len >= 65_536 || !self.has_seq_tax_sidecar() {
-            return self.superkingdom_entries_from_cached_bitmaps(pvtax, members, limit);
-        }
-        let sparse = self.collect_sidecar_tax_rank_counts(members, members_len, n_tax);
-        self.superkingdom_entries_from_sparse(pvtax, &sparse, limit)
+        let sparse = if self.has_seq_tax_sidecar() {
+            self.collect_sidecar_tax_rank_counts(members, members_len, n_tax)
+        } else {
+            self.collect_bitmap_intersection_tax_rank_counts(members, n_tax)
+        };
+        Self::superkingdom_entries_from_sparse(pvtax, lut, &sparse, limit)
     }
 
     fn superkingdom_entries_for_full_vault(
         &self,
         pvtax: &crate::taxonomy::TaxPvtaxView,
+        lut: &SuperkingdomRankLut,
         n_tax: usize,
         limit: usize,
-    ) -> Vec<(TaxId, String, u64)> {
-        let mut sk_counts = HashMap::<TaxId, u64>::new();
+    ) -> Vec<TaxonSummaryEntry> {
+        let mut sk_counts = [0u64; MAX_SUPERKINGDOM_SLOTS];
         for rank_idx in 0..n_tax {
-            let Some(entry) = self.tax_dir_entry(rank_idx) else {
-                continue;
-            };
-            let Some(tid) = TaxId::new(entry.key_id) else {
-                continue;
-            };
-            let Some(sk_id) = pvtax.superkingdom_tax_id(tid) else {
+            let Some(slot) = lut.slot_for_zero_based_rank(rank_idx) else {
                 continue;
             };
             let cnt = self.tax_bitmap_cardinality_by_rank(rank_idx).unwrap_or(0);
             if cnt > 0 {
-                *sk_counts.entry(sk_id).or_insert(0) += cnt;
+                sk_counts[slot.zero_based_index()] += cnt;
             }
         }
-        Self::finalize_superkingdom_counts(pvtax, sk_counts, limit)
+        Self::finalize_superkingdom_slot_counts(pvtax, lut, &sk_counts, limit)
     }
 
     fn superkingdom_entries_from_sparse(
-        &self,
         pvtax: &crate::taxonomy::TaxPvtaxView,
+        lut: &SuperkingdomRankLut,
         sparse: &[TaxRankCount],
         limit: usize,
-    ) -> Vec<(TaxId, String, u64)> {
-        let mut sk_counts = HashMap::<TaxId, u64>::new();
+    ) -> Vec<TaxonSummaryEntry> {
+        let mut sk_counts = [0u64; MAX_SUPERKINGDOM_SLOTS];
         for &rc in sparse {
-            if let Some(entry) = self.tax_dir_entry(rc.rank_usize())
-                && let Some(tid) = TaxId::new(entry.key_id)
-                && let Some(sk_id) = pvtax.superkingdom_tax_id(tid)
-            {
-                *sk_counts.entry(sk_id).or_insert(0) += u64::from(rc.count.get());
+            if let Some(slot) = lut.slot_for_zero_based_rank(rc.rank_usize()) {
+                sk_counts[slot.zero_based_index()] += u64::from(rc.count.get());
             }
         }
-        Self::finalize_superkingdom_counts(pvtax, sk_counts, limit)
+        Self::finalize_superkingdom_slot_counts(pvtax, lut, &sk_counts, limit)
     }
 
-    fn finalize_superkingdom_counts(
+    fn finalize_superkingdom_slot_counts(
         pvtax: &crate::taxonomy::TaxPvtaxView,
-        sk_counts: HashMap<TaxId, u64>,
+        lut: &SuperkingdomRankLut,
+        sk_counts: &[u64; MAX_SUPERKINGDOM_SLOTS],
         limit: usize,
-    ) -> Vec<(TaxId, String, u64)> {
-        let mut out: Vec<(TaxId, String, u64)> = sk_counts
-            .into_iter()
-            .map(|(sk_id, cnt)| {
-                let name = pvtax
+    ) -> Vec<TaxonSummaryEntry> {
+        let mut out = Vec::with_capacity(lut.superkingdom_ids.len());
+        for (idx, &sk_id) in lut.superkingdom_ids.iter().enumerate() {
+            let count = sk_counts[idx];
+            if count > 0 {
+                let label = pvtax
                     .scientific_name(sk_id)
                     .map_or_else(|| format!("TaxId:{}", sk_id.get()), str::to_string);
-                (sk_id, name, cnt)
-            })
-            .collect();
-        out.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.get().cmp(&b.0.get())));
+                out.push(TaxonSummaryEntry {
+                    tax_id: sk_id,
+                    label,
+                    count,
+                });
+            }
+        }
+        out.sort_unstable_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.tax_id.get().cmp(&b.tax_id.get()))
+        });
         out.truncate(limit);
         out
     }
@@ -1000,30 +972,23 @@ impl MetadataIndex {
 
         if let Some(pvtax) = self.data.taxonomy.as_ref()
             && !is_full_vault
-            && members_len < 65_536
-            && self.has_seq_tax_sidecar()
             && sk_limit > 0
         {
-            let sparse = self.collect_sidecar_tax_rank_counts(members, members_len, n_tax);
-            let sk_tuples = self.superkingdom_entries_from_sparse(pvtax, &sparse, sk_limit);
-            let tax_tuples = self.select_top_k_tax_entries(sparse, top_tax_limit);
+            let lut = self.superkingdom_rank_lut();
+            let sparse = if self.has_seq_tax_sidecar() {
+                self.collect_sidecar_tax_rank_counts(members, members_len, n_tax)
+            } else {
+                self.collect_bitmap_intersection_tax_rank_counts(members, n_tax)
+            };
+            let top_superkingdoms = if lut.is_empty() {
+                Vec::new()
+            } else {
+                Self::superkingdom_entries_from_sparse(pvtax, lut, &sparse, sk_limit)
+            };
+            let top_taxa = self.select_top_k_tax_entries(sparse, top_tax_limit);
             return TaxonomicSummary {
-                top_taxa: tax_tuples
-                    .into_iter()
-                    .map(|(tax_id, label, count)| TaxonSummaryEntry {
-                        tax_id,
-                        label,
-                        count: u64::from(count),
-                    })
-                    .collect(),
-                top_superkingdoms: sk_tuples
-                    .into_iter()
-                    .map(|(tax_id, label, count)| TaxonSummaryEntry {
-                        tax_id,
-                        label,
-                        count,
-                    })
-                    .collect(),
+                top_taxa,
+                top_superkingdoms,
             };
         }
 
@@ -1036,15 +1001,7 @@ impl MetadataIndex {
                 count: u64::from(count),
             })
             .collect();
-        let top_superkingdoms = self
-            .top_superkingdoms_for_bitmap(members, sk_limit)
-            .into_iter()
-            .map(|(tax_id, label, count)| TaxonSummaryEntry {
-                tax_id,
-                label,
-                count,
-            })
-            .collect();
+        let top_superkingdoms = self.top_superkingdom_entries_for_bitmap(members, sk_limit);
         TaxonomicSummary {
             top_taxa,
             top_superkingdoms,

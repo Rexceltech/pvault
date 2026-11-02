@@ -41,8 +41,8 @@ impl FederatedClusterFilterPageRequest {
 /// summing `matched_seq_count`, `matched_cluster_count`, `length_bucket_histogram`, `top_tax_ids`, and
 /// `top_superkingdoms`, and materializing the globally ordered `[offset .. offset + limit)` sequence page
 /// with `vault` provenance stamped on every record (`INV-FED-FILTER-1`, `INV-FED-SORT-ORDER-2`).
-pub fn federated_filter_metadata_with_summary<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_filter_metadata_with_summary<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     spec: &MetadataFilterSpec,
 ) -> anyhow::Result<MetadataFilterSummaryDto> {
     if services.is_empty() {
@@ -61,9 +61,10 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage>(
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        let vname_str = vname.as_ref();
         let mut summary = svc.filter_metadata_with_summary(spec)?.summary;
         for rec in &mut summary.records {
-            rec.vault = Some((*vname).to_owned());
+            rec.vault = Some(vname_str.to_owned());
         }
         return Ok(summary);
     }
@@ -79,7 +80,7 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage>(
         .par_iter()
         .map(|(vname, svc)| {
             let report = svc.filter_metadata_with_summary(&summary_only_spec)?;
-            Ok((*vname, svc, report))
+            Ok((vname.as_ref(), svc, report))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -96,8 +97,8 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage>(
 /// Evaluates a 4-tier [`MetadataFilterSpec`] across one or more named `.pvault` services and projects
 /// the matching clusters into a paginated slice of [`FilteredClusterRecordDto`] alongside the merged
 /// [`MetadataFilterSummaryDto`] (`INV-WHERE-CLUSTER-PROJECTION-2`).
-pub fn federated_filter_clusters_with_summary<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_filter_clusters_with_summary<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     spec: &MetadataFilterSpec,
     cluster_page: FederatedClusterFilterPageRequest,
 ) -> anyhow::Result<(MetadataFilterSummaryDto, Vec<FilteredClusterRecordDto>)> {
@@ -107,6 +108,7 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage>(
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        let vname_str = vname.as_ref();
         let summary_spec =
             MetadataFilterSpec::new(spec.expr.clone()).with_page(FilterPageRequest::summary_only());
         let report = svc.filter_metadata_with_summary(&summary_spec)?;
@@ -117,7 +119,7 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage>(
             cluster_page.sort,
         );
         for c in &mut clusters {
-            c.vault = Some((*vname).to_owned());
+            c.vault = Some(vname_str.to_owned());
         }
         return Ok((report.summary, clusters));
     }
@@ -133,7 +135,7 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage>(
         .par_iter()
         .map(|(vname, svc)| {
             let report = svc.filter_metadata_with_summary(&summary_only_spec)?;
-            Ok((*vname, svc, report))
+            Ok((vname.as_ref(), svc, report))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -155,8 +157,8 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage>(
 
 /// Evaluates `spec.expr` across `services` and materializes `[page.offset .. page.offset + page.limit)`
 /// [`FilteredSeqRecordDto`] records (with `vault` provenance) for TSV/JSON export.
-pub fn federated_materialize_filtered_seq_page<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     spec: &MetadataFilterSpec,
     page: FilterPageRequest,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
@@ -165,10 +167,11 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage>(
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        let vname_str = vname.as_ref();
         let bm = svc.filter_metadata(spec)?;
         let mut records = svc.materialize_filter_page(&bm, page)?;
         for rec in &mut records {
-            rec.vault = Some((*vname).to_owned());
+            rec.vault = Some(vname_str.to_owned());
         }
         return Ok(records);
     }
@@ -182,7 +185,7 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage>(
         .par_iter()
         .map(|(vname, svc)| {
             let bm = svc.filter_metadata(spec)?;
-            Ok((*vname, svc, bm))
+            Ok((vname.as_ref(), svc, bm))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -191,8 +194,8 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage>(
 
 /// Evaluates `spec.expr` across `services` and encodes `[page.offset .. page.offset + page.limit)`
 /// matching sequences into a FASTA byte buffer.
-pub fn federated_export_filtered_fasta<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     spec: &MetadataFilterSpec,
     page: FilterPageRequest,
 ) -> anyhow::Result<Vec<u8>> {
@@ -208,7 +211,7 @@ pub fn federated_export_filtered_fasta<S: VaultStorage>(
         .par_iter()
         .map(|(vname, svc)| {
             let bm = svc.filter_metadata(spec)?;
-            Ok((*vname, svc, bm))
+            Ok((vname.as_ref(), svc, bm))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 

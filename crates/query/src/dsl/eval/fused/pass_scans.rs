@@ -169,7 +169,7 @@ impl<S: VaultStorage> VaultService<S> {
         let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
             .then(|| reader.scoped_sequential_centroid_entropy());
 
-        let next = if fuse_exact_biophys {
+        let next = if fuse_exact_biophys || view.soa_biophys().is_some() {
             let seq_len_bounds = plan.fused_soa_seq_len_bounds();
             let fuse_seq_len = seq_len_bounds.is_some();
             let has_seq_pred = plan.has_residual_seq_dir_pass2(fuse_seq_len);

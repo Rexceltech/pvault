@@ -1,0 +1,817 @@
+//! Unified Vault Group & Target Catalog Resolution (`pvault_query::service::catalog`).
+//!
+//! Centralizes single-vault vs. multi-vault (`VaultGroup` / `ResolvedVaultTargets`) routing,
+//! virtual Pfam tier aliases (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`), configured group
+//! expansion (`VaultGroupSpec`), `"all"` / `"*"` wildcard discovery, comma-separated target lists
+//! (`"v1,v2"`), and `ColabFoldEnvDb` companion auto-discovery (`INV-VAULT-CATALOG-COHESION-5`).
+
+use super::{
+    ColabFoldArchiveBundle, ColabFoldSynthesisOptions, FederatedClusterFilterPageRequest,
+    FederatedDedupMode, FilterPageRequest, FilteredClusterRecordDto, FilteredSeqRecordDto,
+    HomologSearchDto, MetadataFilterSpec, MetadataFilterSummaryDto, P3dStructuralSearchHitDto,
+    PrositeScanMode, PrositeSearchDto, SequenceLookupRecordDto, VaultService,
+    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_lookup,
+    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
+    federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
+};
+use crate::backend::VaultStorage;
+use crate::reader::VaultReader;
+use core::num::NonZeroU32;
+use pvault_core::types::{
+    MAX_FEDERATED_VAULTS, PfamTier, ProvenancePreset, VaultGroupSpec, VaultGroupTarget,
+    VaultIdentifier,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// Controls whether single-vault executions through [`VaultGroup`] (`ResolvedVaultTargets`)
+/// stamp `vault: Some(vault_name)` or preserve `vault: None` (`INV-VAULT-GROUP-ZERO-ALLOC-DEDUP-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum VaultProvenancePolicy {
+    /// Leave `vault: None` when `targets.len() == 1` (single-vault CLI/REST wire parity),
+    /// and stamp `vault: Some(vault_name)` when `targets.len() > 1`.
+    OmitWhenSingleVault = 1,
+    /// Always stamp `vault: Some(vault_name)` even when `targets.len() == 1`.
+    #[default]
+    AlwaysTagVaultName = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<VaultProvenancePolicy>>() == 1);
+
+/// Closed sum type classifying a caller-supplied vault or group target query (`INV-VAULT-CATALOG-COHESION-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VaultTargetQuery<'a> {
+    /// Omitted (`None`), empty, or `"default"` (case-insensitive).
+    Default,
+    /// Built-in `"all"` or `"*"` wildcard across all registered vaults.
+    AllLoaded,
+    /// Virtual Pfam tier alias (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`).
+    PfamTierAlias {
+        raw_alias: &'a str,
+        parent_vault: &'static str,
+        tier: PfamTier,
+    },
+    /// Comma-separated list of target tokens (`"v1,v2"`).
+    CommaSeparated(&'a str),
+    /// Single named `.pvault` or configured group name.
+    Named(&'a str),
+}
+
+impl<'a> VaultTargetQuery<'a> {
+    /// Classifies an optional raw target string without heap allocation.
+    #[must_use]
+    pub fn parse(raw: Option<&'a str>) -> Self {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Default;
+        };
+        if trimmed.eq_ignore_ascii_case("default") {
+            return Self::Default;
+        }
+        if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+            return Self::AllLoaded;
+        }
+        if trimmed.contains(',') {
+            return Self::CommaSeparated(trimmed);
+        }
+        if let Some((parent_vault, tier)) =
+            VaultService::<crate::backend::LocalMmapStorage>::parse_pfam_tier_vault_alias(trimmed)
+        {
+            return Self::PfamTierAlias {
+                raw_alias: trimmed,
+                parent_vault,
+                tier,
+            };
+        }
+        Self::Named(trimmed)
+    }
+
+    /// Returns `true` when the caller omitted the target or requested `"default"`.
+    #[inline]
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+}
+
+/// Canonical single-vault or multi-vault group target handle (`VaultGroup<S>` / `ResolvedVaultTargets<S>`).
+///
+/// Unifies single-vault queries (`targets.len() == 1`), multi-vault federated group queries
+/// (`targets.len() > 1`), and `ColabFold` primary + auxiliary `env_vaults` MSA synthesis behind
+/// a single domain abstraction.
+pub struct ResolvedVaultTargets<S: VaultStorage> {
+    pub target_label: String,
+    pub targets: Vec<(String, VaultService<S>)>,
+    pub provenance_policy: VaultProvenancePolicy,
+}
+
+/// Canonical alias for a resolved single-vault or multi-vault group target.
+pub type VaultGroup<S> = ResolvedVaultTargets<S>;
+
+impl<S: VaultStorage> Clone for ResolvedVaultTargets<S> {
+    fn clone(&self) -> Self {
+        Self {
+            target_label: self.target_label.clone(),
+            targets: self.targets.clone(),
+            provenance_policy: self.provenance_policy,
+        }
+    }
+}
+
+impl<S: VaultStorage> ResolvedVaultTargets<S> {
+    /// Constructs a [`VaultGroup`] (`ResolvedVaultTargets`) from a label and ordered `(vault_name, VaultService)` members.
+    #[must_use]
+    pub fn new(target_label: impl Into<String>, targets: Vec<(String, VaultService<S>)>) -> Self {
+        Self {
+            target_label: target_label.into(),
+            targets,
+            provenance_policy: VaultProvenancePolicy::AlwaysTagVaultName,
+        }
+    }
+
+    /// Constructs a single-member [`VaultGroup`] (`ResolvedVaultTargets`).
+    #[must_use]
+    pub fn single(name: impl Into<String>, service: VaultService<S>) -> Self {
+        let name = name.into();
+        Self {
+            target_label: name.clone(),
+            targets: vec![(name, service)],
+            provenance_policy: VaultProvenancePolicy::AlwaysTagVaultName,
+        }
+    }
+
+    /// Returns a copy/builder with the specified [`VaultProvenancePolicy`].
+    #[inline]
+    #[must_use]
+    pub const fn with_provenance_policy(mut self, policy: VaultProvenancePolicy) -> Self {
+        self.provenance_policy = policy;
+        self
+    }
+
+    #[inline]
+    const fn omit_single_vault_tag(&self) -> bool {
+        self.targets.len() == 1
+            && matches!(
+                self.provenance_policy,
+                VaultProvenancePolicy::OmitWhenSingleVault
+            )
+    }
+
+    /// Returns the number of member `.pvault` services in this group.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.targets.len()
+    }
+
+    /// Returns `true` if this group has no member `.pvault` services.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    /// Resolves this group into a primary `(vault_name, VaultService<S>)` with any subsequent
+    /// group members (`targets[1..]`) attached as `env_vaults` for `ColabFold` synthesis.
+    pub fn primary_service_with_env(&self) -> anyhow::Result<(String, VaultService<S>)> {
+        let Some((primary_name, primary_svc)) = self.targets.first() else {
+            anyhow::bail!("No target vault resolved");
+        };
+        let mut svc = primary_svc.clone();
+        if self.targets.len() > 1 {
+            let env_readers: Vec<Arc<VaultReader<S>>> = self.targets[1..]
+                .iter()
+                .map(|(_, s)| Arc::clone(s.reader()))
+                .collect();
+            svc = svc.with_env_vaults(env_readers);
+        }
+        Ok((primary_name.clone(), svc))
+    }
+
+    /// Consumes this group into a primary `(vault_name, VaultService<S>)` with any subsequent
+    /// group members (`targets[1..]`) attached as `env_vaults`.
+    pub fn into_primary_service_with_env(mut self) -> anyhow::Result<(String, VaultService<S>)> {
+        if self.targets.is_empty() {
+            anyhow::bail!("No target vault resolved");
+        }
+        let (primary_name, mut primary_svc) = self.targets.remove(0);
+        if !self.targets.is_empty() {
+            let env_readers: Vec<Arc<VaultReader<S>>> = self
+                .targets
+                .into_iter()
+                .map(|(_, s)| Arc::clone(s.reader()))
+                .collect();
+            primary_svc = primary_svc.with_env_vaults(env_readers);
+        }
+        Ok((primary_name, primary_svc))
+    }
+
+    /// Executes a sequence lookup across all member vaults in this group.
+    pub fn lookup(
+        &self,
+        query: crate::reader::LookupQuery<'_>,
+        dedup_mode: FederatedDedupMode,
+    ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
+        if self.omit_single_vault_tag() {
+            return self.targets[0].1.lookup(query);
+        }
+        federated_lookup(&self.targets, query, dedup_mode)
+    }
+
+    /// Resolves N-to-C 1D domain architecture across all member vaults in this group.
+    pub fn resolve_domain_architecture(
+        &self,
+        uniprot_stem: &str,
+        dedup_mode: FederatedDedupMode,
+    ) -> anyhow::Result<crate::reader::ProteinDomainArchitecture> {
+        if self.omit_single_vault_tag() {
+            return self.targets[0].1.resolve_domain_architecture(uniprot_stem);
+        }
+        federated_resolve_domain_architecture(&self.targets, uniprot_stem, dedup_mode)
+    }
+
+    /// Executes a bit-parallel PROSITE motif scan across all member vaults in this group.
+    pub fn search_prosite(
+        &self,
+        pattern: &str,
+        filter: &MetadataFilterSpec,
+        sample_limit: NonZeroU32,
+        mode: PrositeScanMode,
+        dedup_mode: FederatedDedupMode,
+    ) -> anyhow::Result<PrositeSearchDto> {
+        if self.omit_single_vault_tag() {
+            return Ok(self.targets[0]
+                .1
+                .search_prosite_with_mode(pattern, filter, sample_limit, mode)?
+                .dto);
+        }
+        federated_search_prosite(
+            &self.targets,
+            pattern,
+            filter,
+            sample_limit,
+            mode,
+            dedup_mode,
+        )
+    }
+
+    /// Executes a homology search across all member vaults in this group with global Karlin-Altschul rescaling.
+    pub fn search_homologs(
+        &self,
+        query_seq: &str,
+        params: &crate::reader::HomologSearchParams<'_>,
+        filter: &MetadataFilterSpec,
+        cluster_limit: NonZeroU32,
+        dedup_mode: FederatedDedupMode,
+    ) -> anyhow::Result<HomologSearchDto> {
+        if self.omit_single_vault_tag() {
+            return Ok(self.targets[0]
+                .1
+                .search_homologs_with_params(query_seq, params, filter, cluster_limit)?
+                .dto);
+        }
+        federated_search_homologs(
+            &self.targets,
+            query_seq,
+            params,
+            filter,
+            cluster_limit,
+            dedup_mode,
+        )
+    }
+
+    /// Executes a 3Di structural homology search across all unique `.p3d` structure vaults attached to this group.
+    pub fn search_3di_by_query_str(
+        &self,
+        query: &str,
+        min_pct_id_3di: u8,
+        limit: NonZeroU32,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        federated_search_3di_by_query_str(&self.targets, query, min_pct_id_3di, limit)
+    }
+
+    /// Evaluates a 4-tier [`MetadataFilterSpec`] across all member vaults in this group and returns the merged summary and sequence page.
+    pub fn filter_metadata_with_summary(
+        &self,
+        spec: &MetadataFilterSpec,
+    ) -> anyhow::Result<MetadataFilterSummaryDto> {
+        if self.omit_single_vault_tag() {
+            return Ok(self.targets[0]
+                .1
+                .filter_metadata_with_summary(spec)?
+                .summary);
+        }
+        federated_filter_metadata_with_summary(&self.targets, spec)
+    }
+
+    /// Evaluates a 4-tier [`MetadataFilterSpec`] across all member vaults in this group and projects matching clusters.
+    pub fn filter_clusters_with_summary(
+        &self,
+        spec: &MetadataFilterSpec,
+        cluster_page: FederatedClusterFilterPageRequest,
+    ) -> anyhow::Result<(MetadataFilterSummaryDto, Vec<FilteredClusterRecordDto>)> {
+        if self.omit_single_vault_tag() {
+            let svc = &self.targets[0].1;
+            let summary_spec = MetadataFilterSpec::new(spec.expr.clone())
+                .with_page(FilterPageRequest::summary_only());
+            let mut report = svc.filter_metadata_with_summary(&summary_spec)?;
+            let clusters = svc.materialize_filtered_cluster_page(
+                &report.bitmap,
+                cluster_page.offset,
+                cluster_page.limit,
+                cluster_page.sort,
+            );
+            report.summary.offset = cluster_page.offset;
+            report.summary.limit = cluster_page.limit;
+            report.summary.has_more = cluster_page.limit > 0
+                && cluster_page
+                    .offset
+                    .saturating_add(u64::from(cluster_page.limit))
+                    < report.summary.matched_cluster_count;
+            return Ok((report.summary, clusters));
+        }
+        federated_filter_clusters_with_summary(&self.targets, spec, cluster_page)
+    }
+
+    /// Exports a paginated FASTA byte buffer of matching sequences across all member vaults in this group.
+    pub fn export_filtered_fasta(
+        &self,
+        spec: &MetadataFilterSpec,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<u8>> {
+        federated_export_filtered_fasta(&self.targets, spec, page)
+    }
+
+    /// Materializes a paginated sequence record slice across all member vaults in this group.
+    pub fn materialize_filtered_seq_page(
+        &self,
+        spec: &MetadataFilterSpec,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        if self.omit_single_vault_tag() {
+            let svc = &self.targets[0].1;
+            let bm = svc.filter_metadata(spec)?;
+            return svc.materialize_filter_page(&bm, page);
+        }
+        federated_materialize_filtered_seq_page(&self.targets, spec, page)
+    }
+
+    /// Synthesizes a `ColabFold` archive bundle using `targets[0]` as the primary vault and `targets[1..]` as `env_vaults`.
+    pub fn synthesize_colabfold(
+        &self,
+        fasta_q: &str,
+        mode: crate::colabfold::ColabFoldSearchMode,
+        max_seqs: NonZeroU32,
+        pairing_strategy: crate::colabfold::ParalogPairingStrategy,
+    ) -> anyhow::Result<ColabFoldArchiveBundle> {
+        let (_, svc) = self.primary_service_with_env()?;
+        svc.synthesize_colabfold(fasta_q, mode, max_seqs, pairing_strategy)
+    }
+
+    /// Synthesizes a `ColabFold` archive bundle with explicit [`crate::reader::MsaSubsamplingMode`] across this group.
+    pub fn synthesize_colabfold_with_subsampling(
+        &self,
+        fasta_q: &str,
+        mode: crate::colabfold::ColabFoldSearchMode,
+        max_seqs: NonZeroU32,
+        pairing_strategy: crate::colabfold::ParalogPairingStrategy,
+        subsampling: crate::reader::MsaSubsamplingMode,
+    ) -> anyhow::Result<ColabFoldArchiveBundle> {
+        let (_, svc) = self.primary_service_with_env()?;
+        svc.synthesize_colabfold_with_subsampling(
+            fasta_q,
+            mode,
+            max_seqs,
+            pairing_strategy,
+            subsampling,
+        )
+    }
+
+    /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldSynthesisOptions`] across this group.
+    pub fn synthesize_colabfold_with_options(
+        &self,
+        fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<ColabFoldArchiveBundle> {
+        let (_, svc) = self.primary_service_with_env()?;
+        svc.synthesize_colabfold_with_options(fasta_q, opts)
+    }
+}
+
+/// Shared multi-vault & group resolution catalog (`INV-VAULT-CATALOG-COHESION-5`).
+///
+/// Consolidates concrete `.pvault` key matching (with or without `.pvault` extension),
+/// virtual Pfam tier aliases (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`), configured group
+/// expansion (`VaultGroupSpec`), `"all"` / `"*"` wildcard discovery, comma-separated target lists
+/// (`"v1,v2"`), and `ColabFoldEnvDb` companion auto-discovery (`RM-92`).
+pub struct VaultCatalog<S: VaultStorage> {
+    default_vault_name: String,
+    default_service: VaultService<S>,
+    named_vaults: HashMap<String, VaultService<S>>,
+    vault_groups: HashMap<String, Vec<String>>,
+}
+
+impl<S: VaultStorage> VaultCatalog<S> {
+    /// Creates a new [`VaultCatalog`] anchored on `default_service`.
+    #[must_use]
+    pub fn new(default_vault_name: impl Into<String>, default_service: VaultService<S>) -> Self {
+        Self {
+            default_vault_name: default_vault_name.into(),
+            default_service,
+            named_vaults: HashMap::new(),
+            vault_groups: HashMap::new(),
+        }
+    }
+
+    /// Sets the default vault name.
+    #[inline]
+    pub fn set_default_vault_name(&mut self, name: impl Into<String>) {
+        self.default_vault_name = name.into();
+    }
+
+    /// Updates the default [`VaultService`].
+    #[inline]
+    pub fn set_default_service(&mut self, service: VaultService<S>) {
+        self.default_service = service;
+    }
+
+    /// Registers an additional named [`VaultService`].
+    #[inline]
+    pub fn insert_named_vault(&mut self, name: impl Into<String>, service: VaultService<S>) {
+        self.named_vaults.insert(name.into(), service);
+    }
+
+    /// Registers a named vault group (`group_name -> Vec<member_vault_name>`).
+    #[inline]
+    pub fn insert_vault_group(&mut self, group_name: impl Into<String>, members: Vec<String>) {
+        if !members.is_empty() {
+            self.vault_groups.insert(group_name.into(), members);
+        }
+    }
+
+    /// Returns the configured default vault name.
+    #[inline]
+    #[must_use]
+    pub fn default_vault_name(&self) -> &str {
+        &self.default_vault_name
+    }
+
+    /// Returns the configured vault groups map.
+    #[inline]
+    #[must_use]
+    pub const fn vault_groups(&self) -> &HashMap<String, Vec<String>> {
+        &self.vault_groups
+    }
+
+    /// Returns the named vaults map.
+    #[inline]
+    #[must_use]
+    pub const fn named_vaults(&self) -> &HashMap<String, VaultService<S>> {
+        &self.named_vaults
+    }
+
+    /// Returns a sorted, deduplicated list of registered canonical vault names (preferring bare stems
+    /// over `.pvault` suffixed duplicates when both are registered).
+    #[must_use]
+    pub fn registered_vault_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .named_vaults
+            .keys()
+            .filter(|k| {
+                if let Some(stem) = k.strip_suffix(".pvault") {
+                    !self.named_vaults.contains_key(stem)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        if names.is_empty()
+            || (self.default_vault_name != "default"
+                && !names.iter().any(|n| {
+                    n == &self.default_vault_name
+                        || n.strip_suffix(".pvault") == Some(self.default_vault_name.as_str())
+                }))
+        {
+            names.push(self.default_vault_name.clone());
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Returns all registered `(canonical_name, VaultService<S>)` pairs in deterministic sorted order.
+    #[must_use]
+    pub fn sorted_named_vault_candidates(&self) -> Vec<(String, VaultService<S>)> {
+        let mut names = self.registered_vault_names();
+        names.sort();
+        names
+            .into_iter()
+            .filter_map(|name| self.resolve_single_named_vault(&name))
+            .collect()
+    }
+
+    /// Resolves a single concrete named vault or virtual Pfam tier alias (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`).
+    #[must_use]
+    pub fn resolve_single_named_vault(&self, raw_name: &str) -> Option<(String, VaultService<S>)> {
+        let name = raw_name.trim();
+        if let Some(svc) = self.named_vaults.get(name) {
+            return Some((name.to_owned(), svc.clone()));
+        }
+        if !name.ends_with(".pvault") {
+            let with_ext = format!("{name}.pvault");
+            if let Some(svc) = self.named_vaults.get(&with_ext) {
+                return Some((with_ext, svc.clone()));
+            }
+        }
+        if let Some((parent_vault, tier)) = VaultService::<S>::parse_pfam_tier_vault_alias(name) {
+            let base_svc = self
+                .named_vaults
+                .get(parent_vault)
+                .or_else(|| self.named_vaults.get("pfam_a"))
+                .cloned()
+                .or_else(|| {
+                    (self.default_vault_name == parent_vault
+                        || self.default_vault_name == "pfam_a"
+                        || self.default_service.reader().domain_sidecar().is_some())
+                    .then(|| self.default_service.clone())
+                })?;
+            if let Ok(tiered) = base_svc.with_pfam_tier(tier) {
+                return Some((name.to_owned(), tiered));
+            }
+        }
+        None
+    }
+
+    /// Resolves `vault_name` (`None`, `"default"`, concrete vault, virtual Pfam tier alias,
+    /// configured group name, `"all"` / `"*"`, or `"v1,v2"`) into [`ResolvedVaultTargets`].
+    pub fn resolve_targets(
+        &self,
+        vault_name: Option<&str>,
+    ) -> anyhow::Result<ResolvedVaultTargets<S>> {
+        let query = VaultTargetQuery::parse(vault_name);
+        let effective = match query {
+            VaultTargetQuery::Default => self.default_vault_name.as_str(),
+            VaultTargetQuery::AllLoaded => "all",
+            VaultTargetQuery::PfamTierAlias { raw_alias, .. } => raw_alias,
+            VaultTargetQuery::CommaSeparated(raw) | VaultTargetQuery::Named(raw) => raw,
+        };
+
+        if effective == "default" && !self.named_vaults.contains_key("default") {
+            return Ok(ResolvedVaultTargets::single(
+                "default",
+                self.default_service.clone(),
+            ));
+        }
+
+        // 1. Concrete single vault or Pfam tier alias match
+        if let Some((canonical, svc)) = self.resolve_single_named_vault(effective) {
+            return Ok(ResolvedVaultTargets::single(canonical, svc));
+        }
+
+        // 2. Configured group name match
+        if let Some(members) = self.vault_groups.get(effective) {
+            let mut out = Vec::with_capacity(members.len());
+            for m in members {
+                if let Some(pair) = self.resolve_single_named_vault(m) {
+                    out.push(pair);
+                }
+            }
+            if !out.is_empty() {
+                return Ok(ResolvedVaultTargets::new(effective.to_owned(), out));
+            }
+        }
+
+        // 3. Built-in `"all"` / `"*"` wildcard across all registered named vaults
+        if (effective.eq_ignore_ascii_case("all") || effective == "*")
+            && !self.named_vaults.is_empty()
+        {
+            let out = self.sorted_named_vault_candidates();
+            return Ok(ResolvedVaultTargets::new("all".to_owned(), out));
+        }
+
+        // 4. Comma-separated ad-hoc list `"v1,v2"`
+        if effective.contains(',') {
+            let mut out = Vec::new();
+            for token in effective.split(',') {
+                let t = token.trim();
+                if t.is_empty() {
+                    anyhow::bail!(
+                        "Unknown vault '{effective}' (empty token in comma-separated list)"
+                    );
+                }
+                let Some((canonical, svc)) = self.resolve_single_named_vault(t) else {
+                    anyhow::bail!("Unknown vault '{t}'");
+                };
+                if !out.iter().any(|(existing, _)| existing == &canonical) {
+                    out.push((canonical, svc));
+                }
+            }
+            if !out.is_empty() {
+                return Ok(ResolvedVaultTargets::new(effective.to_owned(), out));
+            }
+        }
+
+        anyhow::bail!("Unknown vault '{effective}'")
+    }
+
+    /// Resolves a concrete key in a `BTreeMap<String, V>` matching either `raw` or `"{raw}.pvault"`.
+    #[must_use]
+    pub fn resolve_concrete_key_in_map<'a, V>(
+        vaults: &'a BTreeMap<String, V>,
+        raw: &str,
+    ) -> Option<&'a str> {
+        let trimmed = raw.trim();
+        if let Some((k, _)) = vaults.get_key_value(trimmed) {
+            return Some(k.as_str());
+        }
+        if !trimmed.ends_with(".pvault") {
+            let with_ext = format!("{trimmed}.pvault");
+            if let Some((k, _)) = vaults.get_key_value(&with_ext) {
+                return Some(k.as_str());
+            }
+        }
+        None
+    }
+
+    /// Selects the smallest vault key deterministically by `(total_residues, name)`.
+    #[must_use]
+    pub fn smallest_vault_by_residues<V>(
+        vaults: &BTreeMap<String, V>,
+        total_residues: &BTreeMap<String, u64>,
+    ) -> Option<String> {
+        vaults
+            .keys()
+            .min_by_key(|k| {
+                (
+                    total_residues.get(*k).copied().unwrap_or(u64::MAX),
+                    k.as_str(),
+                )
+            })
+            .cloned()
+    }
+
+    /// Returns all vault keys ordered deterministically by `(total_residues, name)` (capped at `MAX_FEDERATED_VAULTS`).
+    #[must_use]
+    pub fn sorted_vault_names_by_residues<V>(
+        vaults: &BTreeMap<String, V>,
+        total_residues: &BTreeMap<String, u64>,
+    ) -> Vec<String> {
+        let mut names: Vec<String> = vaults.keys().cloned().collect();
+        names.sort_by_key(|k| {
+            (
+                total_residues.get(k).copied().unwrap_or(u64::MAX),
+                k.clone(),
+            )
+        });
+        names.truncate(MAX_FEDERATED_VAULTS);
+        names
+    }
+
+    /// Returns the canonical names of all loaded `.pvault` datasets stamped with
+    /// [`ProvenancePreset::ColabFoldEnvDb`], ordered deterministically by `(total_residues, name)` (`RM-92`).
+    #[must_use]
+    pub fn colabfold_env_vault_names_from_map(
+        vaults: &BTreeMap<String, Arc<VaultReader<S>>>,
+        total_residues: &BTreeMap<String, u64>,
+    ) -> Vec<String> {
+        let mut names: Vec<String> = vaults
+            .iter()
+            .filter(|(_, reader)| reader.provenance().preset == ProvenancePreset::ColabFoldEnvDb)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort_by_key(|k| {
+            (
+                total_residues.get(k).copied().unwrap_or(u64::MAX),
+                k.clone(),
+            )
+        });
+        names.truncate(MAX_FEDERATED_VAULTS);
+        names
+    }
+
+    /// Expands declarative [`VaultGroupSpec`] entries against a loaded `vaults` map.
+    #[must_use]
+    pub fn expand_vault_group_specs<V>(
+        vaults: &BTreeMap<String, V>,
+        total_residues: &BTreeMap<String, u64>,
+        specs: &[VaultGroupSpec],
+    ) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for spec in specs {
+            let members = match &spec.target {
+                VaultGroupTarget::AllLoaded => {
+                    Self::sorted_vault_names_by_residues(vaults, total_residues)
+                }
+                VaultGroupTarget::ExplicitMembers(ids) => {
+                    let mut m = Vec::new();
+                    for id in ids {
+                        if let Some(canon) = Self::resolve_concrete_key_in_map(vaults, id.as_str())
+                            && !m.iter().any(|existing: &String| existing == canon)
+                        {
+                            m.push(canon.to_owned());
+                            if m.len() >= MAX_FEDERATED_VAULTS {
+                                break;
+                            }
+                        }
+                    }
+                    m
+                }
+            };
+            if !members.is_empty() {
+                if let Some((_, existing_members)) = out
+                    .iter_mut()
+                    .find(|(g_name, _)| g_name == spec.name.as_str())
+                {
+                    *existing_members = members;
+                } else {
+                    out.push((spec.name.as_str().to_owned(), members));
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves the active default vault or group name from an optional configured [`VaultIdentifier`],
+    /// falling back to the smallest loaded vault by `(total_residues, name)`.
+    #[must_use]
+    pub fn resolve_default_vault_name<V>(
+        vaults: &BTreeMap<String, V>,
+        total_residues: &BTreeMap<String, u64>,
+        groups: &[(String, Vec<String>)],
+        configured: Option<&VaultIdentifier>,
+    ) -> Option<String> {
+        if let Some(id) = configured {
+            if let Some(canon) = Self::resolve_concrete_key_in_map(vaults, id.as_str()) {
+                return Some(canon.to_owned());
+            }
+            if let Some((grp_name, members)) = groups.iter().find(|(n, _)| n == id.as_str())
+                && !members.is_empty()
+            {
+                return Some(grp_name.clone());
+            }
+        }
+        Self::smallest_vault_by_residues(vaults, total_residues)
+    }
+
+    /// Resolves `name` (`None` / `"default"` -> `default_vault`, concrete `.pvault` name/stem,
+    /// configured group name, `"all"` / `"*"`, or comma-separated `"v1,v2"`) into
+    /// `(canonical_target_label, Vec<canonical_member_vault_names>)`.
+    #[must_use]
+    pub fn resolve_member_names_in_map<V, G>(
+        vaults: &BTreeMap<String, V>,
+        total_residues: &BTreeMap<String, u64>,
+        default_vault: &str,
+        find_group: G,
+        name: Option<&str>,
+    ) -> Option<(String, Vec<String>)>
+    where
+        G: FnOnce(&str) -> Option<(String, Vec<String>)>,
+    {
+        let effective = match name.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("default") => default_vault,
+            Some(explicit) => explicit,
+        };
+
+        if let Some(canon) = Self::resolve_concrete_key_in_map(vaults, effective) {
+            return Some((canon.to_owned(), vec![canon.to_owned()]));
+        }
+
+        if let Some((grp_name, grp_members)) = find_group(effective)
+            && !grp_members.is_empty()
+        {
+            return Some((grp_name, grp_members));
+        }
+
+        if effective == "all" || effective == "*" {
+            let all_members = Self::sorted_vault_names_by_residues(vaults, total_residues);
+            if !all_members.is_empty() {
+                return Some(("all".to_owned(), all_members));
+            }
+            return None;
+        }
+
+        if effective.contains(',') {
+            let mut members = Vec::new();
+            for token in effective.split(',') {
+                let tok = token.trim();
+                if tok.is_empty() {
+                    return None;
+                }
+                let canon = Self::resolve_concrete_key_in_map(vaults, tok)?;
+                if !members.iter().any(|existing: &String| existing == canon) {
+                    members.push(canon.to_owned());
+                    if members.len() > MAX_FEDERATED_VAULTS {
+                        return None;
+                    }
+                }
+            }
+            if !members.is_empty() {
+                return Some((effective.to_owned(), members));
+            }
+        }
+
+        None
+    }
+}

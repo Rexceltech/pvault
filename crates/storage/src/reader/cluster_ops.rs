@@ -11,6 +11,46 @@ pub(super) const PARALLEL_CANDIDATE_GALLOP_MIN_SEQS: u64 = 4_096;
 
 const PARALLEL_CLUSTER_COUNT_MIN_SEQS: u64 = 32_768;
 
+/// Execution strategy for traversing Range A multi-member clusters (`0..num_multi_clusters`)
+/// against a sequence candidate bitmap (`INV-ENVDB-SPARSE-CLUSTER-SCAN-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RangeAClusterScanStrategy {
+    /// Dense Range A candidate set (`range_a_cardinality * 64 >= multi_cluster_count`):
+    /// use the 16-cluster stride index or linear `ClusterDir` traversal.
+    LinearClusterDir = 1,
+    /// Sparse Range A candidate set (`range_a_cardinality * 64 < multi_cluster_count`):
+    /// gallop across `ClusterDir` driven by the candidate bitmap (`O(|B_A| log(ΔC))`) without
+    /// scanning untouched `ClusterDir` regions or cold-building the full-vault stride table.
+    StrideGallopBitmapRuns = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<RangeAClusterScanStrategy>>() == 1);
+
+impl RangeAClusterScanStrategy {
+    /// Classifies Range A traversal strategy from the Range A bitmap cardinality and multi-cluster count.
+    #[inline]
+    #[must_use]
+    pub const fn from_density(range_a_cardinality: u64, multi_cluster_count: usize) -> Self {
+        if range_a_cardinality.saturating_mul(64) < multi_cluster_count as u64 {
+            Self::StrideGallopBitmapRuns
+        } else {
+            Self::LinearClusterDir
+        }
+    }
+}
+
+#[inline]
+pub(super) fn range_a_cardinality(seed_members: &RoaringBitmap, multi_end: u64) -> u64 {
+    if multi_end == 0 || seed_members.is_empty() {
+        return 0;
+    }
+    u32::try_from(multi_end).map_or_else(
+        |_| seed_members.len(),
+        |end| seed_members.range_cardinality(0..end),
+    )
+}
+
 impl<S: VaultStorage> VaultReader<S> {
     /// Counts the number of unique clusters containing at least one sequence from `seed_members`
     /// without allocating an intermediate `RoaringBitmap`.
@@ -35,11 +75,13 @@ impl<S: VaultStorage> VaultReader<S> {
         } else {
             0
         };
-        if clusters.is_empty() {
-            return singleton_count;
+        let range_a_len = seed_len.saturating_sub(singleton_count);
+        if clusters.is_empty() || range_a_len <= 1 {
+            return range_a_len + singleton_count;
         }
-        let stride = self.cluster_stride_first_seq(clusters);
-        if seed_len >= PARALLEL_CLUSTER_COUNT_MIN_SEQS && clusters.len() >= 4_096 {
+        let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+        let stride = self.cluster_stride_for_strategy(clusters, strategy);
+        if range_a_len >= PARALLEL_CLUSTER_COUNT_MIN_SEQS && clusters.len() >= 4_096 {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = clusters
                 .len()
@@ -132,7 +174,12 @@ impl<S: VaultStorage> VaultReader<S> {
         let view = self.index_view();
         let clusters = view.clusters();
         let multi_end = view.header().multi_member_seq_end;
-        let stride = self.cluster_stride_first_seq(clusters);
+        let range_a_len = range_a_cardinality(seed_members, multi_end);
+        if clusters.is_empty() || range_a_len == 0 {
+            return;
+        }
+        let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+        let stride = self.cluster_stride_for_strategy(clusters, strategy);
         let mut cur_c = 0usize;
         let mut iter = seed_members.iter();
         let mut pending_seq = iter.next();
@@ -174,28 +221,32 @@ impl<S: VaultStorage> VaultReader<S> {
         let multi_end = view.header().multi_member_seq_end;
         let num_multi = view.header().num_multi_clusters;
         let num_seqs = view.header().num_seqs;
-        let stride = self.cluster_stride_first_seq(clusters);
+        let range_a_len = range_a_cardinality(seed_members, multi_end);
+        let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+        let stride = self.cluster_stride_for_strategy(clusters, strategy);
         let mut cluster_runs = MonotonicRunBitmap::default();
-        let mut cur_c = 0usize;
-        let mut iter = seed_members.iter();
-        let mut pending_seq = iter.next();
-        while let Some(raw_seq_id) = pending_seq {
-            if u64::from(raw_seq_id) >= multi_end {
-                break;
-            }
-            if let Some((c, meta)) =
-                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
-            {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "ClusterDir count is bounded by u32::MAX"
-                )]
-                let cid = c as u32;
-                cluster_runs.push_monotonic(cid);
-                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
-            } else {
-                break;
+        if range_a_len > 0 && !clusters.is_empty() {
+            let mut cur_c = 0usize;
+            let mut iter = seed_members.iter();
+            let mut pending_seq = iter.next();
+            while let Some(raw_seq_id) = pending_seq {
+                if u64::from(raw_seq_id) >= multi_end {
+                    break;
+                }
+                if let Some((c, meta)) =
+                    advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+                {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "ClusterDir count is bounded by u32::MAX"
+                    )]
+                    let cid = c as u32;
+                    cluster_runs.push_monotonic(cid);
+                    let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                    pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
+                } else {
+                    break;
+                }
             }
         }
         if multi_end < num_seqs {
@@ -231,23 +282,27 @@ impl<S: VaultStorage> VaultReader<S> {
         let clusters = view.clusters();
         let multi_end = view.header().multi_member_seq_end;
         let num_seqs = view.header().num_seqs;
-        let stride = self.cluster_stride_first_seq(clusters);
+        let range_a_len = range_a_cardinality(seed_members, multi_end);
+        let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+        let stride = self.cluster_stride_for_strategy(clusters, strategy);
         let mut expanded_runs = MonotonicRunBitmap::default();
-        let mut cur_c = 0usize;
-        let mut iter = seed_members.iter();
-        let mut pending_seq = iter.next();
-        while let Some(raw_seq_id) = pending_seq {
-            if u64::from(raw_seq_id) >= multi_end {
-                break;
-            }
-            if let Some((_, meta)) =
-                advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
-            {
-                expanded_runs.push_monotonic_range(meta.seq_id_range());
-                let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-                pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
-            } else {
-                break;
+        if range_a_len > 0 && !clusters.is_empty() {
+            let mut cur_c = 0usize;
+            let mut iter = seed_members.iter();
+            let mut pending_seq = iter.next();
+            while let Some(raw_seq_id) = pending_seq {
+                if u64::from(raw_seq_id) >= multi_end {
+                    break;
+                }
+                if let Some((_, meta)) =
+                    advance_cluster_gallop(clusters, stride, &mut cur_c, raw_seq_id)
+                {
+                    expanded_runs.push_monotonic_range(meta.seq_id_range());
+                    let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
+                    pending_seq = advance_iter_past_cluster(&mut iter, next_seq);
+                } else {
+                    break;
+                }
             }
         }
         if multi_end < num_seqs

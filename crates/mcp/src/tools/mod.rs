@@ -5,26 +5,27 @@
 //! co-evolutionary epistasis, and phylogenetic subclade slicing to [`VaultService<S>`] while keeping
 //! stateful `ResultSetStore` handle registration in the MCP session layer.
 
+mod formatting;
 mod msa_construct;
 mod search_lookup;
 mod structure_3d;
 
+use self::formatting::{
+    compact_vault_overview_for_mcp, extract_positive_prosite_patterns,
+    extract_standalone_prosite_query, format_filter_metadata_response, format_filter_record_inline,
+    format_prosite_sample_hit, serialize_wide_filtered_records,
+};
 use crate::McpServer;
 use crate::protocol::{
-    FilterMetadataParams, FilterProjectionMask, MAX_INLINE_SEQ_CHARS, MAX_MCP_EXPORT_ROWS,
-    McpExportFormat, McpExportSpec, McpPrositeScanMode, OverviewProjectionMask,
-    VaultOverviewParams,
+    FilterMetadataParams, MAX_INLINE_SEQ_CHARS, MAX_MCP_EXPORT_ROWS, McpExportSpec,
+    McpPrositeScanMode, VaultOverviewParams,
 };
-use pvault_core::search::PrositePattern;
-use pvault_core::types::{ClusterId, Residue, SeqId};
-use pvault_query::dsl::{
-    ClusterCountSource, FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder,
-    FilteredSeqRecordDto, PredicatePolarity,
-};
+use pvault_core::types::{ClusterId, SeqId};
+use pvault_query::dsl::{ClusterCountSource, FilterExpr, FilterPageRequest, FilterSortOrder};
 use pvault_query::reader::{ClusterSelector, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
-    FederatedDedupMode, MetadataFilterSpec, MotifSpanDto, PrositeSampleHitDto, VaultService,
-    federated_filter_metadata_with_summary, federated_search_prosite,
+    FederatedDedupMode, MetadataFilterSpec, VaultService, federated_filter_metadata_with_summary,
+    federated_search_prosite,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -80,355 +81,6 @@ pub(super) fn decode_seq_string<S: VaultStorage>(
                 .collect()
         },
     )
-}
-
-fn extract_positive_prosite_patterns<'a>(expr: &'a FilterExpr, out: &mut Vec<&'a PrositePattern>) {
-    match expr {
-        FilterExpr::Pred(FieldPredicate::PrositeMotif {
-            pattern,
-            polarity: PredicatePolarity::Positive,
-            ..
-        }) => {
-            out.push(pattern.as_ref());
-        }
-        FilterExpr::All
-        | FilterExpr::Empty
-        | FilterExpr::Handle(_)
-        | FilterExpr::Bitmap(_)
-        | FilterExpr::ClustersOf(_)
-        | FilterExpr::Not(_)
-        | FilterExpr::Pred(_) => {}
-        FilterExpr::And(children) | FilterExpr::Or(children) => {
-            for c in children {
-                extract_positive_prosite_patterns(c, out);
-            }
-        }
-    }
-}
-
-fn extract_standalone_prosite_query(expr: &FilterExpr) -> Option<(&str, FilterExpr)> {
-    match expr {
-        FilterExpr::Pred(FieldPredicate::PrositeMotif {
-            raw,
-            polarity: PredicatePolarity::Positive,
-            ..
-        }) => Some((raw.as_str(), FilterExpr::All)),
-        FilterExpr::And(children) => {
-            let mut found_raw: Option<&str> = None;
-            let mut rest = Vec::with_capacity(children.len());
-            for c in children {
-                if found_raw.is_none()
-                    && let FilterExpr::Pred(FieldPredicate::PrositeMotif {
-                        raw,
-                        polarity: PredicatePolarity::Positive,
-                        ..
-                    }) = c
-                {
-                    found_raw = Some(raw.as_str());
-                } else {
-                    rest.push(c.clone());
-                }
-            }
-            let raw = found_raw?;
-            let rest_expr = match rest.len() {
-                0 => FilterExpr::All,
-                1 => rest.into_iter().next().unwrap_or(FilterExpr::All),
-                _ => FilterExpr::And(rest),
-            };
-            Some((raw, rest_expr))
-        }
-        _ => None,
-    }
-}
-
-fn compute_record_motif_spans<S: VaultStorage>(
-    reader: &pvault_storage::reader::VaultReader<S>,
-    raw_seq_id: u32,
-    patterns: &[&PrositePattern],
-) -> Vec<MotifSpanDto> {
-    if patterns.is_empty() {
-        return Vec::new();
-    }
-    let Some(sid) = SeqId::new(raw_seq_id) else {
-        return Vec::new();
-    };
-    let Ok(residues): Result<Vec<Residue>, _> = reader.decode_sequence(sid) else {
-        return Vec::new();
-    };
-    let mut spans = Vec::new();
-    for pat in patterns {
-        for s in pat.find_all_spans(&residues) {
-            spans.push(MotifSpanDto {
-                start_pos: s.start_pos.get(),
-                end_pos: s.end_pos.get(),
-            });
-        }
-    }
-    spans
-}
-
-fn insert_sorted_biophysics_metric(
-    obj: &mut serde_json::Map<String, Value>,
-    rec: &FilteredSeqRecordDto,
-    sort: FilterSortOrder,
-) {
-    match sort {
-        FilterSortOrder::GravyAsc | FilterSortOrder::GravyDesc => {
-            obj.insert("gravy".to_owned(), json!(rec.biophysics.gravy));
-        }
-        FilterSortOrder::PiAsc | FilterSortOrder::PiDesc => {
-            obj.insert("pi".to_owned(), json!(rec.biophysics.pi));
-        }
-        FilterSortOrder::ChargeAsc | FilterSortOrder::ChargeDesc => {
-            obj.insert(
-                "net_charge_ph74".to_owned(),
-                json!(rec.biophysics.net_charge_ph74),
-            );
-        }
-        FilterSortOrder::AliphaticIndexDesc | FilterSortOrder::AliphaticIndexAsc => {
-            obj.insert(
-                "aliphatic_index".to_owned(),
-                json!(rec.biophysics.aliphatic_index),
-            );
-        }
-        FilterSortOrder::SeqEntropyDesc | FilterSortOrder::SeqEntropyAsc => {
-            obj.insert("seq_entropy".to_owned(), json!(rec.biophysics.seq_entropy));
-        }
-        FilterSortOrder::CysCountAsc | FilterSortOrder::CysCountDesc => {
-            obj.insert("cys_count".to_owned(), json!(rec.biophysics.cys_count));
-        }
-        FilterSortOrder::MwAsc | FilterSortOrder::MwDesc => {
-            obj.insert("mw_da".to_owned(), json!(rec.biophysics.mw_da));
-        }
-        FilterSortOrder::A280Desc => {
-            obj.insert("a280".to_owned(), json!(rec.biophysics.a280));
-        }
-        FilterSortOrder::PctIdDesc | FilterSortOrder::PctIdAsc => {
-            obj.insert(
-                "pct_id_to_centroid".to_owned(),
-                json!(rec.pct_id_to_centroid),
-            );
-        }
-        FilterSortOrder::CovDesc => {
-            obj.insert("cov_to_centroid".to_owned(), json!(rec.cov_to_centroid));
-        }
-        _ => {}
-    }
-}
-
-fn format_filter_record_inline<S: VaultStorage>(
-    reader: &pvault_storage::reader::VaultReader<S>,
-    rec: &FilteredSeqRecordDto,
-    mask: FilterProjectionMask,
-    sort: FilterSortOrder,
-    motif_patterns: &[&PrositePattern],
-) -> Value {
-    let spans = compute_record_motif_spans(reader, rec.seq_id, motif_patterns);
-    let mut map = serde_json::Map::with_capacity(12);
-    map.insert("seq_id".to_owned(), json!(rec.seq_id));
-    map.insert("accession".to_owned(), json!(&rec.accession));
-    map.insert("cluster_id".to_owned(), json!(rec.cluster_id));
-    map.insert("seq_len".to_owned(), json!(rec.seq_len));
-    if let Some(tid) = rec.tax_id {
-        map.insert("tax_id".to_owned(), json!(tid));
-    }
-    map.insert("has_3d".to_owned(), json!(rec.has_3d));
-    if let Some(ref fam) = rec.family_name {
-        map.insert("family_name".to_owned(), json!(fam));
-    }
-    if !spans.is_empty() {
-        map.insert("motif_spans".to_owned(), json!(spans));
-    }
-    if mask.has_description() {
-        map.insert("description".to_owned(), json!(&rec.description));
-    }
-    if mask.has_biophysics() {
-        map.insert("biophysics".to_owned(), json!(&rec.biophysics));
-    } else {
-        insert_sorted_biophysics_metric(&mut map, rec, sort);
-    }
-    if mask.has_sequence() {
-        let seq = cap_inline_sequence(decode_seq_string(reader, rec.seq_id));
-        map.insert("sequence".to_owned(), json!(seq));
-    }
-    Value::Object(map)
-}
-
-pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
-    reader: &pvault_storage::reader::VaultReader<S>,
-    records: &[FilteredSeqRecordDto],
-    format: McpExportFormat,
-) -> anyhow::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(records.len().saturating_mul(256));
-    match format {
-        McpExportFormat::Fasta => {
-            for rec in records {
-                let seq = decode_seq_string(reader, rec.seq_id);
-                writeln!(
-                    buf,
-                    ">{} {} seq_id={} cluster_id={} len={}",
-                    rec.accession, rec.description, rec.seq_id, rec.cluster_id, rec.seq_len
-                )?;
-                writeln!(buf, "{seq}")?;
-            }
-        }
-        McpExportFormat::Jsonl => {
-            for rec in records {
-                let seq = decode_seq_string(reader, rec.seq_id);
-                let mut val = serde_json::to_value(rec)?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("sequence".to_owned(), json!(seq));
-                }
-                serde_json::to_writer(&mut buf, &val)?;
-                buf.push(b'\n');
-            }
-        }
-        McpExportFormat::Tsv => {
-            writeln!(
-                buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\tmw_da\tsequence"
-            )?;
-            for rec in records {
-                let seq = decode_seq_string(reader, rec.seq_id);
-                let b = &rec.biophysics;
-                writeln!(
-                    buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.2}\t{}",
-                    rec.seq_id,
-                    rec.cluster_id,
-                    rec.is_centroid,
-                    rec.accession,
-                    rec.description.replace(['\t', '\n', '\r'], " "),
-                    rec.tax_id.map_or_else(String::new, |v| v.to_string()),
-                    rec.family_id.map_or_else(String::new, |v| v.to_string()),
-                    rec.family_name.as_deref().unwrap_or(""),
-                    rec.seq_len,
-                    rec.pct_id_to_centroid,
-                    rec.cov_to_centroid,
-                    rec.has_3d,
-                    b.pi,
-                    b.gravy,
-                    b.net_charge_ph74,
-                    b.seq_entropy,
-                    b.aliphatic_index,
-                    b.cys_count,
-                    b.cys_pct,
-                    b.pro_count,
-                    b.trp_tyr_count,
-                    b.aromatic_pct,
-                    b.fcr,
-                    b.a280,
-                    b.max_hydro_19,
-                    b.mw_da,
-                    seq
-                )?;
-            }
-        }
-    }
-    Ok(buf)
-}
-
-fn compact_vault_overview_for_mcp(
-    dto: pvault_query::service::VaultOverviewDto,
-    mask: OverviewProjectionMask,
-) -> anyhow::Result<Value> {
-    if !mask.has_sections() && !mask.has_provenance() {
-        return Ok(json!({
-            "total_clusters": dto.total_clusters,
-            "total_sequences": dto.total_sequences,
-            "total_conformations": dto.total_conformations,
-            "total_residues": dto.total_residues,
-            "total_bytes": dto.total_bytes,
-            "bits_per_residue": dto.bits_per_residue,
-            "has_3d_structures": dto.total_conformations > 0,
-        }));
-    }
-
-    let mut val = serde_json::to_value(dto)?;
-    for key in [
-        "provenance",
-        "structure_provenance",
-        "companion_taxonomy_provenance",
-    ] {
-        if let Some(obj) = val.get_mut(key).and_then(Value::as_object_mut) {
-            obj.remove("merkle_root_sha256");
-            obj.remove("biological_content_digest");
-            obj.remove("license_policy");
-            obj.remove("source_url");
-            obj.remove("topology");
-            obj.remove("origin");
-            obj.remove("preset");
-            obj.remove("ingested_at_unix_secs");
-        }
-    }
-    if let Some(secs) = val.get_mut("sections").and_then(Value::as_array_mut) {
-        for sec in secs {
-            if let Some(obj) = sec.as_object_mut() {
-                obj.remove("offset");
-                obj.remove("crc32c");
-                obj.remove("megabytes");
-            }
-        }
-    }
-    if let Some(sources) = val
-        .get_mut("structure_sources")
-        .and_then(Value::as_array_mut)
-    {
-        for item in sources {
-            if let Some(obj) = item.as_object_mut() {
-                obj.remove("attribution_text");
-                obj.remove("source_url");
-                obj.remove("source_name");
-                obj.remove("source_version");
-                obj.remove("is_experimental");
-                obj.remove("license_kind");
-            }
-        }
-    }
-    if let Some(root) = val.as_object_mut() {
-        let has_3d = root
-            .get("total_conformations")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            > 0;
-        root.insert("has_3d_structures".to_owned(), json!(has_3d));
-        if !mask.has_sections() {
-            root.remove("sections");
-            root.remove("topology_mode");
-            root.remove("flags");
-        }
-        if mask.has_provenance() {
-            for opt_key in ["structure_provenance", "companion_taxonomy_provenance"] {
-                if root.get(opt_key).is_some_and(Value::is_null) {
-                    root.remove(opt_key);
-                }
-            }
-        } else {
-            root.remove("provenance");
-            root.remove("structure_provenance");
-            root.remove("companion_taxonomy_provenance");
-            root.remove("structure_sources");
-        }
-    }
-    Ok(val)
-}
-
-fn format_prosite_sample_hit(h: PrositeSampleHitDto) -> Option<Value> {
-    let cid = h.cluster_id?;
-    let mut obj = json!({
-        "cluster_id": cid,
-        "seq_id": h.seq_id,
-        "accession": h.accession,
-        "seq_len": h.seq_len,
-        "motif_spans": h.motif_spans,
-    });
-    if let Some(tid) = h.tax_id {
-        obj["tax_id"] = json!(tid);
-    }
-    if let Some(v) = h.vault {
-        obj["vault"] = json!(v);
-    }
-    Some(obj)
 }
 
 impl<S: VaultStorage> McpServer<S> {
@@ -567,10 +219,6 @@ impl<S: VaultStorage> McpServer<S> {
         sort_order: FilterSortOrder,
     ) -> anyhow::Result<Value> {
         let expr = FilterExpr::parse_opt(params.where_clause.as_deref())?;
-        let borrowed: Vec<(&str, VaultService<S>)> = targets
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.clone()))
-            .collect();
         if let Some((motif_raw, rest_expr)) = extract_standalone_prosite_query(&expr) {
             let top_limit = NonZeroU32::new(u32::from(params.limit.unwrap_or(10).clamp(1, 32)))
                 .unwrap_or(NonZeroU32::MIN);
@@ -581,7 +229,7 @@ impl<S: VaultStorage> McpServer<S> {
                 McpPrositeScanMode::Deep => PrositeScanMode::DeepClusterMembers,
             };
             let dto = federated_search_prosite(
-                &borrowed,
+                targets,
                 motif_raw,
                 &filter,
                 top_limit,
@@ -608,7 +256,7 @@ impl<S: VaultStorage> McpServer<S> {
         let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
             .with_sort(sort_order);
         let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
-        let summary = federated_filter_metadata_with_summary(&borrowed, &spec)?;
+        let summary = federated_filter_metadata_with_summary(targets, &spec)?;
 
         let mut motif_patterns = Vec::new();
         extract_positive_prosite_patterns(&expr, &mut motif_patterns);
@@ -832,58 +480,13 @@ impl<S: VaultStorage> McpServer<S> {
             page,
         )?;
 
-        Ok(Self::format_filter_metadata_response(
+        Ok(format_filter_metadata_response(
             svc.reader(),
             &entry,
             &report.summary,
             &spec.expr,
             mask,
         ))
-    }
-
-    fn format_filter_metadata_response(
-        reader: &pvault_storage::reader::VaultReader<S>,
-        entry: &crate::handle_store::ResultSetEntry,
-        summary: &pvault_query::service::MetadataFilterSummaryDto,
-        expr: &FilterExpr,
-        mask: FilterProjectionMask,
-    ) -> Value {
-        let mut motif_patterns = Vec::new();
-        extract_positive_prosite_patterns(expr, &mut motif_patterns);
-        let records: Vec<Value> = summary
-            .records
-            .iter()
-            .map(|rec| {
-                format_filter_record_inline(reader, rec, mask, summary.sort, &motif_patterns)
-            })
-            .collect();
-        let returned_count = records.len();
-
-        let mut out = json!({
-            "handle_id": entry.handle_id,
-            "vault": entry.vault_name,
-            "matched_seq_count": entry.seq_bitmap.len(),
-            "matched_cluster_count": entry.cluster_bitmap.len(),
-            "offset": summary.offset,
-            "limit": summary.limit,
-            "returned_count": returned_count,
-            "sort": summary.sort.as_str(),
-            "has_more": summary.has_more,
-            "records": records,
-        });
-        if mask.has_histograms() {
-            out["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
-            out["top_tax_ids"] = json!(summary.top_tax_ids);
-            out["top_superkingdoms"] = json!(summary.top_superkingdoms);
-        }
-        if summary.has_more {
-            out["next_offset"] = json!(
-                summary
-                    .offset
-                    .saturating_add(u64::try_from(returned_count).unwrap_or(0))
-            );
-        }
-        out
     }
 }
 

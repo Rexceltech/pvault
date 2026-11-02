@@ -25,7 +25,7 @@ use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact
 use pvault_core::sort::{TopKHist256, TopKU64Selector};
 use pvault_core::types::{BiophysicsColumnId, ClusterId, LengthBucket, RawClusterMeta, SeqId};
 use pvault_storage::format::{PinnedIndexView, gallop_cluster_index};
-use pvault_storage::reader::CLUSTER_STRIDE_STEP;
+use pvault_storage::reader::{CLUSTER_STRIDE_STEP, RangeAClusterScanStrategy};
 use roaring::RoaringBitmap;
 
 use super::super::ast::FilterSortOrder;
@@ -1120,10 +1120,10 @@ fn select_cluster_size_desc_page(
     let mut sel = TopKU64Selector::with_capacity(slice.k);
     let mut range_a_matches = 0usize;
 
-    let dense_threshold = (clusters.len() / 4).max(1024);
-    if usize::try_from(bitmap.len()).unwrap_or(usize::MAX) >= dense_threshold
-        && !clusters.is_empty()
-    {
+    let range_a_len = u32::try_from(multi_end)
+        .map_or_else(|_| bitmap.len(), |end| bitmap.range_cardinality(0..end));
+    let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+    if strategy == RangeAClusterScanStrategy::LinearClusterDir && !clusters.is_empty() {
         // Dense scan: walk `clusters` directly and skip any cluster whose `member_count` cannot beat `sel.threshold`.
         let mut bm_iter = bitmap.iter();
         let mut peeked: Option<u32> = bm_iter.next();
@@ -1228,10 +1228,10 @@ fn select_cluster_size_asc_page(
     let mut sel = TopKU64Selector::with_capacity(slice.k);
 
     // 1. Scan Range A multi-member clusters first (skipping any cluster whose `member_count > threshold_primary`).
-    let dense_threshold = (clusters.len() / 4).max(1024);
-    if usize::try_from(bitmap.len()).unwrap_or(usize::MAX) >= dense_threshold
-        && !clusters.is_empty()
-    {
+    let range_a_len = u32::try_from(multi_end)
+        .map_or_else(|_| bitmap.len(), |end| bitmap.range_cardinality(0..end));
+    let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+    if strategy == RangeAClusterScanStrategy::LinearClusterDir && !clusters.is_empty() {
         let mut bm_iter = bitmap.iter();
         let mut peeked: Option<u32> = bm_iter.next();
 

@@ -1,6 +1,6 @@
 //! Search, 3D Geometry, `ColabFold`, and MCP Server Subcommand Handlers (`crates/cli/src/commands_search.rs`).
 
-use crate::commands::{open_vault_service, open_vault_services};
+use crate::commands::{open_vault_group, open_vault_service};
 use crate::{
     CliColabFoldMode, CliOutputFormat, CliSearchMode, ColabfoldArgs, Measure3dArgs, SearchArgs,
     ServeMcpArgs,
@@ -13,9 +13,8 @@ use pvault_mcp::McpServer;
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
 use pvault_query::reader::{HomologSearchParams, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
-    ColabFoldSynthesisOptions, FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec,
-    VaultService, federated_search_3di_by_query_str, federated_search_homologs,
-    federated_search_prosite,
+    ColabFoldSynthesisOptions, FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec, VaultGroup,
+    VaultService,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
@@ -91,25 +90,15 @@ fn run_search_3di(
     min_pct_id_3di: Percentage,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let services = open_vault_services(&args.vault, explicit_p3d)?;
-    let hits = if services.len() == 1 {
-        services[0]
-            .1
-            .search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?
-    } else {
-        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.clone()))
-            .collect();
-        federated_search_3di_by_query_str(&refs, query, min_pct_id_3di.get(), args.limit)?
-    };
+    let group = open_vault_group(&args.vault, explicit_p3d)?;
+    let hits = group.search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?;
 
     write_3di_search_results(args, &hits, out)
 }
 
 fn run_search_motif(
     args: &SearchArgs,
-    services: &[(String, VaultService<LocalMmapStorage>)],
+    group: &VaultGroup<LocalMmapStorage>,
     filter: &MetadataFilterSpec,
     pattern: &str,
     out: &mut impl Write,
@@ -119,25 +108,13 @@ fn run_search_motif(
     } else {
         PrositeScanMode::CentroidFast
     };
-    let dto = if services.len() == 1 {
-        services[0]
-            .1
-            .search_prosite_with_mode(pattern, filter, args.limit, scan_mode)?
-            .dto
-    } else {
-        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.clone()))
-            .collect();
-        federated_search_prosite(
-            &refs,
-            pattern,
-            filter,
-            args.limit,
-            scan_mode,
-            FederatedDedupMode::DeduplicateByAccessionAndLength,
-        )?
-    };
+    let dto = group.search_prosite(
+        pattern,
+        filter,
+        args.limit,
+        scan_mode,
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+    )?;
     if args.wants_json() {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&dto)?);
         return Ok(());
@@ -274,7 +251,7 @@ fn write_homolog_search_results(
 
 fn run_search_sequence(
     args: &SearchArgs,
-    services: &[(String, VaultService<LocalMmapStorage>)],
+    group: &VaultGroup<LocalMmapStorage>,
     filter: &MetadataFilterSpec,
     query_seq: &str,
     min_pct_id: Percentage,
@@ -302,25 +279,13 @@ fn run_search_sequence(
         candidate_seqs: None,
         external_seed_centroids: &[],
     };
-    let dto = if services.len() == 1 {
-        services[0]
-            .1
-            .search_homologs_with_params(query_seq, &search_params, filter, args.limit)?
-            .dto
-    } else {
-        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.clone()))
-            .collect();
-        federated_search_homologs(
-            &refs,
-            query_seq,
-            &search_params,
-            filter,
-            args.limit,
-            FederatedDedupMode::DeduplicateByAccessionAndLength,
-        )?
-    };
+    let dto = group.search_homologs(
+        query_seq,
+        &search_params,
+        filter,
+        args.limit,
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+    )?;
     write_homolog_search_results(args, &dto, out)
 }
 
@@ -339,18 +304,18 @@ pub(crate) fn cmd_search(
         return run_search_3di(args, explicit_p3d, query, min_pct_id_3di, &mut out);
     }
 
-    let services = open_vault_services(&args.vault, explicit_p3d)?;
+    let group = open_vault_group(&args.vault, explicit_p3d)?;
     let filter = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
 
     match resolved_mode {
         CliSearchMode::Structural3Di { .. } => unreachable!(),
         CliSearchMode::PrositeMotif(pattern) => {
-            run_search_motif(args, &services, &filter, pattern, &mut out)
+            run_search_motif(args, &group, &filter, pattern, &mut out)
         }
         CliSearchMode::HomologQuery {
             query_seq,
             min_pct_id,
-        } => run_search_sequence(args, &services, &filter, query_seq, min_pct_id, &mut out),
+        } => run_search_sequence(args, &group, &filter, query_seq, min_pct_id, &mut out),
     }
 }
 

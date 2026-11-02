@@ -11,9 +11,70 @@ use crate::service::{
 use pvault_core::search::{PrositePattern, compute_karlin_altschul_stats};
 use pvault_core::types::{SeqId, TaxId};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
+
+/// Compact per-accession length set optimizing the single-length case inline (`2 B` + niche)
+/// without heap allocation while supporting arbitrary multi-length collisions.
+#[derive(Clone, Debug)]
+enum SeenLengths {
+    Single(u16),
+    Multiple(Vec<u16>),
+}
+
+/// Borrow-first cross-vault `(accession, seq_len)` deduplication set (`INV-VAULT-GROUP-ZERO-ALLOC-DEDUP-4`).
+///
+/// Probes `HashMap<Box<str>, SeenLengths>` by borrowed `&str` (`Borrow<str>`) before allocating
+/// an owned `Box<str>` key, ensuring rejected duplicate records perform zero heap allocations.
+#[derive(Default, Debug)]
+pub struct CrossVaultDedupSet {
+    by_key: HashMap<Box<str>, SeenLengths>,
+}
+
+impl CrossVaultDedupSet {
+    /// Creates an empty deduplication set.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a deduplication set with preallocated capacity.
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            by_key: HashMap::with_capacity(capacity),
+        }
+    }
+
+    /// Returns `true` if `(key, len)` was not previously present and records it;
+    /// returns `false` without allocating a `String`/`Box<str>` when `(key, len)` is a duplicate.
+    #[inline]
+    pub fn insert(&mut self, key: &str, len: u16) -> bool {
+        if let Some(seen) = self.by_key.get_mut(key) {
+            match seen {
+                SeenLengths::Single(existing) => {
+                    if *existing == len {
+                        return false;
+                    }
+                    *seen = SeenLengths::Multiple(vec![*existing, len]);
+                    return true;
+                }
+                SeenLengths::Multiple(list) => {
+                    if list.contains(&len) {
+                        return false;
+                    }
+                    list.push(len);
+                    return true;
+                }
+            }
+        }
+        self.by_key.insert(key.into(), SeenLengths::Single(len));
+        true
+    }
+}
 
 /// Federated sequence lookup across multiple named `.pvault` services (`rayon` parallel fan-out).
 ///
@@ -21,8 +82,8 @@ use std::sync::Arc;
 /// - Tags every `.pvault` hit with `vault: Some(vault_name)`.
 /// - Deduplicates `.p3d` fallback probes via `Arc::ptr_eq` (`INV-P3D-DEDUP`) and only falls back
 ///   to synthetic `.p3d`-only chain records (`vault: None`) when zero `.pvault` records matched.
-pub fn federated_lookup<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_lookup<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     query: LookupQuery<'_>,
     dedup_mode: FederatedDedupMode,
 ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
@@ -31,6 +92,7 @@ pub fn federated_lookup<S: VaultStorage>(
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        let vname_str = vname.as_ref();
         let mut records = svc.lookup(query)?;
         for rec in &mut records {
             if rec.cluster_id != 0
@@ -38,7 +100,7 @@ pub fn federated_lookup<S: VaultStorage>(
                     .and_then(|sid| svc.reader().seq_entry(sid))
                     .is_some()
             {
-                rec.vault = Some((*vname).to_owned());
+                rec.vault = Some(vname_str.to_owned());
             }
         }
         return Ok(records);
@@ -60,15 +122,15 @@ pub fn federated_lookup<S: VaultStorage>(
 
     let per_vault: Vec<Vec<SequenceLookupRecordDto>> = services
         .par_iter()
-        .map(|(vname, svc)| svc.lookup_pvault_only(query, Some(vname)))
+        .map(|(vname, svc)| svc.lookup_pvault_only(query, Some(vname.as_ref())))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut merged = Vec::new();
-    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut seen = CrossVaultDedupSet::with_capacity(limit_cap);
     for batch in per_vault {
         for rec in batch {
             if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
-                && !seen.insert((rec.accession.clone(), rec.seq_len))
+                && !seen.insert(&rec.accession, rec.seq_len)
             {
                 continue;
             }
@@ -88,12 +150,12 @@ pub fn federated_lookup<S: VaultStorage>(
     ))
 }
 
-fn fallback_p3d_lookup<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+fn fallback_p3d_lookup<S: VaultStorage, N: AsRef<str>>(
+    services: &[(N, VaultService<S>)],
     query: LookupQuery<'_>,
     dedup_mode: FederatedDedupMode,
     limit_cap: usize,
-    seen: &mut HashSet<(String, u16)>,
+    seen: &mut CrossVaultDedupSet,
 ) -> Vec<SequenceLookupRecordDto> {
     let mut unique_p3ds: Vec<Arc<StructureVaultReader<LocalP3dMmapStorage>>> = Vec::new();
     for (_, svc) in services {
@@ -113,7 +175,7 @@ fn fallback_p3d_lookup<S: VaultStorage>(
         for cid in candidate_chain_ids.into_iter().take(limit.get() as usize) {
             if let Some(dto) = VaultService::<S>::load_p3d_chain_lookup_dto(&p3d, cid) {
                 if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
-                    && !seen.insert((dto.accession.clone(), dto.seq_len))
+                    && !seen.insert(&dto.accession, dto.seq_len)
                 {
                     continue;
                 }
@@ -128,8 +190,8 @@ fn fallback_p3d_lookup<S: VaultStorage>(
 }
 
 /// Federated N-to-C 1D multi-domain architecture stitching across multiple named `.pvault` services.
-pub fn federated_resolve_domain_architecture<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     uniprot_stem: &str,
     dedup_mode: FederatedDedupMode,
 ) -> anyhow::Result<ProteinDomainArchitecture> {
@@ -138,9 +200,10 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage>(
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        let vname_str = vname.as_ref();
         let mut arch = svc.resolve_domain_architecture(uniprot_stem)?;
         for brick in &mut arch.bricks {
-            brick.vault = Some((*vname).to_owned());
+            brick.vault = Some(vname_str.to_owned());
         }
         return Ok(arch);
     }
@@ -148,11 +211,12 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage>(
     let per_vault: Vec<(&str, ProteinDomainArchitecture)> = services
         .par_iter()
         .map(|(vname, svc)| {
+            let vname_str = vname.as_ref();
             let mut arch = svc.resolve_domain_architecture(uniprot_stem)?;
             for brick in &mut arch.bricks {
-                brick.vault = Some((*vname).to_owned());
+                brick.vault = Some(vname_str.to_owned());
             }
-            Ok((*vname, arch))
+            Ok((vname_str, arch))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -206,8 +270,8 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage>(
 }
 
 /// Federated bit-parallel PROSITE motif scan across multiple named `.pvault` services (`rayon` parallel fan-out).
-pub fn federated_search_prosite<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_search_prosite<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     pattern: &str,
     filter: &MetadataFilterSpec,
     sample_limit: NonZeroU32,
@@ -223,11 +287,12 @@ pub fn federated_search_prosite<S: VaultStorage>(
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        let vname_str = vname.as_ref();
         let mut res = svc
             .search_prosite_with_mode(pattern, filter, sample_limit, mode)?
             .dto;
         for hit in &mut res.sample_hits {
-            hit.vault = Some((*vname).to_owned());
+            hit.vault = Some(vname_str.to_owned());
         }
         return Ok(res);
     }
@@ -242,11 +307,12 @@ pub fn federated_search_prosite<S: VaultStorage>(
     let per_vault: Vec<PrositeSearchDto> = services
         .par_iter()
         .map(|(vname, svc)| {
+            let vname_str = vname.as_ref();
             let mut dto = svc
                 .search_prosite_with_mode(pattern, filter, sample_limit, mode)?
                 .dto;
             for hit in &mut dto.sample_hits {
-                hit.vault = Some((*vname).to_owned());
+                hit.vault = Some(vname_str.to_owned());
             }
             Ok(dto)
         })
@@ -255,7 +321,7 @@ pub fn federated_search_prosite<S: VaultStorage>(
     let cap = (sample_limit.get() as usize).min(256);
     let mut matched_seq_count = 0u64;
     let mut sample_hits = Vec::with_capacity(cap);
-    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut seen = CrossVaultDedupSet::with_capacity(cap);
 
     for dto in per_vault {
         matched_seq_count = matched_seq_count.saturating_add(dto.matched_seq_count);
@@ -264,7 +330,7 @@ pub fn federated_search_prosite<S: VaultStorage>(
                 break;
             }
             if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
-                && !seen.insert((hit.accession.clone(), hit.seq_len))
+                && !seen.insert(&hit.accession, hit.seq_len)
             {
                 continue;
             }
@@ -281,8 +347,8 @@ pub fn federated_search_prosite<S: VaultStorage>(
 
 /// Federated homology search across multiple named `.pvault` services (`rayon` parallel fan-out)
 /// with global Karlin-Altschul E-value rescaling over the combined residue search space.
-pub fn federated_search_homologs<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_search_homologs<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     query_seq: &str,
     params: &HomologSearchParams<'_>,
     filter: &MetadataFilterSpec,
@@ -300,11 +366,12 @@ pub fn federated_search_homologs<S: VaultStorage>(
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        let vname_str = vname.as_ref();
         let mut dto = svc
             .search_homologs_with_params(query_seq, params, filter, cluster_limit)?
             .dto;
         for hit in &mut dto.clusters {
-            hit.vault = Some((*vname).to_owned());
+            hit.vault = Some(vname_str.to_owned());
         }
         return Ok(dto);
     }
@@ -330,6 +397,7 @@ pub fn federated_search_homologs<S: VaultStorage>(
     let per_vault: Vec<HomologSearchDto> = services
         .par_iter()
         .map(|(vname, svc)| {
+            let vname_str = vname.as_ref();
             let mut local_params = params.clone();
             local_params.max_e_value = None;
             let mut dto = svc
@@ -337,7 +405,7 @@ pub fn federated_search_homologs<S: VaultStorage>(
                 .dto;
             let q_len_u16 = u16::try_from(dto.query_len).unwrap_or(u16::MAX);
             dto.clusters.retain_mut(|hit| {
-                hit.vault = Some((*vname).to_owned());
+                hit.vault = Some(vname_str.to_owned());
                 let ka = compute_karlin_altschul_stats(
                     hit.alignment_score,
                     q_len_u16,
@@ -393,13 +461,13 @@ fn merge_federated_homolog_dtos(
 
     let cap = (cluster_limit.get() as usize).min(crate::dsl::MAX_EXPORT_ROWS);
     let mut clusters = Vec::with_capacity(all_clusters.len().min(cap));
-    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut seen = CrossVaultDedupSet::with_capacity(all_clusters.len().min(cap));
     for hit in all_clusters {
         if clusters.len() >= cap {
             break;
         }
         if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
-            && !seen.insert((hit.centroid_accession.clone(), hit.centroid_len))
+            && !seen.insert(&hit.centroid_accession, hit.centroid_len)
         {
             continue;
         }
@@ -417,8 +485,8 @@ fn merge_federated_homolog_dtos(
 
 /// Federated 3Di structural homology search across multiple `.pvault` services, deduplicating
 /// shared `.p3d` structure readers via `Arc::ptr_eq` (`INV-P3D-DEDUP`) so each `.p3d` is scanned at most once.
-pub fn federated_search_3di_by_query_str<S: VaultStorage>(
-    services: &[(&str, VaultService<S>)],
+pub fn federated_search_3di_by_query_str<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
     query: &str,
     min_pct_id_3di: u8,
     limit: NonZeroU32,
@@ -471,12 +539,12 @@ pub fn federated_search_3di_by_query_str<S: VaultStorage>(
     });
     let cap = limit.get() as usize;
     let mut deduped = Vec::with_capacity(merged.len().min(cap));
-    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut seen = CrossVaultDedupSet::with_capacity(merged.len().min(cap));
     for hit in merged {
         if deduped.len() >= cap {
             break;
         }
-        if seen.insert((hit.accession.clone(), hit.span_len)) {
+        if seen.insert(&hit.accession, hit.span_len) {
             deduped.push(hit);
         }
     }

@@ -4,6 +4,7 @@ mod cluster_ops;
 mod scan_kernels;
 mod sequence_decode;
 
+pub use cluster_ops::RangeAClusterScanStrategy;
 pub use scan_kernels::{
     ClusterFilterOutcome, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
     merge_disjoint_roaring_pair,
@@ -106,14 +107,23 @@ impl<S: VaultStorage> VaultReader<S> {
             return &[];
         }
         self.cluster_stride_first_seq.get_or_init(|| {
+            use rayon::prelude::*;
             let stride_len = clusters.len().div_ceil(CLUSTER_STRIDE_STEP);
-            let mut v = Vec::with_capacity(stride_len);
-            let mut idx = 0usize;
-            while idx < clusters.len() {
-                v.push(clusters[idx].first_seq_id);
-                idx += CLUSTER_STRIDE_STEP;
+            if stride_len >= 65_536 {
+                (0..stride_len)
+                    .into_par_iter()
+                    .map(|s| clusters[s * CLUSTER_STRIDE_STEP].first_seq_id)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            } else {
+                let mut v = Vec::with_capacity(stride_len);
+                let mut idx = 0usize;
+                while idx < clusters.len() {
+                    v.push(clusters[idx].first_seq_id);
+                    idx += CLUSTER_STRIDE_STEP;
+                }
+                v.into_boxed_slice()
             }
-            v.into_boxed_slice()
         })
     }
 
@@ -122,6 +132,26 @@ impl<S: VaultStorage> VaultReader<S> {
     #[inline]
     pub fn cached_cluster_stride_first_seq(&self) -> &[u32] {
         self.cluster_stride_first_seq.get().map_or(&[], Box::as_ref)
+    }
+
+    /// Returns the 16-cluster stride index for Range A candidate galloping (`INV-ENVDB-SPARSE-CLUSTER-SCAN-3`):
+    /// - If already initialized in `OnceLock`, returns the cached slice in $O(1)$.
+    /// - Otherwise, only initializes the stride table when `strategy == RangeAClusterScanStrategy::LinearClusterDir`
+    ///   (dense Range A candidates), returning `&[]` for sparse bitmaps so `advance_cluster_gallop`
+    ///   gallops directly over `clusters` without touching $N_{\text{clusters}} / 16$ cold cache lines.
+    #[inline]
+    pub fn cluster_stride_for_strategy<'a>(
+        &'a self,
+        clusters: &[RawClusterMeta],
+        strategy: RangeAClusterScanStrategy,
+    ) -> &'a [u32] {
+        if let Some(cached) = self.cluster_stride_first_seq.get() {
+            return cached;
+        }
+        match strategy {
+            RangeAClusterScanStrategy::LinearClusterDir => self.cluster_stride_first_seq(clusters),
+            RangeAClusterScanStrategy::StrideGallopBitmapRuns => &[],
+        }
     }
 
     /// Explicitly verifies all section CRC32C checksums across the pinned index and optional `.pdom` sidecar.

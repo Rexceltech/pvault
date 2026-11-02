@@ -388,16 +388,19 @@ impl<S: VaultStorage> VaultService<S> {
                 let view = reader.index_view();
                 let meta_idx = reader.metadata();
                 let stride_first_seq = match sort {
-                    FilterSortOrder::ClusterSizeDesc | FilterSortOrder::ClusterSizeAsc
-                        if total >= 4_096 =>
-                    {
-                        reader.cluster_stride_first_seq(view.clusters())
-                    }
                     FilterSortOrder::ClusterSizeDesc
                     | FilterSortOrder::ClusterSizeAsc
                     | FilterSortOrder::PctIdDesc
                     | FilterSortOrder::PctIdAsc
-                    | FilterSortOrder::CovDesc => reader.cached_cluster_stride_first_seq(),
+                    | FilterSortOrder::CovDesc => {
+                        let range_a_len = u32::try_from(view.header().multi_member_seq_end)
+                            .map_or(total, |end| bitmap.range_cardinality(0..end));
+                        let strategy = crate::reader::RangeAClusterScanStrategy::from_density(
+                            range_a_len,
+                            view.clusters().len(),
+                        );
+                        reader.cluster_stride_for_strategy(view.clusters(), strategy)
+                    }
                     _ => &[],
                 };
                 Ok(sort::select_non_ordinal_sorted_page(

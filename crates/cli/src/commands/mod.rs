@@ -11,7 +11,7 @@ pub(crate) use self::ingest_inspect::{
 
 use crate::ProvenanceCliOpts;
 use pvault_core::types::{DatasetProvenance, OwnedLicensePolicy, ProvenancePreset};
-use pvault_query::service::VaultService;
+use pvault_query::service::{VaultGroup, VaultProvenancePolicy, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::reader::VaultReader;
@@ -125,6 +125,24 @@ pub(crate) fn open_vault_services(
         services.push((name, svc));
     }
     Ok(services)
+}
+
+pub(crate) fn open_vault_group(
+    vault_paths: &[std::path::PathBuf],
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<VaultGroup<LocalMmapStorage>> {
+    let services = open_vault_services(vault_paths, explicit_p3d)?;
+    let label = if services.len() == 1 {
+        services[0].0.clone()
+    } else {
+        services
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    Ok(VaultGroup::new(label, services)
+        .with_provenance_policy(VaultProvenancePolicy::OmitWhenSingleVault))
 }
 
 pub(crate) fn build_provenance_from_cli(

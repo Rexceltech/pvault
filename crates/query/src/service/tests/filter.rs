@@ -1,0 +1,783 @@
+//! 4-tier WHERE filter, motif budget, and cluster/taxonomy rollup tests (`pvault_query::service::tests::filter`).
+
+use super::*;
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end 4-tier DSL, biophysics, and pagination verification suite"
+)]
+fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamA\n",
+        "#=GF AC PF00100.1\n",
+        "#=GS A1/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A3/1-20 DE Tax=Mus musculus TaxID=10090\n",
+        "A1/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "A2/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "A3/1-20 ACDEFGHIKLMNPQRSTVWF\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamB\n",
+        "#=GF AC PF00200.1\n",
+        "#=GS B1/1-20 DE Tax=Danio rerio TaxID=7955\n",
+        "#=GS B2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "B1/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "B2/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("rm42_service.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+
+    // 1. Expand single member (seq 1 in cluster 0) to full cluster 0 (seqs 0, 1, 2)
+    let mut seed_a2 = RoaringBitmap::new();
+    seed_a2.insert(1);
+    let expanded = service.expand_bitmap_to_clusters(&seed_a2);
+    assert_eq!(expanded.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert_eq!(
+        service
+            .reader()
+            .clusters_for_bitmap(&expanded)
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+
+    // 2. Pure complement: NOT bitmap starts from full vault (0..5)
+    let mut excl_bm = RoaringBitmap::new();
+    excl_bm.insert(0);
+    excl_bm.insert(3);
+    let rep_not = service.filter_metadata_with_summary(&MetadataFilterSpec::new(
+        FilterExpr::Bitmap(excl_bm).negated(),
+    ))?;
+    assert_eq!(rep_not.bitmap.iter().collect::<Vec<_>>(), vec![1, 2, 4]);
+    assert_eq!(rep_not.summary.matched_seq_count, 3);
+
+    // 3. Cluster-level exclusion (`NOT clusters_of(...)`) + `OR` (with out-of-bounds ID clamped)
+    let mut union_with_oob = RoaringBitmap::new();
+    union_with_oob.insert(0);
+    union_with_oob.insert(999);
+    let expr_cluster_not_plus_union =
+        FilterExpr::ClustersOf(Box::new(FilterExpr::Bitmap(seed_a2.clone())))
+            .negated()
+            .or(FilterExpr::Bitmap(union_with_oob.clone()));
+    let rep_cluster_not_plus_union = service
+        .filter_metadata_with_summary(&MetadataFilterSpec::new(expr_cluster_not_plus_union))?;
+    // Cluster 0 (0, 1, 2) excluded leaving (3, 4), then unioned with (0, 999) clamped to 0..5 -> (0, 3, 4)
+    assert_eq!(
+        rep_cluster_not_plus_union.bitmap.iter().collect::<Vec<_>>(),
+        vec![0, 3, 4]
+    );
+    assert_eq!(rep_cluster_not_plus_union.summary.matched_seq_count, 3);
+
+    // 4. Pure bitmap clamped to `0..num_seqs`
+    let rep_pure_union = service.filter_metadata_with_summary(&MetadataFilterSpec::new(
+        FilterExpr::Bitmap(union_with_oob),
+    ))?;
+    assert_eq!(rep_pure_union.bitmap.iter().collect::<Vec<_>>(), vec![0]);
+
+    // 5. Pre-search pruning in `search_prosite_with_bitmap` and `search_homologs_with_bitmap`:
+    // Excluding cluster 0 via `NOT clusters_of(@h_seed)` prevents cluster 0 from being matched or aligned!
+    let limit = core::num::NonZeroU32::new(10).unwrap();
+    let parsed_where =
+        FilterExpr::parse("NOT clusters_of(@h_seed)")?.resolve_handles(&mut |h| {
+            assert_eq!(h, "h_seed");
+            Ok(seed_a2.clone())
+        })?;
+    let prosite_pruned = service.search_prosite_with_bitmap(
+        "A-C-D-E",
+        &MetadataFilterSpec::new(parsed_where.clone()),
+        limit,
+    )?;
+    assert_eq!(
+        prosite_pruned.matched_bitmap.iter().collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    let homolog_pruned = service.search_homologs_with_bitmap(
+        "ACDEFGHIKLMNPQRSTVWY",
+        Percentage::new(80).unwrap(),
+        &MetadataFilterSpec::new(parsed_where),
+        limit,
+    )?;
+    assert_eq!(homolog_pruned.dto.matched_cluster_count, 1);
+    assert_eq!(homolog_pruned.dto.clusters[0].cluster_id, 1);
+    assert_eq!(
+        homolog_pruned.matched_bitmap.iter().collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    // 6. Test 4-tier WHERE evaluation + pagination (`offset` & `limit`)
+    let bio_spec = MetadataFilterSpec::parse_where(Some(
+        "cluster_size >= 2 AND conserved_pct >= 50.0 AND cys = 1 AND gravy < 0.0",
+    ))?
+    .with_page(FilterPageRequest::new_interactive(1, Some(2)));
+    let bio_rep = service.filter_metadata_with_summary(&bio_spec)?;
+    assert_eq!(bio_rep.summary.matched_seq_count, 5);
+    assert_eq!(bio_rep.summary.offset, 1);
+    assert_eq!(bio_rep.summary.limit, 2);
+    assert!(bio_rep.summary.has_more);
+    assert_eq!(bio_rep.summary.records.len(), 2);
+    assert_eq!(bio_rep.summary.records[0].seq_id, 1);
+    assert_eq!(bio_rep.summary.records[1].seq_id, 2);
+    assert_eq!(bio_rep.summary.records[0].biophysics.cys_count, 1);
+
+    // 7. Verify INV-FUSION-SEMANTIC-EQUIVALENCE: fused multi-predicate AND produces bit-identical
+    // bitmaps to unfused pairwise intersections.
+    let single_preds = [
+        "len IN 15..25",
+        "cluster_size >= 2",
+        "centroid_len >= 18",
+        "conserved_pct >= 50.0",
+        "pct_id >= 80",
+        "cov >= 80",
+        "cys = 1",
+        "pi BETWEEN 4.0 AND 10.0",
+        "gravy < 0.0",
+    ];
+    let combined_where = single_preds.join(" AND ");
+    let fused_bm = service.evaluate_filter_expr(&FilterExpr::parse(&combined_where)?)?;
+    let mut unfused_bm: Option<RoaringBitmap> = None;
+    for p_str in single_preds {
+        let single_bm = service.evaluate_filter_expr(&FilterExpr::parse(p_str)?)?;
+        unfused_bm = Some(match unfused_bm {
+            Some(acc) => acc & single_bm,
+            None => single_bm,
+        });
+    }
+    assert_eq!(fused_bm, unfused_bm.unwrap());
+
+    // 8. Verify INV-GALLOP-CLUSTER-CURSOR on sparse, single-cluster, and multi-cluster bitmaps
+    let mut sparse_bm = RoaringBitmap::new();
+    sparse_bm.insert(1);
+    sparse_bm.insert(4);
+    assert_eq!(service.reader().count_clusters_for_bitmap(&sparse_bm), 2);
+    assert_eq!(
+        service
+            .reader()
+            .clusters_for_bitmap(&sparse_bm)
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        service
+            .reader()
+            .expand_bitmap_to_clusters(&sparse_bm)
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
+
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end verification of 1D PROSITE motifs, 3Di structural motifs, MW/Aliphatic Index, and multi-state hinge predicates"
+)]
+fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
+    use crate::p3d::{P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter};
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+
+    // FamA: A1/A2/A3 have N-x-[ST] glycosylation site ("NQST" -> N-Q-S at pos 12..14) and A3 has C-terminal F.
+    // FamB: B1/B2 replace N-Q-S-T with A-Q-R-A (de-glycosylated) and have higher Aliphatic Index (extra A/V/L).
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamA\n",
+        "#=GF AC PF00100.1\n",
+        "#=GS A1/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS A3/1-20 DE Tax=Mus musculus TaxID=10090\n",
+        "A1/1-20 ACDEFGHIKLMNQSTPVVWY\n",
+        "A2/1-20 ACDEFGHIKLMNQSTPVVWY\n",
+        "A3/1-20 ACDEFGHIKLMNQSTPVVWF\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamB\n",
+        "#=GF AC PF00200.1\n",
+        "#=GS B1/1-20 DE Tax=Danio rerio TaxID=7955\n",
+        "#=GS B2/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "B1/1-20 ACDEFGHIKLMAQRAPVVLL\n",
+        "B2/1-20 AADEFGHIKLMAQRAPVVLL\n",
+        "//\n"
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("motifs_test.pvault");
+    let p3d_path = tmp.path().join("motifs_test.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let seq0_res = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
+    let seq3_res = pvault_reader.decode_sequence(SeqId::new(3).unwrap())?;
+
+    // Chain 0 (A1/1-20, seq 0): 2 conformations with 0.35 rad hinge perturbation
+    let ens0 = build_test_ensemble(&seq0_res, 0.35)?;
+    let states0_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_res)?);
+    let span20 = ResidueSpan::new(MemberPos(0), NonZeroU16::new(20).unwrap());
+
+    // Chain 1 (B1/1-20, seq 3): 1 conformation only (single-state static structure)
+    let ens3 = build_test_ensemble(&seq3_res, 0.0)?;
+    let mut states3_3di = vec![pvault_core::types::State3Di::S0; 20];
+    states3_3di[0] = pvault_core::types::State3Di::S2; // 'C'
+    states3_3di[1] = pvault_core::types::State3Di::S3; // 'D'
+    states3_3di[2] = pvault_core::types::State3Di::S4; // 'E'
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "A1/1-20".to_owned(),
+        secondary_accession: None,
+        description: "Multi-state chain A1".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq0_res.clone(),
+        span: span20,
+        resolution: Some(ExperimentalResolution::from_hundredths(180).unwrap()),
+        source: StructureSource::Experimental,
+        mean_plddt: 92,
+        states_3di: states0_3di,
+        state0_frame: ens0.state0,
+        variants: vec![P3dVariantInput {
+            delta: ens0.variant_deltas[0].clone(),
+            condition_dict_id: 1,
+            source: StructureSource::Experimental,
+            mean_plddt: 90,
+        }],
+    })?;
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "B1/1-20".to_owned(),
+        secondary_accession: None,
+        description: "Single-state chain B1".to_owned(),
+        tax_id: TaxId::new(7955),
+        residues: seq3_res.clone(),
+        span: span20,
+        resolution: None,
+        source: StructureSource::Af3OrBoltz2,
+        mean_plddt: 88,
+        states_3di: states3_3di,
+        state0_frame: ens3.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
+
+    // 1. 1D PROSITE motif: `motif != "N-x-[ST]"` selects only FamB (seqs 3, 4)
+    let deglyco = service.evaluate_filter_expr(&FilterExpr::parse("motif != 'N-x-[ST]'")?)?;
+    assert_eq!(deglyco.iter().collect::<Vec<_>>(), vec![3, 4]);
+
+    let anchored = service.evaluate_filter_expr(&FilterExpr::parse(
+        "motif = 'A-C-D-E-F-G-H-I' AND motif != 'N-x-[ST]'",
+    )?)?;
+    assert_eq!(anchored.iter().collect::<Vec<_>>(), vec![3]);
+
+    // Verify `cys = 0` + `motif` on non-centroid member B2 (seq 4 has cys=0, while centroid B1 has cys=1)
+    // and verify `only_centroids` Syncmer-anchored motif evaluation (`INV-NO-SILENT-CENTROID-FALLBACK`).
+    let cys_zero_bm = service.evaluate_filter_expr(&FilterExpr::parse("cys = 0")?)?;
+    assert_eq!(cys_zero_bm.iter().collect::<Vec<_>>(), vec![4]);
+    let fused_cys_zero_deglyco =
+        service.evaluate_filter_expr(&FilterExpr::parse("cys = 0 AND motif != 'N-x-[ST]'")?)?;
+    assert_eq!(fused_cys_zero_deglyco, &cys_zero_bm & &deglyco);
+    assert_eq!(fused_cys_zero_deglyco.iter().collect::<Vec<_>>(), vec![4]);
+
+    let centroid_anchored = service.evaluate_filter_expr(&FilterExpr::parse(
+        "is_centroid = true AND motif = 'A-C-D-E-F-G-H-I-K-L-M-A-Q-R-A-P-V-V-L-L' AND motif != 'N-x-[ST]'",
+    )?)?;
+    assert_eq!(centroid_anchored.iter().collect::<Vec<_>>(), vec![3]);
+    let fused_len_biophys_motif = service.evaluate_filter_expr(&FilterExpr::parse(
+        "motif != 'N-x-[ST]' AND cys = 0 AND gravy < 2.0 AND len = 18..22",
+    )?)?;
+    assert_eq!(fused_len_biophys_motif.iter().collect::<Vec<_>>(), vec![4]);
+
+    // 2. Exact member C-terminal residue (`V-W-F` only in seq 2, `P-V-V-W-Y` in seqs 0, 1 pushes min_pro=1, min_trp_tyr=2)
+    let exact_vwf = service.evaluate_filter_expr(&FilterExpr::parse("motif = 'V-W-F'")?)?;
+    assert_eq!(exact_vwf.iter().collect::<Vec<_>>(), vec![2]);
+    let exact_pvvwy =
+        service.evaluate_filter_expr(&FilterExpr::parse("motif = 'C-x(13)-P-V-V-W-Y'")?)?;
+    assert_eq!(exact_pvvwy.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    // 3. MW and Aliphatic Index in WHERE and BiophysicsSummaryDto
+    let b_ai = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(
+        "aliphatic_index >= 80.0 AND mw = 1500..3000",
+    ))?)?;
+    assert_eq!(b_ai.bitmap.iter().collect::<Vec<_>>(), vec![3, 4]);
+    assert!(b_ai.summary.records[0].biophysics.mw_da > 2000.0);
+    assert!(b_ai.summary.records[0].biophysics.aliphatic_index >= 80.0);
+
+    // 4. 3Di structural motif (`3di = "C-D-E"` matches chain 1 -> seq 3 by accession)
+    let m3di = service.evaluate_filter_expr(&FilterExpr::parse("3di = 'C-D-E'")?)?;
+    assert_eq!(m3di.iter().collect::<Vec<_>>(), vec![3]);
+
+    // 5. Multi-state hinge predicates (`hinge_residues` & `hinge_rmsd`):
+    // Chain 0 (seq 0 & seq 1 via SeqHash64) has 2 conformations with active hinge residues > 0 and RMSD > 0.
+    // Chain 1 (seq 3) has only 1 conformation -> hinge_residues == 0 and hinge_rmsd == 0.0.
+    let hinge_active = service.evaluate_filter_expr(&FilterExpr::parse(
+        "hinge_residues >= 1 AND hinge_rmsd > 0.05",
+    )?)?;
+    assert_eq!(hinge_active.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    let hinge_zero = service.evaluate_filter_expr(&FilterExpr::parse(
+        "has_3d = true AND hinge_residues = 0 AND hinge_rmsd = 0.0",
+    )?)?;
+    assert_eq!(hinge_zero.iter().collect::<Vec<_>>(), vec![3]);
+
+    Ok(())
+}
+
+#[test]
+fn test_materialize_filtered_cluster_page_range_a_and_range_b_singletons() -> anyhow::Result<()> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID MultiFamA\n",
+        "#=GF AC PF00101.1\n",
+        "#=GS M1_HUMAN/1-12 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS M2_HUMAN/1-12 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS M3_MOUSE/1-12 DE Tax=Mus musculus TaxID=10090\n",
+        "M1_HUMAN/1-12 ACDEFGHIKLMN\n",
+        "M2_HUMAN/1-12 ACDEFGHIKLMN\n",
+        "M3_MOUSE/1-12 ACDEFGHIKLMQ\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SingleFamB\n",
+        "#=GF AC PF00102.1\n",
+        "#=GS S1_HUMAN/1-10 DE Tax=Homo sapiens TaxID=9606\n",
+        "S1_HUMAN/1-10 MNPQRSTVWY\n",
+        "//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("cluster_page.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+
+    let expr = FilterExpr::parse("tax_id = 9606")?;
+    let bm = service.evaluate_filter_expr(&expr)?;
+    assert_eq!(bm.len(), 3);
+
+    let clusters_by_matched = service.materialize_filtered_cluster_page(
+        &bm,
+        0,
+        10,
+        FilterClusterSortOrder::MatchedMembersDesc,
+    );
+    assert_eq!(clusters_by_matched.len(), 2);
+    assert_eq!(clusters_by_matched[0].cluster_id, 0);
+    assert_eq!(clusters_by_matched[0].matched_member_count, 2);
+    assert_eq!(clusters_by_matched[0].member_count, 3);
+    assert_eq!(clusters_by_matched[1].cluster_id, 1);
+    assert_eq!(clusters_by_matched[1].matched_member_count, 1);
+    assert_eq!(clusters_by_matched[1].member_count, 1);
+
+    let clusters_by_id =
+        service.materialize_filtered_cluster_page(&bm, 1, 1, FilterClusterSortOrder::ClusterIdAsc);
+    assert_eq!(clusters_by_id.len(), 1);
+    assert_eq!(clusters_by_id[0].cluster_id, 1);
+    assert_eq!(clusters_by_id[0].centroid_accession, "S1_HUMAN/1-10");
+
+    Ok(())
+}
+
+#[test]
+fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Result<()> {
+    use crate::dsl::{FilterExpr, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES};
+    use pvault_core::biophysics::eval_u16_range_mask64;
+    use pvault_core::search::PrositePattern;
+
+    // 1. Verify 64-wide u16 range mask helper across full 64-element and tail slices
+    let lens: Vec<u16> = (50..130).collect();
+    let mask64 = eval_u16_range_mask64(&lens[..64], 60, 75);
+    assert_eq!(mask64.count_ones(), 16);
+    for (bit, &len_val) in lens.iter().enumerate().take(64) {
+        let in_range = ((mask64 >> bit) & 1) != 0;
+        assert_eq!(in_range, (60..=75).contains(&len_val));
+    }
+    let tail_mask = eval_u16_range_mask64(&lens[64..], 114, 125);
+    assert_eq!(tail_mask.count_ones(), 12);
+
+    // 2. Verify fast-error candidate guard rejects oversized unanchored candidate sets
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID TestBudgetFam\n",
+        "#=GF AC PF00099.1\n",
+        "P99901/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "P99902/1-20 AADEFGHIKLMAPQRSAVWL\n",
+        "//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("budget_test.pvault");
+    writer.finish(&vault_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+    let pat = PrositePattern::compile("N-x-[ST]")?;
+    crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
+        MAX_EXACT_MOTIF_DELTA_CANDIDATES,
+        MAX_EXACT_MOTIF_DELTA_CANDIDATES,
+    )
+    .expect("exact delta boundary must be accepted");
+    let err_delta = crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
+        MAX_EXACT_MOTIF_DELTA_CANDIDATES + 1,
+        MAX_EXACT_MOTIF_DELTA_CANDIDATES + 1,
+    )
+    .expect_err("oversized delta candidate set must fail fast");
+    let msg_delta = err_delta.to_string();
+    assert!(
+        msg_delta.contains("exceeding the interactive exact-member budget")
+            && msg_delta.contains("is_centroid = true"),
+        "unexpected error message: {msg_delta}"
+    );
+    crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
+        MAX_EXACT_MOTIF_CANDIDATES,
+        0,
+    )
+    .expect("up to MAX_EXACT_MOTIF_CANDIDATES centroid/singleton candidates must be accepted when delta_cands == 0");
+    let err_total = crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
+        MAX_EXACT_MOTIF_CANDIDATES + 1,
+        0,
+    )
+    .expect_err("oversized total candidate set must fail fast");
+    assert!(
+        err_total
+            .to_string()
+            .contains("exceeding the interactive exact-member budget")
+    );
+    let _ = &pat;
+
+    // 3. Verify fused seq_len_bounds + SoaBiophysView scan matches separate evaluation
+    let separate_len = service.evaluate_filter_expr(&FilterExpr::parse("len = 4..30")?)?;
+    let separate_biophys =
+        service.evaluate_filter_expr(&FilterExpr::parse("cys >= 0 AND gravy < 5.0")?)?;
+    let fused = service.evaluate_filter_expr(&FilterExpr::parse(
+        "cys >= 0 AND gravy < 5.0 AND len = 4..30",
+    )?)?;
+    assert_eq!(fused, &separate_len & &separate_biophys);
+
+    Ok(())
+}
+
+#[test]
+fn test_rm79_motif_biophysics_and_swar_oracle_parity() -> anyhow::Result<()> {
+    use crate::dsl::FilterExpr;
+    use pvault_core::search::PrositePattern;
+
+    let rm79_sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Rm79Fam1\n",
+        "#=GF AC PF09901.1\n",
+        "P90001/1-24 MIVLDAAKRRWWWWYYYYACDEFG\n",
+        "P90002/1-24 MIVLEAARKKWWWWYYYYACDEFG\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Rm79Fam2\n",
+        "#=GF AC PF09902.1\n",
+        "P90003/1-20 LIVFWAVILLIVFWAVILLI\n",
+        "P90004/1-20 WWWWWAVILWWWWWAVILWW\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Rm79Fam3\n",
+        "#=GF AC PF09903.1\n",
+        "P90005/1-12 MAAAAAAAAKRR\n",
+        "//\n",
+    );
+    let mut rm79_writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(rm79_sto.as_bytes()), |c| {
+        rm79_writer.add_cluster(c)
+    })?;
+    let tmp = tempfile::tempdir()?;
+    let rm79_path = tmp.path().join("rm79_parity.pvault");
+    rm79_writer.finish(&rm79_path)?;
+    let rm79_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&rm79_path)?)?);
+    let rm79_service = VaultService::new(Arc::clone(&rm79_reader));
+    let raw_seqs: [&[u8]; 5] = [
+        b"MIVLDAAKRRWWWWYYYYACDEFG",
+        b"MIVLEAARKKWWWWYYYYACDEFG",
+        b"LIVFWAVILLIVFWAVILLI",
+        b"WWWWWAVILWWWWWAVILWW",
+        b"MAAAAAAAAKRR",
+    ];
+
+    for motif_raw in [
+        "[LIVM]-x(2)-[DE]-x(3)-[RK]",
+        "[LIVMFW](4)-[AVIL](3)-[LIVMFW](5)-[AVIL](3)-[LIVMFW](4)",
+        "<M-x(8,10)-[RK](2)>",
+        "W(4)-Y(4)",
+        "[DE]-x-[RK]",
+    ] {
+        let pat = PrositePattern::compile(motif_raw)?;
+        let mut oracle_bm = roaring::RoaringBitmap::new();
+        for (idx, seq) in raw_seqs.iter().enumerate() {
+            let residues: Vec<Residue> =
+                seq.iter().filter_map(|&b| Residue::from_ascii(b)).collect();
+            if pat.is_match(&residues) {
+                oracle_bm.insert(u32::try_from(idx).unwrap());
+            }
+        }
+        let dsl_str = format!("motif = '{motif_raw}'");
+        let actual_bm = rm79_service.evaluate_filter_expr(&FilterExpr::parse(&dsl_str)?)?;
+        assert_eq!(
+            actual_bm, oracle_bm,
+            "RM-79 motif bitmap mismatch against brute-force oracle for {motif_raw}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_companion_pvtax_clade_predicates_and_superkingdom_summary() -> anyhow::Result<()> {
+    use pvault_core::types::ProvenancePreset;
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxonomyInputSource};
+
+    let tmp = tempfile::tempdir()?;
+    let taxdump_dir = tmp.path().join("taxdump");
+    std::fs::create_dir_all(&taxdump_dir)?;
+    std::fs::write(
+        taxdump_dir.join("nodes.dmp"),
+        "1\t|\t1\t|\tno rank\t|\n\
+         2\t|\t1\t|\tsuperkingdom\t|\n\
+         562\t|\t2\t|\tspecies\t|\n\
+         83333\t|\t562\t|\tstrain\t|\n\
+         2759\t|\t1\t|\tsuperkingdom\t|\n\
+         40674\t|\t2759\t|\tclass\t|\n\
+         9606\t|\t40674\t|\tspecies\t|\n\
+         10090\t|\t40674\t|\tspecies\t|\n",
+    )?;
+    std::fs::write(
+        taxdump_dir.join("names.dmp"),
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+         2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+         562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+         83333\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|\n\
+         2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+         40674\t|\tMammalia\t|\t\t|\tscientific name\t|\n\
+         9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
+         10090\t|\tMus musculus\t|\t\t|\tscientific name\t|\n",
+    )?;
+
+    let pvtax_path = tmp.path().join("tax.pvtax");
+    let source = TaxonomyInputSource::detect(&taxdump_dir)?;
+    TaxPvtaxBuilder::build_to_file(&source, &pvtax_path, "2026_01")?;
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID CladeFam\n",
+        "#=GF AC PF00123.1\n",
+        "#=GS SEQ_HUMAN DE Human TaxID=9606\n",
+        "#=GS SEQ_MOUSE DE Mouse TaxID=10090\n",
+        "#=GS SEQ_ECOLI DE EcoliK12 TaxID=83333\n",
+        "SEQ_HUMAN ACDEFGHIKLMNPQRSTVWY\n",
+        "SEQ_MOUSE ACDEFGHIKLMNPQRSTVWF\n",
+        "SEQ_ECOLI ACDEFGHIKLMNPQRSTVWA\n",
+        "//\n",
+    );
+    let pvault_path = tmp.path().join("clade_test.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(tmp.path());
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    // VaultReader::open auto-discovers `tax.pvtax` in `tmp.path()`
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let service = VaultService::new(reader);
+
+    let overview = service.vault_overview();
+    let tax_prov = overview
+        .companion_taxonomy_provenance
+        .expect("companion tax.pvtax provenance must be present");
+    assert_eq!(tax_prov.preset, ProvenancePreset::NcbiTaxonomy);
+    assert_eq!(tax_prov.release_version, "2026_01");
+
+    // `clade = 'Mammalia'` and `clade_id = 40674` match seq 0 (9606) and seq 1 (10090)
+    let mam_by_name = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
+        Some("clade = 'Mammalia'"),
+    )?)?;
+    assert_eq!(mam_by_name.bitmap.iter().collect::<Vec<_>>(), vec![0, 1]);
+    let mam_by_id = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
+        Some("clade_id = 40674"),
+    )?)?;
+    assert_eq!(mam_by_id.bitmap, mam_by_name.bitmap);
+
+    // `clade = 'Bacteria'` matches seq 2 (83333 E. coli K-12)
+    let bac = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(
+        "clade = 'Bacteria'",
+    ))?)?;
+    assert_eq!(bac.bitmap.iter().collect::<Vec<_>>(), vec![2]);
+
+    // Unconstrained filter summary reports `top_superkingdoms` (Eukaryota: 2, Bacteria: 1)
+    let all_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(None)?)?;
+    assert_eq!(all_rep.summary.top_superkingdoms.len(), 2);
+    assert_eq!(all_rep.summary.top_superkingdoms[0].tax_id, 2759);
+    assert_eq!(
+        all_rep.summary.top_superkingdoms[0].taxon_label,
+        "Eukaryota"
+    );
+    assert_eq!(all_rep.summary.top_superkingdoms[0].count, 2);
+    assert_eq!(all_rep.summary.top_superkingdoms[1].tax_id, 2);
+    assert_eq!(all_rep.summary.top_superkingdoms[1].taxon_label, "Bacteria");
+    assert_eq!(all_rep.summary.top_superkingdoms[1].count, 1);
+
+    Ok(())
+}
+
+#[test]
+fn test_centroid_subset_cluster_count_fastpath_and_non_run_bitmaps() -> anyhow::Result<()> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamA\n",
+        "#=GF AC PF00001.1\n",
+        "A1_HUMAN/1-12  ACDEFGHIKLMN\n",
+        "A2_HUMAN/1-12  ACDEFGHIKLMP\n",
+        "A3_MOUSE/1-12  ACDEFGHIKLMQ\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamB\n",
+        "#=GF AC PF00002.1\n",
+        "B1_HUMAN/1-12  WVPQRSTVWYAC\n",
+        "B2_ECOLI/1-12  WVPQRSTVWYAD\n",
+        "//\n",
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("centroid_fastpath.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let service = VaultService::new(Arc::clone(&reader));
+
+    let centroid_spec = MetadataFilterSpec::parse_where(Some("is_centroid = true AND len >= 10"))?;
+    assert!(centroid_spec.expr.is_centroid_subset());
+    let centroid_rep = service.filter_metadata_with_summary(&centroid_spec)?;
+    assert_eq!(centroid_rep.summary.matched_seq_count, 2);
+    assert_eq!(
+        centroid_rep.summary.matched_cluster_count,
+        reader.count_clusters_for_bitmap(&centroid_rep.bitmap)
+    );
+    assert!(!centroid_rep.bitmap.clone().remove_run_compression());
+
+    let motif_centroid_spec =
+        MetadataFilterSpec::parse_where(Some("is_centroid = true AND motif = 'A-C-D'"))?;
+    assert!(motif_centroid_spec.expr.is_centroid_subset());
+    let motif_rep = service.filter_metadata_with_summary(&motif_centroid_spec)?;
+    assert_eq!(motif_rep.summary.matched_seq_count, 1);
+    assert_eq!(motif_rep.summary.matched_cluster_count, 1);
+
+    let non_centroid_spec = MetadataFilterSpec::parse_where(Some("len >= 10"))?;
+    assert!(!non_centroid_spec.expr.is_centroid_subset());
+    let all_rep = service.filter_metadata_with_summary(&non_centroid_spec)?;
+    assert_eq!(all_rep.summary.matched_seq_count, 5);
+    assert_eq!(all_rep.summary.matched_cluster_count, 2);
+    assert!(!all_rep.bitmap.clone().remove_run_compression());
+
+    Ok(())
+}
+
+#[test]
+fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_count()
+-> anyhow::Result<()> {
+    use crate::reader::SingletonScanPolicy;
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxonomyInputSource};
+
+    let tmp = tempfile::tempdir()?;
+    let taxdump_dir = tmp.path().join("taxdump");
+    std::fs::create_dir_all(&taxdump_dir)?;
+    std::fs::write(
+        taxdump_dir.join("nodes.dmp"),
+        "1\t|\t1\t|\tno rank\t|\n2\t|\t1\t|\tsuperkingdom\t|\n562\t|\t2\t|\tspecies\t|\n\
+         2759\t|\t1\t|\tsuperkingdom\t|\n9606\t|\t2759\t|\tspecies\t|\n10090\t|\t2759\t|\tspecies\t|\n",
+    )?;
+    std::fs::write(
+        taxdump_dir.join("names.dmp"),
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+         562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+         9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n10090\t|\tMus musculus\t|\t\t|\tscientific name\t|\n",
+    )?;
+    TaxPvtaxBuilder::build_to_file(
+        &TaxonomyInputSource::detect(&taxdump_dir)?,
+        &tmp.path().join("tax.pvtax"),
+        "2026_01",
+    )?;
+
+    let sto = "# STOCKHOLM 1.0\n#=GF ID FamFive\n#=GF AC PF00010.1\n\
+        #=GS F1 DE TaxID=9606\n#=GS F2 DE TaxID=9606\n#=GS F3 DE TaxID=9606\n#=GS F4 DE TaxID=10090\n#=GS F5 DE TaxID=562\n\
+        F1 ACDEFGHIKLMN\nF2 ACDEFGHIKLMP\nF3 ACDEFGHIKLMQ\nF4 ACDEFGHIKLMR\nF5 ACDEFGHIKLMS\n//\n\
+        # STOCKHOLM 1.0\n#=GF ID FamTwo\n#=GF AC PF00020.1\n#=GS T1 DE TaxID=9606\n#=GS T2 DE TaxID=562\n\
+        T1 WVPQRSTVWYAC\nT2 WVPQRSTVWYAD\n//\n\
+        # STOCKHOLM 1.0\n#=GF ID SingOne\n#=GF AC PF00030.1\n#=GS S1 DE TaxID=10090\nS1 MNPQRSTVWYAC\n//\n\
+        # STOCKHOLM 1.0\n#=GF ID SingTwo\n#=GF AC PF00040.1\n#=GS S2 DE TaxID=562\nS2 HIKLMNPQRSTV\n//\n";
+
+    let pvault_path = tmp.path().join("cluster_opt.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(tmp.path());
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    assert_eq!(reader.index_view().header().num_clusters, 4);
+    assert_eq!(reader.index_view().header().num_multi_clusters, 2);
+
+    let out_inc = reader.filter_by_cluster_predicate_with_policy_opt(
+        None,
+        SingletonScanPolicy::IncludeSingletons,
+        |_cid, cmeta| cmeta.member_count >= 2,
+    );
+    let out_skip = reader.filter_by_cluster_predicate_with_policy_opt(
+        None,
+        SingletonScanPolicy::SkipSingletons,
+        |_cid, cmeta| cmeta.member_count >= 2,
+    );
+    assert_eq!(out_skip.bitmap, out_inc.bitmap);
+    assert_eq!(out_skip.matched_cluster_count, 2);
+    assert_eq!(
+        out_skip.matched_cluster_count,
+        reader.count_clusters_for_bitmap(&out_skip.bitmap)
+    );
+
+    let service = VaultService::new(Arc::clone(&reader));
+    for (q, expected_seqs, expected_clusters) in [
+        ("cluster_size >= 5", 5, 1),
+        ("cluster_size >= 2", 7, 2),
+        ("cluster_size = 1", 2, 2),
+        ("cluster_size >= 2 AND pct_id >= 50", 7, 2),
+    ] {
+        let rep =
+            service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(q))?)?;
+        assert_eq!(rep.summary.matched_seq_count, expected_seqs);
+        assert_eq!(rep.summary.matched_cluster_count, expected_clusters);
+        assert_eq!(
+            rep.summary.matched_cluster_count,
+            reader.count_clusters_for_bitmap(&rep.bitmap)
+        );
+        assert!(!rep.bitmap.clone().remove_run_compression());
+    }
+
+    let ge5_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(
+        "cluster_size >= 5",
+    ))?)?;
+    assert_eq!(ge5_rep.summary.top_superkingdoms.len(), 2);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[0].tax_id, 2759);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[0].count, 4);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[1].tax_id, 2);
+    assert_eq!(ge5_rep.summary.top_superkingdoms[1].count, 1);
+
+    Ok(())
+}

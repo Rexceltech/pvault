@@ -1,8 +1,9 @@
 //! Two-Level Planar [`SoaBiophysView`] + Cluster Zone-Map + `SeqDir` Scan Kernels (`pvault_storage::reader::scan_kernels`).
 
 use super::cluster_ops::{
-    PARALLEL_CANDIDATE_GALLOP_MIN_SEQS, advance_cluster_gallop, advance_iter_past_cluster,
-    advance_iter_past_cluster_from, chunk_has_candidates,
+    PARALLEL_CANDIDATE_GALLOP_MIN_SEQS, RangeAClusterScanStrategy, advance_cluster_gallop,
+    advance_iter_past_cluster, advance_iter_past_cluster_from, chunk_has_candidates,
+    range_a_cardinality,
 };
 use super::{CLUSTER_STRIDE_STEP, VaultReader};
 use crate::backend::VaultStorage;
@@ -302,9 +303,11 @@ impl<S: VaultStorage> VaultReader<S> {
         let multi_end = view.header().multi_member_seq_end;
         let num_multi = view.header().num_multi_clusters as usize;
         let seq_lens = view.seq_dir().seq_lens();
-        let stride = self.cluster_stride_first_seq(clusters);
+        let range_a_len = range_a_cardinality(base_bm, multi_end);
+        let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+        let stride = self.cluster_stride_for_strategy(clusters, strategy);
         let mut outcome =
-            if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
+            if range_a_len >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
                 let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
                 let chunk_len = clusters
                     .len()
@@ -505,66 +508,68 @@ impl<S: VaultStorage> VaultReader<S> {
         let num_seqs = seq_lens.len() as u64;
         let multi_end = view.header().multi_member_seq_end;
         let num_multi = view.header().num_multi_clusters as usize;
-        let stride = self.cluster_stride_first_seq(clusters);
-        let mut bm =
-            if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
-                let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-                let chunk_len = clusters
-                    .len()
-                    .div_ceil(target_chunks)
-                    .max(1_024)
-                    .next_multiple_of(CLUSTER_STRIDE_STEP);
-                clusters
-                    .par_chunks(chunk_len)
-                    .enumerate()
-                    .map(|(chunk_idx, cluster_chunk)| {
-                        let (Some(first_meta), Some(last_meta)) =
-                            (cluster_chunk.first(), cluster_chunk.last())
-                        else {
-                            return RoaringBitmap::new();
-                        };
-                        let chunk_start_seq = first_meta.first_seq_id;
-                        let chunk_end_seq =
-                            u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
-                        if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
-                            return RoaringBitmap::new();
-                        }
-                        let base_c = chunk_idx * chunk_len;
-                        let stride_start = base_c / CLUSTER_STRIDE_STEP;
-                        let stride_end = (stride_start
-                            + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
-                        .min(stride.len());
-                        let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
-                        filter_cluster_and_seq_slice_gallop(
-                            ClusterOnlyGallopSlice {
-                                cluster_slice: cluster_chunk,
-                                base_c,
-                                stride: chunk_stride,
-                                chunk_start_seq,
-                                chunk_end_seq,
-                            },
-                            view,
-                            base_bm,
-                            cluster_pred,
-                            seq_pred,
-                        )
-                    })
-                    .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
-            } else {
-                filter_cluster_and_seq_slice_gallop(
-                    ClusterOnlyGallopSlice {
-                        cluster_slice: clusters,
-                        base_c: 0,
-                        stride,
-                        chunk_start_seq: 0,
-                        chunk_end_seq: multi_end,
-                    },
-                    view,
-                    base_bm,
-                    cluster_pred,
-                    seq_pred,
-                )
-            };
+        let range_a_len = range_a_cardinality(base_bm, multi_end);
+        let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+        let stride = self.cluster_stride_for_strategy(clusters, strategy);
+        let mut bm = if range_a_len >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096
+        {
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let chunk_len = clusters
+                .len()
+                .div_ceil(target_chunks)
+                .max(1_024)
+                .next_multiple_of(CLUSTER_STRIDE_STEP);
+            clusters
+                .par_chunks(chunk_len)
+                .enumerate()
+                .map(|(chunk_idx, cluster_chunk)| {
+                    let (Some(first_meta), Some(last_meta)) =
+                        (cluster_chunk.first(), cluster_chunk.last())
+                    else {
+                        return RoaringBitmap::new();
+                    };
+                    let chunk_start_seq = first_meta.first_seq_id;
+                    let chunk_end_seq =
+                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                    if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
+                        return RoaringBitmap::new();
+                    }
+                    let base_c = chunk_idx * chunk_len;
+                    let stride_start = base_c / CLUSTER_STRIDE_STEP;
+                    let stride_end = (stride_start
+                        + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
+                    .min(stride.len());
+                    let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
+                    filter_cluster_and_seq_slice_gallop(
+                        ClusterOnlyGallopSlice {
+                            cluster_slice: cluster_chunk,
+                            base_c,
+                            stride: chunk_stride,
+                            chunk_start_seq,
+                            chunk_end_seq,
+                        },
+                        view,
+                        base_bm,
+                        cluster_pred,
+                        seq_pred,
+                    )
+                })
+                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
+        } else {
+            filter_cluster_and_seq_slice_gallop(
+                ClusterOnlyGallopSlice {
+                    cluster_slice: clusters,
+                    base_c: 0,
+                    stride,
+                    chunk_start_seq: 0,
+                    chunk_end_seq: multi_end,
+                },
+                view,
+                base_bm,
+                cluster_pred,
+                seq_pred,
+            )
+        };
         if singleton_policy.includes_singletons() && multi_end < num_seqs {
             bm = merge_disjoint_roaring_pair(
                 bm,
@@ -697,9 +702,10 @@ impl<S: VaultStorage> VaultReader<S> {
             });
         let clusters = ctx.view.clusters();
         let zones = ctx.soa.zones();
-        let stride = self.cluster_stride_first_seq(clusters);
-        let mut bm = if base_bm.len() >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS
-            && clusters.len() >= 4_096
+        let range_a_len = range_a_cardinality(base_bm, multi_end);
+        let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
+        let stride = self.cluster_stride_for_strategy(clusters, strategy);
+        let mut bm = if range_a_len >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096
         {
             let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
             let chunk_len = clusters

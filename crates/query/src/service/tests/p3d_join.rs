@@ -1,0 +1,746 @@
+//! `.p3d` structure sidecar cross-table join, 5-bit motif bridge, and license/source merge tests (`pvault_query::service::tests::p3d_join`).
+
+use super::*;
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies J2 UniRef100_* monotonic cursor join and J3 cached-join cost model + multi-chain equivalence across >256 .p3d chains"
+)]
+fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Result<()> {
+    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use std::fmt::Write as _;
+
+    // Build a Stockholm vault with 300 sequences mixing UniRef100_P* and bare P*_HUMAN entries
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID LargeJoinFam\n#=GF AC PF09999.1\n");
+    for i in 0..300u32 {
+        let name = if i % 2 == 0 {
+            format!("UniRef100_P{i:05}")
+        } else {
+            format!("P{i:05}_HUMAN/1-20")
+        };
+        let _ = writeln!(sto, "#=GS {name} DE Tax=Homo sapiens TaxID=9606");
+    }
+    for i in 0..300u32 {
+        let name = if i % 2 == 0 {
+            format!("UniRef100_P{i:05}")
+        } else {
+            format!("P{i:05}_HUMAN/1-20")
+        };
+        let _ = writeln!(sto, "{name} ACDEFGHIKLMNPQRSTVWY");
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("j2_j3_seqs.pvault");
+    let p3d_path = tmp.path().join("j2_j3_structures.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let seq0_residues = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
+    let ens0 = build_test_ensemble(&seq0_residues, 0.20)?;
+    let span = ResidueSpan::new(
+        MemberPos(0),
+        NonZeroU16::new(u16::try_from(seq0_residues.len())?).unwrap(),
+    );
+    let states_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?);
+
+    // Build >256 .p3d chains (270 chains) so `is_large_proteome_p3d` (>256) activates `P3dJoinIndex`.
+    // Include a multi-chain sequence (P00001_HUMAN linked via secondary accession to both chain 1 and chain 269)
+    // where chain 1 has plddt=95, res=3.0A and chain 269 has plddt=70, res=1.5A.
+    let mut p3d_writer = StructureVaultWriter::new();
+    for i in 0..269u32 {
+        let is_high_plddt = i % 3 != 0;
+        let res_hundredths = if i == 1 { 300 } else { 180 };
+        p3d_writer.add_chain(P3dChainInput {
+            accession: format!("P{i:05}"),
+            secondary_accession: Some(format!("P{i:05}_HUMAN")),
+            description: format!("Chain {i}"),
+            tax_id: TaxId::new(9606),
+            residues: seq0_residues.clone(),
+            span,
+            resolution: ExperimentalResolution::from_hundredths(res_hundredths),
+            source: if i % 4 == 0 {
+                StructureSource::Experimental
+            } else {
+                StructureSource::Af3OrBoltz2
+            },
+            mean_plddt: if i == 1 {
+                95
+            } else if is_high_plddt {
+                90
+            } else {
+                65
+            },
+            states_3di: states_3di.clone(),
+            state0_frame: ens0.state0.clone(),
+            variants: Vec::new(),
+        })?;
+    }
+    // Chain 269 also links to P00001_HUMAN via secondary_accession, with plddt=70 and resolution=1.50A
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "Q99999".to_owned(),
+        secondary_accession: Some("P00001_HUMAN".to_owned()),
+        description: "Second isoform chain for P00001_HUMAN".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq0_residues,
+        span,
+        resolution: ExperimentalResolution::from_hundredths(150),
+        source: StructureSource::Experimental,
+        mean_plddt: 70,
+        states_3di,
+        state0_frame: ens0.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
+
+    // 1. Verify J2 cold join index matches all 269 sequences (both UniRef100_P* and P*_HUMAN/1-20)
+    let has_3d_bm = service.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
+    assert_eq!(has_3d_bm.len(), 269);
+
+    // 2. Verify J3 unconstrained bulk path (`has_3d = true AND plddt >= 85`) matches unfused evaluation
+    let fused_plddt =
+        service.evaluate_filter_expr(&FilterExpr::parse("has_3d = true AND plddt >= 85")?)?;
+    let unfused_plddt = service.evaluate_filter_expr(&FilterExpr::parse("plddt >= 85")?)?;
+    assert_eq!(fused_plddt, &has_3d_bm & &unfused_plddt);
+
+    // 3. Verify selective path (1 candidate: `seq_id = 1 AND ...`) and bulk path (`has_3d = true AND ...`)
+    // both uphold `INV-P3D-JOIN-COUPLED` on multi-chain sequence 1 (which has plddt=95, res=3.00A on chain 1
+    // and plddt=70, res=1.50A on chain 269):
+    // - Split across chains (`plddt >= 85 AND resolution <= 2.0`) must NOT match sequence 1 in either path.
+    // - Satisfied on the same chain (`plddt >= 70 AND resolution <= 2.0 AND source = 'experimental'`) MUST match sequence 1 in both paths.
+    let multi_pred_query =
+        "has_3d = true AND plddt >= 85 AND resolution <= 2.0 AND helix_pct >= 0.0";
+    let bulk_multi_bm = service.evaluate_filter_expr(&FilterExpr::parse(multi_pred_query)?)?;
+    assert!(
+        !bulk_multi_bm.contains(1),
+        "Multi-chain sequence 1 must NOT match split-chain predicates under INV-P3D-JOIN-COUPLED"
+    );
+
+    let selective_multi_bm = service.evaluate_filter_expr(&FilterExpr::parse(&format!(
+        "seq_id = 1 AND {multi_pred_query}"
+    ))?)?;
+    assert!(selective_multi_bm.is_empty());
+
+    let coupled_chain269_query =
+        "has_3d = true AND plddt >= 70 AND resolution <= 2.0 AND source = 'experimental'";
+    let bulk_coupled_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse(coupled_chain269_query)?)?;
+    assert!(
+        bulk_coupled_bm.contains(1),
+        "Multi-chain sequence 1 must match when chain 269 satisfies all predicates under INV-P3D-JOIN-COUPLED"
+    );
+    let selective_coupled_bm = service.evaluate_filter_expr(&FilterExpr::parse(&format!(
+        "seq_id = 1 AND {coupled_chain269_query}"
+    ))?)?;
+    assert_eq!(selective_coupled_bm.iter().collect::<Vec<_>>(), vec![1]);
+
+    // Compare fused vs pairwise unfused intersection across all single-chain sequences (excluding multi-chain seq 1)
+    let p1 = service.evaluate_filter_expr(&FilterExpr::parse("plddt >= 85")?)?;
+    let p2 = service.evaluate_filter_expr(&FilterExpr::parse("resolution <= 2.0")?)?;
+    let p3 = service.evaluate_filter_expr(&FilterExpr::parse("helix_pct >= 0.0")?)?;
+    let mut uncoupled_intersection = &(&(&has_3d_bm & &p1) & &p2) & &p3;
+    uncoupled_intersection.remove(1);
+    assert_eq!(bulk_multi_bm, uncoupled_intersection);
+
+    // 4. Verify `INV-OPT-SEMANTIC-EQUIVALENCE` between unoptimized (`eval_expr_with_candidates`) and
+    // optimized (`evaluate_filter_expr`) evaluation across De Morgan, OR factoring, and domain bounds.
+    for query in [
+        "NOT (seq_id < 50 OR has_3d = false)",
+        "(tax_id = 9606 AND seq_id < 20) OR (tax_id = 9606 AND seq_id >= 280)",
+        "NOT (tax_id = 9606 AND plddt >= 85)",
+        "mw = 1500..3000 AND pi = 4.0..10.0 AND is_centroid = true AND pct_id = 100",
+        "seq_id >= 100 AND seq_id < 50",
+        "cluster_id >= 0 AND seq_id != 5 AND pct_id >= 50 AND cov >= 50",
+        "cys >= 0 AND pi = 2.0..13.0 AND motif = 'A-C-D'",
+        "pi = 5.5",
+        "NOT (pi = 5.5)",
+        "len = 15..25 AND cys = 1 AND NOT (has_3d = false)",
+    ] {
+        let parsed = FilterExpr::parse(query)?;
+        let opt_bm = service.evaluate_filter_expr(&parsed)?;
+        let raw_bm = service.eval_expr_with_candidates(&parsed, None)?;
+        assert_eq!(
+            opt_bm, raw_bm,
+            "INV-OPT-SEMANTIC-EQUIVALENCE mismatch for query '{query}'"
+        );
+    }
+
+    // 5. Verify parallel ExactMember chunking (`base.len() >= 256` on 300-sequence vault) and
+    // the 4 new precalculated biophysics metrics (`pro`, `a280`, `fcr`, `max_hydro_19`).
+    let exact_300_expr = FilterExpr::parse(
+        "cys = 1 AND pi = 3.0..12.0 AND gravy > -5.0 AND pro >= 0 AND a280 >= 0.0 AND fcr = 0.0..1.0 AND max_hydro_19 <= 4.5",
+    )?;
+    let par_exact_bm = service.evaluate_filter_expr(&exact_300_expr)?;
+    assert_eq!(par_exact_bm.len(), 300);
+
+    // 6. Verify Pipelined Pass 1 -> Pass 2 Operator Fusion (`INV-FUSED-CLUSTER-SEQ-SCAN`)
+    // across both full-universe (`candidates == None`) and candidate-gallop (`tax_id = 9606`) paths,
+    // comparing fused conjunction against pairwise intersection of individual predicates.
+    for (cluster_q, seq_q, prefix_q) in [
+        (
+            "cluster_size >= 1 AND conserved_pct >= 0.0",
+            "pct_id >= 90 AND cov >= 90",
+            None,
+        ),
+        (
+            "cluster_size >= 1 AND pi = 3.0..12.0 AND gravy > -5.0",
+            "is_centroid = true AND pct_id = 100",
+            Some("tax_id = 9606"),
+        ),
+    ] {
+        let full_q = match prefix_q {
+            Some(p) => format!("{p} AND {cluster_q} AND {seq_q}"),
+            None => format!("{cluster_q} AND {seq_q}"),
+        };
+        let fused_bm = service.evaluate_filter_expr(&FilterExpr::parse(&full_q)?)?;
+        let mut expected_bm = service.evaluate_filter_expr(&FilterExpr::parse(cluster_q)?)?;
+        expected_bm &= service.evaluate_filter_expr(&FilterExpr::parse(seq_q)?)?;
+        if let Some(p) = prefix_q {
+            expected_bm &= service.evaluate_filter_expr(&FilterExpr::parse(p)?)?;
+        }
+        assert_eq!(
+            fused_bm, expected_bm,
+            "INV-FUSED-CLUSTER-SEQ-SCAN mismatch for '{full_q}'"
+        );
+    }
+
+    // 7. Verify parallel page materialization (`take_count >= 8`, `INV-PARALLEL-PAGE-MATERIALIZE`)
+    // preserves exact rank ordering compared to single-record materialization.
+    let page_20 = service.materialize_filter_page(
+        &par_exact_bm,
+        FilterPageRequest::new_interactive(5, Some(20)),
+    )?;
+    assert_eq!(page_20.len(), 20);
+    for (idx, rec) in page_20.iter().enumerate() {
+        let single = service.materialize_filter_page(
+            &par_exact_bm,
+            FilterPageRequest::new_interactive(5 + idx as u64, Some(1)),
+        )?;
+        assert_eq!(single.len(), 1);
+        assert_eq!(rec.seq_id, single[0].seq_id);
+        assert_eq!(rec.accession, single[0].accession);
+        assert_eq!(rec.biophysics, single[0].biophysics);
+    }
+
+    // 8. Verify sorted page materialization (`INV-SORT-ZERO-DECOMPRESS`, `INV-SORT-TOTAL-ORDER`, `INV-SORT-WINDOW-BOUND`)
+    let sorted_gravy = service.materialize_filter_page(
+        &par_exact_bm,
+        FilterPageRequest::new_interactive(0, Some(25)).with_sort(FilterSortOrder::GravyAsc),
+    )?;
+    assert_eq!(sorted_gravy.len(), 25);
+    for pair in sorted_gravy.windows(2) {
+        let ord = FilterSortOrder::GravyAsc.compare_records(&pair[0], &pair[1]);
+        assert!(
+            ord.is_le(),
+            "GravyAsc records out of order: {:?} vs {:?}",
+            (pair[0].seq_id, pair[0].biophysics.gravy),
+            (pair[1].seq_id, pair[1].biophysics.gravy)
+        );
+    }
+
+    let sorted_len_desc = service.materialize_filter_page(
+        &par_exact_bm,
+        FilterPageRequest::new_interactive(0, Some(25)).with_sort(FilterSortOrder::SeqLenDesc),
+    )?;
+    for pair in sorted_len_desc.windows(2) {
+        assert!(
+            (pair[0].seq_len, std::cmp::Reverse(pair[0].seq_id))
+                >= (pair[1].seq_len, std::cmp::Reverse(pair[1].seq_id))
+        );
+    }
+
+    let sorted_id_desc = service.materialize_filter_page(
+        &par_exact_bm,
+        FilterPageRequest::new_interactive(0, Some(25)).with_sort(FilterSortOrder::SeqIdDesc),
+    )?;
+    for pair in sorted_id_desc.windows(2) {
+        assert!(pair[0].seq_id > pair[1].seq_id);
+    }
+
+    // Window exceeding MAX_SORT_WINDOW (50,000) is rejected for non-ordinal sort orders
+    let mut big_bm = RoaringBitmap::new();
+    big_bm.insert_range(0..60_000);
+    let over_window_err = service.select_sorted_page_raw_ids(
+        &big_bm,
+        FilterPageRequest::new_interactive(50_000, Some(10)).with_sort(FilterSortOrder::GravyAsc),
+    );
+    assert!(over_window_err.is_err());
+
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies Phase 1 .p3d 5-bit 1D motif fast-path across full-length, Pfam domain-range, and unanchored subfragment members plus .p3djoin sidecar persistence and CRC32C invalidation"
+)]
+fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Result<()> {
+    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use crate::service::p3djoin_companion_path;
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, Residue, ResidueSpan, StructureSource};
+
+    // Build a 1-cluster Stockholm alignment where:
+    // - Seq 0 (centroid, consensus medoid at len 24): `UniRef100_P10000` (`ACDEFGHIKLMNPQRSTVWYACDE`)
+    // - Seq 1 (member, full-length match, len 24): `UniRef100_P10001` (`ACDEFGHIKLMNPQRSTVWYCCHH`, has `C-C-H-H` at C-terminus, absent from centroid!)
+    // - Seq 2 (member, Pfam domain slice `P10002_HUMAN/5-24` of a 28-aa chain, len 20): (`FGHIKLMNPQRSTVWYCCWH`, has `C-C-W-H` at C-terminus)
+    // - Seq 3 (member, unanchored subfragment `UniRef100_P10003` of len 20 against a 28-aa chain `P10003` where `C-C-Y-H` is only at positions 24..28 of the chain, NOT in the 20-aa member!)
+    // - Seq 4 (member, len 24): `UniRef100_P10004` (`ACDEFGHIKLMNPQRSTVWYACDE`, ensures `ACDE` is the majority consensus at cols 20..24 so Seq 0 is selected as medoid!)
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Phase1BridgeFam\n",
+        "#=GF AC PF12345.1\n",
+        "#=GS UniRef100_P10000 DE Centroid TaxID=9606\n",
+        "#=GS UniRef100_P10001 DE FullLenMember TaxID=9606\n",
+        "#=GS P10002_HUMAN/5-24 DE DomainSliceMember TaxID=9606\n",
+        "#=GS UniRef100_P10003 DE UnanchoredSubfrag TaxID=9606\n",
+        "#=GS UniRef100_P10004 DE ConsensusSupport TaxID=9606\n",
+        "UniRef100_P10000    ACDEFGHIKLMNPQRSTVWYACDE\n",
+        "UniRef100_P10001    ACDEFGHIKLMNPQRSTVWYCCHH\n",
+        "P10002_HUMAN/5-24   ----FGHIKLMNPQRSTVWYCCWH\n",
+        "UniRef100_P10003    ACDEFGHIKLMNPQRSTVWY----\n",
+        "UniRef100_P10004    ACDEFGHIKLMNPQRSTVWYACDE\n",
+        "//\n",
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("phase1_bridge.pvault");
+    let p3d_path = tmp.path().join("phase1_bridge.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+
+    let make_chain =
+        |acc: &str, sec: Option<&str>, seq_str: &str| -> anyhow::Result<P3dChainInput> {
+            let residues: Vec<Residue> = seq_str
+                .bytes()
+                .map(|b| Residue::from_ascii(b).unwrap())
+                .collect();
+            let ens = build_test_ensemble(&residues, 0.15)?;
+            let span = ResidueSpan::new(
+                MemberPos(0),
+                NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),
+            );
+            let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&residues)?);
+            Ok(P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: sec.map(str::to_owned),
+                description: format!("Chain {acc}"),
+                tax_id: TaxId::new(9606),
+                residues,
+                span,
+                resolution: ExperimentalResolution::from_hundredths(180),
+                source: StructureSource::Af3OrBoltz2,
+                mean_plddt: 92,
+                states_3di,
+                state0_frame: ens.state0,
+                variants: Vec::new(),
+            })
+        };
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(make_chain(
+        "P10000",
+        Some("P10000_HUMAN"),
+        "ACDEFGHIKLMNPQRSTVWYACDE",
+    )?)?;
+    p3d_writer.add_chain(make_chain(
+        "P10001",
+        Some("P10001_HUMAN"),
+        "ACDEFGHIKLMNPQRSTVWYCCHH",
+    )?)?;
+    // Full 28-aa chain for P10002_HUMAN where 1-based 5..=24 is `FGHIKLMNPQRSTVWYCCWH` (and 1..=4 is `MKKK`, 25..=28 is `AAAA`)
+    p3d_writer.add_chain(make_chain(
+        "P10002",
+        Some("P10002_HUMAN"),
+        "MKKKFGHIKLMNPQRSTVWYCCWHAAAA",
+    )?)?;
+    // Full 28-aa chain for P10003 where the tail 25..=28 has `CCYH`, which is NOT in the 20-aa unanchored subfragment `UniRef100_P10003`
+    p3d_writer.add_chain(make_chain(
+        "P10003",
+        Some("P10003_HUMAN"),
+        "ACDEFGHIKLMNPQRSTVWYAAAACCYH",
+    )?)?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    // Compare service without .p3d (pure .pvpack delta decode) vs service with .p3d (5-bit .p3d bridge)
+    let svc_no_p3d = VaultService::new(Arc::clone(&pvault_reader));
+    let svc_with_p3d =
+        VaultService::new(Arc::clone(&pvault_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+
+    let sidecar_path = p3djoin_companion_path(&pvault_path);
+    assert!(!sidecar_path.exists());
+    svc_with_p3d.prewarm_p3d_join_index();
+    assert!(
+        sidecar_path.exists(),
+        "Expected .p3djoin sidecar to be written on prewarm"
+    );
+
+    for motif_q in [
+        "motif = 'C-C-H-H'",
+        "motif = 'C-C-W-H'",
+        "motif = 'M-K-K-K'",
+        "motif = 'C-C-Y-H'",
+        "motif = 'F-G-H-I-K-L'",
+        "motif != 'C-C-[HW]-H'",
+    ] {
+        let expr = FilterExpr::parse(motif_q)?;
+        let bm_pvpack = svc_no_p3d.evaluate_filter_expr(&expr)?;
+        let bm_p3d_bridge = svc_with_p3d.evaluate_filter_expr(&expr)?;
+        assert_eq!(
+            bm_p3d_bridge, bm_pvpack,
+            "Motif equivalence mismatch on '{motif_q}'"
+        );
+    }
+
+    // Specifically verify:
+    // - `C-C-H-H` matches only seq 1 (full-length non-centroid member)
+    assert_eq!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-H-H' AND has_3d = true")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    // - `C-C-W-H` matches only seq 2 (Pfam domain slice `P10002_HUMAN/5-24`)
+    assert_eq!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-W-H' AND has_3d = true")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    // - `M-K-K-K` (present in P10002 chain prefix 1..=4 outside `/5-24`) does NOT match seq 2
+    assert!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'M-K-K-K'")?)?
+            .is_empty()
+    );
+    // - `C-C-Y-H` (present in P10003 chain suffix 25..=28 outside unanchored 20-aa subfragment seq 3) does NOT match seq 3,
+    //   even though seq 3 has `has_3d = true`!
+    assert!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?
+            .contains(3)
+    );
+    assert!(
+        svc_with_p3d
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-Y-H'")?)?
+            .is_empty()
+    );
+
+    // Verify page materialization biophysics equivalence between .p3d bridge and .pvpack
+    let all_bm = svc_with_p3d.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
+    let page_req = FilterPageRequest::new_interactive(0, Some(10));
+    let recs_p3d = svc_with_p3d.materialize_filter_page(&all_bm, page_req)?;
+    let recs_pvpack = svc_no_p3d.materialize_filter_page(&all_bm, page_req)?;
+    assert_eq!(recs_p3d.len(), 5);
+    assert_eq!(recs_pvpack.len(), 5);
+    for (r_p3d, r_pv) in recs_p3d.iter().zip(recs_pvpack.iter()) {
+        assert_eq!(r_p3d.seq_id, r_pv.seq_id);
+        assert_eq!(r_p3d.biophysics, r_pv.biophysics);
+    }
+
+    // Verify loading from the persisted .p3djoin sidecar on a fresh VaultService instance
+    let svc_reloaded =
+        VaultService::new(Arc::clone(&pvault_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+    let bm_reloaded = svc_reloaded
+        .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-W-H' AND has_3d = true")?)?;
+    assert_eq!(bm_reloaded.iter().collect::<Vec<_>>(), vec![2]);
+
+    // Verify CRC32C tamper/staleness detection: corrupting a byte in `.p3djoin` transparently rebuilds the index
+    let mut raw_sidecar = std::fs::read(&sidecar_path)?;
+    raw_sidecar[64] ^= 0xFF;
+    std::fs::write(&sidecar_path, &raw_sidecar)?;
+    let svc_tampered =
+        VaultService::new(Arc::clone(&pvault_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+    let bm_rebuilt = svc_tampered
+        .evaluate_filter_expr(&FilterExpr::parse("motif = 'C-C-W-H' AND has_3d = true")?)?;
+    assert_eq!(bm_rebuilt.iter().collect::<Vec<_>>(), vec![2]);
+
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies Phase 3 Gene/PE/Reviewed indexing, Zipf top-K taxonomy summary, and unified .p3d.p1d + columnar PVAULT32 sidecar invariants"
+)]
+fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::Result<()> {
+    use crate::p3d::{
+        CrossTableJoinKey, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use core::num::NonZeroU16;
+    use pvault_core::types::{
+        ExperimentalResolution, PV3D_SIDECAR_MAGIC, Residue, ResidueSpan, SidecarKind,
+        StructureSource,
+    };
+
+    // Build a Stockholm alignment with:
+    // - Seq 0: `sp|P04637|P53_HUMAN` with `GN=TP53 PE=1 SV=4` (reviewed=true, gene=TP53, pe=1, tax=9606)
+    // - Seq 1: `sp|P38398|BRCA1_HUMAN` with `GN=BRCA1 PE=1 SV=2` (reviewed=true, gene=BRCA1, pe=1, tax=9606)
+    // - Seq 2: `tr|Q99999|Q99999_HUMAN` with `GN=BRCA2 PE=2 SV=1` (reviewed=false, gene=BRCA2, pe=2, tax=9606)
+    // - Seq 3: `UniRef100_P24941` with `RepID=CDK2_HUMAN PE=3` (reviewed=false, gene=CDK2, pe=3, tax=9606)
+    // - Seq 4: `EGFR_MOUSE/1-20` with `PE=4` (reviewed=false, gene=EGFR from mnemonic, pe=4, tax=10090)
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Phase3GenePeFam\n",
+        "#=GF AC PF54321.1\n",
+        "#=GS sp|P04637|P53_HUMAN DE Cellular tumor antigen p53 OS=Homo sapiens OX=9606 GN=TP53 PE=1 SV=4\n",
+        "#=GS sp|P38398|BRCA1_HUMAN DE Breast cancer type 1 susceptibility protein OS=Homo sapiens OX=9606 GN=BRCA1 PE=1 SV=2\n",
+        "#=GS tr|Q99999|Q99999_HUMAN DE BRCA2 isoform OS=Homo sapiens OX=9606 GN=BRCA2 PE=2 SV=1\n",
+        "#=GS UniRef100_P24941 DE Cluster: Cyclin-dependent kinase 2 n=5 Tax=Homo sapiens TaxID=9606 RepID=CDK2_HUMAN PE=3\n",
+        "#=GS EGFR_MOUSE/1-20 DE Epidermal growth factor receptor TaxID=10090 PE=4\n",
+        "sp|P04637|P53_HUMAN     ACDEFGHIKLMNPQRSTVWY\n",
+        "sp|P38398|BRCA1_HUMAN   ACDEFGHIKLMNPQRSTVWY\n",
+        "tr|Q99999|Q99999_HUMAN  ACDEFGHIKLMNPQRSTVWY\n",
+        "UniRef100_P24941        ACDEFGHIKLMNPQRSTVWY\n",
+        "EGFR_MOUSE/1-20         ACDEFGHIKLMNPQRSTVWY\n",
+        "//\n",
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("phase3_gene_pe.pvault");
+    let p3d_path = tmp.path().join("phase3_structures.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let service = VaultService::new(Arc::clone(&pvault_reader));
+
+    // 1. Verify exact, IN-list, and prefix GeneSymbol queries (`INV-P3-GENE-PE-INDEX`)
+    let tp53_bm = service.evaluate_filter_expr(&FilterExpr::parse("gene = 'TP53'")?)?;
+    assert_eq!(tp53_bm.iter().collect::<Vec<_>>(), vec![0]);
+
+    let tp53_lower_bm = service.evaluate_filter_expr(&FilterExpr::parse("gene = 'tp53'")?)?;
+    assert_eq!(tp53_lower_bm, tp53_bm);
+
+    let brca_prefix_bm = service.evaluate_filter_expr(&FilterExpr::parse("gene = 'BRCA*'")?)?;
+    assert_eq!(brca_prefix_bm.iter().collect::<Vec<_>>(), vec![1, 2]);
+
+    let multi_gene_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse("gene = ('CDK2', 'EGFR')")?)?;
+    assert_eq!(multi_gene_bm.iter().collect::<Vec<_>>(), vec![3, 4]);
+
+    // 2. Verify ProteinExistence (`pe`) and `reviewed` bitmap queries
+    let pe1_bm = service.evaluate_filter_expr(&FilterExpr::parse("pe = 1")?)?;
+    assert_eq!(pe1_bm.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    let pe_le2_bm = service.evaluate_filter_expr(&FilterExpr::parse("pe <= 2")?)?;
+    assert_eq!(pe_le2_bm.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+
+    let pe_range_bm = service.evaluate_filter_expr(&FilterExpr::parse("pe = 2..3")?)?;
+    assert_eq!(pe_range_bm.iter().collect::<Vec<_>>(), vec![2, 3]);
+
+    let reviewed_true_bm = service.evaluate_filter_expr(&FilterExpr::parse("reviewed = true")?)?;
+    assert_eq!(reviewed_true_bm.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    let reviewed_false_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse("reviewed = false")?)?;
+    assert_eq!(reviewed_false_bm.iter().collect::<Vec<_>>(), vec![2, 3, 4]);
+
+    // 3. Verify unified .p3d.p1d + columnar PVAULT32 sidecar (`INV-P3-UNIFIED-PK`, `INV-P3-SOA-3D`, `INV-P3-3DI-ARENA`, `INV-P3-SECONDARY-ACC`)
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).unwrap())
+        .collect();
+    let ens = build_test_ensemble(&residues, 0.15)?;
+    let span = ResidueSpan::new(
+        MemberPos(0),
+        NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),
+    );
+    let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&residues)?);
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    // Add two chains sharing the same secondary accession `P53_HUMAN` to verify `resolve_all_family_names` (`INV-P3-SECONDARY-ACC`)
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "P04637-1".to_owned(),
+        secondary_accession: Some("P53_HUMAN".to_owned()),
+        description: "Cellular tumor antigen p53 isoform 1 GN=TP53 PE=1".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: residues.clone(),
+        span,
+        resolution: ExperimentalResolution::from_hundredths(175),
+        source: StructureSource::Experimental,
+        mean_plddt: 94,
+        states_3di: states_3di.clone(),
+        state0_frame: ens.state0.clone(),
+        variants: Vec::new(),
+    })?;
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "P04637-2".to_owned(),
+        secondary_accession: Some("P53_HUMAN".to_owned()),
+        description: "Cellular tumor antigen p53 isoform 2 GN=TP53 PE=1".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues,
+        span,
+        resolution: ExperimentalResolution::from_hundredths(220),
+        source: StructureSource::Af3OrBoltz2,
+        mean_plddt: 88,
+        states_3di,
+        state0_frame: ens.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let companion_p1d_path = crate::format::p3d_p1d_companion_path(&p3d_path);
+    assert!(
+        companion_p1d_path.exists(),
+        "Expected companion .p3d.p1d core to exist"
+    );
+
+    let p3d_reader = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+    p3d_reader.verify_checksums()?;
+
+    let p3d_view = p3d_reader.index_view();
+    assert_eq!(p3d_view.sidecar_header().sidecar_magic, PV3D_SIDECAR_MAGIC);
+    assert_eq!(
+        p3d_view.sidecar_header().sidecar_kind,
+        SidecarKind::Structure3d.as_u16()
+    );
+    assert_eq!(p3d_view.soa_3d().num_chains(), 2);
+    assert_eq!(p3d_view.soa_3d().mean_plddt_q(0), 94);
+    assert_eq!(p3d_view.soa_3d().mean_plddt_q(1), 88);
+    assert_eq!(p3d_view.soa_3d().resolution_hundredths_at(0), 175);
+    assert_eq!(p3d_view.soa_3d().resolution_hundredths_at(1), 220);
+
+    // Both chains sharing secondary_accession `P53_HUMAN` are resolved (`INV-P3-SECONDARY-ACC`)
+    let joined_p53 = p3d_reader.resolve_join(CrossTableJoinKey::ByAccession("P53_HUMAN"));
+    assert_eq!(joined_p53.len(), 2);
+
+    // Companion .p3d.p1d also indexes gene=TP53 and pe=1 on the 3D chains!
+    assert_eq!(
+        p3d_reader
+            .metadata()
+            .bitmap_for_gene("TP53", None)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        p3d_reader
+            .metadata()
+            .bitmap_for_pe(pvault_core::types::ProteinExistence::ProteinLevel)
+            .len(),
+        2
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyhow::Result<()> {
+    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, P3dChainId, ResidueSpan, StructureSource};
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID PipeJoinFam\n",
+        "#=GF AC PF09999.1\n",
+        "sp|A0A0K2RVI7|9A024_PARPR ACDEFGHIKLMNPQRSTVWY\n",
+        "tr|Q9Y6K9|IKKG_HUMAN      ACDEFGHIKLMNPQRSTVWF\n",
+        "//\n",
+    );
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("sprot.pvault");
+    let p3d_path = tmp.path().join("structures.p3d");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let seq0 = SeqId::new(0).unwrap();
+    let seq1 = SeqId::new(1).unwrap();
+    let seq0_residues = pvault_reader.decode_sequence(seq0)?;
+    let seq1_residues = pvault_reader.decode_sequence(seq1)?;
+
+    let ens0 = build_test_ensemble(&seq0_residues, 0.20)?;
+    let ens1 = build_test_ensemble(&seq1_residues, 0.15)?;
+    let span = ResidueSpan::new(
+        MemberPos(0),
+        NonZeroU16::new(u16::try_from(seq0_residues.len())?).unwrap(),
+    );
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "A0A0K2RVI7".to_owned(),
+        secondary_accession: Some("9A024_PARPR".to_owned()),
+        description: "AlphaFold chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq0_residues.clone(),
+        span,
+        resolution: None,
+        source: StructureSource::AlphaFoldDb,
+        mean_plddt: 91,
+        states_3di: extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?),
+        state0_frame: ens0.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "Q9Y6K9".to_owned(),
+        secondary_accession: Some("IKKG_HUMAN".to_owned()),
+        description: "PDB chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq1_residues.clone(),
+        span,
+        resolution: ExperimentalResolution::from_hundredths(190),
+        source: StructureSource::Experimental,
+        mean_plddt: 96,
+        states_3di: extract_3di_sequence(&ens1.state0.reconstruct_full(&seq1_residues)?),
+        state0_frame: ens1.state0,
+        variants: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
+
+    // Verify cross-table join resolves both sp|<acc>|<entry_name> and tr|<acc>|<entry_name>
+    let filter_3d = service
+        .filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some("has_3d = true"))?)?;
+    assert_eq!(filter_3d.summary.matched_seq_count, 2);
+    assert!(filter_3d.bitmap.contains(0));
+    assert!(filter_3d.bitmap.contains(1));
+
+    let res0 =
+        service.resolve_sequence_ensemble_3d(seq0, &seq0_residues, DEFAULT_HINGE_AMPLITUDE_RAD)?;
+    assert_eq!(
+        res0.source,
+        EnsembleResolutionSource::LinkedStructureVault {
+            chain_id: P3dChainId::new(0).unwrap()
+        }
+    );
+
+    let overview = service.vault_overview();
+    assert_eq!(overview.structure_sources.len(), 2);
+    assert_eq!(overview.structure_sources[0].source_id, "pdb100");
+    assert_eq!(overview.structure_sources[0].chain_count, 1);
+    assert_eq!(overview.structure_sources[1].source_id, "afdb_swissprot");
+    assert_eq!(overview.structure_sources[1].chain_count, 1);
+
+    Ok(())
+}

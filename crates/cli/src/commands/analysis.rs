@@ -1,6 +1,6 @@
 //! Lookup, Metadata Filter, Ancestral Sequence Reconstruction, and MSA Export CLI Handlers.
 
-use super::{open_vault_service, open_vault_services};
+use super::{open_vault_group, open_vault_service};
 use crate::{AsrArgs, CliLookupFormat, CliOutputFormat, FilterArgs, LookupArgs, MsaArgs};
 use pvault_core::types::{CentroidPos, ColumnWindow, Percentage, PercentageRange, Residue, SeqId};
 use pvault_query::dsl::FilterPageRequest;
@@ -10,33 +10,22 @@ use pvault_query::reader::{
     TreeNodeId, VaultExportExt,
 };
 use pvault_query::service::{
-    FederatedDedupMode, MetadataFilterSpec, SequenceLookupRecordDto, VaultService,
-    federated_export_filtered_fasta, federated_filter_metadata_with_summary, federated_lookup,
-    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
+    FederatedDedupMode, MetadataFilterSpec, SequenceLookupRecordDto, VaultGroup,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
 fn run_lookup_domain_architecture(
-    services: &[(String, VaultService<LocalMmapStorage>)],
+    group: &VaultGroup<LocalMmapStorage>,
     dom_stem: &str,
     format: CliLookupFormat,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let arch = if services.len() == 1 {
-        services[0].1.resolve_domain_architecture(dom_stem)?
-    } else {
-        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.clone()))
-            .collect();
-        federated_resolve_domain_architecture(
-            &refs,
-            dom_stem,
-            FederatedDedupMode::DeduplicateByAccessionAndLength,
-        )?
-    };
+    let arch = group.resolve_domain_architecture(
+        dom_stem,
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+    )?;
     match format {
         CliLookupFormat::Json => {
             writeln!(out, "{}", serde_json::to_string_pretty(&arch)?)?;
@@ -145,11 +134,11 @@ pub(crate) fn cmd_lookup(
     args: &LookupArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let services = open_vault_services(&args.vault, explicit_p3d)?;
+    let group = open_vault_group(&args.vault, explicit_p3d)?;
     let mut out = std::io::stdout().lock();
 
     if let Some(ref dom_stem) = args.target.domains {
-        return run_lookup_domain_architecture(&services, dom_stem, args.format, &mut out);
+        return run_lookup_domain_architecture(&group, dom_stem, args.format, &mut out);
     }
 
     let residues_buf: Vec<Residue>;
@@ -166,7 +155,7 @@ pub(crate) fn cmd_lookup(
             limit: args.limit,
         }
     } else if let Some(raw_id) = args.target.seq_id {
-        if services.len() > 1 {
+        if group.len() > 1 {
             anyhow::bail!("--seq-id lookup requires a single concrete --vault path");
         }
         let seq_id = SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
@@ -183,19 +172,7 @@ pub(crate) fn cmd_lookup(
         );
     };
 
-    let records = if services.len() == 1 {
-        services[0].1.lookup(query)?
-    } else {
-        let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.clone()))
-            .collect();
-        federated_lookup(
-            &refs,
-            query,
-            FederatedDedupMode::DeduplicateByAccessionAndLength,
-        )?
-    };
+    let records = group.lookup(query, FederatedDedupMode::DeduplicateByAccessionAndLength)?;
 
     write_lookup_records(&records, args.format, &mut out)
 }
@@ -204,11 +181,7 @@ fn cmd_filter_federated(
     args: &FilterArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let services = open_vault_services(&args.vault, explicit_p3d)?;
-    let refs: Vec<(&str, VaultService<LocalMmapStorage>)> = services
-        .iter()
-        .map(|(n, s)| (n.as_str(), s.clone()))
-        .collect();
+    let group = open_vault_group(&args.vault, explicit_p3d)?;
     let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
     let page = FilterPageRequest::new_interactive(args.offset, Some(page_limit));
     let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
@@ -222,10 +195,9 @@ fn cmd_filter_federated(
 
     match args.format {
         CliOutputFormat::Json => {
-            let mut summary = federated_filter_metadata_with_summary(&refs, &spec)?;
+            let mut summary = group.filter_metadata_with_summary(&spec)?;
             if args.all {
-                let all_records =
-                    federated_materialize_filtered_seq_page(&refs, &spec, export_page)?;
+                let all_records = group.materialize_filtered_seq_page(&spec, export_page)?;
                 summary.offset = args.offset;
                 summary.limit = u16::try_from(all_records.len()).unwrap_or(u16::MAX);
                 summary.has_more = false;
@@ -234,7 +206,7 @@ fn cmd_filter_federated(
             writeln!(out, "{}", serde_json::to_string_pretty(&summary)?)?;
         }
         CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
-            let records = federated_materialize_filtered_seq_page(&refs, &spec, export_page)?;
+            let records = group.materialize_filtered_seq_page(&spec, export_page)?;
             for rec in records {
                 writeln!(
                     out,
@@ -244,7 +216,7 @@ fn cmd_filter_federated(
             }
         }
         CliOutputFormat::Fasta | CliOutputFormat::A3m => {
-            let fasta = federated_export_filtered_fasta(&refs, &spec, export_page)?;
+            let fasta = group.export_filtered_fasta(&spec, export_page)?;
             out.write_all(&fasta)?;
         }
     }

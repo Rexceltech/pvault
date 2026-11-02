@@ -10,10 +10,46 @@
 //!   CLI `--threads` overrides.
 
 use std::collections::HashSet;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::OnceLock;
 
 static INITIALIZED_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Execution topology for the global Rayon compute pool (`INV-DOMAIN-ADT-NICHE-0`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RayonPoolMode {
+    /// Dedicated background Rayon worker threads (`>= 1`).
+    DedicatedWorkers(NonZeroUsize),
+    /// Single-thread inline execution on the calling thread (`threads == 1` with `PVAULT_RAYON_USE_CURRENT_THREAD=1`),
+    /// used by Callgrind `--toggle-collect="*Bencher*iter*"` so all `par_iter()` instructions execute in the caller's thread scope.
+    CurrentThreadCallingScope,
+}
+
+impl RayonPoolMode {
+    /// Resolves the [`RayonPoolMode`] from `override_threads` and environment configuration.
+    #[must_use]
+    pub fn resolve(override_threads: Option<usize>) -> Self {
+        let threads = resolve_compute_threads(override_threads).max(1);
+        let use_current = std::env::var("PVAULT_RAYON_USE_CURRENT_THREAD")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if threads == 1 && use_current {
+            Self::CurrentThreadCallingScope
+        } else {
+            let nz = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
+            Self::DedicatedWorkers(nz)
+        }
+    }
+
+    /// Returns the effective logical thread count (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn thread_count(self) -> usize {
+        match self {
+            Self::DedicatedWorkers(n) => n.get(),
+            Self::CurrentThreadCallingScope => 1,
+        }
+    }
+}
 
 /// Niche-optimized target open file descriptor ceiling (`size_of::<Option<FdLimitCeiling>>() == 8`).
 #[repr(transparent)]
@@ -153,11 +189,15 @@ pub fn resolve_compute_threads(override_threads: Option<usize>) -> usize {
 pub fn init_rayon_pool(override_threads: Option<usize>) -> usize {
     *INITIALIZED_THREADS.get_or_init(|| {
         let _ = raise_fd_soft_limit(FdLimitCeiling::DEFAULT);
-        let threads = resolve_compute_threads(override_threads);
-        let _ = rayon::ThreadPoolBuilder::new()
+        let mode = RayonPoolMode::resolve(override_threads);
+        let threads = mode.thread_count();
+        let mut builder = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
-            .thread_name(|idx| format!("pvault-compute-{idx}"))
-            .build_global();
+            .thread_name(|idx| format!("pvault-compute-{idx}"));
+        if mode == RayonPoolMode::CurrentThreadCallingScope {
+            builder = builder.use_current_thread();
+        }
+        let _ = builder.build_global();
         threads
     })
 }
