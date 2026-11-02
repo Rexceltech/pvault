@@ -230,6 +230,31 @@ pub enum EnsembleResolutionSource {
 const _: () = assert!(core::mem::size_of::<EnsembleResolutionSource>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<EnsembleResolutionSource>>() == 4);
 
+/// Closed filter for `.p3d` structural template origin (`INV-CF-EXP-TEMPLATES-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum P3dSourceFilter {
+    /// Include all `.p3d` conformations (`WwPdb`, `Scope40`, `AfdbSwissProt`, `AfdbProteome`, etc.).
+    #[default]
+    AllSources = 0,
+    /// Restrict strictly to experimental structural biology entries (`StructureSource::WwPdb` and `StructureSource::Scope40`).
+    ExperimentalOnly = 1,
+}
+
+impl P3dSourceFilter {
+    #[inline]
+    #[must_use]
+    pub const fn accepts(self, src: Option<StructureSource>) -> bool {
+        match self {
+            Self::AllSources => true,
+            Self::ExperimentalOnly => match src {
+                Some(s) => s.is_experimental(),
+                None => false,
+            },
+        }
+    }
+}
+
 /// Variant conformation state (`States 1..M`) attached to a `P3dChainInput`.
 #[derive(Clone, Debug)]
 pub struct P3dVariantInput {

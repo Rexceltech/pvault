@@ -2,8 +2,8 @@
 //! (`pvault_storage::p3d::search_3di`).
 
 use super::format::{
-    CrossTableJoinKey, P3dPinnedIndexView, P3dStructuralQueryInput, P3dStructuralSearchHitDto,
-    ResolvedP3dChain,
+    CrossTableJoinKey, P3dPinnedIndexView, P3dSourceFilter, P3dStructuralQueryInput,
+    P3dStructuralSearchHitDto, ResolvedP3dChain,
 };
 use super::reader::StructureVaultReader;
 use crate::backend::{ScopedSequentialGuard, VaultStorage};
@@ -181,8 +181,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         view: &P3dPinnedIndexView<'_>,
         p1d_view: &PinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
+        source_filter: P3dSourceFilter,
     ) -> Vec<usize> {
         let chains = view.chains();
+        let soa = view.soa_3d();
         let query_len = prep.query_3di.len();
         let scorer_3di = prep
             .has_real_query_3di
@@ -200,7 +202,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             return chains
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.span_len > 0)
+                .filter(|&(idx, e)| e.span_len > 0 && source_filter.accepts(soa.source(idx)))
                 .map(|(idx, _)| idx)
                 .collect();
         }
@@ -231,7 +233,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                         let cur_off = byte_off;
                         byte_off += byte_len;
 
-                        if len < min_len || len > max_len {
+                        if len < min_len
+                            || len > max_len
+                            || !source_filter.accepts(soa.source(c_idx))
+                        {
                             continue;
                         }
                         if let Some(pf_3di) = state3di_data.get(cur_off + 256..) {
@@ -323,7 +328,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
         scored_candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let cap = (limit.get().clamp(1, 64)) as usize;
+        let cap = (limit.get().clamp(1, 128)) as usize;
         let mut stage2_hits: Vec<(usize, Joint3DiAlignment)> =
             Vec::with_capacity(cap.min(scored_candidates.len()));
         with_tls_aligner_scratch(|trace_scratch| {
@@ -543,6 +548,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         min_pct_id_3di: u8,
         limit: NonZeroU32,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        self.search_3di_homologs_with_filter(
+            input,
+            min_pct_id_3di,
+            limit,
+            P3dSourceFilter::AllSources,
+        )
+    }
+
+    /// Three-stage structural homology search over `.p3d` Section 3 (`State3DiArena`) and Section 5 (`ConformationArena`)
+    /// with an explicit [`P3dSourceFilter`] (`INV-CF-EXP-TEMPLATES-3`).
+    pub fn search_3di_homologs_with_filter(
+        &self,
+        input: P3dStructuralQueryInput<'_>,
+        min_pct_id_3di: u8,
+        limit: NonZeroU32,
+        source_filter: P3dSourceFilter,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
         let view = self.index_view();
         if view.chains().is_empty() {
             return Ok(Vec::new());
@@ -554,7 +576,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         };
 
         let p1d_view = self.companion_p1d().index_view();
-        let candidates = self.stage1_prefilter_3di_candidates(&view, &p1d_view, &prep);
+        let candidates =
+            self.stage1_prefilter_3di_candidates(&view, &p1d_view, &prep, source_filter);
         let stage2_hits = Self::stage2_align_shortlisted_candidates(
             &view,
             &p1d_view,

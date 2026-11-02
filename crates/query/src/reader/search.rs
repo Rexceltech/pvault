@@ -28,9 +28,9 @@ use roaring::RoaringBitmap;
 const SHORTLIST_CAP_SINGLE_PASS: usize = 256;
 const SHORTLIST_CAP_TWO_PASS: usize = 2_048;
 const MAX_PASS1_PROFILE_POOL: usize = 512;
-const MAX_PASS1_PROFILE_SEEDS: usize = 32;
-const MAX_PASS2_SYNCMER_SEEDS: usize = 24;
-const MAX_PASS2_KMER_SCORERS: usize = 8;
+const MAX_PASS1_PROFILE_SEEDS: usize = 64;
+const MAX_PASS2_SYNCMER_SEEDS: usize = 32;
+const MAX_PASS2_KMER_SCORERS: usize = 12;
 const PASS2_TWILIGHT_MIN_PCT_ID: u8 = 10;
 const PASS2_TWILIGHT_MIN_COV: u8 = 50;
 const PASS2_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-2;
@@ -660,9 +660,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             .len()
             .min(MAX_PASS1_PROFILE_SEEDS);
         with_tls_aligner_scratch(|profile_scratch| {
-            let mut seed_centroids = Vec::with_capacity(ext_len + seed_indices.len());
-            seed_centroids.extend_from_slice(&self.params.external_seed_centroids[..ext_len]);
-
+            let mut local_seeds = Vec::with_capacity(seed_indices.len());
             for idx in seed_indices {
                 let hit = &hits[idx];
                 let Some(meta) = view.cluster_meta(hit.cluster_id) else {
@@ -687,11 +685,29 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                     None,
                     profile_scratch,
                 ) {
-                    seed_centroids.push(SeedCentroidEntry {
+                    local_seeds.push(SeedCentroidEntry {
                         residues: centroid_aa,
                         query_to_centroid: aln.query_to_centroid,
                         pct_id_aligned: hit.pct_id_aligned,
                     });
+                }
+            }
+            let ext_slice = &self.params.external_seed_centroids[..ext_len];
+            let mut seed_centroids = Vec::with_capacity(ext_slice.len() + local_seeds.len());
+            let mut local_iter = local_seeds.into_iter();
+            let mut ext_iter = ext_slice.iter();
+            loop {
+                let mut progressed = false;
+                if let Some(loc) = local_iter.next() {
+                    seed_centroids.push(loc);
+                    progressed = true;
+                }
+                if let Some(ext) = ext_iter.next() {
+                    seed_centroids.push(ext.clone());
+                    progressed = true;
+                }
+                if !progressed {
+                    break;
                 }
             }
             seed_centroids
@@ -1529,7 +1545,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                     query,
                     &centroid_aa,
                     0,
-                    CompositionBiasMode::Disabled,
+                    CompositionBiasMode::LocalSlidingWindow20,
                     ScoringMode::StandardBlosum62,
                     None,
                     profile_scratch,

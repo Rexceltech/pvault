@@ -19,13 +19,18 @@ use crate::reader::export::{VaultExportExt, subsample_exported_a3m_rows};
 use crate::reader::search::{HomologSearchParams, SeedCentroidEntry, VaultSearchExt};
 use crate::reader::{
     ClusterFacetFilter, ExportedA3mRow, MsaHeaderFormat, MsaSubsamplingMode, TransitiveClusterHit,
-    VaultReader,
+    TransitiveQueryContext, VaultReader,
 };
 use bytes::Bytes;
+use pvault_core::delta::transcode_to_a3m;
 use pvault_core::search::{
-    CompositionBiasMode, HomologSearchPassMode, ScoringMode, align_query_to_centroid,
+    CompositionBiasMode, HomologSearchPassMode, QueryPssmProfile, ScoringMode,
+    align_pssm_to_scratch_target_with_options, align_query_to_centroid,
+    align_query_to_centroid_with_options, with_tls_aligner_scratch,
 };
-use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, Residue, SeqId, TaxId};
+use pvault_core::types::{
+    ClusterId, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
+};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -570,12 +575,23 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
         let decode_budget = max_total
             .saturating_mul(2)
             .min((MAX_COLABFOLD_MSA_ROWS as usize).saturating_mul(2));
-        let (mut member_rows, total_candidate_seqs) = select_and_decode_stratified_members(
+        let query_pssm = build_cluster_expansion_pssm(
             self,
             q_res,
             &matched_clusters,
+            query.external_seed_centroids,
+        );
+        let dctx = ClusterDecodeContext {
+            q_res,
+            query_ascii: &query_ascii,
+            query_pssm: query_pssm.as_ref(),
+            header_format: query.header_format,
+        };
+        let (mut member_rows, total_candidate_seqs) = select_and_decode_stratified_members(
+            self,
+            &dctx,
+            &matched_clusters,
             &query.filter,
-            query.header_format,
             decode_budget,
             max_per_cluster,
         )?;
@@ -611,10 +627,62 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
     }
 }
 
+#[derive(Copy, Clone)]
+struct ClusterDecodeContext<'a> {
+    q_res: &'a [Residue],
+    query_ascii: &'a [u8],
+    query_pssm: Option<&'a QueryPssmProfile>,
+    header_format: MsaHeaderFormat,
+}
+
+fn build_cluster_expansion_pssm<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    q_res: &[Residue],
+    matched_clusters: &[TransitiveClusterHit],
+    external_seed_centroids: &[SeedCentroidEntry],
+) -> Option<QueryPssmProfile> {
+    if q_res.len() < 5 {
+        return None;
+    }
+    let local_seeds = reader.extract_seed_centroids(q_res, matched_clusters, 64);
+    let ext_slice = &external_seed_centroids[..external_seed_centroids.len().min(64)];
+    if local_seeds.is_empty() && ext_slice.is_empty() {
+        return None;
+    }
+    let mut seed_refs: Vec<(&[Residue], &SequenceDelta, u8)> =
+        Vec::with_capacity(local_seeds.len() + ext_slice.len());
+    let mut local_iter = local_seeds.iter();
+    let mut ext_iter = ext_slice.iter();
+    loop {
+        let mut progressed = false;
+        if let Some(loc) = local_iter.next() {
+            seed_refs.push((
+                loc.residues.as_slice(),
+                &loc.query_to_centroid,
+                loc.pct_id_aligned,
+            ));
+            progressed = true;
+        }
+        if let Some(ext) = ext_iter.next() {
+            seed_refs.push((
+                ext.residues.as_slice(),
+                &ext.query_to_centroid,
+                ext.pct_id_aligned,
+            ));
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Some(QueryPssmProfile::from_pass1_centroids(q_res, &seed_refs))
+}
+
 struct PreparedClusterCandidate {
     cluster_id: ClusterId,
     meta: RawClusterMeta,
     hit_cov_query: u8,
+    hit_pct_id: u8,
     filtered_bitmap: Option<RoaringBitmap>,
     capacity: usize,
 }
@@ -646,6 +714,7 @@ fn prepare_cluster_candidates<S: VaultStorage>(
             cluster_id: hit.cluster_id,
             meta,
             hit_cov_query: hit.cov_query,
+            hit_pct_id: hit.pct_id_aligned,
             filtered_bitmap,
             capacity: avail.min(max_per_cluster),
         });
@@ -655,10 +724,9 @@ fn prepare_cluster_candidates<S: VaultStorage>(
 
 fn select_and_decode_stratified_members<S: VaultStorage>(
     reader: &VaultReader<S>,
-    q_res: &[Residue],
+    dctx: &ClusterDecodeContext<'_>,
     matched_clusters: &[TransitiveClusterHit],
     filter: &ClusterFacetFilter<'_>,
-    header_format: MsaHeaderFormat,
     max_total: usize,
     max_per_cluster: usize,
 ) -> anyhow::Result<(Vec<ExportedA3mRow>, u32)> {
@@ -700,11 +768,11 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
         }
         let decoded_cluster_rows = decode_projected_cluster_members(
             reader,
+            dctx,
             cand.cluster_id,
             &cand.meta,
-            q_res,
+            cand.hit_pct_id,
             &selected_raw_ids,
-            header_format,
         )?;
         total_decoded += decoded_cluster_rows.len();
         cluster_iters.push(decoded_cluster_rows.into_iter());
@@ -884,10 +952,10 @@ fn select_coverage_aware_range_ids<S: VaultStorage>(
         let cov_ok = SeqId::new(raw_id)
             .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
             .is_none_or(|e| {
-                if hit_cov_query >= 50 {
-                    ((u16::from(hit_cov_query) * u16::from(e.cov_to_centroid)) / 100) >= 50
+                if hit_cov_query >= 70 {
+                    ((u16::from(hit_cov_query) * u16::from(e.cov_to_centroid)) / 100) >= 45
                 } else {
-                    e.cov_to_centroid >= 50
+                    e.cov_to_centroid >= 35
                 }
             });
         if cov_ok {
@@ -1016,17 +1084,92 @@ pub fn filter_and_stratify_projected_rows(
     out
 }
 
+fn align_centroid_for_projection(
+    q_res: &[Residue],
+    query_pssm: Option<&QueryPssmProfile>,
+    profile: &crate::reader::CentroidProfile,
+) -> SequenceDelta {
+    with_tls_aligner_scratch(|scratch| {
+        scratch.target_aa.clear();
+        scratch.target_aa.extend_from_slice(&profile.residues);
+        if let Some(pssm) = query_pssm
+            && let Some(aln) = align_pssm_to_scratch_target_with_options(
+                q_res,
+                pssm,
+                0,
+                CompositionBiasMode::LocalSlidingWindow20,
+                ScoringMode::StandardBlosum62,
+                Some(&profile.entropy_bins),
+                scratch,
+            )
+        {
+            return aln.query_to_centroid;
+        }
+        if let Some(aln) = align_query_to_centroid_with_options(
+            q_res,
+            &profile.residues,
+            0,
+            CompositionBiasMode::LocalSlidingWindow20,
+            ScoringMode::StandardBlosum62,
+            Some(&profile.entropy_bins),
+            scratch,
+        ) {
+            return aln.query_to_centroid;
+        }
+        align_query_to_centroid(q_res, &profile.residues).query_to_centroid
+    })
+}
+
+fn rescue_member_with_direct_pssm<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    tctx: &TransitiveQueryContext<'_>,
+    dctx: &ClusterDecodeContext<'_>,
+    seq_id: SeqId,
+    trans_qcov: u8,
+    a3m_ascii: &mut Vec<u8>,
+) {
+    let Some(pssm) = dctx.query_pssm else {
+        return;
+    };
+    with_tls_aligner_scratch(|scratch| {
+        if reader
+            .decode_cluster_member_residues_into(tctx, seq_id, &mut scratch.target_aa)
+            .is_err()
+            || scratch.target_aa.is_empty()
+        {
+            return;
+        }
+        let Some(aln) = align_pssm_to_scratch_target_with_options(
+            tctx.query,
+            pssm,
+            0,
+            CompositionBiasMode::LocalSlidingWindow20,
+            ScoringMode::StandardBlosum62,
+            None,
+            scratch,
+        ) else {
+            return;
+        };
+        let Ok(direct_a3m) = transcode_to_a3m(tctx.query, &aln.query_to_centroid) else {
+            return;
+        };
+        let (direct_qcov, _) = compute_projected_a3m_cov_and_qid(dctx.query_ascii, &direct_a3m);
+        if direct_qcov > trans_qcov {
+            *a3m_ascii = direct_a3m;
+        }
+    });
+}
+
 fn decode_projected_cluster_members<S: VaultStorage>(
     reader: &VaultReader<S>,
+    dctx: &ClusterDecodeContext<'_>,
     cluster_id: ClusterId,
     meta: &RawClusterMeta,
-    q_res: &[Residue],
+    hit_pct_id: u8,
     selected_raw_ids: &[u32],
-    header_format: MsaHeaderFormat,
 ) -> anyhow::Result<Vec<ExportedA3mRow>> {
     let profile = reader.unpack_centroid_profile(cluster_id)?;
-    let aln = align_query_to_centroid(q_res, &profile.residues);
-    let q_to_c = &aln.query_to_centroid;
+    let q_to_c = align_centroid_for_projection(dctx.q_res, dctx.query_pssm, &profile);
 
     let block_bytes = if selected_raw_ids.len() == 1 && selected_raw_ids[0] == meta.first_seq_id {
         Bytes::new()
@@ -1035,6 +1178,13 @@ fn decode_projected_cluster_members<S: VaultStorage>(
             .delta_extent()
             .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
         reader.storage().fetch_extent(extent)?
+    };
+    let tctx = TransitiveQueryContext {
+        meta,
+        profile: &profile,
+        query: dctx.q_res,
+        q_to_c: &q_to_c,
+        block_bytes: &block_bytes,
     };
 
     let min_grain = crate::config::PvaultResourceConfig::global()
@@ -1047,15 +1197,23 @@ fn decode_projected_cluster_members<S: VaultStorage>(
         .map(|&raw_id| {
             let seq_id =
                 SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-            let a3m_ascii = reader.project_member_to_query_a3m(
-                meta,
-                seq_id,
-                &profile,
-                q_res,
-                q_to_c,
-                &block_bytes,
-            )?;
-            let header = reader.format_member_a3m_header(seq_id, header_format);
+            let mut a3m_ascii = Vec::with_capacity(dctx.q_res.len() + 16);
+            reader.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut a3m_ascii)?;
+            if raw_id != meta.first_seq_id && dctx.query_pssm.is_some() {
+                let (trans_qcov, _) =
+                    compute_projected_a3m_cov_and_qid(dctx.query_ascii, &a3m_ascii);
+                if trans_qcov < 55 || (hit_pct_id < 35 && trans_qcov < 75) {
+                    rescue_member_with_direct_pssm(
+                        reader,
+                        &tctx,
+                        dctx,
+                        seq_id,
+                        trans_qcov,
+                        &mut a3m_ascii,
+                    );
+                }
+            }
+            let header = reader.format_member_a3m_header(seq_id, dctx.header_format);
             Ok(ExportedA3mRow {
                 seq_id: Some(seq_id),
                 header,

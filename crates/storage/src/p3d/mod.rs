@@ -13,7 +13,7 @@ pub use self::backend::LocalP3dMmapStorage;
 pub use self::format::{
     AccessionDomainQuery, ChainLookupQuery, ConformationComparisonDto, CrossTableJoinKey,
     EnsembleResolutionSource, Geometry3dReportDto, P3D_FLAG_HAS_PACKED_RESIDUES, P3D_MAGIC,
-    P3dChainInput, P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView,
+    P3dChainInput, P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView, P3dSourceFilter,
     P3dStructuralQueryInput, P3dStructuralSearchHitDto, P3dVariantInput, RawP3dFooter,
     RawP3dHeader, ResidueContactMeasurementDto, ResidueContactQuery, ResolvedP3dChain,
     ResolvedSequenceEnsemble3D, StoredEnsemble3D, compute_p3d_header_crc32c, find_best_p3d_in_dir,

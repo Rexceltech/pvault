@@ -268,6 +268,27 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         &self.source_breakdown
     }
 
+    /// Returns `true` if this `.p3d` vault contains at least one experimental (`pdb100` / `wwpdb` / `scope40`) chain.
+    #[inline]
+    #[must_use]
+    pub fn has_experimental_structures(&self) -> bool {
+        self.source_breakdown.iter().any(|s| {
+            s.chain_count > 0 && matches!(s.source_id.as_str(), "pdb100" | "wwpdb" | "scope40")
+        })
+    }
+
+    /// Returns `P3dSourceFilter::ExperimentalOnly` when this `.p3d` vault contains experimental structures,
+    /// or `P3dSourceFilter::AllSources` for synthetic predicted-only test fixtures (`INV-CF-EXP-TEMPLATES-3`).
+    #[inline]
+    #[must_use]
+    pub fn default_template_source_filter(&self) -> super::format::P3dSourceFilter {
+        if self.has_experimental_structures() {
+            super::format::P3dSourceFilter::ExperimentalOnly
+        } else {
+            super::format::P3dSourceFilter::AllSources
+        }
+    }
+
     /// Explicitly verifies all `.p3d` and companion `.p3d.p1d` section CRC32C checksums.
     pub fn verify_checksums(&self) -> anyhow::Result<()> {
         let _view = P3dPinnedIndexView::parse_and_validate(

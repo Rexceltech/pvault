@@ -602,6 +602,35 @@ impl<S: VaultStorage> VaultReader<S> {
         }
     }
 
+    /// Decodes a single cluster member's full amino-acid sequence into `out` using an existing
+    /// `TransitiveQueryContext` (`block_bytes` + `profile`) with zero redundant extent I/O (`INV-CF-EXPANDALN-RESCUE-1`).
+    pub fn decode_cluster_member_residues_into(
+        &self,
+        tctx: &TransitiveQueryContext<'_>,
+        seq_id: SeqId,
+        out: &mut Vec<Residue>,
+    ) -> anyhow::Result<()> {
+        let view = self.index_view();
+        let (entry, role) = view
+            .resolve_cluster_member(tctx.meta, seq_id)
+            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
+        out.clear();
+        let Some(rec) = role.slice_from_block(tctx.block_bytes) else {
+            out.extend_from_slice(&tctx.profile.residues);
+            return Ok(());
+        };
+        let ctx = DeltaDecodeContext::new(
+            &view.header().global_rans_cdfs,
+            &self.decode_luts,
+            &tctx.profile.residues,
+            &tctx.profile.entropy_bins,
+            entry.pct_id_to_centroid,
+        );
+        out.reserve(entry.seq_len as usize);
+        decode_record_to_sequence_with_lut_into(&ctx, rec, out)?;
+        Ok(())
+    }
+
     /// Single-member transitive MSA projection:
     /// Resolves `seq_id` inside `meta`, streams `Delta(C_k -> S_i)` from `block_bytes` (or reuses
     /// `q_to_c` when `seq_id` is the centroid), and fuses `Delta(Q -> C_k) o Delta(C_k -> S_i)`
