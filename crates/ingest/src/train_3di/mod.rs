@@ -37,14 +37,14 @@ pub use self::scope40::{
 pub use self::vqvae::compile_substitution_matrix_and_order_groups;
 
 use self::vqvae::train_single_vqvae_seed;
-use super::backend::LocalP3dMmapStorage;
-use super::reader::StructureVaultReader;
-use crate::backend::LocalMmapStorage;
-use crate::metadata::FamilyMappingMode;
-use crate::reader::VaultReader;
 use pvault_3d::state3di::Chiral3DiDescriptor;
 use pvault_3d::state3di_weights::VqVaeEncoderWeights;
 use pvault_core::types::{ClusterId, P3dChainId, SeqId};
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::metadata::FamilyMappingMode;
+use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+use pvault_storage::p3d::reader::StructureVaultReader;
+use pvault_storage::reader::VaultReader;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

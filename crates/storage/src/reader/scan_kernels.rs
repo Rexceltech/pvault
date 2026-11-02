@@ -272,6 +272,189 @@ impl ClusterFilterOutcome {
     }
 }
 
+/// Candidate universe classification for two-level cluster and `SeqDir` scans.
+#[derive(Copy, Clone, Debug)]
+enum ScanUniverse<'a> {
+    FullVault,
+    Candidates {
+        base: &'a RoaringBitmap,
+        range_a_len: u64,
+    },
+}
+
+impl<'a> ScanUniverse<'a> {
+    #[inline]
+    fn from_optional(base: Option<&'a RoaringBitmap>, num_seqs: u64, multi_end: u64) -> Self {
+        match base.filter(|b| b.len() < num_seqs) {
+            Some(bm) => Self::Candidates {
+                base: bm,
+                range_a_len: range_a_cardinality(bm, multi_end),
+            },
+            None => Self::FullVault,
+        }
+    }
+}
+
+/// Borrowed L1-resident `first_seq_id` stride table for galloping cluster scans.
+#[derive(Copy, Clone, Debug)]
+struct ClusterStrideTable<'a>(&'a [u32]);
+
+impl<'a> ClusterStrideTable<'a> {
+    #[inline]
+    fn chunk_slice(self, base_c: usize, chunk_cluster_count: usize) -> &'a [u32] {
+        let stride_start = base_c / CLUSTER_STRIDE_STEP;
+        let stride_end =
+            (stride_start + chunk_cluster_count.div_ceil(CLUSTER_STRIDE_STEP)).min(self.0.len());
+        self.0.get(stride_start..stride_end).unwrap_or(&[])
+    }
+}
+
+/// Validated non-empty Range B singleton domain (`multi_end < num_seqs`).
+#[derive(Copy, Clone, Debug)]
+struct SingletonDomainSpan {
+    multi_end: usize,
+    num_seqs: usize,
+    num_multi_clusters: usize,
+}
+
+impl SingletonDomainSpan {
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit host usize can represent all sequence and cluster indices"
+    )]
+    fn from_view(view: &PinnedIndexView<'_>, num_seqs: u64) -> Option<Self> {
+        let multi_end = view.header().multi_member_seq_end;
+        (multi_end < num_seqs).then_some(Self {
+            multi_end: multi_end as usize,
+            num_seqs: num_seqs as usize,
+            num_multi_clusters: view.header().num_multi_clusters as usize,
+        })
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ClusterDir count is bounded by u32::MAX"
+    )]
+    fn cluster_id_for_abs_idx(self, abs_idx: usize) -> Option<ClusterId> {
+        let rank = abs_idx - self.multi_end;
+        ClusterId::new((self.num_multi_clusters + rank) as u32)
+    }
+
+    #[inline]
+    fn scan_full_aligned_shards<F>(self, eval_shard: F) -> RoaringBitmap
+    where
+        F: Fn(usize, usize) -> RoaringBitmap + Sync,
+    {
+        let num_singletons = self.num_seqs.saturating_sub(self.multi_end);
+        if num_singletons >= 65_536 {
+            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+            let base_aligned = self.multi_end & !0xFFFF;
+            let total_span = self.num_seqs - base_aligned;
+            let chunk_len = total_span
+                .div_ceil(target_chunks)
+                .max(65_536)
+                .next_multiple_of(65_536);
+            (0..total_span.div_ceil(chunk_len))
+                .into_par_iter()
+                .map(|c_idx| {
+                    let s = (base_aligned + c_idx * chunk_len).max(self.multi_end);
+                    let e = (base_aligned + (c_idx + 1) * chunk_len).min(self.num_seqs);
+                    eval_shard(s, e)
+                })
+                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
+        } else {
+            eval_shard(self.multi_end, self.num_seqs)
+        }
+    }
+}
+
+#[inline]
+fn dispatch_cluster_chunks_full<T, M, R>(
+    clusters: &[RawClusterMeta],
+    empty: fn() -> T,
+    merge: R,
+    eval_chunk: M,
+) -> T
+where
+    T: Send,
+    M: Fn(usize, &[RawClusterMeta]) -> T + Sync,
+    R: Fn(T, T) -> T + Sync + Send,
+{
+    if clusters.len() >= 4_096 {
+        let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+        let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
+        clusters
+            .par_chunks(chunk_len)
+            .enumerate()
+            .map(|(chunk_idx, cluster_chunk)| eval_chunk(chunk_idx * chunk_len, cluster_chunk))
+            .reduce(empty, merge)
+    } else {
+        eval_chunk(0, clusters)
+    }
+}
+
+#[inline]
+fn dispatch_cluster_chunks_gallop<'a, T, M, R>(
+    view: &'a PinnedIndexView<'a>,
+    base_bm: &'a RoaringBitmap,
+    range_a_len: u64,
+    stride: ClusterStrideTable<'a>,
+    empty: fn() -> T,
+    merge: R,
+    eval_chunk: M,
+) -> T
+where
+    T: Send,
+    M: Fn(ClusterOnlyGallopSlice<'a>) -> T + Sync,
+    R: Fn(T, T) -> T + Sync + Send,
+{
+    let clusters = view.clusters();
+    let multi_end = view.header().multi_member_seq_end;
+    if range_a_len >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
+        let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+        let chunk_len = clusters
+            .len()
+            .div_ceil(target_chunks)
+            .max(1_024)
+            .next_multiple_of(CLUSTER_STRIDE_STEP);
+        clusters
+            .par_chunks(chunk_len)
+            .enumerate()
+            .map(|(chunk_idx, cluster_chunk)| {
+                let (Some(first_meta), Some(last_meta)) =
+                    (cluster_chunk.first(), cluster_chunk.last())
+                else {
+                    return empty();
+                };
+                let chunk_start_seq = first_meta.first_seq_id;
+                let chunk_end_seq =
+                    u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
+                    return empty();
+                }
+                let base_c = chunk_idx * chunk_len;
+                eval_chunk(ClusterOnlyGallopSlice {
+                    cluster_slice: cluster_chunk,
+                    base_c,
+                    stride: stride.chunk_slice(base_c, cluster_chunk.len()),
+                    chunk_start_seq,
+                    chunk_end_seq,
+                })
+            })
+            .reduce(empty, merge)
+    } else {
+        eval_chunk(ClusterOnlyGallopSlice {
+            cluster_slice: clusters,
+            base_c: 0,
+            stride: stride.0,
+            chunk_start_seq: 0,
+            chunk_end_seq: multi_end,
+        })
+    }
+}
+
 impl<S: VaultStorage> VaultReader<S> {
     /// Filters `base` by a cluster-level predicate `pred(cluster_id, cluster_meta)` in a single
     /// monotonic pass using `RoaringBitmap::iter().advance_to(...)` and an L1-cache galloping cursor
@@ -351,16 +534,23 @@ impl<S: VaultStorage> VaultReader<S> {
         if num_seqs == 0 {
             return ClusterFilterOutcome::default();
         }
-        let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
-            return Self::filter_cluster_full_vault(&view, num_seqs, cfg, &pred);
-        };
-        self.filter_cluster_candidates_vault(&view, num_seqs, base_bm, cfg, &pred)
+        let multi_end = view.header().multi_member_seq_end;
+        match ScanUniverse::from_optional(base, num_seqs, multi_end) {
+            ScanUniverse::FullVault => Self::filter_cluster_full_vault(&view, num_seqs, cfg, &pred),
+            ScanUniverse::Candidates {
+                base: base_bm,
+                range_a_len,
+            } => self.filter_cluster_candidates_vault(
+                &view,
+                num_seqs,
+                base_bm,
+                range_a_len,
+                cfg,
+                &pred,
+            ),
+        }
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "64-bit host usize can represent all sequence and cluster indices"
-    )]
     fn filter_cluster_full_vault<F>(
         view: &PinnedIndexView<'_>,
         num_seqs: u64,
@@ -371,37 +561,20 @@ impl<S: VaultStorage> VaultReader<S> {
         F: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
     {
         let clusters = view.clusters();
-        let multi_end = view.header().multi_member_seq_end;
-        let num_multi = view.header().num_multi_clusters as usize;
         let seq_lens = view.seq_dir().seq_lens();
-        let mut outcome = if clusters.len() >= 4_096 {
-            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-            let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
-            clusters
-                .par_chunks(chunk_len)
-                .enumerate()
-                .map(|(chunk_idx, cluster_chunk)| {
-                    filter_cluster_slice_full(cluster_chunk, chunk_idx * chunk_len, cfg, pred)
-                })
-                .reduce(
-                    ClusterFilterOutcome::default,
-                    ClusterFilterOutcome::merge_disjoint,
-                )
-        } else {
-            filter_cluster_slice_full(clusters, 0, cfg, pred)
-        };
+        let mut outcome = dispatch_cluster_chunks_full(
+            clusters,
+            ClusterFilterOutcome::default,
+            ClusterFilterOutcome::merge_disjoint,
+            |base_c, cluster_chunk| filter_cluster_slice_full(cluster_chunk, base_c, cfg, pred),
+        );
         if cfg.singleton_policy.includes_singletons()
             && cfg.cluster_bounds.matches_singleton_bounds(None)
-            && multi_end < num_seqs
+            && let Some(span) = SingletonDomainSpan::from_view(view, num_seqs)
         {
-            let singletons_bm = filter_singletons_cluster_full(
-                seq_lens,
-                multi_end as usize,
-                num_seqs as usize,
-                num_multi,
-                cfg,
-                pred,
-            );
+            let singletons_bm = span.scan_full_aligned_shards(|s, e| {
+                filter_singletons_cluster_shard(seq_lens, s, e, span, cfg, pred)
+            });
             let singletons_cnt = singletons_bm.len();
             outcome = ClusterFilterOutcome::merge_disjoint(
                 outcome,
@@ -414,15 +587,12 @@ impl<S: VaultStorage> VaultReader<S> {
         outcome
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "64-bit host usize can represent all sequence and cluster indices"
-    )]
     fn filter_cluster_candidates_vault<F>(
         &self,
         view: &PinnedIndexView<'_>,
         num_seqs: u64,
         base_bm: &RoaringBitmap,
+        range_a_len: u64,
         cfg: ClusterPass1ScanConfig,
         pred: &F,
     ) -> ClusterFilterOutcome
@@ -430,79 +600,24 @@ impl<S: VaultStorage> VaultReader<S> {
         F: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
     {
         let clusters = view.clusters();
-        let multi_end = view.header().multi_member_seq_end;
-        let num_multi = view.header().num_multi_clusters as usize;
         let seq_lens = view.seq_dir().seq_lens();
-        let range_a_len = range_a_cardinality(base_bm, multi_end);
         let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
-        let stride = self.cluster_stride_for_strategy(clusters, strategy);
-        let mut outcome =
-            if range_a_len >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096 {
-                let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-                let chunk_len = clusters
-                    .len()
-                    .div_ceil(target_chunks)
-                    .max(1_024)
-                    .next_multiple_of(CLUSTER_STRIDE_STEP);
-                clusters
-                    .par_chunks(chunk_len)
-                    .enumerate()
-                    .map(|(chunk_idx, cluster_chunk)| {
-                        let (Some(first_meta), Some(last_meta)) =
-                            (cluster_chunk.first(), cluster_chunk.last())
-                        else {
-                            return ClusterFilterOutcome::default();
-                        };
-                        let chunk_start_seq = first_meta.first_seq_id;
-                        let chunk_end_seq =
-                            u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
-                        if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
-                            return ClusterFilterOutcome::default();
-                        }
-                        let base_c = chunk_idx * chunk_len;
-                        let stride_start = base_c / CLUSTER_STRIDE_STEP;
-                        let stride_end = (stride_start
-                            + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
-                        .min(stride.len());
-                        let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
-                        filter_cluster_slice_gallop(
-                            ClusterOnlyGallopSlice {
-                                cluster_slice: cluster_chunk,
-                                base_c,
-                                stride: chunk_stride,
-                                chunk_start_seq,
-                                chunk_end_seq,
-                            },
-                            base_bm,
-                            cfg,
-                            pred,
-                        )
-                    })
-                    .reduce(
-                        ClusterFilterOutcome::default,
-                        ClusterFilterOutcome::merge_disjoint,
-                    )
-            } else {
-                filter_cluster_slice_gallop(
-                    ClusterOnlyGallopSlice {
-                        cluster_slice: clusters,
-                        base_c: 0,
-                        stride,
-                        chunk_start_seq: 0,
-                        chunk_end_seq: multi_end,
-                    },
-                    base_bm,
-                    cfg,
-                    pred,
-                )
-            };
+        let stride = ClusterStrideTable(self.cluster_stride_for_strategy(clusters, strategy));
+        let mut outcome = dispatch_cluster_chunks_gallop(
+            view,
+            base_bm,
+            range_a_len,
+            stride,
+            ClusterFilterOutcome::default,
+            ClusterFilterOutcome::merge_disjoint,
+            |slice| filter_cluster_slice_gallop(slice, base_bm, cfg, pred),
+        );
         if cfg.singleton_policy.includes_singletons()
             && cfg.cluster_bounds.matches_singleton_bounds(None)
-            && multi_end < num_seqs
+            && let Some(span) = SingletonDomainSpan::from_view(view, num_seqs)
         {
-            let singletons_bm = filter_singletons_cluster_candidates(
-                seq_lens, base_bm, multi_end, num_seqs, num_multi, cfg, pred,
-            );
+            let singletons_bm =
+                filter_singletons_cluster_candidates(seq_lens, base_bm, span, cfg, pred);
             let singletons_cnt = singletons_bm.len();
             outcome = ClusterFilterOutcome::merge_disjoint(
                 outcome,
@@ -561,27 +676,28 @@ impl<S: VaultStorage> VaultReader<S> {
             return RoaringBitmap::new();
         }
         let num_seqs = seq_lens.len() as u64;
-        let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
-            return self.filter_cluster_and_seq_full_vault(
+        let multi_end = view.header().multi_member_seq_end;
+        match ScanUniverse::from_optional(base, num_seqs, multi_end) {
+            ScanUniverse::FullVault => self.filter_cluster_and_seq_full_vault(
                 &view,
                 singleton_policy,
                 &cluster_pred,
                 &seq_pred,
-            );
-        };
-        self.filter_cluster_and_seq_candidates_vault(
-            &view,
-            base_bm,
-            singleton_policy,
-            &cluster_pred,
-            &seq_pred,
-        )
+            ),
+            ScanUniverse::Candidates {
+                base: base_bm,
+                range_a_len,
+            } => self.filter_cluster_and_seq_candidates_vault(
+                &view,
+                base_bm,
+                range_a_len,
+                singleton_policy,
+                &cluster_pred,
+                &seq_pred,
+            ),
+        }
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "64-bit host usize can represent all sequence and cluster indices"
-    )]
     fn filter_cluster_and_seq_full_vault<FC, FS>(
         &self,
         view: &PinnedIndexView<'_>,
@@ -597,51 +713,45 @@ impl<S: VaultStorage> VaultReader<S> {
         let clusters = view.clusters();
         let seq_lens = view.seq_dir().seq_lens();
         let num_seqs = seq_lens.len() as u64;
-        let multi_end = view.header().multi_member_seq_end;
-        let num_multi = view.header().num_multi_clusters as usize;
-        let mut bm = if clusters.len() >= 4_096 {
-            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-            let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
-            clusters
-                .par_chunks(chunk_len)
-                .enumerate()
-                .map(|(chunk_idx, cluster_chunk)| {
-                    filter_cluster_and_seq_slice_full(
-                        cluster_chunk,
-                        chunk_idx * chunk_len,
-                        view,
+        let mut bm = dispatch_cluster_chunks_full(
+            clusters,
+            RoaringBitmap::new,
+            merge_disjoint_roaring_pair,
+            |base_c, cluster_chunk| {
+                filter_cluster_and_seq_slice_full(
+                    cluster_chunk,
+                    base_c,
+                    view,
+                    cluster_pred,
+                    seq_pred,
+                )
+            },
+        );
+        if singleton_policy.includes_singletons()
+            && let Some(span) = SingletonDomainSpan::from_view(view, num_seqs)
+        {
+            bm = merge_disjoint_roaring_pair(
+                bm,
+                span.scan_full_aligned_shards(|s, e| {
+                    filter_singletons_cluster_and_seq_shard(
+                        seq_lens,
+                        s,
+                        e,
+                        span,
                         cluster_pred,
                         seq_pred,
                     )
-                })
-                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
-        } else {
-            filter_cluster_and_seq_slice_full(clusters, 0, view, cluster_pred, seq_pred)
-        };
-        if singleton_policy.includes_singletons() && multi_end < num_seqs {
-            bm = merge_disjoint_roaring_pair(
-                bm,
-                filter_singletons_cluster_and_seq_full(
-                    seq_lens,
-                    multi_end as usize,
-                    num_seqs as usize,
-                    num_multi,
-                    cluster_pred,
-                    seq_pred,
-                ),
+                }),
             );
         }
         bm
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "64-bit host usize can represent all sequence and cluster indices"
-    )]
     fn filter_cluster_and_seq_candidates_vault<FC, FS>(
         &self,
         view: &PinnedIndexView<'_>,
         base_bm: &RoaringBitmap,
+        range_a_len: u64,
         singleton_policy: SingletonScanPolicy,
         cluster_pred: &FC,
         seq_pred: &FS,
@@ -653,79 +763,28 @@ impl<S: VaultStorage> VaultReader<S> {
         let clusters = view.clusters();
         let seq_lens = view.seq_dir().seq_lens();
         let num_seqs = seq_lens.len() as u64;
-        let multi_end = view.header().multi_member_seq_end;
-        let num_multi = view.header().num_multi_clusters as usize;
-        let range_a_len = range_a_cardinality(base_bm, multi_end);
         let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
-        let stride = self.cluster_stride_for_strategy(clusters, strategy);
-        let mut bm = if range_a_len >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096
+        let stride = ClusterStrideTable(self.cluster_stride_for_strategy(clusters, strategy));
+        let mut bm = dispatch_cluster_chunks_gallop(
+            view,
+            base_bm,
+            range_a_len,
+            stride,
+            RoaringBitmap::new,
+            merge_disjoint_roaring_pair,
+            |slice| {
+                filter_cluster_and_seq_slice_gallop(slice, view, base_bm, cluster_pred, seq_pred)
+            },
+        );
+        if singleton_policy.includes_singletons()
+            && let Some(span) = SingletonDomainSpan::from_view(view, num_seqs)
         {
-            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-            let chunk_len = clusters
-                .len()
-                .div_ceil(target_chunks)
-                .max(1_024)
-                .next_multiple_of(CLUSTER_STRIDE_STEP);
-            clusters
-                .par_chunks(chunk_len)
-                .enumerate()
-                .map(|(chunk_idx, cluster_chunk)| {
-                    let (Some(first_meta), Some(last_meta)) =
-                        (cluster_chunk.first(), cluster_chunk.last())
-                    else {
-                        return RoaringBitmap::new();
-                    };
-                    let chunk_start_seq = first_meta.first_seq_id;
-                    let chunk_end_seq =
-                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
-                    if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
-                        return RoaringBitmap::new();
-                    }
-                    let base_c = chunk_idx * chunk_len;
-                    let stride_start = base_c / CLUSTER_STRIDE_STEP;
-                    let stride_end = (stride_start
-                        + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
-                    .min(stride.len());
-                    let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
-                    filter_cluster_and_seq_slice_gallop(
-                        ClusterOnlyGallopSlice {
-                            cluster_slice: cluster_chunk,
-                            base_c,
-                            stride: chunk_stride,
-                            chunk_start_seq,
-                            chunk_end_seq,
-                        },
-                        view,
-                        base_bm,
-                        cluster_pred,
-                        seq_pred,
-                    )
-                })
-                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
-        } else {
-            filter_cluster_and_seq_slice_gallop(
-                ClusterOnlyGallopSlice {
-                    cluster_slice: clusters,
-                    base_c: 0,
-                    stride,
-                    chunk_start_seq: 0,
-                    chunk_end_seq: multi_end,
-                },
-                view,
-                base_bm,
-                cluster_pred,
-                seq_pred,
-            )
-        };
-        if singleton_policy.includes_singletons() && multi_end < num_seqs {
             bm = merge_disjoint_roaring_pair(
                 bm,
                 filter_singletons_cluster_and_seq_candidates(
                     seq_lens,
                     base_bm,
-                    multi_end,
-                    num_seqs,
-                    num_multi,
+                    span,
                     cluster_pred,
                     seq_pred,
                 ),
@@ -759,16 +818,28 @@ impl<S: VaultStorage> VaultReader<S> {
             return RoaringBitmap::new();
         }
         let num_seqs = seq_lens.len() as u64;
+        let multi_end = view.header().multi_member_seq_end;
         let ctx = ClusterZoneScanCtx {
             view: &view,
             soa: &soa,
             seq_lens,
             cfg,
         };
-        let Some(base_bm) = base.filter(|b| b.len() < num_seqs) else {
-            return self.filter_cluster_zone_full_vault(ctx, &cluster_pred, &seq_pred);
-        };
-        self.filter_cluster_zone_candidates_vault(ctx, base_bm, &cluster_pred, &seq_pred)
+        match ScanUniverse::from_optional(base, num_seqs, multi_end) {
+            ScanUniverse::FullVault => {
+                self.filter_cluster_zone_full_vault(ctx, &cluster_pred, &seq_pred)
+            }
+            ScanUniverse::Candidates {
+                base: base_bm,
+                range_a_len,
+            } => self.filter_cluster_zone_candidates_vault(
+                ctx,
+                base_bm,
+                range_a_len,
+                &cluster_pred,
+                &seq_pred,
+            ),
+        }
     }
 
     fn filter_cluster_zone_full_vault<FC, FS>(
@@ -793,32 +864,28 @@ impl<S: VaultStorage> VaultReader<S> {
         let clusters = ctx.view.clusters();
         let zones = ctx.soa.zones();
         let num_seqs = ctx.seq_lens.len() as u64;
-        let multi_end = ctx.view.header().multi_member_seq_end;
-        let mut bm = if clusters.len() >= 4_096 {
-            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-            let chunk_len = clusters.len().div_ceil(target_chunks).max(1_024);
-            clusters
-                .par_chunks(chunk_len)
-                .zip(zones.par_chunks(chunk_len))
-                .enumerate()
-                .map(|(chunk_idx, (cluster_chunk, zone_chunk))| {
-                    filter_cluster_zone_and_seq_slice_full(
-                        cluster_chunk,
-                        zone_chunk,
-                        chunk_idx * chunk_len,
-                        ctx,
-                        cluster_pred,
-                        seq_pred,
-                    )
-                })
-                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
-        } else {
-            filter_cluster_zone_and_seq_slice_full(clusters, zones, 0, ctx, cluster_pred, seq_pred)
-        };
-        if cfg.include_singletons() && multi_end < num_seqs {
+        let mut bm = dispatch_cluster_chunks_full(
+            clusters,
+            RoaringBitmap::new,
+            merge_disjoint_roaring_pair,
+            |base_c, cluster_chunk| {
+                let zone_chunk = &zones[base_c..base_c + cluster_chunk.len()];
+                filter_cluster_zone_and_seq_slice_full(
+                    cluster_chunk,
+                    zone_chunk,
+                    base_c,
+                    ctx,
+                    cluster_pred,
+                    seq_pred,
+                )
+            },
+        );
+        if cfg.include_singletons()
+            && let Some(span) = SingletonDomainSpan::from_view(ctx.view, num_seqs)
+        {
             bm = merge_disjoint_roaring_pair(
                 bm,
-                filter_singletons_zone_and_seq_full(ctx, cluster_pred, seq_pred),
+                filter_singletons_zone_and_seq_full(ctx, span, cluster_pred, seq_pred),
             );
         }
         bm
@@ -828,6 +895,7 @@ impl<S: VaultStorage> VaultReader<S> {
         &self,
         ctx: ClusterZoneScanCtx<'_>,
         base_bm: &RoaringBitmap,
+        range_a_len: u64,
         cluster_pred: &FC,
         seq_pred: &FS,
     ) -> RoaringBitmap
@@ -837,7 +905,6 @@ impl<S: VaultStorage> VaultReader<S> {
     {
         let cfg = ctx.cfg;
         let num_seqs = ctx.seq_lens.len() as u64;
-        let multi_end = ctx.view.header().multi_member_seq_end;
         // Promote active 1 B/seq BiophysIndex columns to MADV_SEQUENTIAL when candidate density
         // averages at least 16 candidates per 4 KB OS page (`base_bm.len() * 256 >= num_seqs`).
         let _biophys_guard = (!cfg.compiled_biophys.is_empty()
@@ -849,71 +916,39 @@ impl<S: VaultStorage> VaultReader<S> {
             });
         let clusters = ctx.view.clusters();
         let zones = ctx.soa.zones();
-        let range_a_len = range_a_cardinality(base_bm, multi_end);
         let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
-        let stride = self.cluster_stride_for_strategy(clusters, strategy);
-        let mut bm = if range_a_len >= PARALLEL_CANDIDATE_GALLOP_MIN_SEQS && clusters.len() >= 4_096
+        let stride = ClusterStrideTable(self.cluster_stride_for_strategy(clusters, strategy));
+        let mut bm = dispatch_cluster_chunks_gallop(
+            ctx.view,
+            base_bm,
+            range_a_len,
+            stride,
+            RoaringBitmap::new,
+            merge_disjoint_roaring_pair,
+            |slice| {
+                let zone_slice = &zones[slice.base_c..slice.base_c + slice.cluster_slice.len()];
+                filter_cluster_zone_and_seq_slice_gallop(
+                    slice,
+                    zone_slice,
+                    ctx,
+                    base_bm,
+                    cluster_pred,
+                    seq_pred,
+                )
+            },
+        );
+        if cfg.include_singletons()
+            && let Some(span) = SingletonDomainSpan::from_view(ctx.view, num_seqs)
         {
-            let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-            let chunk_len = clusters
-                .len()
-                .div_ceil(target_chunks)
-                .max(1_024)
-                .next_multiple_of(CLUSTER_STRIDE_STEP);
-            clusters
-                .par_chunks(chunk_len)
-                .zip(zones.par_chunks(chunk_len))
-                .enumerate()
-                .map(|(chunk_idx, (cluster_chunk, zone_chunk))| {
-                    let (Some(first_meta), Some(last_meta)) =
-                        (cluster_chunk.first(), cluster_chunk.last())
-                    else {
-                        return RoaringBitmap::new();
-                    };
-                    let chunk_start_seq = first_meta.first_seq_id;
-                    let chunk_end_seq =
-                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
-                    if !chunk_has_candidates(base_bm, chunk_start_seq, chunk_end_seq) {
-                        return RoaringBitmap::new();
-                    }
-                    let base_c = chunk_idx * chunk_len;
-                    let stride_start = base_c / CLUSTER_STRIDE_STEP;
-                    let stride_end = (stride_start
-                        + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
-                    .min(stride.len());
-                    let chunk_stride = stride.get(stride_start..stride_end).unwrap_or(&[]);
-                    let slice = ClusterGallopSlice {
-                        cluster_slice: cluster_chunk,
-                        zone_slice: zone_chunk,
-                        base_c,
-                        stride: chunk_stride,
-                        chunk_start_seq,
-                        chunk_end_seq,
-                    };
-                    filter_cluster_zone_and_seq_slice_gallop(
-                        slice,
-                        ctx,
-                        base_bm,
-                        cluster_pred,
-                        seq_pred,
-                    )
-                })
-                .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
-        } else {
-            let slice = ClusterGallopSlice {
-                cluster_slice: clusters,
-                zone_slice: zones,
-                base_c: 0,
-                stride,
-                chunk_start_seq: 0,
-                chunk_end_seq: multi_end,
-            };
-            filter_cluster_zone_and_seq_slice_gallop(slice, ctx, base_bm, cluster_pred, seq_pred)
-        };
-        if cfg.include_singletons() && multi_end < num_seqs {
             bm = merge_disjoint_roaring_pair(
                 bm,
-                filter_singletons_zone_and_seq_candidates(ctx, base_bm, cluster_pred, seq_pred),
+                filter_singletons_zone_and_seq_candidates(
+                    ctx,
+                    base_bm,
+                    span,
+                    cluster_pred,
+                    seq_pred,
+                ),
             );
         }
         bm
@@ -965,8 +1000,7 @@ fn filter_singletons_cluster_shard<F>(
     seq_lens: &[u16],
     shard_start: usize,
     shard_end: usize,
-    multi_end: usize,
-    num_multi_clusters: usize,
+    span: SingletonDomainSpan,
     cfg: ClusterPass1ScanConfig,
     pred: &F,
 ) -> RoaringBitmap
@@ -991,9 +1025,8 @@ where
             continue;
         }
         let abs_idx = shard_start + rel;
-        let rank = abs_idx - multi_end;
         let raw_seq_id = abs_idx as u32;
-        let Some(cluster_id) = ClusterId::new((num_multi_clusters + rank) as u32) else {
+        let Some(cluster_id) = span.cluster_id_for_abs_idx(abs_idx) else {
             continue;
         };
         let cmeta = singleton_cluster_meta(raw_seq_id, seq_len);
@@ -1005,62 +1038,10 @@ where
 }
 
 #[inline]
-fn filter_singletons_cluster_full<F>(
-    seq_lens: &[u16],
-    multi_end: usize,
-    num_seqs: usize,
-    num_multi_clusters: usize,
-    cfg: ClusterPass1ScanConfig,
-    pred: &F,
-) -> RoaringBitmap
-where
-    F: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
-{
-    let num_singletons = num_seqs.saturating_sub(multi_end);
-    if num_singletons >= 65_536 {
-        let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-        let base_aligned = multi_end & !0xFFFF;
-        let total_span = num_seqs - base_aligned;
-        let chunk_len = total_span
-            .div_ceil(target_chunks)
-            .max(65_536)
-            .next_multiple_of(65_536);
-        (0..total_span.div_ceil(chunk_len))
-            .into_par_iter()
-            .map(|c_idx| {
-                let s = (base_aligned + c_idx * chunk_len).max(multi_end);
-                let e = (base_aligned + (c_idx + 1) * chunk_len).min(num_seqs);
-                filter_singletons_cluster_shard(
-                    seq_lens,
-                    s,
-                    e,
-                    multi_end,
-                    num_multi_clusters,
-                    cfg,
-                    pred,
-                )
-            })
-            .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
-    } else {
-        filter_singletons_cluster_shard(
-            seq_lens,
-            multi_end,
-            num_seqs,
-            multi_end,
-            num_multi_clusters,
-            cfg,
-            pred,
-        )
-    }
-}
-
-#[inline]
 fn filter_singletons_cluster_candidates<F>(
     seq_lens: &[u16],
     base: &RoaringBitmap,
-    multi_end: u64,
-    num_seqs: u64,
-    num_multi_clusters: usize,
+    span: SingletonDomainSpan,
     cfg: ClusterPass1ScanConfig,
     pred: &F,
 ) -> RoaringBitmap
@@ -1071,33 +1052,25 @@ where
     if !bounds.matches_singleton_bounds(None) {
         return RoaringBitmap::new();
     }
-    let Ok(start_u32) = u32::try_from(multi_end) else {
+    let Ok(start_u32) = u32::try_from(span.multi_end) else {
         return RoaringBitmap::new();
     };
     let mut local_runs = MonotonicRunBitmap::default();
     let mut iter = base.iter();
     iter.advance_to(start_u32);
     for raw_seq_id in iter {
-        if u64::from(raw_seq_id) >= num_seqs {
+        let abs_idx = raw_seq_id as usize;
+        if abs_idx >= span.num_seqs {
             break;
         }
-        let Some(&seq_len) = seq_lens.get(raw_seq_id as usize) else {
+        let Some(&seq_len) = seq_lens.get(abs_idx) else {
             continue;
         };
         if !bounds.matches_centroid_len(seq_len) {
             continue;
         }
         if cfg.has_residual_pred {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "64-bit host usize can represent all sequence ranks"
-            )]
-            let rank = (u64::from(raw_seq_id) - multi_end) as usize;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "ClusterDir count is bounded by u32::MAX"
-            )]
-            let Some(cluster_id) = ClusterId::new((num_multi_clusters + rank) as u32) else {
+            let Some(cluster_id) = span.cluster_id_for_abs_idx(abs_idx) else {
                 continue;
             };
             let cmeta = singleton_cluster_meta(raw_seq_id, seq_len);
@@ -1115,8 +1088,7 @@ fn filter_singletons_cluster_and_seq_shard<FC, FS>(
     seq_lens: &[u16],
     shard_start: usize,
     shard_end: usize,
-    multi_end: usize,
-    num_multi_clusters: usize,
+    span: SingletonDomainSpan,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -1127,20 +1099,14 @@ where
     let mut acc = RoaringRunAccumulator::new();
     for (rel, &seq_len) in seq_lens[shard_start..shard_end].iter().enumerate() {
         let abs_idx = shard_start + rel;
-        let rank = abs_idx - multi_end;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "SeqDir and ClusterDir counts are bounded by u32::MAX"
         )]
         let raw_seq_id = abs_idx as u32;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "ClusterDir count is bounded by u32::MAX"
-        )]
-        let (Some(cluster_id), Some(seq_id)) = (
-            ClusterId::new((num_multi_clusters + rank) as u32),
-            SeqId::new(raw_seq_id),
-        ) else {
+        let (Some(cluster_id), Some(seq_id)) =
+            (span.cluster_id_for_abs_idx(abs_idx), SeqId::new(raw_seq_id))
+        else {
             continue;
         };
         let cmeta = singleton_cluster_meta(raw_seq_id, seq_len);
@@ -1156,63 +1122,10 @@ where
 }
 
 #[inline]
-fn filter_singletons_cluster_and_seq_full<FC, FS>(
-    seq_lens: &[u16],
-    multi_end: usize,
-    num_seqs: usize,
-    num_multi_clusters: usize,
-    cluster_pred: &FC,
-    seq_pred: &FS,
-) -> RoaringBitmap
-where
-    FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
-    FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
-{
-    let num_singletons = num_seqs.saturating_sub(multi_end);
-    if num_singletons >= 65_536 {
-        let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-        let base_aligned = multi_end & !0xFFFF;
-        let total_span = num_seqs - base_aligned;
-        let chunk_len = total_span
-            .div_ceil(target_chunks)
-            .max(65_536)
-            .next_multiple_of(65_536);
-        (0..total_span.div_ceil(chunk_len))
-            .into_par_iter()
-            .map(|c_idx| {
-                let s = (base_aligned + c_idx * chunk_len).max(multi_end);
-                let e = (base_aligned + (c_idx + 1) * chunk_len).min(num_seqs);
-                filter_singletons_cluster_and_seq_shard(
-                    seq_lens,
-                    s,
-                    e,
-                    multi_end,
-                    num_multi_clusters,
-                    cluster_pred,
-                    seq_pred,
-                )
-            })
-            .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
-    } else {
-        filter_singletons_cluster_and_seq_shard(
-            seq_lens,
-            multi_end,
-            num_seqs,
-            multi_end,
-            num_multi_clusters,
-            cluster_pred,
-            seq_pred,
-        )
-    }
-}
-
-#[inline]
 fn filter_singletons_cluster_and_seq_candidates<FC, FS>(
     seq_lens: &[u16],
     base: &RoaringBitmap,
-    multi_end: u64,
-    num_seqs: u64,
-    num_multi_clusters: usize,
+    span: SingletonDomainSpan,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -1220,32 +1133,23 @@ where
     FC: Fn(ClusterId, &RawClusterMeta) -> bool,
     FS: Fn(SeqId, &RawSeqEntry) -> bool,
 {
-    let Ok(start_u32) = u32::try_from(multi_end) else {
+    let Ok(start_u32) = u32::try_from(span.multi_end) else {
         return RoaringBitmap::new();
     };
     let mut local_runs = MonotonicRunBitmap::default();
     let mut iter = base.iter();
     iter.advance_to(start_u32);
     for raw_seq_id in iter {
-        if u64::from(raw_seq_id) >= num_seqs {
+        let abs_idx = raw_seq_id as usize;
+        if abs_idx >= span.num_seqs {
             break;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "64-bit host usize can represent all sequence ranks"
-        )]
-        let rank = (u64::from(raw_seq_id) - multi_end) as usize;
-        let Some(&seq_len) = seq_lens.get(raw_seq_id as usize) else {
+        let Some(&seq_len) = seq_lens.get(abs_idx) else {
             continue;
         };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "ClusterDir count is bounded by u32::MAX"
-        )]
-        let (Some(cluster_id), Some(seq_id)) = (
-            ClusterId::new((num_multi_clusters + rank) as u32),
-            SeqId::new(raw_seq_id),
-        ) else {
+        let (Some(cluster_id), Some(seq_id)) =
+            (span.cluster_id_for_abs_idx(abs_idx), SeqId::new(raw_seq_id))
+        else {
             continue;
         };
         let cmeta = singleton_cluster_meta(raw_seq_id, seq_len);
@@ -1646,17 +1550,6 @@ struct ClusterZoneScanCtx<'a> {
 
 /// Cluster slice and stride parameters for candidate-restricted galloping scans.
 #[derive(Copy, Clone)]
-struct ClusterGallopSlice<'a> {
-    cluster_slice: &'a [RawClusterMeta],
-    zone_slice: &'a [RawClusterBiophysZone],
-    base_c: usize,
-    stride: &'a [u32],
-    chunk_start_seq: u32,
-    chunk_end_seq: u64,
-}
-
-/// Cluster slice and stride parameters for non-zone candidate-restricted galloping scans.
-#[derive(Copy, Clone)]
 struct ClusterOnlyGallopSlice<'a> {
     cluster_slice: &'a [RawClusterMeta],
     base_c: usize,
@@ -1674,6 +1567,7 @@ fn filter_singletons_zone_and_seq_shard<FC, FS>(
     ctx: ClusterZoneScanCtx<'_>,
     shard_start: usize,
     shard_end: usize,
+    span: SingletonDomainSpan,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -1684,8 +1578,6 @@ where
     let seq_lens = ctx.seq_lens;
     let soa = ctx.soa;
     let cfg = ctx.cfg;
-    let multi_end = ctx.view.header().multi_member_seq_end as usize;
-    let num_multi_clusters = ctx.view.header().num_multi_clusters as usize;
     let mut acc = RoaringRunAccumulator::new();
     if cfg.singleton_needs_pred() {
         let mut cur = shard_start;
@@ -1701,12 +1593,10 @@ where
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let abs_idx = cur + bit;
-                let rank = abs_idx - multi_end;
                 let seq_len = seq_lens[abs_idx];
                 let raw_seq_id = abs_idx as u32;
                 if cfg.has_cluster_pred() {
-                    let Some(cluster_id) = ClusterId::new((num_multi_clusters + rank) as u32)
-                    else {
+                    let Some(cluster_id) = span.cluster_id_for_abs_idx(abs_idx) else {
                         continue;
                     };
                     if !cluster_pred(cluster_id, &singleton_cluster_meta(raw_seq_id, seq_len)) {
@@ -1732,12 +1622,9 @@ where
 }
 
 #[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "multi_member_seq_end fits in usize on 64-bit host"
-)]
 fn filter_singletons_zone_and_seq_full<FC, FS>(
     mut ctx: ClusterZoneScanCtx<'_>,
+    span: SingletonDomainSpan,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -1749,38 +1636,16 @@ where
         return RoaringBitmap::new();
     };
     ctx.cfg = singleton_cfg;
-    let multi_end = ctx.view.header().multi_member_seq_end as usize;
-    let num_seqs = ctx.seq_lens.len();
-    let num_singletons = num_seqs.saturating_sub(multi_end);
-    if num_singletons >= 65_536 {
-        let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-        let base_aligned = multi_end & !0xFFFF;
-        let total_span = num_seqs - base_aligned;
-        let chunk_len = total_span
-            .div_ceil(target_chunks)
-            .max(65_536)
-            .next_multiple_of(65_536);
-        (0..total_span.div_ceil(chunk_len))
-            .into_par_iter()
-            .map(|c_idx| {
-                let s = (base_aligned + c_idx * chunk_len).max(multi_end);
-                let e = (base_aligned + (c_idx + 1) * chunk_len).min(num_seqs);
-                filter_singletons_zone_and_seq_shard(ctx, s, e, cluster_pred, seq_pred)
-            })
-            .reduce(RoaringBitmap::new, merge_disjoint_roaring_pair)
-    } else {
-        filter_singletons_zone_and_seq_shard(ctx, multi_end, num_seqs, cluster_pred, seq_pred)
-    }
+    span.scan_full_aligned_shards(|s, e| {
+        filter_singletons_zone_and_seq_shard(ctx, s, e, span, cluster_pred, seq_pred)
+    })
 }
 
 #[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "ClusterDir count and 64-bit host sequence ranks fit in u32/usize"
-)]
 fn filter_singletons_zone_and_seq_candidates<FC, FS>(
     ctx: ClusterZoneScanCtx<'_>,
     base: &RoaringBitmap,
+    span: SingletonDomainSpan,
     cluster_pred: &FC,
     seq_pred: &FS,
 ) -> RoaringBitmap
@@ -1793,20 +1658,17 @@ where
     };
     let seq_lens = ctx.seq_lens;
     let soa = ctx.soa;
-    let multi_end = ctx.view.header().multi_member_seq_end;
-    let num_seqs = seq_lens.len() as u64;
-    let num_multi_clusters = ctx.view.header().num_multi_clusters as usize;
-    let Ok(start_u32) = u32::try_from(multi_end) else {
+    let Ok(start_u32) = u32::try_from(span.multi_end) else {
         return RoaringBitmap::new();
     };
     let mut local_runs = MonotonicRunBitmap::default();
     let mut iter = base.iter();
     iter.advance_to(start_u32);
     for raw_seq_id in iter {
-        if u64::from(raw_seq_id) >= num_seqs {
+        let abs_idx = raw_seq_id as usize;
+        if abs_idx >= span.num_seqs {
             break;
         }
-        let abs_idx = raw_seq_id as usize;
         let Some(&seq_len) = seq_lens.get(abs_idx) else {
             continue;
         };
@@ -1814,9 +1676,8 @@ where
             continue;
         }
         if cfg.singleton_needs_pred() {
-            let rank = (u64::from(raw_seq_id) - multi_end) as usize;
             if cfg.has_cluster_pred() {
-                let Some(cluster_id) = ClusterId::new((num_multi_clusters + rank) as u32) else {
+                let Some(cluster_id) = span.cluster_id_for_abs_idx(abs_idx) else {
                     continue;
                 };
                 if !cluster_pred(cluster_id, &singleton_cluster_meta(raw_seq_id, seq_len)) {
@@ -2533,7 +2394,8 @@ where
 
 #[inline]
 fn filter_cluster_zone_and_seq_slice_gallop<FC, FS>(
-    slice: ClusterGallopSlice<'_>,
+    slice: ClusterOnlyGallopSlice<'_>,
+    zone_slice: &[RawClusterBiophysZone],
     ctx: ClusterZoneScanCtx<'_>,
     base: &RoaringBitmap,
     cluster_pred: &FC,
@@ -2567,7 +2429,7 @@ where
         ) else {
             break;
         };
-        let Some(zone) = slice.zone_slice.get(rel_c) else {
+        let Some(zone) = zone_slice.get(rel_c) else {
             break;
         };
         let next_seq = u64::from(cmeta.first_seq_id) + u64::from(cmeta.member_count);

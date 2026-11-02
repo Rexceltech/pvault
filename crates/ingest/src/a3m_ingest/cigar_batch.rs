@@ -18,6 +18,7 @@ use super::{
     has_ext_ci, open_buffered_stream, parse_ascii_u16, parse_ascii_u32, parse_fasta_header_view,
     trim_ascii_slice,
 };
+use crate::stockholm::{IngestCluster, IngestMember};
 use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{
     DeltaEncodeContext, DeltaEncodeScratch, encode_compact_delta_ops_with_scratch,
@@ -34,7 +35,6 @@ use pvault_core::types::{
     RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
-use pvault_storage::stockholm::{IngestCluster, IngestMember};
 use pvault_storage::writer::{
     EncodedCluster, EncodedMemberMetaRecord, clamp_str_to_u16_char_boundary, hash_family_accession,
 };

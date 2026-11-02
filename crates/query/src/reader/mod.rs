@@ -5,6 +5,7 @@ pub mod epistasis;
 pub mod export;
 pub mod lookup;
 pub mod search;
+pub mod search_3di;
 pub mod tree;
 pub mod viewport;
 
@@ -31,6 +32,7 @@ pub use search::{
     ClusterFacetFilter, HomologSearchParams, PrositeMemberHit, PrositeScanMode, SeedCentroidEntry,
     TransitiveClusterHit, VaultSearchExt,
 };
+pub use search_3di::StructureVaultSearchExt;
 pub use tree::{
     AncestralAmbiguity, AncestralColumnCall, AncestralNodeReconstruction, AsrSubstitutionModel,
     ColumnOccupancyThreshold, DEFAULT_TREE_LEAVES, EvolutionaryDistanceMetric,

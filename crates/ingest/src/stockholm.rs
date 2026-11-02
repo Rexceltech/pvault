@@ -1,16 +1,14 @@
-//! Streaming Stockholm (`Pfam-A.seed` / `.seed.gz`) & Clustered FASTA Parser (`pvault_storage::stockholm`).
+//! Streaming Stockholm (`Pfam-A.seed` / `.seed.gz`) & Clustered FASTA Parser (`pvault_ingest::stockholm`).
 //!
 //! Architecture & Invariants://! - Sequences are grouped by family/cluster (`//` block in Stockholm format).
 //! - Within each cluster, the consensus-medoid sequence is placed at `member_idx = 0` as the Centroid `C_k`,
 //!   and all subsequent members (`1..member_count`) are aligned relative to `C_k` via `SequenceDelta`.
 //! - Blocks are parsed and delta-extracted in deterministic parallel batches via `rayon`.
 
-use crate::metadata::PreDecomposedMemberMeta;
 use pvault_core::delta::{DeltaEncoder, EncodedMemberDelta};
 use pvault_core::packed::compute_column_entropy_bins;
-use pvault_core::types::{
-    CentroidPos, EntropyBin, PfamTier, RawSeqBiophys, Residue, SequenceDelta, TaxId,
-};
+use pvault_core::types::{CentroidPos, PfamTier, Residue, TaxId};
+pub use pvault_storage::writer::{IngestCluster, IngestMember};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -19,69 +17,29 @@ use std::path::Path;
 const PARALLEL_BLOCK_BATCH: usize = 256;
 const PARALLEL_SEQ_BATCH: usize = 16_384;
 
-/// Parsed member sequence within an ingested cluster.
-#[derive(Clone, Debug)]
-pub struct IngestMember {
-    pub accession: String,
-    pub description: String,
-    pub tax_id: Option<TaxId>,
-    pub seq_len: u16,
-    pub pct_id_to_centroid: u8,
-    pub cov_to_centroid: u8,
-    /// `None` for the Centroid (`member_idx == 0`), `Some(SequenceDelta)` for members `1..member_count`.
-    pub delta_from_centroid: Option<SequenceDelta>,
-    /// Optional pre-decomposed header metadata (e.g. from Pass 2 unified spool).
-    pub pre_meta: Option<PreDecomposedMemberMeta>,
-    /// Optional pre-computed sequence biophysics (e.g. from Pass 2 unified spool or aligned slice).
-    pub pre_biophys: Option<RawSeqBiophys>,
+/// Named Stockholm `#=GS` sequence annotation (description & optional NCBI `TaxId`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StockholmGsAnnotation {
+    description: String,
+    tax_id: Option<TaxId>,
 }
 
-/// Complete self-contained cluster ready for `VaultWriter` ingestion.
-#[derive(Clone, Debug)]
-pub struct IngestCluster {
-    pub family_accession: String,
-    pub family_id_name: String,
-    pub centroid: Vec<Residue>,
-    pub col_entropy_bins: Vec<EntropyBin>,
-    /// `members[0]` is always the Centroid (`C_k`)!
-    pub members: Vec<IngestMember>,
-}
-
-impl IngestCluster {
-    /// Estimates the in-memory footprint (in bytes) of this unencoded `IngestCluster`.
+impl StockholmGsAnnotation {
     #[inline]
-    #[must_use]
-    pub fn estimated_byte_footprint(&self) -> u64 {
-        let base = 96u64
-            + (self.family_accession.len() as u64)
-            + (self.family_id_name.len() as u64)
-            + (self.centroid.len() as u64) * 2;
-        let members_bytes: u64 = self
-            .members
-            .iter()
-            .map(|m| {
-                let ops_len = m.delta_from_centroid.as_ref().map_or(0, |d| d.ops.len());
-                64u64
-                    + (m.accession.len() as u64)
-                    + (m.description.len() as u64)
-                    + (ops_len as u64) * 8
-            })
-            .sum();
-        base.saturating_add(members_bytes)
-    }
-
-    /// Computes the computational work weight (`member_count * max(centroid_len, 1)`) for Rayon scheduling.
-    #[inline]
-    #[must_use]
-    pub fn work_weight(&self) -> u64 {
-        (self.members.len() as u64).saturating_mul(self.centroid.len().max(1) as u64)
+    fn into_description_and_tax(self, name: &str) -> (String, Option<TaxId>) {
+        let tax = self
+            .tax_id
+            .filter(|t| t.get() > 0)
+            .or_else(|| extract_tax_id(&self.description))
+            .or_else(|| extract_uniprot_mnemonic_tax_id(name));
+        (self.description, tax)
     }
 }
 
 struct RawStockholmBlock {
     family_ac: String,
     family_id: String,
-    gs_descriptions: HashMap<String, (String, Option<TaxId>)>,
+    gs_descriptions: HashMap<String, StockholmGsAnnotation>,
     seq_order: Vec<String>,
     aln_len: usize,
     row_offsets: Vec<u32>,
@@ -114,7 +72,7 @@ where
 
 fn parse_gs_annotation_line(
     gs: &str,
-    gs_descriptions: &mut HashMap<String, (String, Option<TaxId>)>,
+    gs_descriptions: &mut HashMap<String, StockholmGsAnnotation>,
 ) {
     let mut parts = gs.split_whitespace();
     if let (Some(seq_name), Some(feat)) = (parts.next(), parts.next()) {
@@ -126,17 +84,15 @@ fn parse_gs_annotation_line(
         if !is_de_os && tax.is_none() {
             return;
         }
-        let entry = gs_descriptions
-            .entry(seq_name.to_string())
-            .or_insert_with(|| (String::new(), None));
+        let entry = gs_descriptions.entry(seq_name.to_string()).or_default();
         if is_de_os {
-            if !entry.0.is_empty() {
-                entry.0.push(' ');
+            if !entry.description.is_empty() {
+                entry.description.push(' ');
             }
-            entry.0.push_str(rest);
+            entry.description.push_str(rest);
         }
         if let Some(t) = tax {
-            entry.1 = Some(t);
+            entry.tax_id = Some(t);
         }
     }
 }
@@ -145,7 +101,7 @@ fn parse_gs_annotation_line(
 struct StockholmBlockBuilder {
     family_ac: String,
     family_id: String,
-    gs_descriptions: HashMap<String, (String, Option<TaxId>)>,
+    gs_descriptions: HashMap<String, StockholmGsAnnotation>,
     seq_order: Vec<String>,
     aln_len: usize,
     row_offsets: Vec<u32>,
@@ -280,10 +236,10 @@ where
 {
     let mut raw_line = Vec::with_capacity(512);
     let mut cur = StockholmBlockBuilder::new();
-    let trigger = crate::config::PvaultResourceConfig::global()
+    let trigger = pvault_storage::config::PvaultResourceConfig::global()
         .ingest
         .writer_encode_trigger();
-    let max_seqs = crate::config::PvaultResourceConfig::global()
+    let max_seqs = pvault_storage::config::PvaultResourceConfig::global()
         .ingest
         .writer_encode_batch_max_seqs
         .get()
@@ -440,7 +396,7 @@ pub fn extract_tax_id(text: &str) -> Option<TaxId> {
     None
 }
 
-pub use crate::metadata::extract_uniprot_mnemonic_tax_id;
+pub use pvault_storage::metadata::extract_uniprot_mnemonic_tax_id;
 
 /// Selects the index in `0..num_seqs` whose aligned sequence has the highest consensus agreement
 /// across all alignment columns (matching majority-occupied columns and avoiding rare insertions).
@@ -565,22 +521,16 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
     let mut members = Vec::with_capacity(num_seqs);
 
     let centroid_name = std::mem::take(&mut seq_order[medoid_idx]);
-    let (c_desc, c_tax) = gs_descriptions.remove(&centroid_name).unwrap_or_default();
-    let c_tax = c_tax
-        .filter(|t| t.get() > 0)
-        .or_else(|| extract_tax_id(&c_desc))
-        .or_else(|| extract_uniprot_mnemonic_tax_id(&centroid_name));
-    members.push(IngestMember {
-        accession: centroid_name,
-        description: c_desc,
-        tax_id: c_tax,
-        seq_len: u16::try_from(centroid_len)?,
-        pct_id_to_centroid: 100,
-        cov_to_centroid: 100,
-        delta_from_centroid: None,
-        pre_meta: None,
-        pre_biophys: None,
-    });
+    let (c_desc, c_tax) = gs_descriptions
+        .remove(&centroid_name)
+        .unwrap_or_default()
+        .into_description_and_tax(&centroid_name);
+    members.push(IngestMember::centroid(
+        centroid_name,
+        c_desc,
+        c_tax,
+        u16::try_from(centroid_len)?,
+    ));
 
     for pos in 1..num_seqs {
         let orig_idx = if pos == medoid_idx { 0 } else { pos };
@@ -592,23 +542,20 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
         let encoded =
             encode_stockholm_member_delta(c_cols, &centroid, m_cols, m_res, &mut col_counts)?;
         let name = std::mem::take(&mut seq_order[orig_idx]);
-        let (desc, tax) = gs_descriptions.remove(&name).unwrap_or_default();
-        let tax = tax
-            .filter(|t| t.get() > 0)
-            .or_else(|| extract_tax_id(&desc))
-            .or_else(|| extract_uniprot_mnemonic_tax_id(&name));
+        let (desc, tax) = gs_descriptions
+            .remove(&name)
+            .unwrap_or_default()
+            .into_description_and_tax(&name);
 
-        members.push(IngestMember {
-            accession: name,
-            description: desc,
-            tax_id: tax,
-            seq_len: encoded.seq_len,
-            pct_id_to_centroid: encoded.pct_id,
-            cov_to_centroid: encoded.cov,
-            delta_from_centroid: Some(encoded.delta),
-            pre_meta: None,
-            pre_biophys: None,
-        });
+        members.push(IngestMember::aligned_member(
+            name,
+            desc,
+            tax,
+            encoded.seq_len,
+            encoded.pct_id,
+            encoded.cov,
+            encoded.delta,
+        ));
     }
 
     drop(col_arena);
@@ -766,10 +713,171 @@ fn map_centroid_columns_to_block(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "cohesive Seed-first canonical centroid election and multi-tier (Seed/RP15/RP35) Stockholm column projection"
-)]
+struct MultiTierClusterState {
+    family_ac: String,
+    family_id: String,
+    centroid_name: String,
+    centroid: Vec<Residue>,
+    col_counts: Vec<[u32; Residue::COUNT]>,
+    members: Vec<IngestMember>,
+    member_tiers: Vec<u8>,
+    acc_to_idx: HashMap<String, usize>,
+}
+
+impl MultiTierClusterState {
+    fn from_primary_block(
+        primary_bit: u8,
+        primary_block: RawStockholmBlock,
+    ) -> anyhow::Result<Self> {
+        let RawStockholmBlock {
+            family_ac,
+            family_id,
+            mut gs_descriptions,
+            mut seq_order,
+            aln_len,
+            row_offsets,
+            col_arena,
+            res_arena,
+        } = primary_block;
+
+        let num_primary = seq_order.len();
+        let medoid_idx = select_consensus_medoid_index(
+            num_primary,
+            aln_len,
+            &row_offsets,
+            &col_arena,
+            &res_arena,
+        );
+        let c_start = row_offsets[medoid_idx] as usize;
+        let c_end = row_offsets[medoid_idx + 1] as usize;
+        let c_cols: Vec<u16> = col_arena[c_start..c_end].to_vec();
+        let centroid: Vec<Residue> = res_arena[c_start..c_end].to_vec();
+        let centroid_len = centroid.len();
+
+        let mut col_counts = vec![[0u32; Residue::COUNT]; centroid_len];
+        for (c_idx, &res) in centroid.iter().enumerate() {
+            col_counts[c_idx][res.as_usize()] += 1;
+        }
+
+        let mut members = Vec::with_capacity(num_primary);
+        let mut member_tiers = Vec::with_capacity(num_primary);
+        let mut acc_to_idx: HashMap<String, usize> = HashMap::with_capacity(num_primary * 2);
+
+        let centroid_name = std::mem::take(&mut seq_order[medoid_idx]);
+        let (c_desc, c_tax) = gs_descriptions
+            .remove(&centroid_name)
+            .unwrap_or_default()
+            .into_description_and_tax(&centroid_name);
+        acc_to_idx.insert(centroid_name.clone(), 0);
+        members.push(IngestMember::centroid(
+            centroid_name.clone(),
+            c_desc,
+            c_tax,
+            u16::try_from(centroid_len)?,
+        ));
+        member_tiers.push(primary_bit);
+
+        for pos in 1..num_primary {
+            let orig_idx = if pos == medoid_idx { 0 } else { pos };
+            let name = std::mem::take(&mut seq_order[orig_idx]);
+            if let Some(&existing_idx) = acc_to_idx.get(&name) {
+                member_tiers[existing_idx] |= primary_bit;
+                continue;
+            }
+            let m_start = row_offsets[orig_idx] as usize;
+            let m_end = row_offsets[orig_idx + 1] as usize;
+            let m_cols = &col_arena[m_start..m_end];
+            let m_res = &res_arena[m_start..m_end];
+            let encoded =
+                encode_stockholm_member_delta(&c_cols, &centroid, m_cols, m_res, &mut col_counts)?;
+            let (desc, tax) = gs_descriptions
+                .remove(&name)
+                .unwrap_or_default()
+                .into_description_and_tax(&name);
+            let idx = members.len();
+            acc_to_idx.insert(name.clone(), idx);
+            members.push(IngestMember::aligned_member(
+                name,
+                desc,
+                tax,
+                encoded.seq_len,
+                encoded.pct_id,
+                encoded.cov,
+                encoded.delta,
+            ));
+            member_tiers.push(primary_bit);
+        }
+
+        Ok(Self {
+            family_ac,
+            family_id,
+            centroid_name,
+            centroid,
+            col_counts,
+            members,
+            member_tiers,
+            acc_to_idx,
+        })
+    }
+
+    fn merge_secondary_block(
+        &mut self,
+        tier_bit: u8,
+        mut sec_block: RawStockholmBlock,
+    ) -> anyhow::Result<()> {
+        let has_new = sec_block
+            .seq_order
+            .iter()
+            .any(|name| !self.acc_to_idx.contains_key(name));
+        if !has_new {
+            for name in &sec_block.seq_order {
+                if let Some(&idx) = self.acc_to_idx.get(name) {
+                    self.member_tiers[idx] |= tier_bit;
+                }
+            }
+            return Ok(());
+        }
+        let mapped_c_cols =
+            map_centroid_columns_to_block(&self.centroid_name, self.centroid.len(), &sec_block);
+        for orig_idx in 0..sec_block.seq_order.len() {
+            let name = std::mem::take(&mut sec_block.seq_order[orig_idx]);
+            if let Some(&existing_idx) = self.acc_to_idx.get(&name) {
+                self.member_tiers[existing_idx] |= tier_bit;
+                continue;
+            }
+            let m_start = sec_block.row_offsets[orig_idx] as usize;
+            let m_end = sec_block.row_offsets[orig_idx + 1] as usize;
+            let m_cols = &sec_block.col_arena[m_start..m_end];
+            let m_res = &sec_block.res_arena[m_start..m_end];
+            let encoded = encode_stockholm_member_delta(
+                &mapped_c_cols,
+                &self.centroid,
+                m_cols,
+                m_res,
+                &mut self.col_counts,
+            )?;
+            let (desc, tax) = sec_block
+                .gs_descriptions
+                .remove(&name)
+                .unwrap_or_default()
+                .into_description_and_tax(&name);
+            let idx = self.members.len();
+            self.acc_to_idx.insert(name.clone(), idx);
+            self.members.push(IngestMember::aligned_member(
+                name,
+                desc,
+                tax,
+                encoded.seq_len,
+                encoded.pct_id,
+                encoded.cov,
+                encoded.delta,
+            ));
+            self.member_tiers.push(tier_bit);
+        }
+        Ok(())
+    }
+}
+
 fn build_multi_tier_cluster(
     tiers: [Option<RawStockholmBlock>; 3],
 ) -> anyhow::Result<(IngestCluster, Vec<u8>)> {
@@ -786,164 +894,27 @@ fn build_multi_tier_cluster(
         .next()
         .ok_or_else(|| anyhow::anyhow!("Empty multi-tier Stockholm family"))?;
 
-    let RawStockholmBlock {
-        family_ac,
-        family_id,
-        mut gs_descriptions,
-        mut seq_order,
-        aln_len,
-        row_offsets,
-        col_arena,
-        res_arena,
-    } = primary_block;
-
-    let num_primary = seq_order.len();
-    let medoid_idx =
-        select_consensus_medoid_index(num_primary, aln_len, &row_offsets, &col_arena, &res_arena);
-    let c_start = row_offsets[medoid_idx] as usize;
-    let c_end = row_offsets[medoid_idx + 1] as usize;
-    let c_cols: Vec<u16> = col_arena[c_start..c_end].to_vec();
-    let centroid: Vec<Residue> = res_arena[c_start..c_end].to_vec();
-    let centroid_len = centroid.len();
-
-    let mut col_counts = vec![[0u32; Residue::COUNT]; centroid_len];
-    for (c_idx, &res) in centroid.iter().enumerate() {
-        col_counts[c_idx][res.as_usize()] += 1;
+    let mut state = MultiTierClusterState::from_primary_block(primary_bit, primary_block)?;
+    for (tier_bit, sec_block) in iter {
+        state.merge_secondary_block(tier_bit, sec_block)?;
     }
 
-    let mut members = Vec::with_capacity(num_primary);
-    let mut member_tiers = Vec::with_capacity(num_primary);
-    let mut acc_to_idx: HashMap<String, usize> = HashMap::with_capacity(num_primary * 2);
-
-    let centroid_name = std::mem::take(&mut seq_order[medoid_idx]);
-    let (c_desc, c_tax) = gs_descriptions.remove(&centroid_name).unwrap_or_default();
-    let c_tax = c_tax
-        .filter(|t| t.get() > 0)
-        .or_else(|| extract_tax_id(&c_desc))
-        .or_else(|| extract_uniprot_mnemonic_tax_id(&centroid_name));
-    acc_to_idx.insert(centroid_name.clone(), 0);
-    members.push(IngestMember {
-        accession: centroid_name.clone(),
-        description: c_desc,
-        tax_id: c_tax,
-        seq_len: u16::try_from(centroid_len)?,
-        pct_id_to_centroid: 100,
-        cov_to_centroid: 100,
-        delta_from_centroid: None,
-        pre_meta: None,
-        pre_biophys: None,
-    });
-    member_tiers.push(primary_bit);
-
-    for pos in 1..num_primary {
-        let orig_idx = if pos == medoid_idx { 0 } else { pos };
-        let name = std::mem::take(&mut seq_order[orig_idx]);
-        if let Some(&existing_idx) = acc_to_idx.get(&name) {
-            member_tiers[existing_idx] |= primary_bit;
-            continue;
-        }
-        let m_start = row_offsets[orig_idx] as usize;
-        let m_end = row_offsets[orig_idx + 1] as usize;
-        let m_cols = &col_arena[m_start..m_end];
-        let m_res = &res_arena[m_start..m_end];
-        let encoded =
-            encode_stockholm_member_delta(&c_cols, &centroid, m_cols, m_res, &mut col_counts)?;
-        let (desc, tax) = gs_descriptions.remove(&name).unwrap_or_default();
-        let tax = tax
-            .filter(|t| t.get() > 0)
-            .or_else(|| extract_tax_id(&desc))
-            .or_else(|| extract_uniprot_mnemonic_tax_id(&name));
-        let idx = members.len();
-        acc_to_idx.insert(name.clone(), idx);
-        members.push(IngestMember {
-            accession: name,
-            description: desc,
-            tax_id: tax,
-            seq_len: encoded.seq_len,
-            pct_id_to_centroid: encoded.pct_id,
-            cov_to_centroid: encoded.cov,
-            delta_from_centroid: Some(encoded.delta),
-            pre_meta: None,
-            pre_biophys: None,
-        });
-        member_tiers.push(primary_bit);
-    }
-
-    drop(col_arena);
-    drop(res_arena);
-    drop(row_offsets);
-    drop(seq_order);
-    drop(gs_descriptions);
-
-    for (tier_bit, mut sec_block) in iter {
-        let has_new = sec_block
-            .seq_order
-            .iter()
-            .any(|name| !acc_to_idx.contains_key(name));
-        if !has_new {
-            for name in &sec_block.seq_order {
-                if let Some(&idx) = acc_to_idx.get(name) {
-                    member_tiers[idx] |= tier_bit;
-                }
-            }
-            continue;
-        }
-        let mapped_c_cols = map_centroid_columns_to_block(&centroid_name, centroid_len, &sec_block);
-        for orig_idx in 0..sec_block.seq_order.len() {
-            let name = std::mem::take(&mut sec_block.seq_order[orig_idx]);
-            if let Some(&existing_idx) = acc_to_idx.get(&name) {
-                member_tiers[existing_idx] |= tier_bit;
-                continue;
-            }
-            let m_start = sec_block.row_offsets[orig_idx] as usize;
-            let m_end = sec_block.row_offsets[orig_idx + 1] as usize;
-            let m_cols = &sec_block.col_arena[m_start..m_end];
-            let m_res = &sec_block.res_arena[m_start..m_end];
-            let encoded = encode_stockholm_member_delta(
-                &mapped_c_cols,
-                &centroid,
-                m_cols,
-                m_res,
-                &mut col_counts,
-            )?;
-            let (desc, tax) = sec_block.gs_descriptions.remove(&name).unwrap_or_default();
-            let tax = tax
-                .filter(|t| t.get() > 0)
-                .or_else(|| extract_tax_id(&desc))
-                .or_else(|| extract_uniprot_mnemonic_tax_id(&name));
-            let idx = members.len();
-            acc_to_idx.insert(name.clone(), idx);
-            members.push(IngestMember {
-                accession: name,
-                description: desc,
-                tax_id: tax,
-                seq_len: encoded.seq_len,
-                pct_id_to_centroid: encoded.pct_id,
-                cov_to_centroid: encoded.cov,
-                delta_from_centroid: Some(encoded.delta),
-                pre_meta: None,
-                pre_biophys: None,
-            });
-            member_tiers.push(tier_bit);
-        }
-    }
-
-    let col_entropy_bins = compute_column_entropy_bins(centroid_len, &col_counts);
-    let fam_ac = if family_ac.is_empty() {
-        family_id.clone()
+    let col_entropy_bins = compute_column_entropy_bins(state.centroid.len(), &state.col_counts);
+    let fam_ac = if state.family_ac.is_empty() {
+        state.family_id.clone()
     } else {
-        family_ac
+        state.family_ac
     };
 
     Ok((
         IngestCluster {
             family_accession: fam_ac,
-            family_id_name: family_id,
-            centroid,
+            family_id_name: state.family_id,
+            centroid: state.centroid,
             col_entropy_bins,
-            members,
+            members: state.members,
         },
-        member_tiers,
+        state.member_tiers,
     ))
 }
 
@@ -1028,7 +999,11 @@ impl SpoolIndexedStockholmTier {
         let len = byte_len as usize;
         scratch.resize(len, 0);
         self.file.read_exact_at(scratch, offset)?;
-        crate::spool::punch_or_evict_owned_spool_range(&self.file, offset, u64::from(byte_len));
+        pvault_storage::spool::punch_or_evict_owned_spool_range(
+            &self.file,
+            offset,
+            u64::from(byte_len),
+        );
         Ok(Some(deserialize_raw_block(scratch)?))
     }
 }
@@ -1049,9 +1024,9 @@ fn serialize_raw_block(block: &RawStockholmBlock, out: &mut Vec<u8>) -> anyhow::
     put_u32(out, u32::try_from(block.seq_order.len())?);
     for seq_name in &block.seq_order {
         put_str(out, seq_name)?;
-        if let Some((desc, tax)) = block.gs_descriptions.get(seq_name) {
-            put_str(out, desc)?;
-            put_u32(out, tax.map_or(u32::MAX, TaxId::get));
+        if let Some(gs) = block.gs_descriptions.get(seq_name) {
+            put_str(out, &gs.description)?;
+            put_u32(out, gs.tax_id.map_or(u32::MAX, TaxId::get));
         } else {
             put_u32(out, 0);
             put_u32(out, u32::MAX);
@@ -1103,11 +1078,17 @@ fn deserialize_raw_block(bytes: &[u8]) -> anyhow::Result<RawStockholmBlock> {
     let mut gs_descriptions = HashMap::with_capacity(num_seqs);
     for _ in 0..num_seqs {
         let seq_name = take_str(&mut pos)?;
-        let desc = take_str(&mut pos)?;
+        let description = take_str(&mut pos)?;
         let raw_tax = take_u32(&mut pos)?;
-        let tax = (raw_tax > 0).then(|| TaxId::new(raw_tax)).flatten();
-        if !desc.is_empty() || tax.is_some() {
-            gs_descriptions.insert(seq_name.clone(), (desc, tax));
+        let tax_id = (raw_tax > 0).then(|| TaxId::new(raw_tax)).flatten();
+        if !description.is_empty() || tax_id.is_some() {
+            gs_descriptions.insert(
+                seq_name.clone(),
+                StockholmGsAnnotation {
+                    description,
+                    tax_id,
+                },
+            );
         }
         seq_order.push(seq_name);
     }
@@ -1151,10 +1132,82 @@ fn deserialize_raw_block(bytes: &[u8]) -> anyhow::Result<RawStockholmBlock> {
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "cohesive 3-way order-independent Stockholm spool join across Seed, RP15, and RP35 with parallel batch flushing"
-)]
+struct MultiTierBatchAccumulator {
+    trigger: pvault_core::types::resource::DualBatchTrigger,
+    max_seqs: usize,
+    ready_batch: Vec<[Option<RawStockholmBlock>; 3]>,
+    ready_seqs: usize,
+    ready_bytes: u64,
+    cluster_count: usize,
+}
+
+impl MultiTierBatchAccumulator {
+    fn new() -> Self {
+        let trigger = pvault_storage::config::PvaultResourceConfig::global()
+            .ingest
+            .writer_encode_trigger();
+        let max_seqs = pvault_storage::config::PvaultResourceConfig::global()
+            .ingest
+            .writer_encode_batch_max_seqs
+            .get()
+            .get()
+            .max(PARALLEL_SEQ_BATCH);
+        Self {
+            ready_batch: Vec::with_capacity(trigger.max_items.get().min(PARALLEL_BLOCK_BATCH * 4)),
+            trigger,
+            max_seqs,
+            ready_seqs: 0,
+            ready_bytes: 0,
+            cluster_count: 0,
+        }
+    }
+
+    fn push_group<F>(
+        &mut self,
+        group: [Option<RawStockholmBlock>; 3],
+        on_cluster: &mut F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(IngestCluster, Vec<u8>) -> anyhow::Result<()>,
+    {
+        let group_seqs: usize = group.iter().flatten().map(|b| b.seq_order.len()).sum();
+        let group_bytes: u64 = group.iter().flatten().map(block_estimated_bytes).sum();
+        if !self.ready_batch.is_empty()
+            && (self.ready_seqs + group_seqs > self.max_seqs
+                || self.trigger.should_flush_before_adding(
+                    self.ready_bytes,
+                    self.ready_batch.len(),
+                    group_bytes,
+                ))
+        {
+            flush_multi_tier_batch(&mut self.ready_batch, on_cluster, &mut self.cluster_count)?;
+            self.ready_seqs = 0;
+            self.ready_bytes = 0;
+        }
+        self.ready_seqs += group_seqs;
+        self.ready_bytes = self.ready_bytes.saturating_add(group_bytes);
+        self.ready_batch.push(group);
+        if self
+            .trigger
+            .should_flush(self.ready_bytes, self.ready_batch.len())
+            || self.ready_seqs >= self.max_seqs
+        {
+            flush_multi_tier_batch(&mut self.ready_batch, on_cluster, &mut self.cluster_count)?;
+            self.ready_seqs = 0;
+            self.ready_bytes = 0;
+        }
+        Ok(())
+    }
+
+    fn finish<F>(mut self, on_cluster: &mut F) -> anyhow::Result<usize>
+    where
+        F: FnMut(IngestCluster, Vec<u8>) -> anyhow::Result<()>,
+    {
+        flush_multi_tier_batch(&mut self.ready_batch, on_cluster, &mut self.cluster_count)?;
+        Ok(self.cluster_count)
+    }
+}
+
 pub fn parse_pfam_multi_tier_stockholm<R1, R2, R3, F>(
     seed_reader: R1,
     rp15_reader: Option<R2>,
@@ -1167,64 +1220,14 @@ where
     R3: BufRead,
     F: FnMut(IngestCluster, Vec<u8>) -> anyhow::Result<()>,
 {
-    let trigger = crate::config::PvaultResourceConfig::global()
-        .ingest
-        .writer_encode_trigger();
-    let max_seqs = crate::config::PvaultResourceConfig::global()
-        .ingest
-        .writer_encode_batch_max_seqs
-        .get()
-        .get()
-        .max(PARALLEL_SEQ_BATCH);
-
-    let mut ready_batch: Vec<[Option<RawStockholmBlock>; 3]> =
-        Vec::with_capacity(trigger.max_items.get().min(PARALLEL_BLOCK_BATCH * 4));
-    let mut ready_seqs = 0usize;
-    let mut ready_bytes = 0u64;
-    let mut cluster_count = 0usize;
-
-    let push_group = |group: [Option<RawStockholmBlock>; 3],
-                      ready_batch: &mut Vec<[Option<RawStockholmBlock>; 3]>,
-                      ready_seqs: &mut usize,
-                      ready_bytes: &mut u64,
-                      on_cluster: &mut F,
-                      cluster_count: &mut usize|
-     -> anyhow::Result<()> {
-        let group_seqs: usize = group.iter().flatten().map(|b| b.seq_order.len()).sum();
-        let group_bytes: u64 = group.iter().flatten().map(block_estimated_bytes).sum();
-        if !ready_batch.is_empty()
-            && (*ready_seqs + group_seqs > max_seqs
-                || trigger.should_flush_before_adding(*ready_bytes, ready_batch.len(), group_bytes))
-        {
-            flush_multi_tier_batch(ready_batch, on_cluster, cluster_count)?;
-            *ready_seqs = 0;
-            *ready_bytes = 0;
-        }
-        *ready_seqs += group_seqs;
-        *ready_bytes = ready_bytes.saturating_add(group_bytes);
-        ready_batch.push(group);
-        if trigger.should_flush(*ready_bytes, ready_batch.len()) || *ready_seqs >= max_seqs {
-            flush_multi_tier_batch(ready_batch, on_cluster, cluster_count)?;
-            *ready_seqs = 0;
-            *ready_bytes = 0;
-        }
-        Ok(())
-    };
+    let mut batcher = MultiTierBatchAccumulator::new();
 
     if rp15_reader.is_none() && rp35_reader.is_none() {
         let mut s0 = StockholmBlockStream::new(seed_reader);
         while let Some(b0) = s0.next_block()? {
-            push_group(
-                [Some(b0), None, None],
-                &mut ready_batch,
-                &mut ready_seqs,
-                &mut ready_bytes,
-                &mut on_cluster,
-                &mut cluster_count,
-            )?;
+            batcher.push_group([Some(b0), None, None], &mut on_cluster)?;
         }
-        flush_multi_tier_batch(&mut ready_batch, &mut on_cluster, &mut cluster_count)?;
-        return Ok(cluster_count);
+        return batcher.finish(&mut on_cluster);
     }
 
     let (mut seed_spool, mut rp15_spool) = std::thread::scope(|s| -> anyhow::Result<_> {
@@ -1254,14 +1257,7 @@ where
                 Some(sp1) => sp1.take_block(key, &mut scratch)?,
                 None => None,
             };
-            push_group(
-                [b0, b1, Some(b2)],
-                &mut ready_batch,
-                &mut ready_seqs,
-                &mut ready_bytes,
-                &mut on_cluster,
-                &mut cluster_count,
-            )?;
+            batcher.push_group([b0, b1, Some(b2)], &mut on_cluster)?;
         }
     }
 
@@ -1270,14 +1266,7 @@ where
         for key in keys {
             if let Some(b1) = sp1.take_block(&key, &mut scratch)? {
                 let b0 = seed_spool.take_block(&key, &mut scratch)?;
-                push_group(
-                    [b0, Some(b1), None],
-                    &mut ready_batch,
-                    &mut ready_seqs,
-                    &mut ready_bytes,
-                    &mut on_cluster,
-                    &mut cluster_count,
-                )?;
+                batcher.push_group([b0, Some(b1), None], &mut on_cluster)?;
             }
         }
     }
@@ -1285,19 +1274,11 @@ where
     let seed_keys = std::mem::take(&mut seed_spool.order);
     for key in seed_keys {
         if let Some(b0) = seed_spool.take_block(&key, &mut scratch)? {
-            push_group(
-                [Some(b0), None, None],
-                &mut ready_batch,
-                &mut ready_seqs,
-                &mut ready_bytes,
-                &mut on_cluster,
-                &mut cluster_count,
-            )?;
+            batcher.push_group([Some(b0), None, None], &mut on_cluster)?;
         }
     }
 
-    flush_multi_tier_batch(&mut ready_batch, &mut on_cluster, &mut cluster_count)?;
-    Ok(cluster_count)
+    batcher.finish(&mut on_cluster)
 }
 
 #[cfg(test)]

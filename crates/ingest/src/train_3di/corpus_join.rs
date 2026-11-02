@@ -5,17 +5,17 @@ use super::{
     CandidateDomainPair, DOMAIN_PAIR_CHUNK_SIZE, HomologousDescriptorPair, JoinedPfamDomainRef,
     MAX_ALIGNED_CA_DIST_SQ, MAX_TRAINING_PAIRS, MIN_DOMAIN_PAIR_TM_SCORE,
 };
-use crate::backend::{LocalMmapStorage, VaultStorage};
-use crate::format::PinnedIndexView;
-use crate::metadata::SortedStemJoinCursor;
-use crate::p3d::backend::LocalP3dMmapStorage;
-use crate::p3d::reader::StructureVaultReader;
-use crate::reader::VaultReader;
 use flate2::read::GzDecoder;
 use pvault_3d::nerf::{BackboneResidueAtoms, compute_kabsch_tm_score_normalized, dist_sq};
 use pvault_3d::state3di::extract_3di_descriptors;
 use pvault_3d::state3di_weights::{DEFAULT_3DI_VQVAE_WEIGHTS, NUM_3DI_FEATURES};
 use pvault_core::types::{ByteExtent, P3dChainId};
+use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
+use pvault_storage::format::PinnedIndexView;
+use pvault_storage::metadata::SortedStemJoinCursor;
+use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+use pvault_storage::p3d::reader::StructureVaultReader;
+use pvault_storage::reader::VaultReader;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;

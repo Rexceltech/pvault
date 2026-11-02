@@ -996,28 +996,6 @@ impl crate::metadata::MetadataIndex {
         }
     }
 
-    /// Returns the top `limit` taxonomic groups in the vault sorted descending by sequence count.
-    #[must_use]
-    pub fn list_species_counts(
-        &self,
-        limit: usize,
-    ) -> Vec<(pvault_core::types::TaxId, String, u64)> {
-        let desc_ranks = self.tax_desc_cardinality_order();
-        let take_n = if limit > 0 {
-            limit.min(desc_ranks.len())
-        } else {
-            desc_ranks.len()
-        };
-        desc_ranks[..take_n]
-            .iter()
-            .filter_map(|&(card, rank_u32)| {
-                let entry = self.tax_dir_entry(rank_u32 as usize)?;
-                let tax_id = pvault_core::types::TaxId::new(entry.key_id)?;
-                Some((tax_id, self.taxon_display_label(tax_id), u64::from(card)))
-            })
-            .collect()
-    }
-
     /// Resolves an unversioned/un-ranged accession stem (e.g. `"P00533"`, `"P00533_HUMAN"`,
     /// `"P00533.2/712-979"`, or bare `"C5CXH0"` against `"UniRef100_C5CXH0"`) across the
     /// front-coded accession index.

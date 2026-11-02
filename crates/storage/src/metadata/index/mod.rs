@@ -150,19 +150,19 @@ impl Default for BoundedBitmapCache {
 }
 
 impl BoundedBitmapCache {
-    pub const MAX_CACHEABLE_SERIALIZED_BYTES: usize = 256 * 1024;
-    pub const MAX_CACHEABLE_CLADE_SERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+    pub(super) const MAX_CACHEABLE_SERIALIZED_BYTES: usize = 256 * 1024;
+    pub(super) const MAX_CACHEABLE_CLADE_SERIALIZED_BYTES: usize = 64 * 1024 * 1024;
 
     #[inline]
     #[must_use]
-    pub const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             sets: [const { Mutex::new(BitmapCacheSet::new()) }; 16],
         }
     }
 
     #[inline]
-    pub fn get(&self, key: BitmapCacheKey) -> Option<Arc<RoaringBitmap>> {
+    pub(super) fn get(&self, key: BitmapCacheKey) -> Option<Arc<RoaringBitmap>> {
         let guard = self.sets[key.shard_index()]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -170,7 +170,7 @@ impl BoundedBitmapCache {
     }
 
     #[inline]
-    pub fn insert(&self, key: BitmapCacheKey, bm: Arc<RoaringBitmap>) {
+    pub(super) fn insert(&self, key: BitmapCacheKey, bm: Arc<RoaringBitmap>) {
         let mut guard = self.sets[key.shard_index()]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

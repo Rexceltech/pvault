@@ -1,16 +1,6 @@
 //! Three-Stage `State3Di` Structural Homology Search & Direct Template Evaluation
-//! (`pvault_storage::p3d::search_3di`).
+//! (`pvault_query::reader::search_3di`).
 
-use super::format::{
-    CrossTableJoinKey, P3dPinnedIndexView, P3dSourceFilter, P3dStructuralQueryInput,
-    P3dStructuralSearchHitDto, ResolvedP3dChain,
-};
-use super::reader::StructureVaultReader;
-use crate::backend::{ScopedSequentialGuard, VaultStorage};
-use crate::format::PinnedIndexView;
-use crate::syncmer_index::{
-    SYNCMER_SHORTLIST_GATE, SyncmerClusterIndex, query_syncmer_shortlist_from_buckets,
-};
 use core::num::NonZeroU32;
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, FoldSimilarityClass, LddtInclusionRadius,
@@ -28,6 +18,16 @@ use pvault_core::types::{
     ByteExtent, ClusterId, P3dChainId, RawConformationEntry, RawP3dChainEntry, Residue,
     STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SeqId, SoaStructure3dView, State3Di, StructureSource,
     TaxId,
+};
+use pvault_storage::backend::{ScopedSequentialGuard, VaultStorage};
+use pvault_storage::format::PinnedIndexView;
+use pvault_storage::p3d::format::{
+    CrossTableJoinKey, P3dPinnedIndexView, P3dSourceFilter, P3dStructuralQueryInput,
+    P3dStructuralSearchHitDto, ResolvedP3dChain,
+};
+use pvault_storage::p3d::reader::StructureVaultReader;
+use pvault_storage::syncmer_index::{
+    SYNCMER_SHORTLIST_GATE, SyncmerClusterIndex, query_syncmer_shortlist_from_buckets,
 };
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -179,7 +179,109 @@ impl Stage1ScorerCtx<'_> {
     }
 }
 
-impl<S: VaultStorage> StructureVaultReader<S> {
+/// Three-stage structural homology search & direct template evaluation extension trait
+/// for [`StructureVaultReader<S>`].
+pub trait StructureVaultSearchExt {
+    /// Three-stage structural homology search over `.p3d` Section 3 (`State3DiArena`) and Section 5 (`ConformationArena`):
+    /// - **Stage 1:** Parallel zero-I/O `Query3DiScorer` (+ `QueryKmerScorer`) scan across all chains in `State3DiArena`.
+    /// - **Stage 2:** Parallel joint $1\text{D}\ (\text{BLOSUM62}) + 3\text{Di}\ (\text{Foldseek } 21\times 21)$ affine-gap DP on top 256 candidates.
+    /// - **Stage 3:** Analytical Kabsch `TM-score` and superposition-free $C_\alpha$ `lDDT` ranking on the top `limit` hits.
+    fn search_3di_homologs(
+        &self,
+        input: P3dStructuralQueryInput<'_>,
+        min_pct_id_3di: u8,
+        limit: NonZeroU32,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>>;
+
+    /// Three-stage structural homology search over `.p3d` Section 3 (`State3DiArena`) and Section 5 (`ConformationArena`)
+    /// with an explicit [`P3dSourceFilter`] (`INV-CF-EXP-TEMPLATES-3`).
+    fn search_3di_homologs_with_filter(
+        &self,
+        input: P3dStructuralQueryInput<'_>,
+        min_pct_id_3di: u8,
+        limit: NonZeroU32,
+        source_filter: P3dSourceFilter,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>>;
+
+    /// Queries the companion `.p3d.p1d` 1D amino acid `SyncmerIndex` (if present) for the top
+    /// `max_candidates` chains matching `query_residues` and `source_filter`.
+    #[must_use]
+    fn query_1d_syncmer_candidates(
+        &self,
+        query_residues: &[Residue],
+        source_filter: P3dSourceFilter,
+        max_candidates: usize,
+    ) -> Vec<P3dChainId>;
+
+    /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
+    /// without scanning the full `State3DiArena`.
+    #[must_use]
+    fn evaluate_direct_template_candidates(
+        &self,
+        query_residues: &[Residue],
+        candidate_cids: &[P3dChainId],
+    ) -> Vec<P3dStructuralSearchHitDto>;
+
+    /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
+    /// and an optional seed `query_3di` profile without scanning the full `State3DiArena` (`INV-CF-TEMPLATE-RERANK-4`).
+    #[must_use]
+    fn evaluate_direct_template_candidates_with_3di(
+        &self,
+        query_residues: &[Residue],
+        query_3di: Option<&[State3Di]>,
+        candidate_cids: &[P3dChainId],
+    ) -> Vec<P3dStructuralSearchHitDto>;
+}
+
+trait StructureVaultSearchInternal {
+    fn prepare_structural_query<'a>(
+        &self,
+        input: P3dStructuralQueryInput<'a>,
+        resolved_holder: &'a mut Option<ResolvedP3dChain>,
+    ) -> anyhow::Result<Option<PreparedStructuralQuery<'a>>>;
+
+    fn try_stage0_syncmer_3di_prefilter(
+        ctx: &Stage1ScorerCtx<'_>,
+        bypass_3di: bool,
+    ) -> Option<Vec<usize>>;
+
+    fn stage1_prefilter_3di_candidates(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        p1d_view: &PinnedIndexView<'_>,
+        prep: &PreparedStructuralQuery<'_>,
+        source_filter: P3dSourceFilter,
+    ) -> Vec<usize>;
+
+    fn stage2_align_shortlisted_candidates(
+        view: &P3dPinnedIndexView<'_>,
+        p1d_view: &PinnedIndexView<'_>,
+        prep: &PreparedStructuralQuery<'_>,
+        candidates: Vec<usize>,
+        min_pct_id_3di: u8,
+        limit: NonZeroU32,
+    ) -> Vec<(usize, Joint3DiAlignment)>;
+
+    fn evaluate_candidate_superposition(
+        &self,
+        cid: P3dChainId,
+        query_atoms: Option<&[BackboneResidueAtoms]>,
+        aln: &Joint3DiAlignment,
+        paired_q: &mut Vec<BackboneResidueAtoms>,
+        paired_t: &mut Vec<BackboneResidueAtoms>,
+    ) -> anyhow::Result<(f32, Option<f32>, Option<f32>, FoldSimilarityClass)>;
+
+    fn resolve_chain_header_and_tax(&self, chain_ord: u32) -> (String, String, Option<u32>);
+
+    fn stage3_rank_and_assemble_hits(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        prep: &PreparedStructuralQuery<'_>,
+        stage2_hits: Vec<(usize, Joint3DiAlignment)>,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>>;
+}
+
+impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
     fn prepare_structural_query<'a>(
         &self,
         input: P3dStructuralQueryInput<'a>,
@@ -691,13 +793,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
         Ok(results)
     }
+}
 
-    /// Three-stage structural homology search over `.p3d` Section 3 (`State3DiArena`) and Section 5 (`ConformationArena`)
-    ///:
-    /// - **Stage 1:** Parallel zero-I/O `Query3DiScorer` (+ `QueryKmerScorer`) scan across all chains in `State3DiArena`.
-    /// - **Stage 2:** Parallel joint $1\text{D}\ (\text{BLOSUM62}) + 3\text{Di}\ (\text{Foldseek } 21\times 21)$ affine-gap DP on top 256 candidates.
-    /// - **Stage 3:** Analytical Kabsch `TM-score` and superposition-free $C_\alpha$ `lDDT` ranking on the top `limit` hits.
-    pub fn search_3di_homologs(
+impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
+    fn search_3di_homologs(
         &self,
         input: P3dStructuralQueryInput<'_>,
         min_pct_id_3di: u8,
@@ -711,9 +810,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         )
     }
 
-    /// Three-stage structural homology search over `.p3d` Section 3 (`State3DiArena`) and Section 5 (`ConformationArena`)
-    /// with an explicit [`P3dSourceFilter`] (`INV-CF-EXP-TEMPLATES-3`).
-    pub fn search_3di_homologs_with_filter(
+    fn search_3di_homologs_with_filter(
         &self,
         input: P3dStructuralQueryInput<'_>,
         min_pct_id_3di: u8,
@@ -744,10 +841,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         self.stage3_rank_and_assemble_hits(&view, &prep, stage2_hits)
     }
 
-    /// Queries the companion `.p3d.p1d` 1D amino acid `SyncmerIndex` (if present) for the top
-    /// `max_candidates` chains matching `query_residues` and `source_filter`.
-    #[must_use]
-    pub fn query_1d_syncmer_candidates(
+    fn query_1d_syncmer_candidates(
         &self,
         query_residues: &[Residue],
         source_filter: P3dSourceFilter,
@@ -797,10 +891,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .collect()
     }
 
-    /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
-    /// without scanning the full `State3DiArena`.
-    #[must_use]
-    pub fn evaluate_direct_template_candidates(
+    fn evaluate_direct_template_candidates(
         &self,
         query_residues: &[Residue],
         candidate_cids: &[P3dChainId],
@@ -808,10 +899,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         self.evaluate_direct_template_candidates_with_3di(query_residues, None, candidate_cids)
     }
 
-    /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
-    /// and an optional seed `query_3di` profile without scanning the full `State3DiArena` (`INV-CF-TEMPLATE-RERANK-4`).
-    #[must_use]
-    pub fn evaluate_direct_template_candidates_with_3di(
+    fn evaluate_direct_template_candidates_with_3di(
         &self,
         query_residues: &[Residue],
         query_3di: Option<&[State3Di]>,

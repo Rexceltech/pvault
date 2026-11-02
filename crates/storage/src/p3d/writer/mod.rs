@@ -1,12 +1,5 @@
-//! Atomic `.p3d` Container Builder, Parallel Archive Ingestor & Torsion rANS Calibrator
+//! Atomic `.p3d` Container Builder & Torsion rANS Calibrator
 //! (`pvault_storage::p3d::writer`).
-
-pub mod ingest;
-
-pub use self::ingest::{
-    P3dIngestErrorPolicy, P3dIngestOptions, P3dIngestReport, ingest_3d_path, ingest_3d_paths,
-    merge_p3d_vaults,
-};
 
 use super::format::{
     P3D_FLAG_HAS_PACKED_RESIDUES, P3D_HEADER_OFFSET, P3D_MAGIC, P3D_VERSION, P3dChainInput,
@@ -21,9 +14,8 @@ use crate::spool::{
     ColdPackSink, SectionPayload, StagingTargetGuard, preallocate_file, staging_path,
     sync_parent_dir, write_zero_padding,
 };
-use crate::stockholm::{IngestCluster, IngestMember};
 use crate::syncmer_index::SyncmerIndexSink;
-use crate::writer::VaultWriter;
+use crate::writer::{IngestCluster, IngestMember, VaultWriter};
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::packed::pack_3di_5bit;
@@ -46,7 +38,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 #[inline]
-pub(super) const fn align_up_u64(val: u64, align: u64) -> u64 {
+#[must_use]
+pub const fn align_up_u64(val: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
     (val + align - 1) & !(align - 1)
 }
@@ -94,28 +87,28 @@ struct StagedP3dChain {
 }
 
 /// Pre-encoded 3D chain payload produced on Rayon worker threads during batch ingestion.
-pub(super) struct PreparedP3dChain {
-    pub(super) accession: String,
-    pub(super) secondary_accession: Option<String>,
-    pub(super) description: String,
-    pub(super) tax_id: Option<TaxId>,
-    pub(super) seq_hash: SeqHash64,
-    pub(super) span: ResidueSpan,
-    pub(super) resolution: Option<ExperimentalResolution>,
-    pub(super) source: StructureSource,
-    pub(super) license: LicenseKind,
-    pub(super) mean_plddt: u8,
-    pub(super) min_plddt_q: u8,
-    pub(super) helix_pct_q: u8,
-    pub(super) sheet_pct_q: u8,
-    pub(super) coil_pct_q: u8,
-    pub(super) packed_3di: Vec<u8>,
-    pub(super) residues: Vec<Residue>,
-    pub(super) state0_bytes_if_no_variants: Option<Vec<u8>>,
-    pub(super) state0_with_variants: Option<(AnchoredTorsionFrame, Vec<P3dVariantInput>)>,
-    pub(super) num_conformations: u64,
-    pub(super) bound_cofactors: Vec<CofactorCode>,
-    pub(super) cofactor_contact_positions: Vec<u16>,
+pub struct PreparedP3dChain {
+    pub accession: String,
+    pub secondary_accession: Option<String>,
+    pub description: String,
+    pub tax_id: Option<TaxId>,
+    pub seq_hash: SeqHash64,
+    pub span: ResidueSpan,
+    pub resolution: Option<ExperimentalResolution>,
+    pub source: StructureSource,
+    pub license: LicenseKind,
+    pub mean_plddt: u8,
+    pub min_plddt_q: u8,
+    pub helix_pct_q: u8,
+    pub sheet_pct_q: u8,
+    pub coil_pct_q: u8,
+    pub packed_3di: Vec<u8>,
+    pub residues: Vec<Residue>,
+    pub state0_bytes_if_no_variants: Option<Vec<u8>>,
+    pub state0_with_variants: Option<(AnchoredTorsionFrame, Vec<P3dVariantInput>)>,
+    pub num_conformations: u64,
+    pub bound_cofactors: Vec<CofactorCode>,
+    pub cofactor_contact_positions: Vec<u16>,
 }
 
 /// Atomic builder/writer for `.p3d` Orthogonal 3D Structural Vault containers.
@@ -213,12 +206,12 @@ impl StructureVaultWriter {
 
     #[inline]
     #[must_use]
-    pub(super) fn first_chain_source(&self) -> Option<StructureSource> {
+    pub fn first_chain_source(&self) -> Option<StructureSource> {
         self.chains.first().map(|c| c.source)
     }
 
     #[must_use]
-    pub(super) fn compute_biological_content_digest(&self) -> Option<BiologicalContentDigest> {
+    pub fn compute_biological_content_digest(&self) -> Option<BiologicalContentDigest> {
         let mut acc = BiologicalContentAccumulator::new();
         for chain in &self.chains {
             acc.record_sequence(
@@ -293,11 +286,11 @@ impl StructureVaultWriter {
         Ok(())
     }
 
-    pub(super) fn prepare_chain_input(chain: P3dChainInput) -> anyhow::Result<PreparedP3dChain> {
+    pub fn prepare_chain_input(chain: P3dChainInput) -> anyhow::Result<PreparedP3dChain> {
         Self::prepare_chain_input_with_license(chain, None)
     }
 
-    pub(super) fn prepare_chain_input_with_license(
+    pub fn prepare_chain_input_with_license(
         chain: P3dChainInput,
         license_override: Option<LicenseKind>,
     ) -> anyhow::Result<PreparedP3dChain> {
@@ -377,7 +370,7 @@ impl StructureVaultWriter {
         })
     }
 
-    pub(super) fn add_prepared_chain(&mut self, prepared: PreparedP3dChain) -> anyhow::Result<()> {
+    pub fn add_prepared_chain(&mut self, prepared: PreparedP3dChain) -> anyhow::Result<()> {
         let state0 = if let Some(ref state0_bytes) = prepared.state0_bytes_if_no_variants {
             let (pack_offset, byte_len) =
                 self.cold_pack

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 /// Tiered Criterion sampling and measurement profile (`INV-BENCH-THROUGHPUT-PROFILES`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MeasurementTier {
+pub(crate) enum MeasurementTier {
     /// Sub-millisecond primitives (`200` samples, `2s` warm-up, `4s` measurement).
     Micro,
     /// Multi-millisecond vault operations (`50` samples, `2s` warm-up, `5s` measurement).
@@ -35,7 +35,7 @@ pub enum MeasurementTier {
 }
 
 impl MeasurementTier {
-    pub fn configure_group<M: Measurement>(
+    pub(crate) fn configure_group<M: Measurement>(
         self,
         group: &mut BenchmarkGroup<'_, M>,
         throughput: Option<Throughput>,
@@ -69,7 +69,7 @@ impl MeasurementTier {
 /// 2. `<workspace_root>/data`
 /// 3. `<superproject_root>/data`
 /// 4. Sibling `<projects_dir>/rexceltech_db/data` (for isolated git worktrees)
-pub fn workspace_data_dir() -> PathBuf {
+pub(crate) fn workspace_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("PVAULT_DATA_DIR") {
         return PathBuf::from(dir);
     }
@@ -118,7 +118,7 @@ pub fn workspace_data_dir() -> PathBuf {
     local_data
 }
 
-pub fn uniref30_vault_path() -> PathBuf {
+pub(crate) fn uniref30_vault_path() -> PathBuf {
     std::env::var("PVAULT_BENCH_UNIREF30_PATH").map_or_else(
         |_| {
             let dir = workspace_data_dir();
@@ -133,7 +133,7 @@ pub fn uniref30_vault_path() -> PathBuf {
     )
 }
 
-pub fn envdb_vault_path() -> PathBuf {
+pub(crate) fn envdb_vault_path() -> PathBuf {
     std::env::var("PVAULT_BENCH_ENVDB_PATH").map_or_else(
         |_| {
             let dir = workspace_data_dir();
@@ -148,7 +148,7 @@ pub fn envdb_vault_path() -> PathBuf {
     )
 }
 
-pub fn swissprot_p3d_path() -> PathBuf {
+pub(crate) fn swissprot_p3d_path() -> PathBuf {
     std::env::var("PVAULT_BENCH_P3D_PATH").map_or_else(
         |_| {
             let dir = workspace_data_dir();
@@ -163,11 +163,11 @@ pub fn swissprot_p3d_path() -> PathBuf {
     )
 }
 
-pub fn pfam_a_vault_path() -> PathBuf {
+pub(crate) fn pfam_a_vault_path() -> PathBuf {
     workspace_data_dir().join("pfam_a.pvault")
 }
 
-pub fn pfam_seed_vault_path() -> PathBuf {
+pub(crate) fn pfam_seed_vault_path() -> PathBuf {
     let unified = pfam_a_vault_path();
     if unified.exists() {
         unified
@@ -179,12 +179,12 @@ pub fn pfam_seed_vault_path() -> PathBuf {
 /// Lazily initializes the global Rayon worker pool on first multi-threaded benchmark execution.
 /// Single-threaded benchmarks never call this function so their OS process remains free of
 /// background Rayon worker threads.
-pub fn ensure_rayon_pool() -> usize {
+pub(crate) fn ensure_rayon_pool() -> usize {
     static RAYON_THREADS: OnceLock<usize> = OnceLock::new();
     *RAYON_THREADS.get_or_init(|| init_rayon_pool(None))
 }
 
-pub fn uniref30_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
+pub(crate) fn uniref30_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
     static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
     READER.get_or_init(|| {
         let path = uniref30_vault_path();
@@ -199,7 +199,7 @@ pub fn uniref30_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
     })
 }
 
-pub fn swissprot_p3d_reader() -> &'static Arc<StructureVaultReader<LocalP3dMmapStorage>> {
+pub(crate) fn swissprot_p3d_reader() -> &'static Arc<StructureVaultReader<LocalP3dMmapStorage>> {
     static READER: OnceLock<Arc<StructureVaultReader<LocalP3dMmapStorage>>> = OnceLock::new();
     READER.get_or_init(|| {
         let path = swissprot_p3d_path();
@@ -215,12 +215,12 @@ pub fn swissprot_p3d_reader() -> &'static Arc<StructureVaultReader<LocalP3dMmapS
     })
 }
 
-pub fn uniref30_service_plain() -> &'static VaultService<LocalMmapStorage> {
+pub(crate) fn uniref30_service_plain() -> &'static VaultService<LocalMmapStorage> {
     static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
     SVC.get_or_init(|| VaultService::new(Arc::clone(uniref30_reader())))
 }
 
-pub fn uniref30_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
+pub(crate) fn uniref30_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
     static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
     SVC.get_or_init(|| {
         VaultService::new(Arc::clone(uniref30_reader()))
@@ -228,7 +228,7 @@ pub fn uniref30_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
     })
 }
 
-pub fn envdb_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
+pub(crate) fn envdb_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
     static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
     READER.get_or_init(|| {
         let path = envdb_vault_path();
@@ -243,24 +243,24 @@ pub fn envdb_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
     })
 }
 
-pub fn envdb_service_plain() -> &'static VaultService<LocalMmapStorage> {
+pub(crate) fn envdb_service_plain() -> &'static VaultService<LocalMmapStorage> {
     static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
     SVC.get_or_init(|| VaultService::new(Arc::clone(envdb_reader())))
 }
 
-pub fn uniref30_single_group() -> &'static VaultGroup<LocalMmapStorage> {
+pub(crate) fn uniref30_single_group() -> &'static VaultGroup<LocalMmapStorage> {
     static GRP: OnceLock<VaultGroup<LocalMmapStorage>> = OnceLock::new();
     GRP.get_or_init(|| VaultGroup::single("uniref30_2601.pvault", uniref30_service_plain().clone()))
 }
 
-pub fn envdb_single_group() -> &'static VaultGroup<LocalMmapStorage> {
+pub(crate) fn envdb_single_group() -> &'static VaultGroup<LocalMmapStorage> {
     static GRP: OnceLock<VaultGroup<LocalMmapStorage>> = OnceLock::new();
     GRP.get_or_init(|| {
         VaultGroup::single("colabfold_envdb_2023.pvault", envdb_service_plain().clone())
     })
 }
 
-pub fn u30_envdb_group() -> &'static VaultGroup<LocalMmapStorage> {
+pub(crate) fn u30_envdb_group() -> &'static VaultGroup<LocalMmapStorage> {
     static GRP: OnceLock<VaultGroup<LocalMmapStorage>> = OnceLock::new();
     GRP.get_or_init(|| {
         VaultGroup::new(
@@ -279,7 +279,7 @@ pub fn u30_envdb_group() -> &'static VaultGroup<LocalMmapStorage> {
     })
 }
 
-pub fn u30_envdb_group_with_3d() -> &'static VaultGroup<LocalMmapStorage> {
+pub(crate) fn u30_envdb_group_with_3d() -> &'static VaultGroup<LocalMmapStorage> {
     static GRP: OnceLock<VaultGroup<LocalMmapStorage>> = OnceLock::new();
     GRP.get_or_init(|| {
         VaultGroup::new(
@@ -298,7 +298,7 @@ pub fn u30_envdb_group_with_3d() -> &'static VaultGroup<LocalMmapStorage> {
     })
 }
 
-pub fn pfam_seed_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
+pub(crate) fn pfam_seed_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
     static READER: OnceLock<Arc<VaultReader<LocalMmapStorage>>> = OnceLock::new();
     READER.get_or_init(|| {
         let path = pfam_seed_vault_path();
@@ -317,7 +317,7 @@ pub fn pfam_seed_reader() -> &'static Arc<VaultReader<LocalMmapStorage>> {
     })
 }
 
-pub fn pfam_seed_service_plain() -> &'static VaultService<LocalMmapStorage> {
+pub(crate) fn pfam_seed_service_plain() -> &'static VaultService<LocalMmapStorage> {
     static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
     SVC.get_or_init(|| {
         let reader = Arc::clone(pfam_seed_reader());
@@ -331,7 +331,7 @@ pub fn pfam_seed_service_plain() -> &'static VaultService<LocalMmapStorage> {
     })
 }
 
-pub fn pfam_seed_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
+pub(crate) fn pfam_seed_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
     static SVC: OnceLock<VaultService<LocalMmapStorage>> = OnceLock::new();
     SVC.get_or_init(|| {
         pfam_seed_service_plain()
@@ -340,7 +340,7 @@ pub fn pfam_seed_service_with_3d() -> &'static VaultService<LocalMmapStorage> {
     })
 }
 
-pub fn print_vault_section_report(label: &str, reader: &VaultReader<LocalMmapStorage>) {
+pub(crate) fn print_vault_section_report(label: &str, reader: &VaultReader<LocalMmapStorage>) {
     let view = reader.index_view();
     let header = view.header();
     let total_res: u64 = header.total_residues;
@@ -372,7 +372,7 @@ pub fn print_vault_section_report(label: &str, reader: &VaultReader<LocalMmapSto
     }
 }
 
-pub fn search_homologs_kmer_prefiltered(
+pub(crate) fn search_homologs_kmer_prefiltered(
     reader: &VaultReader<LocalMmapStorage>,
     query: &[Residue],
     min_pct_id: u8,

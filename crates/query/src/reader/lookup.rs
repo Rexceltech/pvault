@@ -799,7 +799,7 @@ const _: () = assert!(core::mem::align_of::<ExactBiophysSignature>() == 16);
 impl ExactBiophysSignature {
     #[inline]
     #[must_use]
-    pub fn from_residues(residues: &[Residue], target_len: u16) -> Self {
+    pub(crate) fn from_residues(residues: &[Residue], target_len: u16) -> Self {
         let raw = RawSeqBiophys::from_residues(residues);
         let cys_pct_q = member_cys_pct_q(raw.cys, target_len);
         Self {
@@ -813,7 +813,7 @@ impl ExactBiophysSignature {
     /// Returns `true` iff every quantized metric in `self` falls inside `zone`'s `[min, max]` envelope.
     #[inline]
     #[must_use]
-    pub fn zone_contains(&self, zone: &RawClusterBiophysZone) -> bool {
+    pub(crate) fn zone_contains(&self, zone: &RawClusterBiophysZone) -> bool {
         let r = self.raw;
         let mw_deca = member_mw_deca_da(self.target_len, zone.mean_res_mass_q);
         (zone.min.pi_q..=zone.max.pi_q).contains(&r.pi_q)
@@ -835,7 +835,7 @@ impl ExactBiophysSignature {
     /// Returns `true` iff member `seq_idx` in `soa` has identical quantized biophysical metrics.
     #[inline]
     #[must_use]
-    pub fn matches_soa_member(&self, soa: &SoaBiophysView<'_>, seq_idx: usize) -> bool {
+    pub(crate) fn matches_soa_member(&self, soa: &SoaBiophysView<'_>, seq_idx: usize) -> bool {
         seq_idx < soa.num_seqs()
             && soa.cys_pct_q(seq_idx) == self.cys_pct_q
             && soa.raw_seq_biophys(seq_idx) == self.raw
@@ -862,7 +862,7 @@ pub(crate) enum CentroidExactScanPlan<'a> {
 
 impl<'a> CentroidExactScanPlan<'a> {
     #[must_use]
-    pub fn build(syncmer_view: Option<SyncmerIndexView<'a>>, residues: &[Residue]) -> Self {
+    pub(crate) fn build(syncmer_view: Option<SyncmerIndexView<'a>>, residues: &[Residue]) -> Self {
         let Some(sv) = syncmer_view else {
             return Self::FullClusterScan;
         };

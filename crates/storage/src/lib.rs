@@ -13,7 +13,6 @@ pub use reader::RangeAClusterScanStrategy;
 pub mod runtime;
 pub use runtime::RayonPoolMode;
 pub mod spool;
-pub mod stockholm;
 pub mod syncmer_index;
 pub mod taxonomy;
 pub mod writer;

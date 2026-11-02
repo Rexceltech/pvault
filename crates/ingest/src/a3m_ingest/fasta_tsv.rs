@@ -4,9 +4,9 @@ use super::{
     BorrowedHeaderView, ClusterProfileAccumulator, accumulate_col_counts_from_delta_adaptive,
     parse_fasta_header_view, trim_ascii_slice,
 };
+use crate::stockholm::{IngestCluster, IngestMember};
 use pvault_core::search::{AlignerScratch, align_query_to_centroid_with_threshold};
 use pvault_core::types::{Residue, TaxId};
-use pvault_storage::stockholm::{IngestCluster, IngestMember};
 use rayon::prelude::*;
 use std::hash::{Hash, Hasher};
 use std::io::BufRead;

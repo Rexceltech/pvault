@@ -12,7 +12,7 @@ use pvault_core::packed::{
     packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into,
 };
 use pvault_core::search::{
-    AlignerScratch, CompositionBiasMode, PrositePattern, QueryKmerScorer, ScoringMode,
+    AlignerScratch, CompositionBiasMode, QueryKmerScorer, ScoringMode,
     align_joint_1d_3di_into_scratch, align_query_to_centroid, align_query_to_centroid_with_options,
     align_query_to_centroid_with_threshold, score_joint_1d_3di_into_scratch,
 };
@@ -38,8 +38,6 @@ struct CoreBenchFixtures {
     biophys_rows: Vec<RawSeqBiophys>,
     q_to_c: SequenceDelta,
     c_to_m: SequenceDelta,
-    prosite_cx2c: PrositePattern,
-    prosite_zinc_finger: PrositePattern,
     linear_pi_pred: LinearPiPredicate,
 }
 
@@ -132,9 +130,6 @@ fn core_fixtures() -> &'static CoreBenchFixtures {
         let c_to_m =
             align_query_to_centroid(&centroid_residues, &homolog_query[1..]).query_to_centroid;
 
-        let prosite_cx2c = PrositePattern::compile("C-x(2)-C").expect("compile C-x(2)-C");
-        let prosite_zinc_finger =
-            PrositePattern::compile("C-x(2,4)-C-x(12)-H-x(3,5)-H").expect("compile C2H2");
         let linear_pi_pred = LinearPiPredicate::from_predicate(|pi| (5.5..=7.5).contains(&pi));
 
         CoreBenchFixtures {
@@ -150,8 +145,6 @@ fn core_fixtures() -> &'static CoreBenchFixtures {
             biophys_rows,
             q_to_c,
             c_to_m,
-            prosite_cx2c,
-            prosite_zinc_finger,
             linear_pi_pred,
         }
     })
@@ -267,79 +260,6 @@ fn bench_search_and_alignment(c: &mut Criterion) {
                     .evaluate_packed_centroid(black_box(packed), *len, 60)
                     .is_candidate()
                 {
-                    hits += 1;
-                }
-            }
-            black_box(hits)
-        });
-    });
-
-    group.bench_function("prosite_scan_cx2c_1024_packed_centroids", |b| {
-        let fix = core_fixtures();
-        b.iter(|| {
-            let mut hits = 0usize;
-            for (packed, len) in &fix.packed_corpus {
-                if fix.prosite_cx2c.is_match_packed(black_box(packed), *len) {
-                    hits += 1;
-                }
-            }
-            black_box(hits)
-        });
-    });
-
-    group.bench_function("prosite_scan_c2h2_1024_packed_centroids", |b| {
-        let fix = core_fixtures();
-        b.iter(|| {
-            let mut hits = 0usize;
-            for (packed, len) in &fix.packed_corpus {
-                if fix
-                    .prosite_zinc_finger
-                    .is_match_packed(black_box(packed), *len)
-                {
-                    hits += 1;
-                }
-            }
-            black_box(hits)
-        });
-    });
-
-    group.bench_function("elm_scan_cdk_1024_packed_centroids", |b| {
-        let fix = core_fixtures();
-        let elm_cdk = PrositePattern::compile("([ST])P.[KR]").expect("compile ELM CDK");
-        b.iter(|| {
-            let mut hits = 0usize;
-            for (packed, len) in &fix.packed_corpus {
-                if elm_cdk.is_match_packed(black_box(packed), *len) {
-                    hits += 1;
-                }
-            }
-            black_box(hits)
-        });
-    });
-
-    group.bench_function("elm_scan_kdel_1024_packed_centroids", |b| {
-        let fix = core_fixtures();
-        let elm_kdel =
-            PrositePattern::compile("[KRHQSAP][DENQT]EL$").expect("compile ELM TRG_ER_KDEL_1");
-        b.iter(|| {
-            let mut hits = 0usize;
-            for (packed, len) in &fix.packed_corpus {
-                if elm_kdel.is_match_packed(black_box(packed), *len) {
-                    hits += 1;
-                }
-            }
-            black_box(hits)
-        });
-    });
-
-    group.bench_function("prosite_scan_char_class_1024_packed_centroids", |b| {
-        let fix = core_fixtures();
-        let char_class =
-            PrositePattern::compile("[LIVM]-x(2)-[DE]-x(3)-[RK]").expect("compile char class");
-        b.iter(|| {
-            let mut hits = 0usize;
-            for (packed, len) in &fix.packed_corpus {
-                if char_class.is_match_packed(black_box(packed), *len) {
                     hits += 1;
                 }
             }

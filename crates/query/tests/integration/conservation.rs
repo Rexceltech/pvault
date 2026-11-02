@@ -8,8 +8,8 @@ use pvault_query::reader::{
     VaultConservationExt, VaultEpistasisExt, VaultExportExt, VaultLookupExt, VaultReader,
     VaultSearchExt, VaultTreeExt, VaultViewportExt, ViewportQuery,
 };
-use pvault_query::stockholm::parse_stockholm_stream;
 use pvault_query::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
 
 #[test]
@@ -175,8 +175,8 @@ fn test_pinned_query_span_meta_and_scrolled_slice_boundaries() {
 
 #[test]
 fn test_storage_discovery_and_epistasis_asr_invariants() {
-    use pvault_core::search::PrositePattern;
     use pvault_core::types::CentroidPos;
+    use pvault_query::prosite::PrositePattern;
     use pvault_query::reader::{
         AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, MsaExportQuery,
         MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, MutationalEffectClass,

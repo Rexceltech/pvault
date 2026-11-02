@@ -1,17 +1,17 @@
-//! Unified Bit-Parallel PROSITE & ELM (`SLiM`) Motif Compiler and SIMD Teddy Scanner (`pvault_core::search::prosite`).
+//! Unified Bit-Parallel PROSITE & ELM (`SLiM`) Motif Compiler and SIMD Teddy Scanner (`pvault_query::prosite`).
 
-use crate::biophysics::{AaComposition, KYTE_DOOLITTLE_TENTHS, quantize_hydropathy_i8};
-use crate::packed::{unpack_3di_at, unpack_residue_at};
-use crate::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
-use crate::simd::{
+use core::num::NonZeroU16;
+use pvault_core::biophysics::{AaComposition, KYTE_DOOLITTLE_TENTHS, quantize_hydropathy_i8};
+use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_at, unpack_residue_at};
+use pvault_core::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
+use pvault_core::simd::{
     MASK_60BIT_12LANES, SmallClassCodes, TeddyAnchorMasks, decode_8_residues_swar,
     decode_8_state3di_swar, find_teddy_pair_in_residues, packed_8x_5bit_all_below_26,
     packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
     packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
-    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask,
+    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, unpack_packed_window_fixed64,
 };
-use crate::types::{CentroidPos, Residue, State3Di};
-use core::num::NonZeroU16;
+use pvault_core::types::{CentroidPos, Residue, State3Di};
 
 /// Maximum number of top-level or inline alternation branches (`(A|B)`) supported in a single
 /// [`PrositePattern`] (`INV-MOTIF-DIALECT-1`).
@@ -958,9 +958,7 @@ impl PrositeBranch {
     #[inline]
     fn is_match_packed_subwindow(&self, packed: &[u8], start_off: usize, len_usize: usize) -> bool {
         let slice_len = len_usize.saturating_sub(start_off);
-        if slice_len < self.fwd.min_len
-            || packed.len() < crate::packed::packed_5bit_byte_len(len_usize)
-        {
+        if slice_len < self.fwd.min_len || packed.len() < packed_5bit_byte_len(len_usize) {
             return false;
         }
         match self.anchors {
@@ -1949,9 +1947,7 @@ impl PrositePattern {
         let Some(end_usize) = start_usize.checked_add(len_usize) else {
             return false;
         };
-        if end_usize > usize::from(u16::MAX)
-            || packed.len() < crate::packed::packed_5bit_byte_len(end_usize)
-        {
+        if end_usize > usize::from(u16::MAX) || packed.len() < packed_5bit_byte_len(end_usize) {
             return false;
         }
         let block_start = start_usize & !7;
@@ -2146,7 +2142,7 @@ fn unpack_packed_window(
     win_len: usize,
     out: &mut [Residue; 64],
 ) -> bool {
-    crate::simd::unpack_packed_window_fixed64(packed, win_start, win_len, out)
+    unpack_packed_window_fixed64(packed, win_start, win_len, out)
 }
 
 #[inline]
@@ -3030,10 +3026,79 @@ fn parse_3di_class(base: &str) -> anyhow::Result<[bool; State3Di::COUNT]> {
     anyhow::bail!("Unrecognized 3Di motif token '{base}'");
 }
 
+impl PrositePattern {
+    /// Evaluates this compiled [`PrositePattern`] directly over a 5-bit packed `.p3d` residue slice
+    /// without unpacking into a `Vec<Residue>`.
+    #[inline]
+    #[must_use]
+    pub fn matches_p3d_residue_slice(
+        &self,
+        slice: pvault_storage::p3d::P3dResidueSlice<'_>,
+    ) -> bool {
+        match slice {
+            pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
+                self.is_match_packed(packed_5bit, len)
+            }
+            pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
+                packed_5bit,
+                chain_len,
+                start_0based,
+                slice_len,
+            } => {
+                let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
+                if slice_len == 0 || end_0based > u32::from(chain_len) {
+                    return false;
+                }
+                self.is_match_packed_subwindow(packed_5bit, start_0based, slice_len)
+            }
+        }
+    }
+}
+
+/// Exact context-free `SyncmerIndex` prefilter for [`PrositePattern`]
+/// (supporting single-branch and multi-branch `(A|B)` PROSITE and ELM patterns).
+///
+/// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` has `>= 1`
+/// strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`). Returns `None` when any branch requires a full scan.
+#[must_use]
+pub fn query_prosite_candidate_clusters(
+    view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
+    pattern: &PrositePattern,
+    index: &pvault_storage::format::PinnedIndexView<'_>,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    let branches = pattern.branches();
+    if branches.is_empty()
+        || !branches
+            .iter()
+            .all(|b| !b.strict_syncmer_anchors().is_empty())
+    {
+        return None;
+    }
+
+    let mut all_candidates = Vec::new();
+    for branch in branches {
+        let sync_cids = pvault_storage::syncmer_index::query_prosite_strict_anchor_clusters(
+            view,
+            branch.strict_syncmer_anchors(),
+            branch.min_len(),
+            index,
+            candidate_seqs,
+        )?;
+        all_candidates.extend(sync_cids);
+    }
+
+    if branches.len() > 1 {
+        all_candidates.sort_unstable();
+        all_candidates.dedup();
+    }
+    Some(all_candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packed::{pack_3di_5bit, pack_residues_5bit};
+    use pvault_core::packed::{pack_3di_5bit, pack_residues_5bit};
 
     fn parse_seq(s: &str) -> Vec<Residue> {
         s.bytes().filter_map(Residue::from_ascii).collect()
@@ -3340,6 +3405,45 @@ mod tests {
                         "subwindow mismatch for {pat_str} at [{start}..{end})"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_motif_span_niche_and_packed_equivalence_across_lengths() {
+        assert_eq!(core::mem::size_of::<Option<MotifSpan>>(), 4);
+
+        let pat = PrositePattern::compile("C-x(2,4)-C").unwrap();
+        let seq = parse_seq("AACGGCAACAGGGCA");
+        let spans = pat.find_all_spans(&seq);
+        assert_eq!(spans.len(), 3);
+        assert_eq!((spans[0].start_pos.get(), spans[0].end_pos.get()), (3, 6));
+        assert_eq!((spans[1].start_pos.get(), spans[1].end_pos.get()), (6, 9));
+        assert_eq!((spans[2].start_pos.get(), spans[2].end_pos.get()), (9, 14));
+
+        let fixed_pat = PrositePattern::compile("[ACDEFG]-x(2)-[HIKLMN]-[PQRSTV]").unwrap();
+        let var_pat = PrositePattern::compile("[ACDEFG]-x(1,3)-[HIKLMN]").unwrap();
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        for len in 0..=40_usize {
+            for _ in 0..64 {
+                let centroid: Vec<Residue> = (0..len)
+                    .map(|_| {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        Residue::ALL[usize::try_from(rng % 26).unwrap()]
+                    })
+                    .collect();
+                let packed_c = pack_residues_5bit(&centroid);
+                let c_len_u16 = u16::try_from(centroid.len()).unwrap();
+                assert_eq!(
+                    fixed_pat.is_match_packed(&packed_c, c_len_u16),
+                    fixed_pat.is_match(&centroid)
+                );
+                assert_eq!(
+                    var_pat.is_match_packed(&packed_c, c_len_u16),
+                    var_pat.is_match(&centroid)
+                );
             }
         }
     }

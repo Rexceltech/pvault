@@ -1,9 +1,9 @@
 //! Pass 3A exact-member 5-bit PROSITE motif and biophysics evaluators (`pvault_query::dsl::eval::fused::motif_eval`).
 
+use crate::prosite::PrositePattern;
 use bytes::Bytes;
 use pvault_core::biophysics::CompiledBiophysPredicate;
 use pvault_core::packed::packed_5bit_byte_len;
-use pvault_core::search::PrositePattern;
 use pvault_core::types::{ClusterId, ClusterMemberRole, Residue, SeqId, SeqLenInterval};
 use pvault_storage::MonotonicRunBitmap;
 use rayon::prelude::*;
@@ -686,7 +686,7 @@ fn try_eval_p3d_motif_fast_path(
     Some(
         motif_preds
             .iter()
-            .all(|(pat, pol)| pol.apply(slice.matches_packed_pattern(pat))),
+            .all(|(pat, pol)| pol.apply(pat.matches_p3d_residue_slice(slice))),
     )
 }
 

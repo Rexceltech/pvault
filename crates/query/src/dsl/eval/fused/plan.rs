@@ -1,9 +1,9 @@
 //! Cost-based conjunction planner and predicate classification (`pvault_query::dsl::eval::fused::plan`).
 
+use crate::prosite::{MotifCompositionBounds, PrositePattern};
 use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, member_cys_pct_q, quantize_u8_sign_preserving,
 };
-use pvault_core::search::{MotifCompositionBounds, PrositePattern};
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, SeqLenInterval};
 use pvault_storage::format::PinnedIndexView;
 

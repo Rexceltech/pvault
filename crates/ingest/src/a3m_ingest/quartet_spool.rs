@@ -18,8 +18,8 @@ use super::quartet_types::{
     resolve_writable_spool_dir,
 };
 use super::{MAX_DENSE_ROUTER_MID, packed_5bit_byte_len};
+use crate::stockholm::IngestCluster;
 use pvault_core::types::Residue;
-use pvault_storage::stockholm::IngestCluster;
 use pvault_storage::writer::VaultWriter;
 use rayon::prelude::*;
 use std::io::{Read, Write};

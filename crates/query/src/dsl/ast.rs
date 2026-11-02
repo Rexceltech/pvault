@@ -3,8 +3,8 @@
 //! Enforces compile-time niche optimization (`size_of::<Option<T>>() == 1`) on closed domain enums
 //! and makes type-mismatched field comparisons unrepresentable after parsing.
 
+use crate::prosite::PrositePattern;
 use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate};
-use pvault_core::search::PrositePattern;
 use pvault_core::types::{
     ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
 };

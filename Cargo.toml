@@ -57,6 +57,7 @@ tikv-jemallocator = { version = "0.7", features = ["background_threads_runtime_s
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

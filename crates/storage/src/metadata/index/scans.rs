@@ -9,7 +9,6 @@ use crate::metadata::accession::{
 };
 use crate::metadata::{ACC_BUCKET_SIZE, SuperblockIdx, SuperblockProbeOutcome};
 use pvault_core::types::SeqId;
-use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
 
 struct TlsAccBucketScratch {
@@ -525,36 +524,6 @@ impl MetadataIndex {
         out
     }
 
-    /// Prefix scan over sorted accessions returning a `RoaringBitmap` of matching `SeqId`s.
-    #[must_use]
-    pub fn lookup_accession_prefix(&self, prefix: &str) -> RoaringBitmap {
-        let n_buckets = self.bucket_count();
-        if n_buckets == 0 {
-            return RoaringBitmap::new();
-        }
-        let mut ids = Vec::new();
-        for b_idx in self.find_first_candidate_bucket(prefix)..n_buckets {
-            let mut keep_going = true;
-            self.scan_bucket(b_idx, ACC_BUCKET_SIZE, |_, acc_str, seq_id_raw| {
-                if acc_str < prefix {
-                    true
-                } else if acc_str.starts_with(prefix) {
-                    ids.push(seq_id_raw);
-                    true
-                } else {
-                    keep_going = false;
-                    false
-                }
-            });
-            if !keep_going {
-                break;
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        RoaringBitmap::from_sorted_iter(ids).unwrap_or_default()
-    }
-
     /// Bounded prefix scan over sorted front-coded accession buckets.
     #[must_use]
     pub fn scan_accession_prefix(&self, prefix: &str, limit: NonZeroU32) -> Vec<(SeqId, String)> {
@@ -737,58 +706,5 @@ impl MetadataIndex {
             slot_idx += 1;
         }
         true
-    }
-
-    /// Bounded stem-prefix visitor over sorted front-coded accession buckets.
-    ///
-    /// - Reuses a single `stem_buf` and `stem_with_species_buf` across all buckets.
-    /// - Lazily evaluates `species_dict` and UTF-8 string construction only when `stem_buf` matches
-    ///   the prefix of `stem`.
-    /// - Halts bucket scanning and skips LZ4 tail decompression on any bucket $b \ge 0$ as soon as
-    ///   `stem_with_species > stem && !stem_with_species.starts_with(stem)`.
-    pub fn scan_accession_stem_matches<F>(&self, stem: &str, limit: NonZeroU32, mut visitor: F)
-    where
-        F: FnMut(DecodedAccessionStemEntry<'_>),
-    {
-        let n_buckets = self.bucket_count();
-        if n_buckets == 0 || stem.is_empty() {
-            return;
-        }
-        let mut stem_buf = Vec::with_capacity(64);
-        let mut stem_with_species_buf = String::with_capacity(64);
-        let mut state = BucketStemScanState {
-            stem_buf: &mut stem_buf,
-            stem_with_species_buf: &mut stem_with_species_buf,
-            matched_count: 0,
-            max_matches: limit.get() as usize,
-        };
-
-        for b_idx in self.find_candidate_bucket_by_stem(stem)..n_buckets {
-            if !self.scan_single_bucket_stem_matches(b_idx, stem, &mut state, &mut visitor) {
-                break;
-            }
-        }
-    }
-
-    /// Visits every valid sequence in 128-sequence logical page `page_idx`, invoking
-    /// `visitor(SeqId, accession)` using `seq_to_acc_slot` + `acc_bucket_arena` (`INV-P2-PROSE-DESC`).
-    pub fn for_each_accession_in_header_page<F>(&self, page_idx: usize, mut visitor: F)
-    where
-        F: FnMut(SeqId, &str),
-    {
-        let start_seq = page_idx.saturating_mul(Self::SEQS_PER_HEADER_PAGE);
-        let total_seqs = self.data.num_seqs as usize;
-        if start_seq >= total_seqs {
-            return;
-        }
-        let end_seq = (start_seq + Self::SEQS_PER_HEADER_PAGE).min(total_seqs);
-        for seq_idx in start_seq..end_seq {
-            if let Ok(seq_raw) = u32::try_from(seq_idx)
-                && let Some(seq_id) = SeqId::new(seq_raw)
-                && let Ok(acc) = self.get_accession(seq_id)
-            {
-                visitor(seq_id, &acc);
-            }
-        }
     }
 }

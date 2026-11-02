@@ -5,9 +5,9 @@ use super::{
     ParsedFastaHeader, PendingRawA3mBlock, accumulate_col_counts_from_delta_adaptive,
     build_cluster_from_a3m_bytes, count_fasta_headers, parse_fasta_header, trim_ascii_slice,
 };
+use crate::stockholm::{IngestCluster, IngestMember};
 use pvault_core::search::{AlignerScratch, align_query_to_centroid_with_threshold};
 use pvault_core::types::Residue;
-use pvault_storage::stockholm::{IngestCluster, IngestMember};
 use rayon::prelude::*;
 use std::io::BufRead;
 

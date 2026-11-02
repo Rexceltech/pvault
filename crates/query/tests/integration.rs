@@ -9,9 +9,6 @@
 #[path = "integration/format_and_query.rs"]
 mod format_and_query;
 
-#[path = "integration/ingest_tar_a3m.rs"]
-mod ingest_tar_a3m;
-
 #[path = "integration/conservation.rs"]
 mod conservation;
 

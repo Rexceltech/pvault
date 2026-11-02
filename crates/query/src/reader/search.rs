@@ -5,12 +5,13 @@ pub use crate::reader::lookup::{
     evaluate_column_constraint, project_delta_columns,
 };
 
+use crate::prosite::{MotifSpan, PrositePattern, query_prosite_candidate_clusters};
 use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_with_lut_into};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
-    MotifSpan, PrefilterScore, PrositePattern, PssmSyncmerExpansionConfig, QueryKmerScorer,
-    QueryPssmProfile, ScoringMode, SyncmerBucketId, align_pssm_to_scratch_target_with_options,
+    PrefilterScore, PssmSyncmerExpansionConfig, QueryKmerScorer, QueryPssmProfile, ScoringMode,
+    SyncmerBucketId, align_pssm_to_scratch_target_with_options,
     align_query_to_centroid_with_options, align_query_to_scratch_target_with_options,
     compute_karlin_altschul_stats, expand_pssm_open_syncmers, extract_open_syncmers_residues,
     homolog_centroid_len_bounds, with_tls_aligner_scratch,
@@ -23,8 +24,7 @@ use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::MonotonicRunBitmap;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::syncmer_index::{
-    SYNCMER_SHORTLIST_GATE, query_prosite_candidate_clusters, query_syncmer_shortlist,
-    query_syncmer_shortlist_from_buckets,
+    SYNCMER_SHORTLIST_GATE, query_syncmer_shortlist, query_syncmer_shortlist_from_buckets,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;

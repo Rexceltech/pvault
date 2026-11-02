@@ -408,8 +408,8 @@ fn test_materialize_filtered_cluster_page_range_a_and_range_b_singletons() -> an
 #[test]
 fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Result<()> {
     use crate::dsl::{FilterExpr, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES};
+    use crate::prosite::PrositePattern;
     use pvault_core::biophysics::eval_u16_range_mask64;
-    use pvault_core::search::PrositePattern;
 
     // 1. Verify 64-wide u16 range mask helper across full 64-element and tail slices
     let lens: Vec<u16> = (50..130).collect();
@@ -487,7 +487,7 @@ fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Resul
 #[test]
 fn test_rm79_motif_biophysics_and_swar_oracle_parity() -> anyhow::Result<()> {
     use crate::dsl::FilterExpr;
-    use pvault_core::search::PrositePattern;
+    use crate::prosite::PrositePattern;
 
     let rm79_sto = concat!(
         "# STOCKHOLM 1.0\n",

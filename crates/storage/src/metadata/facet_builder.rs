@@ -27,7 +27,7 @@ pub(crate) struct SpillByteSink {
 
 impl SpillByteSink {
     #[inline]
-    pub fn new(spool_dir: Option<&Path>, init_cap: usize) -> Self {
+    pub(crate) fn new(spool_dir: Option<&Path>, init_cap: usize) -> Self {
         Self {
             mem: Vec::with_capacity(init_cap.min(SPILL_ARENA_THRESHOLD_BYTES)),
             spool: None,
@@ -37,11 +37,11 @@ impl SpillByteSink {
     }
 
     #[inline]
-    pub const fn byte_len(&self) -> u64 {
+    pub(crate) const fn byte_len(&self) -> u64 {
         self.total_bytes
     }
 
-    pub fn copy_raw_into<W: Write>(self, out: &mut W) -> std::io::Result<()> {
+    pub(crate) fn copy_raw_into<W: Write>(self, out: &mut W) -> std::io::Result<()> {
         if let Some(spool) = self.spool {
             let mut reader = spool.into_reader()?;
             std::io::copy(&mut reader, out)?;
@@ -51,7 +51,7 @@ impl SpillByteSink {
         }
     }
 
-    pub fn write_u64_prefixed_into<W: Write>(self, out: &mut W) -> std::io::Result<()> {
+    pub(crate) fn write_u64_prefixed_into<W: Write>(self, out: &mut W) -> std::io::Result<()> {
         if let Some(spool) = self.spool {
             let mut reader = spool.into_reader()?;
             write_u64_io(out, self.total_bytes)?;
@@ -63,7 +63,7 @@ impl SpillByteSink {
     }
 
     #[inline]
-    pub fn write_two_slices(&mut self, a: &[u8], b: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn write_two_slices(&mut self, a: &[u8], b: &[u8]) -> std::io::Result<()> {
         let total = a.len() + b.len();
         if self.spool.is_none() && self.mem.len() + total <= SPILL_ARENA_THRESHOLD_BYTES {
             self.total_bytes += total as u64;
@@ -633,7 +633,7 @@ pub(crate) struct SeqTaxFinalizer<'a> {
 }
 
 impl SeqTaxFinalizer<'_> {
-    pub fn write_into<W: Write>(
+    pub(crate) fn write_into<W: Write>(
         &mut self,
         num_seqs: u32,
         tax_keys: &[u32],
@@ -979,7 +979,7 @@ impl TaxFamilyBitmapFinalizer<'_> {
         Ok(())
     }
 
-    pub fn write_into<W: Write>(
+    pub(crate) fn write_into<W: Write>(
         &mut self,
         tax_keys: &[u32],
         family_mapping_mode: FamilyMappingMode,
@@ -1114,7 +1114,7 @@ impl GeneIndexFinalizer<'_> {
         Ok(())
     }
 
-    pub fn write_into<W: Write>(
+    pub(crate) fn write_into<W: Write>(
         &mut self,
         spool_dir: Option<&Path>,
         run_budget: ExternalRunBudget,

@@ -19,7 +19,6 @@ use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::packed::{
     packed_5bit_byte_len, unpack_3di_5bit, unpack_residues_5bit, unpack_residues_5bit_into,
 };
-use pvault_core::search::prosite::PrositePattern;
 use pvault_core::types::{
     ByteExtent, ClusterId, CofactorCode, ConformationStateRole, DatasetProvenance, LicenseKind,
     P3dChainId, ProvenanceView, RawConformationEntry, RawP3dChainEntry, Residue, SectionKind,
@@ -51,28 +50,6 @@ pub enum P3dResidueSlice<'a> {
 }
 
 impl P3dResidueSlice<'_> {
-    /// Evaluates a compiled [`PrositePattern`] directly over this 5-bit packed residue slice
-    /// without unpacking into a `Vec<Residue>`.
-    #[inline]
-    #[must_use]
-    pub fn matches_packed_pattern(self, pat: &PrositePattern) -> bool {
-        match self {
-            Self::FullChainPacked { packed_5bit, len } => pat.is_match_packed(packed_5bit, len),
-            Self::SubChainWindow {
-                packed_5bit,
-                chain_len,
-                start_0based,
-                slice_len,
-            } => {
-                let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
-                if slice_len == 0 || end_0based > u32::from(chain_len) {
-                    return false;
-                }
-                pat.is_match_packed_subwindow(packed_5bit, start_0based, slice_len)
-            }
-        }
-    }
-
     /// Unpacks this residue slice into caller scratch buffer `out` with zero heap allocations after warmup.
     #[inline]
     pub fn unpack_into(self, out: &mut Vec<Residue>) -> bool {

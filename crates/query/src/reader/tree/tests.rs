@@ -1,9 +1,9 @@
 use super::*;
 use crate::backend::LocalMmapStorage;
 use crate::reader::{VaultConservationExt, VaultEpistasisExt, VaultLookupExt};
-use crate::stockholm::parse_stockholm_stream;
 use crate::writer::VaultWriter;
 use pvault_core::types::TopologyMode;
+use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
 
 fn build_test_phylogeny_vault() -> (tempfile::TempDir, VaultReader<LocalMmapStorage>) {

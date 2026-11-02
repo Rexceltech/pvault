@@ -17,9 +17,9 @@ use pvault_core::packed::{
     unpack_residue_at, unpack_residues_5bit,
 };
 use pvault_core::search::{
-    AlignerScratch, MurphyGroup, PrefilterOutcome, PrositePattern, QueryKmerScorer,
-    align_query_to_centroid, align_query_to_centroid_with_threshold,
-    extract_open_syncmers_packed_5bit, extract_open_syncmers_residues,
+    AlignerScratch, MurphyGroup, PrefilterOutcome, QueryKmerScorer, align_query_to_centroid,
+    align_query_to_centroid_with_threshold, extract_open_syncmers_packed_5bit,
+    extract_open_syncmers_residues,
 };
 use pvault_core::simd::{max_u16_64, max_u16_64_scalar, visit_packed_residues_5bit};
 use pvault_core::types::{
@@ -79,22 +79,7 @@ fn test_niche_and_pod_sizes() {
 }
 
 #[test]
-fn test_prosite_and_aligner() {
-    let pat = PrositePattern::compile("[LIVM]-x(2)-G-{P}-[ST]").unwrap();
-    let seq: Vec<Residue> = b"ACDLKAGASTW"
-        .iter()
-        .map(|&b| Residue::from_ascii(b).unwrap())
-        .collect();
-    assert!(pat.is_match(&seq));
-    let packed = pack_residues_5bit(&seq);
-    assert!(pat.is_match_packed(&packed, u16::try_from(seq.len()).unwrap()));
-
-    let non_match: Vec<Residue> = b"ACDLKAGPSTW"
-        .iter()
-        .map(|&b| Residue::from_ascii(b).unwrap())
-        .collect();
-    assert!(!pat.is_match(&non_match));
-
+fn test_aligner() {
     let q: Vec<Residue> = b"MKTIIALSYIFCLVFA"
         .iter()
         .map(|&b| Residue::from_ascii(b).unwrap())
@@ -395,20 +380,6 @@ proptest! {
         } else {
             prop_assert!(sync_unpacked.is_empty());
         }
-
-        // Verify that unrolled 8-residue SWAR `is_match_packed` (both `optional_pos_mask == 0`
-        // and `optional_pos_mask != 0`) matches `is_match(&centroid)` across arbitrary lengths (`0..=40`).
-        let fixed_pat = PrositePattern::compile("[ACDEFG]-x(2)-[HIKLMN]-[PQRSTV]").unwrap();
-        let var_pat = PrositePattern::compile("[ACDEFG]-x(1,3)-[HIKLMN]").unwrap();
-        let c_len_u16 = u16::try_from(centroid.len()).unwrap();
-        prop_assert_eq!(
-            fixed_pat.is_match_packed(&packed_c, c_len_u16),
-            fixed_pat.is_match(&centroid)
-        );
-        prop_assert_eq!(
-            var_pat.is_match_packed(&packed_c, c_len_u16),
-            var_pat.is_match(&centroid)
-        );
     }
 }
 
@@ -466,29 +437,16 @@ fn test_murphy_group_exhaustive_mapping_all_26_residues() {
 }
 
 #[test]
-fn test_motif_spans_evalue_comp_bias_and_entropy_core() {
+fn test_evalue_comp_bias_and_entropy_core() {
     use pvault_core::search::{
-        CompositionBiasMode, EValueThreshold, MotifSpan, ScoringMode,
-        align_query_to_centroid_with_options, compute_karlin_altschul_stats,
+        CompositionBiasMode, EValueThreshold, ScoringMode, align_query_to_centroid_with_options,
+        compute_karlin_altschul_stats,
     };
-    assert_eq!(core::mem::size_of::<Option<MotifSpan>>(), 4);
     assert_eq!(core::mem::size_of::<Option<CompositionBiasMode>>(), 1);
     assert_eq!(core::mem::size_of::<Option<ScoringMode>>(), 1);
     assert!(EValueThreshold::new(1e-5).is_some());
     assert!(EValueThreshold::new(-1.0).is_none());
     assert!(EValueThreshold::new(f64::NAN).is_none());
-
-    // PROSITE span extraction (fixed + variable-length)
-    let pat = PrositePattern::compile("C-x(2,4)-C").unwrap();
-    let seq: Vec<Residue> = b"AACGGCAACAGGGCA"
-        .iter()
-        .map(|&b| Residue::from_ascii(b).unwrap())
-        .collect();
-    let spans = pat.find_all_spans(&seq);
-    assert_eq!(spans.len(), 3);
-    assert_eq!((spans[0].start_pos.get(), spans[0].end_pos.get()), (3, 6));
-    assert_eq!((spans[1].start_pos.get(), spans[1].end_pos.get()), (6, 9));
-    assert_eq!((spans[2].start_pos.get(), spans[2].end_pos.get()), (9, 14));
 
     // Karlin-Altschul monotonicity
     let ka_low = compute_karlin_altschul_stats(50, 200, 200, 100_000);

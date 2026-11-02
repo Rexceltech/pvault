@@ -1678,7 +1678,7 @@ mod tests {
 
         for probe in probes {
             let mut expected = Vec::new();
-            idx.scan_accession_stem_matches(probe, limit, |e| {
+            SortedStemJoinCursor::new(&idx).scan_stem_matches(probe, limit, |e| {
                 expected.push((
                     e.seq_id,
                     e.stem_with_species.to_owned(),

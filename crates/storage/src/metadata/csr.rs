@@ -68,30 +68,6 @@ impl CsrStringSpool {
         }
     }
 
-    /// Constructs an in-memory `CsrStringSpool` from a slice of strings.
-    #[must_use]
-    pub fn from_strings<S: AsRef<str>>(items: &[S]) -> Self {
-        let total: usize = items.iter().map(|s| s.as_ref().len()).sum();
-        let mut offsets_mem = Vec::with_capacity(items.len() + 1);
-        let mut bytes_mem = Vec::with_capacity(total);
-        offsets_mem.push(0u64);
-        for item in items {
-            bytes_mem.extend_from_slice(item.as_ref().as_bytes());
-            offsets_mem.push(bytes_mem.len() as u64);
-        }
-        Self {
-            count: u32::try_from(items.len()).unwrap_or(u32::MAX),
-            total_bytes: bytes_mem.len() as u64,
-            window_base_idx: 0,
-            window_base_byte: 0,
-            offsets_mem,
-            bytes_mem,
-            match_scratch: Vec::new(),
-            offsets_spool: None,
-            bytes_spool: None,
-        }
-    }
-
     #[inline]
     #[must_use]
     pub const fn len(&self) -> u32 {

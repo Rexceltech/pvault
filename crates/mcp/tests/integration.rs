@@ -13,8 +13,8 @@ use pvault_mcp::{
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
-use pvault_storage::stockholm::parse_stockholm_stream;
 use pvault_storage::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::io::Cursor;

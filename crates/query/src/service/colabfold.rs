@@ -14,10 +14,10 @@ use crate::p3d::{
 };
 use crate::reader::export::subsample_exported_a3m_rows;
 use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit, VaultSearchExt};
-use crate::reader::{MsaHeaderFormat, MsaSubsamplingMode};
+use crate::reader::{MsaHeaderFormat, MsaSubsamplingMode, StructureVaultSearchExt};
 use bytes::Bytes;
 use core::fmt::Write as _;
-use pvault_3d::pdb_ingest::{MmcifTemplateExportSpec, format_mmcif_template};
+use pvault_3d::export::{MmcifTemplateExportSpec, format_mmcif_template};
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{P3dChainId, Percentage, Residue, SeqHash64, SoaStructure3dView};
 use std::collections::HashSet;

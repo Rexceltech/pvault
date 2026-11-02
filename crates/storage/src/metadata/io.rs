@@ -37,11 +37,6 @@ pub fn write_byte_slice_u64_io<W: Write>(out: &mut W, slice: &[u8]) -> std::io::
 }
 
 #[inline]
-pub fn write_str_io<W: Write>(out: &mut W, s: &str) -> anyhow::Result<()> {
-    write_byte_slice_io(out, s.as_bytes())
-}
-
-#[inline]
 pub fn write_bitmap_io<W: Write>(out: &mut W, bm: &RoaringBitmap) -> anyhow::Result<()> {
     let len = u32::try_from(bm.serialized_size())?;
     write_u32_io(out, len)?;
@@ -138,32 +133,4 @@ pub fn read_pod_raw_slice<'a, T: bytemuck::Pod>(
 ) -> anyhow::Result<&'a [u8]> {
     let (span, _) = read_pod_span::<T>(bytes, cursor)?;
     Ok(&bytes[span])
-}
-
-#[inline]
-pub fn read_pod_vec<T: bytemuck::Pod>(bytes: &[u8], cursor: &mut usize) -> anyhow::Result<Vec<T>> {
-    let slice = read_pod_raw_slice::<T>(bytes, cursor)?;
-    let count = slice.len() / core::mem::size_of::<T>();
-    let mut vec = vec![T::zeroed(); count];
-    bytemuck::cast_slice_mut(&mut vec).copy_from_slice(slice);
-    Ok(vec)
-}
-
-#[inline]
-pub fn read_byte_vec(bytes: &[u8], cursor: &mut usize) -> anyhow::Result<Vec<u8>> {
-    Ok(read_slice(bytes, cursor)?.to_vec())
-}
-
-#[inline]
-pub fn read_str(bytes: &[u8], cursor: &mut usize) -> anyhow::Result<String> {
-    let slice = read_slice(bytes, cursor)?;
-    Ok(std::str::from_utf8(slice)?.to_string())
-}
-
-#[inline]
-pub fn read_bitmap(bytes: &[u8], cursor: &mut usize) -> anyhow::Result<RoaringBitmap> {
-    let slice = read_slice(bytes, cursor)?;
-    let mut bm = RoaringBitmap::deserialize_unchecked_from(slice)?;
-    bm.remove_run_compression();
-    Ok(bm)
 }

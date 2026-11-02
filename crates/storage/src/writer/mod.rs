@@ -19,23 +19,132 @@ use crate::format::{
     compute_header_crc32c, dom_sidecar_companion_path, pvpack_companion_path,
 };
 use crate::metadata::{
-    CsrStringSpool, HeaderPageCodec, MetadataSectionOutput, StreamingMetadataBuilder,
+    CsrStringSpool, HeaderPageCodec, MetadataSectionOutput, PreDecomposedMemberMeta,
+    StreamingMetadataBuilder,
 };
 use crate::spool::{
     SectionPayload, StagingTargetGuard, preallocate_file, staging_path, write_zero_padding,
 };
-use crate::stockholm::IngestCluster;
 use crate::syncmer_index::SyncmerIndexSink;
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance, DualBatchTrigger,
-    PROVENANCE_BLOCK_OFFSET, RawClusterMeta, RawProvenanceBlock, RawSectionDescriptor, SectionKind,
-    ShardId, TopologyMode, expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len,
+    EntropyBin, PROVENANCE_BLOCK_OFFSET, RawClusterMeta, RawProvenanceBlock, RawSectionDescriptor,
+    RawSeqBiophys, Residue, SectionKind, SequenceDelta, ShardId, TaxId, TopologyMode,
+    expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+/// Parsed member sequence within an ingested cluster.
+#[derive(Clone, Debug)]
+pub struct IngestMember {
+    pub accession: String,
+    pub description: String,
+    pub tax_id: Option<TaxId>,
+    pub seq_len: u16,
+    pub pct_id_to_centroid: u8,
+    pub cov_to_centroid: u8,
+    /// `None` for the Centroid (`member_idx == 0`), `Some(SequenceDelta)` for members `1..member_count`.
+    pub delta_from_centroid: Option<SequenceDelta>,
+    /// Optional pre-decomposed header metadata (e.g. from Pass 2 unified spool).
+    pub pre_meta: Option<PreDecomposedMemberMeta>,
+    /// Optional pre-computed sequence biophysics (e.g. from Pass 2 unified spool or aligned slice).
+    pub pre_biophys: Option<RawSeqBiophys>,
+}
+
+impl IngestMember {
+    /// Constructs the canonical centroid member (`member_idx == 0`, `100%` identity & coverage, `delta_from_centroid = None`).
+    #[inline]
+    #[must_use]
+    pub const fn centroid(
+        accession: String,
+        description: String,
+        tax_id: Option<TaxId>,
+        seq_len: u16,
+    ) -> Self {
+        Self {
+            accession,
+            description,
+            tax_id,
+            seq_len,
+            pct_id_to_centroid: 100,
+            cov_to_centroid: 100,
+            delta_from_centroid: None,
+            pre_meta: None,
+            pre_biophys: None,
+        }
+    }
+
+    /// Constructs a non-centroid aligned member (`member_idx >= 1`) with an explicit `SequenceDelta` relative to `C_k`.
+    #[inline]
+    #[must_use]
+    pub const fn aligned_member(
+        accession: String,
+        description: String,
+        tax_id: Option<TaxId>,
+        seq_len: u16,
+        pct_id_to_centroid: u8,
+        cov_to_centroid: u8,
+        delta: SequenceDelta,
+    ) -> Self {
+        Self {
+            accession,
+            description,
+            tax_id,
+            seq_len,
+            pct_id_to_centroid,
+            cov_to_centroid,
+            delta_from_centroid: Some(delta),
+            pre_meta: None,
+            pre_biophys: None,
+        }
+    }
+}
+
+/// Complete self-contained cluster ready for `VaultWriter` ingestion.
+#[derive(Clone, Debug)]
+pub struct IngestCluster {
+    pub family_accession: String,
+    pub family_id_name: String,
+    pub centroid: Vec<Residue>,
+    pub col_entropy_bins: Vec<EntropyBin>,
+    /// `members[0]` is always the Centroid (`C_k`)!
+    pub members: Vec<IngestMember>,
+}
+
+impl IngestCluster {
+    /// Estimates the in-memory footprint (in bytes) of this unencoded `IngestCluster`.
+    #[inline]
+    #[must_use]
+    pub fn estimated_byte_footprint(&self) -> u64 {
+        let base = 96u64
+            + (self.family_accession.len() as u64)
+            + (self.family_id_name.len() as u64)
+            + (self.centroid.len() as u64) * 2;
+        let members_bytes: u64 = self
+            .members
+            .iter()
+            .map(|m| {
+                let ops_len = m.delta_from_centroid.as_ref().map_or(0, |d| d.ops.len());
+                64u64
+                    + (m.accession.len() as u64)
+                    + (m.description.len() as u64)
+                    + (ops_len as u64) * 8
+            })
+            .sum();
+        base.saturating_add(members_bytes)
+    }
+
+    /// Computes the computational work weight (`member_count * max(centroid_len, 1)`) for Rayon scheduling.
+    #[inline]
+    #[must_use]
+    pub fn work_weight(&self) -> u64 {
+        (self.members.len() as u64).saturating_mul(self.centroid.len().max(1) as u64)
+    }
+}
 
 const CALIBRATION_MIN_CLUSTERS: usize = 512;
 const ENCODE_BATCH_CLUSTERS: usize = 8_192;

@@ -16,4 +16,5 @@ bench = false
 [dependencies]
 pvault-core.workspace = true
 pvault-storage.workspace = true
+pvault-ingest.workspace = true
 anyhow.workspace = true

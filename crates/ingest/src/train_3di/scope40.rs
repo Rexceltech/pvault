@@ -1,9 +1,6 @@
 //! `SCOPe40` Structural Homology Sensitivity Benchmark (`AUC_1st_FP` at Family, Superfamily, and
 //! Fold Levels) (`pvault_storage::p3d::train_3di::scope40`).
 
-use crate::backend::VaultStorage;
-use crate::p3d::backend::LocalP3dMmapStorage;
-use crate::p3d::reader::StructureVaultReader;
 use pvault_3d::state3di::{extract_3di_sequence_with_weights, extract_legacy_grid_3di_sequence};
 use pvault_3d::state3di_weights::VqVaeEncoderWeights;
 use pvault_core::search::{
@@ -11,6 +8,9 @@ use pvault_core::search::{
     homolog_centroid_len_bounds, score_joint_1d_3di_with_scores_into_scratch,
 };
 use pvault_core::types::{ByteExtent, P3dChainId, Residue, SeqId, State3Di};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+use pvault_storage::p3d::reader::StructureVaultReader;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 

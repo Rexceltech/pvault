@@ -1154,9 +1154,9 @@ dependencies = [
  "lz4_flex",
  "memmap2",
  "nonmax",
+ "pvault-3d",
  "pvault-codec",
  "pvault-core",
- "pvault-query",
  "pvault-storage",
  "pvault-test-utils",
  "rayon",
@@ -1243,6 +1243,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "pvault-core",
+ "pvault-ingest",
  "pvault-storage",
 ]
 

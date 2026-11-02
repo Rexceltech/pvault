@@ -1,6 +1,15 @@
 //! `pvault-ingest`: Streaming Corpus Ingestion Engine (Stockholm, `.a3m`, `.a3m.tar.gz`,
-//! `MMseqs2` `ffindex`/`ffdata`, `FASTA + cluster.tsv`, and 4-File `ColabFold` Quartets).
+//! `MMseqs2` `ffindex`/`ffdata`, `FASTA + cluster.tsv`, 4-File `ColabFold` Quartets,
+//! PDB/mmCIF 3D Structure Ingestion, and 3Di Codebook Training).
 
 pub mod a3m_ingest;
+pub mod p3d_ingest;
+pub mod pdb_ingest;
+pub mod stockholm;
+pub mod train_3di;
+
 pub use a3m_ingest::*;
-pub use pvault_storage::stockholm;
+pub use p3d_ingest::*;
+pub use pdb_ingest::*;
+pub use stockholm::*;
+pub use train_3di::*;

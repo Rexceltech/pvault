@@ -6,11 +6,11 @@ use crate::protocol::{
     FilterProjectionMask, LookupProjectionMask, McpExportFormat, OverviewProjectionMask,
     SearchProjectionMask,
 };
-use pvault_core::search::PrositePattern;
 use pvault_core::types::{Residue, SeqId};
 use pvault_query::dsl::{
     FieldPredicate, FilterExpr, FilterSortOrder, FilteredSeqRecordDto, PredicatePolarity,
 };
+use pvault_query::prosite::PrositePattern;
 use pvault_query::service::{
     HomologClusterHitDto, MetadataFilterSummaryDto, MotifSpanDto, P3dStructuralSearchHitDto,
     PrositeSampleHitDto, SequenceLookupRecordDto, VaultOverviewDto,

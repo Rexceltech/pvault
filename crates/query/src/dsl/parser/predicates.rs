@@ -1,6 +1,6 @@
 //! Predicate Productions & Scalar Value Parsers (`pvault_query::dsl::parser::predicates`).
 
-use pvault_core::search::PrositePattern;
+use crate::prosite::PrositePattern;
 use pvault_core::types::{
     ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
 };

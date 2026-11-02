@@ -710,9 +710,9 @@ mod tests {
     use super::*;
     use crate::backend::LocalMmapStorage;
     use crate::reader::VaultReader;
-    use crate::stockholm::parse_stockholm_stream;
     use crate::writer::VaultWriter;
     use pvault_core::types::TopologyMode;
+    use pvault_test_utils::parse_stockholm_stream;
     use std::io::Cursor;
     use std::sync::Arc;
 

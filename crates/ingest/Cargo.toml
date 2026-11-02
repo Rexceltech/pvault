@@ -16,6 +16,7 @@ bench = false
 [dependencies]
 pvault-core.workspace = true
 pvault-codec.workspace = true
+pvault-3d.workspace = true
 pvault-storage.workspace = true
 bytemuck.workspace = true
 memmap2.workspace = true
@@ -33,7 +34,6 @@ serde.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-pvault-query.workspace = true
 pvault-test-utils.workspace = true
 
 [[bench]]

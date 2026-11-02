@@ -3,9 +3,9 @@
 
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::types::{Residue, SubRank, TopologyMode};
+pub use pvault_ingest::stockholm::{IngestCluster, IngestMember, parse_stockholm_stream};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
-use pvault_storage::stockholm::parse_stockholm_stream;
 use pvault_storage::writer::VaultWriter;
 use std::fmt::Write as _;
 use std::fs;

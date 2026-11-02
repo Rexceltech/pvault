@@ -14,13 +14,13 @@ use pvault_query::colabfold::{
     MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery, ParalogPairingStrategy,
     TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz,
 };
-use pvault_query::reader::{MsaHeaderFormat, VaultReader, VaultSearchExt};
+use pvault_query::reader::{MsaHeaderFormat, StructureVaultSearchExt, VaultReader, VaultSearchExt};
 use pvault_query::spool::SectionPayload;
-use pvault_query::stockholm::parse_stockholm_stream;
 use pvault_query::syncmer_index::{
     SyncmerIndexSink, SyncmerIndexView, query_syncmer_shortlist_with_gate,
 };
 use pvault_query::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
 use std::io::{Cursor, Read};
 use std::num::NonZeroU32;
 
@@ -384,8 +384,8 @@ fn test_syncmer_stage0_prunes_giant_centroid_sponge() -> anyhow::Result<()> {
 
 #[test]
 fn test_prosite_strict_syncmer_anchor_prefilter_and_parallel_scan() -> anyhow::Result<()> {
-    use pvault_core::search::PrositePattern;
     use pvault_core::types::TaxId;
+    use pvault_query::prosite::PrositePattern;
 
     let dir = tempfile::tempdir()?;
     let vault_path = dir.path().join("prosite_test.pvault");

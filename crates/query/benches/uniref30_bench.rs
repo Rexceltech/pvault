@@ -14,18 +14,19 @@ use pvault_codec::delta_codec::{
     DeltaDecodeContext, decode_record_to_a3m_sliced_with_lut_into,
     decode_record_to_a3m_with_lut_into,
 };
-use pvault_core::search::PrositePattern;
 use pvault_core::types::{
     CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, LengthBucket, Residue, SeqId,
 };
 use pvault_query::dsl::FilterPageRequest;
+use pvault_query::prosite::PrositePattern;
 use pvault_query::reader::lookup::ColumnConstraint;
 use pvault_query::reader::tree::{
     AsrSubstitutionModel, PhylogeneticTree, TreeBuildQuery, TreeNodeId, TreeNodeKind,
 };
 use pvault_query::reader::{
-    CentroidProfile, CladeConservationProfile, VaultConservationExt, VaultEpistasisExt,
-    VaultLookupExt, VaultSearchExt, VaultTreeExt,
+    CentroidProfile, CladeConservationProfile, ClusterFacetFilter, MsaExportQuery, MsaHeaderFormat,
+    MsaProjectionMode, VaultConservationExt, VaultEpistasisExt, VaultExportExt, VaultLookupExt,
+    VaultSearchExt, VaultTreeExt,
 };
 use pvault_query::service::MetadataFilterSpec;
 use pvault_storage::backend::VaultStorage;
@@ -439,11 +440,18 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
     c.bench_function("uniref30_cluster_150_msa_a3m", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
-        let cid_150 = sample_clusters().m150;
+        let q = MsaExportQuery {
+            cluster_id: sample_clusters().m150,
+            mode: MsaProjectionMode::CentroidAnchored,
+            filter: ClusterFacetFilter::default(),
+            cols: None,
+            max_rows: None,
+            header_format: MsaHeaderFormat::OrdinalSeqId,
+        };
         b.iter(|| {
             let rows = reader
-                .reconstruct_cluster_a3m(black_box(cid_150), 0, 0)
-                .expect("reconstruct_cluster_a3m 150");
+                .export_cluster_a3m(black_box(&q))
+                .expect("export_cluster_a3m 150");
             black_box(rows.len())
         });
     });
@@ -451,11 +459,18 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
     c.bench_function("uniref30_cluster_2000_msa_a3m", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
-        let cid_2000 = sample_clusters().m2000;
+        let q = MsaExportQuery {
+            cluster_id: sample_clusters().m2000,
+            mode: MsaProjectionMode::CentroidAnchored,
+            filter: ClusterFacetFilter::default(),
+            cols: None,
+            max_rows: None,
+            header_format: MsaHeaderFormat::OrdinalSeqId,
+        };
         b.iter(|| {
             let rows = reader
-                .reconstruct_cluster_a3m(black_box(cid_2000), 0, 0)
-                .expect("reconstruct_cluster_a3m 2000");
+                .export_cluster_a3m(black_box(&q))
+                .expect("export_cluster_a3m 2000");
             black_box(rows.len())
         });
     });
@@ -463,11 +478,18 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
     c.bench_function("uniref30_cluster_6000_msa_a3m", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();
-        let cid_6000 = sample_clusters().m6000;
+        let q = MsaExportQuery {
+            cluster_id: sample_clusters().m6000,
+            mode: MsaProjectionMode::CentroidAnchored,
+            filter: ClusterFacetFilter::default(),
+            cols: None,
+            max_rows: None,
+            header_format: MsaHeaderFormat::OrdinalSeqId,
+        };
         b.iter(|| {
             let rows = reader
-                .reconstruct_cluster_a3m(black_box(cid_6000), 0, 0)
-                .expect("reconstruct_cluster_a3m 6000");
+                .export_cluster_a3m(black_box(&q))
+                .expect("export_cluster_a3m 6000");
             black_box(rows.len())
         });
     });

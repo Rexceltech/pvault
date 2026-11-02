@@ -14,19 +14,21 @@ use pvault_codec::delta_codec::{
     decode_record_to_a3m_with_lut_into,
 };
 use pvault_core::packed::packed_5bit_byte_len;
-use pvault_core::search::{PrositePattern, QueryKmerScorer, align_query_to_centroid};
+use pvault_core::search::{QueryKmerScorer, align_query_to_centroid};
 use pvault_core::types::{
     CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, LengthBucket, Residue, SeqId,
     SequenceDelta,
 };
 use pvault_query::dsl::{FilterExpr, FilterPageRequest};
+use pvault_query::prosite::PrositePattern;
 use pvault_query::reader::lookup::ColumnConstraint;
 use pvault_query::reader::tree::{
     AsrSubstitutionModel, PhylogeneticTree, TreeBuildQuery, TreeNodeId, TreeNodeKind,
 };
 use pvault_query::reader::{
-    CentroidProfile, CladeConservationProfile, VaultConservationExt, VaultEpistasisExt,
-    VaultLookupExt, VaultSearchExt, VaultTreeExt,
+    CentroidProfile, CladeConservationProfile, ClusterFacetFilter, MsaExportQuery, MsaHeaderFormat,
+    MsaProjectionMode, VaultConservationExt, VaultEpistasisExt, VaultExportExt, VaultLookupExt,
+    VaultSearchExt, VaultTreeExt,
 };
 use pvault_query::service::MetadataFilterSpec;
 use pvault_storage::backend::VaultStorage;
@@ -404,14 +406,6 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                 black_box(out.len())
             });
         });
-
-        c.bench_function("pfam_seed_list_species_counts_top25", |b| {
-            let seed_meta = common::pfam_seed_reader().metadata();
-            b.iter(|| {
-                let counts = seed_meta.list_species_counts(black_box(25));
-                black_box(counts.len())
-            });
-        });
     }
 }
 
@@ -460,10 +454,18 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
         c.bench_function("pfam_seed_cluster0_msa_a3m", |b| {
             common::ensure_rayon_pool();
             let seed_reader = common::pfam_seed_reader();
+            let q = MsaExportQuery {
+                cluster_id: cid0,
+                mode: MsaProjectionMode::CentroidAnchored,
+                filter: ClusterFacetFilter::default(),
+                cols: None,
+                max_rows: None,
+                header_format: MsaHeaderFormat::OrdinalSeqId,
+            };
             b.iter(|| {
                 let rows = seed_reader
-                    .reconstruct_cluster_a3m(black_box(cid0), 0, 0)
-                    .expect("reconstruct_cluster_a3m");
+                    .export_cluster_a3m(black_box(&q))
+                    .expect("export_cluster_a3m");
                 black_box(rows.len())
             });
         });

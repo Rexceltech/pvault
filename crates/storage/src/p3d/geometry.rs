@@ -8,11 +8,11 @@ use super::format::{
 use super::reader::StructureVaultReader;
 use crate::backend::VaultStorage;
 use pvault_3d::conf_delta::ConformationDelta;
+use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
 use pvault_3d::nerf::{
     ANCHOR_STRIDE, AnchoredTorsionFrame, BackboneResidueAtoms, LddtInclusionRadius,
     compute_backbone_rmsd, compute_ca_lddt, compute_kabsch_tm_score, dist_sq,
 };
-use pvault_3d::pdb_ingest::{PdbExportSpec, format_pdb_with_provenance};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::types::{ByteExtent, P3dChainId, Residue, State3Di};
 

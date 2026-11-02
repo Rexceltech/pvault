@@ -1,7 +1,7 @@
 //! LPT Work-Balanced Parallel Cluster Encoding (`pvault_storage::writer::parallel_encode`).
 
+use super::{IngestCluster, IngestMember};
 use crate::metadata::PreDecomposedMemberMeta;
-use crate::stockholm::{IngestCluster, IngestMember};
 use pvault_codec::delta_codec::{DeltaEncodeScratch, encode_delta_record_with_scratch};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::delta::decode_sequence_into;

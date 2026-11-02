@@ -17,6 +17,7 @@ pub use federated_filter::{
 use crate::backend::VaultStorage;
 use crate::dsl::FilterPageRequest;
 use crate::p3d::{AccessionDomainQuery, CrossTableJoinKey};
+use crate::prosite::PrositePattern;
 use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
     ColumnConstraint, ColumnEpistasisReport, HomologSearchParams, LookupQuery, PrositeScanMode,
@@ -28,7 +29,6 @@ use crate::service::{
     PrositeSearchDto, SearchResultWithBitmap, SequenceLookupRecordDto, VaultService,
 };
 use bytes::Bytes;
-use pvault_core::search::PrositePattern;
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, FamilyId, Percentage, Residue, SeqHash64, SeqId, TaxId,
 };

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::allow_attributes,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Integration test assertions"
+)]
 #![expect(
     clippy::cast_possible_truncation,
     reason = "Test harness synthetic sequence and cluster indices"
@@ -5,22 +11,62 @@
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_a3m_with_lut_into};
 use pvault_core::delta::{CigarOp, CigarParser, decode_cigar_to_delta, strip_a3m_row};
-use pvault_core::types::{CentroidPos, ClusterId, Residue, TaxId, TopologyMode};
+use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len, unpack_residues_5bit};
+use pvault_core::types::{CentroidPos, ClusterId, FamilyId, Residue, SeqId, TaxId, TopologyMode};
 use pvault_ingest::a3m_ingest::{
     ClusterBucketId, ColabFoldTsvQuartet, CorpusSeqSpan, IngestFormat, IngestSource, MemberSeqId,
     MidBucketRouter, MidBucketSlot, PackedHeaderSpan, PackedRecordSpan, QuartetCorpusLimits,
-    ingest_from_source, pack_residues_5bit, packed_5bit_byte_len,
-    parse_colabfold_tsv_quartet_with_limits, parse_mmseqs_ffindex, unpack_residues_5bit,
+    ingest_from_source, parse_colabfold_tsv_quartet_with_limits, parse_mmseqs_ffindex,
 };
-use pvault_query::backend::LocalMmapStorage;
-use pvault_query::reader::{ClusterSelector, LookupQuery, VaultLookupExt, VaultReader};
-use pvault_query::stockholm::parse_stockholm_stream;
-use pvault_query::writer::VaultWriter;
+use pvault_ingest::stockholm::parse_stockholm_stream;
+use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
+use pvault_storage::reader::VaultReader;
+use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::generate_stockholm_corpus;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Cursor, Write as _};
+
+fn decode_cluster_a3m_rows<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+) -> Vec<Vec<u8>> {
+    let view = reader.index_view();
+    let meta = view.cluster_meta(cluster_id).unwrap();
+    let profile = reader.unpack_centroid_profile(cluster_id).unwrap();
+    let extent = meta.delta_extent().unwrap();
+    let block_bytes = reader.storage().fetch_extent(extent).unwrap();
+    let first_id = meta.first_seq_id;
+    let count = meta.member_count;
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+
+    (0..count)
+        .map(|m_idx| {
+            let seq_id = SeqId::new(first_id + m_idx).unwrap();
+            let (entry, role) = view
+                .resolve_cluster_member_with_id(cluster_id, &meta, seq_id)
+                .unwrap();
+            let Some(rec) = role.slice_from_block(&block_bytes) else {
+                let mut a3m_ascii = Vec::with_capacity(profile.residues.len());
+                pvault_core::simd::extend_residues_ascii_upper(&mut a3m_ascii, &profile.residues);
+                return a3m_ascii;
+            };
+            let ctx = DeltaDecodeContext {
+                tables,
+                luts,
+                centroid: &profile.residues,
+                col_entropy_bins: &profile.entropy_bins,
+                pct_id_to_centroid: entry.pct_id_to_centroid,
+            };
+            let mut a3m_ascii = Vec::with_capacity(profile.residues.len() + 8);
+            decode_record_to_a3m_with_lut_into(&ctx, rec, &mut a3m_ascii).unwrap();
+            a3m_ascii
+        })
+        .collect()
+}
 
 fn write_ustar_entry(archive: &mut Vec<u8>, name: &str, typeflag: u8, payload: &[u8]) {
     let mut hdr = [0u8; 512];
@@ -97,28 +143,18 @@ ACDEFWGH-KLM\n";
     assert_eq!(reader_a3m.index_view().header().num_clusters, 2);
     assert_eq!(reader_a3m.index_view().header().num_seqs, 5);
     assert_eq!(
-        reader_a3m
-            .resolve_cluster(ClusterSelector::ByFamily("PF90001"))
-            .unwrap(),
-        ClusterId::new(0).unwrap()
+        reader_a3m.metadata().resolve_family_name("PF90001"),
+        FamilyId::new(0)
     );
 
-    let c0_rows = reader_a3m
-        .reconstruct_cluster_a3m(ClusterId::new(0).unwrap(), 0, 0)
-        .unwrap();
+    let c0_rows = decode_cluster_a3m_rows(&reader_a3m, ClusterId::new(0).unwrap());
     assert_eq!(c0_rows.len(), 3);
+    assert_eq!(std::str::from_utf8(&c0_rows[0]).unwrap(), "MKTIIALSYIFCLV");
     assert_eq!(
-        std::str::from_utf8(&c0_rows[0].a3m_ascii).unwrap(),
-        "MKTIIALSYIFCLV"
-    );
-    assert_eq!(
-        std::str::from_utf8(&c0_rows[1].a3m_ascii).unwrap(),
+        std::str::from_utf8(&c0_rows[1]).unwrap(),
         "MKT-IALacSYIFWLV"
     );
-    assert_eq!(
-        std::str::from_utf8(&c0_rows[2].a3m_ascii).unwrap(),
-        "MKTVIALSYIF-LV"
-    );
+    assert_eq!(std::str::from_utf8(&c0_rows[2]).unwrap(), "MKTVIALSYIF-LV");
 
     for (seq_id, tax) in [(0u32, 9606u32), (1, 10090), (2, 83333)] {
         assert!(
@@ -128,11 +164,9 @@ ACDEFWGH-KLM\n";
         );
     }
 
-    let c1_rows = reader_a3m
-        .reconstruct_cluster_a3m(ClusterId::new(1).unwrap(), 0, 0)
-        .unwrap();
+    let c1_rows = decode_cluster_a3m_rows(&reader_a3m, ClusterId::new(1).unwrap());
     assert_eq!(
-        strip_a3m_row(&c1_rows[1].a3m_ascii).unwrap(),
+        strip_a3m_row(&c1_rows[1]).unwrap(),
         strip_a3m_row(b"ACDEFwGHKLM").unwrap()
     );
     let _ = fs::remove_dir_all(&temp_dir);
@@ -186,10 +220,8 @@ fn test_tar_gz_ingestion_roundtrip() {
 
     let reader_tar = VaultReader::open(LocalMmapStorage::open(&vault_tar_path).unwrap()).unwrap();
     assert_eq!(
-        reader_tar
-            .resolve_cluster(ClusterSelector::ByFamily("fam_pax_0002"))
-            .unwrap(),
-        ClusterId::new(1).unwrap()
+        reader_tar.metadata().resolve_family_name("fam_pax_0002"),
+        FamilyId::new(1)
     );
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -273,12 +305,17 @@ UniRef50_Q99999\tMEM_KIN_BACSU\n";
     assert_eq!(reader_fasta.index_view().header().num_clusters, 2);
     assert_eq!(reader_fasta.index_view().header().num_seqs, 4);
 
-    let looked_up = reader_fasta
-        .lookup_sequences(LookupQuery::ExactAccession("tr|A0A001|INS_MOUSE"))
+    let seq_id = reader_fasta
+        .metadata()
+        .lookup_accession("tr|A0A001|INS_MOUSE")
         .unwrap();
-    assert_eq!(looked_up.len(), 1);
+    let mut decoded_residues = Vec::new();
+    let mut cache = None;
+    reader_fasta
+        .decode_sequence_with_cluster_cache(seq_id, &mut cache, &mut decoded_residues)
+        .unwrap();
     assert_eq!(
-        looked_up[0].residues,
+        decoded_residues,
         strip_a3m_row(b"MALWMRFLPLLALLFLWESHPTQAFVKQHLCGSHLVEALYLVCGERGFFYTPKS").unwrap()
     );
 
@@ -317,10 +354,10 @@ fn test_spooled_sinks_and_colabfold_tsv_roundtrip() {
         VaultReader::open(LocalMmapStorage::open(&mono_spool_path).unwrap()).unwrap();
     for (c_idx, fam) in expected.iter().enumerate() {
         let cid = ClusterId::new(c_idx as u32).unwrap();
-        let rows = reader_spooled.reconstruct_cluster_a3m(cid, 0, 0).unwrap();
+        let rows = decode_cluster_a3m_rows(&reader_spooled, cid);
         assert_eq!(rows.len(), fam.len());
         for (m_idx, row) in rows.iter().enumerate() {
-            assert_eq!(&strip_a3m_row(&row.a3m_ascii).unwrap(), &fam[m_idx]);
+            assert_eq!(&strip_a3m_row(row).unwrap(), &fam[m_idx]);
         }
     }
 
@@ -361,16 +398,18 @@ ENV_0003\t>UNALIGNED_MEM OX=10090\tMALWMRFLPLLALLFLWESHPTQAFVKQHLCGSHLVEALYLVCGE
     assert_eq!(reader_tsv.index_view().header().num_clusters, 3);
     assert_eq!(reader_tsv.index_view().header().num_seqs, 6);
     assert_eq!(
-        reader_tsv
-            .resolve_cluster(ClusterSelector::ByFamily("ENV_0002"))
-            .unwrap(),
-        ClusterId::new(1).unwrap()
+        reader_tsv.metadata().resolve_family_name("ENV_0002"),
+        FamilyId::new(1)
     );
-    let hits = reader_tsv
-        .lookup_sequences(LookupQuery::ExactAccession("UNALIGNED_MEM"))
+    let hit_seq_id = reader_tsv
+        .metadata()
+        .lookup_accession("UNALIGNED_MEM")
         .unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].tax_id, TaxId::new(10090));
+    assert!(
+        reader_tsv
+            .filter_metadata(Some(TaxId::new(10090).unwrap()), None, None)
+            .contains(hit_seq_id.get())
+    );
 
     let cf_tar_gz_path = temp_dir.join("uniref30_2302.tar.gz");
     {
@@ -433,11 +472,9 @@ fn test_colabfold_cigar_quartet_roundtrip() {
 
     let reader_q = VaultReader::open(LocalMmapStorage::open(&q_vault_path).unwrap()).unwrap();
     assert_eq!(reader_q.index_view().header().num_seqs, 2);
-    let a3m_rows = reader_q
-        .reconstruct_cluster_a3m(ClusterId::new(0).unwrap(), 0, 0)
-        .unwrap();
+    let a3m_rows = decode_cluster_a3m_rows(&reader_q, ClusterId::new(0).unwrap());
     assert_eq!(a3m_rows.len(), 2);
-    assert_eq!(&a3m_rows[1].a3m_ascii, b"--DEFGHIKLMNP-QrVTVWY");
+    assert_eq!(&a3m_rows[1], b"--DEFGHIKLMNP-QrVTVWY");
 
     let _ = fs::remove_dir_all(&q_dir);
 }
@@ -583,11 +620,9 @@ fn test_unified_spool_5bit_and_out_of_order_headers() {
         .collect();
     for len in 1..=35 {
         let seq: Vec<Residue> = (0..len).map(|i| all_26[i % all_26.len()]).collect();
-        let mut packed = Vec::new();
-        pack_residues_5bit(&seq, &mut packed);
+        let packed = pack_residues_5bit(&seq);
         assert_eq!(packed.len(), packed_5bit_byte_len(len));
-        let mut unpacked = Vec::new();
-        unpack_residues_5bit(&packed, len, &mut unpacked).unwrap();
+        let unpacked = unpack_residues_5bit(&packed, len).unwrap();
         assert_eq!(unpacked, seq);
     }
 

@@ -3,22 +3,18 @@
 use super::VaultReader;
 use crate::backend::VaultStorage;
 use pvault_codec::delta_codec::{
-    DeltaDecodeContext, MemberMotifDecodeOutcome, decode_record_to_a3m_with_lut_into,
-    decode_record_to_aa_composition_with_lut,
+    DeltaDecodeContext, MemberMotifDecodeOutcome,
     decode_record_to_sequence_or_preserve_span_with_lut_into,
     decode_record_to_sequence_with_lut_into,
     decode_record_to_transitive_query_a3m_sliced_with_lut_into,
     decode_record_to_transitive_query_a3m_with_lut_into,
 };
-use pvault_core::biophysics::AaComposition;
 use pvault_core::delta::{transcode_to_a3m, transcode_to_a3m_into};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
-use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
     ByteExtent, ClusterId, ClusterMemberRole, ColumnWindow, EntropyBin, RawClusterMeta,
     RawSeqEntry, Residue, SeqId, SequenceDelta,
 };
-use rayon::prelude::*;
 
 /// Unpacked 1D centroid profile from Section 3 (`CentroidArena`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,216 +336,6 @@ impl<S: VaultStorage> VaultReader<S> {
         )
     }
 
-    /// Computes the 20-amino-acid composition [`AaComposition`] of `cluster_id`'s centroid directly
-    /// from the pinned Section 3 `CentroidArena` (zero I/O), reusing `scratch` to avoid heap allocation.
-    pub fn unpack_centroid_aa_composition_into(
-        &self,
-        cluster_id: ClusterId,
-        scratch: &mut Vec<Residue>,
-    ) -> anyhow::Result<AaComposition> {
-        let view = self.index_view();
-        let meta = view
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("Invalid ClusterId {}", cluster_id.get()))?;
-        let len = meta.centroid_len as usize;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
-        )]
-        let offset = meta.centroid_data_offset as usize;
-        let aa_bytes = packed_5bit_byte_len(len);
-        let aa_slice = view
-            .centroid_aa_arena()
-            .get(offset..offset + aa_bytes)
-            .ok_or_else(|| anyhow::anyhow!("Centroid AA slice out of bounds"))?;
-        if !unpack_residues_5bit_into(aa_slice, len, scratch) {
-            anyhow::bail!("Invalid 5-bit AA in CentroidArena");
-        }
-        Ok(AaComposition::from_residues(scratch))
-    }
-
-    /// Decodes a sequence `SeqId`'s 20-amino-acid composition [`AaComposition`] in $O(\Delta)$ time
-    /// without materializing the member `Vec<Residue>`, caching the active cluster's
-    /// [`CentroidProfile`], centroid [`AaComposition`], and coalesced Section 5 delta block across
-    /// contiguous ascending `SeqId`s.
-    pub fn decode_aa_composition_with_cluster_cache(
-        &self,
-        seq_id: SeqId,
-        current_cluster: &mut Option<(ClusterId, CentroidProfile, AaComposition, bytes::Bytes)>,
-    ) -> anyhow::Result<AaComposition> {
-        let view = self.index_view();
-        let cluster_id = view
-            .cluster_id_for_seq(seq_id)
-            .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
-        let cluster_meta = view
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("ClusterMeta missing"))?;
-        let (entry, role) = view
-            .resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)
-            .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
-
-        if current_cluster
-            .as_ref()
-            .is_none_or(|(cid, _, _, _)| *cid != cluster_id)
-        {
-            let profile = self.unpack_centroid_profile(cluster_id)?;
-            let centroid_comp = AaComposition::from_residues(&profile.residues);
-            *current_cluster = Some((cluster_id, profile, centroid_comp, bytes::Bytes::new()));
-        }
-        let (_, profile, centroid_comp, block_bytes) = current_cluster
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Cluster cache unexpectedly empty"))?;
-
-        match role {
-            ClusterMemberRole::Centroid => Ok(*centroid_comp),
-            ClusterMemberRole::DeltaRecord { .. } => {
-                if block_bytes.is_empty() {
-                    let extent = cluster_meta
-                        .delta_extent()
-                        .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-                    *block_bytes = self.storage.fetch_extent(extent)?;
-                }
-                let rec = role
-                    .slice_from_block(block_bytes)
-                    .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
-                let ctx = DeltaDecodeContext {
-                    tables: &view.header().global_rans_cdfs,
-                    luts: &self.decode_luts,
-                    centroid: &profile.residues,
-                    col_entropy_bins: &profile.entropy_bins,
-                    pct_id_to_centroid: entry.pct_id_to_centroid,
-                };
-                decode_record_to_aa_composition_with_lut(&ctx, *centroid_comp, rec)
-            }
-        }
-    }
-
-    /// Reconstructs all member sequences in `cluster_id` in **at most 1 contiguous byte-range read**,
-    /// decoding members in parallel via `rayon`.
-    pub fn reconstruct_cluster_sequences(
-        &self,
-        cluster_id: ClusterId,
-    ) -> anyhow::Result<Vec<(SeqId, Vec<Residue>)>> {
-        let view = self.index_view();
-        let meta = view
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
-        let profile = self.unpack_centroid_profile(cluster_id)?;
-        let extent = meta
-            .delta_extent()
-            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-        let owned_block;
-        let block_bytes: &[u8] = if let Some(slice) = self.storage.borrow_extent(extent)? {
-            slice
-        } else {
-            owned_block = self.storage.fetch_extent(extent)?;
-            &owned_block
-        };
-
-        let first_id = meta.first_seq_id;
-        let count = meta.member_count;
-        let tables = &view.header().global_rans_cdfs;
-        let luts = &*self.decode_luts;
-
-        (0..count)
-            .into_par_iter()
-            .with_min_len(64)
-            .map(|m_idx| {
-                let raw_id = first_id + m_idx;
-                let seq_id =
-                    SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-                let (entry, role) = view
-                    .resolve_cluster_member_with_id(cluster_id, &meta, seq_id)
-                    .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
-                let Some(rec) = role.slice_from_block(block_bytes) else {
-                    return Ok((seq_id, profile.residues.clone()));
-                };
-                let ctx = DeltaDecodeContext {
-                    tables,
-                    luts,
-                    centroid: &profile.residues,
-                    col_entropy_bins: &profile.entropy_bins,
-                    pct_id_to_centroid: entry.pct_id_to_centroid,
-                };
-                let mut seq = Vec::with_capacity(entry.seq_len as usize);
-                decode_record_to_sequence_with_lut_into(&ctx, rec, &mut seq)?;
-                Ok((seq_id, seq))
-            })
-            .collect()
-    }
-
-    /// Reconstructs the complete intra-cluster `.a3m` MSA for `cluster_id` in **1 contiguous byte-range read**
-    /// and zero dynamic programming, with optional zero-I/O `min_pct_id` and `min_cov`
-    /// diversity filtering via `RawSeqEntry`.
-    pub fn reconstruct_cluster_a3m(
-        &self,
-        cluster_id: ClusterId,
-        min_pct_id: u8,
-        min_cov: u8,
-    ) -> anyhow::Result<Vec<AlignedA3mRow>> {
-        let view = self.index_view();
-        let meta = view
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
-        let profile = self.unpack_centroid_profile(cluster_id)?;
-        let extent = meta
-            .delta_extent()
-            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-        let owned_block;
-        let block_bytes: &[u8] = if let Some(slice) = self.storage.borrow_extent(extent)? {
-            slice
-        } else {
-            owned_block = self.storage.fetch_extent(extent)?;
-            &owned_block
-        };
-
-        let first_id = meta.first_seq_id;
-        let count = meta.member_count;
-        let tables = &view.header().global_rans_cdfs;
-        let luts = &*self.decode_luts;
-
-        (0..count)
-            .into_par_iter()
-            .with_min_len(64)
-            .filter_map(|m_idx| {
-                let raw_id = first_id + m_idx;
-                let seq_id = SeqId::new(raw_id)?;
-                let entry = view.seq_entry_in_cluster(cluster_id, first_id, seq_id)?;
-                if m_idx > 0
-                    && (entry.pct_id_to_centroid < min_pct_id || entry.cov_to_centroid < min_cov)
-                {
-                    return None;
-                }
-                Some(raw_id)
-            })
-            .map(|raw_id| {
-                let seq_id =
-                    SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-                let (entry, role) = view
-                    .resolve_cluster_member_with_id(cluster_id, &meta, seq_id)
-                    .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
-                let Some(rec) = role.slice_from_block(block_bytes) else {
-                    let mut a3m_ascii = Vec::with_capacity(profile.residues.len());
-                    pvault_core::simd::extend_residues_ascii_upper(
-                        &mut a3m_ascii,
-                        &profile.residues,
-                    );
-                    return Ok(AlignedA3mRow { seq_id, a3m_ascii });
-                };
-                let ctx = DeltaDecodeContext {
-                    tables,
-                    luts,
-                    centroid: &profile.residues,
-                    col_entropy_bins: &profile.entropy_bins,
-                    pct_id_to_centroid: entry.pct_id_to_centroid,
-                };
-                let mut a3m_ascii = Vec::with_capacity(profile.residues.len() + 8);
-                decode_record_to_a3m_with_lut_into(&ctx, rec, &mut a3m_ascii)?;
-                Ok(AlignedA3mRow { seq_id, a3m_ascii })
-            })
-            .collect()
-    }
-
     /// Single-member transitive MSA projection into a caller-supplied `out` buffer:
     /// Resolves `seq_id` inside `tctx.meta`, streams `Delta(C_k -> S_i)` from `tctx.block_bytes`
     /// (or reuses `tctx.q_to_c` when `seq_id` is the centroid), and fuses
@@ -654,58 +440,6 @@ impl<S: VaultStorage> VaultReader<S> {
         let mut out = Vec::with_capacity(query.len() + 16);
         self.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut out)?;
         Ok(out)
-    }
-
-    /// Transitive MSA Projection:
-    /// Aligns `query` (`Q`) once against `cluster_id`'s Centroid (`C_k`) to obtain `Delta(Q -> C_k)`,
-    /// fetches the cluster delta block in 1 I/O operation, and composes `Delta(Q -> C_k) o Delta(C_k -> S_i)`
-    /// across all members in parallel in `O(L_Q + L_C + |Delta|)` time without running DP on members!
-    pub fn project_transitive_cluster_a3m(
-        &self,
-        query: &[Residue],
-        cluster_id: ClusterId,
-    ) -> anyhow::Result<Vec<AlignedA3mRow>> {
-        let view = self.index_view();
-        let meta = view
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
-        let profile = self.unpack_centroid_profile(cluster_id)?;
-
-        let aln = align_query_to_centroid(query, &profile.residues);
-        let q_to_c = &aln.query_to_centroid;
-
-        let extent = meta
-            .delta_extent()
-            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-        let owned_block;
-        let block_bytes: &[u8] = if let Some(slice) = self.storage.borrow_extent(extent)? {
-            slice
-        } else {
-            owned_block = self.storage.fetch_extent(extent)?;
-            &owned_block
-        };
-
-        let first_id = meta.first_seq_id;
-        let count = meta.member_count;
-
-        (0..count)
-            .into_par_iter()
-            .with_min_len(64)
-            .map(|m_idx| {
-                let raw_id = first_id + m_idx;
-                let seq_id =
-                    SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-                let a3m_ascii = self.project_member_to_query_a3m(
-                    &meta,
-                    seq_id,
-                    &profile,
-                    query,
-                    q_to_c,
-                    block_bytes,
-                )?;
-                Ok(AlignedA3mRow { seq_id, a3m_ascii })
-            })
-            .collect()
     }
 }
 

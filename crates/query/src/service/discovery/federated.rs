@@ -3,12 +3,13 @@
 
 use crate::backend::VaultStorage;
 use crate::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
+use crate::prosite::PrositePattern;
 use crate::reader::{HomologSearchParams, LookupQuery, PrositeScanMode, ProteinDomainArchitecture};
 use crate::service::{
     FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec,
     PrositeSearchDto, SequenceLookupRecordDto, VaultService,
 };
-use pvault_core::search::{PrositePattern, compute_karlin_altschul_stats};
+use pvault_core::search::compute_karlin_altschul_stats;
 use pvault_core::types::{SeqId, TaxId};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};

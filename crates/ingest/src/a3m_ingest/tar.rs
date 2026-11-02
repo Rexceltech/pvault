@@ -6,8 +6,8 @@ use super::{
     count_fasta_headers, ends_with_ci, extract_clean_file_stem, flush_a3m_batch,
     open_buffered_stream, parse_colabfold_tsv_stream, strip_nul_and_outer_whitespace,
 };
+use crate::stockholm::IngestCluster;
 use flate2::read::MultiGzDecoder;
-use pvault_storage::stockholm::IngestCluster;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read};

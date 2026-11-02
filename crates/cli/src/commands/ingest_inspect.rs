@@ -10,13 +10,12 @@ use pvault_core::types::{
     StructureSourceSummaryDto, TopologyMode,
 };
 use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
+use pvault_ingest::p3d_ingest::{P3dIngestErrorPolicy, P3dIngestOptions, merge_p3d_vaults};
+use pvault_ingest::{Train3diConfig, ingest_3d_paths, run_train_3di_pipeline};
 use pvault_query::reader::{ClusterSelector, VaultConservationExt, VaultEpistasisExt};
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
-use pvault_storage::p3d::{
-    P3D_FLAG_HAS_PACKED_RESIDUES, P3dIngestErrorPolicy, P3dIngestOptions, StructureVaultReader,
-    Train3diConfig, ingest_3d_paths, merge_p3d_vaults, run_train_3di_pipeline,
-};
+use pvault_storage::p3d::{P3D_FLAG_HAS_PACKED_RESIDUES, StructureVaultReader};
 use pvault_storage::writer::VaultWriter;
 use std::io::Write;
 use std::time::Instant;

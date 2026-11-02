@@ -4,11 +4,11 @@ use super::{
     ClusterProfileAccumulator, PARALLEL_BLOCK_BATCH, PARALLEL_BYTE_BUDGET, PARALLEL_SEQ_BATCH,
     ParsedFastaHeader, parse_fasta_header, strip_nul_and_outer_whitespace, trim_ascii_slice,
 };
+use crate::stockholm::IngestCluster;
 use core::num::NonZeroU16;
 use pvault_core::delta::{DeltaEncoder, EncodedMemberDelta};
 use pvault_core::simd::first_mismatch_offset;
 use pvault_core::types::{CentroidPos, Residue};
-use pvault_storage::stockholm::IngestCluster;
 use rayon::prelude::*;
 use std::io::BufRead;
 

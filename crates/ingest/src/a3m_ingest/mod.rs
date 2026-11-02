@@ -39,6 +39,10 @@ pub use quartet_types::{
 };
 pub use tar::{parse_a3m_tar_stream, parse_mmseqs_ffindex};
 
+use crate::stockholm::{
+    IngestCluster, IngestMember, detect_pfam_tier_from_path, extract_tax_id,
+    extract_uniprot_mnemonic_tax_id, parse_pfam_multi_tier_stockholm, parse_stockholm_stream,
+};
 use flate2::read::MultiGzDecoder;
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::delta::{ColumnCountSlice, EncodedMemberDelta};
@@ -48,10 +52,6 @@ use pvault_core::types::{
 };
 pub use pvault_storage::spool::{
     BufferedFileStream, STREAM_BUF_CAPACITY, lookup_or_hash_input_artifact,
-};
-use pvault_storage::stockholm::{
-    IngestCluster, IngestMember, detect_pfam_tier_from_path, extract_tax_id,
-    extract_uniprot_mnemonic_tax_id, parse_pfam_multi_tier_stockholm, parse_stockholm_stream,
 };
 use std::fs::File;
 use std::io::Read;

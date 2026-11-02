@@ -1515,31 +1515,55 @@ mod tests {
         assert!(!mask.contains(BiophysicsColumnId::AliphaticIndex));
     }
 
+    fn build_test_madvise_cluster() -> crate::writer::IngestCluster {
+        use crate::writer::{IngestCluster, IngestMember};
+        use pvault_core::types::{CentroidPos, EntropyBin, Residue, SequenceDelta, TaxId};
+
+        let centroid: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        IngestCluster {
+            family_accession: "PF00001".to_owned(),
+            family_id_name: "TestFam1".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; centroid.len()],
+            centroid,
+            members: vec![
+                IngestMember::centroid(
+                    "SEQ1_HUMAN/1-20".to_owned(),
+                    "Homo sapiens".to_owned(),
+                    TaxId::new(9606),
+                    20,
+                ),
+                IngestMember::aligned_member(
+                    "SEQ2_MOUSE/1-20".to_owned(),
+                    "Mus musculus".to_owned(),
+                    TaxId::new(10090),
+                    20,
+                    95,
+                    100,
+                    SequenceDelta {
+                        start_pos: CentroidPos(0),
+                        ops: Vec::new(),
+                    },
+                ),
+            ],
+        }
+    }
+
     #[test]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "synthetic test vault section byte lengths fit in usize"
     )]
     fn test_subspan_layout_invariants_on_vault() -> anyhow::Result<()> {
-        use crate::stockholm::parse_stockholm_stream;
         use crate::writer::VaultWriter;
         use pvault_core::types::TopologyMode;
 
-        let sto = b"# STOCKHOLM 1.0\n\
-            #=GF ID TestFam1\n\
-            #=GF AC PF00001.1\n\
-            #=GS SEQ1_HUMAN/1-20 OS Homo sapiens\n\
-            #=GS SEQ1_HUMAN/1-20 OX 9606\n\
-            #=GS SEQ2_MOUSE/1-20 OS Mus musculus\n\
-            #=GS SEQ2_MOUSE/1-20 OX 10090\n\
-            SEQ1_HUMAN/1-20 ACDEFGHIKLMNPQRSTVWY\n\
-            SEQ2_MOUSE/1-20 ACDEFGHIKLMNPQRSTVWF\n\
-            //\n";
-        let mut cursor = std::io::Cursor::new(&sto[..]);
         let dir = tempfile::tempdir()?;
         let vault_path = dir.path().join("test_madvise.pvault");
         let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-        parse_stockholm_stream(&mut cursor, |c| writer.add_cluster(c))?;
+        writer.add_cluster(build_test_madvise_cluster())?;
         writer.finish(&vault_path)?;
 
         let storage = LocalMmapStorage::open(&vault_path)?;
@@ -1564,34 +1588,18 @@ mod tests {
         let meta_idx = MetadataIndex::from_owned_bytes(storage.metadata_arena_bytes())?;
         let meta_spans = meta_idx.madvise_relative_spans();
         assert_eq!(meta_spans.hugepage_spans[0].start, 0);
-        assert_eq!(
-            meta_spans.hugepage_spans[0].end,
-            meta_spans.random_spans[0].start
-        );
-        assert_eq!(
-            meta_spans.random_spans[0].end,
-            meta_spans.hugepage_spans[1].start
-        );
-        assert_eq!(
-            meta_spans.hugepage_spans[1].end,
-            meta_spans.random_spans[1].start
-        );
-        assert_eq!(
-            meta_spans.random_spans[1].end,
-            meta_spans.hugepage_spans[2].start
-        );
-        assert_eq!(
-            meta_spans.hugepage_spans[2].end,
-            meta_spans.random_spans[2].start
-        );
-        assert_eq!(
-            meta_spans.random_spans[2].end,
-            meta_spans.hugepage_spans[3].start
-        );
-        assert_eq!(
-            meta_spans.hugepage_spans[3].end,
-            meta_spans.random_spans[3].start
-        );
+        for i in 0..4 {
+            assert_eq!(
+                meta_spans.hugepage_spans[i].end,
+                meta_spans.random_spans[i].start
+            );
+            if i + 1 < 4 {
+                assert_eq!(
+                    meta_spans.random_spans[i].end,
+                    meta_spans.hugepage_spans[i + 1].start
+                );
+            }
+        }
         assert!(meta_spans.willneed_dir_spans[1].end <= meta_spans.willneed_dir_spans[2].start);
 
         let syncmer_view = view

@@ -703,9 +703,9 @@ fn extract_domain_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stockholm::{IngestCluster, IngestMember};
     use crate::writer::VaultWriter;
     use crate::writer::parallel_encode::encode_clusters_parallel;
+    use crate::writer::{IngestCluster, IngestMember};
     use pvault_core::types::{EntropyBin, Residue};
     use std::io::Cursor;
 

@@ -1,10 +1,43 @@
 //! Provenance-Stamped `.pdb` & `ColabFold` / `HHsearch` Template `.cif` (`mmCIF`) Exporters
-//! (`pvault_3d::pdb_ingest::export`).
+//! (`pvault_3d::export`).
 
-use super::residue_to_three_letter;
 use crate::nerf::AnchoredTorsionFrame;
 use pvault_core::types::{DatasetProvenance, Residue};
 use std::fmt::Write as _;
+
+/// Converts a [`Residue`] back to its canonical 3-letter PDB residue name.
+#[inline]
+#[must_use]
+pub const fn residue_to_three_letter(res: Residue) -> &'static str {
+    match res {
+        Residue::A => "ALA",
+        Residue::C => "CYS",
+        Residue::D => "ASP",
+        Residue::E => "GLU",
+        Residue::F => "PHE",
+        Residue::G => "GLY",
+        Residue::H => "HIS",
+        Residue::I => "ILE",
+        Residue::K => "LYS",
+        Residue::L => "LEU",
+        Residue::M => "MET",
+        Residue::N => "ASN",
+        Residue::O => "PYL",
+        Residue::P => "PRO",
+        Residue::Q => "GLN",
+        Residue::R => "ARG",
+        Residue::S => "SER",
+        Residue::T => "THR",
+        Residue::U => "SEC",
+        Residue::V => "VAL",
+        Residue::W => "TRP",
+        Residue::Y => "TYR",
+        Residue::B => "ASX",
+        Residue::Z => "GLX",
+        Residue::J => "XLE",
+        Residue::X => "UNK",
+    }
+}
 
 /// Cohesive specification for exporting an explicit atomistic `.pdb` file with Section 0 provenance
 /// attribution.

@@ -1,25 +1,25 @@
-//! Streaming Tar/Directory/File 3D Structure Ingestion Pipeline (`pvault_storage::p3d::writer::ingest`).
+//! Streaming Tar/Directory/File 3D Structure Ingestion Pipeline (`pvault_ingest::p3d_ingest`).
 
-use super::{PreparedP3dChain, StructureVaultWriter, align_up_u64};
-use crate::backend::VaultStorage;
-use crate::config::PvaultResourceConfig;
-use crate::format::p3d_pack_companion_path;
-use crate::metadata::HeaderPageCodec;
-use crate::p3d::format::{P3dChainInput, P3dVariantInput};
-use crate::p3d::reader::StructureVaultReader;
-use crate::spool::{
-    BufferedFileStream, lookup_or_hash_input_artifact, record_in_memory_input_artifact,
-};
+use crate::pdb_ingest::{CompressionWrapping, ParsedStructureChain, parse_structure_bytes};
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use flate2::{Decompress, FlushDecompress, Status};
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{AnchoredTorsionFrame, compute_backbone_rmsd};
-use pvault_3d::pdb_ingest::{CompressionWrapping, ParsedStructureChain, parse_structure_bytes};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
     DatasetProvenance, LicenseKind, MemberPos, OwnedInputArtifact, OwnedInputLineageTopology,
     P3dChainId, ProvenancePreset, ResidueSpan, SeqId, StructureSource,
+};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::config::PvaultResourceConfig;
+use pvault_storage::format::p3d_pack_companion_path;
+use pvault_storage::metadata::HeaderPageCodec;
+use pvault_storage::p3d::format::{P3dChainInput, P3dVariantInput};
+use pvault_storage::p3d::reader::StructureVaultReader;
+use pvault_storage::p3d::writer::{PreparedP3dChain, StructureVaultWriter, align_up_u64};
+use pvault_storage::spool::{
+    BufferedFileStream, lookup_or_hash_input_artifact, record_in_memory_input_artifact,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -1018,7 +1018,7 @@ pub fn ingest_3d_path(
 }
 
 fn prepare_multi_conf_merged_chain(
-    reader: &StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     cid: P3dChainId,
     entry: &pvault_core::types::RawP3dChainEntry,
     conf_count: u16,
@@ -1063,7 +1063,7 @@ fn prepare_multi_conf_merged_chain(
 }
 
 fn append_vault_chains_to_writer(
-    reader: &StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     path_source_hint: Option<StructureSource>,
     options: &P3dIngestOptions,
     writer: &mut StructureVaultWriter,

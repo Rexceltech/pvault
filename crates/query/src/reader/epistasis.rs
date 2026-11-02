@@ -604,9 +604,9 @@ fn select_top_apc_couplings(
 mod tests {
     use super::*;
     use crate::backend::LocalMmapStorage;
-    use crate::stockholm::parse_stockholm_stream;
     use crate::writer::VaultWriter;
     use pvault_core::types::TopologyMode;
+    use pvault_test_utils::parse_stockholm_stream;
     use std::fmt::Write as _;
     use std::io::Cursor;
 

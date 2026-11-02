@@ -16,7 +16,7 @@
 use crate::format::{CACHE_LINE_ALIGN, PinnedIndexView, align_up};
 use crate::spool::{BufTempFile, CrcSpool, SectionPayload, write_zero_padding};
 use pvault_core::search::{
-    PrositePattern, SYNCMER_BYPASS_QUERY_LEN, SyncmerBucketId, extract_open_syncmers_residues,
+    SYNCMER_BYPASS_QUERY_LEN, SyncmerBucketId, extract_open_syncmers_residues,
     homolog_centroid_len_bounds,
 };
 use pvault_core::types::{
@@ -1793,46 +1793,6 @@ pub fn query_prosite_strict_anchor_clusters(
         });
 
     Some(candidates)
-}
-
-/// Exact context-free `SyncmerIndex` prefilter for `PrositePattern`
-/// (supporting single-branch and multi-branch `(A|B)` PROSITE and ELM patterns).
-///
-/// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` has `>= 1`
-/// strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`). Returns `None` when any branch requires a full scan.
-#[must_use]
-pub fn query_prosite_candidate_clusters(
-    view: SyncmerIndexView<'_>,
-    pattern: &PrositePattern,
-    index: &PinnedIndexView<'_>,
-    candidate_seqs: Option<&roaring::RoaringBitmap>,
-) -> Option<Vec<usize>> {
-    let branches = pattern.branches();
-    if branches.is_empty()
-        || !branches
-            .iter()
-            .all(|b| !b.strict_syncmer_anchors().is_empty())
-    {
-        return None;
-    }
-
-    let mut all_candidates = Vec::new();
-    for branch in branches {
-        let sync_cids = query_prosite_strict_anchor_clusters(
-            view,
-            branch.strict_syncmer_anchors(),
-            branch.min_len(),
-            index,
-            candidate_seqs,
-        )?;
-        all_candidates.extend(sync_cids);
-    }
-
-    if branches.len() > 1 {
-        all_candidates.sort_unstable();
-        all_candidates.dedup();
-    }
-    Some(all_candidates)
 }
 
 #[cfg(test)]

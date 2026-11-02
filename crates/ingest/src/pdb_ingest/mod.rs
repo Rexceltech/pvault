@@ -1,5 +1,4 @@
-//! Streaming `PDB` & `mmCIF` (`.cif`) Coordinate Parser and Provenance-Stamped `.pdb` Exporter
-//! (`pvault_3d::pdb_ingest`).
+//! Streaming `PDB` & `mmCIF` (`.cif`) Coordinate Parser (`pvault_ingest::pdb_ingest`).
 //!
 //! Architecture & Invariants:
 //! - Zero-AST streaming coordinate extraction via stack-allocated [`ResidueAtomAccumulator`] and
@@ -9,19 +8,21 @@
 //!   while `F2+` fragments use fragment-qualified identifiers (`P0A6F5-F2`).
 //! - Multi-model (`MODEL 1..M`) grouping for NMR ensembles and provenance-attributed `.pdb` export.
 
-pub mod export;
 pub mod mmcif;
 pub mod pdb;
 
-pub use export::*;
 pub use mmcif::*;
 pub use pdb::*;
+pub use pvault_3d::export::{
+    MmcifTemplateExportSpec, PdbExportSpec, format_mmcif_template, format_pdb_with_provenance,
+    residue_to_three_letter,
+};
 
-use crate::nerf::{
+use core::num::NonZeroU16;
+use pvault_3d::nerf::{
     BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_LEN_C_O, BOND_LEN_CA_CB, BackboneResidueAtoms,
     DIHEDRAL_N_C_CA_CB, NerfBondGeometry, dihedral_angle, nerf_place_atom_with_sincos,
 };
-use core::num::NonZeroU16;
 use pvault_core::types::{
     COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, ExperimentalResolution,
     MAX_COFACTORS_PER_CHAIN, Residue, StructureSource, TaxId,
@@ -453,40 +454,6 @@ pub const fn parse_three_letter_residue_bytes(comp_bytes: &[u8]) -> Option<Resid
 #[must_use]
 pub fn parse_three_letter_residue(comp_id: &str) -> Option<Residue> {
     parse_three_letter_residue_bytes(comp_id.as_bytes())
-}
-
-/// Converts a [`Residue`] back to its canonical 3-letter PDB residue name.
-#[inline]
-#[must_use]
-pub const fn residue_to_three_letter(res: Residue) -> &'static str {
-    match res {
-        Residue::A => "ALA",
-        Residue::C => "CYS",
-        Residue::D => "ASP",
-        Residue::E => "GLU",
-        Residue::F => "PHE",
-        Residue::G => "GLY",
-        Residue::H => "HIS",
-        Residue::I => "ILE",
-        Residue::K => "LYS",
-        Residue::L => "LEU",
-        Residue::M => "MET",
-        Residue::N => "ASN",
-        Residue::O => "PYL",
-        Residue::P => "PRO",
-        Residue::Q => "GLN",
-        Residue::R => "ARG",
-        Residue::S => "SER",
-        Residue::T => "THR",
-        Residue::U => "SEC",
-        Residue::V => "VAL",
-        Residue::W => "TRP",
-        Residue::Y => "TYR",
-        Residue::B => "ASX",
-        Residue::Z => "GLX",
-        Residue::J => "XLE",
-        Residue::X => "UNK",
-    }
 }
 
 /// Parses an `AlphaFold` entry or filename stem (e.g. `"AF-P0A6F5-F1-model_v4.cif.gz"` or `"AF-P0A6F5-F2"`)
@@ -1220,7 +1187,7 @@ pub fn parse_structure_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nerf::{
+    use pvault_3d::nerf::{
         AnchoredTorsionFrame, BOND_ANGLE_C_N_CA, BOND_ANGLE_CA_C_N, BOND_ANGLE_N_CA_C,
         BOND_LEN_C_N, BOND_LEN_CA_C, BOND_LEN_N_CA, compute_backbone_rmsd, nerf_place_atom,
     };

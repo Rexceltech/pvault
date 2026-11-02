@@ -8,10 +8,10 @@ use crate::p3d::{
     ChainLookupQuery, EnsembleResolutionSource, P3dChainSelector, P3dStructuralQueryInput,
     P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D,
 };
-use crate::reader::VaultLookupExt;
 use crate::reader::conservation::VaultConservationExt;
+use crate::reader::{StructureVaultSearchExt, VaultLookupExt};
 use core::num::{NonZeroU16, NonZeroU32};
-use pvault_3d::pdb_ingest::{PdbExportSpec, format_pdb_with_provenance};
+use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
 use pvault_core::types::{DatasetProvenance, MemberPos, P3dChainId, Residue, SeqHash64, SeqId};
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,

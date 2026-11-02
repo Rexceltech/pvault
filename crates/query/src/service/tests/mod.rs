@@ -10,7 +10,6 @@ use crate::backend::LocalMmapStorage;
 use crate::metadata::FamilyMappingMode;
 use crate::p3d::{CrossTableJoinKey, EnsembleResolutionSource};
 use crate::reader::{ClusterSelector, LookupQuery};
-use crate::stockholm::parse_stockholm_stream;
 use crate::writer::VaultWriter;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
@@ -18,6 +17,7 @@ use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::types::{
     ClusterId, MemberPos, Percentage, Residue, SectionKind, SeqHash64, TaxId, TopologyMode,
 };
+use pvault_test_utils::parse_stockholm_stream;
 use std::f32::consts::PI;
 use std::io::Cursor;
 

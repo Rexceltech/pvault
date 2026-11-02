@@ -8,7 +8,6 @@ use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use pvault_core::delta::strip_a3m_row;
-use pvault_core::search::PrositePattern;
 use pvault_core::types::{
     ByteExtent, CentroidPos, ClusterId, ColumnWindow, ConstructDefect, FamilyId, LengthBucket,
     LogoResidueCount, Percentage, PercentageRange, QueryPos, Residue, RowWindow, SeqId, ShardId,
@@ -18,20 +17,67 @@ use pvault_query::backend::{LocalMmapStorage, ObjectStoreCachedStorage, VaultSto
 use pvault_query::metadata::{
     CsrStringSpool, HeaderPageCodec, MetadataIndex, StreamingMetadataBuilder,
 };
+use pvault_query::prosite::PrositePattern;
 use pvault_query::reader::{
     AlignedA3mRow, CladeConservationProfile, ClusterFacetFilter, ClusterSelector, LookupQuery,
     MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, VaultConservationExt, VaultExportExt,
     VaultLookupExt, VaultReader, VaultSearchExt, VaultViewportExt, ViewportQuery,
 };
-use pvault_query::stockholm::parse_stockholm_stream;
 use pvault_query::writer::VaultWriter;
-use pvault_test_utils::generate_stockholm_corpus;
+use pvault_test_utils::{generate_stockholm_corpus, parse_stockholm_stream};
 use std::fs;
 use std::io::Cursor;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+
+fn export_full_cluster_a3m<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+) -> Vec<AlignedA3mRow> {
+    reader
+        .export_cluster_a3m(&MsaExportQuery {
+            cluster_id,
+            mode: MsaProjectionMode::CentroidAnchored,
+            filter: ClusterFacetFilter::default(),
+            cols: None,
+            max_rows: None,
+            header_format: MsaHeaderFormat::OrdinalSeqId,
+        })
+        .unwrap()
+        .into_iter()
+        .map(|r| AlignedA3mRow {
+            seq_id: r.seq_id.unwrap(),
+            a3m_ascii: r.a3m_ascii,
+        })
+        .collect()
+}
+
+fn export_transitive_cluster_a3m<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    query: &[Residue],
+    cluster_id: ClusterId,
+) -> Vec<AlignedA3mRow> {
+    reader
+        .export_cluster_a3m(&MsaExportQuery {
+            cluster_id,
+            mode: MsaProjectionMode::QueryProjected(query),
+            filter: ClusterFacetFilter::default(),
+            cols: None,
+            max_rows: None,
+            header_format: MsaHeaderFormat::OrdinalSeqId,
+        })
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| {
+            Some(AlignedA3mRow {
+                seq_id: r.seq_id?,
+                a3m_ascii: r.a3m_ascii,
+            })
+        })
+        .collect()
+}
 
 fn upload_dir_to_in_memory_store(dir: &Path, prefix: &str) -> Arc<InMemory> {
     let store = Arc::new(InMemory::new());
@@ -102,7 +148,7 @@ fn test_dual_mode_roundtrip_and_1rtt_proof() {
         assert_eq!(meta.first_seq_id, global_seq_idx);
         assert_eq!(meta.member_count as usize, fam_expected.len());
 
-        let a3m_rows = reader_mono.reconstruct_cluster_a3m(cid, 0, 0).unwrap();
+        let a3m_rows = export_full_cluster_a3m(&reader_mono, cid);
         assert_eq!(a3m_rows.len(), fam_expected.len());
 
         for (m_idx, row) in a3m_rows.iter().enumerate() {
@@ -124,7 +170,7 @@ fn test_dual_mode_roundtrip_and_1rtt_proof() {
 
     reader_obj.storage().reset_range_get_count();
     let fam0_cid = ClusterId::new(0).unwrap();
-    let fam0_a3m = reader_obj.reconstruct_cluster_a3m(fam0_cid, 0, 0).unwrap();
+    let fam0_a3m = export_full_cluster_a3m(&reader_obj, fam0_cid);
     assert_eq!(fam0_a3m.len(), 500);
 
     assert_eq!(
@@ -138,7 +184,7 @@ fn test_dual_mode_roundtrip_and_1rtt_proof() {
         assert_eq!(&stripped, &all_expected[0][m_idx]);
     }
 
-    let _ = reader_obj.reconstruct_cluster_a3m(fam0_cid, 0, 0).unwrap();
+    let _ = export_full_cluster_a3m(&reader_obj, fam0_cid);
     assert_eq!(reader_obj.storage().range_get_count(), 1);
 
     reader_obj.storage().reset_range_get_count();
@@ -201,9 +247,7 @@ fn test_hybrid_search_and_transitive_msa_latency() {
     assert!(!hits.is_empty());
     assert_eq!(hits[0].cluster_id, ClusterId::new(0).unwrap());
 
-    let transitive_msa = local_reader
-        .project_transitive_cluster_a3m(&query, hits[0].cluster_id)
-        .unwrap();
+    let transitive_msa = export_transitive_cluster_a3m(&local_reader, &query, hits[0].cluster_id);
     let local_elapsed = t0.elapsed();
     assert!(
         local_elapsed.as_millis() < 50,
@@ -225,9 +269,7 @@ fn test_hybrid_search_and_transitive_msa_latency() {
     let meta_bm_s3 = obj_reader.filter_metadata(Some(tax_human), None, Some(LengthBucket::Short));
     let motif_bm_s3 = obj_reader.scan_centroids_prosite(&motif, Some(&meta_bm_s3));
     let hits_s3 = obj_reader.search_homologous_clusters(&query, 60, Some(&motif_bm_s3));
-    let transitive_s3 = obj_reader
-        .project_transitive_cluster_a3m(&query, hits_s3[0].cluster_id)
-        .unwrap();
+    let transitive_s3 = export_transitive_cluster_a3m(&obj_reader, &query, hits_s3[0].cluster_id);
     let cold_elapsed = t_cold.elapsed();
     assert_eq!(transitive_s3.len(), expected[0].len());
     assert!(
@@ -280,13 +322,15 @@ fn test_external_merge_sort_metadata_bit_exact() {
             .unwrap();
     }
 
-    let families: Vec<String> = (0..12).map(|f| format!("PF{f:05}")).collect();
-    let bytes_mem = in_mem
-        .finish(CsrStringSpool::from_strings(&families))
-        .unwrap();
-    let bytes_spooled = spooled
-        .finish(CsrStringSpool::from_strings(&families))
-        .unwrap();
+    let build_fam_spool = || {
+        let mut spool = CsrStringSpool::new();
+        for f in 0..12 {
+            spool.push(&format!("PF{f:05}"), None).unwrap();
+        }
+        spool
+    };
+    let bytes_mem = in_mem.finish(build_fam_spool()).unwrap();
+    let bytes_spooled = spooled.finish(build_fam_spool()).unwrap();
     assert_eq!(
         bytes_mem, bytes_spooled,
         "External k-way merge sort and spooled Section 4 must be bit-for-bit identical to in-memory build"
@@ -403,7 +447,7 @@ fn test_workbench_viewport_and_differential_clade_entropy() {
         );
     }
 
-    let all_a3m = reader.reconstruct_cluster_a3m(cid, 0, 0).unwrap();
+    let all_a3m = export_full_cluster_a3m(&reader, cid);
     assert_clade_profile_matches_brute_force(&profile, &filtered_bm, &all_a3m);
 
     let mut engineered_construct = expected[0][0].clone();
@@ -769,9 +813,7 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
         .resolve_cluster(ClusterSelector::ByFamily("PF00002"))
         .unwrap();
     assert_eq!(cid_pf2, ClusterId::new(1).unwrap());
-    let rows_pf2 = shared_reader
-        .reconstruct_cluster_a3m(cid_pf2, 0, 0)
-        .unwrap();
+    let rows_pf2 = export_full_cluster_a3m(&shared_reader, cid_pf2);
     assert_eq!(rows_pf2.len(), 1);
     assert_eq!(rows_pf2[0].seq_id, SeqId::new(4).unwrap());
     assert_eq!(rows_pf2[0].a3m_ascii, b"MKTLLLTLVVVTIVCL");
