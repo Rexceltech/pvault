@@ -401,17 +401,21 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             meta.centroid_len,
             self.db_total_residues,
         );
-        if let Some(max_ev) = self.params.max_e_value
-            && ka.e_value > max_ev.get()
-        {
-            return None;
-        }
-        if meta.centroid_len > self.query_len_u16
-            && self.params.min_pct_id > 0
-            && self.query.len() >= 40
-            && (aln.cov_query < PASS2_TWILIGHT_MIN_COV || ka.e_value > PASS2_TWILIGHT_MAX_E_VALUE)
-        {
-            return None;
+        if let Some(max_ev) = self.params.max_e_value {
+            if ka.e_value > max_ev.get() {
+                return None;
+            }
+        } else if self.params.min_pct_id > 0 && self.query.len() >= 40 {
+            let min_len_scaled_score = i32::from(self.query_len_u16 / 3).max(28);
+            let passes_len_scaled_homolog = meta.centroid_len <= self.query_len_u16
+                && aln.cov_query >= 60
+                && aln.score >= min_len_scaled_score;
+            if !passes_len_scaled_homolog
+                && (aln.cov_query < PASS2_TWILIGHT_MIN_COV
+                    || ka.e_value > PASS2_TWILIGHT_MAX_E_VALUE)
+            {
+                return None;
+            }
         }
         self.build_transitive_hit(c_idx, meta, aln, ka)
     }
@@ -841,12 +845,18 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 push_unseen_stage0_candidates(&cands, seen_clusters, &mut raw_cands, 2);
             }
         }
+        let all_seed_indices: Vec<usize> = (0..seed_centroids.len()).collect();
         let mut cohort_buckets: Vec<SyncmerBucketId> = Vec::with_capacity(512);
-        for cohort in syncmer_indices.chunks(MAX_PASS2_COHORT_SIZE) {
+        for cohort in all_seed_indices.chunks(MAX_PASS2_COHORT_SIZE) {
             if cohort.len() < 2 {
                 continue;
             }
-            build_seed_cohort_buckets(seed_centroids, cohort, &mut cohort_buckets);
+            build_seed_cohort_buckets(
+                seed_centroids,
+                cohort,
+                MAX_PASS2_COHORT_BUCKETS,
+                &mut cohort_buckets,
+            );
             if let Some(cohort_cands) = query_syncmer_shortlist_from_buckets(
                 syncmer_view,
                 &cohort_buckets,
@@ -857,6 +867,25 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 SYNCMER_SHORTLIST_GATE,
             ) {
                 push_unseen_stage0_candidates(&cohort_cands, seen_clusters, &mut raw_cands, 1);
+            }
+        }
+        if all_seed_indices.len() > MAX_PASS2_COHORT_SIZE {
+            build_seed_cohort_buckets(
+                seed_centroids,
+                &all_seed_indices,
+                MAX_PASS2_COHORT_BUCKETS * 2,
+                &mut cohort_buckets,
+            );
+            if let Some(family_cands) = query_syncmer_shortlist_from_buckets(
+                syncmer_view,
+                &cohort_buckets,
+                self.query.len(),
+                view,
+                candidate_seqs,
+                Some(seen_clusters),
+                SYNCMER_SHORTLIST_GATE,
+            ) {
+                push_unseen_stage0_candidates(&family_cands, seen_clusters, &mut raw_cands, 2);
             }
         }
         let mut expanded_buckets = Vec::new();
@@ -922,12 +951,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         seen_clusters: &RoaringBitmap,
         seed_centroids: &[SeedCentroidEntry],
         pssm: &QueryPssmProfile,
-        local_pass1_hits: usize,
+        is_sparse: bool,
     ) -> Vec<usize> {
         let view = self.reader.index_view();
         let total_clusters = view.num_clusters();
         let candidate_seqs = self.params.candidate_seqs;
-        let is_sparse = local_pass1_hits < SPARSE_PASS1_HIT_THRESHOLD;
         let shortlist_cap = if is_sparse {
             self.shortlist_cap().max(SHORTLIST_CAP_SPARSE_QUERY)
         } else {
@@ -1026,7 +1054,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         seen_clusters: &mut RoaringBitmap,
         frontier_offset: usize,
     ) -> usize {
-        let local_pass1_hits = hits.len();
+        let is_sparse = is_sparse_hit_set(hits);
         let seed_centroids = self.collect_pass2_seed_centroids(hits, frontier_offset);
         if seed_centroids.is_empty() {
             return 0;
@@ -1043,7 +1071,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             .collect();
         let pssm = QueryPssmProfile::from_pass1_centroids(self.query, &seed_refs);
         let pass2_shortlist =
-            self.build_pass2_shortlist(seen_clusters, &seed_centroids, &pssm, local_pass1_hits);
+            self.build_pass2_shortlist(seen_clusters, &seed_centroids, &pssm, is_sparse);
         if pass2_shortlist.is_empty() {
             return 0;
         }
@@ -1052,7 +1080,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         }
 
         let pssm_min_pct_id = self.pass2_min_pct_id();
-        let policy = if local_pass1_hits < SPARSE_PASS1_HIT_THRESHOLD {
+        let policy = if is_sparse {
             TwilightAcceptancePolicy::PssmShortlistFloor
         } else {
             TwilightAcceptancePolicy::StrictKmerPrefilter
@@ -1164,9 +1192,20 @@ fn push_unseen_stage0_candidates(
     }
 }
 
+#[inline]
+fn is_sparse_hit_set(hits: &[TransitiveClusterHit]) -> bool {
+    hits.len() < SPARSE_PASS1_HIT_THRESHOLD
+        || (hits.len() < 256
+            && hits
+                .iter()
+                .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
+                < 3_000)
+}
+
 fn build_seed_cohort_buckets(
     seed_centroids: &[SeedCentroidEntry],
     cohort: &[usize],
+    max_buckets: usize,
     out_buckets: &mut Vec<SyncmerBucketId>,
 ) {
     out_buckets.clear();
@@ -1177,8 +1216,8 @@ fn build_seed_cohort_buckets(
     }
     out_buckets.sort_unstable();
     out_buckets.dedup();
-    if out_buckets.len() > MAX_PASS2_COHORT_BUCKETS {
-        let keep = select_strided_indices(out_buckets.len(), MAX_PASS2_COHORT_BUCKETS);
+    if out_buckets.len() > max_buckets {
+        let keep = select_strided_indices(out_buckets.len(), max_buckets);
         let mut trimmed = Vec::with_capacity(keep.len());
         for k in keep {
             trimmed.push(out_buckets[k]);
