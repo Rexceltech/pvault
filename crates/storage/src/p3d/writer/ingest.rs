@@ -1193,7 +1193,7 @@ pub fn merge_p3d_vaults(
     let mut artifacts = Vec::with_capacity(input_vaults.len());
     let mut first_vault_prov: Option<DatasetProvenance> = None;
 
-    for vault_path in input_vaults {
+    for (vault_idx, vault_path) in input_vaults.iter().enumerate() {
         let hot_bytes = fs::metadata(vault_path).map_or(0, |m| m.len());
         let pack_bytes = fs::metadata(p3d_pack_companion_path(vault_path)).map_or(0, |m| m.len());
         total_input_bytes += hot_bytes + pack_bytes;
@@ -1203,10 +1203,14 @@ pub fn merge_p3d_vaults(
         if first_vault_prov.is_none() {
             first_vault_prov = Some(reader.provenance());
         }
+        let mut vault_opts = options.clone();
+        if vault_idx > 0 && input_vaults.len() > 1 {
+            vault_opts.exclude_source = None;
+        }
         append_vault_chains_to_writer(
             &reader,
             infer_source_from_path_hint(vault_path),
-            options,
+            &vault_opts,
             &mut writer,
             &mut total_residues,
             &mut num_conformations,
