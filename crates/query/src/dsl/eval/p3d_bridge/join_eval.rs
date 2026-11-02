@@ -42,7 +42,7 @@ impl<S: VaultStorage> VaultService<S> {
             P3dCandidateScope::AllAccMatches => {
                 let eager_cold = split.cold_ss_preds.is_empty()
                     || (seq_to_chain.len() as u64).saturating_mul(4) >= num_chains;
-                let mut bs = ChainPassBitset::from_split(p3d, &soa, &split, eager_cold);
+                let mut bs = ChainPassBitset::from_split(p3d, &p3d_view, &soa, &split, eager_cold);
                 if bs.is_fully_pre_evaluated() {
                     project_all_acc_matches_pre_evaluated(seq_to_chain, &bs)
                 } else {
@@ -53,7 +53,9 @@ impl<S: VaultStorage> VaultService<S> {
                             continue;
                         };
                         let raw_id = e.pvault_seq_id;
-                        if last_matched != Some(raw_id) && bs.test(p3d, &soa, &split, e.chain_id) {
+                        if last_matched != Some(raw_id)
+                            && bs.test(p3d, &p3d_view, &soa, &split, e.chain_id)
+                        {
                             last_matched = Some(raw_id);
                             out.push_monotonic(raw_id);
                         }
@@ -62,9 +64,12 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
             P3dCandidateScope::ConstrainedWith3d(ref candidates_with_3d) => {
-                let eager_cold = scope.candidate_count(join_idx) >= 32_768;
+                let eager_cold = split.cold_ss_preds.is_empty()
+                    || scope.candidate_count(join_idx).saturating_mul(2) >= num_chains;
                 let mut bitset = if split.should_pre_evaluate_bitset(num_chains, join_idx, &scope) {
-                    Some(ChainPassBitset::from_split(p3d, &soa, &split, eager_cold))
+                    Some(ChainPassBitset::from_split(
+                        p3d, &p3d_view, &soa, &split, eager_cold,
+                    ))
                 } else {
                     None
                 };
@@ -87,6 +92,7 @@ impl<S: VaultStorage> VaultService<S> {
                 }
                 project_constrained_with_3d(
                     p3d,
+                    &p3d_view,
                     &soa,
                     &split,
                     seq_to_chain,
@@ -172,14 +178,14 @@ impl<S: VaultStorage> VaultService<S> {
             let mut refined = MonotonicRunBitmap::new();
             for raw_id in base {
                 if let Some(cid) = P3dChainId::new(raw_id)
-                    && split.matches_single_chain(p3d, &soa, cid)
+                    && split.matches_single_chain(p3d, &p3d_view, &soa, cid)
                 {
                     refined.push_monotonic(raw_id);
                 }
             }
             return refined.into_bitmap();
         }
-        let bs = ChainPassBitset::from_split(p3d, &soa, &split, true);
+        let bs = ChainPassBitset::from_split(p3d, &p3d_view, &soa, &split, true);
         let matched = bs.into_roaring_bitmap(soa.num_chains());
         if let Some(base) = candidates {
             base & &matched
@@ -241,7 +247,7 @@ impl<S: VaultStorage> VaultService<S> {
             }
             let matched = chain_ids
                 .iter()
-                .any(|&cid| split.matches_single_chain(p3d, &soa, cid));
+                .any(|&cid| split.matches_single_chain(p3d, &p3d_view, &soa, cid));
             if matched {
                 refined.push_monotonic(raw_id);
             }
@@ -381,6 +387,7 @@ fn partition_raw_chunks_by_roaring_container(chunks: &[[u8; 12]]) -> Vec<&[[u8; 
 
 fn project_constrained_with_3d(
     p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
     soa: &pvault_core::types::SoaStructure3dView<'_>,
     split: &P3dPredicateSplit<'_>,
     seq_to_chain: &P3dJoinEntries,
@@ -407,6 +414,7 @@ fn project_constrained_with_3d(
                 if start < cursor
                     && split.matches_chain_ids(
                         p3d,
+                        p3d_view,
                         soa,
                         entries[start..cursor].iter().map(|e| e.chain_id),
                         bitset,
@@ -433,6 +441,7 @@ fn project_constrained_with_3d(
                 if start < cursor
                     && split.matches_chain_ids(
                         p3d,
+                        p3d_view,
                         soa,
                         chunks[start..cursor]
                             .iter()

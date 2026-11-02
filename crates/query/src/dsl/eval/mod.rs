@@ -387,26 +387,15 @@ impl<S: VaultStorage> VaultService<S> {
                 let reader = self.reader();
                 let view = reader.index_view();
                 let meta_idx = reader.metadata();
-                let stride_first_seq = match sort {
-                    FilterSortOrder::ClusterSizeDesc
-                    | FilterSortOrder::ClusterSizeAsc
-                    | FilterSortOrder::PctIdDesc
-                    | FilterSortOrder::PctIdAsc
-                    | FilterSortOrder::CovDesc => {
-                        let range_a_len = u32::try_from(view.header().multi_member_seq_end)
-                            .map_or(total, |end| bitmap.range_cardinality(0..end));
-                        let strategy = crate::reader::RangeAClusterScanStrategy::from_density(
-                            range_a_len,
-                            view.clusters().len(),
-                        );
-                        reader.cluster_stride_for_strategy(view.clusters(), strategy)
-                    }
-                    _ => &[],
-                };
+                let (stride_first_seq, superblocks) =
+                    self.resolve_cluster_sort_aux(&view, bitmap, total, sort);
                 Ok(sort::select_non_ordinal_sorted_page(
-                    &view,
-                    meta_idx,
-                    stride_first_seq,
+                    sort::SortIndexCtx {
+                        view: &view,
+                        meta_idx,
+                        stride_first_seq,
+                        superblocks,
+                    },
                     bitmap,
                     sort,
                     sort::SortPageSlice {
@@ -416,6 +405,44 @@ impl<S: VaultStorage> VaultService<S> {
                     },
                 ))
             }
+        }
+    }
+
+    #[inline]
+    fn resolve_cluster_sort_aux<'a>(
+        &'a self,
+        view: &pvault_storage::format::PinnedIndexView<'a>,
+        bitmap: &RoaringBitmap,
+        total: u64,
+        sort: FilterSortOrder,
+    ) -> (
+        &'a [u32],
+        &'a [pvault_storage::reader::ClusterSuperblockSummary],
+    ) {
+        let reader = self.reader();
+        let clusters = view.clusters();
+        match sort {
+            FilterSortOrder::ClusterSizeDesc
+            | FilterSortOrder::ClusterSizeAsc
+            | FilterSortOrder::PctIdDesc
+            | FilterSortOrder::PctIdAsc
+            | FilterSortOrder::CovDesc => {
+                let range_a_len = u32::try_from(view.header().multi_member_seq_end)
+                    .map_or(total, |end| bitmap.range_cardinality(0..end));
+                let strategy = crate::reader::RangeAClusterScanStrategy::from_density(
+                    range_a_len,
+                    clusters.len(),
+                );
+                let sb = if sort == FilterSortOrder::ClusterSizeDesc
+                    && strategy == crate::reader::RangeAClusterScanStrategy::LinearClusterDir
+                {
+                    reader.cluster_superblocks(clusters)
+                } else {
+                    &[]
+                };
+                (reader.cluster_stride_for_strategy(clusters, strategy), sb)
+            }
+            _ => (&[], &[]),
         }
     }
 

@@ -25,7 +25,10 @@ use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact
 use pvault_core::sort::{TopKHist256, TopKU64Selector};
 use pvault_core::types::{BiophysicsColumnId, ClusterId, LengthBucket, RawClusterMeta, SeqId};
 use pvault_storage::format::{PinnedIndexView, gallop_cluster_index};
-use pvault_storage::reader::{CLUSTER_STRIDE_STEP, RangeAClusterScanStrategy};
+use pvault_storage::reader::{
+    CLUSTER_STRIDE_STEP, CLUSTER_SUPERBLOCK_STEP, ClusterSuperblockSummary,
+    RangeAClusterScanStrategy,
+};
 use roaring::RoaringBitmap;
 
 use super::super::ast::FilterSortOrder;
@@ -59,11 +62,18 @@ const fn biophys_column_for_sort(sort: FilterSortOrder) -> Option<(BiophysicsCol
     }
 }
 
+/// Cohesive index context for non-ordinal top-$K$ sort evaluation (`INV-SORT-ORDER-1`..`15`).
+#[derive(Copy, Clone)]
+pub(super) struct SortIndexCtx<'a> {
+    pub(super) view: &'a PinnedIndexView<'a>,
+    pub(super) meta_idx: &'a MetadataIndex,
+    pub(super) stride_first_seq: &'a [u32],
+    pub(super) superblocks: &'a [ClusterSuperblockSummary],
+}
+
 /// Executes top-$K$ selection for all 22 non-ordinal [`FilterSortOrder`] variants (`INV-SORT-ORDER-1`..`15`).
 pub(super) fn select_non_ordinal_sorted_page(
-    view: &PinnedIndexView<'_>,
-    meta_idx: &MetadataIndex,
-    stride_first_seq: &[u32],
+    ctx: SortIndexCtx<'_>,
     bitmap: &RoaringBitmap,
     sort: FilterSortOrder,
     slice: SortPageSlice,
@@ -71,6 +81,12 @@ pub(super) fn select_non_ordinal_sorted_page(
     if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
         return Vec::new();
     }
+    let SortIndexCtx {
+        view,
+        meta_idx,
+        stride_first_seq,
+        superblocks,
+    } = ctx;
     if let Some((col_id, desc)) = biophys_column_for_sort(sort) {
         return select_planar_biophys_u8(view, bitmap, col_id, desc, slice);
     }
@@ -87,7 +103,7 @@ pub(super) fn select_non_ordinal_sorted_page(
             select_pct_id_or_cov_page(view, stride_first_seq, bitmap, false, true, slice)
         }
         FilterSortOrder::ClusterSizeDesc => {
-            select_cluster_size_desc_page(view, stride_first_seq, bitmap, slice)
+            select_cluster_size_desc_page(view, stride_first_seq, superblocks, bitmap, slice)
         }
         FilterSortOrder::ClusterSizeAsc => {
             select_cluster_size_asc_page(view, stride_first_seq, bitmap, slice)
@@ -139,7 +155,7 @@ fn classify_bitmap_scan(bitmap: &RoaringBitmap, upper_bound: usize) -> BitmapSca
             start_id: min,
             range: start..end,
         }
-    } else if len.saturating_mul(256) >= span {
+    } else if len.saturating_mul(16) >= span {
         BitmapScanStrategy::ContiguousRuns
     } else {
         BitmapScanStrategy::SparseElements
@@ -1106,10 +1122,64 @@ fn select_mw_page(
     sel.into_page(slice.offset, slice.take_count)
 }
 
-/// `ClusterSizeDesc` exploiting Range A (`0..num_multi_clusters`) vs Range B singletons (`INV-SORT-CLUSTER-5`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
+struct ClusterSizeDescScanState<'a> {
+    multi_end: u64,
+    seq_lens_len: usize,
+    bm_iter: roaring::bitmap::Iter<'a>,
+    peeked: Option<u32>,
+    sel: TopKU64Selector,
+    range_a_matches: usize,
+}
+
+impl ClusterSizeDescScanState<'_> {
+    #[inline]
+    fn eval_block(&mut self, block: &[RawClusterMeta]) -> bool {
+        for cmeta in block {
+            let Some(cur_raw) = self.peeked else {
+                return false;
+            };
+            if u64::from(cur_raw) >= self.multi_end || cur_raw as usize >= self.seq_lens_len {
+                return false;
+            }
+            let primary = !cmeta.member_count;
+            let range_end = cmeta.first_seq_id.saturating_add(cmeta.member_count);
+            if cur_raw >= range_end {
+                continue;
+            }
+            // Since `raw_id` is scanned in strictly ascending order, any cluster with
+            // `primary >= sel.threshold_primary_u32()` cannot beat the existing `k` entries in `sel`.
+            if primary >= self.sel.threshold_primary_u32() {
+                self.bm_iter.advance_to(range_end);
+                self.peeked = self.bm_iter.next();
+                continue;
+            }
+            if cur_raw < cmeta.first_seq_id {
+                self.bm_iter.advance_to(cmeta.first_seq_id);
+                self.peeked = self.bm_iter.next();
+            }
+            while let Some(raw_id) = self.peeked {
+                if raw_id >= range_end || (raw_id as usize) >= self.seq_lens_len {
+                    break;
+                }
+                self.range_a_matches += 1;
+                self.sel.push(primary, raw_id);
+                if primary >= self.sel.threshold_primary_u32() {
+                    self.bm_iter.advance_to(range_end);
+                    self.peeked = self.bm_iter.next();
+                    break;
+                }
+                self.peeked = self.bm_iter.next();
+            }
+        }
+        true
+    }
+}
+
+/// `ClusterSizeDesc` exploiting Range A (`0..num_multi_clusters`) vs Range B singletons (`INV-SORT-CLUSTER-5`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`, `INV-CLUSTER-SUPERBLOCK-1024`).
 fn select_cluster_size_desc_page(
     view: &PinnedIndexView<'_>,
     stride_first_seq: &[u32],
+    superblocks: &[ClusterSuperblockSummary],
     bitmap: &RoaringBitmap,
     slice: SortPageSlice,
 ) -> Vec<u32> {
@@ -1124,47 +1194,51 @@ fn select_cluster_size_desc_page(
         .map_or_else(|_| bitmap.len(), |end| bitmap.range_cardinality(0..end));
     let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
     if strategy == RangeAClusterScanStrategy::LinearClusterDir && !clusters.is_empty() {
-        // Dense scan: walk `clusters` directly and skip any cluster whose `member_count` cannot beat `sel.threshold`.
+        // Dense scan: walk `clusters` directly and skip any cluster (or 1,024-cluster superblock)
+        // whose `member_count` cannot beat `sel.threshold`.
         let mut bm_iter = bitmap.iter();
-        let mut peeked: Option<u32> = bm_iter.next();
+        let peeked: Option<u32> = bm_iter.next();
+        let mut state = ClusterSizeDescScanState {
+            multi_end,
+            seq_lens_len,
+            bm_iter,
+            peeked,
+            sel,
+            range_a_matches: 0,
+        };
 
-        for cmeta in clusters {
-            let Some(cur_raw) = peeked else {
-                break;
-            };
-            if u64::from(cur_raw) >= multi_end || cur_raw as usize >= seq_lens_len {
-                break;
-            }
-            let primary = !cmeta.member_count;
-            let range_end = cmeta.first_seq_id.saturating_add(cmeta.member_count);
-            if cur_raw >= range_end {
-                continue;
-            }
-            // Since `raw_id` is scanned in strictly ascending order, any cluster with
-            // `primary >= sel.threshold_primary_u32()` cannot beat the existing `k` entries in `sel`.
-            if primary >= sel.threshold_primary_u32() {
-                bm_iter.advance_to(range_end);
-                peeked = bm_iter.next();
-                continue;
-            }
-            if cur_raw < cmeta.first_seq_id {
-                bm_iter.advance_to(cmeta.first_seq_id);
-                peeked = bm_iter.next();
-            }
-            while let Some(raw_id) = peeked {
-                if raw_id >= range_end || (raw_id as usize) >= seq_lens_len {
+        if superblocks.is_empty() {
+            let _ = state.eval_block(clusters);
+        } else {
+            for (block, &sb) in clusters
+                .chunks(CLUSTER_SUPERBLOCK_STEP)
+                .zip(superblocks.iter())
+            {
+                let Some(cur_raw) = state.peeked else {
+                    break;
+                };
+                if u64::from(cur_raw) >= multi_end || cur_raw as usize >= seq_lens_len {
                     break;
                 }
-                range_a_matches += 1;
-                sel.push(primary, raw_id);
-                if primary >= sel.threshold_primary_u32() {
-                    bm_iter.advance_to(range_end);
-                    peeked = bm_iter.next();
+                if !sb.max_member_count >= state.sel.threshold_primary_u32() {
+                    if let Some(last_meta) = block.last() {
+                        let block_end = last_meta
+                            .first_seq_id
+                            .saturating_add(last_meta.member_count);
+                        if cur_raw < block_end {
+                            state.bm_iter.advance_to(block_end);
+                            state.peeked = state.bm_iter.next();
+                        }
+                    }
+                    continue;
+                }
+                if !state.eval_block(block) {
                     break;
                 }
-                peeked = bm_iter.next();
             }
         }
+        sel = state.sel;
+        range_a_matches = state.range_a_matches;
     } else {
         // Sparse scan: drive Range A traversal from `bitmap`, advancing past rejected clusters in O(1).
         let mut cluster_cursor = 0usize;
@@ -1383,7 +1457,7 @@ mod tests {
         ));
 
         let mut sparse = RoaringBitmap::new();
-        for raw_id in (0..100_000u32).step_by(300) {
+        for raw_id in (0..100_000u32).step_by(20) {
             sparse.insert(raw_id);
         }
         assert!(matches!(
@@ -1471,5 +1545,84 @@ mod tests {
                 assert_eq!(mw_simd.into_page(0, 5), mw_ref.into_page(0, 5));
             }
         }
+    }
+
+    #[test]
+    fn cluster_size_desc_superblock_skipping_parity() {
+        let mut clusters = Vec::with_capacity(2_048);
+        let mut cur_seq = 0u32;
+        for i in 0..2_048u32 {
+            let member_count = if i == 10 {
+                50
+            } else if i == 1_500 {
+                40
+            } else {
+                2
+            };
+            clusters.push(RawClusterMeta {
+                first_seq_id: cur_seq,
+                member_count,
+                centroid_len: 100,
+                delta_shard_id: 0,
+                delta_block_len: 0,
+                delta_block_offset: 0,
+                centroid_data_offset: 0,
+            });
+            cur_seq += member_count;
+        }
+        let multi_end = u64::from(cur_seq);
+        let seq_lens_len = cur_seq as usize;
+        let superblocks: Vec<ClusterSuperblockSummary> = clusters
+            .chunks(CLUSTER_SUPERBLOCK_STEP)
+            .map(ClusterSuperblockSummary::from_cluster_chunk)
+            .collect();
+
+        let mut bm = RoaringBitmap::new();
+        bm.insert_range(0..cur_seq);
+
+        let run_scan = |sbs: &[ClusterSuperblockSummary]| -> Vec<u32> {
+            let mut bm_iter = bm.iter();
+            let peeked = bm_iter.next();
+            let mut state = ClusterSizeDescScanState {
+                multi_end,
+                seq_lens_len,
+                bm_iter,
+                peeked,
+                sel: TopKU64Selector::with_capacity(25),
+                range_a_matches: 0,
+            };
+            if sbs.is_empty() {
+                let _ = state.eval_block(&clusters);
+            } else {
+                for (block, &sb) in clusters.chunks(CLUSTER_SUPERBLOCK_STEP).zip(sbs.iter()) {
+                    let Some(cur_raw) = state.peeked else {
+                        break;
+                    };
+                    if u64::from(cur_raw) >= state.multi_end
+                        || cur_raw as usize >= state.seq_lens_len
+                    {
+                        break;
+                    }
+                    if !sb.max_member_count >= state.sel.threshold_primary_u32() {
+                        if let Some(last_meta) = block.last() {
+                            let block_end = last_meta
+                                .first_seq_id
+                                .saturating_add(last_meta.member_count);
+                            if cur_raw < block_end {
+                                state.bm_iter.advance_to(block_end);
+                                state.peeked = state.bm_iter.next();
+                            }
+                        }
+                        continue;
+                    }
+                    if !state.eval_block(block) {
+                        break;
+                    }
+                }
+            }
+            state.sel.into_page(0, 25)
+        };
+
+        assert_eq!(run_scan(&superblocks), run_scan(&[]));
     }
 }

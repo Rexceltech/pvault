@@ -1112,7 +1112,6 @@ impl<'a> P3dPinnedIndexView<'a> {
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::expect_used,
         reason = "64-bit section offsets and SoaStructure3dView header were already verified at open time"
     )]
     pub fn from_validated(raw: &'a [u8]) -> Self {
@@ -1159,8 +1158,8 @@ impl<'a> P3dPinnedIndexView<'a> {
             )
         };
         let metadata_arena = slice_fast(P3dSectionKind::ChainMetadataArena);
-        let soa_3d = SoaStructure3dView::from_bytes(metadata_arena, num_chains)
-            .expect("validated SoaStructure3dView");
+        let soa_3d = SoaStructure3dView::from_validated_bytes(metadata_arena, num_chains)
+            .unwrap_or_else(SoaStructure3dView::empty);
         let syncmer_3di_index = if usize::from(sidecar_header.section_count)
             >= P3dSectionKind::COUNT
             && header.syncmer_3di_descriptor.byte_len > 0
@@ -1333,6 +1332,24 @@ impl<'a> P3dPinnedIndexView<'a> {
         let byte_len = packed_5bit_byte_len(chain.span_len as usize);
         let off = self.state3di_offset(chain_idx)?;
         self.state3di_data.get(off..off.checked_add(byte_len)?)
+    }
+
+    /// Returns the zero-copy 5-bit packed `State3Di` byte slice and residue length for `chain_id`
+    /// directly from this pre-validated view in $O(1)$ time (`INV-P3D-VALIDATED-VIEW-O1`).
+    #[inline]
+    pub fn chain_3di_packed(&self, chain_id: P3dChainId) -> anyhow::Result<(&'a [u8], usize)> {
+        let c_idx = chain_id.get() as usize;
+        let entry = self
+            .chain_entry(chain_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        let len = entry.span_len as usize;
+        if len == 0 {
+            return Ok((&[], 0));
+        }
+        let slice = self
+            .state3di_slice_for_chain(c_idx)
+            .ok_or_else(|| anyhow::anyhow!("P3D State3Di slice out of bounds"))?;
+        Ok((slice, len))
     }
 
     /// Returns the zero-copy [`ProvenanceView`] decoded from Section 0 (`31,744..32,768`),

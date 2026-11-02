@@ -3,7 +3,9 @@
 use core::num::NonZeroU16;
 use pvault_core::biophysics::{AaComposition, KYTE_DOOLITTLE_TENTHS, quantize_hydropathy_i8};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_at, unpack_residue_at};
-use pvault_core::search::syncmer::{SyncmerBucketId, extract_strict_open_syncmers_residues};
+use pvault_core::search::syncmer::{
+    SyncmerBucketId, extract_strict_open_syncmers_3di, extract_strict_open_syncmers_residues,
+};
 use pvault_core::simd::{
     MASK_60BIT_12LANES, SmallClassCodes, TeddyAnchorMasks, decode_8_residues_swar,
     decode_8_state3di_swar, find_teddy_pair_in_residues, packed_8x_5bit_all_below_26,
@@ -663,33 +665,43 @@ impl PrositeBranch {
         &self.strict_syncmer_anchors
     }
 
-    fn from_tokens(
+    fn extract_branch_strict_syncmers(
         tokens: &[ParsedMotifToken],
-        anchors: TerminalAnchorSpec,
         is_3di: bool,
-    ) -> anyhow::Result<Self> {
-        let fwd = ShiftOrAutomaton::from_tokens(tokens)?;
-        let rev_tokens: Vec<ParsedMotifToken> = tokens.iter().rev().copied().collect();
-        let rev = ShiftOrAutomaton::from_tokens(&rev_tokens)?;
-
-        let mut cur_literal_run: Vec<Residue> = Vec::new();
+    ) -> Vec<SyncmerBucketId> {
         let mut strict_syncmer_anchors: Vec<SyncmerBucketId> = Vec::new();
         let mut run_syncmers: Vec<SyncmerBucketId> = Vec::new();
-        let mut first_fixed_code: Option<u8> = None;
-        let mut first_small_class: Option<SmallClassCodes> = None;
-
-        for (tok_idx, token) in tokens.iter().enumerate() {
-            let tok_min = token.quantifier.min_usize();
-            let tok_max = token.quantifier.max_usize();
-            let (allowed_count, single_code) = count_allowed(&token.allowed);
-            if tok_idx == 0 && tok_min >= 1 {
-                if allowed_count == 1 {
-                    first_fixed_code = single_code;
-                } else if allowed_count <= 4 {
-                    first_small_class = SmallClassCodes::from_allowed(&token.allowed);
+        if is_3di {
+            let mut cur_literal_run: Vec<State3Di> = Vec::new();
+            for token in tokens {
+                let tok_min = token.quantifier.min_usize();
+                let tok_max = token.quantifier.max_usize();
+                let (allowed_count, single_code) = count_allowed(&token.allowed);
+                if allowed_count == 1
+                    && tok_min == tok_max
+                    && let Some(code) = single_code
+                    && let Some(fixed_s) = State3Di::from_u8(code)
+                    && fixed_s != State3Di::Unknown
+                {
+                    cur_literal_run.extend(core::iter::repeat_n(fixed_s, tok_max));
+                } else {
+                    if cur_literal_run.len() >= 7 {
+                        extract_strict_open_syncmers_3di(&cur_literal_run, &mut run_syncmers);
+                        strict_syncmer_anchors.extend_from_slice(&run_syncmers);
+                    }
+                    cur_literal_run.clear();
                 }
             }
-            if !is_3di {
+            if cur_literal_run.len() >= 7 {
+                extract_strict_open_syncmers_3di(&cur_literal_run, &mut run_syncmers);
+                strict_syncmer_anchors.extend_from_slice(&run_syncmers);
+            }
+        } else {
+            let mut cur_literal_run: Vec<Residue> = Vec::new();
+            for token in tokens {
+                let tok_min = token.quantifier.min_usize();
+                let tok_max = token.quantifier.max_usize();
+                let (allowed_count, single_code) = count_allowed(&token.allowed);
                 if allowed_count == 1
                     && tok_min == tok_max
                     && let Some(code) = single_code
@@ -704,13 +716,38 @@ impl PrositeBranch {
                     cur_literal_run.clear();
                 }
             }
-        }
-        if !is_3di && cur_literal_run.len() >= 7 {
-            extract_strict_open_syncmers_residues(&cur_literal_run, &mut run_syncmers);
-            strict_syncmer_anchors.extend_from_slice(&run_syncmers);
+            if cur_literal_run.len() >= 7 {
+                extract_strict_open_syncmers_residues(&cur_literal_run, &mut run_syncmers);
+                strict_syncmer_anchors.extend_from_slice(&run_syncmers);
+            }
         }
         strict_syncmer_anchors.sort_unstable();
         strict_syncmer_anchors.dedup();
+        strict_syncmer_anchors
+    }
+
+    fn from_tokens(
+        tokens: &[ParsedMotifToken],
+        anchors: TerminalAnchorSpec,
+        is_3di: bool,
+    ) -> anyhow::Result<Self> {
+        let fwd = ShiftOrAutomaton::from_tokens(tokens)?;
+        let rev_tokens: Vec<ParsedMotifToken> = tokens.iter().rev().copied().collect();
+        let rev = ShiftOrAutomaton::from_tokens(&rev_tokens)?;
+
+        let mut first_fixed_code: Option<u8> = None;
+        let mut first_small_class: Option<SmallClassCodes> = None;
+        if let Some(token) = tokens.first()
+            && token.quantifier.min_usize() >= 1
+        {
+            let (allowed_count, single_code) = count_allowed(&token.allowed);
+            if allowed_count == 1 {
+                first_fixed_code = single_code;
+            } else if allowed_count <= 4 {
+                first_small_class = SmallClassCodes::from_allowed(&token.allowed);
+            }
+        }
+        let strict_syncmer_anchors = Self::extract_branch_strict_syncmers(tokens, is_3di);
 
         let composition_bounds = if is_3di {
             MotifCompositionBounds {
@@ -1798,6 +1835,7 @@ impl PrositePattern {
         let min_len = branch.fwd.min_len;
         let max_len = branch.fwd.len;
         let composition_bounds = branch.composition_bounds;
+        let strict_syncmer_anchors = branch.strict_syncmer_anchors.clone();
 
         Ok(Self {
             branches: vec![branch],
@@ -1806,7 +1844,7 @@ impl PrositePattern {
             min_len,
             max_len,
             composition_bounds,
-            strict_syncmer_anchors: Vec::new(),
+            strict_syncmer_anchors,
         })
     }
 

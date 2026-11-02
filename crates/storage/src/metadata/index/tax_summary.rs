@@ -1386,4 +1386,19 @@ mod tests {
         ref_sorted.truncate(5);
         assert_eq!(direct_top5, ref_sorted);
     }
+
+    #[test]
+    fn for_each_contiguous_bitmap_span_sparse_and_dense_match_reference() {
+        let mut sparse = RoaringBitmap::new();
+        for id in [0u32, 1, 2, 100, 101, 65_535, 65_536, 150_000] {
+            sparse.insert(id);
+        }
+        assert!(sparse.len().saturating_mul(16) < 200_000);
+        let expected_sparse = collect_reference_spans(&sparse, 0, 200_000, 200_000);
+        let mut actual_sparse = Vec::new();
+        for_each_contiguous_bitmap_span(&sparse, 0, 200_000, 200_000, |s, e| {
+            actual_sparse.push((s, e));
+        });
+        assert_eq!(actual_sparse, expected_sparse);
+    }
 }

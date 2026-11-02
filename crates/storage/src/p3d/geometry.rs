@@ -2,8 +2,8 @@
 //! (`pvault_storage::p3d::geometry`).
 
 use super::format::{
-    ConformationComparisonDto, Geometry3dReportDto, P3dChainSelector, ResidueContactMeasurementDto,
-    ResidueContactQuery, StoredEnsemble3D,
+    ConformationComparisonDto, Geometry3dReportDto, P3dChainSelector, P3dPinnedIndexView,
+    ResidueContactMeasurementDto, ResidueContactQuery, StoredEnsemble3D,
 };
 use super::reader::StructureVaultReader;
 use crate::backend::VaultStorage;
@@ -242,8 +242,20 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     /// by reading only the unencoded `active_residue_mask` prefix of `State 1`'s conformation record
     /// (`POPCNT`, zero rANS decoding, zero State 0 frame read, zero `NeRF` coordinate reconstruction).
     /// Returns `Ok(0)` immediately if `conf_count < 2`.
+    #[inline]
     pub fn chain_active_hinge_residues(&self, chain_id: P3dChainId) -> anyhow::Result<u32> {
         let view = self.index_view();
+        self.chain_active_hinge_residues_with_view(&view, chain_id)
+    }
+
+    /// Evaluates [`Self::chain_active_hinge_residues`] against a caller-supplied [`P3dPinnedIndexView`]
+    /// without reconstructing the index view (`INV-P3D-VALIDATED-VIEW-O1`).
+    #[inline]
+    pub fn chain_active_hinge_residues_with_view(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        chain_id: P3dChainId,
+    ) -> anyhow::Result<u32> {
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
@@ -267,6 +279,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     /// Returns `Ok(0.0)` immediately if `conf_count < 2`.
     pub fn chain_hinge_backbone_rmsd(&self, chain_id: P3dChainId) -> anyhow::Result<f32> {
         let view = self.index_view();
+        self.chain_hinge_backbone_rmsd_with_view(&view, chain_id)
+    }
+
+    /// Evaluates [`Self::chain_hinge_backbone_rmsd`] against a caller-supplied [`P3dPinnedIndexView`]
+    /// without reconstructing the index view (`INV-P3D-VALIDATED-VIEW-O1`).
+    pub fn chain_hinge_backbone_rmsd_with_view(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        chain_id: P3dChainId,
+    ) -> anyhow::Result<f32> {
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;

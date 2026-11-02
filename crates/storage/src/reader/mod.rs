@@ -6,8 +6,9 @@ mod sequence_decode;
 
 pub use cluster_ops::RangeAClusterScanStrategy;
 pub use scan_kernels::{
-    ClusterFilterOutcome, ClusterMetaBounds, ClusterPass1ScanConfig, SingletonScanPolicy,
-    SoaBiophysScanConfig, SoaScanFlags, merge_disjoint_roaring_pair,
+    CLUSTER_SUPERBLOCK_STEP, ClusterFilterOutcome, ClusterMetaBounds, ClusterPass1ScanConfig,
+    ClusterSuperblockSummary, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
+    merge_disjoint_roaring_pair,
 };
 pub use sequence_decode::{
     AlignedA3mRow, CentroidProfile, ResolvedMemberDecodeTarget, TransitiveQueryContext,
@@ -42,6 +43,7 @@ pub struct VaultReader<S: VaultStorage> {
     decode_luts: Box<StaticDecodeLutTables>,
     cluster_to_family: OnceLock<Box<[Option<FamilyId>]>>,
     cluster_stride_first_seq: OnceLock<Box<[u32]>>,
+    cluster_superblocks: OnceLock<Box<[ClusterSuperblockSummary]>>,
     dom_tier_bitmaps: [OnceLock<Arc<RoaringBitmap>>; 3],
 }
 
@@ -94,7 +96,38 @@ impl<S: VaultStorage> VaultReader<S> {
             decode_luts,
             cluster_to_family: OnceLock::new(),
             cluster_stride_first_seq: OnceLock::new(),
+            cluster_superblocks: OnceLock::new(),
             dom_tier_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+        })
+    }
+
+    /// Returns the lazily cached 1,024-cluster superblock summary directory (`max_member_count`,
+    /// `min_centroid_len`, `max_centroid_len` per 1,024-cluster block, `8 B/superblock` = `256.8 KiB`
+    /// for 32.87M clusters) when `clusters.len() >= 4_096`, or `&[]` for smaller vaults (`INV-CLUSTER-SUPERBLOCK-1024`).
+    #[inline]
+    pub fn cluster_superblocks<'a>(
+        &'a self,
+        clusters: &[RawClusterMeta],
+    ) -> &'a [ClusterSuperblockSummary] {
+        if clusters.len() < 4_096 {
+            return &[];
+        }
+        self.cluster_superblocks.get_or_init(|| {
+            use rayon::prelude::*;
+            let sb_len = clusters.len().div_ceil(CLUSTER_SUPERBLOCK_STEP);
+            if sb_len >= 64 {
+                clusters
+                    .par_chunks(CLUSTER_SUPERBLOCK_STEP)
+                    .map(ClusterSuperblockSummary::from_cluster_chunk)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            } else {
+                clusters
+                    .chunks(CLUSTER_SUPERBLOCK_STEP)
+                    .map(ClusterSuperblockSummary::from_cluster_chunk)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            }
         })
     }
 

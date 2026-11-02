@@ -861,19 +861,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     /// directly from Section 3 (`State3DiArena`, zero I/O, zero heap allocation).
     #[inline]
     pub fn chain_3di_packed(&self, chain_id: P3dChainId) -> anyhow::Result<(&[u8], usize)> {
-        let view = P3dPinnedIndexView::from_validated(self.storage.index_bytes());
-        let c_idx = chain_id.get() as usize;
-        let entry = view
-            .chain_entry(chain_id)
-            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        let len = entry.span_len as usize;
-        if len == 0 {
-            return Ok((&[], 0));
-        }
-        let slice = view
-            .state3di_slice_for_chain(c_idx)
-            .ok_or_else(|| anyhow::anyhow!("P3D State3Di slice out of bounds"))?;
-        Ok((slice, len))
+        P3dPinnedIndexView::from_validated(self.storage.index_bytes()).chain_3di_packed(chain_id)
     }
 
     /// Unpacks the 5-bit `State3Di` structural alphabet profile for `chain_id` from Section 3 (`State3DiArena`, zero I/O).

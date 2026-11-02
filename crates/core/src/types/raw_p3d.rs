@@ -886,6 +886,22 @@ pub struct CofactorSubArenaView<'a> {
 }
 
 impl<'a> CofactorSubArenaView<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            present: false,
+            cofactor_codes: &[],
+            cofactor_bitmap_offsets: &[],
+            contact_chain_ids: &[],
+            chain_cofactor_offsets: &[],
+            chain_pos_offsets: &[],
+            chain_cofactor_ids: &[],
+            chain_contact_positions: &[],
+            cofactor_bitmap_arena: &[],
+        }
+    }
+
     fn take_pod_slice<T: bytemuck::Pod>(
         sub_bytes: &'a [u8],
         cursor: &mut usize,
@@ -903,24 +919,9 @@ impl<'a> CofactorSubArenaView<'a> {
         }
     }
 
-    fn take_monotonic_offsets(
+    fn slice_sub_arena(
         sub_bytes: &'a [u8],
-        cursor: &mut usize,
-        num_items: usize,
-        expected_total: u32,
-    ) -> Option<&'a [u32]> {
-        let offsets = Self::take_pod_slice::<u32>(sub_bytes, cursor, num_items.checked_add(1)?)?;
-        if offsets.first().copied() != Some(0)
-            || offsets.last().copied() != Some(expected_total)
-            || !offsets.windows(2).all(|w| w[0] <= w[1])
-        {
-            return None;
-        }
-        Some(offsets)
-    }
-
-    #[must_use]
-    pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+    ) -> Option<(Self, &'a RawCofactorSubArenaHeader, usize)> {
         let hdr_size = core::mem::size_of::<RawCofactorSubArenaHeader>();
         let hdr: &RawCofactorSubArenaHeader =
             bytemuck::try_from_bytes(sub_bytes.get(..hdr_size)?).ok()?;
@@ -937,66 +938,94 @@ impl<'a> CofactorSubArenaView<'a> {
         let mut cursor = hdr_size;
         let cofactor_codes =
             Self::take_pod_slice::<CofactorCode>(sub_bytes, &mut cursor, num_cofactors)?;
-        if !cofactor_codes.windows(2).all(|w| w[0] < w[1]) {
-            return None;
-        }
-        let cofactor_bitmap_offsets = Self::take_monotonic_offsets(
-            sub_bytes,
-            &mut cursor,
-            num_cofactors,
-            hdr.bitmap_arena_byte_len,
-        )?;
+        let cofactor_bitmap_offsets =
+            Self::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_cofactors.checked_add(1)?)?;
         let contact_chain_ids =
             Self::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_contact_chains)?;
-        if !contact_chain_ids.windows(2).all(|w| w[0] < w[1])
-            || contact_chain_ids
-                .last()
-                .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
-        {
-            return None;
-        }
-        let chain_cofactor_offsets = Self::take_monotonic_offsets(
+        let chain_cofactor_offsets = Self::take_pod_slice::<u32>(
             sub_bytes,
             &mut cursor,
-            num_contact_chains,
-            hdr.total_chain_cofactors,
+            num_contact_chains.checked_add(1)?,
         )?;
-        let chain_pos_offsets = Self::take_monotonic_offsets(
+        let chain_pos_offsets = Self::take_pod_slice::<u32>(
             sub_bytes,
             &mut cursor,
-            num_contact_chains,
-            hdr.total_contact_positions,
+            num_contact_chains.checked_add(1)?,
         )?;
         let chain_cofactor_ids =
             Self::take_pod_slice::<u16>(sub_bytes, &mut cursor, total_chain_cofactors)?;
-        if chain_cofactor_ids
-            .iter()
-            .any(|&cid| usize::from(cid) >= num_cofactors)
-        {
-            return None;
-        }
         let chain_contact_positions =
             Self::take_pod_slice::<u16>(sub_bytes, &mut cursor, total_contact_positions)?;
         let cofactor_bitmap_arena =
             Self::take_pod_slice::<u8>(sub_bytes, &mut cursor, bitmap_arena_byte_len)?;
         let aligned_cursor = (cursor.checked_add(63)?) & !63;
-        if (sub_bytes.len() != cursor && sub_bytes.len() != aligned_cursor)
+        if sub_bytes.len() != cursor && sub_bytes.len() != aligned_cursor {
+            return None;
+        }
+
+        Some((
+            Self {
+                present: true,
+                cofactor_codes,
+                cofactor_bitmap_offsets,
+                contact_chain_ids,
+                chain_cofactor_offsets,
+                chain_pos_offsets,
+                chain_cofactor_ids,
+                chain_contact_positions,
+                cofactor_bitmap_arena,
+            },
+            hdr,
+            cursor,
+        ))
+    }
+
+    fn is_monotonic_offsets(offsets: &[u32], expected_total: u32) -> bool {
+        offsets.first().copied() == Some(0)
+            && offsets.last().copied() == Some(expected_total)
+            && offsets.windows(2).all(|w| w[0] <= w[1])
+    }
+
+    /// Zero-copy $O(1)$ slice constructor over a pre-validated `PV3DCOF1` sub-arena (`INV-P3D-VALIDATED-VIEW-O1`).
+    #[inline]
+    #[must_use]
+    pub fn from_validated_sub_slice(
+        sub_bytes: &'a [u8],
+        expected_num_chains: usize,
+    ) -> Option<Self> {
+        let (view, _, _) = Self::slice_sub_arena(sub_bytes)?;
+        if view
+            .contact_chain_ids
+            .last()
+            .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+        {
+            return None;
+        }
+        Some(view)
+    }
+
+    #[must_use]
+    pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        let (view, hdr, cursor) = Self::slice_sub_arena(sub_bytes)?;
+        let num_cofactors = hdr.num_cofactors as usize;
+        if !view.cofactor_codes.windows(2).all(|w| w[0] < w[1])
+            || !Self::is_monotonic_offsets(view.cofactor_bitmap_offsets, hdr.bitmap_arena_byte_len)
+            || !view.contact_chain_ids.windows(2).all(|w| w[0] < w[1])
+            || view
+                .contact_chain_ids
+                .last()
+                .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+            || !Self::is_monotonic_offsets(view.chain_cofactor_offsets, hdr.total_chain_cofactors)
+            || !Self::is_monotonic_offsets(view.chain_pos_offsets, hdr.total_contact_positions)
+            || view
+                .chain_cofactor_ids
+                .iter()
+                .any(|&cid| usize::from(cid) >= num_cofactors)
             || !sub_bytes[cursor..].iter().all(|&b| b == 0)
         {
             return None;
         }
-
-        Some(Self {
-            present: true,
-            cofactor_codes,
-            cofactor_bitmap_offsets,
-            contact_chain_ids,
-            chain_cofactor_offsets,
-            chain_pos_offsets,
-            chain_cofactor_ids,
-            chain_contact_positions,
-            cofactor_bitmap_arena,
-        })
+        Some(view)
     }
 }
 
@@ -1013,6 +1042,21 @@ pub struct SoaStructure3dView<'a> {
 }
 
 impl<'a> SoaStructure3dView<'a> {
+    /// Returns an empty `SoaStructure3dView` (`num_chains == 0`) with zero-length slices.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            num_chains: 0,
+            u8_columns: [&[]; Structure3dColumnId::COUNT],
+            u8_columns_padded: [&[]; Structure3dColumnId::COUNT],
+            has_explicit_license_col: false,
+            resolution_hundredths: &[],
+            conf_counts: &[],
+            cofactors: CofactorSubArenaView::empty(),
+        }
+    }
+
     /// Parses and validates a zero-copy [`SoaStructure3dView`] from `section_bytes`.
     ///
     /// Supports the 7-column `SoaStructure3dView` layout (`license_col_offset != 0`),
@@ -1020,6 +1064,29 @@ impl<'a> SoaStructure3dView<'a> {
     /// vaults (`license_col_offset == 0`) with zero migration.
     #[must_use]
     pub fn from_bytes(section_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        Self::parse_bytes(section_bytes, expected_num_chains, true)
+    }
+
+    /// Zero-copy $O(1)$ constructor over a pre-validated Section 1 / Section 4 `SoaStructure3dView`
+    /// byte slice (`INV-P3D-VALIDATED-VIEW-O1`).
+    ///
+    /// Preserves all $O(1)$ header and column slice bounds checks while skipping the five
+    /// $O(N_{\text{contacts}})$ CSR monotonicity and padding scans in [`CofactorSubArenaView`]
+    /// that were already verified at `StructureVaultReader::open` time.
+    #[inline]
+    #[must_use]
+    pub fn from_validated_bytes(
+        section_bytes: &'a [u8],
+        expected_num_chains: usize,
+    ) -> Option<Self> {
+        Self::parse_bytes(section_bytes, expected_num_chains, false)
+    }
+
+    fn parse_bytes(
+        section_bytes: &'a [u8],
+        expected_num_chains: usize,
+        full_cofactor_validation: bool,
+    ) -> Option<Self> {
         let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
         if section_bytes.len() < hdr_size {
             return None;
@@ -1084,7 +1151,11 @@ impl<'a> SoaStructure3dView<'a> {
                 return None;
             }
             let sub_slice = section_bytes.get(cof_start..cof_start + cof_len)?;
-            CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+            if full_cofactor_validation {
+                CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+            } else {
+                CofactorSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            }
         } else {
             if hdr.cofactor_index_byte_len != 0 {
                 return None;
@@ -1473,5 +1544,92 @@ impl RawConformationEntry {
             )),
             None => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_soa_structure3d_and_cofactor_validated_view_parity() {
+        let num_chains = 4usize;
+        let cof_hdr = RawCofactorSubArenaHeader {
+            magic: PV3D_COFACTOR_MAGIC,
+            num_cofactors: 2,
+            num_contact_chains: 2,
+            total_chain_cofactors: 2,
+            total_contact_positions: 2,
+            bitmap_arena_byte_len: 0,
+            reserved: 0,
+        };
+        let mut cofactor_raw = Vec::new();
+        cofactor_raw.extend_from_slice(bytemuck::bytes_of(&cof_hdr));
+        let codes = [
+            CofactorCode::from_ascii_trimmed("HEM").expect("HEM"),
+            CofactorCode::from_ascii_trimmed("ZN").expect("ZN"),
+        ];
+        cofactor_raw.extend_from_slice(bytemuck::cast_slice(&codes));
+        cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 0, 0])); // cofactor_bitmap_offsets
+        cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 2])); // contact_chain_ids
+        cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 1, 2])); // chain_cofactor_offsets
+        cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 1, 2])); // chain_pos_offsets
+        cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[1u16, 0])); // chain_cofactor_ids
+        cofactor_raw.extend_from_slice(bytemuck::cast_slice(&[10u16, 42])); // chain_contact_positions
+        let aligned_cof_len = (cofactor_raw.len() + 63) & !63;
+        let mut cof_aligned: Vec<RawSoaStructure3dHeader> =
+            vec![bytemuck::Zeroable::zeroed(); aligned_cof_len / 64];
+        let cofactor_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut cof_aligned);
+        cofactor_bytes[..cofactor_raw.len()].copy_from_slice(&cofactor_raw);
+
+        let full_cof = CofactorSubArenaView::from_sub_slice(cofactor_bytes, num_chains)
+            .expect("valid cofactor sub-arena");
+        let fast_cof = CofactorSubArenaView::from_validated_sub_slice(cofactor_bytes, num_chains)
+            .expect("valid fast cofactor sub-arena");
+        assert_eq!(full_cof.cofactor_codes, fast_cof.cofactor_codes);
+        assert_eq!(full_cof.contact_chain_ids, fast_cof.contact_chain_ids);
+        assert!(
+            CofactorSubArenaView::from_validated_sub_slice(cofactor_bytes, 2).is_none(),
+            "Out-of-range contact_chain_id >= expected_num_chains must be rejected"
+        );
+
+        let col_stride = aligned_p3d_u8_col_byte_len(num_chains);
+        let hdr_len = core::mem::size_of::<RawSoaStructure3dHeader>();
+        let u16_stride = aligned_p3d_u16_col_byte_len(num_chains);
+        let mut u8_col_offsets = [0u32; Structure3dColumnId::LEGACY_U8_COUNT];
+        for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
+            *slot = u32::try_from(hdr_len + i * col_stride).expect("fits");
+        }
+        let resolution_offset = u32::try_from(hdr_len + 6 * col_stride).expect("fits");
+        let conf_count_offset = u32::try_from(hdr_len + 6 * col_stride + u16_stride).expect("fits");
+        let license_col_offset =
+            u32::try_from(hdr_len + 6 * col_stride + 2 * u16_stride).expect("fits");
+        let cof_off = expected_soa_structure3d_byte_len(num_chains);
+        let total_len = cof_off + cofactor_bytes.len();
+        let mut buf_aligned: Vec<RawSoaStructure3dHeader> =
+            vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(64)];
+        let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut buf_aligned)[..total_len];
+        let hdr = RawSoaStructure3dHeader {
+            magic: PV3D_SOA_MAGIC,
+            num_chains: num_chains as u64,
+            u8_col_offsets,
+            resolution_offset,
+            conf_count_offset,
+            license_col_offset,
+            cofactor_arena_offset: u32::try_from(cof_off).expect("fits"),
+            cofactor_index_byte_len: u32::try_from(cofactor_bytes.len()).expect("fits"),
+            reserved: [0; 4],
+        };
+        buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+        buf[cof_off..cof_off + cofactor_bytes.len()].copy_from_slice(cofactor_bytes);
+
+        let v_full = SoaStructure3dView::from_bytes(buf, num_chains).expect("from_bytes");
+        let v_fast = SoaStructure3dView::from_validated_bytes(buf, num_chains)
+            .expect("from_validated_bytes");
+        assert_eq!(v_full.num_chains(), v_fast.num_chains());
+        assert_eq!(
+            v_full.cofactors.contact_chain_ids,
+            v_fast.cofactors.contact_chain_ids
+        );
     }
 }

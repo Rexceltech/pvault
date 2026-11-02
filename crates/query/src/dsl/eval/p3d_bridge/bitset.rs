@@ -4,6 +4,7 @@ use pvault_core::types::{
     CofactorCode, CompiledStructure3dPredicate, LicenseKind, P3dChainId, SoaStructure3dView,
     Structure3dColumnId, StructureSource,
 };
+use pvault_storage::p3d::P3dPinnedIndexView;
 use rayon::prelude::*;
 
 use crate::dsl::ast::{FieldPredicate, NumericPredicate, PredicatePolarity, Structure3dMetric};
@@ -308,6 +309,7 @@ impl<'a> P3dPredicateSplit<'a> {
     pub(super) fn matches_cold_only(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
     ) -> bool {
@@ -317,24 +319,26 @@ impl<'a> P3dPredicateSplit<'a> {
         let mut cache = ChainEvalCache::default();
         self.cold_ss_preds
             .iter()
-            .all(|pred| matches_p3d_chain_predicate(p3d, soa, cid, pred, &mut cache))
+            .all(|pred| matches_p3d_chain_predicate(p3d, p3d_view, soa, cid, pred, &mut cache))
     }
 
     #[inline]
     pub(super) fn matches_single_chain(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
     ) -> bool {
         self.matches_hot_and_hinge_short_circuit(p3d, soa, cid)
-            && self.matches_cold_only(p3d, soa, cid)
+            && self.matches_cold_only(p3d, p3d_view, soa, cid)
     }
 
     #[inline]
     pub(super) fn matches_single_chain_with_memo(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
         cold_memo: &mut Option<ColdChainMemo>,
@@ -346,9 +350,9 @@ impl<'a> P3dPredicateSplit<'a> {
             return true;
         }
         if let Some(memo) = cold_memo.as_mut() {
-            memo.test_or_eval(p3d, soa, self, cid)
+            memo.test_or_eval(p3d, p3d_view, soa, self, cid)
         } else {
-            self.matches_cold_only(p3d, soa, cid)
+            self.matches_cold_only(p3d, p3d_view, soa, cid)
         }
     }
 
@@ -359,6 +363,7 @@ impl<'a> P3dPredicateSplit<'a> {
     pub(super) fn matches_chain_ids<I>(
         &self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         matched_chains: I,
         bitset: &mut Option<ChainPassBitset>,
@@ -370,11 +375,11 @@ impl<'a> P3dPredicateSplit<'a> {
         if let Some(bs) = bitset.as_mut() {
             matched_chains
                 .into_iter()
-                .any(|cid| bs.test(p3d, soa, self, cid))
+                .any(|cid| bs.test(p3d, p3d_view, soa, self, cid))
         } else {
             matched_chains
                 .into_iter()
-                .any(|cid| self.matches_single_chain_with_memo(p3d, soa, cid, cold_memo))
+                .any(|cid| self.matches_single_chain_with_memo(p3d, p3d_view, soa, cid, cold_memo))
         }
     }
 }
@@ -398,6 +403,7 @@ impl ColdChainMemo {
     pub(super) fn test_or_eval(
         &mut self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         split: &P3dPredicateSplit<'_>,
         cid: P3dChainId,
@@ -409,7 +415,7 @@ impl ColdChainMemo {
         if (cur & !1u64) == tag {
             return (cur & 1u64) != 0;
         }
-        let matched = split.matches_cold_only(p3d, soa, cid);
+        let matched = split.matches_cold_only(p3d, p3d_view, soa, cid);
         self.slots[slot_idx] = tag | u64::from(matched);
         matched
     }
@@ -529,8 +535,108 @@ impl ChainPassBitset {
         CofactorWordMask::Active(mask)
     }
 
+    fn intersect_3di_syncmer_word_mask(
+        p3d_view: &P3dPinnedIndexView<'_>,
+        split: &P3dPredicateSplit<'_>,
+        num_chains: usize,
+        word_len: usize,
+        base_mask: CofactorWordMask,
+    ) -> CofactorWordMask {
+        if matches!(base_mask, CofactorWordMask::Empty) || split.cold_ss_preds.is_empty() {
+            return base_mask;
+        }
+        let Some(syncmer_idx) = p3d_view.syncmer_3di_index() else {
+            return base_mask;
+        };
+        Self::intersect_3di_syncmer_index_word_mask(
+            syncmer_idx,
+            split,
+            num_chains,
+            word_len,
+            base_mask,
+        )
+    }
+
+    fn intersect_3di_syncmer_index_word_mask(
+        syncmer_idx: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
+        split: &P3dPredicateSplit<'_>,
+        num_chains: usize,
+        word_len: usize,
+        base_mask: CofactorWordMask,
+    ) -> CofactorWordMask {
+        let mut active_mask = match base_mask {
+            CofactorWordMask::Empty => return CofactorWordMask::Empty,
+            CofactorWordMask::Unconstrained => None,
+            CofactorWordMask::Active(m) => Some(m),
+        };
+        let mut anchor_words = Vec::new();
+        for &pred in &split.cold_ss_preds {
+            if let FieldPredicate::Structure3diMotif {
+                pattern,
+                polarity: PredicatePolarity::Positive,
+                ..
+            } = pred
+            {
+                let anchors = pattern.strict_syncmer_anchors();
+                if anchors.is_empty() {
+                    continue;
+                }
+                for &anchor in anchors {
+                    let words = syncmer_idx.bucket_words(anchor);
+                    if words.is_empty() {
+                        return CofactorWordMask::Empty;
+                    }
+                    if anchor_words.is_empty() {
+                        anchor_words.resize(word_len, 0u64);
+                    } else {
+                        anchor_words.fill(0u64);
+                    }
+                    let mut pos = 0usize;
+                    while pos + 2 <= words.len() {
+                        let shard_id = words[pos] as usize;
+                        let count = (words[pos + 1] as usize) + 1;
+                        pos += 2;
+                        let next_pos = pos.saturating_add(count);
+                        if next_pos > words.len() {
+                            break;
+                        }
+                        let shard_base =
+                            shard_id.saturating_mul(pvault_core::types::SYNCMER_SHARD_CLUSTERS);
+                        for &local_id in &words[pos..next_pos] {
+                            let chain_idx = shard_base + (local_id as usize);
+                            if chain_idx < num_chains {
+                                anchor_words[chain_idx >> 6] |= 1u64 << (chain_idx & 63);
+                            }
+                        }
+                        pos = next_pos;
+                    }
+                    if let Some(mask) = &mut active_mask {
+                        let mut any_non_zero = false;
+                        for (m, &a) in mask.iter_mut().zip(anchor_words.iter()) {
+                            *m &= a;
+                            any_non_zero |= *m != 0;
+                        }
+                        if !any_non_zero {
+                            return CofactorWordMask::Empty;
+                        }
+                    } else {
+                        if anchor_words.iter().all(|&w| w == 0) {
+                            return CofactorWordMask::Empty;
+                        }
+                        active_mask = Some(core::mem::take(&mut anchor_words));
+                    }
+                }
+            }
+        }
+        match active_mask {
+            Some(mask) => CofactorWordMask::Active(mask),
+            None => CofactorWordMask::Unconstrained,
+        }
+    }
+
     pub(super) fn from_split(
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         split: &P3dPredicateSplit<'_>,
         eager_cold: bool,
@@ -550,7 +656,10 @@ impl ChainPassBitset {
             };
         }
 
-        let cofactor_mask = match Self::build_cofactor_word_mask(p3d, split, num_chains, word_len) {
+        let base_mask = Self::build_cofactor_word_mask(p3d, split, num_chains, word_len);
+        let cofactor_mask = match Self::intersect_3di_syncmer_word_mask(
+            p3d_view, split, num_chains, word_len, base_mask,
+        ) {
             CofactorWordMask::Empty => {
                 return Self {
                     words,
@@ -587,7 +696,7 @@ impl ChainPassBitset {
                     let raw_cid = base_cid + bit;
                     if let Ok(cid_u32) = u32::try_from(raw_cid)
                         && let Some(cid) = P3dChainId::new(cid_u32)
-                        && !split.matches_cold_only(p3d, soa, cid)
+                        && !split.matches_cold_only(p3d, p3d_view, soa, cid)
                     {
                         w &= !(1u64 << bit);
                     }
@@ -630,6 +739,7 @@ impl ChainPassBitset {
     pub(super) fn test(
         &mut self,
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         split: &P3dPredicateSplit<'_>,
         cid: P3dChainId,
@@ -650,7 +760,7 @@ impl ChainPassBitset {
             return true;
         }
         self.cold_evaluated[word_idx] |= bit_mask;
-        if split.matches_cold_only(p3d, soa, cid) {
+        if split.matches_cold_only(p3d, p3d_view, soa, cid) {
             true
         } else {
             self.words[word_idx] &= !bit_mask;
@@ -702,6 +812,7 @@ impl ChainPassBitset {
 #[inline]
 pub(super) fn matches_p3d_chain_predicate(
     p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    p3d_view: &P3dPinnedIndexView<'_>,
     soa: &SoaStructure3dView<'_>,
     cid: P3dChainId,
     pred: &FieldPredicate,
@@ -740,7 +851,7 @@ pub(super) fn matches_p3d_chain_predicate(
         FieldPredicate::Structure3diMotif {
             pattern, polarity, ..
         } => {
-            let Ok((packed_3di, len)) = p3d.chain_3di_packed(cid) else {
+            let Ok((packed_3di, len)) = p3d_view.chain_3di_packed(cid) else {
                 return false;
             };
             polarity.apply(pattern.is_match_packed_3di(packed_3di, len))
@@ -748,7 +859,7 @@ pub(super) fn matches_p3d_chain_predicate(
         FieldPredicate::Structure3d {
             metric,
             pred: num_pred,
-        } => matches_p3d_metric(p3d, soa, cid, *metric, num_pred, cache),
+        } => matches_p3d_metric(p3d, p3d_view, soa, cid, *metric, num_pred, cache),
         _ => false,
     }
 }
@@ -756,6 +867,7 @@ pub(super) fn matches_p3d_chain_predicate(
 #[inline]
 fn matches_p3d_metric(
     p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    p3d_view: &P3dPinnedIndexView<'_>,
     soa: &SoaStructure3dView<'_>,
     cid: P3dChainId,
     metric: Structure3dMetric,
@@ -790,7 +902,7 @@ fn matches_p3d_metric(
                 CachedMetric::Present(c) => c,
                 CachedMetric::Missing => return false,
                 CachedMetric::Uncomputed => {
-                    if let Ok(c) = p3d.chain_active_hinge_residues(cid) {
+                    if let Ok(c) = p3d.chain_active_hinge_residues_with_view(p3d_view, cid) {
                         cache.hinge_residues = CachedMetric::Present(c);
                         c
                     } else {
@@ -813,7 +925,7 @@ fn matches_p3d_metric(
                 CachedMetric::Present(r) => r,
                 CachedMetric::Missing => return false,
                 CachedMetric::Uncomputed => {
-                    if let Ok(r) = p3d.chain_hinge_backbone_rmsd(cid) {
+                    if let Ok(r) = p3d.chain_hinge_backbone_rmsd_with_view(p3d_view, cid) {
                         cache.hinge_rmsd = CachedMetric::Present(r);
                         r
                     } else {
@@ -855,5 +967,75 @@ mod tests {
         };
         let actual = bs.into_roaring_bitmap(num_chains);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn prosite_3di_strict_syncmer_anchor_extraction_and_word_mask_pruning() {
+        use pvault_core::search::extract_open_syncmers_3di;
+        use pvault_core::types::State3Di;
+        use pvault_storage::spool::SectionPayload;
+        use pvault_storage::syncmer_index::{SyncmerIndexSink, SyncmerIndexView};
+
+        let pat = crate::prosite::PrositePattern::compile_3di("A-B-C-D-E-F-G-H-I-J-K-L-M-N")
+            .expect("valid 14-state 3Di motif");
+        assert!(
+            !pat.strict_syncmer_anchors().is_empty(),
+            "14-state literal 3Di motif must emit >= 1 strict 3Di Open Syncmer anchor"
+        );
+
+        let chain0: Vec<State3Di> = b"AAAAAAAAAAAAAAAAAAAA"
+            .iter()
+            .filter_map(|&b| State3Di::from_u8(b - b'A'))
+            .collect();
+        let chain1: Vec<State3Di> = b"TTTABCDEFGHIJKLMNTTT"
+            .iter()
+            .filter_map(|&b| State3Di::from_u8(b - b'A'))
+            .collect();
+        let chain2: Vec<State3Di> = b"TTTTTTTTTTTTTTTTTTTT"
+            .iter()
+            .filter_map(|&b| State3Di::from_u8(b - b'A'))
+            .collect();
+        assert!(pat.is_match_3di(&chain1));
+
+        let mut sink = SyncmerIndexSink::new();
+        let mut buckets = Vec::new();
+        for (idx, seq) in [&chain0, &chain1, &chain2].into_iter().enumerate() {
+            extract_open_syncmers_3di(seq, &mut buckets);
+            sink.append_cluster(
+                u32::try_from(idx).expect("fits"),
+                u16::try_from(seq.len()).expect("fits"),
+                &buckets,
+                None,
+            )
+            .expect("append_cluster");
+        }
+        sink.finalize_section(None).expect("finalize_section");
+        let SectionPayload::Slice(raw_bytes) = sink.as_payload() else {
+            panic!("Expected in-memory SyncmerIndex payload");
+        };
+        let syncmer_view = SyncmerIndexView::parse_and_validate(raw_bytes, 3)
+            .expect("valid SyncmerIndex")
+            .expect("non-empty SyncmerIndex");
+
+        let pred = FieldPredicate::Structure3diMotif {
+            raw: "A-B-C-D-E-F-G-H-I-J-K-L-M-N".to_string(),
+            pattern: Box::new(pat),
+            polarity: PredicatePolarity::Positive,
+        };
+        let preds = [&pred];
+        let split = P3dPredicateSplit::from_slice(&preds);
+        let mask = ChainPassBitset::intersect_3di_syncmer_index_word_mask(
+            syncmer_view,
+            &split,
+            3,
+            1,
+            CofactorWordMask::Unconstrained,
+        );
+        match mask {
+            CofactorWordMask::Active(words) => {
+                assert_eq!(words, vec![1u64 << 1]);
+            }
+            _ => panic!("Expected Active word mask selecting only chain 1"),
+        }
     }
 }

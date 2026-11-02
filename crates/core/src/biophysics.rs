@@ -2489,6 +2489,19 @@ impl CompiledBiophysPredicate {
         base_seq_idx: usize,
         n: usize,
     ) -> u64 {
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        self.evaluate_soa_chunk64_with_active_mask(soa, seq_lens, base_seq_idx, n, valid_mask)
+    }
+
+    #[inline]
+    fn evaluate_soa_chunk64_with_active_mask(
+        &self,
+        soa: &SoaBiophysView<'_>,
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        n: usize,
+        active_mask: u64,
+    ) -> u64 {
         match &self.repr {
             CompiledBiophysRepr::ByteLut {
                 lut,
@@ -2525,7 +2538,10 @@ impl CompiledBiophysPredicate {
                     [base_seq_idx..base_seq_idx + n];
                 let len_slice = &seq_lens[base_seq_idx..base_seq_idx + n];
                 let mut mask = 0u64;
-                for i in 0..n {
+                let mut rem = active_mask;
+                while rem != 0 {
+                    let i = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
                     let mw_deca = member_mw_deca_da(len_slice[i], mass_col[i]);
                     if ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi) {
                         mask |= 1u64 << i;
@@ -2827,13 +2843,33 @@ impl<'a> SoaBiophysView<'a> {
         base_seq_idx: usize,
         count: usize,
     ) -> u64 {
+        self.evaluate_chunk64_masked(preds, seq_lens, base_seq_idx, count, u64::MAX)
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s across up to 64 contiguous sequences
+    /// starting at `base_seq_idx` restricted to `active_mask`, short-circuiting immediately when
+    /// `active_mask == 0` or after any predicate reduces the bitmask to `0` (`INV-ZONE-COALESCE-WINDOW64`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64_masked(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+        active_mask: u64,
+    ) -> u64 {
         let n = count.min(64);
         if n == 0 {
             return 0;
         }
-        let mut mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let mut mask = valid_mask & active_mask;
+        if mask == 0 {
+            return 0;
+        }
         for cp in preds {
-            mask &= cp.evaluate_soa_chunk64_unmasked(self, seq_lens, base_seq_idx, n);
+            mask &= cp.evaluate_soa_chunk64_with_active_mask(self, seq_lens, base_seq_idx, n, mask);
             if mask == 0 {
                 return 0;
             }
@@ -3377,6 +3413,65 @@ mod tests {
                 expected,
                 "mismatch for {metric:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_soa_biophys_evaluate_chunk64_masked_parity() {
+        use crate::types::RawBiophysColumnDesc;
+
+        let num_seqs = 64usize;
+        let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
+        let col_stride = 64usize;
+        let total_len = hdr_len + BiophysicsColumnId::COUNT * col_stride;
+        let mut aligned = vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(hdr_len)];
+        let _: &[RawSoaBiophysHeader] = &aligned;
+        let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned)[..total_len];
+        let mut columns = [RawBiophysColumnDesc::default(); BiophysicsColumnId::COUNT];
+        for (i, desc) in columns.iter_mut().enumerate() {
+            desc.column_id = u8::try_from(i).expect("fits");
+            desc.offset = (hdr_len + i * col_stride) as u64;
+            desc.byte_len = u32::try_from(num_seqs).expect("fits");
+        }
+        let hdr = RawSoaBiophysHeader {
+            magic: PVSOA_BIOPHYS_MAGIC,
+            num_seqs: num_seqs as u64,
+            num_multi_clusters: 0,
+            zones_offset: total_len as u64,
+            columns,
+        };
+        buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+
+        // Populate IsoelectricPoint (col 0) and MeanResidueMass (col 13)
+        let pi_off = hdr_len;
+        let mass_off = hdr_len + (BiophysicsColumnId::MeanResidueMass as usize) * col_stride;
+        let mut seq_lens = vec![0u16; num_seqs];
+        for k in 0..num_seqs {
+            buf[pi_off + k] = u8::try_from((k * 3) % 256).expect("fits");
+            buf[mass_off + k] = u8::try_from((k * 5) % 256).expect("fits");
+            seq_lens[k] = u16::try_from(80 + k * 4).expect("fits");
+        }
+
+        let soa = SoaBiophysView::from_bytes(buf, num_seqs, 0).expect("valid SoaBiophysView");
+        let preds = [
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::IsoelectricPoint, |pi| {
+                (4.0..=9.0).contains(&pi)
+            }),
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::MolecularWeightDa, |mw| {
+                (12_000.0..=28_000.0).contains(&mw)
+            }),
+        ];
+
+        let unmasked = soa.evaluate_chunk64(&preds, &seq_lens, 0, num_seqs);
+        for active_mask in [
+            0u64,
+            u64::MAX,
+            0x5555_5555_5555_5555,
+            0x0000_FFFF_00FF_0F0F,
+            1u64 << 37,
+        ] {
+            let masked = soa.evaluate_chunk64_masked(&preds, &seq_lens, 0, num_seqs, active_mask);
+            assert_eq!(masked, unmasked & active_mask);
         }
     }
 }

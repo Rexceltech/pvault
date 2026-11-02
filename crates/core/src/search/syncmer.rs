@@ -460,6 +460,29 @@ pub fn extract_open_syncmers_packed_3di_5bit(
     out.dedup();
 }
 
+/// Extracts strictly context-free (`t = 2`) Open Syncmer buckets from an unpacked `&[State3Di]`
+/// literal sub-block, **omitting** the whole-sequence `best_fallback` (`INV-P3D-3DI-SYNCMER-MASK-3`).
+///
+/// Because `classify_window_hashes` depends solely on the 7 states inside each sliding window,
+/// any full-length structural chain (`>= 7` states) that contains `states_3di` as a contiguous
+/// substring is mathematically guaranteed to emit every bucket returned by this function.
+pub fn extract_strict_open_syncmers_3di(states_3di: &[State3Di], out: &mut Vec<SyncmerBucketId>) {
+    out.clear();
+    if states_3di.len() < Rolling3Di2MerWindow::WINDOW {
+        return;
+    }
+    let mut roller = Rolling3Di2MerWindow::new();
+    for &st in states_3di {
+        if let Some(outcome) = roller.push(st)
+            && let Some(b) = outcome.selected_bucket()
+        {
+            out.push(b);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
 // ============================================================================
 // PSSM Profile Neighborhood Open Syncmer Expansion (`INV-CF-PSSM-SYNCMER-EXPANSION-1`)
 // ============================================================================
