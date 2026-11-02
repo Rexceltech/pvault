@@ -80,6 +80,12 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
             states_3di: states_3di.clone(),
             state0_frame: ens0.state0.clone(),
             variants: Vec::new(),
+            bound_cofactors: if i == 0 {
+                vec![pvault_core::types::CofactorCode::from_hetatm_comp_id("ZN").unwrap()]
+            } else {
+                Vec::new()
+            },
+            cofactor_contact_positions: if i == 0 { vec![2, 5] } else { Vec::new() },
         })?;
     }
     // Chain 269 also links to P00001_HUMAN via secondary_accession, with plddt=70 and resolution=1.50A
@@ -96,6 +102,8 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         states_3di,
         state0_frame: ens0.state0,
         variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
     p3d_writer.finish(&p3d_path)?;
 
@@ -107,6 +115,14 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     // 1. Verify J2 cold join index matches all 269 sequences (both UniRef100_P* and P*_HUMAN/1-20)
     let has_3d_bm = service.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
     assert_eq!(has_3d_bm.len(), 269);
+
+    let cof_zn_bm = service.evaluate_filter_expr(&FilterExpr::parse("cofactor = 'ZN'")?)?;
+    assert_eq!(cof_zn_bm.iter().collect::<Vec<_>>(), vec![0]);
+    let cof_any_bm = service.evaluate_filter_expr(&FilterExpr::parse("cofactor = '*'")?)?;
+    assert_eq!(cof_any_bm.iter().collect::<Vec<_>>(), vec![0]);
+    let cof_none_bm = service.evaluate_filter_expr(&FilterExpr::parse("cofactor != '*'")?)?;
+    assert_eq!(cof_none_bm.len(), 268);
+    assert!(!cof_none_bm.contains(0));
 
     // 2. Verify J3 unconstrained bulk path (`has_3d = true AND plddt >= 85`) matches unfused evaluation
     let fused_plddt =
@@ -349,6 +365,8 @@ fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Resu
                 states_3di,
                 state0_frame: ens.state0,
                 variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
             })
         };
 
@@ -586,6 +604,8 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
         states_3di: states_3di.clone(),
         state0_frame: ens.state0.clone(),
         variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
     p3d_writer.add_chain(P3dChainInput {
         accession: "P04637-2".to_owned(),
@@ -600,6 +620,8 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
         states_3di,
         state0_frame: ens.state0,
         variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
     p3d_writer.finish(&p3d_path)?;
 
@@ -697,6 +719,8 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
         states_3di: extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?),
         state0_frame: ens0.state0,
         variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
     p3d_writer.add_chain(P3dChainInput {
         accession: "Q9Y6K9".to_owned(),
@@ -711,6 +735,8 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
         states_3di: extract_3di_sequence(&ens1.state0.reconstruct_full(&seq1_residues)?),
         state0_frame: ens1.state0,
         variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
     p3d_writer.finish(&p3d_path)?;
 

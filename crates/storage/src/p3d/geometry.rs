@@ -159,6 +159,8 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         state3di_prefix_32,
         conformation_comparison,
         spatial_conservation: Some(spatial_summary),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })
 }
 
@@ -185,14 +187,21 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         _hinge_amplitude_rad: f32,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let resolved = self.resolve_and_load_chain_by_p3d_selector(selector)?;
-        evaluate_3d_geometry_report(
+        let mut report = evaluate_3d_geometry_report(
             resolved.chain_id.get(),
             resolved.accession,
             &resolved.residues,
             &resolved.ensemble,
             Some(&resolved.states_3di),
             contact_pairs,
-        )
+        )?;
+        report.bound_cofactors = resolved
+            .bound_cofactors
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect();
+        report.cofactor_contact_positions = resolved.cofactor_contact_positions;
+        Ok(report)
     }
 
     /// Exports an explicit atomistic `PDB` string (`N, CA, C, O, CB` + `REMARK 800` provenance)

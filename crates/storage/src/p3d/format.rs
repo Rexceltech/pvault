@@ -4,6 +4,7 @@ use crate::format::{
     HEADER_PAGE_BYTES, IntegrityPolicy, cast_validated_pod_section, compute_sidecar_header_crc32c,
     slice_validated_section, validate_section0_provenance_block,
 };
+use crate::syncmer_index::SyncmerIndexView;
 use core::num::NonZeroU16;
 use pvault_3d::SpatialConservationSummaryDto;
 use pvault_3d::conf_delta::ConformationDelta;
@@ -11,8 +12,8 @@ use pvault_3d::nerf::{AnchoredTorsionFrame, FoldSimilarityClass};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::types::{
-    ConformationStateRole, ExperimentalResolution, LicenseKind, MemberPos, P3dChainId,
-    P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, ProvenanceView,
+    CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind, MemberPos,
+    P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, ProvenanceView,
     RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, Residue, ResidueSpan,
     STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView,
     State3Di, StructureSource, TaxId, expected_legacy_soa_structure3d_byte_len,
@@ -101,6 +102,10 @@ pub struct Geometry3dReportDto {
     pub conformation_comparison: Option<ConformationComparisonDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spatial_conservation: Option<SpatialConservationSummaryDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_cofactors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cofactor_contact_positions: Vec<u16>,
 }
 
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).
@@ -116,6 +121,10 @@ pub const P3D_HEADER_OFFSET: usize = core::mem::size_of::<SidecarHeader>();
 pub const P3D_FLAG_HAS_PACKED_RESIDUES: u64 = 1 << 0;
 
 /// Section 0 Fixed Header for a `.p3d` Structural Vault (`stored at offset 64 in a 32 KiB 4096B-aligned section`).
+///
+/// Preserves the exact byte offsets of `section_descriptors[0..6]` (`40..184`) and
+/// `global_rans_cdfs` (`184..16696`), appending `syncmer_3di_descriptor` at offset `16696..16720`
+/// (`INV-P3D-3DI-SYNCMER-SHORTLIST-1`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawP3dHeader {
@@ -125,23 +134,34 @@ pub struct RawP3dHeader {
     pub flags: u64,
     pub num_chains: u64,
     pub num_conformations: u64,
-    pub section_descriptors: [RawSectionDescriptor; P3dSectionKind::COUNT],
+    pub section_descriptors: [RawSectionDescriptor; P3dSectionKind::LEGACY_COUNT],
     pub global_rans_cdfs: FrozenStaticCdfTables,
+    pub syncmer_3di_descriptor: RawSectionDescriptor,
 }
 
 const _: () =
     assert!(P3D_HEADER_OFFSET + core::mem::size_of::<RawP3dHeader>() <= PROVENANCE_BLOCK_OFFSET);
 
 impl RawP3dHeader {
+    /// Byte length of legacy `6`-section `RawP3dHeader` without `syncmer_3di_descriptor`.
+    pub const LEGACY_BYTE_LEN: usize =
+        core::mem::size_of::<Self>() - core::mem::size_of::<RawSectionDescriptor>();
+
     #[inline]
     #[must_use]
     pub const fn descriptor(&self, kind: P3dSectionKind) -> &RawSectionDescriptor {
-        &self.section_descriptors[kind.as_usize()]
+        match kind {
+            P3dSectionKind::Syncmer3DiIndex => &self.syncmer_3di_descriptor,
+            _ => &self.section_descriptors[kind.as_usize()],
+        }
     }
 
     #[inline]
     pub const fn descriptor_mut(&mut self, kind: P3dSectionKind) -> &mut RawSectionDescriptor {
-        &mut self.section_descriptors[kind.as_usize()]
+        match kind {
+            P3dSectionKind::Syncmer3DiIndex => &mut self.syncmer_3di_descriptor,
+            _ => &mut self.section_descriptors[kind.as_usize()],
+        }
     }
 }
 
@@ -161,11 +181,21 @@ pub struct RawP3dFooter {
 const _: () = assert!(core::mem::size_of::<RawP3dFooter>() == 64);
 
 /// Computes the Section 0 Header CRC32C for a `RawP3dHeader` with `section_descriptors[0].crc32c` zeroed.
+///
+/// Honors `section_descriptors[0].byte_len` when set to `LEGACY_BYTE_LEN` (`16,688` bytes) for
+/// backwards compatibility with pre-existing `6`-section `.p3d` vaults.
 #[must_use]
 pub fn compute_p3d_header_crc32c(header: &RawP3dHeader) -> u32 {
     let mut copy = *header;
+    let recorded_len = usize::try_from(copy.descriptor(P3dSectionKind::Header).byte_len).ok();
     copy.descriptor_mut(P3dSectionKind::Header).crc32c = 0;
-    crc32c::crc32c(bytemuck::bytes_of(&copy))
+    let raw_bytes = bytemuck::bytes_of(&copy);
+    let active_len = if recorded_len == Some(RawP3dHeader::LEGACY_BYTE_LEN) {
+        RawP3dHeader::LEGACY_BYTE_LEN
+    } else {
+        raw_bytes.len()
+    };
+    crc32c::crc32c(&raw_bytes[..active_len])
 }
 
 /// Closed sum type specifying how a 1D sequence queries the orthogonal `.p3d` Structural Vault.
@@ -279,6 +309,8 @@ pub struct P3dChainInput {
     pub states_3di: Vec<State3Di>,
     pub state0_frame: AnchoredTorsionFrame,
     pub variants: Vec<P3dVariantInput>,
+    pub bound_cofactors: Vec<CofactorCode>,
+    pub cofactor_contact_positions: Vec<u16>,
 }
 
 impl P3dChainInput {
@@ -309,6 +341,8 @@ pub struct ResolvedP3dChain {
     pub state_roles: Vec<ConformationStateRole>,
     pub states_3di: Vec<State3Di>,
     pub ensemble: StoredEnsemble3D,
+    pub bound_cofactors: Vec<CofactorCode>,
+    pub cofactor_contact_positions: Vec<u16>,
 }
 
 impl ResolvedP3dChain {
@@ -345,8 +379,17 @@ impl ResolvedP3dChain {
         };
         self.residues = sliced_residues;
         if self.states_3di.len() >= range.end {
-            self.states_3di = self.states_3di[range].to_vec();
+            self.states_3di = self.states_3di[range.clone()].to_vec();
         }
+        let start_u16 = u16::try_from(range.start).unwrap_or(0);
+        let end_u16 = u16::try_from(range.end).unwrap_or(0);
+        self.cofactor_contact_positions = self
+            .cofactor_contact_positions
+            .iter()
+            .copied()
+            .filter(|&pos| pos >= start_u16 && pos < end_u16)
+            .map(|pos| pos - start_u16)
+            .collect();
         self.ensemble.state0 = sliced_state0;
         self.ensemble.variant_deltas.clear();
         self.state_roles.truncate(1);
@@ -466,6 +509,8 @@ pub struct ResolvedSequenceEnsemble3D {
     pub mean_plddt: Option<u8>,
     pub primary_accession: Option<String>,
     pub secondary_accession: Option<String>,
+    pub bound_cofactors: Vec<CofactorCode>,
+    pub cofactor_contact_positions: Vec<u16>,
 }
 
 /// Cohesive query parameter struct for cross-vault `.pvault` $\rightarrow$ `.p3d` chain resolution.
@@ -666,7 +711,8 @@ pub fn resolve_companion_p3d_path(
 /// [`IntegrityPolicy::VerifyAllCrc32c`] (`StructureVaultReader::verify_checksums`).
 pub const MAX_FAST_OPEN_FULL_VALIDATE_CHAINS: usize = 1_024;
 
-/// Zero-copy, bounds-and-CRC32C-verified view over the pinned index region (`Sections 0..=4`) of a `.p3d` container (`PVAULT32`).
+/// Zero-copy, bounds-and-CRC32C-verified view over the pinned index region (`Sections 0..=4` + optional `Section 6`)
+/// of a `.p3d` container (`PVAULT32`).
 #[derive(Copy, Clone)]
 pub struct P3dPinnedIndexView<'a> {
     raw: &'a [u8],
@@ -679,11 +725,12 @@ pub struct P3dPinnedIndexView<'a> {
     state3di_data: &'a [u8],
     metadata_arena: &'a [u8],
     soa_3d: SoaStructure3dView<'a>,
+    syncmer_3di_index: Option<SyncmerIndexView<'a>>,
 }
 
 impl<'a> P3dPinnedIndexView<'a> {
     /// Validates `.p3d` `SidecarHeader`, `PVAULT32` magic, section alignment/bounds, sort order of `ChainJoinDir`,
-    /// `State3DiArena` checkpoints, `SoaStructure3dView`, and CRC32C checksums.
+    /// `State3DiArena` checkpoints, `SoaStructure3dView`, optional `Syncmer3DiIndex` (Section 6), and CRC32C checksums.
     pub fn parse_and_validate(raw: &'a [u8], policy: IntegrityPolicy) -> anyhow::Result<Self> {
         let (sidecar_header, header) = Self::validate_p3d_headers(raw)?;
 
@@ -711,7 +758,14 @@ impl<'a> P3dPinnedIndexView<'a> {
             Self::split_state3di_arena(state3di_arena, num_chains)?;
         let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
         let expected_legacy_soa_len = expected_legacy_soa_structure3d_byte_len(num_chains);
-        if metadata_arena.len() != expected_soa_len
+        let soa_3d =
+            SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid P3D Section 4 (SoaStructure3dView) header or column offsets"
+                )
+            })?;
+        if !soa_3d.has_cofactor_sub_arena()
+            && metadata_arena.len() != expected_soa_len
             && metadata_arena.len() != expected_legacy_soa_len
         {
             anyhow::bail!(
@@ -719,12 +773,17 @@ impl<'a> P3dPinnedIndexView<'a> {
                 metadata_arena.len()
             );
         }
-        let soa_3d =
-            SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid P3D Section 4 (SoaStructure3dView) header or column offsets"
-                )
-            })?;
+
+        let syncmer_3di_index = if usize::from(sidecar_header.section_count)
+            >= P3dSectionKind::COUNT
+            && header.syncmer_3di_descriptor.byte_len > 0
+        {
+            let syncmer_raw =
+                Self::slice_section(raw, header, P3dSectionKind::Syncmer3DiIndex, policy)?;
+            SyncmerIndexView::parse_and_validate(syncmer_raw, header.num_chains)?
+        } else {
+            None
+        };
 
         if policy.should_verify_all() || chains.len() <= MAX_FAST_OPEN_FULL_VALIDATE_CHAINS {
             Self::validate_relational_invariants(
@@ -757,6 +816,7 @@ impl<'a> P3dPinnedIndexView<'a> {
             state3di_data,
             metadata_arena,
             soa_3d,
+            syncmer_3di_index,
         })
     }
 
@@ -1101,6 +1161,15 @@ impl<'a> P3dPinnedIndexView<'a> {
         let metadata_arena = slice_fast(P3dSectionKind::ChainMetadataArena);
         let soa_3d = SoaStructure3dView::from_bytes(metadata_arena, num_chains)
             .expect("validated SoaStructure3dView");
+        let syncmer_3di_index = if usize::from(sidecar_header.section_count)
+            >= P3dSectionKind::COUNT
+            && header.syncmer_3di_descriptor.byte_len > 0
+        {
+            let syncmer_raw = slice_fast(P3dSectionKind::Syncmer3DiIndex);
+            SyncmerIndexView::from_validated(syncmer_raw)
+        } else {
+            None
+        };
 
         Self {
             raw,
@@ -1113,6 +1182,7 @@ impl<'a> P3dPinnedIndexView<'a> {
             state3di_data,
             metadata_arena,
             soa_3d,
+            syncmer_3di_index,
         }
     }
 
@@ -1228,6 +1298,12 @@ impl<'a> P3dPinnedIndexView<'a> {
 
     #[inline]
     #[must_use]
+    pub const fn syncmer_3di_index(&self) -> Option<SyncmerIndexView<'a>> {
+        self.syncmer_3di_index
+    }
+
+    #[inline]
+    #[must_use]
     pub fn chain_entry(&self, chain_id: P3dChainId) -> Option<&'a RawP3dChainEntry> {
         self.chains.get(chain_id.get() as usize)
     }
@@ -1307,7 +1383,9 @@ mod tests {
             resolution_offset,
             conf_count_offset,
             license_col_offset,
-            reserved: [0; 12],
+            cofactor_arena_offset: 0,
+            cofactor_index_byte_len: 0,
+            reserved: [0; 4],
         };
         buf[soa_offset..soa_offset + base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
         let conf_count_col_off = soa_offset + (conf_count_offset as usize);
@@ -1428,6 +1506,13 @@ mod tests {
                 },
             ],
             global_rans_cdfs: FrozenStaticCdfTables::zeroed(),
+            syncmer_3di_descriptor: RawSectionDescriptor {
+                shard_id: ShardId::MONOLITHIC.get(),
+                pad: 0,
+                crc32c: 0,
+                offset: 0,
+                byte_len: 0,
+            },
         };
         let hdr_crc = compute_p3d_header_crc32c(&p3d_hdr);
         p3d_hdr.section_descriptors[0].crc32c = hdr_crc;
@@ -1437,7 +1522,7 @@ mod tests {
         let mut sidecar = SidecarHeader {
             sidecar_magic: PV3D_SIDECAR_MAGIC,
             sidecar_kind: SidecarKind::Structure3d.as_u16(),
-            section_count: u16::try_from(P3dSectionKind::COUNT).expect("fits in u16"),
+            section_count: u16::try_from(P3dSectionKind::LEGACY_COUNT).expect("fits in u16"),
             parent_p1d_crc32c: 0,
             parent_dataset_uuid: [0; 16],
             expected_num_seqs: u32::try_from(num_chains).expect("fits in u32"),

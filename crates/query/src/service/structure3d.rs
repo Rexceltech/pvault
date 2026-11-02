@@ -50,6 +50,8 @@ impl<S: VaultStorage> VaultService<S> {
                 secondary_accession: resolved.secondary_accession,
                 structure_source: Some(resolved.source),
                 license: Some(resolved.license),
+                bound_cofactors: resolved.bound_cofactors,
+                cofactor_contact_positions: resolved.cofactor_contact_positions,
             });
         }
         let seq_hash = SeqHash64::compute(seq_residues);
@@ -72,6 +74,8 @@ impl<S: VaultStorage> VaultService<S> {
                 secondary_accession: resolved.secondary_accession,
                 structure_source: Some(resolved.source),
                 license: Some(resolved.license),
+                bound_cofactors: resolved.bound_cofactors,
+                cofactor_contact_positions: resolved.cofactor_contact_positions,
             });
         }
 
@@ -113,7 +117,7 @@ impl<S: VaultStorage> VaultService<S> {
                     .collect()
             });
 
-        evaluate_3d_geometry_report_with_entropy(
+        let mut report = evaluate_3d_geometry_report_with_entropy(
             query.seq_id.get(),
             accession,
             &seq_residues,
@@ -121,7 +125,14 @@ impl<S: VaultStorage> VaultService<S> {
             resolved_3d.states_3di.as_deref(),
             &query.contact_pairs,
             col_entropies.as_deref(),
-        )
+        )?;
+        report.bound_cofactors = resolved_3d
+            .bound_cofactors
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect();
+        report.cofactor_contact_positions = resolved_3d.cofactor_contact_positions;
+        Ok(report)
     }
 
     /// Reconstructs and exports an explicit atomistic `PDB` string (`N, CA, C, O, CB` + `REMARK 800`
@@ -438,6 +449,42 @@ impl<S: VaultStorage> VaultService<S> {
                         });
                     }
                 });
+        }
+        let primary_only_len = primary_records.spans.len();
+        let order_len = cfg.p3d_meta.family_name_order_len();
+        for order_pos in 0..order_len {
+            let Some((chain_idx_u32, sec)) = cfg.p3d_meta.sorted_family_name_at(order_pos) else {
+                continue;
+            };
+            let idx = chain_idx_u32 as usize;
+            if idx < cfg.chains.len()
+                && !sec.is_empty()
+                && !sec.contains('_')
+                && let Some(chain_id) = P3dChainId::new(chain_idx_u32)
+                && let Some(span_len) = NonZeroU16::new(cfg.chains[idx].span_len)
+                && let Ok(acc_u16) = u16::try_from(sec.len())
+                && let Some(acc_len) = NonZeroU16::new(acc_u16)
+                && let Ok(acc_start) = u32::try_from(primary_records.arena.len())
+            {
+                primary_records.arena.push_str(sec);
+                primary_records.spans.push(PrimaryP3dChainAccSpan {
+                    chain_id,
+                    span_len,
+                    acc_start,
+                    acc_len,
+                });
+            }
+        }
+        if primary_records.spans.len() > primary_only_len {
+            let PrimaryP3dAccArena { spans, arena } = &mut primary_records;
+            let arena_ref = arena.as_str();
+            spans.par_sort_unstable_by(|a, b| {
+                let sa = &arena_ref
+                    [a.acc_start as usize..(a.acc_start as usize) + usize::from(a.acc_len.get())];
+                let sb = &arena_ref
+                    [b.acc_start as usize..(b.acc_start as usize) + usize::from(b.acc_len.get())];
+                sa.cmp(sb).then_with(|| a.chain_id.cmp(&b.chain_id))
+            });
         }
 
         let mut probes = Self::collect_sorted_p3d_bucket_probes(cfg, &primary_records);

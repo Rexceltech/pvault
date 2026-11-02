@@ -323,6 +323,8 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
             source: StructureSource::Experimental,
             mean_plddt: 94,
         }],
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
     p3d_writer.finish(&p3d_path)?;
 

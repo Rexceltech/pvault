@@ -9,10 +9,12 @@ use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_wi
 use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
-    MotifSpan, PrefilterScore, PrositePattern, QueryKmerScorer, QueryPssmProfile, ScoringMode,
+    MAX_PSSM_EXPANDED_SYNCMER_BUCKETS, MotifSpan, PrefilterScore, PrositePattern,
+    PssmSyncmerExpansionConfig, QueryKmerScorer, QueryPssmProfile, ScoringMode,
     align_pssm_to_scratch_target_with_options, align_query_to_centroid_with_options,
     align_query_to_scratch_target_with_options, compute_karlin_altschul_stats,
-    homolog_centroid_len_bounds, with_tls_aligner_scratch,
+    expand_pssm_open_syncmers, extract_open_syncmers_residues, homolog_centroid_len_bounds,
+    with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     BiophysicsColumnId, ClusterId, ClusterMemberRole, EntropyBin, LengthBucket, MemberPos,
@@ -21,12 +23,17 @@ use pvault_core::types::{
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::MonotonicRunBitmap;
 use pvault_storage::reader::VaultReader;
-use pvault_storage::syncmer_index::{query_prosite_candidate_clusters, query_syncmer_shortlist};
+use pvault_storage::syncmer_index::{
+    SYNCMER_SHORTLIST_GATE, query_prosite_candidate_clusters, query_syncmer_shortlist,
+    query_syncmer_shortlist_from_buckets,
+};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 const SHORTLIST_CAP_SINGLE_PASS: usize = 256;
 const SHORTLIST_CAP_TWO_PASS: usize = 2_048;
+const SHORTLIST_CAP_SPARSE_QUERY: usize = 8_192;
+const SPARSE_PASS1_HIT_THRESHOLD: usize = 256;
 const MAX_PASS1_PROFILE_POOL: usize = 512;
 const MAX_PASS1_PROFILE_SEEDS: usize = 64;
 const MAX_PASS2_SYNCMER_SEEDS: usize = 32;
@@ -34,6 +41,13 @@ const MAX_PASS2_KMER_SCORERS: usize = 12;
 const PASS2_TWILIGHT_MIN_PCT_ID: u8 = 10;
 const PASS2_TWILIGHT_MIN_COV: u8 = 50;
 const PASS2_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-2;
+const PASS2_TWILIGHT_MAX_E_VALUE_HIGH_COV: f64 = 1.0;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TwilightAcceptancePolicy {
+    StrictKmerPrefilter,
+    PssmShortlistFloor,
+}
 
 #[inline]
 #[must_use]
@@ -261,7 +275,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let view = reader.index_view();
         let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query.len());
         let query_len_u16 = u16::try_from(query.len()).unwrap_or(u16::MAX);
-        let db_total_residues = view.header().num_seqs.max(1).saturating_mul(250);
+        // Scale Karlin-Altschul search space by representative centroid count (`num_clusters * 250`),
+        // matching MMseqs2 profile-to-centroid E-value calibration (`Mirdita et al., 2022`).
+        let db_total_residues = (view.num_clusters() as u64).max(1).saturating_mul(250);
         Self {
             reader,
             query,
@@ -396,10 +412,15 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         meta: &RawClusterMeta,
         aln: &CentroidAlignment,
     ) -> Option<TransitiveClusterHit> {
-        if aln.pct_id >= self.params.min_pct_id {
+        let effective_pct = if aln.cov_query >= PASS2_TWILIGHT_MIN_COV {
+            aln.pct_id.max(aln.pct_id_aligned).max(aln.core_pct_id)
+        } else {
+            aln.pct_id
+        };
+        if effective_pct >= self.params.min_pct_id {
             return self.finalize_hit(c_idx, meta, aln);
         }
-        if aln.pct_id < PASS2_TWILIGHT_MIN_PCT_ID || aln.score <= 0 {
+        if effective_pct < PASS2_TWILIGHT_MIN_PCT_ID || aln.score <= 0 {
             return None;
         }
         let req_cov = self.params.min_cov.max(PASS2_TWILIGHT_MIN_COV);
@@ -412,12 +433,15 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             meta.centroid_len,
             self.db_total_residues,
         );
+        let twilight_ev_cap = if aln.cov_query >= 60 && aln.pct_id_aligned >= 20 {
+            PASS2_TWILIGHT_MAX_E_VALUE_HIGH_COV
+        } else {
+            PASS2_TWILIGHT_MAX_E_VALUE
+        };
         let max_ev = self
             .params
             .max_e_value
-            .map_or(PASS2_TWILIGHT_MAX_E_VALUE, |ev| {
-                ev.get().min(PASS2_TWILIGHT_MAX_E_VALUE)
-            });
+            .map_or(twilight_ev_cap, |ev| ev.get().min(twilight_ev_cap));
         if ka.e_value > max_ev {
             return None;
         }
@@ -738,6 +762,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         scorers: &[QueryKmerScorer],
         c_idx: u32,
         meta: &RawClusterMeta,
+        policy: TwilightAcceptancePolicy,
     ) -> Option<u64> {
         let len = meta.centroid_len;
         if len < self.min_centroid_len || len > self.max_centroid_len {
@@ -759,6 +784,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 }
             }
         }
+        if !accepted && matches!(policy, TwilightAcceptancePolicy::PssmShortlistFloor) {
+            accepted = true;
+            best_score = PrefilterScore {
+                best_diagonal_hits: 0,
+                exact_3mer_hits: 1,
+            };
+        }
         accepted.then(|| best_score.pack_desc_u64(c_idx))
     }
 
@@ -772,32 +804,38 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         view: &pvault_storage::format::PinnedIndexView<'_>,
         seen_clusters: &RoaringBitmap,
         seed_centroids: &[SeedCentroidEntry],
+        pssm: &QueryPssmProfile,
     ) -> Vec<u32> {
         let candidate_seqs = self.params.candidate_seqs;
         let syncmer_indices = select_strided_indices(seed_centroids.len(), MAX_PASS2_SYNCMER_SEEDS);
-        let mut union_bm = RoaringBitmap::new();
-        if let Some(query_cands) =
-            query_syncmer_shortlist(syncmer_view, self.query, view, candidate_seqs)
-        {
-            for c_idx in query_cands {
-                if !seen_clusters.contains(c_idx as u32) {
-                    union_bm.insert(c_idx as u32);
-                }
-            }
-        }
+        let mut expanded_buckets = Vec::new();
+        expand_pssm_open_syncmers(
+            self.query,
+            pssm,
+            PssmSyncmerExpansionConfig::default(),
+            &mut expanded_buckets,
+        );
+        let mut seed_buckets = Vec::new();
         for idx in syncmer_indices {
-            let seed_res = &seed_centroids[idx].residues;
-            if let Some(cands) =
-                query_syncmer_shortlist(syncmer_view, seed_res, view, candidate_seqs)
-            {
-                for c_idx in cands {
-                    if !seen_clusters.contains(c_idx as u32) {
-                        union_bm.insert(c_idx as u32);
-                    }
-                }
-            }
+            seed_buckets.clear();
+            extract_open_syncmers_residues(&seed_centroids[idx].residues, &mut seed_buckets);
+            expanded_buckets.extend_from_slice(&seed_buckets);
         }
-        union_bm.into_iter().collect()
+        expanded_buckets.sort_unstable();
+        expanded_buckets.dedup();
+        expanded_buckets.truncate(MAX_PSSM_EXPANDED_SYNCMER_BUCKETS);
+
+        query_syncmer_shortlist_from_buckets(
+            syncmer_view,
+            &expanded_buckets,
+            self.query.len(),
+            view,
+            candidate_seqs,
+            Some(seen_clusters),
+            SYNCMER_SHORTLIST_GATE,
+        )
+        .map(|cands| cands.into_iter().map(|c_idx| c_idx as u32).collect())
+        .unwrap_or_default()
     }
 
     #[expect(
@@ -808,11 +846,16 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         &self,
         seen_clusters: &RoaringBitmap,
         seed_centroids: &[SeedCentroidEntry],
+        pssm: &QueryPssmProfile,
     ) -> Vec<usize> {
         let view = self.reader.index_view();
         let total_clusters = view.num_clusters();
         let candidate_seqs = self.params.candidate_seqs;
-        let shortlist_cap = self.shortlist_cap();
+        let shortlist_cap = if seed_centroids.len() < SPARSE_PASS1_HIT_THRESHOLD {
+            self.shortlist_cap().max(SHORTLIST_CAP_SPARSE_QUERY)
+        } else {
+            self.shortlist_cap()
+        };
 
         if total_clusters <= shortlist_cap {
             let mut pass2_shortlist = Vec::new();
@@ -842,6 +885,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 &view,
                 seen_clusters,
                 seed_centroids,
+                pssm,
             );
             let merged_sel = cand_ids
                 .into_par_iter()
@@ -850,8 +894,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                     |mut sel, raw_cid| {
                         if let Some(cid) = ClusterId::new(raw_cid)
                             && let Some(meta) = view.cluster_meta(cid)
-                            && let Some(key) =
-                                self.score_pass2_candidate_packed(arena, &scorers, raw_cid, &meta)
+                            && let Some(key) = self.score_pass2_candidate_packed(
+                                arena,
+                                &scorers,
+                                raw_cid,
+                                &meta,
+                                TwilightAcceptancePolicy::PssmShortlistFloor,
+                            )
                         {
                             sel.push_raw_u64(key);
                         }
@@ -882,9 +931,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                         {
                             return sel;
                         }
-                        if let Some(key) =
-                            self.score_pass2_candidate_packed(arena, &scorers, raw_cid, &meta)
-                        {
+                        if let Some(key) = self.score_pass2_candidate_packed(
+                            arena,
+                            &scorers,
+                            raw_cid,
+                            &meta,
+                            TwilightAcceptancePolicy::StrictKmerPrefilter,
+                        ) {
                             sel.push_raw_u64(key);
                         }
                     }
@@ -911,14 +964,6 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         if seed_centroids.is_empty() {
             return 0;
         }
-        let pass2_shortlist = self.build_pass2_shortlist(seen_clusters, &seed_centroids);
-        if pass2_shortlist.is_empty() {
-            return 0;
-        }
-        for &c_idx in &pass2_shortlist {
-            seen_clusters.insert(c_idx as u32);
-        }
-
         let seed_refs: Vec<(&[Residue], &SequenceDelta, u8)> = seed_centroids
             .iter()
             .map(|entry| {
@@ -930,6 +975,14 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             })
             .collect();
         let pssm = QueryPssmProfile::from_pass1_centroids(self.query, &seed_refs);
+        let pass2_shortlist = self.build_pass2_shortlist(seen_clusters, &seed_centroids, &pssm);
+        if pass2_shortlist.is_empty() {
+            return 0;
+        }
+        for &c_idx in &pass2_shortlist {
+            seen_clusters.insert(c_idx as u32);
+        }
+
         let pssm_min_pct_id = self.pass2_min_pct_id();
         let view = self.reader.index_view();
 

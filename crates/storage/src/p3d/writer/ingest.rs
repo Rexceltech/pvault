@@ -195,6 +195,7 @@ pub struct P3dIngestOptions {
     pub source_override: Option<StructureSource>,
     pub license_override: Option<LicenseKind>,
     pub chain_filter: Option<char>,
+    pub exclude_source: Option<StructureSource>,
     pub header_codec: HeaderPageCodec,
     pub error_policy: P3dIngestErrorPolicy,
 }
@@ -208,6 +209,7 @@ impl Default for P3dIngestOptions {
             source_override: None,
             license_override: None,
             chain_filter: None,
+            exclude_source: None,
             header_codec: HeaderPageCodec::Lz4,
             error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
         }
@@ -473,6 +475,8 @@ fn convert_parsed_chain_to_p3d_input(
         states_3di,
         state0_frame,
         variants,
+        bound_cofactors: parsed.bound_cofactors,
+        cofactor_contact_positions: parsed.cofactor_contact_positions,
     }))
 }
 
@@ -1051,6 +1055,8 @@ fn prepare_multi_conf_merged_chain(
             states_3di: resolved.states_3di,
             state0_frame: resolved.ensemble.state0,
             variants,
+            bound_cofactors: resolved.bound_cofactors,
+            cofactor_contact_positions: resolved.cofactor_contact_positions,
         },
         Some(license),
     )
@@ -1089,6 +1095,9 @@ fn append_vault_chains_to_writer(
         } else {
             raw_source
         };
+        if options.exclude_source == Some(source) {
+            continue;
+        }
         let license = options.license_override.unwrap_or_else(|| {
             if soa.has_explicit_license_column() {
                 soa.license_kind(c_idx)
@@ -1138,6 +1147,8 @@ fn append_vault_chains_to_writer(
                 state0_bytes_if_no_variants: Some(state0_bytes),
                 state0_with_variants: None,
                 num_conformations: 1,
+                bound_cofactors: soa.chain_cofactors(c_idx),
+                cofactor_contact_positions: soa.chain_cofactor_contact_positions(c_idx).to_vec(),
             })?;
         } else {
             let prepared = prepare_multi_conf_merged_chain(

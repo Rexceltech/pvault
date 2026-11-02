@@ -2,11 +2,12 @@
 //! (`pvault_3d::pdb_ingest::pdb`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedStructureChain,
-    group_builders_into_chains, is_primary_altloc_bytes, parse_f32_fast_bytes,
-    parse_i32_fast_bytes, parse_three_letter_residue_bytes, resolve_or_create_builder_idx,
+    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, HetatmHeavyAtom,
+    ParsedStructureChain, group_builders_into_chains, is_coordinating_sidechain_atom_bytes,
+    is_hydrogen_atom_bytes, is_primary_altloc_bytes, parse_f32_fast_bytes, parse_i32_fast_bytes,
+    parse_three_letter_residue_bytes, resolve_or_create_builder_idx,
 };
-use pvault_core::types::{ExperimentalResolution, TaxId};
+use pvault_core::types::{CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, TaxId};
 
 #[inline]
 fn apply_pdb_metadata_line(
@@ -98,24 +99,55 @@ fn apply_pdb_metadata_line(
 }
 
 #[inline]
-fn push_pdb_atom_line(line: &str, current_model_num: u16, builders: &mut Vec<ChainModelBuilder>) {
+fn push_pdb_atom_line(
+    line: &str,
+    current_model_num: u16,
+    builders: &mut Vec<ChainModelBuilder>,
+    hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
+) {
     let bytes = line.as_bytes();
     if bytes.len() < 54 {
         return;
     }
-    let Some(slot) = BackboneAtomSlot::from_atom_name_bytes(&bytes[12..16]) else {
-        return;
-    };
     if !is_primary_altloc_bytes(&bytes[16..17]) {
         return;
     }
+    let atom_name_bytes = &bytes[12..16];
     let comp_bytes = &bytes[17..20];
-    if bytes.starts_with(b"HETATM") && comp_bytes.trim_ascii() == b"HOH" {
+    let is_hetatm = bytes.starts_with(b"HETATM");
+    if is_hetatm && comp_bytes.trim_ascii() == b"HOH" {
         return;
     }
+
     let Some(residue) = parse_three_letter_residue_bytes(comp_bytes) else {
+        if is_hetatm && current_model_num == 1 && hetatm_atoms.len() < MAX_HETATM_ATOMS_PER_ENTRY {
+            let elem_bytes = bytes.get(76..78).unwrap_or(&[]);
+            if !is_hydrogen_atom_bytes(atom_name_bytes, elem_bytes)
+                && let Ok(comp_str) = std::str::from_utf8(comp_bytes)
+                && let Some(code) = CofactorCode::from_hetatm_comp_id(comp_str)
+                && let (Some(x), Some(y), Some(z)) = (
+                    parse_f32_fast_bytes(&bytes[30..38]),
+                    parse_f32_fast_bytes(&bytes[38..46]),
+                    parse_f32_fast_bytes(&bytes[46..54]),
+                )
+            {
+                hetatm_atoms.push(HetatmHeavyAtom {
+                    code,
+                    xyz: [x, y, z],
+                });
+            }
+        }
         return;
     };
+
+    let slot_opt = BackboneAtomSlot::from_atom_name_bytes(atom_name_bytes);
+    let is_coord_sc = slot_opt.is_none()
+        && current_model_num == 1
+        && is_coordinating_sidechain_atom_bytes(atom_name_bytes);
+    if slot_opt.is_none() && !is_coord_sc {
+        return;
+    }
+
     let chain_ch = bytes.get(21).copied().unwrap_or(b'A');
     let chain_buf = [if chain_ch.is_ascii_whitespace() {
         b'A'
@@ -135,16 +167,19 @@ fn push_pdb_atom_line(line: &str, current_model_num: u16, builders: &mut Vec<Cha
 
     let b_idx = resolve_or_create_builder_idx(builders, &chain_buf, current_model_num);
     let builder = &mut builders[b_idx];
-    let b_factor = if builder.needs_b_factor(res_seq, ins_code, slot) {
-        bytes
-            .get(60..66)
-            .and_then(parse_f32_fast_bytes)
-            .unwrap_or(0.0)
+    if let Some(slot) = slot_opt {
+        let b_factor = if builder.needs_b_factor(res_seq, ins_code, slot) {
+            bytes
+                .get(60..66)
+                .and_then(parse_f32_fast_bytes)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_factor);
     } else {
-        0.0
-    };
-
-    builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_factor);
+        builder.push_sidechain_atom(res_seq, ins_code, residue, [x, y, z]);
+    }
 }
 
 /// Parses a legacy 80-column Protein Data Bank (`.pdb`) byte slice in a single streaming pass.
@@ -157,15 +192,21 @@ pub fn parse_pdb_bytes(
 
     let mut meta = ExtractedStructureMeta::default();
     let mut builders: Vec<ChainModelBuilder> = Vec::new();
+    let mut hetatm_atoms: Vec<HetatmHeavyAtom> = Vec::new();
     let mut current_model_num: u16 = 1;
 
     for line in text.lines() {
         if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
-            push_pdb_atom_line(line, current_model_num, &mut builders);
+            push_pdb_atom_line(line, current_model_num, &mut builders, &mut hetatm_atoms);
         } else {
             apply_pdb_metadata_line(line, &mut meta, &mut current_model_num);
         }
     }
 
-    Ok(group_builders_into_chains(builders, &meta, file_name_hint))
+    Ok(group_builders_into_chains(
+        builders,
+        &meta,
+        file_name_hint,
+        &hetatm_atoms,
+    ))
 }

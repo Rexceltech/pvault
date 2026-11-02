@@ -2,18 +2,30 @@
 //! (`pvault_3d::pdb_ingest::mmcif`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, ParsedStructureChain,
-    group_builders_into_chains, is_primary_altloc_bytes, parse_f32_fast_bytes,
-    parse_i32_fast_bytes, parse_three_letter_residue_bytes, parse_u16_fast_bytes,
-    resolve_or_create_builder_idx, trim_ascii_fast,
+    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, HetatmHeavyAtom,
+    ParsedStructureChain, group_builders_into_chains, is_coordinating_sidechain_atom_bytes,
+    is_hydrogen_atom_bytes, is_primary_altloc_bytes, parse_f32_fast_bytes, parse_i32_fast_bytes,
+    parse_three_letter_residue_bytes, parse_u16_fast_bytes, resolve_or_create_builder_idx,
+    trim_ascii_fast,
 };
-use pvault_core::types::{ExperimentalResolution, Residue, StructureSource, TaxId};
+use pvault_core::types::{
+    CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, Residue, StructureSource,
+    TaxId,
+};
 
 const MAX_MMCIF_COLS: usize = 48;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MmcifAtomKind {
+    Backbone(BackboneAtomSlot),
+    CoordinatingSidechain,
+    HetatmLigand,
+}
 
 #[derive(Copy, Clone, Debug)]
 struct MmcifAtomSiteColumns {
     group_pdb: Option<u8>,
+    type_symbol: Option<u8>,
     atom_id: Option<u8>,
     alt_id: Option<u8>,
     comp_id: Option<u8>,
@@ -60,6 +72,7 @@ impl MmcifAtomSiteColumns {
         let total_cols = u8::try_from(headers.len()).ok()?;
         let mut cols = Self {
             group_pdb: None,
+            type_symbol: None,
             atom_id: None,
             alt_id: None,
             comp_id: None,
@@ -82,6 +95,7 @@ impl MmcifAtomSiteColumns {
             let idx = u8::try_from(idx_usize).ok()?;
             match h {
                 "_atom_site.group_PDB" => cols.group_pdb = Some(idx),
+                "_atom_site.type_symbol" => cols.type_symbol = Some(idx),
                 "_atom_site.label_atom_id" => cols.atom_id = Some(idx),
                 "_atom_site.auth_atom_id" if cols.atom_id.is_none() => {
                     cols.atom_id = Some(idx);
@@ -111,6 +125,7 @@ impl MmcifAtomSiteColumns {
         }
         let xyz_indices = [
             cols.group_pdb,
+            cols.type_symbol,
             cols.atom_id,
             cols.alt_id,
             cols.comp_id,
@@ -171,7 +186,7 @@ fn tokenize_mmcif_line<'a>(line: &'a str, tokens: &mut Vec<&'a str>) {
 }
 
 /// Scans an `_atom_site` row into a fixed stack slice array up to `max_target_col`,
-/// rejecting sidechain/hydrogen atoms immediately upon reaching the `atom_id` column,
+/// rejecting irrelevant sidechain/hydrogen atoms immediately upon reaching the `atom_id` column,
 /// and pruning columns beyond `Cartn_z` / `B_iso_or_equiv` for subsequent backbone atoms
 /// (`CA`, `C`, `CB`, `O`) of the active residue.
 #[inline]
@@ -181,7 +196,7 @@ fn scan_mmcif_atom_tokens<'a>(
     need_sifts: bool,
     cursor: &ActiveMmcifResidueCursor<'a>,
     out: &mut [&'a [u8]; MAX_MMCIF_COLS],
-) -> Option<(usize, BackboneAtomSlot, bool)> {
+) -> Option<(usize, MmcifAtomKind, bool)> {
     let atom_col = usize::from(cols.atom_id?);
     let max_xyz_col = usize::from(cols.max_col_xyz);
     let mut max_target_col = usize::from(if need_sifts {
@@ -189,10 +204,11 @@ fn scan_mmcif_atom_tokens<'a>(
     } else {
         cols.max_col_base
     });
+    let is_hetatm_line = bytes.starts_with(b"HETATM");
     let len = bytes.len();
     let mut i = 0usize;
     let mut col_idx = 0usize;
-    let mut found_slot: Option<BackboneAtomSlot> = None;
+    let mut found_kind: Option<MmcifAtomKind> = None;
     let mut same_res_continuation = false;
 
     while i < len {
@@ -227,11 +243,23 @@ fn scan_mmcif_atom_tokens<'a>(
         };
 
         if col_idx == atom_col {
-            found_slot = Some(BackboneAtomSlot::from_atom_name_bytes(tok)?);
+            found_kind = if let Some(slot) = BackboneAtomSlot::from_atom_name_bytes(tok) {
+                Some(MmcifAtomKind::Backbone(slot))
+            } else if is_coordinating_sidechain_atom_bytes(tok) {
+                Some(MmcifAtomKind::CoordinatingSidechain)
+            } else if is_hetatm_line {
+                Some(MmcifAtomKind::HetatmLigand)
+            } else {
+                return None;
+            };
         }
         out[col_idx] = tok;
-        if col_idx == max_xyz_col && !need_sifts && cursor.valid && cursor.residue.is_some() {
-            let slot = found_slot?;
+        if col_idx == max_xyz_col
+            && !need_sifts
+            && cursor.valid
+            && cursor.residue.is_some()
+            && let Some(MmcifAtomKind::Backbone(slot)) = found_kind
+        {
             let slot_bit = 1u8 << (slot as u8);
             let tokens_so_far = &out[..=col_idx];
             if (cursor.seen_slots_mask & slot_bit) == 0
@@ -245,20 +273,20 @@ fn scan_mmcif_atom_tokens<'a>(
                 if ins_code == cursor.ins_code {
                     same_res_continuation = true;
                     if slot != BackboneAtomSlot::Ca && cursor.has_b_factor {
-                        return Some((col_idx + 1, slot, true));
+                        return Some((col_idx + 1, MmcifAtomKind::Backbone(slot), true));
                     }
                     max_target_col = usize::from(cols.max_col_xyz_b);
                 }
             }
         }
         if col_idx >= max_target_col {
-            return Some((col_idx + 1, found_slot?, same_res_continuation));
+            return Some((col_idx + 1, found_kind?, same_res_continuation));
         }
         col_idx += 1;
     }
 
     if col_idx >= usize::from(cols.total_cols.min(7)) {
-        Some((col_idx, found_slot?, same_res_continuation))
+        Some((col_idx, found_kind?, same_res_continuation))
     } else {
         None
     }
@@ -308,7 +336,7 @@ struct MmcifRowResidueKey<'a> {
     comp_tok: &'a [u8],
     asym_tok: &'a [u8],
     model_tok: &'a [u8],
-    slot: BackboneAtomSlot,
+    slot_bit: u8,
 }
 
 impl<'a> ActiveMmcifResidueCursor<'a> {
@@ -318,7 +346,6 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
         key: MmcifRowResidueKey<'a>,
         builders: &mut Vec<ChainModelBuilder>,
     ) -> Option<(i32, Residue, usize)> {
-        let slot_bit = 1u8 << (key.slot as u8);
         if self.valid
             && self.seq_tok == key.seq_tok
             && self.ins_code == key.ins_code
@@ -326,8 +353,10 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
             && self.asym_tok == key.asym_tok
             && self.model_tok == key.model_tok
         {
-            self.seen_slots_mask |= slot_bit;
-            self.has_b_factor = true;
+            self.seen_slots_mask |= key.slot_bit;
+            if key.slot_bit != 0 {
+                self.has_b_factor = true;
+            }
             return Some((self.res_seq, self.residue?, self.builder_idx));
         }
         let parsed_res = parse_three_letter_residue_bytes(key.comp_tok);
@@ -341,8 +370,8 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
         };
         *self = Self {
             valid: true,
-            seen_slots_mask: slot_bit,
-            has_b_factor: parsed_res.is_some(),
+            seen_slots_mask: key.slot_bit,
+            has_b_factor: parsed_res.is_some() && key.slot_bit != 0,
             seq_tok: key.seq_tok,
             ins_code: key.ins_code,
             comp_tok: key.comp_tok,
@@ -357,6 +386,79 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
 }
 
 #[inline]
+fn try_push_mmcif_non_polymer_hetatm(
+    cols: &MmcifAtomSiteColumns,
+    tokens: &[&[u8]],
+    hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
+) -> bool {
+    let Some(comp_tok) = MmcifAtomSiteColumns::tok(cols.comp_id, tokens) else {
+        return true;
+    };
+    if trim_ascii_fast(comp_tok) == b"HOH" {
+        return true;
+    }
+    if parse_three_letter_residue_bytes(comp_tok).is_some() {
+        return false;
+    }
+    let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
+    let model_num = parse_u16_fast_bytes(model_tok).unwrap_or(1);
+    if model_num == 1 && hetatm_atoms.len() < MAX_HETATM_ATOMS_PER_ENTRY {
+        let atom_tok = MmcifAtomSiteColumns::tok(cols.atom_id, tokens).unwrap_or(&[]);
+        let elem_tok = MmcifAtomSiteColumns::tok(cols.type_symbol, tokens).unwrap_or(&[]);
+        if !is_hydrogen_atom_bytes(atom_tok, elem_tok)
+            && let Ok(comp_str) = std::str::from_utf8(comp_tok)
+            && let Some(code) = CofactorCode::from_hetatm_comp_id(comp_str)
+            && let (Some(x), Some(y), Some(z)) = (
+                MmcifAtomSiteColumns::tok(cols.cartn_x, tokens).and_then(parse_f32_fast_bytes),
+                MmcifAtomSiteColumns::tok(cols.cartn_y, tokens).and_then(parse_f32_fast_bytes),
+                MmcifAtomSiteColumns::tok(cols.cartn_z, tokens).and_then(parse_f32_fast_bytes),
+            )
+        {
+            hetatm_atoms.push(HetatmHeavyAtom {
+                code,
+                xyz: [x, y, z],
+            });
+        }
+    }
+    true
+}
+
+#[inline]
+fn resolve_mmcif_row_residue<'a>(
+    cols: &MmcifAtomSiteColumns,
+    tokens: &[&'a [u8]],
+    same_res_continuation: bool,
+    slot_bit: u8,
+    cursor: &mut ActiveMmcifResidueCursor<'a>,
+    builders: &mut Vec<ChainModelBuilder>,
+) -> Option<(i32, u8, Residue, usize)> {
+    if same_res_continuation {
+        let res = cursor.residue?;
+        cursor.seen_slots_mask |= slot_bit;
+        cursor.has_b_factor = true;
+        return Some((cursor.res_seq, cursor.ins_code, res, cursor.builder_idx));
+    }
+    let comp_tok = MmcifAtomSiteColumns::tok(cols.comp_id, tokens)?;
+    let seq_tok = MmcifAtomSiteColumns::tok(cols.seq_id, tokens)?;
+    let asym_tok = MmcifAtomSiteColumns::tok(cols.asym_id, tokens).unwrap_or(b"A");
+    let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens)
+        .and_then(clean_mmcif_val_bytes)
+        .and_then(|s| s.first().copied())
+        .unwrap_or(b' ');
+    let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
+    let key = MmcifRowResidueKey {
+        seq_tok,
+        ins_code,
+        comp_tok,
+        asym_tok,
+        model_tok,
+        slot_bit,
+    };
+    let (r_seq, res, b_idx) = cursor.resolve_or_update(key, builders)?;
+    Some((r_seq, ins_code, res, b_idx))
+}
+
+#[inline]
 fn push_mmcif_atom_row<'a>(
     cols: &MmcifAtomSiteColumns,
     line_bytes: &'a [u8],
@@ -364,9 +466,14 @@ fn push_mmcif_atom_row<'a>(
     cursor: &mut ActiveMmcifResidueCursor<'a>,
     meta: &mut ExtractedStructureMeta,
     builders: &mut Vec<ChainModelBuilder>,
+    hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
 ) {
-    let need_sifts = meta.db_accession.is_empty() && cols.sifts_acc.is_some();
-    let Some((num_tokens, slot, same_res_continuation)) =
+    let need_sifts = cols.sifts_acc.is_some()
+        && (!cursor.valid
+            || builders
+                .get(cursor.builder_idx)
+                .is_none_or(|b| b.sifts_accession.is_empty()));
+    let Some((num_tokens, atom_kind, same_res_continuation)) =
         scan_mmcif_atom_tokens(line_bytes, cols, need_sifts, cursor, row_tokens)
     else {
         return;
@@ -389,42 +496,25 @@ fn push_mmcif_atom_row<'a>(
         return;
     }
 
-    let (res_seq, ins_code, residue, builder_idx) = if same_res_continuation {
-        let Some(res) = cursor.residue else {
-            return;
-        };
-        cursor.seen_slots_mask |= 1u8 << (slot as u8);
-        cursor.has_b_factor = true;
-        (cursor.res_seq, cursor.ins_code, res, cursor.builder_idx)
-    } else {
-        let (Some(comp_tok), Some(seq_tok)) = (
-            MmcifAtomSiteColumns::tok(cols.comp_id, tokens),
-            MmcifAtomSiteColumns::tok(cols.seq_id, tokens),
-        ) else {
-            return;
-        };
-        if is_hetatm && trim_ascii_fast(comp_tok) == b"HOH" {
-            return;
-        }
-        let asym_tok = MmcifAtomSiteColumns::tok(cols.asym_id, tokens).unwrap_or(b"A");
-        let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens)
-            .and_then(clean_mmcif_val_bytes)
-            .and_then(|s| s.first().copied())
-            .unwrap_or(b' ');
-        let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
+    if is_hetatm && try_push_mmcif_non_polymer_hetatm(cols, tokens, hetatm_atoms) {
+        return;
+    }
 
-        let key = MmcifRowResidueKey {
-            seq_tok,
-            ins_code,
-            comp_tok,
-            asym_tok,
-            model_tok,
-            slot,
-        };
-        let Some((r_seq, res, b_idx)) = cursor.resolve_or_update(key, builders) else {
-            return;
-        };
-        (r_seq, ins_code, res, b_idx)
+    let slot_bit = match atom_kind {
+        MmcifAtomKind::Backbone(slot) => 1u8 << (slot as u8),
+        MmcifAtomKind::CoordinatingSidechain => 0,
+        MmcifAtomKind::HetatmLigand => return,
+    };
+
+    let Some((res_seq, ins_code, residue, builder_idx)) = resolve_mmcif_row_residue(
+        cols,
+        tokens,
+        same_res_continuation,
+        slot_bit,
+        cursor,
+        builders,
+    ) else {
+        return;
     };
 
     let (Some(x), Some(y), Some(z)) = (
@@ -436,23 +526,37 @@ fn push_mmcif_atom_row<'a>(
     };
 
     let builder = &mut builders[builder_idx];
-    let b_iso = if builder.needs_b_factor(res_seq, ins_code, slot) {
-        MmcifAtomSiteColumns::tok(cols.b_iso, tokens)
-            .and_then(parse_f32_fast_bytes)
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-
     if need_sifts
         && let Some(s_val) = MmcifAtomSiteColumns::tok(cols.sifts_acc, tokens)
         && let Some(cleaned) = clean_mmcif_val_bytes(s_val)
         && let Ok(s_str) = std::str::from_utf8(cleaned)
     {
-        s_str.clone_into(&mut meta.db_accession);
+        if builder.sifts_accession.is_empty() {
+            s_str.clone_into(&mut builder.sifts_accession);
+        }
+        if meta.db_accession.is_empty() {
+            s_str.clone_into(&mut meta.db_accession);
+        }
     }
 
-    builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_iso);
+    match atom_kind {
+        MmcifAtomKind::Backbone(slot) => {
+            let b_iso = if builder.needs_b_factor(res_seq, ins_code, slot) {
+                MmcifAtomSiteColumns::tok(cols.b_iso, tokens)
+                    .and_then(parse_f32_fast_bytes)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_iso);
+        }
+        MmcifAtomKind::CoordinatingSidechain => {
+            if builder.model_num == 1 {
+                builder.push_sidechain_atom(res_seq, ins_code, residue, [x, y, z]);
+            }
+        }
+        MmcifAtomKind::HetatmLigand => {}
+    }
 }
 
 #[inline]
@@ -619,6 +723,7 @@ pub fn parse_mmcif_bytes(
 ) -> anyhow::Result<Vec<ParsedStructureChain>> {
     let mut meta = ExtractedStructureMeta::default();
     let mut builders: Vec<ChainModelBuilder> = Vec::new();
+    let mut hetatm_atoms: Vec<HetatmHeavyAtom> = Vec::new();
     let mut kv_tokens: Vec<&str> = Vec::with_capacity(8);
     let mut row_tokens: [&[u8]; MAX_MMCIF_COLS] = [&[]; MAX_MMCIF_COLS];
     let mut cursor = ActiveMmcifResidueCursor::default();
@@ -663,6 +768,7 @@ pub fn parse_mmcif_bytes(
                         &mut cursor,
                         &mut meta,
                         &mut builders,
+                        &mut hetatm_atoms,
                     );
                     continue;
                 }
@@ -702,5 +808,10 @@ pub fn parse_mmcif_bytes(
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
     }
 
-    Ok(group_builders_into_chains(builders, &meta, file_name_hint))
+    Ok(group_builders_into_chains(
+        builders,
+        &meta,
+        file_name_hint,
+        &hetatm_atoms,
+    ))
 }

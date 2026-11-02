@@ -520,6 +520,8 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
         mean_plddt: 94,
         resolution: None,
         variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
 
     let seq2: Vec<Residue> = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
@@ -551,6 +553,8 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
         mean_plddt: 88,
         resolution: None,
         variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
     p3d_writer.finish(&p3d_path)?;
 

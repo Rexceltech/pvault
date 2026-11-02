@@ -256,6 +256,8 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
             source: StructureSource::Experimental,
             mean_plddt: 90,
         }],
+        bound_cofactors: vec![pvault_core::types::CofactorCode::from_ascii_trimmed("ZN").unwrap()],
+        cofactor_contact_positions: vec![0, 2],
     })?;
     p3d_writer.add_chain(P3dChainInput {
         accession: "B1/1-20".to_owned(),
@@ -270,6 +272,8 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
         states_3di: states3_3di,
         state0_frame: ens3.state0,
         variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
     })?;
     p3d_writer.finish(&p3d_path)?;
 
@@ -277,6 +281,11 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
         &p3d_path,
     )?)?);
     let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
+    let cofactor_zn_bm = service.evaluate_filter_expr(&FilterExpr::parse("cofactor = 'ZN'")?)?;
+    assert_eq!(cofactor_zn_bm.iter().collect::<Vec<u32>>(), vec![0, 1]);
+    let cofactor_in_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse("cofactor IN ('ZN', 'ATP')")?)?;
+    assert_eq!(cofactor_in_bm.iter().collect::<Vec<u32>>(), vec![0, 1]);
 
     // 1. 1D PROSITE motif: `motif != "N-x-[ST]"` selects only FamB (seqs 3, 4)
     let deglyco = service.evaluate_filter_expr(&FilterExpr::parse("motif != 'N-x-[ST]'")?)?;

@@ -433,6 +433,8 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
                 source: StructureSource::Af3OrBoltz2,
                 mean_plddt: 90,
             }],
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
         })?;
         p3d_writer.add_chain(P3dChainInput {
             accession: "SEQ_1_1/1-40".to_owned(),
@@ -447,6 +449,8 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
             states_3di,
             state0_frame: frame0,
             variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
         })?;
         p3d_writer.finish(&p3d_path)?;
     }

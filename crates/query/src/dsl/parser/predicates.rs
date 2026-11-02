@@ -2,7 +2,7 @@
 
 use pvault_core::search::PrositePattern;
 use pvault_core::types::{
-    ClusterId, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
+    ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
 };
 
 use super::Parser;
@@ -609,6 +609,76 @@ impl<'a> Parser<'a> {
         })
     }
 
+    pub(super) fn parse_structure_cofactor_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut polarity = PredicatePolarity::Positive;
+        if self.consume_ident_eq("NOT").is_some() {
+            polarity = PredicatePolarity::Negated;
+        }
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            let mut cofactors = Vec::new();
+            let mut wildcard_any = false;
+            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
+                if raw.trim() == "*" {
+                    wildcard_any = true;
+                    return Ok(());
+                }
+                let code = parse_cofactor_code_str(&raw, item_sp.offset)?;
+                if !cofactors.contains(&code) {
+                    cofactors.push(code);
+                }
+                Ok(())
+            })?;
+            return Ok(FieldPredicate::StructureCofactor {
+                cofactors,
+                wildcard_any,
+                polarity,
+            });
+        }
+
+        if matches!(polarity, PredicatePolarity::Negated) {
+            anyhow::bail!("Expected 'IN' after 'NOT' for field '{field_name}'");
+        }
+
+        let op_sp = self
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Expected '=', '!=', or 'IN' after '{field_name}'"))?;
+        let Token::Op(op @ (CompOp::Eq | CompOp::Ne)) = op_sp.tok else {
+            anyhow::bail!(
+                "Field '{field_name}' only supports '=', '!=', or 'IN (...)' at byte offset {}",
+                op_sp.offset
+            );
+        };
+        let val_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected cofactor/ligand CCD code after '{}' for '{field_name}'",
+                op.as_str()
+            )
+        })?;
+        let raw = extract_string_token(field_name, val_sp)?;
+        let pol = if op == CompOp::Eq {
+            PredicatePolarity::Positive
+        } else {
+            PredicatePolarity::Negated
+        };
+        if raw.trim() == "*" {
+            return Ok(FieldPredicate::StructureCofactor {
+                cofactors: Vec::new(),
+                wildcard_any: true,
+                polarity: pol,
+            });
+        }
+        let code = parse_cofactor_code_str(&raw, val_sp.offset)?;
+        Ok(FieldPredicate::StructureCofactor {
+            cofactors: vec![code],
+            wildcard_any: false,
+            polarity: pol,
+        })
+    }
+
     pub(super) fn parse_pfam_tier_predicate(
         &mut self,
         field_name: &str,
@@ -940,6 +1010,20 @@ fn parse_structure_license_set(raw: &str, offset: usize) -> anyhow::Result<Vec<L
             "Unknown license '{raw}' at byte offset {offset} (expected 'cc0-1.0'/'cc0', 'cc-by-4.0'/'cc-by', 'permissive'/'apache-2.0', 'cc-by-sa-4.0'/'cc-by-sa', 'proprietary', 'non_commercial'/'nc', or umbrella 'commercial_ok')"
         ),
     }
+}
+
+fn parse_cofactor_code_str(raw: &str, offset: usize) -> anyhow::Result<CofactorCode> {
+    if CofactorCode::from_ascii_trimmed(raw).is_none() {
+        anyhow::bail!(
+            "Invalid cofactor/ligand CCD code '{raw}' at byte offset {offset} (expected 1..=8 ASCII alphanumeric chars such as 'ZN', 'MG', 'ATP', 'HEM')"
+        );
+    }
+    let Some(code) = CofactorCode::from_hetatm_comp_id(raw) else {
+        anyhow::bail!(
+            "CCD code '{raw}' at byte offset {offset} is an excluded solvent/crystallographic buffer artifact ('HOH', 'SO4', 'GOL', etc.)"
+        );
+    };
+    Ok(code)
 }
 
 fn parse_pfam_tier_str(raw: &str, offset: usize) -> anyhow::Result<PfamTier> {

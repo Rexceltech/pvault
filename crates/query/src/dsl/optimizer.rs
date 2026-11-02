@@ -812,6 +812,22 @@ impl AndConjunctionState {
                     self.kept_exprs.push(FilterExpr::Pred(pred));
                 }
             },
+            FieldPredicate::Biophysics1d { metric, pred: np } => {
+                let compiled = np.compile_biophys_predicate(*metric);
+                let verdict = self.absorb_biophysics_1d(*metric, np, &compiled);
+                if verdict == DomainVerdict::AlwaysFalse || compiled.is_always_false() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            _ => return self.absorb_p3d_or_motif_pred(pred, rewrites),
+        }
+        true
+    }
+
+    fn absorb_p3d_or_motif_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
+        match &pred {
             FieldPredicate::Structure3d { metric, pred: np } => {
                 if self.absorb_structure_3d(*metric, np) == DomainVerdict::AlwaysFalse {
                     bump_rewrite(rewrites);
@@ -834,17 +850,21 @@ impl AndConjunctionState {
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
-            FieldPredicate::Structure3diMotif { .. } => {
+            FieldPredicate::StructureCofactor {
+                cofactors,
+                wildcard_any,
+                polarity,
+            } => {
                 self.has_p3d_pred = true;
-                self.kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::Biophysics1d { metric, pred: np } => {
-                let compiled = np.compile_biophys_predicate(*metric);
-                let verdict = self.absorb_biophysics_1d(*metric, np, &compiled);
-                if verdict == DomainVerdict::AlwaysFalse || compiled.is_always_false() {
+                if !wildcard_any && cofactors.is_empty() && *polarity == PredicatePolarity::Positive
+                {
                     bump_rewrite(rewrites);
                     return false;
                 }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::Structure3diMotif { .. } => {
+                self.has_p3d_pred = true;
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::PrositeMotif {

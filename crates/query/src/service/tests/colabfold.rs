@@ -145,7 +145,9 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
         resolution_offset: 448,
         conf_count_offset: 512,
         license_col_offset: 0, // Legacy 6-column .p3d file
-        reserved: [0; 12],
+        cofactor_arena_offset: 0,
+        cofactor_index_byte_len: 0,
+        reserved: [0; 4],
     };
     let legacy_buf: &mut [u8] = bytemuck::cast_slice_mut(&mut legacy_blocks);
     // SourceKind is column 2 (offset 192)
@@ -247,6 +249,8 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
             states_3di: states_3di.clone(),
             state0_frame: ens.state0.clone(),
             variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
         },
         LicenseKind::CcBy4Attribution,
     )?;
@@ -268,6 +272,8 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
             states_3di: states_3di.clone(),
             state0_frame: ens.state0.clone(),
             variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
         },
         LicenseKind::Cc0PublicDomain,
     )?;
@@ -285,6 +291,8 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
             states_3di,
             state0_frame: ens.state0,
             variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
         },
         LicenseKind::NonCommercialRestricted,
     )?;

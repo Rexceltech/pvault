@@ -283,7 +283,8 @@ impl<S: VaultStorage> VaultService<S> {
             .and_then(|sid| meta_index.get_header(sid).ok())
             .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()));
 
-        let spatial_conservation = self.compute_cluster_spatial_conservation(cluster_id, &profile);
+        let (spatial_conservation, bound_cofactors, cofactor_contact_positions) =
+            self.compute_cluster_spatial_and_cofactors(cluster_id, &profile);
 
         Ok(ClusterInspectionDto {
             cluster_id: cluster_id.get(),
@@ -303,6 +304,8 @@ impl<S: VaultStorage> VaultService<S> {
             top_tax_ids: taxon_summary.top_tax_ids,
             consensus_preview,
             spatial_conservation,
+            bound_cofactors,
+            cofactor_contact_positions,
         })
     }
 
@@ -396,29 +399,50 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn compute_cluster_spatial_conservation(
+    fn compute_cluster_spatial_and_cofactors(
         &self,
         cluster_id: ClusterId,
         profile: &CladeConservationProfile,
-    ) -> Option<pvault_3d::SpatialConservationSummaryDto> {
-        let sid = self.first_3d_seq_in_cluster(cluster_id)?;
-        let residues = self.reader.decode_sequence(sid).ok()?;
-        let resolved_3d = self
-            .resolve_sequence_ensemble_3d(sid, &residues, DEFAULT_HINGE_AMPLITUDE_RAD)
-            .ok()?;
-        let atoms0 = resolved_3d
+    ) -> (
+        Option<pvault_3d::SpatialConservationSummaryDto>,
+        Vec<String>,
+        Vec<u16>,
+    ) {
+        let Some(sid) = self.first_3d_seq_in_cluster(cluster_id) else {
+            return (None, Vec::new(), Vec::new());
+        };
+        let Ok(residues) = self.reader.decode_sequence(sid) else {
+            return (None, Vec::new(), Vec::new());
+        };
+        let Ok(resolved_3d) =
+            self.resolve_sequence_ensemble_3d(sid, &residues, DEFAULT_HINGE_AMPLITUDE_RAD)
+        else {
+            return (None, Vec::new(), Vec::new());
+        };
+        let summary = resolved_3d
             .ensemble
             .state0
             .reconstruct_full(&residues)
-            .ok()?;
-        let col_entropies: Vec<f32> = profile
-            .columns
-            .iter()
-            .map(|c| c.shannon_entropy_bits)
-            .collect();
-        let (_, summary) =
-            pvault_3d::compute_spatial_conservation_and_hse(&atoms0, Some(&col_entropies));
-        Some(summary)
+            .ok()
+            .map(|atoms0| {
+                let col_entropies: Vec<f32> = profile
+                    .columns
+                    .iter()
+                    .map(|c| c.shannon_entropy_bits)
+                    .collect();
+                let (_, s) =
+                    pvault_3d::compute_spatial_conservation_and_hse(&atoms0, Some(&col_entropies));
+                s
+            });
+        (
+            summary,
+            resolved_3d
+                .bound_cofactors
+                .iter()
+                .map(|c| c.as_str().to_owned())
+                .collect(),
+            resolved_3d.cofactor_contact_positions,
+        )
     }
 }
 

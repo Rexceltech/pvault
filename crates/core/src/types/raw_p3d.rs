@@ -203,7 +203,7 @@ pub enum ConformationStateRole {
     },
 }
 
-/// Identifies one of the 6 canonical sections in an orthogonal `.p3d` Structural Vault (`PVAULT32`).
+/// Identifies one of the 7 canonical sections in an orthogonal `.p3d` Structural Vault (`PVAULT32`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum P3dSectionKind {
@@ -215,21 +215,35 @@ pub enum P3dSectionKind {
     ConformationDir = 2,
     /// Section 3: 64-byte-aligned 5-bit `State3Di` Structural Alphabet Arena (`state3di_checkpoints` + `packed_3di`).
     State3DiArena = 3,
-    /// Section 4: Columnar 3D Structural Metadata Arena (`SoaStructure3dView`, `PV3DSOA2`).
+    /// Section 4: Columnar 3D Structural Metadata Arena (`SoaStructure3dView`, `PV3DSOA2` + optional `PV3DCOF1` sub-arena).
     ChainMetadataArena = 4,
     /// Section 5: 3D Conformation Frame Arena (`AnchoredTorsionFrame` State 0 + rANS `ConformationDelta`).
     ConformationArena = 5,
+    /// Section 6: Context-Free `State3Di-v2` Open Syncmer Inverted Index (`PVSYNCM1`, 262,144 buckets).
+    Syncmer3DiIndex = 6,
 }
 
 impl P3dSectionKind {
-    pub const COUNT: usize = 6;
-    pub const ALL: [Self; 6] = [
+    /// Legacy section count for 6-section `.p3d` vaults prior to `Syncmer3DiIndex`.
+    pub const LEGACY_COUNT: usize = 6;
+    /// Current canonical section count (`7`, including `Syncmer3DiIndex`).
+    pub const COUNT: usize = 7;
+    pub const LEGACY_ALL: [Self; 6] = [
         Self::Header,
         Self::ChainJoinDir,
         Self::ConformationDir,
         Self::State3DiArena,
         Self::ChainMetadataArena,
         Self::ConformationArena,
+    ];
+    pub const ALL: [Self; 7] = [
+        Self::Header,
+        Self::ChainJoinDir,
+        Self::ConformationDir,
+        Self::State3DiArena,
+        Self::ChainMetadataArena,
+        Self::ConformationArena,
+        Self::Syncmer3DiIndex,
     ];
 
     #[inline]
@@ -248,6 +262,7 @@ impl P3dSectionKind {
             Self::State3DiArena => "State3DiArena",
             Self::ChainMetadataArena => "ChainMetadataArena",
             Self::ConformationArena => "ConformationArena",
+            Self::Syncmer3DiIndex => "Syncmer3DiIndex",
         }
     }
 }
@@ -257,6 +272,174 @@ pub const PV3D_SIDECAR_MAGIC: [u8; 8] = *b"PV3DSID2";
 
 /// 8-byte magic identifier for the Phase 3 `SoaStructure3dView` header (`"PV3DSOA2"`).
 pub const PV3D_SOA_MAGIC: [u8; 8] = *b"PV3DSOA2";
+
+/// 8-byte magic identifier for the Section 4 Cofactor & Ligand Contact Sub-Arena (`"PV3DCOF1"`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
+pub const PV3D_COFACTOR_MAGIC: [u8; 8] = *b"PV3DCOF1";
+
+/// Maximum heavy-atom Euclidean contact distance (`4.5 Å`) squared (`20.25 Å^2`) for cofactor/ligand binding residues.
+pub const COFACTOR_CONTACT_DIST_SQ_ANGSTROM: f32 = 20.25;
+
+/// Hard upper bound on `HETATM` heavy atoms buffered per PDB/mmCIF structure during ingestion.
+pub const MAX_HETATM_ATOMS_PER_ENTRY: usize = 8_192;
+
+/// Hard upper bound on distinct bound cofactor codes recorded per chain.
+pub const MAX_COFACTORS_PER_CHAIN: usize = 64;
+
+/// Fixed-width 8-byte null-padded uppercase ASCII PDB/CCD chemical component identifier
+/// (e.g. `b"ZN\0\0\0\0\0\0"`, `b"ATP\0\0\0\0\0"`, `b"HEM\0\0\0\0\0"`, `b"NAD\0\0\0\0\0"`).
+#[repr(C, align(8))]
+#[derive(
+    Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, bytemuck::Pod, bytemuck::Zeroable,
+)]
+pub struct CofactorCode(pub [u8; 8]);
+
+impl CofactorCode {
+    /// Parses a trimmed uppercase ASCII chemical component code (`1..=8` alphanumeric/hyphen/underscore bytes).
+    #[inline]
+    #[must_use]
+    pub fn from_ascii_trimmed(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 8 {
+            return None;
+        }
+        let mut bytes = [0u8; 8];
+        for (i, b) in trimmed.bytes().enumerate() {
+            if !b.is_ascii_alphanumeric() && b != b'_' && b != b'-' {
+                return None;
+            }
+            bytes[i] = b.to_ascii_uppercase();
+        }
+        Some(Self(bytes))
+    }
+
+    /// Parses a PDB/mmCIF `HETATM` `resName` / `label_comp_id` into a [`CofactorCode`],
+    /// filtering out ubiquitous crystallographic water, salts, buffers, and cryoprotectants.
+    #[inline]
+    #[must_use]
+    pub fn from_hetatm_comp_id(raw: &str) -> Option<Self> {
+        let code = Self::from_ascii_trimmed(raw)?;
+        if code.is_crystallographic_solvent_or_buffer() {
+            None
+        } else {
+            Some(code)
+        }
+    }
+
+    /// Returns `true` if this component code is a ubiquitous crystallographic solvent, buffer,
+    /// cryoprotectant, or counter-ion rather than a biological cofactor or ligand.
+    #[inline]
+    #[must_use]
+    pub fn is_crystallographic_solvent_or_buffer(&self) -> bool {
+        matches!(
+            self.as_str(),
+            "HOH"
+                | "WAT"
+                | "DOD"
+                | "D2O"
+                | "SO4"
+                | "PO4"
+                | "GOL"
+                | "EDO"
+                | "PEG"
+                | "PGE"
+                | "PG4"
+                | "1PE"
+                | "P6G"
+                | "ACT"
+                | "ACE"
+                | "DMS"
+                | "MPD"
+                | "TRS"
+                | "EPE"
+                | "MES"
+                | "CIT"
+                | "FMT"
+                | "BME"
+                | "DTT"
+                | "CL"
+                | "BR"
+                | "IOD"
+                | "NA"
+                | "K"
+                | "LI"
+                | "RB"
+                | "CS"
+                | "NH4"
+                | "NO3"
+                | "SCN"
+                | "AZI"
+                | "URE"
+                | "2ME"
+                | "UNX"
+                | "UNL"
+                | "UNK"
+        )
+    }
+
+    /// Returns the trimmed UTF-8 string view of the cofactor code.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(8);
+        core::str::from_utf8(&self.0[..len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Debug for CofactorCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "CofactorCode({:?})", self.as_str())
+    }
+}
+
+impl core::fmt::Display for CofactorCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for CofactorCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CofactorCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = <&str>::deserialize(deserializer)?;
+        Self::from_ascii_trimmed(s).ok_or_else(|| {
+            serde::de::Error::custom("invalid CofactorCode (expected 1..=8 ASCII chars)")
+        })
+    }
+}
+
+/// 32-byte header at `cofactor_arena_offset` inside `.p3d` Section 4 (`ChainMetadataArena`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
+///
+/// Followed immediately by arrays ordered strictly by descending alignment (`8B -> 4B -> 2B -> 1B`)
+/// so every slice is naturally aligned for zero-copy `bytemuck::try_cast_slice` without interior padding:
+/// 1. `cofactor_codes: [CofactorCode; num_cofactors]` (`8B` alignment)
+/// 2. `cofactor_bitmap_offsets: [u32; num_cofactors + 1]` (`4B` alignment)
+/// 3. `contact_chain_ids: [u32; num_contact_chains]` (`4B` alignment, sorted ascending `P3dChainId`s)
+/// 4. `chain_cofactor_offsets: [u32; num_contact_chains + 1]` (`4B` alignment)
+/// 5. `chain_pos_offsets: [u32; num_contact_chains + 1]` (`4B` alignment)
+/// 6. `chain_cofactor_ids: [u16; total_chain_cofactors]` (`2B` alignment, indices into `cofactor_codes`)
+/// 7. `chain_contact_positions: [u16; total_contact_positions]` (`2B` alignment, 0-based residue positions)
+/// 8. `cofactor_bitmap_arena: [u8; cofactor_bitmap_offsets[num_cofactors]]` (`1B` alignment, serialized `RoaringBitmap`s)
+#[repr(C, align(32))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawCofactorSubArenaHeader {
+    pub magic: [u8; 8],
+    pub num_cofactors: u32,
+    pub num_contact_chains: u32,
+    pub total_chain_cofactors: u32,
+    pub total_contact_positions: u32,
+    pub bitmap_arena_byte_len: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CofactorCode>() == 8);
+const _: () = assert!(core::mem::align_of::<CofactorCode>() == 8);
+const _: () = assert!(core::mem::size_of::<RawCofactorSubArenaHeader>() == 32);
+const _: () = assert!(core::mem::align_of::<RawCofactorSubArenaHeader>() == 32);
 
 /// Canonical stride (`64` chains) for `state3di_checkpoints: [u64; num_chains.div_ceil(64)]`
 /// inside `State3DiArena` (`INV-P3-3DI-ARENA`).
@@ -370,8 +553,9 @@ impl Structure3dColumnId {
 
 /// 64-byte (`1 CPU cache line`) header at the start of `.p3d` Section 4 (`ChainMetadataArena`) in `PVAULT32` (`INV-P3-SOA-3D`).
 ///
-/// Bytes `0..48` preserve the exact binary layout of legacy 6-column `.p3d` vaults, and `license_col_offset`
-/// occupies bytes `48..52` (which was zero-initialized `reserved[0..4]` in legacy 6-column vaults).
+/// Bytes `0..48` preserve the exact binary layout of legacy 6-column `.p3d` vaults, `license_col_offset`
+/// occupies bytes `48..52`, `cofactor_arena_offset` occupies bytes `52..56`, and `cofactor_index_byte_len`
+/// occupies bytes `56..60` (`0` when absent).
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSoaStructure3dHeader {
@@ -381,7 +565,9 @@ pub struct RawSoaStructure3dHeader {
     pub resolution_offset: u32,
     pub conf_count_offset: u32,
     pub license_col_offset: u32,
-    pub reserved: [u8; 12],
+    pub cofactor_arena_offset: u32,
+    pub cofactor_index_byte_len: u32,
+    pub reserved: [u8; 4],
 }
 
 const _: () = assert!(core::mem::size_of::<RawSoaStructure3dHeader>() == 64);
@@ -389,6 +575,9 @@ const _: () = assert!(core::mem::align_of::<RawSoaStructure3dHeader>() == 64);
 const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, resolution_offset) == 40);
 const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, conf_count_offset) == 44);
 const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset) == 48);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, cofactor_arena_offset) == 52);
+const _: () =
+    assert!(core::mem::offset_of!(RawSoaStructure3dHeader, cofactor_index_byte_len) == 56);
 
 /// Computes the 64-byte aligned byte length of a `[u8; num_chains]` column in `SoaStructure3dView`.
 #[inline]
@@ -682,6 +871,135 @@ impl CompiledStructure3dPredicate {
     }
 }
 
+/// Zero-copy view over the Section 4 Cofactor & Ligand Contact Sub-Arena (`PV3DCOF1`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CofactorSubArenaView<'a> {
+    present: bool,
+    cofactor_codes: &'a [CofactorCode],
+    cofactor_bitmap_offsets: &'a [u32],
+    contact_chain_ids: &'a [u32],
+    chain_cofactor_offsets: &'a [u32],
+    chain_pos_offsets: &'a [u32],
+    chain_cofactor_ids: &'a [u16],
+    chain_contact_positions: &'a [u16],
+    cofactor_bitmap_arena: &'a [u8],
+}
+
+impl<'a> CofactorSubArenaView<'a> {
+    fn take_pod_slice<T: bytemuck::Pod>(
+        sub_bytes: &'a [u8],
+        cursor: &mut usize,
+        count: usize,
+    ) -> Option<&'a [T]> {
+        let byte_len = count.checked_mul(core::mem::size_of::<T>())?;
+        let start = *cursor;
+        let end = start.checked_add(byte_len)?;
+        *cursor = end;
+        let bytes = sub_bytes.get(start..end)?;
+        if bytes.is_empty() {
+            Some(&[])
+        } else {
+            bytemuck::try_cast_slice(bytes).ok()
+        }
+    }
+
+    fn take_monotonic_offsets(
+        sub_bytes: &'a [u8],
+        cursor: &mut usize,
+        num_items: usize,
+        expected_total: u32,
+    ) -> Option<&'a [u32]> {
+        let offsets = Self::take_pod_slice::<u32>(sub_bytes, cursor, num_items.checked_add(1)?)?;
+        if offsets.first().copied() != Some(0)
+            || offsets.last().copied() != Some(expected_total)
+            || !offsets.windows(2).all(|w| w[0] <= w[1])
+        {
+            return None;
+        }
+        Some(offsets)
+    }
+
+    #[must_use]
+    pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        let hdr_size = core::mem::size_of::<RawCofactorSubArenaHeader>();
+        let hdr: &RawCofactorSubArenaHeader =
+            bytemuck::try_from_bytes(sub_bytes.get(..hdr_size)?).ok()?;
+        if hdr.magic != PV3D_COFACTOR_MAGIC {
+            return None;
+        }
+
+        let num_cofactors = hdr.num_cofactors as usize;
+        let num_contact_chains = hdr.num_contact_chains as usize;
+        let total_chain_cofactors = hdr.total_chain_cofactors as usize;
+        let total_contact_positions = hdr.total_contact_positions as usize;
+        let bitmap_arena_byte_len = hdr.bitmap_arena_byte_len as usize;
+
+        let mut cursor = hdr_size;
+        let cofactor_codes =
+            Self::take_pod_slice::<CofactorCode>(sub_bytes, &mut cursor, num_cofactors)?;
+        if !cofactor_codes.windows(2).all(|w| w[0] < w[1]) {
+            return None;
+        }
+        let cofactor_bitmap_offsets = Self::take_monotonic_offsets(
+            sub_bytes,
+            &mut cursor,
+            num_cofactors,
+            hdr.bitmap_arena_byte_len,
+        )?;
+        let contact_chain_ids =
+            Self::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_contact_chains)?;
+        if !contact_chain_ids.windows(2).all(|w| w[0] < w[1])
+            || contact_chain_ids
+                .last()
+                .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+        {
+            return None;
+        }
+        let chain_cofactor_offsets = Self::take_monotonic_offsets(
+            sub_bytes,
+            &mut cursor,
+            num_contact_chains,
+            hdr.total_chain_cofactors,
+        )?;
+        let chain_pos_offsets = Self::take_monotonic_offsets(
+            sub_bytes,
+            &mut cursor,
+            num_contact_chains,
+            hdr.total_contact_positions,
+        )?;
+        let chain_cofactor_ids =
+            Self::take_pod_slice::<u16>(sub_bytes, &mut cursor, total_chain_cofactors)?;
+        if chain_cofactor_ids
+            .iter()
+            .any(|&cid| usize::from(cid) >= num_cofactors)
+        {
+            return None;
+        }
+        let chain_contact_positions =
+            Self::take_pod_slice::<u16>(sub_bytes, &mut cursor, total_contact_positions)?;
+        let cofactor_bitmap_arena =
+            Self::take_pod_slice::<u8>(sub_bytes, &mut cursor, bitmap_arena_byte_len)?;
+        let aligned_cursor = (cursor.checked_add(63)?) & !63;
+        if (sub_bytes.len() != cursor && sub_bytes.len() != aligned_cursor)
+            || !sub_bytes[cursor..].iter().all(|&b| b == 0)
+        {
+            return None;
+        }
+
+        Some(Self {
+            present: true,
+            cofactor_codes,
+            cofactor_bitmap_offsets,
+            contact_chain_ids,
+            chain_cofactor_offsets,
+            chain_pos_offsets,
+            chain_cofactor_ids,
+            chain_contact_positions,
+            cofactor_bitmap_arena,
+        })
+    }
+}
+
 /// Zero-copy Structure-of-Arrays (`SoA`) view over the structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaStructure3dView<'a> {
@@ -691,13 +1009,15 @@ pub struct SoaStructure3dView<'a> {
     has_explicit_license_col: bool,
     resolution_hundredths: &'a [u16],
     conf_counts: &'a [u16],
+    cofactors: CofactorSubArenaView<'a>,
 }
 
 impl<'a> SoaStructure3dView<'a> {
     /// Parses and validates a zero-copy [`SoaStructure3dView`] from `section_bytes`.
     ///
-    /// Supports both the 7-column `SoaStructure3dView` layout (`license_col_offset != 0`)
-    /// and legacy 6-column `.p3d` vaults (`license_col_offset == 0`) with zero migration.
+    /// Supports the 7-column `SoaStructure3dView` layout (`license_col_offset != 0`),
+    /// optional Cofactor Sub-Arena (`cofactor_arena_offset != 0`), and legacy 6-column `.p3d`
+    /// vaults (`license_col_offset == 0`) with zero migration.
     #[must_use]
     pub fn from_bytes(section_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
         let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
@@ -753,6 +1073,25 @@ impl<'a> SoaStructure3dView<'a> {
             bytemuck::try_cast_slice(conf_bytes).ok()?
         };
 
+        let cofactors = if hdr.cofactor_arena_offset != 0 {
+            let cof_start = hdr.cofactor_arena_offset as usize;
+            let cof_len = hdr.cofactor_index_byte_len as usize;
+            let expected_soa_len = expected_soa_structure3d_byte_len(expected_num_chains);
+            if cof_start != expected_soa_len
+                || cof_len == 0
+                || cof_start.checked_add(cof_len)? != section_bytes.len()
+            {
+                return None;
+            }
+            let sub_slice = section_bytes.get(cof_start..cof_start + cof_len)?;
+            CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+        } else {
+            if hdr.cofactor_index_byte_len != 0 {
+                return None;
+            }
+            CofactorSubArenaView::default()
+        };
+
         Some(Self {
             num_chains: expected_num_chains,
             u8_columns,
@@ -760,7 +1099,76 @@ impl<'a> SoaStructure3dView<'a> {
             has_explicit_license_col,
             resolution_hundredths,
             conf_counts,
+            cofactors,
         })
+    }
+
+    /// Returns `true` when Section 4 contains a `PV3DCOF1` Cofactor & Ligand Contact Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub const fn has_cofactor_sub_arena(&self) -> bool {
+        self.cofactors.present
+    }
+
+    /// Returns the sorted `P3dChainId` (`u32`) list of all chains that have at least one bound cofactor.
+    #[inline]
+    #[must_use]
+    pub const fn contact_chain_ids(&self) -> &'a [u32] {
+        self.cofactors.contact_chain_ids
+    }
+
+    /// Returns the sorted dictionary of distinct [`CofactorCode`]s present in the vault.
+    #[inline]
+    #[must_use]
+    pub const fn cofactor_codes(&self) -> &'a [CofactorCode] {
+        self.cofactors.cofactor_codes
+    }
+
+    /// Looks up the serialized `RoaringBitmap` byte slice of `P3dChainId`s binding `cofactor` in $O(\log K)$ time.
+    #[inline]
+    #[must_use]
+    pub fn cofactor_bitmap_bytes(&self, cofactor: CofactorCode) -> Option<&'a [u8]> {
+        let idx = self
+            .cofactors
+            .cofactor_codes
+            .binary_search(&cofactor)
+            .ok()?;
+        let start = self.cofactors.cofactor_bitmap_offsets[idx] as usize;
+        let end = self.cofactors.cofactor_bitmap_offsets[idx + 1] as usize;
+        self.cofactors.cofactor_bitmap_arena.get(start..end)
+    }
+
+    /// Returns the sorted [`CofactorCode`]s bound within `<= 4.5 Å` of `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactors(&self, chain_idx: usize) -> Vec<CofactorCode> {
+        let Ok(chain_u32) = u32::try_from(chain_idx) else {
+            return Vec::new();
+        };
+        let Ok(pos) = self.cofactors.contact_chain_ids.binary_search(&chain_u32) else {
+            return Vec::new();
+        };
+        let start = self.cofactors.chain_cofactor_offsets[pos] as usize;
+        let end = self.cofactors.chain_cofactor_offsets[pos + 1] as usize;
+        self.cofactors.chain_cofactor_ids[start..end]
+            .iter()
+            .filter_map(|&cid| self.cofactors.cofactor_codes.get(usize::from(cid)).copied())
+            .collect()
+    }
+
+    /// Returns the sorted 0-based chain residue positions within `<= 4.5 Å` of any bound cofactor in `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactor_contact_positions(&self, chain_idx: usize) -> &'a [u16] {
+        let Ok(chain_u32) = u32::try_from(chain_idx) else {
+            return &[];
+        };
+        let Ok(pos) = self.cofactors.contact_chain_ids.binary_search(&chain_u32) else {
+            return &[];
+        };
+        let start = self.cofactors.chain_pos_offsets[pos] as usize;
+        let end = self.cofactors.chain_pos_offsets[pos + 1] as usize;
+        &self.cofactors.chain_contact_positions[start..end]
     }
 
     #[inline]

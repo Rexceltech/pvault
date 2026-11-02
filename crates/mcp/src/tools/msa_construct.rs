@@ -353,7 +353,7 @@ impl<S: VaultStorage> McpServer<S> {
             }
             ConstructAuditMode::ViolationsOnly { construct_residues } => {
                 Self::evaluate_construct_violations_json(
-                    reader,
+                    &svc,
                     &concrete_vname,
                     cluster_id,
                     scope_bm.as_ref(),
@@ -366,7 +366,7 @@ impl<S: VaultStorage> McpServer<S> {
                 top_k,
             } => {
                 let mut val = Self::evaluate_construct_violations_json(
-                    reader,
+                    &svc,
                     &concrete_vname,
                     cluster_id,
                     scope_bm.as_ref(),
@@ -388,21 +388,39 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     fn evaluate_construct_violations_json(
-        reader: &pvault_storage::reader::VaultReader<S>,
+        svc: &pvault_query::service::VaultService<S>,
         concrete_vname: &str,
         cluster_id: ClusterId,
         scope_bm: Option<&RoaringBitmap>,
         construct_residues: &[Residue],
     ) -> anyhow::Result<Value> {
+        let reader = svc.reader();
         let clade_profile = reader.compute_filtered_column_profile(cluster_id, scope_bm)?;
         let fitness =
             reader.evaluate_construct_fitness(cluster_id, &clade_profile, construct_residues)?;
+        let (bound_cofactors, contact_positions) = reader
+            .cluster_meta(cluster_id)
+            .and_then(|m| pvault_core::types::SeqId::new(m.first_seq_id))
+            .and_then(|sid| {
+                let rep_seq = reader.decode_sequence(sid).ok()?;
+                svc.resolve_sequence_ensemble_3d(
+                    sid,
+                    &rep_seq,
+                    pvault_query::service::DEFAULT_HINGE_AMPLITUDE_RAD,
+                )
+                .ok()
+            })
+            .map_or_else(
+                || (Vec::new(), Vec::new()),
+                |ens| (ens.bound_cofactors, ens.cofactor_contact_positions),
+            );
         let summary = Self::build_construct_violations(
             reader,
             cluster_id,
             scope_bm,
             construct_residues,
             &clade_profile,
+            &contact_positions,
         )?;
         Ok(json!({
             "vault": concrete_vname,
@@ -411,6 +429,7 @@ impl<S: VaultStorage> McpServer<S> {
             "construct_len": construct_residues.len(),
             "pct_id_to_centroid": summary.pct_id_to_centroid,
             "cov_to_centroid": summary.cov_to_centroid,
+            "bound_cofactors": bound_cofactors,
             "violation_count": summary.violation_count,
             "violations": summary.violations,
             "construct_fitness": fitness,
@@ -423,6 +442,7 @@ impl<S: VaultStorage> McpServer<S> {
         scope_bm: Option<&RoaringBitmap>,
         construct_res: &[Residue],
         clade_profile: &pvault_query::reader::CladeConservationProfile,
+        contact_positions: &[u16],
     ) -> anyhow::Result<ConstructViolationsSummary> {
         let vp_query = ViewportQuery {
             cluster_id,
@@ -436,9 +456,58 @@ impl<S: VaultStorage> McpServer<S> {
             clade_profile: Some(clade_profile),
         };
         let tile = reader.reconstruct_cluster_viewport(&vp_query)?;
-        let violation_count = tile.construct_violations.len();
-        let violations: Vec<Value> = tile
-            .construct_violations
+        let mut all_violations = tile.construct_violations.clone();
+        if let Some(ref aligned_cols) = tile.pinned_query_aligned_cols {
+            let start_q_0 = tile
+                .pinned_query_span
+                .map_or(0u16, |s| s.aligned_start_1based.get().saturating_sub(1));
+            for &c_idx in contact_positions {
+                if all_violations.iter().any(|v| v.centroid_col.0 == c_idx) {
+                    continue;
+                }
+                let Some(col_stat) = clade_profile.columns.get(c_idx as usize) else {
+                    continue;
+                };
+                let Some(&aligned_b) = aligned_cols.get(c_idx as usize) else {
+                    continue;
+                };
+                let defect = if aligned_b == b'-' {
+                    Some(ConstructDefect::Deleted)
+                } else if let Some(actual) = Residue::from_ascii(aligned_b)
+                    && actual != col_stat.dominant_residue
+                {
+                    let non_gaps_before = aligned_cols[..c_idx as usize]
+                        .iter()
+                        .filter(|&&b| b != b'-')
+                        .count();
+                    let q_pos = start_q_0
+                        .saturating_add(u16::try_from(non_gaps_before).unwrap_or(u16::MAX));
+                    Some(ConstructDefect::Substituted {
+                        query_pos: pvault_core::types::QueryPos(q_pos),
+                        actual,
+                    })
+                } else {
+                    None
+                };
+                if let Some(defect) = defect {
+                    all_violations.push(pvault_query::reader::ConstructViolation {
+                        centroid_col: CentroidPos(c_idx),
+                        conserved_residue: col_stat.dominant_residue,
+                        defect,
+                        shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                        clade_occupancy: col_stat.occupancy,
+                    });
+                }
+            }
+            all_violations.sort_by_key(|v| {
+                (
+                    contact_positions.binary_search(&v.centroid_col.0).is_err(),
+                    v.centroid_col.0,
+                )
+            });
+        }
+        let violation_count = all_violations.len();
+        let violations: Vec<Value> = all_violations
             .iter()
             .take(16)
             .map(|v| {
@@ -450,12 +519,14 @@ impl<S: VaultStorage> McpServer<S> {
                         "actual_residue": char::from(actual.to_ascii_upper()).to_string(),
                     }),
                 };
+                let in_cofactor_contact = contact_positions.binary_search(&v.centroid_col.0).is_ok();
                 json!({
                     "centroid_col": v.centroid_col.0,
                     "centroid_col_1based": v.centroid_col.0.saturating_add(1),
                     "conserved_residue": char::from(v.conserved_residue.to_ascii_upper()).to_string(),
                     "shannon_entropy_bits": v.shannon_entropy_bits,
                     "clade_occupancy": v.clade_occupancy,
+                    "in_cofactor_contact": in_cofactor_contact,
                     "defect": defect_val,
                 })
             })

@@ -273,6 +273,7 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::Cov(np) => self.cov_preds.push(np),
             FieldPredicate::StructureSource { .. }
             | FieldPredicate::StructureLicense { .. }
+            | FieldPredicate::StructureCofactor { .. }
             | FieldPredicate::Structure3diMotif { .. }
             | FieldPredicate::Structure3d { .. } => {
                 self.p3d_preds.push(p);

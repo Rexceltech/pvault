@@ -11,6 +11,7 @@ use crate::backend::{LocalMmapStorage, VaultStorage};
 use crate::format::{IntegrityPolicy, PinnedIndexView, p3d_p1d_companion_path};
 use crate::metadata::MetadataIndex;
 use crate::reader::VaultReader;
+use crate::syncmer_index::SyncmerIndexView;
 use core::num::NonZeroU32;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::AnchoredTorsionFrame;
@@ -20,10 +21,11 @@ use pvault_core::packed::{
 };
 use pvault_core::search::prosite::PrositePattern;
 use pvault_core::types::{
-    ByteExtent, ClusterId, ConformationStateRole, DatasetProvenance, LicenseKind, P3dChainId,
-    ProvenanceView, RawP3dChainEntry, Residue, SectionKind, SeqId, State3Di, StructureSource,
-    StructureSourceSummaryDto, TaxId,
+    ByteExtent, ClusterId, CofactorCode, ConformationStateRole, DatasetProvenance, LicenseKind,
+    P3dChainId, ProvenanceView, RawConformationEntry, RawP3dChainEntry, Residue, SectionKind,
+    SeqId, State3Di, StructureSource, StructureSourceSummaryDto, TaxId,
 };
+use roaring::RoaringBitmap;
 use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::Arc;
@@ -340,6 +342,64 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             DatasetProvenance::default,
             ProvenanceView::to_owned_provenance,
         )
+    }
+
+    /// Returns the optional Section 6 (`Syncmer3DiIndex`) view over 5-bit `State3Di` Open Syncmers (`INV-P3D-3DI-SYNCMER-SHORTLIST-1`).
+    #[inline]
+    #[must_use]
+    pub fn syncmer_3di_index(&self) -> Option<SyncmerIndexView<'_>> {
+        self.index_view().syncmer_3di_index()
+    }
+
+    /// Returns the sorted dictionary of bound [`CofactorCode`]s present in Section 4 (`PV3DCOF1`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
+    #[inline]
+    #[must_use]
+    pub fn cofactor_codes(&self) -> &[CofactorCode] {
+        self.index_view().soa_3d().cofactor_codes()
+    }
+
+    /// Deserializes the inverted `RoaringBitmap` of `P3dChainId` ordinals binding `code` in $O(\log C)$ dictionary lookup.
+    #[inline]
+    #[must_use]
+    pub fn cofactor_bitmap(&self, code: CofactorCode) -> Option<RoaringBitmap> {
+        let bytes = self.index_view().soa_3d().cofactor_bitmap_bytes(code)?;
+        let mut bm = RoaringBitmap::deserialize_from(bytes).ok()?;
+        bm.remove_run_compression();
+        Some(bm)
+    }
+
+    /// Materializes the non-run `RoaringBitmap` of all `P3dChainId` ordinals with at least one bound cofactor (`cofactor = '*'`).
+    #[inline]
+    #[must_use]
+    pub fn any_cofactor_bitmap(&self) -> RoaringBitmap {
+        let mut bm = RoaringBitmap::from_sorted_iter(
+            self.index_view()
+                .soa_3d()
+                .contact_chain_ids()
+                .iter()
+                .copied(),
+        )
+        .unwrap_or_default();
+        bm.remove_run_compression();
+        bm
+    }
+
+    /// Returns the sorted list of [`CofactorCode`]s bound by `chain_id` within `<= 4.5 Å` in $O(\log N_{\text{contact}})$ time.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactors(&self, chain_id: P3dChainId) -> Vec<CofactorCode> {
+        self.index_view()
+            .soa_3d()
+            .chain_cofactors(chain_id.get() as usize)
+    }
+
+    /// Returns the zero-copy slice of 0-based residue positions in `chain_id` within `<= 4.5 Å` of any bound cofactor.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactor_contact_positions(&self, chain_id: P3dChainId) -> &[u16] {
+        self.index_view()
+            .soa_3d()
+            .chain_cofactor_contact_positions(chain_id.get() as usize)
     }
 
     /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using Section 1 (`ChainJoinDir`)
@@ -934,27 +994,18 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("Invalid 5-bit Residue token in P3D State3DiArena"))
     }
 
-    /// Decodes the complete [`ResolvedP3dChain`] (`State 0` `AnchoredTorsionFrame`, `States 1..M`
-    /// `ConformationDelta`s, `State3Di` tokens, `Residue` sequence, and `ConformationStateRole`s) for `chain_id`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Coalesced conformation extent fetch + State0/variant decode + companion .p1d metadata assembly"
-    )]
-    pub fn load_chain(&self, chain_id: P3dChainId) -> anyhow::Result<ResolvedP3dChain> {
-        let view = self.index_view();
-        let c_idx = chain_id.get() as usize;
-        let entry = view
-            .chain_entry(chain_id)
-            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
-        let seq_hash = entry
-            .seq_hash()
-            .ok_or_else(|| anyhow::anyhow!("Invalid SeqHash64 in RawP3dChainEntry"))?;
-        let span = entry
-            .residue_span()
-            .ok_or_else(|| anyhow::anyhow!("Invalid ResidueSpan in RawP3dChainEntry"))?;
+    fn decode_chain_conformations<'a>(
+        &self,
+        view: &'a P3dPinnedIndexView<'a>,
+        entry: &RawP3dChainEntry,
+        c_idx: usize,
+        chain_id: P3dChainId,
+    ) -> anyhow::Result<(
+        &'a RawConformationEntry,
+        Vec<ConformationStateRole>,
+        StoredEnsemble3D,
+    )> {
         let soa = view.soa_3d();
-        let resolution = soa.resolution(c_idx);
-
         let conf_range = entry.conf_id_range(soa.conf_count(c_idx));
         let conf_slice = view
             .confs()
@@ -1019,6 +1070,34 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             )?;
             variant_deltas.push(delta);
         }
+        Ok((
+            state0_conf,
+            state_roles,
+            StoredEnsemble3D {
+                state0,
+                variant_deltas,
+            },
+        ))
+    }
+
+    /// Decodes the complete [`ResolvedP3dChain`] (`State 0` `AnchoredTorsionFrame`, `States 1..M`
+    /// `ConformationDelta`s, `State3Di` tokens, `Residue` sequence, and `ConformationStateRole`s) for `chain_id`.
+    pub fn load_chain(&self, chain_id: P3dChainId) -> anyhow::Result<ResolvedP3dChain> {
+        let view = self.index_view();
+        let c_idx = chain_id.get() as usize;
+        let entry = view
+            .chain_entry(chain_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        let seq_hash = entry
+            .seq_hash()
+            .ok_or_else(|| anyhow::anyhow!("Invalid SeqHash64 in RawP3dChainEntry"))?;
+        let span = entry
+            .residue_span()
+            .ok_or_else(|| anyhow::anyhow!("Invalid ResidueSpan in RawP3dChainEntry"))?;
+        let soa = view.soa_3d();
+        let resolution = soa.resolution(c_idx);
+        let (state0_conf, state_roles, ensemble) =
+            self.decode_chain_conformations(&view, entry, c_idx, chain_id)?;
 
         let states_3di = self.unpack_chain_3di(chain_id)?;
         let residues = self.unpack_chain_residues(chain_id)?;
@@ -1039,6 +1118,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .or_else(|| state0_conf.license_kind())
             .unwrap_or_else(|| source.default_license_kind());
 
+        let bound_cofactors = soa.chain_cofactors(c_idx);
+        let cofactor_contact_positions = soa.chain_cofactor_contact_positions(c_idx).to_vec();
+
         Ok(ResolvedP3dChain {
             chain_id,
             accession,
@@ -1055,10 +1137,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             residues,
             state_roles,
             states_3di,
-            ensemble: StoredEnsemble3D {
-                state0,
-                variant_deltas,
-            },
+            ensemble,
+            bound_cofactors,
+            cofactor_contact_positions,
         })
     }
 

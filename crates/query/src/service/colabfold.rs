@@ -714,13 +714,19 @@ impl<S: VaultStorage> VaultService<S> {
             max_direct_candidates,
         );
         let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
+        let min_template_len = (query_len_u16 / 5).max(1);
 
         buf.extend(
             p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
                 query_residues,
             ))),
         );
-        buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, query_len_u16));
+        let q_min_len = if q_id.contains('/') {
+            query_len_u16
+        } else {
+            min_template_len
+        };
+        buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len));
 
         if let Some(bundle) = msa_bundle {
             let view = self.reader.index_view();
@@ -729,9 +735,12 @@ impl<S: VaultStorage> VaultService<S> {
                     break;
                 }
                 if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
-                    let c_len = view
-                        .cluster_centroid_len(c_hit.cluster_id)
-                        .unwrap_or(query_len_u16);
+                    let c_len = if c_acc.contains('/') {
+                        view.cluster_centroid_len(c_hit.cluster_id)
+                            .unwrap_or(query_len_u16)
+                    } else {
+                        min_template_len
+                    };
                     buf.extend(p3d.resolve_matching_chain_ids_for_accession(&c_acc, c_len));
                 }
             }
@@ -744,8 +753,13 @@ impl<S: VaultStorage> VaultService<S> {
                 if buf.primary.len() >= max_direct_candidates {
                     break;
                 }
+                let row_min_len = if row.header.contains('/') {
+                    query_len_u16
+                } else {
+                    min_template_len
+                };
                 let matched_by_acc =
-                    p3d.resolve_matching_chain_ids_for_accession(&row.header, query_len_u16);
+                    p3d.resolve_matching_chain_ids_for_accession(&row.header, row_min_len);
                 if !matched_by_acc.is_empty() {
                     buf.extend(matched_by_acc);
                     continue;
@@ -777,12 +791,22 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Vec<P3dStructuralSearchHitDto> {
         let mut primary: Vec<P3dStructuralSearchHitDto> = Vec::with_capacity(max_templates);
         let mut seen_seq_keys: Vec<(u64, u16)> = Vec::with_capacity(max_templates);
+        let mut seen_template_ids: Vec<String> = Vec::with_capacity(max_templates);
         let mut overflow: Vec<P3dStructuralSearchHitDto> = Vec::new();
 
         for hit in candidates {
             if primary.iter().any(|h| h.chain_id == hit.chain_id)
                 || overflow.iter().any(|h| h.chain_id == hit.chain_id)
             {
+                continue;
+            }
+            let raw_id_src = if hit.accession.is_empty() {
+                hit.secondary_accession.as_deref().unwrap_or("")
+            } else {
+                hit.accession.as_str()
+            };
+            let template_id = normalize_colabfold_template_id(raw_id_src, hit.chain_id);
+            if seen_template_ids.contains(&template_id) {
                 continue;
             }
             if let Some(entry) = chains.get(hit.chain_id as usize) {
@@ -793,6 +817,7 @@ impl<S: VaultStorage> VaultService<S> {
                 }
                 seen_seq_keys.push(key);
             }
+            seen_template_ids.push(template_id);
             primary.push(hit);
             if primary.len() >= max_templates {
                 return primary;
@@ -875,6 +900,22 @@ impl<S: VaultStorage> VaultService<S> {
                         }
                     }
                 }
+            }
+        }
+        // Fallback: if a direct candidate chain has a near-full-length 3Di profile (>= 75% of target_len),
+        // adapt it to `target_len` (padding missing terminal residues with `State3Di::Unknown`) so Stage-0
+        // `Syncmer3DiIndex` shortlisting remains active when crystal structures lack disordered tails.
+        let min_near_len = (target_len * 3) / 4;
+        for &cid in direct_cids {
+            if let Ok(mut s3di) = p3d.unpack_chain_3di(cid)
+                && s3di.len() >= min_near_len
+            {
+                if s3di.len() > target_len {
+                    s3di.truncate(target_len);
+                } else if s3di.len() < target_len {
+                    s3di.resize(target_len, pvault_core::types::State3Di::Unknown);
+                }
+                return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
             }
         }
         ColabFoldTemplateSearchSeed::SequenceOnly

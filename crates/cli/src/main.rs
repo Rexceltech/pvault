@@ -384,6 +384,9 @@ pub(crate) struct Merge3dArgs {
     /// Output unified `.p3d` 3D Structure & Conformation Vault file path
     #[arg(short, long)]
     pub(crate) output: PathBuf,
+    /// Optional structure source to exclude from the first input vault during zero-redecode merge (`pdb`, `afdb-swissprot`, `afdb-proteome`, `scope40`, `esmatlas`, `boltz`, `af3`, or `custom`)
+    #[arg(long, value_enum)]
+    pub(crate) exclude_source: Option<CliStructureSource>,
     /// Emit structured JSON summary
     #[arg(long)]
     pub(crate) json: bool,

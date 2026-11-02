@@ -1,8 +1,9 @@
 //! Context-Free Open Syncmer Extraction (`pvault_core::search::syncmer`).
 
-use crate::search::kmer_prefilter::MurphyGroup;
-use crate::simd::visit_packed_residues_5bit;
-use crate::types::Residue;
+use crate::search::align_dp::QueryPssmProfile;
+use crate::search::kmer_prefilter::{MurphyGroup, Structural3DiGroup};
+use crate::simd::{visit_packed_3di_5bit, visit_packed_residues_5bit};
+use crate::types::{Residue, State3Di};
 use core::ops::ControlFlow;
 
 // ============================================================================
@@ -323,6 +324,329 @@ pub fn extract_strict_open_syncmers_residues(residues: &[Residue], out: &mut Vec
     out.dedup();
 }
 
+// ============================================================================
+// State3Di Structural Open Syncmer Extraction (`P3dSectionKind::Syncmer3DiIndex`)
+// ============================================================================
+
+/// Stack-resident rolling 7-state (`6 x 2-mer`) window in the 3-bit [`Structural3DiGroup`] alphabet
+/// (`21 bits`) using [`LUT_2MER_HASH`] for $O(1)$ per-residue updates (`INV-P3D-3DI-SYNCMER-INDEX-3`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Rolling3Di2MerWindow {
+    bits: u32,
+    primed: u8,
+    hashes: [u16; 6],
+}
+
+impl Rolling3Di2MerWindow {
+    pub const WINDOW: usize = 7;
+    const MASK: u32 = (1 << 21) - 1;
+
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bits: 0,
+            primed: 0,
+            hashes: [0; 6],
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, state: State3Di) -> Option<SyncmerWindowOutcome> {
+        if state == State3Di::Unknown {
+            self.bits = 0;
+            self.primed = 0;
+            return None;
+        }
+        let grp = u32::from(Structural3DiGroup::code_u16(state));
+        let bits = ((self.bits << 3) | grp) & Self::MASK;
+        self.bits = bits;
+        let h_new = LUT_2MER_HASH[(bits & 0x3F) as usize];
+        self.hashes = [
+            self.hashes[1],
+            self.hashes[2],
+            self.hashes[3],
+            self.hashes[4],
+            self.hashes[5],
+            h_new,
+        ];
+        if (self.primed as usize) < Self::WINDOW {
+            self.primed += 1;
+            if (self.primed as usize) < Self::WINDOW {
+                return None;
+            }
+        }
+        Some(classify_window_hashes(self.hashes, bits))
+    }
+}
+
+/// Extracts sorted, deduplicated context-free Open Syncmer buckets from an unpacked `&[State3Di]`
+/// structural sequence slice into `out` (clearing `out` first).
+pub fn extract_open_syncmers_3di(states_3di: &[State3Di], out: &mut Vec<SyncmerBucketId>) {
+    out.clear();
+    if states_3di.len() < Rolling3Di2MerWindow::WINDOW {
+        return;
+    }
+    let mut roller = Rolling3Di2MerWindow::new();
+    let mut best_fallback: Option<(u16, SyncmerWindowOutcome)> = None;
+
+    for &st in states_3di {
+        if let Some(outcome) = roller.push(st) {
+            if let Some(b) = outcome.selected_bucket() {
+                out.push(b);
+            } else if out.is_empty()
+                && best_fallback.is_none_or(|(best_h, _)| outcome.min_hash() < best_h)
+            {
+                best_fallback = Some((outcome.min_hash(), outcome));
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some((_, fb_outcome)) = best_fallback
+    {
+        out.push(fb_outcome.fallback_bucket());
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// Extracts sorted, deduplicated context-free Open Syncmer buckets directly from a 5-bit packed
+/// `State3Di` slice (`P3dSectionKind::State3DiArena`) with zero intermediate sequence allocations.
+pub fn extract_open_syncmers_packed_3di_5bit(
+    packed_3di: &[u8],
+    residue_len: u16,
+    out: &mut Vec<SyncmerBucketId>,
+) {
+    out.clear();
+    if usize::from(residue_len) < Rolling3Di2MerWindow::WINDOW {
+        return;
+    }
+    let mut roller = Rolling3Di2MerWindow::new();
+    let mut best_fallback: Option<(u16, SyncmerWindowOutcome)> = None;
+
+    let _ = visit_packed_3di_5bit(packed_3di, residue_len, |_idx, st| {
+        if let Some(outcome) = roller.push(st) {
+            if let Some(b) = outcome.selected_bucket() {
+                out.push(b);
+            } else if out.is_empty()
+                && best_fallback.is_none_or(|(best_h, _)| outcome.min_hash() < best_h)
+            {
+                best_fallback = Some((outcome.min_hash(), outcome));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+
+    if out.is_empty()
+        && let Some((_, fb_outcome)) = best_fallback
+    {
+        out.push(fb_outcome.fallback_bucket());
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+// ============================================================================
+// PSSM Profile Neighborhood Open Syncmer Expansion (`INV-CF-PSSM-SYNCMER-EXPANSION-1`)
+// ============================================================================
+
+/// Hard upper bound on total expanded syncmer buckets per query in Pass 2/3 (`INV-CF-PSSM-SYNCMER-EXPANSION-1`).
+pub const MAX_PSSM_EXPANDED_SYNCMER_BUCKETS: usize = 4_096;
+
+/// Default maximum PSSM-mutated Open Syncmer variants emitted per 7-residue sliding window.
+pub const MAX_MUTATIONS_PER_SEED_SYNCMER: usize = 8;
+
+/// Configuration for expanding a query's Open Syncmer bucket set using a Pass-1 [`QueryPssmProfile`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PssmSyncmerExpansionConfig {
+    /// Minimum PSSM log-odds score (`>= 1`) required for a non-wildtype [`MurphyGroup`] substitution.
+    pub min_alt_log_odds: i8,
+    /// Maximum mutated Open Syncmer buckets emitted per 7-residue window.
+    pub max_mutations_per_window: usize,
+    /// Hard cap on total distinct `SyncmerBucketId`s emitted across the query.
+    pub max_total_buckets: usize,
+}
+
+impl Default for PssmSyncmerExpansionConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            min_alt_log_odds: 1,
+            max_mutations_per_window: MAX_MUTATIONS_PER_SEED_SYNCMER,
+            max_total_buckets: MAX_PSSM_EXPANDED_SYNCMER_BUCKETS,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct AltGroupMutation {
+    pos: u8,
+    grp: u8,
+    score: i8,
+}
+
+fn compute_column_murphy_group_scores(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+    min_alt_log_odds: i8,
+) -> Vec<[i8; MurphyGroup::COUNT]> {
+    let q_len = query.len();
+    let mut col_grp_scores = vec![[i8::MIN; MurphyGroup::COUNT]; q_len];
+    for (q_idx, grp_scores) in col_grp_scores.iter_mut().enumerate() {
+        let wt_res = query[q_idx].as_usize();
+        let blosum_row = &crate::blosum::BLOSUM62_SCORES[wt_res];
+        let row = pssm.row(q_idx);
+        for &res in &Residue::ALL[0..20] {
+            let r_idx = res.as_usize();
+            let g = MurphyGroup::from_residue(res) as usize;
+            let pssm_sc = row[r_idx];
+            let base_sc = blosum_row[r_idx];
+            let sc = if pssm_sc > base_sc {
+                let gain = pssm_sc.saturating_sub(base_sc);
+                pssm_sc
+                    .max(min_alt_log_odds)
+                    .saturating_add(gain.saturating_mul(2))
+            } else {
+                pssm_sc
+            };
+            if sc > grp_scores[g] {
+                grp_scores[g] = sc;
+            }
+        }
+    }
+    col_grp_scores
+}
+
+fn collect_window_alt_mutations(
+    base_grps: [u8; 7],
+    win_col_scores: &[[i8; MurphyGroup::COUNT]],
+    min_alt_log_odds: i8,
+) -> ([AltGroupMutation; 6], usize) {
+    let mut alt_muts = [AltGroupMutation::default(); 6];
+    let mut alt_len = 0usize;
+    for (pos, &wt_grp) in base_grps.iter().enumerate() {
+        let grp_scores = &win_col_scores[pos];
+        for (alt_grp, &sc) in grp_scores.iter().enumerate() {
+            if alt_grp != usize::from(wt_grp) && sc >= min_alt_log_odds {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "pos < 7 and alt_grp < 8 fit in u8"
+                )]
+                let cand = AltGroupMutation {
+                    pos: pos as u8,
+                    grp: alt_grp as u8,
+                    score: sc,
+                };
+                if alt_len < alt_muts.len() {
+                    alt_muts[alt_len] = cand;
+                    alt_len += 1;
+                } else if let Some((min_idx, min_item)) = alt_muts
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, item)| item.score)
+                    && cand.score > min_item.score
+                {
+                    alt_muts[min_idx] = cand;
+                }
+            }
+        }
+    }
+    alt_muts[..alt_len].sort_unstable_by_key(|a| core::cmp::Reverse(a.score));
+    (alt_muts, alt_len)
+}
+
+/// Expands `query`'s Open Syncmer buckets with high-log-odds 1-step and 2-step [`MurphyGroup`]
+/// neighborhood mutations derived from `pssm` (`INV-CF-PSSM-SYNCMER-EXPANSION-1`).
+///
+/// The returned `out` buffer is sorted, deduplicated, and bounded by `cfg.max_total_buckets`.
+pub fn expand_pssm_open_syncmers(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+    cfg: PssmSyncmerExpansionConfig,
+    out: &mut Vec<SyncmerBucketId>,
+) {
+    extract_open_syncmers_residues(query, out);
+    if query.len() < Rolling2MerWindow::WINDOW || pssm.len() != query.len() {
+        return;
+    }
+
+    let q_len = query.len();
+    let col_grp_scores = compute_column_murphy_group_scores(query, pssm, cfg.min_alt_log_odds);
+    let max_per_win = cfg.max_mutations_per_window.min(16);
+    let max_total = cfg.max_total_buckets.min(MAX_PSSM_EXPANDED_SYNCMER_BUCKETS);
+    let mut scored_candidates: Vec<(i16, SyncmerBucketId)> = Vec::new();
+
+    for q_start in 0..=(q_len - Rolling2MerWindow::WINDOW) {
+        let mut base_bits21 = 0u32;
+        let mut base_grps = [0u8; 7];
+        for (offset, slot) in base_grps.iter_mut().enumerate() {
+            let g = MurphyGroup::from_residue(query[q_start + offset]) as u8;
+            *slot = g;
+            base_bits21 = (base_bits21 << 3) | u32::from(g);
+        }
+
+        let (alt_muts, alt_len) = collect_window_alt_mutations(
+            base_grps,
+            &col_grp_scores[q_start..q_start + Rolling2MerWindow::WINDOW],
+            cfg.min_alt_log_odds,
+        );
+        let mut win_hits: [(i16, SyncmerBucketId); 24] = [(0, SyncmerBucketId(0)); 24];
+        let mut win_hit_len = 0usize;
+
+        // 1-step MurphyGroup substitutions
+        for m1 in &alt_muts[..alt_len] {
+            let shift1 = u32::from(6 - m1.pos) * 3;
+            let bits1 = (base_bits21 & !(0b111 << shift1)) | (u32::from(m1.grp) << shift1);
+            if let (Some(bucket), _, _) = classify_open_syncmer7(bits1)
+                && win_hit_len < win_hits.len()
+            {
+                win_hits[win_hit_len] = (i16::from(m1.score), bucket);
+                win_hit_len += 1;
+            }
+        }
+
+        // 2-step MurphyGroup substitutions at distinct positions inside the 7-mer window
+        for i in 0..alt_len {
+            for j in (i + 1)..alt_len {
+                let m1 = alt_muts[i];
+                let m2 = alt_muts[j];
+                if m1.pos == m2.pos {
+                    continue;
+                }
+                let shift1 = u32::from(6 - m1.pos) * 3;
+                let shift2 = u32::from(6 - m2.pos) * 3;
+                let bits2 = (base_bits21 & !((0b111 << shift1) | (0b111 << shift2)))
+                    | (u32::from(m1.grp) << shift1)
+                    | (u32::from(m2.grp) << shift2);
+                if let (Some(bucket), _, _) = classify_open_syncmer7(bits2)
+                    && win_hit_len < win_hits.len()
+                {
+                    win_hits[win_hit_len] = (i16::from(m1.score) + i16::from(m2.score), bucket);
+                    win_hit_len += 1;
+                }
+            }
+        }
+
+        win_hits[..win_hit_len].sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
+        for &entry in win_hits[..win_hit_len].iter().take(max_per_win) {
+            scored_candidates.push(entry);
+        }
+    }
+
+    scored_candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, bucket) in scored_candidates {
+        if out.len() >= max_total {
+            break;
+        }
+        out.push(bucket);
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.len() > max_total {
+        out.truncate(max_total);
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::cast_possible_truncation,
@@ -390,5 +714,92 @@ mod tests {
                 assert!(out_res.is_empty(), "len={len} must emit 0 syncmers");
             }
         }
+    }
+
+    #[test]
+    fn test_rolling_3di_window_and_packed_3di_5bit_parity() {
+        use crate::packed::pack_3di_5bit;
+
+        let states = &State3Di::ALL[0..20];
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let mut next_st = || -> State3Di {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            states[(rng as usize) % 20]
+        };
+
+        for len in [0usize, 1, 6, 7, 8, 15, 16, 24, 64, 256] {
+            let seq: Vec<State3Di> = (0..len).map(|_| next_st()).collect();
+            let packed = pack_3di_5bit(&seq);
+            let mut out_3di = Vec::new();
+            let mut out_packed = Vec::new();
+            extract_open_syncmers_3di(&seq, &mut out_3di);
+            extract_open_syncmers_packed_3di_5bit(&packed, len as u16, &mut out_packed);
+            assert_eq!(out_3di, out_packed, "3Di mismatch for len={len}");
+            if len >= 7 {
+                assert!(!out_3di.is_empty(), "len={len} must emit >=1 3Di syncmer");
+            } else {
+                assert!(out_3di.is_empty(), "len={len} must emit 0 3Di syncmers");
+            }
+        }
+    }
+
+    #[test]
+    fn test_expand_pssm_open_syncmers_recalls_mutated_homolog_syncmers() {
+        use crate::types::{CentroidPos, DeltaOp, SequenceDelta};
+        use core::num::NonZeroU16;
+
+        let query: Vec<Residue> = b"MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITK"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        // Construct a mutated homolog that alters Murphy-8 groups at several columns.
+        let mut homolog = query.clone();
+        homolog[2] = Residue::S; // I (Aliphatic) -> S (Polar)
+        homolog[5] = Residue::A; // M (Aliphatic) -> A (Small)
+        homolog[12] = Residue::K; // L (Aliphatic) -> K (Basic)
+        homolog[19] = Residue::W; // D (AcidicAmide) -> W (Aromatic)
+
+        let delta = SequenceDelta {
+            start_pos: CentroidPos(0),
+            ops: vec![DeltaOp::Match {
+                len: NonZeroU16::new(query.len() as u16).expect("non-zero"),
+            }],
+        };
+        let pass1 = [(homolog.as_slice(), &delta, 75u8)];
+        let pssm = QueryPssmProfile::from_pass1_centroids(&query, &pass1);
+
+        let mut base_buckets = Vec::new();
+        extract_open_syncmers_residues(&query, &mut base_buckets);
+
+        let mut expanded_buckets = Vec::new();
+        expand_pssm_open_syncmers(
+            &query,
+            &pssm,
+            PssmSyncmerExpansionConfig::default(),
+            &mut expanded_buckets,
+        );
+
+        assert!(expanded_buckets.len() > base_buckets.len());
+        assert!(expanded_buckets.len() <= MAX_PSSM_EXPANDED_SYNCMER_BUCKETS);
+        for b in &base_buckets {
+            assert!(expanded_buckets.binary_search(b).is_ok());
+        }
+
+        let mut homolog_buckets = Vec::new();
+        extract_open_syncmers_residues(&homolog, &mut homolog_buckets);
+        let shared_base = homolog_buckets
+            .iter()
+            .filter(|b| base_buckets.binary_search(b).is_ok())
+            .count();
+        let shared_expanded = homolog_buckets
+            .iter()
+            .filter(|b| expanded_buckets.binary_search(b).is_ok())
+            .count();
+        assert!(
+            shared_expanded > shared_base,
+            "Expected PSSM syncmer expansion to increase overlap with mutated homolog ({shared_expanded} vs {shared_base})"
+        );
     }
 }

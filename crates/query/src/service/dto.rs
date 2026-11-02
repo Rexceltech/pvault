@@ -274,6 +274,10 @@ pub struct ClusterInspectionDto {
     pub consensus_preview: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spatial_conservation: Option<SpatialConservationSummaryDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_cofactors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cofactor_contact_positions: Vec<u16>,
 }
 
 /// Pairs a serializable search response DTO with its underlying `RoaringBitmap` for stateful handle registration.

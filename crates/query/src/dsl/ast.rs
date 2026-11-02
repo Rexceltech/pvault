@@ -6,7 +6,7 @@
 use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate};
 use pvault_core::search::PrositePattern;
 use pvault_core::types::{
-    ClusterId, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
+    ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -1071,6 +1071,11 @@ pub enum FieldPredicate {
         licenses: Vec<LicenseKind>,
         polarity: PredicatePolarity,
     },
+    StructureCofactor {
+        cofactors: Vec<CofactorCode>,
+        wildcard_any: bool,
+        polarity: PredicatePolarity,
+    },
     Structure3diMotif {
         pattern: Box<PrositePattern>,
         raw: String,
@@ -1120,6 +1125,7 @@ impl FieldPredicate {
             }
             Self::StructureSource { .. }
             | Self::StructureLicense { .. }
+            | Self::StructureCofactor { .. }
             | Self::Structure3diMotif { .. }
             | Self::Structure3d { .. } => EvalCostTier::Tier3BStructure3D,
             Self::Biophysics1d { .. } | Self::PrositeMotif { .. } => {
@@ -1146,7 +1152,9 @@ impl FieldPredicate {
     #[must_use]
     pub const fn p3d_eval_priority(&self) -> u8 {
         match self {
-            Self::StructureSource { .. } | Self::StructureLicense { .. } => 1,
+            Self::StructureSource { .. }
+            | Self::StructureLicense { .. }
+            | Self::StructureCofactor { .. } => 1,
             Self::Structure3diMotif { .. } => 2,
             Self::Structure3d { metric, .. } => metric.eval_priority(),
             _ => 255,

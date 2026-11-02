@@ -162,6 +162,28 @@ impl LocalP3dMmapStorage {
             chain_meta_desc.byte_len as usize,
             &mut budget_rem,
         );
+        if let Some(syncmer_view) = view.syncmer_3di_index() {
+            let sync_desc = header.descriptor(P3dSectionKind::Syncmer3DiIndex);
+            let sync_off = sync_desc.offset as usize;
+            let (dir_span, post_span) = syncmer_view.relative_spans();
+            MmapSliceOwner::advise_hugepage_span(
+                mmap,
+                sync_off.saturating_add(dir_span.start),
+                dir_span.len(),
+            );
+            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                mmap,
+                sync_off.saturating_add(post_span.start),
+                sync_off.saturating_add(post_span.end),
+                AccessPatternHint::RestoreRandom,
+            );
+            MmapSliceOwner::advise_willneed_with_budget(
+                mmap,
+                sync_off.saturating_add(dir_span.start),
+                dir_span.len(),
+                &mut budget_rem,
+            );
+        }
     }
 }
 

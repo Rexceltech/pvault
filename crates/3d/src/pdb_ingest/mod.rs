@@ -22,7 +22,10 @@ use crate::nerf::{
     DIHEDRAL_N_C_CA_CB, NerfBondGeometry, dihedral_angle, nerf_place_atom_with_sincos,
 };
 use core::num::NonZeroU16;
-use pvault_core::types::{ExperimentalResolution, Residue, StructureSource, TaxId};
+use pvault_core::types::{
+    COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, ExperimentalResolution,
+    MAX_COFACTORS_PER_CHAIN, Residue, StructureSource, TaxId,
+};
 use std::fmt::Write as _;
 
 /// Closed domain discriminator for 3D structure coordinate file syntax.
@@ -183,10 +186,63 @@ impl BackboneAtomSlot {
     }
 }
 
+/// Returns `true` if `bytes` is a coordinating or polar sidechain heavy atom name (`SG`, `ND1`,
+/// `NE2`, `OD1`, `OD2`, `OE1`, `OE2`, `OG`, `OG1`, `OH`, `NZ`, `SD`, `NE`, `NH1`, `NH2`, `ND2`, `NE1`).
+#[inline]
+#[must_use]
+pub const fn is_coordinating_sidechain_atom_bytes(bytes: &[u8]) -> bool {
+    matches!(
+        trim_ascii_fast(bytes),
+        b"SG"
+            | b"ND1"
+            | b"NE2"
+            | b"OD1"
+            | b"OD2"
+            | b"OE1"
+            | b"OE2"
+            | b"OG"
+            | b"OG1"
+            | b"OH"
+            | b"NZ"
+            | b"SD"
+            | b"NE"
+            | b"NH1"
+            | b"NH2"
+            | b"ND2"
+            | b"NE1"
+    )
+}
+
+/// Returns `true` if `atom_name_bytes` or `element_bytes` represents a hydrogen/deuterium atom.
+#[inline]
+#[must_use]
+pub const fn is_hydrogen_atom_bytes(atom_name_bytes: &[u8], element_bytes: &[u8]) -> bool {
+    let elem = trim_ascii_fast(element_bytes);
+    if matches!(elem, b"H" | b"D" | b"h" | b"d") {
+        return true;
+    }
+    if elem.is_empty() {
+        let name = trim_ascii_fast(atom_name_bytes);
+        if let [b'H' | b'D' | b'h' | b'd', ..] = *name {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single `MODEL 1` heavy `HETATM` atom belonging to a non-solvent biological cofactor or ligand.
+#[derive(Copy, Clone, Debug)]
+pub struct HetatmHeavyAtom {
+    pub code: CofactorCode,
+    pub xyz: [f32; 3],
+}
+
 /// Stack-allocated per-residue heavy-atom accumulator (`zero heap allocations` per atom row).
 #[derive(Copy, Clone, Debug)]
 pub struct ResidueAtomAccumulator {
     pub coords: [[f32; 3]; 5],
+    pub sidechain_coords: [[f32; 3]; 6],
+    pub sidechain_count: u8,
     pub present_mask: u8,
     pub b_factor_sum: f32,
     pub b_factor_count: u8,
@@ -201,6 +257,8 @@ impl ResidueAtomAccumulator {
     pub const fn new(res_seq: i32, ins_code: u8, residue: Residue) -> Self {
         Self {
             coords: [[0.0; 3]; 5],
+            sidechain_coords: [[0.0; 3]; 6],
+            sidechain_count: 0,
             present_mask: 0,
             b_factor_sum: 0.0,
             b_factor_count: 0,
@@ -221,6 +279,15 @@ impl ResidueAtomAccumulator {
         if slot == BackboneAtomSlot::Ca || self.b_factor_count == 0 {
             self.b_factor_sum += b_factor;
             self.b_factor_count = self.b_factor_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn record_sidechain_atom(&mut self, xyz: [f32; 3]) {
+        let idx = self.sidechain_count as usize;
+        if idx < self.sidechain_coords.len() {
+            self.sidechain_coords[idx] = xyz;
+            self.sidechain_count += 1;
         }
     }
 
@@ -295,7 +362,7 @@ pub struct ParsedConformationModel {
 pub struct ParsedStructureChain {
     /// Primary lookup accession (e.g. `"P0A6F5"` for `AF-P0A6F5-F1`, `"P0A6F5-F2"` for `F2`, or `"1UBQ_A"`).
     pub primary_accession: String,
-    /// Optional secondary `UniProt` entry code (e.g. `"CH60_ECOLI"` from `_ma_target_ref_db_details.db_code` or `DBREF`).
+    /// Optional secondary `UniProt` accession or entry code (e.g. `"P00720"` for `2LZM_A` or `"CH60_ECOLI"` for `AF-P0A6F5-F1`).
     pub secondary_entry_code: Option<String>,
     /// Optional `AlphaFold` 1-based fragment number (`F1`, `F2`, ...).
     pub fragment_id: Option<AlphaFoldFragmentId>,
@@ -311,6 +378,10 @@ pub struct ParsedStructureChain {
     pub resolution: Option<ExperimentalResolution>,
     /// Conformational models (`models[0]` = `State 0` reference, `models[1..]` = `States 1..M` variants).
     pub models: Vec<ParsedConformationModel>,
+    /// Sorted, deduplicated `CofactorCode`s with `>= 1` heavy atom within `<= 4.5 Å` of `MODEL 1`.
+    pub bound_cofactors: Vec<CofactorCode>,
+    /// Sorted, deduplicated 0-based `MODEL 1` residue indices within `<= 4.5 Å` of any bound cofactor.
+    pub cofactor_contact_positions: Vec<u16>,
 }
 
 /// Fast single-comparison (`b <= b' '`) ASCII leading/trailing whitespace trimmer (`INV-MMCIF-ASCII-WS-3`).
@@ -632,12 +703,38 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) align_begin_1based: Option<u16>,
 }
 
+#[inline]
+#[must_use]
+fn is_canonical_pdb_4char_stem(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 4
+        && trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+#[inline]
+#[must_use]
+fn strip_structure_extensions(file_name: &str) -> &str {
+    let file_base = file_name.rsplit('/').next().unwrap_or(file_name);
+    let no_gz = file_base
+        .strip_suffix(".gz")
+        .or_else(|| file_base.strip_suffix(".zst"))
+        .unwrap_or(file_base);
+    no_gz
+        .strip_suffix(".cif")
+        .or_else(|| no_gz.strip_suffix(".mmcif"))
+        .or_else(|| no_gz.strip_suffix(".pdb"))
+        .or_else(|| no_gz.strip_suffix(".ent"))
+        .unwrap_or(no_gz)
+}
+
 impl ExtractedStructureMeta {
     pub(super) fn resolve_identifiers(
         &self,
         file_name_hint: Option<&str>,
         chain_label: &str,
         num_chains: usize,
+        chain_db_accession: Option<&str>,
     ) -> (
         String,
         Option<String>,
@@ -655,11 +752,15 @@ impl ExtractedStructureMeta {
             StructureSource::Experimental
         });
 
+        let effective_db_acc = chain_db_accession
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.db_accession.as_str());
+
         if let Some((af_acc, frag_id)) = af_from_entry {
-            let base_acc = if self.db_accession.is_empty() {
+            let base_acc = if effective_db_acc.is_empty() {
                 af_acc
             } else {
-                self.db_accession.as_str()
+                effective_db_acc
             };
             let primary_accession = if frag_id.is_canonical_f1() {
                 base_acc.to_owned()
@@ -677,39 +778,44 @@ impl ExtractedStructureMeta {
             return (primary_accession, secondary, Some(frag_id), source);
         }
 
-        let base_stem = if !self.db_accession.is_empty() && num_chains == 1 {
-            self.db_accession.clone()
+        let hint_stem = file_name_hint.map(strip_structure_extensions);
+        let canonical_pdb_id = if is_canonical_pdb_4char_stem(&self.entry_id) {
+            Some(self.entry_id.as_str())
+        } else {
+            hint_stem.filter(|s| is_canonical_pdb_4char_stem(s))
+        };
+
+        // Option 2C (`INV-P3D-WWPDB-CANONICAL-ID-2`): Any canonical 4-character wwPDB entry
+        // always uses `<ENTRY_ID>_<CHAIN>` as `primary_accession` (regardless of `num_chains`),
+        // and stores the bare SIFTS/DBREF UniProt accession in `secondary_accession`.
+        if let Some(pdb_id) = canonical_pdb_id {
+            let chain_suffix = if chain_label.is_empty() {
+                "A"
+            } else {
+                chain_label
+            };
+            let primary = format!("{}_{chain_suffix}", pdb_id.to_ascii_uppercase());
+            let secondary = if !effective_db_acc.is_empty()
+                && !effective_db_acc.eq_ignore_ascii_case(&primary)
+            {
+                Some(effective_db_acc.to_owned())
+            } else if !self.db_code.is_empty() && !self.db_code.eq_ignore_ascii_case(&primary) {
+                Some(self.db_code.clone())
+            } else {
+                None
+            };
+            return (primary, secondary, None, source);
+        }
+
+        let base_stem = if !effective_db_acc.is_empty() && num_chains == 1 {
+            effective_db_acc.to_owned()
         } else if !self.entry_id.is_empty() {
             if num_chains > 1 && !chain_label.is_empty() {
                 format!("{}_{chain_label}", self.entry_id)
             } else {
                 self.entry_id.clone()
             }
-        } else if let Some(hint) = file_name_hint {
-            let file_base = hint.rsplit('/').next().unwrap_or(hint);
-            let stem = file_base
-                .strip_suffix(".gz")
-                .unwrap_or(file_base)
-                .strip_suffix(".cif")
-                .or_else(|| {
-                    file_base
-                        .strip_suffix(".gz")
-                        .unwrap_or(file_base)
-                        .strip_suffix(".mmcif")
-                })
-                .or_else(|| {
-                    file_base
-                        .strip_suffix(".gz")
-                        .unwrap_or(file_base)
-                        .strip_suffix(".pdb")
-                })
-                .or_else(|| {
-                    file_base
-                        .strip_suffix(".gz")
-                        .unwrap_or(file_base)
-                        .strip_suffix(".ent")
-                })
-                .unwrap_or(file_base);
+        } else if let Some(stem) = hint_stem {
             if num_chains > 1 && !chain_label.is_empty() {
                 format!("{stem}_{chain_label}")
             } else {
@@ -722,7 +828,9 @@ impl ExtractedStructureMeta {
         };
 
         let secondary =
-            if !self.db_code.is_empty() && !self.db_code.eq_ignore_ascii_case(&base_stem) {
+            if !effective_db_acc.is_empty() && !effective_db_acc.eq_ignore_ascii_case(&base_stem) {
+                Some(effective_db_acc.to_owned())
+            } else if !self.db_code.is_empty() && !self.db_code.eq_ignore_ascii_case(&base_stem) {
                 Some(
                     if num_chains > 1 && !chain_label.is_empty() && !self.db_code.contains('.') {
                         format!("{}_{chain_label}", self.db_code)
@@ -730,10 +838,6 @@ impl ExtractedStructureMeta {
                         self.db_code.clone()
                     },
                 )
-            } else if !self.db_accession.is_empty()
-                && !self.db_accession.eq_ignore_ascii_case(&base_stem)
-            {
-                Some(self.db_accession.clone())
             } else {
                 None
             };
@@ -763,7 +867,104 @@ impl ExtractedStructureMeta {
 pub(super) struct ChainModelBuilder {
     pub(super) chain_label: String,
     pub(super) model_num: u16,
+    pub(super) sifts_accession: String,
     pub(super) accumulators: Vec<ResidueAtomAccumulator>,
+}
+
+pub(super) struct FinalizedChainModel {
+    pub(super) chain_label: String,
+    pub(super) sifts_accession: String,
+    pub(super) model: ParsedConformationModel,
+    pub(super) bound_cofactors: Vec<CofactorCode>,
+    pub(super) cofactor_contact_positions: Vec<u16>,
+}
+
+#[inline]
+fn dist_sq_xyz(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn compute_chain_cofactor_contacts(
+    accumulators: &[ResidueAtomAccumulator],
+    valid_indices: &[usize],
+    atoms: &[BackboneResidueAtoms],
+    hetatm_atoms: &[HetatmHeavyAtom],
+) -> (Vec<CofactorCode>, Vec<u16>) {
+    if hetatm_atoms.is_empty() || valid_indices.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Compute chain 3D bounding box expanded by 4.5 Å + 3.0 Å sidechain reach (= 7.5 Å around CA).
+    let mut min_xyz = [f32::INFINITY; 3];
+    let mut max_xyz = [f32::NEG_INFINITY; 3];
+    for bb in atoms {
+        for k in 0..3 {
+            if bb.ca[k] < min_xyz[k] {
+                min_xyz[k] = bb.ca[k];
+            }
+            if bb.ca[k] > max_xyz[k] {
+                max_xyz[k] = bb.ca[k];
+            }
+        }
+    }
+    let margin = 8.5_f32;
+    let nearby_het: Vec<HetatmHeavyAtom> = hetatm_atoms
+        .iter()
+        .copied()
+        .filter(|h| {
+            h.xyz[0] >= min_xyz[0] - margin
+                && h.xyz[0] <= max_xyz[0] + margin
+                && h.xyz[1] >= min_xyz[1] - margin
+                && h.xyz[1] <= max_xyz[1] + margin
+                && h.xyz[2] >= min_xyz[2] - margin
+                && h.xyz[2] <= max_xyz[2] + margin
+        })
+        .collect();
+    if nearby_het.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut bound_cofactors: Vec<CofactorCode> = Vec::new();
+    let mut contact_positions: Vec<u16> = Vec::new();
+
+    for (pos, (&acc_idx, bb)) in valid_indices.iter().zip(atoms.iter()).enumerate() {
+        let Ok(pos_u16) = u16::try_from(pos) else {
+            break;
+        };
+        let acc = &accumulators[acc_idx];
+        let sc_slice = &acc.sidechain_coords[..usize::from(acc.sidechain_count)];
+        let bb_coords = [bb.n, bb.ca, bb.c, bb.o, bb.cb];
+
+        let mut res_in_contact = false;
+        for het in &nearby_het {
+            // Fast 9.5 Å CA coarse rejection before testing up to 9 residue heavy atoms
+            if dist_sq_xyz(bb.ca, het.xyz) > 90.25_f32 {
+                continue;
+            }
+            let hit = bb_coords
+                .iter()
+                .chain(sc_slice.iter())
+                .any(|&pt| dist_sq_xyz(pt, het.xyz) <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM);
+            if hit {
+                res_in_contact = true;
+                if !bound_cofactors.contains(&het.code)
+                    && bound_cofactors.len() < MAX_COFACTORS_PER_CHAIN
+                {
+                    bound_cofactors.push(het.code);
+                }
+            }
+        }
+        if res_in_contact {
+            contact_positions.push(pos_u16);
+        }
+    }
+
+    bound_cofactors.sort_unstable();
+    bound_cofactors.dedup();
+    (bound_cofactors, contact_positions)
 }
 
 impl ChainModelBuilder {
@@ -808,11 +1009,32 @@ impl ChainModelBuilder {
         self.accumulators.push(acc);
     }
 
+    #[inline]
+    pub(super) fn push_sidechain_atom(
+        &mut self,
+        res_seq: i32,
+        ins_code: u8,
+        residue: Residue,
+        xyz: [f32; 3],
+    ) {
+        if let Some(last) = self.accumulators.last_mut()
+            && last.res_seq == res_seq
+            && last.ins_code == ins_code
+        {
+            last.record_sidechain_atom(xyz);
+            return;
+        }
+        let mut acc = ResidueAtomAccumulator::new(res_seq, ins_code, residue);
+        acc.record_sidechain_atom(xyz);
+        self.accumulators.push(acc);
+    }
+
     pub(super) fn finalize_model(
         self,
         global_plddt_override: Option<f32>,
         align_begin_override: Option<u16>,
-    ) -> Option<(String, ParsedConformationModel)> {
+        hetatm_atoms: &[HetatmHeavyAtom],
+    ) -> Option<FinalizedChainModel> {
         let valid_indices: Vec<usize> = self
             .accumulators
             .iter()
@@ -838,6 +1060,17 @@ impl ChainModelBuilder {
             b_sum += f64::from(mean_b);
         }
 
+        let (bound_cofactors, cofactor_contact_positions) = if self.model_num == 1 {
+            compute_chain_cofactor_contacts(
+                &self.accumulators,
+                &valid_indices,
+                &atoms,
+                hetatm_atoms,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
@@ -856,16 +1089,19 @@ impl ChainModelBuilder {
         let span_start_1based = align_begin_override
             .unwrap_or_else(|| u16::try_from(first_res_seq.max(1)).unwrap_or(1));
 
-        Some((
-            self.chain_label,
-            ParsedConformationModel {
+        Some(FinalizedChainModel {
+            chain_label: self.chain_label,
+            sifts_accession: self.sifts_accession,
+            model: ParsedConformationModel {
                 model_num: self.model_num,
                 residues,
                 atoms,
                 mean_plddt,
                 span_start_1based,
             },
-        ))
+            bound_cofactors,
+            cofactor_contact_positions,
+        })
     }
 }
 
@@ -892,6 +1128,7 @@ pub(super) fn resolve_or_create_builder_idx(
     builders.push(ChainModelBuilder {
         chain_label,
         model_num,
+        sifts_accession: String::new(),
         accumulators: Vec::with_capacity(256),
     });
     builders.len() - 1
@@ -901,43 +1138,68 @@ pub(super) fn group_builders_into_chains(
     builders: Vec<ChainModelBuilder>,
     meta: &ExtractedStructureMeta,
     file_name_hint: Option<&str>,
+    hetatm_atoms: &[HetatmHeavyAtom],
 ) -> Vec<ParsedStructureChain> {
-    let mut models_by_chain: Vec<(String, Vec<ParsedConformationModel>)> = Vec::new();
+    struct ChainModelsAccum {
+        chain_label: String,
+        sifts_accession: String,
+        models: Vec<ParsedConformationModel>,
+        bound_cofactors: Vec<CofactorCode>,
+        cofactor_contact_positions: Vec<u16>,
+    }
+
+    let mut models_by_chain: Vec<ChainModelsAccum> = Vec::new();
     for builder in builders {
-        let Some((chain_label, model)) =
-            builder.finalize_model(meta.global_plddt, meta.align_begin_1based)
+        let Some(fin) =
+            builder.finalize_model(meta.global_plddt, meta.align_begin_1based, hetatm_atoms)
         else {
             continue;
         };
-        if let Some((_lbl, models)) = models_by_chain
+        if let Some(entry) = models_by_chain
             .iter_mut()
-            .find(|(lbl, _)| lbl == &chain_label)
+            .find(|e| e.chain_label == fin.chain_label)
         {
+            if entry.sifts_accession.is_empty() && !fin.sifts_accession.is_empty() {
+                entry.sifts_accession = fin.sifts_accession;
+            }
             // Only attach MODEL 2..M if residue count and sequence match MODEL 1
-            if models[0].residues == model.residues {
-                models.push(model);
+            if entry.models[0].residues == fin.model.residues {
+                entry.models.push(fin.model);
             }
         } else {
-            models_by_chain.push((chain_label, vec![model]));
+            models_by_chain.push(ChainModelsAccum {
+                chain_label: fin.chain_label,
+                sifts_accession: fin.sifts_accession,
+                models: vec![fin.model],
+                bound_cofactors: fin.bound_cofactors,
+                cofactor_contact_positions: fin.cofactor_contact_positions,
+            });
         }
     }
 
     let num_chains = models_by_chain.len();
     let description = meta.format_description();
     let mut out = Vec::with_capacity(num_chains);
-    for (chain_label, models) in models_by_chain {
-        let (primary_accession, secondary_entry_code, fragment_id, source) =
-            meta.resolve_identifiers(file_name_hint, &chain_label, num_chains);
+    for entry in models_by_chain {
+        let (primary_accession, secondary_entry_code, fragment_id, source) = meta
+            .resolve_identifiers(
+                file_name_hint,
+                &entry.chain_label,
+                num_chains,
+                Some(&entry.sifts_accession),
+            );
         out.push(ParsedStructureChain {
             primary_accession,
             secondary_entry_code,
             fragment_id,
-            chain_label,
+            chain_label: entry.chain_label,
             description: description.clone(),
             tax_id: meta.tax_id,
             source,
             resolution: meta.resolution,
-            models,
+            models: entry.models,
+            bound_cofactors: entry.bound_cofactors,
+            cofactor_contact_positions: entry.cofactor_contact_positions,
         });
     }
     out
@@ -1251,5 +1513,108 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
         assert_eq!(parse_three_letter_residue_bytes(b"PYL"), Some(Residue::O));
         assert_eq!(parse_three_letter_residue_bytes(b"HOH"), None);
         assert_eq!(parse_three_letter_residue_bytes(b"DA"), None);
+    }
+
+    #[test]
+    fn test_wwpdb_canonical_4char_primary_and_sifts_secondary_option_2c() {
+        // Single-chain wwPDB entry with SIFTS db_accession (`P00720`) and db_code (`LYS_BPT4`):
+        // Option 2C requires primary_accession = "2LZM_A" and secondary_entry_code = Some("P00720").
+        let meta = ExtractedStructureMeta {
+            entry_id: "2LZM".to_owned(),
+            db_accession: "P00720".to_owned(),
+            db_code: "LYS_BPT4".to_owned(),
+            ..ExtractedStructureMeta::default()
+        };
+        let (prim_1, sec_1, frag_1, src_1) =
+            meta.resolve_identifiers(Some("2lzm.cif.gz"), "A", 1, None);
+        assert_eq!(prim_1, "2LZM_A");
+        assert_eq!(sec_1.as_deref(), Some("P00720"));
+        assert!(frag_1.is_none());
+        assert_eq!(src_1, StructureSource::Experimental);
+
+        // Single-chain wwPDB entry with non-A chain label (`11SY` chain `H`)
+        let meta_11sy = ExtractedStructureMeta {
+            entry_id: "11SY".to_owned(),
+            db_accession: "P00818".to_owned(),
+            db_code: "ACYP2_HUMAN".to_owned(),
+            ..ExtractedStructureMeta::default()
+        };
+        let (prim_h, sec_h, _, _) =
+            meta_11sy.resolve_identifiers(Some("11sy.cif.gz"), "H", 1, None);
+        assert_eq!(prim_h, "11SY_H");
+        assert_eq!(sec_h.as_deref(), Some("P00818"));
+
+        // Multi-chain wwPDB entry (`150L`, 4 chains) with per-chain SIFTS accession
+        let meta_150l = ExtractedStructureMeta {
+            entry_id: "150L".to_owned(),
+            db_accession: "P00720".to_owned(),
+            db_code: "LYS_BPT4".to_owned(),
+            ..ExtractedStructureMeta::default()
+        };
+        let (prim_m, sec_m, _, _) =
+            meta_150l.resolve_identifiers(Some("150l.cif.gz"), "B", 4, Some("P00720"));
+        assert_eq!(prim_m, "150L_B");
+        assert_eq!(sec_m.as_deref(), Some("P00720"));
+    }
+
+    #[test]
+    fn test_hetatm_cofactor_contact_extraction_and_solvent_filtering() {
+        // Residue 1 (CYS) has SG at (20.0, 14.0, -4.0); ZN is 2.3 Å away at (20.0, 14.0, -1.7).
+        // Residue 3 (SER) has CA at (18.248, 9.584, -4.743); ATP O1G is 3.0 Å away at (18.248, 9.584, -1.743).
+        // HOH and SO4 within 2.5 Å must be ignored as crystallographic solvent/buffer.
+        let sample_cif = br"data_1ZNF
+_entry.id 1ZNF
+_struct_ref.pdbx_db_accession P00720
+_struct_ref.db_code LYS_BPT4
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 1 ? 22.686 15.247 -3.772 20.00 1
+ATOM 2 C CA . CYS A 1 ? 21.336 14.934 -4.298 20.00 1
+ATOM 3 C C . CYS A 1 ? 20.839 13.681 -3.599 20.00 1
+ATOM 4 C CB . CYS A 1 ? 21.366 14.696 -5.820 20.00 1
+ATOM 5 O O . CYS A 1 ? 21.558 12.694 -3.620 20.00 1
+ATOM 6 S SG . CYS A 1 ? 20.000 14.000 -7.000 20.00 1
+ATOM 7 N N . ALA A 2 ? 19.671 13.715 -2.955 20.00 1
+ATOM 8 C CA . ALA A 2 ? 19.060 12.506 -2.402 20.00 1
+ATOM 9 C C . ALA A 2 ? 18.405 11.716 -3.546 20.00 1
+ATOM 10 C CB . ALA A 2 ? 18.058 12.905 -1.310 20.00 1
+ATOM 11 O O . ALA A 2 ? 17.460 12.200 -4.171 20.00 1
+ATOM 12 N N . SER A 3 ? 18.923 10.532 -3.860 20.00 1
+ATOM 13 C CA . SER A 3 ? 18.248 9.584 -4.743 20.00 1
+ATOM 14 C C . SER A 3 ? 17.212 8.818 -3.922 20.00 1
+ATOM 15 C CB . SER A 3 ? 19.255 8.643 -5.420 20.00 1
+ATOM 16 O O . SER A 3 ? 17.549 8.067 -3.012 20.00 1
+HETATM 17 ZN ZN . ZN A 101 ? 20.000 14.000 -9.200 25.00 1
+HETATM 18 O O1G . ATP A 102 ? 19.255 8.643 -8.000 25.00 1
+HETATM 19 O O . HOH A 201 ? 21.336 14.934 -2.298 30.00 1
+HETATM 20 S S . SO4 A 202 ? 19.060 12.506 -0.402 30.00 1
+";
+        let chains = parse_structure_bytes(sample_cif, Some("1znf.cif")).unwrap();
+        assert_eq!(chains.len(), 1);
+        let c = &chains[0];
+        assert_eq!(c.primary_accession, "1ZNF_A");
+        assert_eq!(c.secondary_entry_code.as_deref(), Some("P00720"));
+        assert_eq!(
+            c.bound_cofactors,
+            vec![
+                CofactorCode::from_ascii_trimmed("ATP").unwrap(),
+                CofactorCode::from_ascii_trimmed("ZN").unwrap(),
+            ]
+        );
+        // CYS (pos 0, via SG at -7.0 within 2.2 Å of ZN at -9.2) and SER (pos 2, within 3.0 Å of ATP)
+        assert_eq!(c.cofactor_contact_positions, vec![0, 2]);
     }
 }

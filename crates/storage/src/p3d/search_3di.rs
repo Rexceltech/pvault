@@ -8,6 +8,9 @@ use super::format::{
 use super::reader::StructureVaultReader;
 use crate::backend::{ScopedSequentialGuard, VaultStorage};
 use crate::format::PinnedIndexView;
+use crate::syncmer_index::{
+    SYNCMER_SHORTLIST_GATE, SyncmerClusterIndex, query_syncmer_shortlist_from_buckets,
+};
 use core::num::NonZeroU32;
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, FoldSimilarityClass, LddtInclusionRadius,
@@ -17,18 +20,47 @@ use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_5bit_into, unpack_res
 use pvault_core::search::{
     AlignerScratch, Joint3DiAlignment, JointDpScore, PrefilterScore, Query3DiScorer,
     QueryKmerScorer, align_joint_1d_3di_into_scratch, align_joint_1d_3di_scratch_targets,
-    compute_karlin_altschul_stats, homolog_centroid_len_bounds, score_joint_1d_3di_scratch_targets,
-    with_tls_aligner_scratch,
+    compute_karlin_altschul_stats, extract_open_syncmers_3di, homolog_centroid_len_bounds,
+    score_joint_1d_3di_scratch_targets, with_tls_aligner_scratch,
 };
 use pvault_core::simd::prefetch_read_l1;
 use pvault_core::types::{
-    ByteExtent, P3dChainId, RawConformationEntry, Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64,
-    SeqId, State3Di, StructureSource, TaxId,
+    ByteExtent, ClusterId, P3dChainId, RawConformationEntry, RawP3dChainEntry, Residue,
+    STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SeqId, SoaStructure3dView, State3Di, StructureSource,
+    TaxId,
 };
 use rayon::prelude::*;
 use std::borrow::Cow;
 
 const SHORTLIST_CAP: usize = 256;
+
+struct P3dSourceFilteredClusterIndex<'a> {
+    chains: &'a [RawP3dChainEntry],
+    soa: SoaStructure3dView<'a>,
+    source_filter: P3dSourceFilter,
+}
+
+impl SyncmerClusterIndex for P3dSourceFilteredClusterIndex<'_> {
+    #[inline]
+    fn num_clusters(&self) -> usize {
+        self.chains.len()
+    }
+
+    #[inline]
+    fn cluster_centroid_len(&self, cid: ClusterId) -> Option<u16> {
+        let idx = cid.get() as usize;
+        if !self.source_filter.accepts(self.soa.source(idx)) {
+            return None;
+        }
+        self.chains.get(idx).map(|c| c.span_len)
+    }
+
+    #[inline]
+    fn cluster_seq_id_range(&self, cid: ClusterId) -> core::ops::Range<u32> {
+        let raw = cid.get();
+        raw..raw.saturating_add(1)
+    }
+}
 
 struct PreparedStructuralQuery<'a> {
     query_aa: Cow<'a, [Residue]>,
@@ -89,6 +121,62 @@ fn unpack_candidate_into_scratch(
         scratch.target_aa.clear();
     }
     Some(())
+}
+
+struct Stage1ScorerCtx<'a> {
+    view: &'a P3dPinnedIndexView<'a>,
+    p1d_view: &'a PinnedIndexView<'a>,
+    prep: &'a PreparedStructuralQuery<'a>,
+    source_filter: P3dSourceFilter,
+    scorer_3di: Option<&'a Query3DiScorer>,
+    scorer_1d: Option<&'a QueryKmerScorer>,
+    min_len: u16,
+    max_len: u16,
+    state3di_data: &'a [u8],
+    aa_arena: &'a [u8],
+}
+
+impl Stage1ScorerCtx<'_> {
+    #[inline]
+    fn score_chain(&self, c_idx: usize, len: u16, cur_off: usize, bypass_3di: bool) -> Option<u64> {
+        let byte_len = packed_5bit_byte_len(len as usize);
+        let s3di_slice = self.state3di_data.get(cur_off..cur_off + byte_len)?;
+        let s3di_score = self.scorer_3di.map_or_else(PrefilterScore::default, |s3| {
+            s3.score_packed_3di(s3di_slice, len)
+        });
+        let s1d_score = if let Some(s1d) = self.scorer_1d {
+            self.aa_arena
+                .get(cur_off..cur_off + byte_len)
+                .map_or_else(PrefilterScore::default, |aa_slice| {
+                    s1d.score_packed_centroid(aa_slice, len)
+                })
+        } else {
+            PrefilterScore::default()
+        };
+        let combined = PrefilterScore {
+            best_diagonal_hits: s3di_score
+                .best_diagonal_hits
+                .saturating_mul(2)
+                .saturating_add(s1d_score.best_diagonal_hits),
+            exact_3mer_hits: s3di_score
+                .exact_3mer_hits
+                .saturating_mul(2)
+                .saturating_add(s1d_score.exact_3mer_hits),
+        };
+        if combined.best_diagonal_hits >= 1
+            || combined.exact_3mer_hits >= 2
+            || len <= 6
+            || bypass_3di
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "chain ordinal c_idx fits in u32"
+            )]
+            Some(combined.pack_desc_u64(c_idx as u32))
+        } else {
+            None
+        }
+    }
 }
 
 impl<S: VaultStorage> StructureVaultReader<S> {
@@ -172,10 +260,86 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         }))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "64-chain checkpoint-chunked parallel 3Di + 1D prefilter with dual-stream prefetching"
-    )]
+    fn try_stage0_syncmer_3di_prefilter(ctx: &Stage1ScorerCtx<'_>) -> Option<Vec<usize>> {
+        let syncmer_view = ctx.view.syncmer_3di_index()?;
+        let chains = ctx.view.chains();
+        let soa = ctx.view.soa_3d();
+        let query_len = ctx.prep.query_3di.len();
+        let mut query_3di_buckets = Vec::with_capacity(query_len);
+        extract_open_syncmers_3di(&ctx.prep.query_3di, &mut query_3di_buckets);
+        let cluster_idx = P3dSourceFilteredClusterIndex {
+            chains,
+            soa,
+            source_filter: ctx.source_filter,
+        };
+        let mut shortlist = query_syncmer_shortlist_from_buckets(
+            syncmer_view,
+            &query_3di_buckets,
+            query_len,
+            &cluster_idx,
+            None,
+            None,
+            SYNCMER_SHORTLIST_GATE,
+        )?;
+        if ctx.prep.use_1d
+            && let Some(p1d_syncmer) = ctx.p1d_view.syncmer_index()
+        {
+            let mut query_1d_buckets = Vec::with_capacity(ctx.prep.query_aa.len());
+            pvault_core::search::syncmer::extract_open_syncmers_residues(
+                &ctx.prep.query_aa,
+                &mut query_1d_buckets,
+            );
+            if let Some(shortlist_1d) = query_syncmer_shortlist_from_buckets(
+                p1d_syncmer,
+                &query_1d_buckets,
+                ctx.prep.query_aa.len(),
+                &cluster_idx,
+                None,
+                None,
+                SYNCMER_SHORTLIST_GATE,
+            ) {
+                shortlist.extend(shortlist_1d);
+                shortlist.sort_unstable();
+                shortlist.dedup();
+            }
+        }
+        if shortlist.is_empty() {
+            return None;
+        }
+        let merged_sel = shortlist
+            .par_chunks(64)
+            .fold(
+                || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+                |mut sel, chunk| {
+                    for &c_idx in chunk {
+                        let Some(entry) = chains.get(c_idx) else {
+                            continue;
+                        };
+                        let len = entry.span_len;
+                        if len < ctx.min_len
+                            || len > ctx.max_len
+                            || !ctx.source_filter.accepts(soa.source(c_idx))
+                        {
+                            continue;
+                        }
+                        let Some(cur_off) = ctx.view.state3di_offset(c_idx) else {
+                            continue;
+                        };
+                        if let Some(key) = ctx.score_chain(c_idx, len, cur_off, false) {
+                            sel.push_raw_u64(key);
+                        }
+                    }
+                    sel
+                },
+            )
+            .reduce(
+                || pvault_core::sort::TopKU64Selector::with_capacity(SHORTLIST_CAP),
+                pvault_core::sort::TopKU64Selector::merge,
+            );
+        let out = merged_sel.into_id_sorted_usize_vec();
+        (!out.is_empty()).then_some(out)
+    }
+
     fn stage1_prefilter_3di_candidates(
         &self,
         view: &P3dPinnedIndexView<'_>,
@@ -185,19 +349,6 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     ) -> Vec<usize> {
         let chains = view.chains();
         let soa = view.soa_3d();
-        let query_len = prep.query_3di.len();
-        let scorer_3di = prep
-            .has_real_query_3di
-            .then(|| Query3DiScorer::new(&prep.query_3di));
-        let scorer_1d = prep.use_1d.then(|| QueryKmerScorer::new(&prep.query_aa));
-        let (min_len, max_len) = homolog_centroid_len_bounds(query_len);
-
-        let scorer_3di_is_short_bypass = scorer_3di
-            .as_ref()
-            .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
-        let state3di_cps = view.state3di_checkpoints();
-        let state3di_data = view.state3di_data();
-        let aa_arena = p1d_view.centroid_aa_arena();
         if chains.len() <= SHORTLIST_CAP {
             return chains
                 .iter()
@@ -206,7 +357,38 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 .map(|(idx, _)| idx)
                 .collect();
         }
+        let query_len = prep.query_3di.len();
+        let scorer_3di = prep
+            .has_real_query_3di
+            .then(|| Query3DiScorer::new(&prep.query_3di));
+        let scorer_1d = prep.use_1d.then(|| QueryKmerScorer::new(&prep.query_aa));
+        let (min_len, max_len) = homolog_centroid_len_bounds(query_len);
+        let scorer_3di_is_short_bypass = scorer_3di
+            .as_ref()
+            .is_some_and(|s| matches!(s, Query3DiScorer::ShortBypass { .. }));
+        let bypass_3di = query_len <= 6 || scorer_3di_is_short_bypass;
 
+        let ctx = Stage1ScorerCtx {
+            view,
+            p1d_view,
+            prep,
+            source_filter,
+            scorer_3di: scorer_3di.as_ref(),
+            scorer_1d: scorer_1d.as_ref(),
+            min_len,
+            max_len,
+            state3di_data: view.state3di_data(),
+            aa_arena: p1d_view.centroid_aa_arena(),
+        };
+
+        if prep.has_real_query_3di
+            && !bypass_3di
+            && let Some(out) = Self::try_stage0_syncmer_3di_prefilter(&ctx)
+        {
+            return out;
+        }
+
+        let state3di_cps = view.state3di_checkpoints();
         let _state3di_seq_guard = ScopedSequentialGuard::centroids(self.storage());
         let _p1d_aa_seq_guard = prep
             .use_1d
@@ -219,12 +401,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 |mut sel, (cp_idx, chunk)| {
                     #[expect(
                         clippy::cast_possible_truncation,
-                        reason = "64-bit checkpoint offset maps into 64-bit host slice index and c_idx fits in u32"
+                        reason = "64-bit checkpoint offset maps into 64-bit host slice index"
                     )]
                     let mut byte_off = state3di_cps.get(cp_idx).copied().unwrap_or(0) as usize;
                     let base_c_idx = cp_idx * STATE3DI_CHECKPOINT_STRIDE;
-                    let scorer_3di_ref = scorer_3di.as_ref();
-                    let scorer_1d_ref = scorer_1d.as_ref();
 
                     for (local_idx, entry) in chunk.iter().enumerate() {
                         let c_idx = base_c_idx + local_idx;
@@ -239,50 +419,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                         {
                             continue;
                         }
-                        if let Some(pf_3di) = state3di_data.get(cur_off + 256..) {
+                        if let Some(pf_3di) = ctx.state3di_data.get(cur_off + 256..) {
                             prefetch_read_l1(pf_3di);
                         }
-                        if scorer_1d_ref.is_some()
-                            && let Some(pf_aa) = aa_arena.get(cur_off + 256..)
+                        if ctx.scorer_1d.is_some()
+                            && let Some(pf_aa) = ctx.aa_arena.get(cur_off + 256..)
                         {
                             prefetch_read_l1(pf_aa);
                         }
-
-                        let Some(s3di_slice) = state3di_data.get(cur_off..cur_off + byte_len) else {
-                            continue;
-                        };
-                        let s3di_score = scorer_3di_ref.map_or_else(PrefilterScore::default, |s3| {
-                            s3.score_packed_3di(s3di_slice, len)
-                        });
-                        let s1d_score = if let Some(s1d) = scorer_1d_ref {
-                            aa_arena
-                                .get(cur_off..cur_off + byte_len)
-                                .map_or_else(PrefilterScore::default, |aa_slice| {
-                                    s1d.score_packed_centroid(aa_slice, len)
-                                })
-                        } else {
-                            PrefilterScore::default()
-                        };
-                        let combined = PrefilterScore {
-                            best_diagonal_hits: s3di_score
-                                .best_diagonal_hits
-                                .saturating_mul(2)
-                                .saturating_add(s1d_score.best_diagonal_hits),
-                            exact_3mer_hits: s3di_score
-                                .exact_3mer_hits
-                                .saturating_mul(2)
-                                .saturating_add(s1d_score.exact_3mer_hits),
-                        };
-                        let bypass_3di = query_len <= 6 || len <= 6 || scorer_3di_is_short_bypass;
-                        if combined.best_diagonal_hits >= 1
-                            || combined.exact_3mer_hits >= 2
-                            || bypass_3di
-                        {
-                            #[expect(
-                                clippy::cast_possible_truncation,
-                                reason = "chain ordinal c_idx fits in u32"
-                            )]
-                            sel.push_raw_u64(combined.pack_desc_u64(c_idx as u32));
+                        if let Some(key) = ctx.score_chain(c_idx, len, cur_off, bypass_3di) {
+                            sel.push_raw_u64(key);
                         }
                     }
                     sel

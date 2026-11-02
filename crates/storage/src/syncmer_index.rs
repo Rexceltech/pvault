@@ -1223,6 +1223,7 @@ fn with_tls_syncmer_scratch<R, F: FnOnce(&mut SyncmerThreadScratch) -> R>(f: F) 
 struct SyncmerShardQueryCtx<'a, I: SyncmerClusterIndex + ?Sized> {
     index: &'a I,
     candidate_seqs: Option<&'a roaring::RoaringBitmap>,
+    excluded_clusters: Option<&'a roaring::RoaringBitmap>,
     min_syncmer_hits: u8,
     min_centroid_len: u16,
     max_centroid_len: u16,
@@ -1265,13 +1266,14 @@ fn collect_shard_hits_by_candidates<I: SyncmerClusterIndex + ?Sized>(
             continue;
         };
         let score = scores[local_cid];
+        let c_idx_u32 = (shard_base + local_cid) as u32;
         if score.meets_min_hits(ctx.min_syncmer_hits)
             && (ctx.min_centroid_len..=ctx.max_centroid_len).contains(&centroid_len)
+            && ctx
+                .excluded_clusters
+                .is_none_or(|ex| !ex.contains(c_idx_u32))
         {
-            out_hits.push(
-                u32::from(!score.ranking_key()),
-                (shard_base + local_cid) as u32,
-            );
+            out_hits.push(u32::from(!score.ranking_key()), c_idx_u32);
         }
         let cluster_end_seq = rng.end;
         if cluster_end_seq >= end_seq {
@@ -1413,12 +1415,19 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
                 let idx = local_cid as usize;
                 let score = state.scores[idx];
                 let c_idx = shard_base + idx;
+                let c_idx_u32 = c_idx as u32;
                 let primary = u32::from(!score.ranking_key());
-                let key = (u64::from(primary) << 32) | u64::from(c_idx as u32);
+                let key = (u64::from(primary) << 32) | u64::from(c_idx_u32);
                 if key >= out_hits.threshold() {
                     continue;
                 }
-                let Some(cid) = ClusterId::new(c_idx as u32) else {
+                if ctx
+                    .excluded_clusters
+                    .is_some_and(|ex| ex.contains(c_idx_u32))
+                {
+                    continue;
+                }
+                let Some(cid) = ClusterId::new(c_idx_u32) else {
                     continue;
                 };
                 if let Some(c_len) = ctx.index.cluster_centroid_len(cid)
@@ -1499,39 +1508,32 @@ impl SyncmerClusterIndex for Vec<pvault_core::types::RawClusterMeta> {
     }
 }
 
+/// Evaluates Stage-0 `SyncmerIndex` shortlisting from pre-extracted (or PSSM-expanded / `State3Di`)
+/// deduplicated `query_buckets` with optional `candidate_seqs` and `excluded_clusters` filtering
+/// (`INV-PASS2-PSSM-SYNCMER-EXPAND-3` & `INV-P3D-3DI-SYNCMER-SHORTLIST-1`).
 #[must_use]
-pub fn query_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
+pub fn query_syncmer_shortlist_from_buckets<I: SyncmerClusterIndex + ?Sized>(
     view: SyncmerIndexView<'_>,
-    query: &[pvault_core::types::Residue],
+    query_buckets: &[SyncmerBucketId],
+    query_len: usize,
     index: &I,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
-) -> Option<Vec<usize>> {
-    query_syncmer_shortlist_with_gate(view, query, index, candidate_seqs, SYNCMER_SHORTLIST_GATE)
-}
-
-#[must_use]
-pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
-    view: SyncmerIndexView<'_>,
-    query: &[pvault_core::types::Residue],
-    index: &I,
-    candidate_seqs: Option<&roaring::RoaringBitmap>,
+    excluded_clusters: Option<&roaring::RoaringBitmap>,
     shortlist_gate: usize,
 ) -> Option<Vec<usize>> {
     let total_clusters = index.num_clusters();
-    if query.len() < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= shortlist_gate {
+    if query_len < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= shortlist_gate {
         return None;
     }
-    let mut query_buckets = Vec::with_capacity(query.len());
-    extract_open_syncmers_residues(query, &mut query_buckets);
     let num_shards = view.shards().len();
     if query_buckets.is_empty() || num_shards == 0 {
         return None;
     }
-    let presliced = preslice_bucket_runs_by_shard(view, &query_buckets, num_shards, total_clusters);
+    let presliced = preslice_bucket_runs_by_shard(view, query_buckets, num_shards, total_clusters);
     if presliced.is_empty() {
         return Some(Vec::new());
     }
-    let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query.len());
+    let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query_len);
     let min_syncmer_hits: u8 =
         if query_buckets.len() >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS {
             2
@@ -1542,6 +1544,7 @@ pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
     let query_ctx = SyncmerShardQueryCtx {
         index,
         candidate_seqs,
+        excluded_clusters,
         min_syncmer_hits,
         min_centroid_len,
         max_centroid_len,
@@ -1572,6 +1575,41 @@ pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
         );
 
     Some(merged_selector.into_id_sorted_usize_vec())
+}
+
+#[must_use]
+pub fn query_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    query: &[pvault_core::types::Residue],
+    index: &I,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    query_syncmer_shortlist_with_gate(view, query, index, candidate_seqs, SYNCMER_SHORTLIST_GATE)
+}
+
+#[must_use]
+pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    query: &[pvault_core::types::Residue],
+    index: &I,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+    shortlist_gate: usize,
+) -> Option<Vec<usize>> {
+    let total_clusters = index.num_clusters();
+    if query.len() < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= shortlist_gate {
+        return None;
+    }
+    let mut query_buckets = Vec::with_capacity(query.len());
+    extract_open_syncmers_residues(query, &mut query_buckets);
+    query_syncmer_shortlist_from_buckets(
+        view,
+        &query_buckets,
+        query.len(),
+        index,
+        candidate_seqs,
+        None,
+        shortlist_gate,
+    )
 }
 
 #[inline]
@@ -1893,6 +1931,7 @@ mod tests {
             min_centroid_len: 50,
             max_centroid_len: 250,
             candidate_seqs: Some(&bm),
+            excluded_clusters: None,
         };
         collect_shard_hits_by_candidates(
             &ctx,

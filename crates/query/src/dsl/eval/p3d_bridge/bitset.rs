@@ -1,12 +1,12 @@
 //! Vectorized 3D `SoA` column predicates and `ChainPassBitset` evaluation (`pvault_query::dsl::eval::p3d_bridge::bitset`).
 
 use pvault_core::types::{
-    CompiledStructure3dPredicate, LicenseKind, P3dChainId, SoaStructure3dView, Structure3dColumnId,
-    StructureSource,
+    CofactorCode, CompiledStructure3dPredicate, LicenseKind, P3dChainId, SoaStructure3dView,
+    Structure3dColumnId, StructureSource,
 };
 use rayon::prelude::*;
 
-use crate::dsl::ast::{FieldPredicate, NumericPredicate, Structure3dMetric};
+use crate::dsl::ast::{FieldPredicate, NumericPredicate, PredicatePolarity, Structure3dMetric};
 
 use super::P3dCandidateScope;
 
@@ -31,6 +31,7 @@ pub(super) struct ChainEvalCache {
 pub(super) struct P3dPredicateSplit<'a> {
     pub(super) all_preds: &'a [&'a FieldPredicate],
     pub(super) compiled_hot: Vec<CompiledStructure3dPredicate>,
+    pub(super) cofactor_preds: Vec<(&'a [CofactorCode], bool, PredicatePolarity)>,
     pub(super) cold_ss_preds: Vec<&'a FieldPredicate>,
 }
 
@@ -200,11 +201,19 @@ fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredic
 impl<'a> P3dPredicateSplit<'a> {
     pub(super) fn from_slice(all_preds: &'a [&'a FieldPredicate]) -> Self {
         let mut compiled_hot = Vec::with_capacity(all_preds.len() + 1);
+        let mut cofactor_preds = Vec::new();
         let mut cold_ss_preds = Vec::new();
         let mut requires_multi_conf = false;
 
         for &pred in all_preds {
             match pred {
+                FieldPredicate::StructureCofactor {
+                    cofactors,
+                    wildcard_any,
+                    polarity,
+                } => {
+                    cofactor_preds.push((cofactors.as_slice(), *wildcard_any, *polarity));
+                }
                 FieldPredicate::Structure3diMotif { .. } => {
                     cold_ss_preds.push(pred);
                 }
@@ -232,6 +241,7 @@ impl<'a> P3dPredicateSplit<'a> {
         Self {
             all_preds,
             compiled_hot,
+            cofactor_preds,
             cold_ss_preds,
         }
     }
@@ -280,6 +290,18 @@ impl<'a> P3dPredicateSplit<'a> {
         self.compiled_hot
             .iter()
             .all(|cp| cp.evaluate_chain(soa, c_idx))
+            && self
+                .cofactor_preds
+                .iter()
+                .all(|&(cofs, wildcard_any, pol)| {
+                    let chain_cofs = soa.chain_cofactors(c_idx);
+                    let matched = if wildcard_any {
+                        !chain_cofs.is_empty()
+                    } else {
+                        cofs.iter().any(|want| chain_cofs.contains(want))
+                    };
+                    pol.apply(matched)
+                })
     }
 
     #[inline]
@@ -449,7 +471,64 @@ impl Drop for ChainPassBitset {
     }
 }
 
+enum CofactorWordMask {
+    Unconstrained,
+    Empty,
+    Active(Vec<u64>),
+}
+
 impl ChainPassBitset {
+    fn build_cofactor_word_mask(
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        split: &P3dPredicateSplit<'_>,
+        num_chains: usize,
+        word_len: usize,
+    ) -> CofactorWordMask {
+        if split.cofactor_preds.is_empty() {
+            return CofactorWordMask::Unconstrained;
+        }
+        let mut mask = vec![u64::MAX; word_len];
+        for &(cofs, wildcard_any, pol) in &split.cofactor_preds {
+            let union_bm = if wildcard_any {
+                p3d.any_cofactor_bitmap()
+            } else {
+                let mut bm = roaring::RoaringBitmap::new();
+                for &want in cofs {
+                    if let Some(sub_bm) = p3d.cofactor_bitmap(want) {
+                        bm |= sub_bm;
+                    }
+                }
+                bm
+            };
+            match pol {
+                PredicatePolarity::Positive => {
+                    if union_bm.is_empty() {
+                        return CofactorWordMask::Empty;
+                    }
+                    let mut pos_words = vec![0u64; word_len];
+                    for cid in union_bm {
+                        let idx = cid as usize;
+                        if idx < num_chains {
+                            pos_words[idx >> 6] |= 1u64 << (idx & 63);
+                        }
+                    }
+                    for (m, &p) in mask.iter_mut().zip(pos_words.iter()) {
+                        *m &= p;
+                    }
+                }
+                PredicatePolarity::Negated => {
+                    for cid in union_bm {
+                        let idx = cid as usize;
+                        if idx < num_chains {
+                            mask[idx >> 6] &= !(1u64 << (idx & 63));
+                        }
+                    }
+                }
+            }
+        }
+        CofactorWordMask::Active(mask)
+    }
+
     pub(super) fn from_split(
         p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
         soa: &SoaStructure3dView<'_>,
@@ -471,6 +550,17 @@ impl ChainPassBitset {
             };
         }
 
+        let cofactor_mask = match Self::build_cofactor_word_mask(p3d, split, num_chains, word_len) {
+            CofactorWordMask::Empty => {
+                return Self {
+                    words,
+                    cold_evaluated: Vec::new(),
+                };
+            }
+            CofactorWordMask::Unconstrained => None,
+            CofactorWordMask::Active(mask) => Some(mask),
+        };
+
         let eval_cold_now = eager_cold && !split.cold_ss_preds.is_empty();
         let cold_evaluated = if split.cold_ss_preds.is_empty() || eval_cold_now {
             Vec::new()
@@ -479,9 +569,16 @@ impl ChainPassBitset {
         };
 
         let eval_word = |(w_idx, slot): (usize, &mut u64)| {
+            let cof_w = cofactor_mask
+                .as_ref()
+                .map_or(u64::MAX, |m| m.get(w_idx).copied().unwrap_or(0));
+            if cof_w == 0 {
+                *slot = 0;
+                return;
+            }
             let base_cid = w_idx * 64;
             let count = num_chains.saturating_sub(base_cid).min(64);
-            let mut w = soa.evaluate_chunk64(&split.compiled_hot, base_cid, count);
+            let mut w = cof_w & soa.evaluate_chunk64(&split.compiled_hot, base_cid, count);
             if eval_cold_now && w != 0 {
                 let mut rem = w;
                 while rem != 0 {
@@ -626,6 +723,19 @@ pub(super) fn matches_p3d_chain_predicate(
                 return false;
             };
             polarity.apply(licenses.contains(&lic))
+        }
+        FieldPredicate::StructureCofactor {
+            cofactors,
+            wildcard_any,
+            polarity,
+        } => {
+            let chain_cofs = soa.chain_cofactors(c_idx);
+            let matched = if *wildcard_any {
+                !chain_cofs.is_empty()
+            } else {
+                cofactors.iter().any(|want| chain_cofs.contains(want))
+            };
+            polarity.apply(matched)
         }
         FieldPredicate::Structure3diMotif {
             pattern, polarity, ..

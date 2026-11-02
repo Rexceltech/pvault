@@ -236,7 +236,13 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
 
 pub(crate) fn cmd_merge_3d(args: &Merge3dArgs, compute_threads: usize) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let stats = merge_p3d_vaults(&args.input, &args.output, &P3dIngestOptions::default())?;
+    let options = P3dIngestOptions {
+        exclude_source: args
+            .exclude_source
+            .and_then(crate::CliStructureSource::to_source_override),
+        ..P3dIngestOptions::default()
+    };
+    let stats = merge_p3d_vaults(&args.input, &args.output, &options)?;
     refresh_sibling_p3d_join_sidecars(&args.output);
     let total_elapsed = t0.elapsed();
     let peak_rss = read_proc_status_mib("VmHWM:");
