@@ -24,9 +24,10 @@ use crate::reader::{
 use bytes::Bytes;
 use pvault_core::delta::transcode_to_a3m;
 use pvault_core::search::{
-    CompositionBiasMode, HomologSearchPassMode, QueryPssmProfile, ScoringMode,
-    align_pssm_to_scratch_target_with_options, align_query_to_centroid,
-    align_query_to_centroid_with_options, with_tls_aligner_scratch,
+    CompositionBiasMode, HomologSearchPassMode, PssmAlignmentOptions, QueryPssmProfile,
+    ScoringMode, SeqAlignmentOptions, align_pssm_to_scratch_target_with_score_floor,
+    align_query_to_centroid, align_query_to_centroid_with_seq_options,
+    compute_local_composition_bias, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
@@ -581,10 +582,13 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             &matched_clusters,
             query.external_seed_centroids,
         );
+        let mut query_comp_bias = Vec::new();
+        compute_local_composition_bias(q_res, &mut query_comp_bias);
         let dctx = ClusterDecodeContext {
             q_res,
             query_ascii: &query_ascii,
             query_pssm: query_pssm.as_ref(),
+            query_comp_bias: &query_comp_bias,
             header_format: query.header_format,
         };
         let (mut member_rows, total_candidate_seqs) = select_and_decode_stratified_members(
@@ -632,6 +636,7 @@ struct ClusterDecodeContext<'a> {
     q_res: &'a [Residue],
     query_ascii: &'a [u8],
     query_pssm: Option<&'a QueryPssmProfile>,
+    query_comp_bias: &'a [i8],
     header_format: MsaHeaderFormat,
 }
 
@@ -921,7 +926,75 @@ pub fn select_strided_slice_ids(candidates: &[u32], quota: usize) -> Vec<u32> {
     out
 }
 
-fn select_coverage_aware_range_ids<S: VaultStorage>(
+const LOW_COV_BUCKET_IDX: usize = 10;
+const NUM_RANGE_BUCKETS: usize = 11;
+
+#[inline]
+fn classify_member_decile_bucket(
+    seq_dir: &pvault_storage::format::SeqDirView<'_>,
+    cluster_id: ClusterId,
+    first_seq_id: u32,
+    raw_id: u32,
+    hit_cov_query: u8,
+) -> usize {
+    let Some(sid) = SeqId::new(raw_id) else {
+        return 9;
+    };
+    let Some(d) = seq_dir.member_delta(sid, cluster_id, first_seq_id) else {
+        return 9;
+    };
+    let cov_ok = if hit_cov_query >= 70 {
+        ((u16::from(hit_cov_query) * u16::from(d.cov_to_centroid)) / 100) >= 45
+    } else {
+        d.cov_to_centroid >= 35
+    };
+    if cov_ok {
+        (usize::from(d.pct_id_to_centroid) / 10).min(9)
+    } else {
+        LOW_COV_BUCKET_IDX
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "member_count <= u32::MAX so bucket counts and quotas fit in u32"
+)]
+fn compute_coverage_aware_bucket_quotas(
+    counts: &[u32; NUM_RANGE_BUCKETS],
+    rem_quota: usize,
+) -> [u32; NUM_RANGE_BUCKETS] {
+    let high_cov_total: usize = counts[..LOW_COV_BUCKET_IDX]
+        .iter()
+        .map(|&c| c as usize)
+        .sum();
+    let mut bucket_quotas = [0u32; NUM_RANGE_BUCKETS];
+    if high_cov_total >= rem_quota {
+        let decile_caps: [usize; LOW_COV_BUCKET_IDX] = core::array::from_fn(|b| counts[b] as usize);
+        let decile_quotas = compute_stratified_cluster_quotas(&decile_caps, rem_quota);
+        for (b, dq) in decile_quotas.into_iter().enumerate() {
+            bucket_quotas[b] = dq as u32;
+        }
+    } else {
+        bucket_quotas[..LOW_COV_BUCKET_IDX].copy_from_slice(&counts[..LOW_COV_BUCKET_IDX]);
+        let low_rem = rem_quota
+            .saturating_sub(high_cov_total)
+            .min(counts[LOW_COV_BUCKET_IDX] as usize);
+        bucket_quotas[LOW_COV_BUCKET_IDX] = low_rem as u32;
+    }
+    bucket_quotas
+}
+
+/// Zero-intermediate-allocation two-pass coverage-aware 10-decile water-filling member selector
+/// (`INV-COLLAPSE-ALLOC-ZERO-1` & `INV-EXPORT-DECILE-WATERFILL-1`).
+///
+/// Pass 1 tallies per-decile counts (`[u32; 11]`) on the stack by reading `SeqDirView::member_delta`
+/// directly; Pass 2 streams selected `SeqId`s in ascending order into a single pre-sized `Vec<u32>`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "strided ordinal index < counts[b] <= u32::MAX fits in u32"
+)]
+pub fn select_coverage_aware_range_ids<S: VaultStorage>(
     reader: &VaultReader<S>,
     cluster_id: ClusterId,
     meta: &RawClusterMeta,
@@ -938,61 +1011,76 @@ fn select_coverage_aware_range_ids<S: VaultStorage>(
         return select_strided_range_ids(meta.first_seq_id, meta.member_count, q, emitted_seq_ids);
     }
     let view = reader.index_view();
+    let seq_dir = view.seq_dir();
     let end_seq_id = meta.first_seq_id.saturating_add(meta.member_count);
-    let mut selected = Vec::with_capacity(q);
-    let mut high_cov_deciles: [Vec<u32>; 10] = core::array::from_fn(|_| Vec::new());
-    let mut high_cov_total = 0usize;
-    let mut low_cov = Vec::new();
+    let mut counts = [0u32; NUM_RANGE_BUCKETS];
+    let mut has_centroid = false;
 
     for raw_id in meta.first_seq_id..end_seq_id {
         if emitted_seq_ids.contains(raw_id) {
             continue;
         }
         if raw_id == meta.first_seq_id {
-            selected.push(raw_id);
+            has_centroid = true;
             continue;
         }
-        let (cov_ok, decile) = SeqId::new(raw_id)
-            .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
-            .map_or((true, 9usize), |e| {
-                let ok = if hit_cov_query >= 70 {
-                    ((u16::from(hit_cov_query) * u16::from(e.cov_to_centroid)) / 100) >= 45
-                } else {
-                    e.cov_to_centroid >= 35
-                };
-                let d = (usize::from(e.pct_id_to_centroid) / 10).min(9);
-                (ok, d)
-            });
-        if cov_ok {
-            high_cov_deciles[decile].push(raw_id);
-            high_cov_total += 1;
-        } else {
-            low_cov.push(raw_id);
-        }
+        let b = classify_member_decile_bucket(
+            &seq_dir,
+            cluster_id,
+            meta.first_seq_id,
+            raw_id,
+            hit_cov_query,
+        );
+        counts[b] = counts[b].saturating_add(1);
     }
 
+    let mut selected = Vec::with_capacity(q);
+    if has_centroid {
+        selected.push(meta.first_seq_id);
+    }
     let rem_quota = q.saturating_sub(selected.len());
     if rem_quota == 0 {
         return selected;
     }
-    if high_cov_total >= rem_quota {
-        let decile_caps: [usize; 10] = core::array::from_fn(|b| high_cov_deciles[b].len());
-        let decile_quotas = compute_stratified_cluster_quotas(&decile_caps, rem_quota);
-        for (bucket, dq) in high_cov_deciles.iter().zip(decile_quotas) {
-            if dq > 0 {
-                selected.extend(select_strided_slice_ids(bucket, dq));
-            }
+
+    let bucket_quotas = compute_coverage_aware_bucket_quotas(&counts, rem_quota);
+    let mut seen_ord = [0u32; NUM_RANGE_BUCKETS];
+    let mut emitted_in_bucket = [0u32; NUM_RANGE_BUCKETS];
+    let mut next_target_ord: [u32; NUM_RANGE_BUCKETS] =
+        core::array::from_fn(|b| if bucket_quotas[b] > 0 { 0 } else { u32::MAX });
+
+    for raw_id in meta.first_seq_id.saturating_add(1)..end_seq_id {
+        if emitted_seq_ids.contains(raw_id) {
+            continue;
         }
-        selected.sort_unstable();
-        return selected;
+        let b = classify_member_decile_bucket(
+            &seq_dir,
+            cluster_id,
+            meta.first_seq_id,
+            raw_id,
+            hit_cov_query,
+        );
+        let ord = seen_ord[b];
+        seen_ord[b] = ord.saturating_add(1);
+        if ord != next_target_ord[b] {
+            continue;
+        }
+        selected.push(raw_id);
+        let k = emitted_in_bucket[b].saturating_add(1);
+        emitted_in_bucket[b] = k;
+        let dq = bucket_quotas[b];
+        let b_len = counts[b];
+        if k >= dq {
+            next_target_ord[b] = u32::MAX;
+        } else if dq >= b_len {
+            next_target_ord[b] = ord.saturating_add(1);
+        } else {
+            let raw_next = ((u64::from(k) * u64::from(b_len - 1)) / u64::from(dq - 1)) as u32;
+            let next_ord = raw_next.max(ord.saturating_add(1));
+            next_target_ord[b] = if next_ord < b_len { next_ord } else { u32::MAX };
+        }
     }
 
-    for bucket in &high_cov_deciles {
-        selected.extend_from_slice(bucket);
-    }
-    let low_rem = q.saturating_sub(selected.len());
-    selected.extend(select_strided_slice_ids(&low_cov, low_rem));
-    selected.sort_unstable();
     selected
 }
 
@@ -1131,12 +1219,18 @@ fn front_load_diverse_projected_indices(
 
     let n_sel = selected_indices.len();
     let mut ref_slab: Vec<u8> = Vec::with_capacity(n_sel.saturating_mul(query_len));
+    let mut non_gap_counts: Vec<u16> = Vec::with_capacity(n_sel);
     for &row_idx in &selected_indices {
         let mut written = 0usize;
+        let mut non_gap = 0u16;
         if let Some(row) = rows.get(row_idx) {
             for &b in &row.a3m_ascii {
                 if !b.is_ascii_lowercase() {
-                    ref_slab.push(b.to_ascii_uppercase());
+                    let up = b.to_ascii_uppercase();
+                    if up != b'-' {
+                        non_gap = non_gap.saturating_add(1);
+                    }
+                    ref_slab.push(up);
                     written += 1;
                     if written == query_len {
                         break;
@@ -1148,7 +1242,11 @@ fn front_load_diverse_projected_indices(
             ref_slab.push(b'-');
             written += 1;
         }
+        non_gap_counts.push(non_gap);
     }
+
+    let tier2_min_matches = (query_len * 4).div_ceil(5);
+    let tier3_min_matches = (query_len * 9).div_ceil(10);
 
     let mut tier1_rep_slots: Vec<usize> =
         Vec::with_capacity(n_sel.min(MAX_FRONT_LOADED_DIVERSE_REPS));
@@ -1162,26 +1260,37 @@ fn front_load_diverse_projected_indices(
             tier2_indices.push(row_idx);
             continue;
         }
+        let cand_non_gap = non_gap_counts[slot] as usize;
+        if cand_non_gap < tier2_min_matches {
+            tier1_rep_slots.push(slot);
+            tier1_indices.push(row_idx);
+            continue;
+        }
         let cand_cols = &ref_slab[slot * query_len..(slot + 1) * query_len];
         let mut max_matches = 0usize;
         for &rep_slot in &tier1_rep_slots {
+            let needed = if max_matches < tier2_min_matches {
+                tier2_min_matches
+            } else {
+                tier3_min_matches
+            };
+            let rep_non_gap = non_gap_counts[rep_slot] as usize;
+            if cand_non_gap.min(rep_non_gap) < needed {
+                continue;
+            }
             let rep_cols = &ref_slab[rep_slot * query_len..(rep_slot + 1) * query_len];
-            let matches = cand_cols
-                .iter()
-                .zip(rep_cols.iter())
-                .filter(|&(&a, &b)| a == b && a != b'-')
-                .count();
+            let matches = count_non_gap_matches_with_floor(cand_cols, rep_cols, needed);
             if matches > max_matches {
                 max_matches = matches;
-                if max_matches * 10 >= query_len * 9 {
+                if max_matches >= tier3_min_matches {
                     break;
                 }
             }
         }
-        if max_matches * 5 < query_len * 4 {
+        if max_matches < tier2_min_matches {
             tier1_rep_slots.push(slot);
             tier1_indices.push(row_idx);
-        } else if max_matches * 10 < query_len * 9 {
+        } else if max_matches < tier3_min_matches {
             tier2_indices.push(row_idx);
         } else {
             tier3_indices.push(row_idx);
@@ -1193,34 +1302,67 @@ fn front_load_diverse_projected_indices(
     tier1_indices
 }
 
+#[inline]
+fn count_non_gap_matches_with_floor(a: &[u8], b: &[u8], min_needed: usize) -> usize {
+    let len = a.len();
+    let mut matches = 0usize;
+    let mut col = 0usize;
+    while col + 32 <= len {
+        for i in 0..32 {
+            let ca = a[col + i];
+            let cb = b[col + i];
+            matches += usize::from(ca == cb && ca != b'-');
+        }
+        col += 32;
+        if matches + (len - col) < min_needed {
+            return matches;
+        }
+    }
+    while col < len {
+        let ca = a[col];
+        let cb = b[col];
+        matches += usize::from(ca == cb && ca != b'-');
+        col += 1;
+    }
+    matches
+}
+
 fn align_centroid_for_projection(
-    q_res: &[Residue],
-    query_pssm: Option<&QueryPssmProfile>,
+    dctx: &ClusterDecodeContext<'_>,
     profile: &crate::reader::CentroidProfile,
 ) -> SequenceDelta {
+    let q_res = dctx.q_res;
     with_tls_aligner_scratch(|scratch| {
         scratch.target_aa.clear();
         scratch.target_aa.extend_from_slice(&profile.residues);
-        if let Some(pssm) = query_pssm
-            && let Some(aln) = align_pssm_to_scratch_target_with_options(
+        if let Some(pssm) = dctx.query_pssm
+            && let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
                 q_res,
                 pssm,
-                0,
-                CompositionBiasMode::LocalSlidingWindow20,
-                ScoringMode::StandardBlosum62,
-                Some(&profile.entropy_bins),
+                PssmAlignmentOptions {
+                    min_pct_id: 0,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: Some(&profile.entropy_bins),
+                },
+                i32::MIN,
+                Some(dctx.query_comp_bias),
                 scratch,
             )
         {
             return aln.query_to_centroid;
         }
-        if let Some(aln) = align_query_to_centroid_with_options(
+        if let Some(aln) = align_query_to_centroid_with_seq_options(
             q_res,
             &profile.residues,
-            0,
-            CompositionBiasMode::LocalSlidingWindow20,
-            ScoringMode::StandardBlosum62,
-            Some(&profile.entropy_bins),
+            SeqAlignmentOptions {
+                min_pct_id: 0,
+                min_score: i32::MIN,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: Some(&profile.entropy_bins),
+                precomputed_comp_bias: Some(dctx.query_comp_bias),
+            },
             scratch,
         ) {
             return aln.query_to_centroid;
@@ -1248,13 +1390,17 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
         {
             return;
         }
-        let Some(aln) = align_pssm_to_scratch_target_with_options(
+        let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
             tctx.query,
             pssm,
-            0,
-            CompositionBiasMode::LocalSlidingWindow20,
-            ScoringMode::StandardBlosum62,
-            None,
+            PssmAlignmentOptions {
+                min_pct_id: 0,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+            },
+            i32::MIN,
+            Some(dctx.query_comp_bias),
             scratch,
         ) else {
             return;
@@ -1278,7 +1424,7 @@ fn decode_projected_cluster_members<S: VaultStorage>(
     selected_raw_ids: &[u32],
 ) -> anyhow::Result<Vec<ExportedA3mRow>> {
     let profile = reader.unpack_centroid_profile(cluster_id)?;
-    let q_to_c = align_centroid_for_projection(dctx.q_res, dctx.query_pssm, &profile);
+    let q_to_c = align_centroid_for_projection(dctx, &profile);
 
     let block_bytes = if selected_raw_ids.len() == 1 && selected_raw_ids[0] == meta.first_seq_id {
         Bytes::new()

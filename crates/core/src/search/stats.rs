@@ -170,6 +170,70 @@ pub fn compute_karlin_altschul_stats(
     }
 }
 
+/// Computes the smallest integer alignment score `raw_score >= 1` whose Karlin-Altschul
+/// E-value (`compute_karlin_altschul_stats(raw_score, query_len, target_len, db_total_residues).e_value`)
+/// is `<= max_e_value` (`INV-DP-SCORE-GATE-1`).
+///
+/// Guaranteed to agree bit-for-bit with [`compute_karlin_altschul_stats`]: any `score < result`
+/// either is `< 1` or produces `e_value > max_e_value`.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Analytic Karlin-Altschul inverse is clamped to [1, 100_000] and verified directly against compute_karlin_altschul_stats"
+)]
+pub fn min_raw_score_for_e_value(
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    max_e_value: f64,
+) -> i32 {
+    const LAMBDA: f64 = 0.267;
+    const K: f64 = 0.041;
+    const H: f64 = 0.140;
+
+    if max_e_value <= 0.0 || max_e_value.is_nan() {
+        return i32::MAX;
+    }
+    if compute_karlin_altschul_stats(1, query_len, target_len, db_total_residues).e_value
+        <= max_e_value
+    {
+        return 1;
+    }
+
+    let m = f64::from(query_len.max(1));
+    let n = f64::from(target_len.max(1));
+    let n_db = (db_total_residues as f64).max(n);
+    let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
+    let edge_l = ((K * m * n_db).max(1.0).ln() / H).clamp(0.0, max_edge);
+    let m_eff = (m - edge_l).max(1.0);
+    let n_db_eff = (n_db - edge_l * (n_db / n)).max(1.0);
+
+    let ratio = (m_eff * n_db_eff) / max_e_value;
+    if ratio <= 1.0 {
+        return 1;
+    }
+    let req_bits = ratio.log2();
+    let approx = ((req_bits * core::f64::consts::LN_2 + K.ln()) / LAMBDA).floor();
+    let mut score = approx.clamp(1.0, 100_000.0) as i32;
+
+    while score > 1
+        && compute_karlin_altschul_stats(score - 1, query_len, target_len, db_total_residues)
+            .e_value
+            <= max_e_value
+    {
+        score -= 1;
+    }
+    while score < 100_000
+        && compute_karlin_altschul_stats(score, query_len, target_len, db_total_residues).e_value
+            > max_e_value
+    {
+        score += 1;
+    }
+    score
+}
+
 /// Computes MMseqs2-style local sliding-window (`W = 20`) positional log-odds bias corrections
 /// `[-4, 0]` into `out_delta` with zero heap allocations when capacity suffices.
 pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) {
@@ -212,5 +276,53 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
                 *slot = delta;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_karlin_altschul_stats, min_raw_score_for_e_value};
+
+    #[test]
+    fn min_raw_score_for_e_value_exact_boundary_and_monotonicity() {
+        for &q_len in &[15u16, 60, 180, 420] {
+            for &t_len in &[20u16, 90, 210, 800] {
+                for &db_res in &[10_000u64, 5_000_000, 250_000_000] {
+                    let mut prev_floor = 1i32;
+                    for &max_ev in &[1.0e5f64, 50.0, 1.0, 1.0e-3, 1.0e-10, 1.0e-30] {
+                        let floor = min_raw_score_for_e_value(q_len, t_len, db_res, max_ev);
+                        assert!(
+                            floor >= prev_floor,
+                            "Floor must increase as max_ev tightens"
+                        );
+                        prev_floor = floor;
+                        let at_floor =
+                            compute_karlin_altschul_stats(floor, q_len, t_len, db_res).e_value;
+                        assert!(
+                            at_floor <= max_ev,
+                            "score={floor} must satisfy e_value ({at_floor}) <= {max_ev}"
+                        );
+                        if floor > 1 {
+                            let below =
+                                compute_karlin_altschul_stats(floor - 1, q_len, t_len, db_res)
+                                    .e_value;
+                            assert!(
+                                below > max_ev,
+                                "score={} must have e_value ({below}) > {max_ev}",
+                                floor - 1
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            min_raw_score_for_e_value(100, 100, 1_000_000, 0.0),
+            i32::MAX
+        );
+        assert_eq!(
+            min_raw_score_for_e_value(100, 100, 1_000_000, f64::NAN),
+            i32::MAX
+        );
     }
 }

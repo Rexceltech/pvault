@@ -436,6 +436,150 @@ pub(super) struct TraceRowState<'a> {
     pub(super) row_trace: &'a mut [u8],
 }
 
+/// Mutable 32-bit score-only row scratch slices and initial upper-left diagonal value for a
+/// Pass-1 score-gated DP sweep (`INV-DP-SCORE-GATE-1`).
+pub(super) struct ScoreOnlyRowState<'a> {
+    pub(super) prev_h_diag: i32,
+    pub(super) h_row: &'a mut [i32],
+    pub(super) f_row: &'a mut [i32],
+}
+
+/// Evaluates a single Pass-1 row of 32-bit `i32` score-only Gotoh DP cells when `entropy_bins`
+/// is `None`, avoiding 64-bit `0xFFFF_FFFF` packed bitmasks and `trace` writes (`INV-DP-SCORE-GATE-1`).
+#[inline]
+pub(super) fn step_pass1_row_score_only_uniform(
+    centroid: &[Residue],
+    q: TraceRowQuery<'_>,
+    mut state: ScoreOnlyRowState<'_>,
+) {
+    let centroid_len = centroid.len();
+    let q_bias_i32 = i32::from(q.q_bias);
+    let mut sub_lut = [0i32; Residue::COUNT];
+    for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
+        *slot = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
+    }
+    let (e_open, e_ext) = if q.is_last_q {
+        if q.overhang.free_target_overhang() {
+            (0, 0)
+        } else if q.overhang.free_query_overhang() {
+            (GAP_OPEN, GAP_EXTEND)
+        } else {
+            (GAP_EXTEND, GAP_EXTEND)
+        }
+    } else {
+        (GAP_OPEN, GAP_EXTEND)
+    };
+
+    let mut e_val = NEG_INF;
+    let mut h_left = state.h_row[0];
+    let inner_len = centroid_len.saturating_sub(1);
+    for ((&c_res, h_slot), f_slot) in centroid[..inner_len]
+        .iter()
+        .zip(&mut state.h_row[1..=inner_len])
+        .zip(&mut state.f_row[1..=inner_len])
+    {
+        let sub_score = sub_lut[c_res.as_usize()];
+        let h_up = *h_slot;
+        let f_curr = (*f_slot + GAP_EXTEND).max(h_up + GAP_OPEN);
+        *f_slot = f_curr;
+
+        let e_curr = (e_val + e_ext).max(h_left + e_open);
+        e_val = e_curr;
+
+        let diag = state.prev_h_diag + sub_score;
+        state.prev_h_diag = h_up;
+
+        let h_curr = diag.max(f_curr).max(e_curr);
+        *h_slot = h_curr;
+        h_left = h_curr;
+    }
+
+    let col = centroid_len;
+    let sub_score = sub_lut[centroid[col - 1].as_usize()];
+    let h_up = state.h_row[col];
+    let (f_open_last, f_ext_last) = if q.overhang.free_query_overhang() {
+        (0, 0)
+    } else {
+        (GAP_EXTEND, GAP_EXTEND)
+    };
+    let f_curr = (state.f_row[col] + f_ext_last).max(h_up + f_open_last);
+    state.f_row[col] = f_curr;
+
+    let e_curr = (e_val + e_ext).max(h_left + e_open);
+    let diag = state.prev_h_diag + sub_score;
+    state.h_row[col] = diag.max(f_curr).max(e_curr);
+}
+
+/// Evaluates a single Pass-1 row of 32-bit `i32` score-only Gotoh DP cells when per-column
+/// `entropy_bins` are active (`INV-DP-SCORE-GATE-1`).
+#[inline]
+pub(super) fn step_pass1_row_score_only_entropy(
+    centroid: &[Residue],
+    bins: &[EntropyBin],
+    q: TraceRowQuery<'_>,
+    mut state: ScoreOnlyRowState<'_>,
+) {
+    let centroid_len = centroid.len();
+    let inner_len = centroid_len.saturating_sub(1);
+    let free_target_last = q.is_last_q && q.overhang.free_target_overhang();
+    let e_terminal_override = q.is_last_q && !q.overhang.free_query_overhang();
+    let e_ext = if free_target_last { 0 } else { GAP_EXTEND };
+    let mut e_val = NEG_INF;
+    let mut h_left = state.h_row[0];
+
+    for (c_idx, ((&c_res, h_slot), f_slot)) in centroid[..inner_len]
+        .iter()
+        .zip(&mut state.h_row[1..=inner_len])
+        .zip(&mut state.f_row[1..=inner_len])
+        .enumerate()
+    {
+        let c_bin = bins.get(c_idx).copied();
+        let c_aa = c_res.as_usize();
+        let (sub_score, col_gap_open) =
+            entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
+        let e_open = if free_target_last {
+            0
+        } else if e_terminal_override {
+            GAP_EXTEND
+        } else {
+            col_gap_open
+        };
+
+        let h_up = *h_slot;
+        let f_curr = (*f_slot + GAP_EXTEND).max(h_up + col_gap_open);
+        *f_slot = f_curr;
+
+        let e_curr = (e_val + e_ext).max(h_left + e_open);
+        e_val = e_curr;
+
+        let diag = state.prev_h_diag + sub_score;
+        state.prev_h_diag = h_up;
+
+        let h_curr = diag.max(f_curr).max(e_curr);
+        *h_slot = h_curr;
+        h_left = h_curr;
+    }
+
+    let col = centroid_len;
+    let c_idx = col - 1;
+    let c_aa = centroid[c_idx].as_usize();
+    let (sub_score, col_gap_open) = entropy_adjusted_sub_and_gap(
+        i32::from(q.scores_q[c_aa]),
+        q.q_bias,
+        bins.get(c_idx).copied(),
+    );
+    let ((f_open, f_ext), (e_open, e_ext_last)) =
+        terminal_overhang_gap_params(col_gap_open, q.is_last_q, true, q.overhang);
+
+    let h_up = state.h_row[col];
+    let f_curr = (state.f_row[col] + f_ext).max(h_up + f_open);
+    state.f_row[col] = f_curr;
+
+    let e_curr = (e_val + e_ext_last).max(h_left + e_open);
+    let diag = state.prev_h_diag + sub_score;
+    state.h_row[col] = diag.max(f_curr).max(e_curr);
+}
+
 /// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
 /// affine Gotoh DP cells when `entropy_bins` is `None`, hoisting all gap penalties out of the
 /// `0..(centroid.len() - 1)` main loop.
@@ -884,6 +1028,27 @@ pub(super) fn terminal_overhang_gap_params(
 }
 
 #[inline]
+pub(super) fn init_score_only_first_row(
+    h_row: &mut [i32],
+    centroid_len: usize,
+    overhang: OverhangMode,
+) {
+    if overhang.free_target_overhang() {
+        h_row[..=centroid_len].fill(0);
+        return;
+    }
+    h_row[0] = 0;
+    for (c_idx, h_cell) in h_row[..=centroid_len].iter_mut().enumerate().skip(1) {
+        let c_i32 = i32::try_from(c_idx).unwrap_or(i32::MAX);
+        *h_cell = if overhang.free_query_overhang() {
+            GAP_OPEN + (c_i32 - 1) * GAP_EXTEND
+        } else {
+            c_i32 * GAP_EXTEND
+        };
+    }
+}
+
+#[inline]
 pub(super) fn init_pass1_first_row(
     h_packed: &mut [i64],
     centroid_len: usize,
@@ -1164,5 +1329,134 @@ mod tests {
         .expect("PSSM Pass-1 and Pass-2 must agree under FreeTargetOverhang");
         assert!(pssm_aln.score > 0);
         assert_eq!(pssm_aln.cov_query, 100);
+    }
+
+    #[test]
+    fn score_floor_gate_matches_seq_and_pssm_aligners() {
+        let query: Vec<Residue> = "MKWVTFISLLFLFSSAYSRGVFRR"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let target: Vec<Residue> = "MKWVTFIALLFLFSSAYSRGVFRR"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let ent_bins = vec![EntropyBin::Conserved; target.len()];
+        let mut comp_bias = Vec::new();
+        crate::search::compute_local_composition_bias(&query, &mut comp_bias);
+
+        let mut scratch = AlignerScratch::new();
+        let ref_seq_aln = align_query_to_centroid_with_options(
+            &query,
+            &target,
+            50,
+            CompositionBiasMode::LocalSlidingWindow20,
+            ScoringMode::EntropyWeightedCore,
+            Some(&ent_bins),
+            &mut scratch,
+        )
+        .expect("reference seq alignment");
+
+        let gated_seq_ok = align_query_to_centroid_with_seq_options(
+            &query,
+            &target,
+            SeqAlignmentOptions {
+                min_pct_id: 50,
+                min_score: ref_seq_aln.score,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::EntropyWeightedCore,
+                centroid_entropy_bins: Some(&ent_bins),
+                precomputed_comp_bias: Some(&comp_bias),
+            },
+            &mut scratch,
+        )
+        .expect("exact score floor should pass");
+        assert_eq!(gated_seq_ok, ref_seq_aln);
+
+        let gated_seq_reject = align_query_to_centroid_with_seq_options(
+            &query,
+            &target,
+            SeqAlignmentOptions {
+                min_pct_id: 50,
+                min_score: ref_seq_aln.score + 1,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::EntropyWeightedCore,
+                centroid_entropy_bins: Some(&ent_bins),
+                precomputed_comp_bias: Some(&comp_bias),
+            },
+            &mut scratch,
+        );
+        assert!(
+            gated_seq_reject.is_none(),
+            "score < min_score must reject in Pass 1"
+        );
+
+        let pssm = QueryPssmProfile::from_pass1_centroids(
+            &query,
+            &[(&target, &ref_seq_aln.query_to_centroid, ref_seq_aln.pct_id)],
+        );
+        let pssm_opts = PssmAlignmentOptions {
+            min_pct_id: 50,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            scoring_mode: ScoringMode::EntropyWeightedCore,
+            centroid_entropy_bins: Some(&ent_bins),
+        };
+        let ref_pssm_aln =
+            align_pssm_to_centroid_with_options(&query, &pssm, &target, pssm_opts, &mut scratch)
+                .expect("reference pssm alignment");
+        let gated_pssm_ok = align_pssm_to_centroid_with_score_floor(
+            &query,
+            &pssm,
+            &target,
+            pssm_opts,
+            ref_pssm_aln.score,
+            Some(&comp_bias),
+            &mut scratch,
+        )
+        .expect("pssm at exact score floor should pass");
+        assert_eq!(gated_pssm_ok, ref_pssm_aln);
+        assert!(
+            align_pssm_to_centroid_with_score_floor(
+                &query,
+                &pssm,
+                &target,
+                pssm_opts,
+                ref_pssm_aln.score + 1,
+                Some(&comp_bias),
+                &mut scratch,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn joint_3di_free_target_overhang_preserves_embedded_score() {
+        let query: Vec<Residue> = "MKWVTFISLLFLFSSAYSRGVFRR"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let q3: Vec<State3Di> = (0..query.len())
+            .map(|i| State3Di::from_u8(u8::try_from(i % 20).expect("fits")).expect("valid 3Di"))
+            .collect();
+        let mut long_ta = vec![Residue::G; 10];
+        long_ta.extend_from_slice(&query);
+        long_ta.extend(core::iter::repeat_n(Residue::S, 10));
+        let mut long_t3 = vec![State3Di::from_u8(3).expect("valid 3Di"); 10];
+        long_t3.extend_from_slice(&q3);
+        long_t3.extend(core::iter::repeat_n(
+            State3Di::from_u8(17).expect("valid 3Di"),
+            10,
+        ));
+
+        let mut scratch = AlignerScratch::new();
+        let self_3di =
+            align_joint_1d_3di_into_scratch(&query, &q3, &query, &q3, 1, 2, &mut scratch);
+        let embedded_3di =
+            align_joint_1d_3di_into_scratch(&query, &q3, &long_ta, &long_t3, 1, 2, &mut scratch);
+        assert_eq!(
+            embedded_3di.score, self_3di.score,
+            "Joint 1D+3Di FreeTargetOverhang must not penalize unaligned target N/C overhangs"
+        );
+        assert_eq!(embedded_3di.cov_query, 100);
     }
 }

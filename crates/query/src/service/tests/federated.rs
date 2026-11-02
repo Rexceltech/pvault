@@ -460,3 +460,139 @@ fn test_cross_vault_dedup_set_and_vault_provenance_policy() -> anyhow::Result<()
 
     Ok(())
 }
+
+#[test]
+fn test_federated_homolog_search_similarity_sorting_and_seed_bridging() -> anyhow::Result<()> {
+    use crate::reader::HomologSearchParams;
+    use crate::service::discovery::federated_search_homologs;
+    use pvault_core::search::HomologSearchPassMode;
+
+    // Vault A has a close homolog (100% identity) and a moderate homolog (75% identity) that bridges
+    // to a more distant companion homolog in Vault B.
+    let sto_a = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamExact\n",
+        "#=GF AC PF00901.1\n",
+        "EXACT_A/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamBridge\n",
+        "#=GF AC PF00902.1\n",
+        "BRIDGE_A/1-20 ACDEFGHIKLMNPQRSAAAA\n",
+        "//\n"
+    );
+    let sto_b = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamComp\n",
+        "#=GF AC PF00903.1\n",
+        "COMP_B/1-20 ACDEFGHIKLMNAAAAAAAA\n",
+        "//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let path_a = tmp.path().join("hom_a.pvault");
+    let path_b = tmp.path().join("hom_b.pvault");
+
+    let mut w_a = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_a.as_bytes()), |c| w_a.add_cluster(c))?;
+    w_a.finish(&path_a)?;
+
+    let mut w_b = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_b.as_bytes()), |c| w_b.add_cluster(c))?;
+    w_b.finish(&path_b)?;
+
+    let svc_a = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &path_a,
+    )?)?));
+    let svc_b = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &path_b,
+    )?)?));
+
+    let services = vec![("vault_a", svc_a), ("vault_b", svc_b)];
+    let params = HomologSearchParams {
+        min_pct_id: 50,
+        pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+        ..HomologSearchParams::default()
+    };
+    let dto = federated_search_homologs(
+        &services,
+        "ACDEFGHIKLMNPQRSTVWY",
+        &params,
+        &MetadataFilterSpec::default(),
+        NonZeroU32::new(10).unwrap(),
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+    )?;
+
+    assert_eq!(dto.clusters.len(), 3);
+    // Verify descending similarity ordering: EXACT_A (100%) -> BRIDGE_A (80%) -> COMP_B (65%)
+    assert_eq!(dto.clusters[0].centroid_accession, "EXACT_A/1-20");
+    assert_eq!(dto.clusters[1].centroid_accession, "BRIDGE_A/1-20");
+    assert_eq!(dto.clusters[2].centroid_accession, "COMP_B/1-20");
+    assert!(dto.clusters[0].alignment_score >= dto.clusters[1].alignment_score);
+    assert!(dto.clusters[1].alignment_score >= dto.clusters[2].alignment_score);
+    Ok(())
+}
+
+#[test]
+fn test_coverage_aware_range_ids_two_pass_and_hhfilter_export_decile_waterfill()
+-> anyhow::Result<()> {
+    use crate::colabfold::select_coverage_aware_range_ids;
+    use crate::reader::{
+        MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
+    };
+    use std::fmt::Write as _;
+
+    // Build a multi-member cluster with 40 members spanning high -> lower identity to centroid
+    let base_seq = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID LargeDecileFam\n#=GF AC PF00999.1\n");
+    for i in 0..40usize {
+        let mut seq = base_seq.to_vec();
+        // Mutate up to i/2 positions to create an identity gradient across deciles
+        seq[..(i / 2).min(20)].fill(b'A');
+        let s_str = std::str::from_utf8(&seq).unwrap();
+        let _ = writeln!(sto, "MEM_{i:02}/1-40 {s_str}");
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("decile.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&path)?)?;
+    let cid = ClusterId::new(0).unwrap();
+    let meta = reader.index_view().cluster_meta(cid).unwrap();
+    let empty_bm = RoaringBitmap::new();
+
+    let sel = select_coverage_aware_range_ids(&reader, cid, &meta, 100, 12, &empty_bm);
+    assert_eq!(sel.len(), 12);
+    assert_eq!(
+        sel[0], meta.first_seq_id,
+        "Centroid must always be anchored first"
+    );
+    assert!(
+        sel.windows(2).all(|w| w[0] < w[1]),
+        "Two-pass coverage-aware selection must emit strictly ascending SeqIds"
+    );
+
+    let rows = reader.export_cluster_a3m_subsampled(
+        &MsaExportQuery {
+            cluster_id: cid,
+            mode: MsaProjectionMode::CentroidAnchored,
+            filter: crate::reader::ClusterFacetFilter::default(),
+            cols: None,
+            max_rows: NonZeroU32::new(16),
+            header_format: MsaHeaderFormat::Accession,
+        },
+        MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity: Percentage::new(90).unwrap(),
+            target_depth: std::num::NonZeroU16::new(8).unwrap(),
+        },
+    )?;
+    let centroid_seq_id = SeqId::new(meta.first_seq_id).unwrap();
+    let expected_hdr = reader.format_member_a3m_header(centroid_seq_id, MsaHeaderFormat::Accession);
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[0].seq_id, Some(centroid_seq_id));
+    assert_eq!(rows[0].header, expected_hdr);
+    Ok(())
+}

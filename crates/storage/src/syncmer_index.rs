@@ -1352,13 +1352,14 @@ fn accumulate_shard_runs(
     clippy::cast_possible_truncation,
     reason = "c_idx = shard_base + idx is bounded by total cluster count <= u32::MAX"
 )]
-fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
+fn evaluate_syncmer_shard_with_cached_gate<I: SyncmerClusterIndex + ?Sized>(
     state: &mut SyncmerThreadScratch,
     out_hits: &mut pvault_core::sort::TopKU64Selector,
     ctx: &SyncmerShardQueryCtx<'_, I>,
     shard_id: usize,
     shard_info: RawSyncmerShardMeta,
     shard_runs: &[ShardRunSlice<'_>],
+    cached_gate: &mut Option<ShardCandidateGate>,
 ) {
     if shard_runs.len() < usize::from(ctx.min_syncmer_hits)
         || shard_info.max_centroid_len < ctx.min_centroid_len
@@ -1368,8 +1369,9 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
     }
     let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
     let shard_count = shard_info.cluster_count() as usize;
-    let gate =
-        evaluate_shard_candidate_gate(ctx.index, shard_base, shard_count, ctx.candidate_seqs);
+    let gate = *cached_gate.get_or_insert_with(|| {
+        evaluate_shard_candidate_gate(ctx.index, shard_base, shard_count, ctx.candidate_seqs)
+    });
     if matches!(gate, ShardCandidateGate::Empty) {
         return;
     }
@@ -1449,6 +1451,27 @@ fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
     state.qualified.clear();
 }
 
+#[inline]
+fn evaluate_syncmer_shard<I: SyncmerClusterIndex + ?Sized>(
+    state: &mut SyncmerThreadScratch,
+    out_hits: &mut pvault_core::sort::TopKU64Selector,
+    ctx: &SyncmerShardQueryCtx<'_, I>,
+    shard_id: usize,
+    shard_info: RawSyncmerShardMeta,
+    shard_runs: &[ShardRunSlice<'_>],
+) {
+    let mut cached_gate = None;
+    evaluate_syncmer_shard_with_cached_gate(
+        state,
+        out_hits,
+        ctx,
+        shard_id,
+        shard_info,
+        shard_runs,
+        &mut cached_gate,
+    );
+}
+
 /// Trait abstracting `PinnedIndexView` or raw `&[RawClusterMeta]` slices for `SyncmerIndex` Stage 0 prefiltering.
 pub trait SyncmerClusterIndex: Sync {
     fn num_clusters(&self) -> usize;
@@ -1506,6 +1529,327 @@ impl SyncmerClusterIndex for Vec<pvault_core::types::RawClusterMeta> {
     fn cluster_seq_id_range(&self, cid: ClusterId) -> core::ops::Range<u32> {
         self.as_slice().cluster_seq_id_range(cid)
     }
+}
+
+/// Specification for a single Stage-0 syncmer bucket query within a fused batch
+/// (`INV-SYNCMER-FUSED-STAGE0-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct SyncmerBatchQuerySpec<'a> {
+    pub buckets: &'a [SyncmerBucketId],
+    pub query_len: usize,
+    pub excluded_clusters: Option<&'a roaring::RoaringBitmap>,
+    pub shortlist_gate: usize,
+}
+
+struct PreslicedBatchShardRuns<'a> {
+    cell_offsets: Vec<u32>,
+    runs: Vec<ShardRunSlice<'a>>,
+    num_queries: usize,
+}
+
+impl<'a> PreslicedBatchShardRuns<'a> {
+    #[inline]
+    fn shard_has_any_runs(&self, shard_id: usize) -> bool {
+        let base = shard_id * self.num_queries;
+        let start = self.cell_offsets.get(base).copied().unwrap_or(0);
+        let end = self
+            .cell_offsets
+            .get(base + self.num_queries)
+            .copied()
+            .unwrap_or(0);
+        start < end
+    }
+
+    #[inline]
+    fn cell_runs(&self, shard_id: usize, query_idx: usize) -> &[ShardRunSlice<'a>] {
+        let cell = shard_id * self.num_queries + query_idx;
+        let start = self.cell_offsets.get(cell).copied().unwrap_or(0) as usize;
+        let end = self.cell_offsets.get(cell + 1).copied().unwrap_or(0) as usize;
+        self.runs.get(start..end).unwrap_or(&[])
+    }
+}
+
+struct UniqueBatchBucket<'a> {
+    words: &'a [u16],
+    weight: SyncmerHitWeight,
+    group_start: usize,
+    group_end: usize,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "active query count in a Stage-0 batch is <= u16::MAX"
+)]
+fn collect_unique_batch_buckets<'a>(
+    view: SyncmerIndexView<'a>,
+    specs: &[SyncmerBatchQuerySpec<'_>],
+    active_indices: &[usize],
+    num_clusters: usize,
+) -> (Vec<(SyncmerBucketId, u16)>, Vec<UniqueBatchBucket<'a>>) {
+    let total_bucket_refs: usize = active_indices
+        .iter()
+        .map(|&idx| specs[idx].buckets.len())
+        .sum();
+    let mut pairs: Vec<(SyncmerBucketId, u16)> = Vec::with_capacity(total_bucket_refs);
+    for (q_idx, &spec_idx) in active_indices.iter().enumerate() {
+        let q_u16 = q_idx as u16;
+        for &b in specs[spec_idx].buckets {
+            pairs.push((b, q_u16));
+        }
+    }
+    pairs.sort_unstable_by_key(|&(b, q_u16)| (b.get(), q_u16));
+
+    let mut unique_buckets: Vec<UniqueBatchBucket<'a>> = Vec::with_capacity(pairs.len());
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let b = pairs[i].0;
+        let mut j = i + 1;
+        while j < pairs.len() && pairs[j].0 == b {
+            j += 1;
+        }
+        let words = view.bucket_words(b);
+        if !words.is_empty() {
+            let weight = SyncmerHitWeight::from_postings_len(words.len(), num_clusters);
+            unique_buckets.push(UniqueBatchBucket {
+                words,
+                weight,
+                group_start: i,
+                group_end: j,
+            });
+        }
+        i = j;
+    }
+    (pairs, unique_buckets)
+}
+
+fn preslice_batch_bucket_runs_by_shard<'a>(
+    view: SyncmerIndexView<'a>,
+    specs: &[SyncmerBatchQuerySpec<'_>],
+    active_indices: &[usize],
+    num_shards: usize,
+    num_clusters: usize,
+) -> PreslicedBatchShardRuns<'a> {
+    let num_queries = active_indices.len();
+    let (pairs, unique_buckets) =
+        collect_unique_batch_buckets(view, specs, active_indices, num_clusters);
+
+    let num_cells = num_shards * num_queries;
+    let mut cell_offsets = vec![0u32; num_cells + 1];
+    for ub in &unique_buckets {
+        let group = &pairs[ub.group_start..ub.group_end];
+        let mut pos = 0usize;
+        while pos + 2 <= ub.words.len() {
+            let (shard_id, count) = (ub.words[pos] as usize, (ub.words[pos + 1] as usize) + 1);
+            pos += 2;
+            let next_pos = pos.saturating_add(count);
+            if next_pos > ub.words.len() {
+                break;
+            }
+            if shard_id < num_shards {
+                let row_base = shard_id * num_queries;
+                for &(_, q_u16) in group {
+                    cell_offsets[row_base + usize::from(q_u16) + 1] += 1;
+                }
+            }
+            pos = next_pos;
+        }
+    }
+
+    let mut total_runs = 0u32;
+    for slot in &mut cell_offsets {
+        total_runs += *slot;
+        *slot = total_runs;
+    }
+    if total_runs == 0 {
+        return PreslicedBatchShardRuns {
+            cell_offsets,
+            runs: Vec::new(),
+            num_queries,
+        };
+    }
+
+    let mut runs: Vec<ShardRunSlice<'a>> = vec![
+        ShardRunSlice {
+            local_ids: &[],
+            weight: SyncmerHitWeight::UNIT,
+        };
+        total_runs as usize
+    ];
+    for ub in &unique_buckets {
+        let group = &pairs[ub.group_start..ub.group_end];
+        let mut pos = 0usize;
+        while pos + 2 <= ub.words.len() {
+            let (shard_id, count) = (ub.words[pos] as usize, (ub.words[pos + 1] as usize) + 1);
+            pos += 2;
+            let next_pos = pos.saturating_add(count);
+            if next_pos > ub.words.len() {
+                break;
+            }
+            if shard_id < num_shards {
+                let row_base = shard_id * num_queries;
+                let slice = ShardRunSlice {
+                    local_ids: &ub.words[pos..next_pos],
+                    weight: ub.weight,
+                };
+                for &(_, q_u16) in group {
+                    let cell = row_base + usize::from(q_u16);
+                    let dst = cell_offsets[cell] as usize;
+                    runs[dst] = slice;
+                    cell_offsets[cell] += 1;
+                }
+            }
+            pos = next_pos;
+        }
+    }
+    cell_offsets.copy_within(0..num_cells, 1);
+    cell_offsets[0] = 0;
+
+    PreslicedBatchShardRuns {
+        cell_offsets,
+        runs,
+        num_queries,
+    }
+}
+
+fn build_batch_query_ctxs<'a, I: SyncmerClusterIndex + ?Sized>(
+    specs: &[SyncmerBatchQuerySpec<'a>],
+    active_indices: &[usize],
+    index: &'a I,
+    candidate_seqs: Option<&'a roaring::RoaringBitmap>,
+    total_clusters: usize,
+) -> Vec<SyncmerShardQueryCtx<'a, I>> {
+    active_indices
+        .iter()
+        .map(|&spec_idx| {
+            let spec = &specs[spec_idx];
+            let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(spec.query_len);
+            let min_syncmer_hits: u8 =
+                if spec.buckets.len() >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS {
+                    2
+                } else {
+                    1
+                };
+            SyncmerShardQueryCtx {
+                index,
+                candidate_seqs,
+                excluded_clusters: spec.excluded_clusters,
+                min_syncmer_hits,
+                min_centroid_len,
+                max_centroid_len,
+            }
+        })
+        .collect()
+}
+
+/// Evaluates a batch of Stage-0 `SyncmerIndex` bucket queries in a single deduplicated preslicing
+/// pass and a single `(0..num_shards)` Rayon parallel loop (`INV-SYNCMER-FUSED-STAGE0-1`).
+///
+/// Shares `evaluate_shard_candidate_gate` and L2/L3-resident `ClusterDir` metadata across all
+/// queries in each shard while producing per-query candidate lists identical to calling
+/// [`query_syncmer_shortlist_from_buckets`] individually.
+#[must_use]
+pub fn query_syncmer_shortlist_batch<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    specs: &[SyncmerBatchQuerySpec<'_>],
+    index: &I,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Vec<Option<Vec<usize>>> {
+    let mut results: Vec<Option<Vec<usize>>> = vec![None; specs.len()];
+    let total_clusters = index.num_clusters();
+    let num_shards = view.shards().len();
+    if specs.is_empty() || num_shards == 0 {
+        return results;
+    }
+
+    let active_indices: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, spec)| {
+            (spec.query_len >= SYNCMER_BYPASS_QUERY_LEN
+                && total_clusters > spec.shortlist_gate
+                && !spec.buckets.is_empty())
+            .then_some(idx)
+        })
+        .collect();
+    if active_indices.is_empty() {
+        return results;
+    }
+
+    let presliced = preslice_batch_bucket_runs_by_shard(
+        view,
+        specs,
+        &active_indices,
+        num_shards,
+        total_clusters,
+    );
+    if presliced.runs.is_empty() {
+        for &spec_idx in &active_indices {
+            results[spec_idx] = Some(Vec::new());
+        }
+        return results;
+    }
+
+    let query_ctxs = build_batch_query_ctxs(
+        specs,
+        &active_indices,
+        index,
+        candidate_seqs,
+        total_clusters,
+    );
+    let init_selectors = || -> Vec<pvault_core::sort::TopKU64Selector> {
+        active_indices
+            .iter()
+            .map(|&spec_idx| {
+                pvault_core::sort::TopKU64Selector::with_capacity(specs[spec_idx].shortlist_gate)
+            })
+            .collect()
+    };
+
+    let shards_meta = view.shards();
+    let merged_selectors = (0..num_shards)
+        .into_par_iter()
+        .with_min_len(16)
+        .fold(init_selectors, |mut out_selectors, shard_id| {
+            if !presliced.shard_has_any_runs(shard_id) {
+                return out_selectors;
+            }
+            let shard_info = shards_meta[shard_id];
+            with_tls_syncmer_scratch(|state| {
+                let mut cached_gate: Option<ShardCandidateGate> = None;
+                for (q_idx, (ctx, sel)) in
+                    query_ctxs.iter().zip(out_selectors.iter_mut()).enumerate()
+                {
+                    let runs = presliced.cell_runs(shard_id, q_idx);
+                    if runs.is_empty() {
+                        continue;
+                    }
+                    evaluate_syncmer_shard_with_cached_gate(
+                        state,
+                        sel,
+                        ctx,
+                        shard_id,
+                        shard_info,
+                        runs,
+                        &mut cached_gate,
+                    );
+                    if matches!(cached_gate, Some(ShardCandidateGate::Empty)) {
+                        break;
+                    }
+                }
+            });
+            out_selectors
+        })
+        .reduce(init_selectors, |lhs, rhs| {
+            lhs.into_iter()
+                .zip(rhs)
+                .map(|(a, b)| pvault_core::sort::TopKU64Selector::merge(a, b))
+                .collect()
+        });
+
+    for (spec_idx, sel) in active_indices.into_iter().zip(merged_selectors) {
+        results[spec_idx] = Some(sel.into_id_sorted_usize_vec());
+    }
+    results
 }
 
 /// Evaluates Stage-0 `SyncmerIndex` shortlisting from pre-extracted (or PSSM-expanded / `State3Di`)
@@ -1905,5 +2249,89 @@ mod tests {
         // Only clusters 2 and 17 satisfy: in `bm`, >= 2 syncmer hits, and centroid_len in 50..=250
         // (cluster 3 has centroid_len=15 < 50). Each is emitted once despite cluster 2 having 2 seqs in `bm`.
         assert_eq!(shard_hits.into_id_sorted_usize_vec(), vec![2, 17]);
+    }
+
+    #[test]
+    fn test_query_syncmer_shortlist_batch_matches_sequential_per_query_shortlists() {
+        use pvault_core::search::extract_open_syncmers_residues;
+        use pvault_core::types::Residue;
+
+        let parse_seq =
+            |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+        let c0 = parse_seq("MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCP");
+        let c1 = parse_seq("MGDVEKGKKIFIMKCSQCHTVEKGGKHKTGPNLHGLFGRKTGQAPGYSYTAANKNKGII");
+        let c2 = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVW");
+        let centroids = [&c0[..], &c1[..], &c2[..]];
+
+        let mut sink = SyncmerIndexSink::new();
+        let mut clusters = Vec::new();
+        let mut buckets_buf = Vec::new();
+        for (i, c) in centroids.iter().enumerate() {
+            let first_seq_id = u32::try_from(i).expect("fits") * 10;
+            let centroid_len = u16::try_from(c.len()).expect("fits");
+            extract_open_syncmers_residues(c, &mut buckets_buf);
+            sink.append_cluster(first_seq_id, centroid_len, &buckets_buf, None)
+                .expect("append_cluster");
+            clusters.push(RawClusterMeta {
+                first_seq_id,
+                member_count: 10,
+                centroid_len,
+                delta_shard_id: 0,
+                delta_block_len: 0,
+                delta_block_offset: 0,
+                centroid_data_offset: 0,
+            });
+        }
+
+        let index_bytes = sink
+            .build_single_shard_in_memory()
+            .expect("build in memory");
+        let view = SyncmerIndexView::from_validated(&index_bytes).expect("valid SyncmerIndexView");
+
+        let mut b0 = Vec::new();
+        let mut b1 = Vec::new();
+        let mut b2 = Vec::new();
+        extract_open_syncmers_residues(&c0, &mut b0);
+        extract_open_syncmers_residues(&c1, &mut b1);
+        extract_open_syncmers_residues(&c2, &mut b2);
+
+        let specs = [
+            SyncmerBatchQuerySpec {
+                buckets: &b0,
+                query_len: c0.len(),
+                excluded_clusters: None,
+                shortlist_gate: 1,
+            },
+            SyncmerBatchQuerySpec {
+                buckets: &b1,
+                query_len: c1.len(),
+                excluded_clusters: None,
+                shortlist_gate: 1,
+            },
+            SyncmerBatchQuerySpec {
+                buckets: &b2,
+                query_len: c2.len(),
+                excluded_clusters: None,
+                shortlist_gate: 1,
+            },
+        ];
+
+        let expected: Vec<Option<Vec<usize>>> = specs
+            .iter()
+            .map(|sp| {
+                query_syncmer_shortlist_from_buckets(
+                    view,
+                    sp.buckets,
+                    sp.query_len,
+                    &clusters,
+                    None,
+                    sp.excluded_clusters,
+                    sp.shortlist_gate,
+                )
+            })
+            .collect();
+
+        let actual = query_syncmer_shortlist_batch(view, &specs, &clusters, None);
+        assert_eq!(actual, expected);
     }
 }

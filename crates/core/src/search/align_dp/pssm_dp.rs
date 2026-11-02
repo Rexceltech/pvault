@@ -2,12 +2,11 @@
 //! (`pvault_core::search::align_dp::pssm_dp`).
 
 use super::{
-    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, NEG_INF, NEG_INF_PACKED,
-    OverhangMode, Pass1RowQuery, Pass1RowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY,
-    TraceRowQuery, TraceRowState, align_query_to_centroid_with_options, empty_centroid_alignment,
-    init_pass1_first_row, init_trace_first_row, pack_dp_score_only,
-    step_pass1_row_entropy_weighted, step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted,
-    step_trace_row_uniform_gaps, traceback_affine_dp, unpack_dp_stats,
+    AlignerScratch, CentroidAlignment, GAP_EXTEND, NEG_INF, OverhangMode, ScoreOnlyRowState,
+    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
+    align_query_to_centroid_with_options, empty_centroid_alignment, init_score_only_first_row,
+    init_trace_first_row, step_pass1_row_score_only_entropy, step_pass1_row_score_only_uniform,
+    step_trace_row_entropy_weighted, step_trace_row_uniform_gaps, traceback_affine_dp,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
@@ -158,6 +157,22 @@ pub fn align_pssm_to_centroid_with_options(
     opts: PssmAlignmentOptions<'_>,
     scratch: &mut AlignerScratch,
 ) -> Option<CentroidAlignment> {
+    let min_score = if opts.min_pct_id > 0 { 1 } else { i32::MIN };
+    align_pssm_to_centroid_with_score_floor(query, pssm, centroid, opts, min_score, None, scratch)
+}
+
+/// Aligns `query` using `pssm` against `centroid` with an explicit `min_score` Pass-1 gate
+/// and optional precomputed composition bias (`INV-DP-SCORE-GATE-1`).
+#[must_use]
+pub fn align_pssm_to_centroid_with_score_floor(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+    centroid: &[Residue],
+    opts: PssmAlignmentOptions<'_>,
+    min_score: i32,
+    precomputed_comp_bias: Option<&[i8]>,
+    scratch: &mut AlignerScratch,
+) -> Option<CentroidAlignment> {
     if pssm.len() != query.len() {
         return align_query_to_centroid_with_options(
             query,
@@ -172,16 +187,18 @@ pub fn align_pssm_to_centroid_with_options(
     let query_len = query.len();
     let centroid_len = centroid.len();
     if query_len == 0 || centroid_len == 0 {
-        if opts.min_pct_id > 0 {
+        if opts.min_pct_id > 0 || min_score > 0 {
             return None;
         }
         return Some(empty_centroid_alignment(query, centroid));
     }
 
-    if opts.comp_bias == CompositionBiasMode::LocalSlidingWindow20 {
-        compute_local_composition_bias(query, &mut scratch.comp_bias);
-    } else {
-        scratch.comp_bias.clear();
+    if precomputed_comp_bias.is_none() {
+        if opts.comp_bias == CompositionBiasMode::LocalSlidingWindow20 {
+            compute_local_composition_bias(query, &mut scratch.comp_bias);
+        } else {
+            scratch.comp_bias.clear();
+        }
     }
 
     let entropy_bins = match opts.scoring_mode {
@@ -189,13 +206,21 @@ pub fn align_pssm_to_centroid_with_options(
         ScoringMode::StandardBlosum62 => None,
     };
 
-    if opts.min_pct_id > 0 && u16::try_from(query_len.min(centroid_len)).is_ok() {
-        let end_stats =
-            score_and_stats_pass1_pssm_with_options(query, pssm, centroid, entropy_bins, scratch);
-        let pct_id = (usize::from(end_stats.matches) * 100)
-            .checked_div(usize::from(end_stats.aligned_cols))
-            .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
-        if pct_id < opts.min_pct_id {
+    let effective_min_score = if opts.min_pct_id > 0 {
+        min_score.max(1)
+    } else {
+        min_score
+    };
+    if effective_min_score > i32::MIN {
+        let end_score = score_pass1_pssm_with_options(
+            query,
+            pssm,
+            centroid,
+            precomputed_comp_bias,
+            entropy_bins,
+            scratch,
+        );
+        if end_score < effective_min_score {
             return None;
         }
     }
@@ -204,13 +229,14 @@ pub fn align_pssm_to_centroid_with_options(
         query,
         pssm,
         centroid,
+        precomputed_comp_bias,
         entropy_bins,
         scratch,
     );
     if let Some(bins) = opts.centroid_entropy_bins {
         aln.core_pct_id = aln.compute_core_pct_id(bins);
     }
-    (aln.pct_id >= opts.min_pct_id).then_some(aln)
+    (aln.pct_id >= opts.min_pct_id && aln.score >= effective_min_score).then_some(aln)
 }
 
 /// Aligns `query` using `pssm` against the unpacked centroid currently stored in `scratch.target_aa`
@@ -225,17 +251,41 @@ pub fn align_pssm_to_scratch_target_with_options(
     centroid_entropy_bins: Option<&[EntropyBin]>,
     scratch: &mut AlignerScratch,
 ) -> Option<CentroidAlignment> {
-    let target_aa = core::mem::take(&mut scratch.target_aa);
-    let res = align_pssm_to_centroid_with_options(
+    let min_score = if min_pct_id > 0 { 1 } else { i32::MIN };
+    align_pssm_to_scratch_target_with_score_floor(
         query,
         pssm,
-        &target_aa,
         PssmAlignmentOptions {
             min_pct_id,
             comp_bias,
             scoring_mode,
             centroid_entropy_bins,
         },
+        min_score,
+        None,
+        scratch,
+    )
+}
+
+/// Aligns `query` using `pssm` against `scratch.target_aa` with an explicit `min_score` Pass-1 gate
+/// and optional precomputed composition bias (`INV-DP-SCORE-GATE-1`).
+#[must_use]
+pub fn align_pssm_to_scratch_target_with_score_floor(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+    opts: PssmAlignmentOptions<'_>,
+    min_score: i32,
+    precomputed_comp_bias: Option<&[i8]>,
+    scratch: &mut AlignerScratch,
+) -> Option<CentroidAlignment> {
+    let target_aa = core::mem::take(&mut scratch.target_aa);
+    let res = align_pssm_to_centroid_with_score_floor(
+        query,
+        pssm,
+        &target_aa,
+        opts,
+        min_score,
+        precomputed_comp_bias,
         scratch,
     );
     scratch.target_aa = target_aa;
@@ -243,63 +293,61 @@ pub fn align_pssm_to_scratch_target_with_options(
 }
 
 #[inline]
-fn score_and_stats_pass1_pssm_with_options(
+fn score_pass1_pssm_with_options(
     query: &[Residue],
     pssm: &QueryPssmProfile,
     centroid: &[Residue],
+    precomputed_comp_bias: Option<&[i8]>,
     entropy_bins: Option<&[EntropyBin]>,
     scratch: &mut AlignerScratch,
-) -> DpPathStats {
+) -> i32 {
     let query_len = query.len();
     let centroid_len = centroid.len();
     let stride = centroid_len + 1;
 
-    scratch.h_packed.clear();
-    scratch.h_packed.resize(stride, NEG_INF_PACKED);
-    scratch.f_packed.clear();
-    scratch.f_packed.resize(stride, NEG_INF_PACKED);
+    scratch.h_row.clear();
+    scratch.h_row.resize(stride, NEG_INF);
+    scratch.f_row.clear();
+    scratch.f_row.resize(stride, NEG_INF);
 
-    let h_packed = &mut scratch.h_packed[..stride];
-    let f_packed = &mut scratch.f_packed[..stride];
-    let comp_bias = &scratch.comp_bias;
+    let h_row = &mut scratch.h_row[..stride];
+    let f_row = &mut scratch.f_row[..stride];
+    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
     let overhang = OverhangMode::for_lengths(query_len, centroid_len);
-    init_pass1_first_row(h_packed, centroid_len, overhang);
+    init_score_only_first_row(h_row, centroid_len, overhang);
 
-    for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
+    for q_idx in 0..query_len {
         let is_last_q = q_idx + 1 == query_len;
         let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
-        let q_aa = q_res.as_usize();
         let scores_q = pssm.row(q_idx);
-        let prev_h_diag = h_packed[0];
+        let prev_h_diag = h_row[0];
 
-        if overhang.free_query_overhang() {
-            h_packed[0] = 0;
+        h_row[0] = if overhang.free_query_overhang() {
+            0
         } else {
-            let q_row_i32 = i32::try_from(q_idx + 1).unwrap_or(i32::MAX);
-            h_packed[0] = pack_dp_score_only(q_row_i32 * GAP_EXTEND);
-        }
-        f_packed[0] = NEG_INF_PACKED;
+            i32::try_from(q_idx + 1).unwrap_or(i32::MAX) * GAP_EXTEND
+        };
+        f_row[0] = NEG_INF;
 
-        let row_q = Pass1RowQuery {
+        let row_q = TraceRowQuery {
             scores_q,
-            q_aa,
             q_bias,
             is_last_q,
             overhang,
         };
-        let row_state = Pass1RowState {
+        let row_state = ScoreOnlyRowState {
             prev_h_diag,
-            h_packed,
-            f_packed,
+            h_row,
+            f_row,
         };
         if let Some(bins) = entropy_bins {
-            step_pass1_row_entropy_weighted(centroid, bins, row_q, row_state);
+            step_pass1_row_score_only_entropy(centroid, bins, row_q, row_state);
         } else {
-            step_pass1_row_uniform_gaps(centroid, row_q, row_state);
+            step_pass1_row_score_only_uniform(centroid, row_q, row_state);
         }
     }
 
-    unpack_dp_stats(h_packed[centroid_len])
+    h_row[centroid_len]
 }
 
 #[inline]
@@ -307,6 +355,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
     query: &[Residue],
     pssm: &QueryPssmProfile,
     centroid: &[Residue],
+    precomputed_comp_bias: Option<&[i8]>,
     entropy_bins: Option<&[EntropyBin]>,
     scratch: &mut AlignerScratch,
 ) -> CentroidAlignment {
@@ -326,7 +375,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
     let trace = &mut scratch.trace[..trace_len];
     let h_row = &mut scratch.h_row[..stride];
     let f_row = &mut scratch.f_row[..stride];
-    let comp_bias = &scratch.comp_bias;
+    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
     let overhang = OverhangMode::for_lengths(query_len, centroid_len);
 
     init_trace_first_row(h_row, trace, centroid_len, overhang);

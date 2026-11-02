@@ -297,6 +297,21 @@ impl<S: VaultStorage> VaultService<S> {
         filter: &MetadataFilterSpec,
         cluster_limit: NonZeroU32,
     ) -> anyhow::Result<SearchResultWithBitmap<HomologSearchDto>> {
+        self.search_homologs_with_optional_seeds(query_seq, params, filter, cluster_limit, 0)
+            .map(|(res, _)| res)
+    }
+
+    pub(super) fn search_homologs_with_optional_seeds(
+        &self,
+        query_seq: &str,
+        params: &HomologSearchParams<'_>,
+        filter: &MetadataFilterSpec,
+        cluster_limit: NonZeroU32,
+        max_seeds: usize,
+    ) -> anyhow::Result<(
+        SearchResultWithBitmap<HomologSearchDto>,
+        Vec<crate::reader::SeedCentroidEntry>,
+    )> {
         let residues: Vec<Residue> = query_seq
             .bytes()
             .filter(|b| !b.is_ascii_whitespace() && *b != b'-')
@@ -328,6 +343,12 @@ impl<S: VaultStorage> VaultService<S> {
         let hits = self
             .reader
             .search_homologous_clusters_with_params(&residues, &merged_params);
+        let seeds = if max_seeds > 0 {
+            self.reader
+                .extract_seed_centroids(&residues, &hits, max_seeds)
+        } else {
+            Vec::new()
+        };
 
         let view = self.reader.index_view();
         let mut ranges: Vec<core::ops::Range<u32>> = hits
@@ -364,10 +385,13 @@ impl<S: VaultStorage> VaultService<S> {
             clusters,
         };
 
-        Ok(SearchResultWithBitmap {
-            dto,
-            matched_bitmap,
-        })
+        Ok((
+            SearchResultWithBitmap {
+                dto,
+                matched_bitmap,
+            },
+            seeds,
+        ))
     }
 
     fn map_homolog_cluster_hit(

@@ -74,18 +74,6 @@ fn vg_fixture() -> &'static VaultGroupBenchFixture {
         let u30_hdr = u30.index_view().header();
         let env_hdr = env.index_view().header();
 
-        // Pre-warm lazy `OnceLock` length-bucket bitmaps and superkingdom rank LUTs on both vaults
-        // (`INV-BENCH-WARM-ONCELOCK`) so single-pass Callgrind `--test` runs measure steady-state
-        // query execution rather than one-time server startup initialization.
-        let seed_bm = roaring::RoaringBitmap::from([0u32]);
-        for reader in [&u30, &env] {
-            let meta = reader.metadata();
-            for bucket in pvault_core::types::LengthBucket::ALL {
-                let _ = meta.bitmap_for_length_bucket(bucket);
-            }
-            let _ = meta.tax_and_superkingdom_summary_for_bitmap(&seed_bm, 5, 4);
-        }
-
         VaultGroupBenchFixture {
             u30_acc,
             env_acc,
@@ -100,6 +88,22 @@ fn vg_fixture() -> &'static VaultGroupBenchFixture {
             env_num_clusters: env_hdr.num_clusters,
         }
     })
+}
+
+fn warm_vg_metadata_caches() {
+    static WARMED: OnceLock<()> = OnceLock::new();
+    WARMED.get_or_init(|| {
+        let u30 = common::uniref30_reader();
+        let env = common::envdb_reader();
+        let seed_bm = roaring::RoaringBitmap::from([0u32]);
+        for reader in [&u30, &env] {
+            let meta = reader.metadata();
+            for bucket in pvault_core::types::LengthBucket::ALL {
+                let _ = meta.bitmap_for_length_bucket(bucket);
+            }
+            let _ = meta.tax_and_superkingdom_summary_for_bitmap(&seed_bm, 5, 4);
+        }
+    });
 }
 
 fn bench_vault_group_lookup(c: &mut Criterion) {
@@ -282,6 +286,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     }
     common::ensure_rayon_pool();
     let fx = vg_fixture();
+    warm_vg_metadata_caches();
     let combined_clusters = fx.u30_num_clusters + fx.env_num_clusters;
     let combined_seqs = fx.u30_num_seqs + fx.env_num_seqs;
 

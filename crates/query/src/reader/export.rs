@@ -294,10 +294,26 @@ fn select_filtered_member_ids<S: VaultStorage>(
     };
 
     if is_unconstrained {
+        if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. })
+            && (meta.member_count as usize) > cap
+        {
+            let empty_bm = roaring::RoaringBitmap::new();
+            return Ok(crate::colabfold::select_coverage_aware_range_ids(
+                reader, cluster_id, meta, 100, cap, &empty_bm,
+            ));
+        }
         let count = u32::try_from((meta.member_count as usize).min(cap)).unwrap_or(u32::MAX);
         Ok((meta.first_seq_id..meta.first_seq_id.saturating_add(count)).collect())
     } else {
         let bm = reader.filter_cluster_members(cluster_id, &query.filter)?;
+        let bm_len = usize::try_from(bm.len()).unwrap_or(usize::MAX);
+        if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. }) && bm_len > cap {
+            let all_filtered: Vec<u32> = bm.iter().collect();
+            return Ok(crate::colabfold::select_strided_slice_ids(
+                &all_filtered,
+                cap,
+            ));
+        }
         Ok(bm.iter().take(cap).collect())
     }
 }

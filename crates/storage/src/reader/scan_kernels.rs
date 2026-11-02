@@ -1299,12 +1299,21 @@ pub fn merge_disjoint_roaring_pair(mut lhs: RoaringBitmap, rhs: RoaringBitmap) -
 /// Guarantees that each `65,536`-sequence container key `(seq_id >> 16) as u16` is flushed at most
 /// once in strictly ascending container-key order, scanning and zeroing only the active dirty word
 /// slice `block_words[dirty_word_min..=dirty_word_max]`.
+/// Maximum number of disjoint monotonic runs buffered per 65,536-sequence container before
+/// spilling to `block_words` (`INV-SCAN-SPARSE-ACCUM-1`).
+const MAX_SPARSE_CONTAINER_RUNS: usize = 64;
+
+/// Maximum total elements across `>= 2` disjoint sparse runs in a container before spilling to
+/// `block_words`, keeping multi-run `try_push` flushes strictly bounded (`INV-SCAN-SPARSE-ACCUM-1`).
+const MAX_SPARSE_MULTI_RUN_ELEMS: usize = 256;
+
 struct RoaringRunAccumulator {
     fragments: Vec<RoaringBitmap>,
     run_bm: RoaringBitmap,
-    run_start: u32,
-    run_end: u32,
-    block_key: u16,
+    active_key: u16,
+    sparse_len: usize,
+    sparse_elems: usize,
+    sparse_runs: [(u32, u32); MAX_SPARSE_CONTAINER_RUNS],
     block_dirty: bool,
     dirty_word_min: usize,
     dirty_word_max: usize,
@@ -1317,9 +1326,10 @@ impl RoaringRunAccumulator {
         Self {
             fragments: Vec::new(),
             run_bm: RoaringBitmap::new(),
-            run_start: 0,
-            run_end: 0,
-            block_key: 0,
+            active_key: 0,
+            sparse_len: 0,
+            sparse_elems: 0,
+            sparse_runs: [(0, 0); MAX_SPARSE_CONTAINER_RUNS],
             block_dirty: false,
             dirty_word_min: 1024,
             dirty_word_max: 0,
@@ -1371,12 +1381,25 @@ impl RoaringRunAccumulator {
     }
 
     #[inline]
-    fn flush_pending_run(&mut self) {
-        if self.run_start < self.run_end {
-            flush_monotonic_run(&mut self.run_bm, self.run_start, self.run_end);
-            self.run_start = 0;
-            self.run_end = 0;
+    fn flush_sparse_runs(&mut self) {
+        if self.sparse_len == 0 {
+            return;
         }
+        if self.sparse_len == 1 {
+            let (s, e) = self.sparse_runs[0];
+            flush_monotonic_run(&mut self.run_bm, s, e);
+        } else {
+            for idx in 0..self.sparse_len {
+                let (s, e) = self.sparse_runs[idx];
+                for seq_id in s..e {
+                    if self.run_bm.try_push(seq_id).is_err() {
+                        self.run_bm.insert(seq_id);
+                    }
+                }
+            }
+        }
+        self.sparse_len = 0;
+        self.sparse_elems = 0;
     }
 
     #[inline]
@@ -1390,7 +1413,7 @@ impl RoaringRunAccumulator {
             clippy::cast_possible_truncation,
             reason = "min_w < 1024 fits in u32 without truncation"
         )]
-        let base_seq = (u32::from(self.block_key) << 16) + (min_w as u32) * 64;
+        let base_seq = (u32::from(self.active_key) << 16) + (min_w as u32) * 64;
         let dirty_words = &mut self.block_words[min_w..=max_w];
         let bytes: &[u8] = bytemuck::cast_slice(dirty_words);
         let block_bm = RoaringBitmap::from_lsb0_bytes(base_seq, bytes);
@@ -1404,116 +1427,159 @@ impl RoaringRunAccumulator {
     }
 
     #[inline]
-    fn ensure_block_for_key(&mut self, key: u16) {
-        if !self.block_dirty || self.block_key != key || self.run_start < self.run_end {
-            self.prepare_block_for_key_cold(key);
+    fn flush_active_container(&mut self) {
+        if self.sparse_len > 0 {
+            self.flush_sparse_runs();
+        }
+        if self.block_dirty {
+            self.flush_active_block();
         }
     }
 
     #[inline(never)]
-    fn prepare_block_for_key_cold(&mut self, key: u16) {
-        let key_base_seq = u32::from(key) << 16;
-        let mut fold_range: Option<(usize, usize)> = None;
-        if self.run_start < self.run_end {
-            if self.run_start < key_base_seq {
-                let prefix_end = self.run_end.min(key_base_seq);
-                flush_monotonic_run(&mut self.run_bm, self.run_start, prefix_end);
+    fn spill_sparse_to_block(&mut self) {
+        let base_seq = u32::from(self.active_key) << 16;
+        let count = self.sparse_len;
+        self.sparse_len = 0;
+        self.sparse_elems = 0;
+        for idx in 0..count {
+            let (s, e) = self.sparse_runs[idx];
+            self.set_block_bit_range((s - base_seq) as usize, (e - base_seq) as usize);
+        }
+    }
+
+    #[inline]
+    fn push_in_container_range(&mut self, key: u16, start: u32, end: u32) {
+        if self.active_key != key {
+            self.flush_active_container();
+            self.active_key = key;
+        }
+        if self.block_dirty {
+            let base_seq = u32::from(key) << 16;
+            self.set_block_bit_range((start - base_seq) as usize, (end - base_seq) as usize);
+            return;
+        }
+        let span_len = (end - start) as usize;
+        if self.sparse_len == 0 {
+            self.sparse_runs[0] = (start, end);
+            self.sparse_len = 1;
+            self.sparse_elems = span_len;
+            return;
+        }
+        let last_idx = self.sparse_len - 1;
+        let (prev_start, prev_end) = self.sparse_runs[last_idx];
+        if start < prev_start {
+            self.spill_sparse_to_block();
+            let base_seq = u32::from(key) << 16;
+            self.set_block_bit_range((start - base_seq) as usize, (end - base_seq) as usize);
+            return;
+        }
+        if start <= prev_end {
+            if end > prev_end {
+                self.sparse_elems += (end - prev_end) as usize;
+                self.sparse_runs[last_idx].1 = end;
             }
-            if self.run_end > key_base_seq {
-                let in_key_start = self.run_start.max(key_base_seq);
-                let bit_start = (in_key_start - key_base_seq) as usize;
-                let bit_end = ((self.run_end - key_base_seq) as usize).min(65_536);
-                if bit_start < bit_end {
-                    fold_range = Some((bit_start, bit_end));
-                }
+            if self.sparse_len > 1 && self.sparse_elems > MAX_SPARSE_MULTI_RUN_ELEMS {
+                self.spill_sparse_to_block();
             }
-            self.run_start = 0;
-            self.run_end = 0;
+            return;
         }
-        if self.block_dirty && self.block_key != key {
-            self.flush_active_block();
-        }
-        if !self.block_dirty {
-            self.block_key = key;
-        }
-        if let Some((bit_start, bit_end)) = fold_range {
-            self.set_block_bit_range(bit_start, bit_end);
+        let next_elems = self.sparse_elems + span_len;
+        if self.sparse_len < MAX_SPARSE_CONTAINER_RUNS && next_elems <= MAX_SPARSE_MULTI_RUN_ELEMS {
+            self.sparse_runs[self.sparse_len] = (start, end);
+            self.sparse_len += 1;
+            self.sparse_elems = next_elems;
+        } else {
+            self.spill_sparse_to_block();
+            let base_seq = u32::from(key) << 16;
+            self.set_block_bit_range((start - base_seq) as usize, (end - base_seq) as usize);
         }
     }
 
     #[inline]
     fn push_id(&mut self, raw_id: u32) {
         let key = (raw_id >> 16) as u16;
-        if self.block_dirty && self.block_key == key {
+        if self.active_key == key && self.block_dirty {
             let bit = (raw_id & 0xFFFF) as usize;
             self.or_block_word(bit >> 6, 1u64 << (bit & 63));
         } else {
-            self.push_range(raw_id, raw_id.saturating_add(1));
+            self.push_in_container_range(key, raw_id, raw_id + 1);
         }
     }
 
     #[inline]
-    fn push_range(&mut self, mut start: u32, end: u32) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "cur and chunk_end_u64 are bounded by end <= u32::MAX"
+    )]
+    fn push_range(&mut self, start: u32, end: u32) {
         if start >= end {
             return;
         }
-        if self.block_dirty {
-            let block_start_seq = u32::from(self.block_key) << 16;
-            let block_end_seq = (u32::from(self.block_key) + 1) << 16;
-            if start >= block_start_seq && start < block_end_seq {
-                let in_block_end = end.min(block_end_seq);
-                self.set_block_bit_range(
-                    (start - block_start_seq) as usize,
-                    (in_block_end - block_start_seq) as usize,
-                );
-                if end <= block_end_seq {
-                    return;
-                }
-                start = block_end_seq;
-            }
-            self.flush_active_block();
+        let start_key = (start >> 16) as u16;
+        let last_key = ((end - 1) >> 16) as u16;
+        if start_key == last_key {
+            self.push_in_container_range(start_key, start, end);
+            return;
         }
-        if self.run_start < self.run_end {
-            if start == self.run_end {
-                self.run_end = end;
-                return;
-            }
-            let start_key = (start >> 16) as u16;
-            let prev_end_key = ((self.run_end - 1) >> 16) as u16;
-            if start_key == prev_end_key {
-                self.prepare_block_for_key_cold(start_key);
-                let block_start_seq = u32::from(start_key) << 16;
-                let block_end_seq = (u32::from(start_key) + 1) << 16;
-                let in_block_end = end.min(block_end_seq);
-                self.set_block_bit_range(
-                    (start - block_start_seq) as usize,
-                    (in_block_end - block_start_seq) as usize,
-                );
-                if end <= block_end_seq {
-                    return;
-                }
-                start = block_end_seq;
-                self.flush_active_block();
-            } else {
-                flush_monotonic_run(&mut self.run_bm, self.run_start, self.run_end);
-            }
+        let mut cur = u64::from(start);
+        let end_u64 = u64::from(end);
+        while cur < end_u64 {
+            let key = (cur >> 16) as u16;
+            let next_boundary = ((cur >> 16) + 1) << 16;
+            let chunk_end_u64 = end_u64.min(next_boundary);
+            self.push_in_container_range(key, cur as u32, chunk_end_u64 as u32);
+            cur = chunk_end_u64;
         }
-        self.run_start = start;
-        self.run_end = end;
     }
 
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "SeqDir count is bounded by u32::MAX, so cur fits in u32 and (cur >> 16) fits in u16"
+    )]
     fn push_chunk64_mask(&mut self, cur: usize, mask: u64) {
         if mask == 0 {
             return;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "SeqDir count is bounded by u32::MAX, so (cur >> 16) fits in u16"
-        )]
         let key = (cur >> 16) as u16;
-        self.ensure_block_for_key(key);
+        if self.active_key != key {
+            self.flush_active_container();
+            self.active_key = key;
+        }
         let bit_in_container = cur & 0xFFFF;
+        if !self.block_dirty && bit_in_container + 64 <= 65_536 {
+            let ones = mask.count_ones() as usize;
+            let base_id = cur as u32;
+            let first_seq_id = base_id + mask.trailing_zeros();
+            let is_monotonic =
+                self.sparse_len == 0 || first_seq_id >= self.sparse_runs[self.sparse_len - 1].1;
+            if is_monotonic
+                && self.sparse_len + ones <= MAX_SPARSE_CONTAINER_RUNS
+                && self.sparse_elems + ones <= MAX_SPARSE_MULTI_RUN_ELEMS
+            {
+                let mut m = mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    let seq_id = base_id + bit;
+                    m &= m - 1;
+                    if self.sparse_len > 0 && self.sparse_runs[self.sparse_len - 1].1 == seq_id {
+                        self.sparse_runs[self.sparse_len - 1].1 = seq_id + 1;
+                    } else {
+                        self.sparse_runs[self.sparse_len] = (seq_id, seq_id + 1);
+                        self.sparse_len += 1;
+                    }
+                    self.sparse_elems += 1;
+                }
+                return;
+            }
+            if self.sparse_len > 0 {
+                self.spill_sparse_to_block();
+            }
+        } else if self.sparse_len > 0 {
+            self.spill_sparse_to_block();
+        }
+
         let word_idx = bit_in_container >> 6;
         let bit_shift = bit_in_container & 63;
 
@@ -1527,7 +1593,7 @@ impl RoaringRunAccumulator {
                     self.or_block_word(word_idx + 1, hi_bits);
                 } else {
                     self.flush_active_block();
-                    self.block_key = key.wrapping_add(1);
+                    self.active_key = key.wrapping_add(1);
                     self.or_block_word(0, hi_bits);
                 }
             }
@@ -1605,8 +1671,7 @@ impl RoaringRunAccumulator {
 
     #[inline]
     fn finish(mut self) -> RoaringBitmap {
-        self.flush_pending_run();
-        self.flush_active_block();
+        self.flush_active_container();
         if self.fragments.is_empty() {
             return self.run_bm;
         }
@@ -3082,5 +3147,43 @@ mod tests {
             }
             assert_eq!(actual, expected, "Mismatch for bounds={bounds:?}");
         }
+    }
+
+    #[test]
+    fn roaring_run_accumulator_sparse_multi_run_flushes_without_block_words_and_spills_on_overflow()
+    {
+        let mut acc = RoaringRunAccumulator::new();
+        let mut expected = RoaringBitmap::new();
+
+        // Push 10 disjoint sparse runs and 2 sparse chunk64 masks inside container 0 (total <= 64 runs, <= 256 elems)
+        for i in 0..10u32 {
+            let s = i * 20;
+            let e = s + 4;
+            acc.push_range(s, e);
+            expected.insert_range(s..e);
+        }
+        acc.push_chunk64_mask(512, 0b1010_0101);
+        for bit in [0u32, 2, 5, 7] {
+            expected.insert(512 + bit);
+        }
+        assert!(
+            !acc.block_dirty && acc.fragments.is_empty(),
+            "Sparse container runs (<= 64 runs, <= 256 elems) must stay on stack without dirtying block_words"
+        );
+        let actual_sparse = acc.finish();
+        assert_eq!(actual_sparse, expected);
+
+        // Now exceed MAX_SPARSE_MULTI_RUN_ELEMS (256) in a single container and verify seamless spill to block_words
+        let mut dense_acc = RoaringRunAccumulator::new();
+        let mut dense_expected = RoaringBitmap::new();
+        dense_acc.push_range(10, 150);
+        dense_expected.insert_range(10..150);
+        dense_acc.push_range(200, 360);
+        dense_expected.insert_range(200..360);
+        assert!(
+            dense_acc.block_dirty,
+            "> 256 multi-run elements in one container must spill cleanly to block_words"
+        );
+        assert_eq!(dense_acc.finish(), dense_expected);
     }
 }

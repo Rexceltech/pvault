@@ -9,7 +9,7 @@ use crate::service::{
     FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec,
     PrositeSearchDto, SequenceLookupRecordDto, VaultService,
 };
-use pvault_core::search::compute_karlin_altschul_stats;
+use pvault_core::search::{HomologSearchPassMode, compute_karlin_altschul_stats};
 use pvault_core::types::{SeqId, TaxId};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -346,6 +346,28 @@ pub fn federated_search_prosite<S: VaultStorage, N: AsRef<str> + Sync>(
     })
 }
 
+fn rescale_and_tag_federated_dto(
+    vname_str: &str,
+    mut dto: HomologSearchDto,
+    combined_total_residues: u64,
+    max_e_value: Option<pvault_core::search::EValueThreshold>,
+) -> HomologSearchDto {
+    let q_len_u16 = u16::try_from(dto.query_len).unwrap_or(u16::MAX);
+    dto.clusters.retain_mut(|hit| {
+        hit.vault = Some(vname_str.to_owned());
+        let ka = compute_karlin_altschul_stats(
+            hit.alignment_score,
+            q_len_u16,
+            hit.centroid_len,
+            combined_total_residues,
+        );
+        hit.bit_score = ka.bit_score;
+        hit.e_value = ka.e_value;
+        max_e_value.is_none_or(|max_ev| hit.e_value <= max_ev.get())
+    });
+    dto
+}
+
 /// Federated homology search across multiple named `.pvault` services (`rayon` parallel fan-out)
 /// with global Karlin-Altschul E-value rescaling over the combined residue search space.
 pub fn federated_search_homologs<S: VaultStorage, N: AsRef<str> + Sync>(
@@ -395,33 +417,58 @@ pub fn federated_search_homologs<S: VaultStorage, N: AsRef<str> + Sync>(
         .fold(0u64, u64::saturating_add)
         .max(1);
 
-    let per_vault: Vec<HomologSearchDto> = services
-        .par_iter()
-        .map(|(vname, svc)| {
-            let vname_str = vname.as_ref();
-            let mut local_params = params.clone();
-            local_params.max_e_value = None;
-            let mut dto = svc
-                .search_homologs_with_params(query_seq, &local_params, filter, cluster_limit)?
-                .dto;
-            let q_len_u16 = u16::try_from(dto.query_len).unwrap_or(u16::MAX);
-            dto.clusters.retain_mut(|hit| {
-                hit.vault = Some(vname_str.to_owned());
-                let ka = compute_karlin_altschul_stats(
-                    hit.alignment_score,
-                    q_len_u16,
-                    hit.centroid_len,
+    let run_vault_slice = |slice: &[(N, VaultService<S>)],
+                           bridged_seeds: &[crate::reader::SeedCentroidEntry]|
+     -> anyhow::Result<Vec<HomologSearchDto>> {
+        slice
+            .par_iter()
+            .map(|(vname, svc)| {
+                let mut local_params = params.clone();
+                local_params.max_e_value = None;
+                if !bridged_seeds.is_empty() {
+                    local_params.external_seed_centroids = bridged_seeds;
+                }
+                let dto = svc
+                    .search_homologs_with_params(query_seq, &local_params, filter, cluster_limit)?
+                    .dto;
+                Ok(rescale_and_tag_federated_dto(
+                    vname.as_ref(),
+                    dto,
                     combined_total_residues,
-                );
-                hit.bit_score = ka.bit_score;
-                hit.e_value = ka.e_value;
-                params
-                    .max_e_value
-                    .is_none_or(|max_ev| hit.e_value <= max_ev.get())
-            });
-            Ok(dto)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+                    params.max_e_value,
+                ))
+            })
+            .collect()
+    };
+
+    let should_bridge_seeds = params.pass_mode != HomologSearchPassMode::SinglePassFast
+        && params.external_seed_centroids.is_empty();
+
+    let per_vault: Vec<HomologSearchDto> = if should_bridge_seeds {
+        let (primary_name, primary_svc) = &services[0];
+        let mut primary_params = params.clone();
+        primary_params.max_e_value = None;
+        let (primary_res, primary_seeds) = primary_svc.search_homologs_with_optional_seeds(
+            query_seq,
+            &primary_params,
+            filter,
+            cluster_limit,
+            64,
+        )?;
+        let primary_dto = rescale_and_tag_federated_dto(
+            primary_name.as_ref(),
+            primary_res.dto,
+            combined_total_residues,
+            params.max_e_value,
+        );
+        let companion_dtos = run_vault_slice(&services[1..], &primary_seeds)?;
+        let mut all = Vec::with_capacity(services.len());
+        all.push(primary_dto);
+        all.extend(companion_dtos);
+        all
+    } else {
+        run_vault_slice(services, &[])?
+    };
 
     Ok(merge_federated_homolog_dtos(
         per_vault,
@@ -451,11 +498,19 @@ fn merge_federated_homolog_dtos(
         all_clusters.extend(dto.clusters);
     }
 
+    let is_direct_hit = |hit: &HomologClusterHitDto| -> bool {
+        hit.pct_id_to_query >= min_pct_id
+            || hit.pct_id_aligned >= min_pct_id
+            || hit.core_pct_id >= min_pct_id
+    };
     all_clusters.sort_unstable_by(|a, b| {
-        a.e_value
-            .total_cmp(&b.e_value)
+        is_direct_hit(b)
+            .cmp(&is_direct_hit(a))
+            .then_with(|| a.e_value.total_cmp(&b.e_value))
             .then_with(|| b.bit_score.total_cmp(&a.bit_score))
             .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+            .then_with(|| b.pct_id_aligned.cmp(&a.pct_id_aligned))
+            .then_with(|| b.cov_query.cmp(&a.cov_query))
             .then_with(|| a.vault.cmp(&b.vault))
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
     });

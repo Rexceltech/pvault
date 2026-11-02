@@ -555,7 +555,9 @@ impl HomologSortOrder {
             Self::ScoreDesc => b
                 .bit_score
                 .total_cmp(&a.bit_score)
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score)),
+                .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+                .then_with(|| b.pct_id_aligned.cmp(&a.pct_id_aligned))
+                .then_with(|| b.cov_query.cmp(&a.cov_query)),
             Self::PctIdDesc
             | Self::CovQueryDesc
             | Self::MemberCountDesc
