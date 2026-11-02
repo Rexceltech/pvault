@@ -9,11 +9,10 @@ use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_wi
 use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
-    MAX_PSSM_EXPANDED_SYNCMER_BUCKETS, MotifSpan, PrefilterScore, PrositePattern,
-    PssmSyncmerExpansionConfig, QueryKmerScorer, QueryPssmProfile, ScoringMode,
-    align_pssm_to_scratch_target_with_options, align_query_to_centroid_with_options,
-    align_query_to_scratch_target_with_options, compute_karlin_altschul_stats,
-    expand_pssm_open_syncmers, extract_open_syncmers_residues, homolog_centroid_len_bounds,
+    MotifSpan, PrefilterScore, PrositePattern, PssmSyncmerExpansionConfig, QueryKmerScorer,
+    QueryPssmProfile, ScoringMode, align_pssm_to_scratch_target_with_options,
+    align_query_to_centroid_with_options, align_query_to_scratch_target_with_options,
+    compute_karlin_altschul_stats, expand_pssm_open_syncmers, homolog_centroid_len_bounds,
     with_tls_aligner_scratch,
 };
 use pvault_core::types::{
@@ -808,24 +807,34 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     ) -> Vec<u32> {
         let candidate_seqs = self.params.candidate_seqs;
         let syncmer_indices = select_strided_indices(seed_centroids.len(), MAX_PASS2_SYNCMER_SEEDS);
+        let mut cand_bitmap = RoaringBitmap::new();
+        for idx in syncmer_indices {
+            if let Some(cands) = query_syncmer_shortlist(
+                syncmer_view,
+                &seed_centroids[idx].residues,
+                view,
+                candidate_seqs,
+            ) {
+                for c_idx in cands {
+                    let cid_u32 = c_idx as u32;
+                    if !seen_clusters.contains(cid_u32) {
+                        cand_bitmap.insert(cid_u32);
+                    }
+                }
+            }
+        }
         let mut expanded_buckets = Vec::new();
         expand_pssm_open_syncmers(
             self.query,
             pssm,
-            PssmSyncmerExpansionConfig::default(),
+            PssmSyncmerExpansionConfig {
+                min_alt_log_odds: 4,
+                max_mutations_per_window: 1,
+                max_total_buckets: 256,
+            },
             &mut expanded_buckets,
         );
-        let mut seed_buckets = Vec::new();
-        for idx in syncmer_indices {
-            seed_buckets.clear();
-            extract_open_syncmers_residues(&seed_centroids[idx].residues, &mut seed_buckets);
-            expanded_buckets.extend_from_slice(&seed_buckets);
-        }
-        expanded_buckets.sort_unstable();
-        expanded_buckets.dedup();
-        expanded_buckets.truncate(MAX_PSSM_EXPANDED_SYNCMER_BUCKETS);
-
-        query_syncmer_shortlist_from_buckets(
+        if let Some(pssm_cands) = query_syncmer_shortlist_from_buckets(
             syncmer_view,
             &expanded_buckets,
             self.query.len(),
@@ -833,9 +842,12 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             candidate_seqs,
             Some(seen_clusters),
             SYNCMER_SHORTLIST_GATE,
-        )
-        .map(|cands| cands.into_iter().map(|c_idx| c_idx as u32).collect())
-        .unwrap_or_default()
+        ) {
+            for c_idx in pssm_cands {
+                cand_bitmap.insert(c_idx as u32);
+            }
+        }
+        cand_bitmap.iter().collect()
     }
 
     #[expect(
@@ -887,6 +899,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 seed_centroids,
                 pssm,
             );
+            let policy = if seed_centroids.len() < 16 {
+                TwilightAcceptancePolicy::PssmShortlistFloor
+            } else {
+                TwilightAcceptancePolicy::StrictKmerPrefilter
+            };
             let merged_sel = cand_ids
                 .into_par_iter()
                 .fold(
@@ -895,11 +912,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                         if let Some(cid) = ClusterId::new(raw_cid)
                             && let Some(meta) = view.cluster_meta(cid)
                             && let Some(key) = self.score_pass2_candidate_packed(
-                                arena,
-                                &scorers,
-                                raw_cid,
-                                &meta,
-                                TwilightAcceptancePolicy::PssmShortlistFloor,
+                                arena, &scorers, raw_cid, &meta, policy,
                             )
                         {
                             sel.push_raw_u64(key);

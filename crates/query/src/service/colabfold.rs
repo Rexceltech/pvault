@@ -727,6 +727,11 @@ impl<S: VaultStorage> VaultService<S> {
             min_template_len
         };
         buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len));
+        buf.extend(p3d.query_1d_syncmer_candidates(
+            query_residues,
+            source_filter,
+            max_direct_candidates,
+        ));
 
         if let Some(bundle) = msa_bundle {
             let view = self.reader.index_view();
@@ -902,13 +907,12 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
         }
-        // Fallback: if a direct candidate chain has a near-full-length 3Di profile (>= 75% of target_len),
+        // Fallback: if a direct candidate chain has a near-full-length 3Di profile (within ±6 residues of target_len),
         // adapt it to `target_len` (padding missing terminal residues with `State3Di::Unknown`) so Stage-0
-        // `Syncmer3DiIndex` shortlisting remains active when crystal structures lack disordered tails.
-        let min_near_len = (target_len * 3) / 4;
+        // `Syncmer3DiIndex` shortlisting remains active when crystal structures have minor terminal indels.
         for &cid in direct_cids {
             if let Ok(mut s3di) = p3d.unpack_chain_3di(cid)
-                && s3di.len() >= min_near_len
+                && s3di.len().abs_diff(target_len) <= 6
             {
                 if s3di.len() > target_len {
                     s3di.truncate(target_len);

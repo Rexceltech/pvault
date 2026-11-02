@@ -260,27 +260,37 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         }))
     }
 
-    fn try_stage0_syncmer_3di_prefilter(ctx: &Stage1ScorerCtx<'_>) -> Option<Vec<usize>> {
-        let syncmer_view = ctx.view.syncmer_3di_index()?;
+    fn try_stage0_syncmer_3di_prefilter(
+        ctx: &Stage1ScorerCtx<'_>,
+        bypass_3di: bool,
+    ) -> Option<Vec<usize>> {
         let chains = ctx.view.chains();
         let soa = ctx.view.soa_3d();
         let query_len = ctx.prep.query_3di.len();
-        let mut query_3di_buckets = Vec::with_capacity(query_len);
-        extract_open_syncmers_3di(&ctx.prep.query_3di, &mut query_3di_buckets);
         let cluster_idx = P3dSourceFilteredClusterIndex {
             chains,
             soa,
             source_filter: ctx.source_filter,
         };
-        let mut shortlist = query_syncmer_shortlist_from_buckets(
-            syncmer_view,
-            &query_3di_buckets,
-            query_len,
-            &cluster_idx,
-            None,
-            None,
-            SYNCMER_SHORTLIST_GATE,
-        )?;
+        let mut shortlist = Vec::new();
+        if ctx.prep.has_real_query_3di
+            && !bypass_3di
+            && let Some(syncmer_view) = ctx.view.syncmer_3di_index()
+        {
+            let mut query_3di_buckets = Vec::with_capacity(query_len);
+            extract_open_syncmers_3di(&ctx.prep.query_3di, &mut query_3di_buckets);
+            if let Some(hits_3di) = query_syncmer_shortlist_from_buckets(
+                syncmer_view,
+                &query_3di_buckets,
+                query_len,
+                &cluster_idx,
+                None,
+                None,
+                SYNCMER_SHORTLIST_GATE,
+            ) {
+                shortlist.extend(hits_3di);
+            }
+        }
         if ctx.prep.use_1d
             && let Some(p1d_syncmer) = ctx.p1d_view.syncmer_index()
         {
@@ -325,7 +335,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                         let Some(cur_off) = ctx.view.state3di_offset(c_idx) else {
                             continue;
                         };
-                        if let Some(key) = ctx.score_chain(c_idx, len, cur_off, false) {
+                        if let Some(key) = ctx.score_chain(c_idx, len, cur_off, bypass_3di) {
                             sel.push_raw_u64(key);
                         }
                     }
@@ -381,9 +391,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             aa_arena: p1d_view.centroid_aa_arena(),
         };
 
-        if prep.has_real_query_3di
-            && !bypass_3di
-            && let Some(out) = Self::try_stage0_syncmer_3di_prefilter(&ctx)
+        if ((prep.has_real_query_3di && !bypass_3di) || prep.use_1d)
+            && let Some(out) = Self::try_stage0_syncmer_3di_prefilter(&ctx, bypass_3di)
         {
             return out;
         }
@@ -733,6 +742,59 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             limit,
         );
         self.stage3_rank_and_assemble_hits(&view, &prep, stage2_hits)
+    }
+
+    /// Queries the companion `.p3d.p1d` 1D amino acid `SyncmerIndex` (if present) for the top
+    /// `max_candidates` chains matching `query_residues` and `source_filter`.
+    #[must_use]
+    pub fn query_1d_syncmer_candidates(
+        &self,
+        query_residues: &[Residue],
+        source_filter: P3dSourceFilter,
+        max_candidates: usize,
+    ) -> Vec<P3dChainId> {
+        if query_residues.is_empty() || max_candidates == 0 {
+            return Vec::new();
+        }
+        let view = self.index_view();
+        let chains = view.chains();
+        let soa = view.soa_3d();
+        let p1d_view = self.companion_p1d().index_view();
+        let Some(p1d_syncmer) = p1d_view.syncmer_index() else {
+            return Vec::new();
+        };
+        let cluster_idx = P3dSourceFilteredClusterIndex {
+            chains,
+            soa,
+            source_filter,
+        };
+        let mut query_1d_buckets = Vec::with_capacity(query_residues.len());
+        pvault_core::search::syncmer::extract_open_syncmers_residues(
+            query_residues,
+            &mut query_1d_buckets,
+        );
+        let Some(shortlist) = query_syncmer_shortlist_from_buckets(
+            p1d_syncmer,
+            &query_1d_buckets,
+            query_residues.len(),
+            &cluster_idx,
+            None,
+            None,
+            max_candidates.clamp(16, SYNCMER_SHORTLIST_GATE),
+        ) else {
+            return Vec::new();
+        };
+        shortlist
+            .into_iter()
+            .filter_map(|c_idx| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "chain ordinal c_idx fits in u32"
+                )]
+                P3dChainId::new(c_idx as u32)
+            })
+            .take(max_candidates)
+            .collect()
     }
 
     /// Evaluates a list of directly resolved `.p3d` candidate `P3dChainId`s against `query_residues`
