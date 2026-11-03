@@ -384,6 +384,180 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     });
     exact_grp.finish();
 
+    let acidic_spec =
+        MetadataFilterSpec::parse_where(Some("pi <= 5.5 AND charge < -1.0 AND gravy < -0.2"))
+            .expect("acidic_spec")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+
+    let mut acidic_grp = c.benchmark_group("vg_where_acidic_3col_page50");
+    MeasurementTier::LargeCorpus
+        .configure_group(&mut acidic_grp, Some(Throughput::Elements(combined_seqs)));
+    acidic_grp.bench_function("u30_only", |b| {
+        let grp = common::uniref30_single_group();
+        let _ = grp
+            .filter_metadata_with_summary(&acidic_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&acidic_spec))
+                .expect("u30_only acidic_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    acidic_grp.bench_function("envdb_only", |b| {
+        let grp = common::envdb_single_group();
+        let _ = grp
+            .filter_metadata_with_summary(&acidic_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&acidic_spec))
+                .expect("envdb_only acidic_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    acidic_grp.bench_function("group_u30_envdb", |b| {
+        let grp = common::u30_envdb_group();
+        let _ = grp
+            .filter_metadata_with_summary(&acidic_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&acidic_spec))
+                .expect("group_u30_envdb acidic_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    acidic_grp.finish();
+
+    let new4_spec = MetadataFilterSpec::parse_where(Some(
+        "pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
+    ))
+    .expect("new4_spec")
+    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+
+    let mut new4_grp = c.benchmark_group("vg_where_new4_biophys_page50");
+    MeasurementTier::LargeCorpus
+        .configure_group(&mut new4_grp, Some(Throughput::Elements(combined_seqs)));
+    new4_grp.bench_function("u30_only", |b| {
+        let grp = common::uniref30_single_group();
+        let _ = grp
+            .filter_metadata_with_summary(&new4_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&new4_spec))
+                .expect("u30_only new4_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    new4_grp.bench_function("envdb_only", |b| {
+        let grp = common::envdb_single_group();
+        let _ = grp
+            .filter_metadata_with_summary(&new4_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&new4_spec))
+                .expect("envdb_only new4_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    new4_grp.bench_function("group_u30_envdb", |b| {
+        let grp = common::u30_envdb_group();
+        let _ = grp
+            .filter_metadata_with_summary(&new4_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&new4_spec))
+                .expect("group_u30_envdb new4_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    new4_grp.finish();
+
+    let cge5_spec = MetadataFilterSpec::parse_where(Some("cluster_size >= 5"))
+        .expect("cge5_spec")
+        .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+
+    let mut cge5_grp = c.benchmark_group("vg_where_cluster_size_ge_5_page50");
+    MeasurementTier::LargeCorpus
+        .configure_group(&mut cge5_grp, Some(Throughput::Elements(combined_seqs)));
+    cge5_grp.bench_function("u30_only", |b| {
+        let grp = common::uniref30_single_group();
+        let _ = grp
+            .filter_metadata_with_summary(&cge5_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&cge5_spec))
+                .expect("u30_only cge5_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    cge5_grp.bench_function("envdb_only", |b| {
+        let grp = common::envdb_single_group();
+        let _ = grp
+            .filter_metadata_with_summary(&cge5_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&cge5_spec))
+                .expect("envdb_only cge5_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    cge5_grp.bench_function("group_u30_envdb", |b| {
+        let grp = common::u30_envdb_group();
+        let _ = grp
+            .filter_metadata_with_summary(&cge5_spec)
+            .expect("warmup");
+        b.iter(|| {
+            let sum = grp
+                .filter_metadata_with_summary(black_box(&cge5_spec))
+                .expect("group_u30_envdb cge5_spec");
+            black_box((
+                sum.matched_seq_count,
+                sum.matched_cluster_count,
+                sum.records.len(),
+            ))
+        });
+    });
+    cge5_grp.finish();
+
     let cluster_spec =
         MetadataFilterSpec::parse_where(Some("cluster_size >= 50 AND len = 100..400"))
             .expect("cluster_spec")

@@ -635,7 +635,14 @@ impl LocalMmapStorage {
                     hp_span.len(),
                 );
             }
-            for rnd_span in &meta_spans.random_spans {
+            for (i, rnd_span) in meta_spans.random_spans.iter().enumerate() {
+                if i == 1 {
+                    // `random_spans[1]` is `bitmap_arena_span` (`INV-MADVISE-BITMAP-READAHEAD-1`):
+                    // individual inverted-index RoaringBitmaps (e.g., top taxonomy bitmaps) span
+                    // tens to hundreds of KiB contiguously and are deserialized/scanned linearly,
+                    // so leave OS readahead enabled (`MADV_NORMAL`) instead of `MADV_RANDOM`.
+                    continue;
+                }
                 MmapSliceOwner::advise_access_pattern_interior_page_safe(
                     mmap,
                     meta_off.saturating_add(rnd_span.start),

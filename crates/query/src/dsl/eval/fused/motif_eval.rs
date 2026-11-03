@@ -67,6 +67,7 @@ impl<S: VaultStorage> VaultService<S> {
         compiled_biophys: &[CompiledBiophysPredicate],
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
         scope: ExactMotifScanScope,
+        precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<RoaringBitmap> {
         let seq_len_bounds = positive_motif_len_bounds(motif_preds);
         self.eval_exact_member_biophysics_and_motifs_with_len_bounds(
@@ -75,6 +76,7 @@ impl<S: VaultStorage> VaultService<S> {
             motif_preds,
             scope,
             seq_len_bounds,
+            precomputed_cluster_count,
         )
     }
 
@@ -85,6 +87,7 @@ impl<S: VaultStorage> VaultService<S> {
         motif_preds: &[(&PrositePattern, PredicatePolarity)],
         scope: ExactMotifScanScope,
         seq_len_bounds: Option<SeqLenInterval>,
+        precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         if compiled_biophys.is_empty()
@@ -110,16 +113,17 @@ impl<S: VaultStorage> VaultService<S> {
                     flags: SoaScanFlags::INCLUDE_SINGLETONS
                         .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, scope.only_centroids),
                 };
-                let owned_base = reader.filter_by_cluster_zone_and_seq_predicate_opt(
+                let outcome = reader.filter_by_cluster_zone_and_seq_predicate_opt(
                     candidates,
                     cfg,
                     |_, _| true,
                     |_, _| true,
                 );
-                if motif_preds.is_empty() || owned_base.is_empty() {
-                    return Ok(owned_base);
+                if motif_preds.is_empty() || outcome.bitmap.is_empty() {
+                    *precomputed_cluster_count = Some(outcome.matched_cluster_count);
+                    return Ok(outcome.bitmap);
                 }
-                std::borrow::Cow::Owned(owned_base)
+                std::borrow::Cow::Owned(outcome.bitmap)
             };
 
         if motif_preds.is_empty() {
@@ -207,18 +211,20 @@ impl<S: VaultStorage> VaultService<S> {
                 }
                 PredicatePolarity::Negated => {
                     let base = current.take().unwrap_or_else(|| {
-                        reader.filter_by_cluster_zone_and_seq_predicate_opt(
-                            None,
-                            SoaBiophysScanConfig {
-                                compiled_biophys: &[],
-                                cluster_bounds: ClusterMetaBounds::FULL,
-                                seq_len_bounds,
-                                flags: SoaScanFlags::INCLUDE_SINGLETONS
-                                    .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, true),
-                            },
-                            |_, _| true,
-                            |_, _| true,
-                        )
+                        reader
+                            .filter_by_cluster_zone_and_seq_predicate_opt(
+                                None,
+                                SoaBiophysScanConfig {
+                                    compiled_biophys: &[],
+                                    cluster_bounds: ClusterMetaBounds::FULL,
+                                    seq_len_bounds,
+                                    flags: SoaScanFlags::INCLUDE_SINGLETONS
+                                        .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, true),
+                                },
+                                |_, _| true,
+                                |_, _| true,
+                            )
+                            .bitmap
                     });
                     let diff = base - hits;
                     if diff.is_empty() {

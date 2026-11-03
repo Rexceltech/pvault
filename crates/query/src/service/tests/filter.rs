@@ -701,6 +701,30 @@ fn test_centroid_subset_cluster_count_fastpath_and_non_run_bitmaps() -> anyhow::
     Ok(())
 }
 
+fn assert_precomputed_biophys_cluster_counts<S: crate::backend::VaultStorage>(
+    service: &VaultService<S>,
+    reader: &VaultReader<S>,
+) -> anyhow::Result<()> {
+    for biophys_q in [
+        "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
+        "pi <= 10.0 AND charge < 10.0 AND gravy < 5.0",
+        "pi <= 10.0",
+        "pro >= 1 AND a280 = 0.0..5.0 AND fcr = 0.0..1.0 AND max_hydro_19 <= 4.5",
+    ] {
+        let spec = MetadataFilterSpec::parse_where(Some(biophys_q))?;
+        let (bm, cnt_src) = service.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
+        let expected_clusters = reader.count_clusters_for_bitmap(&bm);
+        assert_eq!(
+            cnt_src,
+            crate::dsl::ClusterCountSource::Precomputed(expected_clusters),
+            "Expected Precomputed({expected_clusters}) for pure biophysics query {biophys_q:?}"
+        );
+        let rep = service.filter_metadata_with_summary(&spec)?;
+        assert_eq!(rep.summary.matched_cluster_count, expected_clusters);
+    }
+    Ok(())
+}
+
 #[test]
 fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_count()
 -> anyhow::Result<()> {
@@ -768,8 +792,15 @@ fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_
         ("cluster_size = 1", 2, 2),
         ("cluster_size >= 2 AND pct_id >= 50", 7, 2),
     ] {
-        let rep =
-            service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(q))?)?;
+        let spec = MetadataFilterSpec::parse_where(Some(q))?;
+        let (bm, cnt_src) = service.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
+        assert_eq!(
+            cnt_src,
+            crate::dsl::ClusterCountSource::Precomputed(expected_clusters),
+            "Expected Precomputed({expected_clusters}) for query {q:?}"
+        );
+        let rep = service.filter_metadata_with_summary(&spec)?;
+        assert_eq!(rep.bitmap, bm);
         assert_eq!(rep.summary.matched_seq_count, expected_seqs);
         assert_eq!(rep.summary.matched_cluster_count, expected_clusters);
         assert_eq!(
@@ -778,6 +809,8 @@ fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_
         );
         assert!(!rep.bitmap.clone().remove_run_compression());
     }
+
+    assert_precomputed_biophys_cluster_counts(&service, &reader)?;
 
     let ge5_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some(
         "cluster_size >= 5",

@@ -493,7 +493,10 @@ impl<'a> FusedAndPlan<'a> {
             && self.tier2_other_exprs.is_empty()
             && self.tier3b_other_exprs.is_empty()
             && (has_large_p3d || self.p3d_preds.is_empty())
-            && (self.has_cluster_pass1() || self.has_seq_dir_pass2() || has_large_p3d)
+            && (self.has_cluster_pass1()
+                || self.has_seq_dir_pass2()
+                || has_large_p3d
+                || self.exact_motif_preds.is_empty())
     }
 
     #[inline]

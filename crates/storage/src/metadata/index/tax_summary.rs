@@ -557,7 +557,7 @@ impl MetadataIndex {
             desc_ranks.len()
         };
         let mut scanned_end = 0usize;
-        let mut batch_step = (limit * 8).clamp(32, 256);
+        let mut batch_step = (limit * 3).clamp(16, 64);
         let mut top_k = Vec::<TaxRankCount>::with_capacity(limit * 2);
 
         while top_k.len() < limit && scanned_end < max_init_scan {
@@ -589,36 +589,45 @@ impl MetadataIndex {
             }
             return Some(top_k);
         }
-        let kth = top_k[limit - 1];
-        let kth_count = kth.count.get();
-        let cutoff =
-            scanned_end + desc_ranks[scanned_end..].partition_point(|&(tc, _)| tc >= kth_count);
-        if cutoff <= scanned_end {
-            return Some(top_k);
-        }
-        if can_fallback_to_sidecar && cutoff > Self::CACHED_TOP_TAX_BITMAPS {
-            return None;
-        }
-        let extra: Vec<TaxRankCount> = (scanned_end..cutoff)
-            .into_par_iter()
-            .filter_map(|desc_pos| {
-                let (total_card, rank_u32) = desc_ranks[desc_pos];
-                if total_card < kth_count || (total_card == kth_count && rank_u32 > kth.rank_idx) {
-                    return None;
-                }
-                let cnt =
-                    self.probe_tax_desc_entry(desc_pos, rank_u32 as usize, members, key_range);
-                if cnt > kth_count || (cnt == kth_count && rank_u32 < kth.rank_idx) {
-                    TaxRankCount::try_new(rank_u32, cnt)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !extra.is_empty() {
-            top_k.extend(extra);
-            top_k.sort_unstable_by(|&a, &b| a.cmp_desc_count_then_rank(b));
-            top_k.truncate(limit);
+
+        let mut refine_step = 32usize;
+        loop {
+            let kth = top_k[limit - 1];
+            let kth_count = kth.count.get();
+            let cutoff =
+                scanned_end + desc_ranks[scanned_end..].partition_point(|&(tc, _)| tc >= kth_count);
+            if cutoff <= scanned_end {
+                break;
+            }
+            if can_fallback_to_sidecar && cutoff > Self::CACHED_TOP_TAX_BITMAPS {
+                return None;
+            }
+            let next_end = (scanned_end + refine_step).min(cutoff);
+            let extra: Vec<TaxRankCount> = (scanned_end..next_end)
+                .into_par_iter()
+                .filter_map(|desc_pos| {
+                    let (total_card, rank_u32) = desc_ranks[desc_pos];
+                    if total_card < kth_count
+                        || (total_card == kth_count && rank_u32 > kth.rank_idx)
+                    {
+                        return None;
+                    }
+                    let cnt =
+                        self.probe_tax_desc_entry(desc_pos, rank_u32 as usize, members, key_range);
+                    if cnt > kth_count || (cnt == kth_count && rank_u32 < kth.rank_idx) {
+                        TaxRankCount::try_new(rank_u32, cnt)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            scanned_end = next_end;
+            if !extra.is_empty() {
+                top_k.extend(extra);
+                top_k.sort_unstable_by(|&a, &b| a.cmp_desc_count_then_rank(b));
+                top_k.truncate(limit);
+            }
+            refine_step = (refine_step * 2).min(128);
         }
         Some(top_k)
     }

@@ -161,6 +161,7 @@ impl<S: VaultStorage> VaultService<S> {
         running: &mut Option<RoaringBitmap>,
         initial_candidates: Option<&RoaringBitmap>,
         fuse_exact_biophys: bool,
+        precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
         let base_cands = running.as_ref().or(initial_candidates);
         if base_cands.is_some_and(RoaringBitmap::is_empty) {
@@ -171,7 +172,7 @@ impl<S: VaultStorage> VaultService<S> {
         let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
             .then(|| reader.scoped_sequential_centroid_entropy());
 
-        let next = if fuse_exact_biophys || view.soa_biophys().is_some() {
+        let outcome = if fuse_exact_biophys || view.soa_biophys().is_some() {
             let seq_len_bounds = plan.fused_soa_seq_len_bounds();
             let fuse_seq_len = seq_len_bounds.is_some();
             let has_seq_pred = plan.has_residual_seq_dir_pass2(fuse_seq_len);
@@ -216,10 +217,15 @@ impl<S: VaultStorage> VaultService<S> {
                 |_, entry| plan.matches_seq_dir_pass2(*entry),
             )
         };
-        if next.is_empty() {
+        if outcome.bitmap.is_empty() {
             return Ok(false);
         }
-        *running = Some(next);
+        *precomputed_cluster_count = if plan.tier2_other_exprs.is_empty() {
+            Some(outcome.matched_cluster_count)
+        } else {
+            None
+        };
+        *running = Some(outcome.bitmap);
 
         for expr in &plan.tier2_other_exprs {
             let cand = running.as_ref().or(initial_candidates);

@@ -106,7 +106,9 @@ impl<S: VaultStorage> VaultService<S> {
                     &mut running,
                     candidates,
                     fuse_exact_biophys,
+                    precomputed_cluster_count,
                 )? {
+                    *precomputed_cluster_count = Some(0);
                     return Ok(RoaringBitmap::new());
                 }
             } else {
@@ -135,7 +137,9 @@ impl<S: VaultStorage> VaultService<S> {
             candidates,
             p3d_schedule,
             fuse_exact_biophys,
+            precomputed_cluster_count,
         )? {
+            *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         }
 
@@ -178,11 +182,13 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
         p3d_schedule: P3dPassSchedule,
         fuse_exact_biophys: bool,
+        precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
         // Pass 3B (Remaining): deferred large-vault `p3d_preds` (after 1D pruning), small vaults <= 256 chains,
         // & `tier3b_other_exprs` (`has_3d = false`, `NOT (<p3d_pred>)`, Tier-3B `OR`s).
         if !matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12) && !plan.p3d_preds.is_empty()
         {
+            *precomputed_cluster_count = None;
             let cand = running.as_ref().or(candidates);
             if cand.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
@@ -204,6 +210,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         for expr in &plan.tier3b_other_exprs {
+            *precomputed_cluster_count = None;
             let cand = running.as_ref().or(candidates);
             let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {
@@ -219,6 +226,7 @@ impl<S: VaultStorage> VaultService<S> {
             &plan.compiled_exact_biophys
         };
         if !rem_compiled_biophys.is_empty() || !plan.exact_motif_preds.is_empty() {
+            *precomputed_cluster_count = None;
             let cand = running.as_ref().or(candidates);
             if cand.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
@@ -238,6 +246,7 @@ impl<S: VaultStorage> VaultService<S> {
                 rem_compiled_biophys,
                 &plan.exact_motif_preds,
                 scope,
+                precomputed_cluster_count,
             )?;
             if next.is_empty() {
                 return Ok(false);
@@ -246,6 +255,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         for expr in &plan.tier3a_other_exprs {
+            *precomputed_cluster_count = None;
             let cand = running.as_ref().or(candidates);
             let next = self.eval_expr_with_candidates(expr, cand)?;
             if next.is_empty() {

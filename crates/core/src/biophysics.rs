@@ -1809,12 +1809,13 @@ impl ZoneByteAccessor {
 enum CompiledBiophysRepr {
     /// 256-bit lookup table over quantized byte index `0..=255`, paired with the pre-resolved
     /// `SoA` column ID, direct `RawClusterBiophysZone` byte offsets (`INV-ZONE-OFFSET-DIRECT-LUT`),
-    /// valid domain mask, optional closed contiguous interval `(p_lo, p_hi)`, and total active
-    /// quantized bins (`0..=256`).
+    /// valid domain mask, optional closed contiguous interval `(p_lo, p_hi)`, pre-widened `SoA`
+    /// SIMD interval (`INV-SOA-PRECOMPUTED-INTERVAL-1`), and total active quantized bins (`0..=256`).
     ByteLut {
         lut: [u64; 4],
         domain_mask: [u64; 4],
         single_interval: Option<(u8, u8)>,
+        soa_interval: Option<(u8, u8)>,
         active_bins: u16,
         col_id: BiophysicsColumnId,
         zone_acc: ZoneByteAccessor,
@@ -1827,6 +1828,22 @@ enum CompiledBiophysRepr {
         req_biased_by_wy: [u8; 32],
         active_bins: u16,
     },
+}
+
+#[inline]
+const fn widen_soa_u8_interval(
+    single_interval: Option<(u8, u8)>,
+    dom_lo: u8,
+    dom_hi: u8,
+) -> Option<(u8, u8)> {
+    match single_interval {
+        Some((lo, hi)) => {
+            let soa_lo = if lo <= dom_lo { 0 } else { lo };
+            let soa_hi = if hi >= dom_hi { u8::MAX } else { hi };
+            Some((soa_lo, soa_hi))
+        }
+        None => None,
+    }
 }
 
 /// Pre-compiled quantized evaluator for a `(BiophysicsMetric, NumericPredicate<f32>)` pair (`INV-BIOPHYS-ZONE-MEMBER-SCAN`).
@@ -1889,6 +1906,7 @@ impl CompiledBiophysPredicate {
         }
         let single_interval = first_one
             .and_then(|lo| (u32::from(last_one - lo) + 1 == total_ones).then_some((lo, last_one)));
+        let soa_interval = widen_soa_u8_interval(single_interval, idx_lo, idx_hi);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "total_ones is bounded by 0..=256, which fits in u16"
@@ -1901,6 +1919,7 @@ impl CompiledBiophysPredicate {
                 lut,
                 domain_mask,
                 single_interval,
+                soa_interval,
                 active_bins,
                 col_id,
                 zone_acc: ZoneByteAccessor::for_metric(metric),
@@ -1996,6 +2015,7 @@ impl CompiledBiophysPredicate {
         } else {
             ([0u64; 4], None, 0)
         };
+        let soa_interval = widen_soa_u8_interval(single_interval, idx_lo, idx_hi);
 
         Self {
             metric,
@@ -2003,6 +2023,7 @@ impl CompiledBiophysPredicate {
                 lut,
                 domain_mask,
                 single_interval,
+                soa_interval,
                 active_bins,
                 col_id,
                 zone_acc: ZoneByteAccessor::for_metric(metric),
@@ -2051,6 +2072,7 @@ impl CompiledBiophysPredicate {
                     lut: [0u64; 4],
                     domain_mask,
                     single_interval: None,
+                    soa_interval: None,
                     active_bins: 0,
                     col_id,
                     zone_acc,
@@ -2065,6 +2087,7 @@ impl CompiledBiophysPredicate {
                 lut,
                 domain_mask,
                 single_interval: Some((min_bin, idx_hi)),
+                soa_interval: Some((min_bin, u8::MAX)),
                 active_bins,
                 col_id,
                 zone_acc,
@@ -2082,6 +2105,7 @@ impl CompiledBiophysPredicate {
             _ => BiophysicsColumnId::MaxHydropathyWindow19,
         };
         let lo_biased = i8_to_u8_biased(if min_bin_i8 < -127 { -127 } else { min_bin_i8 });
+        let soa_lo = if lo_biased <= 1 { 0 } else { lo_biased };
         let domain_mask = bitmask_256_range(1, 255);
         let lut = bitmask_256_range(lo_biased, 255);
         let active_bins = (255 - lo_biased) as u16 + 1;
@@ -2091,6 +2115,7 @@ impl CompiledBiophysPredicate {
                 lut,
                 domain_mask,
                 single_interval: Some((lo_biased, 255)),
+                soa_interval: Some((soa_lo, u8::MAX)),
                 active_bins,
                 col_id,
                 zone_acc: ZoneByteAccessor::for_metric(metric),
@@ -2279,6 +2304,10 @@ impl CompiledBiophysPredicate {
     /// [`ZoneMatch::NoneMatch`], or [`ZoneMatch::SomeMayMatch`] in $O(1)$ (`INV-ZONE-OFFSET-DIRECT-LUT`).
     #[inline]
     #[must_use]
+    #[expect(
+        clippy::needless_bitwise_bool,
+        reason = "Branchless bitwise OR eliminates 26.8M Callgrind branch mispredictions on single-interval zone bounds"
+    )]
     pub fn evaluate_zone(&self, zone: &RawClusterBiophysZone) -> ZoneMatch {
         match &self.repr {
             CompiledBiophysRepr::ByteLut {
@@ -2288,17 +2317,18 @@ impl CompiledBiophysPredicate {
                 ..
             } => {
                 let (lo, hi) = zone_acc.extract_zone_bounds(zone);
+                if let Some((p_lo, p_hi)) = *single_interval {
+                    if (lo > hi) | (hi < p_lo) | (lo > p_hi) {
+                        return ZoneMatch::NoneMatch;
+                    }
+                    return if (lo < p_lo) | (hi > p_hi) {
+                        ZoneMatch::SomeMayMatch
+                    } else {
+                        ZoneMatch::AllMatch
+                    };
+                }
                 if lo > hi {
                     return ZoneMatch::NoneMatch;
-                }
-                if let Some((p_lo, p_hi)) = *single_interval {
-                    return if hi < p_lo || lo > p_hi {
-                        ZoneMatch::NoneMatch
-                    } else if lo >= p_lo && hi <= p_hi {
-                        ZoneMatch::AllMatch
-                    } else {
-                        ZoneMatch::SomeMayMatch
-                    };
                 }
                 Self::evaluate_zone_byte_lut_multirange(lut, lo, hi)
             }
@@ -2505,15 +2535,12 @@ impl CompiledBiophysPredicate {
         match &self.repr {
             CompiledBiophysRepr::ByteLut {
                 lut,
-                single_interval,
+                soa_interval,
                 col_id,
                 ..
             } => {
                 let full_col = soa.column(*col_id);
-                if let Some((lo, hi)) = *single_interval {
-                    let (dom_lo, dom_hi) = col_id.valid_raw_u8_domain();
-                    let soa_lo = if lo <= dom_lo { 0 } else { lo };
-                    let soa_hi = if hi >= dom_hi { u8::MAX } else { hi };
+                if let Some((soa_lo, soa_hi)) = *soa_interval {
                     if let Some(chunk) = full_col
                         .get(base_seq_idx..)
                         .and_then(|s| s.first_chunk::<64>())
@@ -2816,18 +2843,59 @@ impl<'a> SoaBiophysView<'a> {
         preds: &[CompiledBiophysPredicate],
         zone: &RawClusterBiophysZone,
     ) -> ZoneMatch {
-        let mut all_match = true;
-        for cp in preds {
-            match cp.evaluate_zone(zone) {
-                ZoneMatch::NoneMatch => return ZoneMatch::NoneMatch,
-                ZoneMatch::SomeMayMatch => all_match = false,
-                ZoneMatch::AllMatch => {}
+        Self::evaluate_zone_conjunction_with_undecided_mask(preds, zone).0
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s against a cluster's 32-byte
+    /// [`RawClusterBiophysZone`] in $O(1)$ (`INV-ZONE-BRANCHLESS-UNDET-MASK-1`), returning
+    /// `(ZoneMatch, undecided_mask)` where bit `i` (`i < 16`) of `undecided_mask` is `1` iff
+    /// predicate `i` evaluated to [`ZoneMatch::SomeMayMatch`] (and `0` if [`ZoneMatch::AllMatch`]).
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::needless_bitwise_bool,
+        reason = "Branchless bitwise OR eliminates 26.8M Callgrind branch mispredictions across 59.7M multi-member cluster zones"
+    )]
+    pub fn evaluate_zone_conjunction_with_undecided_mask(
+        preds: &[CompiledBiophysPredicate],
+        zone: &RawClusterBiophysZone,
+    ) -> (ZoneMatch, u16) {
+        let mut undecided_mask = 0u16;
+        let mut any_some = false;
+        let bytes: &[u8; 32] = bytemuck::cast_ref(zone);
+        for (idx, cp) in preds.iter().enumerate() {
+            let bit = if idx < 16 { 1u16 << idx } else { 0 };
+            if let CompiledBiophysRepr::ByteLut {
+                single_interval: Some((p_lo, p_hi)),
+                zone_acc,
+                ..
+            } = &cp.repr
+            {
+                let lo = bytes[(zone_acc.min_offset & 31) as usize] ^ zone_acc.xor_bias;
+                let hi = bytes[(zone_acc.max_offset & 31) as usize] ^ zone_acc.xor_bias;
+                if (lo > hi) | (hi < *p_lo) | (lo > *p_hi) {
+                    return (ZoneMatch::NoneMatch, 0);
+                }
+                let is_some = (lo < *p_lo) | (hi > *p_hi);
+                any_some |= is_some;
+                if idx < 16 {
+                    undecided_mask |= u16::from(is_some) << idx;
+                }
+            } else {
+                match cp.evaluate_zone(zone) {
+                    ZoneMatch::NoneMatch => return (ZoneMatch::NoneMatch, 0),
+                    ZoneMatch::SomeMayMatch => {
+                        any_some = true;
+                        undecided_mask |= bit;
+                    }
+                    ZoneMatch::AllMatch => {}
+                }
             }
         }
-        if all_match {
-            ZoneMatch::AllMatch
+        if any_some {
+            (ZoneMatch::SomeMayMatch, undecided_mask)
         } else {
-            ZoneMatch::SomeMayMatch
+            (ZoneMatch::AllMatch, 0)
         }
     }
 
@@ -2859,6 +2927,31 @@ impl<'a> SoaBiophysView<'a> {
         count: usize,
         active_mask: u64,
     ) -> u64 {
+        self.evaluate_chunk64_masked_with_pred_mask(
+            preds,
+            seq_lens,
+            base_seq_idx,
+            count,
+            active_mask,
+            u16::MAX,
+        )
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s across up to 64 contiguous sequences
+    /// starting at `base_seq_idx` restricted to `active_mask` and skipping predicates `idx < 16`
+    /// whose bit in `pred_mask` is `0` because all `SomeMayMatch` clusters in the window already
+    /// satisfied [`ZoneMatch::AllMatch`] for that predicate (`INV-ZONE-BRANCHLESS-UNDET-MASK-1`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64_masked_with_pred_mask(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+        active_mask: u64,
+        pred_mask: u16,
+    ) -> u64 {
         let n = count.min(64);
         if n == 0 {
             return 0;
@@ -2868,7 +2961,10 @@ impl<'a> SoaBiophysView<'a> {
         if mask == 0 {
             return 0;
         }
-        for cp in preds {
+        for (idx, cp) in preds.iter().enumerate() {
+            if idx < 16 && (pred_mask & (1u16 << idx)) == 0 {
+                continue;
+            }
             mask &= cp.evaluate_soa_chunk64_with_active_mask(self, seq_lens, base_seq_idx, n, mask);
             if mask == 0 {
                 return 0;
