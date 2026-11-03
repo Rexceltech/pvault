@@ -1,5 +1,6 @@
 //! Vectorized 3D `SoA` column predicates and `ChainPassBitset` evaluation (`pvault_query::dsl::eval::p3d_bridge::bitset`).
 
+use pvault_core::column_stats::P3dColumnStats;
 use pvault_core::types::{
     CofactorCode, CompiledStructure3dPredicate, LicenseKind, P3dChainId, SoaStructure3dView,
     Structure3dColumnId, StructureSource,
@@ -200,7 +201,12 @@ fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredic
 }
 
 impl<'a> P3dPredicateSplit<'a> {
-    pub(super) fn from_slice(all_preds: &'a [&'a FieldPredicate]) -> Self {
+    /// Partitions `all_preds` into hot `SoA`, cofactor, and cold predicates, ordering hot predicates by
+    /// ascending empirical chain survival from `stats` when available (`INV-HIST-PRED-ORDER-2`).
+    pub(super) fn from_slice(
+        all_preds: &'a [&'a FieldPredicate],
+        stats: Option<&P3dColumnStats>,
+    ) -> Self {
         let mut compiled_hot = Vec::with_capacity(all_preds.len() + 1);
         let mut cofactor_preds = Vec::new();
         let mut cold_ss_preds = Vec::new();
@@ -238,6 +244,7 @@ impl<'a> P3dPredicateSplit<'a> {
                 hi: u16::MAX,
             });
         }
+        compiled_hot.sort_by_cached_key(|cp| cp.est_survival_permille(stats));
 
         Self {
             all_preds,
@@ -1023,7 +1030,7 @@ mod tests {
             polarity: PredicatePolarity::Positive,
         };
         let preds = [&pred];
-        let split = P3dPredicateSplit::from_slice(&preds);
+        let split = P3dPredicateSplit::from_slice(&preds, None);
         let mask = ChainPassBitset::intersect_3di_syncmer_index_word_mask(
             syncmer_view,
             &split,

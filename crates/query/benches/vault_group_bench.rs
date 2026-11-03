@@ -827,10 +827,103 @@ fn bench_vault_group_search_and_colabfold(c: &mut Criterion) {
     cf_grp.finish();
 }
 
+/// Lazily-initialized benchmark vault group accessor (`u30_only`, `envdb_only`, or the combined group).
+type VaultGroupFactory =
+    fn() -> &'static pvault_query::service::VaultGroup<pvault_storage::backend::LocalMmapStorage>;
+
+/// Benchmarks one `WHERE` spec (page 50) across the requested vault targets.
+fn bench_where_spec_targets(
+    c: &mut Criterion,
+    group_name: &str,
+    spec: &MetadataFilterSpec,
+    targets: &[(&str, VaultGroupFactory)],
+) {
+    let mut grp = c.benchmark_group(group_name);
+    MeasurementTier::LargeCorpus.configure_group(&mut grp, None);
+    for &(label, make_group) in targets {
+        grp.bench_function(label, |b| {
+            let vg = make_group();
+            let _ = vg.filter_metadata_with_summary(spec).expect("warmup");
+            b.iter(|| {
+                let sum = vg
+                    .filter_metadata_with_summary(black_box(spec))
+                    .expect("where spec");
+                black_box((
+                    sum.matched_seq_count,
+                    sum.matched_cluster_count,
+                    sum.records.len(),
+                ))
+            });
+        });
+    }
+    grp.finish();
+}
+
+/// `RM-95` planner scenarios absent from the centred-distribution `WHERE` suite: a broad Tier-0
+/// taxonomy bitmap paired with a rare biophysical tail (broad Pass-0 deferral,
+/// `INV-HIST-CROSSOVER-4`) and a skewed-tail conjunction whose static bin-width order disagrees with
+/// the empirical survival order (`INV-HIST-PRED-ORDER-2`).
+fn bench_vault_group_rm95_planner(c: &mut Criterion) {
+    if !common::uniref30_vault_path().exists() || !common::envdb_vault_path().exists() {
+        return;
+    }
+    common::ensure_rayon_pool();
+    warm_vg_metadata_caches();
+
+    let broad_clade_spec =
+        MetadataFilterSpec::parse_where(Some("clade = 'Bacteria' AND cys >= 12 AND pi >= 10.0"))
+            .expect("broad_clade_spec")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+    bench_where_spec_targets(
+        c,
+        "vg_where_broad_clade_rare_tail_page50",
+        &broad_clade_spec,
+        &[("u30_only", common::uniref30_single_group)],
+    );
+
+    // One-time `VaultColumnStats` construction cost at `VaultReader::open` (warm page cache).
+    let mut stats_grp = c.benchmark_group("vg_column_stats_build");
+    MeasurementTier::LargeCorpus.configure_group(&mut stats_grp, None);
+    stats_grp.bench_function("u30_only", |b| {
+        let reader = common::uniref30_reader();
+        b.iter(|| {
+            black_box(pvault_storage::reader::build_vault_column_stats(
+                &reader.index_view(),
+            ))
+        });
+    });
+    stats_grp.bench_function("envdb_only", |b| {
+        let reader = common::envdb_reader();
+        b.iter(|| {
+            black_box(pvault_storage::reader::build_vault_column_stats(
+                &reader.index_view(),
+            ))
+        });
+    });
+    stats_grp.finish();
+
+    let skewed_spec = MetadataFilterSpec::parse_where(Some(
+        "gravy < 0.5 AND charge >= -20.0 AND cys >= 8 AND aromatic_pct >= 14.0",
+    ))
+    .expect("skewed_spec")
+    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+    bench_where_spec_targets(
+        c,
+        "vg_where_skewed_tail_4col_page50",
+        &skewed_spec,
+        &[
+            ("u30_only", common::uniref30_single_group),
+            ("envdb_only", common::envdb_single_group),
+            ("group_u30_envdb", common::u30_envdb_group),
+        ],
+    );
+}
+
 criterion_group!(
     benches,
     bench_vault_group_lookup,
     bench_vault_group_where_and_export,
-    bench_vault_group_search_and_colabfold
+    bench_vault_group_search_and_colabfold,
+    bench_vault_group_rm95_planner
 );
 criterion_main!(benches);

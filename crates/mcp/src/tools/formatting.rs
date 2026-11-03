@@ -365,6 +365,10 @@ pub(super) fn compact_vault_overview_for_mcp(
     }
 
     let mut val = serde_json::to_value(dto)?;
+    if let Some(root) = val.as_object_mut() {
+        // UI-only sparkline payload (`~2 KiB`); never emitted over MCP (`INV-5.1`).
+        root.remove("column_distributions");
+    }
     for key in [
         "provenance",
         "structure_provenance",

@@ -65,7 +65,8 @@ impl<S: VaultStorage> VaultService<S> {
             *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         }
-        let plan = FusedAndPlan::from_flat_conjuncts(flat);
+        let plan =
+            FusedAndPlan::from_flat_conjuncts_with_stats(flat, Some(self.reader().column_stats()));
         if plan.is_contradictory() {
             *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
@@ -157,9 +158,20 @@ impl<S: VaultStorage> VaultService<S> {
             .structure_vault()
             .map_or(0, |p3d| p3d.index_view().header().num_chains);
         let has_large_p3d = !plan.p3d_preds.is_empty() && p3d_num_chains > 256;
+        // Empirically selective fused 1D scans (`INV-HIST-CROSSOVER-4`) also justify pruning in 1D
+        // before evaluating `.p3d` predicates on the narrowed survivors.
+        let est_1d_selective = has_large_p3d
+            && plan
+                .est_fused_1d_survival_permille(self.reader().column_stats())
+                .is_some_and(|pm| {
+                    let num_seqs = u64::from(self.reader().metadata().num_seqs());
+                    num_seqs.saturating_mul(u64::from(pm)) / 1000
+                        <= p3d_num_chains.saturating_mul(4)
+                });
         let has_selective_pass0 = candidates
             .is_some_and(|c| c.len() <= p3d_num_chains.saturating_mul(4))
-            || !plan.tier0_exprs.is_empty();
+            || !plan.tier0_exprs.is_empty()
+            || est_1d_selective;
         let defer_p3d_after_pass12 = has_large_p3d
             && has_selective_pass0
             && !self.is_coindexed_p3d()

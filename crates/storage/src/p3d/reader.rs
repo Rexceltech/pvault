@@ -172,6 +172,7 @@ pub struct StructureVaultReader<S: VaultStorage = LocalP3dMmapStorage> {
     companion_p1d: Arc<VaultReader<LocalMmapStorage>>,
     decode_luts: Box<StaticDecodeLutTables>,
     source_breakdown: Vec<StructureSourceSummaryDto>,
+    column_stats: std::sync::OnceLock<Box<pvault_core::column_stats::P3dColumnStats>>,
 }
 
 impl StructureVaultReader<LocalP3dMmapStorage> {
@@ -232,12 +233,24 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             );
         }
 
+        let column_stats = std::sync::OnceLock::new();
+        let _ = column_stats.set(Box::new(crate::reader::build_p3d_column_stats(&view)));
+
         Ok(Self {
             storage,
             companion_p1d,
             decode_luts,
             source_breakdown,
+            column_stats,
         })
+    }
+
+    /// Returns the startup-sampled `.p3d` column selectivity histograms (`CDF`) (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
+    #[inline]
+    #[must_use]
+    pub fn column_stats(&self) -> &pvault_core::column_stats::P3dColumnStats {
+        self.column_stats
+            .get_or_init(|| Box::new(crate::reader::build_p3d_column_stats(&self.index_view())))
     }
 
     /// Returns the cached constituent 3D dataset provenance breakdown (`INV-P3D-SOURCE-BREAKDOWN-O1`).

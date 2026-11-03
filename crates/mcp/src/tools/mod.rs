@@ -714,12 +714,28 @@ mod tests {
                 "2026_01",
             )),
             structure_sources,
+            column_distributions: {
+                let mut stats = pvault_core::column_stats::VaultColumnStats::empty();
+                let full = pvault_core::column_stats::ColumnCdf256::from_histogram(&[16u16; 256]);
+                stats.seq_len_cdf = full;
+                stats.biophys_cdf = [full; pvault_core::types::BiophysicsColumnId::COUNT];
+                let summaries = stats.to_distribution_summaries();
+                assert!(
+                    summaries.len() >= 14,
+                    "expected a fully populated sparkline payload"
+                );
+                summaries
+            },
         };
         let mask = OverviewProjectionMask::from_slice(&[
             OverviewIncludeField::Sections,
             OverviewIncludeField::Provenance,
         ]);
         let compacted = super::compact_vault_overview_for_mcp(dto, mask).expect("compact overview");
+        assert!(
+            compacted.get("column_distributions").is_none(),
+            "UI-only column_distributions must never be emitted over MCP (INV-5.1)"
+        );
         let serialized = serde_json::to_string(&compacted).expect("serialize");
         assert!(
             serialized.len() * 2 + 256 < MAX_MCP_RESPONSE_BYTES,

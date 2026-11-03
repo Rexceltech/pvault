@@ -35,7 +35,7 @@ impl<S: VaultStorage> VaultService<S> {
             return RoaringBitmap::new();
         }
         let soa = p3d_view.soa_3d();
-        let split = P3dPredicateSplit::from_slice(p3d_preds);
+        let split = P3dPredicateSplit::from_slice(p3d_preds, Some(p3d.column_stats()));
         let seq_to_chain = &join_idx.seq_to_chain;
 
         match scope {
@@ -171,7 +171,7 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> RoaringBitmap {
         let p3d_view = p3d.index_view();
         let soa = p3d_view.soa_3d();
-        let split = P3dPredicateSplit::from_slice(p3d_preds);
+        let split = P3dPredicateSplit::from_slice(p3d_preds, Some(p3d.column_stats()));
         if let Some(base) = candidates
             && base.len() < 4_096
         {
@@ -211,7 +211,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let p3d_view = p3d.index_view();
         let soa = p3d_view.soa_3d();
-        let split = P3dPredicateSplit::from_slice(p3d_preds);
+        let split = P3dPredicateSplit::from_slice(p3d_preds, Some(p3d.column_stats()));
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::new();
         let mut refined = MonotonicRunBitmap::new();

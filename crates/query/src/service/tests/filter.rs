@@ -840,3 +840,111 @@ fn test_high_cardinality_cluster_size_singleton_pruning_and_precomputed_cluster_
 
     Ok(())
 }
+
+/// Builds a deterministic synthetic multi-family Stockholm corpus with family-specific residue
+/// biases (acidic, basic, hydrophobic, cysteine-rich, aromatic) and lengths spanning `20..=219`.
+fn synthetic_skewed_stockholm(num_families: usize) -> String {
+    use std::fmt::Write as _;
+    const BIASES: [&[u8]; 6] = [
+        b"ACDEFGHIKLMNPQRSTVWY",
+        b"DDEEDEAGSTNQDE",
+        b"KKRRKRAGSTNQKR",
+        b"LLIIVVFFMAGLIV",
+        b"CCCSAGTCNQCPCG",
+        b"WWYYFFHAGSWYFH",
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    let mut out = String::new();
+    for fam in 0..num_families {
+        let bias = BIASES[fam % BIASES.len()];
+        let len = 20 + usize::try_from(next() % 200).unwrap();
+        let members = 1 + usize::try_from(next() % 6).unwrap();
+        let _ = writeln!(out, "# STOCKHOLM 1.0");
+        let _ = writeln!(out, "#=GF ID SynFam{fam}");
+        let _ = writeln!(out, "#=GF AC PF{:05}.1", 10_000 + fam);
+        for m in 0..members {
+            let seq: String = (0..len)
+                .map(|_| char::from(bias[usize::try_from(next()).unwrap() % bias.len()]))
+                .collect();
+            let _ = writeln!(out, "S{fam}x{m}/1-{len} {seq}");
+        }
+        let _ = writeln!(out, "//");
+    }
+    out
+}
+
+/// `RM-95` bit-identity oracle: every conjunction evaluated through the histogram-driven planner
+/// (empirical predicate reordering, selectivity-ordered zone plans, biophys-before-`seq_len` window
+/// ordering, and broad Pass-0 bitmap deferral) must equal the intersection of its atoms evaluated
+/// independently (`INV-HIST-PRED-ORDER-2`, `INV-HIST-LEN-VS-BIOPHYS-WINDOW-3`, `INV-HIST-CROSSOVER-4`).
+#[test]
+fn test_rm95_histogram_planner_conjunctions_match_independent_atom_oracle() -> anyhow::Result<()> {
+    use crate::dsl::FilterExpr;
+
+    let sto = synthetic_skewed_stockholm(240);
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("rm95_oracle.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let num_seqs = reader.metadata().num_seqs();
+    assert!(num_seqs > 400, "synthetic corpus too small: {num_seqs}");
+    let stats = reader.column_stats();
+    assert!(stats.seq_len_cdf.sample_count() > 0);
+    assert!(stats.cluster_size_cdf.sample_count() > 0);
+    let service = VaultService::new(Arc::clone(&reader));
+
+    let broad_seq_range = format!("seq_id = 0..{}", num_seqs * 9 / 10);
+    let cases: Vec<Vec<String>> = vec![
+        vec![
+            "pi <= 6.0".into(),
+            "charge < -1.0".into(),
+            "gravy < -0.2".into(),
+        ],
+        vec!["len = 20..200".into(), "cys >= 4".into()],
+        vec!["len = 150..170".into(), "pi = 4.0..9.0".into()],
+        vec![
+            "len = 30..120".into(),
+            "cys = 0".into(),
+            "gravy < 0.0".into(),
+        ],
+        vec![
+            "is_centroid = true".into(),
+            "gravy < 0.5".into(),
+            "len = 20..100".into(),
+        ],
+        vec![
+            "cluster_size >= 3".into(),
+            "aromatic_pct >= 20".into(),
+            "len = 40..220".into(),
+        ],
+        vec![
+            broad_seq_range.clone(),
+            "len = 205..219".into(),
+            "cys >= 1".into(),
+        ],
+        vec![broad_seq_range, "cys >= 10".into(), "gravy > 1.0".into()],
+    ];
+    for atoms in &cases {
+        let mut oracle: Option<roaring::RoaringBitmap> = None;
+        for atom in atoms {
+            let bm = service.evaluate_filter_expr(&FilterExpr::parse(atom)?)?;
+            oracle = Some(match oracle {
+                Some(acc) => acc & bm,
+                None => bm,
+            });
+        }
+        let oracle = oracle.unwrap_or_default();
+        let conj = atoms.join(" AND ");
+        let actual = service.evaluate_filter_expr(&FilterExpr::parse(&conj)?)?;
+        assert_eq!(actual, oracle, "RM-95 planner result mismatch for `{conj}`");
+    }
+    Ok(())
+}

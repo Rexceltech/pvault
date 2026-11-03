@@ -3,6 +3,7 @@
 
 pub mod biophysics;
 pub mod blosum;
+pub mod column_stats;
 pub mod delta;
 pub mod packed;
 pub mod search;

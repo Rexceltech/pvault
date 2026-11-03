@@ -731,6 +731,136 @@ impl CompiledStructure3dPredicate {
         matches!(self, Self::AlwaysFalse)
     }
 
+    /// Estimates the empirical `.p3d` chain survival fraction in permille (`0..=1000`) using
+    /// `stats` (`INV-HIST-PRED-ORDER-2`), falling back to static bin span when `stats` is `None`.
+    #[inline]
+    #[must_use]
+    pub fn est_survival_permille(
+        &self,
+        stats: Option<&crate::column_stats::P3dColumnStats>,
+    ) -> u16 {
+        use crate::column_stats::quantize_resolution_bin;
+        match self {
+            Self::AlwaysFalse => 0,
+            Self::U8Range { col, lo, hi } => {
+                if lo > hi {
+                    return 0;
+                }
+                let fallback = Self::span_permille(u32::from(*hi - *lo) + 1);
+                stats
+                    .and_then(|st| st.u8_col_cdf[col.as_usize()].range_survival_permille(*lo, *hi))
+                    .unwrap_or(fallback)
+            }
+            Self::U8Lut { col, lut } => {
+                let bits = lut[0].count_ones()
+                    + lut[1].count_ones()
+                    + lut[2].count_ones()
+                    + lut[3].count_ones();
+                if bits == 0 {
+                    return 0;
+                }
+                let fallback = Self::span_permille(bits);
+                stats
+                    .and_then(|st| st.u8_col_cdf[col.as_usize()].lut_survival_permille(lut))
+                    .unwrap_or(fallback)
+            }
+            Self::ResolutionRange {
+                lo_hundredths,
+                hi_hundredths,
+            } => {
+                if lo_hundredths > hi_hundredths {
+                    return 0;
+                }
+                let b_lo = quantize_resolution_bin(*lo_hundredths);
+                let b_hi = quantize_resolution_bin(*hi_hundredths);
+                let fallback = Self::span_permille(u32::from(b_hi.saturating_sub(b_lo)) + 1);
+                stats
+                    .and_then(|st| st.resolution_cdf.range_survival_permille(b_lo, b_hi))
+                    .unwrap_or(fallback)
+            }
+            Self::ResolutionIntervals(ivs) => Self::intervals_survival_permille(
+                ivs,
+                stats.map(|st| &st.resolution_cdf),
+                250,
+                quantize_resolution_bin,
+            ),
+            Self::ConfCountRange { lo, hi } => {
+                if lo > hi {
+                    return 0;
+                }
+                let b_lo = Self::clamp_u16_to_u8(*lo);
+                let b_hi = Self::clamp_u16_to_u8(*hi);
+                let fallback = if *lo >= 2 { 100 } else { 900 };
+                stats
+                    .and_then(|st| st.conf_count_cdf.range_survival_permille(b_lo, b_hi))
+                    .unwrap_or(fallback)
+            }
+            Self::ConfCountIntervals(ivs) => Self::intervals_survival_permille(
+                ivs,
+                stats.map(|st| &st.conf_count_cdf),
+                200,
+                Self::clamp_u16_to_u8,
+            ),
+        }
+    }
+
+    #[inline]
+    const fn span_permille(active_bins: u32) -> u16 {
+        let pm = (active_bins * 1000) / 256;
+        let clamped = if pm == 0 {
+            1
+        } else if pm > 1000 {
+            1000
+        } else {
+            pm
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped is bounded within 1..=1000"
+        )]
+        let out = clamped as u16;
+        out
+    }
+
+    #[inline]
+    const fn clamp_u16_to_u8(val: u16) -> u8 {
+        let c = if val > 255 { 255 } else { val };
+        #[expect(clippy::cast_possible_truncation, reason = "c <= 255")]
+        let out = c as u8;
+        out
+    }
+
+    #[inline]
+    fn intervals_survival_permille(
+        ivs: &[(u16, u16)],
+        cdf_opt: Option<&crate::column_stats::ColumnCdf256>,
+        fallback: u16,
+        map_bin: fn(u16) -> u8,
+    ) -> u16 {
+        if ivs.is_empty() {
+            return 0;
+        }
+        let Some(cdf) = cdf_opt else {
+            return fallback;
+        };
+        let total = cdf.sample_count();
+        if total == 0 {
+            return fallback;
+        }
+        let mut matched: u32 = 0;
+        for &(lo, hi) in ivs {
+            if hi >= lo {
+                matched += u32::from(cdf.range_count(map_bin(lo), map_bin(hi)));
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "(matched.min(total) * 1000) / total is bounded within 0..=1000"
+        )]
+        let pm = ((matched.min(u32::from(total)) * 1000) / u32::from(total)) as u16;
+        pm.max(1)
+    }
+
     /// Evaluates this predicate for a single chain `chain_idx` in `soa`.
     #[inline]
     #[must_use]

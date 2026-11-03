@@ -2197,6 +2197,73 @@ impl CompiledBiophysPredicate {
         }
     }
 
+    /// Estimates the empirical sequence-level survival fraction in permille (`0..=1000`) using
+    /// `stats` (`INV-HIST-PRED-ORDER-2`), falling back to `active_quantized_bins()` when `stats`
+    /// is `None` or unpopulated.
+    #[inline]
+    #[must_use]
+    pub fn est_survival_permille(
+        &self,
+        stats: Option<&crate::column_stats::VaultColumnStats>,
+    ) -> u16 {
+        let bins = self.active_quantized_bins();
+        if bins == 0 {
+            return 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "(bins * 1000) / 256 is bounded within 0..=1000 for bins <= 256"
+        )]
+        let fallback = ((u32::from(bins) * 1000) / 256).max(1) as u16;
+        let Some(st) = stats else {
+            return fallback;
+        };
+        match &self.repr {
+            CompiledBiophysRepr::ByteLut {
+                lut,
+                single_interval,
+                col_id,
+                ..
+            } => {
+                let cdf = &st.biophys_cdf[col_id.as_usize()];
+                if let Some((lo, hi)) = *single_interval {
+                    cdf.range_survival_permille(lo, hi).unwrap_or(fallback)
+                } else {
+                    cdf.lut_survival_permille(lut).unwrap_or(fallback)
+                }
+            }
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                if ivs.is_empty() {
+                    return 0;
+                }
+                let total = st.mw_deca_cdf.sample_count();
+                if total == 0 {
+                    return fallback;
+                }
+                let mut matched: u32 = 0;
+                for &(lo, hi) in ivs {
+                    if hi >= lo {
+                        let b_lo = crate::column_stats::quantize_mw_deca_bin(lo);
+                        let b_hi = crate::column_stats::quantize_mw_deca_bin(hi);
+                        matched += u32::from(st.mw_deca_cdf.range_count(b_lo, b_hi));
+                    }
+                }
+                let clamped = matched.min(u32::from(total));
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "(clamped * 1000) / total is bounded within 0..=1000"
+                )]
+                let pm = ((clamped * 1000) / u32::from(total)) as u16;
+                pm.max(1)
+            }
+            CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy, ..
+            } => st.biophys_cdf[BiophysicsColumnId::MaxHydropathyWindow19.as_usize()]
+                .range_survival_permille(req_biased_by_wy[0], u8::MAX)
+                .unwrap_or(fallback),
+        }
+    }
+
     /// Dequantizes a raw `u8` byte bin `idx` (`0..=255`) for `metric` into its exact `f32` value.
     #[inline]
     #[must_use]

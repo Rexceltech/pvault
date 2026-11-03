@@ -163,16 +163,28 @@ impl<S: VaultStorage> VaultService<S> {
         fuse_exact_biophys: bool,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
-        let base_cands = running.as_ref().or(initial_candidates);
-        if base_cands.is_some_and(RoaringBitmap::is_empty) {
+        if running
+            .as_ref()
+            .or(initial_candidates)
+            .is_some_and(RoaringBitmap::is_empty)
+        {
             return Ok(false);
         }
         let reader = self.reader();
         let view = reader.index_view();
+        // Broad Pass-0 bitmap deferral (`INV-HIST-CROSSOVER-4`): scan the full vault contiguously and
+        // intersect afterwards instead of galloping through a broad candidate bitmap.
+        let deferred_pass0 =
+            if self.should_defer_broad_pass0(plan, running.as_ref(), initial_candidates) {
+                running.take()
+            } else {
+                None
+            };
+        let base_cands = running.as_ref().or(initial_candidates);
         let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
             .then(|| reader.scoped_sequential_centroid_entropy());
 
-        let outcome = if fuse_exact_biophys || view.soa_biophys().is_some() {
+        let mut outcome = if fuse_exact_biophys || view.soa_biophys().is_some() {
             let seq_len_bounds = plan.fused_soa_seq_len_bounds();
             let fuse_seq_len = seq_len_bounds.is_some();
             let has_seq_pred = plan.has_residual_seq_dir_pass2(fuse_seq_len);
@@ -217,14 +229,18 @@ impl<S: VaultStorage> VaultService<S> {
                 |_, entry| plan.matches_seq_dir_pass2(*entry),
             )
         };
+        if let Some(ref broad) = deferred_pass0 {
+            outcome.bitmap &= broad;
+        }
         if outcome.bitmap.is_empty() {
             return Ok(false);
         }
-        *precomputed_cluster_count = if plan.tier2_other_exprs.is_empty() {
-            Some(outcome.matched_cluster_count)
-        } else {
-            None
-        };
+        *precomputed_cluster_count =
+            if plan.tier2_other_exprs.is_empty() && deferred_pass0.is_none() {
+                Some(outcome.matched_cluster_count)
+            } else {
+                None
+            };
         *running = Some(outcome.bitmap);
 
         for expr in &plan.tier2_other_exprs {
@@ -236,6 +252,39 @@ impl<S: VaultStorage> VaultService<S> {
             *running = Some(next);
         }
         Ok(true)
+    }
+
+    /// Decides whether a broad Pass-0 `running` bitmap (`> 25%` of the vault) should be intersected
+    /// *after* a contiguous full-vault fused scan whose estimated survival is `< 12.5%`
+    /// (`INV-HIST-CROSSOVER-4`). Restricted to plans without `.p3d` predicates so `.p3d` subset
+    /// guarantees are unaffected; the result is identical because every fused predicate is
+    /// evaluated pointwise per sequence (`f(B) = B ∩ f(U)`).
+    fn should_defer_broad_pass0(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: Option<&RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
+    ) -> bool {
+        const BROAD_PASS0_MIN_PERMILLE: u64 = 250;
+        const SELECTIVE_SCAN_MAX_PERMILLE: u16 = 125;
+        let Some(bm) = running else {
+            return false;
+        };
+        if initial_candidates.is_some()
+            || !plan.p3d_preds.is_empty()
+            || plan.has_3d_with_ensemble
+            || self.universe_mask.is_some()
+        {
+            return false;
+        }
+        let num_seqs = u64::from(self.reader().metadata().num_seqs());
+        if num_seqs == 0
+            || bm.len().saturating_mul(1000) <= num_seqs.saturating_mul(BROAD_PASS0_MIN_PERMILLE)
+        {
+            return false;
+        }
+        plan.est_fused_1d_survival_permille(self.reader().column_stats())
+            .is_some_and(|pm| pm < SELECTIVE_SCAN_MAX_PERMILLE)
     }
 
     pub(super) fn run_fused_pass1_clusters(

@@ -4,6 +4,7 @@ use crate::prosite::{MotifCompositionBounds, PrositePattern};
 use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, member_cys_pct_q, quantize_u8_sign_preserving,
 };
+use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, SeqLenInterval};
 use pvault_storage::format::PinnedIndexView;
 
@@ -203,7 +204,17 @@ pub(super) struct FusedAndPlan<'a> {
 }
 
 impl<'a> FusedAndPlan<'a> {
+    #[cfg(test)]
     pub(super) fn from_flat_conjuncts(flat: Vec<&'a FilterExpr>) -> Self {
+        Self::from_flat_conjuncts_with_stats(flat, None)
+    }
+
+    /// Partitions `flat` into the 5-pass plan, ordering compiled biophysical predicates by
+    /// empirical survival from `stats` when available (`INV-HIST-PRED-ORDER-2`).
+    pub(super) fn from_flat_conjuncts_with_stats(
+        flat: Vec<&'a FilterExpr>,
+        stats: Option<&VaultColumnStats>,
+    ) -> Self {
         let mut plan = Self {
             tier0_exprs: Vec::new(),
             hoisted_len_bounds: Vec::new(),
@@ -262,6 +273,7 @@ impl<'a> FusedAndPlan<'a> {
             &plan.exact_biophys_preds,
             &plan.exact_motif_preds,
             max_len_opt,
+            stats,
         );
         plan.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
         plan
@@ -508,6 +520,27 @@ impl<'a> FusedAndPlan<'a> {
             )
     }
 
+    /// Estimates the fraction (permille, `0..=1000`) of sequences surviving the fused `SoaBiophysView`
+    /// biophysical conjunction and fused `seq_len` bounds, assuming column independence
+    /// (`INV-HIST-CROSSOVER-4`). Returns `None` when the plan has no fused 1D scan predicates.
+    ///
+    /// Used strictly for execution scheduling; never for result approximation.
+    #[must_use]
+    pub(super) fn est_fused_1d_survival_permille(&self, stats: &VaultColumnStats) -> Option<u16> {
+        let len_bounds = self.fused_soa_seq_len_bounds();
+        if self.compiled_exact_biophys.is_empty() && len_bounds.is_none() {
+            return None;
+        }
+        let mut pm: u32 = 1000;
+        if let Some(iv) = len_bounds {
+            pm = pm * u32::from(stats.estimate_seq_len_survival_permille(iv)) / 1000;
+        }
+        for cp in &self.compiled_exact_biophys {
+            pm = pm * u32::from(cp.est_survival_permille(Some(stats))) / 1000;
+        }
+        Some(u16::try_from(pm.min(1000)).unwrap_or(1000))
+    }
+
     #[inline]
     pub(super) const fn only_centroids(&self) -> bool {
         matches!(self.role_filter, Some(CentroidRoleFilter::CentroidOnly))
@@ -616,6 +649,7 @@ pub(super) fn compile_biophys_and_motif_bounds_with_len(
     biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
     max_seq_len_opt: Option<u16>,
+    stats: Option<&VaultColumnStats>,
 ) -> Vec<CompiledBiophysPredicate> {
     let mut compiled: Vec<CompiledBiophysPredicate> = biophys_preds
         .iter()
@@ -679,9 +713,10 @@ pub(super) fn compile_biophys_and_motif_bounds_with_len(
         }
     }
 
-    compiled.sort_by_key(|cp| {
+    compiled.sort_by_cached_key(|cp| {
         (
             cp.needs_seq_len(),
+            cp.est_survival_permille(stats),
             cp.active_quantized_bins(),
             cp.metric().eval_priority(),
         )

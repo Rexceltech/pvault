@@ -232,6 +232,7 @@ impl<S: VaultStorage> VaultService<S> {
             structure_provenance,
             companion_taxonomy_provenance,
             structure_sources,
+            column_distributions: self.reader.column_stats().to_distribution_summaries(),
         }
     }
 

@@ -231,6 +231,10 @@ pub struct VaultOverviewDto {
     pub companion_taxonomy_provenance: Option<DatasetProvenance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structure_sources: Vec<StructureSourceSummaryDto>,
+    /// Compact 16-bin startup-sampled distribution summaries for numeric filter columns
+    /// (`INV-HIST-SPARKLINE-MCP-BOUND-5`); always stripped from MCP responses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_distributions: Vec<pvault_core::column_stats::ColumnDistributionSummaryDto>,
 }
 
 /// Per-column conservation and Shannon entropy summary computed without materializing `.a3m` strings.

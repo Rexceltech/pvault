@@ -1,10 +1,12 @@
 //! Zero-Copy Storage Reader & Cluster Delta Reconstruction Engine (`pvault_storage::reader`).
 
 mod cluster_ops;
+pub mod column_stats;
 mod scan_kernels;
 mod sequence_decode;
 
 pub use cluster_ops::RangeAClusterScanStrategy;
+pub use column_stats::{build_p3d_column_stats, build_vault_column_stats};
 pub use scan_kernels::{
     CLUSTER_SUPERBLOCK_STEP, ClusterFilterOutcome, ClusterMetaBounds, ClusterPass1ScanConfig,
     ClusterSuperblockSummary, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
@@ -19,6 +21,7 @@ use crate::format::{DomainSidecarView, IntegrityPolicy, PinnedIndexView};
 use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::biophysics::SoaBiophysView;
+use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::{
     BiophysColumnMask, ClusterId, DatasetProvenance, FamilyId, LengthBucket, PfamTier,
     ProvenanceView, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SeqId,
@@ -41,6 +44,7 @@ pub struct VaultReader<S: VaultStorage> {
     storage: S,
     metadata: MetadataIndex,
     decode_luts: Box<StaticDecodeLutTables>,
+    column_stats: OnceLock<Box<VaultColumnStats>>,
     cluster_to_family: OnceLock<Box<[Option<FamilyId>]>>,
     cluster_stride_first_seq: OnceLock<Box<[u32]>>,
     cluster_superblocks: OnceLock<Box<[ClusterSuperblockSummary]>>,
@@ -90,15 +94,29 @@ impl<S: VaultStorage> VaultReader<S> {
                 IntegrityPolicy::HeaderOnlyFastOpen,
             )?;
         }
+        let column_stats = OnceLock::new();
+        if storage.local_index_path().is_some() {
+            let _ = column_stats.set(Box::new(build_vault_column_stats(&view)));
+        }
         Ok(Self {
             storage,
             metadata,
             decode_luts,
+            column_stats,
             cluster_to_family: OnceLock::new(),
             cluster_stride_first_seq: OnceLock::new(),
             cluster_superblocks: OnceLock::new(),
             dom_tier_bitmaps: core::array::from_fn(|_| OnceLock::new()),
         })
+    }
+
+    /// Returns the startup-sampled universal column selectivity histograms (`CDF`) for this vault
+    /// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
+    #[inline]
+    #[must_use]
+    pub fn column_stats(&self) -> &VaultColumnStats {
+        self.column_stats
+            .get_or_init(|| Box::new(build_vault_column_stats(&self.index_view())))
     }
 
     /// Returns the lazily cached 1,024-cluster superblock summary directory (`max_member_count`,
