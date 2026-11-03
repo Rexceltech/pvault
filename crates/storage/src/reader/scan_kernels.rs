@@ -2327,7 +2327,7 @@ const fn subwindow64_mask(rel_start: usize, rel_end: usize) -> u64 {
 
 #[derive(Copy, Clone)]
 enum WindowClusterEvalKind {
-    SomeMayMatch { undecided_mask: u16 },
+    SomeMayMatch,
     AllMatchLenFiltered,
 }
 
@@ -2337,10 +2337,8 @@ struct ZoneCoalesceState {
     window_some_mask: u64,
     window_all_len_mask: u64,
     window_all_uncond_mask: u64,
-    window_undecided_preds: u16,
-    window_cluster_masks: [u64; 32],
-    window_cluster_len: usize,
-    last_cluster_matched: bool,
+    window_cluster_interior: u64,
+    window_cluster_ends: u64,
     matched_clusters: u64,
 }
 
@@ -2353,11 +2351,25 @@ impl ZoneCoalesceState {
             window_some_mask: 0,
             window_all_len_mask: 0,
             window_all_uncond_mask: 0,
-            window_undecided_preds: 0,
-            window_cluster_masks: [0u64; 32],
-            window_cluster_len: 0,
-            last_cluster_matched: false,
+            window_cluster_interior: 0,
+            window_cluster_ends: 0,
             matched_clusters: 0,
+        }
+    }
+
+    #[inline]
+    fn record_cluster_segment(&mut self, sub_mask: u64, rel_end: usize, uncounted_mask: u64) {
+        let end_bit = (1u64 << (rel_end - 1)) & uncounted_mask;
+        let interior = (sub_mask & uncounted_mask) ^ end_bit;
+        self.window_cluster_interior |= interior;
+        self.window_cluster_ends |= end_bit;
+    }
+
+    #[inline]
+    fn apply_eval_mask(&mut self, kind: WindowClusterEvalKind, sub_mask: u64) {
+        match kind {
+            WindowClusterEvalKind::SomeMayMatch => self.window_some_mask |= sub_mask,
+            WindowClusterEvalKind::AllMatchLenFiltered => self.window_all_len_mask |= sub_mask,
         }
     }
 
@@ -2367,18 +2379,18 @@ impl ZoneCoalesceState {
         soa: &SoaBiophysView<'_>,
         seq_lens: &[u16],
         cfg: SoaBiophysScanConfig<'_>,
-    ) {
+    ) -> bool {
         let union_mask =
             self.window_some_mask | self.window_all_len_mask | self.window_all_uncond_mask;
         if union_mask == 0 {
             self.window_base = usize::MAX;
-            self.window_undecided_preds = 0;
-            self.window_cluster_len = 0;
-            self.last_cluster_matched = false;
-            return;
+            self.window_cluster_interior = 0;
+            self.window_cluster_ends = 0;
+            return false;
         }
         let base = self.window_base;
         let n = seq_lens.len().saturating_sub(base).min(64);
+        let mut span_matched = false;
         if n > 0 {
             let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
             let some_or_len = (self.window_some_mask | self.window_all_len_mask) & valid_mask;
@@ -2398,14 +2410,7 @@ impl ZoneCoalesceState {
 
             let some_active = self.window_some_mask & len_mask;
             let some_matched = if some_active != 0 {
-                soa.evaluate_chunk64_masked_with_pred_mask(
-                    cfg.compiled_biophys,
-                    seq_lens,
-                    base,
-                    n,
-                    some_active,
-                    self.window_undecided_preds,
-                )
+                soa.evaluate_chunk64_masked(cfg.compiled_biophys, seq_lens, base, n, some_active)
             } else {
                 0
             };
@@ -2416,28 +2421,19 @@ impl ZoneCoalesceState {
             if final_mask != 0 {
                 self.acc.push_chunk64_mask(base, final_mask);
             }
-            if self.window_cluster_len > 0 {
-                if final_mask != 0 {
-                    for i in 0..self.window_cluster_len {
-                        let m = (final_mask & self.window_cluster_masks[i]) != 0;
-                        self.matched_clusters += u64::from(m);
-                    }
-                    self.last_cluster_matched =
-                        (final_mask & self.window_cluster_masks[self.window_cluster_len - 1]) != 0;
-                } else {
-                    self.last_cluster_matched = false;
-                }
-                self.window_cluster_len = 0;
-            }
-        } else {
-            self.window_cluster_len = 0;
-            self.last_cluster_matched = false;
+            let interior = self.window_cluster_interior;
+            let cluster_hits = (((final_mask & interior).wrapping_add(interior)) | final_mask)
+                & self.window_cluster_ends;
+            self.matched_clusters += u64::from(cluster_hits.count_ones());
+            span_matched = (cluster_hits >> 63) != 0;
         }
         self.window_base = usize::MAX;
         self.window_some_mask = 0;
         self.window_all_len_mask = 0;
         self.window_all_uncond_mask = 0;
-        self.window_undecided_preds = 0;
+        self.window_cluster_interior = 0;
+        self.window_cluster_ends = 0;
+        span_matched
     }
 
     #[inline]
@@ -2452,36 +2448,37 @@ impl ZoneCoalesceState {
         let range = cmeta.seq_id_range();
         let start_idx = range.start as usize;
         let end_idx = (range.end as usize).min(seq_lens.len());
-        let mut cur = start_idx;
-        let mut cluster_counted = false;
+        if start_idx >= end_idx {
+            return;
+        }
+        let first_base = start_idx & !63;
+        if self.window_base != first_base {
+            if self.window_base != usize::MAX {
+                let _ = self.flush_all(soa, seq_lens, cfg);
+            }
+            self.window_base = first_base;
+        }
+        let first_end = end_idx.min(first_base + 64);
+        let first_rel_end = first_end - first_base;
+        let first_mask = subwindow64_mask(start_idx - first_base, first_rel_end);
+        self.apply_eval_mask(kind, first_mask);
+        self.record_cluster_segment(first_mask, first_rel_end, u64::MAX);
+
+        let mut cur = first_end;
+        let mut uncounted_mask = u64::MAX;
         while cur < end_idx {
-            let base = cur & !63;
-            let step_end = end_idx.min(base + 64);
-            if self.window_base != base || (!cluster_counted && self.window_cluster_len == 32) {
-                if self.window_base != usize::MAX {
-                    let prev_had_current = cur > start_idx && !cluster_counted;
-                    self.flush_all(soa, seq_lens, cfg);
-                    if prev_had_current && self.last_cluster_matched {
-                        cluster_counted = true;
-                    }
-                }
-                self.window_base = base;
-            }
-            let sub_mask = subwindow64_mask(cur - base, step_end - base);
-            match kind {
-                WindowClusterEvalKind::SomeMayMatch { undecided_mask } => {
-                    self.window_some_mask |= sub_mask;
-                    self.window_undecided_preds |= undecided_mask;
-                }
-                WindowClusterEvalKind::AllMatchLenFiltered => {
-                    self.window_all_len_mask |= sub_mask;
-                }
-            }
-            if !cluster_counted {
-                self.window_cluster_masks[self.window_cluster_len] = sub_mask;
-                self.window_cluster_len += 1;
-            }
-            cur = step_end;
+            let span_matched = self.flush_all(soa, seq_lens, cfg);
+            uncounted_mask &= u64::from(span_matched).wrapping_sub(1);
+            self.window_base = cur;
+            let rel_end = (end_idx - cur).min(64);
+            let sub_mask = if rel_end == 64 {
+                u64::MAX
+            } else {
+                (1u64 << rel_end) - 1
+            };
+            self.apply_eval_mask(kind, sub_mask);
+            self.record_cluster_segment(sub_mask, rel_end, uncounted_mask);
+            cur += rel_end;
         }
     }
 
@@ -2501,7 +2498,7 @@ impl ZoneCoalesceState {
                 if self.window_base == base {
                     self.window_all_uncond_mask |= 1u64 << (idx & 63);
                 } else {
-                    self.flush_all(soa, seq_lens, cfg);
+                    let _ = self.flush_all(soa, seq_lens, cfg);
                     self.acc.push_id(cmeta.first_seq_id);
                 }
             }
@@ -2526,7 +2523,7 @@ impl ZoneCoalesceState {
                     self.window_all_uncond_mask |=
                         subwindow64_mask(start_idx - start_base, end_idx - start_base);
                 } else {
-                    self.flush_all(soa, seq_lens, cfg);
+                    let _ = self.flush_all(soa, seq_lens, cfg);
                     self.acc.push_range(range.start, range.end);
                 }
             }
@@ -2537,14 +2534,13 @@ impl ZoneCoalesceState {
     fn push_some_may_match(
         &mut self,
         cmeta: &RawClusterMeta,
-        undecided_mask: u16,
         soa: &SoaBiophysView<'_>,
         seq_lens: &[u16],
         cfg: SoaBiophysScanConfig<'_>,
     ) {
         self.push_window_eval_cluster(
             cmeta,
-            WindowClusterEvalKind::SomeMayMatch { undecided_mask },
+            WindowClusterEvalKind::SomeMayMatch,
             soa,
             seq_lens,
             cfg,
@@ -2558,7 +2554,7 @@ impl ZoneCoalesceState {
         seq_lens: &[u16],
         cfg: SoaBiophysScanConfig<'_>,
     ) -> ClusterFilterOutcome {
-        self.flush_all(soa, seq_lens, cfg);
+        let _ = self.flush_all(soa, seq_lens, cfg);
         ClusterFilterOutcome {
             bitmap: self.acc.finish(),
             matched_cluster_count: self.matched_clusters,
@@ -2606,52 +2602,47 @@ where
     let bounds = cfg.cluster_bounds;
     let has_cluster_pred = cfg.has_cluster_pred();
 
-    let mut eval_block = |c_block: &[RawClusterMeta],
-                          z_block: &[RawClusterBiophysZone],
-                          block_base_c: usize| {
-        for (rel_idx, (cmeta, zone)) in c_block.iter().zip(z_block.iter()).enumerate() {
-            if !bounds.matches(cmeta) {
-                continue;
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "ClusterDir count is bounded by u32::MAX"
-            )]
-            let cid_opt = ClusterId::new((block_base_c + rel_idx) as u32);
-            if has_cluster_pred && !cid_opt.is_some_and(|cid| cluster_pred(cid, cmeta)) {
-                continue;
-            }
-            let (zmatch, undecided_mask) =
-                SoaBiophysView::evaluate_zone_conjunction_with_undecided_mask(
-                    cfg.compiled_biophys,
-                    zone,
-                );
-            match zmatch {
-                ZoneMatch::NoneMatch => {}
-                ZoneMatch::AllMatch if !has_seq_pred => {
-                    state.push_all_match(cmeta, ctx.soa, ctx.seq_lens, cfg);
+    let mut eval_block =
+        |c_block: &[RawClusterMeta], z_block: &[RawClusterBiophysZone], block_base_c: usize| {
+            for (rel_idx, (cmeta, zone)) in c_block.iter().zip(z_block.iter()).enumerate() {
+                if !bounds.matches(cmeta) {
+                    continue;
                 }
-                ZoneMatch::SomeMayMatch if !has_seq_pred => {
-                    state.push_some_may_match(cmeta, undecided_mask, ctx.soa, ctx.seq_lens, cfg);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ClusterDir count is bounded by u32::MAX"
+                )]
+                let cid_opt = ClusterId::new((block_base_c + rel_idx) as u32);
+                if has_cluster_pred && !cid_opt.is_some_and(|cid| cluster_pred(cid, cmeta)) {
+                    continue;
                 }
-                ZoneMatch::AllMatch | ZoneMatch::SomeMayMatch => {
-                    state.flush_all(ctx.soa, ctx.seq_lens, cfg);
-                    if let Some(cluster_id) = cid_opt
-                        && scan_cluster_zone_member_chunks64(
-                            cluster_id,
-                            cmeta,
-                            zmatch == ZoneMatch::AllMatch,
-                            ctx,
-                            seq_pred,
-                            &mut state.acc,
-                        )
-                    {
-                        state.matched_clusters += 1;
+                let zmatch = SoaBiophysView::evaluate_zone_conjunction(cfg.compiled_biophys, zone);
+                match zmatch {
+                    ZoneMatch::NoneMatch => {}
+                    ZoneMatch::AllMatch if !has_seq_pred => {
+                        state.push_all_match(cmeta, ctx.soa, ctx.seq_lens, cfg);
+                    }
+                    ZoneMatch::SomeMayMatch if !has_seq_pred => {
+                        state.push_some_may_match(cmeta, ctx.soa, ctx.seq_lens, cfg);
+                    }
+                    ZoneMatch::AllMatch | ZoneMatch::SomeMayMatch => {
+                        let _ = state.flush_all(ctx.soa, ctx.seq_lens, cfg);
+                        if let Some(cluster_id) = cid_opt
+                            && scan_cluster_zone_member_chunks64(
+                                cluster_id,
+                                cmeta,
+                                zmatch == ZoneMatch::AllMatch,
+                                ctx,
+                                seq_pred,
+                                &mut state.acc,
+                            )
+                        {
+                            state.matched_clusters += 1;
+                        }
                     }
                 }
             }
-        }
-    };
+        };
 
     if !superblocks.is_empty() && bounds.is_selective_for_range_a() {
         for (sb_idx, ((c_block, z_block), &sb)) in cluster_slice
@@ -2889,11 +2880,7 @@ where
         let zmatch = if cfg.has_cluster_pred() && !cluster_pred(cluster_id, cmeta) {
             ZoneMatch::NoneMatch
         } else {
-            SoaBiophysView::evaluate_zone_conjunction_with_undecided_mask(
-                cfg.compiled_biophys,
-                zone,
-            )
-            .0
+            SoaBiophysView::evaluate_zone_conjunction(cfg.compiled_biophys, zone)
         };
 
         match zmatch {
@@ -3263,7 +3250,7 @@ mod tests {
             };
             let mut state = ZoneCoalesceState::new();
             for sp in &some_spans {
-                state.push_some_may_match(&make_cmeta(sp), u16::MAX, &soa, &seq_lens, cfg);
+                state.push_some_may_match(&make_cmeta(sp), &soa, &seq_lens, cfg);
             }
             for sp in &all_spans {
                 state.push_all_match(&make_cmeta(sp), &soa, &seq_lens, cfg);

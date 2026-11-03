@@ -2304,10 +2304,6 @@ impl CompiledBiophysPredicate {
     /// [`ZoneMatch::NoneMatch`], or [`ZoneMatch::SomeMayMatch`] in $O(1)$ (`INV-ZONE-OFFSET-DIRECT-LUT`).
     #[inline]
     #[must_use]
-    #[expect(
-        clippy::needless_bitwise_bool,
-        reason = "Branchless bitwise OR eliminates 26.8M Callgrind branch mispredictions on single-interval zone bounds"
-    )]
     pub fn evaluate_zone(&self, zone: &RawClusterBiophysZone) -> ZoneMatch {
         match &self.repr {
             CompiledBiophysRepr::ByteLut {
@@ -2318,10 +2314,14 @@ impl CompiledBiophysPredicate {
             } => {
                 let (lo, hi) = zone_acc.extract_zone_bounds(zone);
                 if let Some((p_lo, p_hi)) = *single_interval {
-                    if (lo > hi) | (hi < p_lo) | (lo > p_hi) {
+                    let lo_i = i32::from(lo);
+                    let hi_i = i32::from(hi);
+                    let p_lo_i = i32::from(p_lo);
+                    let p_hi_i = i32::from(p_hi);
+                    if ((hi_i - lo_i) | (hi_i - p_lo_i) | (p_hi_i - lo_i)) < 0 {
                         return ZoneMatch::NoneMatch;
                     }
-                    return if (lo < p_lo) | (hi > p_hi) {
+                    return if ((lo_i - p_lo_i) | (p_hi_i - hi_i)) < 0 {
                         ZoneMatch::SomeMayMatch
                     } else {
                         ZoneMatch::AllMatch
@@ -2843,59 +2843,37 @@ impl<'a> SoaBiophysView<'a> {
         preds: &[CompiledBiophysPredicate],
         zone: &RawClusterBiophysZone,
     ) -> ZoneMatch {
-        Self::evaluate_zone_conjunction_with_undecided_mask(preds, zone).0
-    }
-
-    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s against a cluster's 32-byte
-    /// [`RawClusterBiophysZone`] in $O(1)$ (`INV-ZONE-BRANCHLESS-UNDET-MASK-1`), returning
-    /// `(ZoneMatch, undecided_mask)` where bit `i` (`i < 16`) of `undecided_mask` is `1` iff
-    /// predicate `i` evaluated to [`ZoneMatch::SomeMayMatch`] (and `0` if [`ZoneMatch::AllMatch`]).
-    #[inline]
-    #[must_use]
-    #[expect(
-        clippy::needless_bitwise_bool,
-        reason = "Branchless bitwise OR eliminates 26.8M Callgrind branch mispredictions across 59.7M multi-member cluster zones"
-    )]
-    pub fn evaluate_zone_conjunction_with_undecided_mask(
-        preds: &[CompiledBiophysPredicate],
-        zone: &RawClusterBiophysZone,
-    ) -> (ZoneMatch, u16) {
-        let mut undecided_mask = 0u16;
-        let mut any_some = false;
+        let mut partial_bits = 0i32;
         let bytes: &[u8; 32] = bytemuck::cast_ref(zone);
-        for (idx, cp) in preds.iter().enumerate() {
-            let bit = if idx < 16 { 1u16 << idx } else { 0 };
+        for cp in preds {
             if let CompiledBiophysRepr::ByteLut {
                 single_interval: Some((p_lo, p_hi)),
                 zone_acc,
                 ..
             } = &cp.repr
             {
-                let lo = bytes[(zone_acc.min_offset & 31) as usize] ^ zone_acc.xor_bias;
-                let hi = bytes[(zone_acc.max_offset & 31) as usize] ^ zone_acc.xor_bias;
-                if (lo > hi) | (hi < *p_lo) | (lo > *p_hi) {
-                    return (ZoneMatch::NoneMatch, 0);
+                let lo_i =
+                    i32::from(bytes[(zone_acc.min_offset & 31) as usize] ^ zone_acc.xor_bias);
+                let hi_i =
+                    i32::from(bytes[(zone_acc.max_offset & 31) as usize] ^ zone_acc.xor_bias);
+                let p_lo_i = i32::from(*p_lo);
+                let p_hi_i = i32::from(*p_hi);
+                if ((hi_i - lo_i) | (hi_i - p_lo_i) | (p_hi_i - lo_i)) < 0 {
+                    return ZoneMatch::NoneMatch;
                 }
-                let is_some = (lo < *p_lo) | (hi > *p_hi);
-                any_some |= is_some;
-                if idx < 16 {
-                    undecided_mask |= u16::from(is_some) << idx;
-                }
+                partial_bits |= (lo_i - p_lo_i) | (p_hi_i - hi_i);
             } else {
                 match cp.evaluate_zone(zone) {
-                    ZoneMatch::NoneMatch => return (ZoneMatch::NoneMatch, 0),
-                    ZoneMatch::SomeMayMatch => {
-                        any_some = true;
-                        undecided_mask |= bit;
-                    }
+                    ZoneMatch::NoneMatch => return ZoneMatch::NoneMatch,
+                    ZoneMatch::SomeMayMatch => partial_bits = -1,
                     ZoneMatch::AllMatch => {}
                 }
             }
         }
-        if any_some {
-            (ZoneMatch::SomeMayMatch, undecided_mask)
+        if partial_bits < 0 {
+            ZoneMatch::SomeMayMatch
         } else {
-            (ZoneMatch::AllMatch, 0)
+            ZoneMatch::AllMatch
         }
     }
 
@@ -2927,31 +2905,6 @@ impl<'a> SoaBiophysView<'a> {
         count: usize,
         active_mask: u64,
     ) -> u64 {
-        self.evaluate_chunk64_masked_with_pred_mask(
-            preds,
-            seq_lens,
-            base_seq_idx,
-            count,
-            active_mask,
-            u16::MAX,
-        )
-    }
-
-    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s across up to 64 contiguous sequences
-    /// starting at `base_seq_idx` restricted to `active_mask` and skipping predicates `idx < 16`
-    /// whose bit in `pred_mask` is `0` because all `SomeMayMatch` clusters in the window already
-    /// satisfied [`ZoneMatch::AllMatch`] for that predicate (`INV-ZONE-BRANCHLESS-UNDET-MASK-1`).
-    #[inline]
-    #[must_use]
-    pub fn evaluate_chunk64_masked_with_pred_mask(
-        &self,
-        preds: &[CompiledBiophysPredicate],
-        seq_lens: &[u16],
-        base_seq_idx: usize,
-        count: usize,
-        active_mask: u64,
-        pred_mask: u16,
-    ) -> u64 {
         let n = count.min(64);
         if n == 0 {
             return 0;
@@ -2961,10 +2914,7 @@ impl<'a> SoaBiophysView<'a> {
         if mask == 0 {
             return 0;
         }
-        for (idx, cp) in preds.iter().enumerate() {
-            if idx < 16 && (pred_mask & (1u16 << idx)) == 0 {
-                continue;
-            }
+        for cp in preds {
             mask &= cp.evaluate_soa_chunk64_with_active_mask(self, seq_lens, base_seq_idx, n, mask);
             if mask == 0 {
                 return 0;
