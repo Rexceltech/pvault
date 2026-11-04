@@ -1,4 +1,4 @@
-//! Streaming `PDB` & `mmCIF` (`.cif`) Coordinate Parser (`pvault_ingest::pdb_ingest`).
+//! Streaming `PDB` & `mmCIF` (`.cif`) Coordinate Parser (`pvault_3d::pdb_ingest`).
 //!
 //! Architecture & Invariants:
 //! - Zero-AST streaming coordinate extraction via stack-allocated [`ResidueAtomAccumulator`] and
@@ -11,23 +11,33 @@
 pub mod mmcif;
 pub mod pdb;
 
-pub use mmcif::*;
-pub use pdb::*;
-pub use pvault_3d::export::{
+pub use crate::export::{
     MmcifTemplateExportSpec, PdbExportSpec, format_mmcif_template, format_pdb_with_provenance,
     residue_to_three_letter,
 };
+pub use mmcif::*;
+pub use pdb::*;
 
-use core::num::NonZeroU16;
-use pvault_3d::nerf::{
-    BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_LEN_C_O, BOND_LEN_CA_CB, BackboneResidueAtoms,
-    DIHEDRAL_N_C_CA_CB, NerfBondGeometry, dihedral_angle, nerf_place_atom_with_sincos,
+use crate::nerf::{
+    AnchoredTorsionFrame, BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_LEN_C_O, BOND_LEN_CA_CB,
+    BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, NerfBondGeometry, dihedral_angle,
+    nerf_place_atom_with_sincos,
 };
+use crate::state3di::extract_3di_sequence;
+use core::num::NonZeroU16;
 use pvault_core::types::{
     COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, ExperimentalResolution,
-    MAX_COFACTORS_PER_CHAIN, Residue, StructureSource, TaxId,
+    MAX_COFACTORS_PER_CHAIN, Residue, State3Di, StructureSource, TaxId,
 };
 use std::fmt::Write as _;
+
+/// Hard upper bound (`4 MiB`) on raw inline `.pdb` / `.cif` coordinate text accepted by
+/// on-the-fly `State3Di-v2` query encoding (`RM-45`, `INV-INLINE-3DI-QUERY-ENCODE`).
+pub const MAX_INLINE_STRUCTURE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum polypeptide chain length (`4,096` residues) accepted for on-the-fly `State3Di-v2`
+/// query encoding (`RM-45`, `INV-INLINE-3DI-QUERY-ENCODE`).
+pub const MAX_3DI_QUERY_RESIDUES: usize = 4_096;
 
 /// Closed domain discriminator for 3D structure coordinate file syntax.
 #[repr(u8)]
@@ -1184,10 +1194,111 @@ pub fn parse_structure_bytes(
     }
 }
 
+/// Returns `true` if `raw_query` appears to be an inline `.pdb` or `.cif`/`mmCIF` coordinate payload
+/// rather than a `.p3d` chain selector, `.pvault` accession, or 1D/3Di sequence (`RM-45`).
+#[must_use]
+pub fn looks_like_inline_structure_text(raw_query: &str) -> bool {
+    let trimmed = raw_query.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("ATOM  ")
+        || trimmed.starts_with("HETATM")
+        || trimmed.starts_with("_atom_site.")
+        || trimmed.starts_with("_entry.")
+    {
+        return true;
+    }
+    if let Some(after_data) = trimmed.strip_prefix("data_")
+        && (after_data.contains('\n') || after_data.contains('\r'))
+    {
+        return true;
+    }
+    if !trimmed.contains('\n') && !trimmed.contains('\r') {
+        return false;
+    }
+    let prefix_len = trimmed.len().min(8192);
+    let mut prefix_end = prefix_len;
+    while prefix_end > 0 && !trimmed.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    for line in trimmed[..prefix_end].lines() {
+        let l = line.trim_start();
+        if l.starts_with("ATOM  ")
+            || l.starts_with("ATOM\t")
+            || l.starts_with("ATOM ")
+            || l.starts_with("HETATM ")
+            || l.starts_with("HEADER ")
+            || l.starts_with("TITLE ")
+            || l.starts_with("REMARK ")
+            || l.starts_with("MODEL ")
+            || l.starts_with("data_")
+            || l.starts_with("loop_")
+            || l.starts_with("_entry.")
+            || l.starts_with("_atom_site.")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// In-memory encoded `State3Di-v2` + `AnchoredTorsionFrame` query produced from an inline `.pdb` or `.cif`
+/// structure payload (`RM-45`, `INV-INLINE-3DI-QUERY-ENCODE`).
+#[derive(Clone, Debug)]
+pub struct InlineStructureQuery {
+    pub accession: String,
+    pub chain_label: String,
+    pub residues: Vec<Residue>,
+    pub atoms: Vec<BackboneResidueAtoms>,
+    pub states_3di: Vec<State3Di>,
+    pub frame: AnchoredTorsionFrame,
+    pub mean_plddt: u8,
+}
+
+/// Parses an in-memory `.pdb` or `.cif` coordinate string, enforces `MAX_INLINE_STRUCTURE_BYTES` (`4 MiB`)
+/// and `MAX_3DI_QUERY_RESIDUES` (`4,096`), and encodes its Model 1 backbone into a 20-state
+/// `State3Di-v2` structural sequence and `AnchoredTorsionFrame` (`~150 µs` for 300 aa, `INV-INLINE-3DI-QUERY-ENCODE`).
+pub fn encode_inline_structure_query(raw_text: &str) -> anyhow::Result<InlineStructureQuery> {
+    if raw_text.len() > MAX_INLINE_STRUCTURE_BYTES {
+        anyhow::bail!(
+            "Inline 3D structure query ({} bytes) exceeds MAX_INLINE_STRUCTURE_BYTES ({} bytes / 4 MiB)",
+            raw_text.len(),
+            MAX_INLINE_STRUCTURE_BYTES
+        );
+    }
+    let chains = parse_structure_bytes(raw_text.as_bytes(), None)?;
+    let Some(mut chain) = chains.into_iter().find(|c| !c.models.is_empty()) else {
+        anyhow::bail!(
+            "Inline 3D structure query contains no valid polypeptide chains with >= 2 complete (N, CA, C) backbone residues"
+        );
+    };
+    let model = chain.models.swap_remove(0);
+    if model.residues.len() > MAX_3DI_QUERY_RESIDUES {
+        anyhow::bail!(
+            "Inline 3D structure chain '{}' has {} residues, exceeding MAX_3DI_QUERY_RESIDUES ({})",
+            chain.primary_accession,
+            model.residues.len(),
+            MAX_3DI_QUERY_RESIDUES
+        );
+    }
+    let states_3di = extract_3di_sequence(&model.atoms);
+    let frame = AnchoredTorsionFrame::from_cartesian(&model.residues, &model.atoms, None)?;
+    Ok(InlineStructureQuery {
+        accession: chain.primary_accession,
+        chain_label: chain.chain_label,
+        residues: model.residues,
+        atoms: model.atoms,
+        states_3di,
+        frame,
+        mean_plddt: model.mean_plddt,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvault_3d::nerf::{
+    use crate::nerf::{
         AnchoredTorsionFrame, BOND_ANGLE_C_N_CA, BOND_ANGLE_CA_C_N, BOND_ANGLE_N_CA_C,
         BOND_LEN_C_N, BOND_LEN_CA_C, BOND_LEN_N_CA, compute_backbone_rmsd, nerf_place_atom,
     };
@@ -1583,5 +1694,32 @@ HETATM 20 S S . SO4 A 202 ? 19.060 12.506 -0.402 30.00 1
         );
         // CYS (pos 0, via SG at -7.0 within 2.2 Å of ZN at -9.2) and SER (pos 2, within 3.0 Å of ATP)
         assert_eq!(c.cofactor_contact_positions, vec![0, 2]);
+    }
+
+    #[test]
+    fn test_inline_structure_query_detection_and_encoding() {
+        let sample_pdb = "HEADER    HYDROLASE                               01-JAN-26   1TST\n\
+ATOM      1  N   MET A   1      10.000  10.000  10.000  1.00 88.00           N\n\
+ATOM      2  CA  MET A   1      11.458  10.000  10.000  1.00 88.00           C\n\
+ATOM      3  C   MET A   1      12.009  11.420  10.000  1.00 88.00           C\n\
+ATOM      4  O   MET A   1      11.251  12.390  10.000  1.00 88.00           O\n\
+ATOM      5  N   ALA A   2      13.330  11.540  10.000  1.00 90.00           N\n\
+ATOM      6  CA  ALA A   2      13.980  12.840  10.000  1.00 90.00           C\n\
+ATOM      7  C   ALA A   2      15.490  12.710  10.000  1.00 90.00           C\n\
+ATOM      8  O   ALA A   2      16.050  11.620  10.000  1.00 90.00           O\n\
+ATOM      9  N   SER A   3      16.140  13.870  10.000  1.00 92.00           N\n\
+ATOM     10  CA  SER A   3      17.590  13.910  10.000  1.00 92.00           C\n\
+ATOM     11  C   SER A   3      18.140  15.330  10.000  1.00 92.00           C\n\
+ATOM     12  O   SER A   3      17.380  16.300  10.000  1.00 92.00           O\n\
+END\n";
+        assert!(looks_like_inline_structure_text(sample_pdb));
+        assert!(!looks_like_inline_structure_text("MKTIIALSYIFCLVFA"));
+        assert!(!looks_like_inline_structure_text("P0A6F5"));
+        assert!(!looks_like_inline_structure_text("/tmp/query.pdb"));
+
+        let encoded = encode_inline_structure_query(sample_pdb).unwrap();
+        assert_eq!(encoded.residues.len(), 3);
+        assert_eq!(encoded.states_3di.len(), 3);
+        assert_eq!(encoded.frame.len(), 3);
     }
 }

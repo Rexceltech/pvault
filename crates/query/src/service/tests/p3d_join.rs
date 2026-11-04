@@ -935,3 +935,104 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
 
     Ok(())
 }
+
+#[test]
+fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> anyhow::Result<()> {
+    use crate::p3d::StructureVaultReader;
+    use core::num::NonZeroU32;
+
+    let (_tmp, pvault_path, p3d_path) = write_rm104_bidirectional_fixture()?;
+    let pv_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let service = VaultService::new(Arc::clone(&pv_reader)).with_structure_vault(p3d_reader);
+
+    // 1. RM-45: Export both a 20-aa domain slice .pdb (`seq0`) and the full 30-aa chain .pdb (`P00000`),
+    // then query `search_3di_by_query_str` directly with the inline PDB!
+    let seq0 = SeqId::new(0).unwrap();
+    let exported_slice_pdb = service.export_sequence_pdb(seq0, 0)?;
+    assert!(exported_slice_pdb.contains("ATOM      1  N  "));
+
+    let limit_10 = NonZeroU32::new(10).unwrap();
+    let slice_hits = service.search_3di_by_query_str(&exported_slice_pdb, 50, limit_10)?;
+    assert!(
+        !slice_hits.is_empty(),
+        "Inline 20-aa domain .pdb query must match homologous 30-aa .p3d chains"
+    );
+    assert!(
+        slice_hits[0].tm_score >= 0.65 && slice_hits[0].lddt.unwrap_or(0.0) >= 0.95,
+        "20-aa slice against 30-aa chain should have TM-score >= 0.65 (got {}) and lDDT >= 0.95 (got {:?})",
+        slice_hits[0].tm_score,
+        slice_hits[0].lddt
+    );
+
+    let exported_full_pdb = service.export_pdb_by_accession("P00000", 0)?;
+    let full_hits = service.search_3di_by_query_str(&exported_full_pdb, 50, limit_10)?;
+    assert!(!full_hits.is_empty());
+    assert!(
+        full_hits[0].tm_score >= 0.98 && full_hits[0].lddt.unwrap_or(0.0) >= 0.98,
+        "Full 30-aa self-exported .pdb should have TM-score >= 0.98 (got {}) and lDDT >= 0.98 (got {:?})",
+        full_hits[0].tm_score,
+        full_hits[0].lddt
+    );
+
+    // 2. RM-45 LFI security boundary: passing a local filesystem path string must NOT open the file!
+    for forbidden_path in [
+        "/etc/passwd",
+        "./nonexistent_structure.pdb",
+        "../secret.cif",
+    ] {
+        let err = service
+            .search_3di_by_query_str(forbidden_path, 0, limit_10)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("server-side file path loading is disabled")
+                || msg.contains("did not match"),
+            "Unexpected error message for path '{forbidden_path}': {msg}"
+        );
+    }
+
+    // 3. RM-46: Measure exact Cβ-Cβ distances in seq 0 ("CDEFGHIKLMNPQRSTVWYA") to construct a known triad
+    // In "CDEFGHIKLMNPQRSTVWYA": pos 1 is C (span pos 5 in full 30-aa chain), pos 2 is D (span pos 6), pos 5 is G (span pos 9), pos 6 is H (span pos 10).
+    let geo0 = service.measure_3d_geometry(&Geometry3dQuery::new(
+        seq0,
+        VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:2,2:6")?,
+        DEFAULT_HINGE_AMPLITUDE_RAD,
+    ))?;
+    let d_cd = geo0.pair_distances[0].cb_cb_angstroms;
+    let d_dh = geo0.pair_distances[1].cb_cb_angstroms;
+
+    let triad_spec_str = format!(
+        "C-D:{:.1}..{:.1}, D-H:{:.1}..{:.1}",
+        (d_cd - 0.5).max(0.5),
+        d_cd + 0.5,
+        (d_dh - 0.5).max(0.5),
+        d_dh + 0.5
+    );
+    let where_triad = format!("seq_id < 10 AND triad = '{triad_spec_str}'");
+    let triad_bm = service.evaluate_filter_expr(&FilterExpr::parse(&where_triad)?)?;
+    assert_eq!(triad_bm.len(), 10);
+
+    // Impossible distance window should filter out all candidates in Stage 2
+    let impossible_where = "seq_id < 10 AND triad = 'C-H:0.1..0.5'";
+    let imp_bm = service.evaluate_filter_expr(&FilterExpr::parse(impossible_where)?)?;
+    assert!(imp_bm.is_empty());
+
+    // Missing residue type ('W' count is 1, require W-W which needs two 'W' residues) should short-circuit in Stage 1
+    let stage1_reject = "seq_id < 10 AND constellation = 'W-W:2.0..10.0'";
+    let s1_bm = service.evaluate_filter_expr(&FilterExpr::parse(stage1_reject)?)?;
+    assert!(s1_bm.is_empty());
+
+    // Batch constellation API returns detailed hit matches
+    let batch_res =
+        service.measure_3d_constellation_batch(&triad_spec_str, Some("seq_id < 5"), 10)?;
+    assert_eq!(batch_res.dto.candidate_seq_count, 5);
+    assert_eq!(batch_res.dto.stage1_passed_count, 5);
+    assert_eq!(batch_res.dto.matched_seq_count, 5);
+    assert_eq!(batch_res.dto.hits.len(), 5);
+    assert_eq!(batch_res.dto.hits[0].constellation_matches.len(), 2);
+
+    Ok(())
+}

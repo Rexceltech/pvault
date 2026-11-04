@@ -275,6 +275,19 @@ impl<S: VaultStorage> VaultService<S> {
             }
             *running = Some(next);
         }
+
+        if !plan.constellation_preds.is_empty() {
+            *precomputed_cluster_count = None;
+            let cand = running.as_ref().or(candidates);
+            if cand.is_some_and(RoaringBitmap::is_empty) {
+                return Ok(false);
+            }
+            let next = self.eval_p3d_constellation_predicates(cand, &plan.constellation_preds)?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
         Ok(true)
     }
 }

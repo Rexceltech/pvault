@@ -572,6 +572,8 @@ mod tests {
                 "seq_id",
                 "accession",
                 "residue_pairs",
+                "constellation",
+                "where",
                 "export_pdb",
                 "output_pdb_path",
                 "state_idx",

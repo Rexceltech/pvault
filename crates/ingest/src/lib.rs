@@ -4,7 +4,7 @@
 
 pub mod a3m_ingest;
 pub mod p3d_ingest;
-pub mod pdb_ingest;
+pub use pvault_3d::pdb_ingest;
 pub mod stockholm;
 pub mod train_3di;
 

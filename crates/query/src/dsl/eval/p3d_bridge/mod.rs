@@ -97,7 +97,7 @@ impl<'a> P3dCandidateScope<'a> {
 }
 
 impl<S: VaultStorage> VaultService<S> {
-    pub(in crate::dsl::eval) fn eval_has_3d_filter(
+    pub(crate) fn eval_has_3d_filter(
         &self,
         candidates: Option<&RoaringBitmap>,
         conf_filter: ConformationFilter,

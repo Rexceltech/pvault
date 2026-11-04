@@ -83,6 +83,49 @@ fn write_3di_search_results(
     Ok(())
 }
 
+fn load_cli_3di_query_or_inline(raw_query: &str) -> anyhow::Result<std::borrow::Cow<'_, str>> {
+    use std::io::{BufRead, BufReader, Read};
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return Ok(std::borrow::Cow::Borrowed(raw_query));
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_file() {
+        return Ok(std::borrow::Cow::Borrowed(raw_query));
+    }
+    let max_bytes = pvault_3d::pdb_ingest::MAX_INLINE_STRUCTURE_BYTES;
+    let file = std::fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let header_peek = reader.fill_buf()?;
+    let is_gz = header_peek.len() >= 2 && header_peek[0] == 0x1f && header_peek[1] == 0x8b
+        || path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+    let mut buf = Vec::new();
+    let cap = (max_bytes as u64).saturating_add(1);
+    if is_gz {
+        flate2::read::MultiGzDecoder::new(reader)
+            .take(cap)
+            .read_to_end(&mut buf)?;
+    } else {
+        reader.take(cap).read_to_end(&mut buf)?;
+    }
+    if buf.len() > max_bytes {
+        anyhow::bail!(
+            "Local structure file '{}' exceeds MAX_INLINE_STRUCTURE_BYTES ({max_bytes} B)",
+            path.display()
+        );
+    }
+    let text = String::from_utf8(buf).map_err(|_| {
+        anyhow::anyhow!(
+            "Local structure file '{}' is not valid UTF-8 (.pdb or .cif text expected)",
+            path.display()
+        )
+    })?;
+    Ok(std::borrow::Cow::Owned(text))
+}
+
 fn run_search_3di(
     args: &SearchArgs,
     explicit_p3d: Option<&std::path::Path>,
@@ -90,8 +133,9 @@ fn run_search_3di(
     min_pct_id_3di: Percentage,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
+    let resolved_query = load_cli_3di_query_or_inline(query)?;
     let group = open_vault_group(&args.vault, explicit_p3d)?;
-    let hits = group.search_3di_by_query_str(query, min_pct_id_3di.get(), args.limit)?;
+    let hits = group.search_3di_by_query_str(&resolved_query, min_pct_id_3di.get(), args.limit)?;
 
     write_3di_search_results(args, &hits, out)
 }
@@ -323,17 +367,44 @@ pub(crate) fn cmd_measure_3d(
     args: &Measure3dArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let pairs = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs(&args.pairs)?;
-    let target = args.target.to_measure_3d_target()?;
     let service = open_vault_service(&args.vault, explicit_p3d)?;
-    let report = match target {
-        pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
-            let query = Geometry3dQuery::new(seq_id, pairs, args.hinge_rad);
-            service.measure_3d_geometry(&query)?
-        }
-        pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
-            service.measure_3d_by_accession(acc, pairs, args.hinge_rad)?
-        }
+    let raw_constellation = args
+        .constellation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_single_target = args.seq_id.is_some()
+        || args
+            .accession
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+    if !has_single_target && let Some(const_str) = raw_constellation {
+        return cmd_measure_3d_constellation_batch(&service, args, const_str);
+    }
+
+    let pairs = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs(&args.pairs)?;
+    let parsed_constellation = raw_constellation
+        .map(pvault_3d::ConstellationSpec::parse)
+        .transpose()?;
+    let report = if let Some(raw_id) = args.seq_id {
+        let seq_id = pvault_core::types::SeqId::new(raw_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+        let mut query = Geometry3dQuery::new(seq_id, pairs, args.hinge_rad);
+        query.constellation = parsed_constellation;
+        service.measure_3d_geometry(&query)?
+    } else if let Some(ref acc) = args.accession
+        && !acc.trim().is_empty()
+    {
+        service.measure_3d_by_accession_with_constellation(
+            acc,
+            pairs,
+            args.hinge_rad,
+            parsed_constellation,
+        )?
+    } else {
+        anyhow::bail!("Provide --seq-id, --accession, or --constellation")
     };
 
     if args.json {
@@ -365,6 +436,53 @@ pub(crate) fn cmd_measure_3d(
             "  Pair ({}, {}): Ca-Ca={:.3} A, Cb-Cb={:.3} A, contact_8A={} [anchors={:?}]",
             p.r1, p.r2, p.ca_ca_angstroms, p.cb_cb_angstroms, p.contact_8a, p.anchor_blocks_decoded
         );
+    }
+    for m in &report.constellation_matches {
+        println!(
+            "  Constellation {}({})-{}({}) [{}]: {:.3} A",
+            m.res_a, m.pos_a_1based, m.res_b, m.pos_b_1based, m.atom_anchor, m.distance_angstroms
+        );
+    }
+    Ok(())
+}
+
+fn cmd_measure_3d_constellation_batch(
+    service: &VaultService<LocalMmapStorage>,
+    args: &Measure3dArgs,
+    const_str: &str,
+) -> anyhow::Result<()> {
+    let batch = service.measure_3d_constellation_batch(
+        const_str,
+        args.where_clause.as_deref(),
+        args.limit.max(1),
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&batch.dto)?);
+        return Ok(());
+    }
+    println!(
+        "3D Constellation Batch Filter: spec=\"{}\" candidates={} stage1_passed={} matched={}",
+        batch.dto.constellation,
+        batch.dto.candidate_seq_count,
+        batch.dto.stage1_passed_count,
+        batch.dto.matched_seq_count
+    );
+    for hit in &batch.dto.hits {
+        println!(
+            "  seq_id={} chain_id={} acc={} len={} plddt={}",
+            hit.seq_id, hit.chain_id, hit.accession, hit.seq_len, hit.mean_plddt
+        );
+        for m in &hit.constellation_matches {
+            println!(
+                "    {}({})-{}({}) [{}]: {:.3} A",
+                m.res_a,
+                m.pos_a_1based,
+                m.res_b,
+                m.pos_b_1based,
+                m.atom_anchor,
+                m.distance_angstroms
+            );
+        }
     }
     Ok(())
 }
@@ -468,4 +586,34 @@ pub(crate) fn cmd_serve_mcp(
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     server.serve_stdio(stdin.lock(), stdout.lock())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_cli_3di_query_or_inline;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn test_load_cli_3di_query_plain_and_gzip_pdb() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdb_text =
+            "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 90.00           N\n";
+
+        let plain_path = dir.path().join("query.pdb");
+        std::fs::write(&plain_path, pdb_text).expect("write plain");
+        let loaded_plain =
+            load_cli_3di_query_or_inline(plain_path.to_str().expect("utf8")).expect("load plain");
+        assert_eq!(loaded_plain, pdb_text);
+
+        let gz_path = dir.path().join("query.pdb.gz");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(pdb_text.as_bytes()).expect("gz write");
+        let gz_bytes = enc.finish().expect("gz finish");
+        std::fs::write(&gz_path, gz_bytes).expect("write gz");
+        let loaded_gz =
+            load_cli_3di_query_or_inline(gz_path.to_str().expect("utf8")).expect("load gz");
+        assert_eq!(loaded_gz, pdb_text);
+    }
 }

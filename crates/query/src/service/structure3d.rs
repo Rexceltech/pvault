@@ -1,12 +1,15 @@
 //! 3D Structural Resolution & Local `NeRF` Geometry Evaluation (`pvault_query::service::structure3d`).
 
 use super::VaultService;
-use super::dto::{Geometry3dQuery, Geometry3dReportDto, MAX_CONTACT_PAIRS, ResidueContactQuery};
+use super::dto::{
+    ConstellationBatchReportDto, ConstellationChainHitDto, Geometry3dQuery, Geometry3dReportDto,
+    MAX_CONTACT_PAIRS, ResidueContactQuery,
+};
 use super::p3d_join_cache::P3dJoinEntry;
 use crate::backend::VaultStorage;
 use crate::p3d::{
-    ChainLookupQuery, EnsembleResolutionSource, P3dChainSelector, P3dStructuralQueryInput,
-    P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D,
+    ChainLookupQuery, CrossTableJoinKey, EnsembleResolutionSource, P3dChainSelector,
+    P3dStructuralQueryInput, P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D,
 };
 use crate::reader::conservation::VaultConservationExt;
 use crate::reader::{StructureVaultSearchExt, VaultLookupExt};
@@ -17,6 +20,34 @@ pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
+
+#[inline]
+fn has_structure_file_extension(s: &str) -> bool {
+    let p = std::path::Path::new(s);
+    let Some(ext) = p.extension().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("pdb")
+        || ext.eq_ignore_ascii_case("cif")
+        || ext.eq_ignore_ascii_case("mmcif")
+        || ext.eq_ignore_ascii_case("ent")
+    {
+        return true;
+    }
+    if ext.eq_ignore_ascii_case("gz")
+        && let Some(stem_ext) = p
+            .file_stem()
+            .and_then(|st| std::path::Path::new(st).extension())
+            .and_then(std::ffi::OsStr::to_str)
+    {
+        return stem_ext.eq_ignore_ascii_case("pdb")
+            || stem_ext.eq_ignore_ascii_case("cif")
+            || stem_ext.eq_ignore_ascii_case("mmcif")
+            || stem_ext.eq_ignore_ascii_case("ent");
+    }
+    false
+}
 
 impl<S: VaultStorage> VaultService<S> {
     #[inline]
@@ -232,6 +263,18 @@ impl<S: VaultStorage> VaultService<S> {
             .map(|c| c.as_str().to_owned())
             .collect();
         report.cofactor_contact_positions = resolved_3d.cofactor_contact_positions;
+        if let Some(ref spec) = query.constellation {
+            let span_start_0based = resolved_3d.span.map_or(0, |s| s.start.0);
+            if spec.matches_stage1_residues(&seq_residues, span_start_0based) {
+                let atoms = resolved_3d
+                    .ensemble
+                    .state0
+                    .reconstruct_full(&seq_residues)?;
+                report.constellation_matches = spec
+                    .evaluate_stage2_match(&seq_residues, &atoms, span_start_0based)
+                    .unwrap_or_default();
+            }
+        }
         Ok(report)
     }
 
@@ -284,16 +327,37 @@ impl<S: VaultStorage> VaultService<S> {
         contact_pairs: Vec<ResidueContactQuery>,
         hinge_amplitude_rad: f32,
     ) -> anyhow::Result<Geometry3dReportDto> {
+        self.measure_3d_by_accession_with_constellation(
+            accession,
+            contact_pairs,
+            hinge_amplitude_rad,
+            None,
+        )
+    }
+
+    /// Evaluates 3D geometry and an optional [`pvault_3d::ConstellationSpec`] by accession or domain slice.
+    pub fn measure_3d_by_accession_with_constellation(
+        &self,
+        accession: &str,
+        contact_pairs: Vec<ResidueContactQuery>,
+        hinge_amplitude_rad: f32,
+        constellation: Option<pvault_3d::ConstellationSpec>,
+    ) -> anyhow::Result<Geometry3dReportDto> {
         let trimmed = accession.trim();
         // If there is an exact `.pvault` accession match (e.g. `DAG1_HUMAN/493-596`), use `measure_3d_geometry`.
         if let Some(seq_id) = self.reader.metadata().lookup_accession(trimmed) {
-            let query = Geometry3dQuery::new(seq_id, contact_pairs, hinge_amplitude_rad);
+            let mut query = Geometry3dQuery::new(seq_id, contact_pairs, hinge_amplitude_rad);
+            query.constellation = constellation;
             return self.measure_3d_geometry(&query);
         }
         // Otherwise, if a `.p3d` vault is attached and has this chain/slice (e.g. full-length `Q14118` or `DAG1_HUMAN`), evaluate on `.p3d`.
         if let Some(ref p3d) = self.structure_vault
-            && let Ok(report) =
-                p3d.measure_chain_geometry(trimmed, &contact_pairs, hinge_amplitude_rad)
+            && let Ok(report) = p3d.measure_chain_geometry_with_constellation(
+                trimmed,
+                &contact_pairs,
+                hinge_amplitude_rad,
+                constellation.as_ref(),
+            )
         {
             return Ok(report);
         }
@@ -302,7 +366,8 @@ impl<S: VaultStorage> VaultService<S> {
             .reader
             .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))?;
         if let Some(first) = recs.first() {
-            let query = Geometry3dQuery::new(first.seq_id, contact_pairs, hinge_amplitude_rad);
+            let mut query = Geometry3dQuery::new(first.seq_id, contact_pairs, hinge_amplitude_rad);
+            query.constellation = constellation;
             return self.measure_3d_geometry(&query);
         }
         anyhow::bail!("No sequence or .p3d chain found matching accession '{trimmed}'")
@@ -368,8 +433,9 @@ impl<S: VaultStorage> VaultService<S> {
         p3d.search_3di_homologs(input, min_pct_id_3di, limit)
     }
 
-    /// Resolves a flexible query string (`.p3d` chain selector, `.pvault` accession, or raw 1D amino acid sequence)
-    /// and executes structural `State3Di` homology search against the attached `.p3d` vault.
+    /// Resolves a flexible query string (inline `.pdb`/`.cif` coordinates, `.p3d` chain selector,
+    /// `.pvault` accession, or raw 1D amino acid sequence) and executes structural `State3Di`
+    /// homology search against the attached `.p3d` vault (`RM-45`, `INV-INLINE-3DI-QUERY-ENCODE`).
     pub fn search_3di_by_query_str(
         &self,
         query: &str,
@@ -382,6 +448,21 @@ impl<S: VaultStorage> VaultService<S> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
+        }
+
+        // 0. On-the-fly inline .pdb / .cif coordinate text encoding (RM-45, INV-INLINE-3DI-QUERY-ENCODE).
+        // Pure in-memory parser: never opens filesystem paths on the server.
+        if pvault_3d::pdb_ingest::looks_like_inline_structure_text(trimmed) {
+            let inline = pvault_3d::pdb_ingest::encode_inline_structure_query(trimmed)?;
+            return p3d.search_3di_homologs(
+                P3dStructuralQueryInput::BySequenceAnd3Di {
+                    residues: &inline.residues,
+                    states_3di: &inline.states_3di,
+                    query_frame: Some(&inline.frame),
+                },
+                min_pct_id_3di,
+                limit,
+            );
         }
 
         // 1. Try direct .p3d chain selector (e.g., "P0A6F5", "DAG1_HUMAN/493-596", "chain_0")
@@ -433,8 +514,29 @@ impl<S: VaultStorage> VaultService<S> {
             );
         }
 
-        // 3. Parse as raw 1D amino acid sequence string
-        let residues: Vec<Residue> = trimmed.bytes().filter_map(Residue::from_ascii).collect();
+        // Guard against unfound file paths or domain selectors falling through to 1D residue letters
+        if !trimmed.starts_with('>')
+            && !trimmed.contains('\n')
+            && (trimmed.contains('/')
+                || trimmed.contains('\\')
+                || has_structure_file_extension(trimmed))
+        {
+            anyhow::bail!(
+                "Query '{trimmed}' did not match any .p3d chain or .pvault accession (server-side file path loading is disabled; pass inline PDB/mmCIF coordinates or read the file on the client)"
+            );
+        }
+
+        // 3. Parse as raw 1D amino acid sequence string (stripping any FASTA header lines)
+        let seq_body = if trimmed.starts_with('>') {
+            trimmed
+                .lines()
+                .filter(|l| !l.trim_start().starts_with('>'))
+                .collect::<Vec<_>>()
+                .join("")
+        } else {
+            trimmed.to_owned()
+        };
+        let residues: Vec<Residue> = seq_body.bytes().filter_map(Residue::from_ascii).collect();
         if residues.is_empty() {
             anyhow::bail!(
                 "Query '{trimmed}' did not match any .p3d chain or .pvault accession and contained no valid amino acid residues"
@@ -447,6 +549,499 @@ impl<S: VaultStorage> VaultService<S> {
             min_pct_id_3di,
             limit,
         )
+    }
+
+    /// Evaluates one or more Tier 3B 3D [`pvault_3d::ConstellationSpec`] predicates (`RM-46`,
+    /// `INV-P3D-CONSTELLATION-TRIAD`, `INV-SCOPED-3D-CONSTELLATION`) over `candidates`:
+    /// - Enforces `candidates.len() <= MAX_3D_CONSTELLATION_CANDIDATES` (`4,096`).
+    /// - Executes coupled Stage 1 5-bit residue multiplicity/position filtering (`~50 ns`/chain)
+    ///   across all `preds` before decoding `AnchoredTorsionFrame` or reconstructing `NeRF` coordinates.
+    pub(crate) fn eval_p3d_constellation_predicates(
+        &self,
+        candidates: Option<&RoaringBitmap>,
+        preds: &[(&pvault_3d::ConstellationSpec, crate::dsl::PredicatePolarity)],
+    ) -> anyhow::Result<RoaringBitmap> {
+        let owned_cands;
+        let base: &RoaringBitmap = if let Some(c) = candidates {
+            c
+        } else {
+            owned_cands =
+                self.eval_has_3d_filter(None, crate::service::ConformationFilter::With3dEnsemble);
+            &owned_cands
+        };
+        if base.is_empty() || preds.is_empty() {
+            return Ok(base.clone());
+        }
+        let cand_count = base.len();
+        if cand_count > pvault_3d::MAX_3D_CONSTELLATION_CANDIDATES as u64 {
+            anyhow::bail!(
+                "3D constellation filter requires at most {} candidate sequences (got {}); narrow the search first with a family, taxonomy, motif, or @handle pre-filter",
+                pvault_3d::MAX_3D_CONSTELLATION_CANDIDATES,
+                cand_count
+            );
+        }
+        let Some(p3d) = self.structure_vault.as_ref() else {
+            return Ok(RoaringBitmap::new());
+        };
+        let raw_ids: Vec<u32> = base.iter().collect();
+        let matched_ids: Vec<u32> = if raw_ids.len() >= 16 {
+            let chunk_len = raw_ids
+                .len()
+                .div_ceil(rayon::current_num_threads().max(1) * 2)
+                .max(8);
+            raw_ids
+                .par_chunks(chunk_len)
+                .map(|chunk| -> anyhow::Result<Vec<u32>> {
+                    let mut run_entries = Vec::new();
+                    let mut scratch_res = Vec::new();
+                    let mut local = Vec::new();
+                    for &raw_id in chunk {
+                        let Some(seq_id) = SeqId::new(raw_id) else {
+                            continue;
+                        };
+                        if self.seq_matches_constellation_preds(
+                            p3d,
+                            seq_id,
+                            preds,
+                            &mut run_entries,
+                            &mut scratch_res,
+                        )? {
+                            local.push(raw_id);
+                        }
+                    }
+                    Ok(local)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            let mut run_entries = Vec::new();
+            let mut scratch_res = Vec::new();
+            let mut local = Vec::new();
+            for &raw_id in &raw_ids {
+                let Some(seq_id) = SeqId::new(raw_id) else {
+                    continue;
+                };
+                if self.seq_matches_constellation_preds(
+                    p3d,
+                    seq_id,
+                    preds,
+                    &mut run_entries,
+                    &mut scratch_res,
+                )? {
+                    local.push(raw_id);
+                }
+            }
+            local
+        };
+        Ok(RoaringBitmap::from_sorted_iter(matched_ids).unwrap_or_default())
+    }
+
+    /// Evaluates a 2-stage 3D [`pvault_3d::ConstellationSpec`] across candidate sequences matching
+    /// an optional `WHERE` clause (or `All` when `None`) and returns up to `limit` witness records.
+    pub fn measure_3d_constellation_batch(
+        &self,
+        raw_spec: &str,
+        where_clause: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<super::SearchResultWithBitmap<ConstellationBatchReportDto>> {
+        let spec = pvault_3d::ConstellationSpec::parse(raw_spec)?;
+        let expr = crate::dsl::FilterExpr::parse_opt(where_clause)?;
+        self.measure_3d_constellation_batch_expr(&spec, raw_spec, &expr, limit)
+    }
+
+    /// Evaluates a 2-stage 3D [`pvault_3d::ConstellationSpec`] across candidate sequences matching
+    /// `prefilter`, enforcing `candidate_seq_count <= MAX_3D_CONSTELLATION_CANDIDATES` (`4,096`)
+    /// and returning both the matched `RoaringBitmap` and a [`ConstellationBatchReportDto`].
+    pub fn measure_3d_constellation_batch_expr(
+        &self,
+        spec: &pvault_3d::ConstellationSpec,
+        raw_spec: &str,
+        prefilter: &crate::dsl::FilterExpr,
+        limit: usize,
+    ) -> anyhow::Result<super::SearchResultWithBitmap<ConstellationBatchReportDto>> {
+        let p3d = self.structure_vault.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("No orthogonal .p3d structure vault is attached to this VaultService")
+        })?;
+        let cands = if matches!(prefilter, crate::dsl::FilterExpr::All) {
+            self.eval_has_3d_filter(None, crate::service::ConformationFilter::With3dEnsemble)
+        } else {
+            let pre_bm = self.evaluate_filter_expr(prefilter)?;
+            self.eval_has_3d_filter(
+                Some(&pre_bm),
+                crate::service::ConformationFilter::With3dEnsemble,
+            )
+        };
+        let candidate_seq_count = cands.len();
+        if candidate_seq_count > pvault_3d::MAX_3D_CONSTELLATION_CANDIDATES as u64 {
+            anyhow::bail!(
+                "3D constellation filter requires at most {} candidate sequences (got {}); narrow the search first with a family, taxonomy, motif, or @handle pre-filter",
+                pvault_3d::MAX_3D_CONSTELLATION_CANDIDATES,
+                candidate_seq_count
+            );
+        }
+        let raw_ids: Vec<u32> = cands.iter().collect();
+        let eval_outcomes = self.eval_constellation_candidate_batch(p3d, &raw_ids, spec)?;
+
+        let mut stage1_passed_count = 0u64;
+        let mut matched_ids = Vec::new();
+        for (raw_id, s1, s2) in eval_outcomes {
+            if s1 {
+                stage1_passed_count += 1;
+            }
+            if s2 {
+                matched_ids.push(raw_id);
+            }
+        }
+        let matched_seq_count = matched_ids.len() as u64;
+        let bitmap =
+            RoaringBitmap::from_sorted_iter(matched_ids.iter().copied()).unwrap_or_default();
+
+        let take_hits = limit.min(matched_ids.len());
+        let mut hits = Vec::with_capacity(take_hits);
+        let mut run_entries = Vec::new();
+        let mut scratch_res = Vec::new();
+        for &raw_id in matched_ids.iter().take(take_hits) {
+            if let Some(seq_id) = SeqId::new(raw_id)
+                && let Some(hit) = self.materialize_constellation_chain_hit(
+                    p3d,
+                    seq_id,
+                    spec,
+                    &mut run_entries,
+                    &mut scratch_res,
+                )?
+            {
+                hits.push(hit);
+            }
+        }
+
+        Ok(super::SearchResultWithBitmap {
+            dto: ConstellationBatchReportDto {
+                constellation: raw_spec.trim().to_owned(),
+                candidate_seq_count,
+                stage1_passed_count,
+                matched_seq_count,
+                hits,
+            },
+            matched_bitmap: bitmap,
+        })
+    }
+
+    fn eval_constellation_candidate_batch(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        raw_ids: &[u32],
+        spec: &pvault_3d::ConstellationSpec,
+    ) -> anyhow::Result<Vec<(u32, bool, bool)>> {
+        if raw_ids.len() >= 16 {
+            let chunk_len = raw_ids
+                .len()
+                .div_ceil(rayon::current_num_threads().max(1) * 2)
+                .max(8);
+            raw_ids
+                .par_chunks(chunk_len)
+                .map(|chunk| -> anyhow::Result<Vec<(u32, bool, bool)>> {
+                    let mut run_entries = Vec::new();
+                    let mut scratch_res = Vec::new();
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for &raw_id in chunk {
+                        let Some(seq_id) = SeqId::new(raw_id) else {
+                            continue;
+                        };
+                        let (s1, s2) = self.eval_seq_constellation_stages(
+                            p3d,
+                            seq_id,
+                            spec,
+                            &mut run_entries,
+                            &mut scratch_res,
+                        )?;
+                        local.push((raw_id, s1, s2));
+                    }
+                    Ok(local)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|chunks| chunks.into_iter().flatten().collect())
+        } else {
+            let mut run_entries = Vec::new();
+            let mut scratch_res = Vec::new();
+            let mut local = Vec::with_capacity(raw_ids.len());
+            for &raw_id in raw_ids {
+                let Some(seq_id) = SeqId::new(raw_id) else {
+                    continue;
+                };
+                let (s1, s2) = self.eval_seq_constellation_stages(
+                    p3d,
+                    seq_id,
+                    spec,
+                    &mut run_entries,
+                    &mut scratch_res,
+                )?;
+                local.push((raw_id, s1, s2));
+            }
+            Ok(local)
+        }
+    }
+
+    fn collect_candidate_p3d_entries_for_seq(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        seq_id: SeqId,
+        run_entries: &mut Vec<P3dJoinEntry>,
+        scratch_res: &mut Vec<Residue>,
+    ) {
+        run_entries.clear();
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            join_idx.collect_entries_for_seq(seq_id, run_entries);
+            if !run_entries.is_empty() {
+                return;
+            }
+        }
+        if self.is_coindexed_p3d()
+            && let Some(cid) = P3dChainId::new(seq_id.get())
+            && let Some(entry) = p3d.index_view().chain_entry(cid)
+        {
+            run_entries.push(P3dJoinEntry::anchored(seq_id.get(), cid, 0, entry.span_len));
+            return;
+        }
+        let Some(seq_entry) = self.reader.seq_entry(seq_id) else {
+            return;
+        };
+        if let Ok(acc) = self.reader.metadata().get_accession(seq_id) {
+            for cid in p3d.resolve_matching_chain_ids_for_accession(&acc, seq_entry.seq_len) {
+                run_entries.push(P3dJoinEntry::unanchored(seq_id.get(), cid));
+            }
+        }
+        if run_entries.is_empty()
+            && let Ok(res) = self.reader.decode_sequence(seq_id)
+        {
+            *scratch_res = res;
+            for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                scratch_res,
+            ))) {
+                run_entries.push(P3dJoinEntry::unanchored(seq_id.get(), cid));
+            }
+        }
+    }
+
+    fn unpack_join_entry_residues(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        seq_id: SeqId,
+        entry: P3dJoinEntry,
+        span_len: u16,
+        scratch_res: &mut Vec<Residue>,
+    ) -> anyhow::Result<Option<(u16, u16)>> {
+        let (start_0based, eff_len) = if entry.is_anchored() {
+            (entry.chain_start_0based, entry.slice_len)
+        } else {
+            (0, span_len)
+        };
+        if eff_len == 0 {
+            return Ok(None);
+        }
+        if p3d.unpack_chain_residues_window(entry.chain_id, start_0based, eff_len, scratch_res)? {
+            return Ok(Some((start_0based, eff_len)));
+        }
+        let decoded = self.reader.decode_sequence(seq_id)?;
+        if decoded.len() == usize::from(eff_len) {
+            *scratch_res = decoded;
+            return Ok(Some((start_0based, eff_len)));
+        }
+        Ok(None)
+    }
+
+    fn seq_matches_constellation_preds(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        seq_id: SeqId,
+        preds: &[(&pvault_3d::ConstellationSpec, crate::dsl::PredicatePolarity)],
+        run_entries: &mut Vec<P3dJoinEntry>,
+        scratch_res: &mut Vec<Residue>,
+    ) -> anyhow::Result<bool> {
+        self.collect_candidate_p3d_entries_for_seq(p3d, seq_id, run_entries, scratch_res);
+        if run_entries.is_empty() {
+            return Ok(false);
+        }
+        let view = p3d.index_view();
+        for &entry in &*run_entries {
+            let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
+                continue;
+            };
+            let Some((start_0based, eff_len)) = self.unpack_join_entry_residues(
+                p3d,
+                seq_id,
+                entry,
+                chain_entry.span_len,
+                scratch_res,
+            )?
+            else {
+                continue;
+            };
+            let span_start_0based = chain_entry.span_start.saturating_add(start_0based);
+
+            // Coupled Stage 1 (~50 ns/chain): evaluate all predicates on unpacked 5-bit residues first.
+            let mut chain_rejected_stage1 = false;
+            let mut needs_stage2 = false;
+            for &(spec, polarity) in preds {
+                let s1 = spec.matches_stage1_residues(scratch_res, span_start_0based);
+                match (s1, polarity) {
+                    (false, crate::dsl::PredicatePolarity::Positive) => {
+                        chain_rejected_stage1 = true;
+                        break;
+                    }
+                    (false, crate::dsl::PredicatePolarity::Negated) => {
+                        // Already satisfied (`!false == true`) without needing NeRF reconstruction.
+                    }
+                    (true, _) => {
+                        needs_stage2 = true;
+                    }
+                }
+            }
+            if chain_rejected_stage1 {
+                continue;
+            }
+            if !needs_stage2 {
+                return Ok(true);
+            }
+
+            // Stage 2 (~2.2-15 µs/chain): decode State 0 frame and reconstruct NeRF coordinates once.
+            let Ok((state0, _, _)) = p3d.load_state0_frame(entry.chain_id) else {
+                continue;
+            };
+            let s0 = usize::from(start_0based);
+            let e0 = s0.saturating_add(usize::from(eff_len));
+            let atoms = if s0 == 0 && usize::from(eff_len) == state0.len() {
+                state0.reconstruct_full(scratch_res)?
+            } else {
+                let full_res = p3d.unpack_chain_residues(entry.chain_id)?;
+                state0.reconstruct_segment(&full_res, s0..e0)?
+            };
+            let all_pass = preds.iter().all(|&(spec, polarity)| {
+                let s1 = spec.matches_stage1_residues(scratch_res, span_start_0based);
+                if !s1 {
+                    return polarity.apply(false);
+                }
+                let s2 = spec.matches_stage2_atoms(scratch_res, &atoms, span_start_0based);
+                polarity.apply(s2)
+            });
+            if all_pass {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn eval_seq_constellation_stages(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        seq_id: SeqId,
+        spec: &pvault_3d::ConstellationSpec,
+        run_entries: &mut Vec<P3dJoinEntry>,
+        scratch_res: &mut Vec<Residue>,
+    ) -> anyhow::Result<(bool, bool)> {
+        self.collect_candidate_p3d_entries_for_seq(p3d, seq_id, run_entries, scratch_res);
+        if run_entries.is_empty() {
+            return Ok((false, false));
+        }
+        let view = p3d.index_view();
+        let mut any_stage1 = false;
+        for &entry in &*run_entries {
+            let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
+                continue;
+            };
+            let Some((start_0based, eff_len)) = self.unpack_join_entry_residues(
+                p3d,
+                seq_id,
+                entry,
+                chain_entry.span_len,
+                scratch_res,
+            )?
+            else {
+                continue;
+            };
+            let span_start_0based = chain_entry.span_start.saturating_add(start_0based);
+            if !spec.matches_stage1_residues(scratch_res, span_start_0based) {
+                continue;
+            }
+            any_stage1 = true;
+            let Ok((state0, _, _)) = p3d.load_state0_frame(entry.chain_id) else {
+                continue;
+            };
+            let s0 = usize::from(start_0based);
+            let e0 = s0.saturating_add(usize::from(eff_len));
+            let atoms = if s0 == 0 && usize::from(eff_len) == state0.len() {
+                state0.reconstruct_full(scratch_res)?
+            } else {
+                let full_res = p3d.unpack_chain_residues(entry.chain_id)?;
+                state0.reconstruct_segment(&full_res, s0..e0)?
+            };
+            if spec.matches_stage2_atoms(scratch_res, &atoms, span_start_0based) {
+                return Ok((true, true));
+            }
+        }
+        Ok((any_stage1, false))
+    }
+
+    fn materialize_constellation_chain_hit(
+        &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        seq_id: SeqId,
+        spec: &pvault_3d::ConstellationSpec,
+        run_entries: &mut Vec<P3dJoinEntry>,
+        scratch_res: &mut Vec<Residue>,
+    ) -> anyhow::Result<Option<ConstellationChainHitDto>> {
+        self.collect_candidate_p3d_entries_for_seq(p3d, seq_id, run_entries, scratch_res);
+        let view = p3d.index_view();
+        for &entry in &*run_entries {
+            let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
+                continue;
+            };
+            let Some((start_0based, eff_len)) = self.unpack_join_entry_residues(
+                p3d,
+                seq_id,
+                entry,
+                chain_entry.span_len,
+                scratch_res,
+            )?
+            else {
+                continue;
+            };
+            let span_start_0based = chain_entry.span_start.saturating_add(start_0based);
+            if !spec.matches_stage1_residues(scratch_res, span_start_0based) {
+                continue;
+            }
+            let Ok((state0, mean_plddt, src)) = p3d.load_state0_frame(entry.chain_id) else {
+                continue;
+            };
+            let s0 = usize::from(start_0based);
+            let e0 = s0.saturating_add(usize::from(eff_len));
+            let atoms = if s0 == 0 && usize::from(eff_len) == state0.len() {
+                state0.reconstruct_full(scratch_res)?
+            } else {
+                let full_res = p3d.unpack_chain_residues(entry.chain_id)?;
+                state0.reconstruct_segment(&full_res, s0..e0)?
+            };
+            if let Some(constellation_matches) =
+                spec.evaluate_stage2_match(scratch_res, &atoms, span_start_0based)
+            {
+                let accession = self
+                    .reader
+                    .metadata()
+                    .get_accession(seq_id)
+                    .unwrap_or_else(|_| format!("seq_{}", seq_id.get()));
+                return Ok(Some(ConstellationChainHitDto {
+                    seq_id: seq_id.get(),
+                    chain_id: entry.chain_id.get(),
+                    accession,
+                    seq_len: eff_len,
+                    mean_plddt,
+                    source: src.as_str().to_owned(),
+                    constellation_matches,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn collect_pvault_matches_for_stem(

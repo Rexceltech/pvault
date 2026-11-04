@@ -107,6 +107,8 @@ pub struct Geometry3dReportDto {
     pub bound_cofactors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactor_contact_positions: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constellation_matches: Vec<pvault_3d::ConstellationConstraintMatchDto>,
 }
 
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).

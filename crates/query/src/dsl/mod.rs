@@ -6,14 +6,16 @@ pub mod optimizer;
 pub mod parser;
 
 pub use ast::{
-    ArchPattern, ArchStep, ArchTarget, CompOp, DEFAULT_ARCH_MIN_LINKER_GAP,
-    DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate, FilterBiophysicsMode,
-    FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr, FilterHistogramPolicy,
-    FilterPageRequest, FilterRecordProjection, FilterSortOrder, FilteredClusterRecordDto,
-    FilteredSeqRecordDto, MAX_ARCH_STEPS, MAX_EXACT_BIOPHYSICS_CANDIDATES,
+    ArchPattern, ArchStep, ArchTarget, CompOp, ConstellationConstraintMatchDto,
+    ConstellationNodeSpec, ConstellationSpec, DEFAULT_ARCH_MIN_LINKER_GAP,
+    DEFAULT_FILTER_PAGE_LIMIT, DistanceConstraintSpec, EvalCostTier, FieldPredicate,
+    FilterBiophysicsMode, FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr,
+    FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortOrder,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_3D_CONSTELLATION_CANDIDATES,
+    MAX_ARCH_STEPS, MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_BIOPHYSICS_CANDIDATES,
     MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
     MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate,
-    PredEvalRoute, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    PredEvalRoute, PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
 };
 pub use eval::ClusterCountSource;
 pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
