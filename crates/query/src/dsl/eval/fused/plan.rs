@@ -32,6 +32,9 @@ pub(super) enum Tier0SubCost {
     /// Full accession arena scan (`Accession(Contains)` — pushed last within Tier 0 so `running`
     /// is populated before scanning accession strings).
     AccessionArenaScan = 5,
+    /// Cold 128-sequence `HeaderPage` scan (`Description(*)` / `DescriptionFused(*)` — pushed after
+    /// `AccessionArenaScan` so all cheaper Tier-0 bitmaps prune candidate page ranges first).
+    HeaderPageColdScan = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<Tier0SubCost>>() == 1);
@@ -113,6 +116,9 @@ impl Tier0SubCost {
             | FieldPredicate::Species(_) => Self::DictionaryLinearScan,
             FieldPredicate::Accession(StringMatchPredicate::Contains { .. }) => {
                 Self::AccessionArenaScan
+            }
+            FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_) => {
+                Self::HeaderPageColdScan
             }
             _ => Self::BoundedRangeUnion,
         }

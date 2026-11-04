@@ -248,6 +248,10 @@ impl<'a> Parser<'a> {
                 let sp = self.parse_string_predicate(field_raw, false)?;
                 Ok(FieldPredicate::Gene(sp))
             }
+            "description" | "desc" | "header" => {
+                let sp = self.parse_string_predicate(field_raw, false)?;
+                Ok(FieldPredicate::Description(sp))
+            }
             "pe" | "protein_existence" => {
                 let np = self.parse_numeric_predicate(field_raw, parse_pe_u8)?;
                 Ok(FieldPredicate::Pe(np))

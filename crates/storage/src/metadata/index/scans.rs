@@ -7,9 +7,28 @@ use crate::metadata::accession::{
     RawAccessionSlotRef, RawDecodedSlot, accession_stem_with_species_bytes, cmp_short_ascii_slices,
     cmp_stem_and_species_bytes, decode_raw_accession_slot, format_decoded_accession_slot,
 };
-use crate::metadata::{ACC_BUCKET_SIZE, SuperblockIdx, SuperblockProbeOutcome};
+use crate::metadata::page_slot_codec::{REP_ID_EXACT_SENTINEL_BYTE, REP_ID_STRIPPED_SENTINEL_BYTE};
+use crate::metadata::{
+    ACC_BUCKET_SIZE, HeaderPageTrigramBloom256, SuperblockIdx, SuperblockProbeOutcome,
+    ascii_upper_trigram_mask_64, ascii_upper_trigram_mask_256, insert_range_non_run,
+};
 use pvault_core::types::SeqId;
+use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
+
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
 
 struct TlsAccBucketScratch {
     inst_id: u64,
@@ -706,5 +725,208 @@ impl MetadataIndex {
             slot_idx += 1;
         }
         true
+    }
+
+    /// Case-insensitive substring scan (`accession ~= needle`) over front-coded accession buckets,
+    /// pruned by the per-bucket 64-bit ASCII trigram Bloom filter (`RM-99`, `INV-ACC-TRIGRAM-BLOOM`).
+    #[must_use]
+    pub fn scan_accession_contains(&self, needle: &str) -> RoaringBitmap {
+        self.scan_accession_contains_with_candidates(needle, None)
+    }
+
+    /// Candidate-restricted case-insensitive substring scan (`accession ~= needle`) over front-coded
+    /// accession buckets, pruned by the per-bucket 64-bit ASCII trigram Bloom filter (`RM-99`).
+    #[must_use]
+    pub fn scan_accession_contains_with_candidates(
+        &self,
+        needle: &str,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        if candidates.is_some_and(RoaringBitmap::is_empty) {
+            return RoaringBitmap::new();
+        }
+        let num_seqs = self.num_seqs();
+        if num_seqs == 0 {
+            return RoaringBitmap::new();
+        }
+        if needle.is_empty() {
+            if let Some(c) = candidates {
+                return c.clone();
+            }
+            let mut all = RoaringBitmap::new();
+            insert_range_non_run(&mut all, 0, num_seqs);
+            return all;
+        }
+        let needle_mask = ascii_upper_trigram_mask_64(needle.as_bytes());
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let mut full_str = String::with_capacity(64);
+        let mut matched = RoaringBitmap::new();
+        let n_buckets = self.bucket_count();
+        for bucket_idx in 0..n_buckets {
+            if (self.bucket_trigram_bloom(bucket_idx) & needle_mask) != needle_mask {
+                continue;
+            }
+            self.scan_bucket_raw(bucket_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
+                if raw_slot.seq_id_raw < num_seqs
+                    && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
+                {
+                    format_decoded_accession_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str);
+                    if contains_ascii_case_insensitive(&full_str, needle) {
+                        matched.insert(raw_slot.seq_id_raw);
+                    }
+                }
+                true
+            });
+        }
+        matched
+    }
+
+    /// Case-insensitive substring scan (`description ~= needle`) over 128-sequence `HeaderPage`s,
+    /// pruned by the per-page 256-bit dual-hash ASCII trigram Bloom filter (`RM-100`, `INV-HEADER-PAGE-TRIGRAM-BLOOM`).
+    pub fn scan_description_contains(&self, needle: &str) -> anyhow::Result<RoaringBitmap> {
+        let required_bloom = ascii_upper_trigram_mask_256(needle.as_bytes());
+        self.scan_description_with_candidates(required_bloom, None, |desc| {
+            contains_ascii_case_insensitive(desc, needle)
+        })
+    }
+
+    /// Two-stage candidate- and Bloom-pruned description scan over 128-sequence `HeaderPage`s (`RM-100`).
+    pub fn scan_description_with_candidates<F>(
+        &self,
+        required_bloom: HeaderPageTrigramBloom256,
+        base_candidates: Option<&RoaringBitmap>,
+        mut match_desc: F,
+    ) -> anyhow::Result<RoaringBitmap>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        if base_candidates.is_some_and(RoaringBitmap::is_empty) {
+            return Ok(RoaringBitmap::new());
+        }
+        let num_seqs = self.num_seqs();
+        if num_seqs == 0 {
+            return Ok(RoaringBitmap::new());
+        }
+        let n_pages = self.header_page_count();
+        if n_pages == 0 {
+            if required_bloom.is_zero() && match_desc("") {
+                if let Some(c) = base_candidates {
+                    return Ok(c.clone());
+                }
+                let mut all = RoaringBitmap::new();
+                insert_range_non_run(&mut all, 0, num_seqs);
+                return Ok(all);
+            }
+            return Ok(RoaringBitmap::new());
+        }
+        let mut matched = RoaringBitmap::new();
+        let mut page_buf = Vec::with_capacity(8192);
+        let mut expanded_desc = String::with_capacity(256);
+        for page_idx in 0..n_pages {
+            let page_start = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE)?;
+            if page_start >= num_seqs {
+                break;
+            }
+            let page_end = page_start
+                .saturating_add(u32::try_from(Self::SEQS_PER_HEADER_PAGE)?)
+                .min(num_seqs);
+            if let Some(cands) = base_candidates
+                && cands.range_cardinality(page_start..page_end) == 0
+            {
+                continue;
+            }
+            if !self
+                .page_trigram_bloom(page_idx)
+                .contains_mask(required_bloom)
+            {
+                continue;
+            }
+            if !self.decompress_header_page_into(page_idx, &mut page_buf)? {
+                if required_bloom.is_zero() && match_desc("") {
+                    for raw_id in page_start..page_end {
+                        if base_candidates.is_none_or(|c| c.contains(raw_id)) {
+                            matched.insert(raw_id);
+                        }
+                    }
+                }
+                continue;
+            }
+            self.scan_decompressed_header_page(
+                &page_buf,
+                page_start..page_end,
+                base_candidates,
+                &mut expanded_desc,
+                &mut match_desc,
+                &mut matched,
+            )?;
+        }
+        Ok(matched)
+    }
+
+    fn scan_decompressed_header_page<F>(
+        &self,
+        page_bytes: &[u8],
+        page_range: core::ops::Range<u32>,
+        base_candidates: Option<&RoaringBitmap>,
+        expanded_desc: &mut String,
+        match_desc: &mut F,
+        matched: &mut RoaringBitmap,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut cur = 0usize;
+        for (slot, raw_id) in page_range.enumerate() {
+            let Some(&tag) = page_bytes.get(cur) else {
+                anyhow::bail!("Truncated prose header page at slot {slot}");
+            };
+            cur += 1;
+            let desc_len = if tag == 0 {
+                0usize
+            } else if tag == 0xFF {
+                let lb = page_bytes
+                    .get(cur..cur + 2)
+                    .ok_or_else(|| anyhow::anyhow!("Truncated long_desc length at slot {slot}"))?;
+                cur += 2;
+                u16::from_le_bytes([lb[0], lb[1]]) as usize
+            } else {
+                tag as usize
+            };
+            let end = cur
+                .checked_add(desc_len)
+                .ok_or_else(|| anyhow::anyhow!("Prose description overflow at slot {slot}"))?;
+            let desc_slice = page_bytes
+                .get(cur..end)
+                .ok_or_else(|| anyhow::anyhow!("Truncated prose description at slot {slot}"))?;
+            cur = end;
+            if base_candidates.is_some_and(|c| !c.contains(raw_id)) {
+                continue;
+            }
+            let Some(seq_id) = SeqId::new(raw_id) else {
+                continue;
+            };
+            if desc_slice.is_empty() {
+                if match_desc("") {
+                    matched.insert(raw_id);
+                }
+                continue;
+            }
+            let raw_desc_str = std::str::from_utf8(desc_slice)?;
+            let needs_acc = desc_slice
+                .iter()
+                .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE);
+            let acc_cow = if needs_acc {
+                self.get_accession(seq_id).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let expanded =
+                self.expand_seq_description_into(seq_id, &acc_cow, raw_desc_str, expanded_desc);
+            if match_desc(expanded) {
+                matched.insert(raw_id);
+            }
+        }
+        Ok(())
     }
 }

@@ -18,11 +18,13 @@ use crate::metadata::csr::{cmp_ascii_case_insensitive, family_stem};
 use crate::metadata::io::{read_pod_span, read_span, read_span_u64, read_u32};
 use crate::metadata::page_builder::{
     REP_ID_EXACT_SENTINEL_BYTE, REP_ID_STRIPPED_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE,
-    TAX_ORGANISM_SENTINEL_BYTE, decode_page_slot_with, expand_normalized_description,
+    TAX_ORGANISM_SENTINEL_BYTE, decode_page_slot_with, expand_normalized_description_into,
 };
 use crate::metadata::{
-    AsciiFenceKey64, BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec, LcpSkipLen,
-    META_FLAG_DFS_RANK_ORDERED_TAX, META_FLAG_TAX_SPECIES_LUT, SuperblockIdx,
+    AsciiFenceKey64, BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec,
+    HeaderPageTrigramBloom256, LcpSkipLen, META_FLAG_ACC_TRIGRAM_BLOOM,
+    META_FLAG_DFS_RANK_ORDERED_TAX, META_FLAG_PAGE_TRIGRAM_BLOOM, META_FLAG_TAX_SPECIES_LUT,
+    SuperblockIdx,
 };
 use bytes::Bytes;
 use core::cell::RefCell;
@@ -379,6 +381,8 @@ pub(super) struct MetadataIndexData {
     pub(super) sb_first_keys: ZeroCopyStringTable,
     pub(super) acc_bucket_fences_span: Range<usize>,
     pub(super) acc_bucket_fences_count: usize,
+    pub(super) acc_bucket_trigram_bloom_span: Range<usize>,
+    pub(super) acc_bucket_trigram_bloom_count: usize,
     pub(super) acc_bucket_arena_span: Range<usize>,
     pub(super) seq_to_acc_slot_span: Range<usize>,
     pub(super) seq_to_acc_slot_count: usize,
@@ -410,6 +414,8 @@ pub(super) struct MetadataIndexData {
     pub(super) page_dir_span: Range<usize>,
     pub(super) page_dir_count: usize,
     pub(super) page_arena_span: Range<usize>,
+    pub(super) page_trigram_bloom_span: Range<usize>,
+    pub(super) page_trigram_bloom_count: usize,
     pub(super) cold_payload_source: ColdPayloadSource,
     pub(super) taxonomy: Option<Arc<crate::taxonomy::TaxPvtaxView>>,
 }
@@ -525,10 +531,65 @@ impl MetadataIndex {
         })
     }
 
+    fn parse_checked_trigram_bloom_span<T: bytemuck::Pod>(
+        bytes: &[u8],
+        cursor: &mut usize,
+        enabled: bool,
+        expected_count: usize,
+        section_label: &str,
+    ) -> anyhow::Result<(Range<usize>, usize)> {
+        if !enabled {
+            return Ok((0..0, 0));
+        }
+        let (span, count) = read_pod_span::<T>(bytes, cursor)?;
+        anyhow::ensure!(
+            count == expected_count,
+            "{section_label} count {count} does not match expected count {expected_count}"
+        );
+        Ok((span, count))
+    }
+
+    fn parse_acc_trigram_bloom_span(
+        bytes: &[u8],
+        cursor: &mut usize,
+        meta_flags: u16,
+        acc_bucket_offsets_count: usize,
+    ) -> anyhow::Result<(Range<usize>, usize)> {
+        Self::parse_checked_trigram_bloom_span::<u64>(
+            bytes,
+            cursor,
+            (meta_flags & META_FLAG_ACC_TRIGRAM_BLOOM) != 0,
+            acc_bucket_offsets_count.saturating_sub(1),
+            "acc_bucket_trigram_bloom",
+        )
+    }
+
+    fn parse_page_trigram_bloom_span(
+        bytes: &[u8],
+        cursor: &mut usize,
+        meta_flags: u16,
+        page_dir_count: usize,
+        page_arena_span: &Range<usize>,
+    ) -> anyhow::Result<(Range<usize>, usize)> {
+        let expected_header_pages = if page_dir_count == 0 {
+            0
+        } else if page_arena_span.is_empty() {
+            page_dir_count
+        } else {
+            page_dir_count.saturating_sub(1)
+        };
+        Self::parse_checked_trigram_bloom_span::<HeaderPageTrigramBloom256>(
+            bytes,
+            cursor,
+            (meta_flags & META_FLAG_PAGE_TRIGRAM_BLOOM) != 0,
+            expected_header_pages,
+            "page_trigram_bloom",
+        )
+    }
+
     fn parse_metadata_index_data(raw_bytes: Bytes) -> anyhow::Result<MetadataIndexData> {
         let bytes = &raw_bytes[..];
         let mut cursor = 0usize;
-
         let (num_seqs, page_codec, family_mapping_mode, meta_flags) =
             Self::read_metadata_header(bytes, &mut cursor)?;
 
@@ -539,6 +600,13 @@ impl MetadataIndex {
         let sb_first_keys = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
         let (acc_bucket_fences_span, acc_bucket_fences_count) =
             read_pod_span::<AsciiFenceKey64>(bytes, &mut cursor)?;
+        let (acc_bucket_trigram_bloom_span, acc_bucket_trigram_bloom_count) =
+            Self::parse_acc_trigram_bloom_span(
+                bytes,
+                &mut cursor,
+                meta_flags,
+                acc_bucket_offsets_count,
+            )?;
         let acc_bucket_arena_span = read_span_u64(bytes, &mut cursor)?;
         let (seq_to_acc_slot_span, seq_to_acc_slot_count) =
             read_pod_span::<u32>(bytes, &mut cursor)?;
@@ -568,7 +636,6 @@ impl MetadataIndex {
         )?;
 
         let attr_spans = Self::read_attribute_bitmap_spans(bytes, &mut cursor)?;
-
         let gene_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
         let (gene_bitmap_offsets_span, gene_bitmap_offsets_count) =
             read_pod_span::<u64>(bytes, &mut cursor)?;
@@ -580,6 +647,14 @@ impl MetadataIndex {
 
         let (page_dir_span, page_dir_count) = read_pod_span::<u64>(bytes, &mut cursor)?;
         let page_arena_span = read_span_u64(bytes, &mut cursor)?;
+        let (page_trigram_bloom_span, page_trigram_bloom_count) =
+            Self::parse_page_trigram_bloom_span(
+                bytes,
+                &mut cursor,
+                meta_flags,
+                page_dir_count,
+                &page_arena_span,
+            )?;
 
         Ok(MetadataIndexData {
             instance_id: NEXT_METADATA_INDEX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
@@ -595,6 +670,8 @@ impl MetadataIndex {
             sb_first_keys,
             acc_bucket_fences_span,
             acc_bucket_fences_count,
+            acc_bucket_trigram_bloom_span,
+            acc_bucket_trigram_bloom_count,
             acc_bucket_arena_span,
             seq_to_acc_slot_span,
             seq_to_acc_slot_count,
@@ -626,6 +703,8 @@ impl MetadataIndex {
             page_dir_span,
             page_dir_count,
             page_arena_span,
+            page_trigram_bloom_span,
+            page_trigram_bloom_count,
             cold_payload_source: ColdPayloadSource::None,
             taxonomy: None,
         })
@@ -837,11 +916,69 @@ impl MetadataIndex {
         self.data.page_dir_count
     }
 
+    /// Returns the number of 128-sequence `HeaderPage`s in this index (`0` when `page_dir_count == 0`,
+    /// `page_dir_count` in `.pvpack` external cold pack mode, or `page_dir_count - 1` in inline mode).
+    #[inline]
+    #[must_use]
+    pub const fn header_page_count(&self) -> usize {
+        if self.data.page_dir_count == 0 {
+            0
+        } else if self.data.page_arena_span.start >= self.data.page_arena_span.end {
+            self.data.page_dir_count
+        } else {
+            self.data.page_dir_count.saturating_sub(1)
+        }
+    }
+
     /// Returns the number of front-coded accession buckets in `acc_bucket_arena`.
     #[inline]
     #[must_use]
     pub const fn bucket_count(&self) -> usize {
         self.data.acc_bucket_offsets_count.saturating_sub(1)
+    }
+
+    /// Returns the 64-bit case-insensitive ASCII trigram Bloom mask for front-coded accession
+    /// bucket `bucket_idx`, or `u64::MAX` (fail-open) if absent (`RM-99`, `INV-ACC-TRIGRAM-BLOOM`).
+    #[inline]
+    #[must_use]
+    pub fn bucket_trigram_bloom(&self, bucket_idx: usize) -> u64 {
+        if bucket_idx >= self.data.acc_bucket_trigram_bloom_count {
+            return u64::MAX;
+        }
+        let Some(b) = self
+            .data
+            .raw_bytes
+            .get(self.data.acc_bucket_trigram_bloom_span.start + bucket_idx * 8..)
+            .and_then(|s| s.get(..8))
+        else {
+            return u64::MAX;
+        };
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+
+    /// Returns the 256-bit dual-hash case-insensitive ASCII trigram Bloom signature for 128-sequence
+    /// `HeaderPage` `page_idx`, or `HeaderPageTrigramBloom256::ALL_ONES` (fail-open) if absent
+    /// (`RM-100`, `INV-HEADER-PAGE-TRIGRAM-BLOOM`).
+    #[inline]
+    #[must_use]
+    pub fn page_trigram_bloom(&self, page_idx: usize) -> HeaderPageTrigramBloom256 {
+        if page_idx >= self.data.page_trigram_bloom_count {
+            return HeaderPageTrigramBloom256::ALL_ONES;
+        }
+        let Some(b) = self
+            .data
+            .raw_bytes
+            .get(self.data.page_trigram_bloom_span.start + page_idx * 32..)
+            .and_then(|s| s.get(..32))
+        else {
+            return HeaderPageTrigramBloom256::ALL_ONES;
+        };
+        HeaderPageTrigramBloom256::from_words([
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        ])
     }
 
     /// Returns whether `species_dict` interns any `<STEM>_<SPECIES>` identifiers.
@@ -1075,6 +1212,71 @@ impl MetadataIndex {
         ))
     }
 
+    /// Decompresses the 128-sequence binary-encoded header page `page_idx` into `out`,
+    /// returning `Ok(true)` if the page is non-empty or `Ok(false)` if the page is empty.
+    pub(in crate::metadata) fn decompress_header_page_into(
+        &self,
+        page_idx: usize,
+        out: &mut Vec<u8>,
+    ) -> anyhow::Result<bool> {
+        let fetched_remote: Bytes;
+        let page: &[u8] = if self.data.page_arena_span.is_empty() {
+            let (pack_off, comp_len) = self
+                .page_external_pack_span(page_idx)
+                .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
+            if comp_len == 0 {
+                return Ok(false);
+            }
+            match &self.data.cold_payload_source {
+                ColdPayloadSource::MappedPvpack(pack) => {
+                    let end = pack_off
+                        .checked_add(comp_len)
+                        .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
+                    pack.get(pack_off..end).ok_or_else(|| {
+                        anyhow::anyhow!("External header page slice out of bounds")
+                    })?
+                }
+                ColdPayloadSource::RemoteExtentFetcher(fetcher) => {
+                    let extent = ByteExtent::new(
+                        ShardId::MONOLITHIC,
+                        pack_off as u64,
+                        u32::try_from(comp_len)?,
+                    );
+                    fetched_remote = fetcher(extent)?;
+                    &fetched_remote[..]
+                }
+                ColdPayloadSource::None => {
+                    anyhow::bail!(
+                        "External cold payload source required to read monolithic header page {page_idx}"
+                    );
+                }
+            }
+        } else {
+            let (start_u64, end_u64) = self
+                .page_offset_range(page_idx)
+                .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
+            if end_u64 <= start_u64 {
+                return Ok(false);
+            }
+            let base = self.data.page_arena_span.start;
+            let start = base
+                .checked_add(usize::try_from(start_u64)?)
+                .ok_or_else(|| anyhow::anyhow!("Header page start overflow"))?;
+            let end = base
+                .checked_add(usize::try_from(end_u64)?)
+                .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
+            if end > self.data.page_arena_span.end {
+                anyhow::bail!("Header page slice out of bounds");
+            }
+            self.data
+                .raw_bytes
+                .get(start..end)
+                .ok_or_else(|| anyhow::anyhow!("Header page slice out of bounds"))?
+        };
+        self.data.page_codec.decompress_into(page, 64 * 1024, out)?;
+        Ok(true)
+    }
+
     /// Decompresses the 128-sequence binary-encoded header page for `seq_id` and invokes `f(accession, raw_description)`
     /// in $O(1)$ time (`~2.4 µs`, `0 B` persistent RAM), with a 1-slot thread-local page cache for sequential cluster scans.
     fn with_seq_page_line<R, F>(&self, seq_id: SeqId, f: F) -> anyhow::Result<R>
@@ -1107,64 +1309,10 @@ impl MetadataIndex {
                 );
             }
 
-            let fetched_remote: Bytes;
-            let page: &[u8] = if self.data.page_arena_span.is_empty() {
-                let (pack_off, comp_len) = self
-                    .page_external_pack_span(page_idx)
-                    .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
-                if comp_len == 0 {
-                    return Ok(f("", ""));
-                }
-                match &self.data.cold_payload_source {
-                    ColdPayloadSource::MappedPvpack(pack) => {
-                        let end = pack_off
-                            .checked_add(comp_len)
-                            .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
-                        pack.get(pack_off..end).ok_or_else(|| {
-                            anyhow::anyhow!("External header page slice out of bounds")
-                        })?
-                    }
-                    ColdPayloadSource::RemoteExtentFetcher(fetcher) => {
-                        let extent = ByteExtent::new(
-                            ShardId::MONOLITHIC,
-                            pack_off as u64,
-                            u32::try_from(comp_len)?,
-                        );
-                        fetched_remote = fetcher(extent)?;
-                        &fetched_remote[..]
-                    }
-                    ColdPayloadSource::None => {
-                        anyhow::bail!(
-                            "External cold payload source required to read monolithic header page {page_idx}"
-                        );
-                    }
-                }
-            } else {
-                let (start_u64, end_u64) = self
-                    .page_offset_range(page_idx)
-                    .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
-                if end_u64 <= start_u64 {
-                    return Ok(f("", ""));
-                }
-                let base = self.data.page_arena_span.start;
-                let start = base
-                    .checked_add(usize::try_from(start_u64)?)
-                    .ok_or_else(|| anyhow::anyhow!("Header page start overflow"))?;
-                let end = base
-                    .checked_add(usize::try_from(end_u64)?)
-                    .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
-                if end > self.data.page_arena_span.end {
-                    anyhow::bail!("Header page slice out of bounds");
-                }
-                self.data
-                    .raw_bytes
-                    .get(start..end)
-                    .ok_or_else(|| anyhow::anyhow!("Header page slice out of bounds"))?
-            };
             guard.0 = 0;
-            self.data
-                .page_codec
-                .decompress_into(page, 64 * 1024, &mut guard.2)?;
+            if !self.decompress_header_page_into(page_idx, &mut guard.2)? {
+                return Ok(f("", ""));
+            }
             guard.0 = inst_id;
             guard.1 = page_idx_u32;
             decode_page_slot_with(
@@ -1276,6 +1424,23 @@ impl MetadataIndex {
 
     #[inline]
     fn expand_seq_description(&self, seq_id: SeqId, acc: &str, raw_desc: &str) -> String {
+        let mut out = String::new();
+        let _ = self.expand_seq_description_into(seq_id, acc, raw_desc, &mut out);
+        if out.is_empty() && !raw_desc.is_empty() {
+            raw_desc.to_string()
+        } else {
+            out
+        }
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn expand_seq_description_into<'a>(
+        &self,
+        seq_id: SeqId,
+        acc: &str,
+        raw_desc: &'a str,
+        out: &'a mut String,
+    ) -> &'a str {
         let mut has_tax_sentinel = false;
         let mut has_rep_sentinel = false;
         for &b in raw_desc.as_bytes() {
@@ -1291,7 +1456,8 @@ impl MetadataIndex {
             }
         }
         if !has_tax_sentinel && !has_rep_sentinel {
-            return raw_desc.to_string();
+            out.clear();
+            return raw_desc;
         }
         let tax_id_and_org = has_tax_sentinel
             .then(|| self.seq_tax_id_and_rank(seq_id))
@@ -1306,7 +1472,8 @@ impl MetadataIndex {
                 }?;
                 (!org.is_empty()).then_some((tid, org))
             });
-        expand_normalized_description(acc, raw_desc, tax_id_and_org)
+        expand_normalized_description_into(acc, raw_desc, tax_id_and_org, out);
+        out.as_str()
     }
 
     #[inline]
@@ -2521,7 +2688,10 @@ mod tests {
         assert!(idx_no_pvtax.has_tax_species_lut());
         assert_eq!(
             idx_no_pvtax.meta_flags(),
-            META_FLAG_DFS_RANK_ORDERED_TAX | META_FLAG_TAX_SPECIES_LUT
+            META_FLAG_ACC_TRIGRAM_BLOOM
+                | META_FLAG_PAGE_TRIGRAM_BLOOM
+                | META_FLAG_DFS_RANK_ORDERED_TAX
+                | META_FLAG_TAX_SPECIES_LUT
         );
 
         // RM-103: `species_tax_id_for_seq` normalizes strains 83333 -> 562 and 559292 -> 4932 in O(1)
@@ -2600,6 +2770,138 @@ mod tests {
         // Verify reserved high bits `0xC0` in `fam_mode_byte` (`bytes[5]`) fail closed.
         raw_sec4[5] |= 0x80;
         assert!(MetadataIndex::from_bytes(&raw_sec4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_rm99_rm100_accession_and_page_trigram_bloom_scans() -> anyhow::Result<()> {
+        use crate::metadata::{
+            CsrStringSpool, HeaderPageCodec, META_FLAG_ACC_TRIGRAM_BLOOM,
+            META_FLAG_PAGE_TRIGRAM_BLOOM, StreamingMetadataBuilder, ascii_upper_trigram_mask_64,
+            ascii_upper_trigram_mask_256,
+        };
+
+        assert_eq!(ascii_upper_trigram_mask_64(b"AB"), 0);
+        assert_eq!(
+            ascii_upper_trigram_mask_64(b"kin"),
+            ascii_upper_trigram_mask_64(b"KIN")
+        );
+        assert!(ascii_upper_trigram_mask_256(b"ab").is_zero());
+        let mask_kinase = ascii_upper_trigram_mask_256(b"kinase");
+        let mask_upper = ascii_upper_trigram_mask_256(b"KINASE");
+        assert_eq!(mask_kinase, mask_upper);
+        assert!(!mask_kinase.is_zero());
+
+        // Build a 300-sequence metadata index where:
+        // - Page 0 (0..128) has all empty descriptions (exercises leading_empty_page_count backfill!)
+        // - Page 1 (128..256) has descriptions on a few slots including Tax= and RepID= sentinels
+        // - Page 2 (256..300) has distinct descriptions
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Zstd);
+        for i in 0..300u32 {
+            let acc = if i == 42 {
+                "UniRef100_P00533_HUMAN".to_string()
+            } else if i == 199 {
+                "sp|Q9Y6K9|IKKA_HUMAN".to_string()
+            } else {
+                format!("A0A{i:05}_ECOLI")
+            };
+            let desc = if i < 128 {
+                ""
+            } else if i == 150 {
+                "Epidermal growth factor receptor tyrosine kinase n=1 Tax=Homo sapiens TaxID=9606 RepID=P00533_HUMAN"
+            } else if i == 275 {
+                "ATP-dependent DNA helicase RecQ"
+            } else {
+                "Uncharacterized cytosolic protein"
+            };
+            let tid = if i == 150 { TaxId::new(9606) } else { None };
+            builder.push_sequence(&acc, desc, tid, None, 120)?;
+        }
+
+        let raw_bytes = Bytes::from(builder.finish(CsrStringSpool::new())?);
+        let idx = MetadataIndex::from_owned_bytes(raw_bytes)?;
+        assert_ne!(idx.meta_flags() & META_FLAG_ACC_TRIGRAM_BLOOM, 0);
+        assert_ne!(idx.meta_flags() & META_FLAG_PAGE_TRIGRAM_BLOOM, 0);
+        assert_eq!(idx.header_page_count(), 3);
+        // Page 0 was all empty, so its 256-bit trigram Bloom must be ZERO
+        assert!(idx.page_trigram_bloom(0).is_zero());
+        assert!(!idx.page_trigram_bloom(1).is_zero());
+        assert!(!idx.page_trigram_bloom(2).is_zero());
+
+        // RM-99: scan_accession_contains (case-insensitive, >=3 and <3 needles)
+        let acc_hits = idx.scan_accession_contains("p00533");
+        assert_eq!(acc_hits.iter().collect::<Vec<u32>>(), vec![42]);
+        let ikka_hits = idx.scan_accession_contains("ikka_hum");
+        assert_eq!(ikka_hits.iter().collect::<Vec<u32>>(), vec![199]);
+
+        // RM-100: scan_description_contains (including expanded Tax=Homo sapiens and RepID=)
+        let kinase_hits = idx.scan_description_contains("tyrosine kinase")?;
+        assert_eq!(kinase_hits.iter().collect::<Vec<u32>>(), vec![150]);
+        let sapiens_hits = idx.scan_description_contains("homo sapiens")?;
+        assert_eq!(sapiens_hits.iter().collect::<Vec<u32>>(), vec![150]);
+        let helicase_hits = idx.scan_description_contains("helicase recq")?;
+        assert_eq!(helicase_hits.iter().collect::<Vec<u32>>(), vec![275]);
+        let none_hits = idx.scan_description_contains("nonexistent_trigram_xyz")?;
+        assert!(none_hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_rm99_rm100_bloom_pruning_benchmark() -> anyhow::Result<()> {
+        use crate::metadata::{CsrStringSpool, HeaderPageCodec, StreamingMetadataBuilder};
+
+        // Timing benchmark over 4,096 sequences (32 buckets x 128, 32 Zstd pages x 128)
+        let mut bench_builder = StreamingMetadataBuilder::new(HeaderPageCodec::Zstd);
+        for i in 0..4_096u32 {
+            let acc = if i == 2_048 {
+                "UniRef100_P00533_HUMAN".to_string()
+            } else {
+                format!("A0A{:06X}_ECOLI", i.wrapping_mul(2_654_435_761) & 0xFF_FFFF)
+            };
+            let desc = if i == 2_048 {
+                "Epidermal growth factor receptor tyrosine kinase"
+            } else {
+                "Uncharacterized conserved bacterial membrane protein"
+            };
+            bench_builder.push_sequence(&acc, desc, None, None, 200)?;
+        }
+        let bench_idx = MetadataIndex::from_owned_bytes(Bytes::from(
+            bench_builder.finish(CsrStringSpool::new())?,
+        ))?;
+
+        let t0 = std::time::Instant::now();
+        let mut legacy_acc_hits = RoaringBitmap::new();
+        for raw_id in 0..bench_idx.num_seqs() {
+            if let Some(sid) = SeqId::new(raw_id)
+                && let Ok(a) = bench_idx.get_accession(sid)
+                && a.to_ascii_uppercase().contains("P00533")
+            {
+                legacy_acc_hits.insert(raw_id);
+            }
+        }
+        let legacy_acc_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        let bloom_acc_hits = bench_idx.scan_accession_contains("P00533");
+        let bloom_acc_us = t1.elapsed().as_micros();
+        assert_eq!(bloom_acc_hits, legacy_acc_hits);
+
+        let t2 = std::time::Instant::now();
+        let unpruned_desc_hits = bench_idx.scan_description_with_candidates(
+            HeaderPageTrigramBloom256::ZERO,
+            None,
+            |d| d.to_ascii_uppercase().contains("TYROSINE KINASE"),
+        )?;
+        let unpruned_desc_us = t2.elapsed().as_micros();
+
+        let t3 = std::time::Instant::now();
+        let bloom_desc_hits = bench_idx.scan_description_contains("tyrosine kinase")?;
+        let bloom_desc_us = t3.elapsed().as_micros();
+        assert_eq!(bloom_desc_hits, unpruned_desc_hits);
+        eprintln!(
+            "[BENCH RM-99/RM-100 4096 seqs] acc_legacy={legacy_acc_us}us vs acc_bloom={bloom_acc_us}us | desc_unpruned={unpruned_desc_us}us vs desc_bloom={bloom_desc_us}us"
+        );
+
         Ok(())
     }
 }

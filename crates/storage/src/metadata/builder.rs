@@ -19,7 +19,8 @@ use crate::metadata::page_builder::{
 };
 use crate::metadata::{
     ACC_BUCKET_SIZE, AsciiFenceKey64, FamilyMappingMode, HeaderPageCodec, LcpSkipLen,
-    MetadataSectionOutput, SUPERBLOCK_BUCKETS,
+    META_FLAG_ACC_TRIGRAM_BLOOM, META_FLAG_PAGE_TRIGRAM_BLOOM, MetadataSectionOutput,
+    SUPERBLOCK_BUCKETS, ascii_upper_trigram_mask_64,
 };
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool};
 use pvault_core::types::{FamilyId, LengthBucket, ProteinExistence, TaxId};
@@ -684,12 +685,13 @@ impl StreamingMetadataBuilder {
         >,
         use_u24_seq_id: bool,
         page_codec: HeaderPageCodec,
-    ) -> anyhow::Result<Vec<Vec<u8>>> {
+    ) -> anyhow::Result<Vec<(Vec<u8>, u64)>> {
         let encode_one =
-            |bucket_slots: &[u32], tail_buf: &mut Vec<u8>| -> anyhow::Result<Vec<u8>> {
+            |bucket_slots: &[u32], tail_buf: &mut Vec<u8>| -> anyhow::Result<(Vec<u8>, u64)> {
                 let mut first_entry_buf = Vec::with_capacity(32);
                 tail_buf.clear();
                 let mut prev_stem: &[u8] = &[];
+                let mut bucket_bloom = 0u64;
 
                 for (slot_idx, &idx_u32) in bucket_slots.iter().enumerate() {
                     let buf = if slot_idx == 0 {
@@ -699,6 +701,7 @@ impl StreamingMetadataBuilder {
                     };
                     let idx = idx_u32 as usize;
                     let acc = &arena[offsets[idx] as usize..offsets[idx + 1] as usize];
+                    bucket_bloom |= ascii_upper_trigram_mask_64(acc);
                     let seq_id_u32 = seq_ids.map_or(idx_u32, |ids| ids[idx]);
                     prev_stem = encode_accession_entry_bytes(
                         acc,
@@ -714,7 +717,7 @@ impl StreamingMetadataBuilder {
                     let comp = page_codec.compress(tail_buf)?;
                     first_entry_buf.extend_from_slice(&comp);
                 }
-                Ok(first_entry_buf)
+                Ok((first_entry_buf, bucket_bloom))
             };
 
         if sorted_indices.len() <= ACC_BUCKET_SIZE {
@@ -751,7 +754,6 @@ impl StreamingMetadataBuilder {
         cold_pack: Option<&mut ColdPackSink>,
         out: &mut W,
     ) -> anyhow::Result<()> {
-        // 0. Header: num_seqs (u32) + versioned page_codec (u8) + family_mapping_mode (u8)
         let num_seqs = self.num_seqs;
         if self.known_pe_count == 0 && num_seqs > 0 {
             self.pe_bitmaps[ProteinExistence::Unknown.as_usize()].push_monotonic_range(0..num_seqs);
@@ -760,15 +762,15 @@ impl StreamingMetadataBuilder {
         let family_mapping_mode = self.family_mapping_mode;
         let run_budget = self.run_budget;
         let spool_dir = self.spool_dir.as_deref();
-        let (tax_keys, meta_flags, mut seq_tax_part, mut tax_fam_part, mut gene_idx_part) =
+        let (tax_keys, facet_meta_flags, mut seq_tax_part, mut tax_fam_part, mut gene_idx_part) =
             self.facets.split_for_parallel_finalize();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "meta_flags >> 7 is masked with 0x3C to fit bits 2..=5 of fam_tag_byte"
-        )]
-        let fam_tag_byte = family_mapping_mode.as_u8() | (((meta_flags >> 7) as u8) & 0x3C);
-        write_u32_io(out, num_seqs)?;
-        out.write_all(&[page_codec.as_v2_tag_u8(), fam_tag_byte])?;
+        write_v2_section_header(
+            out,
+            num_seqs,
+            page_codec,
+            family_mapping_mode,
+            facet_meta_flags | META_FLAG_ACC_TRIGRAM_BLOOM | META_FLAG_PAGE_TRIGRAM_BLOOM,
+        )?;
         let mut acc_part = AccessionSectionFinalizer {
             num_seqs,
             page_codec,
@@ -852,13 +854,7 @@ impl StreamingMetadataBuilder {
         }
 
         // 5. Family names CSR string table + sorted `family_name_order` (`[u32]`)
-        //    In `IdentityClusterCentroid` mode, elide `family_names` completely (`0` strings, `-2.60 GiB` on UniRef30).
-        if family_mapping_mode == FamilyMappingMode::IdentityClusterCentroid {
-            drop(family_names);
-            CsrStringSpool::new().write_v2_csr_with_sorted_order_into(out)?;
-        } else {
-            family_names.write_v2_csr_with_sorted_order_into(out)?;
-        }
+        write_family_names_section_into(family_mapping_mode, family_names, out)?;
 
         // 6. Co-located header page directory + page arena (or external ColdPackSink)
         self.pages
@@ -904,6 +900,36 @@ impl StreamingMetadataBuilder {
             self.write_into_with_pack(family_names, cold_pack, &mut out)?;
             Ok(MetadataSectionOutput::Bytes(out))
         }
+    }
+}
+
+fn write_v2_section_header<W: Write>(
+    out: &mut W,
+    num_seqs: u32,
+    page_codec: HeaderPageCodec,
+    family_mapping_mode: FamilyMappingMode,
+    meta_flags: u16,
+) -> anyhow::Result<()> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "(meta_flags >> 7) & 0x3C fits in bits 2..=5 of u8"
+    )]
+    let fam_mode_byte = family_mapping_mode.as_u8() | (((meta_flags >> 7) as u8) & 0x3C);
+    write_u32_io(out, num_seqs)?;
+    out.write_all(&[page_codec.as_v2_tag_u8(), fam_mode_byte])?;
+    Ok(())
+}
+
+fn write_family_names_section_into<W: Write>(
+    family_mapping_mode: FamilyMappingMode,
+    family_names: CsrStringSpool,
+    out: &mut W,
+) -> anyhow::Result<()> {
+    if family_mapping_mode == FamilyMappingMode::IdentityClusterCentroid {
+        drop(family_names);
+        CsrStringSpool::new().write_v2_csr_with_sorted_order_into(out)
+    } else {
+        family_names.write_v2_csr_with_sorted_order_into(out)
     }
 }
 
@@ -1109,11 +1135,13 @@ impl AccessionSectionFinalizer<'_> {
         drop(arena);
         drop(offsets);
 
-        let total_bucket_bytes: u64 = encoded_buckets.iter().map(|b| b.len() as u64).sum();
+        let total_bucket_bytes: u64 = encoded_buckets.iter().map(|(b, _)| b.len() as u64).sum();
         let mut acc_bucket_offsets = Vec::with_capacity(encoded_buckets.len() + 1);
+        let mut acc_bucket_trigram_bloom = Vec::with_capacity(encoded_buckets.len());
         let mut cur_off = 0u64;
-        for b in &encoded_buckets {
+        for (b, bloom) in &encoded_buckets {
             acc_bucket_offsets.push(cur_off);
+            acc_bucket_trigram_bloom.push(*bloom);
             cur_off = cur_off
                 .checked_add(b.len() as u64)
                 .ok_or_else(|| anyhow::anyhow!("acc_bucket_arena overflow"))?;
@@ -1123,8 +1151,10 @@ impl AccessionSectionFinalizer<'_> {
         write_pod_slice_io(out, &acc_bucket_offsets)?;
         drop(acc_bucket_offsets);
         fence_builder.write_into(out)?;
+        write_pod_slice_io(out, &acc_bucket_trigram_bloom)?;
+        drop(acc_bucket_trigram_bloom);
         write_u64_io(out, total_bucket_bytes)?;
-        for b in encoded_buckets {
+        for (b, _) in encoded_buckets {
             out.write_all(&b)?;
         }
         write_pod_slice_io(out, &seq_to_acc_slot)?;
@@ -1273,6 +1303,7 @@ impl SuperblockFenceBuilder {
 struct ExternalAccMergeBatchState {
     acc_arena_sink: SpillByteSink,
     acc_bucket_offsets: Vec<u64>,
+    acc_bucket_trigram_bloom: Vec<u64>,
     fence_builder: SuperblockFenceBuilder,
     acc_arena_bytes: u64,
     page_codec: HeaderPageCodec,
@@ -1299,6 +1330,7 @@ impl ExternalAccMergeBatchState {
         Self {
             acc_arena_sink,
             acc_bucket_offsets: Vec::with_capacity(num_buckets + 1),
+            acc_bucket_trigram_bloom: Vec::with_capacity(num_buckets),
             fence_builder: SuperblockFenceBuilder::with_bucket_capacity(num_buckets),
             acc_arena_bytes: 0,
             page_codec,
@@ -1339,8 +1371,9 @@ impl ExternalAccMergeBatchState {
             use_u24_seq_id,
             self.page_codec,
         )?;
-        for b in encoded {
+        for (b, bloom) in encoded {
             self.acc_bucket_offsets.push(self.acc_arena_bytes);
+            self.acc_bucket_trigram_bloom.push(bloom);
             self.acc_arena_bytes = self
                 .acc_arena_bytes
                 .checked_add(b.len() as u64)
@@ -1402,6 +1435,8 @@ impl ExternalAccMergeBatchState {
         write_pod_slice_io(out, &self.acc_bucket_offsets)?;
         drop(self.acc_bucket_offsets);
         self.fence_builder.write_into(out)?;
+        write_pod_slice_io(out, &self.acc_bucket_trigram_bloom)?;
+        drop(self.acc_bucket_trigram_bloom);
 
         self.acc_arena_sink.write_u64_prefixed_into(out)?;
         write_pod_slice_io(out, &self.seq_to_acc_slot)?;

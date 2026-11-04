@@ -14,7 +14,7 @@ use crate::metadata::accession::{AccessionRange, SpeciesMnemonic, decompose_acce
 use crate::metadata::io::{
     write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
 };
-use crate::metadata::{HeaderPageCodec, MetadataIndex};
+use crate::metadata::{HeaderPageCodec, HeaderPageTrigramBloom256, MetadataIndex};
 use crate::spool::{BufTempFile, ColdPackSink};
 use pvault_core::types::{GeneSymbol, ProteinExistence, TaxId};
 use rayon::prelude::*;
@@ -34,6 +34,76 @@ use crate::metadata::page_slot_codec::{
     append_pre_decomposed_description, append_resolved_description, encode_page_slot_parts,
     parse_pre_decomposed_all,
 };
+/// Expands `TAX_N1_ORGANISM_SENTINEL_STR` (`"\x04"`), `TAX_ORGANISM_SENTINEL_STR` (`"\x01"`),
+/// and `RepID=` sentinels (`"\x02"`, `"\x03"`) into `out` (clearing `out` first) so batch page
+/// scans reuse a single heap buffer across all slots and pages.
+#[inline]
+pub fn expand_normalized_description_into(
+    accession: &str,
+    raw_desc: &str,
+    tax_id_and_org: Option<(TaxId, &str)>,
+    out: &mut String,
+) {
+    out.clear();
+    let push_rep = |acc: &str, text: &str, buf: &mut String| {
+        if let Some((prefix, suffix)) = text.split_once(REP_ID_EXACT_SENTINEL_STR) {
+            buf.push_str(prefix);
+            if !prefix.ends_with("RepID=") {
+                buf.push_str(" RepID=");
+            }
+            buf.push_str(acc);
+            buf.push_str(suffix);
+        } else if let Some((prefix, suffix)) = text.split_once(REP_ID_STRIPPED_SENTINEL_STR) {
+            buf.push_str(prefix);
+            if !prefix.ends_with("RepID=") {
+                buf.push_str(" RepID=");
+            }
+            let stripped = acc
+                .strip_prefix("UniRef100_")
+                .or_else(|| acc.strip_prefix("UniRef90_"))
+                .or_else(|| acc.strip_prefix("UniRef50_"))
+                .unwrap_or(acc);
+            buf.push_str(stripped);
+            buf.push_str(suffix);
+        } else {
+            buf.push_str(text);
+        }
+    };
+    if let Some((prefix, suffix)) = raw_desc.split_once(TAX_N1_ORGANISM_SENTINEL_STR)
+        && let Some((tid, org_name)) = tax_id_and_org
+    {
+        out.reserve(raw_desc.len() + org_name.len() + accession.len() + 32);
+        out.push_str(prefix);
+        out.push_str(" n=1 Tax=");
+        out.push_str(org_name);
+        out.push_str(" TaxID=");
+        let _ = core::fmt::Write::write_fmt(out, format_args!("{}", tid.get()));
+        push_rep(accession, suffix, out);
+        return;
+    }
+    if let Some((prefix, suffix)) = raw_desc.split_once(TAX_ORGANISM_SENTINEL_STR)
+        && let Some((tid, org_name)) = tax_id_and_org
+    {
+        out.reserve(raw_desc.len() + org_name.len() + accession.len() + 24);
+        out.push_str(prefix);
+        out.push_str(org_name);
+        out.push_str(" TaxID=");
+        let _ = core::fmt::Write::write_fmt(out, format_args!("{}", tid.get()));
+        push_rep(accession, suffix, out);
+        return;
+    }
+    if raw_desc
+        .as_bytes()
+        .iter()
+        .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE)
+    {
+        out.reserve(raw_desc.len() + accession.len() + 8);
+        push_rep(accession, raw_desc, out);
+        return;
+    }
+    out.push_str(raw_desc);
+}
+
 /// Number of 128-sequence header pages queued before parallel compression and sink flush (`64` pages = `8,192` sequences).
 const PARALLEL_PAGE_BATCH_LIMIT: usize = 64;
 
@@ -387,6 +457,7 @@ impl PreDecomposedMemberMeta {
 struct RawHeaderPage {
     bytes: Vec<u8>,
     non_empty: bool,
+    bloom: HeaderPageTrigramBloom256,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -405,9 +476,11 @@ pub struct HeaderPageSpooler {
     page_arena_byte_len: u64,
     page_offsets_mem: Vec<u64>,
     page_arena_mem: Vec<u8>,
+    page_blooms_mem: Vec<HeaderPageTrigramBloom256>,
     page_offsets_spool: Option<BufTempFile>,
     page_arena_spool: Option<BufTempFile>,
     pending_page_buf: Vec<u8>,
+    pending_page_bloom: HeaderPageTrigramBloom256,
     pending_page_count: usize,
     pending_page_non_empty: bool,
     has_non_empty_pages: bool,
@@ -426,9 +499,11 @@ impl HeaderPageSpooler {
             page_arena_byte_len: 0,
             page_offsets_mem: Vec::new(),
             page_arena_mem: Vec::new(),
+            page_blooms_mem: Vec::new(),
             page_offsets_spool: None,
             page_arena_spool: None,
             pending_page_buf: Vec::new(),
+            pending_page_bloom: HeaderPageTrigramBloom256::ZERO,
             pending_page_count: 0,
             pending_page_non_empty: false,
             has_non_empty_pages: false,
@@ -496,6 +571,8 @@ impl HeaderPageSpooler {
         }
         self.desc_scratch.clear();
         if !input.description.is_empty() {
+            self.pending_page_bloom
+                .insert_ascii_bytes(input.description.as_bytes());
             append_pre_decomposed_description(
                 input.accession,
                 input.description,
@@ -526,6 +603,8 @@ impl HeaderPageSpooler {
         }
         self.desc_scratch.clear();
         if !slot.description.is_empty() {
+            self.pending_page_bloom
+                .insert_ascii_bytes(slot.description.as_bytes());
             append_resolved_description(
                 slot.accession,
                 slot.description,
@@ -609,14 +688,19 @@ impl HeaderPageSpooler {
             let full_slice = &rem[..full_seqs_len];
             for wave_slice in full_slice.chunks(wave_seqs) {
                 let wave_pages = wave_slice.len() / MetadataIndex::SEQS_PER_HEADER_PAGE;
-                let compressed_batch: Vec<Option<Vec<u8>>> = if wave_pages == 1 {
-                    vec![Self::format_and_compress_full_page(wave_slice, codec)?]
-                } else {
-                    wave_slice
-                        .par_chunks_exact(MetadataIndex::SEQS_PER_HEADER_PAGE)
-                        .map(|page_slots| Self::format_and_compress_full_page(page_slots, codec))
-                        .collect::<anyhow::Result<Vec<Option<Vec<u8>>>>>()?
-                };
+                let compressed_batch: Vec<(Option<Vec<u8>>, HeaderPageTrigramBloom256)> =
+                    if wave_pages == 1 {
+                        vec![Self::format_and_compress_full_page(wave_slice, codec)?]
+                    } else {
+                        wave_slice
+                            .par_chunks_exact(MetadataIndex::SEQS_PER_HEADER_PAGE)
+                            .map(|page_slots| {
+                                Self::format_and_compress_full_page(page_slots, codec)
+                            })
+                            .collect::<anyhow::Result<
+                                Vec<(Option<Vec<u8>>, HeaderPageTrigramBloom256)>,
+                            >>()?
+                    };
                 self.write_compressed_page_batch_with_pack(
                     compressed_batch,
                     spool_dir,
@@ -637,9 +721,9 @@ impl HeaderPageSpooler {
     fn format_and_compress_full_page(
         page_slots: &[ResolvedPageSlotInput<'_>],
         codec: HeaderPageCodec,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
+    ) -> anyhow::Result<(Option<Vec<u8>>, HeaderPageTrigramBloom256)> {
         if page_slots.iter().all(|slot| slot.description.is_empty()) {
-            return Ok(None);
+            return Ok((None, HeaderPageTrigramBloom256::ZERO));
         }
         let mut page_buf = Vec::with_capacity(4096);
         let mut desc_scratch = Vec::with_capacity(256);
@@ -656,15 +740,17 @@ impl HeaderPageSpooler {
         codec: HeaderPageCodec,
         page_buf: &mut Vec<u8>,
         desc_scratch: &mut Vec<u8>,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
+    ) -> anyhow::Result<(Option<Vec<u8>>, HeaderPageTrigramBloom256)> {
         if page_slots.iter().all(|slot| slot.description.is_empty()) {
-            return Ok(None);
+            return Ok((None, HeaderPageTrigramBloom256::ZERO));
         }
         page_buf.clear();
         let mut non_empty = false;
+        let mut bloom = HeaderPageTrigramBloom256::ZERO;
         for slot in page_slots {
             if !slot.description.is_empty() {
                 non_empty = true;
+                bloom.insert_ascii_bytes(slot.description.as_bytes());
             }
             desc_scratch.clear();
             if !slot.description.is_empty() {
@@ -679,9 +765,9 @@ impl HeaderPageSpooler {
             encode_page_slot_parts(desc_scratch, page_buf);
         }
         if non_empty {
-            Ok(Some(codec.compress(page_buf)?))
+            Ok((Some(codec.compress(page_buf)?), bloom))
         } else {
-            Ok(None)
+            Ok((None, HeaderPageTrigramBloom256::ZERO))
         }
     }
 
@@ -699,6 +785,7 @@ impl HeaderPageSpooler {
                 self.arena_dest = PageArenaDestination::ExternalColdPack;
             }
             self.pending_page_count = 0;
+            self.pending_page_bloom = HeaderPageTrigramBloom256::ZERO;
             self.leading_empty_page_count = self
                 .leading_empty_page_count
                 .checked_add(1)
@@ -716,10 +803,18 @@ impl HeaderPageSpooler {
             self.pending_page_buf.clear();
             Vec::new()
         };
+        let bloom = std::mem::replace(
+            &mut self.pending_page_bloom,
+            HeaderPageTrigramBloom256::ZERO,
+        );
         self.pending_page_count = 0;
         self.pending_page_non_empty = false;
 
-        self.queued_pages.push(RawHeaderPage { bytes, non_empty });
+        self.queued_pages.push(RawHeaderPage {
+            bytes,
+            non_empty,
+            bloom,
+        });
         if self.queued_pages.len() >= PARALLEL_PAGE_BATCH_LIMIT {
             self.flush_queued_pages_with_pack(spool_dir, cold_pack)?;
         }
@@ -744,39 +839,67 @@ impl HeaderPageSpooler {
         }
         let codec = self.page_codec;
         let pages = std::mem::take(&mut self.queued_pages);
-        let compressed_batch: Vec<Option<Vec<u8>>> = if pages.len() == 1 {
+        let compressed_batch: Vec<(Option<Vec<u8>>, HeaderPageTrigramBloom256)> = if pages.len()
+            == 1
+        {
             pages
                 .iter()
                 .map(|page| {
                     if page.non_empty {
-                        Ok(Some(codec.compress(&page.bytes)?))
+                        Ok((Some(codec.compress(&page.bytes)?), page.bloom))
                     } else {
-                        Ok(None)
+                        Ok((None, HeaderPageTrigramBloom256::ZERO))
                     }
                 })
-                .collect::<anyhow::Result<Vec<Option<Vec<u8>>>>>()?
+                .collect::<anyhow::Result<Vec<(Option<Vec<u8>>, HeaderPageTrigramBloom256)>>>()?
         } else {
             pages
                 .par_iter()
                 .map(|page| {
                     if page.non_empty {
-                        Ok(Some(codec.compress(&page.bytes)?))
+                        Ok((Some(codec.compress(&page.bytes)?), page.bloom))
                     } else {
-                        Ok(None)
+                        Ok((None, HeaderPageTrigramBloom256::ZERO))
                     }
                 })
-                .collect::<anyhow::Result<Vec<Option<Vec<u8>>>>>()?
+                .collect::<anyhow::Result<Vec<(Option<Vec<u8>>, HeaderPageTrigramBloom256)>>>()?
         };
         self.write_compressed_page_batch_with_pack(compressed_batch, spool_dir, cold_pack)
     }
 
+    fn backfill_leading_empty_pages(&mut self) -> anyhow::Result<()> {
+        if self.leading_empty_page_count == 0 {
+            return Ok(());
+        }
+        let empty_pages = self.leading_empty_page_count;
+        self.leading_empty_page_count = 0;
+        self.page_blooms_mem.resize(
+            self.page_blooms_mem.len() + empty_pages as usize,
+            HeaderPageTrigramBloom256::ZERO,
+        );
+        if let Some(d_spool) = &mut self.page_offsets_spool {
+            const ZERO_CHUNK: [u8; 4096] = [0u8; 4096];
+            let mut rem_bytes = u64::from(empty_pages) * 8;
+            while rem_bytes > 0 {
+                let step = usize::try_from(rem_bytes.min(ZERO_CHUNK.len() as u64))
+                    .unwrap_or(ZERO_CHUNK.len());
+                d_spool.writer.write_all(&ZERO_CHUNK[..step])?;
+                rem_bytes -= step as u64;
+            }
+        } else {
+            self.page_offsets_mem
+                .resize(self.page_offsets_mem.len() + empty_pages as usize, 0u64);
+        }
+        Ok(())
+    }
+
     fn write_compressed_page_batch_with_pack(
         &mut self,
-        compressed_batch: Vec<Option<Vec<u8>>>,
+        compressed_batch: Vec<(Option<Vec<u8>>, HeaderPageTrigramBloom256)>,
         spool_dir: Option<&Path>,
         cold_pack: Option<&mut ColdPackSink>,
     ) -> anyhow::Result<()> {
-        if !self.has_non_empty_pages && compressed_batch.iter().all(Option::is_none) {
+        if !self.has_non_empty_pages && compressed_batch.iter().all(|(c, _)| c.is_none()) {
             if cold_pack.is_some() {
                 self.arena_dest = PageArenaDestination::ExternalColdPack;
             }
@@ -813,27 +936,12 @@ impl HeaderPageSpooler {
             }
         }
 
-        if self.leading_empty_page_count > 0 {
-            let empty_pages = self.leading_empty_page_count;
-            self.leading_empty_page_count = 0;
-            if let Some(d_spool) = &mut self.page_offsets_spool {
-                const ZERO_CHUNK: [u8; 4096] = [0u8; 4096];
-                let mut rem_bytes = u64::from(empty_pages) * 8;
-                while rem_bytes > 0 {
-                    let step = usize::try_from(rem_bytes.min(ZERO_CHUNK.len() as u64))
-                        .unwrap_or(ZERO_CHUNK.len());
-                    d_spool.writer.write_all(&ZERO_CHUNK[..step])?;
-                    rem_bytes -= step as u64;
-                }
-            } else {
-                self.page_offsets_mem
-                    .resize(self.page_offsets_mem.len() + empty_pages as usize, 0u64);
-            }
-        }
+        self.backfill_leading_empty_pages()?;
 
         if let Some(pack) = cold_pack {
             self.arena_dest = PageArenaDestination::ExternalColdPack;
-            for comp_opt in compressed_batch {
+            for (comp_opt, bloom) in compressed_batch {
+                self.page_blooms_mem.push(bloom);
                 let entry: u64 = if let Some(ref comp) = comp_opt {
                     self.has_non_empty_pages = true;
                     let (pack_off, byte_len) = pack.append_aligned(comp, 1, spool_dir)?;
@@ -856,7 +964,8 @@ impl HeaderPageSpooler {
             return Ok(());
         }
 
-        for comp_opt in compressed_batch {
+        for (comp_opt, bloom) in compressed_batch {
+            self.page_blooms_mem.push(bloom);
             let offset = self.page_arena_byte_len;
             if let Some(ref comp) = comp_opt {
                 self.has_non_empty_pages = true;
@@ -927,8 +1036,10 @@ impl HeaderPageSpooler {
             self.page_arena_spool = None;
             self.page_offsets_mem.clear();
             self.page_arena_mem.clear();
+            self.page_blooms_mem.clear();
             write_u32_io(out, 0u32)?;
             write_u64_io(out, 0u64)?;
+            write_u32_io(out, 0u32)?;
             return Ok(());
         }
 
@@ -948,6 +1059,7 @@ impl HeaderPageSpooler {
                 write_pod_slice_io(out, &self.page_offsets_mem)?;
             }
             write_u64_io(out, 0u64)?;
+            write_pod_slice_io(out, &self.page_blooms_mem)?;
             return Ok(());
         }
 
@@ -975,6 +1087,7 @@ impl HeaderPageSpooler {
         } else {
             write_byte_slice_u64_io(out, &self.page_arena_mem)?;
         }
+        write_pod_slice_io(out, &self.page_blooms_mem)?;
         Ok(())
     }
 }
