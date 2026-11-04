@@ -1197,11 +1197,15 @@ pub fn merge_p3d_vaults(
         let hot_bytes = fs::metadata(vault_path).map_or(0, |m| m.len());
         let pack_bytes = fs::metadata(p3d_pack_companion_path(vault_path)).map_or(0, |m| m.len());
         total_input_bytes += hot_bytes + pack_bytes;
-        artifacts.push(lookup_or_hash_input_artifact(vault_path));
 
         let reader = StructureVaultReader::open_path(vault_path)?;
+        let vault_prov = reader.provenance();
+        let preserve_single_topology = input_vaults.len() == 1 && vault_prov.topology.is_some();
+        if !preserve_single_topology {
+            artifacts.push(lookup_or_hash_input_artifact(vault_path));
+        }
         if first_vault_prov.is_none() {
-            first_vault_prov = Some(reader.provenance());
+            first_vault_prov = Some(vault_prov);
         }
         let mut vault_opts = options.clone();
         if vault_idx > 0 && input_vaults.len() > 1 {
@@ -1366,5 +1370,100 @@ ATOM 27 C C . VAL C 3 ? 37.212 8.818 -3.922 20.00 1
                 .unwrap();
         assert_eq!(decoded_b.chains.len(), 1);
         assert_eq!(decoded_b.chains[0].accession, "1TST_B");
+    }
+
+    #[test]
+    fn test_merge_p3d_vaults_single_input_preserves_multi_source_topology_and_persists_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let cif_a = dir.path().join("1tst.cif");
+        let cif_b = dir.path().join("2tst.cif");
+        let payload_a = br"data_1TST
+_entry.id 1TST
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 ? 22.686 15.247 -3.772 20.00 1
+ATOM 2 C CA . MET A 1 ? 21.336 14.934 -4.298 20.00 1
+ATOM 3 C C . MET A 1 ? 20.839 13.681 -3.599 20.00 1
+ATOM 4 N N . ALA A 2 ? 19.671 13.715 -2.955 20.00 1
+ATOM 5 C CA . ALA A 2 ? 19.060 12.506 -2.402 20.00 1
+ATOM 6 C C . ALA A 2 ? 18.405 11.716 -3.546 20.00 1
+ATOM 7 N N . SER A 3 ? 18.923 10.532 -3.860 20.00 1
+ATOM 8 C CA . SER A 3 ? 18.248 9.584 -4.743 20.00 1
+ATOM 9 C C . SER A 3 ? 17.212 8.818 -3.922 20.00 1
+";
+        let payload_b = br"data_2TST
+_entry.id 2TST
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 ? 22.686 15.247 -3.772 20.00 1
+ATOM 2 C CA . MET A 1 ? 21.336 14.934 -4.298 20.00 1
+ATOM 3 C C . MET A 1 ? 20.839 13.681 -3.599 20.00 1
+ATOM 4 N N . ALA A 2 ? 19.671 13.715 -2.955 20.00 1
+ATOM 5 C CA . ALA A 2 ? 19.060 12.506 -2.402 20.00 1
+ATOM 6 C C . ALA A 2 ? 18.405 11.716 -3.546 20.00 1
+ATOM 7 N N . VAL A 3 ? 18.923 10.532 -3.860 20.00 1
+ATOM 8 C CA . VAL A 3 ? 18.248 9.584 -4.743 20.00 1
+ATOM 9 C C . VAL A 3 ? 17.212 8.818 -3.922 20.00 1
+";
+        fs::write(&cif_a, payload_a).unwrap();
+        fs::write(&cif_b, payload_b).unwrap();
+
+        let shard_a = dir.path().join("shard_a.p3d");
+        let shard_b = dir.path().join("shard_b.p3d");
+        let opts = P3dIngestOptions::default();
+        ingest_3d_paths(&[cif_a], &shard_a, &opts).unwrap();
+        ingest_3d_paths(&[cif_b], &shard_b, &opts).unwrap();
+
+        let merged_v1 = dir.path().join("merged_v1.p3d");
+        let r1 = merge_p3d_vaults(&[shard_a, shard_b], &merged_v1, &opts).unwrap();
+        assert!(matches!(
+            r1.provenance.topology,
+            Some(OwnedInputLineageTopology::StructureShards { file_count, .. }) if file_count.get() == 2
+        ));
+
+        let merged_v2 = dir.path().join("merged_v2.p3d");
+        let r2 = merge_p3d_vaults(&[merged_v1], &merged_v2, &opts).unwrap();
+        assert_eq!(r2.provenance.topology, r1.provenance.topology);
+        assert_eq!(
+            r2.provenance.merkle_root_sha256,
+            r1.provenance.merkle_root_sha256
+        );
+
+        let reader = StructureVaultReader::open_path(&merged_v2).unwrap();
+        assert!(reader.index_view().soa_3d().column_stats().is_some());
+        let p1d = reader.companion_p1d();
+        assert!(
+            p1d.index_view()
+                .soa_biophys()
+                .is_some_and(|s| s.column_stats().is_some())
+        );
+        let meta = p1d.metadata();
+        assert_ne!(meta.bucket_trigram_bloom(0), u64::MAX);
     }
 }

@@ -13,11 +13,12 @@ use crate::metadata::{
     ascii_upper_trigram_mask_64, ascii_upper_trigram_mask_256, insert_range_non_run,
 };
 use pvault_core::types::SeqId;
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
 
 #[inline]
-fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+fn contains_ascii_case_insensitive_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -25,9 +26,13 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
         return false;
     }
     haystack
-        .as_bytes()
         .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    contains_ascii_case_insensitive_bytes(haystack.as_bytes(), needle.as_bytes())
 }
 
 struct TlsAccBucketScratch {
@@ -757,29 +762,81 @@ impl MetadataIndex {
             insert_range_non_run(&mut all, 0, num_seqs);
             return all;
         }
-        let needle_mask = ascii_upper_trigram_mask_64(needle.as_bytes());
+        let needle_bytes = needle.as_bytes();
+        let needle_mask = ascii_upper_trigram_mask_64(needle_bytes);
+        let skip_range = !needle_bytes.contains(&b'/')
+            && needle_bytes
+                .iter()
+                .any(|&b| !b.is_ascii_digit() && b != b'-');
+        let surviving_buckets: Vec<usize> = (0..self.bucket_count())
+            .filter(|&b| (self.bucket_trigram_bloom(b) & needle_mask) == needle_mask)
+            .collect();
+        if surviving_buckets.is_empty() {
+            return RoaringBitmap::new();
+        }
+        if surviving_buckets.len() < 64 {
+            return RoaringBitmap::from_iter(self.scan_accession_bucket_slice_contains(
+                &surviving_buckets,
+                needle,
+                skip_range,
+                candidates,
+            ));
+        }
+        let mut all_ids: Vec<u32> = surviving_buckets
+            .par_chunks(128)
+            .flat_map_iter(|chunk| {
+                self.scan_accession_bucket_slice_contains(chunk, needle, skip_range, candidates)
+            })
+            .collect();
+        all_ids.sort_unstable();
+        all_ids.dedup();
+        RoaringBitmap::from_sorted_iter(all_ids).unwrap_or_default()
+    }
+
+    fn scan_accession_bucket_slice_contains(
+        &self,
+        buckets: &[usize],
+        needle: &str,
+        skip_range: bool,
+        candidates: Option<&RoaringBitmap>,
+    ) -> Vec<u32> {
+        let num_seqs = self.num_seqs();
+        let needle_bytes = needle.as_bytes();
         let raw_all = &self.data.raw_bytes[..];
         let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
         let mut full_str = String::with_capacity(64);
-        let mut matched = RoaringBitmap::new();
-        let n_buckets = self.bucket_count();
-        for bucket_idx in 0..n_buckets {
-            if (self.bucket_trigram_bloom(bucket_idx) & needle_mask) != needle_mask {
-                continue;
-            }
-            self.scan_bucket_raw(bucket_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
-                if raw_slot.seq_id_raw < num_seqs
-                    && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
-                {
-                    format_decoded_accession_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str);
-                    if contains_ascii_case_insensitive(&full_str, needle) {
-                        matched.insert(raw_slot.seq_id_raw);
+        let mut out = Vec::new();
+        for &bucket_idx in buckets {
+            self.scan_bucket_raw(
+                bucket_idx,
+                ACC_BUCKET_SIZE,
+                |_, stem_bytes, mut raw_slot| {
+                    if raw_slot.seq_id_raw < num_seqs
+                        && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
+                    {
+                        if skip_range {
+                            raw_slot.range = None;
+                        }
+                        let matched = if raw_slot.sp_id == 0 && raw_slot.range.is_none() {
+                            contains_ascii_case_insensitive_bytes(stem_bytes, needle_bytes)
+                        } else {
+                            format_decoded_accession_slot(
+                                stem_bytes,
+                                raw_slot,
+                                sp_lookup,
+                                &mut full_str,
+                            );
+                            contains_ascii_case_insensitive_bytes(full_str.as_bytes(), needle_bytes)
+                        };
+                        if matched {
+                            out.push(raw_slot.seq_id_raw);
+                        }
                     }
-                }
-                true
-            });
+                    true
+                },
+            );
         }
-        matched
+        out
     }
 
     /// Case-insensitive substring scan (`description ~= needle`) over 128-sequence `HeaderPage`s,

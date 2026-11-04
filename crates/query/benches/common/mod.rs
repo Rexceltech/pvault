@@ -139,10 +139,13 @@ pub(crate) fn envdb_vault_path() -> PathBuf {
             let dir = workspace_data_dir();
             let env2023 = dir.join("colabfold_envdb_2023.pvault");
             if env2023.exists() {
-                env2023
-            } else {
-                dir.join("colabfold_envdb_202108.pvault")
+                return env2023;
             }
+            let env2021 = dir.join("colabfold_envdb_202108.pvault");
+            if env2021.exists() {
+                return env2021;
+            }
+            dir.join("sprot2503.pvault")
         },
         PathBuf::from,
     )

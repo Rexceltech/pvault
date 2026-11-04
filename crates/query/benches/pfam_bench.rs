@@ -1008,6 +1008,113 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("pfam_a_full_filter_domain_arch_3term_csr", |b| {
+            let full_svc = pvault_query::service::VaultService::new(std::sync::Arc::clone(
+                common::pfam_seed_reader(),
+            ));
+            let expr =
+                FilterExpr::parse("arch = 'SH2~SH3_1~Pkinase'").expect("parse 3-term arch expr");
+            b.iter(|| {
+                let bm = full_svc
+                    .evaluate_filter_expr(black_box(&expr))
+                    .expect("evaluate 3-term arch expr");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_column_stats_persisted_o1", |b| {
+            let seed_reader = common::pfam_seed_reader();
+            b.iter(|| {
+                let stats = seed_reader.column_stats();
+                black_box(stats)
+            });
+        });
+
+        c.bench_function("pfam_seed_seq_species_id_lut_o1", |b| {
+            let seed_meta = common::pfam_seed_reader().metadata();
+            let seq0 = SeqId::new(0).expect("SeqId(0)");
+            b.iter(|| {
+                let sp = seed_meta.species_tax_id_for_seq(black_box(seq0));
+                black_box(sp)
+            });
+        });
+
+        {
+            let mut acc_group = c.benchmark_group("pfam_where_accession_contains_bloom_page50");
+            common::MeasurementTier::StandardVault.configure_group(&mut acc_group, None);
+            acc_group.bench_function("page50_with_summary", |b| {
+                common::ensure_rayon_pool();
+                let seed_svc = common::pfam_seed_service_plain();
+                let spec = MetadataFilterSpec::parse_where(Some("accession ~= 'P53_HUMAN'"))
+                    .expect("parse accession contains")
+                    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+                let _ = seed_svc
+                    .filter_metadata_with_summary(&spec)
+                    .expect("warm accession contains");
+                b.iter(|| {
+                    let rep = seed_svc
+                        .filter_metadata_with_summary(black_box(&spec))
+                        .expect("accession contains filter");
+                    black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+                });
+            });
+            acc_group.finish();
+        }
+
+        c.bench_function("pfam_where_description_contains_fused_bloom_page50", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "description ~= 'kinase' AND description ~= 'transferase'",
+            ))
+            .expect("parse fused description contains")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            let _ = seed_svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm fused description contains");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("fused description contains filter");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+
+        if common::pfam_seed_reader().metadata().taxonomy().is_some() {
+            c.bench_function("pfam_clade_bacteria_dfs_rank_range_bitmap", |b| {
+                let seed_meta = common::pfam_seed_reader().metadata();
+                let sel = pvault_storage::taxonomy::CladeSelector::parse("Bacteria");
+                b.iter(|| {
+                    let bm = seed_meta
+                        .eval_clade_bitmap(black_box(&sel))
+                        .expect("eval_clade_bitmap Bacteria");
+                    black_box(bm.len())
+                });
+            });
+        }
+
+        if common::swissprot_p3d_path().exists() {
+            c.bench_function("pfam_clusters_of_where_has_3d", |b| {
+                common::ensure_rayon_pool();
+                let seed_svc = common::pfam_seed_service_with_3d();
+                let spec = MetadataFilterSpec::parse_where(Some("clusters_of(has_3d = true)"))
+                    .expect("parse clusters_of(has_3d = true)")
+                    .with_page(FilterPageRequest::summary_only());
+                let _ = seed_svc
+                    .filter_metadata_with_summary(&spec)
+                    .expect("warm clusters_of(has_3d = true)");
+                b.iter(|| {
+                    let rep = seed_svc
+                        .filter_metadata_with_summary(black_box(&spec))
+                        .expect("clusters_of(has_3d = true)");
+                    black_box((
+                        rep.summary.matched_seq_count,
+                        rep.summary.matched_cluster_count,
+                    ))
+                });
+            });
+        }
+
         c.bench_function("pfam_seed_filter_domain_arch_csr_5000_proteins", |b| {
             static CSR_SVC: OnceLock<(
                 tempfile::TempDir,
