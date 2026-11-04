@@ -219,8 +219,15 @@ pub(crate) fn trim_ffindex_record_bytes(slice: &[u8]) -> &[u8] {
     &slice[..end]
 }
 
+struct FfindexInlineHasher {
+    data_path: PathBuf,
+    data_modified: Option<std::time::SystemTime>,
+    hashed_data_offset: usize,
+    hasher: pvault_core::sha256::Sha256Hasher,
+}
+
 /// Zero-copy `mmap`-backed streaming reader for an `MMseqs2` `ffindex` pair (`<name>` + `<name>.index`,
-/// `INV-INGEST-EXPROFILE-ZERO-EXPAND`, `RM-83`).
+/// `INV-INGEST-EXPROFILE-ZERO-EXPAND`, `INV-INGEST-INLINE-SHA256`, `RM-83`, `RM-97`).
 pub(crate) struct FfindexRecordStream {
     index_mmap: Option<(File, Mmap)>,
     data_mmap: Option<(File, Mmap)>,
@@ -229,10 +236,14 @@ pub(crate) struct FfindexRecordStream {
     cursor_offset: u64,
     evicted_index_offset: usize,
     evicted_data_offset: usize,
+    inline_hash: Option<Box<FfindexInlineHasher>>,
 }
 
 impl FfindexRecordStream {
     pub(crate) fn open(data_path: &Path, index_path: &Path) -> anyhow::Result<Self> {
+        let data_modified = std::fs::metadata(data_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         let data_mmap = map_readonly_file_and_mmap_optional(data_path)?;
         let data_file_len = data_mmap.as_ref().map_or(0, |(_, m)| m.len() as u64);
         if let Some((_, ref m)) = data_mmap {
@@ -242,6 +253,15 @@ impl FfindexRecordStream {
         if let Some((_, ref m)) = index_mmap {
             let _ = m.advise(Advice::Sequential);
         }
+        let inline_hash =
+            (!pvault_storage::spool::has_recorded_input_artifact(data_path)).then(|| {
+                Box::new(FfindexInlineHasher {
+                    data_path: data_path.to_path_buf(),
+                    data_modified,
+                    hashed_data_offset: 0,
+                    hasher: pvault_core::sha256::Sha256Hasher::new(),
+                })
+            });
         Ok(Self {
             index_mmap,
             data_mmap,
@@ -250,16 +270,37 @@ impl FfindexRecordStream {
             cursor_offset: 0,
             evicted_index_offset: 0,
             evicted_data_offset: 0,
+            inline_hash,
         })
+    }
+
+    #[inline]
+    fn finalize_inline_hash_at_eof(&mut self) {
+        if let Some(mut state) = self.inline_hash.take() {
+            if let Some((_, ref data_mmap)) = self.data_mmap
+                && state.hashed_data_offset < data_mmap.len()
+            {
+                state.hasher.update(&data_mmap[state.hashed_data_offset..]);
+                state.hashed_data_offset = data_mmap.len();
+            }
+            let _ = pvault_storage::spool::record_completed_input_artifact(
+                &state.data_path,
+                self.data_file_len,
+                state.data_modified,
+                state.hasher.finalize(),
+            );
+        }
     }
 
     pub(crate) fn next_record(&mut self) -> anyhow::Result<Option<(u32, &[u8])>> {
         let Some((ref idx_file, ref idx_mmap)) = self.index_mmap else {
+            self.finalize_inline_hash_at_eof();
             return Ok(None);
         };
         let idx_bytes = &idx_mmap[..];
         loop {
             if self.index_cursor >= idx_bytes.len() {
+                self.finalize_inline_hash_at_eof();
                 return Ok(None);
             }
             if self.index_cursor.saturating_sub(self.evicted_index_offset)
@@ -321,6 +362,14 @@ impl FfindexRecordStream {
             let Some((ref data_file, ref data_mmap)) = self.data_mmap else {
                 return Ok(Some((record_id, &[])));
             };
+            if let Some(ref mut state) = self.inline_hash
+                && end_usize > state.hashed_data_offset
+            {
+                state
+                    .hasher
+                    .update(&data_mmap[state.hashed_data_offset..end_usize]);
+                state.hashed_data_offset = end_usize;
+            }
             if start_usize.saturating_sub(self.evicted_data_offset) >= FFINDEX_EVICT_WINDOW_BYTES {
                 let page_end = start_usize & !4095;
                 if page_end > self.evicted_data_offset {

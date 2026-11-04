@@ -4,7 +4,10 @@ use crate::metadata::builder::{CsrStringSpool, ExternalRunBudget};
 use crate::metadata::io::{
     write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
 };
-use crate::metadata::merge::{ExternalKWayMerger, FamilySeqInterval, GeneSeqInterval, TaxSeqPair};
+use crate::metadata::merge::{
+    ExternalKWayMerger, FamilySeqInterval, GeneSeqInterval, TaxSeqPair,
+    compute_merge_run_buf_capacity,
+};
 use crate::metadata::{BitmapIndexEntryV2, FamilyMappingMode};
 use crate::spool::BufTempFile;
 use pvault_core::types::{FamilyId, GeneSymbol, TaxId};
@@ -906,8 +909,9 @@ impl TaxFamilyBitmapFinalizer<'_> {
             }
             *self.tax_pairs_buf = Vec::new();
             let run_files = std::mem::take(self.tax_runs);
+            let buf_cap = compute_merge_run_buf_capacity(run_files.len());
             let mut cur_tax = None;
-            ExternalKWayMerger::<TaxSeqPair>::merge_runs(run_files, 128 * 1024, |pair| {
+            ExternalKWayMerger::<TaxSeqPair>::merge_runs(run_files, buf_cap, |pair| {
                 if cur_tax != Some(pair.tax_id) {
                     if let Some(prev_key) = cur_tax {
                         emit(prev_key, &mut emitter)?;
@@ -961,8 +965,9 @@ impl TaxFamilyBitmapFinalizer<'_> {
             }
             *self.family_intervals_buf = Vec::new();
             let run_files = std::mem::take(self.family_runs);
+            let buf_cap = compute_merge_run_buf_capacity(run_files.len());
             let mut cur_fam = None;
-            ExternalKWayMerger::<FamilySeqInterval>::merge_runs(run_files, 128 * 1024, |item| {
+            ExternalKWayMerger::<FamilySeqInterval>::merge_runs(run_files, buf_cap, |item| {
                 if cur_fam != Some(item.family_id) {
                     if let Some(prev_key) = cur_fam {
                         emit(prev_key, &mut emitter)?;
@@ -1096,8 +1101,9 @@ impl GeneIndexFinalizer<'_> {
             }
             *self.gene_intervals_buf = Vec::new();
             let run_files = std::mem::take(self.gene_runs);
+            let buf_cap = compute_merge_run_buf_capacity(run_files.len());
             let mut cur_gene: Option<[u8; 16]> = None;
-            ExternalKWayMerger::<GeneSeqInterval>::merge_runs(run_files, 128 * 1024, |item| {
+            ExternalKWayMerger::<GeneSeqInterval>::merge_runs(run_files, buf_cap, |item| {
                 if cur_gene != Some(item.gene_bytes) {
                     if let Some(prev_key) = cur_gene {
                         emit(prev_key, &mut emitter)?;

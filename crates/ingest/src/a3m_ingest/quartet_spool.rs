@@ -2337,6 +2337,7 @@ pub(crate) fn parse_colabfold_tsv_quartet_into_sink_with_limits<S: QuartetCluste
                 cluster_count += sink.emit_batch_from_source(&source, &batch)?;
                 batch.clear();
             }
+            direct.record_inline_input_artifacts();
             return Ok(cluster_count);
         }
     } else if let Some(in_mem) =
@@ -2743,6 +2744,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spooled_clusters, num_clusters as usize);
+        assert!(pvault_storage::spool::has_recorded_input_artifact(
+            &quartet.aln
+        ));
+        assert!(pvault_storage::spool::has_recorded_input_artifact(
+            &quartet.seq
+        ));
+        assert!(pvault_storage::spool::has_recorded_input_artifact(
+            &quartet.header
+        ));
         writer_spooled.finish(&spooled_vault).unwrap();
 
         let direct_vault = p.join("direct.pvault");
@@ -2756,6 +2766,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(direct_clusters, num_clusters as usize);
+        assert!(pvault_storage::spool::has_recorded_input_artifact(
+            &quartet.aln
+        ));
+        assert!(pvault_storage::spool::has_recorded_input_artifact(
+            &quartet.seq
+        ));
+        assert!(pvault_storage::spool::has_recorded_input_artifact(
+            &quartet.header
+        ));
         writer_direct.finish(&direct_vault).unwrap();
 
         let reader_spooled = pvault_storage::reader::VaultReader::open(

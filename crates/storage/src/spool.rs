@@ -158,6 +158,7 @@ pub fn sync_parent_dir(target_path: &Path) {
 #[derive(Copy, Clone, Debug)]
 struct RollingPageCacheEvictor {
     policy: SpoolCachePolicy,
+    preallocated_end_offset: u64,
     last_submitted_offset: u64,
     last_evicted_offset: u64,
 }
@@ -167,6 +168,7 @@ impl RollingPageCacheEvictor {
     const fn new(policy: SpoolCachePolicy) -> Self {
         Self {
             policy,
+            preallocated_end_offset: 0,
             last_submitted_offset: 0,
             last_evicted_offset: 0,
         }
@@ -176,6 +178,10 @@ impl RollingPageCacheEvictor {
     fn on_write(&mut self, file: &File, byte_len: u64) {
         if let SpoolCachePolicy::RollingEvict { window_bytes } = self.policy {
             let win = window_bytes.get();
+            while byte_len > self.preallocated_end_offset {
+                preallocate_file_range(file, self.preallocated_end_offset, win);
+                self.preallocated_end_offset = self.preallocated_end_offset.saturating_add(win);
+            }
             if byte_len.saturating_sub(self.last_submitted_offset) >= win {
                 let submit_end = (byte_len / win) * win;
                 if submit_end > self.last_submitted_offset {
@@ -250,21 +256,35 @@ impl Drop for StagingTargetGuard {
 }
 
 /// Advises the OS filesystem allocator to reserve a single contiguous physical extent of `byte_len`
-/// bytes for `file` without advancing its logical `i_size` (`FALLOC_FL_KEEP_SIZE`).
+/// bytes starting at `offset` for `file` without advancing its logical `i_size` (`FALLOC_FL_KEEP_SIZE`).
 ///
 /// Silently ignores `ENOSYS` / `EOPNOTSUPP` / `EINVAL` on filesystems that do not support `fallocate`.
 #[cfg(target_os = "linux")]
 #[inline]
-pub fn preallocate_file(file: &File, byte_len: u64) {
+pub fn preallocate_file_range(file: &File, offset: u64, byte_len: u64) {
     if byte_len > 0 {
-        let _ = rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, 0, byte_len);
+        let _ = rustix::fs::fallocate(
+            file,
+            rustix::fs::FallocateFlags::KEEP_SIZE,
+            offset,
+            byte_len,
+        );
     }
 }
 
 /// Non-Linux no-op fallback for advisory physical extent reservation.
 #[cfg(not(target_os = "linux"))]
 #[inline]
-pub fn preallocate_file(_file: &File, _byte_len: u64) {}
+pub fn preallocate_file_range(_file: &File, _offset: u64, _byte_len: u64) {}
+
+/// Advises the OS filesystem allocator to reserve a single contiguous physical extent of `byte_len`
+/// bytes at offset `0` for `file` without advancing its logical `i_size` (`FALLOC_FL_KEEP_SIZE`).
+///
+/// Silently ignores `ENOSYS` / `EOPNOTSUPP` / `EINVAL` on filesystems that do not support `fallocate`.
+#[inline]
+pub fn preallocate_file(file: &File, byte_len: u64) {
+    preallocate_file_range(file, 0, byte_len);
+}
 
 /// `Write` adapter that computes an incremental hardware CRC32C checksum, tracks total byte count,
 /// and enforces rolling `POSIX_FADV_DONTNEED` page-cache eviction.
@@ -341,28 +361,30 @@ impl CrcSpool {
     }
 
     /// Flushes the userspace buffer to the underlying anonymous file, evicts written pages if configured,
-    /// and returns `(byte_len, crc32c)`.
+    /// truncates any post-EOF preallocated physical blocks, and returns `(byte_len, crc32c)`.
     pub fn flush_stats(&mut self) -> std::io::Result<(u64, u32)> {
         self.writer.flush()?;
         let inner = self.writer.get_mut();
         inner.evict_remaining();
+        let _ = inner.file.set_len(inner.byte_len);
         Ok((inner.byte_len, inner.crc32c))
     }
 
-    /// Flushes pending writes, evicts written pages, rewinds the underlying `File` cursor to `0`, and returns a mutable
-    /// reference to the raw `File` alongside `(byte_len, crc32c)`.
+    /// Flushes pending writes, evicts written pages, truncates post-EOF preallocated blocks, rewinds the underlying
+    /// `File` cursor to `0`, and returns a mutable reference to the raw `File` alongside `(byte_len, crc32c)`.
     pub fn rewind_file_mut(&mut self) -> std::io::Result<(&mut File, u64, u32)> {
         self.writer.flush()?;
         let inner = self.writer.get_mut();
         inner.evict_remaining();
         let byte_len = inner.byte_len;
         let crc32c = inner.crc32c;
+        let _ = inner.file.set_len(byte_len);
         inner.file.rewind()?;
         Ok((&mut inner.file, byte_len, crc32c))
     }
 
-    /// Consumes the spool, flushes pending writes, evicts written pages, rewinds the `File` cursor to `0`, and returns
-    /// the owned `(File, byte_len, crc32c)`.
+    /// Consumes the spool, flushes pending writes, evicts written pages, truncates post-EOF preallocated blocks,
+    /// rewinds the `File` cursor to `0`, and returns the owned `(File, byte_len, crc32c)`.
     pub fn into_rewound_file(mut self) -> std::io::Result<(File, u64, u32)> {
         self.writer.flush()?;
         let mut inner = self
@@ -370,6 +392,7 @@ impl CrcSpool {
             .into_inner()
             .map_err(IntoInnerError::into_error)?;
         inner.evict_remaining();
+        let _ = inner.file.set_len(inner.byte_len);
         inner.file.rewind()?;
         Ok((inner.file, inner.byte_len, inner.crc32c))
     }
@@ -413,6 +436,7 @@ impl EvictingFileWriter {
     #[inline]
     fn into_file_evicted(mut self) -> File {
         self.evictor.evict_remaining(&self.file, self.byte_len);
+        let _ = self.file.set_len(self.byte_len);
         self.file
     }
 }
@@ -814,9 +838,11 @@ impl ColdPackSink {
             }
             ColdPackBackend::Spooled { spool, .. } => {
                 spool.writer_mut().flush()?;
+                let total_file_bytes = payload_total_bytes + 64;
                 let file = &spool.writer_ref().file;
                 file.write_all_at(bytemuck::bytes_of(&hdr), 0)?;
                 file.write_all_at(bytemuck::bytes_of(&ftr), payload_total_bytes)?;
+                let _ = file.set_len(total_file_bytes);
                 file.sync_all()?;
 
                 #[cfg(target_os = "linux")]
@@ -837,7 +863,6 @@ impl ColdPackSink {
 
                 if !linked {
                     let out_file = File::create(&tmp_pack_path)?;
-                    let total_file_bytes = payload_total_bytes + 64;
                     preallocate_file(
                         &out_file,
                         total_file_bytes.min(DEFAULT_SPOOL_EVICT_WINDOW_BYTES),
@@ -845,6 +870,7 @@ impl ColdPackSink {
                     let mut out_writer = BufWriter::with_capacity(256 * 1024, out_file);
                     splice_file_to_writer(file, total_file_bytes, &mut out_writer)?;
                     out_writer.flush()?;
+                    let _ = out_writer.get_ref().set_len(total_file_bytes);
                     out_writer.get_ref().sync_data()?;
                 }
             }
@@ -892,22 +918,51 @@ fn record_completed_artifact(
     }
 }
 
-/// Computes the SHA-256 [`OwnedInputArtifact`] for an already-loaded in-memory file buffer `payload`
-/// and records it in the artifact cache so subsequent lineage lookups avoid re-reading `path` from disk.
+/// Records a pre-hashed input artifact in the process-wide input artifact cache so subsequent
+/// [`lookup_or_hash_input_artifact`] calls return in $O(1)$ without re-opening or re-reading `path`.
 #[must_use]
-pub fn record_in_memory_input_artifact(path: &Path, payload: &[u8]) -> OwnedInputArtifact {
-    let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+pub fn record_completed_input_artifact(
+    path: &Path,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    sha256: pvault_core::types::Sha256Digest,
+) -> OwnedInputArtifact {
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
+    let artifact = OwnedInputArtifact::new(file_name, file_len, Some(sha256));
+    record_completed_artifact(path.to_path_buf(), file_len, modified, artifact.clone());
+    artifact
+}
+
+/// Returns `true` if `path` currently has a valid recorded [`OwnedInputArtifact`] entry matching its
+/// on-disk byte length and modification timestamp.
+#[must_use]
+pub fn has_recorded_input_artifact(path: &Path) -> bool {
+    let meta = std::fs::metadata(path).ok();
+    let expected_len = meta.as_ref().map(std::fs::Metadata::len);
+    let expected_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    if let Some(len) = expected_len
+        && let Ok(map) = recorded_input_artifacts().lock()
+        && let Some(found) = map.get(path)
+    {
+        found.file_len == len && found.modified == expected_mtime
+    } else {
+        false
+    }
+}
+
+/// Computes the SHA-256 [`OwnedInputArtifact`] for an already-loaded in-memory file buffer `payload`
+/// and records it in the artifact cache so subsequent lineage lookups avoid re-reading `path` from disk.
+#[must_use]
+pub fn record_in_memory_input_artifact(path: &Path, payload: &[u8]) -> OwnedInputArtifact {
+    let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
     let byte_len = payload.len() as u64;
     let mut hasher = Sha256Hasher::new();
     hasher.update(payload);
-    let artifact = OwnedInputArtifact::new(file_name, byte_len, Some(hasher.finalize()));
-    record_completed_artifact(path.to_path_buf(), byte_len, modified, artifact.clone());
-    artifact
+    record_completed_input_artifact(path, byte_len, modified, hasher.finalize())
 }
 
 /// Looks up a previously streamed [`OwnedInputArtifact`] for `path` (validating on-disk size and mtime),
@@ -1065,20 +1120,20 @@ impl BufferedFileStream {
             if is_gz_ext || is_gz_magic {
                 let mut decoder = MultiGzDecoder::new(buffered);
                 let ok = pump_reader_to_channel(&mut decoder, &data_tx, &free_rx);
-                drop(data_tx);
                 if ok {
                     let hashing_inner = decoder.into_inner().into_inner();
                     let (len, artifact) = hashing_inner.drain_remaining_and_finalize(&path_owned);
                     record_completed_artifact(path_owned, len, modified, artifact);
                 }
+                drop(data_tx);
             } else {
                 let ok = pump_reader_to_channel(&mut buffered, &data_tx, &free_rx);
-                drop(data_tx);
                 if ok {
                     let hashing_inner = buffered.into_inner();
                     let (len, artifact) = hashing_inner.drain_remaining_and_finalize(&path_owned);
                     record_completed_artifact(path_owned, len, modified, artifact);
                 }
+                drop(data_tx);
             }
         });
 
@@ -1392,6 +1447,14 @@ mod tests {
         let (byte_len, actual_crc) = crc_spool.flush_stats()?;
         assert_eq!(byte_len, total_expected_bytes);
         assert_eq!(actual_crc, expected_crc);
+        assert_eq!(
+            crc_spool.writer_ref().evictor.preallocated_end_offset,
+            3 * DEFAULT_SPOOL_EVICT_WINDOW_BYTES
+        );
+        assert_eq!(
+            crc_spool.writer_ref().file.metadata()?.len(),
+            total_expected_bytes
+        );
 
         // 1. Verify OwnedSpoolReader (via BufTempFile::into_reader) punches holes across 64 MiB windows
         //    and truncates to 0 on drop while streaming all 140 MiB accurately.

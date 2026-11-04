@@ -10,7 +10,8 @@ use crate::metadata::io::{
     write_bitmap_io, write_byte_slice_u64_io, write_pod_slice_io, write_u32_io, write_u64_io,
 };
 use crate::metadata::merge::{
-    AccRunRecord, ExternalKWayMerger, acc_slice_at, sort_accessions_radix_multikey,
+    AccRunRecord, ExternalKWayMerger, acc_slice_at, compute_merge_run_buf_capacity,
+    sort_accessions_radix_multikey,
 };
 use crate::metadata::page_builder::{
     HeaderPageSpooler, PreDecomposedHeaderInput, PreDecomposedMemberMeta, ResolvedPageSlotInput,
@@ -30,8 +31,8 @@ use std::io::Write;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 
-const DEFAULT_ACC_RUN_CAP: u32 = 4_194_304;
-const DEFAULT_TAX_RUN_CAP: u32 = 8_388_608;
+const DEFAULT_ACC_RUN_CAP: u32 = 16_777_216;
+const DEFAULT_TAX_RUN_CAP: u32 = 16_777_216;
 const DEFAULT_MAX_OPEN_RUNS_PER_KIND: u16 = 128;
 const MERGE_BATCH_SEQS: usize = ACC_BUCKET_SIZE * 1024; // 131,072 sequences (1,024 buckets) per Rayon batch
 const ACC_RUN_WRITE_CHUNK: usize = 65_536;
@@ -39,9 +40,9 @@ const ACC_RUN_WRITE_CHUNK: usize = 65_536;
 /// Cohesive domain configuration for external sort run capacities and open file descriptor ceilings.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ExternalRunBudget {
-    /// Maximum sequences buffered per sorted accession run before spilling (`4,194,304` = `4M` default).
+    /// Maximum sequences buffered per sorted accession run before spilling (`16,777,216` = `16M` default).
     pub acc_run_seqs: NonZeroU32,
-    /// Maximum `(tax_id, seq_id)` or `FamilySeqInterval` entries per sorted run (`8,388,608` = `8M` default).
+    /// Maximum `(tax_id, seq_id)` or `FamilySeqInterval` entries per sorted run (`16,777,216` = `16M` default).
     pub tax_run_pairs: NonZeroU32,
     /// Hard ceiling on simultaneously open run file descriptors per run vector (`128` default).
     /// Reaching this limit triggers an eager intermediate $k$-way compaction pass (`compact_runs_in_place`).
@@ -267,17 +268,22 @@ pub struct StreamingMetadataBuilder {
 impl StreamingMetadataBuilder {
     #[must_use]
     pub fn new(page_codec: HeaderPageCodec) -> Self {
+        let ingest_cfg = &crate::config::PvaultResourceConfig::global().ingest;
+        let configured_acc_cap = u32::try_from(ingest_cfg.accession_run_max_entries.get().get())
+            .ok()
+            .and_then(NonZeroU32::new)
+            .unwrap_or(ExternalRunBudget::DEFAULT.acc_run_seqs);
+        let run_budget = ExternalRunBudget {
+            acc_run_seqs: configured_acc_cap,
+            ..ExternalRunBudget::DEFAULT
+        };
         Self {
             num_seqs: 0,
             page_codec,
             family_mapping_mode: FamilyMappingMode::GeneralDisjointBitmaps,
             spool_dir: None,
-            run_budget: ExternalRunBudget::DEFAULT,
-            max_acc_run_bytes: crate::config::PvaultResourceConfig::global()
-                .ingest
-                .accession_run_sort_bytes
-                .get()
-                .as_u64(),
+            run_budget,
+            max_acc_run_bytes: ingest_cfg.accession_run_sort_bytes.get().as_u64(),
             acc_run_base_seq_id: 0,
             accession_arena: String::new(),
             accession_offsets: vec![0],
@@ -1143,8 +1149,9 @@ impl AccessionSectionFinalizer<'_> {
         let mut state =
             ExternalAccMergeBatchState::new(dir, self.num_seqs as usize, self.page_codec);
         let run_files = std::mem::take(self.acc_runs);
+        let buf_cap = compute_merge_run_buf_capacity(run_files.len());
 
-        ExternalKWayMerger::<AccRunRecord>::merge_runs(run_files, 128 * 1024, |rec| {
+        ExternalKWayMerger::<AccRunRecord>::merge_runs(run_files, buf_cap, |rec| {
             state.push_record(rec, species_map, use_u24_seq_id)
         })?;
         state.finish_into(species_map, use_u24_seq_id, out)

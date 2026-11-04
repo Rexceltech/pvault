@@ -105,6 +105,32 @@ fn loser_gt<T: ExternalRunItem>(a: LoserNode, b: LoserNode, items: &[T]) -> bool
         == std::cmp::Ordering::Greater
 }
 
+/// Total userspace sequential read buffer budget (`256 MiB`) across all open run readers during
+/// Section 4 $k$-way external merge (`INV-SEC4-MERGE-SCALING`).
+pub const TOTAL_MERGE_BUF_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Minimum per-run sequential read buffer capacity (`256 KiB`) during $k$-way external merge.
+pub const MIN_MERGE_RUN_BUF_BYTES: usize = 256 * 1024;
+
+/// Maximum per-run sequential read buffer capacity (`16 MiB`) during $k$-way external merge.
+pub const MAX_MERGE_RUN_BUF_BYTES: usize = 16 * 1024 * 1024;
+
+/// Computes the dynamically scaled per-run `BufReader` capacity (`INV-SEC4-MERGE-SCALING`):
+/// `(TOTAL_MERGE_BUF_BUDGET_BYTES / num_open_runs.max(1)).clamp(MIN_MERGE_RUN_BUF_BYTES, MAX_MERGE_RUN_BUF_BYTES)`.
+#[inline]
+#[must_use]
+pub const fn compute_merge_run_buf_capacity(num_open_runs: usize) -> usize {
+    let denom = if num_open_runs == 0 { 1 } else { num_open_runs };
+    let raw = TOTAL_MERGE_BUF_BUDGET_BYTES / denom;
+    if raw < MIN_MERGE_RUN_BUF_BYTES {
+        MIN_MERGE_RUN_BUF_BYTES
+    } else if raw > MAX_MERGE_RUN_BUF_BYTES {
+        MAX_MERGE_RUN_BUF_BYTES
+    } else {
+        raw
+    }
+}
+
 /// Canonical $k$-way tournament loser-tree external merge engine.
 pub struct ExternalKWayMerger<T>(PhantomData<T>);
 
@@ -210,9 +236,10 @@ impl<T: ExternalRunItem> ExternalKWayMerger<T> {
         }
         let mut merged_file = BufTempFile::create(dir)?;
         let run_files = std::mem::take(runs);
+        let buf_cap = compute_merge_run_buf_capacity(run_files.len());
         let mut pending: Option<T> = None;
 
-        Self::merge_runs(run_files, 64 * 1024, |item| {
+        Self::merge_runs(run_files, buf_cap, |item| {
             if let Some(cur) = &mut pending {
                 if !coalesce(cur, item) {
                     cur.write_to(&mut merged_file.writer)?;
@@ -1303,4 +1330,37 @@ pub fn sort_accessions_radix_multikey(arena: &[u8], offsets: &[u32], num_seqs: u
         });
 
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::builder::ExternalRunBudget;
+
+    #[test]
+    fn test_compute_merge_run_buf_capacity_scales_and_clamps() {
+        assert_eq!(compute_merge_run_buf_capacity(0), MAX_MERGE_RUN_BUF_BYTES);
+        assert_eq!(compute_merge_run_buf_capacity(1), MAX_MERGE_RUN_BUF_BYTES);
+        assert_eq!(compute_merge_run_buf_capacity(16), MAX_MERGE_RUN_BUF_BYTES);
+        assert_eq!(compute_merge_run_buf_capacity(64), 4 * 1024 * 1024);
+        assert_eq!(compute_merge_run_buf_capacity(110), 2_440_322);
+        assert_eq!(compute_merge_run_buf_capacity(128), 2 * 1024 * 1024);
+        assert_eq!(
+            compute_merge_run_buf_capacity(2048),
+            MIN_MERGE_RUN_BUF_BYTES
+        );
+    }
+
+    #[test]
+    fn test_external_run_budget_scales_past_billion_sequence_corpus_without_compaction() {
+        let budget = ExternalRunBudget::DEFAULT;
+        assert_eq!(budget.acc_run_seqs.get(), 16_777_216);
+        assert_eq!(budget.tax_run_pairs.get(), 16_777_216);
+        let envdb_seqs: u64 = 1_301_000_000;
+        let runs_needed = envdb_seqs.div_ceil(u64::from(budget.acc_run_seqs.get()));
+        assert!(
+            runs_needed <= u64::from(budget.max_open_runs_per_kind.get()),
+            "1.301B sequences must require <= 128 runs (got {runs_needed})"
+        );
+    }
 }

@@ -961,6 +961,7 @@ impl VaultWriter {
             footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..44]);
             writer.write_all(bytemuck::bytes_of(&footer))?;
             writer.flush()?;
+            let _ = writer.get_ref().set_len(total_file_bytes);
             writer.get_ref().sync_data()?;
             (header_crc, written_header)
         };

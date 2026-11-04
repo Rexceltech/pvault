@@ -201,6 +201,8 @@ impl InMemoryQuartetCorpus {
 
 /// Zero-copy `mmap`-backed `MMseqs2` `exprofiledb` `ffindex` corpus (`RM-83`, `Plan §1.3`).
 pub(crate) struct DirectFfindexCorpus {
+    header_path: std::path::PathBuf,
+    seq_path: std::path::PathBuf,
     hdr_mmap: Option<memmap2::Mmap>,
     hdr_dir: FfindexSpanDirectory,
     seq_mmap: Option<memmap2::Mmap>,
@@ -251,6 +253,8 @@ impl DirectFfindexCorpus {
             .map(|_| std::sync::atomic::AtomicU64::new(0))
             .collect();
         Ok(Some(Self {
+            header_path: header_data.to_path_buf(),
+            seq_path: seq_data.to_path_buf(),
             hdr_mmap,
             hdr_dir,
             seq_mmap,
@@ -258,6 +262,29 @@ impl DirectFfindexCorpus {
             tax_mapping,
             visited_words,
         }))
+    }
+
+    pub(crate) fn record_inline_input_artifacts(&self) {
+        rayon::join(
+            || {
+                if !pvault_storage::spool::has_recorded_input_artifact(&self.seq_path) {
+                    let bytes = self.seq_mmap.as_deref().unwrap_or(&[]);
+                    let _ = pvault_storage::spool::record_in_memory_input_artifact(
+                        &self.seq_path,
+                        bytes,
+                    );
+                }
+            },
+            || {
+                if !pvault_storage::spool::has_recorded_input_artifact(&self.header_path) {
+                    let bytes = self.hdr_mmap.as_deref().unwrap_or(&[]);
+                    let _ = pvault_storage::spool::record_in_memory_input_artifact(
+                        &self.header_path,
+                        bytes,
+                    );
+                }
+            },
+        );
     }
 
     #[inline]

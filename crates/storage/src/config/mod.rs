@@ -433,7 +433,7 @@ impl PvaultResourceConfig {
         let writer_encode_clusters = ItemCountCeiling::new_const(16_384);
         let writer_encode_seqs = ItemCountCeiling::new_const(262_144);
         let header_page_bytes = ByteBudget::new_const((cores * 2 * mib).clamp(8 * mib, 32 * mib));
-        let accession_run_bytes = ByteBudget::new_const((eff_mem / 32).clamp(64 * mib, 512 * mib));
+        let accession_run_bytes = ByteBudget::new_const((eff_mem / 32).clamp(64 * mib, 1024 * mib));
         let accession_run_entries = ItemCountCeiling::new_const(16_777_216);
         let syncmer_transpose_bytes =
             ByteBudget::new_const((eff_mem / 16).clamp(128 * mib, 1024 * mib));
