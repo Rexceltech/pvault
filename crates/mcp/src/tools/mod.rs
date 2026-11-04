@@ -605,6 +605,9 @@ mod tests {
                 "cluster_id",
                 "family_name",
                 "construct_seq",
+                "construct_seqs",
+                "scan_mutagenesis_span",
+                "output_path",
                 "where",
                 "include_epistasis",
                 "max_active_cols",
@@ -794,5 +797,116 @@ mod tests {
                 FilterBiophysicsMode::SoaQuantizedFast,
             )
         );
+    }
+
+    #[test]
+    fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyhow::Result<()> {
+        use crate::McpServer;
+        use crate::compaction::fit_tool_call_response;
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use serde_json::json;
+        use std::fmt::Write as _;
+        use std::io::Cursor;
+
+        let mut sto = String::from(
+            "# STOCKHOLM 1.0\n#=GF ID McpBatchDms\n#=GF AC PF90045.1\nM00 ACDEFGHIKLMNPQRSTVWY\n",
+        );
+        for i in 1..6 {
+            let _ = writeln!(sto, "M{i:02} ACDEFGHIKLMNPQRSTVWY");
+        }
+        for i in 6..20 {
+            let _ = writeln!(sto, "M{i:02} VLDEFGHIKLMNPQRSTVWY");
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("mcp_rm43.pvault");
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let mcp = McpServer::new(reader);
+        let export_file = tmp.path().join("full_landscape.json");
+        let batch_128: Vec<String> = (0..128)
+            .map(|i| {
+                if i == 0 {
+                    format!("cand_{i:03}:VLDEFGHIKLMNPQRSTVWY")
+                } else {
+                    format!("cand_{i:03}:ACDEFGHIKLMNPQRSTVWY")
+                }
+            })
+            .collect();
+
+        let args = json!({
+            "cluster_id": 0,
+            "construct_seq": "WWDEFGHIKLMNPQRSTVWY",
+            "construct_seqs": batch_128,
+            "scan_mutagenesis_span": [1, 20],
+            "include_epistasis": true,
+            "output_path": export_file.to_string_lossy(),
+        });
+
+        let payload = mcp.tool_evaluate_construct(&args)?;
+        assert_eq!(payload["batch_evaluated_count"].as_u64(), Some(128));
+        assert!(payload["batch_leaderboard"].as_array().is_some());
+        assert!(
+            payload["dms_window"]["top_single_mutants"]
+                .as_array()
+                .is_some()
+        );
+        assert!(
+            payload["dms_window"]["top_double_mutants"]
+                .as_array()
+                .is_some()
+        );
+        assert!(payload["exported_path"].as_str().is_some());
+        assert!(payload["exported_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(export_file.exists());
+
+        let exported_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&export_file)?)?;
+        assert_eq!(
+            exported_val["batch_leaderboard"].as_array().map(Vec::len),
+            Some(128)
+        );
+        assert_eq!(
+            exported_val["dms_window"]["top_single_mutants"]
+                .as_array()
+                .map(Vec::len),
+            Some(20 * 19),
+            "Full exported DMS window should contain all 19 * W single-point substitutions"
+        );
+
+        let rpc_frame = fit_tool_call_response(json!(1), payload)?;
+        assert!(
+            rpc_frame.len() < MAX_MCP_RESPONSE_BYTES,
+            "MCP JSON-RPC response frame ({}) exceeded MAX_MCP_RESPONSE_BYTES ({MAX_MCP_RESPONSE_BYTES})",
+            rpc_frame.len()
+        );
+        let rpc_parsed: serde_json::Value = serde_json::from_str(&rpc_frame)?;
+        let inner_text = rpc_parsed["result"]["content"][0]["text"]
+            .as_str()
+            .expect("inner content text");
+        let inner_json: serde_json::Value = serde_json::from_str(inner_text)?;
+        assert!(
+            !inner_json["batch_leaderboard"]
+                .as_array()
+                .expect("batch_leaderboard array")
+                .is_empty(),
+            "Compacted MCP response must retain non-empty batch_leaderboard"
+        );
+        assert!(
+            !inner_json["dms_window"]["top_single_mutants"]
+                .as_array()
+                .expect("top_single_mutants array")
+                .is_empty(),
+            "Compacted MCP response must retain non-empty dms_window.top_single_mutants"
+        );
+        Ok(())
     }
 }

@@ -22,7 +22,7 @@ use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
     ColumnConstraint, ColumnEpistasisReport, HomologSearchParams, LookupQuery, PrositeScanMode,
     ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
-    VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
+    VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec, MotifSpanDto, PrositeSampleHitDto,
@@ -459,6 +459,49 @@ impl<S: VaultStorage> VaultService<S> {
         let cluster_id = self.reader.resolve_cluster(selector)?;
         self.reader
             .compute_column_epistasis(cluster_id, filtered_seqs, max_active_cols, top_k)
+    }
+
+    /// Builds a cache-resident [`crate::reader::HoistedClusterEpistasisTable`] alongside its
+    /// [`crate::reader::CladeConservationProfile`] in a single pass (`RM-43`).
+    pub fn build_hoisted_epistasis_table_with_clade(
+        &self,
+        selector: ClusterSelector<'_>,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+    ) -> anyhow::Result<(
+        crate::reader::CladeConservationProfile,
+        crate::reader::HoistedClusterEpistasisTable,
+    )> {
+        let cluster_id = self.reader.resolve_cluster(selector)?;
+        let clade = self
+            .reader
+            .compute_filtered_column_profile(cluster_id, filtered_seqs)?;
+        let mut hoisted =
+            self.reader
+                .build_hoisted_epistasis_table(cluster_id, &clade, filtered_seqs, None)?;
+        if (max_active_cols, top_k) != (32, 16) {
+            hoisted.recompute_epistasis_report(&clade, max_active_cols, top_k);
+        }
+        Ok((clade, hoisted))
+    }
+
+    /// Builds a cache-resident [`crate::reader::HoistedClusterEpistasisTable`] for `selector`
+    /// in a single pass over up to `256` sampled rows (`RM-43`).
+    pub fn build_hoisted_epistasis_table(
+        &self,
+        selector: ClusterSelector<'_>,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+    ) -> anyhow::Result<crate::reader::HoistedClusterEpistasisTable> {
+        let (_, hoisted) = self.build_hoisted_epistasis_table_with_clade(
+            selector,
+            filtered_seqs,
+            max_active_cols,
+            top_k,
+        )?;
+        Ok(hoisted)
     }
 
     /// Reconstructs the ancestral sequence at `node_id` (defaulting to the root node when `None`)

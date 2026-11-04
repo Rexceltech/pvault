@@ -11,10 +11,15 @@ pub mod viewport;
 
 pub use conservation::{
     CladeConservationProfile, ColumnConservationStats, ColumnEpistasisCoupling,
-    ColumnEpistasisReport, ConstructFitnessSummary, FoldabilityTier, MIN_VIOLATION_NON_GAP_COUNT,
-    MutationalEffectClass, VaultConservationExt,
+    ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, DEFAULT_DMS_TOP_K,
+    DmsDoubleMutantEntry, DmsSingleMutantEntry, FoldabilityTier, MAX_CONSTRUCT_BATCH_SIZE,
+    MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS, MIN_VIOLATION_NON_GAP_COUNT, MutationalEffectClass,
+    VaultConservationExt, WindowedDmsReport,
 };
-pub use epistasis::VaultEpistasisExt;
+pub use epistasis::{
+    HoistedClusterEpistasisTable, MAX_EPISTASIS_SAMPLED_ROWS, SampledRowBitmask, VaultEpistasisExt,
+    parse_batch_fasta_constructs, parse_dms_window_spec, parse_labeled_construct_sequence,
+};
 pub use export::{
     ClusterBlockContext, ExportedA3mRow, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,
     MsaSubsamplingMode, VaultExportExt, subsample_exported_a3m_rows,

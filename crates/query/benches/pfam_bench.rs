@@ -614,6 +614,85 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("epistasis_rm43_unhoisted_100_constructs", |b| {
+            common::ensure_rayon_pool();
+            let seed_reader = common::pfam_seed_reader();
+            let st = seed_single_thread_cluster_fixture();
+            let fx = seed_multi_thread_phylo_fixture();
+            let batch_residues: Vec<Vec<Residue>> = (0..100usize)
+                .map(|idx| {
+                    let mut seq = st.profile.residues.clone();
+                    let col_a = idx % seq.len();
+                    let col_b = (idx * 7 + 3) % seq.len();
+                    seq[col_a] = Residue::ALL[(idx + 1) % 20];
+                    seq[col_b] = Residue::ALL[(idx + 5) % 20];
+                    seq
+                })
+                .collect();
+            b.iter(|| {
+                let mut sum = 0.0f32;
+                for seq in black_box(&batch_residues) {
+                    let fit = seed_reader
+                        .evaluate_construct_fitness(
+                            black_box(fx.cid),
+                            black_box(&fx.clade_prof),
+                            seq,
+                        )
+                        .expect("evaluate_construct_fitness");
+                    sum += fit.delta_e_total;
+                }
+                black_box(sum)
+            });
+        });
+
+        c.bench_function("epistasis_rm43_hoisted_batch_100_constructs", |b| {
+            common::ensure_rayon_pool();
+            let seed_reader = common::pfam_seed_reader();
+            let st = seed_single_thread_cluster_fixture();
+            let fx = seed_multi_thread_phylo_fixture();
+            let batch_strings: Vec<String> = (0..100usize)
+                .map(|idx| {
+                    let mut seq = st.profile.residues.clone();
+                    let col_a = idx % seq.len();
+                    let col_b = (idx * 7 + 3) % seq.len();
+                    seq[col_a] = Residue::ALL[(idx + 1) % 20];
+                    seq[col_b] = Residue::ALL[(idx + 5) % 20];
+                    let ascii: String = seq.iter().map(|r| r.to_char()).collect();
+                    format!("cand_{idx}:{ascii}")
+                })
+                .collect();
+            b.iter(|| {
+                let hoisted = seed_reader
+                    .build_hoisted_epistasis_table(
+                        black_box(fx.cid),
+                        black_box(&fx.clade_prof),
+                        None,
+                        None,
+                    )
+                    .expect("build_hoisted_epistasis_table");
+                let ranked = hoisted
+                    .evaluate_construct_batch(black_box(&batch_strings))
+                    .expect("evaluate_construct_batch");
+                black_box(ranked[0].composite_score)
+            });
+        });
+
+        c.bench_function("epistasis_rm43_windowed_dms_64cols", |b| {
+            common::ensure_rayon_pool();
+            let seed_reader = common::pfam_seed_reader();
+            let fx = seed_multi_thread_phylo_fixture();
+            let hoisted = seed_reader
+                .build_hoisted_epistasis_table(fx.cid, &fx.clade_prof, None, None)
+                .expect("build_hoisted_epistasis_table");
+            let col_end = (hoisted.centroid_residues.len().min(64)) as u16;
+            b.iter(|| {
+                let dms = hoisted
+                    .scan_windowed_dms(None, black_box(1), black_box(col_end), black_box(16))
+                    .expect("scan_windowed_dms");
+                black_box((dms.evaluated_single_mutants, dms.evaluated_double_mutants))
+            });
+        });
+
         c.bench_function("pfam_seed_rm42_boolean_and_or_not_filter", |b| {
             common::ensure_rayon_pool();
             let seed_svc = common::pfam_seed_service_plain();

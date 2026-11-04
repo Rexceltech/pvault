@@ -155,6 +155,79 @@ impl Default for ConstructFitnessSummary {
     }
 }
 
+/// Maximum number of candidate construct sequences evaluated in a single hoisted batch call (`RM-43`).
+pub const MAX_CONSTRUCT_BATCH_SIZE: usize = 128;
+
+/// Maximum candidate construct amino-acid length (`RM-43`).
+pub const MAX_CONSTRUCT_SEQ_LEN: usize = 4096;
+
+/// Maximum column span width $W = \text{col\_end} - \text{col\_start} + 1$ for windowed saturation mutagenesis (`RM-43`).
+pub const MAX_DMS_WINDOW_COLS: u16 = 64;
+
+/// Default inline top-$K$ cap for stabilizing single and double DMS mutants (`RM-43`).
+pub const DEFAULT_DMS_TOP_K: usize = 16;
+
+/// Ranked candidate construct entry in a hoisted batch leaderboard (`RM-43`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConstructBatchRankEntry {
+    pub rank: u16,
+    pub construct_idx: u16,
+    pub construct_label: String,
+    pub mutated_sites: u16,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_penalty: f32,
+    pub ultraconserved_violations: u16,
+    pub effect_class: MutationalEffectClass,
+    pub top_defect: String,
+}
+
+/// Ranked single-point substitution entry in a windowed in-silico DMS scan (`RM-43`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DmsSingleMutantEntry {
+    pub rank: u16,
+    pub col: u16,
+    pub wt_aa: char,
+    pub mut_aa: char,
+    pub mutation_code: String,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_penalty: f32,
+    pub ultraconserved: bool,
+}
+
+/// Ranked epistatically coupled double-mutant entry in a windowed in-silico DMS scan (`RM-43`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DmsDoubleMutantEntry {
+    pub rank: u16,
+    pub col_i: u16,
+    pub wt_i: char,
+    pub mut_i: char,
+    pub col_j: u16,
+    pub wt_j: char,
+    pub mut_j: char,
+    pub mutation_code: String,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_synergy: f32,
+    pub mutual_info_apc_bits: f32,
+}
+
+/// Windowed in-silico saturation mutagenesis report over `[col_start, col_end]` (`RM-43`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WindowedDmsReport {
+    pub col_start: u16,
+    pub col_end: u16,
+    pub window_cols: u16,
+    pub evaluated_single_mutants: u32,
+    pub evaluated_double_mutants: u32,
+    pub mutable_columns_count: u16,
+    pub locked_columns_count: u16,
+    pub locked_columns_hex: String,
+    pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    pub top_double_mutants: Vec<DmsDoubleMutantEntry>,
+}
+
 /// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)`.
 #[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ColumnEpistasisCoupling {
@@ -275,6 +348,16 @@ impl ColumnConservationStats {
             top_residues: ranked,
             dms_delta_e,
         }
+    }
+
+    /// Returns `true` when this column satisfies the `RM-19` ultraconserved evolutionary lock threshold
+    /// (`non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT && occupancy >= 0.50 && shannon_entropy_bits <= 0.25`).
+    #[inline]
+    #[must_use]
+    pub fn is_ultraconserved(&self) -> bool {
+        self.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
+            && self.occupancy >= 0.50
+            && self.shannon_entropy_bits <= 0.25
     }
 }
 

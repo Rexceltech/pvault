@@ -12,7 +12,7 @@ use pvault_core::types::{
 use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
 use pvault_ingest::p3d_ingest::{P3dIngestErrorPolicy, P3dIngestOptions, merge_p3d_vaults};
 use pvault_ingest::{Train3diConfig, ingest_3d_paths, run_train_3di_pipeline};
-use pvault_query::reader::{ClusterSelector, VaultConservationExt, VaultEpistasisExt};
+use pvault_query::reader::ClusterSelector;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{P3D_FLAG_HAS_PACKED_RESIDUES, StructureVaultReader};
@@ -670,24 +670,201 @@ pub(crate) fn cmd_inspect(
             let mut val = serde_json::to_value(&dto)?;
             let cid = ClusterId::new(dto.cluster_id)
                 .ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
-            if args.epistasis {
-                let ep =
-                    service.compute_column_epistasis(ClusterSelector::ById(cid), None, 32, 16)?;
-                val["epistasis"] = serde_json::to_value(ep)?;
-            }
-            if let Some(ref seq_str) = args.construct_seq {
-                let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
-                let prof = service
-                    .reader()
-                    .compute_filtered_column_profile(cid, None)?;
-                let fit = service
-                    .reader()
-                    .evaluate_construct_fitness(cid, &prof, &res)?;
-                val["construct_fitness"] = serde_json::to_value(fit)?;
+            let needs_hoisted = args.epistasis
+                || args.construct_seq.is_some()
+                || args.batch_fasta.is_some()
+                || args.dms_window.is_some();
+            if needs_hoisted {
+                let hoisted = service.build_hoisted_epistasis_table(
+                    ClusterSelector::ById(cid),
+                    None,
+                    64,
+                    16,
+                )?;
+                if args.epistasis {
+                    val["epistasis"] = serde_json::to_value(&hoisted.epistasis_report)?;
+                }
+                if let Some(ref seq_str) = args.construct_seq {
+                    let res: Vec<Residue> =
+                        seq_str.bytes().filter_map(Residue::from_ascii).collect();
+                    let fit = hoisted.evaluate_construct_residues(&res);
+                    val["construct_fitness"] = serde_json::to_value(fit)?;
+                }
+                if args.batch_fasta.is_some() || args.dms_window.is_some() {
+                    attach_cli_batch_and_dms(
+                        &hoisted,
+                        args.construct_seq.as_deref(),
+                        args.batch_fasta.as_deref(),
+                        args.dms_window.as_deref(),
+                        16,
+                        false,
+                        &mut val,
+                    )?;
+                }
             }
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
         InspectScope::VaultOverview => inspect_vault_overview(args, &service)?,
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_evaluate_construct(
+    args: &crate::EvaluateConstructArgs,
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let service = open_vault_service(&args.vault, explicit_p3d)?;
+    let selector = args.target.to_selector()?;
+    let cid = service.reader().resolve_cluster(selector)?;
+    let mut val = serde_json::json!({
+        "vault": args.vault.display().to_string(),
+        "cluster_id": cid.get(),
+    });
+
+    let hoisted = service.build_hoisted_epistasis_table(
+        ClusterSelector::ById(cid),
+        None,
+        64,
+        args.top_k.max(16),
+    )?;
+    val["epistasis"] = serde_json::to_value(&hoisted.epistasis_report)?;
+
+    if let Some(ref seq_str) = args.construct_seq {
+        let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let fit = hoisted.evaluate_construct_residues(&res);
+        val["construct_fitness"] = serde_json::to_value(fit)?;
+    }
+
+    attach_cli_batch_and_dms(
+        &hoisted,
+        args.construct_seq.as_deref(),
+        args.batch_fasta.as_deref(),
+        args.dms_window.as_deref(),
+        args.top_k,
+        args.output.is_some(),
+        &mut val,
+    )?;
+
+    if let Some(ref out_path) = args.output {
+        let json_bytes = serde_json::to_vec_pretty(&val)?;
+        std::fs::write(out_path, &json_bytes)?;
+        val["exported_path"] = serde_json::json!(out_path.display().to_string());
+        val["exported_bytes"] = serde_json::json!(json_bytes.len());
+    }
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+    print_evaluate_construct_text(args, cid, &val);
+    Ok(())
+}
+
+fn print_evaluate_construct_text(
+    args: &crate::EvaluateConstructArgs,
+    cid: ClusterId,
+    val: &serde_json::Value,
+) {
+    println!(
+        "Hoisted Construct & DMS Evaluation (Cluster {} in {}):",
+        cid.get(),
+        args.vault.display()
+    );
+    if let Some(fit) = val.get("construct_fitness") {
+        println!("  Single Construct Fitness: {fit}");
+    }
+    if let Some(lb) = val
+        .get("batch_leaderboard")
+        .and_then(serde_json::Value::as_array)
+    {
+        println!("  Batch Construct Leaderboard ({} candidates):", lb.len());
+        for row in lb.iter().take(args.top_k.max(1)) {
+            println!(
+                "    #{:<3} {:<24} score={:+.3} (indep={:+.3}, epistatic={:+.3}, muts={}, ultra_viol={}, top_defect={})",
+                row["rank"].as_u64().unwrap_or(0),
+                row["construct_label"].as_str().unwrap_or("-"),
+                row["composite_score"].as_f64().unwrap_or(0.0),
+                row["delta_log_odds"].as_f64().unwrap_or(0.0),
+                row["epistatic_penalty"].as_f64().unwrap_or(0.0),
+                row["mutated_sites"].as_u64().unwrap_or(0),
+                row["ultraconserved_violations"].as_u64().unwrap_or(0),
+                row["top_defect"].as_str().unwrap_or("WT"),
+            );
+        }
+    }
+    if let Some(dms) = val.get("dms_window") {
+        println!(
+            "  Windowed In-Silico DMS [{}..={}]: mutable_cols={}, locked_cols={} (mask={})",
+            dms["col_start"].as_u64().unwrap_or(0),
+            dms["col_end"].as_u64().unwrap_or(0),
+            dms["mutable_columns_count"].as_u64().unwrap_or(0),
+            dms["locked_columns_count"].as_u64().unwrap_or(0),
+            dms["locked_columns_hex"].as_str().unwrap_or("0x0"),
+        );
+        if let Some(singles) = dms["top_single_mutants"].as_array() {
+            println!("    Top Single Mutants ({}):", singles.len());
+            for m in singles.iter().take(args.top_k.max(1)) {
+                println!(
+                    "      #{:<2} {:<8} score={:+.3} (indep={:+.3}, epistatic={:+.3}, locked={})",
+                    m["rank"].as_u64().unwrap_or(0),
+                    m["mutation_code"].as_str().unwrap_or("-"),
+                    m["composite_score"].as_f64().unwrap_or(0.0),
+                    m["delta_log_odds"].as_f64().unwrap_or(0.0),
+                    m["epistatic_penalty"].as_f64().unwrap_or(0.0),
+                    m["ultraconserved"].as_bool().unwrap_or(false),
+                );
+            }
+        }
+        if let Some(doubles) = dms["top_double_mutants"].as_array() {
+            println!("    Top Synergistic Double Mutants ({}):", doubles.len());
+            for m in doubles.iter().take(args.top_k.max(1)) {
+                println!(
+                    "      #{:<2} {:<16} score={:+.3} (indep={:+.3}, synergy={:+.3}, mi_apc={:.3})",
+                    m["rank"].as_u64().unwrap_or(0),
+                    m["mutation_code"].as_str().unwrap_or("-"),
+                    m["composite_score"].as_f64().unwrap_or(0.0),
+                    m["delta_log_odds"].as_f64().unwrap_or(0.0),
+                    m["epistatic_synergy"].as_f64().unwrap_or(0.0),
+                    m["mutual_info_apc_bits"].as_f64().unwrap_or(0.0),
+                );
+            }
+        }
+    }
+}
+
+fn attach_cli_batch_and_dms(
+    hoisted: &pvault_query::reader::HoistedClusterEpistasisTable,
+    construct_seq: Option<&str>,
+    batch_fasta: Option<&std::path::Path>,
+    dms_window: Option<&str>,
+    top_k: usize,
+    full_dms_export: bool,
+    val: &mut serde_json::Value,
+) -> anyhow::Result<()> {
+    use pvault_query::reader::{
+        MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
+    };
+
+    if let Some(fasta_path) = batch_fasta {
+        let raw_fasta = std::fs::read_to_string(fasta_path)?;
+        let seqs = parse_batch_fasta_constructs(&raw_fasta)?;
+        let leaderboard = hoisted.evaluate_construct_batch(&seqs)?;
+        val["batch_evaluated_count"] = serde_json::json!(leaderboard.len());
+        val["batch_leaderboard"] = serde_json::to_value(leaderboard)?;
+    }
+    if let Some(win_spec) = dms_window {
+        let [col_start, col_end] = parse_dms_window_spec(win_spec)?;
+        let base_res: Option<Vec<Residue>> = construct_seq
+            .map(|s| s.bytes().filter_map(Residue::from_ascii).collect())
+            .filter(|v: &Vec<Residue>| !v.is_empty());
+        let effective_k = if full_dms_export {
+            usize::from(MAX_DMS_WINDOW_COLS) * 19
+        } else {
+            top_k.max(1)
+        };
+        let dms =
+            hoisted.scan_windowed_dms(base_res.as_deref(), col_start, col_end, effective_k)?;
+        val["dms_window"] = serde_json::to_value(dms)?;
     }
     Ok(())
 }

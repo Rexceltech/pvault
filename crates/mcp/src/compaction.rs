@@ -27,6 +27,9 @@ const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "violations",
     "top_couplings",
     "pair_distances",
+    "batch_leaderboard",
+    "top_single_mutants",
+    "top_double_mutants",
 ];
 
 /// Closed ADT describing the envelope representation for a `tools/call` result.
@@ -131,9 +134,21 @@ fn progressively_trim_tool_payload(
     Ok(None)
 }
 
+const NESTED_TRIMMABLE_PREVIEW_ARRAYS: &[(&str, &str)] = &[
+    ("spatial_conservation", "top_surface_hotspots"),
+    ("dms_window", "top_double_mutants"),
+    ("dms_window", "top_single_mutants"),
+];
+
+#[derive(Copy, Clone)]
+enum TrimmableArrayTarget {
+    TopLevel(&'static str),
+    Nested(&'static str, &'static str),
+}
+
 fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'static str, usize)> {
     let obj = tool_payload.as_object_mut()?;
-    let mut best_key: Option<&'static str> = None;
+    let mut best_target: Option<TrimmableArrayTarget> = None;
     let mut best_len: usize = 0;
 
     for &key in TRIMMABLE_PREVIEW_ARRAY_KEYS {
@@ -141,30 +156,40 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
             && arr_len > best_len
         {
             best_len = arr_len;
-            best_key = Some(key);
+            best_target = Some(TrimmableArrayTarget::TopLevel(key));
         }
     }
 
-    if let Some(key) = best_key
-        && let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut)
-    {
-        arr.pop();
-        return Some((key, arr.len()));
+    for &(parent_key, child_key) in NESTED_TRIMMABLE_PREVIEW_ARRAYS {
+        if let Some(arr_len) = obj
+            .get(parent_key)
+            .and_then(Value::as_object)
+            .and_then(|p| p.get(child_key))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            && arr_len > best_len
+        {
+            best_len = arr_len;
+            best_target = Some(TrimmableArrayTarget::Nested(parent_key, child_key));
+        }
     }
 
-    // Also check nested `spatial_conservation.top_surface_hotspots` if top-level arrays are empty.
-    if let Some(hotspots) = obj
-        .get_mut("spatial_conservation")
-        .and_then(Value::as_object_mut)
-        .and_then(|sc| sc.get_mut("top_surface_hotspots"))
-        .and_then(Value::as_array_mut)
-        && !hotspots.is_empty()
-    {
-        hotspots.pop();
-        return Some(("top_surface_hotspots", hotspots.len()));
+    match best_target? {
+        TrimmableArrayTarget::TopLevel(key) => {
+            let arr = obj.get_mut(key).and_then(Value::as_array_mut)?;
+            arr.pop();
+            Some((key, arr.len()))
+        }
+        TrimmableArrayTarget::Nested(parent_key, child_key) => {
+            let arr = obj
+                .get_mut(parent_key)
+                .and_then(Value::as_object_mut)
+                .and_then(|p| p.get_mut(child_key))
+                .and_then(Value::as_array_mut)?;
+            arr.pop();
+            Some((child_key, arr.len()))
+        }
     }
-
-    None
 }
 
 fn stamp_paging_continuation(

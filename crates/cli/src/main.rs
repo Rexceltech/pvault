@@ -5,8 +5,8 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_train_3di,
+    cmd_asr, cmd_evaluate_construct, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d,
+    cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
@@ -452,7 +452,40 @@ pub(crate) struct InspectArgs {
     /// Evaluate zero-shot epistatic mutational fitness (`Delta E`) for a candidate construct sequence
     #[arg(long)]
     pub(crate) construct_seq: Option<String>,
+    /// Evaluate a batch of up to 128 candidate constructs from a FASTA file against the hoisted epistasis table (`RM-43`)
+    #[arg(long)]
+    pub(crate) batch_fasta: Option<PathBuf>,
+    /// Perform windowed in-silico saturation mutagenesis (`START..END`, 1-indexed inclusive, width <= 64, `RM-43`)
+    #[arg(long)]
+    pub(crate) dms_window: Option<String>,
     /// Emit structured JSON instead of formatted text for vault overview
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct EvaluateConstructArgs {
+    /// Path to the `.pvault` file
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    #[command(flatten)]
+    pub(crate) target: CliClusterTarget,
+    /// Optional single candidate construct sequence for violation & `Delta E` fitness evaluation
+    #[arg(long)]
+    pub(crate) construct_seq: Option<String>,
+    /// Optional FASTA file of up to 128 candidate constructs for hoisted leaderboard ranking (`RM-43`)
+    #[arg(long)]
+    pub(crate) batch_fasta: Option<PathBuf>,
+    /// Optional 1-indexed inclusive column span `START..END` (width <= 64) for windowed saturation mutagenesis (`RM-43`)
+    #[arg(long)]
+    pub(crate) dms_window: Option<String>,
+    /// Top-K coupled pairs or DMS mutants to report (`1..=64`, default `16`)
+    #[arg(long, default_value_t = 16)]
+    pub(crate) top_k: usize,
+    /// Optional output path to write the full JSON construct & DMS landscape report
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
+    /// Emit structured JSON output
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -753,6 +786,9 @@ enum Commands {
     /// Inspect a `.pvault` database or a specific cluster / Pfam family (with optional epistasis & construct fitness)
     #[command(visible_alias = "info")]
     Inspect(InspectArgs),
+    /// Evaluate single or batch construct sequences (`--batch-fasta`) and/or windowed in-silico DMS (`--dms-window`) via hoisted epistasis (`RM-43`)
+    #[command(name = "evaluate-construct", visible_alias = "evaluate_construct")]
+    EvaluateConstruct(EvaluateConstructArgs),
     /// Sub-millisecond sequence, stem, exact sequence hash, or 1D domain architecture retrieval
     Lookup(LookupArgs),
     /// Filter sequences by taxonomy, species mnemonic, family, length, or `.p3d` 3D structural quality
@@ -805,6 +841,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
         Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),
         Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d),
+        Commands::EvaluateConstruct(ref args) => cmd_evaluate_construct(args, explicit_p3d),
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
         Commands::Filter(ref args) => cmd_filter(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
@@ -901,6 +938,25 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli_export_pdb.command, Commands::ExportPdb(_)));
+
+        let cli_eval_construct = Cli::try_parse_from([
+            "pvault",
+            "evaluate-construct",
+            "--vault",
+            "test.pvault",
+            "--cluster-id",
+            "0",
+            "--batch-fasta",
+            "candidates.fasta",
+            "--dms-window",
+            "1..32",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_eval_construct.command,
+            Commands::EvaluateConstruct(_)
+        ));
     }
 
     #[test]

@@ -16,8 +16,7 @@ use pvault_query::colabfold::{
 };
 use pvault_query::reader::{
     ClusterFacetFilter, ClusterSelector, ColumnConstraint, MsaExportQuery, MsaHeaderFormat,
-    MsaProjectionMode, MsaSubsamplingMode, VaultConservationExt, VaultEpistasisExt, VaultExportExt,
-    VaultViewportExt, ViewportQuery,
+    MsaProjectionMode, MsaSubsamplingMode, VaultExportExt, VaultViewportExt, ViewportQuery,
 };
 use pvault_query::service::VaultService;
 use pvault_storage::backend::VaultStorage;
@@ -313,7 +312,8 @@ impl<S: VaultStorage> McpServer<S> {
 
     /// Tool 7: `pvault_evaluate_construct`
     /// Unified construct audit tool dispatching on [`ConstructAuditMode`] (`ViolationsOnly`, `EpistasisOnly`,
-    /// or `ViolationsAndEpistasis`) and sharing a single `compute_filtered_column_profile` evaluation.
+    /// or `ViolationsAndEpistasis`) plus optional hoisted batch leaderboard (`construct_seqs`) and windowed
+    /// saturation mutagenesis (`scan_mutagenesis_span`, `RM-43`).
     pub(crate) fn tool_evaluate_construct(&self, args: &Value) -> anyhow::Result<Value> {
         let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
         let audit_mode = params.resolve_audit_mode()?;
@@ -332,24 +332,44 @@ impl<S: VaultStorage> McpServer<S> {
             Some(concrete_vname.as_str()),
         )?;
 
-        match audit_mode {
+        let has_batch = params
+            .construct_seqs
+            .as_ref()
+            .is_some_and(|v| !v.is_empty());
+        let has_dms = params.scan_mutagenesis_span.is_some();
+
+        let (ep_max_cols, ep_top_k) = match audit_mode {
             ConstructAuditMode::EpistasisOnly {
                 max_active_cols,
                 top_k,
-            } => {
-                let report = svc.compute_column_epistasis(
-                    ClusterSelector::ById(cluster_id),
-                    scope_bm.as_ref(),
-                    max_active_cols,
-                    top_k,
-                )?;
-                Ok(json!({
+            }
+            | ConstructAuditMode::ViolationsAndEpistasis {
+                max_active_cols,
+                top_k,
+                ..
+            } => (max_active_cols, top_k),
+            ConstructAuditMode::ViolationsOnly { .. } => (
+                params.max_active_cols.unwrap_or(32).clamp(2, 64),
+                params.top_k.unwrap_or(8).clamp(1, 16),
+            ),
+        };
+        let (clade_profile, hoisted) = svc.build_hoisted_epistasis_table_with_clade(
+            ClusterSelector::ById(cluster_id),
+            scope_bm.as_ref(),
+            ep_max_cols,
+            ep_top_k,
+        )?;
+
+        let mut val = match audit_mode {
+            ConstructAuditMode::EpistasisOnly { .. } => {
+                let report = &hoisted.epistasis_report;
+                json!({
                     "vault": concrete_vname,
                     "cluster_id": report.cluster_id.get(),
-                    "evaluated_seqs": report.evaluated_seqs,
+                    "evaluated_seqs": clade_profile.matched_seq_count,
                     "active_columns": report.active_columns,
                     "top_couplings": report.top_couplings,
-                }))
+                })
             }
             ConstructAuditMode::ViolationsOnly { construct_residues } => {
                 Self::evaluate_construct_violations_json(
@@ -358,33 +378,135 @@ impl<S: VaultStorage> McpServer<S> {
                     cluster_id,
                     scope_bm.as_ref(),
                     &construct_residues,
-                )
+                    &clade_profile,
+                    &hoisted,
+                )?
             }
             ConstructAuditMode::ViolationsAndEpistasis {
-                construct_residues,
-                max_active_cols,
-                top_k,
+                construct_residues, ..
             } => {
-                let mut val = Self::evaluate_construct_violations_json(
+                let mut v = Self::evaluate_construct_violations_json(
                     &svc,
                     &concrete_vname,
                     cluster_id,
                     scope_bm.as_ref(),
                     &construct_residues,
+                    &clade_profile,
+                    &hoisted,
                 )?;
-                let report = svc.compute_column_epistasis(
-                    ClusterSelector::ById(cluster_id),
-                    scope_bm.as_ref(),
-                    max_active_cols,
-                    top_k,
-                )?;
-                if let Some(obj) = val.as_object_mut() {
+                let report = &hoisted.epistasis_report;
+                if let Some(obj) = v.as_object_mut() {
                     obj.insert("active_columns".to_owned(), json!(report.active_columns));
                     obj.insert("top_couplings".to_owned(), json!(report.top_couplings));
                 }
-                Ok(val)
+                v
+            }
+        };
+
+        if has_batch || has_dms {
+            self.attach_hoisted_batch_and_dms(&hoisted, &params, &mut val)?;
+        } else if let Some(ref out_path) = params.output_path {
+            let full_bytes = serde_json::to_vec_pretty(&val)?;
+            let exported_bytes = full_bytes.len();
+            let (written_path, download_url) =
+                self.write_or_sink_artifact(Some(out_path.as_str()), full_bytes)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("exported_path".to_owned(), json!(written_path));
+                obj.insert("exported_bytes".to_owned(), json!(exported_bytes));
+                obj.insert("output_path".to_owned(), json!(written_path));
+                obj.insert("download_url".to_owned(), json!(download_url));
             }
         }
+
+        Ok(val)
+    }
+
+    fn attach_hoisted_batch_and_dms(
+        &self,
+        hoisted: &pvault_query::reader::HoistedClusterEpistasisTable,
+        params: &EvaluateConstructParams,
+        val: &mut Value,
+    ) -> anyhow::Result<()> {
+        let top_k = params.top_k.unwrap_or(10).clamp(1, 16);
+        let full_leaderboard = match params.construct_seqs.as_deref() {
+            Some(seqs) if !seqs.is_empty() => Some(hoisted.evaluate_construct_batch(seqs)?),
+            _ => None,
+        };
+
+        let base_residues: Option<Vec<Residue>> = params
+            .construct_seq
+            .as_deref()
+            .map(|s| s.bytes().filter_map(Residue::from_ascii).collect())
+            .filter(|v: &Vec<Residue>| !v.is_empty());
+        let dms_cap = if params.output_path.is_some() {
+            usize::from(pvault_query::reader::MAX_DMS_WINDOW_COLS) * 19
+        } else {
+            64
+        };
+        let full_dms = match params.scan_mutagenesis_span {
+            Some([col_start, col_end]) => Some(hoisted.scan_windowed_dms(
+                base_residues.as_deref(),
+                col_start,
+                col_end,
+                dms_cap,
+            )?),
+            None => None,
+        };
+
+        if let Some(ref out_path) = params.output_path {
+            let mut full_export = val.clone();
+            if let Some(obj) = full_export.as_object_mut() {
+                if let Some(ref lb) = full_leaderboard {
+                    obj.insert("batch_evaluated_count".to_owned(), json!(lb.len()));
+                    obj.insert("batch_leaderboard".to_owned(), json!(lb));
+                }
+                if let Some(ref dms) = full_dms {
+                    obj.insert("dms_window".to_owned(), json!(dms));
+                }
+            }
+            let full_bytes = serde_json::to_vec_pretty(&full_export)?;
+            let exported_bytes = full_bytes.len();
+            let (written_path, download_url) =
+                self.write_or_sink_artifact(Some(out_path.as_str()), full_bytes)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("exported_path".to_owned(), json!(written_path));
+                obj.insert("exported_bytes".to_owned(), json!(exported_bytes));
+                obj.insert("output_path".to_owned(), json!(written_path));
+                obj.insert("download_url".to_owned(), json!(download_url));
+            }
+        }
+
+        let inline_lb_cap = if full_dms.is_some() {
+            top_k.min(8)
+        } else {
+            top_k.min(16)
+        };
+        let inline_dms_cap = if full_leaderboard.is_some() {
+            top_k.min(6)
+        } else {
+            top_k.min(10)
+        };
+
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
+                arr.truncate(6);
+            }
+            if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
+                arr.truncate(6);
+            }
+            if let Some(mut lb) = full_leaderboard {
+                let total_evaluated = lb.len();
+                lb.truncate(inline_lb_cap);
+                obj.insert("batch_evaluated_count".to_owned(), json!(total_evaluated));
+                obj.insert("batch_leaderboard".to_owned(), json!(lb));
+            }
+            if let Some(mut dms) = full_dms {
+                dms.top_single_mutants.truncate(inline_dms_cap);
+                dms.top_double_mutants.truncate(inline_dms_cap);
+                obj.insert("dms_window".to_owned(), json!(dms));
+            }
+        }
+        Ok(())
     }
 
     fn evaluate_construct_violations_json(
@@ -393,11 +515,11 @@ impl<S: VaultStorage> McpServer<S> {
         cluster_id: ClusterId,
         scope_bm: Option<&RoaringBitmap>,
         construct_residues: &[Residue],
+        clade_profile: &pvault_query::reader::CladeConservationProfile,
+        hoisted: &pvault_query::reader::HoistedClusterEpistasisTable,
     ) -> anyhow::Result<Value> {
         let reader = svc.reader();
-        let clade_profile = reader.compute_filtered_column_profile(cluster_id, scope_bm)?;
-        let fitness =
-            reader.evaluate_construct_fitness(cluster_id, &clade_profile, construct_residues)?;
+        let fitness = hoisted.evaluate_construct_residues(construct_residues);
         let (bound_cofactors, contact_positions) = reader
             .cluster_meta(cluster_id)
             .and_then(|m| pvault_core::types::SeqId::new(m.first_seq_id))
@@ -419,7 +541,7 @@ impl<S: VaultStorage> McpServer<S> {
             cluster_id,
             scope_bm,
             construct_residues,
-            &clade_profile,
+            clade_profile,
             &contact_positions,
         )?;
         Ok(json!({
