@@ -2,7 +2,8 @@
 
 use crate::prosite::{MotifCompositionBounds, PrositePattern};
 use pvault_core::biophysics::{
-    BiophysicsMetric, CompiledBiophysPredicate, member_cys_pct_q, quantize_u8_sign_preserving,
+    BiophysicsMetric, CompiledBiophysPredicate, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind,
+    TerminusKind, member_cys_pct_q, quantize_u8_sign_preserving,
 };
 use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, SeqLenInterval};
@@ -10,7 +11,7 @@ use pvault_storage::format::PinnedIndexView;
 
 use crate::dsl::ast::{
     CompOp, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate,
-    PredicatePolarity, StringMatchPredicate,
+    PredicatePolarity, StringMatchPredicate, TerminalWindowPredicate,
 };
 use crate::reader::{ClusterMetaBounds, MemberSimilarityBounds};
 use crate::service::ConformationFilter;
@@ -207,6 +208,7 @@ pub(super) struct FusedAndPlan<'a> {
 
     pub(super) exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
     pub(super) compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
+    pub(super) terminal_biophys_preds: Vec<&'a TerminalWindowPredicate>,
     pub(super) exact_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
     pub(super) tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
@@ -244,6 +246,7 @@ impl<'a> FusedAndPlan<'a> {
             tier3b_other_exprs: Vec::new(),
             exact_biophys_preds: Vec::new(),
             compiled_exact_biophys: Vec::new(),
+            terminal_biophys_preds: Vec::new(),
             exact_motif_preds: Vec::new(),
             tier3a_other_exprs: Vec::new(),
         };
@@ -266,6 +269,8 @@ impl<'a> FusedAndPlan<'a> {
             .sort_by_key(|e| (matches!(e, FilterExpr::Not(_)), Tier0SubCost::of_expr(e)));
         plan.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
+        plan.terminal_biophys_preds
+            .sort_by_key(|tp| (tp.window_len, tp.terminus as u8, tp.metric as u8));
         plan.exact_motif_preds.sort_by_key(|(pat, pol)| {
             (
                 matches!(pol, PredicatePolarity::Negated),
@@ -282,6 +287,7 @@ impl<'a> FusedAndPlan<'a> {
         plan.compiled_exact_biophys = compile_biophys_and_motif_bounds_with_len(
             &plan.exact_biophys_preds,
             &plan.exact_motif_preds,
+            &plan.terminal_biophys_preds,
             max_len_opt,
             stats,
         );
@@ -409,6 +415,9 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::Biophysics1d { metric, pred } => {
                 self.exact_biophys_preds.push((*metric, pred));
             }
+            FieldPredicate::TerminalBiophysics(tp) => {
+                self.terminal_biophys_preds.push(tp);
+            }
             FieldPredicate::PrositeMotif {
                 pattern, polarity, ..
             } => {
@@ -459,6 +468,7 @@ impl<'a> FusedAndPlan<'a> {
             && self.p3d_preds.is_empty()
             && self.tier3b_other_exprs.is_empty()
             && self.exact_biophys_preds.is_empty()
+            && self.terminal_biophys_preds.is_empty()
             && self.exact_motif_preds.is_empty()
             && self.tier3a_other_exprs.is_empty()
     }
@@ -497,6 +507,7 @@ impl<'a> FusedAndPlan<'a> {
     pub(super) const fn is_pure_centroid_motif_scan(&self) -> bool {
         self.only_centroids()
             && !self.exact_motif_preds.is_empty()
+            && self.terminal_biophys_preds.is_empty()
             && self.exact_biophys_preds.is_empty()
             && !self.has_cluster_pass1()
             && self.tier1_other_exprs.is_empty()
@@ -549,7 +560,7 @@ impl<'a> FusedAndPlan<'a> {
             && (self.has_cluster_pass1()
                 || self.has_seq_dir_pass2()
                 || has_large_p3d
-                || self.exact_motif_preds.is_empty())
+                || (self.exact_motif_preds.is_empty() && self.terminal_biophys_preds.is_empty()))
     }
 
     #[inline]
@@ -689,6 +700,7 @@ impl<'a> FusedAndPlan<'a> {
 pub(super) fn compile_biophys_and_motif_bounds_with_len(
     biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
+    terminal_preds: &[&TerminalWindowPredicate],
     max_seq_len_opt: Option<u16>,
     stats: Option<&VaultColumnStats>,
 ) -> Vec<CompiledBiophysPredicate> {
@@ -710,6 +722,17 @@ pub(super) fn compile_biophys_and_motif_bounds_with_len(
             };
         }
     }
+
+    let eff_max_len = match (
+        has_pos_motif.then_some(bounds.max_len).flatten(),
+        max_seq_len_opt,
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+    .filter(|&l| l > 0 && l < u16::MAX);
 
     if has_pos_motif {
         if bounds.min_cys > 0 {
@@ -741,16 +764,21 @@ pub(super) fn compile_biophys_and_motif_bounds_with_len(
             compiled.push(hydro_cp);
         }
 
-        let eff_max_len = match (bounds.max_len, max_seq_len_opt) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-        .filter(|&l| l > 0 && l < u16::MAX);
-
         if let Some(max_l) = eff_max_len {
             push_length_normalized_motif_bounds(&bounds, max_l, &mut compiled);
+        }
+    }
+
+    if let Some(max_l) = eff_max_len {
+        for &tp in terminal_preds {
+            push_terminal_window_soa_bounds(tp, max_l, &mut compiled);
+        }
+        for &(pat, polarity) in motif_preds {
+            if matches!(polarity, PredicatePolarity::Positive) && pat.anchors().is_anchored() {
+                for synth_tp in pat.synthesized_terminal_predicates() {
+                    push_terminal_window_soa_bounds(&synth_tp, max_l, &mut compiled);
+                }
+            }
         }
     }
 
@@ -763,6 +791,105 @@ pub(super) fn compile_biophys_and_motif_bounds_with_len(
         )
     });
     compiled
+}
+
+fn push_terminal_window_soa_bounds(
+    tp: &TerminalWindowPredicate,
+    max_l: u16,
+    compiled: &mut Vec<CompiledBiophysPredicate>,
+) {
+    let max_l_f32 = f32::from(max_l);
+    let w_m = f32::from(u16::from(tp.window_len).min(max_l));
+    let r_m = (max_l_f32 - w_m).max(0.0);
+
+    match tp.metric {
+        TerminalMetricKind::Gravy => {
+            let Some((g_min, g_max)) = tp.bounds.positive_bounds_f32(-4.5, 4.5) else {
+                return;
+            };
+            if g_min > -4.45 {
+                let num_min = w_m * g_min - 4.5 * r_m;
+                let whole_min_opt = if num_min >= 0.0 {
+                    Some(num_min / max_l_f32)
+                } else if g_min > 0.0 {
+                    let min_w_canon = ((w_m * g_min) / 4.5).ceil().max(1.0);
+                    Some(num_min / (min_w_canon + r_m))
+                } else {
+                    None
+                };
+                if let Some(whole_min) = whole_min_opt {
+                    let safe_min = whole_min - 0.05;
+                    if safe_min > -4.45 {
+                        let pred = NumericPredicate::Compare {
+                            op: CompOp::Ge,
+                            val: safe_min,
+                        };
+                        compiled.push(pred.compile_biophys_predicate(BiophysicsMetric::Gravy));
+                    }
+                }
+            }
+            if g_max < 4.45 {
+                let num_max = w_m * g_max + 4.5 * r_m;
+                let whole_max_opt = if num_max <= 0.0 {
+                    Some(num_max / max_l_f32)
+                } else if g_max < 0.0 {
+                    let min_w_canon = ((w_m * (-g_max)) / 4.5).ceil().max(1.0);
+                    Some(num_max / (min_w_canon + r_m))
+                } else {
+                    None
+                };
+                if let Some(whole_max) = whole_max_opt {
+                    let safe_max = whole_max + 0.05;
+                    if safe_max < 4.45 {
+                        let pred = NumericPredicate::Compare {
+                            op: CompOp::Le,
+                            val: safe_max,
+                        };
+                        compiled.push(pred.compile_biophys_predicate(BiophysicsMetric::Gravy));
+                    }
+                }
+            }
+        }
+        TerminalMetricKind::NetChargePh74 => {
+            let abs_min = -(f32::from(tp.window_len)) + Q74_C_TERM;
+            let abs_max = f32::from(tp.window_len) + Q74_N_TERM;
+            let Some((q_min, q_max)) = tp.bounds.positive_bounds_f32(abs_min, abs_max) else {
+                return;
+            };
+            if q_min > abs_min + 0.05 {
+                let opp_min =
+                    if tp.terminus == TerminusKind::NTerm && u16::from(tp.window_len) < max_l {
+                        Q74_C_TERM
+                    } else {
+                        0.0
+                    };
+                let safe_min = q_min + opp_min - r_m - 0.51;
+                if safe_min > -63.5 {
+                    let pred = NumericPredicate::Compare {
+                        op: CompOp::Ge,
+                        val: safe_min,
+                    };
+                    compiled.push(pred.compile_biophys_predicate(BiophysicsMetric::NetChargePh74));
+                }
+            }
+            if q_max < abs_max - 0.05 {
+                let opp_max =
+                    if tp.terminus == TerminusKind::CTerm && u16::from(tp.window_len) < max_l {
+                        Q74_N_TERM
+                    } else {
+                        0.0
+                    };
+                let safe_max = q_max + opp_max + r_m + 0.51;
+                if safe_max < 63.0 {
+                    let pred = NumericPredicate::Compare {
+                        op: CompOp::Le,
+                        val: safe_max,
+                    };
+                    compiled.push(pred.compile_biophys_predicate(BiophysicsMetric::NetChargePh74));
+                }
+            }
+        }
+    }
 }
 
 fn push_length_normalized_motif_bounds(

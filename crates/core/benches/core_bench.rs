@@ -7,7 +7,7 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_core::biophysics::{
     AaComposition, BiophysicsMetric, CompiledBiophysPredicate, LinearPiPredicate, SoaBiophysView,
-    max_hydropathy_window_19,
+    TerminusKind, eval_terminal_biophysics_packed, max_hydropathy_window_19,
 };
 use pvault_core::delta::compose_delta;
 use pvault_core::packed::{
@@ -422,6 +422,72 @@ fn bench_biophysics(c: &mut Criterion) {
     group.bench_function("max_hydropathy_window_19_384aa", |b| {
         let fix = core_fixtures();
         b.iter(|| black_box(max_hydropathy_window_19(black_box(&fix.centroid_residues))));
+    });
+
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("eval_terminal_biophysics_packed_nt24", |b| {
+        let fix = core_fixtures();
+        let len = fix.centroid_residues.len();
+        b.iter(|| {
+            black_box(eval_terminal_biophysics_packed(
+                black_box(&fix.centroid_packed),
+                black_box(len),
+                TerminusKind::NTerm,
+                24,
+            ))
+        });
+    });
+
+    group.bench_function("eval_terminal_biophysics_packed_ct24", |b| {
+        let fix = core_fixtures();
+        let len = fix.centroid_residues.len();
+        b.iter(|| {
+            black_box(eval_terminal_biophysics_packed(
+                black_box(&fix.centroid_packed),
+                black_box(len),
+                TerminusKind::CTerm,
+                24,
+            ))
+        });
+    });
+
+    group.throughput(Throughput::Elements(1024));
+    group.bench_function("eval_terminal_biophysics_packed_nt24_1024_seqs", |b| {
+        let fix = core_fixtures();
+        b.iter(|| {
+            let mut acc_gravy = 0.0f32;
+            let mut acc_charge = 0.0f32;
+            for (packed, len) in black_box(fix.packed_corpus.as_slice()) {
+                let m = eval_terminal_biophysics_packed(
+                    packed,
+                    usize::from(*len),
+                    TerminusKind::NTerm,
+                    24,
+                );
+                acc_gravy += m.gravy;
+                acc_charge += m.net_charge_ph7;
+            }
+            black_box((acc_gravy, acc_charge))
+        });
+    });
+
+    group.bench_function("eval_terminal_biophysics_packed_ct24_1024_seqs", |b| {
+        let fix = core_fixtures();
+        b.iter(|| {
+            let mut acc_gravy = 0.0f32;
+            let mut acc_charge = 0.0f32;
+            for (packed, len) in black_box(fix.packed_corpus.as_slice()) {
+                let m = eval_terminal_biophysics_packed(
+                    packed,
+                    usize::from(*len),
+                    TerminusKind::CTerm,
+                    24,
+                );
+                acc_gravy += m.gravy;
+                acc_charge += m.net_charge_ph7;
+            }
+            black_box((acc_gravy, acc_charge))
+        });
     });
 
     register_zone_benches(&mut group);

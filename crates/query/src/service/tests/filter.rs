@@ -1093,3 +1093,141 @@ fn test_rm81_pdom_protein_csr_and_domain_arch_dsl() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+fn build_rm80_test_corpus() -> anyhow::Result<(
+    tempfile::TempDir,
+    VaultService<LocalMmapStorage>,
+    Vec<Vec<Residue>>,
+)> {
+    let mut sto = synthetic_skewed_stockholm(80);
+    // Append short-chain clusters (L = 16 <= W = 24) to exercise the L <= W opposite-terminus
+    // piecewise bound in `push_terminal_window_soa_bounds` (`INV-TERMINAL-SOA-SOUNDNESS`):
+    // - SHORT_POS (16 aa): 3 R/K + 1 D -> net charge ~ +1.80 (in [1.7, 2.0]).
+    // - SHORT_NEG (16 aa): 3 D/E + 1 K -> net charge ~ -2.20 (in [-2.3, -2.0]).
+    sto.push_str(concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SHORT_POS\n",
+        "#=GF AC PF99901.1\n",
+        "#=GS SPOS/1-16 DE Tax=Homo sapiens TaxID=9606\n",
+        "SPOS/1-16 ARKDAAAAAAAAAAAA\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SHORT_NEG\n",
+        "#=GF AC PF99902.1\n",
+        "#=GS SNEG/1-16 DE Tax=Homo sapiens TaxID=9606\n",
+        "SNEG/1-16 ADEKAAAAAAAAAAAA\n",
+        "//\n",
+    ));
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("rm80_terminal.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let num_seqs = reader.metadata().num_seqs();
+    let service = VaultService::new(Arc::clone(&reader));
+
+    let mut decoded_seqs: Vec<Vec<Residue>> = Vec::with_capacity(num_seqs as usize);
+    for raw_id in 0..num_seqs {
+        let sid = pvault_core::types::SeqId::new(raw_id).unwrap();
+        decoded_seqs.push(reader.decode_sequence(sid)?);
+    }
+    Ok((tmp, service, decoded_seqs))
+}
+
+#[test]
+fn test_rm80_terminal_biophysics_predicates_and_soa_prefilter_parity() -> anyhow::Result<()> {
+    use crate::dsl::FilterExpr;
+    use pvault_core::biophysics::{
+        TerminalMetricKind, TerminusKind, eval_terminal_biophysics_residues,
+    };
+
+    let (_tmp, service, decoded_seqs) = build_rm80_test_corpus()?;
+    let inf = f32::INFINITY;
+    let ninf = f32::NEG_INFINITY;
+    let nt = TerminusKind::NTerm;
+    let ct = TerminusKind::CTerm;
+    let gr = TerminalMetricKind::Gravy;
+    let ch = TerminalMetricKind::NetChargePh74;
+    let queries = [
+        ("n_term_gravy >= 1.2", nt, gr, 24u8, 1.2f32, inf, None),
+        ("c_term_gravy(16) <= -1.0", ct, gr, 16, ninf, -1.0, None),
+        ("n_term_charge(20) >= 3.0", nt, ch, 20, 3.0, inf, None),
+        ("c_term_charge(12) <= -3.0", ct, ch, 12, ninf, -3.0, None),
+        (
+            "len <= 90 AND n_term_gravy(16) >= 1.5",
+            nt,
+            gr,
+            16,
+            1.5,
+            inf,
+            Some(90u16),
+        ),
+        (
+            "len <= 80 AND c_term_charge(16) <= -4.0",
+            ct,
+            ch,
+            16,
+            ninf,
+            -4.0,
+            Some(80),
+        ),
+        (
+            "len <= 24 AND c_term_charge(24) >= 1.75",
+            ct,
+            ch,
+            24,
+            1.75,
+            inf,
+            Some(24),
+        ),
+        (
+            "len <= 24 AND n_term_charge(24) <= -2.15",
+            nt,
+            ch,
+            24,
+            ninf,
+            -2.15,
+            Some(24),
+        ),
+        (
+            "len <= 25 AND c_term_charge(24) >= 1.75",
+            ct,
+            ch,
+            24,
+            1.75,
+            inf,
+            Some(25),
+        ),
+        (
+            "len <= 25 AND n_term_charge(24) <= -2.15",
+            nt,
+            ch,
+            24,
+            ninf,
+            -2.15,
+            Some(25),
+        ),
+    ];
+
+    for (q, terminus, metric, win_len, min_v, max_v, max_len_opt) in queries {
+        let mut oracle = roaring::RoaringBitmap::new();
+        for (idx, seq) in decoded_seqs.iter().enumerate() {
+            if let Some(max_l) = max_len_opt
+                && seq.len() > usize::from(max_l)
+            {
+                continue;
+            }
+            let m = eval_terminal_biophysics_residues(seq, terminus, win_len);
+            let val = m.metric_value(metric);
+            if val >= min_v - 1e-5 && val <= max_v + 1e-5 {
+                oracle.insert(u32::try_from(idx).unwrap());
+            }
+        }
+        let actual = service.evaluate_filter_expr(&FilterExpr::parse(q)?)?;
+        assert_eq!(actual, oracle, "RM-80 oracle mismatch for `{q}`");
+    }
+
+    Ok(())
+}

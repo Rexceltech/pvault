@@ -11,7 +11,7 @@ use crate::backend::VaultStorage;
 use crate::dsl::ast::FilterExpr;
 use crate::service::VaultService;
 
-use self::motif_eval::ExactMotifScanScope;
+use self::motif_eval::{ExactMemberPass3ASpec, ExactMotifScanScope};
 use self::plan::{FusedAndPlan, collect_and_conjuncts};
 use super::p3d_bridge::P3dBaseGuarantee;
 
@@ -231,13 +231,16 @@ impl<S: VaultStorage> VaultService<S> {
             *running = Some(next);
         }
 
-        // Pass 3A: Fused Tier-3A ExactMember Biophysics & PROSITE Motif Pass
+        // Pass 3A: Fused Tier-3A ExactMember Biophysics, Terminal Sub-Window & PROSITE Motif Pass
         let rem_compiled_biophys: &[CompiledBiophysPredicate] = if fuse_exact_biophys {
             &[]
         } else {
             &plan.compiled_exact_biophys
         };
-        if !rem_compiled_biophys.is_empty() || !plan.exact_motif_preds.is_empty() {
+        if !rem_compiled_biophys.is_empty()
+            || !plan.exact_motif_preds.is_empty()
+            || !plan.terminal_biophys_preds.is_empty()
+        {
             *precomputed_cluster_count = None;
             let cand = running.as_ref().or(candidates);
             if cand.is_some_and(RoaringBitmap::is_empty) {
@@ -255,9 +258,12 @@ impl<S: VaultStorage> VaultService<S> {
             };
             let next = self.eval_exact_member_biophysics_and_motifs(
                 cand,
-                rem_compiled_biophys,
-                &plan.exact_motif_preds,
-                scope,
+                ExactMemberPass3ASpec {
+                    compiled_biophys: rem_compiled_biophys,
+                    motif_preds: &plan.exact_motif_preds,
+                    terminal_preds: &plan.terminal_biophys_preds,
+                    scope,
+                },
                 precomputed_cluster_count,
             )?;
             if next.is_empty() {
