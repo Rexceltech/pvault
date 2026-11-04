@@ -7,7 +7,8 @@ use roaring::{MultiOps, RoaringBitmap};
 
 use crate::backend::VaultStorage;
 use crate::dsl::ast::{
-    CompOp, FieldPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    CompOp, FieldPredicate, FusedDescriptionPredicate, NumericPredicate, PredicatePolarity,
+    StringMatchPredicate,
 };
 use crate::service::VaultService;
 
@@ -37,6 +38,10 @@ impl<S: VaultStorage> VaultService<S> {
             }
             FieldPredicate::Tier { tiers, polarity } => {
                 Ok(self.eval_pfam_tier_predicate(tiers, *polarity, candidates))
+            }
+            FieldPredicate::Description(sp) => self.eval_description_predicate(sp, candidates),
+            FieldPredicate::DescriptionFused(fused) => {
+                self.eval_description_fused_predicate(fused, candidates)
             }
             _ => Ok(RoaringBitmap::new()),
         }
@@ -684,31 +689,74 @@ impl<S: VaultStorage> VaultService<S> {
                 let pos_bm = RoaringBitmap::from_sorted_iter(ids).unwrap_or_default();
                 self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
             }
-            StringMatchPredicate::Contains { .. } => {
-                let mut out = MonotonicRunBitmap::new();
-                let mut test_and_append = |raw_id: u32| {
-                    if let Some(sid) = SeqId::new(raw_id)
-                        && let Ok(acc) = meta.get_accession(sid)
-                        && sp.matches_str(&acc)
-                    {
-                        out.push_monotonic(raw_id);
-                    }
-                };
-                if let Some(c) = candidates {
-                    for raw_id in c {
-                        test_and_append(raw_id);
-                    }
-                } else if let Some(ref umask) = self.universe_mask {
-                    for raw_id in umask.as_ref() {
-                        test_and_append(raw_id);
-                    }
-                } else {
-                    for raw_id in 0..meta.num_seqs() {
-                        test_and_append(raw_id);
-                    }
-                }
-                out.into_bitmap()
+            StringMatchPredicate::Contains { needle, polarity } => {
+                let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+                let pos_bm = meta.scan_accession_contains_with_candidates(needle, cands_for_scan);
+                self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
             }
         }
+    }
+
+    #[inline]
+    fn eval_description_predicate(
+        &self,
+        sp: &StringMatchPredicate,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let meta = self.reader().metadata();
+        let (pos_sp, polarity) = match sp {
+            StringMatchPredicate::Exact { pattern, polarity } => (
+                StringMatchPredicate::Exact {
+                    pattern: pattern.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                *polarity,
+            ),
+            StringMatchPredicate::Prefix { prefix, polarity } => (
+                StringMatchPredicate::Prefix {
+                    prefix: prefix.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                *polarity,
+            ),
+            StringMatchPredicate::Contains { needle, polarity } => (
+                StringMatchPredicate::Contains {
+                    needle: needle.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                *polarity,
+            ),
+            StringMatchPredicate::InSet { values, polarity } => (
+                StringMatchPredicate::InSet {
+                    values: values.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                *polarity,
+            ),
+        };
+        let req_bloom = pos_sp.positive_trigram_bloom_256();
+        let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+        let pos_bm = meta.scan_description_with_candidates(req_bloom, cands_for_scan, |desc| {
+            pos_sp.matches_str(desc)
+        })?;
+        Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
+    }
+
+    #[inline]
+    fn eval_description_fused_predicate(
+        &self,
+        fused: &FusedDescriptionPredicate,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let meta = self.reader().metadata();
+        let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+        let matched =
+            meta.scan_description_with_candidates(fused.required_bloom, cands_for_scan, |desc| {
+                fused.preds.iter().all(|p| p.matches_str(desc))
+            })?;
+        Ok(match candidates {
+            Some(c) => c & &matched,
+            None => matched,
+        })
     }
 }

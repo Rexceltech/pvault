@@ -16,7 +16,8 @@ use pvault_core::biophysics::{
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
 
 use super::ast::{
-    CompOp, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity, Structure3dMetric,
+    CompOp, FieldPredicate, FilterExpr, FusedDescriptionPredicate, NumericPredicate,
+    PredicatePolarity, StringMatchPredicate, Structure3dMetric,
 };
 use crate::service::ConformationFilter;
 
@@ -1253,10 +1254,59 @@ impl AndConjunctionState {
                 SeqLenInterval::try_new(self.centroid_len_iv.lo, self.centroid_len_iv.hi);
         }
 
+        self.fuse_description_conjuncts(rewrites);
+
         match self.kept_exprs.len() {
             0 => FilterExpr::All,
             1 => self.kept_exprs.pop().unwrap_or(FilterExpr::All),
             _ => FilterExpr::And(self.kept_exprs),
+        }
+    }
+
+    fn fuse_description_conjuncts(&mut self, rewrites: &mut u16) {
+        use pvault_storage::metadata::HeaderPageTrigramBloom256;
+
+        let mut desc_preds: Vec<StringMatchPredicate> = Vec::new();
+        let mut combined_bloom = HeaderPageTrigramBloom256::ZERO;
+        let mut desc_node_count = 0usize;
+        for expr in &self.kept_exprs {
+            match expr {
+                FilterExpr::Pred(FieldPredicate::Description(sp)) => {
+                    desc_node_count += 1;
+                    combined_bloom.union_with(sp.positive_trigram_bloom_256());
+                    if !desc_preds.contains(sp) {
+                        desc_preds.push(sp.clone());
+                    }
+                }
+                FilterExpr::Pred(FieldPredicate::DescriptionFused(fused)) => {
+                    desc_node_count += 1;
+                    combined_bloom.union_with(fused.required_bloom);
+                    for sp in &fused.preds {
+                        if !desc_preds.contains(sp) {
+                            desc_preds.push(sp.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if desc_node_count >= 2 && desc_preds.len() >= 2 && !combined_bloom.is_zero() {
+            bump_rewrite(rewrites);
+            self.kept_exprs.retain(|e| {
+                !matches!(
+                    e,
+                    FilterExpr::Pred(
+                        FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_)
+                    )
+                )
+            });
+            self.kept_exprs
+                .push(FilterExpr::Pred(FieldPredicate::DescriptionFused(
+                    FusedDescriptionPredicate {
+                        preds: desc_preds,
+                        required_bloom: combined_bloom,
+                    },
+                )));
         }
     }
 }
@@ -1925,5 +1975,28 @@ mod tests {
         let non_empty_expr = FilterExpr::parse("motif = '[LIVM]-x(2)-[DE]' AND ai = 0")
             .expect("parse [LIVM] + ai = 0");
         assert!(!optimize_filter_expr(&non_empty_expr).short_circuited_empty);
+    }
+
+    #[test]
+    fn test_rm100_description_dsl_parsing_and_conjunct_fusion() {
+        let e1 = FilterExpr::parse(
+            "description ~= 'tyrosine' AND desc ~= 'kinase' AND header != 'fragment'",
+        )
+        .expect("parse multi-conjunct description");
+        let plan = optimize_filter_expr(&e1);
+        let FilterExpr::Pred(FieldPredicate::DescriptionFused(fused)) = plan.expr else {
+            panic!(
+                "expected fused DescriptionFused predicate, got {:?}",
+                plan.expr
+            );
+        };
+        assert_eq!(fused.preds.len(), 3);
+        assert!(!fused.required_bloom.is_zero());
+
+        // Purely negated description conjuncts have a zero positive Bloom mask and must remain unfused
+        let neg_only =
+            FilterExpr::parse("description != 'fragment' AND desc != 'putative'").expect("parse");
+        let neg_plan = optimize_filter_expr(&neg_only);
+        assert!(matches!(neg_plan.expr, FilterExpr::And(_)));
     }
 }

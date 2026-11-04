@@ -48,6 +48,151 @@ pub const SUPERBLOCK_BUCKETS: usize = 64;
 /// (64-bit internal arena offsets + zero-copy CSR string tables).
 pub const SECTION4_V2_CSR64_FLAG: u8 = 0x80;
 
+/// Section 4 header flag (`1 << 9`, encoded in bit 2 of `fam_mode_byte`) indicating that
+/// a 64-bit case-insensitive ASCII trigram Bloom filter array (`[u64; bucket_count]`) is
+/// persisted immediately after `acc_bucket_fences` (`RM-99`, `INV-ACC-TRIGRAM-BLOOM`).
+pub const META_FLAG_ACC_TRIGRAM_BLOOM: u16 = 1 << 9;
+
+/// Section 4 header flag (`1 << 10`, encoded in bit 3 of `fam_mode_byte`) indicating that
+/// a 256-bit dual-hash case-insensitive ASCII trigram Bloom filter array
+/// (`[HeaderPageTrigramBloom256; header_page_count]`) is persisted immediately after
+/// `page_arena` (`RM-100`, `INV-HEADER-PAGE-TRIGRAM-BLOOM`).
+pub const META_FLAG_PAGE_TRIGRAM_BLOOM: u16 = 1 << 10;
+
+/// Computes the single-bit 64-bit Bloom signature (`1u64 << (((u0 * 31 + u1) * 31 + u2) & 63)`)
+/// for a 3-byte ASCII trigram `(b0, b1, b2)` using case-insensitive uppercase base-31 hashing
+/// (`RM-99`, `INV-ACC-TRIGRAM-BLOOM`).
+#[inline]
+#[must_use]
+pub const fn ascii_upper_trigram_bit(b0: u8, b1: u8, b2: u8) -> u64 {
+    let u0 = b0.to_ascii_uppercase() as u64;
+    let u1 = b1.to_ascii_uppercase() as u64;
+    let u2 = b2.to_ascii_uppercase() as u64;
+    let h = ((u0.wrapping_mul(31).wrapping_add(u1))
+        .wrapping_mul(31)
+        .wrapping_add(u2))
+        & 63;
+    1u64 << h
+}
+
+/// Accumulates the 64-bit case-insensitive ASCII trigram Bloom mask over all contiguous
+/// 3-byte windows in `bytes` (`0` when `bytes.len() < 3`, `RM-99`, `INV-ACC-TRIGRAM-BLOOM`).
+#[inline]
+#[must_use]
+pub fn ascii_upper_trigram_mask_64(bytes: &[u8]) -> u64 {
+    if bytes.len() < 3 {
+        return 0;
+    }
+    let mut mask = 0u64;
+    for w in bytes.windows(3) {
+        mask |= ascii_upper_trigram_bit(w[0], w[1], w[2]);
+    }
+    mask
+}
+
+/// 256-bit (`32 B = [u64; 4]`) dual-hash case-insensitive ASCII trigram Bloom signature
+/// for a 128-sequence `HeaderPage` (`RM-100`, `INV-HEADER-PAGE-TRIGRAM-BLOOM`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct HeaderPageTrigramBloom256 {
+    pub words: [u64; 4],
+}
+
+impl HeaderPageTrigramBloom256 {
+    /// Empty 256-bit Bloom mask (`[0u64; 4]`).
+    pub const ZERO: Self = Self { words: [0; 4] };
+
+    /// Full 256-bit Bloom mask (`[u64::MAX; 4]`, fail-open sentinel).
+    pub const ALL_ONES: Self = Self {
+        words: [u64::MAX; 4],
+    };
+
+    /// Constructs a `HeaderPageTrigramBloom256` from four raw `u64` words.
+    #[inline]
+    #[must_use]
+    pub const fn from_words(words: [u64; 4]) -> Self {
+        Self { words }
+    }
+
+    /// Computes the 256-bit dual-hash case-insensitive ASCII trigram Bloom signature for `bytes`
+    /// (`ZERO` when `bytes.len() < 3`).
+    #[inline]
+    #[must_use]
+    pub fn from_ascii_bytes(bytes: &[u8]) -> Self {
+        ascii_upper_trigram_mask_256(bytes)
+    }
+
+    /// Inserts all 3-byte uppercase ASCII trigrams from `bytes` into `self` using two independent
+    /// multiplicative mixers (`h1 = ((u0 * 31 + u1) * 31 + u2) & 255` and
+    /// `h2 = ((u0 * 131 + u1) * 131 + u2) & 255`).
+    #[inline]
+    pub fn insert_ascii_bytes(&mut self, bytes: &[u8]) {
+        if bytes.len() < 3 {
+            return;
+        }
+        for w in bytes.windows(3) {
+            let u0 = u32::from(w[0].to_ascii_uppercase());
+            let u1 = u32::from(w[1].to_ascii_uppercase());
+            let u2 = u32::from(w[2].to_ascii_uppercase());
+            let h1 = ((u0.wrapping_mul(31).wrapping_add(u1))
+                .wrapping_mul(31)
+                .wrapping_add(u2))
+                & 255;
+            let h2 = ((u0.wrapping_mul(131).wrapping_add(u1))
+                .wrapping_mul(131)
+                .wrapping_add(u2))
+                & 255;
+            self.words[(h1 >> 6) as usize] |= 1u64 << (h1 & 63);
+            self.words[(h2 >> 6) as usize] |= 1u64 << (h2 & 63);
+        }
+    }
+
+    /// Returns `true` if all 256 bits are zero.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
+        (self.words[0] | self.words[1] | self.words[2] | self.words[3]) == 0
+    }
+
+    /// Bitwise `OR`s `other` into `self` in place.
+    #[inline]
+    pub const fn union_with(&mut self, other: Self) {
+        self.words[0] |= other.words[0];
+        self.words[1] |= other.words[1];
+        self.words[2] |= other.words[2];
+        self.words[3] |= other.words[3];
+    }
+
+    /// Bitwise `AND`s `other` into `self` in place.
+    #[inline]
+    pub const fn intersect_with(&mut self, other: Self) {
+        self.words[0] &= other.words[0];
+        self.words[1] &= other.words[1];
+        self.words[2] &= other.words[2];
+        self.words[3] &= other.words[3];
+    }
+
+    /// Returns `true` if every bit set in `mask` is also set in `self` (`(self & mask) == mask`).
+    #[inline]
+    #[must_use]
+    pub const fn contains_mask(&self, mask: Self) -> bool {
+        ((self.words[0] & mask.words[0]) == mask.words[0])
+            && ((self.words[1] & mask.words[1]) == mask.words[1])
+            && ((self.words[2] & mask.words[2]) == mask.words[2])
+            && ((self.words[3] & mask.words[3]) == mask.words[3])
+    }
+}
+
+/// Computes the 256-bit dual-hash case-insensitive ASCII trigram Bloom signature for `bytes`
+/// (`HeaderPageTrigramBloom256::ZERO` when `bytes.len() < 3`, `RM-100`, `INV-HEADER-PAGE-TRIGRAM-BLOOM`).
+#[inline]
+#[must_use]
+pub fn ascii_upper_trigram_mask_256(bytes: &[u8]) -> HeaderPageTrigramBloom256 {
+    let mut bloom = HeaderPageTrigramBloom256::ZERO;
+    bloom.insert_ascii_bytes(bytes);
+    bloom
+}
+
 /// Big-endian 8-byte ASCII suffix fence packed into a native `u64` (`RM-65` Part 1).
 ///
 /// Comparing two [`AsciiFenceKey64`] values with `<` / `>` / `Ord` performs a single-cycle

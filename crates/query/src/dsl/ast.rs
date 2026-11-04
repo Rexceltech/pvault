@@ -1017,7 +1017,7 @@ fn complement_mw_intervals(pos_ivs: &[(u16, u16)]) -> Vec<(u16, u16)> {
     out
 }
 
-/// Strongly-typed string matching predicate for `species`, `family`, and `accession`.
+/// Strongly-typed string matching predicate for `species`, `family`, `accession`, `gene`, and `description`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StringMatchPredicate {
     /// Case-insensitive exact match (`=`) or negated exact match (`!=`).
@@ -1042,7 +1042,53 @@ pub enum StringMatchPredicate {
     },
 }
 
+/// Multi-conjunct fused `description` predicate combining a non-zero 256-bit positive trigram
+/// Bloom mask with 2 or more `StringMatchPredicate`s evaluated in a single `HeaderPage` pass (`RM-100`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusedDescriptionPredicate {
+    pub preds: Vec<StringMatchPredicate>,
+    pub required_bloom: pvault_storage::metadata::HeaderPageTrigramBloom256,
+}
+
 impl StringMatchPredicate {
+    /// Returns the 256-bit positive ASCII trigram Bloom filter mask required for any candidate
+    /// string to satisfy `self` (`HeaderPageTrigramBloom256::ZERO` for negated predicates or `< 3` byte needles).
+    #[must_use]
+    pub fn positive_trigram_bloom_256(
+        &self,
+    ) -> pvault_storage::metadata::HeaderPageTrigramBloom256 {
+        use pvault_storage::metadata::{HeaderPageTrigramBloom256, ascii_upper_trigram_mask_256};
+
+        match self {
+            Self::Exact {
+                pattern: pat,
+                polarity: PredicatePolarity::Positive,
+            }
+            | Self::Prefix {
+                prefix: pat,
+                polarity: PredicatePolarity::Positive,
+            }
+            | Self::Contains {
+                needle: pat,
+                polarity: PredicatePolarity::Positive,
+            } => ascii_upper_trigram_mask_256(pat.as_bytes()),
+            Self::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            } => {
+                let Some((first, rest)) = values.split_first() else {
+                    return HeaderPageTrigramBloom256::ZERO;
+                };
+                let mut mask = ascii_upper_trigram_mask_256(first.as_bytes());
+                for val in rest {
+                    mask.intersect_with(ascii_upper_trigram_mask_256(val.as_bytes()));
+                }
+                mask
+            }
+            _ => HeaderPageTrigramBloom256::ZERO,
+        }
+    }
+
     /// Evaluates this string predicate against `candidate` (ASCII case-insensitive).
     #[must_use]
     pub fn matches_str(&self, candidate: &str) -> bool {
@@ -1181,6 +1227,8 @@ pub enum FieldPredicate {
         tiers: Vec<PfamTier>,
         polarity: PredicatePolarity,
     },
+    Description(StringMatchPredicate),
+    DescriptionFused(FusedDescriptionPredicate),
 
     // --- Tier 1: ClusterDir & CentroidEntropyArena ---
     ClusterSize(NumericPredicate<u32>),
@@ -1247,7 +1295,9 @@ impl FieldPredicate {
             | Self::Pe(_)
             | Self::Reviewed(_)
             | Self::Has3d(_)
-            | Self::Tier { .. } => EvalCostTier::Tier0IndexBitmap,
+            | Self::Tier { .. }
+            | Self::Description(_)
+            | Self::DescriptionFused(_) => EvalCostTier::Tier0IndexBitmap,
             Self::ClusterSize(_) | Self::CentroidLen(_) | Self::ConservedPct(_) => {
                 EvalCostTier::Tier1ClusterDir
             }
@@ -1321,6 +1371,7 @@ impl FieldPredicate {
             Self::FamilyName(sp) => Some(Self::FamilyName(sp.invert())),
             Self::Accession(sp) => Some(Self::Accession(sp.invert())),
             Self::Gene(sp) => Some(Self::Gene(sp.invert())),
+            Self::Description(sp) => Some(Self::Description(sp.invert())),
             Self::Clade {
                 selectors,
                 polarity,
