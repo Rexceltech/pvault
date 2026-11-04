@@ -279,6 +279,22 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
         });
     });
 
+    c.bench_function("uniref30_column_stats_persisted_o1", |b| {
+        let reader = common::uniref30_reader();
+        b.iter(|| {
+            let stats = reader.column_stats();
+            black_box(stats)
+        });
+    });
+
+    c.bench_function("uniref30_seq_species_id_lut_o1", |b| {
+        let meta = common::uniref30_reader().metadata();
+        b.iter(|| {
+            let sp = meta.species_tax_id_for_seq(black_box(seq0));
+            black_box(sp)
+        });
+    });
+
     if common::uniref30_reader().metadata().taxonomy().is_some() {
         c.bench_function("uniref30_clade_enterobacterales_euler_bitmap", |b| {
             let meta = common::uniref30_reader().metadata();
@@ -287,6 +303,17 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
                 let bm = meta
                     .eval_clade_bitmap(black_box(&sel))
                     .expect("eval_clade_bitmap");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("uniref30_clade_bacteria_dfs_rank_range_bitmap", |b| {
+            let meta = common::uniref30_reader().metadata();
+            let sel = pvault_storage::taxonomy::CladeSelector::parse("Bacteria");
+            b.iter(|| {
+                let bm = meta
+                    .eval_clade_bitmap(black_box(&sel))
+                    .expect("eval_clade_bitmap Bacteria");
                 black_box(bm.len())
             });
         });
@@ -1042,6 +1069,76 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             });
         });
         u30_exact_bio_group.finish();
+
+        c.bench_function("uniref30_clusters_of_where_has_3d", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_with_3d();
+            let spec = MetadataFilterSpec::parse_where(Some("clusters_of(has_3d = true)"))
+                .expect("parse clusters_of(has_3d = true)")
+                .with_page(FilterPageRequest::summary_only());
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm clusters_of(has_3d = true)");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("clusters_of(has_3d = true)");
+                black_box((
+                    rep.summary.matched_seq_count,
+                    rep.summary.matched_cluster_count,
+                ))
+            });
+        });
+
+        let mut u30_acc_bloom_group =
+            c.benchmark_group("uniref30_where_accession_contains_bloom_357m");
+        MeasurementTier::LargeCorpus.configure_group(
+            &mut u30_acc_bloom_group,
+            Some(Throughput::Elements(356_522_251)),
+        );
+        u30_acc_bloom_group.bench_function("page50_with_summary", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some("accession ~= 'A0A952HFR0'"))
+                .expect("u30_acc_contains_spec")
+                .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30_acc_contains_spec");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("u30_acc_contains_spec");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+        u30_acc_bloom_group.finish();
+
+        let mut u30_desc_bloom_group =
+            c.benchmark_group("uniref30_where_description_contains_fused_bloom_357m");
+        MeasurementTier::LargeCorpus.configure_group(
+            &mut u30_desc_bloom_group,
+            Some(Throughput::Elements(356_522_251)),
+        );
+        u30_desc_bloom_group.bench_function("page50_with_summary", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "clade = 'Enterobacterales' AND description ~= 'kinase' AND description ~= 'transferase'",
+            ))
+            .expect("u30_desc_contains_spec")
+            .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30_desc_contains_spec");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("u30_desc_contains_spec");
+                black_box((rep.summary.matched_seq_count, rep.summary.records.len()))
+            });
+        });
+        u30_desc_bloom_group.finish();
     }
 }
 

@@ -87,6 +87,15 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
         return;
     }
 
+    c.bench_function("p3d_structures_column_stats_persisted_o1", |b| {
+        let p3d_arc = common::swissprot_p3d_reader();
+        b.iter(|| {
+            let s3d = p3d_arc.column_stats();
+            let s1d = p3d_arc.companion_p1d().column_stats();
+            black_box((s3d, s1d))
+        });
+    });
+
     c.bench_function("p3d_swissprot_lookup_primary_accession", |b| {
         let p3d_arc = common::swissprot_p3d_reader();
         b.iter(|| {
