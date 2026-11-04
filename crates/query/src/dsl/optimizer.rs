@@ -1304,13 +1304,12 @@ fn optimize_and(
     flatten_and_into(children, &mut flat_raw, rewrites);
 
     let mut flat = Vec::with_capacity(flat_raw.len());
+    let mut child_len_bounds: Vec<SeqLenInterval> = Vec::new();
     for c in flat_raw {
+        let mut sub_bounds = None;
         let opt = match c {
             FilterExpr::Pred(p) => FilterExpr::Pred(p),
-            other => {
-                let mut sub_bounds = None;
-                optimize_node(&other, rewrites, &mut sub_bounds)
-            }
+            other => optimize_node(&other, rewrites, &mut sub_bounds),
         };
         match opt {
             FilterExpr::All => {
@@ -1324,7 +1323,12 @@ fn optimize_and(
                 bump_rewrite(rewrites);
                 flat.extend(nested);
             }
-            other => flat.push(other),
+            other => {
+                if let Some(iv) = sub_bounds {
+                    child_len_bounds.push(iv);
+                }
+                flat.push(other);
+            }
         }
     }
 
@@ -1333,6 +1337,10 @@ fn optimize_and(
     }
 
     let mut state = AndConjunctionState::new(flat.len() + 2);
+    for iv in child_len_bounds {
+        state.seq_len_iv.tighten_lo(iv.min());
+        state.seq_len_iv.tighten_hi(iv.max());
+    }
     for item in flat {
         if !state.absorb_item(item, rewrites) {
             return FilterExpr::Empty;
@@ -1416,10 +1424,122 @@ fn flatten_or_into(children: &[FilterExpr], out: &mut Vec<FilterExpr>, rewrites:
     }
 }
 
-fn extract_branch_conjuncts(branch: &FilterExpr) -> Vec<FilterExpr> {
+fn extract_flat_branch_conjuncts(branch: &FilterExpr, out: &mut Vec<FilterExpr>) {
     match branch {
-        FilterExpr::And(items) => items.clone(),
-        other => vec![other.clone()],
+        FilterExpr::And(items) => {
+            for item in items {
+                extract_flat_branch_conjuncts(item, out);
+            }
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+fn try_factor_common_or_conjuncts(
+    branches: &[FilterExpr],
+    rewrites: &mut u16,
+    out_len_bounds: &mut Option<SeqLenInterval>,
+) -> Option<FilterExpr> {
+    if branches.len() < 2 {
+        return None;
+    }
+    let branch_conjuncts: Vec<Vec<FilterExpr>> = branches
+        .iter()
+        .map(|b| {
+            let mut conjuncts = Vec::new();
+            extract_flat_branch_conjuncts(b, &mut conjuncts);
+            conjuncts
+        })
+        .collect();
+    let first_conjuncts = branch_conjuncts.first()?;
+    let mut common = Vec::new();
+    for cand in first_conjuncts {
+        if branch_conjuncts[1..].iter().all(|b| b.contains(cand)) && !common.contains(cand) {
+            common.push(cand.clone());
+        }
+    }
+    if common.is_empty() {
+        return None;
+    }
+    bump_rewrite(rewrites);
+    let mut stripped_branches = Vec::with_capacity(branch_conjuncts.len());
+    for b in branch_conjuncts {
+        let rem: Vec<FilterExpr> = b.into_iter().filter(|x| !common.contains(x)).collect();
+        if rem.is_empty() {
+            // Absorption law: `A OR (A AND B) -> A`
+            return Some(optimize_and(&common, rewrites, out_len_bounds));
+        }
+        let rem_expr = if rem.len() == 1 {
+            rem.into_iter().next().unwrap_or(FilterExpr::All)
+        } else {
+            FilterExpr::And(rem)
+        };
+        if !stripped_branches.contains(&rem_expr) {
+            stripped_branches.push(rem_expr);
+        }
+    }
+    if stripped_branches.len() == 1 {
+        if let Some(only) = stripped_branches.pop() {
+            common.push(only);
+        }
+    } else {
+        common.push(FilterExpr::Or(stripped_branches));
+    }
+    Some(optimize_and(&common, rewrites, out_len_bounds))
+}
+
+fn branch_seq_len_interval(branch: &FilterExpr) -> Option<SeqLenInterval> {
+    let items: &[FilterExpr] = match branch {
+        FilterExpr::And(conjuncts) => conjuncts,
+        other => std::slice::from_ref(other),
+    };
+    let mut iv = DiscreteInterval::full(0u16, u16::MAX);
+    for item in items {
+        match item {
+            FilterExpr::Pred(FieldPredicate::SeqLen(np)) => {
+                tighten_interval(&mut iv, np);
+            }
+            FilterExpr::Pred(FieldPredicate::PrositeMotif {
+                pattern,
+                polarity: PredicatePolarity::Positive,
+                ..
+            }) => {
+                let bounds = pattern.composition_bounds();
+                iv.tighten_lo(bounds.min_len);
+                if let Some(max_l) = bounds.max_len {
+                    iv.tighten_hi(max_l);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !iv.is_contradictory() && (iv.lo > 0 || iv.hi < u16::MAX) {
+        SeqLenInterval::try_new(iv.lo, iv.hi)
+    } else {
+        None
+    }
+}
+
+fn branch_has_non_seq_len_pred(branch: &FilterExpr) -> bool {
+    match branch {
+        FilterExpr::Pred(FieldPredicate::SeqLen(_)) => false,
+        FilterExpr::And(items) => items.iter().any(branch_has_non_seq_len_pred),
+        _ => true,
+    }
+}
+
+fn strip_exact_conjunct_if_redundant(branch: FilterExpr, target: &FilterExpr) -> FilterExpr {
+    let FilterExpr::And(items) = branch else {
+        return branch;
+    };
+    if !items.contains(target) || items.len() <= 1 {
+        return FilterExpr::And(items);
+    }
+    let rem: Vec<FilterExpr> = items.into_iter().filter(|x| x != target).collect();
+    match rem.len() {
+        0 => target.clone(),
+        1 => rem.into_iter().next().unwrap_or_else(|| target.clone()),
+        _ => FilterExpr::And(rem),
     }
 }
 
@@ -1430,6 +1550,13 @@ fn optimize_or(
 ) -> FilterExpr {
     let mut flat_raw = Vec::with_capacity(children.len());
     flatten_or_into(children, &mut flat_raw, rewrites);
+
+    // Pre-optimization common-conjunct OR factoring (`INV-OPT-OR-COMMON-FACTOR`):
+    // Extracts identical conjuncts across OR branches before branch-local cross-tier absorption
+    // (such as `mw -> len` interval tightening or `is_centroid -> pct_id` elision) mutates them.
+    if let Some(factored) = try_factor_common_or_conjuncts(&flat_raw, rewrites, out_len_bounds) {
+        return factored;
+    }
 
     let mut branches = Vec::with_capacity(flat_raw.len());
     for c in flat_raw {
@@ -1465,44 +1592,54 @@ fn optimize_or(
         return FilterExpr::Empty;
     }
     if branches.len() == 1 {
-        return branches.pop().unwrap_or(FilterExpr::Empty);
+        let single = branches.pop().unwrap_or(FilterExpr::Empty);
+        *out_len_bounds = branch_seq_len_interval(&single);
+        return single;
     }
 
-    // Common-conjunct OR factoring: `(A AND B) OR (A AND C) -> A AND (B OR C)`
-    let branch_conjuncts: Vec<Vec<FilterExpr>> =
-        branches.iter().map(extract_branch_conjuncts).collect();
-    if let Some(first_conjuncts) = branch_conjuncts.first() {
-        let mut common = Vec::new();
-        for cand in first_conjuncts {
-            if branch_conjuncts[1..].iter().all(|b| b.contains(cand)) && !common.contains(cand) {
-                common.push(cand.clone());
-            }
+    // Post-optimization common-conjunct OR factoring: `(A AND B) OR (A AND C) -> A AND (B OR C)`
+    // Catches conjuncts that became syntactically identical after branch-local normalization
+    // (e.g., `has_3d = true` or merged `len BETWEEN lo AND hi`).
+    if let Some(factored) = try_factor_common_or_conjuncts(&branches, rewrites, out_len_bounds) {
+        return factored;
+    }
+
+    // Disjunctive `SeqLenInterval` bounding-hull hoisting: when every OR branch constrains
+    // `seq_len` to `[lo_i, hi_i]`, hoist the union hull `[min_i lo_i, max_i hi_i]` into an
+    // outer `And` conjunct so `FusedAndPlan` Pass 0/Pass 2 prunes sequences outside the hull once.
+    if branches
+        .iter()
+        .all(|b| branch_seq_len_interval(b).is_some())
+    {
+        let mut hull_lo = u16::MAX;
+        let mut hull_hi = 0u16;
+        for iv in branches.iter().filter_map(branch_seq_len_interval) {
+            hull_lo = hull_lo.min(iv.min());
+            hull_hi = hull_hi.max(iv.max());
         }
-        if !common.is_empty() {
-            bump_rewrite(rewrites);
-            let mut stripped_branches = Vec::with_capacity(branch_conjuncts.len());
-            for b in branch_conjuncts {
-                let rem: Vec<FilterExpr> = b.into_iter().filter(|x| !common.contains(x)).collect();
-                if rem.is_empty() {
-                    // `(A) OR (A AND B) -> A`
-                    return optimize_and(&common, rewrites, out_len_bounds);
-                }
-                let rem_expr = if rem.len() == 1 {
-                    rem.into_iter().next().unwrap_or(FilterExpr::All)
-                } else {
-                    FilterExpr::And(rem)
-                };
-                stripped_branches.push(rem_expr);
+        if (hull_lo > 0 || hull_hi < u16::MAX)
+            && let Some(hull_iv) = SeqLenInterval::try_new(hull_lo, hull_hi)
+        {
+            *out_len_bounds = Some(hull_iv);
+            if branches.iter().any(branch_has_non_seq_len_pred) {
+                bump_rewrite(rewrites);
+                let hull_pred = FilterExpr::Pred(FieldPredicate::SeqLen(interval_to_u16_pred(
+                    hull_lo, hull_hi,
+                )));
+                let stripped: Vec<FilterExpr> = branches
+                    .into_iter()
+                    .map(|b| strip_exact_conjunct_if_redundant(b, &hull_pred))
+                    .collect();
+                let mut sorted_branches = stripped;
+                sorted_branches.sort_by_key(|b| (b.max_cost_tier(), b.contains_prosite_motif()));
+                return FilterExpr::And(vec![hull_pred, FilterExpr::Or(sorted_branches)]);
             }
-            let factored_or = FilterExpr::Or(stripped_branches);
-            common.push(factored_or);
-            return optimize_and(&common, rewrites, out_len_bounds);
         }
     }
 
-    // Sort OR branches by ascending max_cost_tier so cheaper branches run first and populate
-    // the residual candidate mask before expensive branches run.
-    branches.sort_by_key(FilterExpr::max_cost_tier);
+    // Sort OR branches by ascending `(max_cost_tier, contains_prosite_motif)` so cheaper branches
+    // run first and populate the residual candidate mask before expensive branches run.
+    branches.sort_by_key(|b| (b.max_cost_tier(), b.contains_prosite_motif()));
     FilterExpr::Or(branches)
 }
 
@@ -1678,6 +1815,85 @@ mod tests {
                 .any(|e| matches!(e, FilterExpr::Pred(FieldPredicate::TaxId(_))))
         );
         assert!(top_and.iter().any(|e| matches!(e, FilterExpr::Or(_))));
+
+        // Pre-optimization OR factoring across cross-tier `mw -> len` tightening (`INV-OPT-OR-COMMON-FACTOR`):
+        // Without pre-optimization factoring, Branch 0 would merge `len >= 100` into `len >= 253`
+        // (inferred from `mw >= 50000`), destroying syntactic equality with `len >= 100` in Branch 1.
+        let mw_or_expr =
+            FilterExpr::parse("(len >= 100 AND mw >= 50000) OR (len >= 100 AND pi <= 5.0)")
+                .unwrap();
+        let mw_factored = optimize_filter_expr(&mw_or_expr);
+        assert_eq!(
+            mw_factored.inferred_len_bounds,
+            SeqLenInterval::try_new(100, u16::MAX)
+        );
+        let FilterExpr::And(mw_top_and) = mw_factored.expr else {
+            panic!(
+                "expected factored And for mw_or_expr, got {:?}",
+                mw_factored.expr
+            );
+        };
+        assert!(
+            mw_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
+                NumericPredicate::Compare {
+                    op: CompOp::Ge,
+                    val: 100,
+                }
+            )))
+        );
+        assert!(mw_top_and.iter().any(|e| matches!(e, FilterExpr::Or(_))));
+
+        // Post-optimization OR factoring after branch-local `len` interval merging:
+        let merged_or_expr = FilterExpr::parse(
+            "(len >= 100 AND len <= 200 AND cys = 0) OR (len BETWEEN 100 AND 200 AND pi <= 5.0)",
+        )
+        .unwrap();
+        let merged_factored = optimize_filter_expr(&merged_or_expr);
+        assert_eq!(
+            merged_factored.inferred_len_bounds,
+            SeqLenInterval::try_new(100, 200)
+        );
+        let FilterExpr::And(merged_top_and) = merged_factored.expr else {
+            panic!(
+                "expected factored And for merged_or_expr, got {:?}",
+                merged_factored.expr
+            );
+        };
+        assert!(
+            merged_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
+                NumericPredicate::Between {
+                    min: 100,
+                    max: 200,
+                    polarity: PredicatePolarity::Positive,
+                }
+            )))
+        );
+
+        // Disjunctive `SeqLenInterval` bounding-hull hoisting across distinct branch intervals:
+        let hull_or_expr = FilterExpr::parse(
+            "(len BETWEEN 100 AND 150 AND cys = 0) OR (len BETWEEN 180 AND 220 AND pi <= 5.0)",
+        )
+        .unwrap();
+        let hull_plan = optimize_filter_expr(&hull_or_expr);
+        assert_eq!(
+            hull_plan.inferred_len_bounds,
+            SeqLenInterval::try_new(100, 220)
+        );
+        let FilterExpr::And(hull_top_and) = hull_plan.expr else {
+            panic!(
+                "expected hoisted hull And at top level, got {:?}",
+                hull_plan.expr
+            );
+        };
+        assert!(
+            hull_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
+                NumericPredicate::Between {
+                    min: 100,
+                    max: 220,
+                    polarity: PredicatePolarity::Positive,
+                }
+            )))
+        );
     }
 
     #[test]

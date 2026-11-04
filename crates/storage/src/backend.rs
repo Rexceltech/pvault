@@ -20,7 +20,7 @@ use core::ops::Range;
 use memmap2::{Advice, Mmap};
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
-use pvault_core::types::{BiophysColumnMask, BiophysicsColumnId, ByteExtent, SectionKind, ShardId};
+use pvault_core::types::{ByteExtent, SectionKind, ShardId};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
@@ -42,7 +42,6 @@ enum SequentialTarget {
     Centroids,
     CentroidEntropy,
     MemberDeltas,
-    BiophysColumns(BiophysColumnMask),
     AccBucketArena { rel_start: usize, rel_end: usize },
 }
 
@@ -86,17 +85,6 @@ impl<'a> ScopedSequentialGuard<'a> {
         }
     }
 
-    /// Promotes the referenced Section 7 `BiophysIndex` columns in `mask` to `MADV_SEQUENTIAL`
-    /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-BIOPHYS-MASK-4`).
-    #[inline]
-    pub fn biophys_columns(storage: &'a dyn VaultStorage, mask: BiophysColumnMask) -> Self {
-        storage.advise_biophys_columns_access(mask, AccessPatternHint::Sequential);
-        Self {
-            storage,
-            target: SequentialTarget::BiophysColumns(mask),
-        }
-    }
-
     /// Promotes Section 4 `acc_bucket_arena` (`rel_span`) to `MADV_SEQUENTIAL` and restores
     /// `MADV_RANDOM` on drop (`RM-84`).
     #[inline]
@@ -127,10 +115,6 @@ impl Drop for ScopedSequentialGuard<'_> {
             SequentialTarget::MemberDeltas => {
                 self.storage
                     .advise_member_deltas_access(AccessPatternHint::RestoreRandom);
-            }
-            SequentialTarget::BiophysColumns(mask) => {
-                self.storage
-                    .advise_biophys_columns_access(mask, AccessPatternHint::RestoreRandom);
             }
             SequentialTarget::AccBucketArena { rel_start, rel_end } => {
                 self.storage.advise_acc_bucket_arena_access(
@@ -206,10 +190,9 @@ pub trait VaultStorage: Send + Sync {
     /// (`AccessPatternHint::Sequential`) or restored to random access (`AccessPatternHint::RestoreRandom`).
     fn advise_member_deltas_access(&self, _hint: AccessPatternHint) {}
 
-    /// Advises the OS kernel that the selected Section 7 `BiophysIndex` columns in `mask` will be
-    /// scanned sequentially (`AccessPatternHint::Sequential`) or restored to random access
-    /// (`AccessPatternHint::RestoreRandom`) (`INV-MADVISE-BIOPHYS-MASK-4`).
-    fn advise_biophys_columns_access(&self, _mask: BiophysColumnMask, _hint: AccessPatternHint) {}
+    /// Issues a sorted, page-coalesced asynchronous `MADV_WILLNEED` prefetch burst across
+    /// cold `.pvpack` payload extents (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    fn advise_willneed_extents(&self, _extents: &[ByteExtent]) {}
 
     /// Advises the OS kernel that Section 4 `acc_bucket_arena` (`rel_span`) will be scanned
     /// sequentially (`AccessPatternHint::Sequential`) or restored to random access
@@ -671,17 +654,18 @@ impl LocalMmapStorage {
             );
         }
 
-        // 6. Section 7 (BiophysIndex): partition into 12 per-sequence SoA columns (MADV_RANDOM)
-        // and 32B-strided cluster `zones` (MADV_HUGEPAGE).
+        // 6. Section 7 (BiophysIndex): keep both the 12 per-sequence SoA columns (`cols_span`) and
+        // 32B-strided cluster `zones` (`zones_span`) permanently on `MADV_NORMAL` + `MADV_HUGEPAGE`
+        // (`INV-MADVISE-MGLRU-SOA-NORMAL`), preventing Linux 6.x MGLRU from treating hot planar
+        // columns as unreferenced (`VM_RAND_READ`) and eliminating per-query VMA lock syscalls.
         let biophys_desc = header.descriptor(SectionKind::BiophysIndex);
         let biophys_off = biophys_desc.offset as usize;
         let biophys_zones_span = if let Some(bv) = view.soa_biophys() {
             let cols_span = bv.all_columns_relative_span();
-            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+            MmapSliceOwner::advise_hugepage_span(
                 mmap,
                 biophys_off.saturating_add(cols_span.start),
-                biophys_off.saturating_add(cols_span.end),
-                AccessPatternHint::RestoreRandom,
+                cols_span.len(),
             );
             let zones_span = bv.zones_relative_span();
             MmapSliceOwner::advise_hugepage_span(
@@ -956,6 +940,11 @@ impl VaultStorage for LocalMmapStorage {
     }
 
     #[inline]
+    fn advise_willneed_extents(&self, extents: &[ByteExtent]) {
+        MmapSliceOwner::advise_willneed_extents_coalesced(&self.delta_shards, extents);
+    }
+
+    #[inline]
     fn advise_acc_bucket_arena_access(&self, rel_span: Range<usize>, hint: AccessPatternHint) {
         if rel_span.is_empty() {
             return;
@@ -968,62 +957,6 @@ impl VaultStorage for LocalMmapStorage {
             meta_off.saturating_add(rel_span.end),
             hint,
         );
-    }
-
-    #[inline]
-    fn advise_biophys_columns_access(&self, mask: BiophysColumnMask, hint: AccessPatternHint) {
-        if mask.is_empty() {
-            return;
-        }
-        let view = PinnedIndexView::from_validated(self.index_bytes());
-        let Some(biophys_view) = view.soa_biophys() else {
-            return;
-        };
-        let biophys_off = view.header().descriptor(SectionKind::BiophysIndex).offset as usize;
-        let mut run_range: Option<Range<usize>> = None;
-        for col_id in BiophysicsColumnId::ALL {
-            if !mask.contains(col_id) {
-                if let Some(r) = run_range.take() {
-                    MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                        &self.index_mmap,
-                        biophys_off.saturating_add(r.start),
-                        biophys_off.saturating_add(r.end),
-                        hint,
-                    );
-                }
-                continue;
-            }
-            let col_span = biophys_view.column_relative_span(col_id);
-            if col_span.is_empty() {
-                continue;
-            }
-            match &mut run_range {
-                Some(r) if r.end == col_span.start => {
-                    r.end = col_span.end;
-                }
-                Some(r) => {
-                    let prev = r.clone();
-                    *r = col_span;
-                    MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                        &self.index_mmap,
-                        biophys_off.saturating_add(prev.start),
-                        biophys_off.saturating_add(prev.end),
-                        hint,
-                    );
-                }
-                None => {
-                    run_range = Some(col_span);
-                }
-            }
-        }
-        if let Some(r) = run_range {
-            MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                &self.index_mmap,
-                biophys_off.saturating_add(r.start),
-                biophys_off.saturating_add(r.end),
-                hint,
-            );
-        }
     }
 
     #[inline]
@@ -1377,6 +1310,7 @@ where
 mod tests {
     use super::*;
     use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate};
+    use pvault_core::types::BiophysicsColumnId;
 
     #[derive(Default)]
     struct MockMadviseStorage {
@@ -1427,13 +1361,6 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(("member_deltas", hint, 0));
         }
-
-        fn advise_biophys_columns_access(&self, mask: BiophysColumnMask, hint: AccessPatternHint) {
-            self.events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(("biophys_columns", hint, mask.raw_bits()));
-        }
     }
 
     #[test]
@@ -1461,13 +1388,7 @@ mod tests {
             let _g1 = ScopedSequentialGuard::centroids(&storage);
             let _g2 = ScopedSequentialGuard::centroid_entropy(&storage);
             let _g3 = ScopedSequentialGuard::member_deltas(&storage);
-            let mask = BiophysColumnMask::EMPTY
-                .with(BiophysicsColumnId::MeanResidueMass)
-                .with(BiophysicsColumnId::IsoelectricPoint);
-            let _g4 = ScopedSequentialGuard::biophys_columns(&storage, mask);
         }
-        let expected_mask =
-            BiophysicsColumnId::MeanResidueMass.bit() | BiophysicsColumnId::IsoelectricPoint.bit();
         let events = storage.take_events();
         assert_eq!(
             events,
@@ -1475,16 +1396,6 @@ mod tests {
                 ("centroids", AccessPatternHint::Sequential, 0),
                 ("centroid_entropy", AccessPatternHint::Sequential, 0),
                 ("member_deltas", AccessPatternHint::Sequential, 0),
-                (
-                    "biophys_columns",
-                    AccessPatternHint::Sequential,
-                    expected_mask
-                ),
-                (
-                    "biophys_columns",
-                    AccessPatternHint::RestoreRandom,
-                    expected_mask
-                ),
                 ("member_deltas", AccessPatternHint::RestoreRandom, 0),
                 ("centroid_entropy", AccessPatternHint::RestoreRandom, 0),
                 ("centroids", AccessPatternHint::RestoreRandom, 0),
@@ -1636,12 +1547,6 @@ mod tests {
         storage.advise_centroid_entropy_access(AccessPatternHint::RestoreRandom);
         storage.advise_member_deltas_access(AccessPatternHint::Sequential);
         storage.advise_member_deltas_access(AccessPatternHint::RestoreRandom);
-        let mask = BiophysColumnMask::EMPTY
-            .with(BiophysicsColumnId::IsoelectricPoint)
-            .with(BiophysicsColumnId::Gravy)
-            .with(BiophysicsColumnId::MeanResidueMass);
-        storage.advise_biophys_columns_access(mask, AccessPatternHint::Sequential);
-        storage.advise_biophys_columns_access(mask, AccessPatternHint::RestoreRandom);
         Ok(())
     }
 }

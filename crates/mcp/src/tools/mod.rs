@@ -262,7 +262,8 @@ impl<S: VaultStorage> McpServer<S> {
         let page_limit = params.limit.map_or(8, |l| l.min(16));
         let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
             .with_sort(sort_order)
-            .with_histograms(histogram_policy);
+            .with_histograms(histogram_policy)
+            .with_projection(mask.to_record_projection(sort_order));
         let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
         let summary = federated_filter_metadata_with_summary(targets, &spec)?;
 
@@ -462,7 +463,8 @@ impl<S: VaultStorage> McpServer<S> {
         };
         let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
             .with_sort(sort_order)
-            .with_histograms(histogram_policy);
+            .with_histograms(histogram_policy)
+            .with_projection(mask.to_record_projection(sort_order));
         spec = spec.with_page(page);
 
         let entry = if let Some(existing_hid) = bare_handle_id
@@ -753,5 +755,44 @@ mod tests {
             assert!(item.get("source_url").is_none());
             assert!(item.get("source_name").is_none());
         }
+    }
+
+    #[test]
+    fn test_filter_projection_mask_to_record_projection_invariants() {
+        use crate::protocol::{FilterIncludeField, FilterProjectionMask};
+        use pvault_query::dsl::{
+            FilterBiophysicsMode, FilterDescriptionPolicy, FilterRecordProjection, FilterSortOrder,
+        };
+
+        let acc_only = FilterProjectionMask::from_slice(&[]);
+        assert_eq!(
+            acc_only.to_record_projection(FilterSortOrder::SeqIdAsc),
+            FilterRecordProjection::HOT_INDEX_ONLY
+        );
+
+        let acc_and_biophys = FilterProjectionMask::from_slice(&[FilterIncludeField::Biophysics]);
+        assert_eq!(
+            acc_and_biophys.to_record_projection(FilterSortOrder::SeqIdAsc),
+            FilterRecordProjection::HOT_INDEX_ONLY
+        );
+        assert_eq!(
+            acc_and_biophys.to_record_projection(FilterSortOrder::GravyDesc),
+            FilterRecordProjection::new(
+                FilterDescriptionPolicy::SkipDescription,
+                FilterBiophysicsMode::ExactResidueDecode,
+            )
+        );
+
+        let with_desc = FilterProjectionMask::from_slice(&[
+            FilterIncludeField::Description,
+            FilterIncludeField::Biophysics,
+        ]);
+        assert_eq!(
+            with_desc.to_record_projection(FilterSortOrder::SeqLenDesc),
+            FilterRecordProjection::new(
+                FilterDescriptionPolicy::IncludeDescription,
+                FilterBiophysicsMode::SoaQuantizedFast,
+            )
+        );
     }
 }

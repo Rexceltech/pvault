@@ -232,6 +232,71 @@ impl BiophysicsSummaryDto {
         let max_h19 = max_hydropathy_window_19(residues);
         comp.to_summary_dto_with_max_hydro_19(max_h19)
     }
+
+    /// Reconstructs all 14 1D biophysical summary metrics in $O(1)$ directly from quantized
+    /// [`RawSeqBiophys`] fields, cluster `mean_res_mass_q`, `cys_pct_q`, and `seq_len`
+    /// without reading `.pvpack` delta arenas (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    #[inline]
+    #[must_use]
+    pub fn from_raw_seq_biophys_quantized(
+        raw: RawSeqBiophys,
+        mean_res_mass_q: u8,
+        cys_pct_q: u8,
+        seq_len: u16,
+    ) -> Self {
+        if seq_len == 0 {
+            return Self {
+                pi: 7.0,
+                ..Self::default()
+            };
+        }
+        let cys_pct = if raw.cys == 0 {
+            0.0
+        } else if raw.cys < 255 {
+            (((f32::from(raw.cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
+        } else {
+            0.5 * f32::from(cys_pct_q)
+        };
+        Self {
+            pi: (200.0 + 5.0 * f32::from(raw.pi_q)).round() / 100.0,
+            net_charge_ph74: 0.5 * f32::from(raw.charge_q),
+            gravy: (f32::from(raw.gravy_q) * 40.0).round() / 1000.0,
+            cys_count: u16::from(raw.cys),
+            cys_pct,
+            aromatic_pct: 0.5 * f32::from(raw.aromatic_pct_q),
+            trp_tyr_count: u16::from(raw.trp_tyr),
+            seq_entropy: (f32::from(raw.entropy_q) * 20.0).round() / 1000.0,
+            mw_da: f32::from(member_mw_deca_da(seq_len, mean_res_mass_q)) * 10.0,
+            aliphatic_index: 2.0 * f32::from(raw.ai_q),
+            pro_count: u16::from(raw.pro),
+            a280: (f32::from(raw.a280_q) * 20.0).round() / 1000.0,
+            fcr: (f32::from(raw.fcr_q) * 5.0).round() / 1000.0,
+            max_hydro_19: (f32::from(raw.max_hydro_19_q) * 40.0).round() / 1000.0,
+        }
+    }
+
+    /// Reconstructs all 14 1D biophysical summary metrics in $O(1)$ from [`SoaBiophysView`]
+    /// at `seq_idx` and `seq_len` without touching `.pvpack` (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    #[inline]
+    #[must_use]
+    pub fn from_soa_quantized(
+        soa: &SoaBiophysView<'_>,
+        seq_idx: usize,
+        seq_len: u16,
+    ) -> Option<Self> {
+        if seq_idx >= soa.num_seqs() {
+            return None;
+        }
+        let raw = soa.raw_seq_biophys(seq_idx);
+        let mean_res_mass_q = soa.mean_res_mass_q(seq_idx);
+        let cys_pct_q = soa.cys_pct_q(seq_idx);
+        Some(Self::from_raw_seq_biophys_quantized(
+            raw,
+            mean_res_mass_q,
+            cys_pct_q,
+            seq_len,
+        ))
+    }
 }
 
 /// Stack-allocated (`42 bytes`), zero-heap-allocation amino acid composition vector.
@@ -3690,5 +3755,14 @@ mod tests {
             let masked = soa.evaluate_chunk64_masked(&preds, &seq_lens, 0, num_seqs, active_mask);
             assert_eq!(masked, unmasked & active_mask);
         }
+
+        let dto = BiophysicsSummaryDto::from_soa_quantized(&soa, 0, seq_lens[0])
+            .expect("in-bounds seq_idx");
+        assert!((dto.pi - 2.0).abs() < 1e-5);
+        assert!(dto.mw_da > 0.0);
+        assert!(BiophysicsSummaryDto::from_soa_quantized(&soa, num_seqs, 100).is_none());
+        let empty_dto = BiophysicsSummaryDto::from_soa_quantized(&soa, 0, 0).expect("empty seq");
+        assert!((empty_dto.pi - 7.0).abs() < 1e-5);
+        assert!(empty_dto.mw_da.abs() < 1e-5);
     }
 }

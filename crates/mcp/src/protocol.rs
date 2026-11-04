@@ -2,7 +2,9 @@
 
 use pvault_core::types::{CentroidPos, ColumnWindow, Percentage, Residue};
 use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
-use pvault_query::dsl::FilterSortOrder;
+use pvault_query::dsl::{
+    FilterBiophysicsMode, FilterDescriptionPolicy, FilterRecordProjection, FilterSortOrder,
+};
 use pvault_query::reader::{
     AsrSubstitutionModel, ColumnConstraint, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
 };
@@ -246,6 +248,26 @@ impl FilterProjectionMask {
     #[must_use]
     pub const fn has_histograms(self) -> bool {
         (self.0 & (1u8 << (FilterIncludeField::Histograms as u8))) != 0
+    }
+
+    /// Maps this MCP projection mask and `sort_order` into a [`FilterRecordProjection`],
+    /// skipping `.pvpack` `HeaderPage` decompression when `description` is omitted and using
+    /// $O(1)$ quantized Section 6 `SoaBiophysView` metrics when `!sort_order.requires_materialized_refinement()`
+    /// (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    #[inline]
+    #[must_use]
+    pub const fn to_record_projection(self, sort_order: FilterSortOrder) -> FilterRecordProjection {
+        let description = if self.has_description() {
+            FilterDescriptionPolicy::IncludeDescription
+        } else {
+            FilterDescriptionPolicy::SkipDescription
+        };
+        let biophysics = if sort_order.requires_materialized_refinement() {
+            FilterBiophysicsMode::ExactResidueDecode
+        } else {
+            FilterBiophysicsMode::SoaQuantizedFast
+        };
+        FilterRecordProjection::new(description, biophysics)
     }
 }
 

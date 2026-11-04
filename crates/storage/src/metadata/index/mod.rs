@@ -952,6 +952,32 @@ impl MetadataIndex {
         self.data.num_seqs <= 0x00FF_FFFF
     }
 
+    /// Returns the external `.pvpack` [`ByteExtent`] backing the 128-sequence compressed header page
+    /// for `seq_id` when header pages are stored externally (`page_arena_span.is_empty()`), or `None`
+    /// when headers are inline or `seq_id` is out of bounds (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    #[inline]
+    #[must_use]
+    pub fn external_header_page_extent(&self, seq_id: SeqId) -> Option<ByteExtent> {
+        let idx = seq_id.get() as usize;
+        if idx >= self.data.num_seqs as usize
+            || !self.data.page_arena_span.is_empty()
+            || self.data.page_dir_count == 0
+        {
+            return None;
+        }
+        let page_idx = idx / Self::SEQS_PER_HEADER_PAGE;
+        let (pack_off, comp_len) = self.page_external_pack_span(page_idx)?;
+        if comp_len == 0 {
+            return None;
+        }
+        let len_u32 = u32::try_from(comp_len).ok()?;
+        Some(ByteExtent::new(
+            ShardId::MONOLITHIC,
+            pack_off as u64,
+            len_u32,
+        ))
+    }
+
     /// Decompresses the 128-sequence binary-encoded header page for `seq_id` and invokes `f(accession, raw_description)`
     /// in $O(1)$ time (`~2.4 µs`, `0 B` persistent RAM), with a 1-slot thread-local page cache for sequential cluster scans.
     fn with_seq_page_line<R, F>(&self, seq_id: SeqId, f: F) -> anyhow::Result<R>

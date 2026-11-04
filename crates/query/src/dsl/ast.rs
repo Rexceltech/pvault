@@ -1456,6 +1456,102 @@ pub enum FilterHistogramPolicy {
 
 const _: () = assert!(core::mem::size_of::<Option<FilterHistogramPolicy>>() == 1);
 
+/// Controls whether Phase 2 page materialization decompresses 128-sequence `.pvpack` `HeaderPage`s
+/// to populate `FilteredSeqRecordDto::description` or resolves `accession` directly from hot
+/// Section 4 `acc_bucket_arena` (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterDescriptionPolicy {
+    /// Decompress the header page to populate both `accession` and `description` (default).
+    #[default]
+    IncludeDescription = 1,
+    /// Resolve `accession` directly from hot Section 4 (`get_accession`) and set `description` to `""`,
+    /// avoiding `.pvpack` `HeaderPage` decompression.
+    SkipDescription = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterDescriptionPolicy>>() == 1);
+
+/// Controls how Phase 2 page materialization populates `FilteredSeqRecordDto::biophysics`
+/// (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterBiophysicsMode {
+    /// Populate `BiophysicsSummaryDto` in $O(1)$ directly from hot Section 6 `SoaBiophysView` quantized
+    /// columns (`BiophysicsSummaryDto::from_soa_quantized`) without touching `.pvpack` `DeltaArena`
+    /// when `!sort.requires_materialized_refinement()` (automatically upgrades to exact residue decode
+    /// when `sort.requires_materialized_refinement()` is `true` or Section 6 is absent).
+    #[default]
+    SoaQuantizedFast = 1,
+    /// Always reconstruct exact member residue sequences from `.pvpack` `DeltaArena` / `.p3d` and compute
+    /// exact residue-level `BiophysicsSummaryDto` even when `!sort.requires_materialized_refinement()`.
+    ExactResidueDecode = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterBiophysicsMode>>() == 1);
+
+/// Cohesive Phase 2 record projection configuration for [`FilterPageRequest`] (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FilterRecordProjection {
+    #[serde(default)]
+    pub description: FilterDescriptionPolicy,
+    #[serde(default)]
+    pub biophysics: FilterBiophysicsMode,
+}
+
+impl FilterRecordProjection {
+    /// Standard interactive projection: includes `description` (with coalesced `.pvpack` `HeaderPage`
+    /// `MADV_WILLNEED` prefetching) and uses $O(1)$ `SoaBiophysView` quantized biophysics unless
+    /// `sort.requires_materialized_refinement()` requires exact residue-decoded tie-breaking.
+    pub const FULL: Self = Self {
+        description: FilterDescriptionPolicy::IncludeDescription,
+        biophysics: FilterBiophysicsMode::SoaQuantizedFast,
+    };
+
+    /// Full exact projection: includes `description` and unconditionally decodes residue sequences
+    /// from `.pvpack` `DeltaArena` / `.p3d` for exact float `BiophysicsSummaryDto`.
+    pub const FULL_EXACT: Self = Self {
+        description: FilterDescriptionPolicy::IncludeDescription,
+        biophysics: FilterBiophysicsMode::ExactResidueDecode,
+    };
+
+    /// Fast hot-index-only projection resolving `accession` from Section 4 and `biophysics` from Section 6
+    /// `SoaBiophysView` without touching `.pvpack`.
+    pub const HOT_INDEX_ONLY: Self = Self {
+        description: FilterDescriptionPolicy::SkipDescription,
+        biophysics: FilterBiophysicsMode::SoaQuantizedFast,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        description: FilterDescriptionPolicy,
+        biophysics: FilterBiophysicsMode,
+    ) -> Self {
+        Self {
+            description,
+            biophysics,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn includes_description(self) -> bool {
+        matches!(
+            self.description,
+            FilterDescriptionPolicy::IncludeDescription
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn requires_exact_biophysics(self) -> bool {
+        matches!(self.biophysics, FilterBiophysicsMode::ExactResidueDecode)
+    }
+}
+
 /// Bounded pagination and sort parameters (`offset` + `limit` + `sort`) for lazy `RoaringBitmap` materialization.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterPageRequest {
@@ -1465,6 +1561,8 @@ pub struct FilterPageRequest {
     pub sort: FilterSortOrder,
     #[serde(default)]
     pub histograms: FilterHistogramPolicy,
+    #[serde(default)]
+    pub projection: FilterRecordProjection,
 }
 
 impl Default for FilterPageRequest {
@@ -1474,6 +1572,7 @@ impl Default for FilterPageRequest {
             limit: DEFAULT_FILTER_PAGE_LIMIT,
             sort: FilterSortOrder::SeqIdAsc,
             histograms: FilterHistogramPolicy::IncludeHistograms,
+            projection: FilterRecordProjection::FULL,
         }
     }
 }
@@ -1488,6 +1587,7 @@ impl FilterPageRequest {
             limit,
             sort,
             histograms: FilterHistogramPolicy::IncludeHistograms,
+            projection: FilterRecordProjection::FULL,
         }
     }
 
@@ -1503,6 +1603,7 @@ impl FilterPageRequest {
             limit: clamped,
             sort: FilterSortOrder::SeqIdAsc,
             histograms: FilterHistogramPolicy::IncludeHistograms,
+            projection: FilterRecordProjection::FULL,
         }
     }
 
@@ -1515,6 +1616,7 @@ impl FilterPageRequest {
             limit: 0,
             sort: FilterSortOrder::SeqIdAsc,
             histograms: FilterHistogramPolicy::IncludeHistograms,
+            projection: FilterRecordProjection::FULL,
         }
     }
 
@@ -1531,6 +1633,30 @@ impl FilterPageRequest {
     #[must_use]
     pub const fn with_histograms(mut self, histograms: FilterHistogramPolicy) -> Self {
         self.histograms = histograms;
+        self
+    }
+
+    /// Overrides the Phase 2 record projection policy for this page request.
+    #[inline]
+    #[must_use]
+    pub const fn with_projection(mut self, projection: FilterRecordProjection) -> Self {
+        self.projection = projection;
+        self
+    }
+
+    /// Overrides the Phase 2 description resolution policy for this page request.
+    #[inline]
+    #[must_use]
+    pub const fn with_description_policy(mut self, description: FilterDescriptionPolicy) -> Self {
+        self.projection.description = description;
+        self
+    }
+
+    /// Overrides the Phase 2 biophysics computation mode for this page request.
+    #[inline]
+    #[must_use]
+    pub const fn with_biophysics_mode(mut self, biophysics: FilterBiophysicsMode) -> Self {
+        self.projection.biophysics = biophysics;
         self
     }
 }

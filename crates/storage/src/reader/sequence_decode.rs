@@ -104,6 +104,26 @@ impl<S: VaultStorage> VaultReader<S> {
         Ok(profile)
     }
 
+    /// Returns the `.pvpack` [`ByteExtent`] for a non-centroid cluster member `seq_id`,
+    /// or `None` if `seq_id` is a cluster centroid or out of bounds (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    #[inline]
+    #[must_use]
+    pub fn member_delta_extent(&self, seq_id: SeqId) -> Option<ByteExtent> {
+        let view = self.index_view();
+        let cluster_id = view.cluster_id_for_seq(seq_id)?;
+        let cluster_meta = view.cluster_meta(cluster_id)?;
+        let (_, role) = view.resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)?;
+        let ClusterMemberRole::DeltaRecord { offset, byte_len } = role else {
+            return None;
+        };
+        let shard = cluster_meta.delta_shard_id()?;
+        Some(ByteExtent::new(
+            shard,
+            cluster_meta.delta_block_offset + offset.as_u64(),
+            u32::from(byte_len),
+        ))
+    }
+
     /// Decodes a single sequence `SeqId` using the 3-stage `Plan -> Fetch -> Decode` pipeline.
     pub fn decode_sequence(&self, seq_id: SeqId) -> anyhow::Result<Vec<Residue>> {
         let view = self.index_view();

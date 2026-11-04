@@ -23,9 +23,8 @@ use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::{
-    BiophysColumnMask, ClusterId, DatasetProvenance, FamilyId, LengthBucket, PfamTier,
-    ProvenanceView, RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SeqId,
-    TaxId,
+    ClusterId, DatasetProvenance, FamilyId, LengthBucket, PfamTier, ProvenanceView,
+    RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SeqId, TaxId,
 };
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
@@ -278,16 +277,6 @@ impl<S: VaultStorage> VaultReader<S> {
     #[inline]
     pub fn scoped_sequential_member_deltas(&self) -> ScopedSequentialGuard<'_> {
         ScopedSequentialGuard::member_deltas(&self.storage)
-    }
-
-    /// Acquires an RAII guard that promotes the selected Section 7 `BiophysIndex` columns in `mask`
-    /// to `MADV_SEQUENTIAL` and restores `MADV_RANDOM` on drop (`INV-MADVISE-BIOPHYS-MASK-4`).
-    #[inline]
-    pub fn scoped_sequential_biophys_columns(
-        &self,
-        mask: BiophysColumnMask,
-    ) -> ScopedSequentialGuard<'_> {
-        ScopedSequentialGuard::biophys_columns(&self.storage, mask)
     }
 
     #[inline]

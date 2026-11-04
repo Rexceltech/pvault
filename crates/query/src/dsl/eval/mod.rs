@@ -105,6 +105,14 @@ fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
     }
 }
 
+/// Resolved Phase 2 materialization policy after combining [`FilterRecordProjection`],
+/// [`FilterSortOrder::requires_materialized_refinement`], and Section 6 availability.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PageMaterializationMode {
+    include_description: bool,
+    need_exact_biophysics: bool,
+}
+
 impl<S: VaultStorage> VaultService<S> {
     #[inline]
     pub(super) fn full_universe_bitmap(&self) -> RoaringBitmap {
@@ -457,6 +465,15 @@ impl<S: VaultStorage> VaultService<S> {
         if selected_raw_ids.is_empty() {
             return Ok(Vec::new());
         }
+        let mode = PageMaterializationMode {
+            include_description: page.projection.includes_description(),
+            need_exact_biophysics: page.sort.requires_materialized_refinement()
+                || page.projection.requires_exact_biophysics()
+                || self.reader().soa_biophys().is_none(),
+        };
+        if mode.include_description || mode.need_exact_biophysics {
+            self.prefetch_filter_page_pvpack_extents(&selected_raw_ids, mode);
+        }
         let mut records = if selected_raw_ids.len() >= 8 {
             let chunk_len = selected_raw_ids
                 .len()
@@ -464,10 +481,10 @@ impl<S: VaultStorage> VaultService<S> {
                 .max(4);
             selected_raw_ids
                 .par_chunks(chunk_len)
-                .flat_map_iter(|chunk| self.materialize_filter_page_chunk(chunk))
+                .flat_map_iter(|chunk| self.materialize_filter_page_chunk(chunk, mode))
                 .collect()
         } else {
-            self.materialize_filter_page_chunk(&selected_raw_ids)
+            self.materialize_filter_page_chunk(&selected_raw_ids, mode)
         };
         if page.sort.requires_materialized_refinement() && records.len() > 1 {
             records.sort_by(|a, b| page.sort.compare_records(a, b));
@@ -475,17 +492,57 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(records)
     }
 
-    fn materialize_filter_page_chunk(&self, raw_ids: &[u32]) -> Vec<FilteredSeqRecordDto> {
+    fn prefetch_filter_page_pvpack_extents(&self, raw_ids: &[u32], mode: PageMaterializationMode) {
         let reader = self.reader();
-        let view = reader.index_view();
         let meta = reader.metadata();
-        let p3d_bridge = self.structure_vault().and_then(|p3d| {
+        let p3d_acc_matches = self.structure_vault().and_then(|p3d| {
             if p3d.has_packed_residues() {
-                Some((p3d.as_ref(), self.warm_p3d_join_bitmaps()?))
+                Some(&self.warm_p3d_join_bitmaps()?.acc_matches)
             } else {
                 None
             }
         });
+        let mut extents = Vec::with_capacity(raw_ids.len().saturating_mul(2));
+        for &raw_id in raw_ids {
+            let Some(seq_id) = SeqId::new(raw_id) else {
+                continue;
+            };
+            if mode.include_description
+                && let Some(ext) = meta.external_header_page_extent(seq_id)
+            {
+                extents.push(ext);
+            }
+            if mode.need_exact_biophysics
+                && !p3d_acc_matches.is_some_and(|bm| bm.contains(raw_id))
+                && let Some(ext) = reader.member_delta_extent(seq_id)
+            {
+                extents.push(ext);
+            }
+        }
+        if !extents.is_empty() {
+            reader.storage().advise_willneed_extents(&extents);
+        }
+    }
+
+    fn materialize_filter_page_chunk(
+        &self,
+        raw_ids: &[u32],
+        mode: PageMaterializationMode,
+    ) -> Vec<FilteredSeqRecordDto> {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta = reader.metadata();
+        let soa_opt = (!mode.need_exact_biophysics)
+            .then(|| view.soa_biophys())
+            .flatten();
+        let p3d_bridge = mode
+            .need_exact_biophysics
+            .then(|| {
+                let p3d = self.structure_vault()?;
+                let table = p3d.packed_residue_table()?;
+                Some((table, self.warm_p3d_join_bitmaps()?))
+            })
+            .flatten();
         let is_monotonic = raw_ids.windows(2).all(|w| w[0] <= w[1]);
         let mut cursor_join_idx = 0usize;
         let mut records = Vec::with_capacity(raw_ids.len());
@@ -502,44 +559,36 @@ impl<S: VaultStorage> VaultService<S> {
                 let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
                     continue;
                 };
-                let (accession, description) = meta
-                    .get_header(seq_id)
-                    .unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()));
+                let (accession, description) = if mode.include_description {
+                    meta.get_header(seq_id)
+                        .unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()))
+                } else {
+                    let acc = meta
+                        .get_accession(seq_id)
+                        .unwrap_or_else(|_| format!("seq_{raw_id}"));
+                    (acc, String::new())
+                };
                 let tax_id = meta.seq_tax_id(seq_id).map(TaxId::get);
                 let (family_id, family_name) = match reader.family_for_cluster(cluster_id) {
                     Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
                     None => (None, None),
                 };
-                let unpacked_via_p3d = p3d_bridge.is_some_and(|(p3d, join_idx)| {
-                    if !join_idx.acc_matches.contains(raw_id) {
-                        return false;
-                    }
-                    let mut local_cursor = if is_monotonic { cursor_join_idx } else { 0 };
-                    let res = join_idx
-                        .lookup_anchored_seq_entry_from(seq_id, &mut local_cursor)
-                        .and_then(|je| {
-                            p3d.resolve_residue_slice(
-                                je.chain_id,
-                                je.chain_start_0based,
-                                je.slice_len,
-                            )
-                        })
-                        .is_some_and(|slice| slice.unpack_into(seq_scratch));
-                    cursor_join_idx = local_cursor;
-                    res
-                });
-                let biophysics = if unpacked_via_p3d
-                    || reader
-                        .decode_sequence_with_cluster_cache(
-                            seq_id,
-                            &mut seq_cluster_cache,
-                            seq_scratch,
-                        )
-                        .is_ok()
-                {
-                    BiophysicsSummaryDto::from_residues(seq_scratch)
+                let biophysics = if let Some(ref soa) = soa_opt
+                    && let Some(dto) = BiophysicsSummaryDto::from_soa_quantized(
+                        soa,
+                        raw_id as usize,
+                        entry.seq_len,
+                    ) {
+                    dto
                 } else {
-                    BiophysicsSummaryDto::default()
+                    self.decode_exact_page_record_biophysics(
+                        seq_id,
+                        p3d_bridge.as_ref(),
+                        is_monotonic,
+                        &mut cursor_join_idx,
+                        &mut seq_cluster_cache,
+                        seq_scratch,
+                    )
                 };
                 let has_3d = self.has_3d_for_seq(seq_id);
 
@@ -562,6 +611,49 @@ impl<S: VaultStorage> VaultService<S> {
             }
         });
         records
+    }
+
+    fn decode_exact_page_record_biophysics(
+        &self,
+        seq_id: SeqId,
+        p3d_bridge: Option<&(
+            crate::p3d::P3dPackedResidueTable<'_>,
+            &crate::service::P3dJoinIndex,
+        )>,
+        is_monotonic: bool,
+        cursor_join_idx: &mut usize,
+        seq_cluster_cache: &mut Option<(ClusterId, CentroidProfile, Bytes)>,
+        seq_scratch: &mut Vec<Residue>,
+    ) -> BiophysicsSummaryDto {
+        let raw_id = seq_id.get();
+        let unpacked_via_p3d = p3d_bridge.is_some_and(|(p3d_table, join_idx)| {
+            if !join_idx.acc_matches.contains(raw_id) {
+                return false;
+            }
+            let mut local_cursor = if is_monotonic { *cursor_join_idx } else { 0 };
+            let res = join_idx
+                .lookup_anchored_seq_entry_from(seq_id, &mut local_cursor)
+                .and_then(|je| {
+                    p3d_table.resolve_residue_slice(
+                        je.chain_id,
+                        je.chain_start_0based,
+                        je.slice_len,
+                    )
+                })
+                .is_some_and(|slice| slice.unpack_into(seq_scratch));
+            *cursor_join_idx = local_cursor;
+            res
+        });
+        if unpacked_via_p3d
+            || self
+                .reader()
+                .decode_sequence_with_cluster_cache(seq_id, seq_cluster_cache, seq_scratch)
+                .is_ok()
+        {
+            BiophysicsSummaryDto::from_residues(seq_scratch)
+        } else {
+            BiophysicsSummaryDto::default()
+        }
     }
 
     #[inline]

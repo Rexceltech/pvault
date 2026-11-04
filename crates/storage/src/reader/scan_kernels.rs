@@ -938,12 +938,6 @@ impl<S: VaultStorage> VaultReader<S> {
         FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
     {
         let cfg = ctx.cfg;
-        let _biophys_guard =
-            (!cfg.only_centroids() && !cfg.compiled_biophys.is_empty()).then(|| {
-                self.scoped_sequential_biophys_columns(CompiledBiophysPredicate::column_mask(
-                    cfg.compiled_biophys,
-                ))
-            });
         let _deltas_guard = (!cfg.only_centroids() && cfg.needs_member_deltas())
             .then(|| self.scoped_sequential_member_deltas());
         let clusters = ctx.view.clusters();
@@ -1003,15 +997,6 @@ impl<S: VaultStorage> VaultReader<S> {
     {
         let cfg = ctx.cfg;
         let num_seqs = ctx.seq_lens.len() as u64;
-        // Promote active 1 B/seq BiophysIndex columns to MADV_SEQUENTIAL when candidate density
-        // averages at least 16 candidates per 4 KB OS page (`base_bm.len() * 256 >= num_seqs`).
-        let _biophys_guard = (!cfg.compiled_biophys.is_empty()
-            && base_bm.len().saturating_mul(256) >= num_seqs)
-            .then(|| {
-                self.scoped_sequential_biophys_columns(CompiledBiophysPredicate::column_mask(
-                    cfg.compiled_biophys,
-                ))
-            });
         let clusters = ctx.view.clusters();
         let zones = ctx.soa.zones();
         let strategy = RangeAClusterScanStrategy::from_density(range_a_len, clusters.len());
