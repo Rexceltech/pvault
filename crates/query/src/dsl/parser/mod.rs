@@ -265,6 +265,7 @@ impl<'a> Parser<'a> {
                 Ok(FieldPredicate::Has3d(ConformationFilter::from_bool(b)))
             }
             "tier" | "pfam_tier" => self.parse_pfam_tier_predicate(field_raw),
+            "arch" | "domain_arch" => self.parse_domain_arch_predicate(field_raw),
 
             // Tier 1
             "cluster_size" | "member_count" | "members" => {
@@ -435,7 +436,7 @@ impl<'a> Parser<'a> {
             return Ok(FieldPredicate::Biophysics1d { metric, pred });
         }
         anyhow::bail!(
-            "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, clade, clade_id, species, family, tier, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, min_plddt, resolution, source, license, cofactor, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
+            "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, clade, clade_id, species, family, tier, arch, domain_arch, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, min_plddt, resolution, source, license, cofactor, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
         )
     }
 }

@@ -19,8 +19,93 @@ pub use pvault_storage::p3d::{
 use rayon::prelude::*;
 
 impl<S: VaultStorage> VaultService<S> {
+    #[inline]
+    fn into_resolved_sequence_ensemble_3d(
+        resolved: crate::p3d::ResolvedP3dChain,
+    ) -> ResolvedSequenceEnsemble3D {
+        ResolvedSequenceEnsemble3D {
+            source: EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: resolved.chain_id,
+            },
+            ensemble: resolved.ensemble,
+            states_3di: Some(resolved.states_3di),
+            span: Some(resolved.span),
+            full_chain_len: Some(resolved.full_chain_len),
+            mean_plddt: Some(resolved.mean_plddt),
+            primary_accession: Some(resolved.accession),
+            secondary_accession: resolved.secondary_accession,
+            structure_source: Some(resolved.source),
+            license: Some(resolved.license),
+            bound_cofactors: resolved.bound_cofactors,
+            cofactor_contact_positions: resolved.cofactor_contact_positions,
+        }
+    }
+
+    /// Resolves `chain_id` to its primary `.pvault` [`SeqId`] in $O(1)$ (`~2 ns`) via co-indexed identity
+    /// or `.p3djoin`'s `chain_to_seq_id` reverse map (`INV-P3DJOIN-BIDIRECTIONAL`).
+    #[inline]
+    #[must_use]
+    pub fn seq_id_for_p3d_chain(&self, chain_id: P3dChainId) -> Option<SeqId> {
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            return join_idx.seq_id_for_chain(chain_id);
+        }
+        if self.is_coindexed_p3d() {
+            let sid = SeqId::new(chain_id.get())?;
+            return self.reader.seq_entry(sid).map(|_| sid);
+        }
+        None
+    }
+
+    /// Resolves `seq_id` to its highest-priority [`P3dJoinEntry`] via $O(\log K)$ binary search (`~20 ns`)
+    /// over `.p3djoin`'s sorted `(pvault_seq_id, chain_id)` table (`INV-P3DJOIN-POINT-RESOLVE`).
+    #[inline]
+    #[must_use]
+    pub fn resolve_p3d_chain_for_seq(&self, seq_id: SeqId) -> Option<P3dJoinEntry> {
+        let p3d = self.structure_vault.as_ref()?;
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            let raw_id = seq_id.get();
+            let start = join_idx.seq_to_chain.partition_point_seq_id(raw_id);
+            let first = join_idx.seq_to_chain.entry_at(start)?;
+            if first.pvault_seq_id != raw_id {
+                return None;
+            }
+            let second = join_idx.seq_to_chain.entry_at(start + 1);
+            if second.is_none_or(|e| e.pvault_seq_id != raw_id) {
+                return Some(first);
+            }
+            let target_len = self.reader.seq_entry(seq_id).map(|e| e.seq_len);
+            let mut best = first;
+            let mut best_key = (
+                u8::from(!first.is_anchored()),
+                p3d.chain_priority_key(first.chain_id, target_len),
+            );
+            let mut idx = start + 1;
+            while let Some(cand) = join_idx.seq_to_chain.entry_at(idx) {
+                if cand.pvault_seq_id != raw_id {
+                    break;
+                }
+                let key = (
+                    u8::from(!cand.is_anchored()),
+                    p3d.chain_priority_key(cand.chain_id, target_len),
+                );
+                if key < best_key {
+                    best = cand;
+                    best_key = key;
+                }
+                idx += 1;
+            }
+            return Some(best);
+        }
+        if self.is_coindexed_p3d() {
+            let cid = P3dChainId::new(seq_id.get())?;
+            let entry = p3d.index_view().chain_entry(cid)?;
+            return Some(P3dJoinEntry::anchored(seq_id.get(), cid, 0, entry.span_len));
+        }
+        None
+    }
+
     /// Resolves the 3D conformational ensemble and precomputed `3Di` state sequence for `seq_id`
-    /// exclusively from the attached `.p3d` Structural Vault (`INV-AUTHENTIC-3D-ONLY`).
+    /// exclusively from the attached `.p3d` Structural Vault (`INV-AUTHENTIC-3D-ONLY`, `INV-P3DJOIN-POINT-RESOLVE`).
     pub fn resolve_sequence_ensemble_3d(
         &self,
         seq_id: SeqId,
@@ -33,26 +118,56 @@ impl<S: VaultStorage> VaultService<S> {
                 seq_id.get()
             )
         })?;
-        if self.is_coindexed_p3d()
-            && let Some(chain_id) = pvault_core::types::P3dChainId::new(seq_id.get())
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            let mut run_entries = Vec::new();
+            join_idx.collect_entries_for_seq(seq_id, &mut run_entries);
+            if !run_entries.is_empty() {
+                let target_len = u16::try_from(seq_residues.len()).ok();
+                if run_entries.len() > 1 {
+                    run_entries.sort_by_key(|&e| {
+                        (
+                            u8::from(!e.is_anchored()),
+                            p3d.chain_priority_key(e.chain_id, target_len),
+                        )
+                    });
+                }
+                for entry in run_entries {
+                    let Ok(mut resolved) = p3d.load_chain(entry.chain_id) else {
+                        continue;
+                    };
+                    let full_len = usize::from(resolved.span.len.get());
+                    if entry.is_anchored() {
+                        let s0 = usize::from(entry.chain_start_0based);
+                        let e0 = s0.saturating_add(usize::from(entry.slice_len));
+                        if s0 == 0 && e0 == full_len {
+                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
+                        }
+                        if e0 <= full_len && resolved.slice_to_range(s0..e0) {
+                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
+                        }
+                    } else {
+                        let seq_len = seq_residues.len();
+                        if seq_len == full_len {
+                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
+                        }
+                        if seq_len > 0
+                            && seq_len < full_len
+                            && let Some(start) = resolved
+                                .residues
+                                .windows(seq_len)
+                                .position(|w| w == seq_residues)
+                            && resolved.slice_to_range(start..start + seq_len)
+                        {
+                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
+                        }
+                    }
+                }
+            }
+        } else if self.is_coindexed_p3d()
+            && let Some(chain_id) = P3dChainId::new(seq_id.get())
             && let Ok(resolved) = p3d.load_chain(chain_id)
         {
-            return Ok(ResolvedSequenceEnsemble3D {
-                source: EnsembleResolutionSource::LinkedStructureVault {
-                    chain_id: resolved.chain_id,
-                },
-                ensemble: resolved.ensemble,
-                states_3di: Some(resolved.states_3di),
-                span: Some(resolved.span),
-                full_chain_len: Some(resolved.full_chain_len),
-                mean_plddt: Some(resolved.mean_plddt),
-                primary_accession: Some(resolved.accession),
-                secondary_accession: resolved.secondary_accession,
-                structure_source: Some(resolved.source),
-                license: Some(resolved.license),
-                bound_cofactors: resolved.bound_cofactors,
-                cofactor_contact_positions: resolved.cofactor_contact_positions,
-            });
+            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
         }
         let seq_hash = SeqHash64::compute(seq_residues);
         let acc = self.reader.metadata().get_accession(seq_id).ok();
@@ -61,22 +176,7 @@ impl<S: VaultStorage> VaultService<S> {
             accession: acc.as_deref(),
             target_residues: seq_residues,
         })? {
-            return Ok(ResolvedSequenceEnsemble3D {
-                source: EnsembleResolutionSource::LinkedStructureVault {
-                    chain_id: resolved.chain_id,
-                },
-                ensemble: resolved.ensemble,
-                states_3di: Some(resolved.states_3di),
-                span: Some(resolved.span),
-                full_chain_len: Some(resolved.full_chain_len),
-                mean_plddt: Some(resolved.mean_plddt),
-                primary_accession: Some(resolved.accession),
-                secondary_accession: resolved.secondary_accession,
-                structure_source: Some(resolved.source),
-                license: Some(resolved.license),
-                bound_cofactors: resolved.bound_cofactors,
-                cofactor_contact_positions: resolved.cofactor_contact_positions,
-            });
+            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
         }
 
         anyhow::bail!(

@@ -792,6 +792,11 @@ impl PfamTier {
     }
 }
 
+/// Flag bit in [`RawDomSidecarDirectory::flags`] indicating that 64-byte-aligned trailing
+/// protein-to-domain CSR arrays (`seq_to_protein_id`, `protein_dom_offsets`, `protein_dom_seq_ids`)
+/// are present (`INV-PDOM-PROTEIN-CSR`, `RM-81`).
+pub const PDOM_FLAG_PROTEIN_CSR: u32 = 1 << 0;
+
 /// 128-byte (`2 CPU cache lines`) internal directory header inside `dom.pdom` immediately following [`SidecarHeader`].
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -807,7 +812,11 @@ pub struct RawDomSidecarDirectory {
     pub seed_bitmap_len: u32,
     pub rp15_bitmap_len: u32,
     pub rp35_bitmap_len: u32,
-    pub reserved: [u32; 15],
+    pub num_proteins: u32,
+    pub seq_to_protein_id_offset: u64,
+    pub protein_dom_offsets_offset: u64,
+    pub protein_dom_seq_ids_offset: u64,
+    pub reserved: [u32; 8],
 }
 
 const _: () = assert!(core::mem::size_of::<RawDomSidecarDirectory>() == 128);

@@ -394,6 +394,38 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .chain_cofactor_contact_positions(chain_id.get() as usize)
     }
 
+    /// Computes the $O(1)$ zero-copy priority sort key for `cid` using Section 1 (`ChainJoinDir`)
+    /// and Section 4 (`SoaStructure3dView`) so experimental chains (`WwPdb` with lowest resolution, then `Scope40`)
+    /// take priority over predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
+    #[inline]
+    #[must_use]
+    pub fn chain_priority_key(
+        &self,
+        cid: P3dChainId,
+        target_seq_len: Option<u16>,
+    ) -> (u8, u16, u8, std::cmp::Reverse<u16>, u32) {
+        let view = self.index_view();
+        let soa = view.soa_3d();
+        let chains = view.chains();
+        let c_idx = cid.get() as usize;
+        let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+        let span_len = chains.get(c_idx).map_or(0, |e| e.span_len);
+        let exact_len_rank = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
+        let quality_key: u16 = if src.is_experimental() {
+            let r = soa.resolution_hundredths_at(c_idx);
+            if r == 0 { u16::MAX } else { r }
+        } else {
+            u16::from(100u8.saturating_sub(soa.mean_plddt_q(c_idx)))
+        };
+        (
+            src.priority_rank(),
+            quality_key,
+            exact_len_rank,
+            std::cmp::Reverse(span_len),
+            cid.get(),
+        )
+    }
+
     /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using Section 1 (`ChainJoinDir`)
     /// and Section 4 (`SoaStructure3dView`) so experimental chains (`WwPdb` with lowest resolution, then `Scope40`)
     /// take priority over predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
@@ -405,28 +437,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         if candidates.len() <= 1 {
             return;
         }
-        let view = self.index_view();
-        let soa = view.soa_3d();
-        let chains = view.chains();
-        candidates.sort_by_key(|&cid| {
-            let c_idx = cid.get() as usize;
-            let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
-            let span_len = chains.get(c_idx).map_or(0, |e| e.span_len);
-            let exact_len_rank = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
-            let quality_key: u16 = if src.is_experimental() {
-                let r = soa.resolution_hundredths_at(c_idx);
-                if r == 0 { u16::MAX } else { r }
-            } else {
-                u16::from(100u8.saturating_sub(soa.mean_plddt_q(c_idx)))
-            };
-            (
-                src.priority_rank(),
-                quality_key,
-                exact_len_rank,
-                std::cmp::Reverse(span_len),
-                cid.get(),
-            )
-        });
+        candidates.sort_by_key(|&cid| self.chain_priority_key(cid, target_seq_len));
     }
 
     /// Resolves a [`ChainLookupQuery`] (`seq_hash`, optional `.pvault` `accession`, and `target_residues`)

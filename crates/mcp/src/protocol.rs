@@ -1028,12 +1028,12 @@ fn schema_lookup_accession() -> Value {
 fn schema_filter_metadata() -> Value {
     json!({
         "name": "pvault_filter_metadata",
-        "description": "SQL-style WHERE filter across metadata, biophysics, and motifs (motif = '...'), returning a ResultSetHandleId and preview rows.",
+        "description": "SQL-style WHERE filter across metadata, biophysics, arch, and motifs, returning a ResultSetHandleId and preview rows.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "vault": { "type": "string", "description": "Vault name, 'all', or 'v1,v2'." },
-                "where": { "type": "string", "description": "Filter (e.g. \"tax_id = 9606 AND description ~= 'kinase'\", or \"@h_0001\")." },
+                "where": { "type": "string", "description": "Filter (e.g. \"tax_id = 9606 AND description ~= 'kinase' AND arch = 'SH2~SH3'\", or \"@h_0001\")." },
                 "offset": { "type": "integer", "description": "0-based page offset." },
                 "limit": { "type": "integer", "description": "Preview rows (0..=16)." },
                 "sort": { "type": "string", "description": "Sort: seq_id_asc, len_desc, pct_id_desc, members_desc, gravy_asc, pi_asc, charge_desc, mw_desc." },

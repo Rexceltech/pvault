@@ -291,6 +291,81 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
                 black_box(pdb.len())
             });
         });
+
+        c.bench_function("p3d_swissprot_p3djoin_resolve_p3d_chain_for_seq", |b| {
+            let seed_svc = common::pfam_seed_service_with_3d();
+            let has_3d_bm = seed_svc
+                .evaluate_filter_expr(
+                    &pvault_query::dsl::FilterExpr::parse("has_3d = true").expect("parse has_3d"),
+                )
+                .expect("eval has_3d");
+            let target_seq_id = has_3d_bm
+                .iter()
+                .filter_map(SeqId::new)
+                .find(|&sid| seed_svc.resolve_p3d_chain_for_seq(sid).is_some())
+                .expect("at least one p3djoin-mapped sequence in pfam_a");
+            b.iter(|| {
+                let hit = seed_svc.resolve_p3d_chain_for_seq(black_box(target_seq_id));
+                black_box(hit)
+            });
+        });
+
+        c.bench_function("p3d_swissprot_p3djoin_seq_id_for_p3d_chain", |b| {
+            let seed_svc = common::pfam_seed_service_with_3d();
+            let has_3d_bm = seed_svc
+                .evaluate_filter_expr(
+                    &pvault_query::dsl::FilterExpr::parse("has_3d = true").expect("parse has_3d"),
+                )
+                .expect("eval has_3d");
+            let target_chain_id = has_3d_bm
+                .iter()
+                .filter_map(SeqId::new)
+                .find_map(|sid| Some(seed_svc.resolve_p3d_chain_for_seq(sid)?.chain_id))
+                .expect("at least one p3djoin-mapped chain in pfam_a");
+            b.iter(|| {
+                let sid = seed_svc.seq_id_for_p3d_chain(black_box(target_chain_id));
+                black_box(sid)
+            });
+        });
+
+        c.bench_function("p3d_swissprot_p3djoin_cluster_has_3d", |b| {
+            let seed_svc = common::pfam_seed_service_with_3d();
+            let cid = pvault_core::types::ClusterId::new(0).expect("ClusterId 0");
+            b.iter(|| {
+                let has = seed_svc.cluster_has_3d(black_box(cid));
+                black_box(has)
+            });
+        });
+
+        c.bench_function("p3d_swissprot_resolve_sequence_ensemble_3d", |b| {
+            let seed_svc = common::pfam_seed_service_with_3d();
+            let has_3d_bm = seed_svc
+                .evaluate_filter_expr(
+                    &pvault_query::dsl::FilterExpr::parse("has_3d = true").expect("parse has_3d"),
+                )
+                .expect("eval has_3d");
+            let (target_seq_id, target_residues) = has_3d_bm
+                .iter()
+                .filter_map(SeqId::new)
+                .find_map(|sid| {
+                    let res = seed_svc.reader().decode_sequence(sid).ok()?;
+                    let _ = seed_svc
+                        .resolve_sequence_ensemble_3d(sid, &res, 0.25)
+                        .ok()?;
+                    Some((sid, res))
+                })
+                .expect("at least one 3D ensemble sequence in pfam_a");
+            b.iter(|| {
+                let resolved = seed_svc
+                    .resolve_sequence_ensemble_3d(
+                        black_box(target_seq_id),
+                        black_box(&target_residues),
+                        0.25,
+                    )
+                    .expect("resolve_sequence_ensemble_3d");
+                black_box(resolved.states_3di.as_ref().map_or(0, Vec::len))
+            });
+        });
     }
 }
 

@@ -191,9 +191,12 @@ fn lex_ident<'a>(input: &'a str, bytes: &[u8], start: usize, pos: &mut usize) ->
     if b != b'*' {
         while *pos < len
             && (bytes[*pos].is_ascii_alphanumeric()
-                || matches!(bytes[*pos], b'_' | b'-' | b'/' | b'%'))
+                || matches!(bytes[*pos], b'_' | b'-' | b'/' | b'%' | b'~' | b'{' | b'}'))
         {
             if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
+                break;
+            }
+            if bytes[*pos] == b'~' && *pos + 1 < len && bytes[*pos + 1] == b'=' {
                 break;
             }
             *pos += 1;

@@ -111,13 +111,12 @@ fn collect_3di_hit_pvault_seq_ids<S: VaultStorage>(
     scope_bm: Option<&RoaringBitmap>,
 ) -> Vec<u32> {
     let mut seq_ids = Vec::new();
-    if svc.is_coindexed_p3d()
-        && SeqId::new(hit.chain_id)
-            .and_then(|sid| svc.reader().seq_entry(sid))
-            .is_some()
-        && scope_bm.is_none_or(|scope| scope.contains(hit.chain_id))
+    if let Some(cid) = P3dChainId::new(hit.chain_id)
+        && let Some(sid) = svc.seq_id_for_p3d_chain(cid)
+        && scope_bm.is_none_or(|scope| scope.contains(sid.get()))
     {
-        seq_ids.push(hit.chain_id);
+        seq_ids.push(sid.get());
+        return seq_ids;
     }
     if let Ok(records) = svc.lookup(LookupQuery::ExactAccession(&hit.accession)) {
         for rec in &records {

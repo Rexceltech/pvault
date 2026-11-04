@@ -232,9 +232,17 @@ fn append_member_header_and_digest(
     header_arena: &mut String,
     cluster_bio_digest: &mut BiologicalContentAccumulator,
 ) -> anyhow::Result<EncodedMemberMetaRecord> {
-    let pre = member.pre_meta.unwrap_or_else(|| {
+    let mut pre = member.pre_meta.unwrap_or_else(|| {
         PreDecomposedMemberMeta::from_member(&member.accession, &member.description, member.tax_id)
     });
+    if !cluster.family_id_name.is_empty()
+        && cluster.family_id_name != cluster.family_accession
+        && (pre.gene_symbol.is_none() || (m_idx == 0 && !member.description.contains("GN=")))
+        && let Some(short_gene) =
+            pvault_core::types::GeneSymbol::from_ascii_token(&cluster.family_id_name)
+    {
+        pre.gene_symbol = Some(short_gene);
+    }
     let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(&member.accession);
     let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(&member.description);
     let acc_offset = if m_idx == 0 && member.accession == cluster.family_accession {

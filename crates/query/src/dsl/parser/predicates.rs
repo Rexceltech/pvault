@@ -8,7 +8,7 @@ use pvault_core::types::{
 use super::Parser;
 use super::lexer::{SpannedToken, Token};
 use crate::dsl::ast::{
-    CompOp, FieldPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    ArchPattern, CompOp, FieldPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
 
 impl<'a> Parser<'a> {
@@ -731,6 +731,68 @@ impl<'a> Parser<'a> {
             tiers: vec![tier],
             polarity: pol,
         })
+    }
+
+    pub(super) fn parse_domain_arch_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut negated = false;
+        if self.consume_ident_eq("NOT").is_some() {
+            negated = true;
+        }
+
+        let op_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected operator (=, !=, ~=, CONTAINS, NOT) after domain architecture field '{field_name}'"
+            )
+        })?;
+
+        let val_sp = match op_sp.tok {
+            Token::Ident(kw) if kw.eq_ignore_ascii_case("CONTAINS") => {
+                self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected domain architecture pattern after 'CONTAINS' for '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    )
+                })?
+            }
+            Token::TildeEq | Token::Op(CompOp::Eq) => self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected domain architecture pattern after operator for '{field_name}' at byte offset {}",
+                    op_sp.offset
+                )
+            })?,
+            Token::Op(CompOp::Ne) => {
+                negated = !negated;
+                self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected domain architecture pattern after '!=' for '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    )
+                })?
+            }
+            Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
+            _ => anyhow::bail!(
+                "Invalid operator {:?} for domain architecture field '{field_name}' at byte offset {} (expected =, !=, ~=, CONTAINS, or NOT)",
+                op_sp.tok,
+                op_sp.offset
+            ),
+        };
+
+        let raw = extract_string_token(field_name, val_sp)?;
+        let polarity = if negated {
+            PredicatePolarity::Negated
+        } else {
+            PredicatePolarity::Positive
+        };
+        let pattern = ArchPattern::parse(&raw, polarity).map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid domain architecture pattern '{raw}' for field '{field_name}' at byte offset {}: {e}",
+                val_sp.offset
+            )
+        })?;
+        Ok(FieldPredicate::DomainArch(pattern))
     }
 
     pub(super) fn parse_clade_predicate(

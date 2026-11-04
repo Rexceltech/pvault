@@ -948,3 +948,148 @@ fn test_rm95_histogram_planner_conjunctions_match_independent_atom_oracle() -> a
     }
     Ok(())
 }
+
+fn build_rm81_multi_domain_vault()
+-> anyhow::Result<(tempfile::TempDir, Arc<VaultReader<LocalMmapStorage>>)> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SH2\n",
+        "#=GF AC PF00017.28\n",
+        "P00519_HUMAN/120-200 ACDEFGHIKLMNPQRSTVWY\n",
+        "P12931_HUMAN/151-248 ACDEFGHIKLMNPQRSTVWF\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SH3_1\n",
+        "#=GF AC PF00018.32\n",
+        "P00519_HUMAN/215-275 MNPQRSTVWYACDEFGHIKL\n",
+        "P12931_HUMAN/84-145  MNPQRSTVWYACDEFGHIKM\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Pkinase\n",
+        "#=GF AC PF00069.29\n",
+        "P00519_HUMAN/290-540 HIKLMNPQRSTVWYACDEFG\n",
+        "P12931_HUMAN/270-520 HIKLMNPQRSTVWYACDEFH\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID WD40\n",
+        "#=GF AC PF00400.36\n",
+        "Q13547_HUMAN/10-49   WVPQRSTVWYACDEFGHIKL\n",
+        "Q13547_HUMAN/55-94   WVPQRSTVWYACDEFGHIKM\n",
+        "//\n",
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("rm81_arch.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    Ok((tmp, reader))
+}
+
+#[test]
+fn test_rm81_pdom_protein_csr_and_domain_arch_dsl() -> anyhow::Result<()> {
+    let (_tmp, reader) = build_rm81_multi_domain_vault()?;
+    let dom = reader
+        .domain_sidecar()
+        .expect("Expected .pdom sidecar for domain-sliced Stockholm clusters");
+    assert!(
+        dom.has_protein_csr(),
+        "Expected PDOM_FLAG_PROTEIN_CSR in .pdom"
+    );
+    assert_eq!(dom.num_proteins(), 3);
+
+    // P12931_HUMAN has SH3 (84-145) before SH2 (151-248) before Pkinase (270-520)
+    let src_sh2_sid = reader
+        .metadata()
+        .lookup_accession("P12931_HUMAN/151-248")
+        .unwrap();
+    let src_sh3_sid = reader
+        .metadata()
+        .lookup_accession("P12931_HUMAN/84-145")
+        .unwrap();
+    let src_pk_sid = reader
+        .metadata()
+        .lookup_accession("P12931_HUMAN/270-520")
+        .unwrap();
+    let src_pid = dom.protein_id_for_seq(src_sh2_sid).unwrap();
+    assert_eq!(
+        dom.protein_domains(src_pid),
+        &[src_sh3_sid.get(), src_sh2_sid.get(), src_pk_sid.get()],
+        "Expected N-to-C env_start sorting in protein_dom_seq_ids"
+    );
+
+    let abl_sh2_sid = reader
+        .metadata()
+        .lookup_accession("P00519_HUMAN/120-200")
+        .unwrap();
+    let abl_sh3_sid = reader
+        .metadata()
+        .lookup_accession("P00519_HUMAN/215-275")
+        .unwrap();
+    let abl_pk_sid = reader
+        .metadata()
+        .lookup_accession("P00519_HUMAN/290-540")
+        .unwrap();
+
+    let service = VaultService::new(Arc::clone(&reader));
+
+    // 1. Exact accession & short-name architecture match on P00519_HUMAN (SH2 -> SH3_1 -> Pkinase)
+    for q in [
+        "arch = 'PF00017~PF00018~PF00069'",
+        "arch = 'SH2~SH3_1~Pkinase'",
+        "domain_arch = 'SH2->SH3_1->Pkinase'",
+    ] {
+        let bm = service.evaluate_filter_expr(&FilterExpr::parse(q)?)?;
+        let mut expected = vec![abl_sh2_sid.get(), abl_sh3_sid.get(), abl_pk_sid.get()];
+        expected.sort_unstable();
+        assert_eq!(
+            bm.iter().collect::<Vec<_>>(),
+            expected,
+            "Mismatch for `{q}`"
+        );
+    }
+
+    // 2. Intersection with `AND family = 'PF00017'` isolates the SH2 domain within that architecture
+    let sh2_only = service.evaluate_filter_expr(&FilterExpr::parse(
+        "arch = 'SH2~SH3_1~Pkinase' AND family = 'PF00017'",
+    )?)?;
+    assert_eq!(sh2_only.iter().collect::<Vec<_>>(), vec![abl_sh2_sid.get()]);
+
+    // 3. Quantified wildcard gap `SH3_1~*{1}~Pkinase` uniquely matches P12931_HUMAN (SH3_1 -> SH2 -> Pkinase),
+    // while unquantified `SH3_1~*~Pkinase` matches both P12931_HUMAN and P00519_HUMAN's (SH3_1 -> Pkinase) suffix.
+    let wildcard_one_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse("arch = 'SH3_1~*{1}~Pkinase'")?)?;
+    let mut expected_wc_one = vec![src_sh3_sid.get(), src_sh2_sid.get(), src_pk_sid.get()];
+    expected_wc_one.sort_unstable();
+    assert_eq!(wildcard_one_bm.iter().collect::<Vec<_>>(), expected_wc_one);
+
+    let wildcard_any_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse("arch = 'SH3_1~*~Pkinase'")?)?;
+    let mut expected_wc_any = vec![
+        abl_sh3_sid.get(),
+        abl_pk_sid.get(),
+        src_sh3_sid.get(),
+        src_sh2_sid.get(),
+        src_pk_sid.get(),
+    ];
+    expected_wc_any.sort_unstable();
+    assert_eq!(wildcard_any_bm.iter().collect::<Vec<_>>(), expected_wc_any);
+
+    // 4. Repetition quantifier `WD40{2}` and `PF00400{2,3}` match Q13547_HUMAN
+    let wd_bm = service.evaluate_filter_expr(&FilterExpr::parse("arch = 'WD40{2}'")?)?;
+    assert_eq!(wd_bm.len(), 2);
+    let wd_range_bm = service.evaluate_filter_expr(&FilterExpr::parse("arch = 'PF00400{2,3}'")?)?;
+    assert_eq!(wd_range_bm, wd_bm);
+
+    // 5. Linker gap bounds: P00519_HUMAN SH2 (120..200) -> SH3_1 (215..275) has linker gap = 215 - 200 - 1 = 14 aa
+    let gap_ok =
+        service.evaluate_filter_expr(&FilterExpr::parse("arch = 'SH2-[10..20]->SH3_1'")?)?;
+    assert_eq!(gap_ok.len(), 2);
+    let gap_miss =
+        service.evaluate_filter_expr(&FilterExpr::parse("arch = 'SH2-[30..60]->SH3_1'")?)?;
+    assert!(gap_miss.is_empty());
+
+    Ok(())
+}

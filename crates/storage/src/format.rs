@@ -11,15 +11,16 @@ use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
     CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterBiophysZone, ClusterDeltaOffset, ClusterId,
-    ClusterMemberRole, DELTA_CHECKPOINT_STRIDE, FamilyId, PROVENANCE_BLOCK_BYTES,
-    PROVENANCE_BLOCK_OFFSET, PVDOM_SIDECAR_MAGIC, PfamTier, ProvenanceView, RawClusterDecodeMeta,
-    RawClusterMeta, RawDomSidecarDirectory, RawProvenanceBlock, RawSectionDescriptor,
-    RawSeqBiophys, RawSeqEntry, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId, SidecarHeader,
-    SidecarKind, aligned_cluster_centroid_lens_byte_len, aligned_cluster_decode_meta_byte_len,
-    aligned_cluster_seq_offsets_byte_len, aligned_member_delta_lens_byte_len,
-    aligned_member_u8_col_byte_len, aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len,
-    expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
-    expected_soa_biophys_index_byte_len, soa_biophys_column_stats_offset,
+    ClusterMemberRole, DELTA_CHECKPOINT_STRIDE, FamilyId, PDOM_FLAG_PROTEIN_CSR,
+    PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET, PVDOM_SIDECAR_MAGIC, PfamTier, ProvenanceView,
+    RawClusterDecodeMeta, RawClusterMeta, RawDomSidecarDirectory, RawProvenanceBlock,
+    RawSectionDescriptor, RawSeqBiophys, RawSeqEntry, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId,
+    SidecarHeader, SidecarKind, aligned_cluster_centroid_lens_byte_len,
+    aligned_cluster_decode_meta_byte_len, aligned_cluster_seq_offsets_byte_len,
+    aligned_member_delta_lens_byte_len, aligned_member_u8_col_byte_len,
+    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, expected_cluster_dir_byte_len,
+    expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len,
+    soa_biophys_column_stats_offset,
 };
 pub use pvault_core::types::{PVAULT_MAGIC, RawVaultColumnStats};
 use std::num::NonZeroU16;
@@ -365,7 +366,97 @@ pub fn validate_sidecar_header<'a>(
     Ok((hdr, payload))
 }
 
-/// Zero-copy view over a `.pdom` domain/tier sidecar (`SidecarHeader` + `RawDomSidecarDirectory` + `domain_bounds` + `family_ids` + `tier_masks` + precomputed tier `RoaringBitmap`s).
+/// Extracts the canonical parent `UniProt` protein stem from an accession string
+/// (stripping Pfam `/start-end` domain coordinates, `sp|...|` / `UniRef*_` prefixes, and `.version` suffixes).
+#[inline]
+#[must_use]
+pub fn extract_uniprot_protein_stem(acc: &str) -> &str {
+    let trimmed = acc.trim();
+    let without_range = trimmed.split('/').next().unwrap_or(trimmed);
+    let stripped_uniref = without_range
+        .strip_prefix("UniRef100_")
+        .or_else(|| without_range.strip_prefix("UniRef90_"))
+        .or_else(|| without_range.strip_prefix("UniRef50_"))
+        .unwrap_or(without_range);
+    let core_tok = if let Some(rest) = stripped_uniref
+        .strip_prefix("sp|")
+        .or_else(|| stripped_uniref.strip_prefix("tr|"))
+    {
+        rest.split('|').next().unwrap_or(rest)
+    } else {
+        stripped_uniref
+    };
+    core_tok.split('.').next().unwrap_or(core_tok)
+}
+
+fn parse_pdom_protein_csr<'a>(
+    raw: &'a [u8],
+    dir: &RawDomSidecarDirectory,
+    len: usize,
+    policy: IntegrityPolicy,
+) -> anyhow::Result<(&'a [u32], &'a [u32], &'a [u32])> {
+    if (dir.flags & PDOM_FLAG_PROTEIN_CSR) == 0 {
+        return Ok((&[], &[], &[]));
+    }
+    let num_proteins = dir.num_proteins as usize;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit offsets fit in 64-bit host usize"
+    )]
+    let (seq_to_prot_off, prot_offsets_off, prot_seq_ids_off) = (
+        dir.seq_to_protein_id_offset as usize,
+        dir.protein_dom_offsets_offset as usize,
+        dir.protein_dom_seq_ids_offset as usize,
+    );
+    if !seq_to_prot_off.is_multiple_of(CACHE_LINE_ALIGN)
+        || !prot_offsets_off.is_multiple_of(CACHE_LINE_ALIGN)
+        || !prot_seq_ids_off.is_multiple_of(CACHE_LINE_ALIGN)
+    {
+        anyhow::bail!("Domain sidecar protein CSR section offsets are not 64-byte aligned");
+    }
+    let s2p_bytes = raw
+        .get(seq_to_prot_off..seq_to_prot_off.saturating_add(len * 4))
+        .ok_or_else(|| anyhow::anyhow!("Domain sidecar seq_to_protein_id out of bounds"))?;
+    let seq_to_protein_id: &'a [u32] = bytemuck::try_cast_slice(s2p_bytes)
+        .map_err(|e| anyhow::anyhow!("Unaligned seq_to_protein_id slice: {e}"))?;
+
+    let offsets_count = num_proteins.saturating_add(1);
+    let po_bytes = raw
+        .get(prot_offsets_off..prot_offsets_off.saturating_add(offsets_count * 4))
+        .ok_or_else(|| anyhow::anyhow!("Domain sidecar protein_dom_offsets out of bounds"))?;
+    let protein_dom_offsets: &'a [u32] = bytemuck::try_cast_slice(po_bytes)
+        .map_err(|e| anyhow::anyhow!("Unaligned protein_dom_offsets slice: {e}"))?;
+    if protein_dom_offsets.first().copied() != Some(0) {
+        anyhow::bail!("Domain sidecar protein_dom_offsets[0] must be 0");
+    }
+    let total_dom_seqs = *protein_dom_offsets.last().unwrap_or(&0) as usize;
+    if total_dom_seqs > len {
+        anyhow::bail!("Domain sidecar protein_dom_offsets end {total_dom_seqs} > num_seqs {len}");
+    }
+    let psi_bytes = raw
+        .get(prot_seq_ids_off..prot_seq_ids_off.saturating_add(total_dom_seqs * 4))
+        .ok_or_else(|| anyhow::anyhow!("Domain sidecar protein_dom_seq_ids out of bounds"))?;
+    let protein_dom_seq_ids: &'a [u32] = bytemuck::try_cast_slice(psi_bytes)
+        .map_err(|e| anyhow::anyhow!("Unaligned protein_dom_seq_ids slice: {e}"))?;
+
+    if policy.should_verify_all() || len <= 65_536 {
+        if !protein_dom_offsets.windows(2).all(|w| w[0] <= w[1]) {
+            anyhow::bail!("Domain sidecar protein_dom_offsets is not monotonic");
+        }
+        if !seq_to_protein_id
+            .iter()
+            .all(|&pid| pid == u32::MAX || (pid as usize) < num_proteins)
+        {
+            anyhow::bail!("Domain sidecar seq_to_protein_id contains out-of-range protein_id");
+        }
+        if !protein_dom_seq_ids.iter().all(|&sid| (sid as usize) < len) {
+            anyhow::bail!("Domain sidecar protein_dom_seq_ids contains out-of-range SeqId");
+        }
+    }
+    Ok((seq_to_protein_id, protein_dom_offsets, protein_dom_seq_ids))
+}
+
+/// Zero-copy view over a `.pdom` domain/tier sidecar (`SidecarHeader` + `RawDomSidecarDirectory` + `domain_bounds` + `family_ids` + `tier_masks` + precomputed tier `RoaringBitmap`s + optional protein-to-domain CSR).
 #[derive(Copy, Clone, Debug)]
 pub struct DomainSidecarView<'a> {
     header: &'a SidecarHeader,
@@ -376,6 +467,9 @@ pub struct DomainSidecarView<'a> {
     seed_bitmap_bytes: &'a [u8],
     rp15_bitmap_bytes: &'a [u8],
     rp35_bitmap_bytes: &'a [u8],
+    seq_to_protein_id: &'a [u32],
+    protein_dom_offsets: &'a [u32],
+    protein_dom_seq_ids: &'a [u32],
 }
 
 impl<'a> DomainSidecarView<'a> {
@@ -442,6 +536,8 @@ impl<'a> DomainSidecarView<'a> {
         let rp35_bitmap_bytes = raw
             .get(rp35_off..rp35_off.saturating_add(dir.rp35_bitmap_len as usize))
             .ok_or_else(|| anyhow::anyhow!("Domain sidecar rp35_bitmap out of bounds"))?;
+        let (seq_to_protein_id, protein_dom_offsets, protein_dom_seq_ids) =
+            parse_pdom_protein_csr(raw, dir, len, policy)?;
         Ok(Self {
             header,
             dir,
@@ -451,6 +547,9 @@ impl<'a> DomainSidecarView<'a> {
             seed_bitmap_bytes,
             rp15_bitmap_bytes,
             rp35_bitmap_bytes,
+            seq_to_protein_id,
+            protein_dom_offsets,
+            protein_dom_seq_ids,
         })
     }
 
@@ -482,6 +581,65 @@ impl<'a> DomainSidecarView<'a> {
     #[must_use]
     pub const fn tier_masks(&self) -> &'a [u8] {
         self.tier_masks
+    }
+
+    /// Returns `true` when this `.pdom` sidecar carries the pre-sorted protein-to-domain CSR (`PDOM_FLAG_PROTEIN_CSR`).
+    #[inline]
+    #[must_use]
+    pub const fn has_protein_csr(&self) -> bool {
+        (self.dir.flags & PDOM_FLAG_PROTEIN_CSR) != 0
+    }
+
+    /// Returns the number of distinct parent proteins in the protein-to-domain CSR (`0` if absent).
+    #[inline]
+    #[must_use]
+    pub const fn num_proteins(&self) -> u32 {
+        self.dir.num_proteins
+    }
+
+    /// Returns the zero-copy `SeqId -> protein_id` slice (`[u32; num_seqs]`), or `&[]` if absent.
+    #[inline]
+    #[must_use]
+    pub const fn seq_to_protein_id(&self) -> &'a [u32] {
+        self.seq_to_protein_id
+    }
+
+    /// Returns the zero-copy `protein_dom_offsets` CSR slice (`[u32; num_proteins + 1]`), or `&[]` if absent.
+    #[inline]
+    #[must_use]
+    pub const fn protein_dom_offsets(&self) -> &'a [u32] {
+        self.protein_dom_offsets
+    }
+
+    /// Returns the zero-copy N-to-C pre-sorted `protein_dom_seq_ids` CSR slice, or `&[]` if absent.
+    #[inline]
+    #[must_use]
+    pub const fn protein_dom_seq_ids(&self) -> &'a [u32] {
+        self.protein_dom_seq_ids
+    }
+
+    /// Returns the parent `protein_id` (`0..num_proteins`) for `seq_id` in $O(1)$ (`INV-PDOM-PROTEIN-CSR`).
+    #[inline]
+    #[must_use]
+    pub fn protein_id_for_seq(&self, seq_id: SeqId) -> Option<u32> {
+        let &pid = self.seq_to_protein_id.get(seq_id.get() as usize)?;
+        (pid < self.dir.num_proteins).then_some(pid)
+    }
+
+    /// Returns the N-to-C (`env_start`-sorted) slice of domain `SeqId`s belonging to `protein_id` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn protein_domains(&self, protein_id: u32) -> &'a [u32] {
+        let idx = protein_id as usize;
+        let Some(&start) = self.protein_dom_offsets.get(idx) else {
+            return &[];
+        };
+        let Some(&end) = self.protein_dom_offsets.get(idx + 1) else {
+            return &[];
+        };
+        self.protein_dom_seq_ids
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
     }
 
     /// Returns the 1-based inclusive `(start, end)` domain residue bounds for `seq_id` in $O(1)$.
@@ -522,20 +680,7 @@ impl<'a> DomainSidecarView<'a> {
     }
 }
 
-/// Serializes a `.pdom` domain/tier sidecar buffer bound to `parent_header` (`INV-P2-SIDECAR-DOM`, `INV-P2-PFAM-TIERS`).
-#[must_use]
-pub fn build_dom_sidecar_bytes(
-    parent_header: &RawHeader,
-    domain_bounds: &[[u16; 2]],
-    family_ids: &[u32],
-    tier_masks: &[u8],
-) -> Vec<u8> {
-    debug_assert_eq!(domain_bounds.len(), tier_masks.len());
-    debug_assert_eq!(family_ids.len(), tier_masks.len());
-    let n = tier_masks.len();
-    #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
-    let num_seqs = n as u32;
-
+fn serialize_tier_bitmaps(tier_masks: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut seed_bm = roaring::RoaringBitmap::new();
     let mut rp15_bm = roaring::RoaringBitmap::new();
     let mut rp35_bm = roaring::RoaringBitmap::new();
@@ -579,6 +724,91 @@ pub fn build_dom_sidecar_bytes(
     let _ = rp15_bm.serialize_into(&mut rp15_bytes);
     let mut rp35_bytes = Vec::with_capacity(rp35_bm.serialized_size());
     let _ = rp35_bm.serialize_into(&mut rp35_bytes);
+    (seed_bytes, rp15_bytes, rp35_bytes)
+}
+
+fn build_sorted_protein_domain_csr(
+    domain_bounds: &[[u16; 2]],
+    seq_to_protein_id: &[u32],
+    num_proteins: u32,
+) -> (Vec<u32>, Vec<u32>) {
+    let np = num_proteins as usize;
+    let mut protein_dom_offsets = vec![0u32; np + 1];
+    for &pid in seq_to_protein_id {
+        if (pid as usize) < np {
+            protein_dom_offsets[pid as usize + 1] += 1;
+        }
+    }
+    for i in 0..np {
+        protein_dom_offsets[i + 1] += protein_dom_offsets[i];
+    }
+    let total_mapped = protein_dom_offsets[np] as usize;
+    let mut write_heads = protein_dom_offsets[..np].to_vec();
+    let mut protein_dom_seq_ids = vec![0u32; total_mapped];
+    for (sid, &pid) in seq_to_protein_id.iter().enumerate() {
+        if (pid as usize) < np {
+            let pos = write_heads[pid as usize] as usize;
+            #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
+            {
+                protein_dom_seq_ids[pos] = sid as u32;
+            }
+            write_heads[pid as usize] += 1;
+        }
+    }
+    for p in 0..np {
+        let start = protein_dom_offsets[p] as usize;
+        let end = protein_dom_offsets[p + 1] as usize;
+        if end - start > 1 {
+            protein_dom_seq_ids[start..end].sort_unstable_by_key(|&sid| {
+                let b = domain_bounds[sid as usize];
+                (b[0], b[1], sid)
+            });
+        }
+    }
+    (protein_dom_offsets, protein_dom_seq_ids)
+}
+
+/// Serializes a `.pdom` domain/tier sidecar buffer bound to `parent_header` (`INV-P2-SIDECAR-DOM`, `INV-P2-PFAM-TIERS`, `INV-PDOM-PROTEIN-CSR`).
+#[must_use]
+pub fn build_dom_sidecar_bytes(
+    parent_header: &RawHeader,
+    domain_bounds: &[[u16; 2]],
+    family_ids: &[u32],
+    tier_masks: &[u8],
+) -> Vec<u8> {
+    #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
+    let num_seqs = tier_masks.len() as u32;
+    let identity_proteins: Vec<u32> = (0..num_seqs).collect();
+    build_dom_sidecar_bytes_with_proteins(
+        parent_header,
+        domain_bounds,
+        family_ids,
+        tier_masks,
+        &identity_proteins,
+        num_seqs,
+    )
+}
+
+/// Serializes a `.pdom` domain/tier sidecar buffer with an explicit `seq_to_protein_id` parent protein mapping (`INV-PDOM-PROTEIN-CSR`, `RM-81`).
+#[must_use]
+pub fn build_dom_sidecar_bytes_with_proteins(
+    parent_header: &RawHeader,
+    domain_bounds: &[[u16; 2]],
+    family_ids: &[u32],
+    tier_masks: &[u8],
+    seq_to_protein_id: &[u32],
+    num_proteins: u32,
+) -> Vec<u8> {
+    debug_assert_eq!(domain_bounds.len(), tier_masks.len());
+    debug_assert_eq!(family_ids.len(), tier_masks.len());
+    debug_assert_eq!(seq_to_protein_id.len(), tier_masks.len());
+    let n = tier_masks.len();
+    #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
+    let num_seqs = n as u32;
+
+    let (seed_bytes, rp15_bytes, rp35_bytes) = serialize_tier_bitmaps(tier_masks);
+    let (protein_dom_offsets, protein_dom_seq_ids) =
+        build_sorted_protein_domain_csr(domain_bounds, seq_to_protein_id, num_proteins);
 
     let bounds_off = 192usize;
     let fam_off = align_up(bounds_off + n * 4, CACHE_LINE_ALIGN);
@@ -586,7 +816,16 @@ pub fn build_dom_sidecar_bytes(
     let seed_off = align_up(mask_off + n, CACHE_LINE_ALIGN);
     let rp15_off = align_up(seed_off + seed_bytes.len(), 8);
     let rp35_off = align_up(rp15_off + rp15_bytes.len(), 8);
-    let total_end = align_up(rp35_off + rp35_bytes.len(), CACHE_LINE_ALIGN);
+    let seq_to_prot_off = align_up(rp35_off + rp35_bytes.len(), CACHE_LINE_ALIGN);
+    let prot_offsets_off = align_up(seq_to_prot_off + n * 4, CACHE_LINE_ALIGN);
+    let prot_seq_ids_off = align_up(
+        prot_offsets_off + protein_dom_offsets.len() * 4,
+        CACHE_LINE_ALIGN,
+    );
+    let total_end = align_up(
+        prot_seq_ids_off + protein_dom_seq_ids.len() * 4,
+        CACHE_LINE_ALIGN,
+    );
 
     #[expect(
         clippy::cast_possible_truncation,
@@ -594,7 +833,7 @@ pub fn build_dom_sidecar_bytes(
     )]
     let dir = RawDomSidecarDirectory {
         num_seqs,
-        flags: 0,
+        flags: PDOM_FLAG_PROTEIN_CSR,
         domain_bounds_offset: bounds_off as u64,
         family_id_offset: fam_off as u64,
         tier_mask_offset: mask_off as u64,
@@ -604,7 +843,11 @@ pub fn build_dom_sidecar_bytes(
         seed_bitmap_len: seed_bytes.len() as u32,
         rp15_bitmap_len: rp15_bytes.len() as u32,
         rp35_bitmap_len: rp35_bytes.len() as u32,
-        reserved: [0; 15],
+        num_proteins,
+        seq_to_protein_id_offset: seq_to_prot_off as u64,
+        protein_dom_offsets_offset: prot_offsets_off as u64,
+        protein_dom_seq_ids_offset: prot_seq_ids_off as u64,
+        reserved: [0; 8],
     };
 
     let mut out = vec![0u8; total_end];
@@ -615,6 +858,12 @@ pub fn build_dom_sidecar_bytes(
     out[seed_off..seed_off + seed_bytes.len()].copy_from_slice(&seed_bytes);
     out[rp15_off..rp15_off + rp15_bytes.len()].copy_from_slice(&rp15_bytes);
     out[rp35_off..rp35_off + rp35_bytes.len()].copy_from_slice(&rp35_bytes);
+    out[seq_to_prot_off..seq_to_prot_off + n * 4]
+        .copy_from_slice(bytemuck::cast_slice(seq_to_protein_id));
+    out[prot_offsets_off..prot_offsets_off + protein_dom_offsets.len() * 4]
+        .copy_from_slice(bytemuck::cast_slice(&protein_dom_offsets));
+    out[prot_seq_ids_off..prot_seq_ids_off + protein_dom_seq_ids.len() * 4]
+        .copy_from_slice(bytemuck::cast_slice(&protein_dom_seq_ids));
 
     let payload_crc32c = crc32c::crc32c(&out[64..]);
     #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
@@ -622,11 +871,11 @@ pub fn build_dom_sidecar_bytes(
     let mut hdr = SidecarHeader {
         sidecar_magic: PVDOM_SIDECAR_MAGIC,
         sidecar_kind: SidecarKind::DomainTable as u16,
-        section_count: 6,
+        section_count: 9,
         parent_p1d_crc32c: parent_header.descriptor(SectionKind::Header).crc32c,
         parent_dataset_uuid: parent_header.dataset_uuid,
         expected_num_seqs,
-        flags: 0,
+        flags: PDOM_FLAG_PROTEIN_CSR,
         payload_crc32c,
         header_crc32c: 0,
         reserved: [0; 16],

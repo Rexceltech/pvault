@@ -164,6 +164,40 @@ impl<S: VaultStorage> VaultService<S> {
         if matches!(expr, FilterExpr::Empty) {
             return Ok((RoaringBitmap::new(), ClusterCountSource::Precomputed(0)));
         }
+        if candidates.is_none()
+            && self.universe_mask.is_none()
+            && self.structure_vault.as_ref().is_some_and(|p3d| {
+                p3d.index_view().chains().len() > crate::service::SMALL_P3D_VAULT_CHAIN_CAP
+            })
+        {
+            if matches!(
+                expr,
+                FilterExpr::Pred(FieldPredicate::Has3d(
+                    crate::service::ConformationFilter::With3dEnsemble
+                ))
+            ) && let Some(join_idx) = self.p3d_join_bitmaps()
+            {
+                return Ok((
+                    join_idx.acc_matches.clone(),
+                    ClusterCountSource::Precomputed(join_idx.clusters_with_3d.len()),
+                ));
+            }
+            if let FilterExpr::ClustersOf(inner) = expr
+                && matches!(
+                    inner.as_ref(),
+                    FilterExpr::Pred(FieldPredicate::Has3d(
+                        crate::service::ConformationFilter::With3dEnsemble
+                    ))
+                )
+                && let Some(join_idx) = self.p3d_join_bitmaps()
+            {
+                let bm = self.eval_expr_with_candidates(expr, None)?;
+                return Ok((
+                    bm,
+                    ClusterCountSource::Precomputed(join_idx.clusters_with_3d.len()),
+                ));
+            }
+        }
         let mut precomputed_cluster_count = None;
         let bm = match expr {
             FilterExpr::And(children) => self.eval_fused_and_with_cluster_count(
@@ -223,20 +257,7 @@ impl<S: VaultStorage> VaultService<S> {
                     Ok(out)
                 }
             }
-            FilterExpr::ClustersOf(inner) => {
-                // `clusters_of(inner)` evaluates `inner` across the full vault so any matching member
-                // expands its parent cluster, then intersects with `candidates` if present.
-                let seed = self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())?;
-                let mut expanded = self.expand_bitmap_to_clusters(&seed);
-                Ok(if let Some(c) = candidates {
-                    c & &expanded
-                } else {
-                    if let Some(ref umask) = self.universe_mask {
-                        expanded &= umask.as_ref();
-                    }
-                    expanded
-                })
-            }
+            FilterExpr::ClustersOf(inner) => self.eval_clusters_of_expr(inner, candidates),
             FilterExpr::Not(inner) => {
                 if let FilterExpr::Bitmap(ex_bm) = inner.as_ref() {
                     let mut out = match candidates {
@@ -274,6 +295,51 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             },
         }
+    }
+
+    fn eval_clusters_of_expr(
+        &self,
+        inner: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        if self.universe_mask.is_none()
+            && matches!(
+                inner,
+                FilterExpr::Pred(FieldPredicate::Has3d(
+                    crate::service::ConformationFilter::With3dEnsemble
+                ))
+            )
+            && let Some(join_idx) = self.p3d_join_bitmaps()
+            && join_idx.chain_lengths.is_empty()
+        {
+            let view = self.reader().index_view();
+            let mut expanded = RoaringBitmap::new();
+            for raw_cid in &join_idx.clusters_with_3d {
+                if let Some(cid) = ClusterId::new(raw_cid)
+                    && let Some(meta) = view.cluster_meta(cid)
+                {
+                    pvault_storage::metadata::insert_range_non_run(
+                        &mut expanded,
+                        meta.first_seq_id,
+                        meta.first_seq_id.saturating_add(meta.member_count),
+                    );
+                }
+            }
+            return Ok(match candidates {
+                Some(c) => c & &expanded,
+                None => expanded,
+            });
+        }
+        let seed = self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())?;
+        let mut expanded = self.expand_bitmap_to_clusters(&seed);
+        Ok(if let Some(c) = candidates {
+            c & &expanded
+        } else {
+            if let Some(ref umask) = self.universe_mask {
+                expanded &= umask.as_ref();
+            }
+            expanded
+        })
     }
 
     fn eval_or_children(

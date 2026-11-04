@@ -365,6 +365,29 @@ struct AttributeBitmapSpans {
     reviewed: Range<usize>,
 }
 
+struct TaxAuxSpans {
+    species_lut_span: Range<usize>,
+    species_lut_count: usize,
+    dfs_ranks_span: Range<usize>,
+    dfs_ranks_count: usize,
+}
+
+struct AccSectionSpans {
+    bucket_offsets_span: Range<usize>,
+    bucket_offsets_count: usize,
+    sb_lcp_lens_span: Range<usize>,
+    sb_lcp_lens_count: usize,
+    sb_first_keys: ZeroCopyStringTable,
+    bucket_fences_span: Range<usize>,
+    bucket_fences_count: usize,
+    bucket_trigram_bloom_span: Range<usize>,
+    bucket_trigram_bloom_count: usize,
+    bucket_arena_span: Range<usize>,
+    seq_to_acc_slot_span: Range<usize>,
+    seq_to_acc_slot_count: usize,
+    species_dict: ZeroCopyStringTable,
+}
+
 /// Cohesive immutable deserialized layout for [`MetadataIndex`].
 #[derive(Clone, Debug, Default)]
 pub(super) struct MetadataIndexData {
@@ -587,30 +610,44 @@ impl MetadataIndex {
         )
     }
 
+    fn read_acc_section_spans(
+        bytes: &[u8],
+        cursor: &mut usize,
+        meta_flags: u16,
+    ) -> anyhow::Result<AccSectionSpans> {
+        let (bucket_offsets_span, bucket_offsets_count) = read_pod_span::<u64>(bytes, cursor)?;
+        let (sb_lcp_lens_span, sb_lcp_lens_count) = read_pod_span::<LcpSkipLen>(bytes, cursor)?;
+        let sb_first_keys = ZeroCopyStringTable::from_v2_csr(bytes, cursor)?;
+        let (bucket_fences_span, bucket_fences_count) =
+            read_pod_span::<AsciiFenceKey64>(bytes, cursor)?;
+        let (bucket_trigram_bloom_span, bucket_trigram_bloom_count) =
+            Self::parse_acc_trigram_bloom_span(bytes, cursor, meta_flags, bucket_offsets_count)?;
+        let bucket_arena_span = read_span_u64(bytes, cursor)?;
+        let (seq_to_acc_slot_span, seq_to_acc_slot_count) = read_pod_span::<u32>(bytes, cursor)?;
+        let species_dict = ZeroCopyStringTable::from_v2_csr(bytes, cursor)?;
+        Ok(AccSectionSpans {
+            bucket_offsets_span,
+            bucket_offsets_count,
+            sb_lcp_lens_span,
+            sb_lcp_lens_count,
+            sb_first_keys,
+            bucket_fences_span,
+            bucket_fences_count,
+            bucket_trigram_bloom_span,
+            bucket_trigram_bloom_count,
+            bucket_arena_span,
+            seq_to_acc_slot_span,
+            seq_to_acc_slot_count,
+            species_dict,
+        })
+    }
+
     fn parse_metadata_index_data(raw_bytes: Bytes) -> anyhow::Result<MetadataIndexData> {
         let bytes = &raw_bytes[..];
         let mut cursor = 0usize;
         let (num_seqs, page_codec, family_mapping_mode, meta_flags) =
             Self::read_metadata_header(bytes, &mut cursor)?;
-
-        let (acc_bucket_offsets_span, acc_bucket_offsets_count) =
-            read_pod_span::<u64>(bytes, &mut cursor)?;
-        let (sb_lcp_lens_span, sb_lcp_lens_count) =
-            read_pod_span::<LcpSkipLen>(bytes, &mut cursor)?;
-        let sb_first_keys = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
-        let (acc_bucket_fences_span, acc_bucket_fences_count) =
-            read_pod_span::<AsciiFenceKey64>(bytes, &mut cursor)?;
-        let (acc_bucket_trigram_bloom_span, acc_bucket_trigram_bloom_count) =
-            Self::parse_acc_trigram_bloom_span(
-                bytes,
-                &mut cursor,
-                meta_flags,
-                acc_bucket_offsets_count,
-            )?;
-        let acc_bucket_arena_span = read_span_u64(bytes, &mut cursor)?;
-        let (seq_to_acc_slot_span, seq_to_acc_slot_count) =
-            read_pod_span::<u32>(bytes, &mut cursor)?;
-        let species_dict = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
+        let acc = Self::read_acc_section_spans(bytes, &mut cursor, meta_flags)?;
 
         let (seq_tax_u16_span, seq_tax_u16_count) = read_pod_span::<u16>(bytes, &mut cursor)?;
         let (seq_tax_u32_span, seq_tax_u32_count) = read_pod_span::<u32>(bytes, &mut cursor)?;
@@ -620,20 +657,8 @@ impl MetadataIndex {
             read_pod_span::<BitmapIndexEntryV2>(bytes, &mut cursor)?;
         let bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
         let tax_organism_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
-        let (tax_species_lut_span, tax_species_lut_count) = Self::read_optional_tax_u32_span(
-            bytes,
-            &mut cursor,
-            (meta_flags & META_FLAG_TAX_SPECIES_LUT) != 0,
-            tax_dir_count,
-            "tax_rank_to_species_id",
-        )?;
-        let (tax_dfs_ranks_span, tax_dfs_ranks_count) = Self::read_optional_tax_u32_span(
-            bytes,
-            &mut cursor,
-            (meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0,
-            tax_dir_count,
-            "tax_dir_dfs_ranks",
-        )?;
+        let tax_aux =
+            Self::read_tax_lut_and_dfs_spans(bytes, &mut cursor, meta_flags, tax_dir_count)?;
 
         let attr_spans = Self::read_attribute_bitmap_spans(bytes, &mut cursor)?;
         let gene_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
@@ -663,19 +688,19 @@ impl MetadataIndex {
             page_codec,
             family_mapping_mode,
             meta_flags,
-            acc_bucket_offsets_span,
-            acc_bucket_offsets_count,
-            sb_lcp_lens_span,
-            sb_lcp_lens_count,
-            sb_first_keys,
-            acc_bucket_fences_span,
-            acc_bucket_fences_count,
-            acc_bucket_trigram_bloom_span,
-            acc_bucket_trigram_bloom_count,
-            acc_bucket_arena_span,
-            seq_to_acc_slot_span,
-            seq_to_acc_slot_count,
-            species_dict,
+            acc_bucket_offsets_span: acc.bucket_offsets_span,
+            acc_bucket_offsets_count: acc.bucket_offsets_count,
+            sb_lcp_lens_span: acc.sb_lcp_lens_span,
+            sb_lcp_lens_count: acc.sb_lcp_lens_count,
+            sb_first_keys: acc.sb_first_keys,
+            acc_bucket_fences_span: acc.bucket_fences_span,
+            acc_bucket_fences_count: acc.bucket_fences_count,
+            acc_bucket_trigram_bloom_span: acc.bucket_trigram_bloom_span,
+            acc_bucket_trigram_bloom_count: acc.bucket_trigram_bloom_count,
+            acc_bucket_arena_span: acc.bucket_arena_span,
+            seq_to_acc_slot_span: acc.seq_to_acc_slot_span,
+            seq_to_acc_slot_count: acc.seq_to_acc_slot_count,
+            species_dict: acc.species_dict,
             seq_tax_u16_span,
             seq_tax_u16_count,
             seq_tax_u32_span,
@@ -686,10 +711,10 @@ impl MetadataIndex {
             family_dir_count,
             bitmap_arena_span,
             tax_organism_names,
-            tax_species_lut_span,
-            tax_species_lut_count,
-            tax_dfs_ranks_span,
-            tax_dfs_ranks_count,
+            tax_species_lut_span: tax_aux.species_lut_span,
+            tax_species_lut_count: tax_aux.species_lut_count,
+            tax_dfs_ranks_span: tax_aux.dfs_ranks_span,
+            tax_dfs_ranks_count: tax_aux.dfs_ranks_count,
             length_bitmap_spans: attr_spans.length,
             pe_bitmap_spans: attr_spans.pe,
             reviewed_bitmap_span: attr_spans.reviewed,
@@ -750,6 +775,34 @@ impl MetadataIndex {
             length,
             pe,
             reviewed,
+        })
+    }
+
+    fn read_tax_lut_and_dfs_spans(
+        bytes: &[u8],
+        cursor: &mut usize,
+        meta_flags: u16,
+        tax_dir_count: usize,
+    ) -> anyhow::Result<TaxAuxSpans> {
+        let (species_lut_span, species_lut_count) = Self::read_optional_tax_u32_span(
+            bytes,
+            cursor,
+            (meta_flags & META_FLAG_TAX_SPECIES_LUT) != 0,
+            tax_dir_count,
+            "tax_rank_to_species_id",
+        )?;
+        let (dfs_ranks_span, dfs_ranks_count) = Self::read_optional_tax_u32_span(
+            bytes,
+            cursor,
+            (meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0,
+            tax_dir_count,
+            "tax_dir_dfs_ranks",
+        )?;
+        Ok(TaxAuxSpans {
+            species_lut_span,
+            species_lut_count,
+            dfs_ranks_span,
+            dfs_ranks_count,
         })
     }
 

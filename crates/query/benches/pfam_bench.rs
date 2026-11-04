@@ -917,6 +917,71 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 },
             );
         }
+
+        c.bench_function("pfam_seed_filter_domain_arch", |b| {
+            let seed_svc = common::pfam_seed_service_plain();
+            let expr = FilterExpr::parse("arch = 'PF00017~PF00018'").expect("parse arch expr");
+            b.iter(|| {
+                let bm = seed_svc
+                    .evaluate_filter_expr(black_box(&expr))
+                    .expect("evaluate arch expr");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_filter_domain_arch_csr_5000_proteins", |b| {
+            static CSR_SVC: OnceLock<(
+                tempfile::TempDir,
+                pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+            )> = OnceLock::new();
+            let (_, svc) = CSR_SVC.get_or_init(|| {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let mut sto = String::with_capacity(512 * 1024);
+                sto.push_str("# STOCKHOLM 1.0\n#=GF ID SH2\n#=GF AC PF00017.24\n");
+                for i in 0..1000 {
+                    use std::fmt::Write;
+                    let _ = writeln!(sto, "P{i:05}_HUMAN/10-90 ACDEFGHIKLMNPQRSTVWY");
+                }
+                sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID SH3_1\n#=GF AC PF00018.28\n");
+                for i in 0..1000 {
+                    use std::fmt::Write;
+                    let _ = writeln!(sto, "P{i:05}_HUMAN/110-170 ACDEFGHIKLMNPQRSTVWY");
+                }
+                sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.25\n");
+                for i in 0..5000 {
+                    use std::fmt::Write;
+                    let _ = writeln!(sto, "P{i:05}_HUMAN/200-450 ACDEFGHIKLMNPQRSTVWY");
+                }
+                sto.push_str("//\n");
+                let vault_path = dir.path().join("csr_bench.pvault");
+                let mut writer = pvault_storage::writer::VaultWriter::new(
+                    pvault_core::types::TopologyMode::Monolithic,
+                );
+                let _ = pvault_ingest::stockholm::parse_stockholm_stream(
+                    std::io::Cursor::new(sto.as_bytes()),
+                    |cl| writer.add_cluster(cl),
+                )
+                .expect("ingest sto");
+                writer.finish(&vault_path).expect("finish vault");
+                let reader = std::sync::Arc::new(
+                    pvault_query::reader::VaultReader::open(
+                        pvault_storage::backend::LocalMmapStorage::open(&vault_path)
+                            .expect("open mmap"),
+                    )
+                    .expect("open reader"),
+                );
+                assert!(reader.domain_sidecar().expect("pdom").has_protein_csr());
+                (dir, pvault_query::service::VaultService::new(reader))
+            });
+            let expr =
+                FilterExpr::parse("arch = 'SH2~SH3_1~Pkinase'").expect("parse arch csr expr");
+            b.iter(|| {
+                let bm = svc
+                    .evaluate_filter_expr(black_box(&expr))
+                    .expect("evaluate arch csr expr");
+                black_box(bm.len())
+            });
+        });
     }
 }
 

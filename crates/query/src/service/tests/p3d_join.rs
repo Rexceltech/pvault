@@ -770,3 +770,168 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
 
     Ok(())
 }
+
+fn write_rm104_bidirectional_fixture()
+-> anyhow::Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
+    use crate::p3d::{P3dChainInput, StructureVaultWriter};
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use std::fmt::Write as _;
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID FamSliced\n#=GF AC PF00001.1\n");
+    for i in 0..260u32 {
+        let _ = writeln!(sto, "P{i:05}_HUMAN/5-24 CDEFGHIKLMNPQRSTVWYA");
+    }
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID FamUnanchored\n#=GF AC PF00002.1\n");
+    sto.push_str("U00001_HUMAN       CDEFGHIKLMNPQRSTVWYA\n");
+    sto.push_str("NOMATCH_HUMAN      CDEFGHIKLMNPQRSTVWYC\n");
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID FamNo3d\n#=GF AC PF00003.1\n");
+    sto.push_str("NO3D1_HUMAN        MNPQRSTVWYACDEFGHIKL\n");
+    sto.push_str("NO3D2_HUMAN        MNPQRSTVWYACDEFGHIKM\n//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let pvault_path = tmp.path().join("rm102_104.pvault");
+    let p3d_path = tmp.path().join("rm102_104.p3d");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&pvault_path)?;
+
+    let full_30_str = "AAAACDEFGHIKLMNPQRSTVWYAGGGGGG";
+    let full_30_res: Vec<Residue> = full_30_str
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let ens30 = build_test_ensemble(&full_30_res, 0.15)?;
+    let span30 = ResidueSpan::new(MemberPos(0), NonZeroU16::new(30).unwrap());
+    let states30_3di = extract_3di_sequence(&ens30.state0.reconstruct_full(&full_30_res)?);
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    for i in 0..260u32 {
+        p3d_writer.add_chain(P3dChainInput {
+            accession: format!("P{i:05}"),
+            secondary_accession: Some(format!("P{i:05}_HUMAN")),
+            description: format!("Full 30-aa chain {i}"),
+            tax_id: TaxId::new(9606),
+            residues: full_30_res.clone(),
+            span: span30,
+            resolution: ExperimentalResolution::from_hundredths(180),
+            source: StructureSource::Experimental,
+            mean_plddt: 92,
+            states_3di: states30_3di.clone(),
+            state0_frame: ens30.state0.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "U00001".to_owned(),
+        secondary_accession: Some("U00001_HUMAN".to_owned()),
+        description: "Full 30-aa chain for unanchored subfragment".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: full_30_res,
+        span: span30,
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        mean_plddt: 89,
+        states_3di: states30_3di,
+        state0_frame: ens30.state0,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+    Ok((tmp, pvault_path, p3d_path))
+}
+
+#[test]
+fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyhow::Result<()> {
+    use crate::p3d::StructureVaultReader;
+    use pvault_core::types::P3dChainId;
+
+    let (_tmp, pvault_path, p3d_path) = write_rm104_bidirectional_fixture()?;
+
+    // First service instance builds and saves `<vault>.p3djoin` (`P3DJOIN2`)
+    {
+        let pv_r = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+        let p3d_r = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+            &p3d_path,
+        )?)?);
+        let svc = VaultService::new(pv_r).with_structure_vault(p3d_r);
+        svc.prewarm_p3d_join_index();
+    }
+    let sidecar_path = super::p3djoin_companion_path(&pvault_path);
+    assert!(
+        sidecar_path.exists(),
+        "Expected .p3djoin sidecar to be saved"
+    );
+
+    // Second service instance loads `<vault>.p3djoin` from disk via Mmap
+    let pv_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let service = VaultService::new(Arc::clone(&pv_reader)).with_structure_vault(p3d_reader);
+    service.prewarm_p3d_join_index();
+
+    // 1. Verify `clusters_with_3d`: Cluster 0 and Cluster 1 have 3D, Cluster 2 does not
+    assert!(service.cluster_has_3d(ClusterId::new(0).unwrap()));
+    assert!(service.cluster_has_3d(ClusterId::new(1).unwrap()));
+    assert!(!service.cluster_has_3d(ClusterId::new(2).unwrap()));
+
+    let (bm_has3d, cnt_src) =
+        service.evaluate_filter_expr_with_cluster_count(&FilterExpr::parse("has_3d = true")?)?;
+    assert_eq!(bm_has3d.len(), 261);
+    assert_eq!(cnt_src, crate::dsl::ClusterCountSource::Precomputed(2));
+
+    let (bm_clusters_of, cnt_clusters_of) = service.evaluate_filter_expr_with_cluster_count(
+        &FilterExpr::parse("clusters_of(has_3d = true)")?,
+    )?;
+    assert_eq!(bm_clusters_of.len(), 262);
+    assert_eq!(
+        cnt_clusters_of,
+        crate::dsl::ClusterCountSource::Precomputed(2)
+    );
+
+    // 2. Verify `seq_id_for_p3d_chain` (`~2 ns` O(1) reverse map)
+    let p10_sid = pv_reader
+        .metadata()
+        .lookup_accession("P00010_HUMAN/5-24")
+        .unwrap();
+    assert_eq!(
+        service.seq_id_for_p3d_chain(P3dChainId::new(10).unwrap()),
+        Some(p10_sid)
+    );
+    let u1_sid = pv_reader
+        .metadata()
+        .lookup_accession("U00001_HUMAN")
+        .unwrap();
+    assert_eq!(
+        service.seq_id_for_p3d_chain(P3dChainId::new(260).unwrap()),
+        Some(u1_sid)
+    );
+
+    // 3. Verify `resolve_p3d_chain_for_seq` & `resolve_sequence_ensemble_3d` on anchored domain slice (`P00010_HUMAN/5-24`)
+    let entry10 = service
+        .resolve_p3d_chain_for_seq(p10_sid)
+        .expect("anchored join entry");
+    assert_eq!(entry10.chain_id, P3dChainId::new(10).unwrap());
+    assert_eq!(entry10.chain_start_0based, 4);
+    assert_eq!(entry10.slice_len, 20);
+    let p10_res = pv_reader.decode_sequence(p10_sid)?;
+    let ens10 =
+        service.resolve_sequence_ensemble_3d(p10_sid, &p10_res, DEFAULT_HINGE_AMPLITUDE_RAD)?;
+    assert_eq!(ens10.full_chain_len, Some(30));
+    assert_eq!(ens10.span.unwrap().start, MemberPos(4));
+    assert_eq!(ens10.span.unwrap().len.get(), 20);
+
+    // 4. Verify `resolve_sequence_ensemble_3d` on unanchored subfragment (`U00001_HUMAN`, `slice_len == 0`)
+    let u1_res = pv_reader.decode_sequence(u1_sid)?;
+    let ens_u1 =
+        service.resolve_sequence_ensemble_3d(u1_sid, &u1_res, DEFAULT_HINGE_AMPLITUDE_RAD)?;
+    assert_eq!(ens_u1.full_chain_len, Some(30));
+    assert_eq!(ens_u1.span.unwrap().start, MemberPos(4));
+    assert_eq!(ens_u1.span.unwrap().len.get(), 20);
+
+    Ok(())
+}

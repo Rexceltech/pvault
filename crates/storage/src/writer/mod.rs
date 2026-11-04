@@ -15,8 +15,9 @@ use self::sinks::{
     AssembledClusterSections, BiophysIndexSink, CentroidArenaSink, ClusterDirSink, SeqDirSink,
 };
 use crate::format::{
-    HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter, RawHeader, build_dom_sidecar_bytes,
-    compute_header_crc32c, dom_sidecar_companion_path, pvpack_companion_path,
+    HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter, RawHeader,
+    build_dom_sidecar_bytes_with_proteins, compute_header_crc32c, dom_sidecar_companion_path,
+    pvpack_companion_path,
 };
 use crate::metadata::{
     CsrStringSpool, HeaderPageCodec, MetadataSectionOutput, PreDecomposedMemberMeta,
@@ -244,6 +245,7 @@ impl VaultWriter {
                 centroid_spool_threshold_bytes: CENTROID_SPOOL_THRESHOLD_BYTES,
                 assembled: AssembledClusterSections::new(),
                 family_map: HashMap::default(),
+                protein_stem_map: HashMap::default(),
                 current_seq_id: 0,
                 singleton_spool: SingletonSpool::new(),
             }),
@@ -440,7 +442,15 @@ impl VaultWriter {
         self.pending_seqs += cluster.members.len();
         self.pending_residues = self.pending_residues.saturating_add(cluster_residues);
         self.pending_raw_bytes = self.pending_raw_bytes.saturating_add(cluster_bytes);
-        if !self.pending_tiers.is_empty() {
+        let should_init_pfam_tiers = self.pending_tiers.is_empty()
+            && !cluster.family_accession.is_empty()
+            && cluster
+                .members
+                .first()
+                .is_some_and(|m| m.accession.contains('/'))
+            && self.commit_pipe.is_none()
+            && self.pending_clusters.is_empty();
+        if should_init_pfam_tiers || !self.pending_tiers.is_empty() {
             self.pending_tiers.push_zero_tiers(cluster.members.len());
         }
         self.pending_clusters.push(cluster);
@@ -867,11 +877,13 @@ impl VaultWriter {
         let pdom_path = dom_sidecar_companion_path(target_path);
         let pdom_tmp = staging_path(&pdom_path);
         let pdom_guard = StagingTargetGuard::new_file(pdom_tmp.clone());
-        let pdom_bytes = build_dom_sidecar_bytes(
+        let pdom_bytes = build_dom_sidecar_bytes_with_proteins(
             written_header,
             &assembled.domain_bounds,
             &assembled.dom_family_ids,
             &assembled.tier_masks,
+            &assembled.seq_to_protein_id,
+            assembled.num_proteins,
         );
         fs::write(&pdom_tmp, &pdom_bytes)?;
         fs::rename(&pdom_tmp, &pdom_path)?;
