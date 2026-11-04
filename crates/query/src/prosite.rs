@@ -1,7 +1,12 @@
 //! Unified Bit-Parallel PROSITE & ELM (`SLiM`) Motif Compiler and SIMD Teddy Scanner (`pvault_query::prosite`).
 
+use crate::dsl::ast::{CompOp, NumericPredicate, TerminalWindowPredicate};
 use core::num::NonZeroU16;
-use pvault_core::biophysics::{AaComposition, KYTE_DOOLITTLE_TENTHS, quantize_hydropathy_i8};
+use pvault_core::biophysics::{
+    AaComposition, KYTE_DOOLITTLE_TENTHS, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
+    Q74_ASP, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind, TerminusKind, quantize_hydropathy_i8,
+    residue_charge_ph74,
+};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_at, unpack_residue_at};
 use pvault_core::search::syncmer::{
     SyncmerBucketId, extract_strict_open_syncmers_3di, extract_strict_open_syncmers_residues,
@@ -481,7 +486,7 @@ pub struct MotifSpan {
 const _: () = assert!(core::mem::size_of::<MotifSpan>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<MotifSpan>>() == 4);
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct ParsedMotifToken {
     allowed: [bool; Residue::COUNT],
     quantifier: MotifQuantifier,
@@ -643,6 +648,7 @@ impl ShiftOrAutomaton {
 pub struct PrositeBranch {
     fwd: ShiftOrAutomaton,
     rev: ShiftOrAutomaton,
+    tokens: Vec<ParsedMotifToken>,
     anchors: TerminalAnchorSpec,
     teddy_anchor: Option<TeddyAnchorPair>,
     first_fixed_code: Option<u8>,
@@ -774,6 +780,7 @@ impl PrositeBranch {
         Ok(Self {
             fwd,
             rev,
+            tokens: tokens.to_vec(),
             anchors,
             teddy_anchor,
             first_fixed_code,
@@ -1899,6 +1906,81 @@ impl PrositePattern {
         &self.strict_syncmer_anchors
     }
 
+    /// Synthesizes sound (`0` false-negative) N- or C-terminal biophysical lower-bound predicates
+    /// (`n_term_gravy(W)`, `n_term_charge(W)`, `c_term_gravy(W)`, `c_term_charge(W)`) implied by
+    /// an N-anchored (`<...` / `^...`) or C-anchored (`...>` / `...$`) amino acid motif at its
+    /// natural clamped window length $W = \text{max\_len.clamp}(8, 64)$ (`INV-TERMINAL-SOA-SOUNDNESS`).
+    #[must_use]
+    pub fn synthesized_terminal_predicates(&self) -> Vec<TerminalWindowPredicate> {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to [MIN_TERMINAL_WINDOW_LEN, MAX_TERMINAL_WINDOW_LEN] (8..=64) which fits in u8"
+        )]
+        let w = self.max_len.clamp(
+            usize::from(MIN_TERMINAL_WINDOW_LEN),
+            usize::from(MAX_TERMINAL_WINDOW_LEN),
+        ) as u8;
+        self.synthesized_terminal_predicates_for_window(w)
+    }
+
+    /// Synthesizes sound (`0` false-negative) N- or C-terminal biophysical lower-bound predicates
+    /// for a specific `window_len` (`8..=64`) implied by this anchored motif (`INV-TERMINAL-SOA-SOUNDNESS`).
+    #[must_use]
+    pub fn synthesized_terminal_predicates_for_window(
+        &self,
+        window_len: u8,
+    ) -> Vec<TerminalWindowPredicate> {
+        if self.dialect == MotifSyntaxDialect::Structural3Di
+            || !self.anchors.is_anchored()
+            || self.branches.is_empty()
+            || !(MIN_TERMINAL_WINDOW_LEN..=MAX_TERMINAL_WINDOW_LEN).contains(&window_len)
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
+            let mut min_gravy = f32::INFINITY;
+            let mut min_charge = f32::INFINITY;
+            let mut all_anchored = true;
+            for b in &self.branches {
+                if let Some((bg, bc)) = branch_terminal_lower_bounds(b, terminus, window_len) {
+                    min_gravy = min_gravy.min(bg);
+                    min_charge = min_charge.min(bc);
+                } else {
+                    all_anchored = false;
+                    break;
+                }
+            }
+            if !all_anchored {
+                continue;
+            }
+            if min_gravy.is_finite() && min_gravy > -4.45 {
+                out.push(TerminalWindowPredicate {
+                    terminus,
+                    metric: TerminalMetricKind::Gravy,
+                    window_len,
+                    bounds: NumericPredicate::Compare {
+                        op: CompOp::Ge,
+                        val: min_gravy - 1e-4,
+                    },
+                });
+            }
+            let trivial_charge_floor = -(f32::from(window_len)) + 0.05;
+            if min_charge.is_finite() && min_charge > trivial_charge_floor {
+                out.push(TerminalWindowPredicate {
+                    terminus,
+                    metric: TerminalMetricKind::NetChargePh74,
+                    window_len,
+                    bounds: NumericPredicate::Compare {
+                        op: CompOp::Ge,
+                        val: min_charge - 1e-4,
+                    },
+                });
+            }
+        }
+        out
+    }
+
     /// Scans an unpacked `&[Residue]` slice, returning the 0-based ending position of the first match.
     #[inline]
     #[must_use]
@@ -2829,6 +2911,126 @@ fn compute_branch_composition_bounds(
     }
 
     bounds
+}
+
+#[inline]
+fn token_min_kd_and_charge(allowed: &[bool; Residue::COUNT]) -> (i16, f32) {
+    let mut min_kd = i16::MAX;
+    let mut min_q74 = f32::INFINITY;
+    for (idx, &ok) in allowed.iter().enumerate() {
+        if !ok {
+            continue;
+        }
+        if idx < 20 {
+            min_kd = min_kd.min(KYTE_DOOLITTLE_TENTHS[idx]);
+            min_q74 = min_q74.min(residue_charge_ph74(Residue::ALL[idx], false, false));
+        } else {
+            min_kd = min_kd.min(0);
+            min_q74 = min_q74.min(0.0);
+        }
+    }
+    if min_kd == i16::MAX {
+        (-45, Q74_ASP)
+    } else {
+        (min_kd, min_q74)
+    }
+}
+
+fn branch_terminal_lower_bounds(
+    branch: &PrositeBranch,
+    terminus: TerminusKind,
+    window_len: u8,
+) -> Option<(f32, f32)> {
+    let anchored = match terminus {
+        TerminusKind::NTerm => matches!(
+            branch.anchors,
+            TerminalAnchorSpec::NTerminal | TerminalAnchorSpec::BothTermini
+        ),
+        TerminusKind::CTerm => matches!(
+            branch.anchors,
+            TerminalAnchorSpec::CTerminal | TerminalAnchorSpec::BothTermini
+        ),
+    };
+    if !anchored {
+        return None;
+    }
+    let w_usize = usize::from(window_len);
+    let w_eff_min = w_usize.min(branch.fwd.min_len.max(1));
+    let w_eff_max = if branch.anchors == TerminalAnchorSpec::BothTermini {
+        w_usize.min(branch.fwd.len)
+    } else {
+        w_usize
+    };
+    if w_eff_min > w_eff_max || w_eff_min == 0 {
+        return None;
+    }
+
+    let mut min_gravy = f32::INFINITY;
+    let mut min_charge = f32::INFINITY;
+
+    for w_eff in w_eff_min..=w_eff_max {
+        let mut max_offset = 0usize;
+        let mut mandatory_in_win = 0usize;
+        let mut kd_sum_tenths = 0i32;
+        let mut sc_charge_sum = 0.0_f32;
+
+        let mut accumulate = |tok: &ParsedMotifToken| {
+            let (tok_kd, tok_q74) = token_min_kd_and_charge(&tok.allowed);
+            for r in 0..tok.quantifier.min_usize() {
+                if max_offset + r < w_eff {
+                    mandatory_in_win += 1;
+                    kd_sum_tenths += i32::from(tok_kd);
+                    sc_charge_sum += tok_q74;
+                }
+            }
+            max_offset = max_offset.saturating_add(tok.quantifier.max_usize());
+        };
+
+        match terminus {
+            TerminusKind::NTerm => {
+                for tok in &branch.tokens {
+                    accumulate(tok);
+                }
+            }
+            TerminusKind::CTerm => {
+                for tok in branch.tokens.iter().rev() {
+                    accumulate(tok);
+                }
+            }
+        }
+
+        let unconstrained = w_eff.saturating_sub(mandatory_in_win);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            clippy::cast_precision_loss,
+            reason = "w_eff and unconstrained are <= 64, so casts to i32 and f32 are exact"
+        )]
+        let (worst_gravy, unc_f32) = {
+            let worst_kd = kd_sum_tenths - 45 * (unconstrained as i32);
+            (
+                (worst_kd as f32) / ((w_eff * 10) as f32),
+                unconstrained as f32,
+            )
+        };
+        let term_backbone_q = match terminus {
+            TerminusKind::NTerm => {
+                let can_include_c_term = w_eff < w_usize || branch.fwd.min_len <= w_usize;
+                Q74_N_TERM + if can_include_c_term { Q74_C_TERM } else { 0.0 }
+            }
+            TerminusKind::CTerm => {
+                let must_include_n_term = w_eff < w_usize
+                    || (branch.anchors == TerminalAnchorSpec::BothTermini
+                        && branch.fwd.len <= w_usize);
+                Q74_C_TERM + if must_include_n_term { Q74_N_TERM } else { 0.0 }
+            }
+        };
+        let worst_charge = term_backbone_q + sc_charge_sum + unc_f32 * Q74_ASP;
+        min_gravy = min_gravy.min(worst_gravy);
+        min_charge = min_charge.min(worst_charge);
+    }
+
+    (min_gravy.is_finite() && min_charge.is_finite()).then_some((min_gravy, min_charge))
 }
 
 #[inline]

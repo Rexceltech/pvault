@@ -14,6 +14,7 @@ pub use ast::{
     MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
     MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate,
     PredEvalRoute, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    TerminalWindowPredicate,
 };
 pub use eval::ClusterCountSource;
 pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
@@ -106,6 +107,11 @@ mod tests {
             "arch = 'SH2~*~Pkinase'",
             "arch = 'PF00400{2,4}'",
             "arch = 'SH2-[5..30]->SH3~Pkinase'",
+            "n_term_gravy >= 1.2",
+            "c_term_gravy <= -0.5",
+            "n_term_charge(16) >= 2.0",
+            "c_term_charge(20) BETWEEN -5.0 AND -1.0",
+            "nterm_gravy(8) > 0.5 AND cterm_charge(64) < 0.0",
         ];
         for q in queries {
             FilterExpr::parse(q).unwrap_or_else(|e| panic!("Failed to parse '{q}': {e}"));
@@ -136,6 +142,9 @@ mod tests {
         assert!(FilterExpr::parse("motif_3di = 'U-V-W'").is_err());
         assert!(FilterExpr::parse("hinge_residues = -1").is_err());
         assert!(FilterExpr::parse("hinge_rmsd = -0.5").is_err());
+        assert!(FilterExpr::parse("n_term_gravy(7) >= 1.0").is_err());
+        assert!(FilterExpr::parse("c_term_charge(65) <= -1.0").is_err());
+        assert!(FilterExpr::parse("n_term_gravy() >= 1.0").is_err());
     }
 
     #[test]

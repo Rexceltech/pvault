@@ -494,7 +494,7 @@ pub(crate) struct FilterArgs {
     /// Path(s) to `.pvault` file(s) (accepts comma-separated paths or repeated `--vault`)
     #[arg(short, long, value_delimiter = ',', required = true)]
     pub(crate) vault: Vec<PathBuf>,
-    /// SQL-style 4-tier filter expression (e.g. `"tax_id = 9606 AND description ~= 'kinase' AND arch = 'SH2~SH3~Pkinase' AND len IN 150..350 AND gravy < 0 AND plddt >= 85"`)
+    /// SQL-style 4-tier filter expression (e.g. `"tax_id = 9606 AND description ~= 'kinase' AND arch = 'SH2~SH3~Pkinase' AND len IN 150..350 AND gravy < 0 AND n_term_gravy(24) >= 1.2 AND c_term_charge <= -2.0 AND plddt >= 85"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
     /// 0-based pagination offset into matched sequences (`RoaringBitmap::select(rank)`)

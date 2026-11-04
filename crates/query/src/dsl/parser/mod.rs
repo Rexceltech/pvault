@@ -13,7 +13,7 @@ use predicates::{
     parse_cluster_id, parse_f32, parse_non_negative_f32, parse_pct_f32, parse_pe_u8,
     parse_percentage, parse_positive_f32, parse_seq_id, parse_tax_id, parse_u16, parse_u32,
 };
-use pvault_core::biophysics::BiophysicsMetric;
+use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 
 use super::ast::{FieldPredicate, FilterExpr, MAX_EXPR_DEPTH, MAX_EXPR_NODES, Structure3dMetric};
 use crate::service::ConformationFilter;
@@ -418,6 +418,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn resolve_terminal_biophysics_field(
+        field_lower: &str,
+    ) -> Option<(TerminusKind, TerminalMetricKind)> {
+        match field_lower {
+            "n_term_gravy" | "nterm_gravy" => {
+                Some((TerminusKind::NTerm, TerminalMetricKind::Gravy))
+            }
+            "c_term_gravy" | "cterm_gravy" => {
+                Some((TerminusKind::CTerm, TerminalMetricKind::Gravy))
+            }
+            "n_term_charge" | "nterm_charge" | "n_term_net_charge" => {
+                Some((TerminusKind::NTerm, TerminalMetricKind::NetChargePh74))
+            }
+            "c_term_charge" | "cterm_charge" | "c_term_net_charge" => {
+                Some((TerminusKind::CTerm, TerminalMetricKind::NetChargePh74))
+            }
+            _ => None,
+        }
+    }
+
     fn parse_tier3a_field_predicate(
         &mut self,
         field_lower: &str,
@@ -430,13 +450,16 @@ impl<'a> Parser<'a> {
         ) {
             return self.parse_motif_predicate(field_raw, false);
         }
+        if let Some((terminus, metric)) = Self::resolve_terminal_biophysics_field(field_lower) {
+            return self.parse_terminal_biophysics_predicate(field_raw, terminus, metric);
+        }
         if let Some((metric, is_pct)) = Self::resolve_tier3a_biophysics_metric(field_lower) {
             let parser_fn = if is_pct { parse_pct_f32 } else { parse_f32 };
             let pred = self.parse_numeric_predicate(field_raw, parser_fn)?;
             return Ok(FieldPredicate::Biophysics1d { metric, pred });
         }
         anyhow::bail!(
-            "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, clade, clade_id, species, family, tier, arch, domain_arch, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, min_plddt, resolution, source, license, cofactor, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
+            "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: tax_id, clade, clade_id, species, family, tier, arch, domain_arch, cluster_id, seq_id, accession, gene, pe, reviewed, has_3d, cluster_size, centroid_len, conserved_pct, len, pct_id, cov, is_centroid, motif, mw, aliphatic_index, pi, charge, gravy, n_term_gravy, c_term_gravy, n_term_charge, c_term_charge, cys, cys_pct, pro, aromatic_pct, trp_tyr, a280, fcr, max_hydro_19, seq_entropy, plddt, min_plddt, resolution, source, license, cofactor, conformations, motif_3di, hinge_residues, hinge_rmsd, helix_pct, sheet_pct, coil_pct"
         )
     }
 }

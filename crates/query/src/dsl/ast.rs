@@ -4,7 +4,10 @@
 //! and makes type-mismatched field comparisons unrepresentable after parsing.
 
 use crate::prosite::PrositePattern;
-use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate};
+use pvault_core::biophysics::{
+    BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate, TerminalMetricKind,
+    TerminusKind,
+};
 use pvault_core::types::{
     ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
 };
@@ -1462,7 +1465,85 @@ pub enum PredEvalRoute {
 
 const _: () = assert!(core::mem::size_of::<Option<PredEvalRoute>>() == 1);
 
-/// Closed sum type of all 33 filterable fields across Cost Tiers 0–3B.
+/// Cohesive N/C-terminal polypeptide sub-window biophysical predicate (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalWindowPredicate {
+    pub terminus: TerminusKind,
+    pub metric: TerminalMetricKind,
+    pub window_len: u8,
+    pub bounds: NumericPredicate<f32>,
+}
+
+impl TerminalWindowPredicate {
+    /// Evaluates this predicate against precomputed [`pvault_core::biophysics::TerminalBiophysMetrics`].
+    #[inline]
+    #[must_use]
+    pub fn matches_metrics(&self, m: pvault_core::biophysics::TerminalBiophysMetrics) -> bool {
+        self.bounds.matches_f32(m.metric_value(self.metric))
+    }
+
+    /// Evaluates this predicate directly on a 5-bit packed sequence slice of length `seq_len` (`0` heap allocations).
+    #[inline]
+    #[must_use]
+    pub fn matches_packed(&self, packed_seq: &[u8], seq_len: usize) -> bool {
+        let m = pvault_core::biophysics::eval_terminal_biophysics_packed(
+            packed_seq,
+            seq_len,
+            self.terminus,
+            self.window_len,
+        );
+        self.matches_metrics(m)
+    }
+
+    /// Evaluates this predicate directly on a 5-bit packed `.p3d` residue slice (`0` heap allocations).
+    #[inline]
+    #[must_use]
+    pub fn matches_p3d_residue_slice(
+        &self,
+        slice: pvault_storage::p3d::P3dResidueSlice<'_>,
+    ) -> bool {
+        let m = match slice {
+            pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
+                pvault_core::biophysics::eval_terminal_biophysics_packed(
+                    packed_5bit,
+                    usize::from(len),
+                    self.terminus,
+                    self.window_len,
+                )
+            }
+            pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
+                packed_5bit,
+                chain_len,
+                start_0based,
+                slice_len,
+            } => pvault_core::biophysics::eval_terminal_biophysics_subwindow(
+                pvault_core::biophysics::PackedSubwindowSlice {
+                    packed_seq: packed_5bit,
+                    chain_len: usize::from(chain_len),
+                    start_0based: usize::from(start_0based),
+                    slice_len: usize::from(slice_len),
+                },
+                self.terminus,
+                self.window_len,
+            ),
+        };
+        self.matches_metrics(m)
+    }
+
+    /// Evaluates this predicate on an unpacked `&[pvault_core::types::Residue]` sequence slice.
+    #[inline]
+    #[must_use]
+    pub fn matches_residues(&self, seq: &[pvault_core::types::Residue]) -> bool {
+        let m = pvault_core::biophysics::eval_terminal_biophysics_residues(
+            seq,
+            self.terminus,
+            self.window_len,
+        );
+        self.matches_metrics(m)
+    }
+}
+
+/// Closed sum type of all 34 filterable fields across Cost Tiers 0–3B.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldPredicate {
     // --- Tier 0: Index & Bitmap Operations ---
@@ -1529,6 +1610,7 @@ pub enum FieldPredicate {
         metric: BiophysicsMetric,
         pred: NumericPredicate<f32>,
     },
+    TerminalBiophysics(TerminalWindowPredicate),
     PrositeMotif {
         pattern: Box<PrositePattern>,
         raw: String,
@@ -1569,7 +1651,7 @@ impl FieldPredicate {
             | Self::StructureCofactor { .. }
             | Self::Structure3diMotif { .. }
             | Self::Structure3d { .. } => EvalCostTier::Tier3BStructure3D,
-            Self::Biophysics1d { .. } | Self::PrositeMotif { .. } => {
+            Self::Biophysics1d { .. } | Self::TerminalBiophysics(_) | Self::PrositeMotif { .. } => {
                 EvalCostTier::Tier3ABiophysics1D
             }
         }

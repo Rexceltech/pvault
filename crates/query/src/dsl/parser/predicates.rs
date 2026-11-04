@@ -1,6 +1,10 @@
 //! Predicate Productions & Scalar Value Parsers (`pvault_query::dsl::parser::predicates`).
 
 use crate::prosite::PrositePattern;
+use pvault_core::biophysics::{
+    DEFAULT_TERMINAL_WINDOW_LEN, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
+    TerminalMetricKind, TerminusKind,
+};
 use pvault_core::types::{
     ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
 };
@@ -9,6 +13,7 @@ use super::Parser;
 use super::lexer::{SpannedToken, Token};
 use crate::dsl::ast::{
     ArchPattern, CompOp, FieldPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    TerminalWindowPredicate,
 };
 
 impl<'a> Parser<'a> {
@@ -959,6 +964,71 @@ impl<'a> Parser<'a> {
                 polarity,
             })
         }
+    }
+
+    pub(super) fn parse_terminal_biophysics_predicate(
+        &mut self,
+        field_name: &str,
+        terminus: TerminusKind,
+        metric: TerminalMetricKind,
+    ) -> anyhow::Result<FieldPredicate> {
+        let window_len = if let Some(SpannedToken {
+            tok: Token::LParen,
+            offset: lp_off,
+        }) = self.peek()
+        {
+            self.next();
+            let win_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected integer window length ({MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN}) inside '{field_name}(...)' at byte offset {lp_off}"
+                )
+            })?;
+            let (Token::Number(win_str) | Token::Ident(win_str)) = win_sp.tok else {
+                anyhow::bail!(
+                    "Expected integer window length ({MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN}) inside '{field_name}(...)' at byte offset {}, found {:?}",
+                    win_sp.offset,
+                    win_sp.tok
+                );
+            };
+            let w = win_str.parse::<u8>().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid window length '{win_str}' for '{field_name}' at byte offset {} (expected integer in {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN})",
+                    win_sp.offset
+                )
+            })?;
+            if !(MIN_TERMINAL_WINDOW_LEN..=MAX_TERMINAL_WINDOW_LEN).contains(&w) {
+                anyhow::bail!(
+                    "Terminal window length {w} out of range for '{field_name}' at byte offset {} (expected {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN} residues)",
+                    win_sp.offset
+                );
+            }
+            match self.next() {
+                Some(SpannedToken {
+                    tok: Token::RParen, ..
+                }) => {}
+                Some(other) => anyhow::bail!(
+                    "Expected closing ')' after '{field_name}({w}' at byte offset {}, found {:?}",
+                    other.offset,
+                    other.tok
+                ),
+                None => anyhow::bail!(
+                    "Unclosed '(' for '{field_name}({w}' starting at byte offset {lp_off}"
+                ),
+            }
+            w
+        } else {
+            DEFAULT_TERMINAL_WINDOW_LEN
+        };
+
+        let bounds = self.parse_numeric_predicate(field_name, parse_f32)?;
+        Ok(FieldPredicate::TerminalBiophysics(
+            TerminalWindowPredicate {
+                terminus,
+                metric,
+                window_len,
+                bounds,
+            },
+        ))
     }
 }
 

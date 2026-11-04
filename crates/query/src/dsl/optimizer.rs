@@ -11,7 +11,7 @@
 //!   and static contradiction detection (`FilterExpr::Empty`).
 
 use pvault_core::biophysics::{
-    BiophysicsMetric, CompiledBiophysPredicate, inferred_len_bounds_for_mw,
+    BiophysicsMetric, CompiledBiophysPredicate, TerminalMetricKind, inferred_len_bounds_for_mw,
 };
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
 
@@ -822,6 +822,27 @@ impl AndConjunctionState {
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
+            FieldPredicate::TerminalBiophysics(tp) => {
+                let (dom_min, dom_max) = match tp.metric {
+                    TerminalMetricKind::Gravy => (-4.5, 4.5),
+                    TerminalMetricKind::NetChargePh74 => (
+                        -(f32::from(tp.window_len) + 1.001),
+                        f32::from(tp.window_len) + 0.801,
+                    ),
+                };
+                if check_f32_domain_bounds(&tp.bounds, dom_min, dom_max)
+                    == DomainVerdict::AlwaysFalse
+                {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                let wrapped = FilterExpr::Pred(pred);
+                if self.kept_exprs.contains(&wrapped) {
+                    bump_rewrite(rewrites);
+                } else {
+                    self.kept_exprs.push(wrapped);
+                }
+            }
             _ => return self.absorb_p3d_or_motif_pred(pred, rewrites),
         }
         true
@@ -1025,12 +1046,71 @@ impl AndConjunctionState {
         }
     }
 
+    fn has_terminal_biophys_contradiction(&self) -> bool {
+        let mut term_bounds: Vec<(
+            pvault_core::biophysics::TerminusKind,
+            TerminalMetricKind,
+            u8,
+            f32,
+            f32,
+        )> = Vec::new();
+        for item in &self.kept_exprs {
+            if let FilterExpr::Pred(FieldPredicate::TerminalBiophysics(tp)) = item
+                && let Some((lo, hi)) = tp.bounds.positive_bounds_f32(-1000.0, 1000.0)
+            {
+                if lo > hi + 1e-4 {
+                    return true;
+                }
+                if let Some(existing) = term_bounds.iter_mut().find(|(t, m, w, _, _)| {
+                    *t == tp.terminus && *m == tp.metric && *w == tp.window_len
+                }) {
+                    existing.3 = existing.3.max(lo);
+                    existing.4 = existing.4.min(hi);
+                    if existing.3 > existing.4 + 1e-4 {
+                        return true;
+                    }
+                } else {
+                    term_bounds.push((tp.terminus, tp.metric, tp.window_len, lo, hi));
+                }
+            }
+        }
+        if term_bounds.is_empty() {
+            return false;
+        }
+        for item in &self.kept_exprs {
+            if let FilterExpr::Pred(FieldPredicate::PrositeMotif {
+                pattern,
+                polarity: PredicatePolarity::Positive,
+                ..
+            }) = item
+            {
+                for &(terminus, metric, window_len, _lo, hi) in &term_bounds {
+                    for syn in pattern.synthesized_terminal_predicates_for_window(window_len) {
+                        if syn.terminus == terminus
+                            && syn.metric == metric
+                            && let Some((syn_lo, _)) =
+                                syn.bounds.positive_bounds_f32(-1000.0, 1000.0)
+                            && syn_lo > hi + 1e-4
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn propagate_cross_tier_bounds(&mut self, rewrites: &mut u16) -> CrossTierPropagationOutcome {
         if self.has_p3d_pred && self.has_3d_val == Some(ConformationFilter::Without3dEnsemble) {
             bump_rewrite(rewrites);
             return CrossTierPropagationOutcome::Contradiction;
         }
         if self.implies_multi_conformation && self.max_conformations_allowed < 2.0 - 1e-4 {
+            bump_rewrite(rewrites);
+            return CrossTierPropagationOutcome::Contradiction;
+        }
+        if self.has_terminal_biophys_contradiction() {
             bump_rewrite(rewrites);
             return CrossTierPropagationOutcome::Contradiction;
         }
@@ -1959,6 +2039,11 @@ mod tests {
             "motif = 'W-x(2)-A' AND a280 = 0",
             "motif = '[DE]-x(2)-[RK]' AND entropy = 0",
             "motif = '[LIVMF](19)' AND max_hydro_19 <= 0",
+            "n_term_gravy > 4.6",
+            "c_term_gravy < -4.6",
+            "n_term_gravy(16) >= 2.0 AND n_term_gravy(16) <= 0.5",
+            "motif = '<M-I-V-L-F(12)' AND n_term_gravy(16) <= 0.0",
+            "motif = '[RK](8)>' AND c_term_charge(8) <= 2.0",
         ] {
             let expr = FilterExpr::parse(q).expect(q);
             let plan = optimize_filter_expr(&expr);

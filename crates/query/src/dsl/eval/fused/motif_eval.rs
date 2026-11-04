@@ -12,6 +12,7 @@ use roaring::RoaringBitmap;
 use crate::backend::VaultStorage;
 use crate::dsl::ast::{
     MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, PredicatePolarity,
+    TerminalWindowPredicate,
 };
 use crate::reader::{
     CentroidProfile, ClusterMetaBounds, MemberSimilarityBounds, SoaBiophysScanConfig, SoaScanFlags,
@@ -26,6 +27,15 @@ pub(crate) struct ExactMotifScanScope {
     pub(crate) only_centroids: bool,
     /// Whether prior passes in `eval_fused_and` already restricted `candidates` to a subset of `P3dJoinIndex::acc_matches`.
     pub(crate) known_p3d_subset: bool,
+}
+
+/// Cohesive Pass 3A exact-member biophysics, terminal sub-window, and PROSITE motif specification.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ExactMemberPass3ASpec<'a> {
+    pub(crate) compiled_biophys: &'a [CompiledBiophysPredicate],
+    pub(crate) motif_preds: &'a [(&'a PrositePattern, PredicatePolarity)],
+    pub(crate) terminal_preds: &'a [&'a TerminalWindowPredicate],
+    pub(crate) scope: ExactMotifScanScope,
 }
 
 /// Outcome of Stage-1 centroid/singleton syncmer and packed `CentroidArena` pre-filtering (`INV-MOTIF-STAGE1-CARDINALITY-REUSE-4`).
@@ -65,17 +75,13 @@ impl<S: VaultStorage> VaultService<S> {
     pub(crate) fn eval_exact_member_biophysics_and_motifs(
         &self,
         candidates: Option<&RoaringBitmap>,
-        compiled_biophys: &[CompiledBiophysPredicate],
-        motif_preds: &[(&PrositePattern, PredicatePolarity)],
-        scope: ExactMotifScanScope,
+        spec: ExactMemberPass3ASpec<'_>,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<RoaringBitmap> {
-        let seq_len_bounds = positive_motif_len_bounds(motif_preds);
+        let seq_len_bounds = positive_motif_len_bounds(spec.motif_preds);
         self.eval_exact_member_biophysics_and_motifs_with_len_bounds(
             candidates,
-            compiled_biophys,
-            motif_preds,
-            scope,
+            spec,
             seq_len_bounds,
             precomputed_cluster_count,
         )
@@ -84,23 +90,22 @@ impl<S: VaultStorage> VaultService<S> {
     fn eval_exact_member_biophysics_and_motifs_with_len_bounds(
         &self,
         candidates: Option<&RoaringBitmap>,
-        compiled_biophys: &[CompiledBiophysPredicate],
-        motif_preds: &[(&PrositePattern, PredicatePolarity)],
-        scope: ExactMotifScanScope,
+        spec: ExactMemberPass3ASpec<'_>,
         seq_len_bounds: Option<SeqLenInterval>,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
-        if compiled_biophys.is_empty()
+        if spec.compiled_biophys.is_empty()
             && candidates.is_none()
-            && scope.only_centroids
-            && !motif_preds.is_empty()
+            && spec.scope.only_centroids
+            && !spec.motif_preds.is_empty()
+            && spec.terminal_preds.is_empty()
         {
-            return self.eval_unfiltered_centroid_motifs(motif_preds, seq_len_bounds);
+            return self.eval_unfiltered_centroid_motifs(spec.motif_preds, seq_len_bounds);
         }
         let has_upper_len_bound = seq_len_bounds.is_some_and(SeqLenInterval::has_upper_bound);
         let active_base: std::borrow::Cow<'_, RoaringBitmap> =
-            if compiled_biophys.is_empty() && !has_upper_len_bound {
+            if spec.compiled_biophys.is_empty() && !has_upper_len_bound {
                 if let Some(bm) = candidates {
                     std::borrow::Cow::Borrowed(bm)
                 } else {
@@ -108,12 +113,12 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             } else {
                 let cfg = SoaBiophysScanConfig {
-                    compiled_biophys,
+                    compiled_biophys: spec.compiled_biophys,
                     cluster_bounds: ClusterMetaBounds::FULL,
                     seq_len_bounds,
                     member_bounds: MemberSimilarityBounds::FULL,
                     flags: SoaScanFlags::INCLUDE_SINGLETONS
-                        .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, scope.only_centroids),
+                        .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, spec.scope.only_centroids),
                 };
                 let outcome = reader.filter_by_cluster_zone_and_seq_predicate_opt(
                     candidates,
@@ -121,31 +126,29 @@ impl<S: VaultStorage> VaultService<S> {
                     |_, _| true,
                     |_, _| true,
                 );
-                if motif_preds.is_empty() || outcome.bitmap.is_empty() {
+                if (spec.motif_preds.is_empty() && spec.terminal_preds.is_empty())
+                    || outcome.bitmap.is_empty()
+                {
                     *precomputed_cluster_count = Some(outcome.matched_cluster_count);
                     return Ok(outcome.bitmap);
                 }
                 std::borrow::Cow::Owned(outcome.bitmap)
             };
 
-        if motif_preds.is_empty() {
+        if spec.motif_preds.is_empty() && spec.terminal_preds.is_empty() {
             return Ok(active_base.into_owned());
         }
 
         let multi_end = reader.index_view().header().multi_member_seq_end;
         let multi_end_u32 = u32::try_from(multi_end).unwrap_or(u32::MAX);
-        let (active_base, delta_cands) = match self.prefilter_motif_candidates_stage1(
-            active_base,
-            motif_preds,
-            scope.only_centroids,
-            multi_end_u32,
-        )? {
-            Stage1MotifOutcome::Completed(bm) => return Ok(bm),
-            Stage1MotifOutcome::ContinueToMemberScan {
-                active_base,
-                delta_cands,
-            } => (active_base, delta_cands),
-        };
+        let (active_base, delta_cands) =
+            match self.prefilter_motif_candidates_stage1(active_base, spec, multi_end_u32)? {
+                Stage1MotifOutcome::Completed(bm) => return Ok(bm),
+                Stage1MotifOutcome::ContinueToMemberScan {
+                    active_base,
+                    delta_cands,
+                } => (active_base, delta_cands),
+            };
 
         let active_base = active_base.as_ref();
         let active_len = active_base.len();
@@ -153,7 +156,7 @@ impl<S: VaultStorage> VaultService<S> {
             active_base,
             active_len,
             delta_cands,
-            scope.known_p3d_subset,
+            spec.scope.known_p3d_subset,
         )?;
         let all_in_p3d = bridge_policy.is_all_in_p3d();
 
@@ -179,7 +182,7 @@ impl<S: VaultStorage> VaultService<S> {
                     iter.advance_to(start_seq);
                     self.eval_exact_member_motif_iter(
                         iter.take(count).peekable(),
-                        motif_preds,
+                        spec,
                         bridge_policy,
                     )
                 })
@@ -187,7 +190,7 @@ impl<S: VaultStorage> VaultService<S> {
                     Ok(pvault_storage::reader::merge_disjoint_roaring_pair(a, b))
                 });
         }
-        self.eval_exact_member_motif_iter(active_base.iter().peekable(), motif_preds, bridge_policy)
+        self.eval_exact_member_motif_iter(active_base.iter().peekable(), spec, bridge_policy)
     }
 
     fn eval_unfiltered_centroid_motifs(
@@ -278,19 +281,24 @@ impl<S: VaultStorage> VaultService<S> {
     fn prefilter_motif_candidates_stage1<'a>(
         &self,
         mut active_base: std::borrow::Cow<'a, RoaringBitmap>,
-        motif_preds: &[(&PrositePattern, PredicatePolarity)],
-        only_centroids: bool,
+        spec: ExactMemberPass3ASpec<'_>,
         multi_end_u32: u32,
     ) -> anyhow::Result<Stage1MotifOutcome<'a>> {
-        let initial_delta_cands = if only_centroids {
+        let initial_delta_cands = if spec.scope.only_centroids {
             0
         } else {
             active_base.range_cardinality(0..multi_end_u32)
         };
+        if spec.motif_preds.is_empty() {
+            return Ok(Stage1MotifOutcome::ContinueToMemberScan {
+                active_base,
+                delta_cands: initial_delta_cands,
+            });
+        }
         if initial_delta_cands > 0 {
             let initial_singleton_cands = active_base.range_cardinality(multi_end_u32..=u32::MAX);
             if initial_singleton_cands > 0
-                && motif_preds.iter().any(|&(pat, pol)| {
+                && spec.motif_preds.iter().any(|&(pat, pol)| {
                     matches!(pol, PredicatePolarity::Positive)
                         && !pat.strict_syncmer_anchors().is_empty()
                 })
@@ -299,7 +307,7 @@ impl<S: VaultStorage> VaultService<S> {
                 let mut singletons =
                     RoaringBitmap::from_sorted_iter(active_base.range(multi_end_u32..=u32::MAX))
                         .unwrap_or_default();
-                for &(pat, pol) in motif_preds {
+                for &(pat, pol) in spec.motif_preds {
                     if matches!(pol, PredicatePolarity::Positive)
                         && !pat.strict_syncmer_anchors().is_empty()
                     {
@@ -325,9 +333,11 @@ impl<S: VaultStorage> VaultService<S> {
 
         let reader = self.reader();
         let dense_threshold = (reader.index_view().num_clusters() / 4).max(4096) as u64;
-        if motif_preds
-            .iter()
-            .any(|(pat, _)| pat.strict_syncmer_anchors().is_empty())
+        if (!spec.terminal_preds.is_empty()
+            || spec
+                .motif_preds
+                .iter()
+                .any(|(pat, _)| pat.strict_syncmer_anchors().is_empty()))
             && active_base.len() <= dense_threshold
         {
             return Ok(Stage1MotifOutcome::ContinueToMemberScan {
@@ -336,7 +346,7 @@ impl<S: VaultStorage> VaultService<S> {
             });
         }
         let mut pruned_bm: Option<RoaringBitmap> = None;
-        for &(pat, pol) in motif_preds {
+        for &(pat, pol) in spec.motif_preds {
             let cur_bm = pruned_bm.as_ref().unwrap_or(active_base.as_ref());
             if pat.strict_syncmer_anchors().is_empty() {
                 enforce_exact_motif_candidate_budget(cur_bm.len(), 0)?;
@@ -360,21 +370,26 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
         }
-        Ok(Stage1MotifOutcome::Completed(
-            pruned_bm.unwrap_or_else(|| active_base.into_owned()),
-        ))
+        let final_bm = pruned_bm.map_or(active_base, std::borrow::Cow::Owned);
+        if !spec.terminal_preds.is_empty() {
+            return Ok(Stage1MotifOutcome::ContinueToMemberScan {
+                active_base: final_bm,
+                delta_cands: 0,
+            });
+        }
+        Ok(Stage1MotifOutcome::Completed(final_bm.into_owned()))
     }
 
     fn eval_exact_member_motif_iter<I: Iterator<Item = u32>>(
         &self,
         mut iter: std::iter::Peekable<I>,
-        motif_preds: &[(&PrositePattern, PredicatePolarity)],
+        spec: ExactMemberPass3ASpec<'_>,
         bridge_policy: MotifP3dBridgePolicy,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         let mut out = MonotonicRunBitmap::new();
-        let (min_positive_len, max_positive_len) =
-            positive_motif_len_bounds(motif_preds).map_or((0, u16::MAX), SeqLenInterval::as_tuple);
+        let (min_positive_len, max_positive_len) = positive_motif_len_bounds(spec.motif_preds)
+            .map_or((0, u16::MAX), SeqLenInterval::as_tuple);
         let view = reader.index_view();
         let multi_end = view.header().multi_member_seq_end;
         let arena = view.centroid_aa_arena();
@@ -394,7 +409,8 @@ impl<S: VaultStorage> VaultService<S> {
             all_in_p3d,
             min_positive_len,
             max_positive_len,
-            motif_preds,
+            motif_preds: spec.motif_preds,
+            terminal_preds: spec.terminal_preds,
         };
 
         with_tls_motif_chunk_scratch(|scratch| {
@@ -404,11 +420,8 @@ impl<S: VaultStorage> VaultService<S> {
                 };
                 if prefer_p3d_first
                     && let Some(p3d_hit) = try_eval_p3d_motif_fast_path(
-                        p3d_bridge.as_ref(),
-                        all_in_p3d,
+                        &range_a_ctx,
                         seq_id,
-                        (min_positive_len, max_positive_len),
-                        motif_preds,
                         &mut scratch.cursor_join_idx,
                     )
                 {
@@ -429,7 +442,8 @@ impl<S: VaultStorage> VaultService<S> {
                                 arena,
                                 centroid_offset,
                                 seq_len,
-                                motif_preds,
+                                spec.motif_preds,
+                                spec.terminal_preds,
                             )
                     })
                 } else {
@@ -575,6 +589,7 @@ impl MemberMotifChunkScratch {
                 cluster_meta.centroid_data_offset,
                 cluster_meta.centroid_len,
                 ctx.motif_preds,
+                ctx.terminal_preds,
             ));
         }
         let Some((entry, role)) =
@@ -591,16 +606,12 @@ impl MemberMotifChunkScratch {
                 cluster_meta.centroid_data_offset,
                 cluster_meta.centroid_len,
                 ctx.motif_preds,
+                ctx.terminal_preds,
             )),
             ClusterMemberRole::DeltaRecord { .. } => {
-                if let Some(p3d_hit) = try_eval_p3d_motif_fast_path(
-                    ctx.p3d_bridge,
-                    ctx.all_in_p3d,
-                    seq_id,
-                    (ctx.min_positive_len, ctx.max_positive_len),
-                    ctx.motif_preds,
-                    &mut self.cursor_join_idx,
-                ) {
+                if let Some(p3d_hit) =
+                    try_eval_p3d_motif_fast_path(ctx, seq_id, &mut self.cursor_join_idx)
+                {
                     return Ok(p3d_hit);
                 }
                 let target = pvault_storage::reader::ResolvedMemberDecodeTarget {
@@ -611,49 +622,54 @@ impl MemberMotifChunkScratch {
                     has_more_in_cluster: next_raw_id
                         .is_some_and(|n| cluster_meta.seq_id_range().contains(&n)),
                 };
-                decode_and_match_delta_member(
+                self.decode_and_match_delta_member(
                     reader,
                     target,
                     ctx.motif_preds,
-                    &mut self.seq_cluster_cache,
-                    &mut self.centroid_span_cache,
-                    &mut self.seq_scratch,
+                    ctx.terminal_preds,
                 )
             }
         }
     }
-}
 
-#[inline]
-fn decode_and_match_delta_member<S: VaultStorage>(
-    reader: &pvault_storage::reader::VaultReader<S>,
-    target: pvault_storage::reader::ResolvedMemberDecodeTarget<'_>,
-    motif_preds: &[(&PrositePattern, PredicatePolarity)],
-    seq_cluster_cache: &mut Option<(ClusterId, CentroidProfile, Bytes)>,
-    centroid_span_cache: &mut Option<(ClusterId, Option<(usize, usize)>)>,
-    seq_scratch: &mut Vec<Residue>,
-) -> anyhow::Result<bool> {
-    if let [(pat, PredicatePolarity::Positive)] = motif_preds
-        && !pat.anchors().is_anchored()
-    {
-        let outcome = reader.decode_resolved_member_or_preserve_span_with_cluster_cache(
+    #[inline]
+    fn decode_and_match_delta_member<S: VaultStorage>(
+        &mut self,
+        reader: &pvault_storage::reader::VaultReader<S>,
+        target: pvault_storage::reader::ResolvedMemberDecodeTarget<'_>,
+        motif_preds: &[(&PrositePattern, PredicatePolarity)],
+        terminal_preds: &[&TerminalWindowPredicate],
+    ) -> anyhow::Result<bool> {
+        if terminal_preds.is_empty()
+            && let [(pat, PredicatePolarity::Positive)] = motif_preds
+            && !pat.anchors().is_anchored()
+        {
+            let outcome = reader.decode_resolved_member_or_preserve_span_with_cluster_cache(
+                target,
+                &mut self.seq_cluster_cache,
+                &mut self.centroid_span_cache,
+                |centroid_seq| pat.find_first_unanchored_span_0based(centroid_seq),
+                &mut self.seq_scratch,
+            )?;
+            return Ok(match outcome {
+                pvault_codec::delta_codec::MemberMotifDecodeOutcome::PreservedCentroidMatch => true,
+                pvault_codec::delta_codec::MemberMotifDecodeOutcome::DecodedFullSequence => {
+                    pat.is_match(&self.seq_scratch)
+                }
+            });
+        }
+        reader.decode_resolved_member_with_cluster_cache(
             target,
-            seq_cluster_cache,
-            centroid_span_cache,
-            |centroid_seq| pat.find_first_unanchored_span_0based(centroid_seq),
-            seq_scratch,
+            &mut self.seq_cluster_cache,
+            &mut self.seq_scratch,
         )?;
-        return Ok(match outcome {
-            pvault_codec::delta_codec::MemberMotifDecodeOutcome::PreservedCentroidMatch => true,
-            pvault_codec::delta_codec::MemberMotifDecodeOutcome::DecodedFullSequence => {
-                pat.is_match(seq_scratch)
-            }
-        });
+        Ok(terminal_preds
+            .iter()
+            .all(|tp| tp.matches_residues(&self.seq_scratch))
+            && motif_preds
+                .iter()
+                .all(|(pat, pol)| pol.apply(pat.is_match(&self.seq_scratch))))
     }
-    reader.decode_resolved_member_with_cluster_cache(target, seq_cluster_cache, seq_scratch)?;
-    Ok(motif_preds
-        .iter()
-        .all(|(pat, pol)| pol.apply(pat.is_match(seq_scratch))))
 }
 
 struct RangeAMotifEvalCtx<'a> {
@@ -665,26 +681,21 @@ struct RangeAMotifEvalCtx<'a> {
     min_positive_len: u16,
     max_positive_len: u16,
     motif_preds: &'a [(&'a PrositePattern, PredicatePolarity)],
+    terminal_preds: &'a [&'a TerminalWindowPredicate],
 }
 
 #[inline]
 fn try_eval_p3d_motif_fast_path(
-    p3d_bridge: Option<&(
-        crate::p3d::P3dPackedResidueTable<'_>,
-        &crate::service::P3dJoinIndex,
-    )>,
-    all_in_p3d: bool,
+    ctx: &RangeAMotifEvalCtx<'_>,
     seq_id: SeqId,
-    pos_len_bounds: (u16, u16),
-    motif_preds: &[(&PrositePattern, PredicatePolarity)],
     cursor_join_idx: &mut usize,
 ) -> Option<bool> {
-    let (p3d_table, join_idx) = p3d_bridge?;
-    if !all_in_p3d && !join_idx.acc_matches.contains(seq_id.get()) {
+    let (p3d_table, join_idx) = ctx.p3d_bridge?;
+    if !ctx.all_in_p3d && !join_idx.acc_matches.contains(seq_id.get()) {
         return None;
     }
     let join_entry = join_idx.lookup_anchored_seq_entry_from(seq_id, cursor_join_idx)?;
-    if join_entry.slice_len < pos_len_bounds.0 || join_entry.slice_len > pos_len_bounds.1 {
+    if join_entry.slice_len < ctx.min_positive_len || join_entry.slice_len > ctx.max_positive_len {
         return Some(false);
     }
     let slice = p3d_table.resolve_residue_slice(
@@ -693,9 +704,13 @@ fn try_eval_p3d_motif_fast_path(
         join_entry.slice_len,
     )?;
     Some(
-        motif_preds
+        ctx.terminal_preds
             .iter()
-            .all(|(pat, pol)| pol.apply(pat.matches_p3d_residue_slice(slice))),
+            .all(|tp| tp.matches_p3d_residue_slice(slice))
+            && ctx
+                .motif_preds
+                .iter()
+                .all(|(pat, pol)| pol.apply(pat.matches_p3d_residue_slice(slice))),
     )
 }
 
@@ -727,6 +742,7 @@ fn evaluate_centroid_motif_hit(
     centroid_data_offset: u64,
     centroid_len: u16,
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
+    terminal_preds: &[&TerminalWindowPredicate],
 ) -> bool {
     let Ok(off_usize) = usize::try_from(centroid_data_offset) else {
         return false;
@@ -734,16 +750,23 @@ fn evaluate_centroid_motif_hit(
     let aa_bytes = packed_5bit_byte_len(centroid_len as usize);
     arena
         .get(off_usize..off_usize + aa_bytes)
-        .is_some_and(|aa_slice| matches_packed_motifs(aa_slice, centroid_len, motif_preds))
+        .is_some_and(|aa_slice| {
+            matches_packed_terminal_and_motifs(aa_slice, centroid_len, motif_preds, terminal_preds)
+        })
 }
 
 #[inline]
-fn matches_packed_motifs(
+fn matches_packed_terminal_and_motifs(
     aa_slice: &[u8],
     len: u16,
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
+    terminal_preds: &[&TerminalWindowPredicate],
 ) -> bool {
-    motif_preds
+    let len_usize = usize::from(len);
+    terminal_preds
         .iter()
-        .all(|(pat, pol)| pol.apply(pat.is_match_packed(aa_slice, len)))
+        .all(|tp| tp.matches_packed(aa_slice, len_usize))
+        && motif_preds
+            .iter()
+            .all(|(pat, pol)| pol.apply(pat.is_match_packed(aa_slice, len)))
 }

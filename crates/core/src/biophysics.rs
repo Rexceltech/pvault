@@ -148,15 +148,41 @@ const PKA_ARG: f32 = 12.5;
 // Precomputed Henderson-Hasselbalch partial charges at physiological pH 7.4:
 // Positive group: +1 / (1 + 10^(7.4 - pKa))
 // Negative group: -1 / (1 + 10^(pKa - 7.4))
-const Q74_N_TERM: f32 = 0.799_287_5; // 1 / (1 + 10^(7.4 - 8.0))
-const Q74_C_TERM: f32 = -0.999_949_9; // -1 / (1 + 10^(3.1 - 7.4))
-const Q74_LYS: f32 = 0.999_206_4; // 1 / (1 + 10^(7.4 - 10.5))
-const Q74_ARG: f32 = 0.999_992_1; // 1 / (1 + 10^(7.4 - 12.5))
-const Q74_HIS: f32 = 0.038_287_58; // 1 / (1 + 10^(7.4 - 6.0))
-const Q74_ASP: f32 = -0.999_683_86; // -1 / (1 + 10^(3.9 - 7.4))
-const Q74_GLU: f32 = -0.999_498_8; // -1 / (1 + 10^(4.1 - 7.4))
-const Q74_CYS: f32 = -0.111_656_24; // -1 / (1 + 10^(8.3 - 7.4))
-const Q74_TYR: f32 = -0.001_991_299; // -1 / (1 + 10^(10.1 - 7.4))
+pub const Q74_N_TERM: f32 = 0.799_287_5; // 1 / (1 + 10^(7.4 - 8.0))
+pub const Q74_C_TERM: f32 = -0.999_949_9; // -1 / (1 + 10^(3.1 - 7.4))
+pub const Q74_LYS: f32 = 0.999_206_4; // 1 / (1 + 10^(7.4 - 10.5))
+pub const Q74_ARG: f32 = 0.999_992_1; // 1 / (1 + 10^(7.4 - 12.5))
+pub const Q74_HIS: f32 = 0.038_287_58; // 1 / (1 + 10^(7.4 - 6.0))
+pub const Q74_ASP: f32 = -0.999_683_86; // -1 / (1 + 10^(3.9 - 7.4))
+pub const Q74_GLU: f32 = -0.999_498_8; // -1 / (1 + 10^(4.1 - 7.4))
+pub const Q74_CYS: f32 = -0.111_656_24; // -1 / (1 + 10^(8.3 - 7.4))
+pub const Q74_TYR: f32 = -0.001_991_299; // -1 / (1 + 10^(10.1 - 7.4))
+
+/// 32-entry branchless side-chain partial charge lookup table at physiological $\text{pH } 7.4$
+/// indexed by `code & 0x1F` (`0..20` = canonical `A..=Y`, `20..32` = `0.0`).
+const Q74_SIDECHAIN_32: [f32; 32] = [
+    0.0,     // A (0)
+    Q74_CYS, // C (1)
+    Q74_ASP, // D (2)
+    Q74_GLU, // E (3)
+    0.0,     // F (4)
+    0.0,     // G (5)
+    Q74_HIS, // H (6)
+    0.0,     // I (7)
+    Q74_LYS, // K (8)
+    0.0,     // L (9)
+    0.0,     // M (10)
+    0.0,     // N (11)
+    0.0,     // P (12)
+    0.0,     // Q (13)
+    Q74_ARG, // R (14)
+    0.0,     // S (15)
+    0.0,     // T (16)
+    0.0,     // V (17)
+    0.0,     // W (18)
+    Q74_TYR, // Y (19)
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+];
 
 /// Closed 14-variant ADT identifying a 1D biophysical sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).
 #[repr(u8)]
@@ -1076,6 +1102,327 @@ pub const fn residue_charge_ph74(res: Residue, is_n_term: bool, is_c_term: bool)
     let n_q = if is_n_term { Q74_N_TERM } else { 0.0 };
     let c_q = if is_c_term { Q74_C_TERM } else { 0.0 };
     sc + n_q + c_q
+}
+
+/// Default canonical residue length (`24`) for N/C-terminal biophysical window predicates.
+pub const DEFAULT_TERMINAL_WINDOW_LEN: u8 = 24;
+/// Minimum supported residue length (`8`) for N/C-terminal biophysical window predicates.
+pub const MIN_TERMINAL_WINDOW_LEN: u8 = 8;
+/// Maximum supported residue length (`64`) for N/C-terminal biophysical window predicates.
+pub const MAX_TERMINAL_WINDOW_LEN: u8 = 64;
+
+/// Closed 2-variant ADT selecting either the N-terminal (`0..W`) or C-terminal (`(L - W)..L`)
+/// polypeptide sub-window (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminusKind {
+    NTerm = 1,
+    CTerm = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TerminusKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TerminusKind>>() == 1);
+
+/// Closed 2-variant ADT selecting the biophysical metric evaluated over a terminal sub-window
+/// (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalMetricKind {
+    Gravy = 1,
+    NetChargePh74 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TerminalMetricKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TerminalMetricKind>>() == 1);
+
+/// Cohesive 5-bit packed sequence sub-window descriptor (`[start_0based, start_0based + slice_len)`)
+/// inside a packed chain of length `chain_len` (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct PackedSubwindowSlice<'a> {
+    pub packed_seq: &'a [u8],
+    pub chain_len: usize,
+    pub start_0based: usize,
+    pub slice_len: usize,
+}
+
+/// Exact biophysical metrics computed on the fly over an N- or C-terminal polypeptide sub-window
+/// (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TerminalBiophysMetrics {
+    pub gravy: f32,
+    pub net_charge_ph7: f32,
+}
+
+impl TerminalBiophysMetrics {
+    /// Selects the scalar value corresponding to `metric`.
+    #[inline]
+    #[must_use]
+    pub const fn metric_value(self, metric: TerminalMetricKind) -> f32 {
+        match metric {
+            TerminalMetricKind::Gravy => self.gravy,
+            TerminalMetricKind::NetChargePh74 => self.net_charge_ph7,
+        }
+    }
+}
+
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of a 5-bit packed sequence
+/// (`W = min(window_len as usize, seq_len)`) using bit-shifted 8-residue SWAR unpacking
+/// (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+#[inline]
+#[must_use]
+pub fn eval_terminal_biophysics_packed(
+    packed_seq: &[u8],
+    seq_len: usize,
+    terminus: TerminusKind,
+    window_len: u8,
+) -> TerminalBiophysMetrics {
+    if seq_len == 0 || window_len == 0 || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return TerminalBiophysMetrics::default();
+    }
+    let w_len = usize::from(window_len).min(seq_len);
+    let rel_start = match terminus {
+        TerminusKind::NTerm => 0,
+        TerminusKind::CTerm => seq_len - w_len,
+    };
+    let acc = accum_terminal_window_packed(packed_seq, rel_start, w_len);
+    finalize_terminal_metrics(acc, w_len, rel_start, seq_len)
+}
+
+const TERMINAL_Q74_SCALE: f64 = 8_388_608.0; // 2^23
+const TERMINAL_KD_BIAS: i32 = 45;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "kd_biased is in 0..=90 and q_biased is in 2652..=16_777_084 (strictly non-negative and < u32::MAX)"
+)]
+const fn build_terminal_biophys_lut_32() -> [u64; 32] {
+    let mut lut = [0u64; 32];
+    let mut i = 0;
+    while i < 32 {
+        let kd_biased = (KYTE_DOOLITTLE_TENTHS_32[i] as i32 + TERMINAL_KD_BIAS) as u64;
+        let q_biased = ((Q74_SIDECHAIN_32[i] as f64 + 1.0) * TERMINAL_Q74_SCALE + 0.5) as u64;
+        lut[i] = (kd_biased << 32) | q_biased;
+        i += 1;
+    }
+    lut
+}
+
+/// Combined 64-bit SWAR lookup table packing biased Kyte-Doolittle hydropathy (`kd_tenths + 45` in
+/// bits `32..64`) and Q8.23 fixed-point biased side-chain charge (`round((q74 + 1.0) * 2^23)` in
+/// bits `0..32`) so each residue accumulates both metrics in a single associative `u64` integer add.
+const TERMINAL_BIOPHYS_LUT_32: [u64; 32] = build_terminal_biophys_lut_32();
+
+const fn build_terminal_biophys_pair_lut_1024() -> [u64; 1024] {
+    let mut lut = [0u64; 1024];
+    let mut r0 = 0;
+    while r0 < 32 {
+        let e0 = TERMINAL_BIOPHYS_LUT_32[r0];
+        let mut r1 = 0;
+        while r1 < 32 {
+            lut[r0 | (r1 << 5)] = e0 + TERMINAL_BIOPHYS_LUT_32[r1];
+            r1 += 1;
+        }
+        r0 += 1;
+    }
+    lut
+}
+
+/// 10-bit (2-residue dipeptide) SWAR lookup table (`8 KiB`) mapping `(r0) | (r1 << 5)` to the
+/// sum of their packed `(kd_biased << 32) | q_biased` entries, halving LUT loads and shifts per
+/// 8-residue (40-bit) word.
+const TERMINAL_BIOPHYS_PAIR_LUT_1024: [u64; 1024] = build_terminal_biophys_pair_lut_1024();
+
+#[inline]
+fn sum_w40_lut(w: u64) -> u64 {
+    let p0 = TERMINAL_BIOPHYS_PAIR_LUT_1024[(w & 0x3FF) as usize];
+    let p1 = TERMINAL_BIOPHYS_PAIR_LUT_1024[((w >> 10) & 0x3FF) as usize];
+    let p2 = TERMINAL_BIOPHYS_PAIR_LUT_1024[((w >> 20) & 0x3FF) as usize];
+    let p3 = TERMINAL_BIOPHYS_PAIR_LUT_1024[((w >> 30) & 0x3FF) as usize];
+    (p0 + p1) + (p2 + p3)
+}
+
+#[inline]
+fn unpack_tail_w40(tail_bytes: &[u8], bit_shift: u32) -> u64 {
+    let mut tail = [0u8; 8];
+    let avail = tail_bytes.len().min(8);
+    tail[..avail].copy_from_slice(&tail_bytes[..avail]);
+    u64::from_le_bytes(tail) >> bit_shift
+}
+
+#[inline]
+fn sum_3x_w40_lut(w0: u64, w1: u64, w2: u64) -> u64 {
+    sum_w40_lut(w0) + sum_w40_lut(w1) + sum_w40_lut(w2)
+}
+
+fn accum_terminal_window_general(
+    packed_seq: &[u8],
+    mut byte_idx: usize,
+    bit_shift: u32,
+    w_len: usize,
+) -> u64 {
+    let full_blocks = w_len >> 3;
+    let rem = w_len & 7;
+    let mut acc = 0u64;
+
+    if bit_shift == 0 {
+        for s in packed_seq[byte_idx..byte_idx + full_blocks * 5]
+            .as_chunks::<5>()
+            .0
+        {
+            let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            let w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
+            acc += sum_w40_lut(w40);
+        }
+        byte_idx += full_blocks * 5;
+    } else {
+        for _ in 0..full_blocks {
+            let s = &packed_seq[byte_idx..byte_idx + 6];
+            let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            let hi16 = u16::from_le_bytes([s[4], s[5]]);
+            let raw48 = u64::from(lo32) | (u64::from(hi16) << 32);
+            acc += sum_w40_lut(raw48 >> bit_shift);
+            byte_idx += 5;
+        }
+    }
+
+    if rem > 0 {
+        let mut w_rem = unpack_tail_w40(&packed_seq[byte_idx..], bit_shift);
+        for _ in 0..rem {
+            let idx = (w_rem & 0x1F) as usize;
+            acc += TERMINAL_BIOPHYS_LUT_32[idx];
+            w_rem >>= 5;
+        }
+    }
+    acc
+}
+
+#[inline]
+fn accum_terminal_window_packed(packed_seq: &[u8], abs_start: usize, w_len: usize) -> u64 {
+    let bit_pos = abs_start * 5;
+    let byte_idx = bit_pos >> 3;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "masked with 7, so bit_shift is strictly in 0..=7"
+    )]
+    let bit_shift = (bit_pos & 7) as u32;
+
+    if w_len == 24 {
+        let end_byte = (bit_pos + 127) >> 3;
+        if let Some(win) = packed_seq.get(byte_idx..end_byte)
+            && win.len() >= 15
+        {
+            let s0 = &win[0..8];
+            let s1 = &win[5..13];
+            let s2 = &win[win.len() - 8..];
+            let w0 = u64::from_le_bytes([s0[0], s0[1], s0[2], s0[3], s0[4], s0[5], s0[6], s0[7]])
+                >> bit_shift;
+            let w1 = u64::from_le_bytes([s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], s1[6], s1[7]])
+                >> bit_shift;
+            let w2_shift = 24 - ((8 - bit_shift) & 7);
+            let w2 = u64::from_le_bytes([s2[0], s2[1], s2[2], s2[3], s2[4], s2[5], s2[6], s2[7]])
+                >> w2_shift;
+            return sum_3x_w40_lut(w0, w1, w2);
+        }
+    }
+
+    accum_terminal_window_general(packed_seq, byte_idx, bit_shift, w_len)
+}
+
+#[inline]
+fn finalize_terminal_metrics(
+    acc: u64,
+    w_len: usize,
+    rel_start: usize,
+    slice_len: usize,
+) -> TerminalBiophysMetrics {
+    let term_charge = (if rel_start == 0 {
+        f64::from(Q74_N_TERM)
+    } else {
+        0.0
+    }) + (if rel_start + w_len == slice_len {
+        f64::from(Q74_C_TERM)
+    } else {
+        0.0
+    });
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        reason = "w_len <= 255, kd_biased sum <= 22_950, and q_biased sum < u32::MAX"
+    )]
+    let (gravy, net_charge_ph7) = {
+        let kd_biased_sum = (acc >> 32) as i32;
+        let kd_sum_tenths = kd_biased_sum - TERMINAL_KD_BIAS * (w_len as i32);
+        let gravy = (kd_sum_tenths as f32) / ((w_len * 10) as f32);
+        let q_biased_sum = (acc & 0xFFFF_FFFF) as u32;
+        let sidechain_charge =
+            f64::from(q_biased_sum) * (1.0 / TERMINAL_Q74_SCALE) - (w_len as f64);
+        let net_charge_ph7 = (term_charge + sidechain_charge) as f32;
+        (gravy, net_charge_ph7)
+    };
+
+    TerminalBiophysMetrics {
+        gravy,
+        net_charge_ph7,
+    }
+}
+
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// over the N- or C-terminal sub-window of a 5-bit packed sub-chain slice (`sub`) using
+/// bit-shifted 8-residue SWAR unpacking (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+#[inline]
+#[must_use]
+pub fn eval_terminal_biophysics_subwindow(
+    sub: PackedSubwindowSlice<'_>,
+    terminus: TerminusKind,
+    window_len: u8,
+) -> TerminalBiophysMetrics {
+    if sub.slice_len == 0
+        || window_len == 0
+        || sub.start_0based.saturating_add(sub.slice_len) > sub.chain_len
+        || sub.packed_seq.len() < packed_5bit_byte_len(sub.chain_len)
+    {
+        return TerminalBiophysMetrics::default();
+    }
+    let w_len = usize::from(window_len).min(sub.slice_len);
+    let rel_start = match terminus {
+        TerminusKind::NTerm => 0,
+        TerminusKind::CTerm => sub.slice_len - w_len,
+    };
+    let abs_start = sub.start_0based + rel_start;
+    let acc = accum_terminal_window_packed(sub.packed_seq, abs_start, w_len);
+    finalize_terminal_metrics(acc, w_len, rel_start, sub.slice_len)
+}
+
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of an unpacked `Residue`
+/// slice (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+#[inline]
+#[must_use]
+pub fn eval_terminal_biophysics_residues(
+    residues: &[Residue],
+    terminus: TerminusKind,
+    window_len: u8,
+) -> TerminalBiophysMetrics {
+    let seq_len = residues.len();
+    if seq_len == 0 || window_len == 0 {
+        return TerminalBiophysMetrics::default();
+    }
+    let w_len = usize::from(window_len).min(seq_len);
+    let rel_start = match terminus {
+        TerminusKind::NTerm => 0,
+        TerminusKind::CTerm => seq_len - w_len,
+    };
+    let mut acc = 0u64;
+    for &r in &residues[rel_start..rel_start + w_len] {
+        acc += TERMINAL_BIOPHYS_LUT_32[r.as_usize() & 0x1F];
+    }
+    finalize_terminal_metrics(acc, w_len, rel_start, seq_len)
 }
 
 /// Evaluates the clamped 19-residue sliding-window Kyte-Doolittle hydropathy centered at
@@ -4451,5 +4798,85 @@ mod tests {
         let empty_dto = BiophysicsSummaryDto::from_soa_quantized(&soa, 0, 0).expect("empty seq");
         assert!((empty_dto.pi - 7.0).abs() < 1e-5);
         assert!(empty_dto.mw_da.abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments() {
+        use crate::packed::pack_residues_5bit;
+
+        let empty = eval_terminal_biophysics_packed(&[], 0, TerminusKind::NTerm, 24);
+        assert_eq!(empty, TerminalBiophysMetrics::default());
+
+        let mut seq = Vec::with_capacity(140);
+        for i in 0..140usize {
+            let code = u8::try_from((i * 7 + 3) % 21).expect("0..21 fits in u8");
+            seq.push(Residue::from_u8(code).expect("valid residue"));
+        }
+
+        for len in 1..=140usize {
+            let sub_seq = &seq[..len];
+            let packed = pack_residues_5bit(sub_seq);
+            for w in [8u8, 9, 13, 16, 19, 24, 31, 32, 47, 64] {
+                for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
+                    let from_packed = eval_terminal_biophysics_packed(&packed, len, terminus, w);
+                    let from_res = eval_terminal_biophysics_residues(sub_seq, terminus, w);
+                    assert_eq!(
+                        from_packed.gravy.to_bits(),
+                        from_res.gravy.to_bits(),
+                        "gravy bit mismatch at len={len}, w={w}, terminus={terminus:?}"
+                    );
+                    assert_eq!(
+                        from_packed.net_charge_ph7.to_bits(),
+                        from_res.net_charge_ph7.to_bits(),
+                        "charge bit mismatch at len={len}, w={w}, terminus={terminus:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify PackedSubwindowSlice across arbitrary sub-chain offsets (`start_0based in 0..16`)
+        let full_packed = pack_residues_5bit(&seq);
+        for start in 0..16usize {
+            for slice_len in [1usize, 7, 8, 15, 24, 37, 64, 95] {
+                if start + slice_len > seq.len() {
+                    continue;
+                }
+                let slice_res = &seq[start..start + slice_len];
+                for w in [8u8, 16, 24, 40, 64] {
+                    for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
+                        let got = eval_terminal_biophysics_subwindow(
+                            PackedSubwindowSlice {
+                                packed_seq: &full_packed,
+                                chain_len: seq.len(),
+                                start_0based: start,
+                                slice_len,
+                            },
+                            terminus,
+                            w,
+                        );
+                        let expected = eval_terminal_biophysics_residues(slice_res, terminus, w);
+                        assert_eq!(got.gravy.to_bits(), expected.gravy.to_bits());
+                        assert_eq!(
+                            got.net_charge_ph7.to_bits(),
+                            expected.net_charge_ph7.to_bits()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify whole-chain equivalence when W >= L on a purely canonical sequence
+        let canon_seq: Vec<Residue> = b"MKKLLFAIPLVVPFYSHSTMEVKDDEERRK"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let canon_packed = pack_residues_5bit(&canon_seq);
+        let comp = AaComposition::from_residues(&canon_seq);
+        for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
+            let full_win =
+                eval_terminal_biophysics_packed(&canon_packed, canon_seq.len(), terminus, 64);
+            assert!((full_win.gravy - comp.gravy()).abs() < 1e-6);
+            assert!((full_win.net_charge_ph7 - comp.net_charge_ph74()).abs() < 1e-5);
+        }
     }
 }

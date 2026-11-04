@@ -61,13 +61,17 @@ impl FilterExpr {
         }
     }
 
-    /// Returns `true` if this expression contains a `FieldPredicate::PrositeMotif` node,
-    /// used to order `Biophysics1d` Pod scans ahead of `DeltaArena` motif decompression within `FilterExpr::Or`.
+    /// Returns `true` if this expression contains a `FieldPredicate::PrositeMotif` or
+    /// `FieldPredicate::TerminalBiophysics` node, used to order `Biophysics1d` Pod scans ahead
+    /// of `CentroidArena`/`DeltaArena` sequence evaluation within `FilterExpr::Or`.
     #[must_use]
     pub fn contains_prosite_motif(&self) -> bool {
         match self {
             Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => false,
-            Self::Pred(p) => matches!(p, FieldPredicate::PrositeMotif { .. }),
+            Self::Pred(p) => matches!(
+                p,
+                FieldPredicate::PrositeMotif { .. } | FieldPredicate::TerminalBiophysics(_)
+            ),
             Self::ClustersOf(inner) | Self::Not(inner) => inner.contains_prosite_motif(),
             Self::And(children) | Self::Or(children) => {
                 children.iter().any(Self::contains_prosite_motif)
