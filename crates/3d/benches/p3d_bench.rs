@@ -6,11 +6,14 @@
 )]
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use pvault_3d::constellation::ConstellationSpec;
+use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
 use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt_normalized};
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, QuantizedResidueTorsion, dist_sq,
     synthesize_ideal_backbone,
 };
+use pvault_3d::pdb_ingest::encode_inline_structure_query;
 use pvault_3d::picking::{SpatialContactRadius, find_spatial_contacts_angstroms};
 use pvault_3d::ribbon::{
     RibbonColorMode, build_cartoon_ribbon_mesh_with_target,
@@ -219,6 +222,35 @@ fn bench_p3d(c: &mut Criterion) {
                 Some(black_box(&fx.target_ascii)),
             );
             black_box(mesh.vertices[0].flags)
+        });
+    });
+
+    group.throughput(Throughput::Elements(300));
+    group.bench_function("inline_pdb_encode_3di_300aa", |b| {
+        let fx300 = SyntheticChainFixture::build(300);
+        let pdb_text = format_pdb_with_provenance(&PdbExportSpec {
+            accession: "BENCH_300AA",
+            description: "Synthetic 300aa PDB benchmark fixture",
+            residues: &fx300.seq,
+            frame: &fx300.frame,
+            span_start_1based: 1,
+            mean_plddt: 92,
+            provenance: None,
+        })
+        .expect("format_pdb");
+        b.iter(|| {
+            let encoded = encode_inline_structure_query(black_box(&pdb_text)).expect("encode");
+            black_box(encoded.states_3di.len())
+        });
+    });
+
+    group.bench_function("constellation_triad_eval_393aa", |b| {
+        let fx = fixture_393aa();
+        let spec = ConstellationSpec::parse("S-H:2.5..12.0, H-D:2.5..12.0").expect("parse");
+        b.iter(|| {
+            let s1 = spec.matches_stage1_residues(black_box(&fx.seq), 0);
+            let s2 = s1 && spec.matches_stage2_atoms(black_box(&fx.seq), black_box(&fx.atoms), 0);
+            black_box(s2)
         });
     });
 

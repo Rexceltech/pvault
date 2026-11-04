@@ -24,6 +24,7 @@ pvault-query.workspace = true
 pvault-mcp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+flate2.workspace = true
 roaring.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -2,16 +2,24 @@
 //! and Sparse Bitmasked Conformational Deltas.
 
 pub mod conf_delta;
+pub mod constellation;
 pub mod export;
 pub mod hse;
 pub mod metrics;
 pub mod morph;
 pub mod nerf;
+pub mod pdb_ingest;
 pub mod picking;
 pub mod ribbon;
 pub mod state3di;
 pub mod state3di_weights;
 pub mod wire;
+
+pub use crate::constellation::{
+    ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
+    DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
+    MAX_CONSTELLATION_DIST_ANGSTROM, MAX_CONSTELLATION_NODES, ResidueAtomAnchor,
+};
 
 pub use crate::hse::{
     HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto, MAX_REPORTED_HOTSPOTS,

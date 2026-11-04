@@ -798,6 +798,10 @@ pub struct Measure3dGeometryParams {
     #[serde(default)]
     pub residue_pairs: Vec<[usize; 2]>,
     #[serde(default)]
+    pub constellation: Option<String>,
+    #[serde(rename = "where", default)]
+    pub where_clause: Option<String>,
+    #[serde(default)]
     pub export_pdb: bool,
     #[serde(default)]
     pub output_pdb_path: Option<String>,
@@ -1000,8 +1004,8 @@ fn schema_vault_overview() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "vault": { "type": "string", "description": "Vault name (defaults to primary)." },
-                "include": { "type": "array", "description": "Extra sections: 'sections', 'provenance'." }
+                "vault": { "type": "string", "description": "Vault name." },
+                "include": { "type": "array", "description": "Extra: 'sections', 'provenance'." }
             }
         }
     })
@@ -1010,21 +1014,21 @@ fn schema_vault_overview() -> Value {
 fn schema_lookup_accession() -> Value {
     json!({
         "name": "pvault_lookup_accession",
-        "description": "Lookup records and full sequences by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
+        "description": "Lookup records by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
         "inputSchema": {
             "type": "object",
             "required": ["query"],
             "properties": {
-                "vault": { "type": "string", "description": "Vault name, 'all', or 'v1,v2'." },
-                "query": { "type": "string", "description": "Accession ('P04637'), stem ('P53_HUMAN'), prefix, seq_id, or sequence." },
+                "vault": { "type": "string", "description": "Vault, 'all', or 'v1,v2'." },
+                "query": { "type": "string", "description": "Accession, stem, prefix, seq_id, or sequence." },
                 "mode": {
                     "type": "string",
                     "enum": ["exact", "prefix", "stem", "seq_id", "seq_hash", "domain_architecture"],
-                    "description": "Lookup mode (default 'exact', falls back to 'stem')."
+                    "description": "Lookup mode (default 'exact')."
                 },
                 "limit": { "type": "integer", "description": "Max matches (default 5)." },
-                "include": { "type": "array", "description": "Extra fields: 'cluster_delta', 'biophysics'." },
-                "output_path": { "type": "string", "description": "Export path (.tsv, .jsonl, .fasta) with full sequences." }
+                "include": { "type": "array", "description": "Extra: 'cluster_delta', 'biophysics'." },
+                "output_path": { "type": "string", "description": "Export path (.tsv, .jsonl, .fasta)." }
             }
         }
     })
@@ -1037,8 +1041,8 @@ fn schema_filter_metadata() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "vault": { "type": "string", "description": "Vault name, 'all', or 'v1,v2'." },
-                "where": { "type": "string", "description": "Filter (e.g. \"tax_id = 9606 AND n_term_gravy >= 1.2\", or \"@h_0001\")." },
+                "vault": { "type": "string", "description": "Vault, 'all', or 'v1,v2'." },
+                "where": { "type": "string", "description": "Filter (e.g. \"tax_id = 9606 AND n_term_gravy >= 1.2\" or \"@h_0001\")." },
                 "offset": { "type": "integer", "description": "0-based page offset." },
                 "limit": { "type": "integer", "description": "Preview rows (0..=16)." },
                 "sort": { "type": "string", "description": "Sort: seq_id_asc, len_desc, pct_id_desc, members_desc, gravy_asc, pi_asc, mw_desc." },
@@ -1047,7 +1051,7 @@ fn schema_filter_metadata() -> Value {
                     "enum": ["centroid_fast", "deep"],
                     "description": "Motif scan depth."
                 },
-                "include": { "type": "array", "description": "Extra fields: 'sequence', 'biophysics', 'description', 'histograms'." },
+                "include": { "type": "array", "description": "Extra: 'sequence', 'biophysics', 'description', 'histograms'." },
                 "output_path": { "type": "string", "description": "Export path (.tsv, .jsonl, .fasta)." }
             }
         }
@@ -1063,7 +1067,7 @@ fn schema_search_homologs() -> Value {
             "required": ["query"],
             "properties": {
                 "vault": { "type": "string", "description": "Vault, group, 'all', or 'v1,v2'." },
-                "query": { "type": "string", "description": "1D sequence or 3Di accession/sequence." },
+                "query": { "type": "string", "description": "1D sequence, 3Di accession/sequence, or inline .pdb/.cif." },
                 "mode": {
                     "type": "string",
                     "enum": ["homolog_align", "structural_3di"],
@@ -1086,7 +1090,7 @@ fn schema_search_homologs() -> Value {
                 "two_pass": { "type": "boolean", "description": "Two-pass sensitive search." },
                 "limit": { "type": "integer", "description": "Max top hits (1..=32)." },
                 "sort": { "type": "string", "description": "1D: score_desc, pct_id_desc, cov_desc, members_desc; 3Di: tm_score_desc, lddt_desc, bit_score_desc, evalue_asc." },
-                "include": { "type": "array", "description": "Extra fields: 'sequence', 'description'." },
+                "include": { "type": "array", "description": "Extra: 'sequence', 'description'." },
                 "output_path": { "type": "string", "description": "Export path (.tsv, .jsonl, .fasta)." }
             }
         }
@@ -1117,7 +1121,7 @@ fn schema_inspect_cluster() -> Value {
                     "description": "ASR model."
                 },
                 "sdp_rules": { "type": "string", "description": "SDP rules (e.g. '42=C,88=H')." },
-                "max_leaves": { "type": "integer", "description": "Max tree leaves (default 64)." }
+                "max_leaves": { "type": "integer", "description": "Max leaves (default 64)." }
             }
         }
     })
@@ -1126,7 +1130,7 @@ fn schema_inspect_cluster() -> Value {
 fn schema_measure_3d_geometry() -> Value {
     json!({
         "name": "pvault_measure_3d_geometry",
-        "description": "Reconstruct 3D backbone via NeRF, measure Ca/Cb distances, lDDT & TM-score, or export PDB.",
+        "description": "Measure NeRF 3D Ca/Cb distances, lDDT & TM-score, evaluate 3D triad constellations, or export PDB.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1134,6 +1138,8 @@ fn schema_measure_3d_geometry() -> Value {
                 "seq_id": { "type": "integer", "description": "Numeric seq_id." },
                 "accession": { "type": "string", "description": "Accession if seq_id omitted." },
                 "residue_pairs": { "type": "array", "description": "Up to 16 0-based [res_i, res_j] pairs." },
+                "constellation": { "type": "string", "description": "3D triad spec (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')." },
+                "where": { "type": "string", "description": "WHERE filter or @h_xxxx handle for batch constellation." },
                 "export_pdb": { "type": "boolean", "description": "Export backbone PDB." },
                 "output_pdb_path": { "type": "string", "description": "Local PDB path." },
                 "state_idx": { "type": "integer", "description": "0-based ensemble state index." }

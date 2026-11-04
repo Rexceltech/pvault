@@ -577,13 +577,43 @@ pub fn federated_search_3di_by_query_str<S: VaultStorage, N: AsRef<str> + Sync>(
         return unique_services[0].search_3di_by_query_str(query, min_pct_id_3di, limit);
     }
 
-    let batches: Vec<Vec<P3dStructuralSearchHitDto>> = unique_services
-        .par_iter()
-        .map(|svc| {
-            svc.search_3di_by_query_str(query, min_pct_id_3di, limit)
-                .unwrap_or_default()
-        })
-        .collect();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let preencoded_inline = pvault_3d::pdb_ingest::looks_like_inline_structure_text(trimmed)
+        .then(|| pvault_3d::pdb_ingest::encode_inline_structure_query(trimmed))
+        .transpose()?;
+
+    let batches: Vec<Vec<P3dStructuralSearchHitDto>> = if let Some(ref inline) = preencoded_inline {
+        unique_services
+            .par_iter()
+            .map(|svc| {
+                svc.search_3di_homologs(
+                    crate::p3d::P3dStructuralQueryInput::BySequenceAnd3Di {
+                        residues: &inline.residues,
+                        states_3di: &inline.states_3di,
+                        query_frame: Some(&inline.frame),
+                    },
+                    min_pct_id_3di,
+                    limit,
+                )
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        let results: Vec<anyhow::Result<Vec<P3dStructuralSearchHitDto>>> = unique_services
+            .par_iter()
+            .map(|svc| svc.search_3di_by_query_str(query, min_pct_id_3di, limit))
+            .collect();
+        if results.iter().all(Result::is_err) {
+            if let Some(Err(first_err)) = results.into_iter().next() {
+                return Err(first_err);
+            }
+            Vec::new()
+        } else {
+            results.into_iter().filter_map(Result::ok).collect()
+        }
+    };
 
     let mut merged: Vec<P3dStructuralSearchHitDto> = batches.into_iter().flatten().collect();
     merged.sort_unstable_by(|a, b| {

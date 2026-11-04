@@ -19,7 +19,9 @@ pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 8_192;
 const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "records",
     "top_hits",
+    "hits",
     "matches",
+    "constellation_matches",
     "domains",
     "most_conserved_columns",
     "top_tax_ids",

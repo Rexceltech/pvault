@@ -161,6 +161,7 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         spatial_conservation: Some(spatial_summary),
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
+        constellation_matches: Vec::new(),
     })
 }
 
@@ -173,9 +174,42 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         contact_pairs: &[ResidueContactQuery],
         hinge_amplitude_rad: f32,
     ) -> anyhow::Result<Geometry3dReportDto> {
+        self.measure_chain_geometry_with_constellation(
+            selector,
+            contact_pairs,
+            hinge_amplitude_rad,
+            None,
+        )
+    }
+
+    /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
+    /// state prefixes, conformational hinge RMSD, and an optional 3D [`pvault_3d::ConstellationSpec`]
+    /// directly on a `.p3d` chain or domain slice.
+    pub fn measure_chain_geometry_with_constellation(
+        &self,
+        selector: &str,
+        contact_pairs: &[ResidueContactQuery],
+        hinge_amplitude_rad: f32,
+        constellation: Option<&pvault_3d::ConstellationSpec>,
+    ) -> anyhow::Result<Geometry3dReportDto> {
         let parsed = P3dChainSelector::parse(selector)
             .ok_or_else(|| anyhow::anyhow!("Invalid or empty .p3d chain selector '{selector}'"))?;
-        self.measure_chain_geometry_by_selector(parsed, contact_pairs, hinge_amplitude_rad)
+        let mut report =
+            self.measure_chain_geometry_by_selector(parsed, contact_pairs, hinge_amplitude_rad)?;
+        if let Some(spec) = constellation {
+            let resolved = self.resolve_and_load_chain_by_p3d_selector(parsed)?;
+            let span_start_0based = resolved.span.start.0;
+            if spec.matches_stage1_residues(&resolved.residues, span_start_0based) {
+                let atoms = resolved
+                    .ensemble
+                    .state0
+                    .reconstruct_full(&resolved.residues)?;
+                report.constellation_matches = spec
+                    .evaluate_stage2_match(&resolved.residues, &atoms, span_start_0based)
+                    .unwrap_or_default();
+            }
+        }
+        Ok(report)
     }
 
     /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
@@ -346,5 +380,71 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let coords0 = state0.reconstruct_full(&residues)?;
         let coords1 = frame1.reconstruct_full(&residues)?;
         Ok(compute_backbone_rmsd(&coords0, &coords1))
+    }
+
+    /// Evaluates a 2-stage 3D [`pvault_3d::ConstellationSpec`] against `chain_id` (optionally restricted
+    /// to `[start_0based .. start_0based + slice_len)` when `slice_len > 0`):
+    /// - **Stage 1 (`~50 ns`/chain)**: Unpacks 5-bit packed residues into `scratch_residues` and checks
+    ///   amino-acid multiplicities and anchored 1-based positions without touching torsion angles or `NeRF` math.
+    /// - **Stage 2 (`~2.2–15 µs`/chain)**: Decodes only State 0 `AnchoredTorsionFrame`, reconstructs
+    ///   3D backbone + virtual $C_\beta$ coordinates, and verifies all pairwise distance constraints.
+    pub fn chain_matches_constellation_window(
+        &self,
+        chain_id: P3dChainId,
+        start_0based: u16,
+        slice_len: u16,
+        spec: &pvault_3d::ConstellationSpec,
+        scratch_residues: &mut Vec<Residue>,
+    ) -> anyhow::Result<bool> {
+        let view = self.index_view();
+        let entry = view
+            .chain_entry(chain_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        let eff_len = if slice_len == 0 {
+            entry.span_len
+        } else {
+            slice_len
+        };
+        if eff_len == 0 {
+            return Ok(false);
+        }
+        if !self.unpack_chain_residues_window(chain_id, start_0based, eff_len, scratch_residues)? {
+            return Ok(false);
+        }
+        let span_start_0based = entry.span_start.saturating_add(start_0based);
+        if !spec.matches_stage1_residues(scratch_residues, span_start_0based) {
+            return Ok(false);
+        }
+
+        let (state0, _, _) = self.load_state0_frame(chain_id)?;
+        let s0 = usize::from(start_0based);
+        let e0 = s0.saturating_add(usize::from(eff_len));
+        let atoms = if s0 == 0 && usize::from(eff_len) == state0.len() {
+            state0.reconstruct_full(scratch_residues)?
+        } else {
+            let full_res = self.unpack_chain_residues(chain_id)?;
+            state0.reconstruct_segment(&full_res, s0..e0)?
+        };
+        Ok(spec.matches_stage2_atoms(scratch_residues, &atoms, span_start_0based))
+    }
+
+    /// Evaluates a 2-stage 3D [`pvault_3d::ConstellationSpec`] against `chain_id` and returns the
+    /// witnessing [`pvault_3d::ConstellationConstraintMatchDto`] list if satisfied.
+    pub fn evaluate_chain_constellation(
+        &self,
+        chain_id: P3dChainId,
+        spec: &pvault_3d::ConstellationSpec,
+    ) -> anyhow::Result<Option<Vec<pvault_3d::ConstellationConstraintMatchDto>>> {
+        let view = self.index_view();
+        let entry = view
+            .chain_entry(chain_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        let residues = self.unpack_chain_residues(chain_id)?;
+        if !spec.matches_stage1_residues(&residues, entry.span_start) {
+            return Ok(None);
+        }
+        let (state0, _, _) = self.load_state0_frame(chain_id)?;
+        let atoms = state0.reconstruct_full(&residues)?;
+        Ok(spec.evaluate_stage2_match(&residues, &atoms, entry.span_start))
     }
 }

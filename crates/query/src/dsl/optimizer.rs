@@ -885,7 +885,8 @@ impl AndConjunctionState {
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
-            FieldPredicate::Structure3diMotif { .. } => {
+            FieldPredicate::Structure3diMotif { .. }
+            | FieldPredicate::StructureConstellation { .. } => {
                 self.has_p3d_pred = true;
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }

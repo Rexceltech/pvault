@@ -204,6 +204,7 @@ pub(super) struct FusedAndPlan<'a> {
     pub(super) tier2_other_exprs: Vec<&'a FilterExpr>,
 
     pub(super) p3d_preds: Vec<&'a FieldPredicate>,
+    pub(super) constellation_preds: Vec<(&'a pvault_3d::ConstellationSpec, PredicatePolarity)>,
     pub(super) tier3b_other_exprs: Vec<&'a FilterExpr>,
 
     pub(super) exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
@@ -243,6 +244,7 @@ impl<'a> FusedAndPlan<'a> {
             cov_preds: Vec::new(),
             tier2_other_exprs: Vec::new(),
             p3d_preds: Vec::new(),
+            constellation_preds: Vec::new(),
             tier3b_other_exprs: Vec::new(),
             exact_biophys_preds: Vec::new(),
             compiled_exact_biophys: Vec::new(),
@@ -412,6 +414,10 @@ impl<'a> FusedAndPlan<'a> {
             | FieldPredicate::Structure3d { .. } => {
                 self.p3d_preds.push(p);
             }
+            FieldPredicate::StructureConstellation { spec, polarity, .. } => {
+                self.has_3d_with_ensemble = true;
+                self.constellation_preds.push((spec.as_ref(), *polarity));
+            }
             FieldPredicate::Biophysics1d { metric, pred } => {
                 self.exact_biophys_preds.push((*metric, pred));
             }
@@ -466,6 +472,7 @@ impl<'a> FusedAndPlan<'a> {
             && !self.has_seq_dir_pass2()
             && self.tier2_other_exprs.is_empty()
             && self.p3d_preds.is_empty()
+            && self.constellation_preds.is_empty()
             && self.tier3b_other_exprs.is_empty()
             && self.exact_biophys_preds.is_empty()
             && self.terminal_biophys_preds.is_empty()
@@ -516,6 +523,7 @@ impl<'a> FusedAndPlan<'a> {
             && self.cov_preds.is_empty()
             && self.tier2_other_exprs.is_empty()
             && self.p3d_preds.is_empty()
+            && self.constellation_preds.is_empty()
             && self.tier3b_other_exprs.is_empty()
     }
 

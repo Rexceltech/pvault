@@ -1030,6 +1030,73 @@ impl<'a> Parser<'a> {
             },
         ))
     }
+
+    pub(super) fn parse_constellation_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut negated = false;
+        if self.consume_ident_eq("NOT").is_some() {
+            negated = true;
+        }
+
+        let op_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected operator (=, !=, ~=, CONTAINS, NOT) after 3D constellation field '{field_name}'"
+            )
+        })?;
+
+        let val_sp = match op_sp.tok {
+            Token::Ident(kw) if kw.eq_ignore_ascii_case("CONTAINS") => {
+                self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected 3D constellation string after 'CONTAINS' for '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    )
+                })?
+            }
+            Token::TildeEq | Token::Op(CompOp::Eq) => self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected 3D constellation string after operator for '{field_name}' at byte offset {}",
+                    op_sp.offset
+                )
+            })?,
+            Token::Op(CompOp::Ne) => {
+                negated = !negated;
+                self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected 3D constellation string after '!=' for '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    )
+                })?
+            }
+            Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
+            _ => anyhow::bail!(
+                "Invalid operator {:?} for 3D constellation field '{field_name}' at byte offset {} (expected =, !=, ~=, CONTAINS, or NOT)",
+                op_sp.tok,
+                op_sp.offset
+            ),
+        };
+
+        let raw = extract_string_token(field_name, val_sp)?;
+        let polarity = if negated {
+            PredicatePolarity::Negated
+        } else {
+            PredicatePolarity::Positive
+        };
+        let spec = pvault_3d::ConstellationSpec::parse(&raw).map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid 3D constellation '{raw}' for field '{field_name}' at byte offset {}: {e}",
+                val_sp.offset
+            )
+        })?;
+        Ok(FieldPredicate::StructureConstellation {
+            spec: Box::new(spec),
+            raw,
+            polarity,
+        })
+    }
+    }
 }
 
 fn extract_string_token(field_name: &str, sp: SpannedToken<'_>) -> anyhow::Result<String> {

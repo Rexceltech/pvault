@@ -13,12 +13,15 @@ pub mod p3d_join_cache;
 pub mod structure3d;
 
 pub use crate::dsl::{
-    ClusterCountSource, CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate,
-    FilterClusterSortOrder, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
-    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES,
-    MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
-    MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate,
-    PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    ClusterCountSource, CompOp, ConstellationConstraintMatchDto, ConstellationNodeSpec,
+    ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, DistanceConstraintSpec, EvalCostTier,
+    FieldPredicate, FilterClusterSortOrder, FilterExpr, FilterHistogramPolicy, FilterPageRequest,
+    FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
+    MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
+    MAX_EXACT_BIOPHYSICS_CANDIDATES, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES,
+    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
+    MAX_WHERE_LEN, NumericPredicate, PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate,
+    Structure3dMetric,
 };
 pub use crate::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 pub use crate::reader::PrositeScanMode;
@@ -35,12 +38,13 @@ pub use discovery::{
 };
 pub use dto::{
     ClusterInspectionDto, ConformationComparisonDto, ConformationFilter, ConservedColumnDto,
-    DEFAULT_HINGE_AMPLITUDE_RAD, FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto,
-    HomologClusterHitDto, HomologSearchDto, HomologSortOrder, InspectSelector, LengthWindow,
-    MAX_CONTACT_PAIRS, Measure3dTarget, MetadataFilterReport, MetadataFilterSpec,
-    MetadataFilterSummaryDto, MotifSpanDto, PrositeSampleHitDto, PrositeSearchDto,
-    ResidueContactMeasurementDto, ResidueContactQuery, SearchResultWithBitmap,
-    SequenceLookupRecordDto, StoredEnsemble3D, TaxonCountDto, VaultOverviewDto, VaultSectionDto,
+    ConstellationBatchReportDto, ConstellationChainHitDto, DEFAULT_HINGE_AMPLITUDE_RAD,
+    FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto, HomologClusterHitDto,
+    HomologSearchDto, HomologSortOrder, InspectSelector, LengthWindow, MAX_CONTACT_PAIRS,
+    Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
+    MotifSpanDto, PrositeSampleHitDto, PrositeSearchDto, ResidueContactMeasurementDto,
+    ResidueContactQuery, SearchResultWithBitmap, SequenceLookupRecordDto, StoredEnsemble3D,
+    TaxonCountDto, VaultOverviewDto, VaultSectionDto,
 };
 
 pub use p3d_join_cache::{

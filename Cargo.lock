@@ -1100,6 +1100,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
  "pvault-3d",
  "pvault-core",
  "pvault-ingest",

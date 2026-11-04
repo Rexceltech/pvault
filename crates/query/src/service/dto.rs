@@ -2,7 +2,11 @@
 
 use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto};
 use crate::reader::ClusterSelector;
-pub use pvault_3d::SpatialConservationSummaryDto;
+pub use pvault_3d::{
+    ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
+    DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
+    ResidueAtomAnchor, SpatialConservationSummaryDto,
+};
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::types::{
     DatasetProvenance, LengthBucket, MemberPos, SeqId, StructureSourceSummaryDto,
@@ -304,6 +308,7 @@ pub struct Geometry3dQuery {
     pub seq_id: SeqId,
     pub contact_pairs: Vec<ResidueContactQuery>,
     pub hinge_amplitude_rad: f32,
+    pub constellation: Option<ConstellationSpec>,
 }
 
 impl Geometry3dQuery {
@@ -320,8 +325,38 @@ impl Geometry3dQuery {
             seq_id,
             contact_pairs,
             hinge_amplitude_rad: hinge_amplitude_rad.clamp(0.0, 1.5),
+            constellation: None,
         }
     }
+
+    /// Attaches an optional 3D geometric constellation / catalytic triad specification (`RM-46`).
+    #[must_use]
+    pub const fn with_constellation(mut self, spec: ConstellationSpec) -> Self {
+        self.constellation = Some(spec);
+        self
+    }
+}
+
+/// Single matched sequence/chain entry returned by batch 3D constellation filtering (`RM-46`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConstellationChainHitDto {
+    pub seq_id: u32,
+    pub chain_id: u32,
+    pub accession: String,
+    pub seq_len: u16,
+    pub mean_plddt: u8,
+    pub source: String,
+    pub constellation_matches: Vec<ConstellationConstraintMatchDto>,
+}
+
+/// Complete batch 3D constellation evaluation report (`RM-46`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConstellationBatchReportDto {
+    pub constellation: String,
+    pub candidate_seq_count: u64,
+    pub stage1_passed_count: u64,
+    pub matched_seq_count: u64,
+    pub hits: Vec<ConstellationChainHitDto>,
 }
 
 /// Closed 2-variant deduplication mode for federated multi-vault queries (`Option<FederatedDedupMode>` is 1 byte via niche optimization).

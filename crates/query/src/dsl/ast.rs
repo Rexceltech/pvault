@@ -4,6 +4,11 @@
 //! and makes type-mismatched field comparisons unrepresentable after parsing.
 
 use crate::prosite::PrositePattern;
+pub use pvault_3d::{
+    ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
+    DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
+    ResidueAtomAnchor,
+};
 use pvault_core::biophysics::{
     BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate, TerminalMetricKind,
     TerminusKind,
@@ -1604,6 +1609,11 @@ pub enum FieldPredicate {
         metric: Structure3dMetric,
         pred: NumericPredicate<f32>,
     },
+    StructureConstellation {
+        spec: Box<ConstellationSpec>,
+        raw: String,
+        polarity: PredicatePolarity,
+    },
 
     // --- Tier 3A: 1D Biophysical Properties & PROSITE Sequence Motifs ---
     Biophysics1d {
@@ -1650,7 +1660,8 @@ impl FieldPredicate {
             | Self::StructureLicense { .. }
             | Self::StructureCofactor { .. }
             | Self::Structure3diMotif { .. }
-            | Self::Structure3d { .. } => EvalCostTier::Tier3BStructure3D,
+            | Self::Structure3d { .. }
+            | Self::StructureConstellation { .. } => EvalCostTier::Tier3BStructure3D,
             Self::Biophysics1d { .. } | Self::TerminalBiophysics(_) | Self::PrositeMotif { .. } => {
                 EvalCostTier::Tier3ABiophysics1D
             }
@@ -1680,6 +1691,7 @@ impl FieldPredicate {
             | Self::StructureCofactor { .. } => 1,
             Self::Structure3diMotif { .. } => 2,
             Self::Structure3d { metric, .. } => metric.eval_priority(),
+            Self::StructureConstellation { .. } => 5,
             _ => 255,
         }
     }

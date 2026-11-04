@@ -176,7 +176,7 @@ pub(crate) struct CliSearchTarget {
     /// Query amino acid sequence for two-stage `QueryKmerScorer` + 64-bit SWAR DP homolog search
     #[arg(short, long)]
     pub(crate) seq: Option<String>,
-    /// Query `.p3d` chain selector, `.pvault` accession, or sequence for `State3Di` 3D structural search
+    /// Query `.p3d` chain selector, `.pvault` accession, sequence, or local `.pdb`/`.cif` file path for `State3Di` 3D structural search
     #[arg(long = "chain-3d", visible_alias = "3di")]
     pub(crate) chain_3d: Option<String>,
 }
@@ -401,23 +401,6 @@ pub(crate) struct CliExportPdbTarget {
     /// Accession or domain slice (e.g. `P0A6F5`, `CH60_ECOLI`, or `CH60_ECOLI/19-524`)
     #[arg(short, long)]
     pub(crate) accession: Option<String>,
-}
-
-impl CliExportPdbTarget {
-    pub(crate) fn to_measure_3d_target(
-        &self,
-    ) -> anyhow::Result<pvault_query::service::Measure3dTarget> {
-        use pvault_query::service::Measure3dTarget;
-        if let Some(raw_id) = self.seq_id {
-            let sid = pvault_core::types::SeqId::new(raw_id)
-                .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-            Ok(Measure3dTarget::BySeqId(sid))
-        } else if let Some(ref acc) = self.accession {
-            Ok(Measure3dTarget::ByAccession(acc.clone()))
-        } else {
-            anyhow::bail!("Provide --seq-id or --accession")
-        }
-    }
 }
 
 #[derive(Args, Debug)]
@@ -660,11 +643,24 @@ pub(crate) struct Measure3dArgs {
     /// Path to the `.pvault` or standalone `.p3d` file
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
-    #[command(flatten)]
-    pub(crate) target: CliExportPdbTarget,
+    /// Ordinal 0-based `SeqId` (optional when `--constellation` is used in batch mode)
+    #[arg(short, long, conflicts_with = "accession")]
+    pub(crate) seq_id: Option<u32>,
+    /// Accession or domain slice (e.g. `P0A6F5`, `CH60_ECOLI`, or `CH60_ECOLI/19-524`)
+    #[arg(short, long, conflicts_with = "seq_id")]
+    pub(crate) accession: Option<String>,
     /// Comma-separated 0-based residue contact pairs `r1:r2` (e.g. `2:10,5:32`)
     #[arg(short, long, default_value = "")]
     pub(crate) pairs: String,
+    /// 3D geometric constellation / catalytic triad specification (e.g. `"S-H:2.5..5.5, H-D:2.5..5.0"` or `"195S-57H:2.5..5.5"`)
+    #[arg(long, visible_alias = "triad")]
+    pub(crate) constellation: Option<String>,
+    /// Optional SQL-style 4-tier `WHERE` pre-filter expression for batch `--constellation` evaluation
+    #[arg(short = 'w', long = "where")]
+    pub(crate) where_clause: Option<String>,
+    /// Maximum matched chains to display in batch `--constellation` mode
+    #[arg(short, long, default_value_t = 25)]
+    pub(crate) limit: usize,
     /// Hinge perturbation amplitude in radians (`0.0..=1.5`)
     #[arg(long, default_value_t = DEFAULT_HINGE_AMPLITUDE_RAD)]
     pub(crate) hinge_rad: f32,
