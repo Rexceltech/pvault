@@ -6,11 +6,9 @@ use pvault_core::column_stats::{
     ColumnCdf256, P3dColumnStats, VaultColumnStats, quantize_cluster_size_bin,
     quantize_mw_deca_bin, quantize_resolution_bin, quantize_seq_len_bin, stratified_block64_ranges,
 };
-use pvault_core::types::{
-    BiophysicsColumnId, RawClusterMeta, RawMemberDeltaEntry, Structure3dColumnId,
-};
+use pvault_core::types::{BiophysicsColumnId, Structure3dColumnId};
 
-use crate::format::PinnedIndexView;
+use crate::format::{ClusterDirView, PinnedIndexView, SeqDirView};
 use crate::p3d::P3dPinnedIndexView;
 
 /// Builds [`VaultColumnStats`] over `view` in `< 250 µs` by sampling up to `64` evenly spaced
@@ -25,6 +23,7 @@ pub fn build_vault_column_stats(view: &PinnedIndexView<'_>) -> VaultColumnStats 
     }
 
     let mut stats = VaultColumnStats::empty();
+    let clusters = view.clusters();
 
     // 1. Sequence lengths (`seq_lens: &[u16]`)
     let mut len_hist = [0u16; 256];
@@ -38,14 +37,14 @@ pub fn build_vault_column_stats(view: &PinnedIndexView<'_>) -> VaultColumnStats 
 
     // 2. Sequence biophysics (`SoaBiophysView` 14 columns + `mw_deca` + cluster zones)
     if let Some(soa) = view.soa_biophys() {
-        sample_soa_biophys_columns(&soa, seq_lens, &mut stats);
+        sample_soa_biophys_columns(&soa, seq_lens, clusters.seq_offsets(), &mut stats);
     }
 
     // 3. Cluster sizes (`ClusterDir` `member_count`)
-    sample_cluster_sizes(view.clusters(), &mut stats);
+    sample_cluster_sizes(clusters, &mut stats);
 
-    // 4. Non-centroid member identity & coverage (`SeqDir` `member_deltas`)
-    sample_member_deltas(view.seq_dir().member_deltas(), &mut stats);
+    // 4. Non-centroid member identity & coverage (`SeqDir` planar `member_pct_id` / `member_cov`)
+    sample_member_deltas(view.seq_dir(), &mut stats);
 
     stats
 }
@@ -53,63 +52,89 @@ pub fn build_vault_column_stats(view: &PinnedIndexView<'_>) -> VaultColumnStats 
 fn sample_soa_biophys_columns(
     soa: &SoaBiophysView<'_>,
     seq_lens: &[u16],
+    cluster_seq_offsets: &[u32],
     stats: &mut VaultColumnStats,
 ) {
     let num_seqs = soa.num_seqs().min(seq_lens.len());
+    let num_multi = soa.num_multi_clusters();
     for col_id in BiophysicsColumnId::ALL {
-        let col_slice = soa.column(col_id);
-        if col_slice.len() < num_seqs {
+        if col_id == BiophysicsColumnId::MeanResidueMass {
             continue;
         }
-        let mut hist = [0u16; 256];
-        for range in stratified_block64_ranges(num_seqs) {
-            for &b in &col_slice[range] {
-                hist[b as usize] = hist[b as usize].saturating_add(1);
+        let col_idx = col_id.as_usize();
+        let col_slice = soa.column(col_id);
+        if col_slice.len() >= num_seqs {
+            let mut hist = [0u16; 256];
+            for range in stratified_block64_ranges(num_seqs) {
+                for &b in &col_slice[range] {
+                    hist[b as usize] = hist[b as usize].saturating_add(1);
+                }
+            }
+            stats.biophys_cdf[col_idx] = ColumnCdf256::from_histogram(&hist);
+        }
+        if num_multi > 0 {
+            let z_min = soa.zone_min_col(col_id);
+            let z_max = soa.zone_max_col(col_id);
+            if z_min.len() >= num_multi && z_max.len() >= num_multi {
+                let mut min_hist = [0u16; 256];
+                let mut max_hist = [0u16; 256];
+                for range in stratified_block64_ranges(num_multi) {
+                    for (&lo, &hi) in z_min[range.clone()].iter().zip(z_max[range].iter()) {
+                        min_hist[lo as usize] = min_hist[lo as usize].saturating_add(1);
+                        max_hist[hi as usize] = max_hist[hi as usize].saturating_add(1);
+                    }
+                }
+                stats.zone_min_cdf[col_idx] = ColumnCdf256::from_histogram(&min_hist);
+                stats.zone_max_cdf[col_idx] = ColumnCdf256::from_histogram(&max_hist);
             }
         }
-        stats.biophys_cdf[col_id.as_usize()] = ColumnCdf256::from_histogram(&hist);
     }
 
-    let mass_col = soa.column(BiophysicsColumnId::MeanResidueMass);
-    if mass_col.len() >= num_seqs {
-        let mut mw_hist = [0u16; 256];
-        for range in stratified_block64_ranges(num_seqs) {
-            for idx in range {
-                let mw_deca = member_mw_deca_da(seq_lens[idx], mass_col[idx]);
-                let bin = quantize_mw_deca_bin(mw_deca) as usize;
-                mw_hist[bin] = mw_hist[bin].saturating_add(1);
-            }
+    let mut mass_hist = [0u16; 256];
+    let mut mw_hist = [0u16; 256];
+    for range in stratified_block64_ranges(num_seqs) {
+        for idx in range {
+            let mass_q = soa.mean_res_mass_q_at(idx, cluster_seq_offsets);
+            mass_hist[mass_q as usize] = mass_hist[mass_q as usize].saturating_add(1);
+            let mw_deca = member_mw_deca_da(seq_lens[idx], mass_q);
+            let bin = quantize_mw_deca_bin(mw_deca) as usize;
+            mw_hist[bin] = mw_hist[bin].saturating_add(1);
         }
-        stats.mw_deca_cdf = ColumnCdf256::from_histogram(&mw_hist);
     }
+    stats.biophys_cdf[BiophysicsColumnId::MeanResidueMass.as_usize()] =
+        ColumnCdf256::from_histogram(&mass_hist);
+    stats.mw_deca_cdf = ColumnCdf256::from_histogram(&mw_hist);
 }
 
-fn sample_cluster_sizes(clusters: &[RawClusterMeta], stats: &mut VaultColumnStats) {
+fn sample_cluster_sizes(clusters: ClusterDirView<'_>, stats: &mut VaultColumnStats) {
     if clusters.is_empty() {
         return;
     }
+    let seq_offsets = clusters.seq_offsets();
     let mut size_hist = [0u16; 256];
     for range in stratified_block64_ranges(clusters.len()) {
-        for cmeta in &clusters[range] {
-            let bin = quantize_cluster_size_bin(cmeta.member_count) as usize;
+        for c_idx in range {
+            let member_count = seq_offsets[c_idx + 1] - seq_offsets[c_idx];
+            let bin = quantize_cluster_size_bin(member_count) as usize;
             size_hist[bin] = size_hist[bin].saturating_add(1);
         }
     }
     stats.cluster_size_cdf = ColumnCdf256::from_histogram(&size_hist);
 }
 
-fn sample_member_deltas(deltas: &[RawMemberDeltaEntry], stats: &mut VaultColumnStats) {
-    if deltas.is_empty() {
+fn sample_member_deltas(seq_dir: SeqDirView<'_>, stats: &mut VaultColumnStats) {
+    let pct_col = seq_dir.member_pct_id();
+    let cov_col = seq_dir.member_cov();
+    let len = pct_col.len().min(cov_col.len());
+    if len == 0 {
         return;
     }
     let mut pct_hist = [0u16; 256];
     let mut cov_hist = [0u16; 256];
-    for range in stratified_block64_ranges(deltas.len()) {
-        for entry in &deltas[range] {
-            pct_hist[entry.pct_id_to_centroid as usize] =
-                pct_hist[entry.pct_id_to_centroid as usize].saturating_add(1);
-            cov_hist[entry.cov_to_centroid as usize] =
-                cov_hist[entry.cov_to_centroid as usize].saturating_add(1);
+    for range in stratified_block64_ranges(len) {
+        for (&pct, &cov) in pct_col[range.clone()].iter().zip(cov_col[range].iter()) {
+            pct_hist[pct as usize] = pct_hist[pct as usize].saturating_add(1);
+            cov_hist[cov as usize] = cov_hist[cov as usize].saturating_add(1);
         }
     }
     stats.pct_id_cdf = ColumnCdf256::from_histogram(&pct_hist);

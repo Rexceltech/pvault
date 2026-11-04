@@ -211,6 +211,7 @@ impl<S: VaultStorage> VaultService<S> {
                 compiled_biophys: &plan.compiled_exact_biophys,
                 cluster_bounds: plan.cluster_bounds,
                 seq_len_bounds,
+                member_bounds: plan.member_bounds,
                 flags,
             };
             reader.filter_by_cluster_zone_and_seq_predicate_opt(

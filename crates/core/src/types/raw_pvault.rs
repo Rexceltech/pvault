@@ -133,7 +133,88 @@ pub struct RawSectionDescriptor {
 
 const _: () = assert!(core::mem::size_of::<RawSectionDescriptor>() == 24);
 
-/// Section 1: Cluster Directory Entry (32 bytes, 2 per 64B CPU cache line).
+/// 8-byte ASCII magic signature for `.pvault` (`PVAULT30`, `INV-FORMAT-VER-3`).
+pub const PVAULT_MAGIC: [u8; 8] = *b"PVAULT30";
+
+/// Stride (`64` multi-member clusters) for `delta_checkpoints: [u64; num_multi_clusters.div_ceil(64)]`
+/// inside Section 1 (`ClusterDir`, `INV-CLUSTER-DIR-HOT-CSR`).
+pub const DELTA_CHECKPOINT_STRIDE: usize = 64;
+
+/// Section 1 (`PVAULT30` `ClusterDir`): Cold Per-Cluster Decode Metadata (`16 bytes`, `#[repr(C, align(8))]`, `INV-CLUSTER-DIR-HOT-CSR`).
+///
+/// Stored as the third 64-byte-aligned planar sub-table in Section 1 across `C = num_multi_clusters`,
+/// separated from the hot `cluster_seq_offsets: [u32; C + 1]` and `centroid_lens: [u16; C]` scan arrays.
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawClusterDecodeMeta {
+    /// Byte offset of this cluster's 5-bit packed centroid AA record relative to
+    /// `Section3::canonical_seq_checkpoints[c / 64]`.
+    pub centroid_rel_offset: u32,
+    /// Byte offset of this cluster's rANS delta block relative to `Section1::delta_checkpoints[c / 64]`.
+    pub delta_rel_offset: u32,
+    /// Total contiguous bytes for all member deltas in this cluster.
+    pub delta_block_len: u32,
+    /// `ShardId` for Section 7 `DeltaArena` (`0` in Monolithic mode).
+    pub delta_shard_id: u16,
+    /// Reserved alignment padding (must be `0`).
+    pub pad: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<RawClusterDecodeMeta>() == 16);
+const _: () = assert!(core::mem::align_of::<RawClusterDecodeMeta>() == 8);
+
+/// Computes the 64-byte aligned byte length of `cluster_seq_offsets: [u32; C + 1]` in Section 1 (`PVAULT30`).
+#[inline]
+#[must_use]
+pub const fn aligned_cluster_seq_offsets_byte_len(num_multi_clusters: usize) -> usize {
+    if num_multi_clusters == 0 {
+        0
+    } else {
+        let bytes = (num_multi_clusters + 1) * core::mem::size_of::<u32>();
+        (bytes + 63) & !63
+    }
+}
+
+/// Computes the 64-byte aligned byte length of `centroid_lens: [u16; C]` in Section 1 (`PVAULT30`).
+#[inline]
+#[must_use]
+pub const fn aligned_cluster_centroid_lens_byte_len(num_multi_clusters: usize) -> usize {
+    let bytes = num_multi_clusters * core::mem::size_of::<u16>();
+    (bytes + 63) & !63
+}
+
+/// Computes the 64-byte aligned byte length of `cluster_decode_meta: [RawClusterDecodeMeta; C]` in Section 1 (`PVAULT30`).
+#[inline]
+#[must_use]
+pub const fn aligned_cluster_decode_meta_byte_len(num_multi_clusters: usize) -> usize {
+    let bytes = num_multi_clusters * core::mem::size_of::<RawClusterDecodeMeta>();
+    (bytes + 63) & !63
+}
+
+/// Computes the 64-byte aligned byte length of `delta_checkpoints: [u64; C.div_ceil(64)]` in Section 1 (`PVAULT30`).
+#[inline]
+#[must_use]
+pub const fn aligned_cluster_delta_checkpoints_byte_len(num_multi_clusters: usize) -> usize {
+    let bytes = num_multi_clusters.div_ceil(DELTA_CHECKPOINT_STRIDE) * core::mem::size_of::<u64>();
+    (bytes + 63) & !63
+}
+
+/// Computes the exact byte length of Section 1 (`ClusterDir`, `PVAULT30` `INV-CLUSTER-DIR-HOT-CSR`):
+/// `0 B` when `num_multi_clusters == 0`, otherwise the sum of the four 64-byte-aligned planar sub-tables.
+#[inline]
+#[must_use]
+pub const fn expected_cluster_dir_byte_len(num_multi_clusters: usize) -> usize {
+    if num_multi_clusters == 0 {
+        0
+    } else {
+        aligned_cluster_seq_offsets_byte_len(num_multi_clusters)
+            + aligned_cluster_centroid_lens_byte_len(num_multi_clusters)
+            + aligned_cluster_decode_meta_byte_len(num_multi_clusters)
+            + aligned_cluster_delta_checkpoints_byte_len(num_multi_clusters)
+    }
+}
+
+/// Resolved in-memory Cluster Metadata (32 bytes, synthesized in $O(1)$ from Section 1 `ClusterDir` + Section 3 checkpoints).
 #[repr(C, align(32))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawClusterMeta {
@@ -266,7 +347,7 @@ impl ClusterMemberRole {
     }
 }
 
-/// Computes the 64-byte aligned byte length of the `[u16; num_seqs]` sequence length array in Section 2 (`PVAULT20`).
+/// Computes the 64-byte aligned byte length of the `[u16; num_seqs]` sequence length array in Section 2 (`PVAULT30`).
 #[inline]
 #[must_use]
 pub const fn aligned_seq_lens_byte_len(num_seqs: usize) -> usize {
@@ -274,15 +355,23 @@ pub const fn aligned_seq_lens_byte_len(num_seqs: usize) -> usize {
     (bytes + 63) & !63
 }
 
-/// Computes the 64-byte aligned byte length of the `[RawMemberDeltaEntry; num_non_centroids]` array in Section 2 (`PVAULT20`).
+/// Computes the 64-byte aligned byte length of the `[u16; num_non_centroids]` `member_delta_lens` array in Section 2 (`PVAULT30`).
 #[inline]
 #[must_use]
-pub const fn aligned_member_deltas_byte_len(num_non_centroids: usize) -> usize {
-    let bytes = num_non_centroids * core::mem::size_of::<RawMemberDeltaEntry>();
+pub const fn aligned_member_delta_lens_byte_len(num_non_centroids: usize) -> usize {
+    let bytes = num_non_centroids * core::mem::size_of::<u16>();
     (bytes + 63) & !63
 }
 
-/// Computes the 64-byte aligned byte length of the `[ClusterDeltaOffset; num_non_centroids.div_ceil(16)]` array in Section 2 (`PVAULT20`).
+/// Computes the 64-byte aligned byte length of a single `[u8; num_non_centroids]` planar non-centroid member column
+/// (`member_pct_id` or `member_cov`) in Section 2 (`PVAULT30`).
+#[inline]
+#[must_use]
+pub const fn aligned_member_u8_col_byte_len(num_non_centroids: usize) -> usize {
+    (num_non_centroids + 63) & !63
+}
+
+/// Computes the 64-byte aligned byte length of the `[ClusterDeltaOffset; num_non_centroids.div_ceil(16)]` array in Section 2 (`PVAULT30`).
 #[inline]
 #[must_use]
 pub const fn aligned_seq_checkpoints_byte_len(num_non_centroids: usize) -> usize {
@@ -291,9 +380,9 @@ pub const fn aligned_seq_checkpoints_byte_len(num_non_centroids: usize) -> usize
     (bytes + 63) & !63
 }
 
-/// Computes the exact byte length of Section 2 (`PVAULT20`:
-/// `pad64([u16; num_seqs])` + `pad64([RawMemberDeltaEntry; num_non_centroids])` +
-/// `pad64([ClusterDeltaOffset; num_non_centroids.div_ceil(16)])`).
+/// Computes the exact byte length of Section 2 (`PVAULT30` `INV-SEQ-DIR-PLANAR-MEMBERS`:
+/// `pad64([u16; num_seqs])` + `pad64([u16; M])` + `pad64([u8; M])` + `pad64([u8; M])` +
+/// `pad64([ClusterDeltaOffset; M.div_ceil(16)])`).
 #[inline]
 #[must_use]
 pub const fn expected_seq_dir_v2_byte_len(num_seqs: usize, num_non_centroids: usize) -> usize {
@@ -301,15 +390,16 @@ pub const fn expected_seq_dir_v2_byte_len(num_seqs: usize, num_non_centroids: us
         0
     } else {
         aligned_seq_lens_byte_len(num_seqs)
-            + aligned_member_deltas_byte_len(num_non_centroids)
+            + aligned_member_delta_lens_byte_len(num_non_centroids)
+            + (2 * aligned_member_u8_col_byte_len(num_non_centroids))
             + aligned_seq_checkpoints_byte_len(num_non_centroids)
     }
 }
 
-/// Section 2: Compact Sequence Directory Entry (6 bytes, `#[repr(C)]`, `align(2)`).
+/// Resolved in-memory Sequence Directory Entry (6 bytes, `#[repr(C)]`, `align(2)`).
 ///
-/// Paired with a 1-per-16-sequence `ClusterDeltaOffset` checkpoint array at the tail of Section 2
-/// so any sequence's intra-cluster byte offset is resolved in at most 15 `u16` additions (`< 4 ns`).
+/// Synthesized in $O(1)$ from the planar `SeqDirView` arrays (`seq_lens`, `member_delta_lens`,
+/// `member_pct_id`, `member_cov`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSeqEntry {
@@ -351,47 +441,6 @@ impl RawSeqEntry {
     #[must_use]
     pub const fn pct_id_to_bucket(pct_id: u8) -> usize {
         IdentityBucket::from_pct_id(pct_id).as_usize()
-    }
-}
-
-/// Phase 2 (`PVAULT20`): Compact Non-Centroid Member Delta Directory Entry (`4 bytes`, `#[repr(C)]`, `align(2)`).
-///
-/// Stored only for non-centroid members in multi-member clusters (`Range A: 0..multi_member_seq_end`),
-/// while `seq_len: [u16; num_seqs]` is stored as a contiguous array for all `0..num_seqs` (`INV-P2-SINGLETON-SPLIT`).
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct RawMemberDeltaEntry {
-    /// Byte length of this member's rANS record (`> 0` for non-centroids).
-    pub local_delta_len: u16,
-    /// Quantized `0..=100` percentage sequence identity to the cluster centroid.
-    pub pct_id_to_centroid: u8,
-    /// Quantized `0..=100` coverage of the cluster centroid.
-    pub cov_to_centroid: u8,
-}
-
-const _: () = assert!(core::mem::size_of::<RawMemberDeltaEntry>() == 4);
-const _: () = assert!(core::mem::align_of::<RawMemberDeltaEntry>() == 2);
-
-impl RawMemberDeltaEntry {
-    #[inline]
-    #[must_use]
-    pub const fn from_seq_entry(entry: RawSeqEntry) -> Self {
-        Self {
-            local_delta_len: entry.local_delta_len,
-            pct_id_to_centroid: entry.pct_id_to_centroid,
-            cov_to_centroid: entry.cov_to_centroid,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn to_seq_entry(self, seq_len: u16) -> RawSeqEntry {
-        RawSeqEntry {
-            local_delta_len: self.local_delta_len,
-            seq_len,
-            pct_id_to_centroid: self.pct_id_to_centroid,
-            cov_to_centroid: self.cov_to_centroid,
-        }
     }
 }
 
@@ -764,55 +813,73 @@ pub struct RawDomSidecarDirectory {
 const _: () = assert!(core::mem::size_of::<RawDomSidecarDirectory>() == 128);
 const _: () = assert!(core::mem::align_of::<RawDomSidecarDirectory>() == 64);
 
-/// Computes the 64-byte aligned byte length of a single `[u8; num_seqs]` `SoA` biophysics column.
+/// Number of `u8` zone columns (`0..=12`: `IsoelectricPoint` through `CysPct`) stored as planar
+/// `[u8; align_up(num_multi_clusters, 64)]` min/max arrays in `SectionKind::BiophysIndex` (`INV-ZONE-PLANAR-SOA`).
+pub const BIOPHYS_ZONE_U8_COLUMN_COUNT: usize = 13;
+
+/// 64-byte cache-line alignment boundary for planar `SoA` columns and zone arrays inside `SectionKind::BiophysIndex`.
+pub const BIOPHYS_ZONES_ALIGN: usize = 64;
+
+/// Computes the 64-byte aligned byte length of a single `[u8; count]` `SoA` biophysics or zone column.
 #[inline]
 #[must_use]
-pub const fn aligned_soa_column_byte_len(num_seqs: usize) -> usize {
-    (num_seqs + (BIOPHYS_ZONES_ALIGN - 1)) & !(BIOPHYS_ZONES_ALIGN - 1)
+pub const fn aligned_soa_column_byte_len(count: usize) -> usize {
+    (count + (BIOPHYS_ZONES_ALIGN - 1)) & !(BIOPHYS_ZONES_ALIGN - 1)
 }
 
-/// Computes the exact byte length of the Phase 2 `SectionKind::BiophysIndex` (`RawSoaBiophysHeader`
-/// + `14 * pad64(num_seqs)` + `num_multi_clusters * 32B`).
+/// Computes the 64-byte aligned byte length of a `[u16; num_multi_clusters]` zone molecular-weight
+/// column (`zone_min_mw` or `zone_max_mw`, `INV-ZONE-PLANAR-SOA`).
+#[inline]
+#[must_use]
+pub const fn aligned_zone_mw_byte_len(num_multi_clusters: usize) -> usize {
+    let bytes = num_multi_clusters * core::mem::size_of::<u16>();
+    (bytes + (BIOPHYS_ZONES_ALIGN - 1)) & !(BIOPHYS_ZONES_ALIGN - 1)
+}
+
+/// Computes the 64-byte aligned byte offset where planar multi-member cluster zones begin inside
+/// `SectionKind::BiophysIndex` (`RawSoaBiophysHeader` + `13 * pad64(num_seqs)` + `pad64(num_seqs - multi_member_seq_end)`,
+/// `INV-SOA-COL13-SINGLETON`).
+#[inline]
+#[must_use]
+pub const fn soa_biophys_zones_offset(num_seqs: usize, multi_member_seq_end: usize) -> usize {
+    let num_singletons = num_seqs.saturating_sub(multi_member_seq_end);
+    core::mem::size_of::<RawSoaBiophysHeader>()
+        + (BIOPHYS_ZONE_U8_COLUMN_COUNT * aligned_soa_column_byte_len(num_seqs))
+        + aligned_soa_column_byte_len(num_singletons)
+}
+
+/// Computes the exact byte length of the planar multi-member cluster zone tables in `SectionKind::BiophysIndex`
+/// (`13` `zone_min_cols` + `13` `zone_max_cols` + `zone_min_mw` + `zone_max_mw` + `cluster_mean_res_mass_q`,
+/// `INV-ZONE-PLANAR-SOA`). Returns `0` when `num_multi_clusters == 0`.
+#[inline]
+#[must_use]
+pub const fn soa_biophys_zones_byte_len(num_multi_clusters: usize) -> usize {
+    if num_multi_clusters == 0 {
+        0
+    } else {
+        let u8_col_bytes = aligned_soa_column_byte_len(num_multi_clusters);
+        let mw_col_bytes = aligned_zone_mw_byte_len(num_multi_clusters);
+        ((2 * BIOPHYS_ZONE_U8_COLUMN_COUNT + 1) * u8_col_bytes) + (2 * mw_col_bytes)
+    }
+}
+
+/// Computes the exact byte length of `SectionKind::BiophysIndex` (`PVAULT30`:
+/// `INV-ZONE-PLANAR-SOA` & `INV-SOA-COL13-SINGLETON`).
 #[inline]
 #[must_use]
 pub const fn expected_soa_biophys_index_byte_len(
     num_seqs: usize,
     num_multi_clusters: usize,
+    multi_member_seq_end: usize,
 ) -> usize {
-    let col_bytes = aligned_soa_column_byte_len(num_seqs);
-    let zones_bytes = num_multi_clusters * core::mem::size_of::<RawClusterBiophysZone>();
-    core::mem::size_of::<RawSoaBiophysHeader>()
-        + (BiophysicsColumnId::COUNT * col_bytes)
-        + zones_bytes
-}
-
-/// 64-byte cache-line alignment boundary between `[RawSeqBiophys; num_seqs]` and
-/// `[RawClusterBiophysZone; num_clusters]` inside `SectionKind::BiophysIndex`.
-pub const BIOPHYS_ZONES_ALIGN: usize = 64;
-
-/// Computes the 64-byte aligned byte offset where `[RawClusterBiophysZone; num_clusters]` starts
-/// inside `SectionKind::BiophysIndex`.
-#[inline]
-#[must_use]
-pub const fn aligned_seq_biophys_byte_len(num_seqs: usize) -> usize {
-    let entries_bytes = num_seqs * core::mem::size_of::<RawSeqBiophys>();
-    (entries_bytes + (BIOPHYS_ZONES_ALIGN - 1)) & !(BIOPHYS_ZONES_ALIGN - 1)
-}
-
-/// Computes the exact byte length of Section 6 (`pad64([RawSeqBiophys; num_seqs])` followed by
-/// `[RawClusterBiophysZone; num_clusters]`).
-#[inline]
-#[must_use]
-pub const fn expected_biophys_index_byte_len(num_seqs: usize, num_clusters: usize) -> usize {
-    let members_padded = aligned_seq_biophys_byte_len(num_seqs);
-    let zones_bytes = num_clusters * core::mem::size_of::<RawClusterBiophysZone>();
-    members_padded + zones_bytes
+    soa_biophys_zones_offset(num_seqs, multi_member_seq_end)
+        + soa_biophys_zones_byte_len(num_multi_clusters)
 }
 
 /// Section 6 Prefix: Compact Precalculated Per-Sequence Biophysics Record (12 bytes, `#[repr(C)]`, `align(1)`).
 ///
 /// Stores 12 quantized/counted 1D biophysical metrics per sequence in `SeqId` order (`0..num_seqs`).
-/// Combined with `RawSeqEntry.seq_len` and `RawClusterBiophysZone.mean_res_mass_q`, enables exact
+/// Combined with `RawSeqEntry.seq_len` and `ClusterBiophysZone.mean_res_mass_q`, enables exact
 /// $O(1)$ evaluation of all 14 biophysical metrics without rANS delta decompression.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -888,35 +955,27 @@ impl RawSeqBiophys {
     }
 }
 
-/// Section 6 Tail: Cluster `[min, max]` Biophysics Zone Map Entry (32 bytes, 2 per 64B CPU cache line).
+/// In-memory Cluster `[min, max]` Biophysics Envelope (`INV-ZONE-PLANAR-SOA`).
 ///
-/// Stores the exact inclusive `[min, max]` envelope across all members of a cluster for all 14
-/// quantized biophysical metrics (`INV-BIOPHYS-POD-LAYOUT`).
-#[repr(C, align(4))]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct RawClusterBiophysZone {
-    /// Element-wise minimum `RawSeqBiophys` across all members of this cluster.
-    pub min: RawSeqBiophys,
-    /// Element-wise maximum `RawSeqBiophys` across all members of this cluster.
-    pub max: RawSeqBiophys,
+/// Stores the inclusive `[min, max]` envelope across all members of a cluster for all 13 `u8`
+/// columns (`0..=12`, biased `u8` for signed columns `Gravy`, `NetChargePh74`, `MaxHydropathyWindow19`),
+/// `min_mw_deca_da` / `max_mw_deca_da`, and `mean_res_mass_q`. Serialized into planar 64-byte-aligned
+/// columns in `SectionKind::BiophysIndex`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClusterBiophysZone {
+    /// Per-column minimum across cluster members for `BiophysicsColumnId` `0..=12` (biased `u8` for signed columns).
+    pub min_cols: [u8; BIOPHYS_ZONE_U8_COLUMN_COUNT],
+    /// Per-column maximum across cluster members for `BiophysicsColumnId` `0..=12` (biased `u8` for signed columns).
+    pub max_cols: [u8; BIOPHYS_ZONE_U8_COLUMN_COUNT],
     /// Minimum quantized molecular weight in deca-Daltons (`10 Da` units) across all cluster members.
     pub min_mw_deca_da: u16,
     /// Maximum quantized molecular weight in deca-Daltons (`10 Da` units) across all cluster members.
     pub max_mw_deca_da: u16,
-    /// Minimum quantized Cysteine percentage (`0.5%` steps, `0..=200`) across all cluster members.
-    pub min_cys_pct_q: u8,
-    /// Maximum quantized Cysteine percentage (`0.5%` steps, `0..=200`) across all cluster members.
-    pub max_cys_pct_q: u8,
     /// Quantized cluster centroid mean residue mass `round(((centroid_mw - 18.01524) / centroid_len - 57.0) * 1.95)`.
     pub mean_res_mass_q: u8,
-    /// Reserved alignment padding (must be `0`).
-    pub reserved: u8,
 }
 
-const _: () = assert!(core::mem::size_of::<RawClusterBiophysZone>() == 32);
-const _: () = assert!(core::mem::align_of::<RawClusterBiophysZone>() == 4);
-
-/// Three-valued interval classification of a [`RawClusterBiophysZone`] against a compiled biophysical predicate.
+/// Three-valued interval classification of a [`ClusterBiophysZone`] against a compiled biophysical predicate.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ZoneMatch {
     /// Every member in the cluster (`first_seq_id .. first_seq_id + member_count`) is guaranteed to match.

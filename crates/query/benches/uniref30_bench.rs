@@ -83,7 +83,11 @@ struct UniRef30SingleThreadClusterFixture {
 impl UniRef30SingleThreadClusterFixture {
     fn build(cid: ClusterId) -> Self {
         let reader = common::uniref30_reader();
-        let meta = &reader.index_view().clusters()[cid.get() as usize];
+        let meta = reader
+            .index_view()
+            .clusters()
+            .get(cid.get() as usize)
+            .expect("meta");
         let profile = reader
             .unpack_centroid_profile(cid)
             .expect("unpack_centroid_profile");
@@ -324,8 +328,14 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
         let reader = common::uniref30_reader();
         let cid_150 = sample_clusters().m150;
         let clusters = reader.index_view().clusters();
-        let member_seq =
-            SeqId::new(clusters[cid_150.get() as usize].first_seq_id + 1).expect("member SeqId");
+        let member_seq = SeqId::new(
+            clusters
+                .get(cid_150.get() as usize)
+                .expect("meta")
+                .first_seq_id
+                + 1,
+        )
+        .expect("member SeqId");
         b.iter(|| {
             let seq = reader
                 .decode_sequence(black_box(member_seq))
@@ -338,7 +348,7 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
         let reader = common::uniref30_reader();
         let fx = cluster_6000_single_thread_fixture();
         let view = reader.index_view();
-        let meta = &view.clusters()[fx.cid.get() as usize];
+        let meta = view.clusters().get(fx.cid.get() as usize).expect("meta");
         let tables = &view.header().global_rans_cdfs;
         let luts = reader.decode_luts();
         let mut a3m_scratch = Vec::with_capacity(fx.profile.residues.len() + 32);
@@ -347,7 +357,7 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
             for m_idx in 0..fx.member_count {
                 let raw_id = fx.first_seq_id + m_idx;
                 let sid = SeqId::new(raw_id).expect("valid SeqId");
-                let (entry, role) = view.resolve_cluster_member(meta, sid).expect("member");
+                let (entry, role) = view.resolve_cluster_member(&meta, sid).expect("member");
                 a3m_scratch.clear();
                 if let ClusterMemberRole::DeltaRecord { .. } = role {
                     let rec = role.slice_from_block(&fx.block_bytes).expect("slice");
@@ -376,7 +386,7 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
         let reader = common::uniref30_reader();
         let fx = cluster_6000_single_thread_fixture();
         let view = reader.index_view();
-        let meta = &view.clusters()[fx.cid.get() as usize];
+        let meta = view.clusters().get(fx.cid.get() as usize).expect("meta");
         let tables = &view.header().global_rans_cdfs;
         let luts = reader.decode_luts();
         let mut a3m_scratch = Vec::with_capacity(128);
@@ -385,7 +395,7 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
             for m_idx in 0..fx.member_count {
                 let raw_id = fx.first_seq_id + m_idx;
                 let sid = SeqId::new(raw_id).expect("valid SeqId");
-                let (entry, role) = view.resolve_cluster_member(meta, sid).expect("member");
+                let (entry, role) = view.resolve_cluster_member(&meta, sid).expect("member");
                 a3m_scratch.clear();
                 if let ClusterMemberRole::DeltaRecord { .. } = role {
                     let rec = role.slice_from_block(&fx.block_bytes).expect("slice");

@@ -31,8 +31,8 @@ use pvault_core::packed::{
 };
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    BiologicalContentAccumulator, CentroidPos, ClusterDeltaOffset, EntropyBin, ProteinExistence,
-    RawClusterBiophysZone, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
+    BiologicalContentAccumulator, CentroidPos, ClusterBiophysZone, ClusterDeltaOffset, EntropyBin,
+    ProteinExistence, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::writer::{
@@ -1624,11 +1624,8 @@ fn encode_cluster_from_cigar_slice_directly(
         meta.member_meta.len(),
         tables,
     )?;
-    let cluster_biophys_zone = RawClusterBiophysZone::from_members(
-        centroid_seq,
-        &meta.member_biophys,
-        &streams.seq_entries,
-    );
+    let cluster_biophys_zone =
+        ClusterBiophysZone::from_members(centroid_seq, &meta.member_biophys, &streams.seq_entries);
 
     Ok(Some(EncodedCluster {
         centroid_len,

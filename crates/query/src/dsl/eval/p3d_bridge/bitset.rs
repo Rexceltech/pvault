@@ -599,17 +599,17 @@ impl ChainPassBitset {
                         anchor_words.fill(0u64);
                     }
                     let mut pos = 0usize;
-                    while pos + 2 <= words.len() {
-                        let shard_id = words[pos] as usize;
-                        let count = (words[pos + 1] as usize) + 1;
-                        pos += 2;
-                        let next_pos = pos.saturating_add(count);
+                    while let Some((shard_u16, count, payload_pos)) =
+                        pvault_storage::syncmer_index::decode_syncmer_run_header(words, pos)
+                    {
+                        let shard_id = shard_u16 as usize;
+                        let next_pos = payload_pos.saturating_add(count);
                         if next_pos > words.len() {
                             break;
                         }
                         let shard_base =
                             shard_id.saturating_mul(pvault_core::types::SYNCMER_SHARD_CLUSTERS);
-                        for &local_id in &words[pos..next_pos] {
+                        for &local_id in &words[payload_pos..next_pos] {
                             let chain_idx = shard_base + (local_id as usize);
                             if chain_idx < num_chains {
                                 anchor_words[chain_idx >> 6] |= 1u64 << (chain_idx & 63);

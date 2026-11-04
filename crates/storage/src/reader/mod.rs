@@ -9,22 +9,22 @@ pub use cluster_ops::RangeAClusterScanStrategy;
 pub use column_stats::{build_p3d_column_stats, build_vault_column_stats};
 pub use scan_kernels::{
     CLUSTER_SUPERBLOCK_STEP, ClusterFilterOutcome, ClusterMetaBounds, ClusterPass1ScanConfig,
-    ClusterSuperblockSummary, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
-    merge_disjoint_roaring_pair,
+    ClusterSuperblockSummary, MemberSimilarityBounds, SingletonScanPolicy, SoaBiophysScanConfig,
+    SoaScanFlags, merge_disjoint_roaring_pair,
 };
 pub use sequence_decode::{
     AlignedA3mRow, CentroidProfile, ResolvedMemberDecodeTarget, TransitiveQueryContext,
 };
 
 use crate::backend::{ScopedSequentialGuard, VaultStorage};
-use crate::format::{DomainSidecarView, IntegrityPolicy, PinnedIndexView};
+use crate::format::{ClusterDirView, DomainSidecarView, IntegrityPolicy, PinnedIndexView};
 use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::{
-    ClusterId, DatasetProvenance, FamilyId, LengthBucket, PfamTier, ProvenanceView,
-    RawClusterBiophysZone, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SeqId, TaxId,
+    ClusterBiophysZone, ClusterId, DatasetProvenance, FamilyId, LengthBucket, PfamTier,
+    ProvenanceView, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SeqId, TaxId,
 };
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
@@ -124,7 +124,7 @@ impl<S: VaultStorage> VaultReader<S> {
     #[inline]
     pub fn cluster_superblocks<'a>(
         &'a self,
-        clusters: &[RawClusterMeta],
+        clusters: ClusterDirView<'_>,
     ) -> &'a [ClusterSuperblockSummary] {
         if clusters.len() < 4_096 {
             return &[];
@@ -133,43 +133,51 @@ impl<S: VaultStorage> VaultReader<S> {
             use rayon::prelude::*;
             let sb_len = clusters.len().div_ceil(CLUSTER_SUPERBLOCK_STEP);
             if sb_len >= 64 {
-                clusters
-                    .par_chunks(CLUSTER_SUPERBLOCK_STEP)
-                    .map(ClusterSuperblockSummary::from_cluster_chunk)
+                (0..sb_len)
+                    .into_par_iter()
+                    .map(|sb_idx| {
+                        let start = sb_idx * CLUSTER_SUPERBLOCK_STEP;
+                        let end = (start + CLUSTER_SUPERBLOCK_STEP).min(clusters.len());
+                        ClusterSuperblockSummary::from_cluster_view(clusters.subslice(start..end))
+                    })
                     .collect::<Vec<_>>()
                     .into_boxed_slice()
             } else {
-                clusters
-                    .chunks(CLUSTER_SUPERBLOCK_STEP)
-                    .map(ClusterSuperblockSummary::from_cluster_chunk)
+                (0..sb_len)
+                    .map(|sb_idx| {
+                        let start = sb_idx * CLUSTER_SUPERBLOCK_STEP;
+                        let end = (start + CLUSTER_SUPERBLOCK_STEP).min(clusters.len());
+                        ClusterSuperblockSummary::from_cluster_view(clusters.subslice(start..end))
+                    })
                     .collect::<Vec<_>>()
                     .into_boxed_slice()
             }
         })
     }
 
-    /// Returns the lazily cached 16-cluster stride table (`stride_first_seq[s] = clusters[s * 16].first_seq_id`)
+    /// Returns the lazily cached 16-cluster stride table (`stride_first_seq[s] = clusters.seq_offsets()[s * 16]`)
     /// when `clusters.len() > 65_536` (`2 MiB` L2 cache), or `&[]` for smaller vaults (`INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
     #[inline]
-    pub fn cluster_stride_first_seq<'a>(&'a self, clusters: &[RawClusterMeta]) -> &'a [u32] {
+    pub fn cluster_stride_first_seq<'a>(&'a self, clusters: ClusterDirView<'_>) -> &'a [u32] {
         // Only build the 16-cluster stride table when ClusterDir exceeds 65,536 clusters (2 MiB L2 cache).
         if clusters.len() <= 65_536 {
             return &[];
         }
         self.cluster_stride_first_seq.get_or_init(|| {
             use rayon::prelude::*;
+            let seq_offsets = clusters.seq_offsets();
             let stride_len = clusters.len().div_ceil(CLUSTER_STRIDE_STEP);
             if stride_len >= 65_536 {
                 (0..stride_len)
                     .into_par_iter()
-                    .map(|s| clusters[s * CLUSTER_STRIDE_STEP].first_seq_id)
+                    .map(|s| seq_offsets[s * CLUSTER_STRIDE_STEP])
                     .collect::<Vec<_>>()
                     .into_boxed_slice()
             } else {
                 let mut v = Vec::with_capacity(stride_len);
                 let mut idx = 0usize;
                 while idx < clusters.len() {
-                    v.push(clusters[idx].first_seq_id);
+                    v.push(seq_offsets[idx]);
                     idx += CLUSTER_STRIDE_STEP;
                 }
                 v.into_boxed_slice()
@@ -192,7 +200,7 @@ impl<S: VaultStorage> VaultReader<S> {
     #[inline]
     pub fn cluster_stride_for_strategy<'a>(
         &'a self,
-        clusters: &[RawClusterMeta],
+        clusters: ClusterDirView<'_>,
         strategy: RangeAClusterScanStrategy,
     ) -> &'a [u32] {
         if let Some(cached) = self.cluster_stride_first_seq.get() {
@@ -350,10 +358,11 @@ impl<S: VaultStorage> VaultReader<S> {
         self.index_view().seq_biophys_at(seq_id.get() as usize)
     }
 
-    /// Returns the zero-copy `ClusterId -> RawClusterBiophysZone` table from Section 6 (`BiophysIndex`).
+    /// Reconstructs `ClusterBiophysZone` for `cluster_id` from the planar `SoaBiophysView` in $O(1)$.
     #[inline]
-    pub fn cluster_biophys_zones(&self) -> &[RawClusterBiophysZone] {
-        self.index_view().cluster_biophys_zones()
+    #[must_use]
+    pub fn cluster_biophys_zone_at(&self, cluster_id: ClusterId) -> Option<ClusterBiophysZone> {
+        self.index_view().cluster_biophys_zone(cluster_id)
     }
 
     /// Resolves a family name or stem (e.g. `"PF00001"`, `"PF00001.25"`, or a centroid accession in

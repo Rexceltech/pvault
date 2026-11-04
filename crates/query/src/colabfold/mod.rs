@@ -940,16 +940,18 @@ fn classify_member_decile_bucket(
     let Some(sid) = SeqId::new(raw_id) else {
         return 9;
     };
-    let Some(d) = seq_dir.member_delta(sid, cluster_id, first_seq_id) else {
+    let Some((_, pct_id_to_centroid, cov_to_centroid)) =
+        seq_dir.member_delta_attrs(sid, cluster_id, first_seq_id)
+    else {
         return 9;
     };
     let cov_ok = if hit_cov_query >= 70 {
-        ((u16::from(hit_cov_query) * u16::from(d.cov_to_centroid)) / 100) >= 45
+        ((u16::from(hit_cov_query) * u16::from(cov_to_centroid)) / 100) >= 45
     } else {
-        d.cov_to_centroid >= 35
+        cov_to_centroid >= 35
     };
     if cov_ok {
-        (usize::from(d.pct_id_to_centroid) / 10).min(9)
+        (usize::from(pct_id_to_centroid) / 10).min(9)
     } else {
         LOW_COV_BUCKET_IDX
     }

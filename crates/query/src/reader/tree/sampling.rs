@@ -70,8 +70,8 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
             100
         } else {
             SeqId::new(raw_id)
-                .and_then(|sid| seq_dir.member_delta(sid, cluster_id, meta.first_seq_id))
-                .map_or(100, |d| d.pct_id_to_centroid)
+                .and_then(|sid| seq_dir.member_delta_attrs(sid, cluster_id, meta.first_seq_id))
+                .map_or(100, |(_, pct_id, _)| pct_id)
         }
     };
 

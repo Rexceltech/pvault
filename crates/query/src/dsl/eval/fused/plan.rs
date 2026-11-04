@@ -12,7 +12,7 @@ use crate::dsl::ast::{
     CompOp, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate,
     PredicatePolarity, StringMatchPredicate,
 };
-use crate::reader::ClusterMetaBounds;
+use crate::reader::{ClusterMetaBounds, MemberSimilarityBounds};
 use crate::service::ConformationFilter;
 
 /// Sub-cost ordering for Tier-0 index/bitmap predicates (`PERF-3`, `Option<Tier0SubCost>` is 1 byte).
@@ -189,6 +189,8 @@ pub(super) struct FusedAndPlan<'a> {
     pub(super) tier1_other_exprs: Vec<&'a FilterExpr>,
 
     pub(super) role_filter: Option<CentroidRoleFilter>,
+    pub(super) member_bounds: MemberSimilarityBounds,
+    pub(super) has_residual_member_preds: bool,
     pub(super) seq_len_preds: Vec<&'a NumericPredicate<u16>>,
     pub(super) pct_id_preds: Vec<&'a NumericPredicate<Percentage>>,
     pub(super) cov_preds: Vec<&'a NumericPredicate<Percentage>>,
@@ -226,6 +228,8 @@ impl<'a> FusedAndPlan<'a> {
             conserved_pct_preds: Vec::new(),
             tier1_other_exprs: Vec::new(),
             role_filter: None,
+            member_bounds: MemberSimilarityBounds::FULL,
+            has_residual_member_preds: false,
             seq_len_preds: Vec::new(),
             pct_id_preds: Vec::new(),
             cov_preds: Vec::new(),
@@ -322,6 +326,38 @@ impl<'a> FusedAndPlan<'a> {
         {
             self.hoisted_len_bounds.push(c_iv);
         }
+        let mut member_bounds = MemberSimilarityBounds::FULL;
+        let mut has_residual_member = false;
+        if matches!(self.role_filter, Some(CentroidRoleFilter::DeltaMemberOnly)) {
+            member_bounds.exclude_centroids = true;
+        }
+        for np in &self.pct_id_preds {
+            match np.exact_discrete_bounds() {
+                DiscreteBounds::Interval { min, max } => {
+                    member_bounds.min_pct_id = member_bounds.min_pct_id.max(min);
+                    member_bounds.max_pct_id = member_bounds.max_pct_id.min(max);
+                }
+                DiscreteBounds::Empty => contradictory = true,
+                DiscreteBounds::NonContiguous => has_residual_member = true,
+            }
+        }
+        for np in &self.cov_preds {
+            match np.exact_discrete_bounds() {
+                DiscreteBounds::Interval { min, max } => {
+                    member_bounds.min_cov = member_bounds.min_cov.max(min);
+                    member_bounds.max_cov = member_bounds.max_cov.min(max);
+                }
+                DiscreteBounds::Empty => contradictory = true,
+                DiscreteBounds::NonContiguous => has_residual_member = true,
+            }
+        }
+        if member_bounds.is_empty() || (self.only_centroids() && !member_bounds.matches_centroid())
+        {
+            contradictory = true;
+        }
+        self.member_bounds = member_bounds;
+        self.has_residual_member_preds = has_residual_member;
+
         if bounds.is_empty() {
             contradictory = true;
         }
@@ -468,12 +504,9 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) const fn has_residual_seq_dir_pass2(&self, fuse_seq_len_into_soa: bool) -> bool {
-        matches!(
-            self.role_filter,
-            Some(CentroidRoleFilter::DeltaMemberOnly | CentroidRoleFilter::Contradictory)
-        ) || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
-            || !self.pct_id_preds.is_empty()
-            || !self.cov_preds.is_empty()
+        matches!(self.role_filter, Some(CentroidRoleFilter::Contradictory))
+            || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
+            || self.has_residual_member_preds
     }
 
     #[inline]
@@ -492,7 +525,9 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(super) const fn can_fuse_cluster_and_seq_dir(&self) -> bool {
-        self.has_cluster_pass1() && self.tier1_other_exprs.is_empty() && self.has_seq_dir_pass2()
+        self.tier1_other_exprs.is_empty()
+            && self.has_seq_dir_pass2()
+            && (self.has_cluster_pass1() || self.member_bounds.is_active())
     }
 
     #[inline]

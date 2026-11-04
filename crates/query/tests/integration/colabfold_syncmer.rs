@@ -267,14 +267,11 @@ fn test_syncmer_index_in_memory_and_spooled_equivalence_and_stage0_shortlist() -
         extract_open_syncmers_residues(seq, &mut buckets);
         for b in buckets {
             let words = view.bucket_words(b);
-            assert!(
-                words.len() >= 3,
-                "Expected non-empty postings run for bucket {}",
-                b.get()
-            );
-            assert_eq!(words[0], 0);
-            let count = (words[1] as usize) + 1;
-            let local_ids = &words[2..2 + count];
+            let (shard_id, count, payload_pos) =
+                pvault_storage::syncmer_index::decode_syncmer_run_header(words, 0)
+                    .expect("Expected non-empty postings run");
+            assert_eq!(shard_id, 0);
+            let local_ids = &words[payload_pos..payload_pos + count];
             assert!(
                 local_ids.binary_search(&(c_idx as u16)).is_ok(),
                 "Bucket {} missing local_cid {c_idx}",
@@ -343,7 +340,7 @@ fn test_multi_shard_syncmer_index_65536_boundary() -> anyhow::Result<()> {
     assert_eq!(shared_words[2 + SYNCMER_SHARD_CLUSTERS - 1], u16::MAX);
 
     let shard1_words = view.bucket_words(shard1_bucket);
-    assert_eq!(shard1_words, &[1, 3, 0, 1, 2, 3]);
+    assert_eq!(shard1_words, &[1u16 | (4u16 << 12), 0, 1, 2, 3]);
 
     Ok(())
 }

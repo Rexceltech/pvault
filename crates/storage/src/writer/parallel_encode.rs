@@ -8,7 +8,7 @@ use pvault_core::delta::decode_sequence_into;
 use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
 use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
 use pvault_core::types::{
-    BiologicalContentAccumulator, ClusterDeltaOffset, ProteinExistence, RawClusterBiophysZone,
+    BiologicalContentAccumulator, ClusterBiophysZone, ClusterDeltaOffset, ProteinExistence,
     RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use rayon::prelude::*;
@@ -48,7 +48,7 @@ pub struct EncodedCluster {
     pub seq_entries: Vec<RawSeqEntry>,
     pub local_delta_offsets: Vec<ClusterDeltaOffset>,
     pub member_biophys: Vec<RawSeqBiophys>,
-    pub cluster_biophys_zone: RawClusterBiophysZone,
+    pub cluster_biophys_zone: ClusterBiophysZone,
     pub header_arena: String,
     pub member_meta: Vec<EncodedMemberMetaRecord>,
     pub cluster_residues: u64,
@@ -401,7 +401,7 @@ fn encode_single_cluster(
     }
 
     let cluster_biophys_zone =
-        RawClusterBiophysZone::from_members(&cluster.centroid, &member_biophys, &seq_entries);
+        ClusterBiophysZone::from_members(&cluster.centroid, &member_biophys, &seq_entries);
 
     Ok(EncodedCluster {
         centroid_len,

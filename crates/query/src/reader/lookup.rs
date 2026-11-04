@@ -12,9 +12,9 @@ use pvault_core::blosum::decode_sub_rank;
 use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len};
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ClusterMemberRole, DeltaOp, FamilyId, MemberPos, Percentage,
-    RawClusterBiophysZone, RawSeqBiophys, RawSyncmerShardMeta, Residue, ResidueSpan,
-    SYNCMER_SHARD_CLUSTERS, SeqId, SequenceDelta, SubRank, TaxId,
+    CentroidPos, ClusterBiophysZone, ClusterId, ClusterMemberRole, DeltaOp, FamilyId, MemberPos,
+    Percentage, RawSeqBiophys, RawSyncmerShardMeta, Residue, ResidueSpan, SYNCMER_SHARD_CLUSTERS,
+    SeqId, SequenceDelta, SubRank, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::format::PinnedIndexView;
@@ -813,22 +813,13 @@ impl ExactBiophysSignature {
     /// Returns `true` iff every quantized metric in `self` falls inside `zone`'s `[min, max]` envelope.
     #[inline]
     #[must_use]
-    pub(crate) fn zone_contains(&self, zone: &RawClusterBiophysZone) -> bool {
-        let r = self.raw;
+    pub(crate) fn zone_contains(&self, zone: &ClusterBiophysZone) -> bool {
         let mw_deca = member_mw_deca_da(self.target_len, zone.mean_res_mass_q);
-        (zone.min.pi_q..=zone.max.pi_q).contains(&r.pi_q)
-            && (zone.min.gravy_q..=zone.max.gravy_q).contains(&r.gravy_q)
-            && (zone.min.charge_q..=zone.max.charge_q).contains(&r.charge_q)
-            && (zone.min.entropy_q..=zone.max.entropy_q).contains(&r.entropy_q)
-            && (zone.min.ai_q..=zone.max.ai_q).contains(&r.ai_q)
-            && (zone.min.cys..=zone.max.cys).contains(&r.cys)
-            && (zone.min.pro..=zone.max.pro).contains(&r.pro)
-            && (zone.min.trp_tyr..=zone.max.trp_tyr).contains(&r.trp_tyr)
-            && (zone.min.aromatic_pct_q..=zone.max.aromatic_pct_q).contains(&r.aromatic_pct_q)
-            && (zone.min.fcr_q..=zone.max.fcr_q).contains(&r.fcr_q)
-            && (zone.min.a280_q..=zone.max.a280_q).contains(&r.a280_q)
-            && (zone.min.max_hydro_19_q..=zone.max.max_hydro_19_q).contains(&r.max_hydro_19_q)
-            && (zone.min_cys_pct_q..=zone.max_cys_pct_q).contains(&self.cys_pct_q)
+        let raw_cols = ClusterBiophysZone::extract_u8_cols(&self.raw, self.cys_pct_q);
+        raw_cols
+            .into_iter()
+            .enumerate()
+            .all(|(i, v)| (zone.min_cols[i]..=zone.max_cols[i]).contains(&v))
             && (zone.min_mw_deca_da..=zone.max_mw_deca_da).contains(&mw_deca)
     }
 
@@ -910,14 +901,14 @@ impl<'a> CentroidExactScanPlan<'a> {
     }
 }
 
-/// Advances a bucket's postings stream (`[shard_id: u16, count_minus_1: u16, local_ids: [u16; count]]*`)
+/// Advances a bucket's compact `1/2/3`-word postings stream (`INV-SYNCMER-COMPACT-RUN-HDR`)
 /// to `target_shard`, returning `Some(local_ids)` if `target_shard` is present.
 #[inline]
 fn advance_postings_to_shard<'a>(words: &mut &'a [u16], target_shard: u16) -> Option<&'a [u16]> {
-    while words.len() >= 2 {
-        let shard_id = words[0];
-        let count = (words[1] as usize) + 1;
-        let frame_end = 2usize.saturating_add(count);
+    while let Some((shard_id, count, payload_pos)) =
+        pvault_storage::syncmer_index::decode_syncmer_run_header(words, 0)
+    {
+        let frame_end = payload_pos.saturating_add(count);
         if frame_end > words.len() {
             *words = &[];
             return None;
@@ -927,7 +918,7 @@ fn advance_postings_to_shard<'a>(words: &mut &'a [u16], target_shard: u16) -> Op
             continue;
         }
         if shard_id == target_shard {
-            let local_ids = &words[2..frame_end];
+            let local_ids = &words[payload_pos..frame_end];
             *words = &words[frame_end..];
             return Some(local_ids);
         }

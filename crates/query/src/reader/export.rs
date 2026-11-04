@@ -190,9 +190,9 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
                     } else {
                         SeqId::new(raw_id)
                             .and_then(|sid| {
-                                seq_dir.member_delta(sid, query.cluster_id, meta.first_seq_id)
+                                seq_dir.member_delta_attrs(sid, query.cluster_id, meta.first_seq_id)
                             })
-                            .map_or(100, |d| d.pct_id_to_centroid)
+                            .map_or(100, |(_, pct_id, _)| pct_id)
                     };
                     let tax = SeqId::new(raw_id)
                         .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))

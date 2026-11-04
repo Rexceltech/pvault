@@ -544,8 +544,64 @@ macro_rules! impl_exact_discrete_bounds {
     };
 }
 
+impl_exact_discrete_bounds!(u8);
 impl_exact_discrete_bounds!(u16);
 impl_exact_discrete_bounds!(u32);
+
+impl NumericPredicate<Percentage> {
+    /// Classifies this `[0..=100]` percentage predicate into an exact inclusive `[min, max]` interval,
+    /// an empty (contradictory) set, or a non-contiguous predicate requiring residual evaluation.
+    #[inline]
+    #[must_use]
+    pub fn exact_discrete_bounds(&self) -> DiscreteBounds<u8> {
+        let raw_bounds = match self {
+            Self::Compare { op, val } => {
+                let v = val.get();
+                match op {
+                    CompOp::Eq => Some((v, v)),
+                    CompOp::Lt => match v.checked_sub(1) {
+                        Some(hi) => Some((0, hi)),
+                        None => return DiscreteBounds::Empty,
+                    },
+                    CompOp::Le => Some((0, v)),
+                    CompOp::Gt => match v.checked_add(1) {
+                        Some(lo) => Some((lo, 100)),
+                        None => return DiscreteBounds::Empty,
+                    },
+                    CompOp::Ge => Some((v, 100)),
+                    CompOp::Ne => None,
+                }
+            }
+            Self::Between {
+                min,
+                max,
+                polarity: PredicatePolarity::Positive,
+            } => Some((min.get(), max.get())),
+            Self::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            } => match (values.iter().min(), values.iter().max()) {
+                (Some(lo), Some(hi)) if lo == hi => Some((lo.get(), hi.get())),
+                (Some(_), Some(_)) => None,
+                _ => return DiscreteBounds::Empty,
+            },
+            _ => None,
+        };
+        let Some((lo, hi)) = raw_bounds else {
+            return DiscreteBounds::NonContiguous;
+        };
+        let clamped_lo = lo;
+        let clamped_hi = hi.min(100);
+        if clamped_lo <= clamped_hi {
+            DiscreteBounds::Interval {
+                min: clamped_lo,
+                max: clamped_hi,
+            }
+        } else {
+            DiscreteBounds::Empty
+        }
+    }
+}
 
 impl NumericPredicate<f32> {
     /// Evaluates this predicate against an `f32` metric (using `1e-4` tolerance on `=` / `!=`).

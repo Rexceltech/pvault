@@ -5,7 +5,10 @@
 )]
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use pvault_core::biophysics::{AaComposition, LinearPiPredicate, max_hydropathy_window_19};
+use pvault_core::biophysics::{
+    AaComposition, BiophysicsMetric, CompiledBiophysPredicate, LinearPiPredicate, SoaBiophysView,
+    max_hydropathy_window_19,
+};
 use pvault_core::delta::compose_delta;
 use pvault_core::packed::{
     count_conserved_entropy_2bit, pack_entropy_2bit, pack_residues_5bit, pack_residues_5bit_into,
@@ -17,10 +20,15 @@ use pvault_core::search::{
     align_query_to_centroid_with_threshold, score_joint_1d_3di_into_scratch,
 };
 use pvault_core::simd::{
-    count_pairwise_mismatches_and_shared, extend_residues_ascii_upper, first_mismatch_offset,
-    max_u16_64, minmax_raw_seq_biophys,
+    count_pairwise_mismatches_and_shared, eval_u8_range_mask64, extend_residues_ascii_upper,
+    first_mismatch_offset, max_u16_64, minmax_raw_seq_biophys,
 };
-use pvault_core::types::{EntropyBin, RawSeqBiophys, Residue, SequenceDelta, State3Di};
+use pvault_core::types::{
+    BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, EntropyBin, PVSOA_BIOPHYS_MAGIC,
+    RawBiophysColumnDesc, RawSeqBiophys, RawSoaBiophysHeader, Residue, SequenceDelta, State3Di,
+    ZoneMatch, aligned_member_u8_col_byte_len, aligned_zone_mw_byte_len,
+    soa_biophys_zones_byte_len, soa_biophys_zones_offset,
+};
 use std::hint::black_box;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -416,7 +424,150 @@ fn bench_biophysics(c: &mut Criterion) {
         b.iter(|| black_box(max_hydropathy_window_19(black_box(&fix.centroid_residues))));
     });
 
+    register_zone_benches(&mut group);
+    register_planar_member_benches(&mut group);
+
     group.finish();
+}
+
+fn register_zone_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
+    const NUM_CLUSTERS: usize = 1024;
+    const NUM_SEQS: usize = 4096;
+    let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
+    let col_stride = aligned_member_u8_col_byte_len(NUM_SEQS);
+    let zones_offset = soa_biophys_zones_offset(NUM_SEQS, NUM_SEQS);
+    let total_len = zones_offset + soa_biophys_zones_byte_len(NUM_CLUSTERS);
+    let mut aligned = vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(hdr_len)];
+    let _: &[RawSoaBiophysHeader] = &aligned;
+    let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned)[..total_len];
+    let mut columns = [RawBiophysColumnDesc::default(); BiophysicsColumnId::COUNT];
+    for (i, desc) in columns.iter_mut().enumerate() {
+        desc.column_id = i as u8;
+        if i == BiophysicsColumnId::MeanResidueMass.as_usize() {
+            desc.offset = zones_offset as u64;
+            desc.byte_len = 0;
+        } else {
+            desc.offset = (hdr_len + i * col_stride) as u64;
+            desc.byte_len = NUM_SEQS as u32;
+        }
+    }
+    let hdr = RawSoaBiophysHeader {
+        magic: PVSOA_BIOPHYS_MAGIC,
+        num_seqs: NUM_SEQS as u64,
+        num_multi_clusters: NUM_CLUSTERS as u64,
+        zones_offset: zones_offset as u64,
+        columns,
+    };
+    buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+
+    let c_stride = aligned_member_u8_col_byte_len(NUM_CLUSTERS);
+    let mw_stride = aligned_zone_mw_byte_len(NUM_CLUSTERS);
+    let max_cols_off = zones_offset + BIOPHYS_ZONE_U8_COLUMN_COUNT * c_stride;
+    let min_mw_off = max_cols_off + BIOPHYS_ZONE_U8_COLUMN_COUNT * c_stride;
+    let max_mw_off = min_mw_off + mw_stride;
+    let mass_off = max_mw_off + mw_stride;
+    for c in 0..NUM_CLUSTERS {
+        let base_pi = ((c * 17) % 180) as u8;
+        buf[zones_offset + c] = base_pi;
+        buf[max_cols_off + c] = base_pi.saturating_add(30);
+        let base_gravy = ((c * 13) % 200) as u8;
+        buf[zones_offset + c_stride + c] = base_gravy;
+        buf[max_cols_off + c_stride + c] = base_gravy.saturating_add(40);
+        let base_mw = (1000 + (c * 23) % 8000) as u16;
+        let hi_mw = base_mw.saturating_add(1200);
+        buf[min_mw_off + c * 2..min_mw_off + c * 2 + 2].copy_from_slice(&base_mw.to_le_bytes());
+        buf[max_mw_off + c * 2..max_mw_off + c * 2 + 2].copy_from_slice(&hi_mw.to_le_bytes());
+        buf[mass_off + c] = 110;
+    }
+
+    let preds = [
+        CompiledBiophysPredicate::from_predicate(BiophysicsMetric::IsoelectricPoint, |pi| {
+            (5.5..=8.5).contains(&pi)
+        }),
+        CompiledBiophysPredicate::from_predicate(BiophysicsMetric::Gravy, |g| {
+            (-0.5..=1.0).contains(&g)
+        }),
+        CompiledBiophysPredicate::from_predicate(BiophysicsMetric::MolecularWeightDa, |mw| {
+            (20_000.0..=60_000.0).contains(&mw)
+        }),
+    ];
+
+    group.throughput(Throughput::Elements(NUM_CLUSTERS as u64));
+    group.bench_function("evaluate_zone_chunk64_1024_clusters", |b| {
+        let soa = SoaBiophysView::from_bytes(buf, NUM_SEQS, NUM_CLUSTERS).expect("soa");
+        b.iter(|| {
+            let mut alive_total = 0u32;
+            let mut all_total = 0u32;
+            let mut c = 0usize;
+            while c < NUM_CLUSTERS {
+                let (alive, all_m) =
+                    soa.evaluate_zone_chunk64(black_box(&preds), c, 64, u64::MAX, u64::MAX);
+                alive_total += alive.count_ones();
+                all_total += all_m.count_ones();
+                c += 64;
+            }
+            black_box((alive_total, all_total))
+        });
+    });
+
+    group.bench_function("evaluate_zone_scalar_1024_clusters", |b| {
+        let soa = SoaBiophysView::from_bytes(buf, NUM_SEQS, NUM_CLUSTERS).expect("soa");
+        b.iter(|| {
+            let mut alive_total = 0u32;
+            let mut all_total = 0u32;
+            for c in 0..NUM_CLUSTERS {
+                match soa.evaluate_zone_at(black_box(&preds), c) {
+                    ZoneMatch::NoneMatch => {}
+                    ZoneMatch::AllMatch => {
+                        alive_total += 1;
+                        all_total += 1;
+                    }
+                    ZoneMatch::SomeMayMatch => {
+                        alive_total += 1;
+                    }
+                }
+            }
+            black_box((alive_total, all_total))
+        });
+    });
+}
+
+fn register_planar_member_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
+    const NUM_SEQS: usize = 4096;
+    let pct_id: Vec<u8> = (0..NUM_SEQS).map(|i| ((i * 31) % 101) as u8).collect();
+    let cov: Vec<u8> = (0..NUM_SEQS).map(|i| ((i * 47) % 101) as u8).collect();
+    group.throughput(Throughput::Elements(NUM_SEQS as u64));
+    group.bench_function("planar_pct_id_cov_simd64_4096_members", |b| {
+        b.iter(|| {
+            let mut matches = 0u32;
+            let mut idx = 0usize;
+            while idx < NUM_SEQS {
+                let m_pct = eval_u8_range_mask64(black_box(&pct_id[idx..idx + 64]), 50, 95);
+                let m_cov = eval_u8_range_mask64(black_box(&cov[idx..idx + 64]), 70, 100);
+                matches += (m_pct & m_cov).count_ones();
+                idx += 64;
+            }
+            black_box(matches)
+        });
+    });
+
+    group.bench_function("planar_pct_id_cov_scalar_4096_members", |b| {
+        b.iter(|| {
+            let mut matches = 0u32;
+            for i in 0..NUM_SEQS {
+                let p = black_box(pct_id[i]);
+                let cv = black_box(cov[i]);
+                if (50..=95).contains(&p) && (70..=100).contains(&cv) {
+                    matches += 1;
+                }
+            }
+            black_box(matches)
+        });
+    });
 }
 
 criterion_group!(

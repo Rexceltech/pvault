@@ -10,7 +10,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::biophysics::BiophysicsMetric;
-use crate::types::{BiophysicsColumnId, SeqLenInterval, Structure3dColumnId};
+use crate::types::{
+    BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, SeqLenInterval, Structure3dColumnId,
+};
 
 /// Maximum number of 64-element cache-line blocks sampled at vault open (`64` blocks).
 pub const HIST_SAMPLE_BLOCKS: usize = 64;
@@ -343,13 +345,16 @@ pub struct ColumnDistributionSummaryDto {
 }
 
 /// Startup-sampled column selectivity histograms (`CDF`) for a 1D `.pvault` sequence vault
-/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
+/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-ZONE-LOW-SELECTIVITY-BYPASS`).
 ///
-/// Tracks all 14 `SoaBiophysView` sequence columns plus `seq_len`, `mw_deca`, `cluster_size`,
+/// Tracks all 14 `SoaBiophysView` sequence columns, the 13 planar multi-member cluster zone
+/// min/max columns (`zone_min_cdf` / `zone_max_cdf`), plus `seq_len`, `mw_deca`, `cluster_size`,
 /// `pct_id`, and `cov`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultColumnStats {
     pub biophys_cdf: [ColumnCdf256; BiophysicsColumnId::COUNT],
+    pub zone_min_cdf: [ColumnCdf256; BIOPHYS_ZONE_U8_COLUMN_COUNT],
+    pub zone_max_cdf: [ColumnCdf256; BIOPHYS_ZONE_U8_COLUMN_COUNT],
     pub seq_len_cdf: ColumnCdf256,
     pub mw_deca_cdf: ColumnCdf256,
     pub cluster_size_cdf: ColumnCdf256,
@@ -369,12 +374,67 @@ impl VaultColumnStats {
     pub const fn empty() -> Self {
         Self {
             biophys_cdf: [ColumnCdf256::EMPTY; BiophysicsColumnId::COUNT],
+            zone_min_cdf: [ColumnCdf256::EMPTY; BIOPHYS_ZONE_U8_COLUMN_COUNT],
+            zone_max_cdf: [ColumnCdf256::EMPTY; BIOPHYS_ZONE_U8_COLUMN_COUNT],
             seq_len_cdf: ColumnCdf256::EMPTY,
             mw_deca_cdf: ColumnCdf256::EMPTY,
             cluster_size_cdf: ColumnCdf256::EMPTY,
             pct_id_cdf: ColumnCdf256::EMPTY,
             cov_cdf: ColumnCdf256::EMPTY,
         }
+    }
+
+    /// Estimates the empirical multi-member cluster `NoneMatch + AllMatch` ("decided") rate in
+    /// permille (`0..=1000`) for a 1D `u8` interval predicate `[p_lo, p_hi]` on `col_id` (`0..13`)
+    /// (`INV-ZONE-LOW-SELECTIVITY-BYPASS`).
+    ///
+    /// Exploits the pointwise monotonicity identity `zone_min[c] <= zone_max[c]`: for any threshold `T`,
+    /// `count(zone_min < T <= zone_max) == count(zone_min < T) - count(zone_max < T)` holds
+    /// **identically** from the two 1D marginal CDFs `zone_min_cdf` and `zone_max_cdf`.
+    #[inline]
+    #[must_use]
+    pub fn estimate_zone_u8_decided_permille(
+        &self,
+        col_id: BiophysicsColumnId,
+        p_lo: u8,
+        p_hi: u8,
+    ) -> Option<u16> {
+        let col = col_id.as_usize();
+        if col >= BIOPHYS_ZONE_U8_COLUMN_COUNT {
+            return None;
+        }
+        let min_cdf = &self.zone_min_cdf[col];
+        let max_cdf = &self.zone_max_cdf[col];
+        let n = min_cdf.sample_count();
+        if n == 0 || max_cdf.sample_count() != n {
+            return None;
+        }
+        if p_lo > p_hi {
+            return Some(1000);
+        }
+        let straddle_lo = if p_lo == 0 {
+            0
+        } else {
+            min_cdf
+                .range_count(0, p_lo - 1)
+                .saturating_sub(max_cdf.range_count(0, p_lo - 1))
+        };
+        let straddle_hi = if p_hi == u8::MAX {
+            0
+        } else {
+            max_cdf
+                .range_count(p_hi + 1, u8::MAX)
+                .saturating_sub(min_cdf.range_count(p_hi + 1, u8::MAX))
+        };
+        let n_u32 = u32::from(n);
+        let undecided = (u32::from(straddle_lo) + u32::from(straddle_hi)).min(n_u32);
+        let decided = n_u32 - undecided;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "decided <= n_u32, so (decided * 1000) / n_u32 is bounded within 0..=1000"
+        )]
+        let permille = ((decided * 1000) / n_u32) as u16;
+        Some(permille)
     }
 
     /// Estimates the sequence-level survival fraction in permille (`0..=1000`) for `seq_len_bounds`.

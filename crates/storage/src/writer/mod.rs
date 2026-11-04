@@ -29,9 +29,10 @@ use crate::syncmer_index::SyncmerIndexSink;
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance, DualBatchTrigger,
-    EntropyBin, PROVENANCE_BLOCK_OFFSET, RawClusterMeta, RawProvenanceBlock, RawSectionDescriptor,
-    RawSeqBiophys, Residue, SectionKind, SequenceDelta, ShardId, TaxId, TopologyMode,
-    expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len,
+    EntropyBin, PROVENANCE_BLOCK_OFFSET, RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys,
+    Residue, SectionKind, SequenceDelta, ShardId, TaxId, TopologyMode,
+    expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
+    expected_soa_biophys_index_byte_len,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -702,18 +703,20 @@ impl VaultWriter {
         num_multi_clusters: usize,
         num_seqs: usize,
         num_non_centroids: usize,
+        multi_member_seq_end: usize,
         centroid_len: u64,
         metadata_len: usize,
         syncmer_len: u64,
     ) -> u64 {
         let mut len = HEADER_PAGE_BYTES as u64;
         for sec_bytes in [
-            (num_multi_clusters * core::mem::size_of::<RawClusterMeta>()) as u64,
+            expected_cluster_dir_byte_len(num_multi_clusters) as u64,
             expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids) as u64,
             centroid_len,
             metadata_len as u64,
             syncmer_len,
-            expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters) as u64,
+            expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters, multi_member_seq_end)
+                as u64,
         ] {
             len = align_up_u64(len, PAGE_ALIGN as u64) + sec_bytes;
         }
@@ -890,6 +893,7 @@ impl VaultWriter {
             num_multi_clusters,
             ctx.num_seqs,
             num_non_centroids,
+            multi_member_seq_end as usize,
             assembled.centroid_arena.byte_len(),
             ctx.metadata_section.byte_len(),
             assembled.syncmer_index.byte_len(),

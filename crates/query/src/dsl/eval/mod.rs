@@ -434,7 +434,9 @@ impl<S: VaultStorage> VaultService<S> {
             | FilterSortOrder::ClusterSizeAsc
             | FilterSortOrder::PctIdDesc
             | FilterSortOrder::PctIdAsc
-            | FilterSortOrder::CovDesc => {
+            | FilterSortOrder::CovDesc
+            | FilterSortOrder::MwAsc
+            | FilterSortOrder::MwDesc => {
                 let range_a_len = u32::try_from(view.header().multi_member_seq_end)
                     .map_or(total, |end| bitmap.range_cardinality(0..end));
                 let strategy = crate::reader::RangeAClusterScanStrategy::from_density(
@@ -574,10 +576,11 @@ impl<S: VaultStorage> VaultService<S> {
                     None => (None, None),
                 };
                 let biophysics = if let Some(ref soa) = soa_opt
-                    && let Some(dto) = BiophysicsSummaryDto::from_soa_quantized(
+                    && let Some(dto) = BiophysicsSummaryDto::from_soa_quantized_with_clusters(
                         soa,
                         raw_id as usize,
                         entry.seq_len,
+                        view.clusters().seq_offsets(),
                     ) {
                     dto
                 } else {

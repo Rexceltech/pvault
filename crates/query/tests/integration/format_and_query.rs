@@ -373,7 +373,9 @@ fn test_checkpointed_seq_dir_and_spooled_equivalence() {
 
     let reader = VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap();
     assert_eq!(reader.index_view().seq_dir().seq_lens().len(), 80);
-    assert_eq!(reader.index_view().seq_dir().member_deltas().len(), 78);
+    assert_eq!(reader.index_view().seq_dir().member_delta_lens().len(), 78);
+    assert_eq!(reader.index_view().seq_dir().member_pct_id().len(), 78);
+    assert_eq!(reader.index_view().seq_dir().member_cov().len(), 78);
     assert_eq!(reader.index_view().seq_dir().checkpoints().len(), 5);
     for c_idx in 0..2u32 {
         for m_idx in 0..40u32 {
@@ -629,7 +631,7 @@ fn test_phase2_invariants_singleton_split_soa_5bit_and_prose_desc() {
     assert_eq!(hdr.multi_member_seq_end, 0);
     assert_eq!(hdr.num_seqs, 2);
     assert_eq!(view.clusters().len(), 0);
-    assert_eq!(view.seq_dir().member_deltas().len(), 0);
+    assert_eq!(view.seq_dir().member_delta_lens().len(), 0);
     // INV-P2-5BIT-SEQ: 0 bytes of entropy in CanonicalSeqArena for singletons
     let expected_5bit_bytes = (20usize * 5).div_ceil(8) + (21usize * 5).div_ceil(8);
     assert_eq!(hdr.centroid_aa_bytes as usize, expected_5bit_bytes);
@@ -661,7 +663,13 @@ fn test_phase2_invariants_singleton_split_soa_5bit_and_prose_desc() {
     // INV-P2-SOA-SIMD: SoaBiophysView evaluates 14-column planar u8 metrics
     let soa = reader.soa_biophys().expect("Expected SoaBiophysView");
     assert_eq!(soa.num_seqs(), 2);
-    assert_eq!(reader.cluster_biophys_zones().len(), 0); // 0 multi-clusters => 0 cluster biophys zones
+    assert_eq!(soa.num_multi_clusters(), 0); // 0 multi-clusters => 0 cluster biophys zones
+    assert_eq!(soa.cluster_zone(0), None);
+    assert!(
+        reader
+            .cluster_biophys_zone_at(ClusterId::new(0).unwrap())
+            .is_some()
+    );
     let bq = CompiledBiophysPredicate::from_predicate(BiophysicsMetric::MolecularWeightDa, |mw| {
         (1500.0..=3500.0).contains(&mw)
     });

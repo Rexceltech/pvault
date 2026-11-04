@@ -1643,7 +1643,10 @@ impl<'a> CentroidMotifScanner<'a> {
         let num_multi_clusters = self.view.num_multi_clusters();
         let multi_end_c = end_c.min(num_multi_clusters);
         if start_c < multi_end_c {
-            self.scan_range_a_slice(&self.view.clusters()[start_c..multi_end_c], &mut local_bm);
+            self.scan_range_a_slice(
+                self.view.clusters().subslice(start_c..multi_end_c),
+                &mut local_bm,
+            );
         }
         let single_start_c = start_c.max(num_multi_clusters);
         if single_start_c < end_c {
@@ -1654,17 +1657,18 @@ impl<'a> CentroidMotifScanner<'a> {
 
     fn scan_range_a_slice(
         &self,
-        cluster_slice: &[RawClusterMeta],
+        cluster_slice: pvault_storage::format::ClusterDirView<'_>,
         local_bm: &mut MonotonicRunBitmap,
     ) {
         let expand = self.mode.expands_cluster_members();
-        for cmeta in cluster_slice {
-            let len = cmeta.centroid_len;
+        for rel_c in 0..cluster_slice.len() {
+            let hot_meta = cluster_slice.hot_meta_at(rel_c);
+            let len = hot_meta.centroid_len;
             if !self.prefilter.matches_len(len) {
                 continue;
             }
-            let first_seq_id = cmeta.first_seq_id;
-            let seq_range = cmeta.seq_id_range();
+            let first_seq_id = hot_meta.first_seq_id;
+            let seq_range = hot_meta.seq_id_range();
             if let Some(filter_bm) = self.candidate_seqs {
                 let has_cand = if expand {
                     filter_bm.range_cardinality(seq_range.clone()) > 0
@@ -1675,6 +1679,9 @@ impl<'a> CentroidMotifScanner<'a> {
                     continue;
                 }
             }
+            let Some(cmeta) = cluster_slice.get(rel_c) else {
+                continue;
+            };
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "64-bit centroid_data_offset maps into 64-bit CentroidArena slice"

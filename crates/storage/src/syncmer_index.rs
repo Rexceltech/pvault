@@ -31,6 +31,73 @@ pub const SYNCMER_SHORTLIST_GATE: usize = 8_192;
 
 const NUM_BUCKET_PARTITIONS: usize = 64;
 const BUCKETS_PER_PARTITION: usize = SyncmerBucketId::SPACE / NUM_BUCKET_PARTITIONS; // 4,096
+const SYNCMER_COMPACT_SHARD_LIMIT: u16 = 0x0FFF;
+
+/// Returns the number of `u16` header words (`1`, `2`, or `3`) required to encode a syncmer
+/// posting-list run header (`INV-SYNCMER-COMPACT-RUN-HDR`):
+/// - `1` word when `1 <= count <= 15 && shard_id < 0x0FFF` (`hdr0 = shard_id | ((count as u16) << 12)`),
+/// - `2` words when `count > 15 && shard_id < 0x0FFF` (`hdr0 = shard_id`, `hdr1 = (count - 1) as u16`),
+/// - `3` words when `shard_id >= 0x0FFF` (`hdr0 = 0x0FFF`, `hdr1 = shard_id`, `hdr2 = (count - 1) as u16`).
+#[inline]
+#[must_use]
+pub const fn syncmer_run_header_words(shard_id: u16, count: usize) -> usize {
+    if shard_id < SYNCMER_COMPACT_SHARD_LIMIT {
+        if count >= 1 && count <= 15 { 1 } else { 2 }
+    } else {
+        3
+    }
+}
+
+/// Encodes a syncmer posting-list run header into up to 3 `u16` words (`INV-SYNCMER-COMPACT-RUN-HDR`),
+/// returning `(words, word_len)`.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "count is in 1..=65536 so count - 1 fits in u16 and count <= 15 fits in u16"
+)]
+pub const fn encode_syncmer_run_header(shard_id: u16, count: usize) -> ([u16; 3], usize) {
+    let count_minus_1 = (count - 1) as u16;
+    if shard_id < SYNCMER_COMPACT_SHARD_LIMIT {
+        if count >= 1 && count <= 15 {
+            ([shard_id | ((count as u16) << 12), 0, 0], 1)
+        } else {
+            ([shard_id, count_minus_1, 0], 2)
+        }
+    } else {
+        ([SYNCMER_COMPACT_SHARD_LIMIT, shard_id, count_minus_1], 3)
+    }
+}
+
+/// Decodes a compact `1/2/3`-word syncmer posting-list run header starting at `words[pos]`
+/// (`INV-SYNCMER-COMPACT-RUN-HDR`), returning `Some((shard_id, count, payload_start_pos))`.
+#[inline]
+#[must_use]
+pub const fn decode_syncmer_run_header(words: &[u16], pos: usize) -> Option<(u16, usize, usize)> {
+    if pos >= words.len() {
+        return None;
+    }
+    let hdr0 = words[pos];
+    let hi4 = hdr0 >> 12;
+    if hi4 != 0 {
+        let shard_id = hdr0 & SYNCMER_COMPACT_SHARD_LIMIT;
+        let count = hi4 as usize;
+        Some((shard_id, count, pos + 1))
+    } else if hdr0 < SYNCMER_COMPACT_SHARD_LIMIT {
+        if pos + 1 >= words.len() {
+            return None;
+        }
+        let count = (words[pos + 1] as usize) + 1;
+        Some((hdr0, count, pos + 2))
+    } else {
+        if pos + 2 >= words.len() {
+            return None;
+        }
+        let shard_id = words[pos + 1];
+        let count = (words[pos + 2] as usize) + 1;
+        Some((shard_id, count, pos + 3))
+    }
+}
 
 /// Zero-copy, bounds-verified view over `SectionKind::SyncmerIndex`.
 #[derive(Copy, Clone, Debug)]
@@ -429,7 +496,8 @@ impl SyncmerIndexSink {
                     frame_words.extend_from_slice(&[local_bucket, shard_id, count_minus_1]);
                     frame_words.extend(postings[i..j].iter().map(|&(_, local_cid)| local_cid));
 
-                    let run_bytes = u32::try_from((2 + count) * 2)?;
+                    let hdr_words = syncmer_run_header_words(shard_id, count);
+                    let run_bytes = u32::try_from((hdr_words + count) * 2)?;
                     *byte_len_slot = byte_len_slot.checked_add(run_bytes).ok_or_else(|| {
                         anyhow::anyhow!("SyncmerIndex bucket byte length overflow")
                     })?;
@@ -602,10 +670,11 @@ impl SyncmerIndexSink {
                             cur = end;
 
                             let dst = part_bucket_heads[local_bucket];
-                            part_out_words[dst] = shard_id;
-                            part_out_words[dst + 1] = count_minus_1;
-                            part_out_words[dst + 2..dst + 2 + count].copy_from_slice(local_ids);
-                            part_bucket_heads[local_bucket] = dst + 2 + count;
+                            let (hdr_buf, hdr_len) = encode_syncmer_run_header(shard_id, count);
+                            part_out_words[dst..dst + hdr_len].copy_from_slice(&hdr_buf[..hdr_len]);
+                            part_out_words[dst + hdr_len..dst + hdr_len + count]
+                                .copy_from_slice(local_ids);
+                            part_bucket_heads[local_bucket] = dst + hdr_len + count;
                         }
                         Ok(part_out_words)
                     },
@@ -651,7 +720,8 @@ impl SyncmerIndexSink {
             }
             bucket_offsets[prev_b + 1..=b_idx].fill(running_bytes);
             let count = j - i;
-            running_bytes += ((2 + count) * 2) as u64;
+            let hdr_words = syncmer_run_header_words(active_shard_id, count);
+            running_bytes += ((hdr_words + count) * 2) as u64;
             prev_b = b_idx;
             i = j;
         }
@@ -700,9 +770,12 @@ impl SyncmerIndexSink {
             while end < postings.len() && postings[end].0 == b_u32 {
                 end += 1;
             }
-            let count_minus_1 = u16::try_from((end - cur) - 1)?;
-            out.extend_from_slice(&active_shard_id.to_le_bytes());
-            out.extend_from_slice(&count_minus_1.to_le_bytes());
+            let count = end - cur;
+            let _ = u16::try_from(count - 1)?;
+            let (hdr_buf, hdr_len) = encode_syncmer_run_header(active_shard_id, count);
+            for &w in &hdr_buf[..hdr_len] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
             for &(_, local_cid) in &postings[cur..end] {
                 out.extend_from_slice(&local_cid.to_le_bytes());
             }
@@ -943,10 +1016,9 @@ fn preslice_bucket_runs_by_shard<'a>(
     let mut shard_offsets = vec![0u32; num_shards + 1];
     for &(words, _) in &bucket_slices {
         let mut pos = 0usize;
-        while pos + 2 <= words.len() {
-            let (shard_id, count) = (words[pos] as usize, (words[pos + 1] as usize) + 1);
-            pos += 2;
-            let next_pos = pos.saturating_add(count);
+        while let Some((shard_u16, count, payload_pos)) = decode_syncmer_run_header(words, pos) {
+            let shard_id = shard_u16 as usize;
+            let next_pos = payload_pos.saturating_add(count);
             if next_pos > words.len() {
                 break;
             }
@@ -975,18 +1047,16 @@ fn preslice_bucket_runs_by_shard<'a>(
     ];
     for &(words, weight) in &bucket_slices {
         let mut pos = 0usize;
-        while pos + 2 <= words.len() {
-            let shard_id = words[pos] as usize;
-            let count = (words[pos + 1] as usize) + 1;
-            pos += 2;
-            let next_pos = pos.saturating_add(count);
+        while let Some((shard_u16, count, payload_pos)) = decode_syncmer_run_header(words, pos) {
+            let shard_id = shard_u16 as usize;
+            let next_pos = payload_pos.saturating_add(count);
             if next_pos > words.len() {
                 break;
             }
             if shard_id < num_shards {
                 let dst = shard_offsets[shard_id] as usize;
                 runs[dst] = ShardRunSlice {
-                    local_ids: &words[pos..next_pos],
+                    local_ids: &words[payload_pos..next_pos],
                     weight,
                 };
                 shard_offsets[shard_id] += 1;
@@ -1638,10 +1708,9 @@ fn preslice_batch_bucket_runs_by_shard<'a>(
     for ub in &unique_buckets {
         let group = &pairs[ub.group_start..ub.group_end];
         let mut pos = 0usize;
-        while pos + 2 <= ub.words.len() {
-            let (shard_id, count) = (ub.words[pos] as usize, (ub.words[pos + 1] as usize) + 1);
-            pos += 2;
-            let next_pos = pos.saturating_add(count);
+        while let Some((shard_u16, count, payload_pos)) = decode_syncmer_run_header(ub.words, pos) {
+            let shard_id = shard_u16 as usize;
+            let next_pos = payload_pos.saturating_add(count);
             if next_pos > ub.words.len() {
                 break;
             }
@@ -1678,17 +1747,16 @@ fn preslice_batch_bucket_runs_by_shard<'a>(
     for ub in &unique_buckets {
         let group = &pairs[ub.group_start..ub.group_end];
         let mut pos = 0usize;
-        while pos + 2 <= ub.words.len() {
-            let (shard_id, count) = (ub.words[pos] as usize, (ub.words[pos + 1] as usize) + 1);
-            pos += 2;
-            let next_pos = pos.saturating_add(count);
+        while let Some((shard_u16, count, payload_pos)) = decode_syncmer_run_header(ub.words, pos) {
+            let shard_id = shard_u16 as usize;
+            let next_pos = payload_pos.saturating_add(count);
             if next_pos > ub.words.len() {
                 break;
             }
             if shard_id < num_shards {
                 let row_base = shard_id * num_queries;
                 let slice = ShardRunSlice {
-                    local_ids: &ub.words[pos..next_pos],
+                    local_ids: &ub.words[payload_pos..next_pos],
                     weight: ub.weight,
                 };
                 for &(_, q_u16) in group {
@@ -2333,5 +2401,52 @@ mod tests {
 
         let actual = query_syncmer_shortlist_batch(view, &specs, &clusters, None);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn compact_syncmer_run_header_roundtrips_1_2_and_3_word_classes() {
+        // Class 1: 1-word header (1 <= count <= 15 && shard_id < 0x0FFF)
+        for &shard_id in &[0u16, 1, 42, 0x0FFE] {
+            for count in 1..=15usize {
+                let (buf, len) = encode_syncmer_run_header(shard_id, count);
+                assert_eq!(len, 1);
+                let mut words = Vec::with_capacity(len + count);
+                words.extend_from_slice(&buf[..len]);
+                for c in 0..count {
+                    words.push(u16::try_from(c).expect("fits"));
+                }
+                let (dec_shard, dec_count, hdr_words) =
+                    decode_syncmer_run_header(&words, 0).expect("decode 1-word");
+                assert_eq!(dec_shard, shard_id);
+                assert_eq!(dec_count, count);
+                assert_eq!(hdr_words, 1);
+            }
+        }
+
+        // Class 2: 2-word header (count > 15 && shard_id < 0x0FFF)
+        for &shard_id in &[0u16, 7, 0x0FFE] {
+            for &count in &[16usize, 17, 255, 4096, 65_536] {
+                let (buf, len) = encode_syncmer_run_header(shard_id, count);
+                assert_eq!(len, 2);
+                let (dec_shard, dec_count, hdr_words) =
+                    decode_syncmer_run_header(&buf[..len], 0).expect("decode 2-word");
+                assert_eq!(dec_shard, shard_id);
+                assert_eq!(dec_count, count);
+                assert_eq!(hdr_words, 2);
+            }
+        }
+
+        // Class 3: 3-word header (shard_id >= 0x0FFF)
+        for &shard_id in &[0x0FFFu16, 0x1000, u16::MAX] {
+            for &count in &[1usize, 15, 16, 1024, 65_536] {
+                let (buf, len) = encode_syncmer_run_header(shard_id, count);
+                assert_eq!(len, 3);
+                let (dec_shard, dec_count, hdr_words) =
+                    decode_syncmer_run_header(&buf[..len], 0).expect("decode 3-word");
+                assert_eq!(dec_shard, shard_id);
+                assert_eq!(dec_count, count);
+                assert_eq!(hdr_words, 3);
+            }
+        }
     }
 }

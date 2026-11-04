@@ -267,7 +267,10 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
             let seed_reader = common::pfam_seed_reader();
             let fx = seed_single_thread_cluster_fixture();
             let view = seed_reader.index_view();
-            let large_meta = &view.clusters()[fx.cid.get() as usize];
+            let large_meta = view
+                .clusters()
+                .get(fx.cid.get() as usize)
+                .expect("large_meta");
             let tables = &view.header().global_rans_cdfs;
             let luts = seed_reader.decode_luts();
             let mut a3m_scratch = Vec::with_capacity(fx.profile.residues.len() + 32);
@@ -277,7 +280,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                     let raw_id = fx.first_seq_id + m_idx;
                     let sid = SeqId::new(raw_id).expect("valid SeqId");
                     let (entry, role) = view
-                        .resolve_cluster_member(large_meta, sid)
+                        .resolve_cluster_member(&large_meta, sid)
                         .expect("resolve member");
                     a3m_scratch.clear();
                     if let ClusterMemberRole::DeltaRecord { .. } = role {
@@ -311,7 +314,10 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                 let seed_reader = common::pfam_seed_reader();
                 let fx = seed_single_thread_cluster_fixture();
                 let view = seed_reader.index_view();
-                let large_meta = &view.clusters()[fx.cid.get() as usize];
+                let large_meta = view
+                    .clusters()
+                    .get(fx.cid.get() as usize)
+                    .expect("large_meta");
                 let tables = &view.header().global_rans_cdfs;
                 let luts = seed_reader.decode_luts();
                 let mut a3m_scratch = Vec::with_capacity(128);
@@ -321,7 +327,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                         let raw_id = fx.first_seq_id + m_idx;
                         let sid = SeqId::new(raw_id).expect("valid SeqId");
                         let (entry, role) = view
-                            .resolve_cluster_member(large_meta, sid)
+                            .resolve_cluster_member(&large_meta, sid)
                             .expect("resolve member");
                         a3m_scratch.clear();
                         if let ClusterMemberRole::DeltaRecord { .. } = role {
@@ -404,6 +410,21 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                     &mut out,
                 );
                 black_box(out.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_4tier_where_biophys_and_pct_id", |b| {
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "pi IN 5.5..8.5 AND gravy IN -0.5..1.0 AND pct_id >= 60 AND cov >= 70",
+            ))
+            .expect("parse biophys and pct_id where")
+            .with_page(FilterPageRequest::summary_only());
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("4-tier biophys and pct_id where filter");
+                black_box(rep.summary.matched_seq_count)
             });
         });
     }

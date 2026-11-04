@@ -547,36 +547,37 @@ impl LocalMmapStorage {
     }
 
     /// Applies sub-section-aware `MADV_HUGEPAGE`, page-safe interior `MADV_RANDOM`, and budget-bounded
-    /// `MADV_WILLNEED` hints across `.pvault` (`PVAULT20`) index sections (`INV-MADVISE-SUBSPAN-LAYOUT-2`,
+    /// `MADV_WILLNEED` hints across `.pvault` (`PVAULT30`) index sections (`INV-MADVISE-SUBSPAN-LAYOUT-2`,
     /// `INV-MADVISE-STARTUP-BUDGET-3`).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Sequential per-section madvise layout and prioritized WILLNEED budget orchestration"
-    )]
     fn apply_index_section_madvise(mmap: &Arc<Mmap>, view: &PinnedIndexView<'_>) {
         let header = view.header();
 
-        // 1. Section 1 (ClusterDir): hot contiguous 32B-strided directory -> MADV_HUGEPAGE.
+        // 1. Section 1 (ClusterDir): hot contiguous planar CSR directory -> MADV_HUGEPAGE.
         let cluster_desc = header.descriptor(SectionKind::ClusterDir);
         let cluster_off = cluster_desc.offset as usize;
         let cluster_len = cluster_desc.byte_len as usize;
         MmapSliceOwner::advise_hugepage_span(mmap, cluster_off, cluster_len);
 
-        // 2. Section 2 (SeqDir): partition into `seq_lens` (MADV_HUGEPAGE) and
-        // `member_deltas + member_delta_checkpoints` (page-safe interior MADV_RANDOM).
+        // 2. Section 2 (SeqDir): partition into hot scan/sort columns (`seq_lens` +
+        // `member_pct_id + member_cov` -> MADV_HUGEPAGE) and random-access delta resolution
+        // tables (`member_delta_lens` + `checkpoints` -> page-safe interior MADV_RANDOM).
         let seq_dir_off = header.descriptor(SectionKind::SeqDir).offset as usize;
-        let (seq_lens_span, _, deltas_and_ckpt_span) = view.seq_dir_relative_spans();
-        MmapSliceOwner::advise_hugepage_span(
-            mmap,
-            seq_dir_off.saturating_add(seq_lens_span.start),
-            seq_lens_span.len(),
-        );
-        MmapSliceOwner::advise_access_pattern_interior_page_safe(
-            mmap,
-            seq_dir_off.saturating_add(deltas_and_ckpt_span.start),
-            seq_dir_off.saturating_add(deltas_and_ckpt_span.end),
-            AccessPatternHint::RestoreRandom,
-        );
+        let seq_spans = view.seq_dir_relative_spans();
+        for hp_span in [&seq_spans.seq_lens, &seq_spans.member_similarity_cols] {
+            MmapSliceOwner::advise_hugepage_span(
+                mmap,
+                seq_dir_off.saturating_add(hp_span.start),
+                hp_span.len(),
+            );
+        }
+        for rnd_span in [&seq_spans.member_delta_lens, &seq_spans.checkpoints] {
+            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                mmap,
+                seq_dir_off.saturating_add(rnd_span.start),
+                seq_dir_off.saturating_add(rnd_span.end),
+                AccessPatternHint::RestoreRandom,
+            );
+        }
 
         // 3. Section 3 (CentroidArena): partition into `centroid_aa_arena` (MADV_RANDOM),
         // `checkpoints` (MADV_HUGEPAGE), and `centroid_entropy_arena` (MADV_RANDOM).
@@ -601,6 +602,100 @@ impl LocalMmapStorage {
         let meta_desc = header.descriptor(SectionKind::MetadataArena);
         let meta_off = meta_desc.offset as usize;
         let meta_len = meta_desc.byte_len as usize;
+        let parsed_meta_spans = Self::advise_metadata_arena_madvise(mmap, meta_off, meta_len);
+
+        // 5. Section 5 (SyncmerIndex): partition into 16 MiB directory prefix (MADV_HUGEPAGE)
+        // and postings CSR arena (page-safe interior MADV_RANDOM).
+        let syncmer_desc = header.descriptor(SectionKind::SyncmerIndex);
+        let syncmer_off = syncmer_desc.offset as usize;
+        let syncmer_spans = view.syncmer_index().map(|sv| sv.relative_spans());
+        if let Some((ref dir_span, ref postings_span)) = syncmer_spans {
+            MmapSliceOwner::advise_hugepage_span(
+                mmap,
+                syncmer_off.saturating_add(dir_span.start),
+                dir_span.len(),
+            );
+            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                mmap,
+                syncmer_off.saturating_add(postings_span.start),
+                syncmer_off.saturating_add(postings_span.end),
+                AccessPatternHint::RestoreRandom,
+            );
+        }
+
+        // 6. Section 6 (BiophysIndex): keep both the per-sequence SoA columns (`cols_span`) and
+        // planar cluster `zones` (`zones_span`) permanently on `MADV_NORMAL` + `MADV_HUGEPAGE`
+        // (`INV-MADVISE-MGLRU-SOA-NORMAL`), preventing Linux 6.x MGLRU from treating hot planar
+        // columns as unreferenced (`VM_RAND_READ`) and eliminating per-query VMA lock syscalls.
+        let biophys_off = header.descriptor(SectionKind::BiophysIndex).offset as usize;
+        let biophys_zones_span = Self::advise_biophys_index_madvise(mmap, view, biophys_off);
+
+        // 7. Prioritized, budget-bounded (`MAX_STARTUP_WILLNEED_BYTES = 512 MiB`) startup MADV_WILLNEED
+        // strictly across compact lookup directories and checkpoint tables (`INV-MADVISE-STARTUP-BUDGET-3`).
+        let mut budget_rem = MAX_STARTUP_WILLNEED_BYTES;
+        let hdr_desc = header.descriptor(SectionKind::Header);
+        let priority_spans = [
+            (hdr_desc.offset as usize, hdr_desc.byte_len as usize),
+            syncmer_spans.as_ref().map_or((0, 0), |(dir_span, _)| {
+                (syncmer_off.saturating_add(dir_span.start), dir_span.len())
+            }),
+            (cluster_off, cluster_len),
+            biophys_zones_span.as_ref().map_or((0, 0), |zones_span| {
+                (
+                    biophys_off.saturating_add(zones_span.start),
+                    zones_span.len(),
+                )
+            }),
+            (
+                seq_dir_off.saturating_add(seq_spans.seq_lens.start),
+                seq_spans.seq_lens.len(),
+            ),
+            (
+                centroid_off.saturating_add(ckpt_span.start),
+                ckpt_span.len(),
+            ),
+        ];
+        for (off, len) in priority_spans {
+            MmapSliceOwner::advise_willneed_with_budget(mmap, off, len, &mut budget_rem);
+        }
+        if let Some(ref meta_spans) = parsed_meta_spans {
+            for dir_span in &meta_spans.willneed_dir_spans {
+                MmapSliceOwner::advise_willneed_with_budget(
+                    mmap,
+                    meta_off.saturating_add(dir_span.start),
+                    dir_span.len(),
+                    &mut budget_rem,
+                );
+            }
+        }
+    }
+
+    fn advise_biophys_index_madvise(
+        mmap: &Arc<Mmap>,
+        view: &PinnedIndexView<'_>,
+        biophys_off: usize,
+    ) -> Option<Range<usize>> {
+        let bv = view.soa_biophys()?;
+        let cols_span = bv.all_columns_relative_span();
+        MmapSliceOwner::advise_hugepage_span(
+            mmap,
+            biophys_off.saturating_add(cols_span.start),
+            cols_span.len(),
+        );
+        let zones_span = bv.zones_relative_span();
+        MmapSliceOwner::advise_hugepage_span(
+            mmap,
+            biophys_off.saturating_add(zones_span.start),
+            zones_span.len(),
+        );
+        Some(zones_span)
+    }
+
+    fn advise_metadata_arena_madvise(
+        mmap: &Arc<Mmap>,
+        meta_off: usize,
+        meta_len: usize,
+    ) -> Option<crate::metadata::MetadataMadviseSpans> {
         let parsed_meta_spans = (meta_len > 0 && meta_off.saturating_add(meta_len) <= mmap.len())
             .then(|| {
                 MetadataIndex::from_owned_bytes(MmapSliceOwner::slice_bytes(
@@ -634,88 +729,7 @@ impl LocalMmapStorage {
                 );
             }
         }
-
-        // 5. Section 6 (SyncmerIndex): partition into 16 MiB directory prefix (MADV_HUGEPAGE)
-        // and postings CSR arena (page-safe interior MADV_RANDOM).
-        let syncmer_desc = header.descriptor(SectionKind::SyncmerIndex);
-        let syncmer_off = syncmer_desc.offset as usize;
-        let syncmer_spans = view.syncmer_index().map(|sv| sv.relative_spans());
-        if let Some((ref dir_span, ref postings_span)) = syncmer_spans {
-            MmapSliceOwner::advise_hugepage_span(
-                mmap,
-                syncmer_off.saturating_add(dir_span.start),
-                dir_span.len(),
-            );
-            MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                mmap,
-                syncmer_off.saturating_add(postings_span.start),
-                syncmer_off.saturating_add(postings_span.end),
-                AccessPatternHint::RestoreRandom,
-            );
-        }
-
-        // 6. Section 7 (BiophysIndex): keep both the 12 per-sequence SoA columns (`cols_span`) and
-        // 32B-strided cluster `zones` (`zones_span`) permanently on `MADV_NORMAL` + `MADV_HUGEPAGE`
-        // (`INV-MADVISE-MGLRU-SOA-NORMAL`), preventing Linux 6.x MGLRU from treating hot planar
-        // columns as unreferenced (`VM_RAND_READ`) and eliminating per-query VMA lock syscalls.
-        let biophys_desc = header.descriptor(SectionKind::BiophysIndex);
-        let biophys_off = biophys_desc.offset as usize;
-        let biophys_zones_span = if let Some(bv) = view.soa_biophys() {
-            let cols_span = bv.all_columns_relative_span();
-            MmapSliceOwner::advise_hugepage_span(
-                mmap,
-                biophys_off.saturating_add(cols_span.start),
-                cols_span.len(),
-            );
-            let zones_span = bv.zones_relative_span();
-            MmapSliceOwner::advise_hugepage_span(
-                mmap,
-                biophys_off.saturating_add(zones_span.start),
-                zones_span.len(),
-            );
-            Some(zones_span)
-        } else {
-            None
-        };
-
-        // 7. Prioritized, budget-bounded (`MAX_STARTUP_WILLNEED_BYTES = 512 MiB`) startup MADV_WILLNEED
-        // strictly across compact lookup directories and checkpoint tables (`INV-MADVISE-STARTUP-BUDGET-3`).
-        let mut budget_rem = MAX_STARTUP_WILLNEED_BYTES;
-        let hdr_desc = header.descriptor(SectionKind::Header);
-        let priority_spans = [
-            (hdr_desc.offset as usize, hdr_desc.byte_len as usize),
-            syncmer_spans.as_ref().map_or((0, 0), |(dir_span, _)| {
-                (syncmer_off.saturating_add(dir_span.start), dir_span.len())
-            }),
-            (cluster_off, cluster_len),
-            biophys_zones_span.as_ref().map_or((0, 0), |zones_span| {
-                (
-                    biophys_off.saturating_add(zones_span.start),
-                    zones_span.len(),
-                )
-            }),
-            (
-                seq_dir_off.saturating_add(seq_lens_span.start),
-                seq_lens_span.len(),
-            ),
-            (
-                centroid_off.saturating_add(ckpt_span.start),
-                ckpt_span.len(),
-            ),
-        ];
-        for (off, len) in priority_spans {
-            MmapSliceOwner::advise_willneed_with_budget(mmap, off, len, &mut budget_rem);
-        }
-        if let Some(ref meta_spans) = parsed_meta_spans {
-            for dir_span in &meta_spans.willneed_dir_spans {
-                MmapSliceOwner::advise_willneed_with_budget(
-                    mmap,
-                    meta_off.saturating_add(dir_span.start),
-                    dir_span.len(),
-                    &mut budget_rem,
-                );
-            }
-        }
+        parsed_meta_spans
     }
 
     fn open_monolithic(file_path: &Path) -> anyhow::Result<Self> {
@@ -930,13 +944,15 @@ impl VaultStorage for LocalMmapStorage {
         let view = PinnedIndexView::from_validated(self.index_bytes());
         let desc = view.header().descriptor(SectionKind::SeqDir);
         let seq_dir_off = desc.offset as usize;
-        let (_, deltas_only_span, _) = view.seq_dir_relative_spans();
-        MmapSliceOwner::advise_access_pattern_interior_page_safe(
-            &self.index_mmap,
-            seq_dir_off.saturating_add(deltas_only_span.start),
-            seq_dir_off.saturating_add(deltas_only_span.end),
-            hint,
-        );
+        let seq_spans = view.seq_dir_relative_spans();
+        for rnd_span in [&seq_spans.member_delta_lens, &seq_spans.checkpoints] {
+            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                &self.index_mmap,
+                seq_dir_off.saturating_add(rnd_span.start),
+                seq_dir_off.saturating_add(rnd_span.end),
+                hint,
+            );
+        }
     }
 
     #[inline]
@@ -1489,12 +1505,18 @@ mod tests {
         let header = view.header();
 
         let seq_dir_len = header.descriptor(SectionKind::SeqDir).byte_len as usize;
-        let (seq_lens_span, deltas_only_span, deltas_and_ckpt_span) = view.seq_dir_relative_spans();
-        assert_eq!(seq_lens_span.start, 0);
-        assert!(seq_lens_span.end <= deltas_only_span.start);
-        assert_eq!(deltas_only_span.start, deltas_and_ckpt_span.start);
-        assert!(deltas_only_span.end <= deltas_and_ckpt_span.end);
-        assert!(deltas_and_ckpt_span.end <= seq_dir_len);
+        let seq_spans = view.seq_dir_relative_spans();
+        assert_eq!(seq_spans.seq_lens.start, 0);
+        assert_eq!(seq_spans.seq_lens.end, seq_spans.member_delta_lens.start);
+        assert_eq!(
+            seq_spans.member_delta_lens.end,
+            seq_spans.member_similarity_cols.start
+        );
+        assert_eq!(
+            seq_spans.member_similarity_cols.end,
+            seq_spans.checkpoints.start
+        );
+        assert_eq!(seq_spans.checkpoints.end, seq_dir_len);
 
         let centroid_len = header.descriptor(SectionKind::CentroidArena).byte_len as usize;
         let (aa_span, ckpt_span, entropy_span) = view.centroid_arena_relative_spans();

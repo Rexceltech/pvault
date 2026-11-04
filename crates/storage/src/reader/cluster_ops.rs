@@ -2,6 +2,7 @@
 
 use super::{CLUSTER_STRIDE_STEP, VaultReader};
 use crate::backend::VaultStorage;
+use crate::format::ClusterDirView;
 use crate::metadata::MonotonicRunBitmap;
 use pvault_core::types::RawClusterMeta;
 use rayon::prelude::*;
@@ -88,22 +89,22 @@ impl<S: VaultStorage> VaultReader<S> {
                 .div_ceil(target_chunks)
                 .max(1_024)
                 .next_multiple_of(CLUSTER_STRIDE_STEP);
-            let multi_count: u64 = clusters
-                .par_chunks(chunk_len)
-                .enumerate()
-                .map(|(chunk_idx, cluster_chunk)| {
-                    let (Some(first_meta), Some(last_meta)) =
-                        (cluster_chunk.first(), cluster_chunk.last())
-                    else {
+            let num_chunks = clusters.len().div_ceil(chunk_len);
+            let multi_count: u64 = (0..num_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let base_c = chunk_idx * chunk_len;
+                    let end_c = (base_c + chunk_len).min(clusters.len());
+                    let cluster_chunk = clusters.subslice(base_c..end_c);
+                    if cluster_chunk.is_empty() {
                         return 0u64;
-                    };
-                    let chunk_start_seq = first_meta.first_seq_id;
-                    let chunk_end_seq =
-                        u64::from(last_meta.first_seq_id) + u64::from(last_meta.member_count);
+                    }
+                    let seq_offsets = cluster_chunk.seq_offsets();
+                    let chunk_start_seq = seq_offsets[0];
+                    let chunk_end_seq = u64::from(seq_offsets[cluster_chunk.len()]);
                     if !chunk_has_candidates(seed_members, chunk_start_seq, chunk_end_seq) {
                         return 0u64;
                     }
-                    let base_c = chunk_idx * chunk_len;
                     let stride_start = base_c / CLUSTER_STRIDE_STEP;
                     let stride_end = (stride_start
                         + cluster_chunk.len().div_ceil(CLUSTER_STRIDE_STEP))
@@ -195,7 +196,8 @@ impl<S: VaultStorage> VaultReader<S> {
                     reason = "ClusterDir count is bounded by u32::MAX"
                 )]
                 let raw_cid = c as u32;
-                if f(raw_cid, *meta).is_break() {
+                let full_meta = clusters.get(c).unwrap_or(meta);
+                if f(raw_cid, full_meta).is_break() {
                     break;
                 }
                 let next_seq = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
@@ -382,57 +384,53 @@ pub(super) fn chunk_has_candidates(
 }
 
 /// Resolves the cluster containing `raw_seq_id` starting from the monotonic cursor `*cur_c`
-/// using L1-cache exponential (galloping) search (`O(log(Δc))`).
+/// using L1-cache exponential (galloping) search (`O(log(Δc))`) over planar `seq_offsets`.
 ///
 /// Advances `*cur_c` to `c + 1` upon match so subsequent unskipped `raw_seq_id`s in the
 /// immediately adjacent cluster `c + 1` resolve on the very first comparison (`O(1)`).
 #[inline]
-pub(super) fn advance_cluster_gallop<'a>(
-    clusters: &'a [RawClusterMeta],
+pub(super) fn advance_cluster_gallop(
+    clusters: ClusterDirView<'_>,
     stride_first_seq: &[u32],
     cur_c: &mut usize,
     raw_seq_id: u32,
-) -> Option<(usize, &'a RawClusterMeta)> {
-    if *cur_c >= clusters.len() {
+) -> Option<(usize, RawClusterMeta)> {
+    let len = clusters.len();
+    if *cur_c >= len {
         return None;
     }
-    let first_meta = &clusters[*cur_c];
-    if raw_seq_id < first_meta.first_seq_id {
-        let idx = clusters.partition_point(|m| m.first_seq_id <= raw_seq_id);
+    let seq_offsets = clusters.seq_offsets();
+    let first_start = seq_offsets[*cur_c];
+    if raw_seq_id < first_start {
+        let idx = seq_offsets[..len].partition_point(|&first_id| first_id <= raw_seq_id);
         let c = idx.checked_sub(1)?;
-        let meta = &clusters[c];
-        let end = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-        if u64::from(raw_seq_id) < end {
+        if raw_seq_id < seq_offsets[c + 1] {
             *cur_c = c + 1;
-            return Some((c, meta));
+            return Some((c, clusters.hot_meta_at(c)));
         }
         return None;
     }
-    let first_end = u64::from(first_meta.first_seq_id) + u64::from(first_meta.member_count);
-    if u64::from(raw_seq_id) < first_end {
+    if raw_seq_id < seq_offsets[*cur_c + 1] {
         let c = *cur_c;
         *cur_c = c + 1;
-        return Some((c, first_meta));
+        return Some((c, clusters.hot_meta_at(c)));
     }
     let next_c = *cur_c + 1;
-    if let Some(second_meta) = clusters.get(next_c) {
-        let second_end = u64::from(second_meta.first_seq_id) + u64::from(second_meta.member_count);
-        if u64::from(raw_seq_id) < second_end {
-            *cur_c = next_c + 1;
-            return Some((next_c, second_meta));
-        }
+    if next_c < len && raw_seq_id < seq_offsets[next_c + 1] {
+        *cur_c = next_c + 1;
+        return Some((next_c, clusters.hot_meta_at(next_c)));
     }
 
     let c = if stride_first_seq.is_empty() {
         let mut lo = *cur_c;
         let mut step = 1usize;
-        let mut hi = (lo + step).min(clusters.len());
-        while hi < clusters.len() && clusters[hi].first_seq_id <= raw_seq_id {
+        let mut hi = (lo + step).min(len);
+        while hi < len && seq_offsets[hi] <= raw_seq_id {
             lo = hi;
             step <<= 1;
-            hi = (lo + step).min(clusters.len());
+            hi = (lo + step).min(len);
         }
-        let rel = clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+        let rel = seq_offsets[lo + 1..hi].partition_point(|&first_id| first_id <= raw_seq_id);
         lo + rel
     } else {
         let next_stride_idx = (*cur_c / CLUSTER_STRIDE_STEP) + 1;
@@ -451,31 +449,30 @@ pub(super) fn advance_cluster_gallop<'a>(
                 .partition_point(|&first_id| first_id <= raw_seq_id);
             let target_stride = s_lo + s_rel;
             let c_lo = target_stride * CLUSTER_STRIDE_STEP;
-            let c_hi = (c_lo + CLUSTER_STRIDE_STEP).min(clusters.len());
-            let rel = clusters[c_lo + 1..c_hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+            let c_hi = (c_lo + CLUSTER_STRIDE_STEP).min(len);
+            let rel =
+                seq_offsets[c_lo + 1..c_hi].partition_point(|&first_id| first_id <= raw_seq_id);
             c_lo + rel
         } else {
             let mut lo = *cur_c;
-            let bound = (next_stride_idx * CLUSTER_STRIDE_STEP).min(clusters.len());
+            let bound = (next_stride_idx * CLUSTER_STRIDE_STEP).min(len);
             let mut step = 1usize;
             let mut hi = (lo + step).min(bound);
-            while hi < bound && clusters[hi].first_seq_id <= raw_seq_id {
+            while hi < bound && seq_offsets[hi] <= raw_seq_id {
                 lo = hi;
                 step <<= 1;
                 hi = (lo + step).min(bound);
             }
-            let rel = clusters[lo + 1..hi].partition_point(|m| m.first_seq_id <= raw_seq_id);
+            let rel = seq_offsets[lo + 1..hi].partition_point(|&first_id| first_id <= raw_seq_id);
             lo + rel
         }
     };
 
-    let meta = &clusters[c];
-    let end = u64::from(meta.first_seq_id) + u64::from(meta.member_count);
-    if u64::from(raw_seq_id) < end {
+    if raw_seq_id < seq_offsets[c + 1] {
         *cur_c = c + 1;
-        Some((c, meta))
+        Some((c, clusters.hot_meta_at(c)))
     } else {
-        *cur_c = clusters.len();
+        *cur_c = len;
         None
     }
 }
