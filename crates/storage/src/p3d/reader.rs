@@ -233,22 +233,24 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             );
         }
 
-        let column_stats = std::sync::OnceLock::new();
-        let _ = column_stats.set(Box::new(crate::reader::build_p3d_column_stats(&view)));
-
         Ok(Self {
             storage,
             companion_p1d,
             decode_luts,
             source_breakdown,
-            column_stats,
+            column_stats: std::sync::OnceLock::new(),
         })
     }
 
-    /// Returns the startup-sampled `.p3d` column selectivity histograms (`CDF`) (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
+    /// Returns the zero-copy persisted `.p3d` column selectivity histograms (`CDF`)
+    /// (`INV-EXACT-INGEST-COLUMN-STATS`, falling back to `INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1` only
+    /// for legacy vaults without persisted `RawP3dColumnStats`).
     #[inline]
     #[must_use]
     pub fn column_stats(&self) -> &pvault_core::column_stats::P3dColumnStats {
+        if let Some(stats) = self.index_view().soa_3d().column_stats() {
+            return stats;
+        }
         self.column_stats
             .get_or_init(|| Box::new(crate::reader::build_p3d_column_stats(&self.index_view())))
     }

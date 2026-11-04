@@ -639,6 +639,12 @@ impl VaultWriter {
             &mut state.assembled.meta_builder,
             StreamingMetadataBuilder::new(self.header_codec),
         );
+        if !meta_builder.has_taxonomy_fallback()
+            && let Some(pvtax) =
+                crate::taxonomy::TaxPvtaxView::auto_discover_for_vault_path(target_path)
+        {
+            meta_builder.set_taxonomy_fallback(pvtax);
+        }
         meta_builder.set_family_mapping_mode(family_mapping_mode);
         let family_names = std::mem::take(&mut state.assembled.family_names);
         meta_builder.seal_and_flush_to_cold_pack(&mut state.assembled.delta_arena)?;

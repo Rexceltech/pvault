@@ -22,7 +22,7 @@ use crate::metadata::page_builder::{
 };
 use crate::metadata::{
     AsciiFenceKey64, BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec, LcpSkipLen,
-    SuperblockIdx,
+    META_FLAG_DFS_RANK_ORDERED_TAX, META_FLAG_TAX_SPECIES_LUT, SuperblockIdx,
 };
 use bytes::Bytes;
 use core::cell::RefCell;
@@ -357,6 +357,12 @@ impl core::fmt::Debug for ColdPayloadSource {
     }
 }
 
+struct AttributeBitmapSpans {
+    length: [Range<usize>; LengthBucket::COUNT],
+    pe: [Range<usize>; ProteinExistence::COUNT],
+    reviewed: Range<usize>,
+}
+
 /// Cohesive immutable deserialized layout for [`MetadataIndex`].
 #[derive(Clone, Debug, Default)]
 pub(super) struct MetadataIndexData {
@@ -365,6 +371,7 @@ pub(super) struct MetadataIndexData {
     pub(super) num_seqs: u32,
     pub(super) page_codec: HeaderPageCodec,
     pub(super) family_mapping_mode: FamilyMappingMode,
+    pub(super) meta_flags: u16,
     pub(super) acc_bucket_offsets_span: Range<usize>,
     pub(super) acc_bucket_offsets_count: usize,
     pub(super) sb_lcp_lens_span: Range<usize>,
@@ -386,6 +393,10 @@ pub(super) struct MetadataIndexData {
     pub(super) family_dir_count: usize,
     pub(super) bitmap_arena_span: Range<usize>,
     pub(super) tax_organism_names: ZeroCopyStringTable,
+    pub(super) tax_species_lut_span: Range<usize>,
+    pub(super) tax_species_lut_count: usize,
+    pub(super) tax_dfs_ranks_span: Range<usize>,
+    pub(super) tax_dfs_ranks_count: usize,
     pub(super) length_bitmap_spans: [Range<usize>; LengthBucket::COUNT],
     pub(super) pe_bitmap_spans: [Range<usize>; ProteinExistence::COUNT],
     pub(super) reviewed_bitmap_span: Range<usize>,
@@ -518,18 +529,8 @@ impl MetadataIndex {
         let bytes = &raw_bytes[..];
         let mut cursor = 0usize;
 
-        let num_seqs = read_u32(bytes, &mut cursor)?;
-        let &codec_byte = bytes
-            .get(cursor)
-            .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading HeaderPageCodec"))?;
-        let &fam_mode_byte = bytes
-            .get(cursor + 1)
-            .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading FamilyMappingMode"))?;
-        cursor += 2;
-        let page_codec = HeaderPageCodec::decode_versioned_tag(codec_byte)
-            .ok_or_else(|| anyhow::anyhow!("Unknown HeaderPageCodec {codec_byte}"))?;
-        let family_mapping_mode = FamilyMappingMode::from_u8(fam_mode_byte)
-            .ok_or_else(|| anyhow::anyhow!("Unknown FamilyMappingMode {fam_mode_byte}"))?;
+        let (num_seqs, page_codec, family_mapping_mode, meta_flags) =
+            Self::read_metadata_header(bytes, &mut cursor)?;
 
         let (acc_bucket_offsets_span, acc_bucket_offsets_count) =
             read_pod_span::<u64>(bytes, &mut cursor)?;
@@ -551,19 +552,23 @@ impl MetadataIndex {
             read_pod_span::<BitmapIndexEntryV2>(bytes, &mut cursor)?;
         let bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
         let tax_organism_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
+        let (tax_species_lut_span, tax_species_lut_count) = Self::read_optional_tax_u32_span(
+            bytes,
+            &mut cursor,
+            (meta_flags & META_FLAG_TAX_SPECIES_LUT) != 0,
+            tax_dir_count,
+            "tax_rank_to_species_id",
+        )?;
+        let (tax_dfs_ranks_span, tax_dfs_ranks_count) = Self::read_optional_tax_u32_span(
+            bytes,
+            &mut cursor,
+            (meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0,
+            tax_dir_count,
+            "tax_dir_dfs_ranks",
+        )?;
 
-        let mut length_bitmap_spans: [Range<usize>; LengthBucket::COUNT] =
-            core::array::from_fn(|_| 0..0);
-        for slot in &mut length_bitmap_spans {
-            *slot = read_span(bytes, &mut cursor)?;
-        }
+        let attr_spans = Self::read_attribute_bitmap_spans(bytes, &mut cursor)?;
 
-        let mut pe_bitmap_spans: [Range<usize>; ProteinExistence::COUNT] =
-            core::array::from_fn(|_| 0..0);
-        for slot in &mut pe_bitmap_spans {
-            *slot = read_span(bytes, &mut cursor)?;
-        }
-        let reviewed_bitmap_span = read_span(bytes, &mut cursor)?;
         let gene_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
         let (gene_bitmap_offsets_span, gene_bitmap_offsets_count) =
             read_pod_span::<u64>(bytes, &mut cursor)?;
@@ -582,6 +587,7 @@ impl MetadataIndex {
             num_seqs,
             page_codec,
             family_mapping_mode,
+            meta_flags,
             acc_bucket_offsets_span,
             acc_bucket_offsets_count,
             sb_lcp_lens_span,
@@ -603,9 +609,13 @@ impl MetadataIndex {
             family_dir_count,
             bitmap_arena_span,
             tax_organism_names,
-            length_bitmap_spans,
-            pe_bitmap_spans,
-            reviewed_bitmap_span,
+            tax_species_lut_span,
+            tax_species_lut_count,
+            tax_dfs_ranks_span,
+            tax_dfs_ranks_count,
+            length_bitmap_spans: attr_spans.length,
+            pe_bitmap_spans: attr_spans.pe,
+            reviewed_bitmap_span: attr_spans.reviewed,
             gene_names,
             gene_bitmap_offsets_span,
             gene_bitmap_offsets_count,
@@ -619,6 +629,66 @@ impl MetadataIndex {
             cold_payload_source: ColdPayloadSource::None,
             taxonomy: None,
         })
+    }
+
+    fn read_metadata_header(
+        bytes: &[u8],
+        cursor: &mut usize,
+    ) -> anyhow::Result<(u32, HeaderPageCodec, FamilyMappingMode, u16)> {
+        let num_seqs = read_u32(bytes, cursor)?;
+        let &codec_byte = bytes
+            .get(*cursor)
+            .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading HeaderPageCodec"))?;
+        let &fam_mode_byte = bytes
+            .get(*cursor + 1)
+            .ok_or_else(|| anyhow::anyhow!("Unexpected EOF reading FamilyMappingMode"))?;
+        *cursor += 2;
+        let page_codec = HeaderPageCodec::decode_versioned_tag(codec_byte)
+            .ok_or_else(|| anyhow::anyhow!("Unknown HeaderPageCodec {codec_byte}"))?;
+        if (fam_mode_byte & 0xC0) != 0 {
+            anyhow::bail!("Unknown FamilyMappingMode {fam_mode_byte}");
+        }
+        let family_mapping_mode = FamilyMappingMode::from_u8(fam_mode_byte & 0x03)
+            .ok_or_else(|| anyhow::anyhow!("Unknown FamilyMappingMode {fam_mode_byte}"))?;
+        let meta_flags: u16 = u16::from(fam_mode_byte & 0x3C) << 7;
+        Ok((num_seqs, page_codec, family_mapping_mode, meta_flags))
+    }
+
+    fn read_attribute_bitmap_spans(
+        bytes: &[u8],
+        cursor: &mut usize,
+    ) -> anyhow::Result<AttributeBitmapSpans> {
+        let mut length: [Range<usize>; LengthBucket::COUNT] = core::array::from_fn(|_| 0..0);
+        for slot in &mut length {
+            *slot = read_span(bytes, cursor)?;
+        }
+        let mut pe: [Range<usize>; ProteinExistence::COUNT] = core::array::from_fn(|_| 0..0);
+        for slot in &mut pe {
+            *slot = read_span(bytes, cursor)?;
+        }
+        let reviewed = read_span(bytes, cursor)?;
+        Ok(AttributeBitmapSpans {
+            length,
+            pe,
+            reviewed,
+        })
+    }
+
+    fn read_optional_tax_u32_span(
+        bytes: &[u8],
+        cursor: &mut usize,
+        enabled: bool,
+        tax_dir_count: usize,
+        label: &str,
+    ) -> anyhow::Result<(Range<usize>, usize)> {
+        if !enabled {
+            return Ok((0..0, 0));
+        }
+        let (span, count) = read_pod_span::<u32>(bytes, cursor)?;
+        if count != tax_dir_count {
+            anyhow::bail!("MetadataIndex {label} count {count} != tax_dir_count {tax_dir_count}");
+        }
+        Ok((span, count))
     }
 
     /// Attaches a [`ColdPayloadSource`] so `with_seq_page_line` resolves compressed
@@ -682,6 +752,33 @@ impl MetadataIndex {
     #[must_use]
     pub const fn family_mapping_mode(&self) -> FamilyMappingMode {
         self.data.family_mapping_mode
+    }
+
+    /// Returns the Section 4 (`MetadataArena`) feature flags decoded from `fam_mode_byte`.
+    #[inline]
+    #[must_use]
+    pub const fn meta_flags(&self) -> u16 {
+        self.data.meta_flags
+    }
+
+    /// Returns whether `tax_dir` is ordered by `(dfs_rank(ncbi_tax_id), ncbi_tax_id)` and accompanied by
+    /// `tax_dir_dfs_ranks: [u32; U]` (`RM-101`, `INV-PVTAX-DFS-RANK-JOIN`).
+    #[inline]
+    #[must_use]
+    pub const fn has_dfs_rank_ordered_tax(&self) -> bool {
+        (self.data.meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0
+            && self.data.tax_dfs_ranks_count == self.data.tax_dir_count
+            && self.data.tax_dir_count > 0
+    }
+
+    /// Returns whether `tax_rank_to_species_id: [u32; U]` is persisted in Section 4 (`RM-103`,
+    /// `INV-MULTIMER-SPECIES-LUT`).
+    #[inline]
+    #[must_use]
+    pub const fn has_tax_species_lut(&self) -> bool {
+        (self.data.meta_flags & META_FLAG_TAX_SPECIES_LUT) != 0
+            && self.data.tax_species_lut_count == self.data.tax_dir_count
+            && self.data.tax_dir_count > 0
     }
 
     /// Returns the relative byte span (`start..end`) of the front-coded `acc_bucket_arena`
@@ -1255,6 +1352,127 @@ impl MetadataIndex {
         self.seq_tax_id_and_rank(seq_id).map(|(tid, _)| tid)
     }
 
+    #[inline]
+    fn tax_dfs_rank_at(&self, rank_idx: usize) -> Option<u32> {
+        if rank_idx >= self.data.tax_dfs_ranks_count {
+            return None;
+        }
+        let pos = self.data.tax_dfs_ranks_span.start + rank_idx * 4;
+        let b = self.data.raw_bytes.get(pos..pos + 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn tax_species_id_at(&self, rank_idx: usize) -> Option<TaxId> {
+        if rank_idx >= self.data.tax_species_lut_count {
+            return None;
+        }
+        let pos = self.data.tax_species_lut_span.start + rank_idx * 4;
+        let b = self.data.raw_bytes.get(pos..pos + 4)?;
+        TaxId::new(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Returns the species-normalized `TaxId` for `seq_id` in $O(1)$ time via Section 4's
+    /// `tax_rank_to_species_id` LUT (`0` parent hops) when `META_FLAG_TAX_SPECIES_LUT` is set,
+    /// falling back to `TaxPvtaxView::normalize_to_species` (`RM-103`, `INV-MULTIMER-SPECIES-LUT`).
+    #[inline]
+    #[must_use]
+    pub fn species_tax_id_for_seq(&self, seq_id: SeqId) -> Option<TaxId> {
+        let rank_idx = self.seq_tax_rank_idx(seq_id.get())?;
+        if self.has_tax_species_lut() {
+            return self.tax_species_id_at(rank_idx);
+        }
+        let raw = self.tax_dir_entry(rank_idx)?.key_id;
+        let raw_tid = TaxId::new(raw)?;
+        Some(
+            self.data
+                .taxonomy
+                .as_ref()
+                .and_then(|pvtax| pvtax.normalize_to_species(raw_tid))
+                .unwrap_or(raw_tid),
+        )
+    }
+
+    /// Maps an inclusive `DfsRank` clade interval `[subtree_start_rank, subtree_end_rank]` to the
+    /// half-open `0`-based `tax_dir` index range `rank_lo..rank_hi` in $O(\log U)$ time via two
+    /// binary searches over `tax_dir_dfs_ranks` (`RM-101`, `INV-PVTAX-DFS-RANK-JOIN`).
+    ///
+    /// Returns `None` if `META_FLAG_DFS_RANK_ORDERED_TAX` is not set on this `MetadataArena`.
+    #[inline]
+    #[must_use]
+    pub fn tax_dir_rank_range(
+        &self,
+        subtree_start_rank: u32,
+        subtree_end_rank: u32,
+    ) -> Option<Range<usize>> {
+        if !self.has_dfs_rank_ordered_tax() {
+            return None;
+        }
+        if subtree_start_rank > subtree_end_rank {
+            return Some(0..0);
+        }
+        let count = self.data.tax_dfs_ranks_count;
+        let (mut left, mut right) = (0usize, count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let dfs = self.tax_dfs_rank_at(mid)?;
+            if dfs < subtree_start_rank {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        let rank_lo = left;
+        let (mut left_hi, mut right_hi) = (rank_lo, count);
+        while left_hi < right_hi {
+            let mid = left_hi + (right_hi - left_hi) / 2;
+            let dfs = self.tax_dfs_rank_at(mid)?;
+            if dfs <= subtree_end_rank {
+                left_hi = mid + 1;
+            } else {
+                right_hi = mid;
+            }
+        }
+        Some(rank_lo..left_hi)
+    }
+
+    fn find_tax_dir_entry(&self, tax_id: TaxId) -> Option<(BitmapIndexEntryV2, usize)> {
+        let raw_key = tax_id.get();
+        if !self.has_dfs_rank_ordered_tax() {
+            return self.binary_search_bitmap_dir_with_rank(
+                &self.data.tax_dir_span,
+                self.data.tax_dir_count,
+                raw_key,
+            );
+        }
+        let target_dfs = self
+            .data
+            .taxonomy
+            .as_ref()
+            .and_then(|pvtax| pvtax.dfs_rank(tax_id))
+            .map_or(u32::MAX, crate::taxonomy::DfsRank::get);
+        let (mut left, mut right) = (0usize, self.data.tax_dir_count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let mid_dfs = self.tax_dfs_rank_at(mid)?;
+            let entry = self.tax_dir_entry(mid)?;
+            match (mid_dfs, entry.key_id).cmp(&(target_dfs, raw_key)) {
+                std::cmp::Ordering::Less => left = mid + 1,
+                std::cmp::Ordering::Greater => right = mid,
+                std::cmp::Ordering::Equal => return Some((entry, mid)),
+            }
+        }
+        if self.data.taxonomy.is_none() {
+            for idx in 0..self.data.tax_dir_count {
+                let entry = self.tax_dir_entry(idx)?;
+                if entry.key_id == raw_key {
+                    return Some((entry, idx));
+                }
+            }
+        }
+        None
+    }
+
     /// Resolves `Option<TaxId>` for `seq_id` using a caller-maintained [`SeqTaxRankCache`] to
     /// skip `tax_dir` entry reads when consecutive sequences share the same 1-based taxon rank.
     #[inline]
@@ -1294,11 +1512,7 @@ impl MetadataIndex {
         {
             return None;
         }
-        let (_, rank_idx) = self.binary_search_bitmap_dir_with_rank(
-            &self.data.tax_dir_span,
-            self.data.tax_dir_count,
-            tax_id.get(),
-        )?;
+        let (_, rank_idx) = self.find_tax_dir_entry(tax_id)?;
         self.tax_organism_name_by_rank(rank_idx)
     }
 
@@ -1353,6 +1567,60 @@ impl MetadataIndex {
             return Ok(cached);
         }
 
+        let (plan, rank_bitset) = self.build_clade_eval_plan(pvtax, euler);
+        let bm = self.execute_clade_eval_plan(plan, &rank_bitset);
+        let arc = Arc::new(bm);
+        if arc.serialized_size() <= BoundedBitmapCache::MAX_CACHEABLE_CLADE_SERIALIZED_BYTES {
+            self.hot_bitmaps.insert(cache_key, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    fn build_clade_eval_plan(
+        &self,
+        pvtax: &crate::taxonomy::TaxPvtaxView,
+        euler: crate::taxonomy::EulerInterval,
+    ) -> (crate::taxonomy::CladeEvalPlan, Vec<u64>) {
+        let planar_bytes = if self.data.seq_tax_u16_count > 0 {
+            (self.data.seq_tax_u16_count as u64).saturating_mul(2)
+        } else if self.data.seq_tax_u32_count > 0 {
+            (self.data.seq_tax_u32_count as u64).saturating_mul(4)
+        } else {
+            0
+        };
+        if let Some(rank_range) = self.tax_dir_rank_range(euler.start.get(), euler.end.get()) {
+            let match_count = rank_range.len();
+            if match_count == 0 {
+                return (crate::taxonomy::CladeEvalPlan::Empty, Vec::new());
+            }
+            if match_count == 1 {
+                return (
+                    crate::taxonomy::CladeEvalPlan::SingleTaxon(rank_range.start),
+                    Vec::new(),
+                );
+            }
+            let mut total_bitmap_bytes = 0u64;
+            for rank_idx in rank_range.clone() {
+                if let Some(entry) = self.tax_dir_entry(rank_idx) {
+                    total_bitmap_bytes =
+                        total_bitmap_bytes.saturating_add(u64::from(entry.byte_len));
+                }
+            }
+            if match_count > 512
+                && planar_bytes > 0
+                && total_bitmap_bytes.saturating_mul(8) >= planar_bytes
+            {
+                return (
+                    crate::taxonomy::CladeEvalPlan::DensePlanarScan(euler),
+                    Vec::new(),
+                );
+            }
+            return (
+                crate::taxonomy::CladeEvalPlan::SparseMultiUnion(rank_range.collect()),
+                Vec::new(),
+            );
+        }
+
         let max_real_tax_id = pvtax.max_tax_id();
         let n_tax = self.tax_dir_count();
         let mut matching_ranks = Vec::new();
@@ -1372,18 +1640,10 @@ impl MetadataIndex {
                 total_bitmap_bytes = total_bitmap_bytes.saturating_add(u64::from(entry.byte_len));
             }
         }
-
-        let planar_bytes = if self.data.seq_tax_u16_count > 0 {
-            (self.data.seq_tax_u16_count as u64).saturating_mul(2)
-        } else if self.data.seq_tax_u32_count > 0 {
-            (self.data.seq_tax_u32_count as u64).saturating_mul(4)
-        } else {
-            0
-        };
         let use_dense_scan = matching_ranks.len() > 512
             && planar_bytes > 0
             && total_bitmap_bytes.saturating_mul(8) >= planar_bytes;
-        let rank_bitset = if use_dense_scan {
+        let bits = if use_dense_scan {
             let mut bits = vec![0u64; (n_tax + 1).div_ceil(64)];
             for &rank_idx in &matching_ranks {
                 let r1 = rank_idx + 1;
@@ -1393,7 +1653,6 @@ impl MetadataIndex {
         } else {
             Vec::new()
         };
-
         let plan = if matching_ranks.is_empty() {
             crate::taxonomy::CladeEvalPlan::Empty
         } else if matching_ranks.len() == 1 {
@@ -1403,13 +1662,47 @@ impl MetadataIndex {
         } else {
             crate::taxonomy::CladeEvalPlan::SparseMultiUnion(matching_ranks)
         };
+        (plan, bits)
+    }
 
-        let bm = self.execute_clade_eval_plan(plan, &rank_bitset);
-        let arc = Arc::new(bm);
-        if arc.serialized_size() <= BoundedBitmapCache::MAX_CACHEABLE_CLADE_SERIALIZED_BYTES {
-            self.hot_bitmaps.insert(cache_key, Arc::clone(&arc));
+    fn scan_clade_planar_range(&self, rank_range: Range<usize>) -> RoaringBitmap {
+        let Ok(r1_lo) = u32::try_from(rank_range.start + 1) else {
+            return RoaringBitmap::new();
+        };
+        let Ok(r1_hi) = u32::try_from(rank_range.end) else {
+            return RoaringBitmap::new();
+        };
+        let mut run_bm = crate::metadata::builder::MonotonicRunBitmap::new();
+        if self.data.seq_tax_u16_count > 0 {
+            if let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone()) {
+                let lo_u16 = u16::try_from(r1_lo).unwrap_or(u16::MAX);
+                let hi_u16 = u16::try_from(r1_hi).unwrap_or(u16::MAX);
+                for (seq_idx, chunk) in slice.as_chunks::<2>().0.iter().enumerate() {
+                    let r1 = u16::from_le_bytes(*chunk);
+                    if r1 >= lo_u16 && r1 <= hi_u16 {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "seq_idx < num_seqs <= u32::MAX"
+                        )]
+                        run_bm.push_monotonic(seq_idx as u32);
+                    }
+                }
+            }
+        } else if self.data.seq_tax_u32_count > 0
+            && let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone())
+        {
+            for (seq_idx, chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
+                let r1 = u32::from_le_bytes(*chunk);
+                if r1 >= r1_lo && r1 <= r1_hi {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "seq_idx < num_seqs <= u32::MAX"
+                    )]
+                    run_bm.push_monotonic(seq_idx as u32);
+                }
+            }
         }
-        Ok(arc)
+        run_bm.into_bitmap()
     }
 
     fn execute_clade_eval_plan(
@@ -1454,7 +1747,12 @@ impl MetadataIndex {
                     }
                 }
             }
-            crate::taxonomy::CladeEvalPlan::DensePlanarScan(_interval) => {
+            crate::taxonomy::CladeEvalPlan::DensePlanarScan(interval) => {
+                if let Some(rank_range) =
+                    self.tax_dir_rank_range(interval.start.get(), interval.end.get())
+                {
+                    return self.scan_clade_planar_range(rank_range);
+                }
                 let mut run_bm = crate::metadata::builder::MonotonicRunBitmap::new();
                 if self.data.seq_tax_u16_count > 0 {
                     if let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone())
@@ -1573,12 +1871,17 @@ impl MetadataIndex {
     /// hit or $O(\log K)$ on first access, caching bitmaps `<= 256 KiB` in [`BoundedBitmapCache`].
     #[must_use]
     pub fn bitmap_for_tax_arc(&self, tax_id: TaxId) -> Option<Arc<RoaringBitmap>> {
-        self.deserialize_dir_bitmap_arc_cached(
-            BitmapCacheKey::for_tax(tax_id),
-            &self.data.tax_dir_span,
-            self.data.tax_dir_count,
-            tax_id.get(),
-        )
+        let cache_key = BitmapCacheKey::for_tax(tax_id);
+        if let Some(cached) = self.hot_bitmaps.get(cache_key) {
+            return Some(cached);
+        }
+        let (entry, _) = self.find_tax_dir_entry(tax_id)?;
+        let raw_slice = self.bitmap_slice_for_entry(entry)?;
+        let bm = Arc::new(Self::deserialize_non_run_bitmap(raw_slice)?);
+        if raw_slice.len() <= BoundedBitmapCache::MAX_CACHEABLE_SERIALIZED_BYTES {
+            self.hot_bitmaps.insert(cache_key, Arc::clone(&bm));
+        }
+        Some(bm)
     }
 
     /// Decodes the `RoaringBitmap` of `SeqId`s belonging to `tax_id` on demand in $O(\log K)$ time.
@@ -2140,6 +2443,163 @@ mod tests {
                 max_key: 0
             }
         ));
+        Ok(())
+    }
+
+    fn build_synthetic_test_pvtax() -> anyhow::Result<Arc<crate::taxonomy::TaxPvtaxView>> {
+        use crate::format::IntegrityPolicy;
+        use crate::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+
+        let tmp = tempfile::tempdir()?;
+        let taxdump_dir = tmp.path().join("taxdump");
+        std::fs::create_dir_all(&taxdump_dir)?;
+        std::fs::write(
+            taxdump_dir.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+2\t|\t1\t|\tsuperkingdom\t|\n\
+562\t|\t2\t|\tspecies\t|\n\
+83333\t|\t562\t|\tstrain\t|\n\
+2759\t|\t1\t|\tsuperkingdom\t|\n\
+4932\t|\t2759\t|\tspecies\t|\n\
+559292\t|\t4932\t|\tstrain\t|\n\
+40674\t|\t2759\t|\tclass\t|\n\
+9606\t|\t40674\t|\tspecies\t|\n\
+10090\t|\t40674\t|\tspecies\t|\n",
+        )?;
+        std::fs::write(
+            taxdump_dir.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+83333\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|\n\
+2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+4932\t|\tSaccharomyces cerevisiae\t|\t\t|\tscientific name\t|\n\
+559292\t|\tSaccharomyces cerevisiae S288C\t|\t\t|\tscientific name\t|\n\
+40674\t|\tMammalia\t|\t\t|\tscientific name\t|\n\
+9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
+10090\t|\tMus musculus\t|\t\t|\tscientific name\t|\n",
+        )?;
+
+        let source = TaxonomyInputSource::detect(&taxdump_dir)?;
+        let pvtax_path = tmp.path().join("tax.pvtax");
+        let _ = TaxPvtaxBuilder::build_to_file(&source, &pvtax_path, "2026_01")?;
+        Ok(Arc::new(TaxPvtaxView::open(
+            &pvtax_path,
+            IntegrityPolicy::VerifyAllCrc32c,
+        )?))
+    }
+
+    #[test]
+    fn test_rm101_dfs_rank_ordered_tax_and_rm103_species_lut() -> anyhow::Result<()> {
+        use crate::metadata::{CsrStringSpool, StreamingMetadataBuilder};
+        use crate::taxonomy::CladeSelector;
+
+        let pvtax = build_synthetic_test_pvtax()?;
+
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        builder.set_taxonomy_fallback(Arc::clone(&pvtax));
+        let entries = [
+            ("P001_ECOLI", "OS=Escherichia coli K-12 OX=83333", 83_333u32),
+            (
+                "P002_YEAST",
+                "OS=Saccharomyces cerevisiae S288C OX=559292",
+                559_292u32,
+            ),
+            ("P003_HUMAN", "OS=Homo sapiens OX=9606", 9_606u32),
+            ("P004_MOUSE", "OS=Mus musculus OX=10090", 10_090u32),
+            ("P005_ECOLI", "OS=Escherichia coli OX=562", 562u32),
+        ];
+        for (acc, desc, raw_tax) in entries {
+            builder.push_sequence(acc, desc, TaxId::new(raw_tax), None, 120)?;
+        }
+        let mut raw_sec4 = builder.finish(CsrStringSpool::new())?;
+
+        // Open WITHOUT attaching `pvtax` first to verify persisted `tax_rank_to_species_id` (`RM-103`)
+        // and `tax_dir_dfs_ranks` (`RM-101`).
+        let idx_no_pvtax = MetadataIndex::from_bytes(&raw_sec4)?;
+        assert!(idx_no_pvtax.has_dfs_rank_ordered_tax());
+        assert!(idx_no_pvtax.has_tax_species_lut());
+        assert_eq!(
+            idx_no_pvtax.meta_flags(),
+            META_FLAG_DFS_RANK_ORDERED_TAX | META_FLAG_TAX_SPECIES_LUT
+        );
+
+        // RM-103: `species_tax_id_for_seq` normalizes strains 83333 -> 562 and 559292 -> 4932 in O(1)
+        // directly from Section 4's `tax_rank_to_species_id` LUT (0 parent hops, no pvtax required!).
+        assert_eq!(
+            idx_no_pvtax
+                .species_tax_id_for_seq(SeqId::new(0).expect("s0"))
+                .map(TaxId::get),
+            Some(562)
+        );
+        assert_eq!(
+            idx_no_pvtax
+                .species_tax_id_for_seq(SeqId::new(1).expect("s1"))
+                .map(TaxId::get),
+            Some(4932)
+        );
+        assert_eq!(
+            idx_no_pvtax
+                .species_tax_id_for_seq(SeqId::new(2).expect("s2"))
+                .map(TaxId::get),
+            Some(9606)
+        );
+        assert_eq!(
+            idx_no_pvtax
+                .species_tax_id_for_seq(SeqId::new(3).expect("s3"))
+                .map(TaxId::get),
+            Some(10090)
+        );
+
+        // Attach `pvtax` and verify RM-101 `tax_dir_rank_range` and `eval_clade_bitmap`.
+        let idx = idx_no_pvtax.with_taxonomy(Arc::clone(&pvtax));
+        let (_, mammalia_euler, _) = pvtax
+            .resolve_clade(&CladeSelector::ByName("Mammalia".to_string()))
+            .expect("Mammalia clade");
+        let mammalia_range = idx
+            .tax_dir_rank_range(mammalia_euler.start.get(), mammalia_euler.end.get())
+            .expect("DfsRank range");
+        assert_eq!(mammalia_range.len(), 2);
+
+        let mammalia_bm = idx.eval_clade_bitmap(&CladeSelector::ByName("Mammalia".to_string()))?;
+        let mammalia_seqs: Vec<u32> = mammalia_bm.iter().collect();
+        assert_eq!(mammalia_seqs, vec![2, 3]);
+
+        let iters = 100_000u128;
+        let s0 = SeqId::new(0).expect("s0");
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(idx.species_tax_id_for_seq(s0));
+        }
+        let rm103_ps = (t0.elapsed().as_nanos() * 1_000) / iters;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(
+                idx.tax_dir_rank_range(mammalia_euler.start.get(), mammalia_euler.end.get()),
+            );
+        }
+        let rm101_ps = (t1.elapsed().as_nanos() * 1_000) / iters;
+        println!(
+            "[BENCH RM-103/RM-101] species_tax_id_for_seq: {rm103_ps} ps/call | tax_dir_rank_range: {rm101_ps} ps/call"
+        );
+
+        // Verify point lookups (`bitmap_for_tax` and `tax_organism_name`) across non-monotonic raw TaxIds.
+        for (expected_seq, raw_tax, expected_org) in [
+            (0u32, 83_333u32, "Escherichia coli K-12"),
+            (1u32, 559_292u32, "Saccharomyces cerevisiae S288C"),
+            (2u32, 9_606u32, "Homo sapiens"),
+            (3u32, 10_090u32, "Mus musculus"),
+            (4u32, 562u32, "Escherichia coli"),
+        ] {
+            let tid = TaxId::new(raw_tax).expect("tid");
+            let bm = idx.bitmap_for_tax(tid).expect("bitmap_for_tax");
+            assert!(bm.contains(expected_seq));
+            assert_eq!(idx.tax_organism_name(tid), Some(expected_org));
+        }
+
+        // Verify reserved high bits `0xC0` in `fam_mode_byte` (`bytes[5]`) fail closed.
+        raw_sec4[5] |= 0x80;
+        assert!(MetadataIndex::from_bytes(&raw_sec4).is_err());
         Ok(())
     }
 }

@@ -2932,6 +2932,7 @@ pub struct SoaBiophysView<'a> {
     zone_min_mw: &'a [u16],
     zone_max_mw: &'a [u16],
     cluster_mean_res_mass_q: &'a [u8],
+    column_stats: Option<&'a crate::column_stats::VaultColumnStats>,
 }
 
 impl<'a> SoaBiophysView<'a> {
@@ -2988,39 +2989,46 @@ impl<'a> SoaBiophysView<'a> {
         let zones_start = usize::try_from(hdr.zones_offset).ok()?;
         let mut zone_min_cols = [&[][..]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT];
         let mut zone_max_cols = [&[][..]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT];
-        let (zone_min_mw, zone_max_mw, cluster_mean_res_mass_q) = if expected_num_multi_clusters
-            == 0
-        {
-            if zones_start > section_bytes.len() {
-                return None;
-            }
-            (&[][..], &[][..], &[][..])
-        } else {
-            let c_stride =
-                crate::types::aligned_member_u8_col_byte_len(expected_num_multi_clusters);
-            let mw_stride = crate::types::aligned_zone_mw_byte_len(expected_num_multi_clusters);
-            let mw_raw_len = expected_num_multi_clusters.checked_mul(core::mem::size_of::<u16>())?;
-            let mut cur = zones_start;
-            for slot in &mut zone_min_cols {
-                let end = cur.checked_add(c_stride)?;
-                *slot = section_bytes.get(cur..end)?;
-                cur = end;
-            }
-            for slot in &mut zone_max_cols {
-                let end = cur.checked_add(c_stride)?;
-                *slot = section_bytes.get(cur..end)?;
-                cur = end;
-            }
-            let min_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
-            let min_mw: &[u16] = bytemuck::try_cast_slice(min_mw_bytes).ok()?;
-            cur = cur.checked_add(mw_stride)?;
-            let max_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
-            let max_mw: &[u16] = bytemuck::try_cast_slice(max_mw_bytes).ok()?;
-            cur = cur.checked_add(mw_stride)?;
-            let mass_end = cur.checked_add(c_stride)?;
-            let mass_padded = section_bytes.get(cur..mass_end)?;
-            (min_mw, max_mw, &mass_padded[..expected_num_multi_clusters])
-        };
+        let (zone_min_mw, zone_max_mw, cluster_mean_res_mass_q, zones_end) =
+            if expected_num_multi_clusters == 0 {
+                if zones_start > section_bytes.len() {
+                    return None;
+                }
+                (&[][..], &[][..], &[][..], zones_start)
+            } else {
+                let c_stride =
+                    crate::types::aligned_member_u8_col_byte_len(expected_num_multi_clusters);
+                let mw_stride = crate::types::aligned_zone_mw_byte_len(expected_num_multi_clusters);
+                let mw_raw_len =
+                    expected_num_multi_clusters.checked_mul(core::mem::size_of::<u16>())?;
+                let mut cur = zones_start;
+                for slot in &mut zone_min_cols {
+                    let end = cur.checked_add(c_stride)?;
+                    *slot = section_bytes.get(cur..end)?;
+                    cur = end;
+                }
+                for slot in &mut zone_max_cols {
+                    let end = cur.checked_add(c_stride)?;
+                    *slot = section_bytes.get(cur..end)?;
+                    cur = end;
+                }
+                let min_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
+                let min_mw: &[u16] = bytemuck::try_cast_slice(min_mw_bytes).ok()?;
+                cur = cur.checked_add(mw_stride)?;
+                let max_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
+                let max_mw: &[u16] = bytemuck::try_cast_slice(max_mw_bytes).ok()?;
+                cur = cur.checked_add(mw_stride)?;
+                let mass_end = cur.checked_add(c_stride)?;
+                let mass_padded = section_bytes.get(cur..mass_end)?;
+                (
+                    min_mw,
+                    max_mw,
+                    &mass_padded[..expected_num_multi_clusters],
+                    mass_end,
+                )
+            };
+
+        let column_stats = Self::parse_trailing_column_stats(section_bytes, zones_end);
 
         Some(Self {
             header: hdr,
@@ -3033,7 +3041,29 @@ impl<'a> SoaBiophysView<'a> {
             zone_min_mw,
             zone_max_mw,
             cluster_mean_res_mass_q,
+            column_stats,
         })
+    }
+
+    #[inline]
+    fn parse_trailing_column_stats(
+        section_bytes: &'a [u8],
+        zones_end: usize,
+    ) -> Option<&'a crate::column_stats::VaultColumnStats> {
+        let stats_size = core::mem::size_of::<crate::types::RawVaultColumnStats>();
+        let stats_end = zones_end.checked_add(stats_size)?;
+        let stats_bytes = section_bytes.get(zones_end..stats_end)?;
+        let raw_stats: &'a crate::types::RawVaultColumnStats =
+            bytemuck::try_from_bytes(stats_bytes).ok()?;
+        Some(&raw_stats.stats)
+    }
+
+    /// Returns the zero-copy persisted [`crate::column_stats::VaultColumnStats`] if present in
+    /// `SectionKind::BiophysIndex` (`INV-EXACT-INGEST-COLUMN-STATS`).
+    #[inline]
+    #[must_use]
+    pub const fn column_stats(&self) -> Option<&'a crate::column_stats::VaultColumnStats> {
+        self.column_stats
     }
 
     #[inline]

@@ -863,8 +863,58 @@ pub const fn soa_biophys_zones_byte_len(num_multi_clusters: usize) -> usize {
     }
 }
 
+/// 64-byte cache-line-aligned on-disk wrapper around [`crate::column_stats::VaultColumnStats`]
+/// (`23,168 B = 362 * 64 B`, `INV-EXACT-INGEST-COLUMN-STATS`), persisted at the tail of
+/// `SectionKind::BiophysIndex` so `VaultReader::open` and `VaultReader::column_stats` execute a
+/// `0 ns` zero-copy `bytemuck::try_from_bytes` cast.
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawVaultColumnStats {
+    pub stats: crate::column_stats::VaultColumnStats,
+    pub reserved: [u8; 38],
+}
+
+const _: () = assert!(core::mem::size_of::<RawVaultColumnStats>() == 23_168);
+const _: () = assert!(core::mem::size_of::<RawVaultColumnStats>().is_multiple_of(64));
+const _: () = assert!(core::mem::align_of::<RawVaultColumnStats>() == 64);
+
+impl Default for RawVaultColumnStats {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl RawVaultColumnStats {
+    pub const EMPTY: Self = Self {
+        stats: crate::column_stats::VaultColumnStats::EMPTY,
+        reserved: [0; 38],
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn from_stats(stats: crate::column_stats::VaultColumnStats) -> Self {
+        Self {
+            stats,
+            reserved: [0; 38],
+        }
+    }
+}
+
+/// Computes the 64-byte aligned byte offset where [`RawVaultColumnStats`] begins inside
+/// `SectionKind::BiophysIndex` (immediately after planar multi-member cluster zones).
+#[inline]
+#[must_use]
+pub const fn soa_biophys_column_stats_offset(
+    num_seqs: usize,
+    num_multi_clusters: usize,
+    multi_member_seq_end: usize,
+) -> usize {
+    soa_biophys_zones_offset(num_seqs, multi_member_seq_end)
+        + soa_biophys_zones_byte_len(num_multi_clusters)
+}
+
 /// Computes the exact byte length of `SectionKind::BiophysIndex` (`PVAULT30`:
-/// `INV-ZONE-PLANAR-SOA` & `INV-SOA-COL13-SINGLETON`).
+/// `INV-ZONE-PLANAR-SOA`, `INV-SOA-COL13-SINGLETON`, & `INV-EXACT-INGEST-COLUMN-STATS`).
 #[inline]
 #[must_use]
 pub const fn expected_soa_biophys_index_byte_len(
@@ -872,8 +922,8 @@ pub const fn expected_soa_biophys_index_byte_len(
     num_multi_clusters: usize,
     multi_member_seq_end: usize,
 ) -> usize {
-    soa_biophys_zones_offset(num_seqs, multi_member_seq_end)
-        + soa_biophys_zones_byte_len(num_multi_clusters)
+    soa_biophys_column_stats_offset(num_seqs, num_multi_clusters, multi_member_seq_end)
+        + core::mem::size_of::<RawVaultColumnStats>()
 }
 
 /// Section 6 Prefix: Compact Precalculated Per-Sequence Biophysics Record (12 bytes, `#[repr(C)]`, `align(1)`).

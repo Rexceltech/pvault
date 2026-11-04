@@ -24,14 +24,18 @@ pub const HIST_BLOCK_LEN: usize = 64;
 pub const HIST_MAX_SAMPLES: usize = HIST_SAMPLE_BLOCKS * HIST_BLOCK_LEN;
 
 /// Compact 256-bin cumulative distribution function (`514 bytes`) over a quantized `0..=255` domain
-/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-EXACT-INGEST-COLUMN-STATS`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ColumnCdf256 {
     /// Cumulative sample counts `cdf[b] = count(val <= b)` for `b in 0..=255`.
     cdf: [u16; 256],
-    /// Total number of sampled rows (`0..=4096`).
+    /// Total number of sampled rows (`0..=65535`).
     sample_count: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<ColumnCdf256>() == 514);
+const _: () = assert!(core::mem::align_of::<ColumnCdf256>() == 2);
 
 impl Default for ColumnCdf256 {
     #[inline]
@@ -62,6 +66,62 @@ impl ColumnCdf256 {
         Self {
             cdf,
             sample_count: acc,
+        }
+    }
+
+    /// Builds a `ColumnCdf256` from an exact full-corpus 64-bit frequency histogram
+    /// (`INV-EXACT-INGEST-COLUMN-STATS`).
+    ///
+    /// Preserves exact integer counts when `total <= 65,535` and monotonically scales cumulative
+    /// counts onto `[0..=65,535]` via `(acc * 65,535) / total` when `total > 65,535`.
+    #[inline]
+    #[must_use]
+    pub const fn from_u64_histogram(hist: &[u64; 256]) -> Self {
+        let mut total: u64 = 0;
+        let mut i = 0usize;
+        while i < 256 {
+            total = total.saturating_add(hist[i]);
+            i += 1;
+        }
+        if total == 0 {
+            return Self::EMPTY;
+        }
+        let mut cdf = [0u16; 256];
+        if total <= u16::MAX as u64 {
+            let mut acc: u16 = 0;
+            let mut b = 0usize;
+            while b < 256 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "total <= 65535 guarantees each bin count fits in u16"
+                )]
+                let c = hist[b] as u16;
+                acc = acc.saturating_add(c);
+                cdf[b] = acc;
+                b += 1;
+            }
+            Self {
+                cdf,
+                sample_count: acc,
+            }
+        } else {
+            let mut acc: u128 = 0;
+            let total_u128 = total as u128;
+            let mut b = 0usize;
+            while b < 256 {
+                acc += hist[b] as u128;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "acc <= total_u128 guarantees (acc * 65535) / total_u128 is in 0..=65535"
+                )]
+                let scaled = ((acc * 65_535) / total_u128) as u16;
+                cdf[b] = scaled;
+                b += 1;
+            }
+            Self {
+                cdf,
+                sample_count: u16::MAX,
+            }
         }
     }
 
@@ -344,13 +404,14 @@ pub struct ColumnDistributionSummaryDto {
     pub bins_16_permille: [u16; 16],
 }
 
-/// Startup-sampled column selectivity histograms (`CDF`) for a 1D `.pvault` sequence vault
-/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-ZONE-LOW-SELECTIVITY-BYPASS`).
+/// Persisted exact or startup-sampled column selectivity histograms (`CDF`) for a 1D `.pvault` sequence vault
+/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-ZONE-LOW-SELECTIVITY-BYPASS`, `INV-EXACT-INGEST-COLUMN-STATS`).
 ///
 /// Tracks all 14 `SoaBiophysView` sequence columns, the 13 planar multi-member cluster zone
 /// min/max columns (`zone_min_cdf` / `zone_max_cdf`), plus `seq_len`, `mw_deca`, `cluster_size`,
-/// `pct_id`, and `cov`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `pct_id`, and `cov` (`45 * 514 = 23,130 bytes`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VaultColumnStats {
     pub biophys_cdf: [ColumnCdf256; BiophysicsColumnId::COUNT],
     pub zone_min_cdf: [ColumnCdf256; BIOPHYS_ZONE_U8_COLUMN_COUNT],
@@ -362,13 +423,19 @@ pub struct VaultColumnStats {
     pub cov_cdf: ColumnCdf256,
 }
 
+const _: () = assert!(core::mem::size_of::<VaultColumnStats>() == 23_130);
+const _: () = assert!(core::mem::align_of::<VaultColumnStats>() == 2);
+
 impl Default for VaultColumnStats {
     fn default() -> Self {
-        Self::empty()
+        Self::EMPTY
     }
 }
 
 impl VaultColumnStats {
+    /// Static empty `VaultColumnStats` (`sample_count == 0` across all columns).
+    pub const EMPTY: Self = Self::empty();
+
     /// Returns an empty `VaultColumnStats` (`sample_count == 0` across all columns).
     #[must_use]
     pub const fn empty() -> Self {
@@ -548,9 +615,10 @@ impl ColumnDistributionSummaryDto {
     }
 }
 
-/// Startup-sampled column selectivity histograms (`CDF`) for a `.p3d` 3D structural vault
-/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Persisted exact or startup-sampled column selectivity histograms (`CDF`) for a `.p3d` 3D structural vault
+/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-EXACT-INGEST-COLUMN-STATS`, `10 * 514 = 5,140 bytes`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct P3dColumnStats {
     pub u8_col_cdf: [ColumnCdf256; Structure3dColumnId::COUNT],
     pub resolution_cdf: ColumnCdf256,
@@ -558,13 +626,19 @@ pub struct P3dColumnStats {
     pub chain_len_cdf: ColumnCdf256,
 }
 
+const _: () = assert!(core::mem::size_of::<P3dColumnStats>() == 5_140);
+const _: () = assert!(core::mem::align_of::<P3dColumnStats>() == 2);
+
 impl Default for P3dColumnStats {
     fn default() -> Self {
-        Self::empty()
+        Self::EMPTY
     }
 }
 
 impl P3dColumnStats {
+    /// Static empty `P3dColumnStats` (`sample_count == 0` across all columns).
+    pub const EMPTY: Self = Self::empty();
+
     /// Returns an empty `P3dColumnStats` (`sample_count == 0` across all columns).
     #[must_use]
     pub const fn empty() -> Self {

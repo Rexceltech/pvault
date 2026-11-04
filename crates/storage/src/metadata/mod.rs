@@ -48,6 +48,16 @@ pub const SUPERBLOCK_BUCKETS: usize = 64;
 /// (64-bit internal arena offsets + zero-copy CSR string tables).
 pub const SECTION4_V2_CSR64_FLAG: u8 = 0x80;
 
+/// Section 4 (`MetadataArena`) feature flag (`1 << 11` = `0x0800`): `tax_dir` is sorted by
+/// `(dfs_rank(ncbi_tax_id), ncbi_tax_id)` and accompanied by `tax_dir_dfs_ranks: [u32; U]` (`RM-101`,
+/// `INV-PVTAX-DFS-RANK-JOIN`).
+pub const META_FLAG_DFS_RANK_ORDERED_TAX: u16 = 1 << 11;
+
+/// Section 4 (`MetadataArena`) feature flag (`1 << 12` = `0x1000`): `tax_rank_to_species_id: [u32; U]`
+/// is persisted after `tax_organism_names` for $O(1)$ species normalization (`RM-103`,
+/// `INV-MULTIMER-SPECIES-LUT`).
+pub const META_FLAG_TAX_SPECIES_LUT: u16 = 1 << 12;
+
 /// Big-endian 8-byte ASCII suffix fence packed into a native `u64` (`RM-65` Part 1).
 ///
 /// Comparing two [`AsciiFenceKey64`] values with `<` / `>` / `Ord` performs a single-cycle

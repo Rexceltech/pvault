@@ -384,9 +384,17 @@ impl StreamingMetadataBuilder {
     }
 
     /// Attaches an optional companion [`crate::taxonomy::TaxPvtaxView`] side-table so `TaxId`s
-    /// without inline `OS=` header strings still populate Section 4's `tax_organism_names` CSR dictionary (`RM-89`).
+    /// without inline `OS=` header strings still populate Section 4's `tax_organism_names` CSR dictionary (`RM-89`),
+    /// and so `tax_dir` is ordered by `(dfs_rank(ncbi_tax_id), ncbi_tax_id)` (`RM-101`, `RM-103`).
     pub fn set_taxonomy_fallback(&mut self, pvtax: std::sync::Arc<crate::taxonomy::TaxPvtaxView>) {
         self.facets.taxonomy_fallback = Some(pvtax);
+    }
+
+    /// Returns whether a companion [`crate::taxonomy::TaxPvtaxView`] side-table is attached.
+    #[inline]
+    #[must_use]
+    pub const fn has_taxonomy_fallback(&self) -> bool {
+        self.facets.taxonomy_fallback.is_some()
     }
 
     /// Appends a single sequence's metadata with $O(1)$ bounded RAM when `spool_dir` is configured.
@@ -751,12 +759,16 @@ impl StreamingMetadataBuilder {
         let page_codec = self.page_codec;
         let family_mapping_mode = self.family_mapping_mode;
         let run_budget = self.run_budget;
-        write_u32_io(out, num_seqs)?;
-        out.write_all(&[page_codec.as_v2_tag_u8(), family_mapping_mode.as_u8()])?;
-
         let spool_dir = self.spool_dir.as_deref();
-        let (tax_keys, mut seq_tax_part, mut tax_fam_part, mut gene_idx_part) =
+        let (tax_keys, meta_flags, mut seq_tax_part, mut tax_fam_part, mut gene_idx_part) =
             self.facets.split_for_parallel_finalize();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "meta_flags >> 7 is masked with 0x3C to fit bits 2..=5 of fam_tag_byte"
+        )]
+        let fam_tag_byte = family_mapping_mode.as_u8() | (((meta_flags >> 7) as u8) & 0x3C);
+        write_u32_io(out, num_seqs)?;
+        out.write_all(&[page_codec.as_v2_tag_u8(), fam_tag_byte])?;
         let mut acc_part = AccessionSectionFinalizer {
             num_seqs,
             page_codec,

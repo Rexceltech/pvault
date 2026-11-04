@@ -11,6 +11,7 @@ use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{AnchoredTorsionFrame, FoldSimilarityClass};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::packed::packed_5bit_byte_len;
+pub use pvault_core::types::RawP3dColumnStats;
 use pvault_core::types::{
     CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind, MemberPos,
     P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, ProvenanceView,
@@ -758,6 +759,7 @@ impl<'a> P3dPinnedIndexView<'a> {
             Self::split_state3di_arena(state3di_arena, num_chains)?;
         let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
         let expected_legacy_soa_len = expected_legacy_soa_structure3d_byte_len(num_chains);
+        let stats_size = core::mem::size_of::<RawP3dColumnStats>();
         let soa_3d =
             SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -766,10 +768,12 @@ impl<'a> P3dPinnedIndexView<'a> {
             })?;
         if !soa_3d.has_cofactor_sub_arena()
             && metadata_arena.len() != expected_soa_len
+            && metadata_arena.len() != expected_soa_len + stats_size
             && metadata_arena.len() != expected_legacy_soa_len
+            && metadata_arena.len() != expected_legacy_soa_len + stats_size
         {
             anyhow::bail!(
-                "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {expected_soa_len} (or legacy {expected_legacy_soa_len}) for {num_chains} chains",
+                "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {expected_soa_len} (+{stats_size} stats or legacy {expected_legacy_soa_len}) for {num_chains} chains",
                 metadata_arena.len()
             );
         }

@@ -8,7 +8,10 @@ use crate::metadata::merge::{
     ExternalKWayMerger, FamilySeqInterval, GeneSeqInterval, TaxSeqPair,
     compute_merge_run_buf_capacity,
 };
-use crate::metadata::{BitmapIndexEntryV2, FamilyMappingMode};
+use crate::metadata::{
+    BitmapIndexEntryV2, FamilyMappingMode, META_FLAG_DFS_RANK_ORDERED_TAX,
+    META_FLAG_TAX_SPECIES_LUT,
+};
 use crate::spool::BufTempFile;
 use pvault_core::types::{FamilyId, GeneSymbol, TaxId};
 use rayon::prelude::*;
@@ -135,39 +138,61 @@ impl Write for SpillByteSink {
     }
 }
 
-struct TaxRankLookup<'a> {
+struct TaxRankLookup {
     dense_min: u32,
     dense_max: u32,
     dense_lut: Vec<u32>,
-    fallback_keys: &'a [u32],
+    sparse_sorted_ranks: Vec<(u32, u32)>,
 }
 
-impl<'a> TaxRankLookup<'a> {
-    fn new(tax_keys: &'a [u32]) -> Self {
-        let split_idx = tax_keys.partition_point(|&k| k < 4_000_000);
-        let dense_keys = &tax_keys[..split_idx];
-        if let (Some(&min_k), Some(&max_k)) = (dense_keys.first(), dense_keys.last()) {
+impl TaxRankLookup {
+    fn new(tax_keys: &[u32]) -> Self {
+        let mut min_k = u32::MAX;
+        let mut max_k = 0u32;
+        let mut dense_count = 0usize;
+        for &k in tax_keys {
+            if k < 4_000_000 {
+                min_k = min_k.min(k);
+                max_k = max_k.max(k);
+                dense_count += 1;
+            }
+        }
+        if dense_count > 0 {
             let span = (max_k - min_k + 1) as usize;
-            if span <= 65_536 || span <= dense_keys.len().saturating_mul(16) {
+            if span <= 65_536 || span <= dense_count.saturating_mul(16) {
                 let mut dense_lut = vec![0u32; span];
-                for (idx, &k) in dense_keys.iter().enumerate() {
-                    if let Ok(rank) = u32::try_from(idx + 1) {
+                let mut sparse_sorted_ranks =
+                    Vec::with_capacity(tax_keys.len().saturating_sub(dense_count));
+                for (idx, &k) in tax_keys.iter().enumerate() {
+                    let Ok(rank) = u32::try_from(idx + 1) else {
+                        continue;
+                    };
+                    if k < 4_000_000 {
                         dense_lut[(k - min_k) as usize] = rank;
+                    } else {
+                        sparse_sorted_ranks.push((k, rank));
                     }
                 }
+                sparse_sorted_ranks.sort_unstable_by_key(|&(k, _)| k);
                 return Self {
                     dense_min: min_k,
                     dense_max: max_k,
                     dense_lut,
-                    fallback_keys: tax_keys,
+                    sparse_sorted_ranks,
                 };
             }
         }
+        let mut sparse_sorted_ranks: Vec<(u32, u32)> = tax_keys
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &k)| u32::try_from(idx + 1).ok().map(|r| (k, r)))
+            .collect();
+        sparse_sorted_ranks.sort_unstable_by_key(|&(k, _)| k);
         Self {
             dense_min: 1,
             dense_max: 0,
             dense_lut: Vec::new(),
-            fallback_keys: tax_keys,
+            sparse_sorted_ranks,
         }
     }
 
@@ -179,11 +204,9 @@ impl<'a> TaxRankLookup<'a> {
         if raw_tax >= self.dense_min && raw_tax <= self.dense_max {
             return self.dense_lut[(raw_tax - self.dense_min) as usize];
         }
-        self.fallback_keys
-            .binary_search(&raw_tax)
-            .ok()
-            .and_then(|idx| u32::try_from(idx + 1).ok())
-            .unwrap_or(0)
+        self.sparse_sorted_ranks
+            .binary_search_by_key(&raw_tax, |&(k, _)| k)
+            .map_or(0, |pos| self.sparse_sorted_ranks[pos].1)
     }
 
     #[inline]
@@ -444,21 +467,37 @@ impl FacetSpooler {
         )
     }
 
+    fn take_ordered_tax_keys_and_flags(&mut self) -> (Vec<u32>, u16) {
+        let mut tax_keys: Vec<u32> = std::mem::take(&mut self.tax_keys_bitmap).iter().collect();
+        if let Some(ref pvtax) = self.taxonomy_fallback
+            && !tax_keys.is_empty()
+        {
+            tax_keys.sort_unstable_by_key(|&k| (pvtax.dfs_rank_by_raw(k).unwrap_or(u32::MAX), k));
+            return (
+                tax_keys,
+                META_FLAG_DFS_RANK_ORDERED_TAX | META_FLAG_TAX_SPECIES_LUT,
+            );
+        }
+        (tax_keys, 0)
+    }
+
     /// Splits `self` into disjoint mutable borrows for parallel Section 4 sub-section finalization.
     pub(crate) fn split_for_parallel_finalize(
         &mut self,
     ) -> (
         Vec<u32>,
+        u16,
         SeqTaxFinalizer<'_>,
         TaxFamilyBitmapFinalizer<'_>,
         GeneIndexFinalizer<'_>,
     ) {
-        let tax_keys: Vec<u32> = std::mem::take(&mut self.tax_keys_bitmap).iter().collect();
+        let (tax_keys, meta_flags) = self.take_ordered_tax_keys_and_flags();
         let seq_tax = SeqTaxFinalizer {
             raw_tax_mem: &mut self.raw_tax_mem,
             tax_seq_spool: &mut self.tax_seq_spool,
         };
         let tax_fam = TaxFamilyBitmapFinalizer {
+            meta_flags,
             tax_organisms: &mut self.tax_organisms,
             taxonomy_fallback: &self.taxonomy_fallback,
             tax_pairs_buf: &mut self.tax_pairs_buf,
@@ -470,7 +509,7 @@ impl FacetSpooler {
             gene_intervals_buf: &mut self.gene_intervals_buf,
             gene_runs: &mut self.gene_runs,
         };
-        (tax_keys, seq_tax, tax_fam, gene_idx)
+        (tax_keys, meta_flags, seq_tax, tax_fam, gene_idx)
     }
 
     pub fn write_seq_tax_section<W: Write>(
@@ -478,7 +517,7 @@ impl FacetSpooler {
         num_seqs: u32,
         out: &mut W,
     ) -> anyhow::Result<Vec<u32>> {
-        let tax_keys: Vec<u32> = std::mem::take(&mut self.tax_keys_bitmap).iter().collect();
+        let (tax_keys, _) = self.take_ordered_tax_keys_and_flags();
         let mut finalizer = SeqTaxFinalizer {
             raw_tax_mem: &mut self.raw_tax_mem,
             tax_seq_spool: &mut self.tax_seq_spool,
@@ -495,7 +534,13 @@ impl FacetSpooler {
         run_budget: ExternalRunBudget,
         out: &mut W,
     ) -> anyhow::Result<()> {
+        let meta_flags = if self.taxonomy_fallback.is_some() && !tax_keys.is_empty() {
+            META_FLAG_DFS_RANK_ORDERED_TAX | META_FLAG_TAX_SPECIES_LUT
+        } else {
+            0
+        };
         let mut finalizer = TaxFamilyBitmapFinalizer {
+            meta_flags,
             tax_organisms: &mut self.tax_organisms,
             taxonomy_fallback: &self.taxonomy_fallback,
             tax_pairs_buf: &mut self.tax_pairs_buf,
@@ -720,6 +765,7 @@ impl SeqTaxFinalizer<'_> {
 }
 
 pub(crate) struct TaxFamilyBitmapFinalizer<'a> {
+    meta_flags: u16,
     tax_organisms: &'a mut crate::metadata::accession::TaxOrganismMap,
     taxonomy_fallback: &'a Option<std::sync::Arc<crate::taxonomy::TaxPvtaxView>>,
     tax_pairs_buf: &'a mut Vec<TaxSeqPair>,
@@ -1015,6 +1061,18 @@ impl TaxFamilyBitmapFinalizer<'_> {
                 emit_bitmap(key_id, emitter, &mut tax_dir)
             })?;
 
+            if (self.meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0 && tax_dir.len() > 1 {
+                // `emit_tax_bitmaps` emits `tax_dir` in ascending `key_id` order; permute `tax_dir`
+                // to align 1:1 with `tax_keys` (`(dfs_rank(key_id), key_id)` order).
+                let mut ordered_tax_dir = Vec::with_capacity(tax_keys.len());
+                for &raw_key in tax_keys {
+                    if let Ok(pos) = tax_dir.binary_search_by_key(&raw_key, |e| e.key_id) {
+                        ordered_tax_dir.push(tax_dir[pos]);
+                    }
+                }
+                tax_dir = ordered_tax_dir;
+            }
+
             if family_mapping_mode == FamilyMappingMode::GeneralDisjointBitmaps {
                 self.emit_family_bitmaps(spool_dir, run_budget, |fam_id, emitter| {
                     emit_bitmap(fam_id, emitter, &mut family_dir)
@@ -1049,6 +1107,30 @@ impl TaxFamilyBitmapFinalizer<'_> {
         }
         self.tax_organisms.clear();
         tax_org_spool.write_v2_csr_into(out)?;
+
+        // RM-103 (`INV-MULTIMER-SPECIES-LUT`): Persist `tax_rank_to_species_id: [u32; U]` when flagged.
+        if (self.meta_flags & META_FLAG_TAX_SPECIES_LUT) != 0 {
+            let species_lut: Vec<u32> = match self.taxonomy_fallback.as_ref() {
+                Some(pvtax) => tax_keys
+                    .iter()
+                    .map(|&raw_tax| pvtax.normalize_raw_to_species_or_self(raw_tax))
+                    .collect(),
+                None => tax_keys.to_vec(),
+            };
+            write_pod_slice_io(out, &species_lut)?;
+        }
+
+        // RM-101 (`INV-PVTAX-DFS-RANK-JOIN`): Persist `tax_dir_dfs_ranks: [u32; U]` when flagged.
+        if (self.meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0 {
+            let dfs_ranks: Vec<u32> = match self.taxonomy_fallback.as_ref() {
+                Some(pvtax) => tax_keys
+                    .iter()
+                    .map(|&raw_tax| pvtax.dfs_rank_by_raw(raw_tax).unwrap_or(u32::MAX))
+                    .collect(),
+                None => vec![u32::MAX; tax_keys.len()],
+            };
+            write_pod_slice_io(out, &dfs_ranks)?;
+        }
 
         Ok(())
     }

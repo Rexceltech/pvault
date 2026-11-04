@@ -282,13 +282,15 @@ impl CommitSinkState {
             spool_dir,
         )?;
 
-        self.assembled.biophys_index.append_cluster_biophys(
-            &encoded.member_biophys[..1],
-            core::iter::once(centroid_len),
-            encoded.cluster_biophys_zone.mean_res_mass_q,
-            None,
-            spool_dir,
-        )?;
+        self.assembled
+            .biophys_index
+            .append_cluster_biophys_entries(
+                &encoded.member_biophys[..1],
+                &[single_entry],
+                encoded.cluster_biophys_zone.mean_res_mass_q,
+                None,
+                spool_dir,
+            )?;
 
         let mut pre = m.pre;
         if pre.gene_symbol.is_none() && !family_acc.is_empty() {
@@ -370,13 +372,15 @@ impl CommitSinkState {
             spool_dir,
         )?;
 
-        self.assembled.biophys_index.append_cluster_biophys(
-            &encoded.member_biophys,
-            encoded.seq_entries.iter().map(|e| e.seq_len),
-            encoded.cluster_biophys_zone.mean_res_mass_q,
-            Some(encoded.cluster_biophys_zone),
-            spool_dir,
-        )?;
+        self.assembled
+            .biophys_index
+            .append_cluster_biophys_entries(
+                &encoded.member_biophys,
+                &encoded.seq_entries,
+                encoded.cluster_biophys_zone.mean_res_mass_q,
+                Some(encoded.cluster_biophys_zone),
+                spool_dir,
+            )?;
 
         self.assembled.meta_builder.record_cluster_family_interval(
             fam_id,
@@ -530,13 +534,15 @@ impl CommitSinkState {
             spool_dir,
         )?;
 
-        self.assembled.biophys_index.append_cluster_biophys(
-            &[rec.biophys],
-            core::iter::once(rec.centroid_len),
-            rec.mean_res_mass_q,
-            None,
-            spool_dir,
-        )?;
+        self.assembled
+            .biophys_index
+            .append_cluster_biophys_entries(
+                &[rec.biophys],
+                &[single_entry],
+                rec.mean_res_mass_q,
+                None,
+                spool_dir,
+            )?;
 
         if rec.pre.gene_symbol.is_none() && !rec.family_acc.is_empty() {
             rec.pre.gene_symbol =

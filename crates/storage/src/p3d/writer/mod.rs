@@ -18,14 +18,17 @@ use crate::syncmer_index::SyncmerIndexSink;
 use crate::writer::{IngestCluster, IngestMember, VaultWriter};
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
+use pvault_core::column_stats::{
+    ColumnCdf256, P3dColumnStats, quantize_resolution_bin, quantize_seq_len_bin,
+};
 use pvault_core::packed::pack_3di_5bit;
 use pvault_core::search::extract_open_syncmers_packed_3di_5bit;
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, CofactorCode, DatasetProvenance,
     ExperimentalResolution, LicenseKind, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
     PV3D_COFACTOR_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, RamachandranClass,
-    RawCofactorSubArenaHeader, RawConformationEntry, RawP3dChainEntry, RawProvenanceBlock,
-    RawSectionDescriptor, RawSoaStructure3dHeader, Residue, ResidueSpan,
+    RawCofactorSubArenaHeader, RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats,
+    RawProvenanceBlock, RawSectionDescriptor, RawSoaStructure3dHeader, Residue, ResidueSpan,
     STATE3DI_CHECKPOINT_STRIDE, SecondaryStructure, SectionKind, SeqHash64, ShardId, SidecarHeader,
     SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
     aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
@@ -121,12 +124,57 @@ pub struct StructureVaultWriter {
     provenance: Option<DatasetProvenance>,
 }
 
+struct P3dColumnStatsAccumulator {
+    u8_col: [[u64; 256]; Structure3dColumnId::COUNT],
+    resolution: [u64; 256],
+    conf_count: [u64; 256],
+    chain_len: [u64; 256],
+}
+
+impl P3dColumnStatsAccumulator {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            u8_col: [[0u64; 256]; Structure3dColumnId::COUNT],
+            resolution: [0u64; 256],
+            conf_count: [0u64; 256],
+            chain_len: [0u64; 256],
+        })
+    }
+
+    #[inline]
+    fn record_chain(&mut self, chain: &StagedP3dChain, res_hundredths: u16, conf_count: u16) {
+        self.u8_col[Structure3dColumnId::MeanPlddt.as_usize()][chain.mean_plddt as usize] += 1;
+        self.u8_col[Structure3dColumnId::MinPlddt.as_usize()][chain.min_plddt_q as usize] += 1;
+        self.u8_col[Structure3dColumnId::SourceKind.as_usize()][chain.source.as_u8() as usize] += 1;
+        self.u8_col[Structure3dColumnId::HelixPct.as_usize()][chain.helix_pct_q as usize] += 1;
+        self.u8_col[Structure3dColumnId::SheetPct.as_usize()][chain.sheet_pct_q as usize] += 1;
+        self.u8_col[Structure3dColumnId::CoilPct.as_usize()][chain.coil_pct_q as usize] += 1;
+        self.u8_col[Structure3dColumnId::LicenseKind.as_usize()][chain.license.as_u8() as usize] +=
+            1;
+        self.resolution[quantize_resolution_bin(res_hundredths) as usize] += 1;
+        self.conf_count[conf_count.min(255) as usize] += 1;
+        self.chain_len[quantize_seq_len_bin(chain.span.len.get()) as usize] += 1;
+    }
+
+    fn build_raw_stats(&self) -> RawP3dColumnStats {
+        let mut stats = P3dColumnStats::EMPTY;
+        for col_idx in 0..Structure3dColumnId::COUNT {
+            stats.u8_col_cdf[col_idx] = ColumnCdf256::from_u64_histogram(&self.u8_col[col_idx]);
+        }
+        stats.resolution_cdf = ColumnCdf256::from_u64_histogram(&self.resolution);
+        stats.conf_count_cdf = ColumnCdf256::from_u64_histogram(&self.conf_count);
+        stats.chain_len_cdf = ColumnCdf256::from_u64_histogram(&self.chain_len);
+        RawP3dColumnStats::from_stats(stats)
+    }
+}
+
 struct Soa3dArenaBuilder {
     buf: Vec<u8>,
     u8_col_offsets: [u32; Structure3dColumnId::LEGACY_U8_COUNT],
     resolution_offset: u32,
     conf_count_offset: u32,
     license_col_offset: u32,
+    stats_acc: Box<P3dColumnStatsAccumulator>,
 }
 
 impl Soa3dArenaBuilder {
@@ -137,6 +185,8 @@ impl Soa3dArenaBuilder {
         res_hundredths: u16,
         conf_count: u16,
     ) {
+        self.stats_acc
+            .record_chain(chain, res_hundredths, conf_count);
         self.buf
             [self.u8_col_offsets[Structure3dColumnId::MeanPlddt.as_usize()] as usize + chain_idx] =
             chain.mean_plddt;
@@ -161,6 +211,12 @@ impl Soa3dArenaBuilder {
 
         let conf_pos = (self.conf_count_offset as usize) + chain_idx * 2;
         self.buf[conf_pos..conf_pos + 2].copy_from_slice(&conf_count.to_le_bytes());
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let raw_stats = self.stats_acc.build_raw_stats();
+        self.buf.extend_from_slice(bytemuck::bytes_of(&raw_stats));
+        self.buf
     }
 }
 
@@ -643,6 +699,7 @@ impl StructureVaultWriter {
             resolution_offset,
             conf_count_offset,
             license_col_offset,
+            stats_acc: P3dColumnStatsAccumulator::new_boxed(),
         })
     }
 
@@ -716,7 +773,7 @@ impl StructureVaultWriter {
             soa_builder.write_chain_row(chain_idx, chain, res_hundredths, conf_count);
         }
 
-        let soa_3d_arena = soa_builder.buf;
+        let soa_3d_arena = soa_builder.finish();
         syncmer_3di_sink.finalize_section(spool_dir)?;
 
         let mut state3di_arena = if num_chains == 0 {

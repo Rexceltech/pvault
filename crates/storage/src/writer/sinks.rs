@@ -6,17 +6,22 @@ use crate::metadata::{
 };
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool, SectionPayload, write_zero_padding};
 use crate::syncmer_index::SyncmerIndexSink;
-use pvault_core::biophysics::SoaBiophysView;
+use pvault_core::biophysics::{SoaBiophysView, member_mw_deca_da};
+use pvault_core::column_stats::{
+    ColumnCdf256, VaultColumnStats, quantize_cluster_size_bin, quantize_mw_deca_bin,
+    quantize_seq_len_bin,
+};
 use pvault_core::types::{
     BIOPHYS_SOA_COLUMN_COUNT, BIOPHYS_ZONE_U8_COLUMN_COUNT, CANONICAL_SEQ_CHECKPOINT_STRIDE,
     ClusterBiophysZone, ClusterDeltaOffset, DELTA_CHECKPOINT_STRIDE, PVSOA_BIOPHYS_MAGIC,
     RawBiophysColumnDesc, RawClusterDecodeMeta, RawClusterMeta, RawSeqBiophys, RawSeqEntry,
-    RawSoaBiophysHeader, SEQ_CHECKPOINT_STRIDE, aligned_cluster_centroid_lens_byte_len,
-    aligned_cluster_decode_meta_byte_len, aligned_cluster_delta_checkpoints_byte_len,
-    aligned_cluster_seq_offsets_byte_len, aligned_member_delta_lens_byte_len,
-    aligned_member_u8_col_byte_len, aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len,
-    aligned_soa_column_byte_len, aligned_zone_mw_byte_len, expected_cluster_dir_byte_len,
-    expected_seq_dir_v2_byte_len, expected_soa_biophys_index_byte_len, soa_biophys_zones_offset,
+    RawSoaBiophysHeader, RawVaultColumnStats, SEQ_CHECKPOINT_STRIDE,
+    aligned_cluster_centroid_lens_byte_len, aligned_cluster_decode_meta_byte_len,
+    aligned_cluster_delta_checkpoints_byte_len, aligned_cluster_seq_offsets_byte_len,
+    aligned_member_delta_lens_byte_len, aligned_member_u8_col_byte_len,
+    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, aligned_soa_column_byte_len,
+    aligned_zone_mw_byte_len, expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
+    expected_soa_biophys_index_byte_len, soa_biophys_zones_offset,
 };
 use std::io::Write;
 use std::path::Path;
@@ -861,11 +866,89 @@ enum BiophysIndexBacking {
     Spooled(Box<BiophysIndexSpooledState>),
 }
 
+struct VaultColumnStatsAccumulator {
+    biophys: Box<[[u64; 256]; BIOPHYS_SOA_COLUMN_COUNT]>,
+    zone_min: Box<[[u64; 256]; BIOPHYS_ZONE_U8_COLUMN_COUNT]>,
+    zone_max: Box<[[u64; 256]; BIOPHYS_ZONE_U8_COLUMN_COUNT]>,
+    seq_len: [u64; 256],
+    mw_deca: [u64; 256],
+    cluster_size: [u64; 256],
+    pct_id: [u64; 256],
+    cov: [u64; 256],
+}
+
+impl VaultColumnStatsAccumulator {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            biophys: Box::new(core::array::from_fn(|_| [0u64; 256])),
+            zone_min: Box::new(core::array::from_fn(|_| [0u64; 256])),
+            zone_max: Box::new(core::array::from_fn(|_| [0u64; 256])),
+            seq_len: [0u64; 256],
+            mw_deca: [0u64; 256],
+            cluster_size: [0u64; 256],
+            pct_id: [0u64; 256],
+            cov: [0u64; 256],
+        })
+    }
+
+    #[inline]
+    fn record_seq_values(
+        &mut self,
+        seq_len: u16,
+        mean_res_mass_q: u8,
+        vals: &[u8; BIOPHYS_SOA_COLUMN_COUNT],
+        non_centroid_pct_cov: Option<(u8, u8)>,
+    ) {
+        self.seq_len[quantize_seq_len_bin(seq_len) as usize] += 1;
+        let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
+        self.mw_deca[quantize_mw_deca_bin(mw_deca) as usize] += 1;
+        for (col_idx, &val) in vals.iter().enumerate() {
+            self.biophys[col_idx][val as usize] += 1;
+        }
+        if let Some((pct_id, cov)) = non_centroid_pct_cov {
+            self.pct_id[pct_id as usize] += 1;
+            self.cov[cov as usize] += 1;
+        }
+    }
+
+    #[inline]
+    fn record_multi_cluster_zone(&mut self, member_count: usize, zone: &ClusterBiophysZone) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "member_count fits in u32 (SeqId space <= u32::MAX)"
+        )]
+        let mc_u32 = member_count as u32;
+        self.cluster_size[quantize_cluster_size_bin(mc_u32) as usize] += 1;
+        for col_idx in 0..BIOPHYS_ZONE_U8_COLUMN_COUNT {
+            self.zone_min[col_idx][zone.min_cols[col_idx] as usize] += 1;
+            self.zone_max[col_idx][zone.max_cols[col_idx] as usize] += 1;
+        }
+    }
+
+    fn build_raw_stats(&self) -> RawVaultColumnStats {
+        let mut stats = VaultColumnStats::EMPTY;
+        for col_idx in 0..BIOPHYS_SOA_COLUMN_COUNT {
+            stats.biophys_cdf[col_idx] = ColumnCdf256::from_u64_histogram(&self.biophys[col_idx]);
+        }
+        for col_idx in 0..BIOPHYS_ZONE_U8_COLUMN_COUNT {
+            stats.zone_min_cdf[col_idx] = ColumnCdf256::from_u64_histogram(&self.zone_min[col_idx]);
+            stats.zone_max_cdf[col_idx] = ColumnCdf256::from_u64_histogram(&self.zone_max[col_idx]);
+        }
+        stats.seq_len_cdf = ColumnCdf256::from_u64_histogram(&self.seq_len);
+        stats.mw_deca_cdf = ColumnCdf256::from_u64_histogram(&self.mw_deca);
+        stats.cluster_size_cdf = ColumnCdf256::from_u64_histogram(&self.cluster_size);
+        stats.pct_id_cdf = ColumnCdf256::from_u64_histogram(&self.pct_id);
+        stats.cov_cdf = ColumnCdf256::from_u64_histogram(&self.cov);
+        RawVaultColumnStats::from_stats(stats)
+    }
+}
+
 pub(super) struct BiophysIndexSink {
     seq_count: usize,
     multi_member_seq_end: usize,
     multi_cluster_count: usize,
     zones: PlanarZonesAccumulator,
+    stats_acc: Box<VaultColumnStatsAccumulator>,
     backing: BiophysIndexBacking,
 }
 
@@ -876,6 +959,7 @@ impl BiophysIndexSink {
             multi_member_seq_end: 0,
             multi_cluster_count: 0,
             zones: PlanarZonesAccumulator::new(),
+            stats_acc: VaultColumnStatsAccumulator::new_boxed(),
             backing: BiophysIndexBacking::InMemory {
                 columns: Box::new(core::array::from_fn(|_| Vec::new())),
                 serialized: Vec::new(),
@@ -883,18 +967,38 @@ impl BiophysIndexSink {
         }
     }
 
-    pub(super) fn append_cluster_biophys<I>(
+    pub(super) fn append_cluster_biophys_entries(
         &mut self,
         member_biophys: &[RawSeqBiophys],
-        member_seq_lens: I,
+        member_entries: &[RawSeqEntry],
+        mean_res_mass_q: u8,
+        zone: Option<ClusterBiophysZone>,
+        spool_dir: Option<&Path>,
+    ) -> std::io::Result<()> {
+        debug_assert_eq!(member_biophys.len(), member_entries.len());
+        self.append_cluster_biophys_with_meta(
+            member_biophys,
+            member_entries
+                .iter()
+                .map(|e| (e.seq_len, e.pct_id_to_centroid, e.cov_to_centroid)),
+            mean_res_mass_q,
+            zone,
+            spool_dir,
+        )
+    }
+
+    fn append_cluster_biophys_with_meta<I>(
+        &mut self,
+        member_biophys: &[RawSeqBiophys],
+        member_meta: I,
         mean_res_mass_q: u8,
         zone: Option<ClusterBiophysZone>,
         spool_dir: Option<&Path>,
     ) -> std::io::Result<()>
     where
-        I: ExactSizeIterator<Item = u16>,
+        I: ExactSizeIterator<Item = (u16, u8, u8)>,
     {
-        debug_assert_eq!(member_biophys.len(), member_seq_lens.len());
+        debug_assert_eq!(member_biophys.len(), member_meta.len());
         if member_biophys.is_empty() {
             return Ok(());
         }
@@ -904,6 +1008,8 @@ impl BiophysIndexSink {
             self.multi_cluster_count += 1;
             self.multi_member_seq_end += member_biophys.len();
             self.zones.push(z);
+            self.stats_acc
+                .record_multi_cluster_zone(member_biophys.len(), z);
         }
 
         if let BiophysIndexBacking::InMemory { columns, .. } = &self.backing
@@ -930,8 +1036,16 @@ impl BiophysIndexSink {
 
         match &mut self.backing {
             BiophysIndexBacking::InMemory { columns, .. } => {
-                for (b, seq_len) in member_biophys.iter().zip(member_seq_lens) {
+                for (m_idx, (b, (seq_len, pct_id, cov))) in
+                    member_biophys.iter().zip(member_meta).enumerate()
+                {
                     let vals = SoaBiophysView::extract_column_values(b, seq_len, mean_res_mass_q);
+                    self.stats_acc.record_seq_values(
+                        seq_len,
+                        mean_res_mass_q,
+                        &vals,
+                        (is_multi && m_idx > 0).then_some((pct_id, cov)),
+                    );
                     for (col_idx, &val) in vals[..BIOPHYS_ZONE_U8_COLUMN_COUNT].iter().enumerate() {
                         columns[col_idx].push(val);
                     }
@@ -944,9 +1058,17 @@ impl BiophysIndexSink {
             }
             BiophysIndexBacking::Spooled(spooled) => {
                 if let Some(spools) = &mut spooled.col_spools {
-                    for (b, seq_len) in member_biophys.iter().zip(member_seq_lens) {
+                    for (m_idx, (b, (seq_len, pct_id, cov))) in
+                        member_biophys.iter().zip(member_meta).enumerate()
+                    {
                         let vals =
                             SoaBiophysView::extract_column_values(b, seq_len, mean_res_mass_q);
+                        self.stats_acc.record_seq_values(
+                            seq_len,
+                            mean_res_mass_q,
+                            &vals,
+                            (is_multi && m_idx > 0).then_some((pct_id, cov)),
+                        );
                         for (col_idx, &val) in
                             vals[..BIOPHYS_ZONE_U8_COLUMN_COUNT].iter().enumerate()
                         {
@@ -1010,6 +1132,7 @@ impl BiophysIndexSink {
         let aligned_col13 = aligned_soa_column_byte_len(num_singletons);
         let col13_pad = aligned_col13.saturating_sub(num_singletons);
         let soa_hdr = self.build_soa_header();
+        let raw_stats = self.stats_acc.build_raw_stats();
 
         match &mut self.backing {
             BiophysIndexBacking::InMemory {
@@ -1034,6 +1157,7 @@ impl BiophysIndexSink {
                         }
                         self.zones
                             .extend_serialized(self.multi_cluster_count, serialized);
+                        serialized.extend_from_slice(bytemuck::bytes_of(&raw_stats));
                     }
                 }
                 Ok(())
@@ -1063,6 +1187,10 @@ impl BiophysIndexSink {
                             self.multi_cluster_count,
                             spooled.final_spool.writer_mut(),
                         )?;
+                        spooled
+                            .final_spool
+                            .writer_mut()
+                            .write_all(bytemuck::bytes_of(&raw_stats))?;
                     }
                     spooled.flushed = true;
                 }

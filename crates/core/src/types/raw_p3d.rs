@@ -606,6 +606,43 @@ pub const fn expected_legacy_soa_structure3d_byte_len(num_chains: usize) -> usiz
         + (2 * u16_col_bytes)
 }
 
+/// 64-byte cache-line-aligned on-disk wrapper around [`crate::column_stats::P3dColumnStats`]
+/// (`5,184 B = 81 * 64 B`, `INV-EXACT-INGEST-COLUMN-STATS`), persisted at the tail of `.p3d`
+/// Section 4 (`ChainMetadataArena`) so `StructureVaultReader::open` and
+/// `StructureVaultReader::column_stats` execute a `0 ns` zero-copy `bytemuck::try_from_bytes` cast.
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawP3dColumnStats {
+    pub stats: crate::column_stats::P3dColumnStats,
+    pub reserved: [u8; 44],
+}
+
+const _: () = assert!(core::mem::size_of::<RawP3dColumnStats>() == 5_184);
+const _: () = assert!(core::mem::size_of::<RawP3dColumnStats>().is_multiple_of(64));
+const _: () = assert!(core::mem::align_of::<RawP3dColumnStats>() == 64);
+
+impl Default for RawP3dColumnStats {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl RawP3dColumnStats {
+    pub const EMPTY: Self = Self {
+        stats: crate::column_stats::P3dColumnStats::EMPTY,
+        reserved: [0; 44],
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn from_stats(stats: crate::column_stats::P3dColumnStats) -> Self {
+        Self {
+            stats,
+            reserved: [0; 44],
+        }
+    }
+}
+
 /// Computes the exact 7-column byte length of `.p3d` Section 4 (`RawSoaStructure3dHeader` +
 /// `7 * pad64([u8; num_chains])` + `2 * pad64([u16; num_chains])`).
 #[inline]
@@ -1169,6 +1206,7 @@ pub struct SoaStructure3dView<'a> {
     resolution_hundredths: &'a [u16],
     conf_counts: &'a [u16],
     cofactors: CofactorSubArenaView<'a>,
+    column_stats: Option<&'a crate::column_stats::P3dColumnStats>,
 }
 
 impl<'a> SoaStructure3dView<'a> {
@@ -1184,6 +1222,7 @@ impl<'a> SoaStructure3dView<'a> {
             resolution_hundredths: &[],
             conf_counts: &[],
             cofactors: CofactorSubArenaView::empty(),
+            column_stats: None,
         }
     }
 
@@ -1270,27 +1309,45 @@ impl<'a> SoaStructure3dView<'a> {
             bytemuck::try_cast_slice(conf_bytes).ok()?
         };
 
-        let cofactors = if hdr.cofactor_arena_offset != 0 {
+        let stats_size = core::mem::size_of::<RawP3dColumnStats>();
+        let (cofactors, tail_offset) = if hdr.cofactor_arena_offset != 0 {
             let cof_start = hdr.cofactor_arena_offset as usize;
             let cof_len = hdr.cofactor_index_byte_len as usize;
             let expected_soa_len = expected_soa_structure3d_byte_len(expected_num_chains);
+            let cof_end = cof_start.checked_add(cof_len)?;
             if cof_start != expected_soa_len
                 || cof_len == 0
-                || cof_start.checked_add(cof_len)? != section_bytes.len()
+                || (cof_end != section_bytes.len()
+                    && cof_end.checked_add(stats_size)? != section_bytes.len())
             {
                 return None;
             }
-            let sub_slice = section_bytes.get(cof_start..cof_start + cof_len)?;
-            if full_cofactor_validation {
+            let sub_slice = section_bytes.get(cof_start..cof_end)?;
+            let view = if full_cofactor_validation {
                 CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
             } else {
                 CofactorSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
-            }
+            };
+            (view, cof_end)
         } else {
             if hdr.cofactor_index_byte_len != 0 {
                 return None;
             }
-            CofactorSubArenaView::default()
+            let base_end = if has_explicit_license_col {
+                expected_soa_structure3d_byte_len(expected_num_chains)
+            } else {
+                expected_legacy_soa_structure3d_byte_len(expected_num_chains)
+            };
+            (CofactorSubArenaView::default(), base_end)
+        };
+        let column_stats = if let Some(stats_end) = tail_offset.checked_add(stats_size)
+            && stats_end == section_bytes.len()
+            && let Some(stats_bytes) = section_bytes.get(tail_offset..stats_end)
+        {
+            let raw_stats: &'a RawP3dColumnStats = bytemuck::try_from_bytes(stats_bytes).ok()?;
+            Some(&raw_stats.stats)
+        } else {
+            None
         };
 
         Some(Self {
@@ -1301,7 +1358,16 @@ impl<'a> SoaStructure3dView<'a> {
             resolution_hundredths,
             conf_counts,
             cofactors,
+            column_stats,
         })
+    }
+
+    /// Returns the zero-copy persisted [`crate::column_stats::P3dColumnStats`] if present in
+    /// `.p3d` Section 4 (`ChainMetadataArena`, `INV-EXACT-INGEST-COLUMN-STATS`).
+    #[inline]
+    #[must_use]
+    pub const fn column_stats(&self) -> Option<&'a crate::column_stats::P3dColumnStats> {
+        self.column_stats
     }
 
     /// Returns `true` when Section 4 contains a `PV3DCOF1` Cofactor & Ligand Contact Sub-Arena.

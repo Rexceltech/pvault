@@ -16,6 +16,11 @@ use crate::p3d::P3dPinnedIndexView;
 /// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
 #[must_use]
 pub fn build_vault_column_stats(view: &PinnedIndexView<'_>) -> VaultColumnStats {
+    if let Some(soa) = view.soa_biophys()
+        && let Some(stats) = soa.column_stats()
+    {
+        return *stats;
+    }
     let seq_lens = view.seq_dir().seq_lens();
     let num_seqs = seq_lens.len();
     if num_seqs == 0 {
@@ -145,6 +150,9 @@ fn sample_member_deltas(seq_dir: SeqDirView<'_>, stats: &mut VaultColumnStats) {
 /// 64-element blocks across `SoaStructure3dView` and `chains` (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
 #[must_use]
 pub fn build_p3d_column_stats(view: &P3dPinnedIndexView<'_>) -> P3dColumnStats {
+    if let Some(stats) = view.soa_3d().column_stats() {
+        return *stats;
+    }
     let chains = view.chains();
     let num_chains = chains.len();
     if num_chains == 0 {
@@ -199,4 +207,116 @@ pub fn build_p3d_column_stats(view: &P3dPinnedIndexView<'_>) -> P3dColumnStats {
     stats.chain_len_cdf = ColumnCdf256::from_histogram(&len_hist);
 
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::backend::LocalMmapStorage;
+    use crate::format::RawVaultColumnStats;
+    use crate::p3d::format::{P3dChainInput, RawP3dColumnStats};
+    use crate::p3d::reader::StructureVaultReader;
+    use crate::p3d::writer::StructureVaultWriter;
+    use crate::reader::VaultReader;
+    use crate::writer::{IngestCluster, IngestMember, VaultWriter};
+    use core::num::NonZeroU16;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{
+        MemberPos, Residue, ResidueSpan, StructureSource, TaxId, TopologyMode,
+    };
+
+    #[test]
+    fn test_rm95_persisted_zero_copy_column_stats_pvault_and_p3d() -> anyhow::Result<()> {
+        assert_eq!(core::mem::size_of::<RawVaultColumnStats>(), 23_168);
+        assert_eq!(core::mem::align_of::<RawVaultColumnStats>(), 64);
+        assert_eq!(core::mem::size_of::<RawP3dColumnStats>(), 5_184);
+        assert_eq!(core::mem::align_of::<RawP3dColumnStats>(), 64);
+
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("test_rm95.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        let centroid: Vec<Residue> = b"ACDEF"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        writer.add_cluster(IngestCluster {
+            family_accession: "PF00001".to_string(),
+            family_id_name: "7tm_1".to_string(),
+            centroid: centroid.clone(),
+            col_entropy_bins: Vec::new(),
+            members: vec![IngestMember::centroid(
+                "P001_HUMAN".to_string(),
+                "OS=Homo sapiens OX=9606".to_string(),
+                TaxId::new(9606),
+                5,
+            )],
+        })?;
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let biophys_view = reader
+            .index_view()
+            .biophys_index()
+            .soa()
+            .expect("biophys_index present");
+        let zc_stats = biophys_view
+            .column_stats()
+            .expect("zero-copy VaultColumnStats persisted in Section 6");
+        assert_eq!(zc_stats.seq_len_cdf.sample_count(), 1);
+        assert_eq!(reader.column_stats().seq_len_cdf.sample_count(), 1);
+
+        let iters = 100_000u128;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(biophys_view.column_stats());
+        }
+        let zc_ps_per_call = (t0.elapsed().as_nanos() * 1_000) / iters;
+        let idx_view = reader.index_view();
+        let t1 = std::time::Instant::now();
+        for _ in 0..1_000u128 {
+            std::hint::black_box(super::build_vault_column_stats(&idx_view));
+        }
+        let legacy_ns_per_call = t1.elapsed().as_nanos() / 1_000;
+        println!(
+            "[BENCH RM-95] zero-copy column_stats(): {zc_ps_per_call} ps/call vs legacy block-sample: {legacy_ns_per_call} ns/call"
+        );
+
+        let p3d_path = tmp.path().join("test_rm95.p3d");
+        let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(tmp.path());
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); centroid.len()];
+        let atoms = synthesize_ideal_backbone(&centroid, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame = AnchoredTorsionFrame::from_cartesian(&centroid, &atoms, None)?;
+        let span = ResidueSpan {
+            start: MemberPos(0),
+            len: NonZeroU16::new(5).expect("len 5"),
+        };
+        p3d_writer.add_chain(P3dChainInput {
+            accession: "AF-P001-F1".to_string(),
+            secondary_accession: Some("P001_HUMAN".to_string()),
+            description: "Synthetic structure".to_string(),
+            tax_id: TaxId::new(9606),
+            span,
+            resolution: None,
+            source: StructureSource::Af3OrBoltz2,
+            mean_plddt: 92,
+            residues: centroid,
+            states_3di,
+            state0_frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+        p3d_writer.finish(&p3d_path)?;
+
+        let p3d_reader = StructureVaultReader::open_path(&p3d_path)?;
+        let zc_p3d_stats = p3d_reader
+            .index_view()
+            .soa_3d()
+            .column_stats()
+            .expect("zero-copy P3dColumnStats persisted in Section 4");
+        assert_eq!(zc_p3d_stats.chain_len_cdf.sample_count(), 1);
+        assert_eq!(p3d_reader.column_stats().chain_len_cdf.sample_count(), 1);
+        Ok(())
+    }
 }

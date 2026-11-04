@@ -93,15 +93,11 @@ impl<S: VaultStorage> VaultReader<S> {
                 IntegrityPolicy::HeaderOnlyFastOpen,
             )?;
         }
-        let column_stats = OnceLock::new();
-        if storage.local_index_path().is_some() {
-            let _ = column_stats.set(Box::new(build_vault_column_stats(&view)));
-        }
         Ok(Self {
             storage,
             metadata,
             decode_luts,
-            column_stats,
+            column_stats: OnceLock::new(),
             cluster_to_family: OnceLock::new(),
             cluster_stride_first_seq: OnceLock::new(),
             cluster_superblocks: OnceLock::new(),
@@ -109,11 +105,17 @@ impl<S: VaultStorage> VaultReader<S> {
         })
     }
 
-    /// Returns the startup-sampled universal column selectivity histograms (`CDF`) for this vault
-    /// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`).
+    /// Returns the zero-copy persisted universal column selectivity histograms (`CDF`) for this vault
+    /// (`INV-EXACT-INGEST-COLUMN-STATS`, falling back to `INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1` only
+    /// for legacy vaults without persisted `RawVaultColumnStats`).
     #[inline]
     #[must_use]
     pub fn column_stats(&self) -> &VaultColumnStats {
+        if let Some(soa) = self.index_view().soa_biophys()
+            && let Some(stats) = soa.column_stats()
+        {
+            return stats;
+        }
         self.column_stats
             .get_or_init(|| Box::new(build_vault_column_stats(&self.index_view())))
     }

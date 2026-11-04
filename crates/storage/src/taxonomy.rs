@@ -2088,6 +2088,13 @@ impl TaxPvtaxView {
         DfsRank::new(u32::from_le(raw.dfs_start_le))
     }
 
+    /// Returns the raw 1-based `DfsRank` (`u32`) for `raw_tax_id` in $O(1)$ time (`INV-PVTAX-DFS-RANK-JOIN`).
+    #[inline]
+    #[must_use]
+    pub fn dfs_rank_by_raw(&self, raw_tax_id: u32) -> Option<u32> {
+        self.dfs_rank(TaxId::new(raw_tax_id)?).map(DfsRank::get)
+    }
+
     /// Returns the [`EulerInterval`] of `tax_id` in $O(1)$ time.
     #[inline]
     #[must_use]
@@ -2107,6 +2114,24 @@ impl TaxPvtaxView {
         let idx = self.resolve_node_idx(tax_id)?;
         let raw = self.raw_nodes().get(idx)?;
         TaxId::new(u32::from_le(raw.species_tax_id_le)).filter(|t| t.get() > 0)
+    }
+
+    /// Returns the 1-based pre-order [`DfsRank`] of the canonical species ancestor of `tax_id` in $O(1)$ time (`INV-MULTIMER-SPECIES-LUT`).
+    #[inline]
+    #[must_use]
+    pub fn species_dfs_rank(&self, tax_id: TaxId) -> Option<DfsRank> {
+        let species_tid = self.normalize_to_species(tax_id)?;
+        self.dfs_rank(species_tid)
+    }
+
+    /// Normalizes `raw_tax_id` to its canonical species `u32` `TaxId` in $O(1)$ time, or returns `raw_tax_id`
+    /// unchanged when `raw_tax_id` is above species rank or absent from `tax.pvtax` (`INV-MULTIMER-SPECIES-LUT`).
+    #[inline]
+    #[must_use]
+    pub fn normalize_raw_to_species_or_self(&self, raw_tax_id: u32) -> u32 {
+        TaxId::new(raw_tax_id)
+            .and_then(|t| self.normalize_to_species(t))
+            .map_or(raw_tax_id, TaxId::get)
     }
 
     /// Returns the superkingdom/domain `TaxId` (`2` Bacteria, `2157` Archaea, `2759` Eukaryota, `10239` Viruses) for `tax_id`.
