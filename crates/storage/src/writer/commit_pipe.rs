@@ -182,11 +182,25 @@ pub(super) struct CommitSinkState {
     pub(super) centroid_spool_threshold_bytes: usize,
     pub(super) assembled: AssembledClusterSections,
     pub(super) family_map: HashMap<u64, FamilyId, crate::metadata::accession::SpeciesBuildHasher>,
+    pub(super) protein_stem_map:
+        HashMap<Box<[u8]>, u32, crate::metadata::accession::SpeciesBuildHasher>,
     pub(super) current_seq_id: u32,
     pub(super) singleton_spool: SingletonSpool,
 }
 
 impl CommitSinkState {
+    #[inline]
+    fn resolve_protein_id(&mut self, acc: &str) -> u32 {
+        let stem = crate::format::extract_uniprot_protein_stem(acc).as_bytes();
+        if let Some(&pid) = self.protein_stem_map.get(stem) {
+            return pid;
+        }
+        let pid = self.assembled.num_proteins;
+        self.assembled.num_proteins = self.assembled.num_proteins.saturating_add(1);
+        self.protein_stem_map.insert(stem.into(), pid);
+        pid
+    }
+
     fn resolve_family_id_by_parts(
         &mut self,
         family_acc: &str,
@@ -298,6 +312,7 @@ impl CommitSinkState {
             if (tier_mask & 0x01) != 0 {
                 pre.reviewed = true;
             }
+            let pid = self.resolve_protein_id(acc);
             self.assembled.tier_masks.push(tier_mask);
             self.assembled
                 .domain_bounds
@@ -305,6 +320,7 @@ impl CommitSinkState {
             self.assembled
                 .dom_family_ids
                 .push(fam_id.map_or(0, FamilyId::get));
+            self.assembled.seq_to_protein_id.push(pid);
         }
 
         let slot_input = self.assembled.meta_builder.stage_sequence_for_page_batch(
@@ -392,6 +408,7 @@ impl CommitSinkState {
                 if (t_mask & 0x01) != 0 {
                     pre.reviewed = true;
                 }
+                let pid = self.resolve_protein_id(acc);
                 self.assembled.tier_masks.push(t_mask);
                 self.assembled
                     .domain_bounds
@@ -399,6 +416,7 @@ impl CommitSinkState {
                 self.assembled
                     .dom_family_ids
                     .push(fam_id.map_or(0, FamilyId::get));
+                self.assembled.seq_to_protein_id.push(pid);
             }
             let slot_input = self
                 .assembled
@@ -407,10 +425,11 @@ impl CommitSinkState {
             resolved_page_inputs.push(slot_input);
         }
 
-        let (delta_block_offset, delta_block_len) =
-            self.assembled
-                .delta_arena
-                .append_aligned(&encoded.cluster_delta_buf, 1, spool_dir)?;
+        let (delta_block_offset, delta_block_len) = self.assembled.delta_arena.append_aligned(
+            &encoded.cluster_delta_buf,
+            1,
+            self.spool_dir.as_deref(),
+        )?;
 
         self.assembled.raw_clusters.append(
             RawClusterMeta {
@@ -422,7 +441,7 @@ impl CommitSinkState {
                 delta_block_offset,
                 centroid_data_offset: c_offset,
             },
-            spool_dir,
+            self.spool_dir.as_deref(),
             self.cluster_dir_spool_threshold,
         )?;
 
@@ -546,6 +565,7 @@ impl CommitSinkState {
             if (rec.tier_mask & 0x01) != 0 {
                 rec.pre.reviewed = true;
             }
+            let pid = self.resolve_protein_id(&rec.acc);
             self.assembled.tier_masks.push(rec.tier_mask);
             self.assembled.domain_bounds.push(extract_domain_bounds(
                 &rec.acc,
@@ -555,6 +575,7 @@ impl CommitSinkState {
             self.assembled
                 .dom_family_ids
                 .push(fam_id.map_or(0, FamilyId::get));
+            self.assembled.seq_to_protein_id.push(pid);
         }
 
         self.current_seq_id += 1;

@@ -35,7 +35,16 @@ impl<S: VaultStorage> VaultService<S> {
         self.p3d_join_cache.get()
     }
 
+    #[inline]
     pub(crate) fn p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
+        if let Some(idx) = self.p3d_join_cache.get() {
+            return Some(idx);
+        }
+        self.init_p3d_join_bitmaps_slow()
+    }
+
+    #[cold]
+    fn init_p3d_join_bitmaps_slow(&self) -> Option<&P3dJoinIndex> {
         if self.is_coindexed_p3d() {
             return None;
         }
@@ -132,11 +141,19 @@ impl<S: VaultStorage> VaultService<S> {
     #[must_use]
     pub fn first_3d_seq_in_cluster(&self, cluster_id: ClusterId) -> Option<SeqId> {
         let meta = self.reader.cluster_meta(cluster_id)?;
-        let centroid_sid = SeqId::new(meta.first_seq_id)?;
-        if self.has_3d_for_seq(centroid_sid) {
-            return Some(centroid_sid);
-        }
         if let Some(join_idx) = self.p3d_join_cache.get() {
+            if !join_idx.clusters_with_3d.contains(cluster_id.get())
+                && self
+                    .structure_vault
+                    .as_ref()
+                    .is_some_and(|p3d| p3d.index_view().chains().len() > SMALL_P3D_VAULT_CHAIN_CAP)
+            {
+                return None;
+            }
+            let centroid_sid = SeqId::new(meta.first_seq_id)?;
+            if join_idx.acc_matches.contains(centroid_sid.get()) {
+                return Some(centroid_sid);
+            }
             let range = meta.seq_id_range();
             if join_idx.acc_matches.range_cardinality(range.clone()) > 0 {
                 for raw_id in range {
@@ -147,6 +164,17 @@ impl<S: VaultStorage> VaultService<S> {
                     }
                 }
             }
+            if self
+                .structure_vault
+                .as_ref()
+                .is_some_and(|p3d| p3d.index_view().chains().len() > SMALL_P3D_VAULT_CHAIN_CAP)
+            {
+                return None;
+            }
+        }
+        let centroid_sid = SeqId::new(meta.first_seq_id)?;
+        if self.has_3d_for_seq(centroid_sid) {
+            return Some(centroid_sid);
         }
         for raw_id in meta.seq_id_range().skip(1).take(32) {
             if let Some(sid) = SeqId::new(raw_id)
@@ -162,6 +190,15 @@ impl<S: VaultStorage> VaultService<S> {
     #[inline]
     #[must_use]
     pub fn cluster_has_3d(&self, cluster_id: ClusterId) -> bool {
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            let in_any_tier = join_idx.clusters_with_3d.contains(cluster_id.get());
+            if self.universe_mask.is_none() {
+                return in_any_tier;
+            }
+            if !in_any_tier && join_idx.chain_lengths.is_empty() {
+                return false;
+            }
+        }
         self.first_3d_seq_in_cluster(cluster_id).is_some()
     }
 

@@ -1121,6 +1121,8 @@ pub(super) struct AssembledClusterSections {
     pub(super) domain_bounds: Vec<[u16; 2]>,
     pub(super) dom_family_ids: Vec<u32>,
     pub(super) tier_masks: Vec<u8>,
+    pub(super) seq_to_protein_id: Vec<u32>,
+    pub(super) num_proteins: u32,
 }
 
 impl AssembledClusterSections {
@@ -1142,6 +1144,8 @@ impl AssembledClusterSections {
             domain_bounds: Vec::new(),
             dom_family_ids: Vec::new(),
             tier_masks: Vec::new(),
+            seq_to_protein_id: Vec::new(),
+            num_proteins: 0,
         }
     }
 

@@ -6,13 +6,14 @@ pub mod optimizer;
 pub mod parser;
 
 pub use ast::{
-    CompOp, DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate, FilterBiophysicsMode,
+    ArchPattern, ArchStep, ArchTarget, CompOp, DEFAULT_ARCH_MIN_LINKER_GAP,
+    DEFAULT_FILTER_PAGE_LIMIT, EvalCostTier, FieldPredicate, FilterBiophysicsMode,
     FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr, FilterHistogramPolicy,
     FilterPageRequest, FilterRecordProjection, FilterSortOrder, FilteredClusterRecordDto,
-    FilteredSeqRecordDto, MAX_EXACT_BIOPHYSICS_CANDIDATES, MAX_EXACT_MOTIF_CANDIDATES,
-    MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
-    MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate, PredEvalRoute,
-    PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    FilteredSeqRecordDto, MAX_ARCH_STEPS, MAX_EXACT_BIOPHYSICS_CANDIDATES,
+    MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
+    MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate,
+    PredEvalRoute, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
 };
 pub use eval::ClusterCountSource;
 pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
@@ -97,6 +98,11 @@ mod tests {
             "hinge_count = 3..25",
             "hinge_rmsd >= 2.5",
             "conf_rmsd = 1.5..8.0",
+            "arch = 'PF00017~PF00018~PF00069'",
+            "domain_arch = 'SH2->SH3->Pkinase'",
+            "arch = 'SH2~*~Pkinase'",
+            "arch = 'PF00400{2,4}'",
+            "arch = 'SH2-[5..30]->SH3~Pkinase'",
         ];
         for q in queries {
             FilterExpr::parse(q).unwrap_or_else(|e| panic!("Failed to parse '{q}': {e}"));

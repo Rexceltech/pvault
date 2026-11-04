@@ -1145,12 +1145,270 @@ impl Structure3dMetric {
 const _: () = assert!(core::mem::size_of::<Structure3dMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<Structure3dMetric>>() == 1);
 
+/// Maximum number of ordered steps allowed in a single [`ArchPattern`] (`INV-PDOM-PROTEIN-CSR`).
+pub const MAX_ARCH_STEPS: usize = 8;
+
+/// Default minimum residue gap (`next.env_start as i32 - prev.env_end as i32`) allowed between
+/// consecutive N-to-C domain architecture steps when using `~` or `->` (`-32` residues to tolerate
+/// minor Pfam HMM envelope overlaps).
+pub const DEFAULT_ARCH_MIN_LINKER_GAP: i32 = -32;
+
+/// Target selector for a single step in an ordered [`ArchPattern`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchTarget {
+    /// Any Pfam domain (`*` wildcard step).
+    Wildcard,
+    /// Specific Pfam family accession (`PF00017`) or short name (`SH2`).
+    Family(String),
+}
+
+/// Single step in an N-to-C ordered domain architecture chain (`INV-PDOM-PROTEIN-CSR`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchStep {
+    /// Family selector (`PF00017`, `SH2`, or `*`).
+    pub target: ArchTarget,
+    /// Minimum repetition count (`0` only for unquantified `*` wildcard steps).
+    pub min_rep: u8,
+    /// Maximum repetition count (`>= min_rep`, up to `u8::MAX` for unquantified `*` wildcard steps).
+    pub max_rep: u8,
+    /// Minimum residue gap (`next.env_start as i32 - prev.env_end as i32`) from the preceding
+    /// matched domain step (`-32` default).
+    pub min_linker_gap: i32,
+    /// Maximum residue gap from the preceding matched domain step (`i32::MAX` default).
+    pub max_linker_gap: i32,
+}
+
+/// Compiled N-to-C domain architecture query (`WHERE arch = 'SH2~SH3~Pkinase'`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchPattern {
+    /// Ordered N-to-C architecture steps (`1..=8`).
+    pub steps: Vec<ArchStep>,
+    /// Original raw pattern string for diagnostics.
+    pub raw: String,
+    /// Match polarity (`Positive` or `Negated`).
+    pub polarity: PredicatePolarity,
+}
+
+impl ArchPattern {
+    /// Inverts the polarity of this architecture pattern (`Positive <-> Negated`).
+    #[must_use]
+    pub fn invert(&self) -> Self {
+        Self {
+            steps: self.steps.clone(),
+            raw: self.raw.clone(),
+            polarity: self.polarity.invert(),
+        }
+    }
+
+    /// Parses an N-to-C domain architecture syntax string (`PF00017~PF00018~PF00069`,
+    /// `SH2 -> SH3 -> Pkinase`, `PF00017-[5..50]->PF00069`, `SH2~*~Pkinase`, `WD40{4,8}`).
+    pub fn parse(raw: &str, polarity: PredicatePolarity) -> anyhow::Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Empty domain architecture pattern");
+        }
+        let mut rem = trimmed;
+        let mut steps = Vec::with_capacity(4);
+        let mut min_gap = DEFAULT_ARCH_MIN_LINKER_GAP;
+        let mut max_gap = i32::MAX;
+
+        loop {
+            let (after_step, step) = parse_arch_step_token(rem, min_gap, max_gap, trimmed)?;
+            steps.push(step);
+            if steps.len() > MAX_ARCH_STEPS {
+                anyhow::bail!(
+                    "Domain architecture pattern '{trimmed}' exceeds maximum of {MAX_ARCH_STEPS} steps"
+                );
+            }
+            rem = after_step.trim_start();
+            if rem.is_empty() {
+                break;
+            }
+            let (after_sep, next_min, next_max) = parse_arch_separator(rem, trimmed)?;
+            rem = after_sep.trim_start();
+            if rem.is_empty() {
+                anyhow::bail!("Trailing separator in domain architecture pattern '{trimmed}'");
+            }
+            min_gap = next_min;
+            max_gap = next_max;
+        }
+
+        if !steps.iter().any(|s| s.min_rep >= 1) {
+            anyhow::bail!(
+                "Domain architecture pattern '{trimmed}' must contain at least one mandatory domain step"
+            );
+        }
+
+        Ok(Self {
+            steps,
+            raw: trimmed.to_owned(),
+            polarity,
+        })
+    }
+}
+
+fn parse_arch_separator<'a>(rem: &'a str, raw: &str) -> anyhow::Result<(&'a str, i32, i32)> {
+    let s = rem.trim_start();
+    if let Some(rest) = s.strip_prefix("->") {
+        return Ok((rest, DEFAULT_ARCH_MIN_LINKER_GAP, i32::MAX));
+    }
+    if let Some(after_open) = s.strip_prefix("~[") {
+        let (after_close, lo, hi) = parse_arch_bracket_gap(after_open, raw)?;
+        let after_close_trimmed = after_close.trim_start();
+        let rest = after_close_trimmed
+            .strip_prefix("->")
+            .or_else(|| after_close_trimmed.strip_prefix('~'))
+            .unwrap_or(after_close_trimmed);
+        return Ok((rest, lo, hi));
+    }
+    if let Some(rest) = s.strip_prefix('~') {
+        return Ok((rest, DEFAULT_ARCH_MIN_LINKER_GAP, i32::MAX));
+    }
+    if let Some(after_open) = s.strip_prefix("-[") {
+        let (after_close, lo, hi) = parse_arch_bracket_gap(after_open, raw)?;
+        let after_close_trimmed = after_close.trim_start();
+        let Some(rest) = after_close_trimmed
+            .strip_prefix("->")
+            .or_else(|| after_close_trimmed.strip_prefix('~'))
+        else {
+            anyhow::bail!(
+                "Expected '->' or '~' after linker gap bounds '[...]' in domain architecture pattern '{raw}'"
+            );
+        };
+        return Ok((rest, lo, hi));
+    }
+    anyhow::bail!(
+        "Expected '~', '->', or '-[min..max]->' separator in domain architecture pattern '{raw}', found '{s}'"
+    )
+}
+
+fn parse_arch_bracket_gap<'a>(
+    after_open: &'a str,
+    raw: &str,
+) -> anyhow::Result<(&'a str, i32, i32)> {
+    let Some(close_idx) = after_open.find(']') else {
+        anyhow::bail!("Unclosed '[' in linker gap bounds for architecture pattern '{raw}'");
+    };
+    let inner = after_open[..close_idx].trim();
+    let after_close = &after_open[close_idx + 1..];
+    let (lo_s, hi_s) = inner
+        .split_once("..=")
+        .or_else(|| inner.split_once(".."))
+        .or_else(|| inner.split_once(','))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid linker gap bounds '[{inner}]' in architecture pattern '{raw}' (expected '[min..max]')"
+            )
+        })?;
+    let lo: i32 = lo_s.trim().parse().map_err(|_| {
+        anyhow::anyhow!("Invalid minimum linker gap '{lo_s}' in architecture pattern '{raw}'")
+    })?;
+    let hi: i32 = hi_s.trim().parse().map_err(|_| {
+        anyhow::anyhow!("Invalid maximum linker gap '{hi_s}' in architecture pattern '{raw}'")
+    })?;
+    if lo > hi {
+        anyhow::bail!(
+            "Invalid linker gap bounds '[{inner}]' in architecture pattern '{raw}': min ({lo}) > max ({hi})"
+        );
+    }
+    Ok((after_close, lo, hi))
+}
+
+fn parse_arch_step_token<'a>(
+    rem: &'a str,
+    min_linker_gap: i32,
+    max_linker_gap: i32,
+    raw: &str,
+) -> anyhow::Result<(&'a str, ArchStep)> {
+    let s = rem.trim_start();
+    let (target, after_target) = if let Some(rest) = s.strip_prefix('*') {
+        (ArchTarget::Wildcard, rest)
+    } else {
+        let bytes = s.as_bytes();
+        let mut end = 0usize;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b == b'-' && (s[end..].starts_with("->") || s[end..].starts_with("-[")) {
+                break;
+            }
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            anyhow::bail!(
+                "Expected Pfam family accession/name or '*' in architecture pattern '{raw}', found '{s}'"
+            );
+        }
+        (ArchTarget::Family(s[..end].to_owned()), &s[end..])
+    };
+
+    let after_trimmed = after_target.trim_start();
+    let (rest, min_rep, max_rep) = if let Some(after_brace) = after_trimmed.strip_prefix('{') {
+        parse_arch_quantifier(after_brace, raw)?
+    } else {
+        match target {
+            ArchTarget::Wildcard => (after_target, 0, u8::MAX),
+            ArchTarget::Family(_) => (after_target, 1, 1),
+        }
+    };
+
+    Ok((
+        rest,
+        ArchStep {
+            target,
+            min_rep,
+            max_rep,
+            min_linker_gap,
+            max_linker_gap,
+        },
+    ))
+}
+
+fn parse_arch_quantifier<'a>(after_brace: &'a str, raw: &str) -> anyhow::Result<(&'a str, u8, u8)> {
+    let Some(close_idx) = after_brace.find('}') else {
+        anyhow::bail!("Unclosed '{{' quantifier in architecture pattern '{raw}'");
+    };
+    let inner = after_brace[..close_idx].trim();
+    let rest = &after_brace[close_idx + 1..];
+    if let Some((lo_s, hi_s)) = inner
+        .split_once(',')
+        .or_else(|| inner.split_once("..="))
+        .or_else(|| inner.split_once(".."))
+    {
+        let lo: u8 = lo_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid repetition lower bound '{lo_s}' in '{raw}'"))?;
+        let hi: u8 = hi_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid repetition upper bound '{hi_s}' in '{raw}'"))?;
+        if hi == 0 || lo > hi {
+            anyhow::bail!(
+                "Invalid repetition quantifier '{{{inner}}}' in '{raw}' (expected min <= max and max >= 1)"
+            );
+        }
+        Ok((rest, lo, hi))
+    } else {
+        let exact: u8 = inner
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid repetition count '{{{inner}}}' in '{raw}'"))?;
+        if exact == 0 {
+            anyhow::bail!("Repetition count '{{0}}' is not valid in architecture pattern '{raw}'");
+        }
+        Ok((rest, exact, exact))
+    }
+}
+
 /// Execution routing strategy for a [`FieldPredicate`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PredEvalRoute {
     /// Direct Tier-0 index/bitmap lookup (`TaxId`, `Clade`, `Species`, `FamilyId`, `FamilyName`,
-    /// `ClusterId`, `SeqId`, `Accession`, `Gene`, `Pe`, `Reviewed`, `Has3d`, `Tier`).
+    /// `ClusterId`, `SeqId`, `Accession`, `Gene`, `Pe`, `Reviewed`, `Has3d`, `Tier`, `DomainArch`).
     Tier0Direct = 1,
     /// Multi-pass fused `AND` pipeline (`FusedAndPlan`: Tier 1, Tier 2, Tier 3A, Tier 3B).
     FusedPipeline = 2,
@@ -1158,7 +1416,7 @@ pub enum PredEvalRoute {
 
 const _: () = assert!(core::mem::size_of::<Option<PredEvalRoute>>() == 1);
 
-/// Closed sum type of all 32 filterable fields across Cost Tiers 0–3B.
+/// Closed sum type of all 33 filterable fields across Cost Tiers 0–3B.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldPredicate {
     // --- Tier 0: Index & Bitmap Operations ---
@@ -1181,6 +1439,7 @@ pub enum FieldPredicate {
         tiers: Vec<PfamTier>,
         polarity: PredicatePolarity,
     },
+    DomainArch(ArchPattern),
 
     // --- Tier 1: ClusterDir & CentroidEntropyArena ---
     ClusterSize(NumericPredicate<u32>),
@@ -1247,7 +1506,8 @@ impl FieldPredicate {
             | Self::Pe(_)
             | Self::Reviewed(_)
             | Self::Has3d(_)
-            | Self::Tier { .. } => EvalCostTier::Tier0IndexBitmap,
+            | Self::Tier { .. }
+            | Self::DomainArch(_) => EvalCostTier::Tier0IndexBitmap,
             Self::ClusterSize(_) | Self::CentroidLen(_) | Self::ConservedPct(_) => {
                 EvalCostTier::Tier1ClusterDir
             }
@@ -1332,6 +1592,7 @@ impl FieldPredicate {
                 tiers: tiers.clone(),
                 polarity: polarity.invert(),
             }),
+            Self::DomainArch(pat) => Some(Self::DomainArch(pat.invert())),
             Self::PrositeMotif {
                 pattern,
                 raw,

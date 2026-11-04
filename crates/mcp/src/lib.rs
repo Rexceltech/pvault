@@ -321,7 +321,7 @@ impl<S: VaultStorage> McpServer<S> {
 
     fn expr_has_tier_pred(expr: &FilterExpr) -> bool {
         match expr {
-            FilterExpr::Pred(FieldPredicate::Tier { .. }) => true,
+            FilterExpr::Pred(FieldPredicate::Tier { .. } | FieldPredicate::DomainArch(_)) => true,
             FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
                 Self::expr_has_tier_pred(inner)
             }

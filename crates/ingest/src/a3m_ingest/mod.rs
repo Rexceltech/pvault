@@ -518,15 +518,12 @@ pub fn ingest_from_source_into_writer(
             )
         }
         IngestSource::StockholmFile { path } => {
-            if let Some(tier) = detect_pfam_tier_from_path(path) {
-                let reader = open_buffered_stream(path)?;
-                parse_stockholm_stream(reader, |cluster| {
-                    let tiers = vec![tier as u8; cluster.members.len()];
-                    writer.add_cluster_with_tiers(cluster, &tiers)
-                })
-            } else {
-                ingest_from_source(source, |cluster| writer.add_cluster(cluster))
-            }
+            let tier_mask = detect_pfam_tier_from_path(path).map_or(0, |t| t as u8);
+            let reader = open_buffered_stream(path)?;
+            parse_stockholm_stream(reader, |cluster| {
+                let tiers = vec![tier_mask; cluster.members.len()];
+                writer.add_cluster_with_tiers(cluster, &tiers)
+            })
         }
         _ => ingest_from_source(source, |cluster| writer.add_cluster(cluster)),
     }
