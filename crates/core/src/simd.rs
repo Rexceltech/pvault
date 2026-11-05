@@ -3127,11 +3127,11 @@ fn step_score_only_row_uniform_avx2(
     state: &mut ScoreOnlySimdRowState<'_>,
 ) {
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm_blendv_epi8, _mm_cmpgt_epi8, _mm_loadl_epi64, _mm_loadu_si128,
-        _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_si128, _mm256_add_epi32, _mm256_blend_epi32,
+        __m128i, __m256i, _mm_add_epi8, _mm_adds_epi8, _mm_and_si128, _mm_blendv_epi8,
+        _mm_cmpeq_epi8, _mm_loadl_epi64, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_shuffle_epi8, _mm_srli_si128, _mm_sub_epi8, _mm256_add_epi32, _mm256_alignr_epi8,
         _mm256_cvtepi8_epi32, _mm256_extract_epi32, _mm256_loadu_si256, _mm256_max_epi32,
-        _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
-        _mm256_setr_epi32, _mm256_storeu_si256,
+        _mm256_permute2x128_si256, _mm256_set1_epi32, _mm256_storeu_si256,
     };
 
     const _: () = assert!(Residue::COUNT == 26);
@@ -3150,6 +3150,7 @@ fn step_score_only_row_uniform_avx2(
     let mut c = 0usize;
 
     if inner_len >= 8 {
+        let simd_end = inner_len & !7;
         let c_u8 = residue_slice_as_u8(&centroid_inner[..inner_len]);
         let c_ptr = c_u8.as_ptr();
         let h_ptr = state.h_row.as_mut_ptr();
@@ -3160,92 +3161,100 @@ fn step_score_only_row_uniform_avx2(
         // is a `[i8; 26]` array (`Residue::COUNT == 26`), so unaligned 16-byte loads at offset `0`
         // (`0..16`) and offset `10` (`10..26`) are strictly in-bounds.
         unsafe {
-            let lut_lo = _mm_loadu_si128(scores_ptr.cast::<__m128i>());
-            let lut_hi = _mm_srli_si128::<6>(_mm_loadu_si128(scores_ptr.add(10).cast::<__m128i>()));
-            let v15 = _mm_set1_epi8(15);
-            let v_q_bias = _mm256_set1_epi32(i32::from(params.q_bias));
-            let v_gap_open = _mm256_set1_epi32(params.gap_open);
-            let v_gap_ext = _mm256_set1_epi32(params.gap_ext);
-            let v_e_open = _mm256_set1_epi32(params.e_open);
-            let v_e_ext = _mm256_set1_epi32(params.e_ext);
-            let v_2e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(2));
-            let v_4e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(4));
-            let v_neg_inf = _mm256_set1_epi32(params.neg_inf);
-            let idx_shr1 = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
-            let idx_shr2 = _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5);
-            let idx_lane7 = _mm256_set1_epi32(7);
+            let lut_lo_raw = _mm_loadu_si128(scores_ptr.cast::<__m128i>());
+            let lut_hi_raw =
+                _mm_srli_si128::<6>(_mm_loadu_si128(scores_ptr.add(10).cast::<__m128i>()));
+            let v_bias8 = _mm_set1_epi8(params.q_bias);
+            let lut_lo = _mm_add_epi8(lut_lo_raw, v_bias8);
+            let lut_hi = _mm_add_epi8(lut_hi_raw, v_bias8);
+            let no_overflow_lo = _mm_cmpeq_epi8(lut_lo, _mm_adds_epi8(lut_lo_raw, v_bias8));
+            let no_overflow_hi = _mm_cmpeq_epi8(lut_hi, _mm_adds_epi8(lut_hi_raw, v_bias8));
+            if _mm_movemask_epi8(_mm_and_si128(no_overflow_lo, no_overflow_hi)) == 0xFFFF {
+                let v16 = _mm_set1_epi8(16);
+                let v_gap_open = _mm256_set1_epi32(params.gap_open);
+                let v_gap_ext = _mm256_set1_epi32(params.gap_ext);
+                let v_e_open = _mm256_set1_epi32(params.e_open);
+                let v_e_ext = _mm256_set1_epi32(params.e_ext);
+                let v_2e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(2));
+                let v_4e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(4));
+                let v_neg_inf = _mm256_set1_epi32(params.neg_inf);
 
-            let e_in0 = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
-            let mut v_e_in = _mm256_set1_epi32(e_in0);
-            let mut last_e_vec = v_neg_inf;
-            let mut last_h_curr = v_neg_inf;
+                let e_in0 = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
+                let mut v_e_prev = _mm256_set1_epi32(e_in0);
+                let mut v_prev_h_up = _mm256_set1_epi32(prev_h_diag);
+                let mut last_e_vec = v_neg_inf;
+                let mut last_h_curr = v_neg_inf;
 
-            // SAFETY: Loop condition `c + 8 <= inner_len` and `inner_len <= min(h_row.len() - 1, f_row.len() - 1)`
-            // guarantee that `c_ptr.add(c)` has at least 8 readable bytes (`c..c+8`), and both `h_ptr` and `f_ptr`
-            // have at least `c + 9` initialized `i32` elements (`0..=inner_len`), so unaligned 8-lane loads/stores
-            // at `h_ptr.add(c)` (`c..c+8`), `h_ptr.add(c + 1)` (`c+1..c+9`), and `f_ptr.add(c + 1)` (`c+1..c+9`),
-            // as well as scalar read `*h_ptr.add(c + 8)`, are strictly in-bounds.
-            while c + 8 <= inner_len {
-                let next_prev_h_diag = *h_ptr.add(c + 8);
+                // SAFETY: `simd_end = inner_len & !7` and `c < simd_end` with step 8 guarantee `c + 8 <= inner_len`,
+                // and `inner_len <= min(h_row.len() - 1, f_row.len() - 1)` guarantees that `c_ptr.add(c)` has at least
+                // 8 readable bytes (`c..c+8`) and both `h_ptr` and `f_ptr` have at least `c + 9` initialized `i32`
+                // elements (`0..=inner_len`), so unaligned 8-lane loads/stores at `h_ptr.add(c + 1)` and `f_ptr.add(c + 1)`
+                // are strictly in-bounds.
+                while c < simd_end {
+                    let h_up = _mm256_loadu_si256(h_ptr.add(c + 1).cast::<__m256i>());
+                    let h_diag = _mm256_alignr_epi8::<12>(
+                        h_up,
+                        _mm256_permute2x128_si256::<0x21>(v_prev_h_up, h_up),
+                    );
+                    v_prev_h_up = h_up;
 
-                let c_bytes = _mm_loadl_epi64(c_ptr.add(c).cast::<__m128i>());
-                let lo = _mm_shuffle_epi8(lut_lo, c_bytes);
-                let hi = _mm_shuffle_epi8(lut_hi, c_bytes);
-                let is_hi = _mm_cmpgt_epi8(c_bytes, v15);
-                let sub_i8 = _mm_blendv_epi8(lo, hi, is_hi);
-                let v_sub = _mm256_add_epi32(_mm256_cvtepi8_epi32(sub_i8), v_q_bias);
+                    let c_bytes = _mm_loadl_epi64(c_ptr.add(c).cast::<__m128i>());
+                    let idx_hi = _mm_sub_epi8(c_bytes, v16);
+                    let lo = _mm_shuffle_epi8(lut_lo, c_bytes);
+                    let hi = _mm_shuffle_epi8(lut_hi, idx_hi);
+                    let sub_i8 = _mm_blendv_epi8(hi, lo, idx_hi);
+                    let v_sub = _mm256_cvtepi8_epi32(sub_i8);
 
-                let h_diag_raw = _mm256_loadu_si256(h_ptr.add(c).cast::<__m256i>());
-                let h_diag = _mm256_blend_epi32(h_diag_raw, _mm256_set1_epi32(prev_h_diag), 0x01);
-                let h_up = _mm256_loadu_si256(h_ptr.add(c + 1).cast::<__m256i>());
-                let f_prev = _mm256_loadu_si256(f_ptr.add(c + 1).cast::<__m256i>());
+                    let f_prev = _mm256_loadu_si256(f_ptr.add(c + 1).cast::<__m256i>());
+                    let f_curr = _mm256_max_epi32(
+                        _mm256_add_epi32(f_prev, v_gap_ext),
+                        _mm256_add_epi32(h_up, v_gap_open),
+                    );
+                    _mm256_storeu_si256(f_ptr.add(c + 1).cast::<__m256i>(), f_curr);
 
-                let f_curr = _mm256_max_epi32(
-                    _mm256_add_epi32(f_prev, v_gap_ext),
-                    _mm256_add_epi32(h_up, v_gap_open),
-                );
-                _mm256_storeu_si256(f_ptr.add(c + 1).cast::<__m256i>(), f_curr);
+                    let diag = _mm256_add_epi32(h_diag, v_sub);
+                    let v_curr = _mm256_max_epi32(diag, f_curr);
 
-                let diag = _mm256_add_epi32(h_diag, v_sub);
-                let v_curr = _mm256_max_epi32(diag, f_curr);
+                    let v_open = _mm256_add_epi32(v_curr, v_e_open);
+                    let a = _mm256_alignr_epi8::<12>(
+                        v_open,
+                        _mm256_permute2x128_si256::<0x21>(v_e_prev, v_open),
+                    );
 
-                let v_open = _mm256_add_epi32(v_curr, v_e_open);
-                let v_open_shr1 = _mm256_permutevar8x32_epi32(v_open, idx_shr1);
-                let a = _mm256_blend_epi32(v_open_shr1, v_e_in, 0x01);
+                    let a_ext = _mm256_add_epi32(a, v_e_ext);
+                    let t1 = _mm256_alignr_epi8::<12>(
+                        a_ext,
+                        _mm256_permute2x128_si256::<0x21>(v_neg_inf, a_ext),
+                    );
+                    let s1 = _mm256_max_epi32(a, t1);
 
-                let a_ext = _mm256_add_epi32(a, v_e_ext);
-                let t1 =
-                    _mm256_blend_epi32(_mm256_permutevar8x32_epi32(a_ext, idx_shr1), v_neg_inf, 1);
-                let s1 = _mm256_max_epi32(a, t1);
+                    let s1_ext2 = _mm256_add_epi32(s1, v_2e_ext);
+                    let t2 = _mm256_alignr_epi8::<8>(
+                        s1_ext2,
+                        _mm256_permute2x128_si256::<0x21>(v_neg_inf, s1_ext2),
+                    );
+                    let s2 = _mm256_max_epi32(s1, t2);
 
-                let s1_ext2 = _mm256_add_epi32(s1, v_2e_ext);
-                let t2 = _mm256_blend_epi32(
-                    _mm256_permutevar8x32_epi32(s1_ext2, idx_shr2),
-                    v_neg_inf,
-                    0x03,
-                );
-                let s2 = _mm256_max_epi32(s1, t2);
+                    let s2_ext4 = _mm256_add_epi32(s2, v_4e_ext);
+                    let t4 = _mm256_permute2x128_si256::<0x20>(v_neg_inf, s2_ext4);
+                    let e_vec = _mm256_max_epi32(s2, t4);
 
-                let s2_ext4 = _mm256_add_epi32(s2, v_4e_ext);
-                let t4 = _mm256_permute2x128_si256::<0x20>(v_neg_inf, s2_ext4);
-                let e_vec = _mm256_max_epi32(s2, t4);
+                    let h_curr = _mm256_max_epi32(v_curr, e_vec);
+                    _mm256_storeu_si256(h_ptr.add(c + 1).cast::<__m256i>(), h_curr);
 
-                let h_curr = _mm256_max_epi32(v_curr, e_vec);
-                _mm256_storeu_si256(h_ptr.add(c + 1).cast::<__m256i>(), h_curr);
+                    v_e_prev = _mm256_max_epi32(
+                        _mm256_add_epi32(e_vec, v_e_ext),
+                        _mm256_add_epi32(h_curr, v_e_open),
+                    );
+                    last_e_vec = e_vec;
+                    last_h_curr = h_curr;
+                    c += 8;
+                }
 
-                let v_e_next = _mm256_max_epi32(
-                    _mm256_add_epi32(e_vec, v_e_ext),
-                    _mm256_add_epi32(h_curr, v_e_open),
-                );
-                v_e_in = _mm256_permutevar8x32_epi32(v_e_next, idx_lane7);
-                last_e_vec = e_vec;
-                last_h_curr = h_curr;
-                prev_h_diag = next_prev_h_diag;
-                c += 8;
+                prev_h_diag = _mm256_extract_epi32::<7>(v_prev_h_up);
+                e_val = _mm256_extract_epi32::<7>(last_e_vec);
+                h_left = _mm256_extract_epi32::<7>(last_h_curr);
             }
-
-            e_val = _mm256_extract_epi32::<7>(last_e_vec);
-            h_left = _mm256_extract_epi32::<7>(last_h_curr);
         }
     }
 
@@ -3375,6 +3384,167 @@ fn step_score_only_row_uniform_wasm_simd128(
         state.prev_h_diag = tail_state.prev_h_diag;
         state.e_val = tail_state.e_val;
         state.h_left = tail_state.h_left;
+    }
+}
+
+/// Branchless 16-lane `u16` bitmask hit accumulator (`INV-KMER-MULTISCORER-L1-1`).
+///
+/// Accumulates per-scorer exact 3-mer hit counts across 16 queries simultaneously
+/// using a 256-bit `AVX2` register (`16 x u16`), two 128-bit `wasm32` `simd128` registers
+/// (`2 x 8 x u16`), or a `[u16; 16]` array, eliminating data-dependent branch mispredictions.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct SimdBitmaskCounter16 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    counts: core::arch::x86_64::__m256i,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    lo: core::arch::wasm32::v128,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    hi: core::arch::wasm32::v128,
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    counts: [u16; 16],
+}
+
+impl SimdBitmaskCounter16 {
+    /// Creates a zero-initialized 16-lane `u16` bitmask hit accumulator.
+    #[inline]
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            // SAFETY: `target_feature = "avx2"` is enabled on this `x86_64` build.
+            let counts = unsafe { core::arch::x86_64::_mm256_setzero_si256() };
+            Self { counts }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let zero = core::arch::wasm32::u16x8_splat(0);
+            Self { lo: zero, hi: zero }
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            Self { counts: [0u16; 16] }
+        }
+    }
+
+    /// Branchlessly tests all 16 bits of `mask` in parallel and increments each lane `s in 0..16`
+    /// where `(mask & (1 << s)) != 0` by `1`.
+    #[inline]
+    pub(crate) fn accumulate_mask(&mut self, mask: u16) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use core::arch::x86_64::{
+                _mm256_and_si256, _mm256_cmpeq_epi16, _mm256_set1_epi16, _mm256_setr_epi16,
+                _mm256_sub_epi16,
+            };
+            // SAFETY: `target_feature = "avx2"` is enabled on this `x86_64` build; all operations
+            // are pure register-to-register `16 x u16` SIMD arithmetic.
+            unsafe {
+                let bit_masks = _mm256_setr_epi16(
+                    1 << 0,
+                    1 << 1,
+                    1 << 2,
+                    1 << 3,
+                    1 << 4,
+                    1 << 5,
+                    1 << 6,
+                    1 << 7,
+                    1 << 8,
+                    1 << 9,
+                    1 << 10,
+                    1 << 11,
+                    1 << 12,
+                    1 << 13,
+                    1 << 14,
+                    -32768i16,
+                );
+                let v_m = _mm256_set1_epi16(mask.cast_signed());
+                let v_hit = _mm256_cmpeq_epi16(_mm256_and_si256(v_m, bit_masks), bit_masks);
+                self.counts = _mm256_sub_epi16(self.counts, v_hit);
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::{u16x8, u16x8_eq, u16x8_splat, u16x8_sub, v128_and};
+            let mask_lo = u16x8(
+                1 << 0,
+                1 << 1,
+                1 << 2,
+                1 << 3,
+                1 << 4,
+                1 << 5,
+                1 << 6,
+                1 << 7,
+            );
+            let mask_hi = u16x8(
+                1 << 8,
+                1 << 9,
+                1 << 10,
+                1 << 11,
+                1 << 12,
+                1 << 13,
+                1 << 14,
+                1 << 15,
+            );
+            let v_m = u16x8_splat(mask);
+            let hit_lo = u16x8_eq(v128_and(v_m, mask_lo), mask_lo);
+            let hit_hi = u16x8_eq(v128_and(v_m, mask_hi), mask_hi);
+            self.lo = u16x8_sub(self.lo, hit_lo);
+            self.hi = u16x8_sub(self.hi, hit_hi);
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            for (i, slot) in self.counts.iter_mut().enumerate() {
+                *slot = slot.wrapping_add((mask >> i) & 1);
+            }
+        }
+    }
+
+    /// Writes the 16 accumulated `u16` counts into `out`.
+    #[inline]
+    #[cfg_attr(
+        any(
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ),
+        expect(
+            clippy::cast_ptr_alignment,
+            reason = "_mm256_storeu_si256 and v128_store support arbitrary unaligned byte addresses"
+        )
+    )]
+    pub(crate) fn store_into(&self, out: &mut [u16; 16]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use core::arch::x86_64::{__m256i, _mm256_storeu_si256};
+            // SAFETY: `out` is a mutable `[u16; 16]` (`32` bytes), so an unaligned 256-bit store is in-bounds.
+            unsafe {
+                _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), self.counts);
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::{v128, v128_store};
+            // SAFETY: `out` is a mutable `[u16; 16]` (`32` bytes), so two 128-bit stores at `0` and `8` are in-bounds.
+            unsafe {
+                v128_store(out.as_mut_ptr().cast::<v128>(), self.lo);
+                v128_store(out.as_mut_ptr().add(8).cast::<v128>(), self.hi);
+            }
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            *out = self.counts;
+        }
     }
 }
 
@@ -3888,5 +4058,34 @@ mod tests {
             assert_eq!(h_simd, h_scalar);
             assert_eq!(f_simd, f_scalar);
         }
+    }
+
+    #[test]
+    fn simd_bitmask_counter_16_accumulates_all_lanes_and_bit_patterns() {
+        let mut counter = SimdBitmaskCounter16::new();
+        let mut expected = [0u16; 16];
+        let mut out = [0u16; 16];
+        counter.store_into(&mut out);
+        assert_eq!(out, expected);
+
+        let masks = [
+            0u16, 0xFFFF, 0x5555, 0xAAAA, 0x00FF, 0xFF00, 0x8001, 0x0001, 0x8000,
+        ];
+        for &m in &masks {
+            counter.accumulate_mask(m);
+            for (lane, slot) in expected.iter_mut().enumerate() {
+                if (m & (1u16 << lane)) != 0 {
+                    *slot += 1;
+                }
+            }
+        }
+        for lane in 0..16 {
+            for _ in 0..=lane {
+                counter.accumulate_mask(1u16 << lane);
+                expected[lane] += 1;
+            }
+        }
+        counter.store_into(&mut out);
+        assert_eq!(out, expected);
     }
 }

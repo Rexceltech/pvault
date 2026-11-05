@@ -2,7 +2,9 @@
 
 use crate::blosum::FOLDSEEK_3DI_SCORES;
 use crate::packed::unpack_residue_at;
-use crate::simd::{max_u16_64, visit_packed_3di_5bit, visit_packed_residue_blocks_5bit};
+use crate::simd::{
+    SimdBitmaskCounter16, max_u16_64, visit_packed_3di_5bit, visit_packed_residue_blocks_5bit,
+};
 use crate::types::{CentroidPos, QueryPos, Residue, State3Di};
 use core::num::NonZeroU16;
 use core::ops::ControlFlow;
@@ -902,15 +904,17 @@ const _: () = assert!(core::mem::size_of::<MultiKmerPosting>() == 4);
 /// Fused L1-resident multi-seed $k$-mer prefilter scorer (`INV-KMER-MULTISCORER-L1-1`).
 ///
 /// Unpacks each 5-bit packed candidate centroid in a **single pass** (`1x` instead of `17x`),
-/// testing `union_e3_bits` (`4 KiB`) and `union_m5_bits` (`4 KiB`) in L1D cache before consulting
-/// the per-seed bitmask (`e3_scorer_masks`) or CSR posting list (`m5_head_offsets` + `m5_postings`).
+/// accumulating per-scorer exact 3-mer hit counts branchlessly in a 16-lane `u16` SIMD register
+/// via `e3_masks_lo` (`64 KiB`) and testing `union_m5_bits` (`4 KiB`) in L1D cache before
+/// consulting the CSR posting list (`m5_head_offsets` + `m5_postings`).
 #[derive(Clone, Debug)]
 pub struct MultiQueryKmerScorer {
     has_short_bypass: bool,
     query_lens: Vec<u16>,
     union_e3_bits: Box<[u64; Exact3Mer::BITSET_WORDS]>,
     union_m5_bits: Box<[u64; Murphy5Mer::BITSET_WORDS]>,
-    e3_scorer_masks: Vec<u32>,
+    e3_masks_lo: Box<[u16; Exact3Mer::SPACE]>,
+    e3_masks_hi: Option<Box<[u16; Exact3Mer::SPACE]>>,
     m5_head_offsets: Vec<u32>,
     m5_postings: Vec<MultiKmerPosting>,
 }
@@ -919,6 +923,14 @@ struct MultiHitAccumulator {
     e3_hits: [u16; MAX_MULTI_SCORERS],
     diag_presence_mask: u32,
     diag_hists: [DiagonalHistogram; MAX_MULTI_SCORERS],
+}
+
+struct MultiKmerScanState<'a> {
+    m5_bits: u16,
+    e3_bits: u16,
+    e3_lo: SimdBitmaskCounter16,
+    e3_hi: SimdBitmaskCounter16,
+    acc: &'a mut MultiHitAccumulator,
 }
 
 impl MultiHitAccumulator {
@@ -1024,21 +1036,39 @@ impl MultiQueryKmerScorer {
         let query_lens: Vec<u16> = indexed.iter().map(|ix| ix.query_len.get()).collect();
         let mut union_e3_bits = Box::new([0u64; Exact3Mer::BITSET_WORDS]);
         let mut union_m5_bits = Box::new([0u64; Murphy5Mer::BITSET_WORDS]);
-        let mut e3_scorer_masks = vec![0u32; Exact3Mer::SPACE];
+        let mut e3_masks_lo = Box::new([0u16; Exact3Mer::SPACE]);
+        let mut e3_masks_hi = (indexed.len() > 16).then(|| Box::new([0u16; Exact3Mer::SPACE]));
 
         for (s_idx, ix) in indexed.iter().enumerate() {
-            let s_bit = 1u32 << s_idx;
-            for (w_idx, &word) in ix.exact_3mer_bits.iter().enumerate() {
-                if word == 0 {
-                    continue;
+            if s_idx < 16 {
+                let s_bit = 1u16 << s_idx;
+                for (w_idx, &word) in ix.exact_3mer_bits.iter().enumerate() {
+                    if word == 0 {
+                        continue;
+                    }
+                    union_e3_bits[w_idx] |= word;
+                    let base_kmer = w_idx << 6;
+                    let mut rem = word;
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        e3_masks_lo[base_kmer + bit] |= s_bit;
+                    }
                 }
-                union_e3_bits[w_idx] |= word;
-                let base_kmer = w_idx << 6;
-                let mut rem = word;
-                while rem != 0 {
-                    let bit = rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    e3_scorer_masks[base_kmer + bit] |= s_bit;
+            } else if let Some(ref mut hi_table) = e3_masks_hi {
+                let s_bit = 1u16 << (s_idx - 16);
+                for (w_idx, &word) in ix.exact_3mer_bits.iter().enumerate() {
+                    if word == 0 {
+                        continue;
+                    }
+                    union_e3_bits[w_idx] |= word;
+                    let base_kmer = w_idx << 6;
+                    let mut rem = word;
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        hi_table[base_kmer + bit] |= s_bit;
+                    }
                 }
             }
         }
@@ -1050,7 +1080,8 @@ impl MultiQueryKmerScorer {
             query_lens,
             union_e3_bits,
             union_m5_bits,
-            e3_scorer_masks,
+            e3_masks_lo,
+            e3_masks_hi,
             m5_head_offsets,
             m5_postings,
         }
@@ -1145,20 +1176,22 @@ impl MultiQueryKmerScorer {
         }
 
         with_tls_multi_hit_acc(self.query_lens.len(), |acc| {
-            let mut m5_bits = 0u16;
-            let mut e3_bits = 0u16;
+            let mut state = MultiKmerScanState {
+                m5_bits: 0,
+                e3_bits: 0,
+                e3_lo: SimdBitmaskCounter16::new(),
+                e3_hi: SimdBitmaskCounter16::new(),
+                acc,
+            };
 
             let tail_start =
                 visit_packed_residue_blocks_5bit(packed_aa, centroid_len, |base, block| {
                     if base == 0 {
-                        let (m5, e3) =
-                            self.prime_first_4(block[0], block[1], block[2], block[3], acc);
-                        m5_bits = m5;
-                        e3_bits = e3;
-                        self.step_residue_primed(block[4], 4, &mut m5_bits, &mut e3_bits, acc);
-                        self.step_residue_primed(block[5], 5, &mut m5_bits, &mut e3_bits, acc);
-                        self.step_residue_primed(block[6], 6, &mut m5_bits, &mut e3_bits, acc);
-                        self.step_residue_primed(block[7], 7, &mut m5_bits, &mut e3_bits, acc);
+                        self.prime_first_4(block[0], block[1], block[2], block[3], &mut state);
+                        self.step_residue_primed(block[4], 4, &mut state);
+                        self.step_residue_primed(block[5], 5, &mut state);
+                        self.step_residue_primed(block[6], 6, &mut state);
+                        self.step_residue_primed(block[7], 7, &mut state);
                     } else {
                         for (k, res) in block.into_iter().enumerate() {
                             #[expect(
@@ -1166,13 +1199,7 @@ impl MultiQueryKmerScorer {
                                 reason = "block has fixed length 8, so k is in 0..8"
                             )]
                             let k_u16 = k as u16;
-                            self.step_residue_primed(
-                                res,
-                                base + k_u16,
-                                &mut m5_bits,
-                                &mut e3_bits,
-                                acc,
-                            );
+                            self.step_residue_primed(res, base + k_u16, &mut state);
                         }
                     }
                 });
@@ -1182,7 +1209,7 @@ impl MultiQueryKmerScorer {
                     let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
                         break;
                     };
-                    self.step_residue_primed(res, c_idx, &mut m5_bits, &mut e3_bits, acc);
+                    self.step_residue_primed(res, c_idx, &mut state);
                 }
             } else {
                 let mut m5_roller = RollingMurphy5Mer::new();
@@ -1191,22 +1218,33 @@ impl MultiQueryKmerScorer {
                     let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
                         break;
                     };
-                    self.step_residue(res, c_idx, &mut m5_roller, &mut e3_roller, acc);
+                    self.step_residue(res, c_idx, &mut m5_roller, &mut e3_roller, &mut state);
                 }
+            }
+
+            let mut e3_lo_arr = [0u16; 16];
+            state.e3_lo.store_into(&mut e3_lo_arr);
+            let lo_len = self.query_lens.len().min(16);
+            state.acc.e3_hits[..lo_len].copy_from_slice(&e3_lo_arr[..lo_len]);
+            if self.e3_masks_hi.is_some() {
+                let mut e3_hi_arr = [0u16; 16];
+                state.e3_hi.store_into(&mut e3_hi_arr);
+                let hi_len = self.query_lens.len().saturating_sub(16).min(16);
+                state.acc.e3_hits[16..16 + hi_len].copy_from_slice(&e3_hi_arr[..hi_len]);
             }
 
             let mut accepted = self.has_short_bypass;
             let mut best_score = PrefilterScore::default();
             let c_len_usize = usize::from(centroid_len);
             for (s_idx, &q_len) in self.query_lens.iter().enumerate() {
-                let best_diagonal_hits = if (acc.diag_presence_mask & (1u32 << s_idx)) != 0 {
-                    acc.diag_hists[s_idx].max_hits()
+                let best_diagonal_hits = if (state.acc.diag_presence_mask & (1u32 << s_idx)) != 0 {
+                    state.acc.diag_hists[s_idx].max_hits()
                 } else {
                     0
                 };
                 let score = PrefilterScore {
                     best_diagonal_hits,
-                    exact_3mer_hits: acc.e3_hits[s_idx],
+                    exact_3mer_hits: state.acc.e3_hits[s_idx],
                 };
                 let outcome = QueryKmerScorer::classify_score_for_lengths(
                     score,
@@ -1228,14 +1266,13 @@ impl MultiQueryKmerScorer {
     }
 
     #[inline]
-    fn record_e3_hit(&self, e3: Exact3Mer, acc: &mut MultiHitAccumulator) {
+    fn record_e3_hit(&self, e3: Exact3Mer, state: &mut MultiKmerScanState<'_>) {
         let (w, mask) = e3.word_and_mask();
         if (self.union_e3_bits[w] & mask) != 0 {
-            let mut m = self.e3_scorer_masks[e3.0 as usize];
-            while m != 0 {
-                let s = m.trailing_zeros() as usize;
-                m &= m - 1;
-                acc.e3_hits[s] = acc.e3_hits[s].saturating_add(1);
+            let idx = e3.0 as usize;
+            state.e3_lo.accumulate_mask(self.e3_masks_lo[idx]);
+            if let Some(ref hi_masks) = self.e3_masks_hi {
+                state.e3_hi.accumulate_mask(hi_masks[idx]);
             }
         }
     }
@@ -1263,46 +1300,38 @@ impl MultiQueryKmerScorer {
         r1: Residue,
         r2: Residue,
         r3: Residue,
-        acc: &mut MultiHitAccumulator,
-    ) -> (u16, u16) {
+        state: &mut MultiKmerScanState<'_>,
+    ) {
         let c0 = u16::from(r0.as_u8());
         let c1 = u16::from(r1.as_u8());
         let c2 = u16::from(r2.as_u8());
         let c3 = u16::from(r3.as_u8());
 
         let e3_2 = Exact3Mer(((c0 << 10) | (c1 << 5) | c2) & Exact3Mer::MASK);
-        self.record_e3_hit(e3_2, acc);
+        self.record_e3_hit(e3_2, state);
 
         let e3_3 = Exact3Mer(((c1 << 10) | (c2 << 5) | c3) & Exact3Mer::MASK);
-        self.record_e3_hit(e3_3, acc);
+        self.record_e3_hit(e3_3, state);
 
         let g0 = MurphyGroup::code_u16(r0);
         let g1 = MurphyGroup::code_u16(r1);
         let g2 = MurphyGroup::code_u16(r2);
         let g3 = MurphyGroup::code_u16(r3);
-        let m5_bits = (g0 << 9) | (g1 << 6) | (g2 << 3) | g3;
-
-        (m5_bits, e3_3.0)
+        state.m5_bits = (g0 << 9) | (g1 << 6) | (g2 << 3) | g3;
+        state.e3_bits = e3_3.0;
     }
 
     #[inline]
-    fn step_residue_primed(
-        &self,
-        res: Residue,
-        c_idx: u16,
-        m5_bits: &mut u16,
-        e3_bits: &mut u16,
-        acc: &mut MultiHitAccumulator,
-    ) {
+    fn step_residue_primed(&self, res: Residue, c_idx: u16, state: &mut MultiKmerScanState<'_>) {
         let code = u16::from(res.as_u8());
-        let next_e3 = ((*e3_bits << 5) | code) & Exact3Mer::MASK;
-        *e3_bits = next_e3;
-        self.record_e3_hit(Exact3Mer(next_e3), acc);
+        let next_e3 = ((state.e3_bits << 5) | code) & Exact3Mer::MASK;
+        state.e3_bits = next_e3;
+        self.record_e3_hit(Exact3Mer(next_e3), state);
 
         let grp = MurphyGroup::LUT_U16[(code as usize) & 31];
-        let next_m5 = ((*m5_bits << 3) | grp) & Murphy5Mer::MASK;
-        *m5_bits = next_m5;
-        self.record_m5_hit(Murphy5Mer(next_m5), CentroidPos(c_idx - 4), acc);
+        let next_m5 = ((state.m5_bits << 3) | grp) & Murphy5Mer::MASK;
+        state.m5_bits = next_m5;
+        self.record_m5_hit(Murphy5Mer(next_m5), CentroidPos(c_idx - 4), state.acc);
     }
 
     #[inline]
@@ -1312,10 +1341,10 @@ impl MultiQueryKmerScorer {
         c_idx: u16,
         m5_roller: &mut RollingMurphy5Mer,
         e3_roller: &mut RollingExact3Mer,
-        acc: &mut MultiHitAccumulator,
+        state: &mut MultiKmerScanState<'_>,
     ) {
         if let Some(e3) = e3_roller.push(res) {
-            self.record_e3_hit(e3, acc);
+            self.record_e3_hit(e3, state);
         }
         if let Some(m5) = m5_roller.push(res) {
             #[expect(
@@ -1323,7 +1352,7 @@ impl MultiQueryKmerScorer {
                 reason = "RollingMurphy5Mer::WINDOW is the constant 5, which fits in u16"
             )]
             let window_u16 = RollingMurphy5Mer::WINDOW as u16;
-            self.record_m5_hit(m5, CentroidPos(c_idx + 1 - window_u16), acc);
+            self.record_m5_hit(m5, CentroidPos(c_idx + 1 - window_u16), state.acc);
         }
     }
 }
@@ -1937,5 +1966,41 @@ mod multi_scorer_tests {
             assert_eq!(nested_single, res_1.1);
             assert_eq!(outer_single.exact_3mer_hits, 77);
         });
+    }
+
+    #[test]
+    fn multi_query_kmer_scorer_with_more_than_16_scorers_preserves_bitwise_parity() {
+        let base_seq = parse_seq("MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCP");
+        let mut queries: Vec<Vec<Residue>> = Vec::with_capacity(24);
+        for idx in 0..24usize {
+            let mut q = base_seq.clone();
+            for pos in (idx % 5..q.len()).step_by(5) {
+                q[pos] = Residue::ALL[(q[pos].as_usize() + idx + 1) % 20];
+            }
+            queries.push(q);
+        }
+        let indiv: Vec<QueryKmerScorer> = queries.iter().map(|q| QueryKmerScorer::new(q)).collect();
+        let multi = MultiQueryKmerScorer::from_scorers(&indiv);
+
+        for target in &queries {
+            let packed = pack_residues_5bit(target);
+            let t_len = u16::try_from(target.len()).expect("fits");
+            for &min_pct_id in &[12u8, 40, 60, 80] {
+                let actual = multi.evaluate_packed_centroid(&packed, t_len, min_pct_id);
+                let mut expected_accepted = false;
+                let mut expected_best = super::PrefilterScore::default();
+                for sc in &indiv {
+                    let out = sc.evaluate_packed_centroid(&packed, t_len, min_pct_id);
+                    if out.is_candidate() {
+                        expected_accepted = true;
+                        let s = out.score();
+                        if s > expected_best {
+                            expected_best = s;
+                        }
+                    }
+                }
+                assert_eq!(actual, (expected_accepted, expected_best));
+            }
+        }
     }
 }
