@@ -927,34 +927,46 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let mut specs: Vec<SyncmerBatchQuerySpec<'_>> = Vec::with_capacity(total_specs);
         let mut weights: Vec<u8> = Vec::with_capacity(total_specs);
 
-        specs.push(SyncmerBatchQuerySpec {
-            buckets: &query_buckets,
-            query_len: self.query.len(),
-            excluded_clusters: None,
-            shortlist_gate: SYNCMER_SHORTLIST_GATE,
-        });
-        weights.push(3);
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            SyncmerBatchQuerySpec {
+                buckets: &query_buckets,
+                query_len: self.query.len(),
+                excluded_clusters: Some(seen_clusters),
+                shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            },
+            3,
+        );
 
         for &idx in &syncmer_indices {
             let (s, e) = (csrs.seed_offsets[idx], csrs.seed_offsets[idx + 1]);
-            specs.push(SyncmerBatchQuerySpec {
-                buckets: &csrs.seed_data[s..e],
-                query_len: seed_centroids[idx].residues.len(),
-                excluded_clusters: None,
-                shortlist_gate: SYNCMER_SHORTLIST_GATE,
-            });
-            weights.push(2);
+            push_or_merge_pass2_syncmer_spec(
+                &mut specs,
+                &mut weights,
+                SyncmerBatchQuerySpec {
+                    buckets: &csrs.seed_data[s..e],
+                    query_len: seed_centroids[idx].residues.len(),
+                    excluded_clusters: Some(seen_clusters),
+                    shortlist_gate: SYNCMER_SHORTLIST_GATE,
+                },
+                2,
+            );
         }
 
         for c_idx in 0..csrs.num_cohorts {
             let (s, e) = (csrs.cohort_offsets[c_idx], csrs.cohort_offsets[c_idx + 1]);
-            specs.push(SyncmerBatchQuerySpec {
-                buckets: &csrs.cohort_data[s..e],
-                query_len: self.query.len(),
-                excluded_clusters: Some(seen_clusters),
-                shortlist_gate: SYNCMER_SHORTLIST_GATE,
-            });
-            weights.push(1);
+            push_or_merge_pass2_syncmer_spec(
+                &mut specs,
+                &mut weights,
+                SyncmerBatchQuerySpec {
+                    buckets: &csrs.cohort_data[s..e],
+                    query_len: self.query.len(),
+                    excluded_clusters: Some(seen_clusters),
+                    shortlist_gate: SYNCMER_SHORTLIST_GATE,
+                },
+                1,
+            );
         }
 
         if csrs.has_family_cohort {
@@ -962,22 +974,30 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 csrs.cohort_offsets[csrs.num_cohorts],
                 csrs.cohort_offsets[csrs.num_cohorts + 1],
             );
-            specs.push(SyncmerBatchQuerySpec {
-                buckets: &csrs.cohort_data[s..e],
+            push_or_merge_pass2_syncmer_spec(
+                &mut specs,
+                &mut weights,
+                SyncmerBatchQuerySpec {
+                    buckets: &csrs.cohort_data[s..e],
+                    query_len: self.query.len(),
+                    excluded_clusters: Some(seen_clusters),
+                    shortlist_gate: SYNCMER_SHORTLIST_GATE,
+                },
+                2,
+            );
+        }
+
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            SyncmerBatchQuerySpec {
+                buckets: &expanded_buckets,
                 query_len: self.query.len(),
                 excluded_clusters: Some(seen_clusters),
                 shortlist_gate: SYNCMER_SHORTLIST_GATE,
-            });
-            weights.push(2);
-        }
-
-        specs.push(SyncmerBatchQuerySpec {
-            buckets: &expanded_buckets,
-            query_len: self.query.len(),
-            excluded_clusters: Some(seen_clusters),
-            shortlist_gate: SYNCMER_SHORTLIST_GATE,
-        });
-        weights.push(2);
+            },
+            2,
+        );
 
         let batch_results =
             query_syncmer_shortlist_batch(syncmer_view, &specs, view, candidate_seqs);
@@ -1251,6 +1271,29 @@ fn interleave_local_and_external_seeds(
         }
     }
     seed_centroids
+}
+
+fn push_or_merge_pass2_syncmer_spec<'a>(
+    specs: &mut Vec<SyncmerBatchQuerySpec<'a>>,
+    weights: &mut Vec<u8>,
+    candidate_spec: SyncmerBatchQuerySpec<'a>,
+    weight: u8,
+) {
+    if candidate_spec.buckets.is_empty() {
+        return;
+    }
+    let cand_bounds = homolog_centroid_len_bounds(candidate_spec.query_len);
+    for (existing, existing_weight) in specs.iter().zip(weights.iter_mut()) {
+        if existing.buckets == candidate_spec.buckets
+            && existing.shortlist_gate == candidate_spec.shortlist_gate
+            && homolog_centroid_len_bounds(existing.query_len) == cand_bounds
+        {
+            *existing_weight = existing_weight.saturating_add(weight);
+            return;
+        }
+    }
+    specs.push(candidate_spec);
+    weights.push(weight);
 }
 
 #[inline]
@@ -2106,8 +2149,93 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
 #[cfg(test)]
 mod tests {
     use super::{
-        coalesce_and_cap_stage0_votes, select_frontier_seed_indices, select_strided_indices,
+        SYNCMER_SHORTLIST_GATE, SyncmerBatchQuerySpec, SyncmerBucketId,
+        coalesce_and_cap_stage0_votes, push_or_merge_pass2_syncmer_spec,
+        select_frontier_seed_indices, select_strided_indices,
     };
+
+    #[test]
+    fn test_push_or_merge_pass2_syncmer_spec_deduplicates_identical_buckets_and_bounds() {
+        let b0 = [
+            SyncmerBucketId::new(10).expect("valid"),
+            SyncmerBucketId::new(25).expect("valid"),
+        ];
+        let b0_dup = [
+            SyncmerBucketId::new(10).expect("valid"),
+            SyncmerBucketId::new(25).expect("valid"),
+        ];
+        let b1 = [SyncmerBucketId::new(99).expect("valid")];
+
+        let mut specs = Vec::new();
+        let mut weights = Vec::new();
+
+        // Empty buckets are ignored
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            SyncmerBatchQuerySpec {
+                buckets: &[],
+                query_len: 100,
+                excluded_clusters: None,
+                shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            },
+            3,
+        );
+        assert!(specs.is_empty());
+
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            SyncmerBatchQuerySpec {
+                buckets: &b0,
+                query_len: 100,
+                excluded_clusters: None,
+                shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            },
+            3,
+        );
+        // Identical buckets and query_len bounds -> merges weight (3 + 2 = 5)
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            SyncmerBatchQuerySpec {
+                buckets: &b0_dup,
+                query_len: 100,
+                excluded_clusters: None,
+                shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            },
+            2,
+        );
+        assert_eq!(specs.len(), 1);
+        assert_eq!(weights, vec![5]);
+
+        // Different query_len bounds -> kept separate
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            SyncmerBatchQuerySpec {
+                buckets: &b0_dup,
+                query_len: 300,
+                excluded_clusters: None,
+                shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            },
+            2,
+        );
+        // Different buckets -> kept separate
+        push_or_merge_pass2_syncmer_spec(
+            &mut specs,
+            &mut weights,
+            SyncmerBatchQuerySpec {
+                buckets: &b1,
+                query_len: 100,
+                excluded_clusters: None,
+                shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            },
+            1,
+        );
+        assert_eq!(specs.len(), 3);
+        assert_eq!(weights, vec![5, 2, 1]);
+    }
 
     #[test]
     fn test_select_strided_indices_bounds_and_monotonicity() {
