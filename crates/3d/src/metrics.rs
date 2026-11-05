@@ -623,6 +623,231 @@ fn solve_horn_unit_quaternion(cov: &[[f64; 3]; 3]) -> (UnitQuaternion, [[f64; 3]
     (unit_q, rot)
 }
 
+const MAX_TM_BITSET_WORDS: usize = 16;
+const MAX_TM_BITSET_RES: usize = MAX_TM_BITSET_WORDS * 64;
+const TM_CUTOFF_MULTIPLIERS: [f64; 4] = [4.0, 2.0, 1.0, 0.5];
+const MAX_TM_ITERATIONS: usize = 20;
+
+#[derive(Copy, Clone)]
+struct RigidSuperposition {
+    unit_q: UnitQuaternion,
+    rot: [[f64; 3]; 3],
+    trans: [f64; 3],
+}
+
+impl RigidSuperposition {
+    #[inline]
+    fn transform_point(&self, pt: [f32; 3]) -> [f64; 3] {
+        let bx = f64::from(pt[0]);
+        let by = f64::from(pt[1]);
+        let bz = f64::from(pt[2]);
+        [
+            self.rot[0][0] * bx + self.rot[0][1] * by + self.rot[0][2] * bz + self.trans[0],
+            self.rot[1][0] * bx + self.rot[1][1] * by + self.rot[1][2] * bz + self.trans[1],
+            self.rot[2][0] * bx + self.rot[2][1] * by + self.rot[2][2] * bz + self.trans[2],
+        ]
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct AlignmentSubsetMask {
+    words: [u64; MAX_TM_BITSET_WORDS],
+    count: usize,
+}
+
+impl AlignmentSubsetMask {
+    const EMPTY: Self = Self {
+        words: [0; MAX_TM_BITSET_WORDS],
+        count: 0,
+    };
+
+    #[inline]
+    fn insert(&mut self, idx: usize) {
+        let word_idx = idx >> 6;
+        if word_idx < MAX_TM_BITSET_WORDS {
+            let bit = 1u64 << (idx & 63);
+            if (self.words[word_idx] & bit) == 0 {
+                self.words[word_idx] |= bit;
+                self.count += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, idx: usize) -> bool {
+        let word_idx = idx >> 6;
+        word_idx < MAX_TM_BITSET_WORDS && (self.words[word_idx] & (1u64 << (idx & 63))) != 0
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Alignment length fits well within 53-bit f64 mantissa"
+)]
+fn fit_kabsch_slice(
+    aligned_q: &[BackboneResidueAtoms],
+    aligned_t: &[BackboneResidueAtoms],
+) -> RigidSuperposition {
+    let n = aligned_q.len().min(aligned_t.len());
+    let inv_n = 1.0 / (n as f64);
+    let mut mean_a = [0.0f64; 3];
+    let mut mean_b = [0.0f64; 3];
+    for idx in 0..n {
+        for axis in 0..3 {
+            mean_a[axis] += f64::from(aligned_q[idx].ca[axis]);
+            mean_b[axis] += f64::from(aligned_t[idx].ca[axis]);
+        }
+    }
+    for axis in 0..3 {
+        mean_a[axis] *= inv_n;
+        mean_b[axis] *= inv_n;
+    }
+
+    let mut cov = [[0.0f64; 3]; 3];
+    for idx in 0..n {
+        let xa = [
+            f64::from(aligned_q[idx].ca[0]) - mean_a[0],
+            f64::from(aligned_q[idx].ca[1]) - mean_a[1],
+            f64::from(aligned_q[idx].ca[2]) - mean_a[2],
+        ];
+        let yb = [
+            f64::from(aligned_t[idx].ca[0]) - mean_b[0],
+            f64::from(aligned_t[idx].ca[1]) - mean_b[1],
+            f64::from(aligned_t[idx].ca[2]) - mean_b[2],
+        ];
+        for row_p in 0..3 {
+            for col_q in 0..3 {
+                cov[row_p][col_q] += xa[row_p] * yb[col_q];
+            }
+        }
+    }
+
+    let (unit_q, rot) = solve_horn_unit_quaternion(&cov);
+    let mut trans = [0.0f64; 3];
+    for row in 0..3 {
+        trans[row] = mean_a[row]
+            - (rot[row][0] * mean_b[0] + rot[row][1] * mean_b[1] + rot[row][2] * mean_b[2]);
+    }
+    RigidSuperposition { unit_q, rot, trans }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Subset count <= 1024 fits well within 53-bit f64 mantissa"
+)]
+fn fit_kabsch_masked(
+    aligned_q: &[BackboneResidueAtoms],
+    aligned_t: &[BackboneResidueAtoms],
+    mask: &AlignmentSubsetMask,
+) -> Option<RigidSuperposition> {
+    if mask.count < 3 {
+        return None;
+    }
+    let limit = aligned_q.len().min(aligned_t.len()).min(MAX_TM_BITSET_RES);
+    let inv_n = 1.0 / (mask.count as f64);
+    let mut mean_a = [0.0f64; 3];
+    let mut mean_b = [0.0f64; 3];
+    for idx in 0..limit {
+        if mask.contains(idx) {
+            for axis in 0..3 {
+                mean_a[axis] += f64::from(aligned_q[idx].ca[axis]);
+                mean_b[axis] += f64::from(aligned_t[idx].ca[axis]);
+            }
+        }
+    }
+    for axis in 0..3 {
+        mean_a[axis] *= inv_n;
+        mean_b[axis] *= inv_n;
+    }
+
+    let mut cov = [[0.0f64; 3]; 3];
+    for idx in 0..limit {
+        if mask.contains(idx) {
+            let xa = [
+                f64::from(aligned_q[idx].ca[0]) - mean_a[0],
+                f64::from(aligned_q[idx].ca[1]) - mean_a[1],
+                f64::from(aligned_q[idx].ca[2]) - mean_a[2],
+            ];
+            let yb = [
+                f64::from(aligned_t[idx].ca[0]) - mean_b[0],
+                f64::from(aligned_t[idx].ca[1]) - mean_b[1],
+                f64::from(aligned_t[idx].ca[2]) - mean_b[2],
+            ];
+            for row_p in 0..3 {
+                for col_q in 0..3 {
+                    cov[row_p][col_q] += xa[row_p] * yb[col_q];
+                }
+            }
+        }
+    }
+
+    let (unit_q, rot) = solve_horn_unit_quaternion(&cov);
+    let mut trans = [0.0f64; 3];
+    for row in 0..3 {
+        trans[row] = mean_a[row]
+            - (rot[row][0] * mean_b[0] + rot[row][1] * mean_b[1] + rot[row][2] * mean_b[2]);
+    }
+    Some(RigidSuperposition { unit_q, rot, trans })
+}
+
+#[inline]
+fn evaluate_tm_and_collect_subset(
+    aligned_q: &[BackboneResidueAtoms],
+    aligned_t: &[BackboneResidueAtoms],
+    sup: &RigidSuperposition,
+    d0_sq: f64,
+    cutoff_sq: f64,
+) -> (AlignmentSubsetMask, f64) {
+    let num_res = aligned_q.len().min(aligned_t.len());
+    let mut mask = AlignmentSubsetMask::EMPTY;
+    let mut sum_tm = 0.0f64;
+    for idx in 0..num_res {
+        let b_rot = sup.transform_point(aligned_t[idx].ca);
+        let dx = f64::from(aligned_q[idx].ca[0]) - b_rot[0];
+        let dy = f64::from(aligned_q[idx].ca[1]) - b_rot[1];
+        let dz = f64::from(aligned_q[idx].ca[2]) - b_rot[2];
+        let d_sq = dx * dx + dy * dy + dz * dz;
+        sum_tm += 1.0 / (1.0 + d_sq / d0_sq);
+        if d_sq < cutoff_sq {
+            mask.insert(idx);
+        }
+    }
+    (mask, sum_tm)
+}
+
+fn refine_seed_superposition(
+    aligned_q: &[BackboneResidueAtoms],
+    aligned_t: &[BackboneResidueAtoms],
+    seed_sup: RigidSuperposition,
+    d0: f64,
+    d0_sq: f64,
+    best_sum_tm: &mut f64,
+    best_sup: &mut RigidSuperposition,
+) {
+    for mult in TM_CUTOFF_MULTIPLIERS {
+        let cutoff = mult * d0;
+        let cutoff_sq = cutoff * cutoff;
+        let mut sup = seed_sup;
+        let mut prev_mask = AlignmentSubsetMask::EMPTY;
+        for _iter in 0..MAX_TM_ITERATIONS {
+            let (mask, sum_tm) =
+                evaluate_tm_and_collect_subset(aligned_q, aligned_t, &sup, d0_sq, cutoff_sq);
+            if sum_tm > *best_sum_tm {
+                *best_sum_tm = sum_tm;
+                *best_sup = sup;
+            }
+            if mask.count < 3 || mask == prev_mask {
+                break;
+            }
+            prev_mask = mask;
+            let Some(next_sup) = fit_kabsch_masked(aligned_q, aligned_t, &mask) else {
+                break;
+            };
+            sup = next_sup;
+        }
+    }
+}
+
 /// Computes optimal proper rigid-body $C_\alpha$ superposition (`target_b` rotated/translated onto `ref_a`)
 /// via Horn's $4 \times 4$ symmetric quaternion eigensystem (`10` fixed Jacobi sweeps on the stack,
 /// zero heap allocations) alongside the Zhang-Skolnick TM-score normalized by `target_b.len().max(ref_a.len())`.
@@ -636,7 +861,8 @@ pub fn compute_kabsch_tm_score(
 }
 
 /// Computes optimal proper rigid-body $C_\alpha$ superposition over the $L_{\text{ali}}$ aligned pairs
-/// (`aligned_q`, `aligned_t`), while normalizing the Zhang-Skolnick length scale
+/// (`aligned_q`, `aligned_t`), retaining the global all-pair Kabsch RMSD (`superposed_rmsd`) while maximizing
+/// `tm_score` via Zhang & Skolnick (2004/2005) iterative distance-filtered Kabsch superposition normalized by
 /// `d_0(L_target) = max(0.5, 1.24 * cbrt(max(L_target, 15) - 15) - 1.8)`
 /// and outer `1 / L_target` sum by `target_norm_len.max(L_ali)` (`Zhang & Skolnick, 2004`, `INV-TMSCORE-TARGET-NORM`).
 #[must_use]
@@ -663,46 +889,7 @@ pub fn compute_kabsch_tm_score_normalized(
     }
 
     let inv_n = 1.0 / (num_res as f64);
-    let mut mean_a = [0.0f64; 3];
-    let mut mean_b = [0.0f64; 3];
-    for idx in 0..num_res {
-        for axis in 0..3 {
-            mean_a[axis] += f64::from(aligned_q[idx].ca[axis]);
-            mean_b[axis] += f64::from(aligned_t[idx].ca[axis]);
-        }
-    }
-    for axis in 0..3 {
-        mean_a[axis] *= inv_n;
-        mean_b[axis] *= inv_n;
-    }
-
-    let mut cov = [[0.0f64; 3]; 3];
-    for idx in 0..num_res {
-        let xa = [
-            f64::from(aligned_q[idx].ca[0]) - mean_a[0],
-            f64::from(aligned_q[idx].ca[1]) - mean_a[1],
-            f64::from(aligned_q[idx].ca[2]) - mean_a[2],
-        ];
-        let yb = [
-            f64::from(aligned_t[idx].ca[0]) - mean_b[0],
-            f64::from(aligned_t[idx].ca[1]) - mean_b[1],
-            f64::from(aligned_t[idx].ca[2]) - mean_b[2],
-        ];
-        for row_p in 0..3 {
-            for col_q in 0..3 {
-                cov[row_p][col_q] += xa[row_p] * yb[col_q];
-            }
-        }
-    }
-
-    let (unit_q, rot) = solve_horn_unit_quaternion(&cov);
-
-    // Translation t = mean_a - R * mean_b
-    let mut trans_f64 = [0.0f64; 3];
-    for row in 0..3 {
-        trans_f64[row] = mean_a[row]
-            - (rot[row][0] * mean_b[0] + rot[row][1] * mean_b[1] + rot[row][2] * mean_b[2]);
-    }
+    let initial_sup = fit_kabsch_slice(&aligned_q[..num_res], &aligned_t[..num_res]);
 
     // Zhang-Skolnick length scale d_0(L_target) and outer 1 / L_target normalization
     let norm_len = target_norm_len.max(num_res);
@@ -712,37 +899,75 @@ pub fn compute_kabsch_tm_score_normalized(
     let d0_sq = d0 * d0;
 
     let mut sum_sq_err = 0.0f64;
-    let mut sum_tm = 0.0f64;
+    let mut best_sum_tm = 0.0f64;
     for idx in 0..num_res {
-        let bx = f64::from(aligned_t[idx].ca[0]);
-        let by = f64::from(aligned_t[idx].ca[1]);
-        let bz = f64::from(aligned_t[idx].ca[2]);
-        let b_rot = [
-            rot[0][0] * bx + rot[0][1] * by + rot[0][2] * bz + trans_f64[0],
-            rot[1][0] * bx + rot[1][1] * by + rot[1][2] * bz + trans_f64[1],
-            rot[2][0] * bx + rot[2][1] * by + rot[2][2] * bz + trans_f64[2],
-        ];
+        let b_rot = initial_sup.transform_point(aligned_t[idx].ca);
         let dx = f64::from(aligned_q[idx].ca[0]) - b_rot[0];
         let dy = f64::from(aligned_q[idx].ca[1]) - b_rot[1];
         let dz = f64::from(aligned_q[idx].ca[2]) - b_rot[2];
         let d_sq = dx * dx + dy * dy + dz * dz;
         sum_sq_err += d_sq;
-        sum_tm += 1.0 / (1.0 + d_sq / d0_sq);
+        best_sum_tm += 1.0 / (1.0 + d_sq / d0_sq);
     }
 
     let superposed_rmsd = (sum_sq_err * inv_n).max(0.0).sqrt() as f32;
-    let tm_score = (sum_tm * inv_norm_len).clamp(0.0, 1.0) as f32;
+    let mut best_sup = initial_sup;
+
+    // Zhang & Skolnick (2004/2005) iterative distance-filtered superposition over multi-scale seed fragments
+    if num_res >= 4 && sum_sq_err > 1e-10 {
+        let raw_lengths = [num_res, (num_res / 2).max(4), (num_res / 4).max(4)];
+        let mut seed_lengths = [0usize; 3];
+        let mut num_seed_lengths = 0usize;
+        for len in raw_lengths {
+            let clamped = len.min(num_res);
+            if clamped >= 4 && !seed_lengths[..num_seed_lengths].contains(&clamped) {
+                seed_lengths[num_seed_lengths] = clamped;
+                num_seed_lengths += 1;
+            }
+        }
+
+        for &seed_len in &seed_lengths[..num_seed_lengths] {
+            let stride = (seed_len / 4).max(1);
+            let max_start = num_res - seed_len;
+            let mut start = 0usize;
+            loop {
+                let seed_sup = if start == 0 && seed_len == num_res {
+                    initial_sup
+                } else {
+                    fit_kabsch_slice(
+                        &aligned_q[start..start + seed_len],
+                        &aligned_t[start..start + seed_len],
+                    )
+                };
+                refine_seed_superposition(
+                    &aligned_q[..num_res],
+                    &aligned_t[..num_res],
+                    seed_sup,
+                    d0,
+                    d0_sq,
+                    &mut best_sum_tm,
+                    &mut best_sup,
+                );
+                if start >= max_start {
+                    break;
+                }
+                start = (start + stride).min(max_start);
+            }
+        }
+    }
+
+    let tm_score = (best_sum_tm * inv_norm_len).clamp(0.0, 1.0) as f32;
     let fold_class = FoldSimilarityClass::from_tm_score(tm_score);
 
     KabschTmReport {
         superposed_rmsd,
         tm_score,
         fold_class,
-        rotation: unit_q,
+        rotation: best_sup.unit_q,
         translation: [
-            trans_f64[0] as f32,
-            trans_f64[1] as f32,
-            trans_f64[2] as f32,
+            best_sup.trans[0] as f32,
+            best_sup.trans[1] as f32,
+            best_sup.trans[2] as f32,
         ],
     }
 }
@@ -874,5 +1099,68 @@ mod tests {
                 assert!((mid_pos[row][col] - mid_neg[row][col]).abs() < 1e-5);
             }
         }
+    }
+
+    #[test]
+    fn test_iterative_tm_align_hinged_domains_exceeds_single_kabsch() {
+        let len = 80usize;
+        let ref_chain = build_synthetic_chain(len, 0);
+
+        // Identical structures preserve superposed_rmsd == 0.0 and tm_score == 1.0
+        let self_report = compute_kabsch_tm_score(&ref_chain, &ref_chain);
+        assert!(self_report.superposed_rmsd < 1e-5);
+        assert!((self_report.tm_score - 1.0).abs() < 1e-6);
+
+        // Construct a two-domain variant where Domain 1 (residues 0..56) is intact
+        // and Domain 2 / C-terminal flexible hinge (residues 56..80) is displaced by a rigid hinge rotation + shift.
+        let mut hinged_chain = ref_chain.clone();
+        let pivot = ref_chain[55].ca;
+        let (sin_h, cos_h) = (0.85f32).sin_cos();
+        for atom in &mut hinged_chain[56..] {
+            for pt in [&mut atom.n, &mut atom.ca, &mut atom.c, &mut atom.o, &mut atom.cb] {
+                let dx = pt[0] - pivot[0];
+                let dy = pt[1] - pivot[1];
+                let dz = pt[2] - pivot[2];
+                pt[0] = pivot[0] + dx * cos_h - dy * sin_h + 14.0;
+                pt[1] = pivot[1] + dx * sin_h + dy * cos_h - 11.0;
+                pt[2] = pivot[2] + dz + 9.0;
+            }
+        }
+
+        // Compute the single unweighted all-pair Kabsch TM-score baseline
+        let single_sup = fit_kabsch_slice(&ref_chain, &hinged_chain);
+        let l_eff = (len.max(15) as f64) - 15.0;
+        let d0 = (1.24 * l_eff.cbrt() - 1.8).max(0.5);
+        let d0_sq = d0 * d0;
+        let mut single_sum_sq = 0.0f64;
+        let mut single_sum_tm = 0.0f64;
+        for idx in 0..len {
+            let b_rot = single_sup.transform_point(hinged_chain[idx].ca);
+            let dx = f64::from(ref_chain[idx].ca[0]) - b_rot[0];
+            let dy = f64::from(ref_chain[idx].ca[1]) - b_rot[1];
+            let dz = f64::from(ref_chain[idx].ca[2]) - b_rot[2];
+            let d_sq = dx * dx + dy * dy + dz * dz;
+            single_sum_sq += d_sq;
+            single_sum_tm += 1.0 / (1.0 + d_sq / d0_sq);
+        }
+        let expected_rmsd = (single_sum_sq / (len as f64)).sqrt() as f32;
+        let single_kabsch_tm = (single_sum_tm / (len as f64)) as f32;
+
+        let report = compute_kabsch_tm_score(&ref_chain, &hinged_chain);
+        assert!(
+            (report.superposed_rmsd - expected_rmsd).abs() < 1e-5,
+            "Global all-pair RMSD must be preserved: expected {expected_rmsd}, got {}",
+            report.superposed_rmsd
+        );
+        assert!(
+            report.tm_score > single_kabsch_tm + 0.12,
+            "Iterative TM-align ({}) must strictly exceed single unweighted Kabsch TM-score ({single_kabsch_tm}) on hinged multi-domain structure",
+            report.tm_score
+        );
+        assert!(
+            report.tm_score >= 0.70,
+            "70% intact domain should achieve TM-score >= 0.70 when locked onto Domain 1, got {}",
+            report.tm_score
+        );
     }
 }
