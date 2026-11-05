@@ -82,6 +82,7 @@ struct ProjectedMutatedSite {
 #[derive(Clone, Debug)]
 struct MutatedSitesScan {
     sites: Vec<ProjectedMutatedSite>,
+    total_mutated_positions: u16,
     delta_e_indep: f32,
     ultraconserved_violations: u16,
     worst_single: Option<ProjectedMutatedSite>,
@@ -155,10 +156,6 @@ impl HoistedClusterEpistasisTable {
     /// Evaluates a single candidate construct against the hoisted table with zero `.pvpack` I/O,
     /// producing a `ConstructFitnessSummary` bit-identical (`0.0` ULP) to [`VaultEpistasisExt::evaluate_construct_fitness`].
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Mutated site count is capped at 32, which fits in u16"
-    )]
     pub fn evaluate_construct_residues(
         &self,
         construct_residues: &[Residue],
@@ -167,15 +164,14 @@ impl HoistedClusterEpistasisTable {
         if c_len == 0 || construct_residues.is_empty() || self.dms_delta_e.len() != c_len {
             return ConstructFitnessSummary::default();
         }
-        let construct_at_col = self.project_construct_to_centroid(construct_residues);
-        let scan = self.collect_mutated_sites(&construct_at_col);
+        let scan = self.scan_construct_mutations(construct_residues);
         if scan.sites.is_empty() {
             return ConstructFitnessSummary::default();
         }
         let (delta_e_epistatic, _) = self.compute_epistatic_sum_and_worst_defect(&scan.sites);
         let delta_e_total = scan.delta_e_indep + delta_e_epistatic;
         ConstructFitnessSummary {
-            mutated_positions: scan.sites.len() as u16,
+            mutated_positions: scan.total_mutated_positions,
             delta_e_indep: scan.delta_e_indep,
             delta_e_epistatic,
             delta_e_total,
@@ -187,7 +183,7 @@ impl HoistedClusterEpistasisTable {
     /// and returns a deterministic leaderboard sorted descending by `composite_score` ($\Delta E_{\text{total}}$).
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "Batch size <= 128 and mutated site counts <= 4096 fit in u16"
+        reason = "Batch size <= 128 fits in u16"
     )]
     pub fn evaluate_construct_batch(
         &self,
@@ -206,8 +202,7 @@ impl HoistedClusterEpistasisTable {
         let mut entries = Vec::with_capacity(construct_seqs.len());
         for (idx, raw_entry) in construct_seqs.iter().enumerate() {
             let (label, residues) = parse_labeled_construct_sequence(raw_entry, idx)?;
-            let construct_at_col = self.project_construct_to_centroid(&residues);
-            let scan = self.collect_mutated_sites(&construct_at_col);
+            let scan = self.scan_construct_mutations(&residues);
             let (delta_e_epistatic, worst_pair) =
                 self.compute_epistatic_sum_and_worst_defect(&scan.sites);
             let composite_score = scan.delta_e_indep + delta_e_epistatic;
@@ -217,7 +212,7 @@ impl HoistedClusterEpistasisTable {
                 rank: 0,
                 construct_idx: idx as u16,
                 construct_label: label,
-                mutated_sites: scan.sites.len() as u16,
+                mutated_sites: scan.total_mutated_positions,
                 composite_score,
                 delta_log_odds: scan.delta_e_indep,
                 epistatic_penalty: delta_e_epistatic,
@@ -332,8 +327,73 @@ impl HoistedClusterEpistasisTable {
         })
     }
 
+    fn scan_construct_mutations(&self, construct_residues: &[Residue]) -> MutatedSitesScan {
+        if construct_residues.len() == self.centroid_residues.len() {
+            let mut sites = Vec::new();
+            let mut total_mutated_positions = 0u16;
+            let mut delta_e_indep = 0.0f32;
+            let mut ultraconserved_violations = 0u16;
+            let mut worst_single: Option<ProjectedMutatedSite> = None;
+
+            for (col_idx, (&wt_aa, &mut_aa)) in self
+                .centroid_residues
+                .iter()
+                .zip(construct_residues.iter())
+                .enumerate()
+            {
+                if mut_aa != wt_aa {
+                    total_mutated_positions = total_mutated_positions.saturating_add(1);
+                    let mut_idx = mut_aa.as_usize().min(19);
+                    let site_delta = self.dms_delta_e[col_idx][mut_idx];
+                    delta_e_indep += site_delta;
+
+                    if self
+                        .ultraconserved_flags
+                        .get(col_idx)
+                        .copied()
+                        .unwrap_or(false)
+                        && mut_aa
+                            != self
+                                .dominant_residues
+                                .get(col_idx)
+                                .copied()
+                                .unwrap_or(wt_aa)
+                    {
+                        ultraconserved_violations = ultraconserved_violations.saturating_add(1);
+                    }
+
+                    let candidate_site = ProjectedMutatedSite {
+                        col_idx,
+                        wt_aa,
+                        mut_aa,
+                        indep_delta_e: site_delta,
+                    };
+                    if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                        worst_single = Some(candidate_site);
+                    }
+
+                    if sites.len() < 32 {
+                        sites.push(candidate_site);
+                    }
+                }
+            }
+
+            MutatedSitesScan {
+                sites,
+                total_mutated_positions,
+                delta_e_indep,
+                ultraconserved_violations,
+                worst_single,
+            }
+        } else {
+            let construct_at_col = self.project_construct_to_centroid(construct_residues);
+            self.collect_mutated_sites(&construct_at_col)
+        }
+    }
+
     fn collect_mutated_sites(&self, construct_at_col: &[Option<Residue>]) -> MutatedSitesScan {
         let mut sites = Vec::new();
+        let mut total_mutated_positions = 0u16;
         let mut delta_e_indep = 0.0f32;
         let mut ultraconserved_violations = 0u16;
         let mut worst_single: Option<ProjectedMutatedSite> = None;
@@ -347,6 +407,7 @@ impl HoistedClusterEpistasisTable {
             if let Some(mut_aa) = *maybe_mut
                 && mut_aa != wt_aa
             {
+                total_mutated_positions = total_mutated_positions.saturating_add(1);
                 let mut_idx = mut_aa.as_usize().min(19);
                 let site_delta = self.dms_delta_e[col_idx][mut_idx];
                 delta_e_indep += site_delta;
@@ -384,6 +445,7 @@ impl HoistedClusterEpistasisTable {
 
         MutatedSitesScan {
             sites,
+            total_mutated_positions,
             delta_e_indep,
             ultraconserved_violations,
             worst_single,
@@ -1168,11 +1230,6 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
 
     /// Evaluates the zero-shot epistatic mutational fitness ($\Delta E_{\text{indep}} + \Delta E_{\text{epistatic}}$)
     /// of `construct_residues` relative to `cluster_id` and its clade conservation profile.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::too_many_lines,
-        reason = "Epistatic log-likelihood sums fit in f32 and mutated_positions <= 32 fits in u16"
-    )]
     fn evaluate_construct_fitness(
         &self,
         cluster_id: ClusterId,
@@ -1185,154 +1242,25 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             return Ok(ConstructFitnessSummary::default());
         }
 
-        // Map construct residues onto centroid columns
-        let mut construct_at_col: Vec<Option<Residue>> = vec![None; c_len];
-        if construct_residues.len() == c_len {
-            for (c, &r) in construct_residues.iter().enumerate() {
-                construct_at_col[c] = Some(r);
-            }
-        } else {
-            let aln = align_query_to_centroid(&profile.residues, construct_residues);
-            let mut ins_dummy = vec![0u16; c_len];
-            project_delta_columns(
-                &profile.residues,
-                &aln.query_to_centroid,
-                &mut construct_at_col,
-                &mut ins_dummy,
-            );
-        }
-
-        // Collect mutated positions (col_idx, wt_aa, mut_aa)
-        let mut site_masks: Vec<SiteSampledMasks> = Vec::new();
-        let mut delta_e_indep = 0.0f32;
-        for (col_idx, (&wt_aa, maybe_mut)) in profile
-            .residues
-            .iter()
-            .zip(construct_at_col.iter())
-            .enumerate()
-        {
-            if let Some(mut_aa) = *maybe_mut
-                && mut_aa != wt_aa
-            {
-                let mut_idx = mut_aa.as_usize().min(19);
-                delta_e_indep += clade_profile.columns[col_idx].dms_delta_e[mut_idx];
-                if site_masks.len() < 32 {
-                    site_masks.push(SiteSampledMasks {
-                        col_idx,
-                        wt_byte: wt_aa.as_u8(),
-                        mut_byte: mut_aa.as_u8(),
-                        wt_mask: SampledRowBitmask::default(),
-                        mut_mask: SampledRowBitmask::default(),
-                        non_gap_mask: SampledRowBitmask::default(),
-                    });
-                }
-            }
-        }
-
+        let construct_at_col =
+            project_residues_onto_centroid(&profile.residues, construct_residues);
+        let (mut site_masks, total_mutated_positions, delta_e_indep) =
+            collect_unhoisted_mutated_sites(&profile.residues, clade_profile, &construct_at_col);
         if site_masks.is_empty() {
             return Ok(ConstructFitnessSummary::default());
         }
 
-        let mut delta_e_epistatic = 0.0f32;
-        if site_masks.len() >= 2
-            && let Some(meta) = self.cluster_meta(cluster_id)
-            && meta.member_count > 1
-            && let Some(extent) = meta.delta_extent()
-            && let Ok(block_bytes) = self.storage().fetch_extent(extent)
-        {
-            let view = self.index_view();
-            let tables = &view.header().global_rans_cdfs;
-            let luts = self.decode_luts();
-            let k = site_masks.len();
-            let max_mut_col = site_masks[k - 1].col_idx;
-            let mut sampled_rows = 0usize;
-            let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; max_mut_col + 1];
-
-            for raw_id in meta.seq_id_range().take(MAX_EPISTASIS_SAMPLED_ROWS) {
-                let Some(seq_id) = SeqId::new(raw_id) else {
-                    continue;
-                };
-                let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
-                    continue;
-                };
-                match role {
-                    ClusterMemberRole::Centroid => {
-                        for site in &mut site_masks {
-                            let b = profile.residues[site.col_idx].as_u8();
-                            if b < 20 {
-                                site.non_gap_mask.set(sampled_rows);
-                            }
-                            if b == site.mut_byte {
-                                site.mut_mask.set(sampled_rows);
-                            }
-                            if b == site.wt_byte {
-                                site.wt_mask.set(sampled_rows);
-                            }
-                        }
-                        sampled_rows += 1;
-                    }
-                    ClusterMemberRole::DeltaRecord { .. } => {
-                        let ctx = DeltaDecodeContext {
-                            tables,
-                            luts,
-                            centroid: &profile.residues,
-                            col_entropy_bins: &profile.entropy_bins,
-                            pct_id_to_centroid: entry.pct_id_to_centroid,
-                        };
-                        if let Some(rec) = role.slice_from_block(&block_bytes)
-                            && decode_record_to_centroid_columns_prefix_with_lut_into(
-                                &ctx,
-                                rec,
-                                &mut col_bytes_buf,
-                                max_mut_col,
-                            )
-                            .is_ok()
-                        {
-                            for site in &mut site_masks {
-                                let b = col_bytes_buf[site.col_idx];
-                                if b < 20 {
-                                    site.non_gap_mask.set(sampled_rows);
-                                }
-                                if b == site.mut_byte {
-                                    site.mut_mask.set(sampled_rows);
-                                }
-                                if b == site.wt_byte {
-                                    site.wt_mask.set(sampled_rows);
-                                }
-                            }
-                            sampled_rows += 1;
-                        }
-                    }
-                }
-            }
-
-            for a in 0..k {
-                let site_a = site_masks[a];
-                for site_b in site_masks.iter().skip(a + 1) {
-                    let n_ij = site_a.non_gap_mask.and_popcnt(site_b.non_gap_mask);
-                    if n_ij == 0 {
-                        continue;
-                    }
-                    let c_mut_a = site_a.mut_mask.and_popcnt(site_b.non_gap_mask);
-                    let c_mut_b = site_b.mut_mask.and_popcnt(site_a.non_gap_mask);
-                    let c_mut_ab = site_a.mut_mask.and_popcnt(site_b.mut_mask);
-
-                    let c_wt_a = site_a.wt_mask.and_popcnt(site_b.non_gap_mask);
-                    let c_wt_b = site_b.wt_mask.and_popcnt(site_a.non_gap_mask);
-                    let c_wt_ab = site_a.wt_mask.and_popcnt(site_b.wt_mask);
-
-                    let mut_log2 = pairwise_epistatic_log2_bits(c_mut_ab, c_mut_a, c_mut_b, n_ij);
-                    let wt_log2 = pairwise_epistatic_log2_bits(c_wt_ab, c_wt_a, c_wt_b, n_ij);
-                    let j_term = (mut_log2 - wt_log2).clamp(-2.5, 2.5);
-                    delta_e_epistatic += 0.25 * j_term;
-                }
-            }
-        }
+        let delta_e_epistatic = if site_masks.len() >= 2 {
+            populate_unhoisted_site_masks(self, cluster_id, &profile, &mut site_masks);
+            sum_unhoisted_pairwise_epistasis(&site_masks)
+        } else {
+            0.0
+        };
 
         let delta_e_total = delta_e_indep + delta_e_epistatic;
         let effect_class = MutationalEffectClass::from_delta_e(delta_e_total);
         Ok(ConstructFitnessSummary {
-            mutated_positions: site_masks.len() as u16,
+            mutated_positions: total_mutated_positions,
             delta_e_indep,
             delta_e_epistatic,
             delta_e_total,
@@ -1402,6 +1330,207 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
     }
 }
 
+fn project_residues_onto_centroid(
+    centroid_residues: &[Residue],
+    construct_residues: &[Residue],
+) -> Vec<Option<Residue>> {
+    let c_len = centroid_residues.len();
+    let mut construct_at_col: Vec<Option<Residue>> = vec![None; c_len];
+    if construct_residues.len() == c_len {
+        for (c, &r) in construct_residues.iter().enumerate() {
+            construct_at_col[c] = Some(r);
+        }
+    } else {
+        let aln = align_query_to_centroid(centroid_residues, construct_residues);
+        let mut ins_dummy = vec![0u16; c_len];
+        project_delta_columns(
+            centroid_residues,
+            &aln.query_to_centroid,
+            &mut construct_at_col,
+            &mut ins_dummy,
+        );
+    }
+    construct_at_col
+}
+
+fn collect_unhoisted_mutated_sites(
+    centroid_residues: &[Residue],
+    clade_profile: &CladeConservationProfile,
+    construct_at_col: &[Option<Residue>],
+) -> (Vec<SiteSampledMasks>, u16, f32) {
+    let mut site_masks: Vec<SiteSampledMasks> = Vec::new();
+    let mut total_mutated_positions = 0u16;
+    let mut delta_e_indep = 0.0f32;
+    for (col_idx, (&wt_aa, maybe_mut)) in centroid_residues
+        .iter()
+        .zip(construct_at_col.iter())
+        .enumerate()
+    {
+        if let Some(mut_aa) = *maybe_mut
+            && mut_aa != wt_aa
+        {
+            total_mutated_positions = total_mutated_positions.saturating_add(1);
+            let mut_idx = mut_aa.as_usize().min(19);
+            delta_e_indep += clade_profile.columns[col_idx].dms_delta_e[mut_idx];
+            if site_masks.len() < 32 {
+                site_masks.push(SiteSampledMasks {
+                    col_idx,
+                    wt_byte: wt_aa.as_u8(),
+                    mut_byte: mut_aa.as_u8(),
+                    wt_mask: SampledRowBitmask::default(),
+                    mut_mask: SampledRowBitmask::default(),
+                    non_gap_mask: SampledRowBitmask::default(),
+                });
+            }
+        }
+    }
+    (site_masks, total_mutated_positions, delta_e_indep)
+}
+
+/// Samples up to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`256`) sequence IDs across `seq_range`
+/// using deterministic even striding `(0..sample_n).map(|s| (s * member_count) / sample_n)`.
+fn sample_strided_cluster_seq_ids(
+    seq_range: core::ops::Range<u32>,
+    filtered_seqs: Option<&RoaringBitmap>,
+) -> Vec<u32> {
+    if let Some(bm) = filtered_seqs {
+        let all: Vec<u32> = bm.range(seq_range).collect();
+        let member_count = all.len();
+        if member_count <= MAX_EPISTASIS_SAMPLED_ROWS {
+            return all;
+        }
+        let sample_n = MAX_EPISTASIS_SAMPLED_ROWS;
+        (0..sample_n)
+            .map(|s| all[(s * member_count) / sample_n])
+            .collect()
+    } else {
+        let member_count = seq_range.len();
+        if member_count <= MAX_EPISTASIS_SAMPLED_ROWS {
+            return seq_range.collect();
+        }
+        let sample_n = MAX_EPISTASIS_SAMPLED_ROWS;
+        (0..sample_n)
+            .map(|s| {
+                let offset = u32::try_from((s * member_count) / sample_n).unwrap_or(0);
+                seq_range.start + offset
+            })
+            .collect()
+    }
+}
+
+fn populate_unhoisted_site_masks<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    profile: &pvault_storage::reader::CentroidProfile,
+    site_masks: &mut [SiteSampledMasks],
+) {
+    let Some(meta) = reader.cluster_meta(cluster_id) else {
+        return;
+    };
+    if meta.member_count <= 1 {
+        return;
+    }
+    let Some(extent) = meta.delta_extent() else {
+        return;
+    };
+    let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
+        return;
+    };
+
+    let view = reader.index_view();
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+    let max_mut_col = site_masks.last().map_or(0, |s| s.col_idx);
+    let mut sampled_rows = 0usize;
+    let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; max_mut_col + 1];
+
+    for raw_id in sample_strided_cluster_seq_ids(meta.seq_id_range(), None) {
+        if sampled_rows >= MAX_EPISTASIS_SAMPLED_ROWS {
+            break;
+        }
+        let Some(seq_id) = SeqId::new(raw_id) else {
+            continue;
+        };
+        let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
+            continue;
+        };
+        match role {
+            ClusterMemberRole::Centroid => {
+                for site in &mut *site_masks {
+                    let b = profile.residues[site.col_idx].as_u8();
+                    if b < 20 {
+                        site.non_gap_mask.set(sampled_rows);
+                    }
+                    if b == site.mut_byte {
+                        site.mut_mask.set(sampled_rows);
+                    }
+                    if b == site.wt_byte {
+                        site.wt_mask.set(sampled_rows);
+                    }
+                }
+                sampled_rows += 1;
+            }
+            ClusterMemberRole::DeltaRecord { .. } => {
+                let ctx = DeltaDecodeContext {
+                    tables,
+                    luts,
+                    centroid: &profile.residues,
+                    col_entropy_bins: &profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                if let Some(rec) = role.slice_from_block(&block_bytes)
+                    && decode_record_to_centroid_columns_prefix_with_lut_into(
+                        &ctx,
+                        rec,
+                        &mut col_bytes_buf,
+                        max_mut_col,
+                    )
+                    .is_ok()
+                {
+                    for site in &mut *site_masks {
+                        let b = col_bytes_buf[site.col_idx];
+                        if b < 20 {
+                            site.non_gap_mask.set(sampled_rows);
+                        }
+                        if b == site.mut_byte {
+                            site.mut_mask.set(sampled_rows);
+                        }
+                        if b == site.wt_byte {
+                            site.wt_mask.set(sampled_rows);
+                        }
+                    }
+                    sampled_rows += 1;
+                }
+            }
+        }
+    }
+}
+
+fn sum_unhoisted_pairwise_epistasis(site_masks: &[SiteSampledMasks]) -> f32 {
+    let mut delta_e_epistatic = 0.0f32;
+    for (a, &site_a) in site_masks.iter().enumerate() {
+        for site_b in site_masks.iter().skip(a + 1) {
+            let n_ij = site_a.non_gap_mask.and_popcnt(site_b.non_gap_mask);
+            if n_ij == 0 {
+                continue;
+            }
+            let c_mut_a = site_a.mut_mask.and_popcnt(site_b.non_gap_mask);
+            let c_mut_b = site_b.mut_mask.and_popcnt(site_a.non_gap_mask);
+            let c_mut_ab = site_a.mut_mask.and_popcnt(site_b.mut_mask);
+
+            let c_wt_a = site_a.wt_mask.and_popcnt(site_b.non_gap_mask);
+            let c_wt_b = site_b.wt_mask.and_popcnt(site_a.non_gap_mask);
+            let c_wt_ab = site_a.wt_mask.and_popcnt(site_b.wt_mask);
+
+            let mut_log2 = pairwise_epistatic_log2_bits(c_mut_ab, c_mut_a, c_mut_b, n_ij);
+            let wt_log2 = pairwise_epistatic_log2_bits(c_wt_ab, c_wt_a, c_wt_b, n_ij);
+            let j_term = (mut_log2 - wt_log2).clamp(-2.5, 2.5);
+            delta_e_epistatic += 0.25 * j_term;
+        }
+    }
+    delta_e_epistatic
+}
+
 fn populate_sampled_column_bitmasks<S: VaultStorage>(
     reader: &VaultReader<S>,
     cluster_id: ClusterId,
@@ -1432,15 +1561,7 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
     let luts = reader.decode_luts();
     let max_col = c_len - 1;
     let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; c_len];
-
-    let seq_range = meta.seq_id_range();
-    let sampled_ids: Vec<u32> = match filtered_seqs {
-        Some(bm) => bm
-            .range(seq_range)
-            .take(MAX_EPISTASIS_SAMPLED_ROWS)
-            .collect(),
-        None => seq_range.take(MAX_EPISTASIS_SAMPLED_ROWS).collect(),
-    };
+    let sampled_ids = sample_strided_cluster_seq_ids(meta.seq_id_range(), filtered_seqs);
 
     for raw_id in sampled_ids {
         if sampled_rows >= MAX_EPISTASIS_SAMPLED_ROWS {
@@ -1454,11 +1575,13 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
         };
         match role {
             ClusterMemberRole::Centroid => {
-                for (col_idx, &res) in profile.residues.iter().enumerate() {
+                let word = sampled_rows >> 6;
+                let bit_mask = 1u64 << (sampled_rows & 63);
+                for (col_masks, &res) in col_residue_masks.iter_mut().zip(profile.residues.iter()) {
                     let b = res.as_u8() as usize;
                     if b < 20 {
-                        col_residue_masks[col_idx][b].set(sampled_rows);
-                        col_residue_masks[col_idx][NON_GAP_BITMASK_SLOT].set(sampled_rows);
+                        col_masks[b].0[word] |= bit_mask;
+                        col_masks[NON_GAP_BITMASK_SLOT].0[word] |= bit_mask;
                     }
                 }
                 sampled_rows += 1;
@@ -1480,11 +1603,14 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
                     )
                     .is_ok()
                 {
-                    for (col_idx, &byte) in col_bytes_buf.iter().enumerate() {
+                    let word = sampled_rows >> 6;
+                    let bit_mask = 1u64 << (sampled_rows & 63);
+                    for (col_masks, &byte) in col_residue_masks.iter_mut().zip(col_bytes_buf.iter())
+                    {
                         let b = byte as usize;
                         if b < 20 {
-                            col_residue_masks[col_idx][b].set(sampled_rows);
-                            col_residue_masks[col_idx][NON_GAP_BITMASK_SLOT].set(sampled_rows);
+                            col_masks[b].0[word] |= bit_mask;
+                            col_masks[NON_GAP_BITMASK_SLOT].0[word] |= bit_mask;
                         }
                     }
                     sampled_rows += 1;
@@ -1558,6 +1684,30 @@ fn compute_epistasis_report_from_bitmasks(
     }
 }
 
+struct BitmaskMiLookups {
+    log2_count: [f64; MAX_EPISTASIS_SAMPLED_ROWS + 1],
+    count_log2_count: [f64; MAX_EPISTASIS_SAMPLED_ROWS + 1],
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "k <= 256 fits losslessly in f64"
+)]
+static BITMASK_MI_LOOKUPS: std::sync::LazyLock<BitmaskMiLookups> = std::sync::LazyLock::new(|| {
+    let mut log2_count = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
+    let mut count_log2_count = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
+    for k in 1..=MAX_EPISTASIS_SAMPLED_ROWS {
+        let kf = k as f64;
+        let l2 = kf.log2();
+        log2_count[k] = l2;
+        count_log2_count[k] = kf * l2;
+    }
+    BitmaskMiLookups {
+        log2_count,
+        count_log2_count,
+    }
+});
+
 fn compute_damped_mi_matrix_from_bitmasks(
     col_residue_masks: &[[SampledRowBitmask; 21]],
     ranked_cols: &[usize],
@@ -1568,75 +1718,83 @@ fn compute_damped_mi_matrix_from_bitmasks(
         return mi_matrix;
     }
 
-    let observed_by_col: Vec<Vec<SampledRowBitmask>> = ranked_cols
-        .iter()
-        .map(|&col_idx| {
-            col_residue_masks
-                .get(col_idx)
-                .map(|masks| {
-                    masks[..20]
-                        .iter()
-                        .copied()
-                        .filter(|mask| !mask.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-        .collect();
+    let luts = &*BITMASK_MI_LOOKUPS;
+    let mut obs_slab = vec![SampledRowBitmask::default(); m * 20];
+    let mut obs_counts = vec![0u8; m];
+    for (slot_idx, &col_idx) in ranked_cols.iter().enumerate() {
+        if let Some(masks) = col_residue_masks.get(col_idx) {
+            let mut count = 0usize;
+            let base = slot_idx * 20;
+            for &mask in &masks[..20] {
+                if !mask.is_empty() {
+                    obs_slab[base + count] = mask;
+                    count += 1;
+                }
+            }
+            obs_counts[slot_idx] = u8::try_from(count).unwrap_or(0);
+        }
+    }
 
     let mut marg_a = [0u32; 20];
     let mut marg_b = [0u32; 20];
 
     for a in 0..m {
-        let obs_a = &observed_by_col[a];
-        if obs_a.len() < 2 {
+        let len_a = usize::from(obs_counts[a]);
+        if len_a < 2 {
             continue;
         }
+        let obs_a = &obs_slab[a * 20..a * 20 + len_a];
         let non_gap_a = col_residue_masks[ranked_cols[a]][NON_GAP_BITMASK_SLOT];
 
         for b in (a + 1)..m {
-            let obs_b = &observed_by_col[b];
-            if obs_b.len() < 2 {
+            let len_b = usize::from(obs_counts[b]);
+            if len_b < 2 {
                 continue;
             }
+            let obs_b = &obs_slab[b * 20..b * 20 + len_b];
             let non_gap_b = col_residue_masks[ranked_cols[b]][NON_GAP_BITMASK_SLOT];
             let n_ij = non_gap_a.and_popcnt(non_gap_b);
             if n_ij == 0 {
                 continue;
             }
 
+            let mut sum_ca_log2 = 0.0f64;
             for (ia, &mask_a) in obs_a.iter().enumerate() {
-                marg_a[ia] = mask_a.and_popcnt(non_gap_b);
+                let c_a = mask_a.and_popcnt(non_gap_b);
+                marg_a[ia] = c_a;
+                sum_ca_log2 += luts.count_log2_count[c_a as usize];
             }
+            let mut sum_cb_log2 = 0.0f64;
             for (ib, &mask_b) in obs_b.iter().enumerate() {
-                marg_b[ib] = mask_b.and_popcnt(non_gap_a);
+                let c_b = mask_b.and_popcnt(non_gap_a);
+                marg_b[ib] = c_b;
+                sum_cb_log2 += luts.count_log2_count[c_b as usize];
             }
 
-            let n_ij_f = f64::from(n_ij);
-            let inv_n_ij = 1.0 / n_ij_f;
-            let mut mi = 0.0f64;
-
+            let mut sum_cab_log2 = 0.0f64;
             for (ia, &mask_a) in obs_a.iter().enumerate() {
-                let c_a = marg_a[ia];
-                if c_a == 0 {
+                let mut rem_a = marg_a[ia];
+                if rem_a == 0 {
                     continue;
                 }
-                let p_a = f64::from(c_a) * inv_n_ij;
                 for (ib, &mask_b) in obs_b.iter().enumerate() {
-                    let c_b = marg_b[ib];
-                    if c_b == 0 {
+                    if marg_b[ib] == 0 {
                         continue;
                     }
                     let c_ab = mask_a.and_popcnt(mask_b);
-                    if c_ab == 0 {
-                        continue;
+                    if c_ab != 0 {
+                        sum_cab_log2 += luts.count_log2_count[c_ab as usize];
+                        rem_a -= c_ab;
+                        if rem_a == 0 {
+                            break;
+                        }
                     }
-                    let p_b = f64::from(c_b) * inv_n_ij;
-                    let p_ab = f64::from(c_ab) * inv_n_ij;
-                    mi += p_ab * (p_ab / (p_a * p_b)).log2();
                 }
             }
 
+            let n_ij_f = f64::from(n_ij);
+            let mi = luts.log2_count[n_ij as usize]
+                + (sum_cab_log2 - sum_ca_log2 - sum_cb_log2) / n_ij_f;
             let w_ij = n_ij_f / (n_ij_f + MI_COVERAGE_DAMPING_KAPPA);
             let damped_mi = mi.max(0.0) * w_ij;
             mi_matrix[a * m + b] = damped_mi;
@@ -2058,6 +2216,87 @@ mod tests {
         // Verify out-of-range DMS window error
         assert!(hoisted.scan_windowed_dms(None, 0, 5, 8).is_err());
         assert!(hoisted.scan_windowed_dms(None, 1, 25, 8).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_dirichlet_epistatic_probs_monotonicity_strided_sampling_and_true_mutation_count()
+    -> anyhow::Result<()> {
+        // 1. Strict monotonicity of dirichlet_epistatic_probs and pairwise_epistatic_log2_bits as c_ab increases 0 -> 1 -> 2
+        for (c_a, c_b, n_ij) in [(5u32, 5u32, 50u32), (25, 25, 250), (2, 10, 100)] {
+            let (_, _, p0) = dirichlet_epistatic_probs(0, c_a, c_b, n_ij);
+            let (_, _, p1) = dirichlet_epistatic_probs(1, c_a, c_b, n_ij);
+            let (_, _, p2) = dirichlet_epistatic_probs(2, c_a, c_b, n_ij);
+            assert!(
+                p0 < p1 && p1 < p2,
+                "Expected strict monotonicity p0 < p1 < p2, got {p0}, {p1}, {p2}"
+            );
+
+            let l0 = pairwise_epistatic_log2_bits(0, c_a, c_b, n_ij);
+            let l1 = pairwise_epistatic_log2_bits(1, c_a, c_b, n_ij);
+            let l2 = pairwise_epistatic_log2_bits(2, c_a, c_b, n_ij);
+            assert!(
+                l0 < l1 && l1 < l2,
+                "Expected strict log-odds monotonicity l0 < l1 < l2, got {l0}, {l1}, {l2}"
+            );
+        }
+
+        // 2. Deterministic even striding across >256 members and true pre-truncation mutated_positions (>32 mutations)
+        let wt_str = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"; // 40 columns
+        let mut sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID StrideAndMutCountTest\n#=GF AC PF90099.1\nM000 {wt_str}\n"
+        );
+        // Members 1..256 are identical to WT; members 256..300 carry compensatory double mutant V at col 0, L at col 1
+        for i in 1..256 {
+            let _ = writeln!(sto, "M{i:03} {wt_str}");
+        }
+        let tail_mut_str = "VLDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        for i in 256..300 {
+            let _ = writeln!(sto, "M{i:03} {tail_mut_str}");
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("stride_mut.pvault");
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let cid = ClusterId::new(0).ok_or_else(|| anyhow::anyhow!("cid0"))?;
+        let clade = reader.compute_filtered_column_profile(cid, None)?;
+        let hoisted = reader.build_hoisted_epistasis_table(cid, &clade, None, None)?;
+
+        // Strided sampling across 300 members must include rows from 256..300 (where col 0 has V)
+        let v_slot = Residue::V.as_usize();
+        let v_count = hoisted
+            .column_bitmask(0, v_slot)
+            .0
+            .iter()
+            .map(|w| w.count_ones())
+            .sum::<u32>();
+        assert!(
+            v_count > 0,
+            "Strided sampling over 300 members must sample tail members 256..300"
+        );
+
+        // Mutate 36 of the 40 positions (> 32 pairwise cap) and verify true mutation count (36) is reported
+        let mut cand = reader.unpack_centroid_profile(cid)?.residues;
+        for slot in cand.iter_mut().take(36) {
+            *slot = if *slot == Residue::W {
+                Residue::Y
+            } else {
+                Residue::W
+            };
+        }
+        let unhoisted = reader.evaluate_construct_fitness(cid, &clade, &cand)?;
+        let from_hoisted = hoisted.evaluate_construct_residues(&cand);
+        assert_eq!(unhoisted.mutated_positions, 36);
+        assert_eq!(from_hoisted.mutated_positions, 36);
+        assert_eq!(
+            from_hoisted.delta_e_total.to_bits(),
+            unhoisted.delta_e_total.to_bits()
+        );
         Ok(())
     }
 }

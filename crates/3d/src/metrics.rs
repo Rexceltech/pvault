@@ -1117,7 +1117,13 @@ mod tests {
         let pivot = ref_chain[55].ca;
         let (sin_h, cos_h) = (0.85f32).sin_cos();
         for atom in &mut hinged_chain[56..] {
-            for pt in [&mut atom.n, &mut atom.ca, &mut atom.c, &mut atom.o, &mut atom.cb] {
+            for pt in [
+                &mut atom.n,
+                &mut atom.ca,
+                &mut atom.c,
+                &mut atom.o,
+                &mut atom.cb,
+            ] {
                 let dx = pt[0] - pivot[0];
                 let dy = pt[1] - pivot[1];
                 let dz = pt[2] - pivot[2];

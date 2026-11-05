@@ -591,7 +591,13 @@ mod tests {
 
         // Displace the final residue far from the helix (> 50 A) so its 8A neighbor count is 0
         let last = &mut atoms[len - 1];
-        for pt in [&mut last.n, &mut last.ca, &mut last.c, &mut last.o, &mut last.cb] {
+        for pt in [
+            &mut last.n,
+            &mut last.ca,
+            &mut last.c,
+            &mut last.o,
+            &mut last.cb,
+        ] {
             pt[0] += 100.0;
             pt[1] += 100.0;
             pt[2] += 100.0;

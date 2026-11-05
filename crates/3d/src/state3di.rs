@@ -27,9 +27,9 @@ pub const MAX_VIRTUAL_CONTACT_DIST_SQ: f32 = 225.0;
 /// Standardized z-score whitening clamp (`[-10.0, 10.0]`) applied to 18D `Chiral3DiDescriptor` features.
 pub const Z_CLAMP: f32 = 10.0;
 
-/// Reconstructs Foldseek's idealized tetrahedral virtual $C_\beta$ position from a backbone triad $(N_i, C_{\alpha,i}, C_i)$:
-/// $\mathbf{b} = \mathbf{C}_\alpha - \mathbf{N}$, $\mathbf{c} = \mathbf{C} - \mathbf{C}_\alpha$, $\mathbf{a} = \mathbf{b} \times \mathbf{c}$,
-/// $\mathbf{C}_\beta = -0.58273431 \, \mathbf{a} + 0.56802827 \, \mathbf{b} - 0.54067466 \, \mathbf{c} + \mathbf{C}_\alpha$.
+/// Reconstructs Foldseek's idealized tetrahedral virtual `C_beta` position from a backbone triad `(N_i, C_{alpha,i}, C_i)`:
+/// `b = C_alpha - N`, `c = C - C_alpha`, `a = b x c`,
+/// `C_beta = -0.58273431 * a + 0.56802827 * b - 0.54067466 * c + C_alpha`.
 /// Guards against zero-norm or non-finite vectors by returning `ca`.
 #[inline]
 #[must_use]
@@ -65,9 +65,9 @@ pub fn calc_virtual_cb(n: [f32; 3], ca: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Resolves the effective $C_\beta$ coordinate for a residue: returns `atom.cb` when
-/// $\|C_\beta - C_\alpha\|^2 \ge 10^{-6}$ and finite, or reconstructs Foldseek's idealized tetrahedral
-/// virtual $C_\beta$ via [`calc_virtual_cb`] (e.g., for Glycine where `cb == ca`).
+/// Resolves the effective `C_beta` coordinate for a residue: returns `atom.cb` when
+/// `||C_beta - C_alpha||^2 >= 1e-6` and finite, or reconstructs Foldseek's idealized tetrahedral
+/// virtual `C_beta` via [`calc_virtual_cb`] (e.g., for Glycine where `cb == ca`).
 #[inline]
 #[must_use]
 pub fn resolve_residue_cb(atom: &BackboneResidueAtoms) -> [f32; 3] {
@@ -80,7 +80,7 @@ pub fn resolve_residue_cb(atom: &BackboneResidueAtoms) -> [f32; 3] {
     }
 }
 
-/// Computes the Foldseek virtual interaction center $V_i = C_{\alpha,i} + 1.5 (C_{\beta,i} - C_{\alpha,i})$
+/// Computes the Foldseek virtual interaction center `V_i = C_{alpha,i} + 1.5 * (C_{beta,i} - C_{alpha,i})`
 /// using [`resolve_residue_cb`] so Glycine (`cb == ca`) reconstructs a non-collapsed tetrahedral virtual center.
 #[inline]
 #[must_use]

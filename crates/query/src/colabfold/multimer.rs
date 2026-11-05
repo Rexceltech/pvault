@@ -479,93 +479,118 @@ fn append_winning_paralog_tuple(
     let num_chains = chain_lists.len();
     let mut chosen = [first_seed; MAX_COLABFOLD_CHAINS];
 
-    match strategy {
+    let selected_sum_pct = match strategy {
         ParalogPairingStrategy::BestIdentity => {
-            let mut sum_pct = 0u32;
-            let mut prev_rank: Option<u32> = None;
-            for (slot, list) in chosen[..num_chains].iter_mut().zip(chain_lists.iter()) {
-                let Some(best) = list.iter().copied().max_by(|a, b| {
-                    let bonus_a = u8::from(
-                        prev_rank
-                            .is_some_and(|pr| a.acc_rank != pr && a.acc_rank.abs_diff(pr) <= 20),
-                    ) * 5;
-                    let bonus_b = u8::from(
-                        prev_rank
-                            .is_some_and(|pr| b.acc_rank != pr && b.acc_rank.abs_diff(pr) <= 20),
-                    ) * 5;
-                    a.pct_id
-                        .saturating_add(bonus_a)
-                        .cmp(&b.pct_id.saturating_add(bonus_b))
-                        .then_with(|| a.pct_id.cmp(&b.pct_id))
-                        .then_with(|| b.seq_id.get().cmp(&a.seq_id.get()))
-                }) else {
-                    return;
-                };
-                sum_pct += u32::from(best.pct_id);
-                prev_rank = Some(best.acc_rank);
-                *slot = best;
-            }
-            let n_chains = u32::try_from(num_chains).unwrap_or(1).max(1);
-            let mean_pct = u8::try_from(sum_pct / n_chains).unwrap_or(100);
-            winning.push_tuple(tax_id, mean_pct, &chosen[..num_chains]);
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains])
         }
         ParalogPairingStrategy::OperonProximity { max_rank_delta } => {
-            let max_delta = max_rank_delta.get();
-            let mut best_scores: Option<(u64, u32)> = None;
-            let mut current = [first_seed; MAX_COLABFOLD_CHAINS];
+            select_operon_proximity_paralog_tuple(
+                chain_lists,
+                max_rank_delta.get(),
+                first_seed,
+                &mut chosen[..num_chains],
+            )
+        }
+    };
 
-            for &seed in first_list {
-                current[0] = seed;
-                let mut total_rank_span = 0u64;
-                let mut sum_pct = u32::from(seed.pct_id);
-                let mut prev_rank = seed.acc_rank;
-                let mut valid = true;
+    if let Some(sum_pct) = selected_sum_pct {
+        let n_chains = u32::try_from(num_chains).unwrap_or(1).max(1);
+        let mean_pct = u8::try_from(sum_pct / n_chains).unwrap_or(100);
+        winning.push_tuple(tax_id, mean_pct, &chosen[..num_chains]);
+    }
+}
 
-                for (chain_idx, &next_list) in chain_lists[1..].iter().enumerate() {
-                    let next_cand = next_list
+fn select_best_identity_paralog_tuple(
+    chain_lists: &[&[ChainTaxCandidate]],
+    chosen: &mut [ChainTaxCandidate],
+) -> Option<u32> {
+    let mut sum_pct = 0u32;
+    let mut prev_rank: Option<u32> = None;
+    for (chain_idx, &list) in chain_lists.iter().enumerate() {
+        let best = list
+            .iter()
+            .copied()
+            .filter(|c| {
+                !chosen[..chain_idx]
+                    .iter()
+                    .any(|assigned| assigned.seq_id == c.seq_id)
+            })
+            .max_by(|a, b| {
+                let dist_a = prev_rank.map_or(0, |pr| a.acc_rank.abs_diff(pr));
+                let dist_b = prev_rank.map_or(0, |pr| b.acc_rank.abs_diff(pr));
+                a.pct_id
+                    .cmp(&b.pct_id)
+                    .then_with(|| dist_b.cmp(&dist_a))
+                    .then_with(|| b.seq_id.get().cmp(&a.seq_id.get()))
+            })?;
+        sum_pct += u32::from(best.pct_id);
+        prev_rank = Some(best.acc_rank);
+        chosen[chain_idx] = best;
+    }
+    Some(sum_pct)
+}
+
+fn select_operon_proximity_paralog_tuple(
+    chain_lists: &[&[ChainTaxCandidate]],
+    max_delta: u32,
+    first_seed: ChainTaxCandidate,
+    chosen: &mut [ChainTaxCandidate],
+) -> Option<u32> {
+    let num_chains = chain_lists.len();
+    let mut best_scores: Option<(u64, u32)> = None;
+    let mut current = [first_seed; MAX_COLABFOLD_CHAINS];
+
+    for &seed in chain_lists[0] {
+        current[0] = seed;
+        let mut total_rank_span = 0u64;
+        let mut sum_pct = u32::from(seed.pct_id);
+        let mut prev_rank = seed.acc_rank;
+        let mut valid = true;
+
+        for (chain_idx, &next_list) in chain_lists[1..].iter().enumerate() {
+            let next_cand = next_list
+                .iter()
+                .copied()
+                .filter(|c| {
+                    !current[..=chain_idx]
                         .iter()
-                        .copied()
-                        .filter(|c| c.acc_rank != seed.acc_rank || c.seq_id != seed.seq_id)
-                        .filter(|c| c.acc_rank.abs_diff(prev_rank) <= max_delta)
-                        .min_by(|a, b| {
-                            a.acc_rank
-                                .abs_diff(prev_rank)
-                                .cmp(&b.acc_rank.abs_diff(prev_rank))
-                                .then_with(|| b.pct_id.cmp(&a.pct_id))
-                        });
-                    if let Some(c) = next_cand {
-                        total_rank_span += u64::from(c.acc_rank.abs_diff(prev_rank));
-                        sum_pct += u32::from(c.pct_id);
-                        prev_rank = c.acc_rank;
-                        current[chain_idx + 1] = c;
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-
-                if valid {
-                    let should_replace = match best_scores {
-                        None => true,
-                        Some((best_span, best_sum_pct)) => {
-                            total_rank_span < best_span
-                                || (total_rank_span == best_span && sum_pct > best_sum_pct)
-                        }
-                    };
-                    if should_replace {
-                        best_scores = Some((total_rank_span, sum_pct));
-                        chosen[..num_chains].copy_from_slice(&current[..num_chains]);
-                    }
-                }
+                        .any(|assigned| assigned.seq_id == c.seq_id)
+                })
+                .filter(|c| c.acc_rank.abs_diff(prev_rank) <= max_delta)
+                .min_by(|a, b| {
+                    a.acc_rank
+                        .abs_diff(prev_rank)
+                        .cmp(&b.acc_rank.abs_diff(prev_rank))
+                        .then_with(|| b.pct_id.cmp(&a.pct_id))
+                        .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
+                });
+            if let Some(c) = next_cand {
+                total_rank_span += u64::from(c.acc_rank.abs_diff(prev_rank));
+                sum_pct += u32::from(c.pct_id);
+                prev_rank = c.acc_rank;
+                current[chain_idx + 1] = c;
+            } else {
+                valid = false;
+                break;
             }
+        }
 
-            if let Some((_, sum_pct)) = best_scores {
-                let n_chains = u32::try_from(num_chains).unwrap_or(1).max(1);
-                let mean_pct = u8::try_from(sum_pct / n_chains).unwrap_or(100);
-                winning.push_tuple(tax_id, mean_pct, &chosen[..num_chains]);
+        if valid {
+            let should_replace = match best_scores {
+                None => true,
+                Some((best_span, best_sum_pct)) => {
+                    total_rank_span < best_span
+                        || (total_rank_span == best_span && sum_pct > best_sum_pct)
+                }
+            };
+            if should_replace {
+                best_scores = Some((total_rank_span, sum_pct));
+                chosen.copy_from_slice(&current[..num_chains]);
             }
         }
     }
+
+    best_scores.map(|(_, sum_pct)| sum_pct)
 }
 
 /// Named file entry inside an in-memory `ColabFold` `.tar.gz` result bundle.
@@ -628,4 +653,134 @@ pub fn build_colabfold_tar_gz(entries: &[TarArchiveEntry<'_>]) -> anyhow::Result
     encoder.write_all(&eof_blocks)?;
     let compressed = encoder.finish()?;
     Ok(Bytes::from(compressed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ChainTaxCandidate, ParalogPairingStrategy, WinningParalogSet, append_winning_paralog_tuple,
+    };
+    use pvault_core::types::{ClusterId, SeqId, TaxId};
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn test_operon_proximity_cross_chain_seq_id_deduplication_across_three_chains() {
+        let cid = ClusterId::new(0).unwrap();
+        let tid = TaxId::new(562).unwrap();
+        let c0 = [ChainTaxCandidate {
+            seq_id: SeqId::new(10).unwrap(),
+            cluster_id: cid,
+            pct_id: 90,
+            acc_rank: 100,
+        }];
+        // Chain 1 picks SeqId(11) at rank 101
+        let c1 = [ChainTaxCandidate {
+            seq_id: SeqId::new(11).unwrap(),
+            cluster_id: cid,
+            pct_id: 88,
+            acc_rank: 101,
+        }];
+        // Chain 2 has both SeqId(11) at rank 101 (already used by Chain 1!) and SeqId(12) at rank 102
+        let c2 = [
+            ChainTaxCandidate {
+                seq_id: SeqId::new(11).unwrap(),
+                cluster_id: cid,
+                pct_id: 95,
+                acc_rank: 101,
+            },
+            ChainTaxCandidate {
+                seq_id: SeqId::new(12).unwrap(),
+                cluster_id: cid,
+                pct_id: 85,
+                acc_rank: 102,
+            },
+        ];
+
+        let lists: [&[ChainTaxCandidate]; 3] = [&c0, &c1, &c2];
+        let mut winning = WinningParalogSet::new(3);
+        append_winning_paralog_tuple(
+            tid,
+            &lists,
+            ParalogPairingStrategy::OperonProximity {
+                max_rank_delta: NonZeroU32::new(10).unwrap(),
+            },
+            &mut winning,
+        );
+
+        assert_eq!(winning.species.len(), 1);
+        let tuple = winning.tuple_slice(0);
+        assert_eq!(tuple[0].seq_id.get(), 10);
+        assert_eq!(tuple[1].seq_id.get(), 11);
+        assert_eq!(
+            tuple[2].seq_id.get(),
+            12,
+            "Chain 2 must not reuse SeqId(11) already assigned to Chain 1"
+        );
+    }
+
+    #[test]
+    fn test_best_identity_ranks_purely_by_pct_id_then_reverse_dist_without_operon_bonus() {
+        let cid = ClusterId::new(0).unwrap();
+        let tid = TaxId::new(9606).unwrap();
+        let c0 = [ChainTaxCandidate {
+            seq_id: SeqId::new(1).unwrap(),
+            cluster_id: cid,
+            pct_id: 95,
+            acc_rank: 100,
+        }];
+        // SeqId(2) is operon-proximal (acc_rank 101, dist 1) with pct_id 80;
+        // SeqId(3) is distant (acc_rank 500, dist 400) with pct_id 83.
+        // Without the old +5 operon bonus, SeqId(3) (83% > 80%) must win under BestIdentity.
+        let c1 = [
+            ChainTaxCandidate {
+                seq_id: SeqId::new(2).unwrap(),
+                cluster_id: cid,
+                pct_id: 80,
+                acc_rank: 101,
+            },
+            ChainTaxCandidate {
+                seq_id: SeqId::new(3).unwrap(),
+                cluster_id: cid,
+                pct_id: 83,
+                acc_rank: 500,
+            },
+        ];
+        // On a tie in pct_id (both 84%), closer rank distance to Chain 1's rank (500) wins (SeqId(4) at 502 vs SeqId(5) at 900),
+        // while SeqId(3) (already used by Chain 1 with 90%) is excluded by cross-chain deduplication.
+        let c2 = [
+            ChainTaxCandidate {
+                seq_id: SeqId::new(3).unwrap(),
+                cluster_id: cid,
+                pct_id: 90,
+                acc_rank: 500,
+            },
+            ChainTaxCandidate {
+                seq_id: SeqId::new(4).unwrap(),
+                cluster_id: cid,
+                pct_id: 84,
+                acc_rank: 502,
+            },
+            ChainTaxCandidate {
+                seq_id: SeqId::new(5).unwrap(),
+                cluster_id: cid,
+                pct_id: 84,
+                acc_rank: 900,
+            },
+        ];
+
+        let lists: [&[ChainTaxCandidate]; 3] = [&c0, &c1, &c2];
+        let mut winning = WinningParalogSet::new(3);
+        append_winning_paralog_tuple(
+            tid,
+            &lists,
+            ParalogPairingStrategy::BestIdentity,
+            &mut winning,
+        );
+
+        assert_eq!(winning.species.len(), 1);
+        let tuple = winning.tuple_slice(0);
+        assert_eq!(tuple[0].seq_id.get(), 1);
+        assert_eq!(tuple[1].seq_id.get(), 3);
+        assert_eq!(tuple[2].seq_id.get(), 4);
+    }
 }

@@ -365,7 +365,59 @@ impl PhylogeneticTree {
             AsrLeafColumnState::Uniform
         }
     }
+}
 
+struct TransposedMatrixCache {
+    entries: [(u32, [[f32; 20]; 20]); 8],
+    len: usize,
+    next_slot: usize,
+}
+
+impl TransposedMatrixCache {
+    fn new() -> Self {
+        Self {
+            entries: [(u32::MAX, [[0.0_f32; 20]; 20]); 8],
+            len: 0,
+            next_slot: 0,
+        }
+    }
+
+    #[inline]
+    fn get_or_build(
+        &mut self,
+        model: AsrSubstitutionModel,
+        branch_len: f32,
+        is_leaf: bool,
+    ) -> [[f32; 20]; 20] {
+        let key = branch_len.to_bits() ^ u32::from(is_leaf);
+        for i in 0..self.len {
+            if self.entries[i].0 == key {
+                return self.entries[i].1;
+            }
+        }
+        let slot = if self.len < 8 {
+            let s = self.len;
+            self.len += 1;
+            s
+        } else {
+            let s = self.next_slot;
+            self.next_slot = (self.next_slot + 1) & 7;
+            s
+        };
+        let mut mat_t = transpose_20x20(&build_asr_transition_matrix(model, branch_len));
+        if is_leaf {
+            for row in &mut mat_t {
+                for p in row.iter_mut() {
+                    *p = *p + 1e-6 * (1.0 - *p);
+                }
+            }
+        }
+        self.entries[slot] = (key, mat_t);
+        mat_t
+    }
+}
+
+impl PhylogeneticTree {
     #[inline]
     fn child_upward_vector(
         &self,
@@ -378,14 +430,7 @@ impl PhylogeneticTree {
             match self.leaf_column_state(child_idx, col) {
                 AsrLeafColumnState::Gap => [1.0_f32; 20],
                 AsrLeafColumnState::Uniform => [0.05_f32; 20],
-                AsrLeafColumnState::Observed { idx20 } => {
-                    let col_vec = &trans_child_t[usize::from(idx20)];
-                    let mut out = [0.0_f32; 20];
-                    for (slot, &p) in out.iter_mut().zip(col_vec) {
-                        *slot = p + 1e-6 * (1.0 - p);
-                    }
-                    out
-                }
+                AsrLeafColumnState::Observed { idx20 } => trans_child_t[usize::from(idx20)],
             }
         } else {
             let c_len = self.centroid_len as usize;
@@ -411,6 +456,7 @@ impl PhylogeneticTree {
         let c_len = self.centroid_len as usize;
         let mut up_slab = vec![0.0_f32; num_nodes * c_len * 20];
         let mut indel_slab = vec![0_u8; num_nodes * c_len];
+        let mut mat_cache = TransposedMatrixCache::new();
 
         for &u in postorder {
             let node = &self.nodes[u];
@@ -430,14 +476,24 @@ impl PhylogeneticTree {
                 TreeNodeKind::Internal { .. } => {
                     let lc = node.left_child.map(TreeNodeId::as_usize);
                     let rc = node.right_child.map(TreeNodeId::as_usize);
-                    let t_l = lc
-                        .and_then(|i| self.nodes.get(i))
-                        .map_or(0.05, |n| n.branch_length.clamp(1e-4, 5.0));
-                    let t_r = rc
-                        .and_then(|i| self.nodes.get(i))
-                        .map_or(0.05, |n| n.branch_length.clamp(1e-4, 5.0));
-                    let trans_l_t = transpose_20x20(&build_asr_transition_matrix(model, t_l));
-                    let trans_r_t = transpose_20x20(&build_asr_transition_matrix(model, t_r));
+                    let (t_l, is_leaf_l) =
+                        lc.and_then(|i| self.nodes.get(i))
+                            .map_or((0.05, false), |n| {
+                                (
+                                    n.branch_length.clamp(1e-4, 5.0),
+                                    matches!(n.kind, TreeNodeKind::Leaf(_)),
+                                )
+                            });
+                    let (t_r, is_leaf_r) =
+                        rc.and_then(|i| self.nodes.get(i))
+                            .map_or((0.05, false), |n| {
+                                (
+                                    n.branch_length.clamp(1e-4, 5.0),
+                                    matches!(n.kind, TreeNodeKind::Leaf(_)),
+                                )
+                            });
+                    let trans_l_t = mat_cache.get_or_build(model, t_l, is_leaf_l);
+                    let trans_r_t = mat_cache.get_or_build(model, t_r, is_leaf_r);
 
                     for c in 0..c_len {
                         let s_l = lc.map_or(0b10, |l| indel_slab[l * c_len + c]);
@@ -654,56 +710,227 @@ fn classify_posterior_column(
     }
 }
 
-/// Process-wide precomputed normalized off-diagonal conditional probabilities for `Blosum62Empirical`.
-static BLOSUM62_EMPIRICAL_OFF_DIAG: LazyLock<[[f32; 20]; 20]> = LazyLock::new(|| {
-    let mut q = [[0.0_f32; 20]; 20];
-    for a in 0..20 {
-        let mut off_sum = 0.0_f32;
-        let mut weights = [0.0_f32; 20];
-        for b in 0..20 {
-            if a != b {
-                let s = f32::from(BLOSUM62_SCORES[a][b]);
-                let w = BLOSUM62_BG_PROBS[b].max(1e-4) * (0.3176 * s).exp();
-                weights[b] = w;
-                off_sum += w;
+/// Precomputed spectral decomposition of the reversible BLOSUM62 rate generator `Q`.
+///
+/// Symmetrizes `Q` via `A = Pi^{1/2} Q Pi^{-1/2} = U Lambda U^T`
+/// and stores `L_{ak} = pi_a^{-1/2} U_{ak}` and `R_{kb} = U_{bk} pi_b^{1/2}` so that
+/// `P(t) = exp(Q t) = L diag(exp(lambda_k t)) R`.
+struct Blosum62SpectralDecomposition {
+    eigenvalues: [f32; 20],
+    left_by_mode: [[f32; 20]; 20],
+    right_by_mode: [[f32; 20]; 20],
+    stationary_probs: [f32; 20],
+}
+
+/// Diagonalizes a $20 \times 20$ real symmetric matrix `sym_mat` in-place via cyclic Jacobi rotations,
+/// returning `(eigenvalues, eigenvectors_columns)`.
+fn jacobi_eigen_symmetric_20x20(mut sym_mat: [[f64; 20]; 20]) -> ([f64; 20], [[f64; 20]; 20]) {
+    let mut eig_vecs = [[0.0_f64; 20]; 20];
+    for (i, row) in eig_vecs.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+
+    for _sweep in 0..64 {
+        let mut max_off = 0.0_f64;
+        for (p, row) in sym_mat.iter().enumerate() {
+            for &val in row.iter().skip(p + 1) {
+                max_off = max_off.max(val.abs());
             }
         }
-        for b in 0..20 {
-            if a != b {
-                q[a][b] = if off_sum > 0.0 {
-                    weights[b] / off_sum
+        if max_off < 1e-15 {
+            break;
+        }
+
+        for p in 0..19 {
+            for q in (p + 1)..20 {
+                let apq = sym_mat[p][q];
+                if apq.abs() < 1e-15 {
+                    continue;
+                }
+                let app = sym_mat[p][p];
+                let aqq = sym_mat[q][q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let tan_rot = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
                 } else {
-                    1.0 / 19.0
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
                 };
+                let cos_rot = 1.0 / (1.0 + tan_rot * tan_rot).sqrt();
+                let sin_rot = tan_rot * cos_rot;
+
+                sym_mat[p][p] = app - tan_rot * apq;
+                sym_mat[q][q] = aqq + tan_rot * apq;
+                sym_mat[p][q] = 0.0;
+                sym_mat[q][p] = 0.0;
+
+                let mut updated_p = [0.0_f64; 20];
+                let mut updated_q = [0.0_f64; 20];
+                for (idx, (row, (up_p, up_q))) in sym_mat
+                    .iter_mut()
+                    .zip(updated_p.iter_mut().zip(updated_q.iter_mut()))
+                    .enumerate()
+                {
+                    if idx != p && idx != q {
+                        let arp = row[p];
+                        let arq = row[q];
+                        let new_rp = cos_rot * arp - sin_rot * arq;
+                        let new_rq = sin_rot * arp + cos_rot * arq;
+                        row[p] = new_rp;
+                        row[q] = new_rq;
+                        *up_p = new_rp;
+                        *up_q = new_rq;
+                    }
+                }
+                for (idx, (&up_p, &up_q)) in updated_p.iter().zip(updated_q.iter()).enumerate() {
+                    if idx != p && idx != q {
+                        sym_mat[p][idx] = up_p;
+                        sym_mat[q][idx] = up_q;
+                    }
+                }
+
+                for row in &mut eig_vecs {
+                    let urp = row[p];
+                    let urq = row[q];
+                    row[p] = cos_rot * urp - sin_rot * urq;
+                    row[q] = sin_rot * urp + cos_rot * urq;
+                }
             }
         }
     }
-    q
+
+    let mut eigenvalues = [0.0_f64; 20];
+    for (i, slot) in eigenvalues.iter_mut().enumerate() {
+        *slot = sym_mat[i][i].min(0.0);
+    }
+    (eigenvalues, eig_vecs)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Normalized stationary probabilities in (0.0, 1.0) fit in f32"
+)]
+static BLOSUM62_SPECTRAL: LazyLock<Blosum62SpectralDecomposition> = LazyLock::new(|| {
+    let mut pi = [0.0_f64; 20];
+    let mut pi_sum = 0.0_f64;
+    for (a, slot) in pi.iter_mut().enumerate() {
+        let p = f64::from(BLOSUM62_BG_PROBS[a].max(1e-4));
+        *slot = p;
+        pi_sum += p;
+    }
+    for slot in &mut pi {
+        *slot /= pi_sum;
+    }
+
+    let mut q = [[0.0_f64; 20]; 20];
+    let mut mean_rate = 0.0_f64;
+    for a in 0..20 {
+        let mut row_sum = 0.0_f64;
+        for b in 0..20 {
+            if a != b {
+                let s_ab = (0.3176 * f64::from(BLOSUM62_SCORES[a][b])).exp();
+                let q_ab = s_ab * pi[b];
+                q[a][b] = q_ab;
+                row_sum += q_ab;
+            }
+        }
+        q[a][a] = -row_sum;
+        mean_rate += pi[a] * row_sum;
+    }
+
+    let inv_rate = if mean_rate > 0.0 {
+        1.0 / mean_rate
+    } else {
+        1.0
+    };
+    for row in &mut q {
+        for val in row.iter_mut() {
+            *val *= inv_rate;
+        }
+    }
+
+    let mut sqrt_pi = [0.0_f64; 20];
+    let mut inv_sqrt_pi = [0.0_f64; 20];
+    for a in 0..20 {
+        let sp = pi[a].sqrt();
+        sqrt_pi[a] = sp;
+        inv_sqrt_pi[a] = 1.0 / sp;
+    }
+
+    let mut sym_a = [[0.0_f64; 20]; 20];
+    for a in 0..20 {
+        sym_a[a][a] = q[a][a];
+        for b in (a + 1)..20 {
+            let val = sqrt_pi[a] * q[a][b] * inv_sqrt_pi[b];
+            sym_a[a][b] = val;
+            sym_a[b][a] = val;
+        }
+    }
+
+    let (eigenvalues_f64, u) = jacobi_eigen_symmetric_20x20(sym_a);
+    let mut eigenvalues = [0.0_f32; 20];
+    let mut left_by_mode = [[0.0_f32; 20]; 20];
+    let mut right_by_mode = [[0.0_f32; 20]; 20];
+    let mut stationary_probs = [0.0_f32; 20];
+    for k in 0..20 {
+        eigenvalues[k] = eigenvalues_f64[k] as f32;
+    }
+    for a in 0..20 {
+        stationary_probs[a] = pi[a] as f32;
+        for k in 0..20 {
+            left_by_mode[k][a] = (inv_sqrt_pi[a] * u[a][k]) as f32;
+            right_by_mode[k][a] = (u[a][k] * sqrt_pi[a]) as f32;
+        }
+    }
+
+    Blosum62SpectralDecomposition {
+        eigenvalues,
+        left_by_mode,
+        right_by_mode,
+        stationary_probs,
+    }
 });
 
 fn build_asr_transition_matrix(model: AsrSubstitutionModel, branch_len: f32) -> [[f32; 20]; 20] {
-    let t = branch_len.clamp(1e-4, 5.0);
-    let stay_prob = (-t).exp().clamp(0.05, 0.9999);
-    let change_mass = 1.0 - stay_prob;
+    let t = branch_len.max(0.0).clamp(1e-4, 10.0);
     let mut mat = [[0.0_f32; 20]; 20];
     match model {
         AsrSubstitutionModel::UniformJukesCantor => {
-            let off = change_mass / 19.0;
+            let exp_term = (-20.0 * t / 19.0).exp();
+            let stay_prob = (1.0 / 20.0) + (19.0 / 20.0) * exp_term;
+            let off_prob = ((1.0 / 20.0) - (1.0 / 20.0) * exp_term).max(0.0);
             for (a, row) in mat.iter_mut().enumerate() {
                 for (b, slot) in row.iter_mut().enumerate() {
-                    *slot = if a == b { stay_prob } else { off };
+                    *slot = if a == b { stay_prob } else { off_prob };
                 }
             }
         }
         AsrSubstitutionModel::Blosum62Empirical => {
-            let off_diag = &*BLOSUM62_EMPIRICAL_OFF_DIAG;
-            for a in 0..20 {
-                for b in 0..20 {
-                    mat[a][b] = if a == b {
-                        stay_prob
-                    } else {
-                        change_mass * off_diag[a][b]
-                    };
+            let spec = &*BLOSUM62_SPECTRAL;
+            for k in 0..20 {
+                let exp_lk = (spec.eigenvalues[k] * t).exp();
+                let left_k = &spec.left_by_mode[k];
+                let right_k = &spec.right_by_mode[k];
+                for (out_row, &l_ak) in mat.iter_mut().zip(left_k.iter()) {
+                    let w = l_ak * exp_lk;
+                    for (slot, &r_kb) in out_row.iter_mut().zip(right_k.iter()) {
+                        *slot += w * r_kb;
+                    }
+                }
+            }
+            for out_row in &mut mat {
+                let mut row_sum = 0.0_f32;
+                for val in out_row.iter_mut() {
+                    let clamped = val.max(0.0);
+                    *val = clamped;
+                    row_sum += clamped;
+                }
+                if row_sum > 0.0 {
+                    let inv_sum = 1.0 / row_sum;
+                    for val in out_row.iter_mut() {
+                        *val *= inv_sum;
+                    }
+                } else {
+                    *out_row = spec.stationary_probs;
                 }
             }
         }
@@ -713,7 +940,7 @@ fn build_asr_transition_matrix(model: AsrSubstitutionModel, branch_len: f32) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::AsrSubstitutionModel;
+    use super::{AsrSubstitutionModel, BLOSUM62_SPECTRAL, build_asr_transition_matrix};
 
     #[test]
     fn test_asr_substitution_model_parse_and_try_parse_unification() {
@@ -764,6 +991,57 @@ mod tests {
                 .to_string();
             assert!(err.contains("blosum62"), "unexpected error: {err}");
             assert!(err.contains("jukes-cantor"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn test_asr_transition_matrix_stochasticity_detailed_balance_and_semigroup() {
+        for model in [
+            AsrSubstitutionModel::Blosum62Empirical,
+            AsrSubstitutionModel::UniformJukesCantor,
+        ] {
+            let p_04 = build_asr_transition_matrix(model, 0.4);
+            let p_06 = build_asr_transition_matrix(model, 0.6);
+            let p_10 = build_asr_transition_matrix(model, 1.0);
+
+            let pi: [f32; 20] = match model {
+                AsrSubstitutionModel::Blosum62Empirical => BLOSUM62_SPECTRAL.stationary_probs,
+                AsrSubstitutionModel::UniformJukesCantor => [0.05_f32; 20],
+            };
+
+            for mat in [&p_04, &p_06, &p_10] {
+                for (a, row) in mat.iter().enumerate() {
+                    let row_sum: f32 = row.iter().sum();
+                    assert!(
+                        (row_sum - 1.0).abs() < 1e-5,
+                        "model {model:?} row {a} sum {row_sum} != 1.0"
+                    );
+                    for (b, &p_ab) in row.iter().enumerate() {
+                        assert!(p_ab >= 0.0, "negative probability {p_ab}");
+                        let lhs = pi[a] * p_ab;
+                        let rhs = pi[b] * mat[b][a];
+                        assert!(
+                            (lhs - rhs).abs() < 1e-5,
+                            "detailed balance violated for {model:?} ({a},{b}): {lhs} vs {rhs}"
+                        );
+                    }
+                }
+            }
+
+            // Chapman-Kolmogorov semigroup identity: P(0.4) * P(0.6) == P(1.0)
+            for a in 0..20 {
+                for b in 0..20 {
+                    let mut prod = 0.0_f32;
+                    for k in 0..20 {
+                        prod += p_04[a][k] * p_06[k][b];
+                    }
+                    let direct = p_10[a][b];
+                    assert!(
+                        (prod - direct).abs() < 1e-5,
+                        "Chapman-Kolmogorov violated for {model:?} ({a},{b}): {prod} vs {direct}"
+                    );
+                }
+            }
         }
     }
 }

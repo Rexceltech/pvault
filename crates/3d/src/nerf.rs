@@ -785,9 +785,6 @@ impl AnchoredTorsionFrame {
 
         let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
         let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
-        let default_geom_c_n = NerfBondGeometry::from_bond(BOND_LEN_C_N, BOND_ANGLE_CA_C_N);
-        let default_geom_n_ca = NerfBondGeometry::from_bond(BOND_LEN_N_CA, BOND_ANGLE_C_N_CA);
-        let default_geom_ca_c = NerfBondGeometry::from_bond(BOND_LEN_CA_C, BOND_ANGLE_N_CA_C);
         let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
 
         let mut out = Vec::with_capacity(range.len());
@@ -837,41 +834,13 @@ impl AnchoredTorsionFrame {
 
                 // Propagate to residue res_idx + 1 if within the same anchor block
                 if res_idx + 1 < block_end {
-                    let next_phi = self.torsions[res_idx + 1].phi.to_radians();
-                    let cur_res_b = self
-                        .bond_residuals
-                        .get(res_idx)
-                        .copied()
-                        .unwrap_or(QuantizedBondAngleResiduals::ZERO);
-                    let next_res_b = self
-                        .bond_residuals
-                        .get(res_idx + 1)
-                        .copied()
-                        .unwrap_or(QuantizedBondAngleResiduals::ZERO);
-
-                    let geom_c_n = if cur_res_b.d_theta_c == 0 {
-                        default_geom_c_n
-                    } else {
-                        NerfBondGeometry::from_bond(BOND_LEN_C_N, cur_res_b.angle_ca_c_n())
-                    };
-                    let geom_n_ca = if next_res_b.d_theta_n == 0 {
-                        default_geom_n_ca
-                    } else {
-                        NerfBondGeometry::from_bond(BOND_LEN_N_CA, next_res_b.angle_c_n_ca())
-                    };
-                    let geom_ca_c = if next_res_b.d_theta_ca == 0 {
-                        default_geom_ca_c
-                    } else {
-                        NerfBondGeometry::from_bond(BOND_LEN_CA_C, next_res_b.angle_n_ca_c())
-                    };
-
-                    let next_n = nerf_place_atom_with_sincos(
-                        curr_n, curr_ca, curr_c, geom_c_n, sin_psi, cos_psi,
+                    let (next_n, next_ca, next_c) = self.propagate_next_backbone_step(
+                        res_idx,
+                        [curr_n, curr_ca, curr_c],
+                        sin_psi,
+                        cos_psi,
+                        omega,
                     );
-                    let next_ca =
-                        nerf_place_atom_precomputed(curr_ca, curr_c, next_n, geom_n_ca, omega);
-                    let next_c =
-                        nerf_place_atom_precomputed(curr_c, next_n, next_ca, geom_ca_c, next_phi);
                     curr_n = next_n;
                     curr_ca = next_ca;
                     curr_c = next_c;
@@ -902,10 +871,54 @@ impl AnchoredTorsionFrame {
 
         Ok(out)
     }
+
+    #[inline]
+    fn propagate_next_backbone_step(
+        &self,
+        res_idx: usize,
+        [curr_n, curr_ca, curr_c]: [[f32; 3]; 3],
+        sin_psi: f32,
+        cos_psi: f32,
+        omega: f32,
+    ) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let next_phi = self.torsions[res_idx + 1].phi.to_radians();
+        let cur_res_b = self
+            .bond_residuals
+            .get(res_idx)
+            .copied()
+            .unwrap_or(QuantizedBondAngleResiduals::ZERO);
+        let next_res_b = self
+            .bond_residuals
+            .get(res_idx + 1)
+            .copied()
+            .unwrap_or(QuantizedBondAngleResiduals::ZERO);
+
+        let geom_c_n = if cur_res_b.d_theta_c == 0 {
+            NerfBondGeometry::from_bond(BOND_LEN_C_N, BOND_ANGLE_CA_C_N)
+        } else {
+            NerfBondGeometry::from_bond(BOND_LEN_C_N, cur_res_b.angle_ca_c_n())
+        };
+        let geom_n_ca = if next_res_b.d_theta_n == 0 {
+            NerfBondGeometry::from_bond(BOND_LEN_N_CA, BOND_ANGLE_C_N_CA)
+        } else {
+            NerfBondGeometry::from_bond(BOND_LEN_N_CA, next_res_b.angle_c_n_ca())
+        };
+        let geom_ca_c = if next_res_b.d_theta_ca == 0 {
+            NerfBondGeometry::from_bond(BOND_LEN_CA_C, BOND_ANGLE_N_CA_C)
+        } else {
+            NerfBondGeometry::from_bond(BOND_LEN_CA_C, next_res_b.angle_n_ca_c())
+        };
+
+        let next_n =
+            nerf_place_atom_with_sincos(curr_n, curr_ca, curr_c, geom_c_n, sin_psi, cos_psi);
+        let next_ca = nerf_place_atom_precomputed(curr_ca, curr_c, next_n, geom_n_ca, omega);
+        let next_c = nerf_place_atom_precomputed(curr_c, next_n, next_ca, geom_ca_c, next_phi);
+        (next_n, next_ca, next_c)
+    }
 }
 
-/// Places the carbonyl oxygen $O_r$ in the trans-peptide plane opposite $N_{r+1}$ across the
-/// $C_{\alpha,r} - C_r$ bond axis (`dihedral(N_{r+1}, C_{\alpha,r}, C_r, O_r) = PI`), falling back
+/// Places the carbonyl oxygen `O_r` in the trans-peptide plane opposite `N_{r+1}` across the
+/// `C_{alpha,r} - C_r` bond axis (`dihedral(N_{r+1}, C_{alpha,r}, C_r, O_r) = PI`), falling back
 /// to `psi_r + PI` around `(curr_n, curr_ca, curr_c)` if a chain break or collinearity is detected.
 #[inline]
 #[must_use]
