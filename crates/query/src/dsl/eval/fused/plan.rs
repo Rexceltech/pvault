@@ -185,6 +185,7 @@ pub(super) enum ClusterBoundsStatus {
 /// Partitioned 5-pass execution plan for a flattened `FilterExpr::And` conjunction.
 pub(super) struct FusedAndPlan<'a> {
     pub(super) tier0_exprs: Vec<&'a FilterExpr>,
+    pub(super) deferred_cold_desc_exprs: Vec<&'a FilterExpr>,
     pub(super) hoisted_len_bounds: Vec<SeqLenInterval>,
     pub(super) has_3d_with_ensemble: bool,
 
@@ -228,6 +229,7 @@ impl<'a> FusedAndPlan<'a> {
     ) -> Self {
         let mut plan = Self {
             tier0_exprs: Vec::new(),
+            deferred_cold_desc_exprs: Vec::new(),
             hoisted_len_bounds: Vec::new(),
             has_3d_with_ensemble: false,
             cluster_bounds: ClusterMetaBounds::FULL,
@@ -256,6 +258,16 @@ impl<'a> FusedAndPlan<'a> {
         for expr in flat {
             match expr {
                 FilterExpr::Pred(p) => plan.push_field_predicate(expr, p),
+                FilterExpr::Not(inner)
+                    if matches!(
+                        inner.as_ref(),
+                        FilterExpr::Pred(
+                            FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_)
+                        )
+                    ) =>
+                {
+                    plan.deferred_cold_desc_exprs.push(expr);
+                }
                 _ => match expr.max_cost_tier() {
                     EvalCostTier::Tier0IndexBitmap => plan.tier0_exprs.push(expr),
                     EvalCostTier::Tier1ClusterDir => plan.tier1_other_exprs.push(expr),
@@ -268,6 +280,8 @@ impl<'a> FusedAndPlan<'a> {
 
         plan.finalize_cluster_and_len_bounds();
         plan.tier0_exprs
+            .sort_by_key(|e| (matches!(e, FilterExpr::Not(_)), Tier0SubCost::of_expr(e)));
+        plan.deferred_cold_desc_exprs
             .sort_by_key(|e| (matches!(e, FilterExpr::Not(_)), Tier0SubCost::of_expr(e)));
         plan.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
@@ -444,6 +458,9 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => {
                 self.tier3b_other_exprs.push(expr);
             }
+            FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_) => {
+                self.deferred_cold_desc_exprs.push(expr);
+            }
             _ => self.tier0_exprs.push(expr),
         }
     }
@@ -467,6 +484,7 @@ impl<'a> FusedAndPlan<'a> {
     pub(super) const fn is_pure_cluster_pass1(&self) -> bool {
         self.has_cluster_pass1()
             && self.tier0_exprs.is_empty()
+            && self.deferred_cold_desc_exprs.is_empty()
             && !self.has_3d_with_ensemble
             && self.tier1_other_exprs.is_empty()
             && !self.has_seq_dir_pass2()

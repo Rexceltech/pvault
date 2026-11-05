@@ -1231,3 +1231,57 @@ fn test_rm80_terminal_biophysics_predicates_and_soa_prefilter_parity() -> anyhow
 
     Ok(())
 }
+
+#[test]
+fn test_lane2e_accession_prefix_deferred_description_and_candidate_arch_seeding()
+-> anyhow::Result<()> {
+    let (_tmp, reader) = build_rm81_multi_domain_vault()?;
+    let service = VaultService::new(Arc::clone(&reader));
+
+    // 1. Accession prefix (`accession ^= 'P00519'`) returns all 3 domains of P00519_HUMAN
+    let p00519_bm = service.evaluate_filter_expr(&FilterExpr::parse("accession ^= 'P00519'")?)?;
+    assert_eq!(p00519_bm.len(), 3);
+    let not_p00519_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse("accession !^= 'P00519'")?)?;
+    assert_eq!(not_p00519_bm.len(), 5);
+
+    // 2. Candidate-seeded wildcard domain architecture (`accession ^= 'P00519' AND arch = '*{1}~*{1}~*{1}'`)
+    let seeded_arch_bm = service.evaluate_filter_expr(&FilterExpr::parse(
+        "accession ^= 'P00519' AND arch = '*{1}~*{1}~*{1}'",
+    )?)?;
+    assert_eq!(seeded_arch_bm, p00519_bm);
+
+    // 3. Deferred cold description scan after 1D SIMD Pass 1 / Pass 2 / SoaBiophysView filters
+    let sto_desc = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID CasFam\n",
+        "#=GF AC PF90001.1\n",
+        "#=GS UniRef100_P90001 DE CRISPR-associated endonuclease Cas9 TaxID=9606\n",
+        "#=GS UniRef100_P90002 DE CRISPR-associated endonuclease fragment TaxID=9606\n",
+        "UniRef100_P90001 ACDEFGHIKLMNPQRSTVWY\n",
+        "UniRef100_P90002 ACDEFGHIKLMNPQRSTVWF\n",
+        "//\n",
+    );
+    let tmp_d = tempfile::tempdir()?;
+    let desc_vault = tmp_d.path().join("desc_defer.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_desc.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&desc_vault)?;
+    let desc_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&desc_vault)?)?);
+    let desc_service = VaultService::new(desc_reader);
+
+    let uniref_prefix_bm = desc_service
+        .evaluate_filter_expr(&FilterExpr::parse("accession ^= 'UniRef100_P90001'")?)?;
+    assert_eq!(uniref_prefix_bm.len(), 1);
+    let bare_prefix_bm =
+        desc_service.evaluate_filter_expr(&FilterExpr::parse("accession ^= 'P9000'")?)?;
+    assert_eq!(bare_prefix_bm.len(), 2);
+
+    let fused_desc_simd = desc_service.evaluate_filter_expr(&FilterExpr::parse(
+        "is_centroid = true AND len = 20 AND gravy < 0.0 AND description ~= 'endonuclease' AND description !~= 'fragment'",
+    )?)?;
+    assert_eq!(fused_desc_simd.len(), 1);
+    assert!(fused_desc_simd.contains(0));
+
+    Ok(())
+}

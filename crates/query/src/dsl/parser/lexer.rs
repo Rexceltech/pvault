@@ -15,7 +15,9 @@ pub(super) enum Token<'a> {
     DotDotEq,
     Op(CompOp),
     TildeEq,
+    NotTildeEq,
     CaretEq,
+    NotCaretEq,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +80,8 @@ fn lex_operator_or_punct(rem: &[u8]) -> Option<(Token<'static>, usize)> {
         [b'.', b'.', ..] => Some((Token::DotDot, 2)),
         [b'=', b'=', ..] => Some((Token::Op(CompOp::Eq), 2)),
         [b'=', ..] => Some((Token::Op(CompOp::Eq), 1)),
+        [b'!', b'~', b'=', ..] => Some((Token::NotTildeEq, 3)),
+        [b'!', b'^', b'=', ..] => Some((Token::NotCaretEq, 3)),
         [b'!', b'=', ..] | [b'<', b'>', ..] => Some((Token::Op(CompOp::Ne), 2)),
         [b'<', b'=', ..] => Some((Token::Op(CompOp::Le), 2)),
         [b'<', ..] => Some((Token::Op(CompOp::Lt), 1)),

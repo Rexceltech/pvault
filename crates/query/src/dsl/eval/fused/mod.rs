@@ -187,6 +187,25 @@ impl<S: VaultStorage> VaultService<S> {
         (schedule, has_large_p3d)
     }
 
+    fn eval_expr_list_into_running(
+        &self,
+        exprs: &[&FilterExpr],
+        running: &mut Option<RoaringBitmap>,
+        candidates: Option<&RoaringBitmap>,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<bool> {
+        for expr in exprs {
+            *precomputed_cluster_count = None;
+            let cand = running.as_ref().or(candidates);
+            let next = self.eval_expr_with_candidates(expr, cand)?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            *running = Some(next);
+        }
+        Ok(true)
+    }
+
     fn run_fused_pass3_remaining(
         &self,
         plan: &FusedAndPlan<'_>,
@@ -221,14 +240,25 @@ impl<S: VaultStorage> VaultService<S> {
             *running = Some(next);
         }
 
-        for expr in &plan.tier3b_other_exprs {
-            *precomputed_cluster_count = None;
-            let cand = running.as_ref().or(candidates);
-            let next = self.eval_expr_with_candidates(expr, cand)?;
-            if next.is_empty() {
-                return Ok(false);
-            }
-            *running = Some(next);
+        if !self.eval_expr_list_into_running(
+            &plan.tier3b_other_exprs,
+            running,
+            candidates,
+            precomputed_cluster_count,
+        )? {
+            return Ok(false);
+        }
+
+        // Deferred Cold `.pvpack` Prose Description Scan (`INV-DESC-DEFER-AFTER-SIMD`):
+        // Evaluated after in-memory Tier-0 bitmaps, Pass 1 `ClusterDir`, Pass 2 `SeqDir`,
+        // `SoaBiophysView` SIMD filters, and `.p3d` Pass 3B have narrowed `running`.
+        if !self.eval_expr_list_into_running(
+            &plan.deferred_cold_desc_exprs,
+            running,
+            candidates,
+            precomputed_cluster_count,
+        )? {
+            return Ok(false);
         }
 
         // Pass 3A: Fused Tier-3A ExactMember Biophysics, Terminal Sub-Window & PROSITE Motif Pass
@@ -272,14 +302,13 @@ impl<S: VaultStorage> VaultService<S> {
             *running = Some(next);
         }
 
-        for expr in &plan.tier3a_other_exprs {
-            *precomputed_cluster_count = None;
-            let cand = running.as_ref().or(candidates);
-            let next = self.eval_expr_with_candidates(expr, cand)?;
-            if next.is_empty() {
-                return Ok(false);
-            }
-            *running = Some(next);
+        if !self.eval_expr_list_into_running(
+            &plan.tier3a_other_exprs,
+            running,
+            candidates,
+            precomputed_cluster_count,
+        )? {
+            return Ok(false);
         }
 
         if !plan.constellation_preds.is_empty() {

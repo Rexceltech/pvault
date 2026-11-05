@@ -148,6 +148,8 @@ fn collect_matched_protein_domains(
 }
 
 impl<S: VaultStorage> VaultService<S> {
+    const MAX_UNPRUNED_SUBSTRING_SCAN_SEQS: u64 = 1_000_000;
+
     pub(super) fn eval_tier0_field_predicate(
         &self,
         pred: &FieldPredicate,
@@ -164,7 +166,7 @@ impl<S: VaultStorage> VaultService<S> {
             FieldPredicate::FamilyName(sp) => Ok(self.eval_family_name_predicate(sp, candidates)),
             FieldPredicate::ClusterId(np) => Ok(self.eval_cluster_id_predicate(np, candidates)),
             FieldPredicate::SeqId(np) => Ok(self.eval_seq_id_predicate(np, candidates)),
-            FieldPredicate::Accession(sp) => Ok(self.eval_accession_predicate(sp, candidates)),
+            FieldPredicate::Accession(sp) => self.eval_accession_predicate(sp, candidates),
             FieldPredicate::Gene(sp) => Ok(self.eval_gene_predicate(sp, candidates)),
             FieldPredicate::Pe(np) => Ok(self.eval_pe_predicate(np, candidates)),
             FieldPredicate::Reviewed(want) => Ok(self.eval_reviewed_predicate(*want, candidates)),
@@ -178,7 +180,7 @@ impl<S: VaultStorage> VaultService<S> {
             FieldPredicate::DescriptionFused(fused) => {
                 self.eval_description_fused_predicate(fused, candidates)
             }
-            FieldPredicate::DomainArch(pat) => Ok(self.eval_domain_arch_predicate(pat, candidates)),
+            FieldPredicate::DomainArch(pat) => self.eval_domain_arch_predicate(pat, candidates),
             _ => Ok(RoaringBitmap::new()),
         }
     }
@@ -287,9 +289,17 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         pat: &ArchPattern,
         candidates: Option<&RoaringBitmap>,
-    ) -> RoaringBitmap {
+    ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
+        let meta = reader.metadata();
         let dom_opt = reader.domain_sidecar();
+        if dom_opt.is_none() && meta.family_count() == 0 && meta.num_seqs() > 100_000 {
+            anyhow::bail!(
+                "Cannot evaluate domain architecture filter '{}' on this vault ({} sequences): no companion .pdom domain sidecar or Pfam family index is present.",
+                pat.raw,
+                meta.num_seqs()
+            );
+        }
         let mut compiled_steps = Vec::with_capacity(pat.steps.len());
         let mut min_total_domains = 0usize;
 
@@ -301,11 +311,11 @@ impl<S: VaultStorage> VaultService<S> {
                     let (family_ids, seq_bitmap) =
                         self.resolve_arch_family_target(name, dom_opt.as_ref());
                     if step.min_rep >= 1 && family_ids.is_empty() && seq_bitmap.is_empty() {
-                        return self.apply_polarity_bitmap(
+                        return Ok(self.apply_polarity_bitmap(
                             candidates,
                             RoaringBitmap::new(),
                             pat.polarity,
-                        );
+                        ));
                     }
                     CompiledArchTarget::Families {
                         family_ids,
@@ -322,15 +332,18 @@ impl<S: VaultStorage> VaultService<S> {
             });
         }
 
+        let pos_cands = (pat.polarity == PredicatePolarity::Positive)
+            .then_some(candidates)
+            .flatten();
         let pos_bm = if let Some(ref dom) = dom_opt
             && dom.has_protein_csr()
         {
-            self.eval_domain_arch_with_csr(dom, &compiled_steps, min_total_domains)
+            self.eval_domain_arch_with_csr(dom, &compiled_steps, min_total_domains, pos_cands)
         } else {
             self.eval_domain_arch_fallback(dom_opt.as_ref(), &compiled_steps, min_total_domains)
         };
 
-        self.apply_polarity_bitmap(candidates, pos_bm, pat.polarity)
+        Ok(self.apply_polarity_bitmap(candidates, pos_bm, pat.polarity))
     }
 
     fn eval_domain_arch_with_csr(
@@ -338,6 +351,7 @@ impl<S: VaultStorage> VaultService<S> {
         dom: &pvault_storage::format::DomainSidecarView<'_>,
         compiled_steps: &[CompiledArchStep],
         min_total_domains: usize,
+        pos_candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         let reader = self.reader();
         let view = reader.index_view();
@@ -349,7 +363,13 @@ impl<S: VaultStorage> VaultService<S> {
                 CompiledArchTarget::Wildcard => None,
             })
             .min_by_key(|bm| bm.len());
-        let candidate_pids: Vec<u32> = if let Some(seed_bm) = anchor_bm {
+        let seed_bm_opt = match (anchor_bm, pos_candidates) {
+            (Some(a), Some(c)) => Some(if c.len() < a.len() { c } else { a }),
+            (Some(a), None) => Some(a),
+            (None, Some(c)) if c.len() < u64::from(dom.num_proteins()) => Some(c),
+            (None, _) => None,
+        };
+        let candidate_pids: Vec<u32> = if let Some(seed_bm) = seed_bm_opt {
             let mut pids = Vec::with_capacity(usize::try_from(seed_bm.len()).unwrap_or(0));
             for raw_sid in seed_bm {
                 if let Some(sid) = SeqId::new(raw_sid)
@@ -1093,7 +1113,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         sp: &StringMatchPredicate,
         candidates: Option<&RoaringBitmap>,
-    ) -> RoaringBitmap {
+    ) -> anyhow::Result<RoaringBitmap> {
         let meta = self.reader().metadata();
         let resolve_acc_pattern = |pat: &str| -> RoaringBitmap {
             let mut bm = RoaringBitmap::new();
@@ -1109,7 +1129,7 @@ impl<S: VaultStorage> VaultService<S> {
         match sp {
             StringMatchPredicate::Exact { pattern, polarity } => {
                 let pos_bm = resolve_acc_pattern(pattern);
-                self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
+                Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
             }
             StringMatchPredicate::InSet { values, polarity } => {
                 let pos_bm = values
@@ -1117,24 +1137,31 @@ impl<S: VaultStorage> VaultService<S> {
                     .map(|v| resolve_acc_pattern(v))
                     .filter(|bm| !bm.is_empty())
                     .union();
-                self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
+                Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
             }
             StringMatchPredicate::Prefix { prefix, polarity } => {
-                let lim = NonZeroU32::new(16_384).unwrap_or(NonZeroU32::MIN);
-                let mut ids: Vec<u32> = meta
-                    .scan_accession_prefix(&prefix.to_ascii_uppercase(), lim)
-                    .into_iter()
-                    .map(|(sid, _)| sid.get())
-                    .collect();
-                ids.sort_unstable();
-                ids.dedup();
-                let pos_bm = RoaringBitmap::from_sorted_iter(ids).unwrap_or_default();
-                self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
+                let cands_for_scan = (*polarity == PredicatePolarity::Positive)
+                    .then_some(candidates.or(self.universe_mask.as_deref()))
+                    .flatten();
+                let pos_bm = meta.bitmap_for_accession_prefix(prefix, cands_for_scan);
+                Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
             }
             StringMatchPredicate::Contains { needle, polarity } => {
                 let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+                if !needle.is_empty()
+                    && pvault_storage::metadata::ascii_upper_trigram_mask_64(needle.as_bytes()) == 0
+                {
+                    let cand_count = cands_for_scan
+                        .map_or_else(|| u64::from(meta.num_seqs()), RoaringBitmap::len);
+                    if cand_count > Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS {
+                        anyhow::bail!(
+                            "Substring filter 'accession ~= {needle:?}' has fewer than 3 ASCII characters (cannot use the 3-gram Bloom index) across {cand_count} candidate sequences (max {}). Provide at least 3 ASCII characters or combine with a selective filter.",
+                            Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS
+                        );
+                    }
+                }
                 let pos_bm = meta.scan_accession_contains_with_candidates(needle, cands_for_scan);
-                self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
+                Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
             }
         }
     }
@@ -1146,13 +1173,14 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
         let meta = self.reader().metadata();
-        let (pos_sp, polarity) = match sp {
+        let (pos_sp, polarity, is_non_empty_pattern) = match sp {
             StringMatchPredicate::Exact { pattern, polarity } => (
                 StringMatchPredicate::Exact {
                     pattern: pattern.clone(),
                     polarity: PredicatePolarity::Positive,
                 },
                 *polarity,
+                !pattern.is_empty(),
             ),
             StringMatchPredicate::Prefix { prefix, polarity } => (
                 StringMatchPredicate::Prefix {
@@ -1160,6 +1188,7 @@ impl<S: VaultStorage> VaultService<S> {
                     polarity: PredicatePolarity::Positive,
                 },
                 *polarity,
+                !prefix.is_empty(),
             ),
             StringMatchPredicate::Contains { needle, polarity } => (
                 StringMatchPredicate::Contains {
@@ -1167,6 +1196,7 @@ impl<S: VaultStorage> VaultService<S> {
                     polarity: PredicatePolarity::Positive,
                 },
                 *polarity,
+                !needle.is_empty(),
             ),
             StringMatchPredicate::InSet { values, polarity } => (
                 StringMatchPredicate::InSet {
@@ -1174,10 +1204,21 @@ impl<S: VaultStorage> VaultService<S> {
                     polarity: PredicatePolarity::Positive,
                 },
                 *polarity,
+                values.iter().any(|v| !v.is_empty()),
             ),
         };
         let req_bloom = pos_sp.positive_trigram_bloom_256();
         let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+        if req_bloom.is_zero() && is_non_empty_pattern && meta.header_page_count() > 0 {
+            let cand_count =
+                cands_for_scan.map_or_else(|| u64::from(meta.num_seqs()), RoaringBitmap::len);
+            if cand_count > Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS {
+                anyhow::bail!(
+                    "Description filter has fewer than 3 ASCII characters per term (cannot use the 256-bit 3-gram page Bloom index) across {cand_count} candidate sequences (max {}). Provide at least 3 ASCII characters or combine with a selective metadata/biophysics filter.",
+                    Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS
+                );
+            }
+        }
         let pos_bm = meta.scan_description_with_candidates(req_bloom, cands_for_scan, |desc| {
             pos_sp.matches_str(desc)
         })?;
@@ -1192,6 +1233,16 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<RoaringBitmap> {
         let meta = self.reader().metadata();
         let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+        if fused.required_bloom.is_zero() && meta.header_page_count() > 0 {
+            let cand_count =
+                cands_for_scan.map_or_else(|| u64::from(meta.num_seqs()), RoaringBitmap::len);
+            if cand_count > Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS {
+                anyhow::bail!(
+                    "Description filter has fewer than 3 ASCII characters per positive term (cannot use the 256-bit 3-gram page Bloom index) across {cand_count} candidate sequences (max {}). Provide at least 3 ASCII characters or combine with a selective metadata/biophysics filter.",
+                    Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS
+                );
+            }
+        }
         let matched =
             meta.scan_description_with_candidates(fused.required_bloom, cands_for_scan, |desc| {
                 fused.preds.iter().all(|p| p.matches_str(desc))

@@ -580,6 +580,143 @@ impl MetadataIndex {
         matches
     }
 
+    /// Unbounded prefix scan (`accession ^= prefix`) over sorted front-coded accession buckets,
+    /// returning a `RoaringBitmap` of all matching `SeqId`s without row-count truncation.
+    #[must_use]
+    pub fn bitmap_for_accession_prefix(
+        &self,
+        prefix: &str,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        if candidates.is_some_and(RoaringBitmap::is_empty) {
+            return RoaringBitmap::new();
+        }
+        let num_seqs = self.num_seqs();
+        if num_seqs == 0 {
+            return RoaringBitmap::new();
+        }
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            if let Some(c) = candidates {
+                return c.clone();
+            }
+            let mut all = RoaringBitmap::new();
+            insert_range_non_run(&mut all, 0, num_seqs);
+            return all;
+        }
+        let mut ids = Vec::new();
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("UNIREF100_") {
+            self.collect_exact_accession_prefix_ids(
+                &format!("UniRef100_{rest}"),
+                candidates,
+                &mut ids,
+            );
+        } else if let Some(rest) = upper.strip_prefix("UNIREF90_") {
+            self.collect_exact_accession_prefix_ids(
+                &format!("UniRef90_{rest}"),
+                candidates,
+                &mut ids,
+            );
+        } else if let Some(rest) = upper.strip_prefix("UNIREF50_") {
+            self.collect_exact_accession_prefix_ids(
+                &format!("UniRef50_{rest}"),
+                candidates,
+                &mut ids,
+            );
+        } else if let Some(rest) = upper.strip_prefix("SP|") {
+            self.collect_exact_accession_prefix_ids(&format!("sp|{rest}"), candidates, &mut ids);
+        } else if let Some(rest) = upper.strip_prefix("TR|") {
+            self.collect_exact_accession_prefix_ids(&format!("tr|{rest}"), candidates, &mut ids);
+        } else {
+            self.collect_exact_accession_prefix_ids(&upper, candidates, &mut ids);
+            if matches!(
+                self.uniref100_prefix_presence(),
+                UniRef100PrefixPresence::Present
+            ) {
+                self.collect_exact_accession_prefix_ids(
+                    &format!("UniRef100_{upper}"),
+                    candidates,
+                    &mut ids,
+                );
+            }
+            let pipe = self.uniprot_pipe_prefix_presence();
+            if pipe.has_sp_pipe {
+                self.collect_exact_accession_prefix_ids(
+                    &format!("sp|{upper}"),
+                    candidates,
+                    &mut ids,
+                );
+            }
+            if pipe.has_tr_pipe {
+                self.collect_exact_accession_prefix_ids(
+                    &format!("tr|{upper}"),
+                    candidates,
+                    &mut ids,
+                );
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        RoaringBitmap::from_sorted_iter(ids).unwrap_or_default()
+    }
+
+    fn collect_exact_accession_prefix_ids(
+        &self,
+        exact_prefix: &str,
+        candidates: Option<&RoaringBitmap>,
+        out: &mut Vec<u32>,
+    ) {
+        let n_buckets = self.bucket_count();
+        let num_seqs = self.num_seqs();
+        if n_buckets == 0 || exact_prefix.is_empty() {
+            return;
+        }
+        let prefix_bytes = exact_prefix.as_bytes();
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let mut full_str = String::with_capacity(64);
+        for b_idx in self.find_first_candidate_bucket(exact_prefix)..n_buckets {
+            let mut keep_going = true;
+            self.scan_bucket_raw(b_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
+                if raw_slot.sp_id == 0 && raw_slot.range.is_none() {
+                    if stem_bytes < prefix_bytes {
+                        true
+                    } else if stem_bytes.starts_with(prefix_bytes) {
+                        if raw_slot.seq_id_raw < num_seqs
+                            && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
+                        {
+                            out.push(raw_slot.seq_id_raw);
+                        }
+                        true
+                    } else {
+                        keep_going = false;
+                        false
+                    }
+                } else {
+                    format_decoded_accession_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str);
+                    let acc_bytes = full_str.as_bytes();
+                    if acc_bytes < prefix_bytes {
+                        true
+                    } else if acc_bytes.starts_with(prefix_bytes) {
+                        if raw_slot.seq_id_raw < num_seqs
+                            && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
+                        {
+                            out.push(raw_slot.seq_id_raw);
+                        }
+                        true
+                    } else {
+                        keep_going = false;
+                        false
+                    }
+                }
+            });
+            if !keep_going {
+                break;
+            }
+        }
+    }
+
     /// Probes in $O(\log B)$ time whether any accession in this index begins with `"UniRef100_"`.
     #[must_use]
     pub fn uniref100_prefix_presence(&self) -> UniRef100PrefixPresence {
@@ -853,10 +990,10 @@ impl MetadataIndex {
         &self,
         required_bloom: HeaderPageTrigramBloom256,
         base_candidates: Option<&RoaringBitmap>,
-        mut match_desc: F,
+        match_desc: F,
     ) -> anyhow::Result<RoaringBitmap>
     where
-        F: FnMut(&str) -> bool,
+        F: Fn(&str) -> bool + Sync,
     {
         if base_candidates.is_some_and(RoaringBitmap::is_empty) {
             return Ok(RoaringBitmap::new());
@@ -877,17 +1014,16 @@ impl MetadataIndex {
             }
             return Ok(RoaringBitmap::new());
         }
-        let mut matched = RoaringBitmap::new();
-        let mut page_buf = Vec::with_capacity(8192);
-        let mut expanded_desc = String::with_capacity(256);
+        let seqs_per_page_u32 = u32::try_from(Self::SEQS_PER_HEADER_PAGE)?;
+        let mut surviving_pages = Vec::new();
         for page_idx in 0..n_pages {
-            let page_start = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE)?;
+            let Ok(page_start) = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE) else {
+                break;
+            };
             if page_start >= num_seqs {
                 break;
             }
-            let page_end = page_start
-                .saturating_add(u32::try_from(Self::SEQS_PER_HEADER_PAGE)?)
-                .min(num_seqs);
+            let page_end = page_start.saturating_add(seqs_per_page_u32).min(num_seqs);
             if let Some(cands) = base_candidates
                 && cands.range_cardinality(page_start..page_end) == 0
             {
@@ -899,11 +1035,55 @@ impl MetadataIndex {
             {
                 continue;
             }
+            surviving_pages.push(page_idx);
+        }
+        if surviving_pages.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        if surviving_pages.len() < 32 {
+            let ids = self.scan_header_page_slice(
+                &surviving_pages,
+                required_bloom,
+                base_candidates,
+                &match_desc,
+            )?;
+            return Ok(RoaringBitmap::from_sorted_iter(ids).unwrap_or_default());
+        }
+        let chunk_vecs: Vec<Vec<u32>> = surviving_pages
+            .par_chunks(64)
+            .map(|chunk| {
+                self.scan_header_page_slice(chunk, required_bloom, base_candidates, &match_desc)
+            })
+            .collect::<anyhow::Result<Vec<Vec<u32>>>>()?;
+        Ok(RoaringBitmap::from_sorted_iter(chunk_vecs.into_iter().flatten()).unwrap_or_default())
+    }
+
+    fn scan_header_page_slice<F>(
+        &self,
+        pages: &[usize],
+        required_bloom: HeaderPageTrigramBloom256,
+        base_candidates: Option<&RoaringBitmap>,
+        match_desc: &F,
+    ) -> anyhow::Result<Vec<u32>>
+    where
+        F: Fn(&str) -> bool + Sync,
+    {
+        let num_seqs = self.num_seqs();
+        let seqs_per_page_u32 = u32::try_from(Self::SEQS_PER_HEADER_PAGE)?;
+        let mut matched = Vec::new();
+        let mut page_buf = Vec::with_capacity(8192);
+        let mut expanded_desc = String::with_capacity(256);
+        for &page_idx in pages {
+            let page_start = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE)?;
+            if page_start >= num_seqs {
+                break;
+            }
+            let page_end = page_start.saturating_add(seqs_per_page_u32).min(num_seqs);
             if !self.decompress_header_page_into(page_idx, &mut page_buf)? {
                 if required_bloom.is_zero() && match_desc("") {
                     for raw_id in page_start..page_end {
                         if base_candidates.is_none_or(|c| c.contains(raw_id)) {
-                            matched.insert(raw_id);
+                            matched.push(raw_id);
                         }
                     }
                 }
@@ -914,7 +1094,7 @@ impl MetadataIndex {
                 page_start..page_end,
                 base_candidates,
                 &mut expanded_desc,
-                &mut match_desc,
+                match_desc,
                 &mut matched,
             )?;
         }
@@ -927,11 +1107,11 @@ impl MetadataIndex {
         page_range: core::ops::Range<u32>,
         base_candidates: Option<&RoaringBitmap>,
         expanded_desc: &mut String,
-        match_desc: &mut F,
-        matched: &mut RoaringBitmap,
+        match_desc: &F,
+        matched: &mut Vec<u32>,
     ) -> anyhow::Result<()>
     where
-        F: FnMut(&str) -> bool,
+        F: Fn(&str) -> bool,
     {
         let mut cur = 0usize;
         for (slot, raw_id) in page_range.enumerate() {
@@ -965,7 +1145,7 @@ impl MetadataIndex {
             };
             if desc_slice.is_empty() {
                 if match_desc("") {
-                    matched.insert(raw_id);
+                    matched.push(raw_id);
                 }
                 continue;
             }
@@ -981,7 +1161,7 @@ impl MetadataIndex {
             let expanded =
                 self.expand_seq_description_into(seq_id, &acc_cow, raw_desc_str, expanded_desc);
             if match_desc(expanded) {
-                matched.insert(raw_id);
+                matched.push(raw_id);
             }
         }
         Ok(())

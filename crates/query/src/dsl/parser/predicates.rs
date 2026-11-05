@@ -395,44 +395,39 @@ impl<'a> Parser<'a> {
         Ok(StringMatchPredicate::InSet { values, polarity })
     }
 
+    fn next_string_arg(&mut self, after_kw: &str, field_name: &str) -> anyhow::Result<String> {
+        let val_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!("Expected string value after '{after_kw}' for '{field_name}'")
+        })?;
+        extract_string_token(field_name, val_sp)
+    }
+
     pub(super) fn parse_string_predicate(
         &mut self,
         field_name: &str,
         default_eq_is_contains: bool,
     ) -> anyhow::Result<StringMatchPredicate> {
-        let mut polarity = PredicatePolarity::Positive;
-        if self.consume_ident_eq("NOT").is_some() {
-            polarity = PredicatePolarity::Negated;
-        }
+        let polarity = if self.consume_ident_eq("NOT").is_some() {
+            PredicatePolarity::Negated
+        } else {
+            PredicatePolarity::Positive
+        };
 
         if let Some(in_off) = self.consume_ident_eq("IN") {
             return self.parse_string_in_set(field_name, in_off, polarity);
         }
-
         if self.consume_ident_eq("CONTAINS").is_some() {
-            let val_sp = self.next().ok_or_else(|| {
-                anyhow::anyhow!("Expected string value after 'CONTAINS' for '{field_name}'")
-            })?;
-            let needle = extract_string_token(field_name, val_sp)?;
+            let needle = self.next_string_arg("CONTAINS", field_name)?;
             return Ok(StringMatchPredicate::Contains { needle, polarity });
         }
-
         if self.consume_ident_eq("STARTS_WITH").is_some() {
-            let val_sp = self.next().ok_or_else(|| {
-                anyhow::anyhow!("Expected string value after 'STARTS_WITH' for '{field_name}'")
-            })?;
-            let prefix = extract_string_token(field_name, val_sp)?;
+            let prefix = self.next_string_arg("STARTS_WITH", field_name)?;
             return Ok(StringMatchPredicate::Prefix { prefix, polarity });
         }
-
         if self.consume_ident_eq("LIKE").is_some() || self.consume_ident_eq("ILIKE").is_some() {
-            let val_sp = self.next().ok_or_else(|| {
-                anyhow::anyhow!("Expected pattern after 'LIKE' for '{field_name}'")
-            })?;
-            let raw_pat = extract_string_token(field_name, val_sp)?;
+            let raw_pat = self.next_string_arg("LIKE", field_name)?;
             return Ok(classify_like_pattern(&raw_pat, polarity));
         }
-
         if matches!(polarity, PredicatePolarity::Negated) {
             anyhow::bail!(
                 "Expected 'IN', 'LIKE', 'CONTAINS', or 'STARTS_WITH' after 'NOT' for field '{field_name}'"
@@ -443,24 +438,28 @@ impl<'a> Parser<'a> {
             anyhow::anyhow!("Expected operator (=, !=, ~=, ^=, IN, LIKE) after '{field_name}'")
         })?;
         match op_sp.tok {
-            Token::TildeEq => {
-                let val_sp = self.next().ok_or_else(|| {
-                    anyhow::anyhow!("Expected string value after '~=' for '{field_name}'")
-                })?;
-                let needle = extract_string_token(field_name, val_sp)?;
+            Token::TildeEq | Token::NotTildeEq => {
+                let pol = if matches!(op_sp.tok, Token::TildeEq) {
+                    PredicatePolarity::Positive
+                } else {
+                    PredicatePolarity::Negated
+                };
+                let needle = self.next_string_arg("~=", field_name)?;
                 Ok(StringMatchPredicate::Contains {
                     needle,
-                    polarity: PredicatePolarity::Positive,
+                    polarity: pol,
                 })
             }
-            Token::CaretEq => {
-                let val_sp = self.next().ok_or_else(|| {
-                    anyhow::anyhow!("Expected string value after '^=' for '{field_name}'")
-                })?;
-                let prefix = extract_string_token(field_name, val_sp)?;
+            Token::CaretEq | Token::NotCaretEq => {
+                let pol = if matches!(op_sp.tok, Token::CaretEq) {
+                    PredicatePolarity::Positive
+                } else {
+                    PredicatePolarity::Negated
+                };
+                let prefix = self.next_string_arg("^=", field_name)?;
                 Ok(StringMatchPredicate::Prefix {
                     prefix,
-                    polarity: PredicatePolarity::Positive,
+                    polarity: pol,
                 })
             }
             Token::Op(op @ (CompOp::Eq | CompOp::Ne)) => {
@@ -475,16 +474,9 @@ impl<'a> Parser<'a> {
                 {
                     return self.parse_string_in_set(field_name, op_sp.offset, pol);
                 }
-                let val_sp = self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Expected string value after '{}' for '{field_name}'",
-                        op.as_str()
-                    )
-                })?;
-                let s = extract_string_token(field_name, val_sp)?;
+                let s = self.next_string_arg(op.as_str(), field_name)?;
                 if s.contains('%') || s.contains('*') {
-                    let norm = s.replace('*', "%");
-                    return Ok(classify_like_pattern(&norm, pol));
+                    return Ok(classify_like_pattern(&s.replace('*', "%"), pol));
                 }
                 if default_eq_is_contains {
                     Ok(StringMatchPredicate::Contains {
@@ -1095,7 +1087,6 @@ impl<'a> Parser<'a> {
             raw,
             polarity,
         })
-    }
     }
 }
 
