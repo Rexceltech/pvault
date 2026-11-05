@@ -679,10 +679,10 @@ impl AnchoredTorsionFrame {
                         &default_geoms,
                         &mut bond_residuals[r..=r + 1],
                     )
-                } else if r + 1 < n {
+                } else if let Some(next_anchor) = anchors.get(a_idx + 1) {
                     (
-                        dihedral_angle(atoms[r].n, atoms[r].ca, atoms[r].c, atoms[r + 1].n),
-                        dihedral_angle(atoms[r].ca, atoms[r].c, atoms[r + 1].n, atoms[r + 1].ca),
+                        dihedral_angle(state.n, state.ca, state.c, next_anchor.n),
+                        dihedral_angle(state.ca, state.c, next_anchor.n, next_anchor.ca),
                     )
                 } else {
                     (
@@ -794,9 +794,8 @@ impl AnchoredTorsionFrame {
 
         for anchor_idx in start_anchor_idx..=end_anchor_idx {
             let block_start = anchor_idx * ANCHOR_STRIDE;
-            let block_end = ((anchor_idx + 1) * ANCHOR_STRIDE)
-                .min(total_len)
-                .min(range.end);
+            let full_block_end = ((anchor_idx + 1) * ANCHOR_STRIDE).min(total_len);
+            let block_end = full_block_end.min(range.end);
 
             let anchor = &self.anchors[anchor_idx];
             let mut curr_n = anchor.n;
@@ -878,10 +877,56 @@ impl AnchoredTorsionFrame {
                     curr_c = next_c;
                 }
             }
+
+            // At internal anchor block boundaries (block_end == full_block_end and anchor_idx + 1 < anchors.len()),
+            // synchronize the block-terminal carbonyl oxygen O_r directly with the next block's anchor nitrogen N_{r+1},
+            // falling back to psi_r + PI only at the true chain C-terminus.
+            if block_end == full_block_end
+                && block_end > range.start
+                && let Some(next_anchor) = self.anchors.get(anchor_idx + 1)
+                && let Some(boundary_atom) = out.last_mut()
+            {
+                let boundary_psi = self.torsions[full_block_end - 1].psi.to_radians();
+                let (sin_psi, cos_psi) = boundary_psi.sin_cos();
+                boundary_atom.o = place_carbonyl_o_from_next_n(
+                    boundary_atom.n,
+                    boundary_atom.ca,
+                    boundary_atom.c,
+                    next_anchor.n,
+                    geom_c_o,
+                    sin_psi,
+                    cos_psi,
+                );
+            }
         }
 
         Ok(out)
     }
+}
+
+/// Places the carbonyl oxygen $O_r$ in the trans-peptide plane opposite $N_{r+1}$ across the
+/// $C_{\alpha,r} - C_r$ bond axis (`dihedral(N_{r+1}, C_{\alpha,r}, C_r, O_r) = PI`), falling back
+/// to `psi_r + PI` around `(curr_n, curr_ca, curr_c)` if a chain break or collinearity is detected.
+#[inline]
+#[must_use]
+pub fn place_carbonyl_o_from_next_n(
+    curr_n: [f32; 3],
+    curr_ca: [f32; 3],
+    curr_c: [f32; 3],
+    next_n: [f32; 3],
+    geom_c_o: NerfBondGeometry,
+    sin_psi: f32,
+    cos_psi: f32,
+) -> [f32; 3] {
+    if dist_sq(curr_c, next_n) <= MAX_PEPTIDE_BOND_GAP_SQ {
+        let bc = sub(curr_c, curr_ca);
+        let ab = sub(curr_ca, next_n);
+        let plane_n = cross(ab, bc);
+        if dot(plane_n, plane_n) > 1e-12 {
+            return nerf_place_atom_with_sincos(next_n, curr_ca, curr_c, geom_c_o, 0.0, -1.0);
+        }
+    }
+    nerf_place_atom_with_sincos(curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi)
 }
 
 /// Natural Extension Reference Frame (`NeRF`) atom placement using precomputed `NerfBondGeometry`
@@ -1162,3 +1207,67 @@ pub fn normalize(v: [f32; 3]) -> [f32; 3] {
 }
 
 pub use crate::metrics::*;
+
+#[cfg(test)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Test harness synthetic residue indices and angles"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_anchor_boundary_carbonyl_oxygen_continuity_60aa() {
+        let len = 60usize;
+        let seq: Vec<Residue> = (0..len).map(|i| Residue::ALL[i % 20]).collect();
+        let angles: Vec<(f32, f32, f32)> = (0..len)
+            .map(|i| {
+                let phi = (-62.0 + (i as f32 % 9.0) * 1.7) * PI / 180.0;
+                let psi = (-41.0 + (i as f32 % 7.0) * 2.1) * PI / 180.0;
+                (phi, psi, PI)
+            })
+            .collect();
+
+        let mut orig_atoms = synthesize_ideal_backbone(&seq, &angles);
+        // Perturb internal bond angles slightly across block 0 so closed-loop decoder state at r = 24
+        // differs slightly from unquantized ideal propagation, testing boundary O_24 synchronization with N_25.
+        for (r, atom) in orig_atoms.iter_mut().enumerate().take(25).skip(1) {
+            let offset = (r as f32) * 0.0015;
+            atom.ca[1] += offset;
+            atom.c[2] -= offset;
+        }
+
+        let frame = AnchoredTorsionFrame::from_cartesian(&seq, &orig_atoms, None)
+            .expect("valid 60-residue AnchoredTorsionFrame");
+        assert_eq!(frame.anchors.len(), 3);
+        let recon = frame
+            .reconstruct_full(&seq)
+            .expect("valid 60-residue reconstruction");
+
+        // Verify block-0/block-1 boundary (r = 24, next = 25) and block-1/block-2 boundary (r = 49, next = 50):
+        // O_r must lie in the exact trans-peptide plane defined by (Ca_r, C_r, N_{r+1}), i.e.
+        // unit plane normals normalize((Ca_r - N_{r+1}) x (C_r - Ca_r)) and normalize((Ca_r - O_r) x (C_r - Ca_r))
+        // are antiparallel (dot == -1.0) and |dihedral(N_{r+1}, Ca_r, C_r, O_r)| == PI.
+        for boundary_r in [24usize, 49usize] {
+            let r_curr = &recon[boundary_r];
+            let r_next = &recon[boundary_r + 1];
+            assert_eq!(r_next.n, frame.anchors[(boundary_r + 1) / ANCHOR_STRIDE].n);
+
+            let trans_dihedral = dihedral_angle(r_next.n, r_curr.ca, r_curr.c, r_curr.o).abs();
+            assert!(
+                (trans_dihedral - PI).abs() < 1e-4,
+                "Expected exact trans-peptide dihedral PI at boundary residue {boundary_r}, got {trans_dihedral}"
+            );
+
+            let axis_ca_c = normalize(sub(r_curr.c, r_curr.ca));
+            let n_peptide = normalize(cross(sub(r_curr.ca, r_next.n), axis_ca_c));
+            let n_carbonyl = normalize(cross(sub(r_curr.ca, r_curr.o), axis_ca_c));
+            let plane_dot = dot(n_peptide, n_carbonyl);
+            assert!(
+                (plane_dot + 1.0).abs() < 1e-5,
+                "Expected O_{boundary_r} to share exact trans-peptide plane normal with N_{}, got dot={plane_dot}",
+                boundary_r + 1
+            );
+        }
+    }
+}

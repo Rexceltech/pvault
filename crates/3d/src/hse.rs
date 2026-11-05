@@ -42,7 +42,7 @@ const _: () = assert!(core::mem::size_of::<HotspotQuadrant>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<HotspotQuadrant>>() == 1);
 
 impl HotspotQuadrant {
-    /// Classifies a residue from its 1D clade Shannon entropy $H$ (bits) and outward upper-hemisphere
+    /// Classifies a residue from its clade Shannon entropy $H$ (bits) and outward upper-hemisphere
     /// $10.0\text{ \AA}$ neighbor count $\text{HSE}_{\text{up}}$.
     #[inline]
     #[must_use]
@@ -55,6 +55,25 @@ impl HotspotQuadrant {
             (false, true) => Self::SurfaceMutable,
             (false, false) => Self::BuriedVariable,
         }
+    }
+
+    /// Classifies a residue using its 3D-pooled $8.0\text{ \AA}$ spatial neighborhood entropy
+    /// $\bar{H}_{8\text{\AA}}$ (`contact_entropy_8a`), falling back to 1D `shannon_entropy_bits`
+    /// only when the residue has zero spatial neighbors in the $8.0\text{ \AA}$ sphere (`coord_8a == 0`).
+    #[inline]
+    #[must_use]
+    pub fn classify_pooled(
+        contact_entropy_8a: f32,
+        shannon_entropy_bits: f32,
+        coord_8a: u8,
+        hse_up: u8,
+    ) -> Self {
+        let effective_entropy = if coord_8a > 0 && contact_entropy_8a.is_finite() {
+            contact_entropy_8a
+        } else {
+            shannon_entropy_bits
+        };
+        Self::classify(effective_entropy, hse_up)
     }
 
     #[inline]
@@ -493,7 +512,7 @@ fn build_spatial_summary_and_hotspots(
             let h1 = if mapped { entropies[i] } else { h8 };
             (h8, h1, mapped)
         };
-        let quadrant = HotspotQuadrant::classify(h_1d, up);
+        let quadrant = HotspotQuadrant::classify_pooled(h_8a, h_1d, c8, up);
 
         match quadrant {
             HotspotQuadrant::SurfaceHotspot => {
@@ -554,4 +573,62 @@ fn build_spatial_summary_and_hotspots(
     };
 
     (residues, summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::Residue;
+    use std::f32::consts::PI;
+
+    #[test]
+    fn test_hotspot_quadrant_uses_3d_pooled_8a_with_isolated_1d_fallback() {
+        let len = 24usize;
+        let seq = vec![Residue::A; len];
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); len];
+        let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+
+        // Displace the final residue far from the helix (> 50 A) so its 8A neighbor count is 0
+        let last = &mut atoms[len - 1];
+        for pt in [&mut last.n, &mut last.ca, &mut last.c, &mut last.o, &mut last.cb] {
+            pt[0] += 100.0;
+            pt[1] += 100.0;
+            pt[2] += 100.0;
+        }
+
+        // All helix residues are conserved (H = 0.20 bits) except residue 5 which has noisy 1D H = 1.65 bits (> 1.20),
+        // but its 3D 8A-pooled neighborhood entropy h_8a is < 1.20 bits.
+        // Meanwhile, the isolated residue (len - 1) has coord_8a == 0 and H_1D = 0.40 bits.
+        let mut entropies = vec![0.20f32; len];
+        entropies[5] = 1.65;
+        entropies[len - 1] = 0.40;
+
+        let (hotspots, _) = compute_spatial_conservation_and_hse(&atoms, Some(&entropies));
+        let res5 = &hotspots[5];
+        assert!(res5.coord_8a > 0);
+        assert!(res5.shannon_entropy_bits > HOTSPOT_ENTROPY_THRESHOLD_BITS);
+        assert!(res5.contact_entropy_8a <= HOTSPOT_ENTROPY_THRESHOLD_BITS);
+        assert_eq!(
+            res5.quadrant,
+            HotspotQuadrant::SurfaceHotspot,
+            "Residue with 8A neighbors must classify using 3D-pooled h_8a rather than noisy h_1d"
+        );
+
+        let isolated = &hotspots[len - 1];
+        assert_eq!(isolated.coord_8a, 0);
+        assert_eq!(
+            isolated.quadrant,
+            HotspotQuadrant::SurfaceHotspot,
+            "Isolated residue with zero 8A neighbors must fall back to 1D entropy"
+        );
+        assert_eq!(
+            HotspotQuadrant::classify_pooled(2.10, 0.50, 0, 4),
+            HotspotQuadrant::SurfaceHotspot
+        );
+        assert_eq!(
+            HotspotQuadrant::classify_pooled(0.80, 1.90, 3, 4),
+            HotspotQuadrant::SurfaceHotspot
+        );
+    }
 }

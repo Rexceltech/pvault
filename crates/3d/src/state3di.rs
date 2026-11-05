@@ -24,6 +24,76 @@ use pvault_core::types::State3Di;
 /// disordered N/C-terminal tails) are assigned [`State3Di::Unknown`].
 pub const MAX_VIRTUAL_CONTACT_DIST_SQ: f32 = 225.0;
 
+/// Standardized z-score whitening clamp (`[-10.0, 10.0]`) applied to 18D `Chiral3DiDescriptor` features.
+pub const Z_CLAMP: f32 = 10.0;
+
+/// Reconstructs Foldseek's idealized tetrahedral virtual $C_\beta$ position from a backbone triad $(N_i, C_{\alpha,i}, C_i)$:
+/// $\mathbf{b} = \mathbf{C}_\alpha - \mathbf{N}$, $\mathbf{c} = \mathbf{C} - \mathbf{C}_\alpha$, $\mathbf{a} = \mathbf{b} \times \mathbf{c}$,
+/// $\mathbf{C}_\beta = -0.58273431 \, \mathbf{a} + 0.56802827 \, \mathbf{b} - 0.54067466 \, \mathbf{c} + \mathbf{C}_\alpha$.
+/// Guards against zero-norm or non-finite vectors by returning `ca`.
+#[inline]
+#[must_use]
+pub fn calc_virtual_cb(n: [f32; 3], ca: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let b = sub(ca, n);
+    let c_vec = sub(c, ca);
+    let a = cross(b, c_vec);
+    let b_norm_sq = dot(b, b);
+    let c_norm_sq = dot(c_vec, c_vec);
+    let a_norm_sq = dot(a, a);
+    if !b_norm_sq.is_finite()
+        || !c_norm_sq.is_finite()
+        || !a_norm_sq.is_finite()
+        || b_norm_sq < 1e-12
+        || c_norm_sq < 1e-12
+        || a_norm_sq < 1e-12
+    {
+        return ca;
+    }
+    [
+        (-0.582_734_3f32).mul_add(
+            a[0],
+            0.568_028_3f32.mul_add(b[0], (-0.540_674_7f32).mul_add(c_vec[0], ca[0])),
+        ),
+        (-0.582_734_3f32).mul_add(
+            a[1],
+            0.568_028_3f32.mul_add(b[1], (-0.540_674_7f32).mul_add(c_vec[1], ca[1])),
+        ),
+        (-0.582_734_3f32).mul_add(
+            a[2],
+            0.568_028_3f32.mul_add(b[2], (-0.540_674_7f32).mul_add(c_vec[2], ca[2])),
+        ),
+    ]
+}
+
+/// Resolves the effective $C_\beta$ coordinate for a residue: returns `atom.cb` when
+/// $\|C_\beta - C_\alpha\|^2 \ge 10^{-6}$ and finite, or reconstructs Foldseek's idealized tetrahedral
+/// virtual $C_\beta$ via [`calc_virtual_cb`] (e.g., for Glycine where `cb == ca`).
+#[inline]
+#[must_use]
+pub fn resolve_residue_cb(atom: &BackboneResidueAtoms) -> [f32; 3] {
+    let delta = sub(atom.cb, atom.ca);
+    let dist_sq = dot(delta, delta);
+    if dist_sq.is_finite() && dist_sq >= 1e-6 {
+        atom.cb
+    } else {
+        calc_virtual_cb(atom.n, atom.ca, atom.c)
+    }
+}
+
+/// Computes the Foldseek virtual interaction center $V_i = C_{\alpha,i} + 1.5 (C_{\beta,i} - C_{\alpha,i})$
+/// using [`resolve_residue_cb`] so Glycine (`cb == ca`) reconstructs a non-collapsed tetrahedral virtual center.
+#[inline]
+#[must_use]
+pub fn compute_virtual_center(atom: &BackboneResidueAtoms) -> [f32; 3] {
+    let cb = resolve_residue_cb(atom);
+    let delta = sub(cb, atom.ca);
+    [
+        1.5f32.mul_add(delta[0], atom.ca[0]),
+        1.5f32.mul_add(delta[1], atom.ca[1]),
+        1.5f32.mul_add(delta[2], atom.ca[2]),
+    ]
+}
+
 /// 18-dimensional chiral local + tertiary interaction descriptor for a residue pair `(i, j)`.
 ///
 /// Layout (`[f32; 18]`):
@@ -124,7 +194,7 @@ fn project_descriptor_latent_4d_transposed(
     {
         let v = (raw - mean) * inv_std;
         *dst = if v.is_finite() {
-            v.clamp(-10.0, 10.0)
+            v.clamp(-Z_CLAMP, Z_CLAMP)
         } else {
             0.0
         };
@@ -308,10 +378,10 @@ impl VirtualCenters {
         let mut y = Vec::with_capacity(num_res);
         let mut z = Vec::with_capacity(num_res);
         for atom in atoms {
-            let delta = sub(atom.cb, atom.ca);
-            x.push(1.5f32.mul_add(delta[0], atom.ca[0]));
-            y.push(1.5f32.mul_add(delta[1], atom.ca[1]));
-            z.push(1.5f32.mul_add(delta[2], atom.ca[2]));
+            let vc = compute_virtual_center(atom);
+            x.push(vc[0]);
+            y.push(vc[1]);
+            z.push(vc[2]);
         }
         Self { x, y, z }
     }
@@ -787,5 +857,38 @@ mod tests {
             );
             assert_eq!(a.dist_sq.to_bits(), e.dist_sq.to_bits());
         }
+    }
+
+    #[test]
+    fn test_glycine_virtual_cb_and_virtual_center_non_collapsed() {
+        use crate::nerf::{dist, synthesize_ideal_backbone};
+        use pvault_core::types::Residue;
+        use std::f32::consts::PI;
+
+        assert!((Z_CLAMP - 10.0).abs() < 1e-6);
+
+        // Synthesize an ideal glycine residue where BackboneResidueAtoms has cb == ca
+        let seq = [Residue::G];
+        let angles = [(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI)];
+        let gly_atom = synthesize_ideal_backbone(&seq, &angles)[0];
+        assert_eq!(gly_atom.cb, gly_atom.ca);
+
+        let virtual_cb = resolve_residue_cb(&gly_atom);
+        let bond_len = dist(virtual_cb, gly_atom.ca);
+        assert!(
+            (bond_len - 1.53).abs() < 0.02,
+            "Expected virtual C_beta bond length ~1.53 A from C_alpha, got {bond_len}"
+        );
+
+        let vc = compute_virtual_center(&gly_atom);
+        let vc_dist = dist(vc, gly_atom.ca);
+        assert!(
+            vc_dist > 2.20,
+            "Expected non-collapsed virtual center V_i != C_alpha (||V_i - C_alpha|| = 1.5 * 1.53 ~ 2.29 A), got {vc_dist}"
+        );
+
+        // Degenerate zero-norm triad safely falls back to ca without NaN
+        let degen_cb = calc_virtual_cb([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0]);
+        assert_eq!(degen_cb, [1.0, 2.0, 3.0]);
     }
 }

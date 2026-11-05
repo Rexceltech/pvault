@@ -34,7 +34,8 @@ pub use self::corpus_join::{
 pub use self::scope40::{
     ScopClassification, Scope40BenchmarkReport, Scope40ModelSpec, evaluate_scope40_model,
 };
-pub use self::vqvae::compile_substitution_matrix_and_order_groups;
+pub use self::vqvae::{Z_CLAMP, compile_substitution_matrix_and_order_groups};
+pub use pvault_3d::state3di::{calc_virtual_cb, compute_virtual_center, resolve_residue_cb};
 
 use self::vqvae::train_single_vqvae_seed;
 use pvault_3d::state3di::Chiral3DiDescriptor;
@@ -499,5 +500,6 @@ mod tests {
             }
         }
         assert_eq!(mat[20][20], 0);
+        assert!((Z_CLAMP - 10.0).abs() < 1e-6);
     }
 }

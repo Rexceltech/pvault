@@ -2,6 +2,7 @@
 //! Empirical $21 \times 21$ Log-Odds Substitution Matrix Compiler (`pvault_storage::p3d::train_3di::vqvae`).
 
 use super::{Compiled3DiCodebook, HomologousDescriptorPair, SplitMix64};
+pub use pvault_3d::state3di::Z_CLAMP;
 use pvault_3d::state3di_weights::{
     DEFAULT_3DI_VQVAE_WEIGHTS, NUM_3DI_FEATURES, VQVAE_HIDDEN_DIM, VQVAE_LATENT_DIM,
     VQVAE_NUM_CENTROIDS, VqVaeEncoderWeights,
@@ -20,7 +21,7 @@ fn standardize_descriptor(
     for k in 0..NUM_3DI_FEATURES {
         let v = (raw[k] - mean[k]) * inv_std[k];
         out[k] = if v.is_finite() {
-            v.clamp(-8.0, 8.0)
+            v.clamp(-Z_CLAMP, Z_CLAMP)
         } else {
             0.0
         };
