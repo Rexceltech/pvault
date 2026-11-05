@@ -350,7 +350,7 @@ impl MetadataIndex {
         }
         let span_seqs = max_seq_excl - min_seq;
         let max_threads = rayon::current_num_threads().clamp(1, 16);
-        let num_chunks = ((span_seqs / 1_048_576) as usize).clamp(1, max_threads);
+        let num_chunks = ((span_seqs / 262_144) as usize).clamp(1, max_threads);
         if num_chunks <= 1 {
             return collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched_ranks| {
                 self.accumulate_seq_tax_counts(members, counts, touched_ranks);
@@ -610,7 +610,9 @@ impl MetadataIndex {
             } else {
                 Self::CACHED_TOP_TAX_BITMAPS
             };
-            if can_fallback_to_sidecar && scanned_end >= 128 && cutoff > max_cutoff {
+            if can_fallback_to_sidecar
+                && (cutoff > max_cutoff * 2 || (scanned_end >= 32 && cutoff > max_cutoff))
+            {
                 return None;
             }
             let next_end =
@@ -680,6 +682,27 @@ impl MetadataIndex {
         out
     }
 
+    /// Minimum `members_len` required to prefer `try_top_k_tax_counts_branch_and_bound` over a
+    /// single-pass `seq_tax` sidecar gather when `has_seq_tax_sidecar()` is true.
+    ///
+    /// In `RoaringBitmap`, containers transition from sparse `Array` (`Vec<u16>`) to dense `Bitset`
+    /// (`[u64; 1024]`, 8 KiB) at `4,096 / 65,536 = 1/16` (`6.25%`) container density within the
+    /// active sequence key span (`span_seqs`). When `members_len >= span_seqs / 16` (e.g.,
+    /// `pfam_a_seed` where `1.27M` bits are packed into `23` `Bitset` containers spanning `1.51M`
+    /// sequences, or full-vault queries `>= 6.25%` selectivity), hardware SIMD `Bitset`
+    /// intersection beats iterating `members` over `seq_tax`. When `members_len < span_seqs / 16`
+    /// (e.g., `12.55M` hits spread across `7,225` sparse `Array` containers in `uniref30_2601` at
+    /// `2.65%` density), a single parallel `seq_tax` pass avoids probing up to 128 taxon bitmaps.
+    #[inline]
+    fn min_branch_and_bound_members(&self, members: &RoaringBitmap) -> u64 {
+        let vault_seqs = u64::from(self.data.num_seqs);
+        let span_seqs = RoaringKeyRange::from_bitmap(members).map_or(vault_seqs, |kr| {
+            let containers = u64::from(kr.max_key.saturating_sub(kr.min_key)) + 1;
+            (containers << 16).min(vault_seqs)
+        });
+        (span_seqs / 16).max(65_536)
+    }
+
     /// Computes taxonomic distribution `(TaxId, display_label, member_count)` for an arbitrary
     /// `RoaringBitmap` of cluster/filtered members in $O(\min(|C|, K_{\text{taxa}}))$ time
     /// (`INV-TAX-HIST-TOPK` & `INV-P3-SUMMARY-AND-FUSED-EVAL`).
@@ -699,7 +722,7 @@ impl MetadataIndex {
 
         let members_len = members.len();
         let has_sidecar = self.has_seq_tax_sidecar();
-        let min_bb_members = 65_536;
+        let min_bb_members = self.min_branch_and_bound_members(members);
         if limit > 0
             && limit <= Self::CACHED_TOP_TAX_BITMAPS
             && (!has_sidecar || members_len >= min_bb_members)
@@ -1005,7 +1028,7 @@ impl MetadataIndex {
         }
         let members_len = members.len();
         let has_sidecar = self.has_seq_tax_sidecar();
-        let min_bb_members = 65_536;
+        let min_bb_members = self.min_branch_and_bound_members(members);
         if top_tax_limit > 0
             && top_tax_limit <= Self::CACHED_TOP_TAX_BITMAPS
             && (!has_sidecar || members_len >= min_bb_members)
