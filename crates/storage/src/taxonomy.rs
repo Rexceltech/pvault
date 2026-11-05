@@ -179,7 +179,7 @@ impl TaxRankKind {
     pub fn from_rank_str(s: &str) -> Option<Self> {
         match s.trim() {
             "" => None,
-            "superkingdom" | "acellular root" | "cellular root" => Some(Self::Superkingdom),
+            "superkingdom" | "acellular root" => Some(Self::Superkingdom),
             "domain" => Some(Self::Domain),
             "realm" => Some(Self::Realm),
             "kingdom" => Some(Self::Kingdom),
@@ -214,7 +214,7 @@ impl TaxRankKind {
             "serotype" | "serogroup" => Some(Self::Serotype),
             "forma" | "forma specialis" => Some(Self::Forma),
             "varietas" | "morph" => Some(Self::Varietas),
-            "clade" => Some(Self::Clade),
+            "clade" | "cellular root" => Some(Self::Clade),
             _ => Some(Self::NoRank),
         }
     }
@@ -1242,7 +1242,7 @@ impl TaxPvtaxBuilder {
             };
             let raw_tid = tid.get();
             if raw_tid > max_tax_id {
-                break;
+                continue;
             }
             let Some(&node_slot) = lookup.get(raw_tid as usize) else {
                 continue;
@@ -1610,7 +1610,10 @@ impl EulerTourState {
         match nodes[u].rank {
             Some(TaxRankKind::Species) => sp = nodes[u].tax_id,
             Some(TaxRankKind::Genus) => gn = nodes[u].tax_id,
-            Some(TaxRankKind::Superkingdom | TaxRankKind::Domain | TaxRankKind::Realm) => {
+            Some(TaxRankKind::Superkingdom | TaxRankKind::Domain) => {
+                sk = nodes[u].tax_id;
+            }
+            Some(TaxRankKind::Realm) if sk == 0 => {
                 sk = nodes[u].tax_id;
             }
             _ => {}
@@ -2354,6 +2357,36 @@ mod tests {
         assert!(!mam_euler.contains(view.dfs_rank(k12).unwrap()));
     }
 
+    fn write_synthetic_sk_taxdump(taxdump_dir: &Path) {
+        std::fs::create_dir_all(taxdump_dir).unwrap();
+        std::fs::write(
+            taxdump_dir.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+              10239\t|\t1\t|\tacellular root\t|\n\
+              2731341\t|\t10239\t|\trealm\t|\n\
+              10710\t|\t2731341\t|\tspecies\t|\n\
+              131567\t|\t1\t|\tcellular root\t|\n\
+              2\t|\t131567\t|\tdomain\t|\n\
+              562\t|\t2\t|\tspecies\t|\n\
+              2759\t|\t131567\t|\tdomain\t|\n\
+              9606\t|\t2759\t|\tspecies\t|\n",
+        )
+        .unwrap();
+        std::fs::write(
+            taxdump_dir.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+              10239\t|\tViruses\t|\t\t|\tscientific name\t|\n\
+              2731341\t|\tDuplodnaviria\t|\t\t|\tscientific name\t|\n\
+              10710\t|\tEscherichia virus Lambda\t|\t\t|\tscientific name\t|\n\
+              131567\t|\tcellular organisms\t|\t\t|\tscientific name\t|\n\
+              2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+              562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+              2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+              9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn test_pvtax_v2_sec5_vault_superkingdom_bitmaps_roundtrip() {
         use crate::backend::LocalMmapStorage;
@@ -2363,25 +2396,12 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let taxdump_dir = tmp.path().join("taxdump");
-        std::fs::create_dir_all(&taxdump_dir).unwrap();
-        std::fs::write(
-            taxdump_dir.join("nodes.dmp"),
-            "1\t|\t1\t|\tno rank\t|\n\
-              2\t|\t1\t|\tsuperkingdom\t|\n\
-              562\t|\t2\t|\tspecies\t|\n\
-              2759\t|\t1\t|\tsuperkingdom\t|\n\
-              9606\t|\t2759\t|\tspecies\t|\n",
-        )
-        .unwrap();
-        std::fs::write(
-            taxdump_dir.join("names.dmp"),
-            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
-              2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
-              562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
-              2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
-              9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
-        )
-        .unwrap();
+        write_synthetic_sk_taxdump(&taxdump_dir);
+
+        let source = TaxonomyInputSource::detect(&taxdump_dir).unwrap();
+        let pvtax_path = tmp.path().join("tax.pvtax");
+        // First build tax.pvtax before vault so VaultWriter sorts tax_dir by dfs_rank
+        TaxPvtaxBuilder::build_to_file(&source, &pvtax_path, "2026_02").unwrap();
 
         let vault_path = tmp.path().join("test_sk.pvault");
         let mut writer = VaultWriter::new(TopologyMode::Monolithic);
@@ -2421,13 +2441,23 @@ mod tests {
                         ops: Vec::new(),
                     },
                 ),
+                IngestMember::aligned_member(
+                    "S3".to_string(),
+                    "TaxID=10710".to_string(),
+                    TaxId::new(10710),
+                    16,
+                    100,
+                    100,
+                    SequenceDelta {
+                        start_pos: pvault_core::types::CentroidPos(0),
+                        ops: Vec::new(),
+                    },
+                ),
             ],
         };
         writer.add_cluster(cluster).unwrap();
         writer.finish(&vault_path).unwrap();
 
-        let source = TaxonomyInputSource::detect(&taxdump_dir).unwrap();
-        let pvtax_path = tmp.path().join("tax.pvtax");
         let stats = TaxPvtaxBuilder::build_to_file(&source, &pvtax_path, "2026_02").unwrap();
         assert_eq!(stats.num_vault_superkingdom_tables, 1);
 
@@ -2436,7 +2466,7 @@ mod tests {
         let pvtax = meta.taxonomy().expect("auto-discovered tax.pvtax");
         assert_eq!(pvtax.num_vault_superkingdom_tables(), 1);
         let sk_bms = meta.superkingdom_bitmaps();
-        assert_eq!(sk_bms.len(), 2);
+        assert_eq!(sk_bms.len(), 3);
         let euk = sk_bms
             .iter()
             .find(|(tid, _)| tid.get() == 2759)
@@ -2447,7 +2477,13 @@ mod tests {
             .find(|(tid, _)| tid.get() == 2)
             .map(|(_, bm)| bm.iter().collect::<Vec<_>>())
             .unwrap();
+        let vir = sk_bms
+            .iter()
+            .find(|(tid, _)| tid.get() == 10239)
+            .map(|(_, bm)| bm.iter().collect::<Vec<_>>())
+            .unwrap();
         assert_eq!(euk, vec![0, 2]);
         assert_eq!(bac, vec![1]);
+        assert_eq!(vir, vec![3]);
     }
 }

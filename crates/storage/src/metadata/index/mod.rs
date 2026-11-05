@@ -1850,7 +1850,7 @@ impl MetadataIndex {
                 break;
             };
             if entry.key_id > max_real_tax_id {
-                break;
+                continue;
             }
             if let Some(tid) = TaxId::new(entry.key_id)
                 && let Some(dfs) = pvtax.dfs_rank(tid)
