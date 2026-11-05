@@ -14,13 +14,14 @@ pub mod types;
 
 pub use biophysics::{
     AaComposition, BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate,
-    DEFAULT_TERMINAL_WINDOW_LEN, KYTE_DOOLITTLE_HYDROPATHY, LinearPiPredicate,
-    MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, Q74_ARG, Q74_ASP,
-    Q74_C_TERM, Q74_N_TERM, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind,
-    compute_hydropathy_window_19_profile, eval_terminal_biophysics_packed,
-    eval_terminal_biophysics_residues, eval_terminal_biophysics_subwindow, hydropathy_window_19_at,
-    inferred_len_bounds_for_mw, max_hydropathy_window_19, member_cys_pct_q, member_mw_deca_da,
-    quantize_centroid_mean_res_mass, residue_charge_ph74,
+    DEFAULT_TERMINAL_WINDOW_LEN, DIWV, GURUPRASAD_DIWV_1990, KYTE_DOOLITTLE_HYDROPATHY,
+    KYTE_DOOLITTLE_TM_WINDOW, LinearPiPredicate, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
+    PackedSubwindowSlice, Q74_ARG, Q74_ASP, Q74_C_TERM, Q74_N_TERM, TerminalBiophysMetrics,
+    TerminalMetricKind, TerminusKind, compute_hydropathy_window_19_profile,
+    eval_terminal_biophysics_packed, eval_terminal_biophysics_residues,
+    eval_terminal_biophysics_subwindow, hydropathy_window_19_at, inferred_len_bounds_for_mw,
+    instability_index_packed_5bit, instability_index_residues, max_hydropathy_window_19,
+    member_cys_pct_q, member_mw_deca_da, quantize_centroid_mean_res_mass, residue_charge_ph74,
 };
 
 pub use search::{

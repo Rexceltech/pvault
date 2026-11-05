@@ -104,12 +104,124 @@ pub const KYTE_DOOLITTLE_TENTHS: [i16; 20] = [
     -13, // Y (19)
 ];
 
+/// Canonical 19-residue sliding window width for Kyte-Doolittle transmembrane hydropathy evaluation.
+pub const KYTE_DOOLITTLE_TM_WINDOW: usize = 19;
+
 /// 32-entry branchless lookup table (`0..20` = [`KYTE_DOOLITTLE_TENTHS`], `20..32` = `0`)
 /// indexed by `r.as_usize() & 0x1F` with zero bounds checks.
 const KYTE_DOOLITTLE_TENTHS_32: [i16; 32] = [
     18, 25, -35, -35, 28, -4, -32, 45, -39, 38, 19, -35, -16, -35, -45, -8, -7, 42, -9, -13, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
+
+/// Guruprasad, Reddy & Pandit (1990) $20 \times 20$ Dipeptide Instability Weight Value (`DIWV`) table
+/// indexed as `GURUPRASAD_DIWV_1990[first.as_usize()][second.as_usize()]` across the 20 canonical
+/// amino acids (`A, C, D, E, F, G, H, I, K, L, M, N, P, Q, R, S, T, V, W, Y`).
+pub const GURUPRASAD_DIWV_1990: [[f32; 20]; 20] = [
+    // A
+    [
+        1.0, 44.94, -7.49, 1.0, 1.0, 1.0, -7.49, 1.0, 1.0, 1.0, 1.0, 1.0, 20.26, 1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0, 1.0,
+    ],
+    // C
+    [
+        1.0, 1.0, 20.26, 1.0, 1.0, 1.0, 33.60, 1.0, 1.0, 20.26, 33.60, 1.0, 20.26, -6.54, 1.0, 1.0,
+        33.60, -6.54, 24.68, 1.0,
+    ],
+    // D
+    [
+        1.0, 1.0, 1.0, 1.0, -6.54, 1.0, 1.0, 1.0, -7.49, 1.0, 1.0, 1.0, 1.0, 1.0, -6.54, 20.26,
+        -14.03, 1.0, 1.0, 1.0,
+    ],
+    // E
+    [
+        1.0, 44.94, 20.26, 33.60, 1.0, 1.0, -6.54, 20.26, 1.0, 1.0, 1.0, 1.0, 20.26, 20.26, 1.0,
+        20.26, 1.0, 1.0, -14.03, 1.0,
+    ],
+    // F
+    [
+        1.0, 1.0, 13.34, 1.0, 1.0, 1.0, 1.0, 1.0, -14.03, 1.0, 1.0, 1.0, 20.26, 1.0, 1.0, 1.0, 1.0,
+        1.0, 1.0, 33.60,
+    ],
+    // G
+    [
+        -7.49, 1.0, 1.0, -6.54, 1.0, 13.34, 1.0, -7.49, -7.49, 1.0, 1.0, -7.49, 1.0, 1.0, 1.0, 1.0,
+        -7.49, 1.0, 13.34, -7.49,
+    ],
+    // H
+    [
+        1.0, 1.0, 1.0, 1.0, -9.37, -9.37, 1.0, 44.94, 24.68, 1.0, 1.0, 24.68, -1.88, 1.0, 1.0, 1.0,
+        -6.54, 1.0, -1.88, 44.94,
+    ],
+    // I
+    [
+        1.0, 1.0, 1.0, 44.94, 1.0, 1.0, 13.34, 1.0, -7.49, 20.26, 1.0, 1.0, -1.88, 1.0, 1.0, 1.0,
+        1.0, -7.49, 1.0, 1.0,
+    ],
+    // K
+    [
+        1.0, 1.0, 1.0, 1.0, 1.0, -7.49, 1.0, -7.49, 1.0, -7.49, 33.60, 1.0, -6.54, 24.68, 33.60,
+        1.0, 1.0, -7.49, 1.0, 1.0,
+    ],
+    // L
+    [
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -7.49, 1.0, 1.0, 1.0, 20.26, 33.60, 20.26, 1.0,
+        1.0, 1.0, 24.68, 1.0,
+    ],
+    // M
+    [
+        13.34, 1.0, 1.0, 1.0, 1.0, 1.0, 58.28, 1.0, 1.0, 1.0, -1.88, 1.0, 44.94, -6.54, -6.54,
+        44.94, -1.88, 1.0, 1.0, 24.68,
+    ],
+    // N
+    [
+        1.0, -1.88, 1.0, 1.0, -14.03, -14.03, 1.0, 44.94, 24.68, 1.0, 1.0, 1.0, -1.88, -6.54, 1.0,
+        1.0, -7.49, 1.0, -9.37, 1.0,
+    ],
+    // P
+    [
+        20.26, -6.54, -6.54, 18.38, 20.26, 1.0, 1.0, 1.0, 1.0, 1.0, -6.54, 1.0, 20.26, 20.26,
+        -6.54, 20.26, 1.0, 20.26, -1.88, 1.0,
+    ],
+    // Q
+    [
+        1.0, -6.54, 20.26, 20.26, -6.54, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 20.26, 20.26, 1.0,
+        44.94, 1.0, -6.54, 1.0, -6.54,
+    ],
+    // R
+    [
+        1.0, 1.0, 1.0, 1.0, 1.0, -7.49, 20.26, 1.0, 1.0, 1.0, 1.0, 13.34, 20.26, 20.26, 58.28,
+        44.94, 1.0, 1.0, 58.28, -6.54,
+    ],
+    // S
+    [
+        1.0, 33.60, 1.0, 20.26, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 44.94, 20.26, 20.26, 20.26,
+        1.0, 1.0, 1.0, 1.0,
+    ],
+    // T
+    [
+        1.0, 1.0, 1.0, 20.26, 13.34, -7.49, 1.0, 1.0, 1.0, 1.0, 1.0, -14.03, 1.0, -6.54, 1.0, 1.0,
+        1.0, 1.0, -14.03, 1.0,
+    ],
+    // V
+    [
+        1.0, 1.0, -14.03, 1.0, 1.0, -7.49, 1.0, 1.0, -1.88, 1.0, 1.0, 1.0, 20.26, 1.0, 1.0, 1.0,
+        -7.49, 1.0, 1.0, -6.54,
+    ],
+    // W
+    [
+        -14.03, 1.0, 1.0, 1.0, 1.0, -9.37, 24.68, 1.0, 1.0, 13.34, 24.68, 13.34, 1.0, 1.0, 1.0,
+        1.0, -14.03, -7.49, 1.0, 1.0,
+    ],
+    // Y
+    [
+        24.68, 1.0, 24.68, -6.54, 1.0, -7.49, 13.34, 1.0, 1.0, 1.0, 44.94, 1.0, 13.34, 1.0, -15.91,
+        1.0, -7.49, 1.0, -9.37, 13.34,
+    ],
+];
+
+/// Alias for [`GURUPRASAD_DIWV_1990`].
+pub const DIWV: [[f32; 20]; 20] = GURUPRASAD_DIWV_1990;
 
 const C_LOG2_C_LUT_LEN: usize = 4096;
 
@@ -565,6 +677,39 @@ impl AaComposition {
             BiophysicsMetric::Uv280Extinction => self.uv280_extinction(),
             BiophysicsMetric::FractionChargedResidues => self.fraction_charged_residues(),
         }
+    }
+
+    /// Computes the order-free expected Guruprasad (1990) dipeptide instability index
+    /// `(10 / L) * sum_{a, b} (counts[a] * counts[b] / L) * DIWV[a][b]`
+    /// when only amino acid composition counts are available (`0.0` when `L < 2`).
+    #[inline]
+    #[must_use]
+    pub fn instability_index(&self) -> f32 {
+        let len = self.canonical_len();
+        if len < 2 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canonical_len fits in u32 and is used as a continuous normalization denominator"
+        )]
+        let len_f = len as f32;
+        let mut weighted_sum = 0.0f32;
+        for (a, &cnt_a) in self.counts.iter().enumerate() {
+            if cnt_a == 0 {
+                continue;
+            }
+            let fa = f32::from(cnt_a);
+            let row = &GURUPRASAD_DIWV_1990[a];
+            let mut inner = 0.0f32;
+            for (b, &cnt_b) in self.counts.iter().enumerate() {
+                if cnt_b != 0 {
+                    inner += f32::from(cnt_b) * row[b];
+                }
+            }
+            weighted_sum += fa * (inner / len_f);
+        }
+        (10.0 / len_f) * weighted_sum
     }
 
     /// Computes all 14 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
@@ -1425,10 +1570,92 @@ pub fn eval_terminal_biophysics_residues(
     finalize_terminal_metrics(acc, w_len, rel_start, seq_len)
 }
 
+/// Computes the Guruprasad, Reddy & Pandit (1990) dipeptide instability index
+/// `(10 / L) * sum_{i=0..L-2} DIWV[residues[i]][residues[i + 1]]`
+/// across an unpacked `residues` slice (`0.0` when `residues.len() < 2`).
+#[inline]
+#[must_use]
+pub fn instability_index_residues(residues: &[Residue]) -> f32 {
+    let n = residues.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for pair in residues.windows(2) {
+        let a = pair[0].as_usize();
+        let b = pair[1].as_usize();
+        if a < 20 && b < 20 {
+            sum += GURUPRASAD_DIWV_1990[a][b];
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sequence length n is used as a continuous normalization denominator in 10.0 / L"
+    )]
+    {
+        (10.0 / (n as f32)) * sum
+    }
+}
+
+/// Computes the Guruprasad, Reddy & Pandit (1990) dipeptide instability index
+/// `(10 / L) * sum_{i=0..L-2} DIWV[s_i][s_{i + 1}]`
+/// directly from a 5-bit packed sequence of length `seq_len` with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn instability_index_packed_5bit(packed_seq: &[u8], seq_len: usize) -> f32 {
+    if seq_len < 2 || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return 0.0;
+    }
+    let full_blocks = seq_len >> 3;
+    let rem = seq_len & 7;
+    let mut sum = 0.0f32;
+    let mut prev_code: Option<usize> = None;
+
+    for s in packed_seq[..full_blocks * 5].as_chunks::<5>().0 {
+        let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let mut w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
+        for _ in 0..8 {
+            let cur = (w40 & 0x1F) as usize;
+            if let Some(prev) = prev_code
+                && prev < 20
+                && cur < 20
+            {
+                sum += GURUPRASAD_DIWV_1990[prev][cur];
+            }
+            prev_code = Some(cur);
+            w40 >>= 5;
+        }
+    }
+
+    if rem > 0 {
+        let mut w_rem = unpack_tail_w40(&packed_seq[full_blocks * 5..], 0);
+        for _ in 0..rem {
+            let cur = (w_rem & 0x1F) as usize;
+            if let Some(prev) = prev_code
+                && prev < 20
+                && cur < 20
+            {
+                sum += GURUPRASAD_DIWV_1990[prev][cur];
+            }
+            prev_code = Some(cur);
+            w_rem >>= 5;
+        }
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "seq_len is used as a continuous normalization denominator in 10.0 / L"
+    )]
+    {
+        (10.0 / (seq_len as f32)) * sum
+    }
+}
+
 /// Evaluates the clamped 19-residue sliding-window Kyte-Doolittle hydropathy centered at
 /// `idx` in `O(1)` (`<= 19` iterations, `0` heap allocations).
 ///
-/// For canonical sequences, `max_i(hydropathy_window_19_at(residues, i)) == max_hydropathy_window_19(residues)`.
+/// Divides by `(KYTE_DOOLITTLE_TM_WINDOW * 10) as f32` (`190.0`) so ambiguous (`X`) residues
+/// contribute `0.0` to the 19-AA window average rather than shrinking the denominator.
 #[inline]
 #[must_use]
 pub fn hydropathy_window_19_at(residues: &[Residue], idx: usize) -> f32 {
@@ -1437,27 +1664,19 @@ pub fn hydropathy_window_19_at(residues: &[Residue], idx: usize) -> f32 {
         return 0.0;
     }
     let clamped_idx = idx.min(n - 1);
-    let win_len = n.min(19);
+    let win_len = n.min(KYTE_DOOLITTLE_TM_WINDOW);
     let start = clamped_idx.saturating_sub(9).min(n - win_len);
     let end = start + win_len;
     let mut sum_tenths = 0i32;
-    let mut canon = 0u32;
     for &r in &residues[start..end] {
-        let r_idx = r.as_usize();
-        if r_idx < 20 {
-            sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
-            canon += 1;
-        }
-    }
-    if canon == 0 {
-        return 0.0;
+        sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
     }
     #[expect(
         clippy::cast_precision_loss,
-        reason = "sum_tenths in [-855, 855] and canon * 10 <= 190 are exact in f32"
+        reason = "sum_tenths in [-855, 855] and 190 are exact in f32"
     )]
     {
-        (sum_tenths as f32) / ((canon * 10) as f32)
+        (sum_tenths as f32) / ((KYTE_DOOLITTLE_TM_WINDOW * 10) as f32)
     }
 }
 
@@ -1469,42 +1688,27 @@ pub fn compute_hydropathy_window_19_profile(residues: &[Residue]) -> Vec<f32> {
     if n == 0 {
         return Vec::new();
     }
-    let win_len = n.min(19);
+    let win_len = n.min(KYTE_DOOLITTLE_TM_WINDOW);
     let mut sum_tenths = 0i32;
-    let mut canon = 0u32;
     for &r in &residues[..win_len] {
-        let r_idx = r.as_usize();
-        if r_idx < 20 {
-            sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
-            canon += 1;
-        }
+        sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
     }
     let mut out = Vec::with_capacity(n);
     let mut prev_start = 0usize;
     for i in 0..n {
         let start = i.saturating_sub(9).min(n - win_len);
         while prev_start < start {
-            let out_idx = residues[prev_start].as_usize();
-            if out_idx < 20 {
-                sum_tenths -= i32::from(KYTE_DOOLITTLE_TENTHS[out_idx]);
-                canon -= 1;
-            }
-            let in_idx = residues[prev_start + win_len].as_usize();
-            if in_idx < 20 {
-                sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS[in_idx]);
-                canon += 1;
-            }
+            let out_idx = residues[prev_start].as_usize() & 0x1F;
+            let in_idx = residues[prev_start + win_len].as_usize() & 0x1F;
+            sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS_32[in_idx])
+                - i32::from(KYTE_DOOLITTLE_TENTHS_32[out_idx]);
             prev_start += 1;
         }
         #[expect(
             clippy::cast_precision_loss,
-            reason = "sum_tenths in [-855, 855] and canon * 10 <= 190 are exact in f32"
+            reason = "sum_tenths in [-855, 855] and 190 are exact in f32"
         )]
-        let val = if canon == 0 {
-            0.0
-        } else {
-            (sum_tenths as f32) / ((canon * 10) as f32)
-        };
+        let val = (sum_tenths as f32) / ((KYTE_DOOLITTLE_TM_WINDOW * 10) as f32);
         out.push(val);
     }
     out
@@ -4877,6 +5081,54 @@ mod tests {
                 eval_terminal_biophysics_packed(&canon_packed, canon_seq.len(), terminus, 64);
             assert!((full_win.gravy - comp.gravy()).abs() < 1e-6);
             assert!((full_win.net_charge_ph7 - comp.net_charge_ph74()).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_guruprasad_1990_dipeptide_instability_anagram_sensitivity_and_18x_1i_hydropathy() {
+        use crate::packed::pack_residues_5bit;
+
+        // Two anagrams with identical amino acid composition (5 M, 5 H, 5 G, 5 A) but distinct dipeptide orderings:
+        // `anagram_unstable` alternates M-H (DIWV[M][H] = 58.28) and G-A (DIWV[G][A] = -7.49),
+        // while `anagram_grouped` groups MMMMMHHHHHGGGGGAAAAA.
+        let anagram_unstable = parse_seq("MHMHMHMHMHGAGAGAGAGA");
+        let anagram_grouped = parse_seq("MMMMMHHHHHGGGGGAAAAA");
+        let comp_u = AaComposition::from_residues(&anagram_unstable);
+        let comp_g = AaComposition::from_residues(&anagram_grouped);
+        assert_eq!(comp_u, comp_g);
+        assert!((comp_u.instability_index() - comp_g.instability_index()).abs() < 1e-6);
+
+        let ii_unstable = instability_index_residues(&anagram_unstable);
+        let ii_grouped = instability_index_residues(&anagram_grouped);
+        assert!(
+            (ii_unstable - ii_grouped).abs() > 10.0,
+            "Anagrams with distinct dipeptide orderings must produce distinct Guruprasad instability indices: {ii_unstable} vs {ii_grouped}"
+        );
+
+        let packed_u = pack_residues_5bit(&anagram_unstable);
+        let packed_g = pack_residues_5bit(&anagram_grouped);
+        assert!(
+            (instability_index_packed_5bit(&packed_u, anagram_unstable.len()) - ii_unstable).abs()
+                < 1e-5
+        );
+        assert!(
+            (instability_index_packed_5bit(&packed_g, anagram_grouped.len()) - ii_grouped).abs()
+                < 1e-5
+        );
+
+        // 18-X + 1-I window (length 19) must divide by 190.0 (yielding 4.5 / 19.0) rather than 4.5.
+        let win_18x_1i = parse_seq("XXXXXXXXXIXXXXXXXXX");
+        assert_eq!(win_18x_1i.len(), 19);
+        let h_at = hydropathy_window_19_at(&win_18x_1i, 9);
+        let expected = 4.5_f32 / 19.0_f32;
+        assert!(
+            (h_at - expected).abs() < 1e-6,
+            "Expected 18-X + 1-I window hydropathy to be 4.5 / 19.0 ({expected}), got {h_at}"
+        );
+        let prof = compute_hydropathy_window_19_profile(&win_18x_1i);
+        assert_eq!(prof.len(), 19);
+        for &v in &prof {
+            assert!((v - expected).abs() < 1e-6);
         }
     }
 }

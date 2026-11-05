@@ -410,6 +410,36 @@ pub enum QueryKmerScorer {
     Indexed(IndexedQueryKmers),
 }
 
+/// For any k-mer bucket with $k > \text{MAX\_POSTINGS\_PER\_KMER}$ (`16`) occurrences in the query,
+/// compacts 16 evenly strided positions (`(j * (k - 1)) / 15` for $j \in 0..16$) into the first 16
+/// slots of the bucket in-place (`0` heap allocations), spanning from the first N-terminal repeat
+/// (`j = 0`) to the last C-terminal repeat (`j = 15`).
+#[inline]
+fn decimate_overflow_buckets_strided(
+    head_offsets: &[u16],
+    presence_bits: &[u64],
+    positions: &mut [QueryPos],
+) {
+    for (word_idx, &word) in presence_bits.iter().enumerate() {
+        let mut w = word;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            let bucket = word_idx * 64 + bit;
+            let start = usize::from(head_offsets[bucket]);
+            let end = usize::from(head_offsets[bucket + 1]);
+            let k = end.saturating_sub(start);
+            if k > MAX_POSTINGS_PER_KMER {
+                let bucket_slice = &mut positions[start..end];
+                for j in 1..MAX_POSTINGS_PER_KMER {
+                    let src_idx = (j * (k - 1)) / (MAX_POSTINGS_PER_KMER - 1);
+                    bucket_slice[j] = bucket_slice[src_idx];
+                }
+            }
+        }
+    }
+}
+
 impl QueryKmerScorer {
     /// Builds a `QueryKmerScorer` in 2 linear `O(L_Q)` passes with zero jagged allocations.
     #[must_use]
@@ -432,6 +462,7 @@ impl QueryKmerScorer {
         // Pass 1: count Murphy5Mer frequencies and populate the 3-mer and 5-mer presence bitsets
         let mut m5_roller = RollingMurphy5Mer::new();
         let mut e3_roller = RollingExact3Mer::new();
+        let mut has_overflow_bucket = false;
         for &res in query_slice {
             if let Some(e3) = e3_roller.push(res) {
                 let (w, mask) = e3.word_and_mask();
@@ -442,6 +473,9 @@ impl QueryKmerScorer {
                 murphy_5mer_bits[w] |= mask;
                 let slot = &mut head_offsets[m5.as_usize() + 1];
                 *slot = slot.saturating_add(1);
+                if usize::from(*slot) > MAX_POSTINGS_PER_KMER {
+                    has_overflow_bucket = true;
+                }
             }
         }
 
@@ -472,6 +506,10 @@ impl QueryKmerScorer {
         // Restore CSR bucket start offsets after in-place write cursor advancement
         head_offsets.copy_within(0..Murphy5Mer::SPACE, 1);
         head_offsets[0] = 0;
+
+        if has_overflow_bucket {
+            decimate_overflow_buckets_strided(&head_offsets, &murphy_5mer_bits, &mut positions);
+        }
 
         Self::Indexed(IndexedQueryKmers {
             query_len,
@@ -1468,6 +1506,7 @@ impl Query3DiScorer {
 
         let mut s5_roller = Rolling3Di5Mer::new();
         let mut e3_roller = RollingExact3Di3Mer::new();
+        let mut has_overflow_bucket = false;
         for &st in query_slice {
             if let Some(e3) = e3_roller.push(st) {
                 Self::insert_3mer_with_neighbors(e3, scores_3di, &mut exact_3mer_bits);
@@ -1477,6 +1516,9 @@ impl Query3DiScorer {
                 structural_5mer_bits[w] |= mask;
                 let slot = &mut head_offsets[s5.as_usize() + 1];
                 *slot = slot.saturating_add(1);
+                if usize::from(*slot) > MAX_POSTINGS_PER_KMER {
+                    has_overflow_bucket = true;
+                }
             }
         }
 
@@ -1509,6 +1551,10 @@ impl Query3DiScorer {
         }
         head_offsets.copy_within(0..State3Di5Mer::SPACE, 1);
         head_offsets[0] = 0;
+
+        if has_overflow_bucket {
+            decimate_overflow_buckets_strided(&head_offsets, &structural_5mer_bits, &mut positions);
+        }
 
         Self::Indexed(IndexedQuery3DiKmers {
             query_len,
@@ -1701,5 +1747,42 @@ mod multi_scorer_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn strided_postings_preserve_c_terminal_diagonal_after_more_than_16_repeats() {
+        // Construct a query with 31 repeats of a 10-AA motif "ACDEFGHIKL" (so each 5-mer appears 31 > 16 times),
+        // followed by a unique C-terminal tail "WYWYWYWYWY".
+        let mut query = Vec::new();
+        let motif = parse_seq("ACDEFGHIKL");
+        for _ in 0..31 {
+            query.extend_from_slice(&motif);
+        }
+        let c_tail = parse_seq("WYWYWYWYWY");
+        query.extend_from_slice(&c_tail);
+
+        // Target has 300 unrelated 'N' residues (different diagonal for N-terminal repeats),
+        // followed by the last motif repeat at index 300 and the C-terminal tail at index 310,
+        // so both the 31st repeat (at query index 300) and the C-terminal tail align on diagonal 0!
+        let mut target = vec![Residue::N; 300];
+        target.extend_from_slice(&motif);
+        target.extend_from_slice(&c_tail);
+
+        let scorer = QueryKmerScorer::new(&query);
+        let score_full = scorer.score_centroid(&target);
+
+        // Compare against a target that only has the C-terminal tail at index 310 (preceded by 310 'N's).
+        let mut target_tail_only = vec![Residue::N; 310];
+        target_tail_only.extend_from_slice(&c_tail);
+        let score_tail_only = scorer.score_centroid(&target_tail_only);
+
+        // Because the 31st repeat (`j = 15` of the 16 evenly strided postings) is retained at query index 300,
+        // `target` accumulates the 6 Murphy 5-mer hits from that 31st repeat on the exact same diagonal as `c_tail`!
+        assert!(
+            score_full.best_diagonal_hits >= score_tail_only.best_diagonal_hits + 6,
+            "Expected C-terminal repeat #31 to contribute >= 6 diagonal hits via strided postings: full={}, tail_only={}",
+            score_full.best_diagonal_hits,
+            score_tail_only.best_diagonal_hits
+        );
     }
 }

@@ -51,43 +51,64 @@ impl<const N: usize> RansModel<N> {
         }
 
         let mut freq = [1u16; N];
+        let mut remainders = [0u64; N];
         let mut assigned: i32 = 0;
+        let total_u128 = u128::from(total);
         for i in 0..N {
+            let prod = u128::from(smoothed[i]) * u128::from(PROB_SCALE);
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "smoothed[i] <= total and PROB_SCALE == 4096, so the quotient is strictly in 0..=4096 and fits in u16"
+                reason = "smoothed[i] <= total and PROB_SCALE == 4096, so the quotient is strictly in 0..=4096 and remainder < total <= u64::MAX"
             )]
-            let scaled =
-                ((u128::from(smoothed[i]) * u128::from(PROB_SCALE)) / u128::from(total)) as u16;
+            let (scaled, rem) = ((prod / total_u128) as u16, (prod % total_u128) as u64);
+            remainders[i] = rem;
             let f = scaled.max(1);
             freq[i] = f;
             assigned += i32::from(f);
         }
 
-        // Distribute rounding residual `4096 - assigned` across the highest-count symbols
+        // Distribute rounding residual `4096 - assigned` via Largest-Remainder (Hamilton's) method:
+        // descending fractional remainder `(smoothed[s] * PROB_SCALE) % total`, tie-broken by
+        // higher `counts[s]` and then lower symbol index `s`.
         let mut diff = PROB_SCALE.cast_signed() - assigned;
-        while diff != 0 {
-            if diff > 0 {
-                // Add 1 to the symbol with largest count
-                let mut best = 0;
-                for i in 1..N {
-                    if smoothed[i] > smoothed[best] {
-                        best = i;
-                    }
-                }
-                freq[best] += 1;
+        if diff > 0 {
+            let mut order: [usize; N] = core::array::from_fn(|i| i);
+            order.sort_unstable_by(|&a, &b| {
+                remainders[b]
+                    .cmp(&remainders[a])
+                    .then_with(|| counts[b].cmp(&counts[a]))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut cur = 0usize;
+            while diff > 0 {
+                freq[order[cur % N]] += 1;
+                cur += 1;
                 diff -= 1;
-            } else {
-                // Subtract 1 from the symbol with largest freq > 1
-                let mut best = 0;
-                for i in 1..N {
-                    if freq[i] > freq[best] {
-                        best = i;
+            }
+        } else if diff < 0 {
+            let mut order: [usize; N] = core::array::from_fn(|i| i);
+            order.sort_unstable_by(|&a, &b| {
+                remainders[a]
+                    .cmp(&remainders[b])
+                    .then_with(|| counts[a].cmp(&counts[b]))
+                    .then_with(|| b.cmp(&a))
+            });
+            while diff < 0 {
+                let mut progressed = false;
+                for &sym in &order {
+                    if diff == 0 {
+                        break;
+                    }
+                    if freq[sym] > 1 {
+                        freq[sym] -= 1;
+                        diff += 1;
+                        progressed = true;
                     }
                 }
-                assert!(freq[best] > 1);
-                freq[best] -= 1;
-                diff += 1;
+                assert!(
+                    progressed,
+                    "Unable to reduce rANS frequencies to PROB_SCALE"
+                );
             }
         }
 
@@ -285,5 +306,41 @@ impl<'a> RansDecoder<'a> {
         }
 
         Ok(sym)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PROB_SCALE, RansModel};
+
+    #[test]
+    fn from_counts_largest_remainder_distributes_quota_without_spiking_single_symbol() {
+        // Uniform 20-symbol distribution: 4096 / 20 = 204 remainder 16.
+        // Largest-remainder rounding must assign 205 to the first 16 symbols (0..16) and 204 to the last 4 (16..20),
+        // rather than dumping +16 onto symbol 0 (`220`).
+        let uniform = [100u64; 20];
+        let model = RansModel::from_counts(&uniform);
+        let sum: u32 = model.freq.iter().map(|&f| u32::from(f)).sum();
+        assert_eq!(sum, PROB_SCALE);
+        for s in 0..16 {
+            assert_eq!(model.freq[s], 205, "Expected symbol {s} to receive 205");
+        }
+        for s in 16..20 {
+            assert_eq!(model.freq[s], 204, "Expected symbol {s} to receive 204");
+        }
+
+        // Near-uniform distribution where symbols with larger fractional remainders receive +1 first.
+        let mut near_uniform = [100u64; 20];
+        near_uniform[5] = 101;
+        near_uniform[12] = 101;
+        let model_nu = RansModel::from_counts(&near_uniform);
+        let sum_nu: u32 = model_nu.freq.iter().map(|&f| u32::from(f)).sum();
+        assert_eq!(sum_nu, PROB_SCALE);
+        let max_freq = *model_nu.freq.iter().max().expect("non-empty");
+        let min_freq = *model_nu.freq.iter().min().expect("non-empty");
+        assert!(
+            max_freq - min_freq <= 3,
+            "Near-uniform distribution frequencies must remain tightly clustered: min={min_freq}, max={max_freq}"
+        );
     }
 }

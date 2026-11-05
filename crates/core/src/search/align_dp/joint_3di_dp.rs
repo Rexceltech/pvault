@@ -3,8 +3,8 @@
 
 use super::{
     AlignerScratch, DpTraceState, GAP_EXTEND, GAP_OPEN, NEG_INF, OverhangMode, TRACE_EXTEND_E,
-    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_MATCH_OR_SUB, TRACE_PREDECESSOR_MASK,
-    TraceRowState, init_trace_first_row, pack_trace_byte,
+    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_INSERT_IN_CENTROID,
+    TRACE_PRED_MATCH_OR_SUB, TRACE_PREDECESSOR_MASK, TraceRowState, pack_trace_byte,
 };
 use crate::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
 use crate::types::{Residue, State3Di};
@@ -22,6 +22,14 @@ pub struct JointScoringWeights<'a> {
     pub scores_3di: &'a [[i8; 21]; 21],
 }
 
+impl JointScoringWeights<'_> {
+    #[inline]
+    const fn weight_sum(self) -> i32 {
+        let sum = self.w_1d.saturating_add(self.w_3di);
+        if sum > 1 { sum } else { 1 }
+    }
+}
+
 /// Bounded target sequence slices (`0..len`) for a joint 1D+3Di DP evaluation.
 #[derive(Copy, Clone)]
 struct JointTargetSlice<'a> {
@@ -30,10 +38,12 @@ struct JointTargetSlice<'a> {
     len: usize,
 }
 
-/// Pre-scaled row substitution lookup tables and terminal overhang flags for a joint 1D+3Di DP row.
+/// Pre-scaled row substitution lookup tables, scaled affine gap penalties, and terminal overhang flags for a joint 1D+3Di DP row.
 struct JointRowScoringLut {
     scores_3di_lut: [i32; 21],
     scores_1d_lut: Option<[i32; Residue::COUNT]>,
+    gap_open: i32,
+    gap_extend: i32,
     is_last_q: bool,
     overhang: OverhangMode,
 }
@@ -47,6 +57,9 @@ impl JointRowScoringLut {
         is_last_q: bool,
         overhang: OverhangMode,
     ) -> Self {
+        let weight_sum = weights.weight_sum();
+        let gap_open = GAP_OPEN * weight_sum;
+        let gap_extend = GAP_EXTEND * weight_sum;
         let scores_3di_q = &weights.scores_3di[q_3di.as_usize()];
         let mut scores_3di_lut = [0i32; 21];
         for (st_idx, slot) in scores_3di_lut.iter_mut().enumerate() {
@@ -63,6 +76,8 @@ impl JointRowScoringLut {
         Self {
             scores_3di_lut,
             scores_1d_lut,
+            gap_open,
+            gap_extend,
             is_last_q,
             overhang,
         }
@@ -151,6 +166,10 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
         len: target_len,
     };
 
+    let weight_sum = weights.weight_sum();
+    let gap_open = GAP_OPEN * weight_sum;
+    let gap_extend = GAP_EXTEND * weight_sum;
+
     if overhang.free_target_overhang() {
         h_row[..=target_len].fill(0);
     } else {
@@ -158,9 +177,9 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
         for (t_idx, h_slot) in h_row.iter_mut().enumerate().skip(1) {
             let t_i32 = i32::try_from(t_idx).unwrap_or(i32::MAX);
             *h_slot = if overhang.free_query_overhang() {
-                GAP_OPEN + (t_i32 - 1) * GAP_EXTEND
+                gap_open + (t_i32 - 1) * gap_extend
             } else {
-                t_i32 * GAP_EXTEND
+                t_i32 * gap_extend
             };
         }
     }
@@ -179,7 +198,7 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
         h_row[0] = if overhang.free_query_overhang() {
             0
         } else {
-            i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
+            i32::try_from(q_idx).unwrap_or(i32::MAX) * gap_extend
         };
         f_row[0] = NEG_INF;
 
@@ -193,21 +212,44 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
 fn step_joint_score_row(
     target: JointTargetSlice<'_>,
     lut: &JointRowScoringLut,
+    prev_h_diag: i32,
+    h_row: &mut [i32],
+    f_row: &mut [i32],
+) {
+    if lut.gap_open == GAP_OPEN * 3 && lut.gap_extend == GAP_EXTEND * 3 {
+        step_joint_score_row_impl::<3>(target, lut, prev_h_diag, h_row, f_row);
+    } else if lut.gap_open == GAP_OPEN && lut.gap_extend == GAP_EXTEND {
+        step_joint_score_row_impl::<1>(target, lut, prev_h_diag, h_row, f_row);
+    } else {
+        step_joint_score_row_impl::<0>(target, lut, prev_h_diag, h_row, f_row);
+    }
+}
+
+#[inline]
+fn step_joint_score_row_impl<const W: i32>(
+    target: JointTargetSlice<'_>,
+    lut: &JointRowScoringLut,
     mut prev_h_diag: i32,
     h_row: &mut [i32],
     f_row: &mut [i32],
 ) {
     let target_len = target.len;
+    let gap_open = if W > 0 { GAP_OPEN * W } else { lut.gap_open };
+    let gap_extend = if W > 0 {
+        GAP_EXTEND * W
+    } else {
+        lut.gap_extend
+    };
     let (e_open, e_ext) = if lut.is_last_q {
         if lut.overhang.free_target_overhang() {
             (0, 0)
         } else if lut.overhang.free_query_overhang() {
-            (GAP_OPEN, GAP_EXTEND)
+            (gap_open, gap_extend)
         } else {
-            (GAP_EXTEND, GAP_EXTEND)
+            (gap_extend, gap_extend)
         }
     } else {
-        (GAP_OPEN, GAP_EXTEND)
+        (gap_open, gap_extend)
     };
 
     let mut e_val = NEG_INF;
@@ -226,7 +268,7 @@ fn step_joint_score_row(
             let sub_score = lut.scores_3di_lut[target.states_3di[c_idx].as_usize()]
                 + s1d_lut[target.aa[c_idx].as_usize()];
             let h_up = h_row[col];
-            let f_curr = (f_row[col] + GAP_EXTEND).max(h_up + GAP_OPEN);
+            let f_curr = (f_row[col] + gap_extend).max(h_up + gap_open);
             f_row[col] = f_curr;
 
             let e_curr = (e_val + e_ext).max(h_left + e_open);
@@ -244,7 +286,7 @@ fn step_joint_score_row(
             let col = c_idx + 1;
             let sub_score = lut.scores_3di_lut[t_st.as_usize()];
             let h_up = h_row[col];
-            let f_curr = (f_row[col] + GAP_EXTEND).max(h_up + GAP_OPEN);
+            let f_curr = (f_row[col] + gap_extend).max(h_up + gap_open);
             f_row[col] = f_curr;
 
             let e_curr = (e_val + e_ext).max(h_left + e_open);
@@ -267,7 +309,7 @@ fn step_joint_score_row(
     let (f_open_last, f_ext_last) = if lut.overhang.free_query_overhang() {
         (0, 0)
     } else {
-        (GAP_EXTEND, GAP_EXTEND)
+        (gap_extend, gap_extend)
     };
     let f_curr = (f_row[t_idx] + f_ext_last).max(h_row[t_idx] + f_open_last);
     f_row[t_idx] = f_curr;
@@ -494,8 +536,11 @@ fn fill_joint_1d_3di_dp_trace(
     let h_row = &mut scratch.h_row[..stride];
     let f_row = &mut scratch.f_row[..stride];
     let overhang = OverhangMode::for_lengths(query_len, target_len);
+    let weight_sum = weights.weight_sum();
+    let gap_open = GAP_OPEN * weight_sum;
+    let gap_extend = GAP_EXTEND * weight_sum;
 
-    init_trace_first_row(h_row, trace, target_len, overhang);
+    init_joint_trace_first_row(h_row, trace, target_len, overhang, gap_open, gap_extend);
 
     for q_idx in 1..=query_len {
         let is_last_q = q_idx == query_len;
@@ -511,7 +556,7 @@ fn fill_joint_1d_3di_dp_trace(
         h_row[0] = if overhang.free_query_overhang() {
             0
         } else {
-            i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
+            i32::try_from(q_idx).unwrap_or(i32::MAX) * gap_extend
         };
         f_row[0] = NEG_INF;
         let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
@@ -531,6 +576,34 @@ fn fill_joint_1d_3di_dp_trace(
     }
 
     h_row[target_len]
+}
+
+#[inline]
+fn init_joint_trace_first_row(
+    h_row: &mut [i32],
+    trace: &mut [u8],
+    target_len: usize,
+    overhang: OverhangMode,
+    gap_open: i32,
+    gap_extend: i32,
+) {
+    h_row[0] = 0;
+    trace[0] = 0;
+    for c_idx in 1..=target_len {
+        let c_i32 = i32::try_from(c_idx).unwrap_or(i32::MAX);
+        h_row[c_idx] = if overhang.free_target_overhang() {
+            0
+        } else if overhang.free_query_overhang() {
+            gap_open + (c_i32 - 1) * gap_extend
+        } else {
+            c_i32 * gap_extend
+        };
+        trace[c_idx] = if c_idx > 1 {
+            TRACE_PRED_INSERT_IN_CENTROID | TRACE_EXTEND_E
+        } else {
+            TRACE_PRED_INSERT_IN_CENTROID
+        };
+    }
 }
 
 #[inline]
@@ -574,22 +647,43 @@ fn step_joint_trace_row(
     lut: &JointRowScoringLut,
     state: &mut TraceRowState<'_>,
 ) {
+    if lut.gap_open == GAP_OPEN * 3 && lut.gap_extend == GAP_EXTEND * 3 {
+        step_joint_trace_row_impl::<3>(target, lut, state);
+    } else if lut.gap_open == GAP_OPEN && lut.gap_extend == GAP_EXTEND {
+        step_joint_trace_row_impl::<1>(target, lut, state);
+    } else {
+        step_joint_trace_row_impl::<0>(target, lut, state);
+    }
+}
+
+#[inline]
+fn step_joint_trace_row_impl<const W: i32>(
+    target: JointTargetSlice<'_>,
+    lut: &JointRowScoringLut,
+    state: &mut TraceRowState<'_>,
+) {
     let target_len = target.len;
     let inner_len = target_len.saturating_sub(1);
+    let gap_open = if W > 0 { GAP_OPEN * W } else { lut.gap_open };
+    let gap_extend = if W > 0 {
+        GAP_EXTEND * W
+    } else {
+        lut.gap_extend
+    };
     let (e_open, e_ext) = if lut.is_last_q {
         if lut.overhang.free_target_overhang() {
             (0, 0)
         } else if lut.overhang.free_query_overhang() {
-            (GAP_OPEN, GAP_EXTEND)
+            (gap_open, gap_extend)
         } else {
-            (GAP_EXTEND, GAP_EXTEND)
+            (gap_extend, gap_extend)
         }
     } else {
-        (GAP_OPEN, GAP_EXTEND)
+        (gap_open, gap_extend)
     };
     let inner_gaps = GotohCellGapParams {
-        f_open: GAP_OPEN,
-        f_ext: GAP_EXTEND,
+        f_open: gap_open,
+        f_ext: gap_extend,
         e_open,
         e_ext,
     };
@@ -630,7 +724,7 @@ fn step_joint_trace_row(
     let (f_open_last, f_ext_last) = if lut.overhang.free_query_overhang() {
         (0, 0)
     } else {
-        (GAP_EXTEND, GAP_EXTEND)
+        (gap_extend, gap_extend)
     };
     let last_gaps = GotohCellGapParams {
         f_open: f_open_last,
@@ -726,4 +820,65 @@ fn traceback_joint_1d_3di(
     }
 
     (aligned_pairs, cigar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AlignerScratch, JointDpScore, align_joint_1d_3di_into_scratch,
+        score_joint_1d_3di_into_scratch,
+    };
+    use crate::types::{Residue, State3Di};
+
+    #[test]
+    fn scaling_joint_1d_3di_weights_scales_score_proportionally_and_preserves_alignment_path() {
+        // Query and target with an internal 3-residue deletion and 2-residue insertion so gap open/extend are active
+        let q_aa: Vec<Residue> = "MKWVTFISLLFLFSSAYSRGVFRRDAEHK"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let t_aa: Vec<Residue> = "MKWVTFISLLFSSAYGGSRGVFRRDAEHK"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let q_3di: Vec<State3Di> = (0..q_aa.len())
+            .map(|i| State3Di::from_u8(u8::try_from(i % 20).expect("fits")).expect("valid 3Di"))
+            .collect();
+        let t_3di: Vec<State3Di> = (0..t_aa.len())
+            .map(|i| {
+                State3Di::from_u8(u8::try_from((i + 1) % 20).expect("fits")).expect("valid 3Di")
+            })
+            .collect();
+
+        let mut scratch = AlignerScratch::new();
+        let aln_1_0 =
+            align_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 1, 0, &mut scratch);
+        let aln_2_0 =
+            align_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 2, 0, &mut scratch);
+        let sc_1_0 =
+            score_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 1, 0, &mut scratch);
+        let sc_2_0 =
+            score_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 2, 0, &mut scratch);
+
+        assert_eq!(sc_1_0, Some(JointDpScore(aln_1_0.score)));
+        assert_eq!(sc_2_0, Some(JointDpScore(aln_2_0.score)));
+        assert_eq!(aln_2_0.score, aln_1_0.score * 2);
+        assert_eq!(aln_2_0.cigar, aln_1_0.cigar);
+        assert_eq!(aln_2_0.aligned_pairs, aln_1_0.aligned_pairs);
+
+        let aln_1_2 =
+            align_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 1, 2, &mut scratch);
+        let aln_2_4 =
+            align_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 2, 4, &mut scratch);
+        let sc_1_2 =
+            score_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 1, 2, &mut scratch);
+        let sc_2_4 =
+            score_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 2, 4, &mut scratch);
+
+        assert_eq!(sc_1_2, Some(JointDpScore(aln_1_2.score)));
+        assert_eq!(sc_2_4, Some(JointDpScore(aln_2_4.score)));
+        assert_eq!(aln_2_4.score, aln_1_2.score * 2);
+        assert_eq!(aln_2_4.cigar, aln_1_2.cigar);
+        assert_eq!(aln_2_4.aligned_pairs, aln_1_2.aligned_pairs);
+    }
 }

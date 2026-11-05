@@ -1,7 +1,27 @@
 //! Karlin-Altschul Statistical Significance & Compositional Bias (`pvault_core::search::stats`).
 
-use crate::blosum::BLOSUM62_BG_PROBS;
+use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use crate::types::Residue;
+
+const fn compute_blosum62_bg_expected_scores() -> [f32; 20] {
+    let mut out = [0.0f32; 20];
+    let mut q = 0;
+    while q < 20 {
+        let mut sum = 0.0f32;
+        let mut a = 0;
+        while a < 20 {
+            sum += BLOSUM62_BG_PROBS[a] * (BLOSUM62_SCORES[q][a] as f32);
+            a += 1;
+        }
+        out[q] = sum;
+        q += 1;
+    }
+    out
+}
+
+/// Precomputed Robinson & Robinson (1991) background expected score
+/// `mu_bg(q) = sum_{a=0..20} p_a * S_BLOSUM62(q, a)` for each canonical amino acid `q in 0..20`.
+const BLOSUM62_BG_EXPECTED_SCORE: [f32; 20] = compute_blosum62_bg_expected_scores();
 
 /// Compositional bias correction mode (`1 byte`, non-zero niche: `size_of::<Option<CompositionBiasMode>>() == 1`).
 #[repr(u8)]
@@ -154,9 +174,10 @@ pub fn compute_karlin_altschul_stats(
     let n_db = (db_total_residues as f64).max(n);
 
     let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
-    let edge_l = ((K * m * n_db).max(1.0).ln() / H).clamp(0.0, max_edge);
+    let edge_l = ((K * m * n).ln() / H).clamp(0.0, max_edge);
     let m_eff = (m - edge_l).max(1.0);
-    let n_db_eff = (n_db - edge_l * (n_db / n)).max(1.0);
+    let n_eff = (n - edge_l).max(1.0);
+    let n_db_eff = (n_db * (n_eff / n)).max(1.0);
 
     let clamped_raw = f64::from(raw_score.max(0));
     let bit_score_f64 = ((LAMBDA * clamped_raw - K.ln()) / core::f64::consts::LN_2).max(0.0);
@@ -206,9 +227,10 @@ pub fn min_raw_score_for_e_value(
     let n = f64::from(target_len.max(1));
     let n_db = (db_total_residues as f64).max(n);
     let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
-    let edge_l = ((K * m * n_db).max(1.0).ln() / H).clamp(0.0, max_edge);
+    let edge_l = ((K * m * n).ln() / H).clamp(0.0, max_edge);
     let m_eff = (m - edge_l).max(1.0);
-    let n_db_eff = (n_db - edge_l * (n_db / n)).max(1.0);
+    let n_eff = (n - edge_l).max(1.0);
+    let n_db_eff = (n_db * (n_eff / n)).max(1.0);
 
     let ratio = (m_eff * n_db_eff) / max_e_value;
     if ratio <= 1.0 {
@@ -234,8 +256,9 @@ pub fn min_raw_score_for_e_value(
     score
 }
 
-/// Computes MMseqs2-style local sliding-window (`W = 20`) positional log-odds bias corrections
-/// `[-4, 0]` into `out_delta` with zero heap allocations when capacity suffices.
+/// Computes MMseqs2-style (Hauser et al. 2016) local sliding-window (`radius = 20`, `|W(i)| <= 41`)
+/// positional log-odds bias corrections `[-6, 0]` into `out_delta` using an $O(1)$ incremental
+/// 20-AA window histogram against Robinson & Robinson (1991) background expected scores (`0` heap allocations when capacity suffices).
 pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) {
     const RADIUS: usize = 20;
     out_delta.clear();
@@ -244,7 +267,8 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
         return;
     }
 
-    let mut counts = [0u16; Residue::COUNT];
+    let mut counts = [0u16; 20];
+    let mut canon_in_win = 0u16;
     let mut win_start = 0usize;
     let mut win_end = 0usize; // exclusive
 
@@ -252,36 +276,53 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
         let target_start = i.saturating_sub(RADIUS);
         let target_end = (i + RADIUS + 1).min(seq.len());
         while win_end < target_end {
-            counts[seq[win_end].as_usize()] += 1;
+            let r_idx = seq[win_end].as_usize();
+            if r_idx < 20 {
+                counts[r_idx] += 1;
+                canon_in_win += 1;
+            }
             win_end += 1;
         }
         while win_start < target_start {
-            counts[seq[win_start].as_usize()] -= 1;
+            let r_idx = seq[win_start].as_usize();
+            if r_idx < 20 {
+                counts[r_idx] -= 1;
+                canon_in_win -= 1;
+            }
             win_start += 1;
         }
 
-        let aa = seq[i].as_usize();
-        let local_count = counts[aa];
-        // Only suppress locally enriched low-complexity / homopolymer tracts (at least 6 occurrences in the <=41-aa window)
-        if local_count >= 6 {
-            let win_len = f32::from(u16::try_from(win_end - win_start).unwrap_or(1));
-            let f_local = (f32::from(local_count) + 1.0) / (win_len + 20.0);
-            let p_bg = BLOSUM62_BG_PROBS[aa].max(0.005);
-            if f_local > p_bg * 2.2 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "Clamped to [-4.0, 0.0] before casting to i8"
-                )]
-                let delta = (-2.0 * (f_local / p_bg).log2()).round().clamp(-4.0, 0.0) as i8;
-                *slot = delta;
+        let q_idx = seq[i].as_usize();
+        if q_idx < 20 && canon_in_win > 0 {
+            let row = &BLOSUM62_SCORES[q_idx];
+            let mut win_score_sum = 0i32;
+            for (&cnt, &score) in counts.iter().zip(row.iter()) {
+                win_score_sum += i32::from(cnt) * i32::from(score);
             }
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "win_score_sum is bounded by 41 * 11 = 451, exact in f32"
+            )]
+            let local_mean = (win_score_sum as f32) / f32::from(canon_in_win);
+            let delta_s = (local_mean - BLOSUM62_BG_EXPECTED_SCORE[q_idx]).max(0.0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Clamped to [0.0, 6.0] before negating and casting to i8"
+            )]
+            let delta = -(delta_s.round().clamp(0.0, 6.0) as i8);
+            *slot = delta;
         }
     }
 }
 
+pub use compute_local_composition_bias as apply_local_composition_bias;
+
 #[cfg(test)]
 mod tests {
-    use super::{compute_karlin_altschul_stats, min_raw_score_for_e_value};
+    use super::{
+        compute_karlin_altschul_stats, compute_local_composition_bias, min_raw_score_for_e_value,
+    };
+    use crate::types::Residue;
 
     #[test]
     fn min_raw_score_for_e_value_exact_boundary_and_monotonicity() {
@@ -324,5 +365,52 @@ mod tests {
             min_raw_score_for_e_value(100, 100, 1_000_000, f64::NAN),
             i32::MAX
         );
+    }
+
+    #[test]
+    fn pairwise_edge_correction_is_independent_of_db_total_residues() {
+        // When n_db scales by 1000x for fixed (query_len, target_len), pairwise edge_l = ln(K * m * n) / H
+        // depends only on m and n, so e_value must scale linearly by exactly 1000x.
+        let s1 = compute_karlin_altschul_stats(80, 120, 150, 100_000);
+        let s2 = compute_karlin_altschul_stats(80, 120, 150, 100_000_000);
+        let ratio = s2.e_value / s1.e_value;
+        assert!(
+            (ratio - 1000.0).abs() < 1e-9,
+            "Expected exact 1000x E-value scaling when n_db increases 1000x with fixed pairwise (m, n), got ratio={ratio}"
+        );
+    }
+
+    #[test]
+    fn mmseqs2_local_composition_bias_suppresses_mixed_basic_and_acidic_tracts() {
+        // Alternating K/R basic tract where neither K (5) nor R (5) reaches >= 6 counts in the window,
+        // flanked by neutral A/G/S/T context.
+        let seq: Vec<Residue> = "AGSTAGSTAGSTAGSTAGSTKRKRKRKRKRAGSTAGSTAGSTAGSTAGST"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let mut bias = Vec::new();
+        compute_local_composition_bias(&seq, &mut bias);
+        assert_eq!(bias.len(), seq.len());
+        for &pos in &[20usize, 21, 22, 23, 24, 25, 26, 27, 28, 29] {
+            assert!(
+                bias[pos] < 0 && bias[pos] >= -6,
+                "Expected negative MMseqs2 composition bias on alternating K/R tract at pos {pos}, got {}",
+                bias[pos]
+            );
+        }
+
+        // Alternating D/E acidic tract (5 D + 5 E)
+        let acidic_seq: Vec<Residue> = "AGSTAGSTAGSTAGSTAGSTDEDEDEDEDEAGSTAGSTAGSTAGSTAGST"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        compute_local_composition_bias(&acidic_seq, &mut bias);
+        for &pos in &[20usize, 21, 22, 23, 24, 25, 26, 27, 28, 29] {
+            assert!(
+                bias[pos] < 0 && bias[pos] >= -6,
+                "Expected negative MMseqs2 composition bias on alternating D/E tract at pos {pos}, got {}",
+                bias[pos]
+            );
+        }
     }
 }
