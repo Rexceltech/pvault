@@ -3117,47 +3117,6 @@ pub fn step_score_only_row_uniform_simd(
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
-fn kogge_stone_prefix_max_avx2(
-    v_curr: core::arch::x86_64::__m256i,
-    v_e_in: core::arch::x86_64::__m256i,
-    v_e_open: core::arch::x86_64::__m256i,
-    v_e_ext: core::arch::x86_64::__m256i,
-    v_neg_inf: core::arch::x86_64::__m256i,
-) -> core::arch::x86_64::__m256i {
-    use core::arch::x86_64::{
-        _mm256_add_epi32, _mm256_blend_epi32, _mm256_max_epi32, _mm256_permute2x128_si256,
-        _mm256_permutevar8x32_epi32, _mm256_setr_epi32,
-    };
-    // SAFETY: `target_feature = "avx2"` is enabled by the `#[cfg(...)]` guard on this function.
-    unsafe {
-        let idx_shr1 = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
-        let idx_shr2 = _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5);
-        let v_2e_ext = _mm256_add_epi32(v_e_ext, v_e_ext);
-        let v_4e_ext = _mm256_add_epi32(v_2e_ext, v_2e_ext);
-
-        let v_open = _mm256_add_epi32(v_curr, v_e_open);
-        let a = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(v_open, idx_shr1), v_e_in, 0x01);
-
-        let a_ext = _mm256_add_epi32(a, v_e_ext);
-        let t1 = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(a_ext, idx_shr1), v_neg_inf, 1);
-        let s1 = _mm256_max_epi32(a, t1);
-
-        let s1_ext2 = _mm256_add_epi32(s1, v_2e_ext);
-        let t2 = _mm256_blend_epi32(
-            _mm256_permutevar8x32_epi32(s1_ext2, idx_shr2),
-            v_neg_inf,
-            0x03,
-        );
-        let s2 = _mm256_max_epi32(s1, t2);
-
-        let s2_ext4 = _mm256_add_epi32(s2, v_4e_ext);
-        let t4 = _mm256_permute2x128_si256::<0x20>(v_neg_inf, s2_ext4);
-        _mm256_max_epi32(s2, t4)
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline]
 #[expect(
     clippy::cast_ptr_alignment,
     reason = "_mm_loadu_si128, _mm256_loadu_si256, and _mm256_storeu_si256 support arbitrary unaligned byte addresses"

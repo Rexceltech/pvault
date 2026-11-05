@@ -943,18 +943,6 @@ impl PackedSyncmerScore {
 
     #[inline]
     #[must_use]
-    const fn record_subsequent_hit(self, weight: SyncmerHitWeight) -> Self {
-        let next_score = (self.0 & Self::SCORE_MASK) + weight.get();
-        let capped = if next_score > Self::SCORE_MASK {
-            Self::SCORE_MASK
-        } else {
-            next_score
-        };
-        Self(capped | Self::MULTI_HIT_MASK)
-    }
-
-    #[inline]
-    #[must_use]
     pub const fn meets_min_hits(self, min_hits: u8) -> bool {
         if min_hits >= 2 {
             (self.0 & Self::MULTI_HIT_MASK) != 0
@@ -1225,24 +1213,24 @@ fn advance_shard_cluster_gallop<I: SyncmerClusterIndex + ?Sized>(
     }
 }
 
-/// Generation-stamped Stage-0 shard accumulator entry (`INV-SYNCMER-GEN-SCRATCH-1`):
-/// - Bits `8..24`: 16-bit shard evaluation generation tag (`1..=u16::MAX`; `0` = empty/unvisited).
+/// Generation-stamped Stage-0 shard accumulator entry (`INV-SYNCMER-GEN-SCRATCH-U16-1`):
+/// - Bits `8..16`: 8-bit shard evaluation generation tag (`1..=u8::MAX`; `0` = empty/unvisited).
 /// - Bits `0..8`: [`PackedSyncmerScore`] (`bit 7` = multi-hit flag, `bits 0..7` = saturating 7-bit IDF score).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-struct StampedSyncmerScore(u32);
+struct StampedSyncmerScore(u16);
 
 impl StampedSyncmerScore {
     const EMPTY: Self = Self(0);
 
     #[inline]
-    const fn first_hit(gen_prefix: u32, weight: SyncmerHitWeight) -> Self {
-        Self(gen_prefix | (weight.get() as u32))
+    const fn first_hit(gen_prefix: u16, weight: u8) -> Self {
+        Self(gen_prefix | (weight as u16))
     }
 
     #[inline]
-    const fn with_gen_score(gen_prefix: u32, score: PackedSyncmerScore) -> Self {
-        Self(gen_prefix | (score.0 as u32))
+    const fn with_gen_score(gen_prefix: u16, score: PackedSyncmerScore) -> Self {
+        Self(gen_prefix | (score.0 as u16))
     }
 
     #[inline]
@@ -1250,7 +1238,7 @@ impl StampedSyncmerScore {
         clippy::cast_possible_truncation,
         reason = "diff < 256 guarantees the low 8 bits fit losslessly in u8"
     )]
-    const fn unpack_if_gen(self, gen_prefix: u32) -> Option<PackedSyncmerScore> {
+    const fn unpack_if_gen(self, gen_prefix: u16) -> Option<PackedSyncmerScore> {
         let diff = self.0 ^ gen_prefix;
         if diff < 256 {
             Some(PackedSyncmerScore(diff as u8))
@@ -1260,7 +1248,7 @@ impl StampedSyncmerScore {
     }
 
     #[inline]
-    const fn score_in_gen(self, gen_prefix: u32) -> PackedSyncmerScore {
+    const fn score_in_gen(self, gen_prefix: u16) -> PackedSyncmerScore {
         match self.unpack_if_gen(gen_prefix) {
             Some(score) => score,
             None => PackedSyncmerScore::EMPTY,
@@ -1278,26 +1266,40 @@ impl StampedSyncmerScore {
 }
 
 struct SyncmerThreadScratch {
-    entries: Vec<StampedSyncmerScore>,
-    cur_gen: u16,
-    touched: Vec<u16>,
-    qualified: Vec<u16>,
+    entries: Box<[StampedSyncmerScore; SYNCMER_SHARD_CLUSTERS]>,
+    cur_gen: u8,
+    qualified: Box<[u16; SYNCMER_SHARD_CLUSTERS]>,
+    qualified_len: usize,
+    prosite_scratch: Vec<u16>,
 }
 
 impl SyncmerThreadScratch {
     #[inline]
     fn new() -> Self {
+        let Ok(entries) = vec![StampedSyncmerScore::EMPTY; SYNCMER_SHARD_CLUSTERS]
+            .into_boxed_slice()
+            .try_into()
+        else {
+            unreachable!("vec of length SYNCMER_SHARD_CLUSTERS always converts to boxed array")
+        };
+        let Ok(qualified) = vec![0u16; SYNCMER_SHARD_CLUSTERS]
+            .into_boxed_slice()
+            .try_into()
+        else {
+            unreachable!("vec of length SYNCMER_SHARD_CLUSTERS always converts to boxed array")
+        };
         Self {
-            entries: vec![StampedSyncmerScore::EMPTY; SYNCMER_SHARD_CLUSTERS],
+            entries,
             cur_gen: 1,
-            touched: Vec::with_capacity(1024),
-            qualified: Vec::with_capacity(128),
+            qualified,
+            qualified_len: 0,
+            prosite_scratch: Vec::with_capacity(256),
         }
     }
 
     #[inline]
-    const fn gen_prefix(&self) -> u32 {
-        (self.cur_gen as u32) << 8
+    const fn gen_prefix(&self) -> u16 {
+        (self.cur_gen as u16) << 8
     }
 
     #[inline]
@@ -1306,25 +1308,26 @@ impl SyncmerThreadScratch {
     }
 
     #[inline]
+    fn qualified_slice(&self) -> &[u16] {
+        &self.qualified[..self.qualified_len]
+    }
+
+    #[inline]
     fn advance_generation(&mut self) {
-        if self.cur_gen == u16::MAX {
+        if self.cur_gen == u8::MAX {
             self.entries.fill(StampedSyncmerScore::EMPTY);
             self.cur_gen = 1;
         } else {
             self.cur_gen += 1;
         }
-        self.touched.clear();
-        self.qualified.clear();
+        self.qualified_len = 0;
     }
 
     #[inline]
     fn clear_and_trim_high_water(&mut self) {
         self.advance_generation();
-        if self.touched.capacity() > SYNCMER_SHARD_CLUSTERS {
-            self.touched.shrink_to(1024);
-        }
-        if self.qualified.capacity() > SYNCMER_SHARD_CLUSTERS {
-            self.qualified.shrink_to(128);
+        if self.prosite_scratch.capacity() > SYNCMER_SHARD_CLUSTERS {
+            self.prosite_scratch.shrink_to(256);
         }
     }
 
@@ -1353,104 +1356,148 @@ impl SyncmerThreadScratch {
         if a_last < b_first || b_last < a_first {
             return;
         }
+        let gen_prefix = self.gen_prefix();
         let combined_score = PackedSyncmerScore::EMPTY
             .record_hit(run0.weight)
             .record_hit(run1.weight);
-        let combined = StampedSyncmerScore::with_gen_score(self.gen_prefix(), combined_score);
+        let stamped = StampedSyncmerScore::with_gen_score(gen_prefix, combined_score);
         let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-        if large.len() > small.len().saturating_mul(8) {
+        let q_len = if large.len() > small.len().saturating_mul(8) {
             intersect_two_runs_gallop(
                 small,
                 large,
-                combined,
+                stamped,
                 &mut self.entries,
                 &mut self.qualified,
-            );
+            )
         } else {
             intersect_two_runs_linear(
                 small,
                 large,
-                combined,
+                stamped,
                 &mut self.entries,
                 &mut self.qualified,
-            );
-        }
+            )
+        };
+        self.qualified_len = q_len;
     }
 
+    /// Evaluates multi-hit shards (`min_syncmer_hits >= 2`) in a single pass with branchless
+    /// qualification append (`INV-SYNCMER-GEN-SCRATCH-U16-1` & `INV-SYNCMER-BRANCHLESS-QUAL-2`).
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "low 8 bits of StampedSyncmerScore hold PackedSyncmerScore, and i < SYNCMER_SHARD_CLUSTERS (65,536) fits in u16"
+    )]
     fn accumulate_multi_hit_runs(&mut self, shard_runs: &[ShardRunSlice<'_>]) {
-        let gen_prefix = self.gen_prefix();
-        let mut max_run_idx = 0usize;
-        let mut max_run_len = shard_runs[0].local_ids.len();
-        for (idx, run) in shard_runs.iter().enumerate().skip(1) {
-            if run.local_ids.len() > max_run_len {
-                max_run_len = run.local_ids.len();
-                max_run_idx = idx;
+        let mut valid_runs = 0usize;
+        let mut max_len = 0usize;
+        let mut first_run_idx = 0usize;
+        let mut second_len = 0usize;
+        let mut last_run_idx = 0usize;
+        for (r_idx, run) in shard_runs.iter().enumerate() {
+            let len = run.local_ids.len();
+            if len > 0 {
+                valid_runs += 1;
+                if len > max_len {
+                    second_len = max_len;
+                    last_run_idx = first_run_idx;
+                    max_len = len;
+                    first_run_idx = r_idx;
+                } else if len > second_len {
+                    second_len = len;
+                    last_run_idx = r_idx;
+                }
             }
         }
-        let mut any_hits = false;
+        if valid_runs < 2 {
+            return;
+        }
+        let gen_prefix = self.gen_prefix();
+        let entries = &mut *self.entries;
+        let qualified = &mut *self.qualified;
+
+        let first_run = &shard_runs[first_run_idx];
+        let first_seed_val = StampedSyncmerScore::first_hit(gen_prefix, first_run.weight.get());
+        for &local_cid in first_run.local_ids {
+            entries[usize::from(local_cid)] = first_seed_val;
+        }
+
+        let mut q_len = 0usize;
         for (r_idx, run) in shard_runs.iter().enumerate() {
-            if r_idx == max_run_idx || run.local_ids.is_empty() {
+            if r_idx == first_run_idx || r_idx == last_run_idx {
                 continue;
             }
-            let first_val = StampedSyncmerScore::first_hit(gen_prefix, run.weight);
-            if any_hits {
-                for &local_cid in run.local_ids {
-                    let idx = local_cid as usize;
-                    if let Some(prev) = self.entries[idx].unpack_if_gen(gen_prefix) {
-                        if (prev.0 & PackedSyncmerScore::MULTI_HIT_MASK) == 0 {
-                            self.qualified.push(local_cid);
-                        }
-                        self.entries[idx] = StampedSyncmerScore::with_gen_score(
-                            gen_prefix,
-                            prev.record_subsequent_hit(run.weight),
-                        );
-                    } else {
-                        self.entries[idx] = first_val;
-                    }
-                }
-            } else {
-                for &local_cid in run.local_ids {
-                    self.entries[local_cid as usize] = first_val;
-                }
-                any_hits = true;
-            }
-        }
-        if any_hits {
-            let last_run = &shard_runs[max_run_idx];
-            for &local_cid in last_run.local_ids {
-                let idx = local_cid as usize;
-                if let Some(prev) = self.entries[idx].unpack_if_gen(gen_prefix) {
-                    if (prev.0 & PackedSyncmerScore::MULTI_HIT_MASK) == 0 {
-                        self.qualified.push(local_cid);
-                    }
-                    self.entries[idx] = StampedSyncmerScore::with_gen_score(
-                        gen_prefix,
-                        prev.record_subsequent_hit(last_run.weight),
-                    );
+            let w = run.weight.get();
+            let first_val = StampedSyncmerScore::first_hit(gen_prefix, w);
+            for &local_cid in run.local_ids {
+                let idx = usize::from(local_cid);
+                let raw = entries[idx].0;
+                let diff = raw ^ gen_prefix;
+                if diff < 256 {
+                    qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
+                    q_len += usize::from(diff < 128);
+                    let multi_low =
+                        ((raw as u8) | PackedSyncmerScore::MULTI_HIT_MASK).saturating_add(w);
+                    entries[idx] = StampedSyncmerScore(gen_prefix | u16::from(multi_low));
+                } else {
+                    entries[idx] = first_val;
                 }
             }
         }
+
+        let last_run = &shard_runs[last_run_idx];
+        let last_w = last_run.weight.get();
+        for &local_cid in last_run.local_ids {
+            let idx = usize::from(local_cid);
+            let raw = entries[idx].0;
+            let diff = raw ^ gen_prefix;
+            if diff < 256 {
+                qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
+                q_len += usize::from(diff < 128);
+                let multi_low =
+                    ((raw as u8) | PackedSyncmerScore::MULTI_HIT_MASK).saturating_add(last_w);
+                entries[idx] = StampedSyncmerScore(gen_prefix | u16::from(multi_low));
+            }
+        }
+
+        if q_len == SYNCMER_SHARD_CLUSTERS {
+            for (i, slot) in qualified.iter_mut().enumerate() {
+                *slot = i as u16;
+            }
+        }
+        self.qualified_len = q_len;
     }
 
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "low 8 bits of StampedSyncmerScore hold PackedSyncmerScore"
+    )]
     fn accumulate_single_hit_runs(&mut self, shard_runs: &[ShardRunSlice<'_>]) {
         let gen_prefix = self.gen_prefix();
+        let entries = &mut *self.entries;
+        let qualified = &mut *self.qualified;
+        let mut q_len = 0usize;
         for run in shard_runs {
-            let first_val = StampedSyncmerScore::first_hit(gen_prefix, run.weight);
+            let w = run.weight.get();
+            let first_val = StampedSyncmerScore::first_hit(gen_prefix, w);
             for &local_cid in run.local_ids {
-                let idx = local_cid as usize;
-                if let Some(prev) = self.entries[idx].unpack_if_gen(gen_prefix) {
-                    self.entries[idx] = StampedSyncmerScore::with_gen_score(
-                        gen_prefix,
-                        prev.record_subsequent_hit(run.weight),
-                    );
+                let idx = usize::from(local_cid);
+                let raw = entries[idx].0;
+                let diff = raw ^ gen_prefix;
+                if diff < 256 {
+                    let multi_low =
+                        ((raw as u8) | PackedSyncmerScore::MULTI_HIT_MASK).saturating_add(w);
+                    entries[idx] = StampedSyncmerScore(gen_prefix | u16::from(multi_low));
                 } else {
-                    self.touched.push(local_cid);
-                    self.entries[idx] = first_val;
+                    qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
+                    q_len += 1;
+                    entries[idx] = first_val;
                 }
             }
         }
+        self.qualified_len = q_len;
     }
 }
 
@@ -1458,17 +1505,18 @@ impl SyncmerThreadScratch {
 fn intersect_two_runs_linear(
     small: &[u16],
     large: &[u16],
-    combined: StampedSyncmerScore,
-    entries: &mut [StampedSyncmerScore],
-    qualified: &mut Vec<u16>,
-) {
-    let (mut i, mut j) = (0usize, 0usize);
+    stamped: StampedSyncmerScore,
+    entries: &mut [StampedSyncmerScore; SYNCMER_SHARD_CLUSTERS],
+    qualified: &mut [u16; SYNCMER_SHARD_CLUSTERS],
+) -> usize {
+    let (mut i, mut j, mut q_len) = (0usize, 0usize, 0usize);
     while i < small.len() && j < large.len() {
         let va = small[i];
         let vb = large[j];
         if va == vb {
-            entries[va as usize] = combined;
-            qualified.push(va);
+            entries[usize::from(va)] = stamped;
+            qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = va;
+            q_len += 1;
             i += 1;
             j += 1;
         } else {
@@ -1477,17 +1525,18 @@ fn intersect_two_runs_linear(
             j += usize::from(!a_lt_b);
         }
     }
+    q_len
 }
 
 #[inline]
 fn intersect_two_runs_gallop(
     small: &[u16],
     large: &[u16],
-    combined: StampedSyncmerScore,
-    entries: &mut [StampedSyncmerScore],
-    qualified: &mut Vec<u16>,
-) {
-    let mut j = 0usize;
+    stamped: StampedSyncmerScore,
+    entries: &mut [StampedSyncmerScore; SYNCMER_SHARD_CLUSTERS],
+    qualified: &mut [u16; SYNCMER_SHARD_CLUSTERS],
+) -> usize {
+    let (mut j, mut q_len) = (0usize, 0usize);
     for &target in small {
         if j >= large.len() {
             break;
@@ -1517,11 +1566,13 @@ fn intersect_two_runs_gallop(
             }
         }
         if large[j] == target {
-            entries[target as usize] = combined;
-            qualified.push(target);
+            entries[usize::from(target)] = stamped;
+            qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = target;
+            q_len += 1;
             j += 1;
         }
     }
+    q_len
 }
 
 thread_local! {
@@ -1668,20 +1719,15 @@ fn evaluate_syncmer_shard_with_cached_gate<I: SyncmerClusterIndex + ?Sized>(
 
     state.accumulate_shard_runs(shard_runs, ctx.min_syncmer_hits);
 
-    let active_cids: &[u16] = if ctx.min_syncmer_hits >= 2 {
-        state.qualified.as_slice()
-    } else {
-        state.touched.as_slice()
-    };
-
-    if !active_cids.is_empty() {
+    let active_len = state.qualified_len;
+    if active_len > 0 {
         if let ShardCandidateGate::Active {
             seq_count,
             start_seq,
             end_seq,
         } = gate
             && let Some(bm) = ctx.candidate_seqs
-            && seq_count.get() < active_cids.len() as u64
+            && seq_count.get() < active_len as u64
         {
             let shard_len = shard_base
                 .saturating_add(shard_count)
@@ -1697,7 +1743,7 @@ fn evaluate_syncmer_shard_with_cached_gate<I: SyncmerClusterIndex + ?Sized>(
                 out_hits,
             );
         } else {
-            for &local_cid in active_cids {
+            for &local_cid in state.qualified_slice() {
                 let idx = local_cid as usize;
                 let score = state.entries[idx].active_gen_score();
                 debug_assert_eq!(score, state.score_at(idx));
@@ -2403,7 +2449,7 @@ pub fn query_prosite_strict_anchor_clusters(
                         shard_id,
                         shards_meta[shard_id],
                         presliced.shard_runs(shard_id),
-                        &mut state.qualified,
+                        &mut state.prosite_scratch,
                         &mut out_hits,
                     );
                 });
@@ -2536,6 +2582,7 @@ mod tests {
 
     #[test]
     fn test_syncmer_thread_scratch_generation_wraparound_and_two_run_fast_path() {
+        assert_eq!(core::mem::size_of::<StampedSyncmerScore>(), 2);
         let mut scratch = SyncmerThreadScratch::new();
         let w0 = SyncmerHitWeight::from_postings_len(5, 100_000);
         let w1 = SyncmerHitWeight::from_postings_len(500, 100_000);
@@ -2554,8 +2601,7 @@ mod tests {
             },
         ];
         scratch.accumulate_shard_runs(&runs_linear, 2);
-        assert!(scratch.touched.is_empty());
-        assert_eq!(scratch.qualified, vec![9, 42, 512]);
+        assert_eq!(scratch.qualified_slice(), &[9, 42, 512]);
         let expected_combined = PackedSyncmerScore::EMPTY.record_hit(w0).record_hit(w1);
         for &cid in &[9usize, 42, 512] {
             assert_eq!(scratch.score_at(cid), expected_combined);
@@ -2581,21 +2627,89 @@ mod tests {
             },
         ];
         scratch.accumulate_shard_runs(&runs_gallop, 2);
-        assert_eq!(scratch.qualified, vec![17, 250, 4096]);
+        assert_eq!(scratch.qualified_slice(), &[17, 250, 4096]);
         for &cid in &[17usize, 250, 4096] {
             assert_eq!(scratch.score_at(cid), expected_combined);
         }
         scratch.advance_generation();
+    }
 
-        // 3. Test u16::MAX -> 1 wraparound clears stale entries so generation 1 never aliases
-        scratch.cur_gen = u16::MAX - 1;
-        scratch.accumulate_shard_runs(&runs_linear, 2);
-        assert_eq!(scratch.score_at(42), expected_combined);
+    #[test]
+    fn test_syncmer_thread_scratch_multi_hit_and_generation_wraparound() {
+        let mut scratch = SyncmerThreadScratch::new();
+        let w0 = SyncmerHitWeight::from_postings_len(5, 100_000);
+        let w1 = SyncmerHitWeight::from_postings_len(500, 100_000);
+
+        // 3. Test 4-run and 10-run multi-hit parity across shard cluster range
+        let stripe_runs_data: [Vec<u16>; 10] = [
+            vec![5, 8191, 8192, 16384, 32768, 65535],
+            vec![5, 100, 8192, 24576, 65535],
+            vec![100, 8191, 16384, 40000],
+            vec![5, 8192, 50000],
+            vec![200, 16384, 65535],
+            vec![300, 24576],
+            vec![400, 32768],
+            vec![500, 40000],
+            vec![600, 50000],
+            vec![700, 65535],
+        ];
+        let stripe_runs: Vec<ShardRunSlice<'_>> = stripe_runs_data
+            .iter()
+            .enumerate()
+            .map(|(i, ids)| ShardRunSlice {
+                local_ids: ids.as_slice(),
+                weight: if i % 2 == 0 { w0 } else { w1 },
+            })
+            .collect();
+        scratch.accumulate_shard_runs(&stripe_runs[..4], 2);
+        let mut qual4 = scratch.qualified_slice().to_vec();
+        qual4.sort_unstable();
+        assert_eq!(qual4, vec![5, 100, 8191, 8192, 16384, 65535]);
+        assert_eq!(
+            scratch.score_at(5),
+            PackedSyncmerScore::EMPTY
+                .record_hit(w0)
+                .record_hit(w1)
+                .record_hit(w1)
+        );
         scratch.advance_generation();
-        assert_eq!(scratch.cur_gen, u16::MAX);
-        assert_eq!(scratch.score_at(42), PackedSyncmerScore::EMPTY);
 
-        // Advance across u16::MAX -> 1 wraparound: entries must be bulk-zeroed
+        // All 10 runs across all 8 8,192-cluster stripes
+        scratch.accumulate_shard_runs(&stripe_runs, 2);
+        let mut striped_qual = scratch.qualified_slice().to_vec();
+        striped_qual.sort_unstable();
+        assert_eq!(
+            striped_qual,
+            vec![5, 100, 8191, 8192, 16384, 24576, 32768, 40000, 50000, 65535]
+        );
+        assert_eq!(
+            scratch.score_at(65535),
+            PackedSyncmerScore::EMPTY
+                .record_hit(w0)
+                .record_hit(w1)
+                .record_hit(w0)
+                .record_hit(w1)
+        );
+        scratch.advance_generation();
+
+        // 4. Test u8::MAX -> 1 wraparound clears stale entries so generation 1 never aliases
+        scratch.cur_gen = u8::MAX;
+        let single_stripe_runs = [
+            ShardRunSlice {
+                local_ids: &[5, 100],
+                weight: w0,
+            },
+            ShardRunSlice {
+                local_ids: &[5, 200],
+                weight: w1,
+            },
+            ShardRunSlice {
+                local_ids: &[300],
+                weight: w0,
+            },
+        ];
+        scratch.accumulate_shard_runs(&single_stripe_runs, 2);
+        assert_eq!(scratch.qualified_slice(), &[5]);
         scratch.advance_generation();
         assert_eq!(scratch.cur_gen, 1);
         assert!(
@@ -2604,6 +2718,7 @@ mod tests {
                 .iter()
                 .all(|&e| e == StampedSyncmerScore::EMPTY)
         );
+        assert_eq!(scratch.score_at(5), PackedSyncmerScore::EMPTY);
     }
 
     #[test]
