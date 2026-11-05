@@ -1448,44 +1448,106 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    pub(super) fn anchor_uniref_join_entries(
+    pub(super) fn anchor_p3d_join_entries(
         &self,
+        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
         chains: &[pvault_core::types::RawP3dChainEntry],
         matched_pairs: &mut Vec<P3dJoinEntry>,
     ) {
+        const CHUNK_SIZE: usize = 4_096;
+
+        if matched_pairs.iter().all(P3dJoinEntry::is_anchored) {
+            return;
+        }
         let _seq_guard = (matched_pairs.len() > 16_384)
             .then(|| pvault_storage::ScopedSequentialGuard::member_deltas(self.reader.storage()));
-        let resolve_entry = |mut e: P3dJoinEntry| -> Option<P3dJoinEntry> {
+        let p3d_table = p3d.packed_residue_table();
+        if matched_pairs.len() > CHUNK_SIZE {
+            *matched_pairs = matched_pairs
+                .par_chunks(CHUNK_SIZE)
+                .flat_map_iter(|chunk| {
+                    self.anchor_p3d_join_chunk(chunk, chains, p3d_table.as_ref())
+                })
+                .collect();
+        } else {
+            *matched_pairs = self.anchor_p3d_join_chunk(matched_pairs, chains, p3d_table.as_ref());
+        }
+    }
+
+    fn anchor_p3d_join_chunk(
+        &self,
+        chunk: &[P3dJoinEntry],
+        chains: &[pvault_core::types::RawP3dChainEntry],
+        p3d_table: Option<&crate::p3d::P3dPackedResidueTable<'_>>,
+    ) -> Vec<P3dJoinEntry> {
+        let mut out = Vec::with_capacity(chunk.len());
+        let mut cluster_cache: Option<(
+            pvault_core::types::ClusterId,
+            crate::reader::CentroidProfile,
+            bytes::Bytes,
+        )> = None;
+        let mut decoded_seq_id: Option<u32> = None;
+        let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
+        let mut chain_scratch: Vec<Residue> = Vec::with_capacity(512);
+
+        for &raw_entry in chunk {
+            let mut e = raw_entry;
+            if e.is_anchored() {
+                out.push(e);
+                continue;
+            }
             let (Some(seq_id), Some(chain)) = (
                 SeqId::new(e.pvault_seq_id),
                 chains.get(e.chain_id.get() as usize),
             ) else {
-                return None;
+                continue;
             };
-            let pv_entry = self.reader.seq_entry(seq_id)?;
-            if pv_entry.seq_len > chain.span_len {
-                return None;
+            let Some(pv_entry) = self.reader.seq_entry(seq_id) else {
+                continue;
+            };
+            if pv_entry.seq_len == 0 || pv_entry.seq_len > chain.span_len {
+                continue;
             }
-            if e.slice_len == 0 && pv_entry.seq_len == chain.span_len {
+            if pv_entry.seq_len == chain.span_len {
                 e.chain_start_0based = 0;
                 e.slice_len = pv_entry.seq_len;
+                out.push(e);
+                continue;
             }
-            Some(e)
-        };
-        if matched_pairs.len() > 16_384 {
-            *matched_pairs = matched_pairs
-                .par_iter()
-                .copied()
-                .filter_map(resolve_entry)
-                .collect();
-        } else {
-            let filtered: Vec<P3dJoinEntry> = matched_pairs
-                .iter()
-                .copied()
-                .filter_map(resolve_entry)
-                .collect();
-            *matched_pairs = filtered;
+            if let Some(table) = p3d_table {
+                let seq_ok = if decoded_seq_id == Some(e.pvault_seq_id) {
+                    true
+                } else if self
+                    .reader
+                    .decode_sequence_with_cluster_cache(
+                        seq_id,
+                        &mut cluster_cache,
+                        &mut seq_scratch,
+                    )
+                    .is_ok()
+                {
+                    decoded_seq_id = Some(e.pvault_seq_id);
+                    true
+                } else {
+                    false
+                };
+                if seq_ok
+                    && seq_scratch.len() == usize::from(pv_entry.seq_len)
+                    && let Some(slice) = table.resolve_residue_slice(e.chain_id, 0, chain.span_len)
+                    && slice.unpack_into(&mut chain_scratch)
+                    && chain_scratch.len() >= seq_scratch.len()
+                    && let Some(pos) = chain_scratch
+                        .windows(seq_scratch.len())
+                        .position(|w| w == seq_scratch.as_slice())
+                    && let Ok(start_0based) = u16::try_from(pos)
+                {
+                    e.chain_start_0based = start_0based;
+                    e.slice_len = pv_entry.seq_len;
+                }
+            }
+            out.push(e);
         }
+        out
     }
 }
 

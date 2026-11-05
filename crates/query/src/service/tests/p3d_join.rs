@@ -925,7 +925,13 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
     assert_eq!(ens10.span.unwrap().start, MemberPos(4));
     assert_eq!(ens10.span.unwrap().len.get(), 20);
 
-    // 4. Verify `resolve_sequence_ensemble_3d` on unanchored subfragment (`U00001_HUMAN`, `slice_len == 0`)
+    // 4. Verify `resolve_p3d_chain_for_seq` & `resolve_sequence_ensemble_3d` on subfragment (`U00001_HUMAN`, anchored at build time to `4..24`)
+    let entry_u1 = service
+        .resolve_p3d_chain_for_seq(u1_sid)
+        .expect("anchored subfragment join entry");
+    assert!(entry_u1.is_anchored());
+    assert_eq!(entry_u1.chain_start_0based, 4);
+    assert_eq!(entry_u1.slice_len, 20);
     let u1_res = pv_reader.decode_sequence(u1_sid)?;
     let ens_u1 =
         service.resolve_sequence_ensemble_3d(u1_sid, &u1_res, DEFAULT_HINGE_AMPLITUDE_RAD)?;

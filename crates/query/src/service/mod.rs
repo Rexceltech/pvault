@@ -409,9 +409,7 @@ impl<S: VaultStorage> VaultService<S> {
         });
         matched_pairs
             .dedup_by(|a, b| a.pvault_seq_id == b.pvault_seq_id && a.chain_id == b.chain_id);
-        if matches!(anchoring, structure3d::UniRefAnchoringPolicy::Deferred) {
-            self.anchor_uniref_join_entries(chains, &mut matched_pairs);
-        }
+        self.anchor_p3d_join_entries(p3d, chains, &mut matched_pairs);
         let acc_matches = Self::build_sorted_acc_matches_bitmap(&matched_pairs);
         let clusters_with_3d = self.build_clusters_with_3d_bitmap(&matched_pairs);
         let chain_to_seq_id = Self::build_chain_to_seq_map(chains.len(), &matched_pairs);
