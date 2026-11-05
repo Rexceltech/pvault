@@ -17,7 +17,9 @@ pub use sequence_decode::{
 };
 
 use crate::backend::{ScopedSequentialGuard, VaultStorage};
-use crate::format::{ClusterDirView, DomainSidecarView, IntegrityPolicy, PinnedIndexView};
+use crate::format::{
+    ClusterDirView, DomainSidecarView, IntegrityPolicy, PinnedIndexView, RawHeader,
+};
 use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::tables::StaticDecodeLutTables;
 use pvault_core::biophysics::SoaBiophysView;
@@ -242,7 +244,7 @@ impl<S: VaultStorage> VaultReader<S> {
         }
         DomainSidecarView::parse_and_validate(
             dom_bytes,
-            self.index_view().header(),
+            self.header(),
             IntegrityPolicy::HeaderOnlyFastOpen,
         )
         .ok()
@@ -311,6 +313,14 @@ impl<S: VaultStorage> VaultReader<S> {
     #[inline]
     pub const fn decode_luts(&self) -> &StaticDecodeLutTables {
         &self.decode_luts
+    }
+
+    /// Returns a zero-copy reference to the validated 32 KiB [`RawHeader`] (Section 0) in $O(1)$ time
+    /// without re-parsing section descriptors or `SoaBiophysView` columns.
+    #[inline]
+    #[must_use]
+    pub fn header(&self) -> &RawHeader {
+        bytemuck::from_bytes(&self.storage.index_bytes()[..core::mem::size_of::<RawHeader>()])
     }
 
     /// Returns a zero-copy `PinnedIndexView` over the pinned index bytes (`O(1)`, zero allocation).

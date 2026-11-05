@@ -340,6 +340,7 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
         c.bench_function("p3d_swissprot_p3djoin_cluster_has_3d", |b| {
             let seed_svc = common::pfam_seed_service_with_3d();
             let cid = pvault_core::types::ClusterId::new(0).expect("ClusterId 0");
+            let _ = seed_svc.cluster_has_3d(cid);
             b.iter(|| {
                 let has = seed_svc.cluster_has_3d(black_box(cid));
                 black_box(has)

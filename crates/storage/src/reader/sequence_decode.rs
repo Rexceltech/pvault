@@ -215,7 +215,6 @@ impl<S: VaultStorage> VaultReader<S> {
         let entry = target.entry;
         let role = target.role;
         let has_more_in_cluster = target.has_more_in_cluster;
-        let view = self.index_view();
         let (_, profile, block_bytes) = current_cluster
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Cluster cache unexpectedly empty"))?;
@@ -233,7 +232,7 @@ impl<S: VaultStorage> VaultReader<S> {
             ClusterMemberRole::DeltaRecord { offset, byte_len } => {
                 out_residues.reserve(entry.seq_len as usize);
                 let ctx = DeltaDecodeContext {
-                    tables: &view.header().global_rans_cdfs,
+                    tables: &self.header().global_rans_cdfs,
                     luts: &self.decode_luts,
                     centroid: &profile.residues,
                     col_entropy_bins: &profile.entropy_bins,
@@ -383,7 +382,7 @@ impl<S: VaultStorage> VaultReader<S> {
             };
         };
         let ctx = DeltaDecodeContext::new(
-            &view.header().global_rans_cdfs,
+            &self.header().global_rans_cdfs,
             &self.decode_luts,
             &tctx.profile.residues,
             &tctx.profile.entropy_bins,
@@ -426,7 +425,7 @@ impl<S: VaultStorage> VaultReader<S> {
             return Ok(());
         };
         let ctx = DeltaDecodeContext::new(
-            &view.header().global_rans_cdfs,
+            &self.header().global_rans_cdfs,
             &self.decode_luts,
             &tctx.profile.residues,
             &tctx.profile.entropy_bins,

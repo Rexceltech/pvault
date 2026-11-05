@@ -31,8 +31,110 @@ fn contains_ascii_case_insensitive_bytes(haystack: &[u8], needle: &[u8]) -> bool
 }
 
 #[inline]
+fn starts_with_ascii_case_insensitive_bytes(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn ends_with_ascii_case_insensitive_bytes(haystack: &[u8], suffix: &[u8]) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+#[inline]
+fn contains_with_underscore_at(haystack: &[u8], needle: &[u8], underscore_pos: usize) -> bool {
+    let Some(max_start) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let mut start = 0usize;
+    while start <= max_start {
+        if haystack[start + underscore_pos] == b'_'
+            && haystack[start..start + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        start += 1;
+    }
+    false
+}
+
+#[inline]
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     contains_ascii_case_insensitive_bytes(haystack.as_bytes(), needle.as_bytes())
+}
+
+enum AccessionContainsMatcher<'a> {
+    NoUnderscore {
+        needle_bytes: &'a [u8],
+        sp_contains_needle: Vec<bool>,
+    },
+    SingleUnderscoreSplit {
+        needle_bytes: &'a [u8],
+        needle_stem_suffix: &'a [u8],
+        underscore_pos: usize,
+        sp_matches_rhs: Vec<bool>,
+        sp_contains_needle: Vec<bool>,
+    },
+    FullFormatted {
+        needle_bytes: &'a [u8],
+        skip_range: bool,
+    },
+}
+
+impl AccessionContainsMatcher<'_> {
+    #[inline]
+    fn matches_slot<'s>(
+        &self,
+        stem_bytes: &[u8],
+        mut raw_slot: RawDecodedSlot,
+        sp_lookup: impl Fn(usize) -> Option<&'s str>,
+        full_str: &mut String,
+    ) -> bool {
+        match self {
+            Self::NoUnderscore {
+                needle_bytes,
+                sp_contains_needle,
+            } => {
+                sp_contains_needle
+                    .get(raw_slot.sp_id as usize)
+                    .copied()
+                    .unwrap_or(false)
+                    || contains_ascii_case_insensitive_bytes(stem_bytes, needle_bytes)
+            }
+            Self::SingleUnderscoreSplit {
+                needle_bytes,
+                needle_stem_suffix,
+                underscore_pos,
+                sp_matches_rhs,
+                sp_contains_needle,
+            } => {
+                let sp_idx = raw_slot.sp_id as usize;
+                (sp_matches_rhs.get(sp_idx).copied().unwrap_or(false)
+                    && ends_with_ascii_case_insensitive_bytes(stem_bytes, needle_stem_suffix))
+                    || sp_contains_needle.get(sp_idx).copied().unwrap_or(false)
+                    || contains_with_underscore_at(stem_bytes, needle_bytes, *underscore_pos)
+            }
+            Self::FullFormatted {
+                needle_bytes,
+                skip_range,
+            } => {
+                if *skip_range {
+                    raw_slot.range = None;
+                }
+                if raw_slot.sp_id == 0 && raw_slot.range.is_none() {
+                    contains_ascii_case_insensitive_bytes(stem_bytes, needle_bytes)
+                } else {
+                    format_decoded_accession_slot(stem_bytes, raw_slot, sp_lookup, full_str);
+                    contains_ascii_case_insensitive_bytes(full_str.as_bytes(), needle_bytes)
+                }
+            }
+        }
+    }
 }
 
 struct TlsAccBucketScratch {
@@ -911,18 +1013,18 @@ impl MetadataIndex {
         if surviving_buckets.is_empty() {
             return RoaringBitmap::new();
         }
+        let matcher = self.build_accession_contains_matcher(needle_bytes, skip_range);
         if surviving_buckets.len() < 64 {
             return RoaringBitmap::from_iter(self.scan_accession_bucket_slice_contains(
                 &surviving_buckets,
-                needle,
-                skip_range,
+                &matcher,
                 candidates,
             ));
         }
         let mut all_ids: Vec<u32> = surviving_buckets
             .par_chunks(128)
             .flat_map_iter(|chunk| {
-                self.scan_accession_bucket_slice_contains(chunk, needle, skip_range, candidates)
+                self.scan_accession_bucket_slice_contains(chunk, &matcher, candidates)
             })
             .collect();
         all_ids.sort_unstable();
@@ -930,48 +1032,95 @@ impl MetadataIndex {
         RoaringBitmap::from_sorted_iter(all_ids).unwrap_or_default()
     }
 
+    fn build_accession_contains_matcher<'a>(
+        &self,
+        needle_bytes: &'a [u8],
+        skip_range: bool,
+    ) -> AccessionContainsMatcher<'a> {
+        if !skip_range {
+            return AccessionContainsMatcher::FullFormatted {
+                needle_bytes,
+                skip_range: false,
+            };
+        }
+        let sp_len = self.data.species_dict.len();
+        let raw_all = &self.data.raw_bytes[..];
+        if let Some(underscore_pos) = needle_bytes.iter().position(|&b| b == b'_') {
+            let needle_stem_suffix = &needle_bytes[..underscore_pos];
+            let needle_sp_part = &needle_bytes[underscore_pos + 1..];
+            if needle_sp_part.contains(&b'_') {
+                return AccessionContainsMatcher::FullFormatted {
+                    needle_bytes,
+                    skip_range: true,
+                };
+            }
+            let mut sp_matches_rhs = Vec::with_capacity(sp_len + 1);
+            let mut sp_contains_needle = Vec::with_capacity(sp_len + 1);
+            sp_matches_rhs.push(false);
+            sp_contains_needle.push(false);
+            for idx in 0..sp_len {
+                let sp_bytes = self
+                    .data
+                    .species_dict
+                    .get_bytes(raw_all, idx)
+                    .unwrap_or(&[]);
+                let sp_has_full_needle =
+                    contains_with_underscore_at(sp_bytes, needle_bytes, underscore_pos);
+                let rhs_match = !sp_bytes.is_empty()
+                    && (starts_with_ascii_case_insensitive_bytes(sp_bytes, needle_sp_part)
+                        || (needle_stem_suffix.is_empty() && sp_has_full_needle));
+                sp_matches_rhs.push(rhs_match);
+                sp_contains_needle.push(sp_has_full_needle);
+            }
+            AccessionContainsMatcher::SingleUnderscoreSplit {
+                needle_bytes,
+                needle_stem_suffix,
+                underscore_pos,
+                sp_matches_rhs,
+                sp_contains_needle,
+            }
+        } else {
+            let mut sp_contains_needle = Vec::with_capacity(sp_len + 1);
+            sp_contains_needle.push(false);
+            for idx in 0..sp_len {
+                let sp_bytes = self
+                    .data
+                    .species_dict
+                    .get_bytes(raw_all, idx)
+                    .unwrap_or(&[]);
+                sp_contains_needle.push(contains_ascii_case_insensitive_bytes(
+                    sp_bytes,
+                    needle_bytes,
+                ));
+            }
+            AccessionContainsMatcher::NoUnderscore {
+                needle_bytes,
+                sp_contains_needle,
+            }
+        }
+    }
+
     fn scan_accession_bucket_slice_contains(
         &self,
         buckets: &[usize],
-        needle: &str,
-        skip_range: bool,
+        matcher: &AccessionContainsMatcher<'_>,
         candidates: Option<&RoaringBitmap>,
     ) -> Vec<u32> {
         let num_seqs = self.num_seqs();
-        let needle_bytes = needle.as_bytes();
         let raw_all = &self.data.raw_bytes[..];
         let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
         let mut full_str = String::with_capacity(64);
         let mut out = Vec::new();
         for &bucket_idx in buckets {
-            self.scan_bucket_raw(
-                bucket_idx,
-                ACC_BUCKET_SIZE,
-                |_, stem_bytes, mut raw_slot| {
-                    if raw_slot.seq_id_raw < num_seqs
-                        && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
-                    {
-                        if skip_range {
-                            raw_slot.range = None;
-                        }
-                        let matched = if raw_slot.sp_id == 0 && raw_slot.range.is_none() {
-                            contains_ascii_case_insensitive_bytes(stem_bytes, needle_bytes)
-                        } else {
-                            format_decoded_accession_slot(
-                                stem_bytes,
-                                raw_slot,
-                                sp_lookup,
-                                &mut full_str,
-                            );
-                            contains_ascii_case_insensitive_bytes(full_str.as_bytes(), needle_bytes)
-                        };
-                        if matched {
-                            out.push(raw_slot.seq_id_raw);
-                        }
-                    }
-                    true
-                },
-            );
+            self.scan_bucket_raw(bucket_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
+                if raw_slot.seq_id_raw < num_seqs
+                    && matcher.matches_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str)
+                    && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
+                {
+                    out.push(raw_slot.seq_id_raw);
+                }
+                true
+            });
         }
         out
     }
@@ -1163,6 +1312,96 @@ impl MetadataIndex {
             if match_desc(expanded) {
                 matched.push(raw_id);
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::{CsrStringSpool, HeaderPageCodec, StreamingMetadataBuilder};
+    use bytes::Bytes;
+
+    #[test]
+    fn test_scan_accession_contains_species_split_and_candidates_equivalence() -> anyhow::Result<()>
+    {
+        let accessions = [
+            "P53_HUMAN/1-393",
+            "P04637_HUMAN/10-200",
+            "P53_MOUSE/1-390",
+            "Q9Y6K9_HUMAN",
+            "UniRef100_P53_HUMAN/1-100",
+            "sp|P04637|P53_HUMAN",
+            "A0A001_ECOLI/5-80",
+            "B2B002_YEAST/1-50",
+            "RAWSTEMONLY",
+            "STEM_WITH_UNDERSCORE",
+        ];
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        for acc in accessions {
+            builder.push_sequence(acc, "desc", None, None, 100)?;
+        }
+        let raw_bytes = Bytes::from(builder.finish(CsrStringSpool::new())?);
+        let idx = MetadataIndex::from_owned_bytes(raw_bytes)?;
+
+        let mut cand_subset = RoaringBitmap::new();
+        for seq_id in [0u32, 2, 4, 5, 7, 9] {
+            cand_subset.insert(seq_id);
+        }
+
+        let needles = [
+            // Case A: needles without '_' (matching stem, matching species, or matching neither)
+            "P53",
+            "p53",
+            "HUMAN",
+            "human",
+            "MOUSE",
+            "ECOLI",
+            "RAWSTEM",
+            "NONEXISTENT",
+            // Case B: needles with '_' (stem_species, leading '_', trailing '_', multi-underscore)
+            "P53_HUMAN",
+            "p53_human",
+            "P53_MOUSE",
+            "_HUMAN",
+            "_human",
+            "P53_",
+            "p53_",
+            "UniRef100_P53",
+            "UniRef100_P53_HUMAN",
+            "WITH_UNDERSCORE",
+            "_UNDERSCORE",
+            // Case C: needles with '/' or pure range digits/hyphens
+            "HUMAN/1-",
+            "human/1-",
+            "/1-393",
+            "10-200",
+            "5-80",
+        ];
+
+        for needle in needles {
+            let mut expected_all = RoaringBitmap::new();
+            let needle_upper = needle.to_ascii_uppercase();
+            for (raw_id, acc) in accessions.iter().enumerate() {
+                if acc.to_ascii_uppercase().contains(&needle_upper) {
+                    expected_all.insert(u32::try_from(raw_id)?);
+                }
+            }
+
+            let actual_all = idx.scan_accession_contains(needle);
+            assert_eq!(
+                actual_all, expected_all,
+                "scan_accession_contains mismatch for needle '{needle}'"
+            );
+
+            let actual_cand =
+                idx.scan_accession_contains_with_candidates(needle, Some(&cand_subset));
+            let expected_cand = &expected_all & &cand_subset;
+            assert_eq!(
+                actual_cand, expected_cand,
+                "scan_accession_contains_with_candidates mismatch for needle '{needle}'"
+            );
         }
         Ok(())
     }

@@ -483,6 +483,7 @@ impl MetadataIndex {
         limit: usize,
         allow_fallback: bool,
     ) -> Option<Vec<TaxRankCount>> {
+        const MAX_SIDECAR_FALLBACK_PROBE_CUTOFF: usize = MetadataIndex::CACHED_TOP_TAX_BITMAPS;
         if limit == 0 {
             return None;
         }
@@ -505,7 +506,7 @@ impl MetadataIndex {
 
         let mut top_k: Vec<TaxRankCount> = Vec::with_capacity(limit + 1);
         let early_check_pos = 16usize.max(limit * 2);
-        let hard_probe_cap = Self::CACHED_TOP_TAX_BITMAPS;
+        let hard_probe_cap = MAX_SIDECAR_FALLBACK_PROBE_CUTOFF;
         let mut checked_cutoff = false;
 
         for (desc_pos, &(total_card, rank_u32)) in desc_ranks.iter().enumerate() {
@@ -527,7 +528,8 @@ impl MetadataIndex {
                 if total_card == kth_count && rank_u32 > kth.rank_idx {
                     continue;
                 }
-            } else if allow_fallback && desc_pos >= 64usize.max(limit * 4) {
+            } else if allow_fallback && desc_pos >= MAX_SIDECAR_FALLBACK_PROBE_CUTOFF.max(limit * 4)
+            {
                 return None;
             }
 
@@ -553,7 +555,7 @@ impl MetadataIndex {
         limit: usize,
         allow_fallback: bool,
     ) -> Option<Vec<TaxRankCount>> {
-        const MAX_SIDECAR_FALLBACK_PROBE_CUTOFF: usize = 64;
+        const MAX_SIDECAR_FALLBACK_PROBE_CUTOFF: usize = MetadataIndex::CACHED_TOP_TAX_BITMAPS;
         let can_fallback_to_sidecar = allow_fallback;
         let max_init_scan = if can_fallback_to_sidecar {
             desc_ranks.len().min(Self::CACHED_TOP_TAX_BITMAPS)
@@ -608,10 +610,20 @@ impl MetadataIndex {
             } else {
                 Self::CACHED_TOP_TAX_BITMAPS
             };
-            if can_fallback_to_sidecar && cutoff > max_cutoff {
+            if can_fallback_to_sidecar && scanned_end >= 128 && cutoff > max_cutoff {
                 return None;
             }
-            let next_end = (scanned_end + refine_step).min(cutoff);
+            let next_end =
+                (scanned_end + refine_step)
+                    .min(cutoff)
+                    .min(if can_fallback_to_sidecar {
+                        max_cutoff
+                    } else {
+                        desc_ranks.len()
+                    });
+            if next_end <= scanned_end {
+                return None;
+            }
             let extra: Vec<TaxRankCount> = (scanned_end..next_end)
                 .into_par_iter()
                 .filter_map(|desc_pos| {
@@ -636,7 +648,7 @@ impl MetadataIndex {
                 top_k.sort_unstable_by(|&a, &b| a.cmp_desc_count_then_rank(b));
                 top_k.truncate(limit);
             }
-            refine_step = (refine_step * 2).min(128);
+            refine_step = (refine_step * 2).min(1_024);
         }
         Some(top_k)
     }
@@ -687,7 +699,7 @@ impl MetadataIndex {
 
         let members_len = members.len();
         let has_sidecar = self.has_seq_tax_sidecar();
-        let min_bb_members = (u64::from(self.data.num_seqs) / 16).max(524_288);
+        let min_bb_members = 65_536;
         if limit > 0
             && limit <= Self::CACHED_TOP_TAX_BITMAPS
             && (!has_sidecar || members_len >= min_bb_members)
@@ -993,7 +1005,7 @@ impl MetadataIndex {
         }
         let members_len = members.len();
         let has_sidecar = self.has_seq_tax_sidecar();
-        let min_bb_members = (u64::from(self.data.num_seqs) / 16).max(524_288);
+        let min_bb_members = 65_536;
         if top_tax_limit > 0
             && top_tax_limit <= Self::CACHED_TOP_TAX_BITMAPS
             && (!has_sidecar || members_len >= min_bb_members)
