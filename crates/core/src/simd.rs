@@ -3117,6 +3117,47 @@ pub fn step_score_only_row_uniform_simd(
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
+fn kogge_stone_prefix_max_avx2(
+    v_curr: core::arch::x86_64::__m256i,
+    v_e_in: core::arch::x86_64::__m256i,
+    v_e_open: core::arch::x86_64::__m256i,
+    v_e_ext: core::arch::x86_64::__m256i,
+    v_neg_inf: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_blend_epi32, _mm256_max_epi32, _mm256_permute2x128_si256,
+        _mm256_permutevar8x32_epi32, _mm256_setr_epi32,
+    };
+    // SAFETY: `target_feature = "avx2"` is enabled by the `#[cfg(...)]` guard on this function.
+    unsafe {
+        let idx_shr1 = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+        let idx_shr2 = _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5);
+        let v_2e_ext = _mm256_add_epi32(v_e_ext, v_e_ext);
+        let v_4e_ext = _mm256_add_epi32(v_2e_ext, v_2e_ext);
+
+        let v_open = _mm256_add_epi32(v_curr, v_e_open);
+        let a = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(v_open, idx_shr1), v_e_in, 0x01);
+
+        let a_ext = _mm256_add_epi32(a, v_e_ext);
+        let t1 = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(a_ext, idx_shr1), v_neg_inf, 1);
+        let s1 = _mm256_max_epi32(a, t1);
+
+        let s1_ext2 = _mm256_add_epi32(s1, v_2e_ext);
+        let t2 = _mm256_blend_epi32(
+            _mm256_permutevar8x32_epi32(s1_ext2, idx_shr2),
+            v_neg_inf,
+            0x03,
+        );
+        let s2 = _mm256_max_epi32(s1, t2);
+
+        let s2_ext4 = _mm256_add_epi32(s2, v_4e_ext);
+        let t4 = _mm256_permute2x128_si256::<0x20>(v_neg_inf, s2_ext4);
+        _mm256_max_epi32(s2, t4)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
 #[expect(
     clippy::cast_ptr_alignment,
     reason = "_mm_loadu_si128, _mm256_loadu_si256, and _mm256_storeu_si256 support arbitrary unaligned byte addresses"
@@ -3130,8 +3171,7 @@ fn step_score_only_row_uniform_avx2(
         __m128i, __m256i, _mm_blendv_epi8, _mm_cmpgt_epi8, _mm_loadl_epi64, _mm_loadu_si128,
         _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_si128, _mm256_add_epi32, _mm256_blend_epi32,
         _mm256_cvtepi8_epi32, _mm256_extract_epi32, _mm256_loadu_si256, _mm256_max_epi32,
-        _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
-        _mm256_setr_epi32, _mm256_storeu_si256,
+        _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_storeu_si256,
     };
 
     const _: () = assert!(Residue::COUNT == 26);
@@ -3168,11 +3208,7 @@ fn step_score_only_row_uniform_avx2(
             let v_gap_ext = _mm256_set1_epi32(params.gap_ext);
             let v_e_open = _mm256_set1_epi32(params.e_open);
             let v_e_ext = _mm256_set1_epi32(params.e_ext);
-            let v_2e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(2));
-            let v_4e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(4));
             let v_neg_inf = _mm256_set1_epi32(params.neg_inf);
-            let idx_shr1 = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
-            let idx_shr2 = _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5);
             let idx_lane7 = _mm256_set1_epi32(7);
 
             let e_in0 = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
@@ -3206,30 +3242,9 @@ fn step_score_only_row_uniform_avx2(
                 );
                 _mm256_storeu_si256(f_ptr.add(c + 1).cast::<__m256i>(), f_curr);
 
-                let diag = _mm256_add_epi32(h_diag, v_sub);
-                let v_curr = _mm256_max_epi32(diag, f_curr);
-
-                let v_open = _mm256_add_epi32(v_curr, v_e_open);
-                let v_open_shr1 = _mm256_permutevar8x32_epi32(v_open, idx_shr1);
-                let a = _mm256_blend_epi32(v_open_shr1, v_e_in, 0x01);
-
-                let a_ext = _mm256_add_epi32(a, v_e_ext);
-                let t1 =
-                    _mm256_blend_epi32(_mm256_permutevar8x32_epi32(a_ext, idx_shr1), v_neg_inf, 1);
-                let s1 = _mm256_max_epi32(a, t1);
-
-                let s1_ext2 = _mm256_add_epi32(s1, v_2e_ext);
-                let t2 = _mm256_blend_epi32(
-                    _mm256_permutevar8x32_epi32(s1_ext2, idx_shr2),
-                    v_neg_inf,
-                    0x03,
-                );
-                let s2 = _mm256_max_epi32(s1, t2);
-
-                let s2_ext4 = _mm256_add_epi32(s2, v_4e_ext);
-                let t4 = _mm256_permute2x128_si256::<0x20>(v_neg_inf, s2_ext4);
-                let e_vec = _mm256_max_epi32(s2, t4);
-
+                let v_curr = _mm256_max_epi32(_mm256_add_epi32(h_diag, v_sub), f_curr);
+                let e_vec =
+                    kogge_stone_prefix_max_avx2(v_curr, v_e_in, v_e_open, v_e_ext, v_neg_inf);
                 let h_curr = _mm256_max_epi32(v_curr, e_vec);
                 _mm256_storeu_si256(h_ptr.add(c + 1).cast::<__m256i>(), h_curr);
 
@@ -3766,7 +3781,8 @@ mod tests {
             for inner_len in 0usize..=200 {
                 let mut centroid = Vec::with_capacity(inner_len);
                 for _ in 0..inner_len {
-                    let r_idx = (next_u64() as usize) % Residue::COUNT;
+                    let r_idx =
+                        usize::try_from(next_u64() % (Residue::COUNT as u64)).expect("fits usize");
                     centroid.push(Residue::ALL[r_idx]);
                 }
 
@@ -3782,7 +3798,7 @@ mod tests {
                 for col in 0..stride {
                     h_simd[col] =
                         i32::try_from((next_u64() % 80).cast_signed() - 40).expect("fits");
-                    f_simd[col] = if (next_u64() & 3) == 0 {
+                    f_simd[col] = if next_u64().trailing_zeros() >= 2 {
                         NEG_INF
                     } else {
                         i32::try_from((next_u64() % 80).cast_signed() - 50).expect("fits")
@@ -3828,30 +3844,18 @@ mod tests {
                 };
                 step_score_only_row_uniform_scalar(&centroid, params, &mut state_scalar);
 
-                assert_eq!(
-                    state_simd.prev_h_diag, state_scalar.prev_h_diag,
-                    "prev_h_diag mismatch at inner_len={inner_len}"
-                );
-                assert_eq!(
-                    state_simd.e_val, state_scalar.e_val,
-                    "e_val mismatch at inner_len={inner_len}"
-                );
-                assert_eq!(
-                    state_simd.h_left, state_scalar.h_left,
-                    "h_left mismatch at inner_len={inner_len}"
-                );
-                assert_eq!(
-                    h_simd, h_scalar,
-                    "h_row mismatch at inner_len={inner_len}, gaps=({gap_open},{gap_ext},{e_open},{e_ext})"
-                );
-                assert_eq!(
-                    f_simd, f_scalar,
-                    "f_row mismatch at inner_len={inner_len}, gaps=({gap_open},{gap_ext},{e_open},{e_ext})"
-                );
+                assert_eq!(state_simd.prev_h_diag, state_scalar.prev_h_diag);
+                assert_eq!(state_simd.e_val, state_scalar.e_val);
+                assert_eq!(state_simd.h_left, state_scalar.h_left);
+                assert_eq!(h_simd, h_scalar);
+                assert_eq!(f_simd, f_scalar);
             }
         }
+    }
 
-        // Also test extremal i8 values (127 + 127 and -128 + -128) to prove zero i8 overflow before widening:
+    #[test]
+    fn step_score_only_row_uniform_simd_extremal_i8_no_overflow() {
+        const NEG_INF: i32 = -1_000_000_000;
         for (score_val, bias_val) in [(i8::MAX, i8::MAX), (i8::MIN, i8::MIN)] {
             let scores_q = [score_val; Residue::COUNT];
             let centroid: Vec<Residue> =

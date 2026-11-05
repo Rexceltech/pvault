@@ -468,13 +468,18 @@ pub(super) fn step_pass1_row_score_only_uniform(
         (GAP_OPEN, GAP_EXTEND)
     };
 
+    let ScoreOnlyRowState {
+        prev_h_diag,
+        h_row,
+        f_row,
+    } = state;
     let inner_len = centroid_len.saturating_sub(1);
     let mut simd_state = ScoreOnlySimdRowState {
-        prev_h_diag: state.prev_h_diag,
+        prev_h_diag,
         e_val: NEG_INF,
-        h_left: state.h_row[0],
-        h_row: state.h_row,
-        f_row: state.f_row,
+        h_left: h_row[0],
+        h_row,
+        f_row,
     };
     step_score_only_row_uniform_simd(
         &centroid[..inner_len],

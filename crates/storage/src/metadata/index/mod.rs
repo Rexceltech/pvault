@@ -2152,19 +2152,34 @@ impl MetadataIndex {
     /// Returns `(total_vault_cardinality, rank_idx_u32)` pairs sorted in descending order of
     /// `total_vault_cardinality` (with ascending `rank_idx` tie-breaker) for Zipf branch-and-bound
     /// top-$K$ taxonomy counting (`INV-P3-SUMMARY-AND-FUSED-EVAL`).
+    ///
+    /// When `has_seq_tax_sidecar()` is true, branch-and-bound never probes beyond
+    /// [`Self::CACHED_TOP_TAX_BITMAPS`] (`128`) and only inspects `cutoff` up to
+    /// `2 * CACHED_TOP_TAX_BITMAPS` (`256`), so `select_nth_unstable_by` retains only the top
+    /// `257` entries (`2 KiB` instead of `12.1 MB` for `1.52M` taxa in `uniref30_2601`).
     #[inline]
     pub(in crate::metadata) fn tax_desc_cardinality_order(&self) -> &[(u32, u32)] {
         self.tax_desc_cardinality_order.get_or_init(|| {
             let n = self.tax_dir_count();
-            let mut pairs: Vec<(u32, u32)> = (0..n)
-                .filter_map(|rank_idx| {
-                    let card = u32::try_from(self.tax_bitmap_cardinality_by_rank(rank_idx)?)
-                        .unwrap_or(u32::MAX);
-                    let rank_u32 = u32::try_from(rank_idx).ok()?;
-                    (card > 0).then_some((card, rank_u32))
-                })
-                .collect();
-            pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let extract_pair = |rank_idx: usize| -> Option<(u32, u32)> {
+                let card = u32::try_from(self.tax_bitmap_cardinality_by_rank(rank_idx)?)
+                    .unwrap_or(u32::MAX);
+                let rank_u32 = u32::try_from(rank_idx).ok()?;
+                (card > 0).then_some((card, rank_u32))
+            };
+            let mut pairs: Vec<(u32, u32)> = if n >= 65_536 {
+                (0..n).into_par_iter().filter_map(extract_pair).collect()
+            } else {
+                (0..n).filter_map(extract_pair).collect()
+            };
+            let cmp_desc =
+                |a: &(u32, u32), b: &(u32, u32)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+            let retain_cap = Self::CACHED_TOP_TAX_BITMAPS * 2 + 1;
+            if self.has_seq_tax_sidecar() && pairs.len() > retain_cap {
+                pairs.select_nth_unstable_by(retain_cap - 1, cmp_desc);
+                pairs.truncate(retain_cap);
+            }
+            pairs.sort_unstable_by(cmp_desc);
             Arc::from(pairs)
         })
     }

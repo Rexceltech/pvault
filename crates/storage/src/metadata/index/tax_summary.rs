@@ -14,6 +14,34 @@ use super::{MetadataIndex, RoaringKeyRange};
 
 const MAX_TLS_TAX_COUNTS_CAP: usize = 1_048_576;
 const MAX_SUPERKINGDOM_SLOTS: usize = 8;
+const SMALL_BITMAP_SORT_THRESHOLD: u64 = 16_384;
+const PARALLEL_SIDECAR_THRESHOLD: u64 = 65_536;
+
+#[inline]
+const fn min_branch_and_bound_members_for_span(
+    num_seqs: u32,
+    key_range: Option<RoaringKeyRange>,
+) -> u64 {
+    let vault_seqs = num_seqs as u64;
+    let span_seqs = match key_range {
+        Some(kr) => {
+            let containers = (kr.max_key.saturating_sub(kr.min_key) as u64) + 1;
+            let raw_span = containers << 16;
+            if raw_span < vault_seqs {
+                raw_span
+            } else {
+                vault_seqs
+            }
+        }
+        None => vault_seqs,
+    };
+    let candidate = span_seqs / 16;
+    if candidate > PARALLEL_SIDECAR_THRESHOLD {
+        candidate
+    } else {
+        PARALLEL_SIDECAR_THRESHOLD
+    }
+}
 
 /// 1-based superkingdom slot index (`1..=8`, representing `Bacteria`, `Eukaryota`, `Archaea`,
 /// `Viruses`, etc.) with 1-byte `NonZeroU8` niche optimization (`size_of::<Option<SuperkingdomSlot>>() == 1`,
@@ -338,6 +366,7 @@ impl MetadataIndex {
     fn collect_sidecar_tax_rank_counts_parallel(
         &self,
         members: &RoaringBitmap,
+        members_len: u64,
         tax_dir_count: usize,
     ) -> Vec<TaxRankCount> {
         let Some(kr) = RoaringKeyRange::from_bitmap(members) else {
@@ -349,8 +378,16 @@ impl MetadataIndex {
             return Vec::new();
         }
         let span_seqs = max_seq_excl - min_seq;
-        let max_threads = rayon::current_num_threads().clamp(1, 16);
-        let num_chunks = ((span_seqs / 262_144) as usize).clamp(1, max_threads);
+        // Cap worker count to 8 when `tax_dir_count > 262_144` (e.g., 1.52M taxa = 6.08 MB per
+        // thread in `uniref30_2601`) so total thread-local scratch (`<= 48 MB`) stays within L3
+        // cache and leaves Rayon workers for sibling tasks in `build_filter_report_from_bitmap`.
+        let thread_cap = if tax_dir_count > 262_144 { 8 } else { 16 };
+        let max_threads = rayon::current_num_threads().clamp(1, thread_cap);
+        let chunks_by_span = (span_seqs / 262_144).max(1);
+        let chunks_by_members = (members_len / 16_384).max(1);
+        let num_chunks = usize::try_from(chunks_by_span.min(chunks_by_members))
+            .unwrap_or(max_threads)
+            .clamp(1, max_threads);
         if num_chunks <= 1 {
             return collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched_ranks| {
                 self.accumulate_seq_tax_counts(members, counts, touched_ranks);
@@ -441,10 +478,10 @@ impl MetadataIndex {
         members_len: u64,
         tax_dir_count: usize,
     ) -> Vec<TaxRankCount> {
-        if members_len <= 4_096 {
+        if members_len <= SMALL_BITMAP_SORT_THRESHOLD {
             self.collect_small_bitmap_tax_counts(members, members_len)
-        } else if members_len >= 65_536 {
-            self.collect_sidecar_tax_rank_counts_parallel(members, tax_dir_count)
+        } else if members_len >= PARALLEL_SIDECAR_THRESHOLD {
+            self.collect_sidecar_tax_rank_counts_parallel(members, members_len, tax_dir_count)
         } else {
             collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched_ranks| {
                 self.accumulate_seq_tax_counts(members, counts, touched_ranks);
@@ -483,7 +520,6 @@ impl MetadataIndex {
         limit: usize,
         allow_fallback: bool,
     ) -> Option<Vec<TaxRankCount>> {
-        const MAX_SIDECAR_FALLBACK_PROBE_CUTOFF: usize = MetadataIndex::CACHED_TOP_TAX_BITMAPS;
         if limit == 0 {
             return None;
         }
@@ -493,7 +529,7 @@ impl MetadataIndex {
         }
         let key_range = RoaringKeyRange::from_bitmap(members);
 
-        if members_len >= 65_536 && desc_ranks.len() > limit {
+        if members_len >= PARALLEL_SIDECAR_THRESHOLD && desc_ranks.len() > limit {
             return self.try_top_k_tax_counts_parallel_batch(
                 desc_ranks,
                 members,
@@ -504,11 +540,9 @@ impl MetadataIndex {
             );
         }
 
+        // Sequential fallback strictly for synthetic unit-test vaults without a `seq_tax` sidecar
+        // (`allow_fallback == false`, `members_len < PARALLEL_SIDECAR_THRESHOLD`).
         let mut top_k: Vec<TaxRankCount> = Vec::with_capacity(limit + 1);
-        let early_check_pos = 16usize.max(limit * 2);
-        let hard_probe_cap = MAX_SIDECAR_FALLBACK_PROBE_CUTOFF;
-        let mut checked_cutoff = false;
-
         for (desc_pos, &(total_card, rank_u32)) in desc_ranks.iter().enumerate() {
             let rank_idx = rank_u32 as usize;
             if top_k.len() == limit {
@@ -517,20 +551,9 @@ impl MetadataIndex {
                 if total_card < kth_count {
                     return Some(top_k);
                 }
-                if allow_fallback && desc_pos >= early_check_pos && !checked_cutoff {
-                    checked_cutoff = true;
-                    let cutoff = desc_pos
-                        + desc_ranks[desc_pos..].partition_point(|&(tc, _)| tc >= kth_count);
-                    if cutoff > hard_probe_cap {
-                        return None;
-                    }
-                }
                 if total_card == kth_count && rank_u32 > kth.rank_idx {
                     continue;
                 }
-            } else if allow_fallback && desc_pos >= MAX_SIDECAR_FALLBACK_PROBE_CUTOFF.max(limit * 4)
-            {
-                return None;
             }
 
             let cnt = self.probe_tax_desc_entry(desc_pos, rank_idx, members, key_range);
@@ -695,12 +718,10 @@ impl MetadataIndex {
     /// `2.65%` density), a single parallel `seq_tax` pass avoids probing up to 128 taxon bitmaps.
     #[inline]
     fn min_branch_and_bound_members(&self, members: &RoaringBitmap) -> u64 {
-        let vault_seqs = u64::from(self.data.num_seqs);
-        let span_seqs = RoaringKeyRange::from_bitmap(members).map_or(vault_seqs, |kr| {
-            let containers = u64::from(kr.max_key.saturating_sub(kr.min_key)) + 1;
-            (containers << 16).min(vault_seqs)
-        });
-        (span_seqs / 16).max(65_536)
+        min_branch_and_bound_members_for_span(
+            self.data.num_seqs,
+            RoaringKeyRange::from_bitmap(members),
+        )
     }
 
     /// Computes taxonomic distribution `(TaxId, display_label, member_count)` for an arbitrary
@@ -1134,5 +1155,32 @@ mod tests {
         sparse_u16.sort_unstable_by(|&a, &b| a.cmp_desc_count_then_rank(b));
         sparse_u32.sort_unstable_by(|&a, &b| a.cmp_desc_count_then_rank(b));
         assert_eq!(sparse_u16, sparse_u32);
+    }
+
+    #[test]
+    fn min_branch_and_bound_members_distinguishes_subrange_tiers_from_sparse_full_vault() {
+        // Pfam-A.seed virtual tier: 1.27M hits inside 23 containers (0..=22) of a 77.7M-seq vault.
+        let pfam_seed_kr = Some(RoaringKeyRange {
+            min_key: 0,
+            max_key: 22,
+        });
+        let pfam_threshold = min_branch_and_bound_members_for_span(77_700_000, pfam_seed_kr);
+        assert_eq!(pfam_threshold, (23 * 65_536) / 16);
+        assert!(
+            1_270_000 >= pfam_threshold,
+            "dense 23-container sub-range bitmap (84% container density) must enter branch-and-bound"
+        );
+
+        // UniRef30 2.65% biophysical filter: 12.55M hits spread across all 7,236 containers (474.2M seqs).
+        let uniref30_kr = Some(RoaringKeyRange {
+            min_key: 0,
+            max_key: 7_235,
+        });
+        let uniref30_threshold = min_branch_and_bound_members_for_span(474_209_878, uniref30_kr);
+        assert_eq!(uniref30_threshold, 474_209_878 / 16);
+        assert!(
+            12_548_021 < uniref30_threshold,
+            "sparse 7,236-container full-vault bitmap (2.65% < 6.25% density) must bypass branch-and-bound"
+        );
     }
 }
