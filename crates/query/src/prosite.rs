@@ -600,14 +600,20 @@ impl ShiftOrAutomaton {
         state = shifted | self.char_masks[sym_idx];
         let opt0 = self.opt_mask_0;
         if opt0 != 0 {
-            let newly_entered = ((!state) << 1) & self.opt_entry_0;
-            let can_skip = (opt0.wrapping_add(newly_entered) ^ opt0) & opt0;
-            state &= !can_skip;
             let opt1 = self.opt_mask_1;
-            if opt1 != 0 {
-                let newly_entered_1 = ((!state) << 1) & self.opt_entry_1;
-                let can_skip_1 = (opt1.wrapping_add(newly_entered_1) ^ opt1) & opt1;
-                state &= !can_skip_1;
+            loop {
+                let prev = state;
+                let newly_entered = ((!state) << 1) & self.opt_entry_0;
+                let can_skip = (opt0.wrapping_add(newly_entered) ^ opt0) & opt0;
+                state &= !can_skip;
+                if opt1 != 0 {
+                    let newly_entered_1 = ((!state) << 1) & self.opt_entry_1;
+                    let can_skip_1 = (opt1.wrapping_add(newly_entered_1) ^ opt1) & opt1;
+                    state &= !can_skip_1;
+                }
+                if opt1 == 0 || state == prev {
+                    break;
+                }
             }
         }
         state
@@ -3686,5 +3692,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_shift_or_four_consecutive_optional_tokens() {
+        let pat = PrositePattern::compile("A-x(0,1)-x(0,1)-x(0,1)-x(0,1)-B").unwrap();
+        for matching in ["AB", "ACDB", "AB", "AWB", "AWYB", "AWYFB", "GGGGABGGGG"] {
+            let seq = parse_seq(matching);
+            let packed = pack_residues_5bit(&seq);
+            let len_u16 = u16::try_from(seq.len()).unwrap();
+            assert!(
+                pat.is_match(&seq),
+                "Expected A-x(0,1)-x(0,1)-x(0,1)-x(0,1)-B to match {matching}"
+            );
+            assert!(
+                pat.is_match_packed(&packed, len_u16),
+                "Expected packed Shift-Or to match {matching}"
+            );
+            assert!(
+                pat.find_first(&seq).is_some(),
+                "Expected find_first to locate match in {matching}"
+            );
+            assert!(
+                !pat.find_all_spans(&seq).is_empty(),
+                "Expected find_all_spans to locate match in {matching}"
+            );
+        }
+
+        let too_far = parse_seq("ACDEFGB");
+        let packed_far = pack_residues_5bit(&too_far);
+        assert!(!pat.is_match(&too_far));
+        assert!(!pat.is_match_packed(&packed_far, u16::try_from(too_far.len()).unwrap()));
     }
 }

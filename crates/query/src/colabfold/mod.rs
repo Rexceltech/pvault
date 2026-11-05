@@ -1202,13 +1202,20 @@ pub fn filter_and_stratify_projected_rows(
 /// `HHfilter`-style diversity front-loading (`INV-CF-HHFILTER-FRONTLOAD-2`).
 const MAX_FRONT_LOADED_DIVERSE_REPS: usize = 1_024;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DiversityFrontLoadTier {
+    Tier1Diverse,
+    Tier2Moderate,
+    Tier3Duplicate,
+}
+
 /// Reorders `selected_indices` into 3 priority tiers without dropping any rows:
-/// 1. **Tier 1 (`< 80%` column identity to all prior Tier-1 reps, up to `1,024` reps)**:
+/// 1. **Tier 1 (`< 80%` shared-column identity to all prior Tier-1 reps, up to `1,024` reps)**:
 ///    Mutually non-redundant evolutionary lineages placed at the front of the `.a3m`
 ///    alignment (`Meff_80 @ 1,000` window).
-/// 2. **Tier 2 (`80%..90%` column identity to a prior Tier-1 rep, or remaining rows after cap)**:
+/// 2. **Tier 2 (`80%..90%` shared-column identity to a prior Tier-1 rep, or remaining rows after cap)**:
 ///    Moderately diverse clade variants placed immediately after Tier 1.
-/// 3. **Tier 3 (`>= 90%` column identity to a prior Tier-1 rep)**:
+/// 3. **Tier 3 (`>= 90%` shared-column identity to a prior Tier-1 rep)**:
 ///    Near-duplicate isolates moved to the tail of the `.a3m`.
 fn front_load_diverse_projected_indices(
     query_len: usize,
@@ -1247,9 +1254,7 @@ fn front_load_diverse_projected_indices(
         non_gap_counts.push(non_gap);
     }
 
-    let tier2_min_matches = (query_len * 4).div_ceil(5);
-    let tier3_min_matches = (query_len * 9).div_ceil(10);
-
+    let min_shared_cols = 16.min(query_len).max(1);
     let mut tier1_rep_slots: Vec<usize> =
         Vec::with_capacity(n_sel.min(MAX_FRONT_LOADED_DIVERSE_REPS));
     let mut tier1_indices: Vec<usize> =
@@ -1262,40 +1267,39 @@ fn front_load_diverse_projected_indices(
             tier2_indices.push(row_idx);
             continue;
         }
-        let cand_non_gap = non_gap_counts[slot] as usize;
-        if cand_non_gap < tier2_min_matches {
-            tier1_rep_slots.push(slot);
-            tier1_indices.push(row_idx);
-            continue;
-        }
+        let cand_non_gap = usize::from(non_gap_counts[slot]);
         let cand_cols = &ref_slab[slot * query_len..(slot + 1) * query_len];
-        let mut max_matches = 0usize;
+        let mut tier = DiversityFrontLoadTier::Tier1Diverse;
+
         for &rep_slot in &tier1_rep_slots {
-            let needed = if max_matches < tier2_min_matches {
-                tier2_min_matches
-            } else {
-                tier3_min_matches
-            };
-            let rep_non_gap = non_gap_counts[rep_slot] as usize;
-            if cand_non_gap.min(rep_non_gap) < needed {
+            let rep_non_gap = usize::from(non_gap_counts[rep_slot]);
+            if cand_non_gap.min(rep_non_gap) < min_shared_cols {
                 continue;
             }
             let rep_cols = &ref_slab[rep_slot * query_len..(rep_slot + 1) * query_len];
-            let matches = count_non_gap_matches_with_floor(cand_cols, rep_cols, needed);
-            if matches > max_matches {
-                max_matches = matches;
-                if max_matches >= tier3_min_matches {
-                    break;
-                }
+            let (shared_non_gap, matches) = count_shared_non_gap_and_matches(cand_cols, rep_cols);
+            if shared_non_gap < min_shared_cols {
+                continue;
+            }
+            if matches * 10 >= shared_non_gap * 9 {
+                tier = DiversityFrontLoadTier::Tier3Duplicate;
+                break;
+            } else if matches * 5 >= shared_non_gap * 4 {
+                tier = DiversityFrontLoadTier::Tier2Moderate;
             }
         }
-        if max_matches < tier2_min_matches {
-            tier1_rep_slots.push(slot);
-            tier1_indices.push(row_idx);
-        } else if max_matches < tier3_min_matches {
-            tier2_indices.push(row_idx);
-        } else {
-            tier3_indices.push(row_idx);
+
+        match tier {
+            DiversityFrontLoadTier::Tier1Diverse => {
+                tier1_rep_slots.push(slot);
+                tier1_indices.push(row_idx);
+            }
+            DiversityFrontLoadTier::Tier2Moderate => {
+                tier2_indices.push(row_idx);
+            }
+            DiversityFrontLoadTier::Tier3Duplicate => {
+                tier3_indices.push(row_idx);
+            }
         }
     }
 
@@ -1305,28 +1309,15 @@ fn front_load_diverse_projected_indices(
 }
 
 #[inline]
-fn count_non_gap_matches_with_floor(a: &[u8], b: &[u8], min_needed: usize) -> usize {
-    let len = a.len();
+fn count_shared_non_gap_and_matches(a: &[u8], b: &[u8]) -> (usize, usize) {
+    let mut shared_non_gap = 0usize;
     let mut matches = 0usize;
-    let mut col = 0usize;
-    while col + 32 <= len {
-        for i in 0..32 {
-            let ca = a[col + i];
-            let cb = b[col + i];
-            matches += usize::from(ca == cb && ca != b'-');
-        }
-        col += 32;
-        if matches + (len - col) < min_needed {
-            return matches;
-        }
+    for (&ca, &cb) in a.iter().zip(b.iter()) {
+        let both_non_gap = ca != b'-' && cb != b'-';
+        shared_non_gap += usize::from(both_non_gap);
+        matches += usize::from(both_non_gap && ca == cb);
     }
-    while col < len {
-        let ca = a[col];
-        let cb = b[col];
-        matches += usize::from(ca == cb && ca != b'-');
-        col += 1;
-    }
-    matches
+    (shared_non_gap, matches)
 }
 
 fn align_centroid_for_projection(
@@ -1695,6 +1686,43 @@ mod tests {
                 ">dup1_90pct_to_rep1",
             ],
             "Tier 1 (<80% mutually diverse) must precede Tier 2 (80..90%) and Tier 3 (>=90%) without dropping rows"
+        );
+    }
+
+    #[test]
+    fn test_front_load_diverse_projected_indices_demotes_redundant_50pct_fragment() {
+        // 40-residue query
+        let q = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let rows = vec![
+            ExportedA3mRow {
+                seq_id: SeqId::new(1),
+                header: ">rep1_full_100pct".to_string(),
+                a3m_ascii: b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY".to_vec(),
+            },
+            ExportedA3mRow {
+                seq_id: SeqId::new(2),
+                header: ">frag1_50pct_cov_100pct_id_to_rep1".to_string(),
+                // 20/40 non-gap coverage (50%), 20/20 (100%) overlap identity with rep1 -> Tier 3 redundant!
+                a3m_ascii: b"ACDEFGHIKLMNPQRSTVWY--------------------".to_vec(),
+            },
+            ExportedA3mRow {
+                seq_id: SeqId::new(3),
+                header: ">rep2_diverse_full".to_string(),
+                // 0/40 identity to rep1 -> Tier 1 diverse lineage
+                a3m_ascii: b"WWWWWWWWWWWWWWWWWWWWYYYYYYYYYYYYYYYYYYYY".to_vec(),
+            },
+        ];
+
+        let ordered = filter_and_stratify_projected_rows(q, rows, 10);
+        let headers: Vec<&str> = ordered.iter().map(|r| r.header.as_str()).collect();
+        assert_eq!(
+            headers,
+            vec![
+                ">rep1_full_100pct",
+                ">rep2_diverse_full",
+                ">frag1_50pct_cov_100pct_id_to_rep1",
+            ],
+            "100%-identical 50%-coverage fragment (20 >= 16 shared non-gap columns) must be demoted behind diverse Tier-1 lineages"
         );
     }
 }
