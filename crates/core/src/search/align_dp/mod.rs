@@ -9,6 +9,9 @@ pub use pssm_dp::*;
 pub use seq_dp::*;
 
 use crate::delta::{AlignedCol, extract_delta};
+use crate::simd::{
+    ScoreOnlySimdRowParams, ScoreOnlySimdRowState, select_max_i32, step_score_only_row_uniform_simd,
+};
 use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta, State3Di};
 use core::fmt::Write as _;
 
@@ -450,14 +453,9 @@ pub(super) struct ScoreOnlyRowState<'a> {
 pub(super) fn step_pass1_row_score_only_uniform(
     centroid: &[Residue],
     q: TraceRowQuery<'_>,
-    mut state: ScoreOnlyRowState<'_>,
+    state: ScoreOnlyRowState<'_>,
 ) {
     let centroid_len = centroid.len();
-    let q_bias_i32 = i32::from(q.q_bias);
-    let mut sub_lut = [0i32; Residue::COUNT];
-    for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
-        *slot = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
-    }
     let (e_open, e_ext) = if q.is_last_q {
         if q.overhang.free_target_overhang() {
             (0, 0)
@@ -470,44 +468,44 @@ pub(super) fn step_pass1_row_score_only_uniform(
         (GAP_OPEN, GAP_EXTEND)
     };
 
-    let mut e_val = NEG_INF;
-    let mut h_left = state.h_row[0];
     let inner_len = centroid_len.saturating_sub(1);
-    for ((&c_res, h_slot), f_slot) in centroid[..inner_len]
-        .iter()
-        .zip(&mut state.h_row[1..=inner_len])
-        .zip(&mut state.f_row[1..=inner_len])
-    {
-        let sub_score = sub_lut[c_res.as_usize()];
-        let h_up = *h_slot;
-        let f_curr = (*f_slot + GAP_EXTEND).max(h_up + GAP_OPEN);
-        *f_slot = f_curr;
-
-        let e_curr = (e_val + e_ext).max(h_left + e_open);
-        e_val = e_curr;
-
-        let diag = state.prev_h_diag + sub_score;
-        state.prev_h_diag = h_up;
-
-        let h_curr = diag.max(f_curr).max(e_curr);
-        *h_slot = h_curr;
-        h_left = h_curr;
-    }
+    let mut simd_state = ScoreOnlySimdRowState {
+        prev_h_diag: state.prev_h_diag,
+        e_val: NEG_INF,
+        h_left: state.h_row[0],
+        h_row: state.h_row,
+        f_row: state.f_row,
+    };
+    step_score_only_row_uniform_simd(
+        &centroid[..inner_len],
+        ScoreOnlySimdRowParams {
+            scores_q: q.scores_q,
+            q_bias: q.q_bias,
+            gap_open: GAP_OPEN,
+            gap_ext: GAP_EXTEND,
+            e_open,
+            e_ext,
+            neg_inf: NEG_INF,
+        },
+        &mut simd_state,
+    );
 
     let col = centroid_len;
-    let sub_score = sub_lut[centroid[col - 1].as_usize()];
-    let h_up = state.h_row[col];
+    let c_last_aa = centroid[col - 1].as_usize();
+    let sub_score = i32::from(q.scores_q[c_last_aa]) + i32::from(q.q_bias);
+    let h_up = simd_state.h_row[col];
     let (f_open_last, f_ext_last) = if q.overhang.free_query_overhang() {
         (0, 0)
     } else {
         (GAP_EXTEND, GAP_EXTEND)
     };
-    let f_curr = (state.f_row[col] + f_ext_last).max(h_up + f_open_last);
-    state.f_row[col] = f_curr;
+    let f_curr = select_max_i32(simd_state.f_row[col] + f_ext_last, h_up + f_open_last);
+    simd_state.f_row[col] = f_curr;
 
-    let e_curr = (e_val + e_ext).max(h_left + e_open);
-    let diag = state.prev_h_diag + sub_score;
-    state.h_row[col] = diag.max(f_curr).max(e_curr);
+    let e_curr = select_max_i32(simd_state.e_val + e_ext, simd_state.h_left + e_open);
+    let diag = simd_state.prev_h_diag + sub_score;
+    let v_curr = select_max_i32(diag, f_curr);
+    simd_state.h_row[col] = select_max_i32(v_curr, e_curr);
 }
 
 /// Evaluates a single Pass-1 row of 32-bit `i32` score-only Gotoh DP cells when per-column
@@ -546,16 +544,17 @@ pub(super) fn step_pass1_row_score_only_entropy(
         };
 
         let h_up = *h_slot;
-        let f_curr = (*f_slot + GAP_EXTEND).max(h_up + col_gap_open);
+        let f_curr = select_max_i32(*f_slot + GAP_EXTEND, h_up + col_gap_open);
         *f_slot = f_curr;
 
-        let e_curr = (e_val + e_ext).max(h_left + e_open);
+        let e_curr = select_max_i32(e_val + e_ext, h_left + e_open);
         e_val = e_curr;
 
         let diag = state.prev_h_diag + sub_score;
         state.prev_h_diag = h_up;
 
-        let h_curr = diag.max(f_curr).max(e_curr);
+        let v_curr = select_max_i32(diag, f_curr);
+        let h_curr = select_max_i32(v_curr, e_curr);
         *h_slot = h_curr;
         h_left = h_curr;
     }
@@ -572,12 +571,13 @@ pub(super) fn step_pass1_row_score_only_entropy(
         terminal_overhang_gap_params(col_gap_open, q.is_last_q, true, q.overhang);
 
     let h_up = state.h_row[col];
-    let f_curr = (state.f_row[col] + f_ext).max(h_up + f_open);
+    let f_curr = select_max_i32(state.f_row[col] + f_ext, h_up + f_open);
     state.f_row[col] = f_curr;
 
-    let e_curr = (e_val + e_ext_last).max(h_left + e_open);
+    let e_curr = select_max_i32(e_val + e_ext_last, h_left + e_open);
     let diag = state.prev_h_diag + sub_score;
-    state.h_row[col] = diag.max(f_curr).max(e_curr);
+    let v_curr = select_max_i32(diag, f_curr);
+    state.h_row[col] = select_max_i32(v_curr, e_curr);
 }
 
 /// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
@@ -799,20 +799,20 @@ pub(super) fn step_trace_row_uniform_gaps(
         let f_from_m = h_up + GAP_OPEN;
         let f_from_f = *f_slot + GAP_EXTEND;
         let ext_f = f_from_f >= f_from_m;
-        let f_curr = f_from_f.max(f_from_m);
+        let f_curr = select_max_i32(f_from_f, f_from_m);
         *f_slot = f_curr;
 
         let e_from_m = h_left + e_open;
         let e_from_e = e_val + e_ext;
         let ext_e = e_from_e >= e_from_m;
-        let e_curr = e_from_e.max(e_from_m);
+        let e_curr = select_max_i32(e_from_e, e_from_m);
         e_val = e_curr;
 
         let diag = state.prev_h_diag + sub_score;
         state.prev_h_diag = h_up;
 
-        let best_gap = f_curr.max(e_curr);
-        let h_curr = diag.max(best_gap);
+        let best_gap = select_max_i32(f_curr, e_curr);
+        let h_curr = select_max_i32(diag, best_gap);
         *h_slot = h_curr;
         h_left = h_curr;
 
@@ -830,17 +830,17 @@ pub(super) fn step_trace_row_uniform_gaps(
     let f_from_m = h_up + f_open_last;
     let f_from_f = state.f_row[col] + f_ext_last;
     let ext_f = f_from_f >= f_from_m;
-    let f_curr = f_from_f.max(f_from_m);
+    let f_curr = select_max_i32(f_from_f, f_from_m);
     state.f_row[col] = f_curr;
 
     let e_from_m = h_left + e_open;
     let e_from_e = e_val + e_ext;
     let ext_e = e_from_e >= e_from_m;
-    let e_curr = e_from_e.max(e_from_m);
+    let e_curr = select_max_i32(e_from_e, e_from_m);
 
     let diag = state.prev_h_diag + sub_score;
-    let best_gap = f_curr.max(e_curr);
-    state.h_row[col] = diag.max(best_gap);
+    let best_gap = select_max_i32(f_curr, e_curr);
+    state.h_row[col] = select_max_i32(diag, best_gap);
 
     state.row_trace[col] = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
 }
@@ -886,20 +886,20 @@ pub(super) fn step_trace_row_entropy_weighted(
         let f_from_m = h_up + col_gap_open;
         let f_from_f = *f_slot + GAP_EXTEND;
         let ext_f = f_from_f >= f_from_m;
-        let f_curr = f_from_f.max(f_from_m);
+        let f_curr = select_max_i32(f_from_f, f_from_m);
         *f_slot = f_curr;
 
         let e_from_m = h_left + e_open;
         let e_from_e = e_val + e_ext;
         let ext_e = e_from_e >= e_from_m;
-        let e_curr = e_from_e.max(e_from_m);
+        let e_curr = select_max_i32(e_from_e, e_from_m);
         e_val = e_curr;
 
         let diag = state.prev_h_diag + sub_score;
         state.prev_h_diag = h_up;
 
-        let best_gap = f_curr.max(e_curr);
-        let h_curr = diag.max(best_gap);
+        let best_gap = select_max_i32(f_curr, e_curr);
+        let h_curr = select_max_i32(diag, best_gap);
         *h_slot = h_curr;
         h_left = h_curr;
 
@@ -921,17 +921,17 @@ pub(super) fn step_trace_row_entropy_weighted(
     let f_from_m = h_up + f_open;
     let f_from_f = state.f_row[col] + f_ext;
     let ext_f = f_from_f >= f_from_m;
-    let f_curr = f_from_f.max(f_from_m);
+    let f_curr = select_max_i32(f_from_f, f_from_m);
     state.f_row[col] = f_curr;
 
     let e_from_m = h_left + e_open;
     let e_from_e = e_val + e_ext_last;
     let ext_e = e_from_e >= e_from_m;
-    let e_curr = e_from_e.max(e_from_m);
+    let e_curr = select_max_i32(e_from_e, e_from_m);
 
     let diag = state.prev_h_diag + sub_score;
-    let best_gap = f_curr.max(e_curr);
-    state.h_row[col] = diag.max(best_gap);
+    let best_gap = select_max_i32(f_curr, e_curr);
+    state.h_row[col] = select_max_i32(diag, best_gap);
 
     state.row_trace[col] = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
 }

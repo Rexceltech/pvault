@@ -3008,6 +3008,376 @@ fn find_teddy_pair_candidates_wasm_simd128(
     None
 }
 
+/// Branchlessly selects `max(a, b)` using `core::hint::select_unpredictable` (`cmovge` on `x86_64`),
+/// eliminating data-dependent branch mispredictions in inner Gotoh dynamic programming loops
+/// (`INV-DP-BRANCHLESS-MAX-1`).
+#[inline]
+#[must_use]
+pub fn select_max_i32(a: i32, b: i32) -> i32 {
+    core::hint::select_unpredictable(a >= b, a, b)
+}
+
+/// Cohesive row parameters for a 32-bit `i32` score-only uniform-gap Gotoh dynamic programming sweep
+/// (`INV-DP-TROPICAL-SCAN-SIMD-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct ScoreOnlySimdRowParams<'a> {
+    pub scores_q: &'a [i8; Residue::COUNT],
+    pub q_bias: i8,
+    pub gap_open: i32,
+    pub gap_ext: i32,
+    pub e_open: i32,
+    pub e_ext: i32,
+    pub neg_inf: i32,
+}
+
+/// Mutable row state and carry scalars for a 32-bit `i32` score-only uniform-gap Gotoh DP sweep
+/// (`INV-DP-TROPICAL-SCAN-SIMD-1`).
+#[derive(Debug)]
+pub struct ScoreOnlySimdRowState<'a> {
+    pub prev_h_diag: i32,
+    pub e_val: i32,
+    pub h_left: i32,
+    pub h_row: &'a mut [i32],
+    pub f_row: &'a mut [i32],
+}
+
+/// Branchless scalar reference implementation for evaluating the `0..centroid_inner.len()` main
+/// columns (`1..=centroid_inner.len()` in `h_row` and `f_row`) of a score-only uniform-gap Gotoh DP row.
+#[inline]
+pub fn step_score_only_row_uniform_scalar(
+    centroid_inner: &[Residue],
+    params: ScoreOnlySimdRowParams<'_>,
+    state: &mut ScoreOnlySimdRowState<'_>,
+) {
+    let inner_len = centroid_inner
+        .len()
+        .min(state.h_row.len().saturating_sub(1))
+        .min(state.f_row.len().saturating_sub(1));
+    if inner_len == 0 {
+        return;
+    }
+    let q_bias_i32 = i32::from(params.q_bias);
+    let mut prev_h_diag = state.prev_h_diag;
+    let mut e_val = state.e_val;
+    let mut h_left = state.h_left;
+
+    for ((&c_res, h_slot), f_slot) in centroid_inner[..inner_len]
+        .iter()
+        .zip(&mut state.h_row[1..=inner_len])
+        .zip(&mut state.f_row[1..=inner_len])
+    {
+        let sub_score = i32::from(params.scores_q[c_res.as_usize()]) + q_bias_i32;
+        let h_up = *h_slot;
+        let f_curr = select_max_i32(*f_slot + params.gap_ext, h_up + params.gap_open);
+        *f_slot = f_curr;
+
+        let e_curr = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
+        e_val = e_curr;
+
+        let diag = prev_h_diag + sub_score;
+        prev_h_diag = h_up;
+
+        let v_curr = select_max_i32(diag, f_curr);
+        let h_curr = select_max_i32(v_curr, e_curr);
+        *h_slot = h_curr;
+        h_left = h_curr;
+    }
+
+    state.prev_h_diag = prev_h_diag;
+    state.e_val = e_val;
+    state.h_left = h_left;
+}
+
+/// Evaluates the `0..centroid_inner.len()` main columns of a score-only uniform-gap Gotoh DP row
+/// using `x86_64` `AVX2` (8-lane `i32` + 3-step Kogge-Stone tropical prefix scan), `wasm32` `simd128`
+/// (4-lane `i32` + 2-step Kogge-Stone prefix scan), or [`step_score_only_row_uniform_scalar`]
+/// (`INV-DP-TROPICAL-SCAN-SIMD-1`).
+#[inline]
+pub fn step_score_only_row_uniform_simd(
+    centroid_inner: &[Residue],
+    params: ScoreOnlySimdRowParams<'_>,
+    state: &mut ScoreOnlySimdRowState<'_>,
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        step_score_only_row_uniform_avx2(centroid_inner, params, state);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        step_score_only_row_uniform_wasm_simd128(centroid_inner, params, state);
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        step_score_only_row_uniform_scalar(centroid_inner, params, state);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128, _mm256_loadu_si256, and _mm256_storeu_si256 support arbitrary unaligned byte addresses"
+)]
+fn step_score_only_row_uniform_avx2(
+    centroid_inner: &[Residue],
+    params: ScoreOnlySimdRowParams<'_>,
+    state: &mut ScoreOnlySimdRowState<'_>,
+) {
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_blendv_epi8, _mm_cmpgt_epi8, _mm_loadl_epi64, _mm_loadu_si128,
+        _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_si128, _mm256_add_epi32, _mm256_blend_epi32,
+        _mm256_cvtepi8_epi32, _mm256_extract_epi32, _mm256_loadu_si256, _mm256_max_epi32,
+        _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
+        _mm256_setr_epi32, _mm256_storeu_si256,
+    };
+
+    const _: () = assert!(Residue::COUNT == 26);
+
+    let inner_len = centroid_inner
+        .len()
+        .min(state.h_row.len().saturating_sub(1))
+        .min(state.f_row.len().saturating_sub(1));
+    if inner_len == 0 {
+        return;
+    }
+
+    let mut prev_h_diag = state.prev_h_diag;
+    let mut e_val = state.e_val;
+    let mut h_left = state.h_left;
+    let mut c = 0usize;
+
+    if inner_len >= 8 {
+        let c_u8 = residue_slice_as_u8(&centroid_inner[..inner_len]);
+        let c_ptr = c_u8.as_ptr();
+        let h_ptr = state.h_row.as_mut_ptr();
+        let f_ptr = state.f_row.as_mut_ptr();
+        let scores_ptr = params.scores_q.as_ptr();
+
+        // SAFETY: `target_feature = "avx2"` is enabled on this `x86_64` build. `params.scores_q`
+        // is a `[i8; 26]` array (`Residue::COUNT == 26`), so unaligned 16-byte loads at offset `0`
+        // (`0..16`) and offset `10` (`10..26`) are strictly in-bounds.
+        unsafe {
+            let lut_lo = _mm_loadu_si128(scores_ptr.cast::<__m128i>());
+            let lut_hi = _mm_srli_si128::<6>(_mm_loadu_si128(scores_ptr.add(10).cast::<__m128i>()));
+            let v15 = _mm_set1_epi8(15);
+            let v_q_bias = _mm256_set1_epi32(i32::from(params.q_bias));
+            let v_gap_open = _mm256_set1_epi32(params.gap_open);
+            let v_gap_ext = _mm256_set1_epi32(params.gap_ext);
+            let v_e_open = _mm256_set1_epi32(params.e_open);
+            let v_e_ext = _mm256_set1_epi32(params.e_ext);
+            let v_2e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(2));
+            let v_4e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(4));
+            let v_neg_inf = _mm256_set1_epi32(params.neg_inf);
+            let idx_shr1 = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+            let idx_shr2 = _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5);
+            let idx_lane7 = _mm256_set1_epi32(7);
+
+            let e_in0 = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
+            let mut v_e_in = _mm256_set1_epi32(e_in0);
+            let mut last_e_vec = v_neg_inf;
+            let mut last_h_curr = v_neg_inf;
+
+            // SAFETY: Loop condition `c + 8 <= inner_len` and `inner_len <= min(h_row.len() - 1, f_row.len() - 1)`
+            // guarantee that `c_ptr.add(c)` has at least 8 readable bytes (`c..c+8`), and both `h_ptr` and `f_ptr`
+            // have at least `c + 9` initialized `i32` elements (`0..=inner_len`), so unaligned 8-lane loads/stores
+            // at `h_ptr.add(c)` (`c..c+8`), `h_ptr.add(c + 1)` (`c+1..c+9`), and `f_ptr.add(c + 1)` (`c+1..c+9`),
+            // as well as scalar read `*h_ptr.add(c + 8)`, are strictly in-bounds.
+            while c + 8 <= inner_len {
+                let next_prev_h_diag = *h_ptr.add(c + 8);
+
+                let c_bytes = _mm_loadl_epi64(c_ptr.add(c).cast::<__m128i>());
+                let lo = _mm_shuffle_epi8(lut_lo, c_bytes);
+                let hi = _mm_shuffle_epi8(lut_hi, c_bytes);
+                let is_hi = _mm_cmpgt_epi8(c_bytes, v15);
+                let sub_i8 = _mm_blendv_epi8(lo, hi, is_hi);
+                let v_sub = _mm256_add_epi32(_mm256_cvtepi8_epi32(sub_i8), v_q_bias);
+
+                let h_diag_raw = _mm256_loadu_si256(h_ptr.add(c).cast::<__m256i>());
+                let h_diag = _mm256_blend_epi32(h_diag_raw, _mm256_set1_epi32(prev_h_diag), 0x01);
+                let h_up = _mm256_loadu_si256(h_ptr.add(c + 1).cast::<__m256i>());
+                let f_prev = _mm256_loadu_si256(f_ptr.add(c + 1).cast::<__m256i>());
+
+                let f_curr = _mm256_max_epi32(
+                    _mm256_add_epi32(f_prev, v_gap_ext),
+                    _mm256_add_epi32(h_up, v_gap_open),
+                );
+                _mm256_storeu_si256(f_ptr.add(c + 1).cast::<__m256i>(), f_curr);
+
+                let diag = _mm256_add_epi32(h_diag, v_sub);
+                let v_curr = _mm256_max_epi32(diag, f_curr);
+
+                let v_open = _mm256_add_epi32(v_curr, v_e_open);
+                let v_open_shr1 = _mm256_permutevar8x32_epi32(v_open, idx_shr1);
+                let a = _mm256_blend_epi32(v_open_shr1, v_e_in, 0x01);
+
+                let a_ext = _mm256_add_epi32(a, v_e_ext);
+                let t1 =
+                    _mm256_blend_epi32(_mm256_permutevar8x32_epi32(a_ext, idx_shr1), v_neg_inf, 1);
+                let s1 = _mm256_max_epi32(a, t1);
+
+                let s1_ext2 = _mm256_add_epi32(s1, v_2e_ext);
+                let t2 = _mm256_blend_epi32(
+                    _mm256_permutevar8x32_epi32(s1_ext2, idx_shr2),
+                    v_neg_inf,
+                    0x03,
+                );
+                let s2 = _mm256_max_epi32(s1, t2);
+
+                let s2_ext4 = _mm256_add_epi32(s2, v_4e_ext);
+                let t4 = _mm256_permute2x128_si256::<0x20>(v_neg_inf, s2_ext4);
+                let e_vec = _mm256_max_epi32(s2, t4);
+
+                let h_curr = _mm256_max_epi32(v_curr, e_vec);
+                _mm256_storeu_si256(h_ptr.add(c + 1).cast::<__m256i>(), h_curr);
+
+                let v_e_next = _mm256_max_epi32(
+                    _mm256_add_epi32(e_vec, v_e_ext),
+                    _mm256_add_epi32(h_curr, v_e_open),
+                );
+                v_e_in = _mm256_permutevar8x32_epi32(v_e_next, idx_lane7);
+                last_e_vec = e_vec;
+                last_h_curr = h_curr;
+                prev_h_diag = next_prev_h_diag;
+                c += 8;
+            }
+
+            e_val = _mm256_extract_epi32::<7>(last_e_vec);
+            h_left = _mm256_extract_epi32::<7>(last_h_curr);
+        }
+    }
+
+    state.prev_h_diag = prev_h_diag;
+    state.e_val = e_val;
+    state.h_left = h_left;
+
+    if c < inner_len {
+        let mut tail_state = ScoreOnlySimdRowState {
+            prev_h_diag: state.prev_h_diag,
+            e_val: state.e_val,
+            h_left: state.h_left,
+            h_row: &mut state.h_row[c..=inner_len],
+            f_row: &mut state.f_row[c..=inner_len],
+        };
+        step_score_only_row_uniform_scalar(&centroid_inner[c..inner_len], params, &mut tail_state);
+        state.prev_h_diag = tail_state.prev_h_diag;
+        state.e_val = tail_state.e_val;
+        state.h_left = tail_state.h_left;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "v128_load and v128_store support arbitrary unaligned byte addresses"
+)]
+fn step_score_only_row_uniform_wasm_simd128(
+    centroid_inner: &[Residue],
+    params: ScoreOnlySimdRowParams<'_>,
+    state: &mut ScoreOnlySimdRowState<'_>,
+) {
+    use core::arch::wasm32::{
+        i32x4, i32x4_add, i32x4_extract_lane, i32x4_max, i32x4_replace_lane, i32x4_shuffle,
+        i32x4_splat, v128, v128_load, v128_store,
+    };
+
+    let inner_len = centroid_inner
+        .len()
+        .min(state.h_row.len().saturating_sub(1))
+        .min(state.f_row.len().saturating_sub(1));
+    if inner_len == 0 {
+        return;
+    }
+
+    let q_bias_i32 = i32::from(params.q_bias);
+    let mut sub_lut = [0i32; 32];
+    for aa_idx in 0..Residue::COUNT {
+        sub_lut[aa_idx] = i32::from(params.scores_q[aa_idx]) + q_bias_i32;
+    }
+
+    let mut prev_h_diag = state.prev_h_diag;
+    let mut e_val = state.e_val;
+    let mut h_left = state.h_left;
+    let mut c = 0usize;
+
+    if inner_len >= 4 {
+        let h_ptr = state.h_row.as_mut_ptr();
+        let f_ptr = state.f_row.as_mut_ptr();
+        let v_gap_open = i32x4_splat(params.gap_open);
+        let v_gap_ext = i32x4_splat(params.gap_ext);
+        let v_e_open = i32x4_splat(params.e_open);
+        let v_e_ext = i32x4_splat(params.e_ext);
+        let v_2e_ext = i32x4_splat(params.e_ext.saturating_mul(2));
+        let v_neg_inf = i32x4_splat(params.neg_inf);
+
+        // SAFETY: `c + 4 <= inner_len` and `inner_len <= min(h_row.len() - 1, f_row.len() - 1)`
+        // guarantee that `h_ptr` and `f_ptr` have at least `c + 5` initialized `i32` elements,
+        // so 4-lane `v128_load` / `v128_store` at `c` and `c + 1` and `*h_ptr.add(c + 4)` are in-bounds.
+        while c + 4 <= inner_len {
+            let v_sub = i32x4(
+                sub_lut[centroid_inner[c].as_usize()],
+                sub_lut[centroid_inner[c + 1].as_usize()],
+                sub_lut[centroid_inner[c + 2].as_usize()],
+                sub_lut[centroid_inner[c + 3].as_usize()],
+            );
+            unsafe {
+                let next_prev_h_diag = *h_ptr.add(c + 4);
+                let h_diag_raw = v128_load(h_ptr.add(c).cast::<v128>());
+                let h_diag = i32x4_replace_lane::<0>(h_diag_raw, prev_h_diag);
+                let h_up = v128_load(h_ptr.add(c + 1).cast::<v128>());
+                let f_prev = v128_load(f_ptr.add(c + 1).cast::<v128>());
+
+                let f_curr = i32x4_max(i32x4_add(f_prev, v_gap_ext), i32x4_add(h_up, v_gap_open));
+                v128_store(f_ptr.add(c + 1).cast::<v128>(), f_curr);
+
+                let diag = i32x4_add(h_diag, v_sub);
+                let v_curr = i32x4_max(diag, f_curr);
+
+                let e_in = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
+                let v_open = i32x4_add(v_curr, v_e_open);
+                let a = i32x4_replace_lane::<0>(i32x4_shuffle::<0, 0, 1, 2>(v_open, v_open), e_in);
+
+                let a_ext = i32x4_add(a, v_e_ext);
+                let t1 = i32x4_shuffle::<0, 4, 5, 6>(v_neg_inf, a_ext);
+                let s1 = i32x4_max(a, t1);
+
+                let s1_ext2 = i32x4_add(s1, v_2e_ext);
+                let t2 = i32x4_shuffle::<0, 1, 4, 5>(v_neg_inf, s1_ext2);
+                let e_vec = i32x4_max(s1, t2);
+
+                let h_curr = i32x4_max(v_curr, e_vec);
+                v128_store(h_ptr.add(c + 1).cast::<v128>(), h_curr);
+
+                e_val = i32x4_extract_lane::<3>(e_vec);
+                h_left = i32x4_extract_lane::<3>(h_curr);
+                prev_h_diag = next_prev_h_diag;
+            }
+            c += 4;
+        }
+    }
+
+    state.prev_h_diag = prev_h_diag;
+    state.e_val = e_val;
+    state.h_left = h_left;
+
+    if c < inner_len {
+        let mut tail_state = ScoreOnlySimdRowState {
+            prev_h_diag: state.prev_h_diag,
+            e_val: state.e_val,
+            h_left: state.h_left,
+            h_row: &mut state.h_row[c..=inner_len],
+            f_row: &mut state.f_row[c..=inner_len],
+        };
+        step_score_only_row_uniform_scalar(&centroid_inner[c..inner_len], params, &mut tail_state);
+        state.prev_h_diag = tail_state.prev_h_diag;
+        state.e_val = tail_state.e_val;
+        state.h_left = tail_state.h_left;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3371,6 +3741,152 @@ mod tests {
                 expected,
                 "u16 mask16 mismatch at lo={lo}, hi={hi}"
             );
+        }
+    }
+
+    #[test]
+    fn step_score_only_row_uniform_simd_matches_scalar_across_all_lengths_and_overhangs() {
+        const NEG_INF: i32 = -1_000_000_000;
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let gap_configs = [
+            (-11, -1, -11, -1),
+            (-11, -1, 0, 0),
+            (-11, -1, -1, -1),
+            (-8, -2, -8, -2),
+        ];
+
+        for &(gap_open, gap_ext, e_open, e_ext) in &gap_configs {
+            for inner_len in 0usize..=200 {
+                let mut centroid = Vec::with_capacity(inner_len);
+                for _ in 0..inner_len {
+                    let r_idx = (next_u64() as usize) % Residue::COUNT;
+                    centroid.push(Residue::ALL[r_idx]);
+                }
+
+                let mut scores_q = [0i8; Residue::COUNT];
+                for slot in &mut scores_q {
+                    *slot = i8::try_from((next_u64() % 28).cast_signed() - 12).expect("fits i8");
+                }
+                let q_bias = i8::try_from((next_u64() % 13).cast_signed() - 6).expect("fits i8");
+
+                let stride = inner_len + 2;
+                let mut h_simd = vec![0i32; stride];
+                let mut f_simd = vec![0i32; stride];
+                for col in 0..stride {
+                    h_simd[col] =
+                        i32::try_from((next_u64() % 80).cast_signed() - 40).expect("fits");
+                    f_simd[col] = if (next_u64() & 3) == 0 {
+                        NEG_INF
+                    } else {
+                        i32::try_from((next_u64() % 80).cast_signed() - 50).expect("fits")
+                    };
+                }
+                let mut h_scalar = h_simd.clone();
+                let mut f_scalar = f_simd.clone();
+
+                let init_prev_h_diag =
+                    i32::try_from((next_u64() % 60).cast_signed() - 30).expect("fits");
+                let init_e_val = if (next_u64() & 1) == 0 {
+                    NEG_INF
+                } else {
+                    i32::try_from((next_u64() % 60).cast_signed() - 40).expect("fits")
+                };
+                let init_h_left = h_simd[0];
+
+                let params = ScoreOnlySimdRowParams {
+                    scores_q: &scores_q,
+                    q_bias,
+                    gap_open,
+                    gap_ext,
+                    e_open,
+                    e_ext,
+                    neg_inf: NEG_INF,
+                };
+
+                let mut state_simd = ScoreOnlySimdRowState {
+                    prev_h_diag: init_prev_h_diag,
+                    e_val: init_e_val,
+                    h_left: init_h_left,
+                    h_row: &mut h_simd,
+                    f_row: &mut f_simd,
+                };
+                step_score_only_row_uniform_simd(&centroid, params, &mut state_simd);
+
+                let mut state_scalar = ScoreOnlySimdRowState {
+                    prev_h_diag: init_prev_h_diag,
+                    e_val: init_e_val,
+                    h_left: init_h_left,
+                    h_row: &mut h_scalar,
+                    f_row: &mut f_scalar,
+                };
+                step_score_only_row_uniform_scalar(&centroid, params, &mut state_scalar);
+
+                assert_eq!(
+                    state_simd.prev_h_diag, state_scalar.prev_h_diag,
+                    "prev_h_diag mismatch at inner_len={inner_len}"
+                );
+                assert_eq!(
+                    state_simd.e_val, state_scalar.e_val,
+                    "e_val mismatch at inner_len={inner_len}"
+                );
+                assert_eq!(
+                    state_simd.h_left, state_scalar.h_left,
+                    "h_left mismatch at inner_len={inner_len}"
+                );
+                assert_eq!(
+                    h_simd, h_scalar,
+                    "h_row mismatch at inner_len={inner_len}, gaps=({gap_open},{gap_ext},{e_open},{e_ext})"
+                );
+                assert_eq!(
+                    f_simd, f_scalar,
+                    "f_row mismatch at inner_len={inner_len}, gaps=({gap_open},{gap_ext},{e_open},{e_ext})"
+                );
+            }
+        }
+
+        // Also test extremal i8 values (127 + 127 and -128 + -128) to prove zero i8 overflow before widening:
+        for (score_val, bias_val) in [(i8::MAX, i8::MAX), (i8::MIN, i8::MIN)] {
+            let scores_q = [score_val; Residue::COUNT];
+            let centroid: Vec<Residue> =
+                (0..35).map(|i| Residue::ALL[i % Residue::COUNT]).collect();
+            let mut h_simd = vec![0i32; 37];
+            let mut f_simd = vec![NEG_INF; 37];
+            let mut h_scalar = h_simd.clone();
+            let mut f_scalar = f_simd.clone();
+            let params = ScoreOnlySimdRowParams {
+                scores_q: &scores_q,
+                q_bias: bias_val,
+                gap_open: -11,
+                gap_ext: -1,
+                e_open: -11,
+                e_ext: -1,
+                neg_inf: NEG_INF,
+            };
+            let mut st_simd = ScoreOnlySimdRowState {
+                prev_h_diag: 0,
+                e_val: NEG_INF,
+                h_left: 0,
+                h_row: &mut h_simd,
+                f_row: &mut f_simd,
+            };
+            let mut st_scalar = ScoreOnlySimdRowState {
+                prev_h_diag: 0,
+                e_val: NEG_INF,
+                h_left: 0,
+                h_row: &mut h_scalar,
+                f_row: &mut f_scalar,
+            };
+            step_score_only_row_uniform_simd(&centroid, params, &mut st_simd);
+            step_score_only_row_uniform_scalar(&centroid, params, &mut st_scalar);
+            assert_eq!(h_simd, h_scalar);
+            assert_eq!(f_simd, f_scalar);
         }
     }
 }

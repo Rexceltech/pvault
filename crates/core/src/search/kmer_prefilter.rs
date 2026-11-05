@@ -315,12 +315,72 @@ impl PrefilterHitAccumulator {
 
     #[inline]
     #[must_use]
-    fn into_score(self) -> PrefilterScore {
+    fn resolve_score(&self) -> PrefilterScore {
         PrefilterScore {
             best_diagonal_hits: self.diag_presence.resolve_max_hits(&self.diag_hist),
             exact_3mer_hits: self.exact_3mer_hits,
         }
     }
+
+    #[inline]
+    fn reset_presence_gated(&mut self) {
+        self.exact_3mer_hits = 0;
+        if self.diag_presence == DiagonalHitPresence::NonEmpty {
+            self.diag_hist = DiagonalHistogram::new();
+            self.diag_presence = DiagonalHitPresence::Empty;
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SINGLE_HIT_ACC: std::cell::Cell<Option<Box<PrefilterHitAccumulator>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct TlsPrefilterHitAccGuard {
+    acc: Option<Box<PrefilterHitAccumulator>>,
+}
+
+impl TlsPrefilterHitAccGuard {
+    #[inline]
+    fn checkout() -> Self {
+        let acc = TLS_SINGLE_HIT_ACC
+            .with(std::cell::Cell::take)
+            .unwrap_or_else(|| Box::new(PrefilterHitAccumulator::new()));
+        Self { acc: Some(acc) }
+    }
+}
+
+impl Drop for TlsPrefilterHitAccGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut acc) = self.acc.take() {
+            acc.reset_presence_gated();
+            TLS_SINGLE_HIT_ACC.with(|cell| {
+                if let Some(existing) = cell.take() {
+                    cell.set(Some(existing));
+                } else {
+                    cell.set(Some(acc));
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+fn with_tls_prefilter_hit_acc<R, F>(f: F) -> R
+where
+    F: FnOnce(&mut PrefilterHitAccumulator) -> R,
+{
+    let mut guard = TlsPrefilterHitAccGuard::checkout();
+    let mut fallback;
+    let acc_ref = if let Some(ref mut a) = guard.acc {
+        a.as_mut()
+    } else {
+        fallback = PrefilterHitAccumulator::new();
+        &mut fallback
+    };
+    f(acc_ref)
 }
 
 /// Cohesive domain score produced by `QueryKmerScorer` for a candidate centroid.
@@ -540,33 +600,34 @@ impl QueryKmerScorer {
             return PrefilterScore::default();
         }
 
-        let mut acc = PrefilterHitAccumulator::new();
         let slice = &centroid[..capped_c_len];
-        if slice.len() >= RollingMurphy5Mer::WINDOW {
-            let (mut m5_bits, mut e3_bits) =
-                Self::prime_first_4(ix, slice[0], slice[1], slice[2], slice[3], &mut acc);
-            for (offset, &res) in slice[4..].iter().enumerate() {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "capped_c_len <= usize::from(u16::MAX) guarantees offset + 4 fits in u16"
-                )]
-                let c_idx_u16 = (offset + 4) as u16;
-                Self::step_residue_primed(ix, res, c_idx_u16, &mut m5_bits, &mut e3_bits, &mut acc);
+        with_tls_prefilter_hit_acc(|acc| {
+            if slice.len() >= RollingMurphy5Mer::WINDOW {
+                let (mut m5_bits, mut e3_bits) =
+                    Self::prime_first_4(ix, slice[0], slice[1], slice[2], slice[3], acc);
+                for (offset, &res) in slice[4..].iter().enumerate() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "capped_c_len <= usize::from(u16::MAX) guarantees offset + 4 fits in u16"
+                    )]
+                    let c_idx_u16 = (offset + 4) as u16;
+                    Self::step_residue_primed(ix, res, c_idx_u16, &mut m5_bits, &mut e3_bits, acc);
+                }
+            } else {
+                let mut m5_roller = RollingMurphy5Mer::new();
+                let mut e3_roller = RollingExact3Mer::new();
+                for (c_idx, &res) in slice.iter().enumerate() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "slice.len() < 5 fits in u16"
+                    )]
+                    let c_idx_u16 = c_idx as u16;
+                    Self::step_residue(ix, res, c_idx_u16, &mut m5_roller, &mut e3_roller, acc);
+                }
             }
-        } else {
-            let mut m5_roller = RollingMurphy5Mer::new();
-            let mut e3_roller = RollingExact3Mer::new();
-            for (c_idx, &res) in slice.iter().enumerate() {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "slice.len() < 5 fits in u16"
-                )]
-                let c_idx_u16 = c_idx as u16;
-                Self::step_residue(ix, res, c_idx_u16, &mut m5_roller, &mut e3_roller, &mut acc);
-            }
-        }
 
-        acc.into_score()
+            acc.resolve_score()
+        })
     }
 
     /// Scores a 5-bit packed centroid slice directly in `O(L_C)` time with **zero heap allocations**.
@@ -581,87 +642,60 @@ impl QueryKmerScorer {
             return PrefilterScore::default();
         }
 
-        let mut acc = PrefilterHitAccumulator::new();
-        let mut m5_bits = 0u16;
-        let mut e3_bits = 0u16;
+        with_tls_prefilter_hit_acc(|acc| {
+            let mut m5_bits = 0u16;
+            let mut e3_bits = 0u16;
 
-        let tail_start =
-            visit_packed_residue_blocks_5bit(packed_aa, centroid_len, |base, block| {
-                if base == 0 {
-                    let (m5, e3) =
-                        Self::prime_first_4(ix, block[0], block[1], block[2], block[3], &mut acc);
-                    m5_bits = m5;
-                    e3_bits = e3;
-                    Self::step_residue_primed(
-                        ix,
-                        block[4],
-                        4,
-                        &mut m5_bits,
-                        &mut e3_bits,
-                        &mut acc,
-                    );
-                    Self::step_residue_primed(
-                        ix,
-                        block[5],
-                        5,
-                        &mut m5_bits,
-                        &mut e3_bits,
-                        &mut acc,
-                    );
-                    Self::step_residue_primed(
-                        ix,
-                        block[6],
-                        6,
-                        &mut m5_bits,
-                        &mut e3_bits,
-                        &mut acc,
-                    );
-                    Self::step_residue_primed(
-                        ix,
-                        block[7],
-                        7,
-                        &mut m5_bits,
-                        &mut e3_bits,
-                        &mut acc,
-                    );
-                } else {
-                    for (k, res) in block.into_iter().enumerate() {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "block has fixed length 8, so k is in 0..8"
-                        )]
-                        let k_u16 = k as u16;
-                        Self::step_residue_primed(
-                            ix,
-                            res,
-                            base + k_u16,
-                            &mut m5_bits,
-                            &mut e3_bits,
-                            &mut acc,
-                        );
+            let tail_start =
+                visit_packed_residue_blocks_5bit(packed_aa, centroid_len, |base, block| {
+                    if base == 0 {
+                        let (m5, e3) =
+                            Self::prime_first_4(ix, block[0], block[1], block[2], block[3], acc);
+                        m5_bits = m5;
+                        e3_bits = e3;
+                        Self::step_residue_primed(ix, block[4], 4, &mut m5_bits, &mut e3_bits, acc);
+                        Self::step_residue_primed(ix, block[5], 5, &mut m5_bits, &mut e3_bits, acc);
+                        Self::step_residue_primed(ix, block[6], 6, &mut m5_bits, &mut e3_bits, acc);
+                        Self::step_residue_primed(ix, block[7], 7, &mut m5_bits, &mut e3_bits, acc);
+                    } else {
+                        for (k, res) in block.into_iter().enumerate() {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "block has fixed length 8, so k is in 0..8"
+                            )]
+                            let k_u16 = k as u16;
+                            Self::step_residue_primed(
+                                ix,
+                                res,
+                                base + k_u16,
+                                &mut m5_bits,
+                                &mut e3_bits,
+                                acc,
+                            );
+                        }
                     }
+                });
+
+            if tail_start > 0 {
+                for c_idx in tail_start..centroid_len {
+                    let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                        break;
+                    };
+                    Self::step_residue_primed(ix, res, c_idx, &mut m5_bits, &mut e3_bits, acc);
                 }
-            });
-
-        if tail_start > 0 {
-            for c_idx in tail_start..centroid_len {
-                let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
-                    break;
-                };
-                Self::step_residue_primed(ix, res, c_idx, &mut m5_bits, &mut e3_bits, &mut acc);
+            } else {
+                let mut m5_roller = RollingMurphy5Mer::new();
+                let mut e3_roller = RollingExact3Mer::new();
+                for c_idx in 0..centroid_len {
+                    let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                        break;
+                    };
+                    Self::step_residue(ix, res, c_idx, &mut m5_roller, &mut e3_roller, acc);
+                }
             }
-        } else {
-            let mut m5_roller = RollingMurphy5Mer::new();
-            let mut e3_roller = RollingExact3Mer::new();
-            for c_idx in 0..centroid_len {
-                let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
-                    break;
-                };
-                Self::step_residue(ix, res, c_idx, &mut m5_roller, &mut e3_roller, &mut acc);
-            }
-        }
 
-        acc.into_score()
+            acc.resolve_score()
+        })
     }
 
     /// Evaluates an unpacked centroid against the prefilter threshold for `min_pct_id`.
@@ -896,6 +930,74 @@ impl MultiHitAccumulator {
             diag_hists: [const { DiagonalHistogram::new() }; MAX_MULTI_SCORERS],
         }
     }
+
+    #[inline]
+    fn reset_presence_gated(&mut self, num_scorers: usize) {
+        let n = num_scorers.min(MAX_MULTI_SCORERS);
+        self.e3_hits[..n].fill(0);
+        let mut mask = self.diag_presence_mask;
+        while mask != 0 {
+            let s_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.diag_hists[s_idx] = DiagonalHistogram::new();
+        }
+        self.diag_presence_mask = 0;
+    }
+}
+
+thread_local! {
+    static TLS_MULTI_HIT_ACC: std::cell::Cell<Option<Box<MultiHitAccumulator>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct TlsMultiHitAccGuard {
+    acc: Option<Box<MultiHitAccumulator>>,
+    num_scorers: usize,
+}
+
+impl TlsMultiHitAccGuard {
+    #[inline]
+    fn checkout(num_scorers: usize) -> Self {
+        let acc = TLS_MULTI_HIT_ACC
+            .with(std::cell::Cell::take)
+            .unwrap_or_else(|| Box::new(MultiHitAccumulator::new()));
+        Self {
+            acc: Some(acc),
+            num_scorers,
+        }
+    }
+}
+
+impl Drop for TlsMultiHitAccGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut acc) = self.acc.take() {
+            acc.reset_presence_gated(self.num_scorers);
+            TLS_MULTI_HIT_ACC.with(|cell| {
+                if let Some(existing) = cell.take() {
+                    cell.set(Some(existing));
+                } else {
+                    cell.set(Some(acc));
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+fn with_tls_multi_hit_acc<R, F>(num_scorers: usize, f: F) -> R
+where
+    F: FnOnce(&mut MultiHitAccumulator) -> R,
+{
+    let mut guard = TlsMultiHitAccGuard::checkout(num_scorers);
+    let mut fallback;
+    let acc_ref = if let Some(ref mut a) = guard.acc {
+        a.as_mut()
+    } else {
+        fallback = MultiHitAccumulator::new();
+        &mut fallback
+    };
+    f(acc_ref)
 }
 
 impl MultiQueryKmerScorer {
@@ -1042,86 +1144,87 @@ impl MultiQueryKmerScorer {
             return (self.has_short_bypass, PrefilterScore::default());
         }
 
-        let mut acc = MultiHitAccumulator::new();
-        let mut m5_bits = 0u16;
-        let mut e3_bits = 0u16;
+        with_tls_multi_hit_acc(self.query_lens.len(), |acc| {
+            let mut m5_bits = 0u16;
+            let mut e3_bits = 0u16;
 
-        let tail_start =
-            visit_packed_residue_blocks_5bit(packed_aa, centroid_len, |base, block| {
-                if base == 0 {
-                    let (m5, e3) =
-                        self.prime_first_4(block[0], block[1], block[2], block[3], &mut acc);
-                    m5_bits = m5;
-                    e3_bits = e3;
-                    self.step_residue_primed(block[4], 4, &mut m5_bits, &mut e3_bits, &mut acc);
-                    self.step_residue_primed(block[5], 5, &mut m5_bits, &mut e3_bits, &mut acc);
-                    self.step_residue_primed(block[6], 6, &mut m5_bits, &mut e3_bits, &mut acc);
-                    self.step_residue_primed(block[7], 7, &mut m5_bits, &mut e3_bits, &mut acc);
+            let tail_start =
+                visit_packed_residue_blocks_5bit(packed_aa, centroid_len, |base, block| {
+                    if base == 0 {
+                        let (m5, e3) =
+                            self.prime_first_4(block[0], block[1], block[2], block[3], acc);
+                        m5_bits = m5;
+                        e3_bits = e3;
+                        self.step_residue_primed(block[4], 4, &mut m5_bits, &mut e3_bits, acc);
+                        self.step_residue_primed(block[5], 5, &mut m5_bits, &mut e3_bits, acc);
+                        self.step_residue_primed(block[6], 6, &mut m5_bits, &mut e3_bits, acc);
+                        self.step_residue_primed(block[7], 7, &mut m5_bits, &mut e3_bits, acc);
+                    } else {
+                        for (k, res) in block.into_iter().enumerate() {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "block has fixed length 8, so k is in 0..8"
+                            )]
+                            let k_u16 = k as u16;
+                            self.step_residue_primed(
+                                res,
+                                base + k_u16,
+                                &mut m5_bits,
+                                &mut e3_bits,
+                                acc,
+                            );
+                        }
+                    }
+                });
+
+            if tail_start > 0 {
+                for c_idx in tail_start..centroid_len {
+                    let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                        break;
+                    };
+                    self.step_residue_primed(res, c_idx, &mut m5_bits, &mut e3_bits, acc);
+                }
+            } else {
+                let mut m5_roller = RollingMurphy5Mer::new();
+                let mut e3_roller = RollingExact3Mer::new();
+                for c_idx in 0..centroid_len {
+                    let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                        break;
+                    };
+                    self.step_residue(res, c_idx, &mut m5_roller, &mut e3_roller, acc);
+                }
+            }
+
+            let mut accepted = self.has_short_bypass;
+            let mut best_score = PrefilterScore::default();
+            let c_len_usize = usize::from(centroid_len);
+            for (s_idx, &q_len) in self.query_lens.iter().enumerate() {
+                let best_diagonal_hits = if (acc.diag_presence_mask & (1u32 << s_idx)) != 0 {
+                    acc.diag_hists[s_idx].max_hits()
                 } else {
-                    for (k, res) in block.into_iter().enumerate() {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "block has fixed length 8, so k is in 0..8"
-                        )]
-                        let k_u16 = k as u16;
-                        self.step_residue_primed(
-                            res,
-                            base + k_u16,
-                            &mut m5_bits,
-                            &mut e3_bits,
-                            &mut acc,
-                        );
+                    0
+                };
+                let score = PrefilterScore {
+                    best_diagonal_hits,
+                    exact_3mer_hits: acc.e3_hits[s_idx],
+                };
+                let outcome = QueryKmerScorer::classify_score_for_lengths(
+                    score,
+                    usize::from(q_len),
+                    c_len_usize,
+                    min_pct_id,
+                );
+                if outcome.is_candidate() {
+                    accepted = true;
+                    let s = outcome.score();
+                    if s > best_score {
+                        best_score = s;
                     }
                 }
-            });
-
-        if tail_start > 0 {
-            for c_idx in tail_start..centroid_len {
-                let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
-                    break;
-                };
-                self.step_residue_primed(res, c_idx, &mut m5_bits, &mut e3_bits, &mut acc);
             }
-        } else {
-            let mut m5_roller = RollingMurphy5Mer::new();
-            let mut e3_roller = RollingExact3Mer::new();
-            for c_idx in 0..centroid_len {
-                let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
-                    break;
-                };
-                self.step_residue(res, c_idx, &mut m5_roller, &mut e3_roller, &mut acc);
-            }
-        }
 
-        let mut accepted = self.has_short_bypass;
-        let mut best_score = PrefilterScore::default();
-        let c_len_usize = usize::from(centroid_len);
-        for (s_idx, &q_len) in self.query_lens.iter().enumerate() {
-            let best_diagonal_hits = if (acc.diag_presence_mask & (1u32 << s_idx)) != 0 {
-                acc.diag_hists[s_idx].max_hits()
-            } else {
-                0
-            };
-            let score = PrefilterScore {
-                best_diagonal_hits,
-                exact_3mer_hits: acc.e3_hits[s_idx],
-            };
-            let outcome = QueryKmerScorer::classify_score_for_lengths(
-                score,
-                usize::from(q_len),
-                c_len_usize,
-                min_pct_id,
-            );
-            if outcome.is_candidate() {
-                accepted = true;
-                let s = outcome.score();
-                if s > best_score {
-                    best_score = s;
-                }
-            }
-        }
-
-        (accepted, best_score)
+            (accepted, best_score)
+        })
     }
 
     #[inline]
@@ -1585,20 +1688,21 @@ impl Query3DiScorer {
             return PrefilterScore::default();
         }
 
-        let mut acc = PrefilterHitAccumulator::new();
-        let mut s5_roller = Rolling3Di5Mer::new();
-        let mut e3_roller = RollingExact3Di3Mer::new();
+        with_tls_prefilter_hit_acc(|acc| {
+            let mut s5_roller = Rolling3Di5Mer::new();
+            let mut e3_roller = RollingExact3Di3Mer::new();
 
-        for (t_idx, &st) in target_3di[..capped_t_len].iter().enumerate() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "capped_t_len <= usize::from(u16::MAX) guarantees t_idx fits in u16"
-            )]
-            let t_idx_u16 = t_idx as u16;
-            Self::step_state3di(ix, st, t_idx_u16, &mut s5_roller, &mut e3_roller, &mut acc);
-        }
+            for (t_idx, &st) in target_3di[..capped_t_len].iter().enumerate() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "capped_t_len <= usize::from(u16::MAX) guarantees t_idx fits in u16"
+                )]
+                let t_idx_u16 = t_idx as u16;
+                Self::step_state3di(ix, st, t_idx_u16, &mut s5_roller, &mut e3_roller, acc);
+            }
 
-        acc.into_score()
+            acc.resolve_score()
+        })
     }
 
     /// Scores a 5-bit packed `State3Di` slice directly in `O(L_T)` time with **zero heap allocations**.
@@ -1611,16 +1715,17 @@ impl Query3DiScorer {
             return PrefilterScore::default();
         }
 
-        let mut acc = PrefilterHitAccumulator::new();
-        let mut s5_roller = Rolling3Di5Mer::new();
-        let mut e3_roller = RollingExact3Di3Mer::new();
+        with_tls_prefilter_hit_acc(|acc| {
+            let mut s5_roller = Rolling3Di5Mer::new();
+            let mut e3_roller = RollingExact3Di3Mer::new();
 
-        let _ = visit_packed_3di_5bit(packed_3di, target_len, |t_idx, st| {
-            Self::step_state3di(ix, st, t_idx, &mut s5_roller, &mut e3_roller, &mut acc);
-            ControlFlow::Continue(())
-        });
+            let _ = visit_packed_3di_5bit(packed_3di, target_len, |t_idx, st| {
+                Self::step_state3di(ix, st, t_idx, &mut s5_roller, &mut e3_roller, acc);
+                ControlFlow::Continue(())
+            });
 
-        acc.into_score()
+            acc.resolve_score()
+        })
     }
 
     /// Evaluates a 5-bit packed `State3Di` slice against the structural prefilter threshold.
@@ -1784,5 +1889,53 @@ mod multi_scorer_tests {
             score_full.best_diagonal_hits,
             score_tail_only.best_diagonal_hits
         );
+    }
+
+    #[test]
+    fn tls_presence_masked_accumulators_preserve_parity_under_reentrant_and_varying_scorer_counts()
+    {
+        let q0 = parse_seq("MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCP");
+        let q1 = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVW");
+        let q2 = parse_seq("MGDVEKGKKIFIMKCSQCHTVEKGGKHKTGPNLHGLFGRKTGQAPGYSYTAANKNKGII");
+        let scorers = [
+            QueryKmerScorer::new(&q0),
+            QueryKmerScorer::new(&q1),
+            QueryKmerScorer::new(&q2),
+        ];
+        let multi_3 = MultiQueryKmerScorer::from_scorers(&scorers);
+        let multi_1 = MultiQueryKmerScorer::from_scorers(&scorers[2..3]);
+
+        let t_hit = pack_residues_5bit(&q2);
+        let t_hit_len = u16::try_from(q2.len()).expect("fits");
+        let empty_seq = parse_seq("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW");
+        let t_empty = pack_residues_5bit(&empty_seq);
+        let t_empty_len = u16::try_from(empty_seq.len()).expect("fits");
+
+        // Evaluate with 3 scorers (touching scorer 2), then immediately evaluate with 1 scorer and empty target:
+        let res_3 = multi_3.evaluate_packed_centroid(&t_hit, t_hit_len, 50);
+        let res_empty = multi_3.evaluate_packed_centroid(&t_empty, t_empty_len, 50);
+        let res_1 = multi_1.evaluate_packed_centroid(&t_hit, t_hit_len, 50);
+        assert!(res_3.0);
+        assert_eq!(res_empty, (false, super::PrefilterScore::default()));
+        assert_eq!(res_1, res_3);
+
+        // Verify re-entrant checkout fallback while TLS guard is held:
+        super::with_tls_multi_hit_acc(3, |outer_acc| {
+            outer_acc.e3_hits[0] = 99;
+            outer_acc.diag_presence_mask = 1;
+            outer_acc.diag_hists[0].record_hit(super::DiagonalBin::from_positions(
+                crate::types::CentroidPos(10),
+                crate::types::QueryPos(2),
+            ));
+            let nested = multi_3.evaluate_packed_centroid(&t_hit, t_hit_len, 50);
+            assert_eq!(nested, res_3);
+            assert_eq!(outer_acc.e3_hits[0], 99);
+        });
+        super::with_tls_prefilter_hit_acc(|outer_single| {
+            outer_single.exact_3mer_hits = 77;
+            let nested_single = scorers[2].score_packed_centroid(&t_hit, t_hit_len);
+            assert_eq!(nested_single, res_1.1);
+            assert_eq!(outer_single.exact_3mer_hits, 77);
+        });
     }
 }
