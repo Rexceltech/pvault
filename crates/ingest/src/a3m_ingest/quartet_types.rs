@@ -191,21 +191,21 @@ const FFINDEX_EVICT_WINDOW_BYTES: usize = 64 * 1024 * 1024;
 
 #[inline]
 pub(crate) fn map_readonly_optional(path: &Path) -> anyhow::Result<Option<Mmap>> {
-    Ok(map_readonly_file_and_mmap_optional(path)?.map(|(_, m)| m))
+    Ok(map_source_file_and_mmap_optional(path, false)?.map(|(_, m)| m))
 }
 
 #[inline]
-fn map_readonly_file_and_mmap_optional(path: &Path) -> anyhow::Result<Option<(File, Mmap)>> {
-    let file = File::open(path)?;
+fn map_source_file_and_mmap_optional(
+    path: &Path,
+    evict_source: bool,
+) -> anyhow::Result<Option<(File, Mmap)>> {
+    let file = pvault_storage::spool::open_source_file_for_stream(path, evict_source)?;
     let len = file.metadata()?.len();
     if len == 0 {
         return Ok(None);
     }
-    #[expect(
-        unsafe_code,
-        reason = "read-only mmap over immutable MMseqs2 ffindex file"
-    )]
-    // SAFETY: `file` is an immutable on-disk `MMseqs2` `ffindex` data or `.index` file.
+    #[expect(unsafe_code, reason = "read-only mmap over MMseqs2 ffindex file")]
+    // SAFETY: `file` is an on-disk `MMseqs2` `ffindex` data or `.index` file.
     let mmap = unsafe { Mmap::map(&file)? };
     Ok(Some((file, mmap)))
 }
@@ -236,20 +236,22 @@ pub(crate) struct FfindexRecordStream {
     cursor_offset: u64,
     evicted_index_offset: usize,
     evicted_data_offset: usize,
+    evict_source: bool,
     inline_hash: Option<Box<FfindexInlineHasher>>,
 }
 
 impl FfindexRecordStream {
     pub(crate) fn open(data_path: &Path, index_path: &Path) -> anyhow::Result<Self> {
+        let evict_source = pvault_storage::spool::evict_consumed_source_files_enabled();
         let data_modified = std::fs::metadata(data_path)
             .ok()
             .and_then(|m| m.modified().ok());
-        let data_mmap = map_readonly_file_and_mmap_optional(data_path)?;
+        let data_mmap = map_source_file_and_mmap_optional(data_path, evict_source)?;
         let data_file_len = data_mmap.as_ref().map_or(0, |(_, m)| m.len() as u64);
         if let Some((_, ref m)) = data_mmap {
             let _ = m.advise(Advice::Sequential);
         }
-        let index_mmap = map_readonly_file_and_mmap_optional(index_path)?;
+        let index_mmap = map_source_file_and_mmap_optional(index_path, evict_source)?;
         if let Some((_, ref m)) = index_mmap {
             let _ = m.advise(Advice::Sequential);
         }
@@ -270,24 +272,46 @@ impl FfindexRecordStream {
             cursor_offset: 0,
             evicted_index_offset: 0,
             evicted_data_offset: 0,
+            evict_source,
             inline_hash,
         })
     }
 
     #[inline]
     fn finalize_inline_hash_at_eof(&mut self) {
-        if let Some(mut state) = self.inline_hash.take() {
+        let finalized_hash = self.inline_hash.take().map(|mut state| {
             if let Some((_, ref data_mmap)) = self.data_mmap
                 && state.hashed_data_offset < data_mmap.len()
             {
                 state.hasher.update(&data_mmap[state.hashed_data_offset..]);
                 state.hashed_data_offset = data_mmap.len();
             }
-            let _ = pvault_storage::spool::record_completed_input_artifact(
-                &state.data_path,
-                self.data_file_len,
+            (
+                state.data_path,
                 state.data_modified,
                 state.hasher.finalize(),
+            )
+        });
+        if self.evict_source {
+            if let Some((data_file, data_mmap)) = self.data_mmap.take() {
+                drop(data_mmap);
+                pvault_storage::spool::punch_and_truncate_consumed_source_file(
+                    &data_file,
+                    self.data_file_len,
+                );
+            }
+            if let Some((idx_file, idx_mmap)) = self.index_mmap.take() {
+                let idx_len = idx_mmap.len() as u64;
+                drop(idx_mmap);
+                pvault_storage::spool::punch_and_truncate_consumed_source_file(&idx_file, idx_len);
+            }
+        }
+        if let Some((data_path, data_modified, digest)) = finalized_hash {
+            let _ = pvault_storage::spool::record_completed_input_artifact(
+                &data_path,
+                self.data_file_len,
+                data_modified,
+                digest,
             );
         }
     }
@@ -308,11 +332,13 @@ impl FfindexRecordStream {
             {
                 let page_end = self.index_cursor & !4095;
                 if page_end > self.evicted_index_offset {
-                    pvault_storage::spool::advise_dontneed_range(
-                        idx_file,
-                        self.evicted_index_offset as u64,
-                        (page_end - self.evicted_index_offset) as u64,
-                    );
+                    let off = self.evicted_index_offset as u64;
+                    let len = (page_end - self.evicted_index_offset) as u64;
+                    if self.evict_source {
+                        pvault_storage::spool::punch_or_evict_owned_spool_range(idx_file, off, len);
+                    } else {
+                        pvault_storage::spool::advise_dontneed_range(idx_file, off, len);
+                    }
                     self.evicted_index_offset = page_end;
                 }
             }
@@ -373,11 +399,15 @@ impl FfindexRecordStream {
             if start_usize.saturating_sub(self.evicted_data_offset) >= FFINDEX_EVICT_WINDOW_BYTES {
                 let page_end = start_usize & !4095;
                 if page_end > self.evicted_data_offset {
-                    pvault_storage::spool::advise_dontneed_range(
-                        data_file,
-                        self.evicted_data_offset as u64,
-                        (page_end - self.evicted_data_offset) as u64,
-                    );
+                    let off = self.evicted_data_offset as u64;
+                    let len = (page_end - self.evicted_data_offset) as u64;
+                    if self.evict_source {
+                        pvault_storage::spool::punch_or_evict_owned_spool_range(
+                            data_file, off, len,
+                        );
+                    } else {
+                        pvault_storage::spool::advise_dontneed_range(data_file, off, len);
+                    }
                     self.evicted_data_offset = page_end;
                 }
             }

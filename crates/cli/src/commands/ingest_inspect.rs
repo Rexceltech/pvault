@@ -25,6 +25,7 @@ pub(crate) fn cmd_ingest(
     explicit_p3d: Option<&std::path::Path>,
     compute_threads: usize,
 ) -> anyhow::Result<()> {
+    pvault_storage::spool::set_evict_consumed_source_files(args.evict_source);
     let source = IngestSource::resolve_multi(
         &args.input,
         args.format.into(),

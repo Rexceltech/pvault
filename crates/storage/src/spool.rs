@@ -126,6 +126,43 @@ pub fn punch_or_evict_owned_spool_range(file: &File, offset: u64, len: u64) {
 #[inline]
 pub fn punch_or_evict_owned_spool_range(_file: &File, _offset: u64, _len: u64) {}
 
+static EVICT_CONSUMED_SOURCE_FILES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables rolling `64 MiB` `FALLOC_FL_PUNCH_HOLE` block reclamation and EOF truncation
+/// on source input files as they are streamed during ingestion (`--evict-source`).
+#[inline]
+pub fn set_evict_consumed_source_files(enable: bool) {
+    EVICT_CONSUMED_SOURCE_FILES.store(enable, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` when source input file block reclamation (`--evict-source`) is active.
+#[inline]
+#[must_use]
+pub fn evict_consumed_source_files_enabled() -> bool {
+    EVICT_CONSUMED_SOURCE_FILES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Opens a source input file for streaming, requesting `O_RDWR` when `evict_source` is enabled so
+/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` and EOF truncation can reclaim disk blocks,
+/// falling back to read-only `File::open` if write access is unavailable.
+#[inline]
+pub fn open_source_file_for_stream(path: &Path, evict_source: bool) -> std::io::Result<File> {
+    if evict_source && let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(path) {
+        return Ok(file);
+    }
+    File::open(path)
+}
+
+/// Punches any remaining physical blocks in `[0..len)` and truncates `file` to `0` bytes at EOF.
+#[inline]
+pub fn punch_and_truncate_consumed_source_file(file: &File, len: u64) {
+    if len > 0 {
+        punch_or_evict_owned_spool_range(file, 0, len);
+    }
+    let _ = file.set_len(0);
+}
+
 /// Best-effort `fsync` on the parent directory of `target_path` after an atomic `rename(2)` so the
 /// updated directory entry is durable across power loss.
 #[inline]
@@ -889,7 +926,17 @@ const MAX_RECORDED_ARTIFACTS: usize = 64;
 struct CachedInputArtifactEntry {
     file_len: u64,
     modified: Option<std::time::SystemTime>,
+    disk_len: u64,
+    disk_modified: Option<std::time::SystemTime>,
     artifact: OwnedInputArtifact,
+}
+
+impl CachedInputArtifactEntry {
+    #[inline]
+    fn matches(&self, len: u64, mtime: Option<std::time::SystemTime>) -> bool {
+        (self.file_len == len && self.modified == mtime)
+            || (self.disk_len == len && self.disk_modified == mtime)
+    }
 }
 
 fn recorded_input_artifacts() -> &'static Mutex<HashMap<PathBuf, CachedInputArtifactEntry>> {
@@ -903,6 +950,12 @@ fn record_completed_artifact(
     modified: Option<std::time::SystemTime>,
     artifact: OwnedInputArtifact,
 ) {
+    let cur_meta = std::fs::metadata(&path).ok();
+    let disk_len = cur_meta.as_ref().map_or(file_len, std::fs::Metadata::len);
+    let disk_modified = cur_meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .or(modified);
     if let Ok(mut map) = recorded_input_artifacts().lock() {
         if map.len() >= MAX_RECORDED_ARTIFACTS && !map.contains_key(&path) {
             map.clear();
@@ -912,6 +965,8 @@ fn record_completed_artifact(
             CachedInputArtifactEntry {
                 file_len,
                 modified,
+                disk_len,
+                disk_modified,
                 artifact,
             },
         );
@@ -948,7 +1003,7 @@ pub fn has_recorded_input_artifact(path: &Path) -> bool {
         && let Ok(map) = recorded_input_artifacts().lock()
         && let Some(found) = map.get(path)
     {
-        found.file_len == len && found.modified == expected_mtime
+        found.matches(len, expected_mtime)
     } else {
         false
     }
@@ -976,8 +1031,7 @@ pub fn lookup_or_hash_input_artifact(path: &Path) -> OwnedInputArtifact {
     if let Some(len) = expected_len
         && let Ok(map) = recorded_input_artifacts().lock()
         && let Some(found) = map.get(path)
-        && found.file_len == len
-        && found.modified == expected_mtime
+        && found.matches(len, expected_mtime)
     {
         return found.artifact.clone();
     }
@@ -1035,14 +1089,18 @@ struct HashingFileReader {
     file: File,
     hasher: Sha256Hasher,
     byte_len: u64,
+    last_evicted_offset: u64,
+    evict_source: bool,
 }
 
 impl HashingFileReader {
-    fn new(file: File) -> Self {
+    fn new(file: File, evict_source: bool) -> Self {
         Self {
             file,
             hasher: Sha256Hasher::new(),
             byte_len: 0,
+            last_evicted_offset: 0,
+            evict_source,
         }
     }
 
@@ -1054,6 +1112,15 @@ impl HashingFileReader {
             }
         }
         let len = self.byte_len;
+        if self.evict_source {
+            punch_and_truncate_consumed_source_file(&self.file, len);
+        } else if len > self.last_evicted_offset {
+            advise_dontneed_range(
+                &self.file,
+                self.last_evicted_offset,
+                len - self.last_evicted_offset,
+            );
+        }
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1073,6 +1140,25 @@ impl Read for HashingFileReader {
         if n > 0 {
             self.hasher.update(&buf[..n]);
             self.byte_len += n as u64;
+            if self.byte_len.saturating_sub(self.last_evicted_offset)
+                >= DEFAULT_SPOOL_EVICT_WINDOW_BYTES
+            {
+                let evict_end = (self.byte_len / DEFAULT_SPOOL_EVICT_WINDOW_BYTES)
+                    * DEFAULT_SPOOL_EVICT_WINDOW_BYTES;
+                if evict_end > self.last_evicted_offset {
+                    let span_len = evict_end - self.last_evicted_offset;
+                    if self.evict_source {
+                        punch_or_evict_owned_spool_range(
+                            &self.file,
+                            self.last_evicted_offset,
+                            span_len,
+                        );
+                    } else {
+                        advise_dontneed_range(&self.file, self.last_evicted_offset, span_len);
+                    }
+                    self.last_evicted_offset = evict_end;
+                }
+            }
         }
         Ok(n)
     }
@@ -1092,7 +1178,8 @@ pub struct BufferedFileStream {
 
 impl BufferedFileStream {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let file = File::open(path)?;
+        let evict_source = evict_consumed_source_files_enabled();
+        let file = open_source_file_for_stream(path, evict_source)?;
         let modified = file.metadata().ok().and_then(|m| m.modified().ok());
         let is_gz_ext = path
             .extension()
@@ -1112,8 +1199,10 @@ impl BufferedFileStream {
         let path_owned = path.to_path_buf();
 
         let producer_handle = std::thread::spawn(move || {
-            let mut buffered =
-                BufReader::with_capacity(STREAM_BUF_CAPACITY, HashingFileReader::new(file));
+            let mut buffered = BufReader::with_capacity(
+                STREAM_BUF_CAPACITY,
+                HashingFileReader::new(file, evict_source),
+            );
             let is_gz_magic = buffered
                 .fill_buf()
                 .is_ok_and(|b| b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b);

@@ -90,22 +90,35 @@ fn vg_fixture() -> &'static VaultGroupBenchFixture {
     })
 }
 
+fn warm_reader_metadata_caches(
+    reader: &pvault_query::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>,
+    warm_taxonomy: bool,
+) {
+    let meta = reader.metadata();
+    for bucket in pvault_core::types::LengthBucket::ALL {
+        let _ = meta.bitmap_for_length_bucket(bucket);
+    }
+    if warm_taxonomy {
+        let mut full_bm = roaring::RoaringBitmap::new();
+        let n_seqs = u32::try_from(reader.index_view().header().num_seqs).unwrap_or(u32::MAX);
+        full_bm.insert_range(0..n_seqs);
+        let _ = meta.tax_and_superkingdom_summary_for_bitmap(&full_bm, 5, 4);
+    }
+}
+
+fn warm_u30_metadata_caches() {
+    static WARMED_U30: OnceLock<()> = OnceLock::new();
+    WARMED_U30.get_or_init(|| warm_reader_metadata_caches(common::uniref30_reader(), true));
+}
+
+fn warm_env_metadata_caches() {
+    static WARMED_ENV: OnceLock<()> = OnceLock::new();
+    WARMED_ENV.get_or_init(|| warm_reader_metadata_caches(common::envdb_reader(), false));
+}
+
 fn warm_vg_metadata_caches() {
-    static WARMED: OnceLock<()> = OnceLock::new();
-    WARMED.get_or_init(|| {
-        let u30 = common::uniref30_reader();
-        let env = common::envdb_reader();
-        for reader in [&u30, &env] {
-            let meta = reader.metadata();
-            for bucket in pvault_core::types::LengthBucket::ALL {
-                let _ = meta.bitmap_for_length_bucket(bucket);
-            }
-            let mut full_bm = roaring::RoaringBitmap::new();
-            let n_seqs = u32::try_from(reader.index_view().header().num_seqs).unwrap_or(u32::MAX);
-            full_bm.insert_range(0..n_seqs);
-            let _ = meta.tax_and_superkingdom_summary_for_bitmap(&full_bm, 5, 4);
-        }
-    });
+    warm_u30_metadata_caches();
+    warm_env_metadata_caches();
 }
 
 fn bench_vault_group_lookup(c: &mut Criterion) {
@@ -288,7 +301,6 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     }
     common::ensure_rayon_pool();
     let fx = vg_fixture();
-    warm_vg_metadata_caches();
     let combined_clusters = fx.u30_num_clusters + fx.env_num_clusters;
     let combined_seqs = fx.u30_num_seqs + fx.env_num_seqs;
 
@@ -306,6 +318,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         Some(Throughput::Elements(combined_clusters)),
     );
     centroid_grp.bench_function("u30_only", |b| {
+        warm_u30_metadata_caches();
         let grp = common::uniref30_single_group();
         b.iter(|| {
             let sum = grp
@@ -315,6 +328,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         });
     });
     centroid_grp.bench_function("envdb_only", |b| {
+        warm_env_metadata_caches();
         let grp = common::envdb_single_group();
         b.iter(|| {
             let sum = grp
@@ -324,6 +338,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         });
     });
     centroid_grp.bench_function("group_u30_envdb", |b| {
+        warm_vg_metadata_caches();
         let grp = common::u30_envdb_group();
         b.iter(|| {
             let sum = grp
@@ -344,6 +359,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     MeasurementTier::LargeCorpus
         .configure_group(&mut exact_grp, Some(Throughput::Elements(combined_seqs)));
     exact_grp.bench_function("u30_only", |b| {
+        warm_u30_metadata_caches();
         let grp = common::uniref30_single_group();
         b.iter(|| {
             let sum = grp
@@ -357,6 +373,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         });
     });
     exact_grp.bench_function("envdb_only", |b| {
+        warm_env_metadata_caches();
         let grp = common::envdb_single_group();
         b.iter(|| {
             let sum = grp
@@ -370,6 +387,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         });
     });
     exact_grp.bench_function("group_u30_envdb", |b| {
+        warm_vg_metadata_caches();
         let grp = common::u30_envdb_group();
         b.iter(|| {
             let sum = grp
@@ -571,6 +589,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         Some(Throughput::Elements(combined_clusters)),
     );
     cluster_grp.bench_function("u30_only", |b| {
+        warm_u30_metadata_caches();
         let grp = common::uniref30_single_group();
         b.iter(|| {
             let (sum, clusters) = grp
@@ -580,6 +599,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         });
     });
     cluster_grp.bench_function("envdb_only", |b| {
+        warm_env_metadata_caches();
         let grp = common::envdb_single_group();
         b.iter(|| {
             let (sum, clusters) = grp
@@ -589,6 +609,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         });
     });
     cluster_grp.bench_function("group_u30_envdb", |b| {
+        warm_vg_metadata_caches();
         let grp = common::u30_envdb_group();
         b.iter(|| {
             let (sum, clusters) = grp
@@ -610,6 +631,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     let mut fasta_grp = c.benchmark_group("vg_export_filtered_fasta_page50");
     MeasurementTier::LargeCorpus.configure_group(&mut fasta_grp, None);
     fasta_grp.bench_function("u30_only", |b| {
+        warm_u30_metadata_caches();
         let grp = common::uniref30_single_group();
         b.iter(|| {
             let bytes = grp
@@ -619,6 +641,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         });
     });
     fasta_grp.bench_function("envdb_only", |b| {
+        warm_env_metadata_caches();
         let grp = common::envdb_single_group();
         b.iter(|| {
             let bytes = grp
@@ -628,6 +651,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
         });
     });
     fasta_grp.bench_function("group_u30_envdb", |b| {
+        warm_vg_metadata_caches();
         let grp = common::u30_envdb_group();
         b.iter(|| {
             let bytes = grp
@@ -868,7 +892,6 @@ fn bench_vault_group_rm95_planner(c: &mut Criterion) {
         return;
     }
     common::ensure_rayon_pool();
-    warm_vg_metadata_caches();
 
     let broad_clade_spec =
         MetadataFilterSpec::parse_where(Some("clade = 'Bacteria' AND cys >= 12 AND pi >= 10.0"))

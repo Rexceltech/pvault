@@ -2285,24 +2285,75 @@ pub(crate) fn parse_colabfold_tsv_quartet_into_sink_with_limits<S: QuartetCluste
     limits: QuartetCorpusLimits,
     sink: &mut S,
 ) -> anyhow::Result<usize> {
-    if let ColabFoldQuartetLayout::ExprofileFfindex {
-        header_data,
-        header_index,
-        seq_data,
-        seq_index,
-        ..
-    } = quartet.layout()
-    {
-        if let Some(direct) = DirectFfindexCorpus::try_open(
-            &header_data,
-            &header_index,
-            &seq_data,
-            &seq_index,
-            limits,
-        )? {
+    if !pvault_storage::spool::evict_consumed_source_files_enabled() {
+        if let ColabFoldQuartetLayout::ExprofileFfindex {
+            header_data,
+            header_index,
+            seq_data,
+            seq_index,
+            ..
+        } = quartet.layout()
+        {
+            if let Some(direct) = DirectFfindexCorpus::try_open(
+                &header_data,
+                &header_index,
+                &seq_data,
+                &seq_index,
+                limits,
+            )? {
+                let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
+                let mut batch = CigarClusterBatch::new();
+                let source = BatchRecordSource::DirectFfindexMmap { corpus: &direct };
+                let mut cluster_count = 0usize;
+                loop {
+                    batch.clear();
+                    let eof = aln_stream.read_next_batch(&mut batch)?;
+                    if !batch.is_empty() {
+                        cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+                    }
+                    if eof {
+                        break;
+                    }
+                }
+                batch.clear();
+                direct.seq_dir().for_each_entry(|mid, span| {
+                    if !direct.is_visited(mid)
+                        && let Some(raw_seq) = direct.raw_seq_slice(span)
+                    {
+                        let seq_len = raw_seq
+                            .iter()
+                            .filter(|&&b| Residue::from_ascii(b).is_some())
+                            .count();
+                        if seq_len > 0 {
+                            batch.push_singleton_identity(mid, seq_len);
+                            if batch.should_flush() {
+                                cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+                                batch.clear();
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+                if !batch.is_empty() {
+                    cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+                    batch.clear();
+                }
+                direct.record_inline_input_artifacts();
+                return Ok(cluster_count);
+            }
+        } else if let Some(in_mem) =
+            InMemoryQuartetCorpus::try_load(&quartet.header, &quartet.seq, limits)?
+        {
             let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
             let mut batch = CigarClusterBatch::new();
-            let source = BatchRecordSource::DirectFfindexMmap { corpus: &direct };
+            let source = BatchRecordSource::InMemory {
+                hdr_arena: &in_mem.hdr_arena,
+                hdr_spans: &in_mem.hdr_spans,
+                hdr_index: &in_mem.hdr_index,
+                seq_arena: &in_mem.seq_arena,
+                seq_spans: &in_mem.seq_spans,
+                seq_index: &in_mem.seq_index,
+            };
             let mut cluster_count = 0usize;
             loop {
                 batch.clear();
@@ -2314,57 +2365,8 @@ pub(crate) fn parse_colabfold_tsv_quartet_into_sink_with_limits<S: QuartetCluste
                     break;
                 }
             }
-            batch.clear();
-            direct.seq_dir().for_each_entry(|mid, span| {
-                if !direct.is_visited(mid)
-                    && let Some(raw_seq) = direct.raw_seq_slice(span)
-                {
-                    let seq_len = raw_seq
-                        .iter()
-                        .filter(|&&b| Residue::from_ascii(b).is_some())
-                        .count();
-                    if seq_len > 0 {
-                        batch.push_singleton_identity(mid, seq_len);
-                        if batch.should_flush() {
-                            cluster_count += sink.emit_batch_from_source(&source, &batch)?;
-                            batch.clear();
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-            if !batch.is_empty() {
-                cluster_count += sink.emit_batch_from_source(&source, &batch)?;
-                batch.clear();
-            }
-            direct.record_inline_input_artifacts();
             return Ok(cluster_count);
         }
-    } else if let Some(in_mem) =
-        InMemoryQuartetCorpus::try_load(&quartet.header, &quartet.seq, limits)?
-    {
-        let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
-        let mut batch = CigarClusterBatch::new();
-        let source = BatchRecordSource::InMemory {
-            hdr_arena: &in_mem.hdr_arena,
-            hdr_spans: &in_mem.hdr_spans,
-            hdr_index: &in_mem.hdr_index,
-            seq_arena: &in_mem.seq_arena,
-            seq_spans: &in_mem.seq_spans,
-            seq_index: &in_mem.seq_index,
-        };
-        let mut cluster_count = 0usize;
-        loop {
-            batch.clear();
-            let eof = aln_stream.read_next_batch(&mut batch)?;
-            if !batch.is_empty() {
-                cluster_count += sink.emit_batch_from_source(&source, &batch)?;
-            }
-            if eof {
-                break;
-            }
-        }
-        return Ok(cluster_count);
     }
     parse_colabfold_tsv_quartet_bucketed_sequential_into_sink(quartet, spool_dir, sink)
 }
@@ -2790,5 +2792,81 @@ mod tests {
         assert_eq!(hdr_spooled.num_clusters, u64::from(num_clusters));
         assert_eq!(hdr_spooled.num_seqs, u64::from(total_seqs));
         assert_eq!(hdr_spooled.dataset_uuid, hdr_direct.dataset_uuid);
+
+        verify_evict_source_on_synthetic_quartet(
+            num_clusters,
+            members_per_cluster,
+            hdr_spooled.dataset_uuid,
+        );
+    }
+
+    struct ResetEvictGuard;
+    impl Drop for ResetEvictGuard {
+        fn drop(&mut self) {
+            pvault_storage::spool::set_evict_consumed_source_files(false);
+        }
+    }
+
+    fn verify_evict_source_on_synthetic_quartet(
+        num_clusters: u32,
+        members_per_cluster: u32,
+        expected_dataset_uuid: [u8; 16],
+    ) {
+        let evict_dir = tempfile::tempdir().unwrap();
+        let ep = evict_dir.path();
+        let evict_quartet = write_synthetic_envdb_quartet(ep, num_clusters, members_per_cluster);
+        let orig_seq_len = std::fs::metadata(&evict_quartet.seq).unwrap().len();
+        let orig_hdr_len = std::fs::metadata(&evict_quartet.header).unwrap().len();
+        let orig_aln_len = std::fs::metadata(&evict_quartet.aln).unwrap().len();
+        assert!(orig_seq_len > 0 && orig_hdr_len > 0 && orig_aln_len > 0);
+
+        pvault_storage::spool::set_evict_consumed_source_files(true);
+        let guard = ResetEvictGuard;
+
+        let evict_vault = ep.join("evicted.pvault");
+        let mut writer_evict =
+            VaultWriter::new(pvault_core::types::TopologyMode::Monolithic).with_spool_dir(ep);
+        let evict_clusters = parse_colabfold_tsv_quartet_into_writer_with_limits(
+            &evict_quartet,
+            ep,
+            QuartetCorpusLimits::default(),
+            &mut writer_evict,
+        )
+        .unwrap();
+        drop(guard);
+        assert_eq!(evict_clusters, num_clusters as usize);
+
+        for f in [
+            "colabfold_envdb_2023_seq",
+            "colabfold_envdb_2023_seq.index",
+            "colabfold_envdb_2023_seq_h",
+            "colabfold_envdb_2023_seq_h.index",
+            "colabfold_envdb_2023_aln",
+            "colabfold_envdb_2023_aln.index",
+        ] {
+            let meta = std::fs::metadata(ep.join(f)).unwrap();
+            assert_eq!(meta.len(), 0, "expected {f} to be truncated to 0 bytes");
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(meta.blocks(), 0, "expected {f} to have 0 physical blocks");
+            }
+        }
+
+        let seq_art = pvault_storage::spool::lookup_or_hash_input_artifact(&evict_quartet.seq);
+        let hdr_art = pvault_storage::spool::lookup_or_hash_input_artifact(&evict_quartet.header);
+        let aln_art = pvault_storage::spool::lookup_or_hash_input_artifact(&evict_quartet.aln);
+        assert_eq!(seq_art.byte_len.get(), orig_seq_len);
+        assert_eq!(hdr_art.byte_len.get(), orig_hdr_len);
+        assert_eq!(aln_art.byte_len.get(), orig_aln_len);
+        assert!(seq_art.sha256.is_some() && hdr_art.sha256.is_some() && aln_art.sha256.is_some());
+
+        writer_evict.finish(&evict_vault).unwrap();
+        let reader_evict = pvault_storage::reader::VaultReader::open(
+            pvault_storage::backend::LocalMmapStorage::open(&evict_vault).unwrap(),
+        )
+        .unwrap();
+        let hdr_evict = reader_evict.index_view().header();
+        assert_eq!(hdr_evict.dataset_uuid, expected_dataset_uuid);
     }
 }

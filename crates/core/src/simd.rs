@@ -3088,6 +3088,35 @@ pub fn step_score_only_row_uniform_scalar(
     state.h_left = h_left;
 }
 
+impl ScoreOnlySimdRowState<'_> {
+    #[inline]
+    fn step_scalar_tail(
+        &mut self,
+        c: usize,
+        inner_len: usize,
+        centroid_inner: &[Residue],
+        params: ScoreOnlySimdRowParams<'_>,
+    ) {
+        if c < inner_len {
+            let mut tail_state = ScoreOnlySimdRowState {
+                prev_h_diag: self.prev_h_diag,
+                e_val: self.e_val,
+                h_left: self.h_left,
+                h_row: &mut self.h_row[c..=inner_len],
+                f_row: &mut self.f_row[c..=inner_len],
+            };
+            step_score_only_row_uniform_scalar(
+                &centroid_inner[c..inner_len],
+                params,
+                &mut tail_state,
+            );
+            self.prev_h_diag = tail_state.prev_h_diag;
+            self.e_val = tail_state.e_val;
+            self.h_left = tail_state.h_left;
+        }
+    }
+}
+
 /// Evaluates the `0..centroid_inner.len()` main columns of a score-only uniform-gap Gotoh DP row
 /// using `x86_64` `AVX2` (8-lane `i32` + 3-step Kogge-Stone tropical prefix scan), `wasm32` `simd128`
 /// (4-lane `i32` + 2-step Kogge-Stone prefix scan), or [`step_score_only_row_uniform_scalar`]
@@ -3113,6 +3142,35 @@ pub fn step_score_only_row_uniform_simd(
     {
         step_score_only_row_uniform_scalar(centroid_inner, params, state);
     }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kogge_stone_e_scan_avx2(
+    v_open: core::arch::x86_64::__m256i,
+    v_e_prev: core::arch::x86_64::__m256i,
+    v_e_ext: core::arch::x86_64::__m256i,
+    v_2e_ext: core::arch::x86_64::__m256i,
+    v_4e_ext: core::arch::x86_64::__m256i,
+    v_neg_inf: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_alignr_epi8, _mm256_max_epi32, _mm256_permute2x128_si256,
+    };
+    let a = _mm256_alignr_epi8::<12>(v_open, _mm256_permute2x128_si256::<0x21>(v_e_prev, v_open));
+    let a_ext = _mm256_add_epi32(a, v_e_ext);
+    let t1 = _mm256_alignr_epi8::<12>(a_ext, _mm256_permute2x128_si256::<0x21>(v_neg_inf, a_ext));
+    let s1 = _mm256_max_epi32(a, t1);
+    let s1_ext2 = _mm256_add_epi32(s1, v_2e_ext);
+    let t2 = _mm256_alignr_epi8::<8>(
+        s1_ext2,
+        _mm256_permute2x128_si256::<0x21>(v_neg_inf, s1_ext2),
+    );
+    let s2 = _mm256_max_epi32(s1, t2);
+    let s2_ext4 = _mm256_add_epi32(s2, v_4e_ext);
+    let t4 = _mm256_permute2x128_si256::<0x20>(v_neg_inf, s2_ext4);
+    _mm256_max_epi32(s2, t4)
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -3157,9 +3215,7 @@ fn step_score_only_row_uniform_avx2(
         let f_ptr = state.f_row.as_mut_ptr();
         let scores_ptr = params.scores_q.as_ptr();
 
-        // SAFETY: `target_feature = "avx2"` is enabled on this `x86_64` build. `params.scores_q`
-        // is a `[i8; 26]` array (`Residue::COUNT == 26`), so unaligned 16-byte loads at offset `0`
-        // (`0..16`) and offset `10` (`10..26`) are strictly in-bounds.
+        // SAFETY: `target_feature = "avx2"` is enabled; `scores_q` has 26 bytes so offsets 0 and 10 are in-bounds.
         unsafe {
             let lut_lo_raw = _mm_loadu_si128(scores_ptr.cast::<__m128i>());
             let lut_hi_raw =
@@ -3214,30 +3270,10 @@ fn step_score_only_row_uniform_avx2(
 
                     let diag = _mm256_add_epi32(h_diag, v_sub);
                     let v_curr = _mm256_max_epi32(diag, f_curr);
-
                     let v_open = _mm256_add_epi32(v_curr, v_e_open);
-                    let a = _mm256_alignr_epi8::<12>(
-                        v_open,
-                        _mm256_permute2x128_si256::<0x21>(v_e_prev, v_open),
+                    let e_vec = kogge_stone_e_scan_avx2(
+                        v_open, v_e_prev, v_e_ext, v_2e_ext, v_4e_ext, v_neg_inf,
                     );
-
-                    let a_ext = _mm256_add_epi32(a, v_e_ext);
-                    let t1 = _mm256_alignr_epi8::<12>(
-                        a_ext,
-                        _mm256_permute2x128_si256::<0x21>(v_neg_inf, a_ext),
-                    );
-                    let s1 = _mm256_max_epi32(a, t1);
-
-                    let s1_ext2 = _mm256_add_epi32(s1, v_2e_ext);
-                    let t2 = _mm256_alignr_epi8::<8>(
-                        s1_ext2,
-                        _mm256_permute2x128_si256::<0x21>(v_neg_inf, s1_ext2),
-                    );
-                    let s2 = _mm256_max_epi32(s1, t2);
-
-                    let s2_ext4 = _mm256_add_epi32(s2, v_4e_ext);
-                    let t4 = _mm256_permute2x128_si256::<0x20>(v_neg_inf, s2_ext4);
-                    let e_vec = _mm256_max_epi32(s2, t4);
 
                     let h_curr = _mm256_max_epi32(v_curr, e_vec);
                     _mm256_storeu_si256(h_ptr.add(c + 1).cast::<__m256i>(), h_curr);
@@ -3261,20 +3297,7 @@ fn step_score_only_row_uniform_avx2(
     state.prev_h_diag = prev_h_diag;
     state.e_val = e_val;
     state.h_left = h_left;
-
-    if c < inner_len {
-        let mut tail_state = ScoreOnlySimdRowState {
-            prev_h_diag: state.prev_h_diag,
-            e_val: state.e_val,
-            h_left: state.h_left,
-            h_row: &mut state.h_row[c..=inner_len],
-            f_row: &mut state.f_row[c..=inner_len],
-        };
-        step_score_only_row_uniform_scalar(&centroid_inner[c..inner_len], params, &mut tail_state);
-        state.prev_h_diag = tail_state.prev_h_diag;
-        state.e_val = tail_state.e_val;
-        state.h_left = tail_state.h_left;
-    }
+    state.step_scalar_tail(c, inner_len, centroid_inner, params);
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -3371,20 +3394,7 @@ fn step_score_only_row_uniform_wasm_simd128(
     state.prev_h_diag = prev_h_diag;
     state.e_val = e_val;
     state.h_left = h_left;
-
-    if c < inner_len {
-        let mut tail_state = ScoreOnlySimdRowState {
-            prev_h_diag: state.prev_h_diag,
-            e_val: state.e_val,
-            h_left: state.h_left,
-            h_row: &mut state.h_row[c..=inner_len],
-            f_row: &mut state.f_row[c..=inner_len],
-        };
-        step_score_only_row_uniform_scalar(&centroid_inner[c..inner_len], params, &mut tail_state);
-        state.prev_h_diag = tail_state.prev_h_diag;
-        state.e_val = tail_state.e_val;
-        state.h_left = tail_state.h_left;
-    }
+    state.step_scalar_tail(c, inner_len, centroid_inner, params);
 }
 
 /// Branchless 16-lane `u16` bitmask hit accumulator (`INV-KMER-MULTISCORER-L1-1`).
@@ -4068,10 +4078,10 @@ mod tests {
                 }
             }
         }
-        for lane in 0..16 {
+        for (lane, slot) in expected.iter_mut().enumerate() {
             for _ in 0..=lane {
                 counter.accumulate_mask(1u16 << lane);
-                expected[lane] += 1;
+                *slot += 1;
             }
         }
         counter.store_into(&mut out);

@@ -303,6 +303,9 @@ pub(crate) struct IngestArgs {
     /// Compression codec for Section 4 description pages (`none`, `lz4`, or `zstd`)
     #[arg(long, value_enum, default_value_t = CliHeaderCodec::Lz4)]
     pub(crate) header_codec: CliHeaderCodec,
+    /// Reclaim source input file disk blocks (`64 MiB` `FALLOC_FL_PUNCH_HOLE`) and truncate at EOF as streams complete
+    #[arg(long)]
+    pub(crate) evict_source: bool,
     #[command(flatten)]
     pub(crate) provenance: ProvenanceCliOpts,
 }

@@ -913,8 +913,8 @@ pub struct MultiQueryKmerScorer {
     query_lens: Vec<u16>,
     union_e3_bits: Box<[u64; Exact3Mer::BITSET_WORDS]>,
     union_m5_bits: Box<[u64; Murphy5Mer::BITSET_WORDS]>,
-    e3_masks_lo: Box<[u16; Exact3Mer::SPACE]>,
-    e3_masks_hi: Option<Box<[u16; Exact3Mer::SPACE]>>,
+    e3_masks_lo: Box<[u16]>,
+    e3_masks_hi: Option<Box<[u16]>>,
     m5_head_offsets: Vec<u32>,
     m5_postings: Vec<MultiKmerPosting>,
 }
@@ -1036,8 +1036,9 @@ impl MultiQueryKmerScorer {
         let query_lens: Vec<u16> = indexed.iter().map(|ix| ix.query_len.get()).collect();
         let mut union_e3_bits = Box::new([0u64; Exact3Mer::BITSET_WORDS]);
         let mut union_m5_bits = Box::new([0u64; Murphy5Mer::BITSET_WORDS]);
-        let mut e3_masks_lo = Box::new([0u16; Exact3Mer::SPACE]);
-        let mut e3_masks_hi = (indexed.len() > 16).then(|| Box::new([0u16; Exact3Mer::SPACE]));
+        let mut e3_masks_lo = vec![0u16; Exact3Mer::SPACE].into_boxed_slice();
+        let mut e3_masks_hi =
+            (indexed.len() > 16).then(|| vec![0u16; Exact3Mer::SPACE].into_boxed_slice());
 
         for (s_idx, ix) in indexed.iter().enumerate() {
             if s_idx < 16 {
