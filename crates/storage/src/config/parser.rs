@@ -83,6 +83,22 @@ const ENV_KEY_MAPPINGS: &[(&str, &str)] = &[
         "query.multimer_decode_min_grain",
     ),
     (
+        "PVAULT_COMPUTE_MAX_IN_FLIGHT",
+        "server.compute_max_in_flight",
+    ),
+    (
+        "PVAULT_COMPUTE_MAX_QUEUED_REQUESTS",
+        "server.compute_max_queued_requests",
+    ),
+    (
+        "PVAULT_COMPUTE_MAX_QUEUED_BODY_BYTES",
+        "server.compute_max_queued_body_bytes",
+    ),
+    (
+        "PVAULT_COMPUTE_QUEUE_TIMEOUT_MS",
+        "server.compute_queue_timeout_ms",
+    ),
+    (
         "PVAULT_TICKET_CACHE_MAX_BYTES",
         "server.ticket_cache_max_bytes",
     ),
@@ -257,6 +273,22 @@ impl ServerResourceConfig {
         origin: &str,
     ) -> Result<bool, ResourceConfigError> {
         match key {
+            "compute_max_in_flight" | "server.compute_max_in_flight" => {
+                self.compute_max_in_flight
+                    .apply_override(parse_thread_count(key, raw_val, origin)?, source);
+            }
+            "compute_max_queued_requests" | "server.compute_max_queued_requests" => {
+                self.compute_max_queued_requests
+                    .apply_override(parse_item_ceiling(key, raw_val, origin)?, source);
+            }
+            "compute_max_queued_body_bytes" | "server.compute_max_queued_body_bytes" => {
+                self.compute_max_queued_body_bytes
+                    .apply_override(parse_byte_budget(key, raw_val, origin)?, source);
+            }
+            "compute_queue_timeout_ms" | "server.compute_queue_timeout_ms" => {
+                self.compute_queue_timeout_ms
+                    .apply_override(parse_item_ceiling(key, raw_val, origin)?, source);
+            }
             "ticket_cache_max_bytes" | "server.ticket_cache_max_bytes" => {
                 self.ticket_cache_max_bytes
                     .apply_override(parse_byte_budget(key, raw_val, origin)?, source);
@@ -556,6 +588,38 @@ mod tests {
             cfg.ingest.syncmer_transpose_bytes.get(),
             ByteBudget::from_mib(1024)
         );
+        assert_eq!(cfg.server.compute_max_in_flight.get().get(), 8);
+        assert_eq!(cfg.server.compute_max_queued_requests.get().get(), 128);
+        assert_eq!(
+            cfg.server.compute_max_queued_body_bytes.get(),
+            ByteBudget::from_mib(256)
+        );
+        assert_eq!(cfg.server.compute_queue_timeout_ms.get().get(), 15_000);
+
+        // Cgroup memory-constrained 16-core container (1 GiB RAM -> 4 max in flight, 64 queued, 64 MiB body budget)
+        let constrained_topo = HardwareTopology {
+            physical_cores: ThreadCount::new_const(16),
+            logical_threads: ThreadCount::new_const(32),
+            host_total_memory: ByteBudget::from_gib(64),
+            host_available_memory: ByteBudget::from_gib(60),
+            cgroup_memory_max: Some(ByteBudget::from_gib(1)),
+            effective_memory: ByteBudget::from_gib(1),
+            l3_cache_bytes: ByteBudget::from_mib(32),
+        };
+        let constrained_cfg = PvaultResourceConfig::from_hardware(constrained_topo);
+        assert_eq!(constrained_cfg.server.compute_max_in_flight.get().get(), 4);
+        assert_eq!(
+            constrained_cfg
+                .server
+                .compute_max_queued_requests
+                .get()
+                .get(),
+            64
+        );
+        assert_eq!(
+            constrained_cfg.server.compute_max_queued_body_bytes.get(),
+            ByteBudget::from_mib(64)
+        );
     }
 
     #[test]
@@ -572,6 +636,10 @@ mod tests {
             query_task_target_residues = 32768
 
             [server]
+            compute_max_in_flight = 10
+            compute_max_queued_requests = 256
+            compute_max_queued_body_bytes = "192MiB"
+            compute_queue_timeout_ms = 25000
             ticket_cache_max_bytes = "128MiB"
             ticket_cache_max_entries = 64
         "#;
@@ -588,10 +656,35 @@ mod tests {
             ByteBudget::from_mib(768)
         );
         assert_eq!(cfg.query.query_task_target_residues.get().get(), 32_768);
+        assert_eq!(cfg.server.compute_max_in_flight.get().get(), 10);
+        assert_eq!(cfg.server.compute_max_queued_requests.get().get(), 256);
+        assert_eq!(
+            cfg.server.compute_max_queued_body_bytes.get(),
+            ByteBudget::from_mib(192)
+        );
+        assert_eq!(cfg.server.compute_queue_timeout_ms.get().get(), 25_000);
         assert_eq!(
             cfg.server.ticket_cache_max_bytes.get(),
             ByteBudget::from_mib(128)
         );
+
+        // Guardrail clamping on out-of-range [server] compute values
+        let clamp_doc = r#"
+            [server]
+            compute_max_in_flight = 1
+            compute_max_queued_requests = 4
+            compute_max_queued_body_bytes = "1MiB"
+            compute_queue_timeout_ms = 100
+        "#;
+        cfg.apply_toml_str(clamp_doc, Path::new("pvault.toml"))
+            .unwrap();
+        assert_eq!(cfg.server.compute_max_in_flight.get().get(), 2);
+        assert_eq!(cfg.server.compute_max_queued_requests.get().get(), 16);
+        assert_eq!(
+            cfg.server.compute_max_queued_body_bytes.get(),
+            ByteBudget::from_mib(8)
+        );
+        assert_eq!(cfg.server.compute_queue_timeout_ms.get().get(), 1_000);
 
         // CLI overrides must win over ConfigFile.
         let cli = CliResourceOverrides {

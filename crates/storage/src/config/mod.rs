@@ -337,9 +337,17 @@ impl QueryResourceConfig {
     }
 }
 
-/// Server & MCP in-memory cache ceilings and dataset routing (`[server]` section in `pvault.toml`).
+/// Server & MCP in-memory cache ceilings, compute admission guards, and dataset routing (`[server]` section in `pvault.toml`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerResourceConfig {
+    /// Maximum concurrent blocking/Rayon server tasks in flight (`compute_max_in_flight`, `PVAULT_COMPUTE_MAX_IN_FLIGHT`).
+    pub compute_max_in_flight: SourcedValue<ThreadCount>,
+    /// Maximum requests waiting in the compute admission queue (`compute_max_queued_requests`, `PVAULT_COMPUTE_MAX_QUEUED_REQUESTS`).
+    pub compute_max_queued_requests: SourcedValue<ItemCountCeiling>,
+    /// Maximum cumulative request body bytes waiting in the compute admission queue (`compute_max_queued_body_bytes`, `PVAULT_COMPUTE_MAX_QUEUED_BODY_BYTES`).
+    pub compute_max_queued_body_bytes: SourcedValue<ByteBudget>,
+    /// Maximum queue wait timeout in milliseconds before returning HTTP 503 (`compute_queue_timeout_ms`, `PVAULT_COMPUTE_QUEUE_TIMEOUT_MS`).
+    pub compute_queue_timeout_ms: SourcedValue<ItemCountCeiling>,
     /// `ColabFold` ticket cache byte ceiling (`ticket_cache_max_bytes`, `PVAULT_TICKET_CACHE_MAX_BYTES`).
     pub ticket_cache_max_bytes: SourcedValue<ByteBudget>,
     /// `ColabFold` ticket cache item count ceiling (`ticket_cache_max_entries`, `PVAULT_TICKET_CACHE_MAX_ENTRIES`).
@@ -357,7 +365,63 @@ pub struct ServerResourceConfig {
 }
 
 impl ServerResourceConfig {
+    #[must_use]
+    pub(super) fn from_hardware(topology: HardwareTopology) -> Self {
+        let eff_mem = topology.effective_memory.as_u64();
+        let mib = 1024 * 1024;
+
+        let mem_threads = usize::try_from(eff_mem / (256 * mib)).unwrap_or(256).max(2);
+        let max_in_flight_raw = topology.physical_cores.get().min(mem_threads).clamp(2, 256);
+        let compute_max_in_flight = ThreadCount::new_const(max_in_flight_raw);
+        let compute_max_queued_requests =
+            ItemCountCeiling::new_const(max_in_flight_raw.saturating_mul(16).clamp(64, 512));
+        let compute_max_queued_body_bytes =
+            ByteBudget::new_const((eff_mem / 64).clamp(64 * mib, 256 * mib));
+        let compute_queue_timeout_ms = ItemCountCeiling::new_const(15_000);
+
+        let ticket_cache_bytes = ByteBudget::new_const((eff_mem / 32).clamp(32 * mib, 512 * mib));
+        let mcp_cache_bytes = ByteBudget::new_const((eff_mem / 64).clamp(16 * mib, 256 * mib));
+
+        Self {
+            compute_max_in_flight: SourcedValue::hardware_default(compute_max_in_flight),
+            compute_max_queued_requests: SourcedValue::hardware_default(
+                compute_max_queued_requests,
+            ),
+            compute_max_queued_body_bytes: SourcedValue::hardware_default(
+                compute_max_queued_body_bytes,
+            ),
+            compute_queue_timeout_ms: SourcedValue::hardware_default(compute_queue_timeout_ms),
+            ticket_cache_max_bytes: SourcedValue::hardware_default(ticket_cache_bytes),
+            ticket_cache_max_entries: SourcedValue::hardware_default(ItemCountCeiling::new_const(
+                128,
+            )),
+            mcp_result_cache_max_bytes: SourcedValue::hardware_default(mcp_cache_bytes),
+            mcp_result_cache_max_entries: SourcedValue::hardware_default(
+                ItemCountCeiling::new_const(256),
+            ),
+            default_vault: SourcedValue::hardware_default(None),
+            vault_groups: SourcedValue::hardware_default(vec![VaultGroupSpec::default_all()]),
+        }
+    }
+
     pub(super) fn clamp_guardrails(&mut self) {
+        self.compute_max_in_flight.value = self
+            .compute_max_in_flight
+            .value
+            .clamp_threads(ThreadCount::new_const(2), ThreadCount::new_const(256));
+        self.compute_max_queued_requests.value =
+            self.compute_max_queued_requests.value.clamp_items(
+                ItemCountCeiling::new_const(16),
+                ItemCountCeiling::new_const(16_384),
+            );
+        self.compute_max_queued_body_bytes.value = self
+            .compute_max_queued_body_bytes
+            .value
+            .clamp_budget(ByteBudget::from_mib(8), ByteBudget::from_gib(2));
+        self.compute_queue_timeout_ms.value = self.compute_queue_timeout_ms.value.clamp_items(
+            ItemCountCeiling::new_const(1_000),
+            ItemCountCeiling::new_const(120_000),
+        );
         self.ticket_cache_max_bytes.value = self
             .ticket_cache_max_bytes
             .value
@@ -438,9 +502,6 @@ impl PvaultResourceConfig {
         let syncmer_transpose_bytes =
             ByteBudget::new_const((eff_mem / 16).clamp(128 * mib, 1024 * mib));
 
-        let ticket_cache_bytes = ByteBudget::new_const((eff_mem / 32).clamp(32 * mib, 512 * mib));
-        let mcp_cache_bytes = ByteBudget::new_const((eff_mem / 64).clamp(16 * mib, 256 * mib));
-
         Self {
             topology,
             config_file_path: None,
@@ -473,18 +534,7 @@ impl PvaultResourceConfig {
                     ItemCountCeiling::new_const(8),
                 ),
             },
-            server: ServerResourceConfig {
-                ticket_cache_max_bytes: SourcedValue::hardware_default(ticket_cache_bytes),
-                ticket_cache_max_entries: SourcedValue::hardware_default(
-                    ItemCountCeiling::new_const(128),
-                ),
-                mcp_result_cache_max_bytes: SourcedValue::hardware_default(mcp_cache_bytes),
-                mcp_result_cache_max_entries: SourcedValue::hardware_default(
-                    ItemCountCeiling::new_const(256),
-                ),
-                default_vault: SourcedValue::hardware_default(None),
-                vault_groups: SourcedValue::hardware_default(vec![VaultGroupSpec::default_all()]),
-            },
+            server: ServerResourceConfig::from_hardware(topology),
         }
     }
 
