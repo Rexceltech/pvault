@@ -8,10 +8,33 @@ use super::{
     init_trace_first_row, step_pass1_row_score_only_entropy, step_pass1_row_score_only_uniform,
     step_trace_row_entropy_weighted, step_trace_row_uniform_gaps, traceback_affine_dp,
 };
-use crate::blosum::BLOSUM62_SCORES;
+use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use crate::delta::{compute_alignment_stats, extract_delta};
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta};
+use std::sync::LazyLock;
+
+/// Precomputed $20 \times 20$ BLOSUM62 conditional target probability table
+/// `q(a | b) = p_a * 2^(S_BLOSUM62(a, b) / 2) / sum_{a'} p_{a'} * 2^(S_BLOSUM62(a', b) / 2)`
+/// indexed as `BLOSUM62_CONDITIONAL_PROB[b][a]` for observed amino acid `b` and target amino acid `a`
+/// (Altschul et al. 1997, Eq. 2).
+static BLOSUM62_CONDITIONAL_PROB: LazyLock<[[f32; 20]; 20]> = LazyLock::new(|| {
+    let mut table = [[0.0f32; 20]; 20];
+    for (b, row_out) in table.iter_mut().enumerate() {
+        let mut unnorm = [0.0f32; 20];
+        let mut norm = 0.0f32;
+        for a in 0..20 {
+            let w = BLOSUM62_BG_PROBS[a] * (f32::from(BLOSUM62_SCORES[a][b]) * 0.5).exp2();
+            unnorm[a] = w;
+            norm += w;
+        }
+        let inv_norm = if norm > 0.0 { 1.0 / norm } else { 0.05 };
+        for (a, slot) in row_out.iter_mut().enumerate() {
+            *slot = unnorm[a] * inv_norm;
+        }
+    }
+    table
+});
 
 /// Contiguous position-specific scoring matrix (PSSM) profile (`L_query * 20` signed `i8` log-odds bytes)
 /// synthesized from the query and Pass-1 aligned centroid sequences.
@@ -42,14 +65,58 @@ impl QueryPssmProfile {
         &self.rows[q_idx]
     }
 
-    /// Synthesizes a `QueryPssmProfile` directly from `query` and the top aligned Pass-1 centroids
-    /// (`(centroid_residues, query_to_centroid_delta, pct_id)`) without touching Section 5 `.pvpack`.
+    /// Synthesizes a single PSSM column row from observed column amino acid counts using
+    /// PSI-BLAST probability-space pseudocount blending (Altschul et al. 1997, Eq. 2):
+    /// `g_{c,a} = sum_b f_{c,b} * q(a | b)`, `Q_{c,a} = (alpha * f_{c,a} + beta * g_{c,a}) / (alpha + beta)`,
+    /// and half-bit log-odds `round(2 * log2(Q_{c,a} / p_a))` clamped to `[-12, 15]`.
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         reason = "Blended log-odds score is explicitly clamped to [-12, 15] before casting to i8"
     )]
+    pub fn column_from_counts(
+        q_res: Residue,
+        col_counts: &[u16; Residue::COUNT],
+    ) -> [i8; Residue::COUNT] {
+        const BETA_PSEUDOCOUNT: f32 = 10.0;
+        let total_obs: u32 = col_counts[..20].iter().map(|&c| u32::from(c)).sum();
+        if total_obs == 0 {
+            return BLOSUM62_SCORES[q_res.as_usize()];
+        }
+        let total_f = total_obs as f32;
+        let alpha = (total_f - 1.0).max(1.0);
+        let inv_alpha_beta = 1.0 / (alpha + BETA_PSEUDOCOUNT);
+
+        let mut f_obs = [0.0f32; 20];
+        for (b, slot) in f_obs.iter_mut().enumerate() {
+            *slot = f32::from(col_counts[b]) / total_f;
+        }
+
+        let q_cond = &*BLOSUM62_CONDITIONAL_PROB;
+        let mut g_pseudo = [0.0f32; 20];
+        for (b, &f_b) in f_obs.iter().enumerate() {
+            if f_b > 0.0 {
+                let cond_row = &q_cond[b];
+                for (a, g_slot) in g_pseudo.iter_mut().enumerate() {
+                    *g_slot += f_b * cond_row[a];
+                }
+            }
+        }
+
+        let mut row = BLOSUM62_SCORES[q_res.as_usize()];
+        for a in 0..20 {
+            let q_blend = (alpha * f_obs[a] + BETA_PSEUDOCOUNT * g_pseudo[a]) * inv_alpha_beta;
+            let p_a = BLOSUM62_BG_PROBS[a].max(1e-6);
+            let log_odds_half_bits = 2.0 * (q_blend.max(1e-9) / p_a).log2();
+            row[a] = log_odds_half_bits.round().clamp(-12.0, 15.0) as i8;
+        }
+        row
+    }
+
+    /// Synthesizes a `QueryPssmProfile` directly from `query` and the top aligned Pass-1 centroids
+    /// (`(centroid_residues, query_to_centroid_delta, pct_id)`) without touching Section 5 `.pvpack`.
+    #[must_use]
     pub fn from_pass1_centroids(
         query: &[Residue],
         pass1_centroids: &[(&[Residue], &SequenceDelta, u8)],
@@ -112,27 +179,12 @@ impl QueryPssmProfile {
         let mut rows = Vec::with_capacity(q_len);
         for (q_idx, &q_res) in query.iter().enumerate() {
             let col_counts = &counts[q_idx];
-            let total_obs: u32 = col_counts.iter().map(|&c| u32::from(c)).sum();
+            let total_obs: u32 = col_counts[..20].iter().map(|&c| u32::from(c)).sum();
             if total_obs <= 2 {
                 rows.push(BLOSUM62_SCORES[q_res.as_usize()]);
-                continue;
+            } else {
+                rows.push(Self::column_from_counts(q_res, col_counts));
             }
-            let total_f = total_obs as f32;
-            let mut row = [0i8; Residue::COUNT];
-            for (target_aa, slot) in row.iter_mut().enumerate() {
-                let mut weighted_blosum = 0.0f32;
-                for (obs_aa, &obs_cnt) in col_counts.iter().enumerate() {
-                    if obs_cnt > 0 {
-                        weighted_blosum += (f32::from(obs_cnt) / total_f)
-                            * f32::from(BLOSUM62_SCORES[obs_aa][target_aa]);
-                    }
-                }
-                let base_score = f32::from(BLOSUM62_SCORES[q_res.as_usize()][target_aa]);
-                let alpha = ((total_f - 2.0) / (total_f + 4.0)).clamp(0.15, 0.75);
-                let blended = (1.0 - alpha) * base_score + alpha * weighted_blosum;
-                *slot = blended.round().clamp(-12.0, 15.0) as i8;
-            }
-            rows.push(row);
         }
 
         Self { rows }
@@ -437,4 +489,51 @@ fn align_pssm_with_trace_into_scratch_with_options(
         aln.core_pct_id = aln.compute_core_pct_id(bins);
     }
     aln
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOSUM62_CONDITIONAL_PROB, QueryPssmProfile};
+    use crate::blosum::BLOSUM62_SCORES;
+    use crate::types::Residue;
+
+    #[test]
+    fn probability_space_pseudocount_blending_satisfies_normalization_and_jensen_inequality() {
+        let q_cond = &*BLOSUM62_CONDITIONAL_PROB;
+        for (b, row) in q_cond.iter().enumerate() {
+            let sum: f32 = row.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-5,
+                "Conditional target distribution q(. | {b}) must sum to 1.0, got {sum}"
+            );
+        }
+
+        // Mixed column: 50% I (4 counts) and 50% V (4 counts).
+        // Under linear score averaging, score(I) <= 0.5 * S(I,I) + 0.5 * S(V,I) = 0.5 * (4 + 3) = 3.5 -> 4,
+        // and score(V) <= 0.5 * S(I,V) + 0.5 * S(V,V) = 0.5 * (3 + 4) = 3.5 -> 4.
+        // Under probability-space blending (Altschul et al. 1997 Eq. 2), Q_{c,I} and Q_{c,V} yield
+        // log-odds +5 for both I and V (exceeding the linear score average +4), while preserving
+        // non-negative score for hydrophobic L and strongly disfavoring charged D.
+        let mut counts = [0u16; Residue::COUNT];
+        counts[Residue::I.as_usize()] = 6;
+        counts[Residue::V.as_usize()] = 6;
+        let row = QueryPssmProfile::column_from_counts(Residue::I, &counts);
+
+        let i_idx = Residue::I.as_usize();
+        let v_idx = Residue::V.as_usize();
+        let linear_i = (BLOSUM62_SCORES[i_idx][i_idx] + BLOSUM62_SCORES[v_idx][i_idx] + 1) / 2;
+        let linear_v = (BLOSUM62_SCORES[i_idx][v_idx] + BLOSUM62_SCORES[v_idx][v_idx] + 1) / 2;
+        assert!(
+            row[i_idx] > linear_i,
+            "Probability-space blended score for I ({}) on 50% I / 50% V column must exceed linear BLOSUM62 average ({linear_i})",
+            row[i_idx]
+        );
+        assert!(
+            row[v_idx] > linear_v,
+            "Probability-space blended score for V ({}) on 50% I / 50% V column must exceed linear BLOSUM62 average ({linear_v})",
+            row[v_idx]
+        );
+        assert!(row[Residue::L.as_usize()] > row[Residue::D.as_usize()]);
+        assert!(row[Residue::D.as_usize()] < 0);
+    }
 }
