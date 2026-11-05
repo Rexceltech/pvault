@@ -512,6 +512,14 @@ impl AsRef<[u8]> for MmapSliceOwner {
     }
 }
 
+/// Advises the OS kernel that `[offset..offset + len)` inside `mmap` is a hot contiguous lookup
+/// table eligible for 2 MiB Transparent Huge Pages (`MADV_HUGEPAGE`) when `len >= 2 MiB`
+/// (`INV-SIDECAR-THP-TLB-1`).
+#[inline]
+pub fn advise_hugepage_mmap_span(mmap: &Mmap, offset: usize, len: usize) {
+    MmapSliceOwner::advise_hugepage_span(mmap, offset, len);
+}
+
 /// Backend 1: Linux native `mmap` storage supporting both Monolithic `.pvault` + `.pvpack` pairs
 /// and Sharded `.pvault/` local directories.
 pub struct LocalMmapStorage {
@@ -807,11 +815,21 @@ impl LocalMmapStorage {
             )]
             // SAFETY: `.pdom` companion sidecars are immutable analytical snapshots written atomically via rename.
             let m = Arc::new(unsafe { Mmap::map(&dom_file)? });
-            let _ = crate::format::DomainSidecarView::parse_and_validate(
+            let dom_view = crate::format::DomainSidecarView::parse_and_validate(
                 &m,
                 view.header(),
                 IntegrityPolicy::HeaderOnlyFastOpen,
             )?;
+            for span in dom_view.random_access_relative_spans(m.len()) {
+                if !span.is_empty() {
+                    MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                        &m,
+                        span.start,
+                        span.end,
+                        AccessPatternHint::RestoreRandom,
+                    );
+                }
+            }
             Some(m)
         } else {
             None

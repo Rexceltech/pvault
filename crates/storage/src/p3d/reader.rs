@@ -171,7 +171,7 @@ pub struct StructureVaultReader<S: VaultStorage = LocalP3dMmapStorage> {
     storage: S,
     companion_p1d: Arc<VaultReader<LocalMmapStorage>>,
     decode_luts: Box<StaticDecodeLutTables>,
-    source_breakdown: Vec<StructureSourceSummaryDto>,
+    source_breakdown: std::sync::OnceLock<Vec<StructureSourceSummaryDto>>,
     column_stats: std::sync::OnceLock<Box<pvault_core::column_stats::P3dColumnStats>>,
 }
 
@@ -194,7 +194,6 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         )?;
         let expected_chains = view.header().num_chains;
         let decode_luts = view.header().global_rans_cdfs.build_decode_luts();
-        let source_breakdown = view.soa_3d().summarize_sources();
         let local_path = storage.local_index_path().ok_or_else(|| {
             anyhow::anyhow!(
                 "StructureVaultReader requires local_index_path for companion .p3d.p1d core"
@@ -237,7 +236,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             storage,
             companion_p1d,
             decode_luts,
-            source_breakdown,
+            source_breakdown: std::sync::OnceLock::new(),
             column_stats: std::sync::OnceLock::new(),
         })
     }
@@ -255,18 +254,20 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .get_or_init(|| Box::new(crate::reader::build_p3d_column_stats(&self.index_view())))
     }
 
-    /// Returns the cached constituent 3D dataset provenance breakdown (`INV-P3D-SOURCE-BREAKDOWN-O1`).
+    /// Returns the cached constituent 3D dataset provenance breakdown (`INV-P3D-SOURCE-BREAKDOWN-O1`,
+    /// `INV-P3D-LAZY-SOURCE-BREAKDOWN-1`).
     #[inline]
     #[must_use]
     pub fn source_breakdown(&self) -> &[StructureSourceSummaryDto] {
-        &self.source_breakdown
+        self.source_breakdown
+            .get_or_init(|| self.index_view().soa_3d().summarize_sources())
     }
 
     /// Returns `true` if this `.p3d` vault contains at least one experimental (`pdb100` / `wwpdb` / `scope40`) chain.
     #[inline]
     #[must_use]
     pub fn has_experimental_structures(&self) -> bool {
-        self.source_breakdown.iter().any(|s| {
+        self.source_breakdown().iter().any(|s| {
             s.chain_count > 0 && matches!(s.source_id.as_str(), "pdb100" | "wwpdb" | "scope40")
         })
     }
@@ -1155,5 +1156,71 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let frame = AnchoredTorsionFrame::from_bytes(&bytes)?;
         let src = state0_conf.source().unwrap_or(StructureSource::Af3OrBoltz2);
         Ok((frame, state0_conf.mean_plddt, src))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p3d::format::P3dChainInput;
+    use crate::p3d::writer::StructureVaultWriter;
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{ExperimentalResolution, MemberPos, ResidueSpan};
+
+    #[test]
+    fn test_structure_vault_reader_lazy_source_breakdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d_path = dir.path().join("lazy_sources.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+
+        let residues: Vec<Residue> = b"ACDEF"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame =
+            AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+        let span = ResidueSpan {
+            start: MemberPos(0),
+            len: NonZeroU16::new(5).expect("non-zero"),
+        };
+
+        writer
+            .add_chain(P3dChainInput {
+                accession: "1ABC_A".to_owned(),
+                secondary_accession: Some("TEST_HUMAN".to_owned()),
+                description: "Experimental structure".to_owned(),
+                tax_id: TaxId::new(9606),
+                span,
+                resolution: ExperimentalResolution::from_angstroms(1.8),
+                source: StructureSource::WwPdb,
+                mean_plddt: 95,
+                residues,
+                states_3di,
+                state0_frame,
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })
+            .expect("add_chain");
+        writer.finish(&p3d_path).expect("finish");
+
+        let reader = StructureVaultReader::open_path(&p3d_path).expect("open_path");
+        assert!(
+            reader.source_breakdown.get().is_none(),
+            "source_breakdown must remain uninitialized immediately after open"
+        );
+        assert!(reader.has_experimental_structures());
+        assert!(
+            reader.source_breakdown.get().is_some(),
+            "source_breakdown must be initialized after querying has_experimental_structures"
+        );
+        let breakdown = reader.source_breakdown();
+        assert_eq!(breakdown.len(), 1);
+        assert_eq!(breakdown[0].source_id, StructureSource::WwPdb.as_str());
+        assert_eq!(breakdown[0].chain_count, 1);
     }
 }

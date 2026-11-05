@@ -687,6 +687,7 @@ pub fn try_load_p3djoin_sidecar(
     let (acc_matches, clusters_with_3d) = deserialize_dual_p3djoin_bitmaps(bitmap_bytes)?;
     let validated = validate_p3djoin_entries(entries_bytes, hdr.entries_crc32c, stamp)?;
     let mmap = Arc::new(buf);
+    pvault_storage::backend::advise_hugepage_mmap_span(&mmap, 0, bitmaps_offset);
     let seq_to_chain = match validated {
         ValidatedP3dJoinEntries::SmallDecoded(boxed) => P3dJoinEntries::from_boxed(boxed),
         ValidatedP3dJoinEntries::LargeMmapBoundsVerified => {

@@ -1709,32 +1709,7 @@ impl TaxPvtaxView {
 
     fn from_backing(backing: Arc<PvtaxBacking>, integrity: IntegrityPolicy) -> Result<Self> {
         let bytes = backing.as_bytes();
-        ensure!(
-            bytes.len() >= PVTAX_SECTION0_BYTES,
-            "Invalid .pvtax container: length {} < {PVTAX_SECTION0_BYTES}",
-            bytes.len()
-        );
-        let header: RawPvtaxHeader = *bytemuck::from_bytes(&bytes[..128]);
-        ensure!(
-            header.magic == PVTAX_MAGIC,
-            "Invalid .pvtax magic {:?} (expected PVTAX10\\0)",
-            header.magic
-        );
-        let version = u32::from_le(header.version);
-        ensure!(
-            version == PVTAX_VERSION,
-            "Unsupported .pvtax version {version} (expected {PVTAX_VERSION})"
-        );
-        let expected_hdr_crc = u32::from_le(header.header_crc32c);
-        let actual_hdr_crc = crc32c(&bytes[..124]);
-        ensure!(
-            expected_hdr_crc == actual_hdr_crc,
-            ".pvtax Section 0 header CRC32C mismatch (expected {expected_hdr_crc:#010x}, got {actual_hdr_crc:#010x})"
-        );
-
-        let raw_prov: &RawProvenanceBlock = bytemuck::from_bytes(&bytes[128..PVTAX_SECTION0_BYTES]);
-        let _ = ProvenanceView::parse_and_validate(raw_prov)
-            .context(".pvtax Section 0 RawProvenanceBlock validation failed")?;
+        let header = Self::validate_section0_header(bytes)?;
 
         let sec1_range = Self::validate_section_range(
             bytes,
@@ -1803,6 +1778,15 @@ impl TaxPvtaxView {
         );
 
         let (sci_names, name_order_range) = Self::parse_sec4_names(bytes, &sec4_range, num_nodes)?;
+        if let PvtaxBacking::Mmap(ref mmap) = *backing {
+            Self::advise_mmap_subspans(
+                mmap,
+                &sec1_range,
+                &sec3_range,
+                &sci_names,
+                &name_order_range,
+            );
+        }
 
         Ok(Self {
             backing,
@@ -1814,6 +1798,69 @@ impl TaxPvtaxView {
             name_order_range,
             sec5_range,
         })
+    }
+
+    fn validate_section0_header(bytes: &[u8]) -> Result<RawPvtaxHeader> {
+        ensure!(
+            bytes.len() >= PVTAX_SECTION0_BYTES,
+            "Invalid .pvtax container: length {} < {PVTAX_SECTION0_BYTES}",
+            bytes.len()
+        );
+        let header: RawPvtaxHeader = *bytemuck::from_bytes(&bytes[..128]);
+        ensure!(
+            header.magic == PVTAX_MAGIC,
+            "Invalid .pvtax magic {:?} (expected PVTAX10\\0)",
+            header.magic
+        );
+        let version = u32::from_le(header.version);
+        ensure!(
+            version == PVTAX_VERSION,
+            "Unsupported .pvtax version {version} (expected {PVTAX_VERSION})"
+        );
+        let expected_hdr_crc = u32::from_le(header.header_crc32c);
+        let actual_hdr_crc = crc32c(&bytes[..124]);
+        ensure!(
+            expected_hdr_crc == actual_hdr_crc,
+            ".pvtax Section 0 header CRC32C mismatch (expected {expected_hdr_crc:#010x}, got {actual_hdr_crc:#010x})"
+        );
+        let raw_prov: &RawProvenanceBlock = bytemuck::from_bytes(&bytes[128..PVTAX_SECTION0_BYTES]);
+        let _ = ProvenanceView::parse_and_validate(raw_prov)
+            .context(".pvtax Section 0 RawProvenanceBlock validation failed")?;
+        Ok(header)
+    }
+
+    fn advise_mmap_subspans(
+        mmap: &Mmap,
+        sec1_range: &std::ops::Range<usize>,
+        sec3_range: &std::ops::Range<usize>,
+        sci_names: &ZeroCopyStringTable,
+        name_order_range: &std::ops::Range<usize>,
+    ) {
+        let lookup_len = sec3_range.end.saturating_sub(sec1_range.start);
+        crate::backend::MmapSliceOwner::advise_hugepage_span(mmap, sec1_range.start, lookup_len);
+        if let ZeroCopyStringTable::Csr64 {
+            offsets_span,
+            bytes_span,
+            ..
+        } = sci_names
+        {
+            crate::backend::MmapSliceOwner::advise_hugepage_span(
+                mmap,
+                offsets_span.start,
+                offsets_span.len(),
+            );
+            crate::backend::MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                mmap,
+                bytes_span.start,
+                bytes_span.end,
+                crate::backend::AccessPatternHint::RestoreRandom,
+            );
+        }
+        crate::backend::MmapSliceOwner::advise_hugepage_span(
+            mmap,
+            name_order_range.start,
+            name_order_range.len(),
+        );
     }
 
     fn validate_section_range(
@@ -2153,13 +2200,8 @@ impl TaxPvtaxView {
         self.raw_clades()
     }
 
-    /// Resolves a case-insensitive scientific name (`"Mammalia"`, `"Homo sapiens"`) to its canonical `TaxId` in $O(\log N)$ time.
-    ///
-    /// When NCBI homonyms share the same scientific name (e.g., `"Bacteria"` for superkingdom `TaxId(2)`
-    /// vs. walking-stick genus `TaxId(629395)`), the lower-bound entry in `name_order` is returned,
-    /// which deterministically selects the largest clade subtree.
-    #[must_use]
-    pub fn resolve_name_to_tax_id(&self, query_name: &str) -> Option<TaxId> {
+    #[inline]
+    fn resolve_name_to_node_idx(&self, query_name: &str) -> Option<usize> {
         let target = query_name.trim().as_bytes();
         if target.is_empty() {
             return None;
@@ -2183,6 +2225,17 @@ impl TaxPvtaxView {
         if cmp_ascii_case_insensitive_bytes(cand, target) != std::cmp::Ordering::Equal {
             return None;
         }
+        Some(node_idx)
+    }
+
+    /// Resolves a case-insensitive scientific name (`"Mammalia"`, `"Homo sapiens"`) to its canonical `TaxId` in $O(\log N)$ time.
+    ///
+    /// When NCBI homonyms share the same scientific name (e.g., `"Bacteria"` for superkingdom `TaxId(2)`
+    /// vs. walking-stick genus `TaxId(629395)`), the lower-bound entry in `name_order` is returned,
+    /// which deterministically selects the largest clade subtree.
+    #[must_use]
+    pub fn resolve_name_to_tax_id(&self, query_name: &str) -> Option<TaxId> {
+        let node_idx = self.resolve_name_to_node_idx(query_name)?;
         let raw = self.raw_nodes().get(node_idx)?;
         TaxId::new(u32::from_le(raw.tax_id_le))
     }
@@ -2190,11 +2243,11 @@ impl TaxPvtaxView {
     /// Resolves a [`CladeSelector`] (`ByTaxId` or `ByName`) into `(canonical_tax_id, EulerInterval, scientific_name)`.
     #[must_use]
     pub fn resolve_clade(&self, selector: &CladeSelector) -> Option<(TaxId, EulerInterval, &str)> {
-        let tax_id = match selector {
-            CladeSelector::ByTaxId(id) => *id,
-            CladeSelector::ByName(name) => self.resolve_name_to_tax_id(name)?,
+        let node_idx = match selector {
+            CladeSelector::ByTaxId(id) => self.resolve_node_idx(*id)?,
+            CladeSelector::ByName(name) => self.resolve_name_to_node_idx(name)?,
         };
-        let node = self.resolve_tax_id(tax_id)?;
+        let node = self.node_by_idx(node_idx)?;
         Some((node.tax_id, node.euler, node.scientific_name))
     }
 
