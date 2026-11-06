@@ -207,155 +207,115 @@ impl<'a> Parser<'a> {
 
     fn parse_field_predicate(
         &mut self,
-        field_raw: &'a str,
+        raw: &'a str,
         field_offset: usize,
     ) -> anyhow::Result<FieldPredicate> {
-        let Some(field) = CanonicalFilterField::parse_str(field_raw) else {
-            let supported = CanonicalFilterField::ALL
-                .iter()
-                .map(|f| f.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            anyhow::bail!(
-                "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: {supported}"
-            );
+        use BiophysicsMetric as Bm;
+        use CanonicalFilterField as F;
+        use Structure3dMetric as Sm;
+        use TerminalMetricKind as Tmk;
+        use TerminusKind as Tk;
+
+        let Some(field) = F::parse_str(raw) else {
+            return Err(unknown_field_error(raw, field_offset));
         };
         match field {
-            CanonicalFilterField::TaxId
-            | CanonicalFilterField::FamilyId
-            | CanonicalFilterField::ClusterId
-            | CanonicalFilterField::SeqId
-            | CanonicalFilterField::Pe
-            | CanonicalFilterField::ClusterSize
-            | CanonicalFilterField::CentroidLen
-            | CanonicalFilterField::ConservedPct
-            | CanonicalFilterField::Len
-            | CanonicalFilterField::PctId
-            | CanonicalFilterField::Cov => {
-                self.parse_discrete_numeric_field_predicate(field, field_raw)
-            }
-            CanonicalFilterField::Species
-            | CanonicalFilterField::Accession
-            | CanonicalFilterField::Gene
-            | CanonicalFilterField::Description => {
-                self.parse_string_field_predicate(field, field_raw)
-            }
-            CanonicalFilterField::Clade => self.parse_clade_predicate(field_raw),
-            CanonicalFilterField::Family => self.parse_family_field_predicate(field_raw),
-            CanonicalFilterField::Reviewed => Ok(FieldPredicate::Reviewed(
-                self.parse_bool_predicate(field_raw)?,
-            )),
-            CanonicalFilterField::Has3d => Ok(FieldPredicate::Has3d(
-                ConformationFilter::from_bool(self.parse_bool_predicate(field_raw)?),
-            )),
-            CanonicalFilterField::IsCentroid => Ok(FieldPredicate::IsCentroid(
-                self.parse_bool_predicate(field_raw)?,
-            )),
-            CanonicalFilterField::Tier => self.parse_pfam_tier_predicate(field_raw),
-            CanonicalFilterField::Arch => self.parse_domain_arch_predicate(field_raw),
-            CanonicalFilterField::Motif => self.parse_motif_predicate(field_raw, false),
-            CanonicalFilterField::Pi
-            | CanonicalFilterField::Charge
-            | CanonicalFilterField::Gravy
-            | CanonicalFilterField::Cys
-            | CanonicalFilterField::CysPct
-            | CanonicalFilterField::AromaticPct
-            | CanonicalFilterField::TrpTyr
-            | CanonicalFilterField::SeqEntropy
-            | CanonicalFilterField::Mw
-            | CanonicalFilterField::AliphaticIndex
-            | CanonicalFilterField::Pro
-            | CanonicalFilterField::A280
-            | CanonicalFilterField::Fcr
-            | CanonicalFilterField::MaxHydro19 => {
-                self.parse_biophys_field_predicate(field, field_raw)
-            }
-            CanonicalFilterField::NTermGravy
-            | CanonicalFilterField::CTermGravy
-            | CanonicalFilterField::NTermCharge
-            | CanonicalFilterField::CTermCharge => {
-                self.parse_terminal_window_field_predicate(field, field_raw)
-            }
-            CanonicalFilterField::Source => self.parse_structure_source_predicate(field_raw),
-            CanonicalFilterField::License => self.parse_structure_license_predicate(field_raw),
-            CanonicalFilterField::Cofactor => self.parse_structure_cofactor_predicate(field_raw),
-            CanonicalFilterField::Motif3di => self.parse_motif_predicate(field_raw, true),
-            CanonicalFilterField::Triad => self.parse_constellation_predicate(field_raw),
-            CanonicalFilterField::Plddt
-            | CanonicalFilterField::MinPlddt
-            | CanonicalFilterField::Resolution
-            | CanonicalFilterField::Conformations
-            | CanonicalFilterField::HelixPct
-            | CanonicalFilterField::SheetPct
-            | CanonicalFilterField::CoilPct
-            | CanonicalFilterField::HingeResidues
-            | CanonicalFilterField::HingeRmsd => {
-                self.parse_structure_3d_field_predicate(field, field_raw)
-            }
+            F::TaxId => self.parse_num(raw, parse_tax_id, FieldPredicate::TaxId),
+            F::Clade => self.parse_clade_predicate(raw),
+            F::Species => self.parse_str(raw, true, FieldPredicate::Species),
+            F::FamilyId => self.parse_num(raw, parse_u32, FieldPredicate::FamilyId),
+            F::Family => self.parse_family_field_predicate(raw),
+            F::ClusterId => self.parse_num(raw, parse_cluster_id, FieldPredicate::ClusterId),
+            F::SeqId => self.parse_num(raw, parse_seq_id, FieldPredicate::SeqId),
+            F::Accession => self.parse_str(raw, false, FieldPredicate::Accession),
+            F::Gene => self.parse_str(raw, false, FieldPredicate::Gene),
+            F::Description => self.parse_str(raw, false, FieldPredicate::Description),
+            F::Pe => self.parse_num(raw, parse_pe_u8, FieldPredicate::Pe),
+            F::Reviewed => self.parse_bool(raw, FieldPredicate::Reviewed),
+            F::Has3d => self.parse_has_3d_field(raw),
+            F::Tier => self.parse_pfam_tier_predicate(raw),
+            F::Arch => self.parse_domain_arch_predicate(raw),
+            F::ClusterSize => self.parse_num(raw, parse_u32, FieldPredicate::ClusterSize),
+            F::CentroidLen => self.parse_num(raw, parse_u16, FieldPredicate::CentroidLen),
+            F::ConservedPct => self.parse_num(raw, parse_pct_f32, FieldPredicate::ConservedPct),
+            F::Len => self.parse_num(raw, parse_u16, FieldPredicate::SeqLen),
+            F::PctId => self.parse_num(raw, parse_percentage, FieldPredicate::PctId),
+            F::Cov => self.parse_num(raw, parse_percentage, FieldPredicate::Cov),
+            F::IsCentroid => self.parse_bool(raw, FieldPredicate::IsCentroid),
+            F::Pi => self.parse_bio(raw, Bm::IsoelectricPoint, false),
+            F::Charge => self.parse_bio(raw, Bm::NetChargePh74, false),
+            F::Gravy => self.parse_bio(raw, Bm::Gravy, false),
+            F::Cys => self.parse_bio(raw, Bm::CysCount, false),
+            F::CysPct => self.parse_bio(raw, Bm::CysPct, true),
+            F::AromaticPct => self.parse_bio(raw, Bm::AromaticPct, true),
+            F::TrpTyr => self.parse_bio(raw, Bm::TrpTyrCount, false),
+            F::SeqEntropy => self.parse_bio(raw, Bm::ShannonEntropyBits, false),
+            F::Mw => self.parse_bio(raw, Bm::MolecularWeightDa, false),
+            F::AliphaticIndex => self.parse_bio(raw, Bm::AliphaticIndex, false),
+            F::Pro => self.parse_bio(raw, Bm::ProCount, false),
+            F::A280 => self.parse_bio(raw, Bm::Uv280Extinction, false),
+            F::Fcr => self.parse_bio(raw, Bm::FractionChargedResidues, false),
+            F::MaxHydro19 => self.parse_bio(raw, Bm::MaxHydropathyWindow19, false),
+            F::Motif => self.parse_motif_predicate(raw, false),
+            F::NTermGravy => self.parse_term(raw, Tk::NTerm, Tmk::Gravy),
+            F::CTermGravy => self.parse_term(raw, Tk::CTerm, Tmk::Gravy),
+            F::NTermCharge => self.parse_term(raw, Tk::NTerm, Tmk::NetChargePh74),
+            F::CTermCharge => self.parse_term(raw, Tk::CTerm, Tmk::NetChargePh74),
+            F::Plddt => self.parse_s3d(raw, Sm::Plddt, parse_pct_f32),
+            F::MinPlddt => self.parse_s3d(raw, Sm::MinPlddt, parse_pct_f32),
+            F::Resolution => self.parse_s3d(raw, Sm::Resolution, parse_positive_f32),
+            F::Source => self.parse_structure_source_predicate(raw),
+            F::License => self.parse_structure_license_predicate(raw),
+            F::Cofactor => self.parse_structure_cofactor_predicate(raw),
+            F::Conformations => self.parse_s3d(raw, Sm::Conformations, parse_f32),
+            F::HelixPct => self.parse_s3d(raw, Sm::HelixPct, parse_pct_f32),
+            F::SheetPct => self.parse_s3d(raw, Sm::SheetPct, parse_pct_f32),
+            F::CoilPct => self.parse_s3d(raw, Sm::CoilPct, parse_pct_f32),
+            F::Motif3di => self.parse_motif_predicate(raw, true),
+            F::HingeResidues => self.parse_s3d(raw, Sm::HingeResidues, parse_non_negative_f32),
+            F::HingeRmsd => self.parse_s3d(raw, Sm::HingeRmsd, parse_non_negative_f32),
+            F::Triad => self.parse_constellation_predicate(raw),
         }
     }
 
-    fn parse_discrete_numeric_field_predicate(
+    fn parse_num<T, P, W>(
         &mut self,
-        field: CanonicalFilterField,
         field_raw: &'a str,
-    ) -> anyhow::Result<FieldPredicate> {
-        match field {
-            CanonicalFilterField::TaxId => Ok(FieldPredicate::TaxId(
-                self.parse_numeric_predicate(field_raw, parse_tax_id)?,
-            )),
-            CanonicalFilterField::FamilyId => Ok(FieldPredicate::FamilyId(
-                self.parse_numeric_predicate(field_raw, parse_u32)?,
-            )),
-            CanonicalFilterField::ClusterId => Ok(FieldPredicate::ClusterId(
-                self.parse_numeric_predicate(field_raw, parse_cluster_id)?,
-            )),
-            CanonicalFilterField::SeqId => Ok(FieldPredicate::SeqId(
-                self.parse_numeric_predicate(field_raw, parse_seq_id)?,
-            )),
-            CanonicalFilterField::Pe => Ok(FieldPredicate::Pe(
-                self.parse_numeric_predicate(field_raw, parse_pe_u8)?,
-            )),
-            CanonicalFilterField::ClusterSize => Ok(FieldPredicate::ClusterSize(
-                self.parse_numeric_predicate(field_raw, parse_u32)?,
-            )),
-            CanonicalFilterField::CentroidLen => Ok(FieldPredicate::CentroidLen(
-                self.parse_numeric_predicate(field_raw, parse_u16)?,
-            )),
-            CanonicalFilterField::ConservedPct => Ok(FieldPredicate::ConservedPct(
-                self.parse_numeric_predicate(field_raw, parse_pct_f32)?,
-            )),
-            CanonicalFilterField::Len => Ok(FieldPredicate::SeqLen(
-                self.parse_numeric_predicate(field_raw, parse_u16)?,
-            )),
-            CanonicalFilterField::PctId => Ok(FieldPredicate::PctId(
-                self.parse_numeric_predicate(field_raw, parse_percentage)?,
-            )),
-            _ => Ok(FieldPredicate::Cov(
-                self.parse_numeric_predicate(field_raw, parse_percentage)?,
-            )),
-        }
+        parse_fn: P,
+        wrap: W,
+    ) -> anyhow::Result<FieldPredicate>
+    where
+        T: PartialOrd + Copy,
+        P: Fn(&str, &str, usize) -> anyhow::Result<T> + Copy,
+        W: FnOnce(super::ast::NumericPredicate<T>) -> FieldPredicate,
+    {
+        Ok(wrap(self.parse_numeric_predicate(field_raw, parse_fn)?))
     }
 
-    fn parse_string_field_predicate(
+    fn parse_str<W>(
         &mut self,
-        field: CanonicalFilterField,
         field_raw: &'a str,
-    ) -> anyhow::Result<FieldPredicate> {
-        match field {
-            CanonicalFilterField::Species => Ok(FieldPredicate::Species(
-                self.parse_string_predicate(field_raw, true)?,
-            )),
-            CanonicalFilterField::Accession => Ok(FieldPredicate::Accession(
-                self.parse_string_predicate(field_raw, false)?,
-            )),
-            CanonicalFilterField::Gene => Ok(FieldPredicate::Gene(
-                self.parse_string_predicate(field_raw, false)?,
-            )),
-            _ => Ok(FieldPredicate::Description(
-                self.parse_string_predicate(field_raw, false)?,
-            )),
-        }
+        default_contains: bool,
+        wrap: W,
+    ) -> anyhow::Result<FieldPredicate>
+    where
+        W: FnOnce(super::ast::StringMatchPredicate) -> FieldPredicate,
+    {
+        Ok(wrap(
+            self.parse_string_predicate(field_raw, default_contains)?,
+        ))
+    }
+
+    fn parse_bool<W>(&mut self, field_raw: &'a str, wrap: W) -> anyhow::Result<FieldPredicate>
+    where
+        W: FnOnce(bool) -> FieldPredicate,
+    {
+        Ok(wrap(self.parse_bool_predicate(field_raw)?))
+    }
+
+    fn parse_has_3d_field(&mut self, field_raw: &'a str) -> anyhow::Result<FieldPredicate> {
+        let b = self.parse_bool_predicate(field_raw)?;
+        Ok(FieldPredicate::Has3d(ConformationFilter::from_bool(b)))
     }
 
     fn parse_family_field_predicate(
@@ -371,93 +331,49 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_biophys_field_predicate(
+    fn parse_bio(
         &mut self,
-        field: CanonicalFilterField,
         field_raw: &'a str,
+        metric: BiophysicsMetric,
+        is_pct: bool,
     ) -> anyhow::Result<FieldPredicate> {
-        let (metric, is_pct) = match field {
-            CanonicalFilterField::Pi => (BiophysicsMetric::IsoelectricPoint, false),
-            CanonicalFilterField::Charge => (BiophysicsMetric::NetChargePh74, false),
-            CanonicalFilterField::Gravy => (BiophysicsMetric::Gravy, false),
-            CanonicalFilterField::Cys => (BiophysicsMetric::CysCount, false),
-            CanonicalFilterField::CysPct => (BiophysicsMetric::CysPct, true),
-            CanonicalFilterField::AromaticPct => (BiophysicsMetric::AromaticPct, true),
-            CanonicalFilterField::TrpTyr => (BiophysicsMetric::TrpTyrCount, false),
-            CanonicalFilterField::SeqEntropy => (BiophysicsMetric::ShannonEntropyBits, false),
-            CanonicalFilterField::Mw => (BiophysicsMetric::MolecularWeightDa, false),
-            CanonicalFilterField::AliphaticIndex => (BiophysicsMetric::AliphaticIndex, false),
-            CanonicalFilterField::Pro => (BiophysicsMetric::ProCount, false),
-            CanonicalFilterField::A280 => (BiophysicsMetric::Uv280Extinction, false),
-            CanonicalFilterField::Fcr => (BiophysicsMetric::FractionChargedResidues, false),
-            _ => (BiophysicsMetric::MaxHydropathyWindow19, false),
-        };
         let parser_fn = if is_pct { parse_pct_f32 } else { parse_f32 };
         let pred = self.parse_numeric_predicate(field_raw, parser_fn)?;
         Ok(FieldPredicate::Biophysics1d { metric, pred })
     }
 
-    fn parse_terminal_window_field_predicate(
+    fn parse_term(
         &mut self,
-        field: CanonicalFilterField,
         field_raw: &'a str,
+        terminus: TerminusKind,
+        metric: TerminalMetricKind,
     ) -> anyhow::Result<FieldPredicate> {
-        let (terminus, metric) = match field {
-            CanonicalFilterField::NTermGravy => (TerminusKind::NTerm, TerminalMetricKind::Gravy),
-            CanonicalFilterField::CTermGravy => (TerminusKind::CTerm, TerminalMetricKind::Gravy),
-            CanonicalFilterField::NTermCharge => {
-                (TerminusKind::NTerm, TerminalMetricKind::NetChargePh74)
-            }
-            _ => (TerminusKind::CTerm, TerminalMetricKind::NetChargePh74),
-        };
         self.parse_terminal_biophysics_predicate(field_raw, terminus, metric)
     }
 
-    fn parse_structure_3d_field_predicate(
+    fn parse_s3d<P>(
         &mut self,
-        field: CanonicalFilterField,
         field_raw: &'a str,
-    ) -> anyhow::Result<FieldPredicate> {
-        let (metric, pred) = match field {
-            CanonicalFilterField::Plddt => (
-                Structure3dMetric::Plddt,
-                self.parse_numeric_predicate(field_raw, parse_pct_f32)?,
-            ),
-            CanonicalFilterField::MinPlddt => (
-                Structure3dMetric::MinPlddt,
-                self.parse_numeric_predicate(field_raw, parse_pct_f32)?,
-            ),
-            CanonicalFilterField::Resolution => (
-                Structure3dMetric::Resolution,
-                self.parse_numeric_predicate(field_raw, parse_positive_f32)?,
-            ),
-            CanonicalFilterField::Conformations => (
-                Structure3dMetric::Conformations,
-                self.parse_numeric_predicate(field_raw, parse_f32)?,
-            ),
-            CanonicalFilterField::HelixPct => (
-                Structure3dMetric::HelixPct,
-                self.parse_numeric_predicate(field_raw, parse_pct_f32)?,
-            ),
-            CanonicalFilterField::SheetPct => (
-                Structure3dMetric::SheetPct,
-                self.parse_numeric_predicate(field_raw, parse_pct_f32)?,
-            ),
-            CanonicalFilterField::CoilPct => (
-                Structure3dMetric::CoilPct,
-                self.parse_numeric_predicate(field_raw, parse_pct_f32)?,
-            ),
-            CanonicalFilterField::HingeResidues => (
-                Structure3dMetric::HingeResidues,
-                self.parse_numeric_predicate(field_raw, parse_non_negative_f32)?,
-            ),
-            _ => (
-                Structure3dMetric::HingeRmsd,
-                self.parse_numeric_predicate(field_raw, parse_non_negative_f32)?,
-            ),
-        };
+        metric: Structure3dMetric,
+        parse_fn: P,
+    ) -> anyhow::Result<FieldPredicate>
+    where
+        P: Fn(&str, &str, usize) -> anyhow::Result<f32> + Copy,
+    {
+        let pred = self.parse_numeric_predicate(field_raw, parse_fn)?;
         Ok(FieldPredicate::Structure3d { metric, pred })
     }
+}
+
+fn unknown_field_error(field_raw: &str, field_offset: usize) -> anyhow::Error {
+    let supported = CanonicalFilterField::ALL
+        .iter()
+        .map(|f| f.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::anyhow!(
+        "Unknown filter field '{field_raw}' at byte offset {field_offset}. Supported fields: {supported}"
+    )
 }
 
 impl FilterExpr {
