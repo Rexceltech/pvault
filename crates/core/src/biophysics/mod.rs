@@ -1,0 +1,464 @@
+//! Zero-Allocation 1D Protein Biophysical Property Algebra (`pvault_core::biophysics`).
+//!
+//! Computes exact sequence-level biophysical metrics directly from a 42-byte stack-allocated
+//! [`AaComposition`] (`[u16; 20]` canonical amino acid counts + `u16` non-canonical count):
+//! - Isoelectric point (`pI`) via 12-step Henderson-Hasselbalch bisection ($\pm 0.0017\,\text{pH}$)
+//! - Net electrostatic charge at physiological $\text{pH } 7.4$ (precomputed partial-charge dot product)
+//! - Kyte-Doolittle (1982) Grand Average of Hydropathy (`GRAVY`)
+//! - Cysteine count (`cys`) and percentage (`cys_pct`)
+//! - Aromatic residue percentage (`F + W + Y`, `aromatic_pct`)
+//! - Tryptophan + Tyrosine count (`W + Y`, `trp_tyr` for $\text{UV}_{280}$ extinction)
+//! - 1D amino acid Shannon composition entropy in bits (`seq_entropy`, $0.0..=4.322$)
+//! - Molecular weight in Daltons (`mw_da`, IUPAC average isotopic residue masses + terminal $\text{H}_2\text{O}$)
+//! - Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$)
+
+use crate::simd::{
+    eval_u8_coupled_lut32_ge_mask64, eval_u8_coupled_lut32_ge_mask64_exact, eval_u8_lut_mask64,
+    eval_u8_range_mask64, packed_8x_5bit_has_lane_eq,
+};
+pub use crate::simd::{
+    eval_u8_range_mask16_exact, eval_u8_range_mask64_exact, eval_u16_range_mask16_exact,
+    eval_u16_range_mask64, eval_u16_range_mask64_exact,
+};
+use crate::types::{
+    BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, PVSOA_BIOPHYS_MAGIC, RawSeqBiophys,
+    RawSeqEntry, RawSoaBiophysHeader, Residue, ZoneMatch,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
+
+/// Standard IUPAC average isotopic amino acid residue masses in Daltons indexed by canonical `Residue` (`0..20`, `A..=Y`).
+pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = [
+    71.0788,  // A (0)
+    103.1388, // C (1)
+    115.0886, // D (2)
+    129.1155, // E (3)
+    147.1766, // F (4)
+    57.0519,  // G (5)
+    137.1411, // H (6)
+    113.1594, // I (7)
+    128.1741, // K (8)
+    113.1594, // L (9)
+    131.1926, // M (10)
+    114.1038, // N (11)
+    97.1167,  // P (12)
+    128.1307, // Q (13)
+    156.1875, // R (14)
+    87.0782,  // S (15)
+    101.1051, // T (16)
+    99.1326,  // V (17)
+    186.2132, // W (18)
+    163.176,  // Y (19)
+];
+
+pub(super) const TERMINAL_WATER_MASS_DA: f32 = 18.01524;
+pub(super) const NON_CANONICAL_RESIDUE_MASS_DA: f32 = 110.0;
+
+/// Kyte-Doolittle (1982) hydropathy index table indexed by canonical `Residue` (`0..20`, `A..=Y`).
+pub const KYTE_DOOLITTLE_HYDROPATHY: [f32; 20] = [
+    1.8,  // A (0)
+    2.5,  // C (1)
+    -3.5, // D (2)
+    -3.5, // E (3)
+    2.8,  // F (4)
+    -0.4, // G (5)
+    -3.2, // H (6)
+    4.5,  // I (7)
+    -3.9, // K (8)
+    3.8,  // L (9)
+    1.9,  // M (10)
+    -3.5, // N (11)
+    -1.6, // P (12)
+    -3.5, // Q (13)
+    -4.5, // R (14)
+    -0.8, // S (15)
+    -0.7, // T (16)
+    4.2,  // V (17)
+    -0.9, // W (18)
+    -1.3, // Y (19)
+];
+
+/// Exact fixed-point tenths (`10 * hydropathy`) of [`KYTE_DOOLITTLE_HYDROPATHY`], enabling
+/// single-pass `i32` dot-product accumulation with zero IEEE-754 decimal representation noise.
+pub const KYTE_DOOLITTLE_TENTHS: [i16; 20] = [
+    18,  // A (0)
+    25,  // C (1)
+    -35, // D (2)
+    -35, // E (3)
+    28,  // F (4)
+    -4,  // G (5)
+    -32, // H (6)
+    45,  // I (7)
+    -39, // K (8)
+    38,  // L (9)
+    19,  // M (10)
+    -35, // N (11)
+    -16, // P (12)
+    -35, // Q (13)
+    -45, // R (14)
+    -8,  // S (15)
+    -7,  // T (16)
+    42,  // V (17)
+    -9,  // W (18)
+    -13, // Y (19)
+];
+
+/// Canonical 19-residue sliding window width for Kyte-Doolittle transmembrane hydropathy evaluation.
+pub const KYTE_DOOLITTLE_TM_WINDOW: usize = 19;
+
+/// 32-entry branchless lookup table (`0..20` = [`KYTE_DOOLITTLE_TENTHS`], `20..32` = `0`)
+/// indexed by `r.as_usize() & 0x1F` with zero bounds checks.
+pub(super) const KYTE_DOOLITTLE_TENTHS_32: [i16; 32] = [
+    18, 25, -35, -35, 28, -4, -32, 45, -39, 38, 19, -35, -16, -35, -45, -8, -7, 42, -9, -13, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Guruprasad, Reddy & Pandit (1990) $20 \times 20$ Dipeptide Instability Weight Value (`DIWV`) table
+/// indexed as `GURUPRASAD_DIWV_1990[first.as_usize()][second.as_usize()]` across the 20 canonical
+/// amino acids (`A, C, D, E, F, G, H, I, K, L, M, N, P, Q, R, S, T, V, W, Y`).
+pub const GURUPRASAD_DIWV_1990: [[f32; 20]; 20] = [
+    // A
+    [
+        1.0, 44.94, -7.49, 1.0, 1.0, 1.0, -7.49, 1.0, 1.0, 1.0, 1.0, 1.0, 20.26, 1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0, 1.0,
+    ],
+    // C
+    [
+        1.0, 1.0, 20.26, 1.0, 1.0, 1.0, 33.60, 1.0, 1.0, 20.26, 33.60, 1.0, 20.26, -6.54, 1.0, 1.0,
+        33.60, -6.54, 24.68, 1.0,
+    ],
+    // D
+    [
+        1.0, 1.0, 1.0, 1.0, -6.54, 1.0, 1.0, 1.0, -7.49, 1.0, 1.0, 1.0, 1.0, 1.0, -6.54, 20.26,
+        -14.03, 1.0, 1.0, 1.0,
+    ],
+    // E
+    [
+        1.0, 44.94, 20.26, 33.60, 1.0, 1.0, -6.54, 20.26, 1.0, 1.0, 1.0, 1.0, 20.26, 20.26, 1.0,
+        20.26, 1.0, 1.0, -14.03, 1.0,
+    ],
+    // F
+    [
+        1.0, 1.0, 13.34, 1.0, 1.0, 1.0, 1.0, 1.0, -14.03, 1.0, 1.0, 1.0, 20.26, 1.0, 1.0, 1.0, 1.0,
+        1.0, 1.0, 33.60,
+    ],
+    // G
+    [
+        -7.49, 1.0, 1.0, -6.54, 1.0, 13.34, 1.0, -7.49, -7.49, 1.0, 1.0, -7.49, 1.0, 1.0, 1.0, 1.0,
+        -7.49, 1.0, 13.34, -7.49,
+    ],
+    // H
+    [
+        1.0, 1.0, 1.0, 1.0, -9.37, -9.37, 1.0, 44.94, 24.68, 1.0, 1.0, 24.68, -1.88, 1.0, 1.0, 1.0,
+        -6.54, 1.0, -1.88, 44.94,
+    ],
+    // I
+    [
+        1.0, 1.0, 1.0, 44.94, 1.0, 1.0, 13.34, 1.0, -7.49, 20.26, 1.0, 1.0, -1.88, 1.0, 1.0, 1.0,
+        1.0, -7.49, 1.0, 1.0,
+    ],
+    // K
+    [
+        1.0, 1.0, 1.0, 1.0, 1.0, -7.49, 1.0, -7.49, 1.0, -7.49, 33.60, 1.0, -6.54, 24.68, 33.60,
+        1.0, 1.0, -7.49, 1.0, 1.0,
+    ],
+    // L
+    [
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -7.49, 1.0, 1.0, 1.0, 20.26, 33.60, 20.26, 1.0,
+        1.0, 1.0, 24.68, 1.0,
+    ],
+    // M
+    [
+        13.34, 1.0, 1.0, 1.0, 1.0, 1.0, 58.28, 1.0, 1.0, 1.0, -1.88, 1.0, 44.94, -6.54, -6.54,
+        44.94, -1.88, 1.0, 1.0, 24.68,
+    ],
+    // N
+    [
+        1.0, -1.88, 1.0, 1.0, -14.03, -14.03, 1.0, 44.94, 24.68, 1.0, 1.0, 1.0, -1.88, -6.54, 1.0,
+        1.0, -7.49, 1.0, -9.37, 1.0,
+    ],
+    // P
+    [
+        20.26, -6.54, -6.54, 18.38, 20.26, 1.0, 1.0, 1.0, 1.0, 1.0, -6.54, 1.0, 20.26, 20.26,
+        -6.54, 20.26, 1.0, 20.26, -1.88, 1.0,
+    ],
+    // Q
+    [
+        1.0, -6.54, 20.26, 20.26, -6.54, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 20.26, 20.26, 1.0,
+        44.94, 1.0, -6.54, 1.0, -6.54,
+    ],
+    // R
+    [
+        1.0, 1.0, 1.0, 1.0, 1.0, -7.49, 20.26, 1.0, 1.0, 1.0, 1.0, 13.34, 20.26, 20.26, 58.28,
+        44.94, 1.0, 1.0, 58.28, -6.54,
+    ],
+    // S
+    [
+        1.0, 33.60, 1.0, 20.26, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 44.94, 20.26, 20.26, 20.26,
+        1.0, 1.0, 1.0, 1.0,
+    ],
+    // T
+    [
+        1.0, 1.0, 1.0, 20.26, 13.34, -7.49, 1.0, 1.0, 1.0, 1.0, 1.0, -14.03, 1.0, -6.54, 1.0, 1.0,
+        1.0, 1.0, -14.03, 1.0,
+    ],
+    // V
+    [
+        1.0, 1.0, -14.03, 1.0, 1.0, -7.49, 1.0, 1.0, -1.88, 1.0, 1.0, 1.0, 20.26, 1.0, 1.0, 1.0,
+        -7.49, 1.0, 1.0, -6.54,
+    ],
+    // W
+    [
+        -14.03, 1.0, 1.0, 1.0, 1.0, -9.37, 24.68, 1.0, 1.0, 13.34, 24.68, 13.34, 1.0, 1.0, 1.0,
+        1.0, -14.03, -7.49, 1.0, 1.0,
+    ],
+    // Y
+    [
+        24.68, 1.0, 24.68, -6.54, 1.0, -7.49, 13.34, 1.0, 1.0, 1.0, 44.94, 1.0, 13.34, 1.0, -15.91,
+        1.0, -7.49, 1.0, -9.37, 13.34,
+    ],
+];
+
+/// Alias for [`GURUPRASAD_DIWV_1990`].
+pub const DIWV: [[f32; 20]; 20] = GURUPRASAD_DIWV_1990;
+
+pub(super) const C_LOG2_C_LUT_LEN: usize = 4096;
+
+/// L1-resident (`16 KiB`) lookup table of `c * log2(c)` for `c in 0..4096`, computed in `f64`
+/// and rounded to `f32` to eliminate per-amino-acid `f32::log2` calls in [`AaComposition::shannon_entropy_bits`].
+static C_LOG2_C_LUT: LazyLock<[f32; C_LOG2_C_LUT_LEN]> = LazyLock::new(|| {
+    core::array::from_fn(|c| {
+        if c <= 1 {
+            0.0
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "c in 2..4096 is exact in f64; c * log2(c) <= 49,152 fits in f32 with 0.5 ULP rounding"
+            )]
+            {
+                let cf = c as f64;
+                (cf * cf.log2()) as f32
+            }
+        }
+    })
+});
+
+// Standard Lehninger / IPC pKa constants:
+// N-term = 8.0, C-term = 3.1, Asp = 3.9, Glu = 4.1, His = 6.0, Cys = 8.3, Tyr = 10.1, Lys = 10.5, Arg = 12.5
+pub(super) const PKA_N_TERM: f32 = 8.0;
+pub(super) const PKA_C_TERM: f32 = 3.1;
+pub(super) const PKA_ASP: f32 = 3.9;
+pub(super) const PKA_GLU: f32 = 4.1;
+pub(super) const PKA_HIS: f32 = 6.0;
+pub(super) const PKA_CYS: f32 = 8.3;
+pub(super) const PKA_TYR: f32 = 10.1;
+pub(super) const PKA_LYS: f32 = 10.5;
+pub(super) const PKA_ARG: f32 = 12.5;
+
+// Precomputed Henderson-Hasselbalch partial charges at physiological pH 7.4:
+// Positive group: +1 / (1 + 10^(7.4 - pKa))
+// Negative group: -1 / (1 + 10^(pKa - 7.4))
+pub const Q74_N_TERM: f32 = 0.799_287_5; // 1 / (1 + 10^(7.4 - 8.0))
+pub const Q74_C_TERM: f32 = -0.999_949_9; // -1 / (1 + 10^(3.1 - 7.4))
+pub const Q74_LYS: f32 = 0.999_206_4; // 1 / (1 + 10^(7.4 - 10.5))
+pub const Q74_ARG: f32 = 0.999_992_1; // 1 / (1 + 10^(7.4 - 12.5))
+pub const Q74_HIS: f32 = 0.038_287_58; // 1 / (1 + 10^(7.4 - 6.0))
+pub const Q74_ASP: f32 = -0.999_683_86; // -1 / (1 + 10^(3.9 - 7.4))
+pub const Q74_GLU: f32 = -0.999_498_8; // -1 / (1 + 10^(4.1 - 7.4))
+pub const Q74_CYS: f32 = -0.111_656_24; // -1 / (1 + 10^(8.3 - 7.4))
+pub const Q74_TYR: f32 = -0.001_991_299; // -1 / (1 + 10^(10.1 - 7.4))
+
+/// 32-entry branchless side-chain partial charge lookup table at physiological $\text{pH } 7.4$
+/// indexed by `code & 0x1F` (`0..20` = canonical `A..=Y`, `20..32` = `0.0`).
+pub(super) const Q74_SIDECHAIN_32: [f32; 32] = [
+    0.0,     // A (0)
+    Q74_CYS, // C (1)
+    Q74_ASP, // D (2)
+    Q74_GLU, // E (3)
+    0.0,     // F (4)
+    0.0,     // G (5)
+    Q74_HIS, // H (6)
+    0.0,     // I (7)
+    Q74_LYS, // K (8)
+    0.0,     // L (9)
+    0.0,     // M (10)
+    0.0,     // N (11)
+    0.0,     // P (12)
+    0.0,     // Q (13)
+    Q74_ARG, // R (14)
+    0.0,     // S (15)
+    0.0,     // T (16)
+    0.0,     // V (17)
+    0.0,     // W (18)
+    Q74_TYR, // Y (19)
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+];
+
+/// Closed 14-variant ADT identifying a 1D biophysical sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiophysicsMetric {
+    IsoelectricPoint = 1,
+    NetChargePh74 = 2,
+    Gravy = 3,
+    CysCount = 4,
+    CysPct = 5,
+    AromaticPct = 6,
+    TrpTyrCount = 7,
+    ShannonEntropyBits = 8,
+    MolecularWeightDa = 9,
+    AliphaticIndex = 10,
+    ProCount = 11,
+    Uv280Extinction = 12,
+    FractionChargedResidues = 13,
+    MaxHydropathyWindow19 = 14,
+}
+
+impl BiophysicsMetric {
+    /// Returns the short-circuit evaluation priority (`1..=9`, lower is cheaper).
+    #[inline]
+    #[must_use]
+    pub const fn eval_priority(self) -> u8 {
+        match self {
+            Self::CysCount | Self::ProCount => 1,
+            Self::TrpTyrCount => 2,
+            Self::CysPct
+            | Self::AliphaticIndex
+            | Self::MolecularWeightDa
+            | Self::FractionChargedResidues => 3,
+            Self::AromaticPct | Self::Uv280Extinction => 4,
+            Self::Gravy => 5,
+            Self::NetChargePh74 => 6,
+            Self::ShannonEntropyBits => 7,
+            Self::IsoelectricPoint => 8,
+            Self::MaxHydropathyWindow19 => 9,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<BiophysicsMetric>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
+
+/// Serializable summary of 14 1D biophysical metrics for a sequence record (`48 bytes`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BiophysicsSummaryDto {
+    pub pi: f32,
+    pub net_charge_ph74: f32,
+    pub gravy: f32,
+    pub cys_count: u16,
+    pub cys_pct: f32,
+    pub aromatic_pct: f32,
+    pub trp_tyr_count: u16,
+    pub seq_entropy: f32,
+    pub mw_da: f32,
+    pub aliphatic_index: f32,
+    pub pro_count: u16,
+    pub a280: f32,
+    pub fcr: f32,
+    pub max_hydro_19: f32,
+}
+
+impl BiophysicsSummaryDto {
+    /// Computes all 14 1D biophysical metrics (including the 19-residue sliding-window hydropathy peak)
+    /// from an unpacked `residues` slice.
+    #[must_use]
+    pub fn from_residues(residues: &[Residue]) -> Self {
+        let comp = AaComposition::from_residues(residues);
+        let max_h19 = max_hydropathy_window_19(residues);
+        comp.to_summary_dto_with_max_hydro_19(max_h19)
+    }
+
+    /// Reconstructs all 14 1D biophysical summary metrics in $O(1)$ directly from quantized
+    /// [`RawSeqBiophys`] fields, cluster `mean_res_mass_q`, `cys_pct_q`, and `seq_len`
+    /// without reading `.pvpack` delta arenas (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    #[inline]
+    #[must_use]
+    pub fn from_raw_seq_biophys_quantized(
+        raw: RawSeqBiophys,
+        mean_res_mass_q: u8,
+        cys_pct_q: u8,
+        seq_len: u16,
+    ) -> Self {
+        if seq_len == 0 {
+            return Self {
+                pi: 7.0,
+                ..Self::default()
+            };
+        }
+        let cys_pct = if raw.cys == 0 {
+            0.0
+        } else if raw.cys < 255 {
+            (((f32::from(raw.cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
+        } else {
+            0.5 * f32::from(cys_pct_q)
+        };
+        Self {
+            pi: (200.0 + 5.0 * f32::from(raw.pi_q)).round() / 100.0,
+            net_charge_ph74: 0.5 * f32::from(raw.charge_q),
+            gravy: (f32::from(raw.gravy_q) * 40.0).round() / 1000.0,
+            cys_count: u16::from(raw.cys),
+            cys_pct,
+            aromatic_pct: 0.5 * f32::from(raw.aromatic_pct_q),
+            trp_tyr_count: u16::from(raw.trp_tyr),
+            seq_entropy: (f32::from(raw.entropy_q) * 20.0).round() / 1000.0,
+            mw_da: f32::from(member_mw_deca_da(seq_len, mean_res_mass_q)) * 10.0,
+            aliphatic_index: 2.0 * f32::from(raw.ai_q),
+            pro_count: u16::from(raw.pro),
+            a280: (f32::from(raw.a280_q) * 20.0).round() / 1000.0,
+            fcr: (f32::from(raw.fcr_q) * 5.0).round() / 1000.0,
+            max_hydro_19: (f32::from(raw.max_hydro_19_q) * 40.0).round() / 1000.0,
+        }
+    }
+
+    /// Reconstructs all 14 1D biophysical summary metrics in $O(1)$ from [`SoaBiophysView`]
+    /// at `seq_idx` and `seq_len` without touching `.pvpack` (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    #[inline]
+    #[must_use]
+    pub fn from_soa_quantized(
+        soa: &SoaBiophysView<'_>,
+        seq_idx: usize,
+        seq_len: u16,
+    ) -> Option<Self> {
+        Self::from_soa_quantized_with_clusters(soa, seq_idx, seq_len, &[])
+    }
+
+    /// Reconstructs all 14 1D biophysical summary metrics in $O(1)$ from [`SoaBiophysView`]
+    /// at `seq_idx` and `seq_len`, resolving Range A `mean_res_mass_q` via `cluster_seq_offsets`
+    /// (`INV-SOA-COL13-SINGLETON`).
+    #[inline]
+    #[must_use]
+    pub fn from_soa_quantized_with_clusters(
+        soa: &SoaBiophysView<'_>,
+        seq_idx: usize,
+        seq_len: u16,
+        cluster_seq_offsets: &[u32],
+    ) -> Option<Self> {
+        if seq_idx >= soa.num_seqs() {
+            return None;
+        }
+        let raw = soa.raw_seq_biophys(seq_idx);
+        let mean_res_mass_q = soa.mean_res_mass_q_at(seq_idx, cluster_seq_offsets);
+        let cys_pct_q = soa.cys_pct_q(seq_idx);
+        Some(Self::from_raw_seq_biophys_quantized(
+            raw,
+            mean_res_mass_q,
+            cys_pct_q,
+            seq_len,
+        ))
+    }
+}
+
+pub mod composition;
+pub mod isoelectric;
+pub mod predicate;
+pub mod soa_view;
+
+pub use self::composition::*;
+pub use self::isoelectric::*;
+pub use self::predicate::*;
+pub use self::soa_view::*;
+
+#[cfg(test)]
+mod tests;

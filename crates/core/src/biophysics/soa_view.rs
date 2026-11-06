@@ -1,0 +1,874 @@
+//! Zero-copy Structure-of-Arrays (`SoaBiophysView`) and 64B planar zone-map evaluation.
+
+use super::{
+    BiophysicsColumnId, CompiledBiophysPredicate, CompiledBiophysRepr, PVSOA_BIOPHYS_MAGIC,
+    RawSeqBiophys, RawSoaBiophysHeader, SoaChunk64EvalCtx, ZoneMatch, eval_u8_range_mask64,
+    eval_u8_range_mask64_exact, eval_u16_range_mask64, i8_to_u8_biased, member_cys_pct_q,
+    member_mw_deca_da,
+};
+use crate::types::ClusterBiophysZone;
+
+/// Zero-copy Structure-of-Arrays (`SoA`) view over the 13 full-vault `1 B/seq` biophysical columns,
+/// Range B singleton-restricted Column 13 (`MeanResidueMass`, `INV-SOA-COL13-SINGLETON`), and
+/// planar 64-byte-aligned multi-member cluster zone maps in `SectionKind::BiophysIndex`
+/// (`INV-ZONE-PLANAR-SOA`, `INV-ZONE-SIMD64-EVAL`).
+#[derive(Copy, Clone, Debug)]
+pub struct SoaBiophysView<'a> {
+    pub(super) header: &'a RawSoaBiophysHeader,
+    pub(super) num_seqs: usize,
+    pub(super) num_multi_clusters: usize,
+    pub(super) multi_member_seq_end: usize,
+    pub(super) columns: [&'a [u8]; BiophysicsColumnId::COUNT],
+    pub(super) zone_min_cols: [&'a [u8]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT],
+    pub(super) zone_max_cols: [&'a [u8]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT],
+    pub(super) zone_min_mw: &'a [u16],
+    pub(super) zone_max_mw: &'a [u16],
+    pub(super) cluster_mean_res_mass_q: &'a [u8],
+    pub(super) column_stats: Option<&'a crate::column_stats::VaultColumnStats>,
+}
+
+impl<'a> SoaBiophysView<'a> {
+    /// Parses and validates a zero-copy [`SoaBiophysView`] from `section_bytes`.
+    #[must_use]
+    pub fn from_bytes(
+        section_bytes: &'a [u8],
+        expected_num_seqs: usize,
+        expected_num_multi_clusters: usize,
+    ) -> Option<Self> {
+        let hdr_size = core::mem::size_of::<RawSoaBiophysHeader>();
+        if section_bytes.len() < hdr_size {
+            return None;
+        }
+        let hdr: &RawSoaBiophysHeader =
+            bytemuck::try_from_bytes(&section_bytes[..hdr_size]).ok()?;
+        if hdr.magic != PVSOA_BIOPHYS_MAGIC {
+            return None;
+        }
+        if usize::try_from(hdr.num_seqs).ok()? != expected_num_seqs
+            || usize::try_from(hdr.num_multi_clusters).ok()? != expected_num_multi_clusters
+        {
+            return None;
+        }
+
+        let mut cols = [&[][..]; BiophysicsColumnId::COUNT];
+        let mut multi_member_seq_end = 0usize;
+        for (i, desc) in hdr.columns.iter().enumerate() {
+            let start = usize::try_from(desc.offset).ok()?;
+            let len = usize::try_from(desc.byte_len).ok()?;
+            if usize::from(desc.column_id) != i {
+                return None;
+            }
+            if i == BiophysicsColumnId::MeanResidueMass.as_usize() {
+                if len > expected_num_seqs {
+                    return None;
+                }
+                multi_member_seq_end = expected_num_seqs - len;
+                if expected_num_multi_clusters == 0 && multi_member_seq_end != 0 {
+                    return None;
+                }
+                if expected_num_multi_clusters > 0
+                    && multi_member_seq_end < expected_num_multi_clusters
+                {
+                    return None;
+                }
+            } else if len != expected_num_seqs {
+                return None;
+            }
+            let end = start.checked_add(len)?;
+            cols[i] = section_bytes.get(start..end)?;
+        }
+
+        let zones_start = usize::try_from(hdr.zones_offset).ok()?;
+        let mut zone_min_cols = [&[][..]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT];
+        let mut zone_max_cols = [&[][..]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT];
+        let (zone_min_mw, zone_max_mw, cluster_mean_res_mass_q, zones_end) =
+            if expected_num_multi_clusters == 0 {
+                if zones_start > section_bytes.len() {
+                    return None;
+                }
+                (&[][..], &[][..], &[][..], zones_start)
+            } else {
+                let c_stride =
+                    crate::types::aligned_member_u8_col_byte_len(expected_num_multi_clusters);
+                let mw_stride = crate::types::aligned_zone_mw_byte_len(expected_num_multi_clusters);
+                let mw_raw_len =
+                    expected_num_multi_clusters.checked_mul(core::mem::size_of::<u16>())?;
+                let mut cur = zones_start;
+                for slot in &mut zone_min_cols {
+                    let end = cur.checked_add(c_stride)?;
+                    *slot = section_bytes.get(cur..end)?;
+                    cur = end;
+                }
+                for slot in &mut zone_max_cols {
+                    let end = cur.checked_add(c_stride)?;
+                    *slot = section_bytes.get(cur..end)?;
+                    cur = end;
+                }
+                let min_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
+                let min_mw: &[u16] = bytemuck::try_cast_slice(min_mw_bytes).ok()?;
+                cur = cur.checked_add(mw_stride)?;
+                let max_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
+                let max_mw: &[u16] = bytemuck::try_cast_slice(max_mw_bytes).ok()?;
+                cur = cur.checked_add(mw_stride)?;
+                let mass_end = cur.checked_add(c_stride)?;
+                let mass_padded = section_bytes.get(cur..mass_end)?;
+                (
+                    min_mw,
+                    max_mw,
+                    &mass_padded[..expected_num_multi_clusters],
+                    mass_end,
+                )
+            };
+
+        let column_stats = Self::parse_trailing_column_stats(section_bytes, zones_end);
+
+        Some(Self {
+            header: hdr,
+            num_seqs: expected_num_seqs,
+            num_multi_clusters: expected_num_multi_clusters,
+            multi_member_seq_end,
+            columns: cols,
+            zone_min_cols,
+            zone_max_cols,
+            zone_min_mw,
+            zone_max_mw,
+            cluster_mean_res_mass_q,
+            column_stats,
+        })
+    }
+
+    #[inline]
+    pub(super) fn parse_trailing_column_stats(
+        section_bytes: &'a [u8],
+        zones_end: usize,
+    ) -> Option<&'a crate::column_stats::VaultColumnStats> {
+        let stats_size = core::mem::size_of::<crate::types::RawVaultColumnStats>();
+        let stats_end = zones_end.checked_add(stats_size)?;
+        let stats_bytes = section_bytes.get(zones_end..stats_end)?;
+        let raw_stats: &'a crate::types::RawVaultColumnStats =
+            bytemuck::try_from_bytes(stats_bytes).ok()?;
+        Some(&raw_stats.stats)
+    }
+
+    /// Returns the zero-copy persisted [`crate::column_stats::VaultColumnStats`] if present in
+    /// `SectionKind::BiophysIndex` (`INV-EXACT-INGEST-COLUMN-STATS`).
+    #[inline]
+    #[must_use]
+    pub const fn column_stats(&self) -> Option<&'a crate::column_stats::VaultColumnStats> {
+        self.column_stats
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> &'a RawSoaBiophysHeader {
+        self.header
+    }
+
+    /// Returns the relative byte span (`start..end`) of `col_id` inside `SectionKind::BiophysIndex`.
+    #[inline]
+    #[must_use]
+    pub fn column_relative_span(&self, col_id: BiophysicsColumnId) -> core::ops::Range<usize> {
+        let desc = &self.header.columns[col_id.as_usize()];
+        let start = usize::try_from(desc.offset).unwrap_or(0);
+        let len = usize::try_from(desc.byte_len).unwrap_or(0);
+        start..start.saturating_add(len)
+    }
+
+    /// Returns the relative byte span (`start..end`) of the contiguous planar columns region
+    /// (`256..zones_offset`) inside `SectionKind::BiophysIndex`.
+    #[inline]
+    #[must_use]
+    pub fn all_columns_relative_span(&self) -> core::ops::Range<usize> {
+        let start = core::mem::size_of::<RawSoaBiophysHeader>();
+        let end = usize::try_from(self.header.zones_offset).unwrap_or(start);
+        start..end.max(start)
+    }
+
+    /// Returns the relative byte span (`start..end`) of the planar cluster zone region inside
+    /// `SectionKind::BiophysIndex`.
+    #[inline]
+    #[must_use]
+    pub fn zones_relative_span(&self) -> core::ops::Range<usize> {
+        let start = usize::try_from(self.header.zones_offset).unwrap_or(0);
+        let byte_len = crate::types::soa_biophys_zones_byte_len(self.num_multi_clusters);
+        start..start.saturating_add(byte_len)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_seqs(&self) -> usize {
+        self.num_seqs
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_multi_clusters(&self) -> usize {
+        self.num_multi_clusters
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn multi_member_seq_end(&self) -> usize {
+        self.multi_member_seq_end
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn column(&self, id: BiophysicsColumnId) -> &'a [u8] {
+        self.columns[id.as_usize()]
+    }
+
+    /// Returns the Range B singleton-restricted `MeanResidueMass` column slice
+    /// (`len == num_seqs - multi_member_seq_end`, `INV-SOA-COL13-SINGLETON`).
+    #[inline]
+    #[must_use]
+    pub const fn singleton_mean_res_mass_col(&self) -> &'a [u8] {
+        self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()]
+    }
+
+    /// Returns the 64-byte-padded planar `zone_min` column for `col_id` (`0..13`).
+    #[inline]
+    #[must_use]
+    pub const fn zone_min_col(&self, col_id: BiophysicsColumnId) -> &'a [u8] {
+        let idx = col_id.as_usize();
+        if idx < crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT {
+            self.zone_min_cols[idx]
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns the 64-byte-padded planar `zone_max` column for `col_id` (`0..13`).
+    #[inline]
+    #[must_use]
+    pub const fn zone_max_col(&self, col_id: BiophysicsColumnId) -> &'a [u8] {
+        let idx = col_id.as_usize();
+        if idx < crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT {
+            self.zone_max_cols[idx]
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns the planar `min_mw_deca_da: [u16; num_multi_clusters]` slice.
+    #[inline]
+    #[must_use]
+    pub const fn zone_min_mw(&self) -> &'a [u16] {
+        self.zone_min_mw
+    }
+
+    /// Returns the planar `max_mw_deca_da: [u16; num_multi_clusters]` slice.
+    #[inline]
+    #[must_use]
+    pub const fn zone_max_mw(&self) -> &'a [u16] {
+        self.zone_max_mw
+    }
+
+    /// Returns the planar `cluster_mean_res_mass_q: [u8; num_multi_clusters]` slice.
+    #[inline]
+    #[must_use]
+    pub const fn cluster_mean_res_mass_q(&self) -> &'a [u8] {
+        self.cluster_mean_res_mass_q
+    }
+
+    /// Reconstructs the [`ClusterBiophysZone`] for multi-member cluster `c_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn cluster_zone(&self, c_idx: usize) -> Option<ClusterBiophysZone> {
+        if c_idx >= self.num_multi_clusters {
+            return None;
+        }
+        let mut min_cols = [0u8; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT];
+        let mut max_cols = [0u8; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT];
+        for col in 0..crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT {
+            min_cols[col] = self.zone_min_cols[col][c_idx];
+            max_cols[col] = self.zone_max_cols[col][c_idx];
+        }
+        Some(ClusterBiophysZone {
+            min_cols,
+            max_cols,
+            min_mw_deca_da: self.zone_min_mw[c_idx],
+            max_mw_deca_da: self.zone_max_mw[c_idx],
+            mean_res_mass_q: self.cluster_mean_res_mass_q[c_idx],
+        })
+    }
+
+    /// Reconstructs the 12-byte [`RawSeqBiophys`] record for sequence `seq_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub const fn raw_seq_biophys(&self, seq_idx: usize) -> RawSeqBiophys {
+        RawSeqBiophys {
+            pi_q: self.columns[BiophysicsColumnId::IsoelectricPoint.as_usize()][seq_idx],
+            gravy_q: (self.columns[BiophysicsColumnId::Gravy.as_usize()][seq_idx] ^ 0x80)
+                .cast_signed(),
+            charge_q: (self.columns[BiophysicsColumnId::NetChargePh74.as_usize()][seq_idx] ^ 0x80)
+                .cast_signed(),
+            entropy_q: self.columns[BiophysicsColumnId::ShannonEntropyBits.as_usize()][seq_idx],
+            ai_q: self.columns[BiophysicsColumnId::AliphaticIndex.as_usize()][seq_idx],
+            cys: self.columns[BiophysicsColumnId::CysCount.as_usize()][seq_idx],
+            pro: self.columns[BiophysicsColumnId::ProCount.as_usize()][seq_idx],
+            trp_tyr: self.columns[BiophysicsColumnId::TrpTyrCount.as_usize()][seq_idx],
+            aromatic_pct_q: self.columns[BiophysicsColumnId::AromaticPct.as_usize()][seq_idx],
+            fcr_q: self.columns[BiophysicsColumnId::FractionChargedResidues.as_usize()][seq_idx],
+            a280_q: self.columns[BiophysicsColumnId::Uv280Extinction.as_usize()][seq_idx],
+            max_hydro_19_q: (self.columns[BiophysicsColumnId::MaxHydropathyWindow19.as_usize()]
+                [seq_idx]
+                ^ 0x80)
+                .cast_signed(),
+        }
+    }
+
+    /// Returns the quantized `mean_res_mass_q` for a Range B singleton `seq_idx >= multi_member_seq_end` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub const fn singleton_mean_res_mass_q(&self, seq_idx: usize) -> u8 {
+        self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()]
+            [seq_idx - self.multi_member_seq_end]
+    }
+
+    /// Resolves `mean_res_mass_q` for any `seq_idx < num_seqs`, using `cluster_seq_offsets` for
+    /// Range A (`seq_idx < multi_member_seq_end`) and `singleton_mean_res_mass_col` for Range B.
+    #[inline]
+    #[must_use]
+    pub fn mean_res_mass_q_at(&self, seq_idx: usize, cluster_seq_offsets: &[u32]) -> u8 {
+        if seq_idx >= self.multi_member_seq_end {
+            self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()]
+                .get(seq_idx - self.multi_member_seq_end)
+                .copied()
+                .unwrap_or(0)
+        } else if !cluster_seq_offsets.is_empty() {
+            let c_idx = cluster_seq_offsets
+                .partition_point(|&off| (off as usize) <= seq_idx)
+                .saturating_sub(1);
+            self.cluster_mean_res_mass_q
+                .get(c_idx)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Returns the quantized `cys_pct_q` for `seq_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub const fn cys_pct_q(&self, seq_idx: usize) -> u8 {
+        self.columns[BiophysicsColumnId::CysPct.as_usize()][seq_idx]
+    }
+
+    /// Synthesizes a 1-member [`ClusterBiophysZone`] for a Range B singleton `seq_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn singleton_zone(
+        &self,
+        seq_idx: usize,
+        seq_len: u16,
+        raw: RawSeqBiophys,
+    ) -> ClusterBiophysZone {
+        let mean_res_mass_q = self.singleton_mean_res_mass_q(seq_idx);
+        let cys_pct_q = self.cys_pct_q(seq_idx);
+        let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
+        let cols = ClusterBiophysZone::extract_u8_cols(&raw, cys_pct_q);
+        ClusterBiophysZone {
+            min_cols: cols,
+            max_cols: cols,
+            min_mw_deca_da: mw_deca,
+            max_mw_deca_da: mw_deca,
+            mean_res_mass_q,
+        }
+    }
+
+    /// Extracts the 14 `1 B/seq` planar column bytes for a sequence from its `RawSeqBiophys`,
+    /// `seq_len`, and cluster `mean_res_mass_q`.
+    #[inline]
+    #[must_use]
+    pub fn extract_column_values(
+        raw: &RawSeqBiophys,
+        seq_len: u16,
+        mean_res_mass_q: u8,
+    ) -> [u8; BiophysicsColumnId::COUNT] {
+        [
+            raw.pi_q,
+            i8_to_u8_biased(raw.gravy_q),
+            i8_to_u8_biased(raw.charge_q),
+            raw.entropy_q,
+            raw.ai_q,
+            raw.cys,
+            raw.pro,
+            raw.trp_tyr,
+            raw.aromatic_pct_q,
+            raw.fcr_q,
+            raw.a280_q,
+            i8_to_u8_biased(raw.max_hydro_19_q),
+            member_cys_pct_q(raw.cys, seq_len),
+            mean_res_mass_q,
+        ]
+    }
+
+    /// Evaluates a single [`CompiledBiophysPredicate`] against multi-member cluster `c_idx`
+    /// directly from the planar zone columns in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_single_pred_zone_at(
+        &self,
+        cp: &CompiledBiophysPredicate,
+        c_idx: usize,
+    ) -> ZoneMatch {
+        match &cp.repr {
+            CompiledBiophysRepr::ByteLut {
+                lut,
+                single_interval,
+                col_id,
+                ..
+            } => {
+                let col = col_id.as_usize();
+                let lo = self.zone_min_cols[col][c_idx];
+                let hi = self.zone_max_cols[col][c_idx];
+                if let Some((p_lo, p_hi)) = *single_interval {
+                    let lo_i = i32::from(lo);
+                    let hi_i = i32::from(hi);
+                    let p_lo_i = i32::from(p_lo);
+                    let p_hi_i = i32::from(p_hi);
+                    if ((hi_i - lo_i) | (hi_i - p_lo_i) | (p_hi_i - lo_i)) < 0 {
+                        return ZoneMatch::NoneMatch;
+                    }
+                    return if ((lo_i - p_lo_i) | (p_hi_i - hi_i)) < 0 {
+                        ZoneMatch::SomeMayMatch
+                    } else {
+                        ZoneMatch::AllMatch
+                    };
+                }
+                if lo > hi {
+                    return ZoneMatch::NoneMatch;
+                }
+                CompiledBiophysPredicate::evaluate_zone_byte_lut_multirange(lut, lo, hi)
+            }
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                CompiledBiophysPredicate::evaluate_zone_mw_intervals(
+                    ivs,
+                    self.zone_min_mw[c_idx],
+                    self.zone_max_mw[c_idx],
+                )
+            }
+            CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy, ..
+            } => {
+                let h_col = BiophysicsColumnId::MaxHydropathyWindow19.as_usize();
+                let wy_col = BiophysicsColumnId::TrpTyrCount.as_usize();
+                CompiledBiophysPredicate::evaluate_zone_coupled_hydro_wy(
+                    req_biased_by_wy,
+                    self.zone_min_cols[h_col][c_idx],
+                    self.zone_max_cols[h_col][c_idx],
+                    self.zone_min_cols[wy_col][c_idx],
+                    self.zone_max_cols[wy_col][c_idx],
+                )
+            }
+        }
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s against multi-member cluster `c_idx`
+    /// directly from the planar zone columns in $O(1)$, short-circuiting on the first [`ZoneMatch::NoneMatch`].
+    #[inline]
+    #[must_use]
+    pub fn evaluate_zone_at(&self, preds: &[CompiledBiophysPredicate], c_idx: usize) -> ZoneMatch {
+        if c_idx >= self.num_multi_clusters {
+            return ZoneMatch::NoneMatch;
+        }
+        let mut partial_bits = 0i32;
+        for cp in preds {
+            if let CompiledBiophysRepr::ByteLut {
+                single_interval: Some((p_lo, p_hi)),
+                col_id,
+                ..
+            } = &cp.repr
+            {
+                let col = col_id.as_usize();
+                let lo_i = i32::from(self.zone_min_cols[col][c_idx]);
+                let hi_i = i32::from(self.zone_max_cols[col][c_idx]);
+                let p_lo_i = i32::from(*p_lo);
+                let p_hi_i = i32::from(*p_hi);
+                if ((hi_i - lo_i) | (hi_i - p_lo_i) | (p_hi_i - lo_i)) < 0 {
+                    return ZoneMatch::NoneMatch;
+                }
+                partial_bits |= (lo_i - p_lo_i) | (p_hi_i - hi_i);
+            } else {
+                match self.evaluate_single_pred_zone_at(cp, c_idx) {
+                    ZoneMatch::NoneMatch => return ZoneMatch::NoneMatch,
+                    ZoneMatch::SomeMayMatch => partial_bits = -1,
+                    ZoneMatch::AllMatch => {}
+                }
+            }
+        }
+        if partial_bits < 0 {
+            ZoneMatch::SomeMayMatch
+        } else {
+            ZoneMatch::AllMatch
+        }
+    }
+
+    /// Evaluates `preds` across up to 64 contiguous multi-member clusters starting at `base_cluster`
+    /// using 64-wide AVX2 / WASM SIMD128 comparisons over planar `zone_min_cols` and `zone_max_cols`
+    /// (`INV-ZONE-SIMD64-EVAL`, `INV-ZONE-LOW-SELECTIVITY-BYPASS`).
+    ///
+    /// Returns `(alive_mask, all_match_mask)` restricted to `active_cluster_mask`, where:
+    /// - `alive_mask`: bit `k == 1` iff cluster `base_cluster + k` is NOT `NoneMatch` (`SomeMayMatch | AllMatch`).
+    /// - `all_match_mask`: bit `k == 1` iff cluster `base_cluster + k` is guaranteed `AllMatch` across all `preds`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_zone_chunk64(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        base_cluster: usize,
+        count: usize,
+        active_cluster_mask: u64,
+        active_zone_pred_mask: u64,
+    ) -> (u64, u64) {
+        let max_avail = self.num_multi_clusters.saturating_sub(base_cluster);
+        let n = count.min(max_avail).min(64);
+        if n == 0 {
+            return (0, 0);
+        }
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let mut alive_mask = valid_mask & active_cluster_mask;
+        if alive_mask == 0 {
+            return (0, 0);
+        }
+        let mut all_match_mask = alive_mask;
+        for (pred_idx, cp) in preds.iter().enumerate() {
+            if pred_idx < 64 && (active_zone_pred_mask & (1u64 << pred_idx)) == 0 {
+                all_match_mask = 0;
+                continue;
+            }
+            let (pred_alive, pred_all) = self.evaluate_single_pred_zone_chunk64(
+                cp,
+                base_cluster,
+                n,
+                alive_mask,
+                all_match_mask != 0,
+            );
+            alive_mask &= pred_alive;
+            all_match_mask &= pred_all;
+            if alive_mask == 0 {
+                return (0, 0);
+            }
+        }
+        (alive_mask, all_match_mask & alive_mask)
+    }
+
+    #[inline]
+    pub(super) fn evaluate_single_pred_zone_chunk64(
+        &self,
+        cp: &CompiledBiophysPredicate,
+        base_cluster: usize,
+        n: usize,
+        alive_mask: u64,
+        need_all_match: bool,
+    ) -> (u64, u64) {
+        match &cp.repr {
+            CompiledBiophysRepr::ByteLut {
+                single_interval: Some((p_lo, p_hi)),
+                col_id,
+                ..
+            } => {
+                let col = col_id.as_usize();
+                let z_min_col = self.zone_min_cols[col];
+                let z_max_col = self.zone_max_cols[col];
+                let lo = *p_lo;
+                let hi = *p_hi;
+                if let (Some(min_chunk), Some(max_chunk)) = (
+                    z_min_col
+                        .get(base_cluster..)
+                        .and_then(|s| s.first_chunk::<64>()),
+                    z_max_col
+                        .get(base_cluster..)
+                        .and_then(|s| s.first_chunk::<64>()),
+                ) {
+                    let max_ge_lo = if lo == 0 {
+                        u64::MAX
+                    } else {
+                        eval_u8_range_mask64_exact(max_chunk, lo, u8::MAX)
+                    };
+                    let min_le_hi = if hi == u8::MAX {
+                        u64::MAX
+                    } else {
+                        eval_u8_range_mask64_exact(min_chunk, 0, hi)
+                    };
+                    let pred_alive = max_ge_lo & min_le_hi;
+                    let pred_all = if need_all_match && (pred_alive & alive_mask) != 0 {
+                        let min_ge_lo = if lo == 0 {
+                            u64::MAX
+                        } else {
+                            eval_u8_range_mask64_exact(min_chunk, lo, u8::MAX)
+                        };
+                        let max_le_hi = if hi == u8::MAX {
+                            u64::MAX
+                        } else {
+                            eval_u8_range_mask64_exact(max_chunk, 0, hi)
+                        };
+                        min_ge_lo & max_le_hi
+                    } else {
+                        0
+                    };
+                    (pred_alive, pred_all)
+                } else {
+                    let min_slice = &z_min_col[base_cluster..base_cluster + n];
+                    let max_slice = &z_max_col[base_cluster..base_cluster + n];
+                    let pred_alive = eval_u8_range_mask64(max_slice, lo, u8::MAX)
+                        & eval_u8_range_mask64(min_slice, 0, hi);
+                    let pred_all = if need_all_match {
+                        eval_u8_range_mask64(min_slice, lo, u8::MAX)
+                            & eval_u8_range_mask64(max_slice, 0, hi)
+                    } else {
+                        0
+                    };
+                    (pred_alive, pred_all)
+                }
+            }
+            CompiledBiophysRepr::MwDecaIntervals(ivs) if ivs.len() == 1 => {
+                let (lo, hi) = ivs[0];
+                let min_mw = &self.zone_min_mw[base_cluster..base_cluster + n];
+                let max_mw = &self.zone_max_mw[base_cluster..base_cluster + n];
+                let pred_alive = eval_u16_range_mask64(max_mw, lo, u16::MAX)
+                    & eval_u16_range_mask64(min_mw, 0, hi);
+                let pred_all = if need_all_match && (pred_alive & alive_mask) != 0 {
+                    eval_u16_range_mask64(min_mw, lo, u16::MAX)
+                        & eval_u16_range_mask64(max_mw, 0, hi)
+                } else {
+                    0
+                };
+                (pred_alive, pred_all)
+            }
+            _ => {
+                let mut pred_alive = 0u64;
+                let mut pred_all = 0u64;
+                let mut rem = alive_mask;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    match self.evaluate_single_pred_zone_at(cp, base_cluster + bit) {
+                        ZoneMatch::NoneMatch => {}
+                        ZoneMatch::SomeMayMatch => pred_alive |= 1u64 << bit,
+                        ZoneMatch::AllMatch => {
+                            pred_alive |= 1u64 << bit;
+                            pred_all |= 1u64 << bit;
+                        }
+                    }
+                }
+                (pred_alive, pred_all)
+            }
+        }
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s across up to 64 contiguous sequences
+    /// starting at `base_seq_idx` using AVX2 32-wide range comparisons, short-circuiting as soon as
+    /// the 64-sequence bitmask becomes `0`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+    ) -> u64 {
+        self.evaluate_chunk64_masked(preds, seq_lens, base_seq_idx, count, u64::MAX)
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s across up to 64 contiguous sequences
+    /// inside a single cluster with known `cluster_mass_q: u8`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64_in_cluster(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+        cluster_mass_q: u8,
+    ) -> u64 {
+        Self::evaluate_chunk64_masked_with_context(
+            preds,
+            SoaChunk64EvalCtx {
+                soa: self,
+                seq_lens,
+                base_seq_idx,
+                n: count.min(64),
+                cluster_seq_offsets: &[],
+                fixed_cluster_mass_q: Some(cluster_mass_q),
+            },
+            u64::MAX,
+        )
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s across up to 64 contiguous sequences
+    /// starting at `base_seq_idx` restricted to `active_mask`, short-circuiting immediately when
+    /// `active_mask == 0` or after any predicate reduces the bitmask to `0` (`INV-ZONE-COALESCE-WINDOW64`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64_masked(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+        active_mask: u64,
+    ) -> u64 {
+        Self::evaluate_chunk64_masked_with_context(
+            preds,
+            SoaChunk64EvalCtx {
+                soa: self,
+                seq_lens,
+                base_seq_idx,
+                n: count.min(64),
+                cluster_seq_offsets: &[],
+                fixed_cluster_mass_q: None,
+            },
+            active_mask,
+        )
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s across up to 64 contiguous sequences
+    /// starting at `base_seq_idx` restricted to `active_mask`, resolving Range A `MeanResidueMass`
+    /// via `cluster_seq_offsets` (`INV-SOA-COL13-SINGLETON`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64_masked_with_clusters(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+        active_mask: u64,
+        cluster_seq_offsets: &[u32],
+    ) -> u64 {
+        Self::evaluate_chunk64_masked_with_context(
+            preds,
+            SoaChunk64EvalCtx {
+                soa: self,
+                seq_lens,
+                base_seq_idx,
+                n: count.min(64),
+                cluster_seq_offsets,
+                fixed_cluster_mass_q: None,
+            },
+            active_mask,
+        )
+    }
+
+    #[inline]
+    pub(super) fn evaluate_chunk64_masked_with_context(
+        preds: &[CompiledBiophysPredicate],
+        ctx: SoaChunk64EvalCtx<'_>,
+        active_mask: u64,
+    ) -> u64 {
+        if ctx.n == 0 {
+            return 0;
+        }
+        let valid_mask = if ctx.n == 64 {
+            u64::MAX
+        } else {
+            (1u64 << ctx.n) - 1
+        };
+        let mut mask = valid_mask & active_mask;
+        if mask == 0 {
+            return 0;
+        }
+        for cp in preds {
+            mask &= cp.evaluate_soa_chunk64_with_active_mask(ctx, mask);
+            if mask == 0 {
+                return 0;
+            }
+        }
+        mask
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s for a single sequence `seq_idx`
+    /// touching only the referenced `1 B/seq` columns (`INV-CENTROID-ZONE-SHORTCIRCUIT` & `INV-EVAL-MEMBER-HOT-BYTELUT`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_member(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_idx: usize,
+        seq_len: u16,
+    ) -> bool {
+        let mass_q = if seq_idx >= self.multi_member_seq_end {
+            self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()]
+                .get(seq_idx - self.multi_member_seq_end)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.evaluate_member_with_mass(preds, seq_idx, seq_len, mass_q)
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s for a single sequence `seq_idx`
+    /// with an explicit `mean_res_mass_q: u8` (`INV-SOA-COL13-SINGLETON`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_member_with_mass(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_idx: usize,
+        seq_len: u16,
+        mean_res_mass_q: u8,
+    ) -> bool {
+        if seq_idx >= self.num_seqs {
+            return false;
+        }
+        for cp in preds {
+            let matched = match &cp.repr {
+                CompiledBiophysRepr::ByteLut {
+                    lut,
+                    single_interval,
+                    col_id,
+                    ..
+                } => {
+                    let val = self.columns[col_id.as_usize()][seq_idx];
+                    if let Some((lo, hi)) = *single_interval {
+                        val.wrapping_sub(lo) <= hi.wrapping_sub(lo)
+                    } else {
+                        (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
+                    }
+                }
+                CompiledBiophysRepr::MwDecaIntervals(_)
+                | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => {
+                    self.evaluate_member_complex(cp, seq_idx, seq_len, mean_res_mass_q)
+                }
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
+    pub(super) fn evaluate_member_complex(
+        &self,
+        cp: &CompiledBiophysPredicate,
+        seq_idx: usize,
+        seq_len: u16,
+        mean_res_mass_q: u8,
+    ) -> bool {
+        match &cp.repr {
+            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
+                let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
+                ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
+            }
+            CompiledBiophysRepr::CoupledHydro19TrpTyr {
+                req_biased_by_wy, ..
+            } => {
+                let (Some(&hydro_b), Some(&wy)) = (
+                    self.columns[BiophysicsColumnId::MaxHydropathyWindow19.as_usize()].get(seq_idx),
+                    self.columns[BiophysicsColumnId::TrpTyrCount.as_usize()].get(seq_idx),
+                ) else {
+                    return false;
+                };
+                hydro_b >= req_biased_by_wy[(wy as usize).min(31)]
+            }
+            CompiledBiophysRepr::ByteLut { .. } => false,
+        }
+    }
+}

@@ -1,0 +1,379 @@
+use super::*;
+
+use pvault_core::packed::{pack_3di_5bit, pack_residues_5bit};
+
+fn parse_seq(s: &str) -> Vec<Residue> {
+    s.bytes().filter_map(Residue::from_ascii).collect()
+}
+
+#[test]
+fn test_compile_and_match_packed_3di() {
+    let pat = PrositePattern::compile_3di("A-[BD]-x(2,4)-{P}-T").expect("valid 3Di pattern");
+    let states = [
+        State3Di::S2,
+        State3Di::S2,
+        State3Di::S0,  // A
+        State3Di::S3,  // D (matches [BD])
+        State3Di::S5,  // x1
+        State3Di::S6,  // x2
+        State3Di::S7,  // x3
+        State3Di::S1,  // B (matches {P}, since P is S15)
+        State3Di::S19, // T
+        State3Di::S0,
+        State3Di::S0,
+        State3Di::S0,
+        State3Di::S0,
+        State3Di::S0,
+    ];
+    let packed = pack_3di_5bit(&states);
+    assert!(pat.is_match_3di(&states));
+    assert!(pat.is_match_packed_3di(&packed, states.len()));
+
+    let mut bad_states = states;
+    bad_states[7] = State3Di::S15;
+    let bad_packed = pack_3di_5bit(&bad_states);
+    assert!(!pat.is_match_3di(&bad_states));
+    assert!(!pat.is_match_packed_3di(&bad_packed, bad_states.len()));
+
+    for invalid in ["U-A-B", "A-[UV]-C", "A-{W}-D", "A-Y-B", "A-Z-B"] {
+        assert!(
+            PrositePattern::compile_3di(invalid).is_err(),
+            "expected '{invalid}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_wide_variable_gap_carry_propagation_and_swar_anchor_skip() {
+    let pat = PrositePattern::compile("C-x(2,6)-H-x(3,5)-C").expect("valid pattern");
+    let bounds = pat.composition_bounds();
+    assert_eq!(bounds.min_len, 8);
+    assert_eq!(bounds.min_cys, 2);
+    assert_eq!(bounds.min_his, 1);
+
+    for gap1 in 0..=8 {
+        for gap2 in 0..=7 {
+            let mut seq_str = String::from("AAAAAAAAAAAAAAAAAAAAAAAA");
+            seq_str.push('C');
+            for _ in 0..gap1 {
+                seq_str.push('A');
+            }
+            seq_str.push('H');
+            for _ in 0..gap2 {
+                seq_str.push('A');
+            }
+            seq_str.push('C');
+            seq_str.push_str("AAAAAAAAAA");
+
+            let residues = parse_seq(&seq_str);
+            let packed = pack_residues_5bit(&residues);
+            let expected = (2..=6).contains(&gap1) && (3..=5).contains(&gap2);
+            assert_eq!(
+                pat.is_match(&residues),
+                expected,
+                "is_match failed for gap1={gap1}, gap2={gap2}"
+            );
+            assert_eq!(
+                pat.is_match_packed(&packed, u16::try_from(residues.len()).unwrap()),
+                expected,
+                "is_match_packed failed for gap1={gap1}, gap2={gap2}"
+            );
+            assert_eq!(
+                pat.find_first(&residues).is_some(),
+                expected,
+                "find_first failed for gap1={gap1}, gap2={gap2}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_elm_regex_and_prosite_dialect_equivalence() {
+    let pairs = [
+        ("[RK]-x-{P}-[ST]-P", "[RK].[^P][ST]P"),
+        ("<M-G-x(3)-[ST]", "^MG.{3}[ST]"),
+        ("[RK]-x-K-D-E-L>", "[RK].KDEL$"),
+        ("C-x(2,4)-C-x(12)-H-x(3,5)-H", "C.{2,4}C.{12}H.{3,5}H"),
+    ];
+    let test_seqs = [
+        "MGGAASTAAAAARKASPAAAAARKAKDEL",
+        "AAAAARKPSPTAAAAACAAACAAAAAAAAAAAAHAAAHAAAA",
+        "MGAAAST",
+        "ARKAKDEL",
+    ];
+
+    for (prosite_str, elm_str) in pairs {
+        let p_pat = PrositePattern::compile(prosite_str).expect("compile PROSITE");
+        let e_pat = PrositePattern::compile(elm_str).expect("compile ELM");
+        assert_eq!(p_pat.anchors(), e_pat.anchors());
+        for seq_s in test_seqs {
+            let seq = parse_seq(seq_s);
+            let packed = pack_residues_5bit(&seq);
+            let len = u16::try_from(seq.len()).unwrap();
+            assert_eq!(p_pat.is_match(&seq), e_pat.is_match(&seq));
+            assert_eq!(
+                p_pat.is_match_packed(&packed, len),
+                e_pat.is_match_packed(&packed, len)
+            );
+            assert_eq!(p_pat.find_first(&seq), e_pat.find_first(&seq));
+            assert_eq!(p_pat.find_all_spans(&seq), e_pat.find_all_spans(&seq));
+        }
+    }
+}
+
+#[test]
+fn test_elm_zero_min_quantifiers_and_alternation() {
+    // Test leading optional `^M?G.{2}[ST]` and inline alternation `([RK].[ST]P|[DE].[ST]P)`
+    let n_pat = PrositePattern::compile("^M?G.{2}[ST]").expect("compile ^M?G.{2}[ST]");
+    for (s, expected, exp_end) in [
+        ("MGAASAAAA", true, Some(4)),
+        ("GAASTAAAA", true, Some(3)),
+        ("AGAASAAAA", false, None),
+    ] {
+        let seq = parse_seq(s);
+        let packed = pack_residues_5bit(&seq);
+        assert_eq!(n_pat.is_match(&seq), expected, "seq={s}");
+        assert_eq!(
+            n_pat.is_match_packed(&packed, u16::try_from(seq.len()).unwrap()),
+            expected,
+            "packed seq={s}"
+        );
+        assert_eq!(n_pat.find_first(&seq), exp_end, "find_first seq={s}");
+    }
+
+    let alt_pat = PrositePattern::compile("([RK].[ST]P|[DE].[ST]P)").expect("compile alternation");
+    for (s, expected) in [
+        ("AAAKASPAAA", true),
+        ("AAADTSPAAA", true),
+        ("AAAAASPAAA", false),
+    ] {
+        let seq = parse_seq(s);
+        let packed = pack_residues_5bit(&seq);
+        assert_eq!(alt_pat.is_match(&seq), expected);
+        assert_eq!(
+            alt_pat.is_match_packed(&packed, u16::try_from(seq.len()).unwrap()),
+            expected
+        );
+    }
+
+    // Verify > 4 branches or unbounded `*` / `+` are rejected
+    assert!(PrositePattern::compile("A.*B").is_err());
+    assert!(PrositePattern::compile("A.+B").is_err());
+    assert!(PrositePattern::compile("(AA|CC|DD|EE|FF)").is_err());
+}
+
+#[test]
+fn test_non_canonical_residue_exclusion_and_swar12_single_anchor() {
+    // Regression test for P0-1: `C-{X}-H` / `C[^X]H` must NOT treat `{X}` / `[^X]` as a full wildcard
+    let pat_no_x = PrositePattern::compile("C-{X}-H").expect("compile C-{X}-H");
+    let seq_x = parse_seq("AACXHAA");
+    let packed_x = pack_residues_5bit(&seq_x);
+    assert!(!pat_no_x.is_match(&seq_x));
+    assert!(!pat_no_x.is_match_packed(&packed_x, u16::try_from(seq_x.len()).unwrap()));
+    assert!(pat_no_x.find_all_spans(&seq_x).is_empty());
+
+    let seq_ok = parse_seq("AACAHAA");
+    let packed_ok = pack_residues_5bit(&seq_ok);
+    assert!(pat_no_x.is_match(&seq_ok));
+    assert!(pat_no_x.is_match_packed(&packed_ok, u16::try_from(seq_ok.len()).unwrap()));
+    assert_eq!(pat_no_x.find_all_spans(&seq_ok).len(), 1);
+
+    // Verify 12-lane SWAR single-anchor (`delta == 0`, e.g. `C-x(2,4)-C`, `[RK]-x(2,3)-[DE]-x(2,3)-Y`)
+    // and `delta <= 4` dual-anchor (`N-{P}-[ST]-{P}`) across all alignment offsets `0..64`
+    for pat_str in [
+        "C-x(2,4)-C",
+        "[RK]-x(2,3)-[DE]-x(2,3)-Y",
+        "N-{P}-[ST]-{P}",
+        "C-x(2)-C-x(3)-[LIVMFYWC]-x(8)-H-x(3,5)-H",
+    ] {
+        let pat = PrositePattern::compile(pat_str).expect("compile motif");
+        for pre in 0..40 {
+            for suf in 0..30 {
+                let mut s = "A".repeat(pre);
+                s.push_str("CAACKAAEDAAYAAANASTACAAACAALAAAAAAAAHAAAAH");
+                s.push_str(&"G".repeat(suf));
+                let seq = parse_seq(&s);
+                let packed = pack_residues_5bit(&seq);
+                let len = u16::try_from(seq.len()).unwrap();
+                assert_eq!(
+                    pat.is_match_packed(&packed, len),
+                    pat.is_match(&seq),
+                    "mismatch for {pat_str} at pre={pre}, suf={suf}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_rm79_packed_char_class_swar_window_and_extended_bounds() {
+    // 1. Verify bit-shifted 8-residue SWAR `unpack_packed_window` across all bit alignments `0..8` and lengths `0..=64`
+    let seq = parse_seq(
+        "ACDEFGHIKLMNPQRSTVWYBZXACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+    );
+    let packed = pack_residues_5bit(&seq);
+    for win_start in 0..=16 {
+        for win_len in 0..=64 {
+            if win_start + win_len > seq.len() {
+                continue;
+            }
+            let mut buf = [Residue::A; 64];
+            assert!(unpack_packed_window(&packed, win_start, win_len, &mut buf));
+            assert_eq!(
+                &buf[..win_len],
+                &seq[win_start..win_start + win_len],
+                "window mismatch at win_start={win_start}, win_len={win_len}"
+            );
+        }
+    }
+
+    // 2. Verify packed small character-class anchors (`1..=4` codes) and BothTermini across all alignment offsets
+    for pat_str in [
+        "[LIVM]-x(2)-[DE]-x(3)-[RK]",
+        "[AVIL]-x(4)-[FYW]",
+        "[LIVMFW](4)-[AVIL](3)-[LIVMFW](5)-[AVIL](3)-[LIVMFW](4)",
+        "<M-x(2,5)-[RK]>",
+    ] {
+        let pat = PrositePattern::compile(pat_str).expect("compile motif");
+        for pre in 0..32 {
+            for suf in 0..24 {
+                for hit in [true, false] {
+                    let mut s = "A".repeat(pre);
+                    if hit {
+                        s.push_str("LAADAAAKAAAVAAAAYLLLLAAALLLLLAAALLLL");
+                    } else {
+                        s.push_str("GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG");
+                    }
+                    s.push_str(&"G".repeat(suf));
+                    let seq_r = parse_seq(&s);
+                    let pk = pack_residues_5bit(&seq_r);
+                    let len = u16::try_from(seq_r.len()).unwrap();
+                    assert_eq!(
+                        pat.is_match_packed(&pk, len),
+                        pat.is_match(&seq_r),
+                        "mismatch for {pat_str} at pre={pre}, suf={suf}, hit={hit}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Verify extended `MotifCompositionBounds` (`max_len`, `min_charged_dekr`, `min_aliphatic`, `min_distinct_canon_classes`, `min_max_hydro_19_tenths`)
+    let char_pat = PrositePattern::compile("[LIVM]-x(2)-[DE]-x(3)-[RK]").unwrap();
+    let cb = char_pat.composition_bounds();
+    assert_eq!(cb.min_len, 8);
+    assert_eq!(cb.max_len, None);
+    assert_eq!(cb.min_acidic, 1);
+    assert_eq!(cb.min_basic, 1);
+    assert_eq!(cb.min_charged_dekr, 2);
+    assert_eq!(cb.min_distinct_canon_classes, 2);
+
+    let both_pat = PrositePattern::compile("<M-x(2,5)-[RK]>").unwrap();
+    assert_eq!(both_pat.composition_bounds().min_len, 4);
+    assert_eq!(both_pat.composition_bounds().max_len, Some(7));
+
+    let hydro_pat =
+        PrositePattern::compile("[LIVMF](4)-[AVIL](3)-[LIVMF](5)-[AVIL](3)-[LIVMF](4)").unwrap();
+    let hb = hydro_pat.composition_bounds();
+    assert_eq!(hb.min_aliphatic, 6);
+    assert_eq!(hb.min_max_hydro_19_tenths, 13 * 19 + 6 * 18);
+}
+
+#[test]
+fn test_is_match_packed_subwindow_parity_across_all_alignments() {
+    let full_seq =
+        parse_seq("ACDEFGHIKLMNPQRSTVWYCACAACACGHACDEFKDELMAAAARSTVWYCACAACACGHALIVMAADAAAKKDEL");
+    let packed = pack_residues_5bit(&full_seq);
+    for pat_str in [
+        "C-x(2,4)-C-x(3)-[LIVMFYWC]-x(8)-H-x(3,5)-H",
+        "[LIVM]-x(2)-[DE]-x(3)-[RK]",
+        "[LIVMFW](2)-x(1,3)-[AVIL](2)",
+        "<M-x(1,4)-[RK]",
+        "K-D-E-L>",
+        "<M-A-A-A-A-R>",
+    ] {
+        let pat = PrositePattern::compile(pat_str).expect("compile motif");
+        for start in 0..full_seq.len() {
+            for end in start..=full_seq.len() {
+                let sub_slice = &full_seq[start..end];
+                let start_u16 = u16::try_from(start).unwrap();
+                let len_u16 = u16::try_from(end - start).unwrap();
+                assert_eq!(
+                    pat.is_match_packed_subwindow(&packed, start_u16, len_u16),
+                    pat.is_match(sub_slice),
+                    "subwindow mismatch for {pat_str} at [{start}..{end})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_motif_span_niche_and_packed_equivalence_across_lengths() {
+    assert_eq!(core::mem::size_of::<Option<MotifSpan>>(), 4);
+
+    let pat = PrositePattern::compile("C-x(2,4)-C").unwrap();
+    let seq = parse_seq("AACGGCAACAGGGCA");
+    let spans = pat.find_all_spans(&seq);
+    assert_eq!(spans.len(), 3);
+    assert_eq!((spans[0].start_pos.get(), spans[0].end_pos.get()), (3, 6));
+    assert_eq!((spans[1].start_pos.get(), spans[1].end_pos.get()), (6, 9));
+    assert_eq!((spans[2].start_pos.get(), spans[2].end_pos.get()), (9, 14));
+
+    let fixed_pat = PrositePattern::compile("[ACDEFG]-x(2)-[HIKLMN]-[PQRSTV]").unwrap();
+    let var_pat = PrositePattern::compile("[ACDEFG]-x(1,3)-[HIKLMN]").unwrap();
+    let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+    for len in 0..=40_usize {
+        for _ in 0..64 {
+            let centroid: Vec<Residue> = (0..len)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    Residue::ALL[usize::try_from(rng % 26).unwrap()]
+                })
+                .collect();
+            let packed_c = pack_residues_5bit(&centroid);
+            let c_len_u16 = u16::try_from(centroid.len()).unwrap();
+            assert_eq!(
+                fixed_pat.is_match_packed(&packed_c, c_len_u16),
+                fixed_pat.is_match(&centroid)
+            );
+            assert_eq!(
+                var_pat.is_match_packed(&packed_c, c_len_u16),
+                var_pat.is_match(&centroid)
+            );
+        }
+    }
+}
+
+#[test]
+fn test_shift_or_four_consecutive_optional_tokens() {
+    let pat = PrositePattern::compile("A-x(0,1)-x(0,1)-x(0,1)-x(0,1)-B").unwrap();
+    for matching in ["AB", "ACDB", "AB", "AWB", "AWYB", "AWYFB", "GGGGABGGGG"] {
+        let seq = parse_seq(matching);
+        let packed = pack_residues_5bit(&seq);
+        let len_u16 = u16::try_from(seq.len()).unwrap();
+        assert!(
+            pat.is_match(&seq),
+            "Expected A-x(0,1)-x(0,1)-x(0,1)-x(0,1)-B to match {matching}"
+        );
+        assert!(
+            pat.is_match_packed(&packed, len_u16),
+            "Expected packed Shift-Or to match {matching}"
+        );
+        assert!(
+            pat.find_first(&seq).is_some(),
+            "Expected find_first to locate match in {matching}"
+        );
+        assert!(
+            !pat.find_all_spans(&seq).is_empty(),
+            "Expected find_all_spans to locate match in {matching}"
+        );
+    }
+
+    let too_far = parse_seq("ACDEFGB");
+    let packed_far = pack_residues_5bit(&too_far);
+    assert!(!pat.is_match(&too_far));
+    assert!(!pat.is_match_packed(&packed_far, u16::try_from(too_far.len()).unwrap()));
+}

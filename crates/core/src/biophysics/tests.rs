@@ -1,0 +1,637 @@
+use super::*;
+use crate::types::ClusterBiophysZone;
+
+fn parse_seq(s: &str) -> Vec<Residue> {
+    s.bytes().filter_map(Residue::from_ascii).collect()
+}
+
+#[test]
+fn test_biophysics_basic_peptides() {
+    // Poly-Lysine (strongly basic, hydrophilic)
+    let poly_k = AaComposition::from_residues(&parse_seq("KKKKKKKKKK"));
+    assert!(poly_k.isoelectric_point() > 10.5);
+    assert!(poly_k.net_charge_ph74() > 9.5);
+    assert!((poly_k.gravy() - (-3.9)).abs() < 1e-4);
+    assert_eq!(poly_k.cys_count(), 0);
+    assert!(poly_k.shannon_entropy_bits().abs() < 1e-5);
+
+    // Poly-Aspartate (strongly acidic, hydrophilic)
+    let poly_d = AaComposition::from_residues(&parse_seq("DDDDDDDDDD"));
+    assert!(poly_d.isoelectric_point() < 3.8);
+    assert!(poly_d.net_charge_ph74() < -9.5);
+    assert!((poly_d.gravy() - (-3.5)).abs() < 1e-4);
+
+    // Hydrophobic aromatic peptide with cysteines
+    let pep = AaComposition::from_residues(&parse_seq("ACDEFGHIKLMNPQRSTVWY"));
+    assert_eq!(pep.total_len(), 20);
+    assert_eq!(pep.cys_count(), 1);
+    assert!((pep.cys_pct() - 5.0).abs() < 1e-4);
+    assert!((pep.aromatic_pct() - 15.0).abs() < 1e-4);
+    assert_eq!(pep.trp_tyr_count(), 2);
+    // Uniform 20-AA distribution has maximum Shannon entropy log2(20) = 4.321928 bits
+    assert!((pep.shannon_entropy_bits() - 20.0_f32.log2()).abs() < 1e-4);
+
+    // Molecular weight and Ikai (1980) aliphatic index
+    assert_eq!(AaComposition::EMPTY.molecular_weight_da(), 0.0);
+    assert_eq!(AaComposition::EMPTY.aliphatic_index(), 0.0);
+    // Uniform 20-AA peptide: 1 Ala + 1 Val + 1 Ile + 1 Leu over 20 residues -> 100 * (1 + 2.9 + 7.8) / 20 = 58.5
+    assert!((pep.aliphatic_index() - 58.5).abs() < 1e-4);
+    assert!((pep.molecular_weight_da() - 2395.7136).abs() < 0.05);
+
+    let packed = crate::packed::pack_residues_5bit(&parse_seq("ACDEFGHIKLMNPQRSTVWY"));
+    let from_packed = AaComposition::from_packed_5bit(&packed, 20).expect("valid packed");
+    assert_eq!(from_packed, pep);
+}
+
+#[test]
+fn test_inferred_len_bounds_for_mw() {
+    let (min_l, max_l) = inferred_len_bounds_for_mw(10_000.0, 20_000.0);
+    // 10 kDa / 186.21 Da ~ 53.6 -> min_l <= 53
+    // 20 kDa / 57.05 Da ~ 350.2 -> max_l >= 351
+    assert!((50..=54).contains(&min_l), "min_l = {min_l}");
+    assert!((350..=355).contains(&max_l), "max_l = {max_l}");
+
+    // Pure Glycine chain of length 100 and pure Tryptophan chain of length 100
+    let gly_100 = AaComposition::from_residues(&parse_seq(&"G".repeat(100)));
+    let trp_100 = AaComposition::from_residues(&parse_seq(&"W".repeat(100)));
+    let mw_gly = gly_100.molecular_weight_da();
+    let mw_trp = trp_100.molecular_weight_da();
+    let (g_min, g_max) = inferred_len_bounds_for_mw(mw_gly, mw_gly);
+    assert!(
+        g_min <= 100 && 100 <= g_max,
+        "gly bounds: ({g_min}, {g_max})"
+    );
+    let (w_min, w_max) = inferred_len_bounds_for_mw(mw_trp, mw_trp);
+    assert!(
+        w_min <= 100 && 100 <= w_max,
+        "trp bounds: ({w_min}, {w_max})"
+    );
+
+    // Impossible negative or inverted bounds
+    let (bad_lo, bad_hi) = inferred_len_bounds_for_mw(30_000.0, 10_000.0);
+    assert!(bad_lo > bad_hi);
+}
+
+#[test]
+fn test_linear_pi_predicate_bit_exact_equivalence() {
+    let sample_seqs = [
+        "",
+        "KKKKKKKKKK",
+        "DDDDDDDDDD",
+        "ACDEFGHIKLMNPQRSTVWY",
+        "MKTIIALSYIFCLVFADYKDDDDK",
+        "CCCCCCCCCC",
+        "HHHHHH",
+        "RRRRRDDDDD",
+        "EEEEEKKKKK",
+        "YYYYYCCCCC",
+        "AGVLI", // no ionizable side chains (only N-term and C-term)
+    ];
+    let comps: Vec<AaComposition> = sample_seqs
+        .iter()
+        .map(|s| AaComposition::from_residues(&parse_seq(s)))
+        .collect();
+
+    let predicates: Vec<Box<dyn Fn(f32) -> bool>> = vec![
+        Box::new(|pi| (5.5..=8.5).contains(&pi)),
+        Box::new(|pi| !(5.5..=8.5).contains(&pi)),
+        Box::new(|pi| pi >= 6.0 - 1e-5),
+        Box::new(|pi| pi <= 7.4 + 1e-5),
+        Box::new(|pi| (pi - 5.998_779_3).abs() <= 1e-4),
+        Box::new(|pi| (pi - 5.998_779_3).abs() > 1e-4),
+        Box::new(|pi| pi > 15.0),
+        Box::new(|pi| (0.0..=14.0).contains(&pi)),
+    ];
+
+    for pred in &predicates {
+        let lin = LinearPiPredicate::from_predicate(pred);
+        for comp in &comps {
+            let exact = pred(comp.isoelectric_point());
+            let fast = lin.matches(comp);
+            assert_eq!(fast, exact, "mismatch on comp={comp:?}");
+        }
+    }
+
+    let impossible = LinearPiPredicate::from_predicate(|pi| pi > 15.0);
+    assert!(impossible.is_always_false());
+    let tautology = LinearPiPredicate::from_predicate(|pi| (0.0..=14.0).contains(&pi));
+    assert!(tautology.is_always_true());
+}
+
+#[test]
+fn test_packed_5bit_with_max_cys_and_luts() {
+    for (i, &kd) in KYTE_DOOLITTLE_HYDROPATHY.iter().enumerate() {
+        let from_tenths = f32::from(KYTE_DOOLITTLE_TENTHS[i]) / 10.0;
+        assert!(
+            (from_tenths - kd).abs() < 1e-6,
+            "mismatch at residue {i}: {from_tenths} vs {kd}"
+        );
+    }
+
+    // Sequence with C in word 0, word 1, and in the < 8 residue tail, plus non-canonical X/B
+    let s_word0 = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+    let packed_w0 = crate::packed::pack_residues_5bit(&s_word0);
+    assert!(AaComposition::from_packed_5bit_with_max_cys(&packed_w0, 20, 0).is_none());
+    assert_eq!(
+        AaComposition::from_packed_5bit_with_max_cys(&packed_w0, 20, 1),
+        Some(AaComposition::from_residues(&s_word0))
+    );
+
+    // Sequence with C only in the tail (pos 17 out of 19) and non-canonical residues B, X, Z
+    let s_tail = parse_seq("ADEFGHIKLMNPQRSTVCBX");
+    let packed_tail = crate::packed::pack_residues_5bit(&s_tail);
+    assert!(AaComposition::from_packed_5bit_with_max_cys(&packed_tail, 20, 0).is_none());
+    let comp_tail =
+        AaComposition::from_packed_5bit_with_max_cys(&packed_tail, 20, 1).expect("1 cys ok");
+    assert_eq!(comp_tail, AaComposition::from_residues(&s_tail));
+    assert_eq!(comp_tail.total_len(), 20);
+    assert_eq!(comp_tail.canonical_len(), 18);
+
+    // Sequence > 4096 residues to exercise the >= 4096 Shannon entropy fallback path
+    let mut giant_seq = Vec::with_capacity(5000);
+    for _ in 0..4500 {
+        giant_seq.push(Residue::A);
+    }
+    for _ in 0..500 {
+        giant_seq.push(Residue::G);
+    }
+    let giant_comp = AaComposition::from_residues(&giant_seq);
+    let p_a = 4500.0_f32 / 5000.0;
+    let p_g = 500.0_f32 / 5000.0;
+    let expected_h = -(p_a * p_a.log2() + p_g * p_g.log2());
+    assert!(
+        (giant_comp.shannon_entropy_bits() - expected_h).abs() < 1e-5,
+        "giant entropy = {}, expected = {expected_h}",
+        giant_comp.shannon_entropy_bits()
+    );
+}
+
+#[test]
+fn test_raw_seq_biophys_zone_map_and_14_metrics() {
+    // Soluble construct vs hydrophobic TM-like construct
+    let s1 = parse_seq("ACDEFGHIKLMNPQRSTVWY"); // 20 aa, 1 P, 1 C, 1 W, 1 Y, 4 charged (D,E,K,R) -> FCR=0.20
+    let s3 = parse_seq("IIIIIIIIIIIIIIIIIIIVVVVV"); // 24 aa, 19-window all I -> max_hydro_19 = 4.5, 0 C, 0 P, 0 W/Y
+
+    let dto1 = BiophysicsSummaryDto::from_residues(&s1);
+    assert_eq!(dto1.pro_count, 1);
+    assert!((dto1.fcr - 0.20).abs() < 1e-3);
+    assert!(dto1.a280 > 2.5);
+    assert!((dto1.max_hydro_19 - max_hydropathy_window_19(&s1)).abs() < 1e-3);
+
+    let comp1 = AaComposition::from_residues(&s1);
+    let dto1_via_comp = comp1.to_summary_dto_with_max_hydro_19(max_hydropathy_window_19(&s1));
+    assert_eq!(dto1, dto1_via_comp);
+
+    let dto3 = BiophysicsSummaryDto::from_residues(&s3);
+    assert_eq!(dto3.pro_count, 0);
+    assert!((dto3.fcr - 0.0).abs() < 1e-5);
+    assert!((dto3.a280 - 0.0).abs() < 1e-5);
+    assert!((dto3.max_hydro_19 - 4.5).abs() < 1e-3);
+
+    // Verify per-residue 19-window profile and O(1) point query parity with max_hydropathy_window_19
+    for seq in [&s1, &s3] {
+        let prof = compute_hydropathy_window_19_profile(seq);
+        assert_eq!(prof.len(), seq.len());
+        let mut max_prof = f32::NEG_INFINITY;
+        for (idx, &val) in prof.iter().enumerate() {
+            let pt = hydropathy_window_19_at(seq, idx);
+            assert!(
+                (val - pt).abs() < 1e-6,
+                "profile vs point mismatch at {idx}: {val} vs {pt}"
+            );
+            if val > max_prof {
+                max_prof = val;
+            }
+        }
+        let expected_max = max_hydropathy_window_19(seq);
+        assert!(
+            (max_prof - expected_max).abs() < 1e-5,
+            "max(profile)={max_prof} != max_hydropathy_window_19={expected_max}"
+        );
+    }
+    assert!(compute_hydropathy_window_19_profile(&[]).is_empty());
+    assert!((hydropathy_window_19_at(&[], 0) - 0.0).abs() < 1e-6);
+
+    // Verify per-residue physiological charge at pH 7.4 (with and without terminal contributions)
+    assert!(residue_charge_ph74(Residue::K, false, false) > 0.99);
+    assert!(residue_charge_ph74(Residue::R, false, false) > 0.99);
+    assert!(residue_charge_ph74(Residue::H, false, false) > 0.03);
+    assert!(residue_charge_ph74(Residue::D, false, false) < -0.99);
+    assert!(residue_charge_ph74(Residue::E, false, false) < -0.99);
+    assert!((residue_charge_ph74(Residue::A, false, false) - 0.0).abs() < 1e-6);
+    assert!(
+        residue_charge_ph74(Residue::A, true, false)
+            > residue_charge_ph74(Residue::A, false, false)
+    );
+    assert!(
+        residue_charge_ph74(Residue::A, false, true)
+            < residue_charge_ph74(Residue::A, false, false)
+    );
+}
+
+#[test]
+fn test_compiled_biophys_zone_and_member_consistency() {
+    let s1 = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+    let s2 = parse_seq("DEKRDEKRPPWWYYACFGHI");
+    let s3 = parse_seq("IIIIIIIIIIIIIIIIIIIVVVVV");
+
+    let b1 = RawSeqBiophys::from_residues(&s1);
+    let b2 = RawSeqBiophys::from_residues(&s2);
+    let b3 = RawSeqBiophys::from_residues(&s3);
+    let entries = [
+        RawSeqEntry {
+            local_delta_len: 0,
+            seq_len: 20,
+            pct_id_to_centroid: 100,
+            cov_to_centroid: 100,
+        },
+        RawSeqEntry {
+            local_delta_len: 5,
+            seq_len: 20,
+            pct_id_to_centroid: 85,
+            cov_to_centroid: 100,
+        },
+        RawSeqEntry {
+            local_delta_len: 8,
+            seq_len: 24,
+            pct_id_to_centroid: 70,
+            cov_to_centroid: 100,
+        },
+    ];
+    let members = [b1, b2, b3];
+    let zone = ClusterBiophysZone::from_members(&s1, &members, &entries);
+
+    // Verify relational envelope soundness across all 14 metrics:
+    let test_preds = [
+        (
+            BiophysicsMetric::IsoelectricPoint,
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::IsoelectricPoint, |v| {
+                (4.0..=10.0).contains(&v)
+            }),
+        ),
+        (
+            BiophysicsMetric::CysCount,
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::CysCount, |v| {
+                (v - 1.0).abs() < 1e-4
+            }),
+        ),
+        (
+            BiophysicsMetric::ProCount,
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::ProCount, |v| v >= 1.0),
+        ),
+        (
+            BiophysicsMetric::ProCount,
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::ProCount, |v| v <= 5.0),
+        ),
+        (
+            BiophysicsMetric::ProCount,
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::ProCount, |v| v >= 10.0),
+        ),
+        (
+            BiophysicsMetric::Uv280Extinction,
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::Uv280Extinction, |v| {
+                v >= 0.5
+            }),
+        ),
+        (
+            BiophysicsMetric::FractionChargedResidues,
+            CompiledBiophysPredicate::from_predicate(
+                BiophysicsMetric::FractionChargedResidues,
+                |v| v >= 0.15,
+            ),
+        ),
+        (
+            BiophysicsMetric::MaxHydropathyWindow19,
+            CompiledBiophysPredicate::from_predicate(
+                BiophysicsMetric::MaxHydropathyWindow19,
+                |v| v < 1.6,
+            ),
+        ),
+        (
+            BiophysicsMetric::MolecularWeightDa,
+            CompiledBiophysPredicate::from_predicate(BiophysicsMetric::MolecularWeightDa, |v| {
+                (1500.0..=3500.0).contains(&v)
+            }),
+        ),
+    ];
+
+    for (_m, pred) in &test_preds {
+        let zm = pred.evaluate_zone(&zone);
+        let matched_count = members
+            .iter()
+            .zip(entries.iter())
+            .filter(|(raw, e)| pred.evaluate_member(raw, e.seq_len, zone.mean_res_mass_q))
+            .count();
+        match zm {
+            ZoneMatch::AllMatch => assert_eq!(matched_count, members.len()),
+            ZoneMatch::NoneMatch => assert_eq!(matched_count, 0),
+            ZoneMatch::SomeMayMatch => {
+                assert!(matched_count > 0 && matched_count < members.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn test_canonical_and_non_canonical_sliding_window_parity() {
+    let canonical = parse_seq("MKTIIALSYIFCLVFADYKDDDDKACDEFGHIKLMNPQRSTVWY");
+    let with_x_early = parse_seq("MKTIIXALSYIFCLVFADYKDDDDKACDEFGHIKLMNPQRSTVWY");
+    let with_x_late = parse_seq("MKTIIALSYIFCLVFADYKDDDDKXACDEFGHIKLMNPQRSTVWY");
+    assert!(
+        (max_hydropathy_window_19(&canonical) - max_hydropathy_window_19(&with_x_early)).abs()
+            < 1e-6
+    );
+    assert!(
+        (max_hydropathy_window_19(&canonical) - max_hydropathy_window_19(&with_x_late)).abs()
+            < 1e-6
+    );
+    let b_canon = RawSeqBiophys::from_residues(&canonical);
+    let b_early = RawSeqBiophys::from_residues(&with_x_early);
+    let b_late = RawSeqBiophys::from_residues(&with_x_late);
+    assert_eq!(b_canon.max_hydro_19_q, b_early.max_hydro_19_q);
+    assert_eq!(b_canon.max_hydro_19_q, b_late.max_hydro_19_q);
+    assert_eq!(b_canon.pi_q, b_early.pi_q);
+    assert_eq!(b_canon.gravy_q, b_early.gravy_q);
+}
+
+#[test]
+fn test_member_mw_deca_da_lut_and_inline_round_bit_identity() {
+    for q in 0..=u8::MAX {
+        let mean_mass = 57.0 + (f32::from(q) / 1.95);
+        for seq_len in [
+            0u16,
+            1,
+            2,
+            15,
+            64,
+            127,
+            255,
+            512,
+            1024,
+            4096,
+            16384,
+            u16::MAX,
+        ] {
+            let expected = if seq_len == 0 {
+                0u16
+            } else {
+                let mw = TERMINAL_WATER_MASS_DA + f32::from(seq_len) * mean_mass;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to [0.0, 65535.0] in reference test"
+                )]
+                {
+                    (mw * 0.1).round().clamp(0.0, f32::from(u16::MAX)) as u16
+                }
+            };
+            assert_eq!(member_mw_deca_da(seq_len, q), expected);
+        }
+    }
+}
+
+#[test]
+fn test_cluster_biophys_zone_bounds_and_contains_member() {
+    let min_raw = RawSeqBiophys {
+        pi_q: 11,
+        gravy_q: -42,
+        charge_q: -17,
+        entropy_q: 88,
+        ai_q: 33,
+        cys: 2,
+        pro: 4,
+        trp_tyr: 3,
+        aromatic_pct_q: 19,
+        fcr_q: 27,
+        a280_q: 54,
+        max_hydro_19_q: -9,
+    };
+    let max_raw = RawSeqBiophys {
+        pi_q: 211,
+        gravy_q: 64,
+        charge_q: 35,
+        entropy_q: 199,
+        ai_q: 144,
+        cys: 12,
+        pro: 18,
+        trp_tyr: 15,
+        aromatic_pct_q: 95,
+        fcr_q: 110,
+        a280_q: 180,
+        max_hydro_19_q: 72,
+    };
+    let zone = ClusterBiophysZone::from_bounds(&min_raw, &max_raw, 7, 43, 1200, 4800, 105);
+    assert_eq!(
+        zone.min_cols[BiophysicsColumnId::IsoelectricPoint.as_usize()],
+        11
+    );
+    assert_eq!(
+        zone.max_cols[BiophysicsColumnId::IsoelectricPoint.as_usize()],
+        211
+    );
+    assert_eq!(
+        zone.min_cols[BiophysicsColumnId::Gravy.as_usize()],
+        i8_to_u8_biased(-42)
+    );
+    assert_eq!(
+        zone.max_cols[BiophysicsColumnId::Gravy.as_usize()],
+        i8_to_u8_biased(64)
+    );
+    assert_eq!(zone.min_cols[BiophysicsColumnId::CysPct.as_usize()], 7);
+    assert_eq!(zone.max_cols[BiophysicsColumnId::CysPct.as_usize()], 43);
+}
+
+#[test]
+fn test_soa_biophys_evaluate_chunk64_masked_parity() {
+    use crate::types::RawBiophysColumnDesc;
+
+    let num_seqs = 64usize;
+    let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
+    let col_stride = 64usize;
+    let total_len = hdr_len + BiophysicsColumnId::COUNT * col_stride;
+    let mut aligned = vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(hdr_len)];
+    let _: &[RawSoaBiophysHeader] = &aligned;
+    let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned)[..total_len];
+    let mut columns = [RawBiophysColumnDesc::default(); BiophysicsColumnId::COUNT];
+    for (i, desc) in columns.iter_mut().enumerate() {
+        desc.column_id = u8::try_from(i).expect("fits");
+        desc.offset = (hdr_len + i * col_stride) as u64;
+        desc.byte_len = u32::try_from(num_seqs).expect("fits");
+    }
+    let hdr = RawSoaBiophysHeader {
+        magic: PVSOA_BIOPHYS_MAGIC,
+        num_seqs: num_seqs as u64,
+        num_multi_clusters: 0,
+        zones_offset: total_len as u64,
+        columns,
+    };
+    buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+
+    // Populate IsoelectricPoint (col 0) and MeanResidueMass (col 13)
+    let pi_off = hdr_len;
+    let mass_off = hdr_len + (BiophysicsColumnId::MeanResidueMass as usize) * col_stride;
+    let mut seq_lens = vec![0u16; num_seqs];
+    for k in 0..num_seqs {
+        buf[pi_off + k] = u8::try_from((k * 3) % 256).expect("fits");
+        buf[mass_off + k] = u8::try_from((k * 5) % 256).expect("fits");
+        seq_lens[k] = u16::try_from(80 + k * 4).expect("fits");
+    }
+
+    let soa = SoaBiophysView::from_bytes(buf, num_seqs, 0).expect("valid SoaBiophysView");
+    let preds = [
+        CompiledBiophysPredicate::from_predicate(BiophysicsMetric::IsoelectricPoint, |pi| {
+            (4.0..=9.0).contains(&pi)
+        }),
+        CompiledBiophysPredicate::from_predicate(BiophysicsMetric::MolecularWeightDa, |mw| {
+            (12_000.0..=28_000.0).contains(&mw)
+        }),
+    ];
+
+    let unmasked = soa.evaluate_chunk64(&preds, &seq_lens, 0, num_seqs);
+    for active_mask in [
+        0u64,
+        u64::MAX,
+        0x5555_5555_5555_5555,
+        0x0000_FFFF_00FF_0F0F,
+        1u64 << 37,
+    ] {
+        let masked = soa.evaluate_chunk64_masked(&preds, &seq_lens, 0, num_seqs, active_mask);
+        assert_eq!(masked, unmasked & active_mask);
+    }
+
+    let dto =
+        BiophysicsSummaryDto::from_soa_quantized(&soa, 0, seq_lens[0]).expect("in-bounds seq_idx");
+    assert!((dto.pi - 2.0).abs() < 1e-5);
+    assert!(dto.mw_da > 0.0);
+    assert!(BiophysicsSummaryDto::from_soa_quantized(&soa, num_seqs, 100).is_none());
+    let empty_dto = BiophysicsSummaryDto::from_soa_quantized(&soa, 0, 0).expect("empty seq");
+    assert!((empty_dto.pi - 7.0).abs() < 1e-5);
+    assert!(empty_dto.mw_da.abs() < 1e-5);
+}
+
+#[test]
+fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments() {
+    use crate::packed::pack_residues_5bit;
+
+    let empty = eval_terminal_biophysics_packed(&[], 0, TerminusKind::NTerm, 24);
+    assert_eq!(empty, TerminalBiophysMetrics::default());
+
+    let mut seq = Vec::with_capacity(140);
+    for i in 0..140usize {
+        let code = u8::try_from((i * 7 + 3) % 21).expect("0..21 fits in u8");
+        seq.push(Residue::from_u8(code).expect("valid residue"));
+    }
+
+    for len in 1..=140usize {
+        let sub_seq = &seq[..len];
+        let packed = pack_residues_5bit(sub_seq);
+        for w in [8u8, 9, 13, 16, 19, 24, 31, 32, 47, 64] {
+            for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
+                let from_packed = eval_terminal_biophysics_packed(&packed, len, terminus, w);
+                let from_res = eval_terminal_biophysics_residues(sub_seq, terminus, w);
+                assert_eq!(
+                    from_packed.gravy.to_bits(),
+                    from_res.gravy.to_bits(),
+                    "gravy bit mismatch at len={len}, w={w}, terminus={terminus:?}"
+                );
+                assert_eq!(
+                    from_packed.net_charge_ph7.to_bits(),
+                    from_res.net_charge_ph7.to_bits(),
+                    "charge bit mismatch at len={len}, w={w}, terminus={terminus:?}"
+                );
+            }
+        }
+    }
+
+    // Verify PackedSubwindowSlice across arbitrary sub-chain offsets (`start_0based in 0..16`)
+    let full_packed = pack_residues_5bit(&seq);
+    for start in 0..16usize {
+        for slice_len in [1usize, 7, 8, 15, 24, 37, 64, 95] {
+            if start + slice_len > seq.len() {
+                continue;
+            }
+            let slice_res = &seq[start..start + slice_len];
+            for w in [8u8, 16, 24, 40, 64] {
+                for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
+                    let got = eval_terminal_biophysics_subwindow(
+                        PackedSubwindowSlice {
+                            packed_seq: &full_packed,
+                            chain_len: seq.len(),
+                            start_0based: start,
+                            slice_len,
+                        },
+                        terminus,
+                        w,
+                    );
+                    let expected = eval_terminal_biophysics_residues(slice_res, terminus, w);
+                    assert_eq!(got.gravy.to_bits(), expected.gravy.to_bits());
+                    assert_eq!(
+                        got.net_charge_ph7.to_bits(),
+                        expected.net_charge_ph7.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify whole-chain equivalence when W >= L on a purely canonical sequence
+    let canon_seq: Vec<Residue> = b"MKKLLFAIPLVVPFYSHSTMEVKDDEERRK"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let canon_packed = pack_residues_5bit(&canon_seq);
+    let comp = AaComposition::from_residues(&canon_seq);
+    for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
+        let full_win =
+            eval_terminal_biophysics_packed(&canon_packed, canon_seq.len(), terminus, 64);
+        assert!((full_win.gravy - comp.gravy()).abs() < 1e-6);
+        assert!((full_win.net_charge_ph7 - comp.net_charge_ph74()).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn test_guruprasad_1990_dipeptide_instability_anagram_sensitivity_and_18x_1i_hydropathy() {
+    use crate::packed::pack_residues_5bit;
+
+    // Two anagrams with identical amino acid composition (5 M, 5 H, 5 G, 5 A) but distinct dipeptide orderings:
+    // `anagram_unstable` alternates M-H (DIWV[M][H] = 58.28) and G-A (DIWV[G][A] = -7.49),
+    // while `anagram_grouped` groups MMMMMHHHHHGGGGGAAAAA.
+    let anagram_unstable = parse_seq("MHMHMHMHMHGAGAGAGAGA");
+    let anagram_grouped = parse_seq("MMMMMHHHHHGGGGGAAAAA");
+    let comp_u = AaComposition::from_residues(&anagram_unstable);
+    let comp_g = AaComposition::from_residues(&anagram_grouped);
+    assert_eq!(comp_u, comp_g);
+    assert!((comp_u.instability_index() - comp_g.instability_index()).abs() < 1e-6);
+
+    let ii_unstable = instability_index_residues(&anagram_unstable);
+    let ii_grouped = instability_index_residues(&anagram_grouped);
+    assert!(
+        (ii_unstable - ii_grouped).abs() > 10.0,
+        "Anagrams with distinct dipeptide orderings must produce distinct Guruprasad instability indices: {ii_unstable} vs {ii_grouped}"
+    );
+
+    let packed_u = pack_residues_5bit(&anagram_unstable);
+    let packed_g = pack_residues_5bit(&anagram_grouped);
+    assert!(
+        (instability_index_packed_5bit(&packed_u, anagram_unstable.len()) - ii_unstable).abs()
+            < 1e-5
+    );
+    assert!(
+        (instability_index_packed_5bit(&packed_g, anagram_grouped.len()) - ii_grouped).abs() < 1e-5
+    );
+
+    // 18-X + 1-I window (length 19) must divide by 190.0 (yielding 4.5 / 19.0) rather than 4.5.
+    let win_18x_1i = parse_seq("XXXXXXXXXIXXXXXXXXX");
+    assert_eq!(win_18x_1i.len(), 19);
+    let h_at = hydropathy_window_19_at(&win_18x_1i, 9);
+    let expected = 4.5_f32 / 19.0_f32;
+    assert!(
+        (h_at - expected).abs() < 1e-6,
+        "Expected 18-X + 1-I window hydropathy to be 4.5 / 19.0 ({expected}), got {h_at}"
+    );
+    let prof = compute_hydropathy_window_19_profile(&win_18x_1i);
+    assert_eq!(prof.len(), 19);
+    for &v in &prof {
+        assert!((v - expected).abs() < 1e-6);
+    }
+}

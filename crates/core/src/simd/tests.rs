@@ -1,0 +1,675 @@
+use super::*;
+
+#[test]
+fn max_u16_64_matches_scalar_across_all_positions() {
+    let mut bins = [0u16; 64];
+    assert_eq!(max_u16_64(&bins), 0);
+    for pos in 0u16..64 {
+        bins.fill(17);
+        bins[usize::from(pos)] = 65_000 + pos;
+        assert_eq!(max_u16_64(&bins), max_u16_64_scalar(&bins));
+    }
+}
+
+#[test]
+fn count_pairwise_mismatches_and_shared_matches_scalar_on_all_boundary_lengths() {
+    let gap = b'-';
+    for len in [
+        0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+    ] {
+        let mut row_a = Vec::with_capacity(len);
+        let mut row_b = Vec::with_capacity(len);
+        for i in 0..len {
+            let a = match i % 5 {
+                0 => gap,
+                1 => b'A',
+                2 => b'C',
+                3 => b'D',
+                _ => b'E',
+            };
+            let b = match i % 7 {
+                0 | 5 => gap,
+                1 => b'A',
+                2 => b'F',
+                3 => b'D',
+                4 => b'G',
+                _ => b'E',
+            };
+            row_a.push(a);
+            row_b.push(b);
+        }
+        assert_eq!(
+            count_pairwise_mismatches_and_shared(&row_a, &row_b, gap),
+            count_pairwise_mismatches_and_shared_scalar(&row_a, &row_b, gap),
+            "mismatch at len={len}"
+        );
+    }
+}
+
+#[test]
+fn first_mismatch_offset_matches_scalar_across_boundaries() {
+    for len in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 64, 65, 100] {
+        let a = vec![b'A'; len];
+        let mut b = vec![b'A'; len];
+        assert_eq!(first_mismatch_offset(&a, &b), len);
+        for diff_pos in 0..len {
+            b[diff_pos] = b'W';
+            assert_eq!(
+                first_mismatch_offset(&a, &b),
+                first_mismatch_offset_scalar(&a, &b),
+                "mismatch at len={len}, diff_pos={diff_pos}"
+            );
+            b[diff_pos] = b'A';
+        }
+    }
+}
+
+#[test]
+fn extend_residues_ascii_upper_matches_per_residue_push() {
+    let mut out = b"PREFIX-".to_vec();
+    let residues = Residue::ALL;
+    extend_residues_ascii_upper(&mut out, &residues);
+    let mut expected = b"PREFIX-".to_vec();
+    for &r in &residues {
+        expected.push(r.to_ascii_upper());
+    }
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn packed_8x_5bit_lane_eq_mask_is_exact_without_cross_lane_borrow() {
+    // Test adjacent lane values that would trigger cross-lane borrow in naive subtraction:
+    // lane 0 = code, lane 1 = code ^ 1, lane 3 = code, lane 7 = code
+    for code in 0u8..26 {
+        let mut lanes = [0u8; 8];
+        lanes[0] = code;
+        lanes[1] = code ^ 1;
+        lanes[2] = (code + 2) % 26;
+        lanes[3] = code;
+        lanes[4] = (code + 15) % 26;
+        lanes[5] = code ^ 1;
+        lanes[6] = (code + 7) % 26;
+        lanes[7] = code;
+        let mut w = 0u64;
+        for (k, &v) in lanes.iter().enumerate() {
+            w |= u64::from(v) << (5 * k);
+        }
+        let mask = packed_8x_5bit_lane_eq_mask(w, code);
+        for (k, &v) in lanes.iter().enumerate() {
+            let bit_set = (mask & (1u64 << (5 * k + 4))) != 0;
+            assert_eq!(bit_set, v == code, "mismatch at code={code}, lane={k}");
+        }
+    }
+}
+
+#[test]
+fn find_teddy_pair_candidates_matches_scalar_across_all_residues_and_lengths() {
+    let mut lead = [false; Residue::COUNT];
+    let mut trail = [false; Residue::COUNT];
+    // Include both low-nibble (< 16) and high-nibble (16..26) residues to verify cross-nibble matching:
+    lead[Residue::C.as_usize()] = true; // < 16
+    lead[Residue::W.as_usize()] = true; // >= 16
+    trail[Residue::H.as_usize()] = true; // < 16
+    trail[Residue::Y.as_usize()] = true; // >= 16
+
+    for delta in [1u8, 3, 7, 13, 16, 31] {
+        let masks = TeddyAnchorMasks::new(&lead, &trail, delta);
+        for len in [0usize, 1, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97] {
+            let mut buf = vec![Residue::A.as_u8(); len];
+            assert_eq!(
+                find_teddy_pair_candidates(&buf, &masks),
+                find_teddy_pair_candidates_scalar(&buf, &masks)
+            );
+            let d = usize::from(delta);
+            if len > d {
+                for pos in 0..(len - d) {
+                    // Test low-nibble lead + high-nibble trail, and vice-versa
+                    for (l_code, t_code) in [
+                        (Residue::C.as_u8(), Residue::Y.as_u8()),
+                        (Residue::W.as_u8(), Residue::H.as_u8()),
+                    ] {
+                        buf[pos] = l_code;
+                        buf[pos + d] = t_code;
+                        assert_eq!(
+                            find_teddy_pair_candidates(&buf, &masks),
+                            Some(pos),
+                            "failed at delta={delta}, len={len}, pos={pos}"
+                        );
+                        assert_eq!(
+                            find_teddy_pair_candidates(&buf, &masks),
+                            find_teddy_pair_candidates_scalar(&buf, &masks)
+                        );
+                        buf[pos] = Residue::A.as_u8();
+                        buf[pos + d] = Residue::A.as_u8();
+                    }
+                }
+            }
+        }
+    }
+
+    // Also test delta = 0 (single-position anchor where lead == trail):
+    let masks0 = TeddyAnchorMasks::new(&lead, &lead, 0);
+    for len in [1usize, 16, 32, 65] {
+        let mut buf = vec![Residue::A.as_u8(); len];
+        for pos in 0..len {
+            buf[pos] = Residue::W.as_u8();
+            assert_eq!(find_teddy_pair_candidates(&buf, &masks0), Some(pos));
+            buf[pos] = Residue::A.as_u8();
+        }
+    }
+}
+
+#[test]
+fn eval_u16_range_mask64_matches_scalar_across_all_lengths_and_boundaries() {
+    let mut buf = [0u16; 70];
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = match i % 7 {
+            0 => 0,
+            1 => 1,
+            2 => 80 + u16::try_from(i).expect("fits"),
+            3 => 350,
+            4 => 32_767,
+            5 => 32_768,
+            _ => 65_535,
+        };
+    }
+    let intervals = [
+        (0u16, 0u16),
+        (350, 350),
+        (65_535, 65_535),
+        (0, 1),
+        (0, 32_767),
+        (80, 350),
+        (100, 99), // inverted lo > hi
+        (32_767, 32_768),
+        (32_768, 65_535),
+        (0, 65_535),
+    ];
+    for &(lo, hi) in &intervals {
+        for len in 0..=70 {
+            let slice = &buf[..len];
+            assert_eq!(
+                eval_u16_range_mask64(slice, lo, hi),
+                eval_u16_range_mask64_scalar(slice, lo, hi),
+                "mismatch at len={len}, lo={lo}, hi={hi}"
+            );
+        }
+    }
+}
+
+#[test]
+fn eval_u8_range_mask64_specializations_match_scalar_across_all_lengths() {
+    let mut buf = [0u8; 70];
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = match i % 7 {
+            0 => 0,
+            1 => 1,
+            2 => 42,
+            3 => 127,
+            4 => 128,
+            5 => 254,
+            _ => 255,
+        };
+    }
+    let intervals = [
+        (0u8, 0u8),
+        (42, 42),
+        (128, 128),
+        (255, 255),
+        (0, 42),
+        (0, 127),
+        (0, 254),
+        (0, 255),
+        (1, 255),
+        (42, 255),
+        (128, 255),
+        (1, 254),
+        (42, 128),
+        (200, 100), // lo > hi
+    ];
+    for &(lo, hi) in &intervals {
+        for len in 0..=70 {
+            let slice = &buf[..len];
+            let n = len.min(64);
+            let mut expected = 0u64;
+            if lo <= hi {
+                for (k, &b) in slice.iter().take(n).enumerate() {
+                    if b >= lo && b <= hi {
+                        expected |= 1u64 << k;
+                    }
+                }
+            }
+            assert_eq!(
+                eval_u8_range_mask64(slice, lo, hi),
+                expected,
+                "mismatch at len={len}, lo={lo}, hi={hi}"
+            );
+        }
+    }
+}
+
+#[test]
+fn eval_u8_coupled_lut32_ge_mask64_matches_scalar_across_all_lanes() {
+    let mut lut32 = [0u8; 32];
+    for (w, slot) in lut32.iter_mut().enumerate() {
+        *slot = 220u8.saturating_sub(u8::try_from(w * 5).expect("fits"));
+    }
+    let mut val_col = [0u8; 70];
+    let mut idx_col = [0u8; 70];
+    for i in 0..70 {
+        let w = u8::try_from((i * 3) % 45).expect("fits");
+        idx_col[i] = w;
+        let req = lut32[usize::from(w).min(31)];
+        val_col[i] = match i % 3 {
+            0 => req.saturating_sub(1),
+            1 => req,
+            _ => req.saturating_add(1),
+        };
+    }
+    for len in 0..=70 {
+        assert_eq!(
+            eval_u8_coupled_lut32_ge_mask64(&val_col[..len], &idx_col[..len], &lut32),
+            eval_u8_coupled_lut32_ge_mask64_scalar(&val_col[..len], &idx_col[..len], &lut32),
+            "coupled lut32 mismatch at len={len}"
+        );
+    }
+}
+
+#[test]
+fn unpack_packed_residue_window_5bit_matches_slice_across_all_alignments() {
+    let seq: Vec<Residue> = (0..95)
+        .map(|i| Residue::ALL[i % Residue::ALL.len()])
+        .collect();
+    let packed = crate::packed::pack_residues_5bit(&seq);
+    let mut out = Vec::new();
+    for start in 0u16..32 {
+        for len in 0u16..=64 {
+            if usize::from(start + len) <= seq.len() {
+                assert!(unpack_packed_residue_window_5bit(
+                    &packed, start, len, &mut out
+                ));
+                assert_eq!(
+                    out.as_slice(),
+                    &seq[usize::from(start)..usize::from(start + len)],
+                    "mismatch at start={start}, len={len}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn eval_u8_and_u16_range_mask16_exact_match_scalar_across_all_boundaries() {
+    let chunk_u8: [u8; 16] = [
+        0, 1, 2, 42, 43, 127, 128, 129, 200, 250, 254, 255, 0, 128, 42, 255,
+    ];
+    let u8_intervals = [
+        (0u8, 0u8),
+        (42, 42),
+        (128, 128),
+        (255, 255),
+        (0, 42),
+        (0, 127),
+        (0, 254),
+        (0, 255),
+        (1, 255),
+        (42, 255),
+        (128, 255),
+        (1, 254),
+        (42, 128),
+    ];
+    for &(lo, hi) in &u8_intervals {
+        let mut expected = 0u16;
+        for (k, &b) in chunk_u8.iter().enumerate() {
+            if b >= lo && b <= hi {
+                expected |= 1u16 << k;
+            }
+        }
+        assert_eq!(
+            eval_u8_range_mask16_exact(&chunk_u8, lo, hi),
+            expected,
+            "u8 mask16 mismatch at lo={lo}, hi={hi}"
+        );
+    }
+
+    let chunk_u16: [u16; 16] = [
+        0, 1, 80, 81, 350, 351, 32_767, 32_768, 32_769, 60_000, 65_534, 65_535, 0, 350, 32_768,
+        65_535,
+    ];
+    let u16_intervals = [
+        (0u16, 0u16),
+        (350, 350),
+        (65_535, 65_535),
+        (0, 1),
+        (0, 32_767),
+        (80, 350),
+        (32_767, 32_768),
+        (32_768, 65_535),
+        (0, 65_535),
+    ];
+    for &(lo, hi) in &u16_intervals {
+        let mut expected = 0u16;
+        for (k, &v) in chunk_u16.iter().enumerate() {
+            if v >= lo && v <= hi {
+                expected |= 1u16 << k;
+            }
+        }
+        assert_eq!(
+            eval_u16_range_mask16_exact(&chunk_u16, lo, hi),
+            expected,
+            "u16 mask16 mismatch at lo={lo}, hi={hi}"
+        );
+    }
+}
+
+#[test]
+fn step_score_only_row_uniform_simd_matches_scalar_across_all_lengths_and_overhangs() {
+    const NEG_INF: i32 = -1_000_000_000;
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let gap_configs = [
+        (-11, -1, -11, -1),
+        (-11, -1, 0, 0),
+        (-11, -1, -1, -1),
+        (-8, -2, -8, -2),
+    ];
+
+    for &(gap_open, gap_ext, e_open, e_ext) in &gap_configs {
+        for inner_len in 0usize..=200 {
+            let mut centroid = Vec::with_capacity(inner_len);
+            for _ in 0..inner_len {
+                let r_idx =
+                    usize::try_from(next_u64() % (Residue::COUNT as u64)).expect("fits usize");
+                centroid.push(Residue::ALL[r_idx]);
+            }
+
+            let mut scores_q = [0i8; Residue::COUNT];
+            for slot in &mut scores_q {
+                *slot = i8::try_from((next_u64() % 28).cast_signed() - 12).expect("fits i8");
+            }
+            let q_bias = i8::try_from((next_u64() % 13).cast_signed() - 6).expect("fits i8");
+
+            let stride = inner_len + 2;
+            let mut h_simd = vec![0i32; stride];
+            let mut f_simd = vec![0i32; stride];
+            for col in 0..stride {
+                h_simd[col] = i32::try_from((next_u64() % 80).cast_signed() - 40).expect("fits");
+                f_simd[col] = if next_u64().trailing_zeros() >= 2 {
+                    NEG_INF
+                } else {
+                    i32::try_from((next_u64() % 80).cast_signed() - 50).expect("fits")
+                };
+            }
+            let mut h_scalar = h_simd.clone();
+            let mut f_scalar = f_simd.clone();
+
+            let init_prev_h_diag =
+                i32::try_from((next_u64() % 60).cast_signed() - 30).expect("fits");
+            let init_e_val = if (next_u64() & 1) == 0 {
+                NEG_INF
+            } else {
+                i32::try_from((next_u64() % 60).cast_signed() - 40).expect("fits")
+            };
+            let init_h_left = h_simd[0];
+
+            let params = ScoreOnlySimdRowParams {
+                scores_q: &scores_q,
+                q_bias,
+                gap_open,
+                gap_ext,
+                e_open,
+                e_ext,
+                neg_inf: NEG_INF,
+            };
+
+            let mut state_simd = ScoreOnlySimdRowState {
+                prev_h_diag: init_prev_h_diag,
+                e_val: init_e_val,
+                h_left: init_h_left,
+                h_row: &mut h_simd,
+                f_row: &mut f_simd,
+            };
+            step_score_only_row_uniform_simd(&centroid, params, &mut state_simd);
+
+            let mut state_scalar = ScoreOnlySimdRowState {
+                prev_h_diag: init_prev_h_diag,
+                e_val: init_e_val,
+                h_left: init_h_left,
+                h_row: &mut h_scalar,
+                f_row: &mut f_scalar,
+            };
+            step_score_only_row_uniform_scalar(&centroid, params, &mut state_scalar);
+
+            assert_eq!(state_simd.prev_h_diag, state_scalar.prev_h_diag);
+            assert_eq!(state_simd.e_val, state_scalar.e_val);
+            assert_eq!(state_simd.h_left, state_scalar.h_left);
+            assert_eq!(h_simd, h_scalar);
+            assert_eq!(f_simd, f_scalar);
+        }
+    }
+}
+
+#[test]
+fn step_score_only_row_uniform_simd_extremal_i8_no_overflow() {
+    const NEG_INF: i32 = -1_000_000_000;
+    for (score_val, bias_val) in [(i8::MAX, i8::MAX), (i8::MIN, i8::MIN)] {
+        let scores_q = [score_val; Residue::COUNT];
+        let centroid: Vec<Residue> = (0..35).map(|i| Residue::ALL[i % Residue::COUNT]).collect();
+        let mut h_simd = vec![0i32; 37];
+        let mut f_simd = vec![NEG_INF; 37];
+        let mut h_scalar = h_simd.clone();
+        let mut f_scalar = f_simd.clone();
+        let params = ScoreOnlySimdRowParams {
+            scores_q: &scores_q,
+            q_bias: bias_val,
+            gap_open: -11,
+            gap_ext: -1,
+            e_open: -11,
+            e_ext: -1,
+            neg_inf: NEG_INF,
+        };
+        let mut st_simd = ScoreOnlySimdRowState {
+            prev_h_diag: 0,
+            e_val: NEG_INF,
+            h_left: 0,
+            h_row: &mut h_simd,
+            f_row: &mut f_simd,
+        };
+        let mut st_scalar = ScoreOnlySimdRowState {
+            prev_h_diag: 0,
+            e_val: NEG_INF,
+            h_left: 0,
+            h_row: &mut h_scalar,
+            f_row: &mut f_scalar,
+        };
+        step_score_only_row_uniform_simd(&centroid, params, &mut st_simd);
+        step_score_only_row_uniform_scalar(&centroid, params, &mut st_scalar);
+        assert_eq!(h_simd, h_scalar);
+        assert_eq!(f_simd, f_scalar);
+    }
+}
+
+#[test]
+fn simd_bitmask_counter_16_accumulates_all_lanes_and_bit_patterns() {
+    let mut counter = SimdBitmaskCounter16::new();
+    let mut expected = [0u16; 16];
+    let mut out = [0u16; 16];
+    counter.store_into(&mut out);
+    assert_eq!(out, expected);
+
+    let masks = [
+        0u16, 0xFFFF, 0x5555, 0xAAAA, 0x00FF, 0xFF00, 0x8001, 0x0001, 0x8000,
+    ];
+    for &m in &masks {
+        counter.accumulate_mask(m);
+        for (lane, slot) in expected.iter_mut().enumerate() {
+            if (m & (1u16 << lane)) != 0 {
+                *slot += 1;
+            }
+        }
+    }
+    for (lane, slot) in expected.iter_mut().enumerate() {
+        for _ in 0..=lane {
+            counter.accumulate_mask(1u16 << lane);
+            *slot += 1;
+        }
+    }
+    counter.store_into(&mut out);
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn step_score_only_row_uniform_i16_simd_matches_scalar_and_i32_across_lengths() {
+    const NEG_INF_32: i32 = -1_000_000_000;
+    let mut scores_q = [0i8; Residue::COUNT];
+    for (i, slot) in scores_q.iter_mut().enumerate() {
+        *slot = i8::try_from((i % 19).cast_signed() - 9).unwrap_or(0);
+    }
+    for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 64, 97, 256] {
+        let centroid: Vec<Residue> = (0..len)
+            .map(|i| Residue::ALL[(i * 7 + 3) % Residue::COUNT])
+            .collect();
+        for q_bias in [-3i8, 0, 2] {
+            let mut h_i16_simd = vec![0i16; len + 1];
+            let mut f_i16_simd = vec![NEG_INF_I16; len + 1];
+            for (c, slot) in h_i16_simd.iter_mut().enumerate().skip(1) {
+                *slot = -11 - i16::try_from(c - 1).unwrap_or(0);
+            }
+            let mut h_i16_scalar = h_i16_simd.clone();
+            let mut f_i16_scalar = f_i16_simd.clone();
+            let mut h_i32_scalar: Vec<i32> = h_i16_simd.iter().map(|&v| i32::from(v)).collect();
+            let mut f_i32_scalar = vec![NEG_INF_32; len + 1];
+
+            let params16 = ScoreOnlySimdRowParamsI16 {
+                scores_q: &scores_q,
+                q_bias,
+                gap_open: -11,
+                gap_ext: -1,
+                e_open: -11,
+                e_ext: -1,
+                neg_inf: NEG_INF_I16,
+            };
+            let mut st16_simd = ScoreOnlySimdRowStateI16 {
+                prev_h_diag: 0,
+                e_val: NEG_INF_I16,
+                h_left: -1,
+                h_row: &mut h_i16_simd,
+                f_row: &mut f_i16_simd,
+            };
+            let mut st16_scalar = ScoreOnlySimdRowStateI16 {
+                prev_h_diag: 0,
+                e_val: NEG_INF_I16,
+                h_left: -1,
+                h_row: &mut h_i16_scalar,
+                f_row: &mut f_i16_scalar,
+            };
+            let params32 = ScoreOnlySimdRowParams {
+                scores_q: &scores_q,
+                q_bias,
+                gap_open: -11,
+                gap_ext: -1,
+                e_open: -11,
+                e_ext: -1,
+                neg_inf: NEG_INF_32,
+            };
+            let mut st32_scalar = ScoreOnlySimdRowState {
+                prev_h_diag: 0,
+                e_val: NEG_INF_32,
+                h_left: -1,
+                h_row: &mut h_i32_scalar,
+                f_row: &mut f_i32_scalar,
+            };
+
+            step_score_only_row_uniform_i16_simd(&centroid, params16, &mut st16_simd);
+            step_score_only_row_uniform_i16_scalar(&centroid, params16, &mut st16_scalar);
+            step_score_only_row_uniform_scalar(&centroid, params32, &mut st32_scalar);
+
+            let exp_diag = st16_scalar.prev_h_diag;
+            let exp_e = st16_scalar.e_val;
+            let exp_h_left = st16_scalar.h_left;
+            assert_eq!(st16_simd.prev_h_diag, exp_diag);
+            assert_eq!(st16_simd.e_val, exp_e);
+            assert_eq!(st16_simd.h_left, exp_h_left);
+            assert_eq!(h_i16_simd, h_i16_scalar);
+            assert_eq!(f_i16_simd, f_i16_scalar);
+            for c in 1..=len {
+                assert_eq!(i32::from(h_i16_simd[c]), h_i32_scalar[c]);
+                assert_eq!(i32::from(f_i16_simd[c]), f_i32_scalar[c]);
+            }
+
+            // Also verify the +16 padded AVX2 tail path (INV-DP-AVX2-PADDED-TAIL) preserves
+            // exact state, columns 1..=len, and sentinel column len + 1.
+            let mut h_padded = vec![-123i16; len + 18];
+            let mut f_padded = vec![-456i16; len + 18];
+            h_padded[0] = 0;
+            f_padded[0] = NEG_INF_I16;
+            for c in 1..=len {
+                h_padded[c] = -11 - i16::try_from(c - 1).unwrap_or(0);
+                f_padded[c] = NEG_INF_I16;
+            }
+            let mut st16_padded = ScoreOnlySimdRowStateI16 {
+                prev_h_diag: 0,
+                e_val: NEG_INF_I16,
+                h_left: -1,
+                h_row: &mut h_padded,
+                f_row: &mut f_padded,
+            };
+            step_score_only_row_uniform_i16_simd(&centroid, params16, &mut st16_padded);
+            assert_eq!(st16_padded.prev_h_diag, exp_diag);
+            assert_eq!(st16_padded.e_val, exp_e);
+            assert_eq!(st16_padded.h_left, exp_h_left);
+            assert_eq!(&h_padded[..=len], &h_i16_scalar[..=len]);
+            assert_eq!(&f_padded[..=len], &f_i16_scalar[..=len]);
+            assert_eq!(h_padded[len + 1], -123i16);
+            assert_eq!(f_padded[len + 1], -456i16);
+        }
+    }
+}
+
+#[test]
+fn eval_u32_adj_diff_range_mask64_matches_scalar_across_bounds_and_active_masks() {
+    let mut offsets = [0u32; 65];
+    let mut acc = 0u32;
+    for (i, slot) in offsets.iter_mut().enumerate() {
+        *slot = acc;
+        let step = u32::try_from((i * 7 + 1) % 23).unwrap_or(1);
+        acc = acc.wrapping_add(step);
+    }
+    let masks = [
+        0u64,
+        u64::MAX,
+        0x5555_5555_5555_5555,
+        0x00FF_0000_FF00_00FF,
+        0x8000_0000_0000_0001,
+    ];
+    let bounds = [
+        (0u32, u32::MAX),
+        (0, 0),
+        (1, 1),
+        (5, 15),
+        (10, 10),
+        (20, u32::MAX),
+        (15, 5),
+    ];
+    for &(lo, hi) in &bounds {
+        for &active in &masks {
+            let got = eval_u32_adj_diff_range_mask64(&offsets, lo, hi, active);
+            let exp = eval_u32_adj_diff_range_mask64_scalar(&offsets, lo, hi, active);
+            assert_eq!(
+                got, exp,
+                "mismatch for lo={lo}, hi={hi}, active={active:#x}"
+            );
+
+            // Partial slice (< 65 elements)
+            let got_short = eval_u32_adj_diff_range_mask64(&offsets[..37], lo, hi, active);
+            let exp_short = eval_u32_adj_diff_range_mask64_scalar(&offsets[..37], lo, hi, active);
+            assert_eq!(got_short, exp_short);
+        }
+    }
+}

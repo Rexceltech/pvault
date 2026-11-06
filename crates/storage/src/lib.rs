@@ -6,6 +6,7 @@ pub use backend::ScopedSequentialGuard;
 pub mod config;
 pub mod format;
 pub mod metadata;
+pub mod pdom;
 pub use metadata::MonotonicRunBitmap;
 pub mod p3d;
 pub mod reader;

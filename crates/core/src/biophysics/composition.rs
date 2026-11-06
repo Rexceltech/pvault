@@ -1,0 +1,1317 @@
+//! Amino acid composition, hydropathy window, instability index, and terminal biophysics.
+
+use super::{
+    BiophysicsSummaryDto, C_LOG2_C_LUT, C_LOG2_C_LUT_LEN, GURUPRASAD_DIWV_1990,
+    KYTE_DOOLITTLE_TENTHS, KYTE_DOOLITTLE_TENTHS_32, KYTE_DOOLITTLE_TM_WINDOW,
+    NON_CANONICAL_RESIDUE_MASS_DA, PKA_ARG, PKA_ASP, PKA_C_TERM, PKA_CYS, PKA_GLU, PKA_HIS,
+    PKA_LYS, PKA_N_TERM, PKA_TYR, Q74_ARG, Q74_ASP, Q74_C_TERM, Q74_CYS, Q74_GLU, Q74_HIS, Q74_LYS,
+    Q74_N_TERM, Q74_SIDECHAIN_32, Q74_TYR, RESIDUE_AVERAGE_MASS_DA, Residue,
+    TERMINAL_WATER_MASS_DA, packed_8x_5bit_has_lane_eq,
+};
+use crate::packed::packed_5bit_byte_len;
+use serde::{Deserialize, Serialize};
+
+/// Stack-allocated (`42 bytes`), zero-heap-allocation amino acid composition vector.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AaComposition {
+    pub(super) counts: [u16; 20],
+    pub(super) non_canonical: u16,
+}
+
+impl AaComposition {
+    pub const EMPTY: Self = Self {
+        counts: [0; 20],
+        non_canonical: 0,
+    };
+
+    /// Builds an [`AaComposition`] in a single branchless linear pass over `residues`.
+    #[inline]
+    #[must_use]
+    pub fn from_residues(residues: &[Residue]) -> Self {
+        if u16::try_from(residues.len()).is_ok() {
+            let mut bins = [0u16; 32];
+            for &r in residues {
+                bins[r.as_usize() & 0x1F] += 1;
+            }
+            let mut counts = [0u16; 20];
+            counts.copy_from_slice(&bins[..20]);
+            let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+            return Self {
+                counts,
+                non_canonical,
+            };
+        }
+        let mut comp = Self::EMPTY;
+        for &r in residues {
+            comp.add_residue(r);
+        }
+        comp
+    }
+
+    /// Builds an [`AaComposition`] directly from a 5-bit packed residue slice (`0` heap allocations).
+    /// Returns `None` if `packed` is shorter than `packed_5bit_byte_len(len)` or contains an invalid 5-bit code.
+    #[inline]
+    #[must_use]
+    pub fn from_packed_5bit(packed: &[u8], len: u16) -> Option<Self> {
+        Self::from_packed_5bit_with_max_cys(packed, len, u16::MAX)
+    }
+
+    /// Builds an [`AaComposition`] directly from a 5-bit packed residue slice while enforcing an
+    /// early-abort upper bound `cys_count <= max_cys`.
+    ///
+    /// Uses a branchless 32-bin `[u16; 32]` stack histogram (deferring invalid-code `26..=31` and
+    /// non-canonical `20..=25` reduction to the end of the sequence) and SWAR 8-lane `Residue::C`
+    /// word rejection when `max_cys == 0`.
+    #[inline]
+    #[must_use]
+    pub fn from_packed_5bit_with_max_cys(packed: &[u8], len: u16, max_cys: u16) -> Option<Self> {
+        let len_usize = usize::from(len);
+        let needed = packed_5bit_byte_len(len_usize);
+        if packed.len() < needed {
+            return None;
+        }
+        let mut bins = [0u16; 32];
+        let full_groups = len_usize / 8;
+        let rem = len_usize % 8;
+        let cys_code = Residue::C.as_u8();
+        let cys_idx = Residue::C.as_usize();
+
+        if max_cys == u16::MAX {
+            for group in 0..full_groups {
+                let off = group * 5;
+                let b = &packed[off..off + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "masked with 0x1F, so value is in 0..32"
+                )]
+                {
+                    bins[(w as usize) & 0x1F] += 1;
+                    bins[((w >> 5) as usize) & 0x1F] += 1;
+                    bins[((w >> 10) as usize) & 0x1F] += 1;
+                    bins[((w >> 15) as usize) & 0x1F] += 1;
+                    bins[((w >> 20) as usize) & 0x1F] += 1;
+                    bins[((w >> 25) as usize) & 0x1F] += 1;
+                    bins[((w >> 30) as usize) & 0x1F] += 1;
+                    bins[((w >> 35) as usize) & 0x1F] += 1;
+                }
+            }
+        } else {
+            for group in 0..full_groups {
+                let off = group * 5;
+                let b = &packed[off..off + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if max_cys == 0 && packed_8x_5bit_has_lane_eq(w, cys_code) {
+                    return None;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "masked with 0x1F, so value is in 0..32"
+                )]
+                {
+                    bins[(w as usize) & 0x1F] += 1;
+                    bins[((w >> 5) as usize) & 0x1F] += 1;
+                    bins[((w >> 10) as usize) & 0x1F] += 1;
+                    bins[((w >> 15) as usize) & 0x1F] += 1;
+                    bins[((w >> 20) as usize) & 0x1F] += 1;
+                    bins[((w >> 25) as usize) & 0x1F] += 1;
+                    bins[((w >> 30) as usize) & 0x1F] += 1;
+                    bins[((w >> 35) as usize) & 0x1F] += 1;
+                }
+                if bins[cys_idx] > max_cys {
+                    return None;
+                }
+            }
+        }
+
+        if rem > 0 {
+            let tail = &packed[full_groups * 5..needed];
+            let mut tail_buf = [0u8; 8];
+            tail_buf[..tail.len()].copy_from_slice(tail);
+            let w = u64::from_le_bytes(tail_buf);
+            for i in 0..rem {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "masked with 0x1F, so value is in 0..32"
+                )]
+                let code = ((w >> (i * 5)) as usize) & 0x1F;
+                bins[code] += 1;
+            }
+        }
+
+        if (bins[26] | bins[27] | bins[28] | bins[29] | bins[30] | bins[31]) != 0
+            || bins[cys_idx] > max_cys
+        {
+            return None;
+        }
+
+        let mut counts = [0u16; 20];
+        counts.copy_from_slice(&bins[..20]);
+        let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+        Some(Self {
+            counts,
+            non_canonical,
+        })
+    }
+
+    /// Increments the count for `r`.
+    #[inline]
+    pub fn add_residue(&mut self, r: Residue) {
+        let idx = r.as_usize();
+        if idx < 20 {
+            self.counts[idx] = self.counts[idx].saturating_add(1);
+        } else {
+            self.non_canonical = self.non_canonical.saturating_add(1);
+        }
+    }
+
+    /// Decrements the count for `r`.
+    #[inline]
+    pub fn remove_residue(&mut self, r: Residue) {
+        let idx = r.as_usize();
+        if idx < 20 {
+            self.counts[idx] = self.counts[idx].saturating_sub(1);
+        } else {
+            self.non_canonical = self.non_canonical.saturating_sub(1);
+        }
+    }
+
+    /// Applies a single substitution `old_aa -> new_aa` in place.
+    #[inline]
+    pub fn apply_substitution(&mut self, old_aa: Residue, new_aa: Residue) {
+        self.remove_residue(old_aa);
+        self.add_residue(new_aa);
+    }
+
+    /// Decrements all residues in `deleted_slice` (`OP_DEL` or leading/trailing unaligned spans).
+    #[inline]
+    pub fn remove_slice(&mut self, deleted_slice: &[Residue]) {
+        for &r in deleted_slice {
+            self.remove_residue(r);
+        }
+    }
+
+    /// Returns the raw 20-element canonical count array (`A..=Y`).
+    #[inline]
+    #[must_use]
+    pub const fn canonical_counts(&self) -> &[u16; 20] {
+        &self.counts
+    }
+
+    /// Returns the total number of canonical residues (`A..=Y`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_len(&self) -> u32 {
+        let mut sum = 0u32;
+        let mut i = 0usize;
+        while i < 20 {
+            sum += u32::from(self.counts[i]);
+            i += 1;
+        }
+        sum
+    }
+
+    /// Returns the total sequence length (`canonical + non_canonical`).
+    #[inline]
+    #[must_use]
+    pub fn total_len(&self) -> u32 {
+        self.canonical_len() + u32::from(self.non_canonical)
+    }
+
+    /// Computes the order-free expected Guruprasad (1990) dipeptide instability index
+    /// `(10 / L) * sum_{a, b} (counts[a] * counts[b] / L) * DIWV[a][b]`
+    /// when only amino acid composition counts are available (`0.0` when `L < 2`).
+    #[inline]
+    #[must_use]
+    pub fn instability_index(&self) -> f32 {
+        let len = self.canonical_len();
+        if len < 2 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canonical_len fits in u32 and is used as a continuous normalization denominator"
+        )]
+        let len_f = len as f32;
+        let mut weighted_sum = 0.0f32;
+        for (a, &cnt_a) in self.counts.iter().enumerate() {
+            if cnt_a == 0 {
+                continue;
+            }
+            let fa = f32::from(cnt_a);
+            let row = &GURUPRASAD_DIWV_1990[a];
+            let mut inner = 0.0f32;
+            for (b, &cnt_b) in self.counts.iter().enumerate() {
+                if cnt_b != 0 {
+                    inner += f32::from(cnt_b) * row[b];
+                }
+            }
+            weighted_sum += fa * (inner / len_f);
+        }
+        (10.0 / len_f) * weighted_sum
+    }
+
+    /// Computes all 14 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
+    /// sequence-order-dependent `max_hydro_19` peak (`INV-BIOPHYS-DTO-COMPLETE`).
+    #[must_use]
+    pub fn to_summary_dto_with_max_hydro_19(&self, max_hydro_19: f32) -> BiophysicsSummaryDto {
+        let gravy_rounded = (self.gravy() * 1000.0).round() / 1000.0;
+        BiophysicsSummaryDto {
+            pi: (self.isoelectric_point() * 100.0).round() / 100.0,
+            net_charge_ph74: (self.net_charge_ph74() * 100.0).round() / 100.0,
+            gravy: gravy_rounded,
+            cys_count: self.cys_count(),
+            cys_pct: (self.cys_pct() * 100.0).round() / 100.0,
+            aromatic_pct: (self.aromatic_pct() * 100.0).round() / 100.0,
+            trp_tyr_count: self.trp_tyr_count(),
+            seq_entropy: (self.shannon_entropy_bits() * 1000.0).round() / 1000.0,
+            mw_da: (self.molecular_weight_da() * 10.0).round() / 10.0,
+            aliphatic_index: (self.aliphatic_index() * 100.0).round() / 100.0,
+            pro_count: self.pro_count(),
+            a280: (self.uv280_extinction() * 1000.0).round() / 1000.0,
+            fcr: (self.fraction_charged_residues() * 1000.0).round() / 1000.0,
+            max_hydro_19: (max_hydro_19 * 1000.0).round() / 1000.0,
+        }
+    }
+
+    /// Computes net electrostatic charge at an arbitrary `ph`.
+    #[inline]
+    #[must_use]
+    pub fn net_charge_at_ph(&self, ph: f32) -> f32 {
+        if self.total_len() == 0 {
+            return 0.0;
+        }
+        let n_k = f32::from(self.counts[Residue::K.as_usize()]);
+        let n_r = f32::from(self.counts[Residue::R.as_usize()]);
+        let n_h = f32::from(self.counts[Residue::H.as_usize()]);
+        let n_d = f32::from(self.counts[Residue::D.as_usize()]);
+        let n_e = f32::from(self.counts[Residue::E.as_usize()]);
+        let n_c = f32::from(self.counts[Residue::C.as_usize()]);
+        let n_y = f32::from(self.counts[Residue::Y.as_usize()]);
+
+        let pos = (1.0 / (1.0 + 10.0_f32.powf(ph - PKA_N_TERM)))
+            + n_k / (1.0 + 10.0_f32.powf(ph - PKA_LYS))
+            + n_r / (1.0 + 10.0_f32.powf(ph - PKA_ARG))
+            + n_h / (1.0 + 10.0_f32.powf(ph - PKA_HIS));
+        let neg = (1.0 / (1.0 + 10.0_f32.powf(PKA_C_TERM - ph)))
+            + n_d / (1.0 + 10.0_f32.powf(PKA_ASP - ph))
+            + n_e / (1.0 + 10.0_f32.powf(PKA_GLU - ph))
+            + n_c / (1.0 + 10.0_f32.powf(PKA_CYS - ph))
+            + n_y / (1.0 + 10.0_f32.powf(PKA_TYR - ph));
+        pos - neg
+    }
+
+    /// Computes net electrostatic charge at physiological $\text{pH } 7.4$ in $O(1)$ without transcendental `powf`.
+    #[inline]
+    #[must_use]
+    pub fn net_charge_ph74(&self) -> f32 {
+        self.net_charge_ph74_with_total(self.total_len())
+    }
+
+    #[inline]
+    pub(super) fn net_charge_ph74_with_total(&self, total_len: u32) -> f32 {
+        if total_len == 0 {
+            return 0.0;
+        }
+        let n_k = f32::from(self.counts[Residue::K.as_usize()]);
+        let n_r = f32::from(self.counts[Residue::R.as_usize()]);
+        let n_h = f32::from(self.counts[Residue::H.as_usize()]);
+        let n_d = f32::from(self.counts[Residue::D.as_usize()]);
+        let n_e = f32::from(self.counts[Residue::E.as_usize()]);
+        let n_c = f32::from(self.counts[Residue::C.as_usize()]);
+        let n_y = f32::from(self.counts[Residue::Y.as_usize()]);
+
+        Q74_N_TERM
+            + Q74_C_TERM
+            + n_k * Q74_LYS
+            + n_r * Q74_ARG
+            + n_h * Q74_HIS
+            + n_d * Q74_ASP
+            + n_e * Q74_GLU
+            + n_c * Q74_CYS
+            + n_y * Q74_TYR
+    }
+
+    /// Computes theoretical isoelectric point (`pI`) via 12-iteration bisection on $[0.0, 14.0]$.
+    #[inline]
+    #[must_use]
+    pub fn isoelectric_point(&self) -> f32 {
+        if self.total_len() == 0 {
+            return 7.0;
+        }
+        let mut lo = 0.0_f32;
+        let mut hi = 14.0_f32;
+        for _ in 0..12 {
+            let mid = f32::midpoint(lo, hi);
+            if self.net_charge_at_ph(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        f32::midpoint(lo, hi)
+    }
+
+    /// Returns `(sum_tenths, canonical_len)` where `sum_tenths = sum(counts[i] * KYTE_DOOLITTLE_TENTHS[i])`,
+    /// computed in a single 20-element integer pass.
+    #[inline]
+    #[must_use]
+    pub const fn gravy_tenths_sum(&self) -> (i32, u32) {
+        let mut sum_tenths = 0i32;
+        let mut canon = 0u32;
+        let mut i = 0usize;
+        while i < 20 {
+            let cnt = self.counts[i];
+            canon += cnt as u32;
+            sum_tenths += (cnt as i32) * (KYTE_DOOLITTLE_TENTHS[i] as i32);
+            i += 1;
+        }
+        (sum_tenths, canon)
+    }
+
+    /// Computes Kyte-Doolittle (1982) Grand Average of Hydropathy (`GRAVY`).
+    #[inline]
+    #[must_use]
+    pub fn gravy(&self) -> f32 {
+        let (sum_tenths, canon) = self.gravy_tenths_sum();
+        if canon == 0 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sum_tenths in [-2_949_075, +2_949_075] and canon * 10 <= 6_553_500 are both exact in 24-bit IEEE-754 f32 significand"
+        )]
+        {
+            (sum_tenths as f32) / ((canon * 10) as f32)
+        }
+    }
+
+    /// Returns raw Cysteine (`C`) residue count.
+    #[inline]
+    #[must_use]
+    pub const fn cys_count(&self) -> u16 {
+        self.counts[Residue::C.as_usize()]
+    }
+
+    /// Returns Cysteine percentage (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    pub fn cys_pct(&self) -> f32 {
+        let tot = self.total_len();
+        if tot == 0 {
+            return 0.0;
+        }
+        (100.0 * f32::from(self.cys_count())) / (tot as f32)
+    }
+
+    /// Returns aromatic residue (`F + W + Y`) percentage (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    pub fn aromatic_pct(&self) -> f32 {
+        self.aromatic_pct_with_total(self.total_len())
+    }
+
+    #[inline]
+    pub(super) fn aromatic_pct_with_total(&self, tot: u32) -> f32 {
+        if tot == 0 {
+            return 0.0;
+        }
+        let arom = u32::from(self.counts[Residue::F.as_usize()])
+            + u32::from(self.counts[Residue::W.as_usize()])
+            + u32::from(self.counts[Residue::Y.as_usize()]);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "arom and tot <= 20 * 65,535 fit in f32"
+        )]
+        {
+            (100.0 * (arom as f32)) / (tot as f32)
+        }
+    }
+
+    /// Returns Tryptophan + Tyrosine (`W + Y`) residue count for $\text{UV}_{280}$ extinction.
+    #[inline]
+    #[must_use]
+    pub const fn trp_tyr_count(&self) -> u16 {
+        self.counts[Residue::W.as_usize()].saturating_add(self.counts[Residue::Y.as_usize()])
+    }
+
+    /// Computes 1D amino acid Shannon composition entropy in bits ($0.0..=4.321928$).
+    ///
+    /// Uses the algebraic identity `(N * log2(N) - sum(c_i * log2(c_i))) / N`
+    /// backed by the L1-resident (`16 KiB`) [`C_LOG2_C_LUT`], eliminating all 20 transcendental
+    /// `f32::log2` calls and per-residue branches when `canonical_len() < 4096`.
+    #[inline]
+    #[must_use]
+    pub fn shannon_entropy_bits(&self) -> f32 {
+        self.shannon_entropy_bits_with_canon(self.canonical_len())
+    }
+
+    #[inline]
+    pub(super) fn shannon_entropy_bits_with_canon(&self, canon: u32) -> f32 {
+        if canon <= 1 {
+            return 0.0;
+        }
+        let lut: &[f32; C_LOG2_C_LUT_LEN] = &C_LOG2_C_LUT;
+        let canon_usize = canon as usize;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canon <= 65,535 * 20 fits in f32"
+        )]
+        let canon_f32 = canon as f32;
+
+        if canon_usize < C_LOG2_C_LUT_LEN {
+            let n_log2_n = lut[canon_usize];
+            let mut sum_c_log2_c = 0.0_f32;
+            for &cnt in &self.counts {
+                sum_c_log2_c += lut[usize::from(cnt) & (C_LOG2_C_LUT_LEN - 1)];
+            }
+            return ((n_log2_n - sum_c_log2_c) / canon_f32).max(0.0);
+        }
+
+        let n_log2_n = canon_f32 * canon_f32.log2();
+        let mut sum_c_log2_c = 0.0_f32;
+        for &cnt in &self.counts {
+            let idx = usize::from(cnt);
+            if idx < C_LOG2_C_LUT_LEN {
+                sum_c_log2_c += lut[idx];
+            } else {
+                let cf = f32::from(cnt);
+                sum_c_log2_c += cf * cf.log2();
+            }
+        }
+        ((n_log2_n - sum_c_log2_c) / canon_f32).max(0.0)
+    }
+
+    /// Computes molecular weight in Daltons (`mw_da`) using standard IUPAC average isotopic
+    /// residue masses plus terminal water ($18.01524\text{ Da}$) when `total_len() > 0`.
+    #[inline]
+    #[must_use]
+    pub fn molecular_weight_da(&self) -> f32 {
+        self.molecular_weight_da_with_total(self.total_len())
+    }
+
+    #[inline]
+    pub(super) fn molecular_weight_da_with_total(&self, tot: u32) -> f32 {
+        if tot == 0 {
+            return 0.0;
+        }
+        let mut mass =
+            TERMINAL_WATER_MASS_DA + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
+        for (i, &cnt) in self.counts.iter().enumerate() {
+            mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
+        }
+        mass
+    }
+
+    /// Computes Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$):
+    /// $\text{AI} = \frac{100}{L_{\text{canon}}}\left(n_{\text{Ala}} + 2.9\,n_{\text{Val}} + 3.9\,(n_{\text{Ile}} + n_{\text{Leu}})\right)$.
+    #[inline]
+    #[must_use]
+    pub fn aliphatic_index(&self) -> f32 {
+        self.aliphatic_index_with_canon(self.canonical_len())
+    }
+
+    #[inline]
+    pub(super) fn aliphatic_index_with_canon(&self, canon: u32) -> f32 {
+        if canon == 0 {
+            return 0.0;
+        }
+        let weighted = f32::from(self.counts[Residue::A.as_usize()])
+            + 2.9 * f32::from(self.counts[Residue::V.as_usize()])
+            + 3.9
+                * (f32::from(self.counts[Residue::I.as_usize()])
+                    + f32::from(self.counts[Residue::L.as_usize()]));
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canon <= 20 * 65,535 fits in f32"
+        )]
+        {
+            (100.0 * weighted) / (canon as f32)
+        }
+    }
+}
+
+impl AaComposition {
+    /// Returns raw Proline (`P`) residue count.
+    #[inline]
+    #[must_use]
+    pub const fn pro_count(&self) -> u16 {
+        self.counts[Residue::P.as_usize()]
+    }
+
+    /// Computes Pace et al. (1995) specific $\text{UV}_{280}$ extinction coefficient
+    /// $A_{280}^{0.1\%} = \varepsilon_{280} / \text{MW}$ ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$),
+    /// where $\varepsilon_{280} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}} + 125\,\lfloor n_{\text{Cys}} / 2 \rfloor$.
+    #[inline]
+    #[must_use]
+    pub fn uv280_extinction(&self) -> f32 {
+        self.uv280_extinction_with_total(self.total_len())
+    }
+
+    #[inline]
+    pub(super) fn uv280_extinction_with_total(&self, tot: u32) -> f32 {
+        let n_w = u32::from(self.counts[Residue::W.as_usize()]);
+        let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
+        let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
+        if n_w == 0 && n_y == 0 && n_c_pairs == 0 {
+            return 0.0;
+        }
+        let mw = self.molecular_weight_da_with_total(tot);
+        if mw <= 0.0 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "residue counts <= 65,535 fit exactly in f32"
+        )]
+        let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
+        eps / mw
+    }
+
+    /// Fuses the three 20-element `counts` reductions (`GRAVY`, `shannon_entropy_bits`, and `uv280_extinction`
+    /// molecular weight denominator) into a single pass over `self.counts[0..20]` when `canon_len < 4096`.
+    #[inline]
+    pub(super) fn gravy_entropy_and_a280_with_totals(
+        &self,
+        canon_len: u32,
+        total_len: u32,
+    ) -> (f32, f32, f32) {
+        let canon_usize = canon_len as usize;
+        if canon_usize == 0 || canon_usize >= C_LOG2_C_LUT_LEN {
+            return (
+                self.gravy(),
+                self.shannon_entropy_bits_with_canon(canon_len),
+                self.uv280_extinction_with_total(total_len),
+            );
+        }
+        let lut: &[f32; C_LOG2_C_LUT_LEN] = &C_LOG2_C_LUT;
+        let mut sum_tenths = 0i32;
+        let mut sum_c_log2_c = 0.0_f32;
+        let mut mass =
+            TERMINAL_WATER_MASS_DA + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
+        for i in 0..20 {
+            let cnt = self.counts[i];
+            sum_tenths += i32::from(cnt) * i32::from(KYTE_DOOLITTLE_TENTHS[i]);
+            sum_c_log2_c += lut[usize::from(cnt) & (C_LOG2_C_LUT_LEN - 1)];
+            mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canon_len < 4096 and sum_tenths in [-184_320, 184_320] are exact in f32"
+        )]
+        let canon_f32 = canon_len as f32;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sum_tenths in [-184_320, 184_320] is exact in f32"
+        )]
+        let gravy = (sum_tenths as f32) / (canon_f32 * 10.0);
+        let entropy_bits = if canon_len <= 1 {
+            0.0
+        } else {
+            ((lut[canon_usize] - sum_c_log2_c) / canon_f32).max(0.0)
+        };
+        let n_w = u32::from(self.counts[Residue::W.as_usize()]);
+        let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
+        let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
+        let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mass <= 0.0 {
+            0.0
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "residue counts < 4096 are exact in f32"
+            )]
+            let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
+            eps / mass
+        };
+        (gravy, entropy_bits, a280)
+    }
+
+    /// Computes Das-Pappu fraction of charged residues (`FCR`, $(n_{\text{Asp}} + n_{\text{Glu}} + n_{\text{Lys}} + n_{\text{Arg}}) / L_{\text{total}} \in [0.0, 1.0]$).
+    #[inline]
+    #[must_use]
+    pub fn fraction_charged_residues(&self) -> f32 {
+        self.fraction_charged_with_total(self.total_len())
+    }
+
+    #[inline]
+    pub(super) fn fraction_charged_with_total(&self, tot: u32) -> f32 {
+        if tot == 0 {
+            return 0.0;
+        }
+        let charged = u32::from(self.counts[Residue::D.as_usize()])
+            + u32::from(self.counts[Residue::E.as_usize()])
+            + u32::from(self.counts[Residue::K.as_usize()])
+            + u32::from(self.counts[Residue::R.as_usize()]);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "charged and tot <= 20 * 65,535 fit in f32"
+        )]
+        {
+            (charged as f32) / (tot as f32)
+        }
+    }
+}
+
+/// Computes the Kyte & Doolittle (1982) peak 19-residue sliding-window average hydropathy
+/// over canonical residues ($W = \min(19, L_{\text{canon}})$) in a single $O(L)$ pass (`0` heap allocations).
+#[inline]
+#[must_use]
+pub fn max_hydropathy_window_19(residues: &[Residue]) -> f32 {
+    let mut canon_len = 0u32;
+    let mut window_sum = 0i32;
+    let mut max_sum_19 = i32::MIN;
+
+    // Fast path: direct lookback `residues[i - 19]` while all encountered residues are canonical (`idx < 20`).
+    let init_limit = residues.len().min(19);
+    let mut idx_pos = 0usize;
+    while idx_pos < init_limit {
+        let r_idx = residues[idx_pos].as_usize();
+        if r_idx >= 20 {
+            break;
+        }
+        window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
+        canon_len += 1;
+        idx_pos += 1;
+    }
+
+    if idx_pos == init_limit {
+        if canon_len == 19 {
+            max_sum_19 = window_sum;
+            while idx_pos < residues.len() {
+                let in_idx = residues[idx_pos].as_usize();
+                if in_idx >= 20 {
+                    break;
+                }
+                let out_idx = residues[idx_pos - 19].as_usize();
+                window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[in_idx])
+                    - i32::from(KYTE_DOOLITTLE_TENTHS[out_idx]);
+                if window_sum > max_sum_19 {
+                    max_sum_19 = window_sum;
+                }
+                canon_len += 1;
+                idx_pos += 1;
+            }
+        }
+        if idx_pos == residues.len() {
+            if canon_len == 0 {
+                return 0.0;
+            }
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "window_sum and max_sum_19 are <= 855, exact in f32"
+            )]
+            return if canon_len < 19 {
+                (window_sum as f32) / ((canon_len * 10) as f32)
+            } else {
+                (max_sum_19 as f32) / 190.0
+            };
+        }
+    }
+
+    // Fallback path when a non-canonical residue (`idx >= 20`) is encountered at `idx_pos`:
+    // seed the 19-entry circular ring buffer from the preceding canonical prefix (`..idx_pos`)
+    // and finish the scan.
+    let mut ring = [0i16; 19];
+    let mut ring_pos = 0usize;
+    if canon_len < 19 {
+        for &r in &residues[..idx_pos] {
+            ring[ring_pos] = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
+            ring_pos += 1;
+        }
+    } else {
+        for &r in &residues[idx_pos - 19..idx_pos] {
+            ring[ring_pos] = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
+            ring_pos += 1;
+        }
+        ring_pos = 0;
+    }
+
+    for &r in &residues[idx_pos..] {
+        let idx = r.as_usize();
+        if idx < 20 {
+            let kd10 = KYTE_DOOLITTLE_TENTHS[idx];
+            if canon_len < 19 {
+                ring[ring_pos] = kd10;
+                window_sum += i32::from(kd10);
+                ring_pos += 1;
+                if ring_pos == 19 {
+                    ring_pos = 0;
+                    max_sum_19 = window_sum;
+                }
+            } else {
+                window_sum += i32::from(kd10) - i32::from(ring[ring_pos]);
+                ring[ring_pos] = kd10;
+                ring_pos += 1;
+                if ring_pos == 19 {
+                    ring_pos = 0;
+                }
+                if window_sum > max_sum_19 {
+                    max_sum_19 = window_sum;
+                }
+            }
+            canon_len += 1;
+        }
+    }
+
+    if canon_len == 0 {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "window_sum and max_sum_19 are <= 855, exact in f32"
+    )]
+    if canon_len < 19 {
+        (window_sum as f32) / ((canon_len * 10) as f32)
+    } else {
+        (max_sum_19 as f32) / 190.0
+    }
+}
+
+/// Returns the Henderson-Hasselbalch partial electrostatic charge of `res` at physiological
+/// $\text{pH } 7.4$ (`[-1.9996, +1.7993]`), including optional N-terminal (`+0.7993`) and
+/// C-terminal (`-0.9999`) backbone group contributions.
+#[inline]
+#[must_use]
+pub const fn residue_charge_ph74(res: Residue, is_n_term: bool, is_c_term: bool) -> f32 {
+    let sc = match res {
+        Residue::K => Q74_LYS,
+        Residue::R => Q74_ARG,
+        Residue::H => Q74_HIS,
+        Residue::D => Q74_ASP,
+        Residue::E => Q74_GLU,
+        Residue::C => Q74_CYS,
+        Residue::Y => Q74_TYR,
+        _ => 0.0,
+    };
+    let n_q = if is_n_term { Q74_N_TERM } else { 0.0 };
+    let c_q = if is_c_term { Q74_C_TERM } else { 0.0 };
+    sc + n_q + c_q
+}
+
+/// Default canonical residue length (`24`) for N/C-terminal biophysical window predicates.
+pub const DEFAULT_TERMINAL_WINDOW_LEN: u8 = 24;
+/// Minimum supported residue length (`8`) for N/C-terminal biophysical window predicates.
+pub const MIN_TERMINAL_WINDOW_LEN: u8 = 8;
+/// Maximum supported residue length (`64`) for N/C-terminal biophysical window predicates.
+pub const MAX_TERMINAL_WINDOW_LEN: u8 = 64;
+
+/// Closed 2-variant ADT selecting either the N-terminal (`0..W`) or C-terminal (`(L - W)..L`)
+/// polypeptide sub-window (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminusKind {
+    NTerm = 1,
+    CTerm = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TerminusKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TerminusKind>>() == 1);
+
+/// Closed 2-variant ADT selecting the biophysical metric evaluated over a terminal sub-window
+/// (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalMetricKind {
+    Gravy = 1,
+    NetChargePh74 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TerminalMetricKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TerminalMetricKind>>() == 1);
+
+/// Cohesive 5-bit packed sequence sub-window descriptor (`[start_0based, start_0based + slice_len)`)
+/// inside a packed chain of length `chain_len` (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct PackedSubwindowSlice<'a> {
+    pub packed_seq: &'a [u8],
+    pub chain_len: usize,
+    pub start_0based: usize,
+    pub slice_len: usize,
+}
+
+/// Exact biophysical metrics computed on the fly over an N- or C-terminal polypeptide sub-window
+/// (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TerminalBiophysMetrics {
+    pub gravy: f32,
+    pub net_charge_ph7: f32,
+}
+
+impl TerminalBiophysMetrics {
+    /// Selects the scalar value corresponding to `metric`.
+    #[inline]
+    #[must_use]
+    pub const fn metric_value(self, metric: TerminalMetricKind) -> f32 {
+        match metric {
+            TerminalMetricKind::Gravy => self.gravy,
+            TerminalMetricKind::NetChargePh74 => self.net_charge_ph7,
+        }
+    }
+}
+
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of a 5-bit packed sequence
+/// (`W = min(window_len as usize, seq_len)`) using bit-shifted 8-residue SWAR unpacking
+/// (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+#[inline]
+#[must_use]
+pub fn eval_terminal_biophysics_packed(
+    packed_seq: &[u8],
+    seq_len: usize,
+    terminus: TerminusKind,
+    window_len: u8,
+) -> TerminalBiophysMetrics {
+    if seq_len == 0 || window_len == 0 || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return TerminalBiophysMetrics::default();
+    }
+    let w_len = usize::from(window_len).min(seq_len);
+    let rel_start = match terminus {
+        TerminusKind::NTerm => 0,
+        TerminusKind::CTerm => seq_len - w_len,
+    };
+    let acc = accum_terminal_window_packed(packed_seq, rel_start, w_len);
+    finalize_terminal_metrics(acc, w_len, rel_start, seq_len)
+}
+
+pub(super) const TERMINAL_Q74_SCALE: f64 = 8_388_608.0; // 2^23
+pub(super) const TERMINAL_KD_BIAS: i32 = 45;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "kd_biased is in 0..=90 and q_biased is in 2652..=16_777_084 (strictly non-negative and < u32::MAX)"
+)]
+pub(super) const fn build_terminal_biophys_lut_32() -> [u64; 32] {
+    let mut lut = [0u64; 32];
+    let mut i = 0;
+    while i < 32 {
+        let kd_biased = (KYTE_DOOLITTLE_TENTHS_32[i] as i32 + TERMINAL_KD_BIAS) as u64;
+        let q_biased = ((Q74_SIDECHAIN_32[i] as f64 + 1.0) * TERMINAL_Q74_SCALE + 0.5) as u64;
+        lut[i] = (kd_biased << 32) | q_biased;
+        i += 1;
+    }
+    lut
+}
+
+/// Combined 64-bit SWAR lookup table packing biased Kyte-Doolittle hydropathy (`kd_tenths + 45` in
+/// bits `32..64`) and Q8.23 fixed-point biased side-chain charge (`round((q74 + 1.0) * 2^23)` in
+/// bits `0..32`) so each residue accumulates both metrics in a single associative `u64` integer add.
+pub(super) const TERMINAL_BIOPHYS_LUT_32: [u64; 32] = build_terminal_biophys_lut_32();
+
+pub(super) const fn build_terminal_biophys_pair_lut_1024() -> [u64; 1024] {
+    let mut lut = [0u64; 1024];
+    let mut r0 = 0;
+    while r0 < 32 {
+        let e0 = TERMINAL_BIOPHYS_LUT_32[r0];
+        let mut r1 = 0;
+        while r1 < 32 {
+            lut[r0 | (r1 << 5)] = e0 + TERMINAL_BIOPHYS_LUT_32[r1];
+            r1 += 1;
+        }
+        r0 += 1;
+    }
+    lut
+}
+
+/// 10-bit (2-residue dipeptide) SWAR lookup table (`8 KiB`) mapping `(r0) | (r1 << 5)` to the
+/// sum of their packed `(kd_biased << 32) | q_biased` entries, halving LUT loads and shifts per
+/// 8-residue (40-bit) word.
+pub(super) const TERMINAL_BIOPHYS_PAIR_LUT_1024: [u64; 1024] =
+    build_terminal_biophys_pair_lut_1024();
+
+#[inline]
+pub(super) fn sum_w40_lut(w: u64) -> u64 {
+    let p0 = TERMINAL_BIOPHYS_PAIR_LUT_1024[(w & 0x3FF) as usize];
+    let p1 = TERMINAL_BIOPHYS_PAIR_LUT_1024[((w >> 10) & 0x3FF) as usize];
+    let p2 = TERMINAL_BIOPHYS_PAIR_LUT_1024[((w >> 20) & 0x3FF) as usize];
+    let p3 = TERMINAL_BIOPHYS_PAIR_LUT_1024[((w >> 30) & 0x3FF) as usize];
+    (p0 + p1) + (p2 + p3)
+}
+
+#[inline]
+pub(super) fn unpack_tail_w40(tail_bytes: &[u8], bit_shift: u32) -> u64 {
+    let mut tail = [0u8; 8];
+    let avail = tail_bytes.len().min(8);
+    tail[..avail].copy_from_slice(&tail_bytes[..avail]);
+    u64::from_le_bytes(tail) >> bit_shift
+}
+
+#[inline]
+pub(super) fn sum_3x_w40_lut(w0: u64, w1: u64, w2: u64) -> u64 {
+    sum_w40_lut(w0) + sum_w40_lut(w1) + sum_w40_lut(w2)
+}
+
+pub(super) fn accum_terminal_window_general(
+    packed_seq: &[u8],
+    mut byte_idx: usize,
+    bit_shift: u32,
+    w_len: usize,
+) -> u64 {
+    let full_blocks = w_len >> 3;
+    let rem = w_len & 7;
+    let mut acc = 0u64;
+
+    if bit_shift == 0 {
+        for s in packed_seq[byte_idx..byte_idx + full_blocks * 5]
+            .as_chunks::<5>()
+            .0
+        {
+            let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            let w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
+            acc += sum_w40_lut(w40);
+        }
+        byte_idx += full_blocks * 5;
+    } else {
+        for _ in 0..full_blocks {
+            let s = &packed_seq[byte_idx..byte_idx + 6];
+            let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            let hi16 = u16::from_le_bytes([s[4], s[5]]);
+            let raw48 = u64::from(lo32) | (u64::from(hi16) << 32);
+            acc += sum_w40_lut(raw48 >> bit_shift);
+            byte_idx += 5;
+        }
+    }
+
+    if rem > 0 {
+        let mut w_rem = unpack_tail_w40(&packed_seq[byte_idx..], bit_shift);
+        for _ in 0..rem {
+            let idx = (w_rem & 0x1F) as usize;
+            acc += TERMINAL_BIOPHYS_LUT_32[idx];
+            w_rem >>= 5;
+        }
+    }
+    acc
+}
+
+#[inline]
+pub(super) fn accum_terminal_window_packed(
+    packed_seq: &[u8],
+    abs_start: usize,
+    w_len: usize,
+) -> u64 {
+    let bit_pos = abs_start * 5;
+    let byte_idx = bit_pos >> 3;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "masked with 7, so bit_shift is strictly in 0..=7"
+    )]
+    let bit_shift = (bit_pos & 7) as u32;
+
+    if w_len == 24 {
+        let end_byte = (bit_pos + 127) >> 3;
+        if let Some(win) = packed_seq.get(byte_idx..end_byte)
+            && win.len() >= 15
+        {
+            let s0 = &win[0..8];
+            let s1 = &win[5..13];
+            let s2 = &win[win.len() - 8..];
+            let w0 = u64::from_le_bytes([s0[0], s0[1], s0[2], s0[3], s0[4], s0[5], s0[6], s0[7]])
+                >> bit_shift;
+            let w1 = u64::from_le_bytes([s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], s1[6], s1[7]])
+                >> bit_shift;
+            let w2_shift = 24 - ((8 - bit_shift) & 7);
+            let w2 = u64::from_le_bytes([s2[0], s2[1], s2[2], s2[3], s2[4], s2[5], s2[6], s2[7]])
+                >> w2_shift;
+            return sum_3x_w40_lut(w0, w1, w2);
+        }
+    }
+
+    accum_terminal_window_general(packed_seq, byte_idx, bit_shift, w_len)
+}
+
+#[inline]
+pub(super) fn finalize_terminal_metrics(
+    acc: u64,
+    w_len: usize,
+    rel_start: usize,
+    slice_len: usize,
+) -> TerminalBiophysMetrics {
+    let term_charge = (if rel_start == 0 {
+        f64::from(Q74_N_TERM)
+    } else {
+        0.0
+    }) + (if rel_start + w_len == slice_len {
+        f64::from(Q74_C_TERM)
+    } else {
+        0.0
+    });
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        reason = "w_len <= 255, kd_biased sum <= 22_950, and q_biased sum < u32::MAX"
+    )]
+    let (gravy, net_charge_ph7) = {
+        let kd_biased_sum = (acc >> 32) as i32;
+        let kd_sum_tenths = kd_biased_sum - TERMINAL_KD_BIAS * (w_len as i32);
+        let gravy = (kd_sum_tenths as f32) / ((w_len * 10) as f32);
+        let q_biased_sum = (acc & 0xFFFF_FFFF) as u32;
+        let sidechain_charge =
+            f64::from(q_biased_sum) * (1.0 / TERMINAL_Q74_SCALE) - (w_len as f64);
+        let net_charge_ph7 = (term_charge + sidechain_charge) as f32;
+        (gravy, net_charge_ph7)
+    };
+
+    TerminalBiophysMetrics {
+        gravy,
+        net_charge_ph7,
+    }
+}
+
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// over the N- or C-terminal sub-window of a 5-bit packed sub-chain slice (`sub`) using
+/// bit-shifted 8-residue SWAR unpacking (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+#[inline]
+#[must_use]
+pub fn eval_terminal_biophysics_subwindow(
+    sub: PackedSubwindowSlice<'_>,
+    terminus: TerminusKind,
+    window_len: u8,
+) -> TerminalBiophysMetrics {
+    if sub.slice_len == 0
+        || window_len == 0
+        || sub.start_0based.saturating_add(sub.slice_len) > sub.chain_len
+        || sub.packed_seq.len() < packed_5bit_byte_len(sub.chain_len)
+    {
+        return TerminalBiophysMetrics::default();
+    }
+    let w_len = usize::from(window_len).min(sub.slice_len);
+    let rel_start = match terminus {
+        TerminusKind::NTerm => 0,
+        TerminusKind::CTerm => sub.slice_len - w_len,
+    };
+    let abs_start = sub.start_0based + rel_start;
+    let acc = accum_terminal_window_packed(sub.packed_seq, abs_start, w_len);
+    finalize_terminal_metrics(acc, w_len, rel_start, sub.slice_len)
+}
+
+/// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
+/// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of an unpacked `Residue`
+/// slice (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+#[inline]
+#[must_use]
+pub fn eval_terminal_biophysics_residues(
+    residues: &[Residue],
+    terminus: TerminusKind,
+    window_len: u8,
+) -> TerminalBiophysMetrics {
+    let seq_len = residues.len();
+    if seq_len == 0 || window_len == 0 {
+        return TerminalBiophysMetrics::default();
+    }
+    let w_len = usize::from(window_len).min(seq_len);
+    let rel_start = match terminus {
+        TerminusKind::NTerm => 0,
+        TerminusKind::CTerm => seq_len - w_len,
+    };
+    let mut acc = 0u64;
+    for &r in &residues[rel_start..rel_start + w_len] {
+        acc += TERMINAL_BIOPHYS_LUT_32[r.as_usize() & 0x1F];
+    }
+    finalize_terminal_metrics(acc, w_len, rel_start, seq_len)
+}
+
+/// Computes the Guruprasad, Reddy & Pandit (1990) dipeptide instability index
+/// `(10 / L) * sum_{i=0..L-2} DIWV[residues[i]][residues[i + 1]]`
+/// across an unpacked `residues` slice (`0.0` when `residues.len() < 2`).
+#[inline]
+#[must_use]
+pub fn instability_index_residues(residues: &[Residue]) -> f32 {
+    let n = residues.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for pair in residues.windows(2) {
+        let a = pair[0].as_usize();
+        let b = pair[1].as_usize();
+        if a < 20 && b < 20 {
+            sum += GURUPRASAD_DIWV_1990[a][b];
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sequence length n is used as a continuous normalization denominator in 10.0 / L"
+    )]
+    {
+        (10.0 / (n as f32)) * sum
+    }
+}
+
+/// Computes the Guruprasad, Reddy & Pandit (1990) dipeptide instability index
+/// `(10 / L) * sum_{i=0..L-2} DIWV[s_i][s_{i + 1}]`
+/// directly from a 5-bit packed sequence of length `seq_len` with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn instability_index_packed_5bit(packed_seq: &[u8], seq_len: usize) -> f32 {
+    if seq_len < 2 || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return 0.0;
+    }
+    let full_blocks = seq_len >> 3;
+    let rem = seq_len & 7;
+    let mut sum = 0.0f32;
+    let mut prev_code: Option<usize> = None;
+
+    for s in packed_seq[..full_blocks * 5].as_chunks::<5>().0 {
+        let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let mut w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
+        for _ in 0..8 {
+            let cur = (w40 & 0x1F) as usize;
+            if let Some(prev) = prev_code
+                && prev < 20
+                && cur < 20
+            {
+                sum += GURUPRASAD_DIWV_1990[prev][cur];
+            }
+            prev_code = Some(cur);
+            w40 >>= 5;
+        }
+    }
+
+    if rem > 0 {
+        let mut w_rem = unpack_tail_w40(&packed_seq[full_blocks * 5..], 0);
+        for _ in 0..rem {
+            let cur = (w_rem & 0x1F) as usize;
+            if let Some(prev) = prev_code
+                && prev < 20
+                && cur < 20
+            {
+                sum += GURUPRASAD_DIWV_1990[prev][cur];
+            }
+            prev_code = Some(cur);
+            w_rem >>= 5;
+        }
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "seq_len is used as a continuous normalization denominator in 10.0 / L"
+    )]
+    {
+        (10.0 / (seq_len as f32)) * sum
+    }
+}
+
+/// Evaluates the clamped 19-residue sliding-window Kyte-Doolittle hydropathy centered at
+/// `idx` in `O(1)` (`<= 19` iterations, `0` heap allocations).
+///
+/// Divides by `(KYTE_DOOLITTLE_TM_WINDOW * 10) as f32` (`190.0`) so ambiguous (`X`) residues
+/// contribute `0.0` to the 19-AA window average rather than shrinking the denominator.
+#[inline]
+#[must_use]
+pub fn hydropathy_window_19_at(residues: &[Residue], idx: usize) -> f32 {
+    let n = residues.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let clamped_idx = idx.min(n - 1);
+    let win_len = n.min(KYTE_DOOLITTLE_TM_WINDOW);
+    let start = clamped_idx.saturating_sub(9).min(n - win_len);
+    let end = start + win_len;
+    let mut sum_tenths = 0i32;
+    for &r in &residues[start..end] {
+        sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sum_tenths in [-855, 855] and 190 are exact in f32"
+    )]
+    {
+        (sum_tenths as f32) / ((KYTE_DOOLITTLE_TM_WINDOW * 10) as f32)
+    }
+}
+
+/// Computes the per-residue clamped 19-residue sliding-window Kyte-Doolittle hydropathy profile
+/// across `residues` in a single $O(L)$ sliding-window pass (`1` output allocation).
+#[must_use]
+pub fn compute_hydropathy_window_19_profile(residues: &[Residue]) -> Vec<f32> {
+    let n = residues.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let win_len = n.min(KYTE_DOOLITTLE_TM_WINDOW);
+    let mut sum_tenths = 0i32;
+    for &r in &residues[..win_len] {
+        sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut prev_start = 0usize;
+    for i in 0..n {
+        let start = i.saturating_sub(9).min(n - win_len);
+        while prev_start < start {
+            let out_idx = residues[prev_start].as_usize() & 0x1F;
+            let in_idx = residues[prev_start + win_len].as_usize() & 0x1F;
+            sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS_32[in_idx])
+                - i32::from(KYTE_DOOLITTLE_TENTHS_32[out_idx]);
+            prev_start += 1;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sum_tenths in [-855, 855] and 190 are exact in f32"
+        )]
+        let val = (sum_tenths as f32) / ((KYTE_DOOLITTLE_TM_WINDOW * 10) as f32);
+        out.push(val);
+    }
+    out
+}
+
+/// Computes conservative sequence/centroid length bounds `(min_len, max_len)` implied by a
+/// molecular weight interval `[min_da, max_da]` in Daltons (`INV-OPT-DOMAIN-BOUNDS`).
+///
+/// Uses the extremum residue masses ($m_{\text{Gly}} = 57.0\text{ Da}$,
+/// $m_{\text{Trp}} = 187.8\text{ Da}$) plus terminal water ($18.01524\text{ Da}$),
+/// scale-safe quantization slack $\epsilon(W) = \max(10.0\text{ Da}, 10^{-4}\cdot |W|)$,
+/// and a $\pm 1$ residue integer rounding margin.
+///
+/// Returns `(min_len, max_len)` with `min_len > max_len` (e.g., `(1, 0)`) when the interval
+/// is provably unsatisfiable for any protein sequence in `0..=u16::MAX`.
+#[must_use]
+pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
+    const MIN_RES_MASS: f32 = 57.0; // Glycine quantized floor
+    const MAX_RES_MASS: f32 = 187.8; // Tryptophan quantized ceiling
+    if min_da.is_nan() || max_da.is_nan() || min_da > max_da {
+        return (1, 0);
+    }
+    let eps_max = (1e-4 * max_da.abs()).max(10.0);
+    if max_da + eps_max < 0.0 {
+        return (1, 0);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "raw_max is clamped to [0.0, f32::from(u16::MAX)] before converting to u16"
+    )]
+    let max_len = if !max_da.is_finite() || max_da >= f32::from(u16::MAX) * MAX_RES_MASS {
+        u16::MAX
+    } else if max_da + eps_max < TERMINAL_WATER_MASS_DA + MIN_RES_MASS {
+        0
+    } else {
+        let raw_max = ((max_da - TERMINAL_WATER_MASS_DA + eps_max) / MIN_RES_MASS).ceil() + 1.0;
+        if raw_max >= f32::from(u16::MAX) {
+            u16::MAX
+        } else {
+            raw_max.max(0.0) as u16
+        }
+    };
+
+    let eps_min = (1e-4 * min_da.abs()).max(10.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "raw_min is verified <= f32::from(u16::MAX) and clamped >= 1.0 before converting to u16"
+    )]
+    let min_len = if !min_da.is_finite() || min_da - eps_min <= 0.0 {
+        0
+    } else {
+        let net = (min_da - TERMINAL_WATER_MASS_DA - eps_min).max(0.0);
+        let raw_min = (net / MAX_RES_MASS).floor() - 1.0;
+        if raw_min > f32::from(u16::MAX) {
+            return (1, 0);
+        }
+        raw_min.max(1.0) as u16
+    };
+    (min_len, max_len)
+}

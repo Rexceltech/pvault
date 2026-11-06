@@ -1,0 +1,676 @@
+//! Isoelectric point (`pI`) Henderson-Hasselbalch cut-points and `RawSeqBiophys` quantization.
+
+use super::{
+    AaComposition, BIOPHYS_ZONE_U8_COLUMN_COUNT, KYTE_DOOLITTLE_TENTHS_32, LazyLock, PKA_ARG,
+    PKA_ASP, PKA_C_TERM, PKA_CYS, PKA_GLU, PKA_HIS, PKA_LYS, PKA_N_TERM, PKA_TYR, RawSeqBiophys,
+    RawSeqEntry, Residue, TERMINAL_WATER_MASS_DA, max_hydropathy_window_19,
+};
+use crate::types::ClusterBiophysZone;
+
+/// Precomputed Henderson-Hasselbalch cut-point evaluator at a fixed `pH = 14 * k / 4096`.
+///
+/// Evaluates `comp.net_charge_at_ph(ph) > 0.0` in $O(1)$ without transcendental `powf` calls:
+/// uses a fast 7-term FMA linear form when `|q_approx| > 1e-4`, and falls back to the exact
+/// precomputed IEEE-754 division expression when `|q_approx| <= 1e-4` for 100% bit-exact boundary parity.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PiCutPoint {
+    pub(super) w_term: f32,
+    pub(super) w_k: f32,
+    pub(super) w_r: f32,
+    pub(super) w_h: f32,
+    pub(super) w_d: f32,
+    pub(super) w_e: f32,
+    pub(super) w_c: f32,
+    pub(super) w_y: f32,
+    pub(super) p_n_term: f32,
+    pub(super) q_c_term: f32,
+    pub(super) d_k: f32,
+    pub(super) d_r: f32,
+    pub(super) d_h: f32,
+    pub(super) d_d: f32,
+    pub(super) d_e: f32,
+    pub(super) d_c: f32,
+    pub(super) d_y: f32,
+}
+
+impl PiCutPoint {
+    #[must_use]
+    pub fn at_ph(ph: f32) -> Self {
+        let p_n_term = 1.0 / (1.0 + 10.0_f32.powf(ph - PKA_N_TERM));
+        let q_c_term = 1.0 / (1.0 + 10.0_f32.powf(PKA_C_TERM - ph));
+        let d_k = 1.0 + 10.0_f32.powf(ph - PKA_LYS);
+        let d_r = 1.0 + 10.0_f32.powf(ph - PKA_ARG);
+        let d_h = 1.0 + 10.0_f32.powf(ph - PKA_HIS);
+        let d_d = 1.0 + 10.0_f32.powf(PKA_ASP - ph);
+        let d_e = 1.0 + 10.0_f32.powf(PKA_GLU - ph);
+        let d_c = 1.0 + 10.0_f32.powf(PKA_CYS - ph);
+        let d_y = 1.0 + 10.0_f32.powf(PKA_TYR - ph);
+        Self {
+            w_term: p_n_term - q_c_term,
+            w_k: 1.0 / d_k,
+            w_r: 1.0 / d_r,
+            w_h: 1.0 / d_h,
+            w_d: -1.0 / d_d,
+            w_e: -1.0 / d_e,
+            w_c: -1.0 / d_c,
+            w_y: -1.0 / d_y,
+            p_n_term,
+            q_c_term,
+            d_k,
+            d_r,
+            d_h,
+            d_d,
+            d_e,
+            d_c,
+            d_y,
+        }
+    }
+
+    /// Returns `true` iff `comp.net_charge_at_ph(ph) > 0.0` (assuming `comp.total_len() > 0`).
+    #[inline]
+    #[must_use]
+    pub fn is_net_charge_positive(&self, comp: &AaComposition) -> bool {
+        self.is_net_charge_positive_counts(&IonizableCountsF32::from_composition(comp))
+    }
+
+    #[inline]
+    pub(super) fn is_net_charge_positive_counts(&self, ion: &IonizableCountsF32) -> bool {
+        let q_approx = self.w_term
+            + ion.n_k * self.w_k
+            + ion.n_r * self.w_r
+            + ion.n_h * self.w_h
+            + ion.n_d * self.w_d
+            + ion.n_e * self.w_e
+            + ion.n_c * self.w_c
+            + ion.n_y * self.w_y;
+        if q_approx > ion.tol {
+            return true;
+        }
+        if q_approx < -ion.tol {
+            return false;
+        }
+        let pos = self.p_n_term + ion.n_k / self.d_k + ion.n_r / self.d_r + ion.n_h / self.d_h;
+        let neg = self.q_c_term
+            + ion.n_d / self.d_d
+            + ion.n_e / self.d_e
+            + ion.n_c / self.d_c
+            + ion.n_y / self.d_y;
+        (pos - neg) > 0.0
+    }
+}
+
+/// Pre-converted `f32` ionizable residue counts and numerical tolerance hoisted out of the
+/// 8-step `PI_QUANT_CUTPOINTS` binary search.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct IonizableCountsF32 {
+    pub(super) n_k: f32,
+    pub(super) n_r: f32,
+    pub(super) n_h: f32,
+    pub(super) n_d: f32,
+    pub(super) n_e: f32,
+    pub(super) n_c: f32,
+    pub(super) n_y: f32,
+    pub(super) tol: f32,
+}
+
+impl IonizableCountsF32 {
+    #[inline]
+    pub(super) fn from_composition(comp: &AaComposition) -> Self {
+        let n_k = f32::from(comp.counts[Residue::K.as_usize()]);
+        let n_r = f32::from(comp.counts[Residue::R.as_usize()]);
+        let n_h = f32::from(comp.counts[Residue::H.as_usize()]);
+        let n_d = f32::from(comp.counts[Residue::D.as_usize()]);
+        let n_e = f32::from(comp.counts[Residue::E.as_usize()]);
+        let n_c = f32::from(comp.counts[Residue::C.as_usize()]);
+        let n_y = f32::from(comp.counts[Residue::Y.as_usize()]);
+        let n_ion = n_k + n_r + n_h + n_d + n_e + n_c + n_y;
+        let tol = 1e-4_f32.max(n_ion * 1e-5);
+        Self {
+            n_k,
+            n_r,
+            n_h,
+            n_d,
+            n_e,
+            n_c,
+            n_y,
+            tol,
+        }
+    }
+}
+
+/// Contiguous interval `[k_min, k_max]` of 12-step bisection bins on $[0.0, 14.0]$.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) struct PiBinInterval {
+    /// Present when `k_min > 0`: requires `net_charge_at_ph(c_{k_min}) > 0.0`.
+    pub(super) lower_cut: Option<PiCutPoint>,
+    /// Present when `k_max < 4095`: requires `!(net_charge_at_ph(c_{k_max + 1}) > 0.0)`.
+    pub(super) upper_cut: Option<PiCutPoint>,
+}
+
+impl PiBinInterval {
+    #[inline]
+    pub(super) fn matches_non_empty(&self, comp: &AaComposition) -> bool {
+        if let Some(ref lo) = self.lower_cut
+            && !lo.is_net_charge_positive(comp)
+        {
+            return false;
+        }
+        if let Some(ref hi) = self.upper_cut
+            && hi.is_net_charge_positive(comp)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Zero-`powf` evaluator for any predicate over `AaComposition::isoelectric_point()` (`INV-PI-MONOTONIC-EQUIVALENCE`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearPiPredicate {
+    pub(super) matches_empty_seq: bool,
+    pub(super) intervals: Vec<PiBinInterval>,
+    pub(super) all_non_empty_match: bool,
+}
+
+impl LinearPiPredicate {
+    /// Compiles any boolean predicate `pred(pi)` over the 4,096 discrete 12-step bisection midpoints
+    /// `m_k = 14 * (2k + 1) / 8192` (`k in 0..4096`) into a [`LinearPiPredicate`].
+    #[must_use]
+    pub fn from_predicate<F>(mut pred: F) -> Self
+    where
+        F: FnMut(f32) -> bool,
+    {
+        const NUM_BINS: u16 = 4096;
+        let matches_empty_seq = pred(7.0);
+        let mut intervals = Vec::new();
+        let mut cur_start: Option<u16> = None;
+
+        for k in 0..NUM_BINS {
+            let mid_ph = (14.0 * f32::from(2 * k + 1)) / 8192.0;
+            if pred(mid_ph) {
+                if cur_start.is_none() {
+                    cur_start = Some(k);
+                }
+            } else if let Some(k_min) = cur_start.take() {
+                let k_max = k - 1;
+                intervals.push(Self::build_interval(k_min, k_max));
+            }
+        }
+        let mut all_non_empty_match = false;
+        if let Some(k_min) = cur_start {
+            let k_max = NUM_BINS - 1;
+            if k_min == 0 {
+                all_non_empty_match = true;
+            }
+            intervals.push(Self::build_interval(k_min, k_max));
+        }
+
+        Self {
+            matches_empty_seq,
+            intervals,
+            all_non_empty_match,
+        }
+    }
+
+    pub(super) fn build_interval(k_min: u16, k_max: u16) -> PiBinInterval {
+        let lower_cut = (k_min > 0).then(|| {
+            let cut_ph = (14.0 * f32::from(k_min)) / 4096.0;
+            PiCutPoint::at_ph(cut_ph)
+        });
+        let upper_cut = (k_max < 4095).then(|| {
+            let cut_ph = (14.0 * f32::from(k_max + 1)) / 4096.0;
+            PiCutPoint::at_ph(cut_ph)
+        });
+        PiBinInterval {
+            lower_cut,
+            upper_cut,
+        }
+    }
+
+    /// Returns `true` if no sequence (empty or non-empty) can ever satisfy this `pI` predicate.
+    #[inline]
+    #[must_use]
+    pub fn is_always_false(&self) -> bool {
+        !self.matches_empty_seq && self.intervals.is_empty()
+    }
+
+    /// Returns `true` if every sequence (empty and non-empty) satisfies this `pI` predicate.
+    #[inline]
+    #[must_use]
+    pub const fn is_always_true(&self) -> bool {
+        self.matches_empty_seq && self.all_non_empty_match
+    }
+
+    /// Evaluates the compiled `pI` predicate on `comp` with zero `powf` calls (`100%` bit-exact with `pred(comp.isoelectric_point())`).
+    #[inline]
+    #[must_use]
+    pub fn matches(&self, comp: &AaComposition) -> bool {
+        if comp.total_len() == 0 {
+            return self.matches_empty_seq;
+        }
+        if self.all_non_empty_match {
+            return true;
+        }
+        self.intervals.iter().any(|iv| iv.matches_non_empty(comp))
+    }
+}
+
+/// Precomputed 255 cut-points `pH = 2.025 + 0.05 * q` (`q in 0..255`) for 8-step binary search
+/// quantization of `pi_q: u8` (`0..=255`, representing `2.00 + 0.05 * pi_q`) with zero runtime `powf` calls.
+static PI_QUANT_CUTPOINTS: LazyLock<[PiCutPoint; 255]> = LazyLock::new(|| {
+    core::array::from_fn(|q| {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "q in 0..255 fits in f32 without precision loss"
+        )]
+        let cut_ph = 2.025 + 0.05 * (q as f32);
+        PiCutPoint::at_ph(cut_ph)
+    })
+});
+
+#[inline]
+pub(super) fn quantize_pi_q_with_total(comp: &AaComposition, total_len: u32) -> u8 {
+    if total_len == 0 {
+        return 100; // 2.00 + 0.05 * 100 = 7.00
+    }
+    let ion = IonizableCountsF32::from_composition(comp);
+    let cutpoints = &*PI_QUANT_CUTPOINTS;
+    let mut lo = 0usize;
+    let mut hi = 255usize;
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        if cutpoints[mid].is_net_charge_positive_counts(&ion) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "lo is bounded to 0..=255 by binary search"
+    )]
+    {
+        lo as u8
+    }
+}
+
+/// Scans `residues` to populate `(AaComposition, canon_len, max_hydro_19)` using a branchless
+/// 32-bin stack histogram (`r.as_usize() & 0x1F`) and a zero-bounds-check `tail.iter().zip(residues)`
+/// 19-residue sliding window when `residues.len() < u16::MAX` and `non_canonical == 0`.
+#[inline]
+pub(super) fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposition, u32, f32) {
+    if residues.len() < usize::from(u16::MAX) {
+        let mut bins = [0u16; 32];
+        let mut window_sum = 0i32;
+        if residues.len() <= 19 {
+            for &r in residues {
+                let idx = r.as_usize() & 0x1F;
+                bins[idx] += 1;
+                window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
+            }
+            let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "residues.len() <= 19 fits in u32"
+            )]
+            let canon_len = (residues.len() as u32) - u32::from(non_canonical);
+            let mut counts = [0u16; 20];
+            counts.copy_from_slice(&bins[..20]);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "window_sum and canon_len * 10 <= 855 are exact in f32"
+            )]
+            let max_hydro_19 = if canon_len == 0 {
+                0.0
+            } else {
+                (window_sum as f32) / ((canon_len * 10) as f32)
+            };
+            return (
+                AaComposition {
+                    counts,
+                    non_canonical,
+                },
+                canon_len,
+                max_hydro_19,
+            );
+        }
+
+        let (head, tail) = residues.split_at(19);
+        for &r in head {
+            let idx = r.as_usize() & 0x1F;
+            bins[idx] += 1;
+            window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
+        }
+        let mut max_sum_19 = window_sum;
+        for (&r_in, &r_out) in tail.iter().zip(residues) {
+            let in_idx = r_in.as_usize() & 0x1F;
+            let out_idx = r_out.as_usize() & 0x1F;
+            bins[in_idx] += 1;
+            window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[in_idx])
+                - i32::from(KYTE_DOOLITTLE_TENTHS_32[out_idx]);
+            if window_sum > max_sum_19 {
+                max_sum_19 = window_sum;
+            }
+        }
+        let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "residues.len() < u16::MAX fits in u32"
+        )]
+        let canon_len = (residues.len() as u32) - u32::from(non_canonical);
+        let mut counts = [0u16; 20];
+        counts.copy_from_slice(&bins[..20]);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "max_sum_19 in [-855, 855] is exact in f32"
+        )]
+        let max_hydro_19 = if non_canonical == 0 {
+            (max_sum_19 as f32) / 190.0
+        } else {
+            max_hydropathy_window_19(residues)
+        };
+        return (
+            AaComposition {
+                counts,
+                non_canonical,
+            },
+            canon_len,
+            max_hydro_19,
+        );
+    }
+
+    let comp = AaComposition::from_residues(residues);
+    let canon_len = comp.canonical_len();
+    let max_hydro_19 = max_hydropathy_window_19(residues);
+    (comp, canon_len, max_hydro_19)
+}
+
+/// Quantizes a Kyte-Doolittle hydropathy value (`GRAVY` or `MaxHydropathyWindow19`) into a
+/// sign-preserving `i8` (`round(val * 25.0)` clamped to `-127..=127`, with non-zero inputs mapped to `!= 0`).
+#[inline]
+#[must_use]
+pub fn quantize_hydropathy_i8(val: f32) -> i8 {
+    quantize_i8_sign_preserving(val, 25.0)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped to -127..=127 before converting to i8"
+)]
+pub(super) fn quantize_i8_sign_preserving(val: f32, scale: f32) -> i8 {
+    if !val.is_finite() || val == 0.0 {
+        return 0;
+    }
+    let prod = f64::from(val * scale);
+    let q = if prod >= 0.0 {
+        (prod + 0.5).min(127.0) as i32
+    } else {
+        (prod - 0.5).max(-127.0) as i32
+    };
+    if q == 0 {
+        if val < 0.0 { -1 } else { 1 }
+    } else {
+        q as i8
+    }
+}
+
+/// Sign-preserving `u8` quantizer (`round(val * scale)` clamped to `1..=max_q` when `val > 0.0`, `0` otherwise).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 1..=max_q (<= 255) before converting to u8"
+)]
+pub fn quantize_u8_sign_preserving(val: f32, scale: f32, max_q: u8) -> u8 {
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let prod = f64::from(val * scale);
+    let max_f = f64::from(max_q);
+    (prod + 0.5).clamp(1.0, max_f) as u8
+}
+
+/// Computes the quantized cluster centroid mean residue mass `mean_res_mass_q: u8`
+/// (`round(((centroid_mw - 18.01524) / centroid_len - 57.0) * 1.95)` clamped to `0..=255`).
+#[inline]
+#[must_use]
+pub fn quantize_centroid_mean_res_mass(centroid: &[Residue]) -> u8 {
+    if centroid.is_empty() {
+        return 103; // ~110 Da default
+    }
+    let comp = AaComposition::from_residues(centroid);
+    let tot = comp.total_len();
+    if tot == 0 {
+        return 103;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "tot <= 65,535 fits in f32")]
+    let mean_mass = ((comp.molecular_weight_da() - TERMINAL_WATER_MASS_DA) / (tot as f32))
+        .clamp(57.0, 187.769_23);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to [0.0, 255.0] before converting to u8"
+    )]
+    {
+        (f64::from((mean_mass - 57.0) * 1.95) + 0.5).clamp(0.0, 255.0) as u8
+    }
+}
+
+/// Compile-time lookup table mapping `mean_res_mass_q: u8` (`0..=255`) to
+/// `57.0 + (f32::from(mean_res_mass_q) / 1.95)` (`INV-BIOPHYS-MW-LUT-ROUND-13`).
+pub(super) const MEAN_RES_MASS_DA_LUT: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut q = 0usize;
+    while q < 256 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "q is in 0..256, which is exact in f32"
+        )]
+        {
+            table[q] = 57.0 + ((q as f32) / 1.95);
+        }
+        q += 1;
+    }
+    table
+};
+
+/// Computes a member's quantized molecular weight in deca-Daltons (`10 Da` units, `0..=65535`)
+/// from its `seq_len` and its cluster's `mean_res_mass_q` (`INV-BIOPHYS-MW-LUT-ROUND-13`).
+#[inline]
+#[must_use]
+pub const fn member_mw_deca_da(seq_len: u16, mean_res_mass_q: u8) -> u16 {
+    if seq_len == 0 {
+        return 0;
+    }
+    let mean_mass = MEAN_RES_MASS_DA_LUT[mean_res_mass_q as usize];
+    let mw = TERMINAL_WATER_MASS_DA + (seq_len as f32) * mean_mass;
+    let deca_da = mw * 0.1;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "deca_da >= 0.0 and Rust float-to-u16 cast saturates to 0..=65535"
+    )]
+    {
+        ((deca_da as f64) + 0.5) as u16
+    }
+}
+
+/// Computes a member's quantized Cysteine percentage (`0.5%` steps, `0..=200`) from its
+/// `RawSeqBiophys.cys` count and `seq_len`.
+#[inline]
+#[must_use]
+pub fn member_cys_pct_q(cys: u8, seq_len: u16) -> u8 {
+    if cys == 0 || seq_len == 0 {
+        return 0;
+    }
+    let pct = (f32::from(cys) * 100.0) / f32::from(seq_len);
+    quantize_u8_sign_preserving(pct, 2.0, 200)
+}
+
+impl RawSeqBiophys {
+    /// Computes the 12-byte [`RawSeqBiophys`] record from an unpacked `residues` slice in a
+    /// single $O(L)$ linear pass (`INV-BIOPHYS-METRIC-14`).
+    #[must_use]
+    pub fn from_residues(residues: &[Residue]) -> Self {
+        let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
+        let total_len = canon_len + u32::from(comp.non_canonical);
+        let cys = u8::try_from(comp.cys_count()).unwrap_or(255);
+        let pro = u8::try_from(comp.pro_count()).unwrap_or(255);
+        let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
+        let (gravy, entropy_bits, a280) =
+            comp.gravy_entropy_and_a280_with_totals(canon_len, total_len);
+
+        Self {
+            pi_q: quantize_pi_q_with_total(&comp, total_len),
+            gravy_q: quantize_i8_sign_preserving(gravy, 25.0),
+            charge_q: quantize_i8_sign_preserving(comp.net_charge_ph74_with_total(total_len), 2.0),
+            entropy_q: quantize_u8_sign_preserving(entropy_bits, 50.0, 216),
+            ai_q: quantize_u8_sign_preserving(comp.aliphatic_index_with_canon(canon_len), 0.5, 195),
+            cys,
+            pro,
+            trp_tyr,
+            aromatic_pct_q: quantize_u8_sign_preserving(
+                comp.aromatic_pct_with_total(total_len),
+                2.0,
+                200,
+            ),
+            fcr_q: quantize_u8_sign_preserving(
+                comp.fraction_charged_with_total(total_len),
+                200.0,
+                200,
+            ),
+            a280_q: quantize_u8_sign_preserving(a280, 50.0, 255),
+            max_hydro_19_q: quantize_i8_sign_preserving(max_hydro_19, 25.0),
+        }
+    }
+}
+
+impl ClusterBiophysZone {
+    /// Extracts the 13 `u8` zone column values (`0..=12`, biased `u8` for signed columns)
+    /// from a [`RawSeqBiophys`] record and its quantized `cys_pct_q`.
+    #[inline]
+    #[must_use]
+    pub const fn extract_u8_cols(
+        raw: &RawSeqBiophys,
+        cys_pct_q: u8,
+    ) -> [u8; BIOPHYS_ZONE_U8_COLUMN_COUNT] {
+        [
+            raw.pi_q,
+            i8_to_u8_biased(raw.gravy_q),
+            i8_to_u8_biased(raw.charge_q),
+            raw.entropy_q,
+            raw.ai_q,
+            raw.cys,
+            raw.pro,
+            raw.trp_tyr,
+            raw.aromatic_pct_q,
+            raw.fcr_q,
+            raw.a280_q,
+            i8_to_u8_biased(raw.max_hydro_19_q),
+            cys_pct_q,
+        ]
+    }
+
+    /// Builds a [`ClusterBiophysZone`] envelope from pre-computed `min_bio` / `max_bio` records,
+    /// `min_cys_pct_q` / `max_cys_pct_q`, `min_mw_deca_da` / `max_mw_deca_da`, and `mean_res_mass_q`.
+    #[inline]
+    #[must_use]
+    pub const fn from_bounds(
+        min_bio: &RawSeqBiophys,
+        max_bio: &RawSeqBiophys,
+        min_cys_pct_q: u8,
+        max_cys_pct_q: u8,
+        min_mw_deca_da: u16,
+        max_mw_deca_da: u16,
+        mean_res_mass_q: u8,
+    ) -> Self {
+        Self {
+            min_cols: Self::extract_u8_cols(min_bio, min_cys_pct_q),
+            max_cols: Self::extract_u8_cols(max_bio, max_cys_pct_q),
+            min_mw_deca_da,
+            max_mw_deca_da,
+            mean_res_mass_q,
+        }
+    }
+
+    /// Builds the [`ClusterBiophysZone`] envelope by folding the exact member-level
+    /// quantized values across all members in the cluster (`INV-ZONE-PLANAR-SOA`).
+    #[must_use]
+    pub fn from_members(
+        centroid: &[Residue],
+        member_biophys: &[RawSeqBiophys],
+        seq_entries: &[RawSeqEntry],
+    ) -> Self {
+        let mean_res_mass_q = quantize_centroid_mean_res_mass(centroid);
+        let Some(&first_bio) = member_biophys.first() else {
+            return Self {
+                mean_res_mass_q,
+                ..Self::default()
+            };
+        };
+        let first_len = seq_entries.first().map_or(0, |e| e.seq_len);
+        let first_mw = member_mw_deca_da(first_len, mean_res_mass_q);
+        let first_cys_pct = member_cys_pct_q(first_bio.cys, first_len);
+
+        let (min_bio, max_bio) = crate::simd::minmax_raw_seq_biophys(member_biophys);
+        let mut min_mw = first_mw;
+        let mut max_mw = first_mw;
+        let mut min_cys_pct = first_cys_pct;
+        let mut max_cys_pct = first_cys_pct;
+
+        for (bio, entry) in member_biophys.iter().zip(seq_entries.iter()).skip(1) {
+            let mw = member_mw_deca_da(entry.seq_len, mean_res_mass_q);
+            min_mw = min_mw.min(mw);
+            max_mw = max_mw.max(mw);
+            let cp = member_cys_pct_q(bio.cys, entry.seq_len);
+            min_cys_pct = min_cys_pct.min(cp);
+            max_cys_pct = max_cys_pct.max(cp);
+        }
+
+        Self::from_bounds(
+            &min_bio,
+            &max_bio,
+            min_cys_pct,
+            max_cys_pct,
+            min_mw,
+            max_mw,
+            mean_res_mass_q,
+        )
+    }
+}
+
+/// Returns a 256-bit mask `[u64; 4]` with bits `lo..=hi` set to `1` (`lo <= hi`).
+#[inline]
+#[must_use]
+pub(super) const fn bitmask_256_range(lo: u8, hi: u8) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    let mut w = 0usize;
+    while w < 4 {
+        let w_lo = w * 64;
+        let w_hi = w_lo + 63;
+        if (hi as usize) >= w_lo && (lo as usize) <= w_hi {
+            let start = (lo as usize).saturating_sub(w_lo);
+            let end = if (hi as usize) < w_hi {
+                (hi as usize) - w_lo
+            } else {
+                63
+            };
+            let len = end - start + 1;
+            let bits = if len == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << len) - 1) << start
+            };
+            mask[w] = bits;
+        }
+        w += 1;
+    }
+    mask
+}
+
+#[inline]
+pub(super) const fn i8_to_u8_biased(v: i8) -> u8 {
+    v.cast_unsigned() ^ 0x80
+}

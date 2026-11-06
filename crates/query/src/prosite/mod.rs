@@ -1,0 +1,38 @@
+//! Unified Bit-Parallel PROSITE & ELM (`SLiM`) Motif Compiler and SIMD Teddy Scanner (`pvault_query::prosite`).
+
+use crate::dsl::ast::{CompOp, NumericPredicate, TerminalWindowPredicate};
+use core::num::NonZeroU16;
+use pvault_core::biophysics::{
+    AaComposition, KYTE_DOOLITTLE_TENTHS, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
+    Q74_ASP, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind, TerminusKind, quantize_hydropathy_i8,
+    residue_charge_ph74,
+};
+use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_at, unpack_residue_at};
+use pvault_core::search::syncmer::{
+    SyncmerBucketId, extract_strict_open_syncmers_3di, extract_strict_open_syncmers_residues,
+};
+use pvault_core::simd::{
+    MASK_60BIT_12LANES, SmallClassCodes, TeddyAnchorMasks, decode_8_residues_swar,
+    decode_8_state3di_swar, find_teddy_pair_in_residues, packed_8x_5bit_all_below_26,
+    packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
+    packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
+    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, unpack_packed_window_fixed64,
+};
+use pvault_core::types::{CentroidPos, Residue, State3Di};
+
+pub mod ast;
+pub mod evaluator;
+pub mod parser;
+pub mod shift_or;
+
+pub use self::ast::*;
+pub use self::evaluator::*;
+use self::parser::{
+    branch_terminal_lower_bounds, compute_branch_composition_bounds, detect_motif_dialect,
+    expand_motif_alternations, parse_3di_class, parse_sequence_branch_tokens,
+    parse_token_repetition,
+};
+use self::shift_or::ShiftOrAutomaton;
+
+#[cfg(test)]
+mod tests;
