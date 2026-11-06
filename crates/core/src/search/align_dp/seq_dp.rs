@@ -1,20 +1,22 @@
 //! 1D BLOSUM62 Sequence-to-Centroid Gotoh Affine-Gap Aligner (`pvault_core::search::align_dp::seq_dp`).
 
 use super::{
-    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_EXTEND_I16, GAP_OPEN, NEG_INF,
-    NEG_INF_PACKED, OverhangMode, Pass1RowQuery, Pass1RowState, ScoreOnlyRowState,
-    ScoreOnlyRowStateI16, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery,
-    TraceRowState, empty_centroid_alignment, init_pass1_first_row, init_score_only_first_row,
+    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_EXTEND_I16, GAP_OPEN,
+    GAP_OPEN_I16, NEG_INF, NEG_INF_PACKED, OverhangMode, Pass1RowQuery, Pass1RowState,
+    ScoreOnlyRowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
+    empty_centroid_alignment, init_pass1_first_row, init_score_only_first_row,
     init_score_only_first_row_i16, init_trace_first_row, pack_dp_score_only,
     step_pass1_row_entropy_weighted, step_pass1_row_score_only_entropy,
-    step_pass1_row_score_only_uniform, step_pass1_row_score_only_uniform_i16,
-    step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted, step_trace_row_uniform_gaps,
-    traceback_affine_dp, unpack_dp_stats, with_tls_aligner_scratch,
+    step_pass1_row_score_only_uniform, step_pass1_row_uniform_gaps,
+    step_trace_row_entropy_weighted, step_trace_row_uniform_gaps, traceback_affine_dp,
+    unpack_dp_stats, with_tls_aligner_scratch,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
-use crate::simd::{MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16};
+use crate::simd::{
+    MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, score_uniform_i16_matrix_simd,
+};
 use crate::types::{EntropyBin, QueryPos, Residue};
 
 /// Bundled scoring, threshold, and precomputed composition-bias options for 1D sequence-to-centroid
@@ -200,46 +202,25 @@ fn score_pass1_seq_uniform_i16(
     scratch.f_row_i16.clear();
     scratch.f_row_i16.resize(padded_stride, NEG_INF_I16);
 
+    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
+    scratch.simd_rows_i16.clear();
+    scratch.simd_rows_i16.reserve(query_len);
+    for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
+        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
+        scratch.simd_rows_i16.push(PrecomputedSimdRowI16::from_row(
+            &BLOSUM62_SCORES[q_res.as_usize()],
+            q_bias,
+            GAP_OPEN_I16,
+            GAP_EXTEND_I16,
+        ));
+    }
+
     let h_row = &mut scratch.h_row_i16[..padded_stride];
     let f_row = &mut scratch.f_row_i16[..padded_stride];
-    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
     let overhang = OverhangMode::for_lengths(query_len, centroid_len);
     init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
 
-    for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
-        let is_last_q = q_idx + 1 == query_len;
-        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
-        let scores_q = &BLOSUM62_SCORES[q_res.as_usize()];
-        let prev_h_diag = h_row[0];
-
-        h_row[0] = if overhang.free_query_overhang() {
-            0
-        } else {
-            i16::try_from(q_idx + 1)
-                .unwrap_or(i16::MAX)
-                .saturating_mul(GAP_EXTEND_I16)
-        };
-        f_row[0] = NEG_INF_I16;
-
-        step_pass1_row_score_only_uniform_i16(
-            centroid,
-            TraceRowQuery {
-                scores_q,
-                q_bias,
-                q_gap_open: GAP_OPEN,
-                q_gap_ext: GAP_EXTEND,
-                is_last_q,
-                overhang,
-            },
-            ScoreOnlyRowStateI16 {
-                prev_h_diag,
-                h_row,
-                f_row,
-            },
-        );
-    }
-
-    i32::from(h_row[centroid_len])
+    score_uniform_i16_matrix_simd(&scratch.simd_rows_i16[..query_len], centroid, h_row, f_row)
 }
 
 #[inline]

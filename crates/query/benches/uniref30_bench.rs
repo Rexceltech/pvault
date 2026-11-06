@@ -383,7 +383,9 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
             for m_idx in 0..fx.member_count {
                 let raw_id = fx.first_seq_id + m_idx;
                 let sid = SeqId::new(raw_id).expect("valid SeqId");
-                let (entry, role) = view.resolve_cluster_member(&meta, sid).expect("member");
+                let (entry, role) = view
+                    .resolve_cluster_member(fx.cid, &meta, sid)
+                    .expect("member");
                 a3m_scratch.clear();
                 if let ClusterMemberRole::DeltaRecord { .. } = role {
                     let rec = role.slice_from_block(&fx.block_bytes).expect("slice");
@@ -421,7 +423,9 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
             for m_idx in 0..fx.member_count {
                 let raw_id = fx.first_seq_id + m_idx;
                 let sid = SeqId::new(raw_id).expect("valid SeqId");
-                let (entry, role) = view.resolve_cluster_member(&meta, sid).expect("member");
+                let (entry, role) = view
+                    .resolve_cluster_member(fx.cid, &meta, sid)
+                    .expect("member");
                 a3m_scratch.clear();
                 if let ClusterMemberRole::DeltaRecord { .. } = role {
                     let rec = role.slice_from_block(&fx.block_bytes).expect("slice");

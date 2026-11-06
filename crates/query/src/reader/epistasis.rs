@@ -1244,8 +1244,8 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         let luts = self.decode_luts();
 
         for &raw_id in &matched_ids {
-            let Some((entry, role)) =
-                SeqId::new(raw_id).and_then(|seq_id| view.resolve_cluster_member(&meta, seq_id))
+            let Some((entry, role)) = SeqId::new(raw_id)
+                .and_then(|seq_id| view.resolve_cluster_member(cluster_id, &meta, seq_id))
             else {
                 continue;
             };
@@ -1524,7 +1524,7 @@ fn populate_unhoisted_site_masks<S: VaultStorage>(
         let Some(seq_id) = SeqId::new(raw_id) else {
             continue;
         };
-        let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
+        let Some((entry, role)) = view.resolve_cluster_member(cluster_id, &meta, seq_id) else {
             continue;
         };
         match role {
@@ -1643,7 +1643,7 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
         let Some(seq_id) = SeqId::new(raw_id) else {
             continue;
         };
-        let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
+        let Some((entry, role)) = view.resolve_cluster_member(cluster_id, &meta, seq_id) else {
             continue;
         };
         match role {

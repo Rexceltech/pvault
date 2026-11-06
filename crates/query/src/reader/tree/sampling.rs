@@ -127,6 +127,7 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
 
 pub(super) fn decode_sampled_centroid_matrix<S: VaultStorage>(
     reader: &VaultReader<S>,
+    cluster_id: ClusterId,
     meta: &RawClusterMeta,
     profile: &CentroidProfile,
     reps: &[SampledBioRep],
@@ -160,7 +161,7 @@ pub(super) fn decode_sampled_centroid_matrix<S: VaultStorage>(
         let seq_id = SeqId::new(rep.raw_seq_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {}", rep.raw_seq_id))?;
         let (entry, role) = view
-            .resolve_cluster_member(meta, seq_id)
+            .resolve_cluster_member(cluster_id, meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("SeqId {} out of cluster bounds", rep.raw_seq_id))?;
 
         match role {

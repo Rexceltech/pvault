@@ -156,10 +156,43 @@ impl ExportedA3mRow {
 
 /// Bundled cluster block context eliminating `#[allow(clippy::too_many_arguments)]` in `.a3m` export.
 pub struct ClusterBlockContext<'a> {
+    pub cluster_id: ClusterId,
     pub meta: &'a RawClusterMeta,
     pub profile: &'a CentroidProfile,
     pub block_bytes: &'a [u8],
     pub candidate_raw_ids: &'a [u32],
+}
+
+#[inline]
+fn write_u32_ascii_digits(mut val: u32, buf: &mut [u8], mut pos: usize) -> usize {
+    if val == 0 {
+        buf[pos] = b'0';
+        return pos + 1;
+    }
+    let start = pos;
+    while val > 0 {
+        buf[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+        pos += 1;
+    }
+    buf[start..pos].reverse();
+    pos
+}
+
+#[inline]
+fn format_ordinal_seq_header(raw_id: u32, centroid_len: Option<u16>) -> String {
+    let mut buf = [0u8; 32];
+    buf[0..4].copy_from_slice(b"seq_");
+    let mut pos = write_u32_ascii_digits(raw_id, &mut buf, 4);
+    if let Some(clen) = centroid_len {
+        buf[pos..pos + 3].copy_from_slice(b"/1-");
+        pos = write_u32_ascii_digits(u32::from(clen), &mut buf, pos + 3);
+    }
+    let mut out = String::with_capacity(pos);
+    if let Ok(s) = std::str::from_utf8(&buf[..pos]) {
+        out.push_str(s);
+    }
+    out
 }
 
 pub trait VaultExportExt<S: VaultStorage> {
@@ -271,6 +304,7 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         };
 
         let ctx = ClusterBlockContext {
+            cluster_id: query.cluster_id,
             meta: &meta,
             profile: &profile,
             block_bytes: &block_bytes,
@@ -291,19 +325,19 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
 
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String {
         match header_format {
-            MsaHeaderFormat::OrdinalSeqId => format!("seq_{}", seq_id.get()),
+            MsaHeaderFormat::OrdinalSeqId => format_ordinal_seq_header(seq_id.get(), None),
             MsaHeaderFormat::OrdinalSeqIdWithSpan { centroid_len } => {
-                format!("seq_{}/1-{centroid_len}", seq_id.get())
+                format_ordinal_seq_header(seq_id.get(), Some(centroid_len))
             }
             MsaHeaderFormat::Accession => match self.metadata().get_header(seq_id) {
                 Ok((acc, desc)) if !desc.is_empty() => format!("{acc} {desc}"),
                 Ok((acc, _)) => acc,
-                Err(_) => format!("seq_{}", seq_id.get()),
+                Err(_) => format_ordinal_seq_header(seq_id.get(), None),
             },
             MsaHeaderFormat::AccessionOnly => self
                 .metadata()
                 .get_accession(seq_id)
-                .unwrap_or_else(|_| format!("seq_{}", seq_id.get())),
+                .unwrap_or_else(|_| format_ordinal_seq_header(seq_id.get(), None)),
         }
     }
 }
@@ -385,7 +419,7 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
             let seq_id =
                 SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
             let (entry, role) = view
-                .resolve_cluster_member(ctx.meta, seq_id)
+                .resolve_cluster_member(ctx.cluster_id, ctx.meta, seq_id)
                 .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
 
             let mut a3m_ascii = Vec::with_capacity(ctx.profile.residues.len() + 8);
@@ -479,6 +513,7 @@ fn export_query_projected_rows<S: VaultStorage>(
         .query
         .rayon_grain_for_centroid_len(ctx.profile.residues.len());
     let tctx = TransitiveQueryContext {
+        cluster_id: ctx.cluster_id,
         meta: ctx.meta,
         profile: ctx.profile,
         query,
@@ -981,4 +1016,25 @@ pub fn compute_projected_a3m_cov_and_qid(query_ascii: &[u8], a3m_ascii: &[u8]) -
         u8::try_from(((identical * 100) / n).min(100)).unwrap_or(100)
     });
     (qcov, qid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_ordinal_seq_header_matches_standard_formatting() {
+        for raw_id in [0u32, 1, 9, 10, 42, 999_999, u32::MAX] {
+            assert_eq!(
+                format_ordinal_seq_header(raw_id, None),
+                format!("seq_{raw_id}")
+            );
+            for clen in [0u16, 1, 128, u16::MAX] {
+                assert_eq!(
+                    format_ordinal_seq_header(raw_id, Some(clen)),
+                    format!("seq_{raw_id}/1-{clen}")
+                );
+            }
+        }
+    }
 }

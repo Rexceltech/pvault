@@ -2,18 +2,19 @@
 //! (`pvault_core::search::align_dp::pssm_dp`).
 
 use super::{
-    AlignerScratch, CentroidAlignment, GAP_EXTEND, GAP_EXTEND_I16, NEG_INF, OverhangMode,
-    ScoreOnlyRowState, ScoreOnlyRowStateI16, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY,
-    TraceRowQuery, TraceRowState, align_query_to_centroid_with_options, empty_centroid_alignment,
-    init_score_only_first_row, init_score_only_first_row_i16, init_trace_first_row,
-    step_pass1_row_score_only_entropy, step_pass1_row_score_only_uniform,
-    step_pass1_row_score_only_uniform_i16, step_trace_row_entropy_weighted,
+    AlignerScratch, CentroidAlignment, GAP_EXTEND, NEG_INF, OverhangMode, ScoreOnlyRowState,
+    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
+    align_query_to_centroid_with_options, empty_centroid_alignment, init_score_only_first_row,
+    init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_score_only_entropy,
+    step_pass1_row_score_only_uniform, step_trace_row_entropy_weighted,
     step_trace_row_uniform_gaps, traceback_affine_dp,
 };
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use crate::delta::{compute_alignment_stats, extract_delta};
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
-use crate::simd::{MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16};
+use crate::simd::{
+    MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, score_uniform_i16_matrix_simd,
+};
 use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta};
 use std::sync::LazyLock;
 
@@ -287,15 +288,55 @@ impl ProjectedSeedMsa {
     }
 }
 
-/// Contiguous position-specific scoring matrix (PSSM) profile (`L_query * 20` signed `i8` log-odds bytes)
-/// and per-column indel penalties synthesized from the query and Pass-1 aligned centroid sequences.
+/// Contiguous position-specific scoring matrix (PSSM) profile (`L_query * 20` signed `i8` log-odds bytes),
+/// per-column indel penalties, and precomputed 16-bit SIMD lookup tables synthesized from the query
+/// and Pass-1 aligned centroid sequences (`INV-SIMD-DP-I16`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryPssmProfile {
     rows: Vec<[i8; Residue::COUNT]>,
     col_gaps: Vec<QueryColGapPenalty>,
+    local_comp_bias: Vec<i8>,
+    simd_rows_unbiased: Vec<PrecomputedSimdRowI16>,
+    simd_rows_local_bias: Vec<PrecomputedSimdRowI16>,
 }
 
 impl QueryPssmProfile {
+    fn from_rows_and_gaps(
+        query: &[Residue],
+        rows: Vec<[i8; Residue::COUNT]>,
+        col_gaps: Vec<QueryColGapPenalty>,
+    ) -> Self {
+        let q_len = rows.len();
+        let mut local_comp_bias = Vec::with_capacity(q_len);
+        compute_local_composition_bias(query, &mut local_comp_bias);
+
+        let mut simd_rows_unbiased = Vec::with_capacity(q_len);
+        let mut simd_rows_local_bias = Vec::with_capacity(q_len);
+        for (q_idx, scores_q) in rows.iter().enumerate() {
+            let col_gap = col_gaps
+                .get(q_idx)
+                .copied()
+                .unwrap_or(QueryColGapPenalty::DEFAULT);
+            let gap_open = i16::from(col_gap.gap_open);
+            let gap_ext = i16::from(col_gap.gap_ext);
+            let local_bias = local_comp_bias.get(q_idx).copied().unwrap_or(0);
+            simd_rows_unbiased.push(PrecomputedSimdRowI16::from_row(
+                scores_q, 0, gap_open, gap_ext,
+            ));
+            simd_rows_local_bias.push(PrecomputedSimdRowI16::from_row(
+                scores_q, local_bias, gap_open, gap_ext,
+            ));
+        }
+
+        Self {
+            rows,
+            col_gaps,
+            local_comp_bias,
+            simd_rows_unbiased,
+            simd_rows_local_bias,
+        }
+    }
+
     /// Returns the number of query columns in the profile.
     #[inline]
     #[must_use]
@@ -326,6 +367,27 @@ impl QueryPssmProfile {
             .get(q_idx)
             .copied()
             .unwrap_or(QueryColGapPenalty::DEFAULT)
+    }
+
+    /// Returns the precomputed `LocalSlidingWindow20` composition bias vector for the query.
+    #[inline]
+    #[must_use]
+    pub fn local_comp_bias(&self) -> &[i8] {
+        &self.local_comp_bias
+    }
+
+    /// Returns the precomputed unbiased 16-bit SIMD row descriptors (`INV-SIMD-DP-I16`).
+    #[inline]
+    #[must_use]
+    pub fn simd_rows_unbiased(&self) -> &[PrecomputedSimdRowI16] {
+        &self.simd_rows_unbiased
+    }
+
+    /// Returns the precomputed `LocalSlidingWindow20`-biased 16-bit SIMD row descriptors (`INV-SIMD-DP-I16`).
+    #[inline]
+    #[must_use]
+    pub fn simd_rows_local_bias(&self) -> &[PrecomputedSimdRowI16] {
+        &self.simd_rows_local_bias
     }
 
     /// Synthesizes a single PSSM column row from weighted amino acid observations `col_weights`
@@ -408,10 +470,7 @@ impl QueryPssmProfile {
         for &q_res in query {
             rows.push(BLOSUM62_SCORES[q_res.as_usize()]);
         }
-        Self {
-            rows,
-            col_gaps: vec![QueryColGapPenalty::DEFAULT; q_len],
-        }
+        Self::from_rows_and_gaps(query, rows, vec![QueryColGapPenalty::DEFAULT; q_len])
     }
 
     /// Synthesizes a `QueryPssmProfile` from `query` and Pass-1 seed centroids using
@@ -450,7 +509,7 @@ impl QueryPssmProfile {
             ));
         }
 
-        Self { rows, col_gaps }
+        Self::from_rows_and_gaps(query, rows, col_gaps)
     }
 
     /// Synthesizes a `QueryPssmProfile` directly from `query` and the top aligned Pass-1 centroids
@@ -529,13 +588,13 @@ pub fn align_pssm_to_centroid_with_score_floor(
         return Some(empty_centroid_alignment(query, centroid));
     }
 
-    if precomputed_comp_bias.is_none() {
-        if opts.comp_bias == CompositionBiasMode::LocalSlidingWindow20 {
-            compute_local_composition_bias(query, &mut scratch.comp_bias);
-        } else {
-            scratch.comp_bias.clear();
-        }
-    }
+    let resolved_bias: Option<&[i8]> = match precomputed_comp_bias {
+        Some(bias) => Some(bias),
+        None => match opts.comp_bias {
+            CompositionBiasMode::LocalSlidingWindow20 => Some(pssm.local_comp_bias()),
+            CompositionBiasMode::Disabled => Some(&[]),
+        },
+    };
 
     let entropy_bins = match opts.scoring_mode {
         ScoringMode::EntropyWeightedCore => opts.centroid_entropy_bins,
@@ -552,7 +611,7 @@ pub fn align_pssm_to_centroid_with_score_floor(
             query,
             pssm,
             centroid,
-            precomputed_comp_bias,
+            resolved_bias,
             entropy_bins,
             scratch,
         );
@@ -565,7 +624,7 @@ pub fn align_pssm_to_centroid_with_score_floor(
         query,
         pssm,
         centroid,
-        precomputed_comp_bias,
+        resolved_bias,
         entropy_bins,
         scratch,
     );
@@ -618,47 +677,41 @@ fn score_pass1_pssm_uniform_i16(
     scratch.f_row_i16.clear();
     scratch.f_row_i16.resize(padded_stride, NEG_INF_I16);
 
-    let h_row = &mut scratch.h_row_i16[..padded_stride];
-    let f_row = &mut scratch.f_row_i16[..padded_stride];
     let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
     let overhang = OverhangMode::for_lengths(query_len, centroid_len);
-    init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
 
-    for q_idx in 0..query_len {
-        let is_last_q = q_idx + 1 == query_len;
-        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
-        let scores_q = pssm.row(q_idx);
-        let col_gap = pssm.col_gap_penalty(q_idx);
-        let prev_h_diag = h_row[0];
-
-        h_row[0] = if overhang.free_query_overhang() {
-            0
-        } else {
-            i16::try_from(q_idx + 1)
-                .unwrap_or(i16::MAX)
-                .saturating_mul(GAP_EXTEND_I16)
-        };
-        f_row[0] = NEG_INF_I16;
-
-        step_pass1_row_score_only_uniform_i16(
-            centroid,
-            TraceRowQuery {
-                scores_q,
-                q_bias,
-                q_gap_open: i32::from(col_gap.gap_open),
-                q_gap_ext: i32::from(col_gap.gap_ext),
-                is_last_q,
-                overhang,
-            },
-            ScoreOnlyRowStateI16 {
-                prev_h_diag,
-                h_row,
-                f_row,
-            },
-        );
+    if comp_bias.is_empty() && pssm.simd_rows_unbiased().len() == query_len {
+        let h_row = &mut scratch.h_row_i16[..padded_stride];
+        let f_row = &mut scratch.f_row_i16[..padded_stride];
+        init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
+        return score_uniform_i16_matrix_simd(pssm.simd_rows_unbiased(), centroid, h_row, f_row);
+    }
+    if pssm.simd_rows_local_bias().len() == query_len
+        && (core::ptr::eq(comp_bias.as_ptr(), pssm.local_comp_bias().as_ptr())
+            || comp_bias == pssm.local_comp_bias())
+    {
+        let h_row = &mut scratch.h_row_i16[..padded_stride];
+        let f_row = &mut scratch.f_row_i16[..padded_stride];
+        init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
+        return score_uniform_i16_matrix_simd(pssm.simd_rows_local_bias(), centroid, h_row, f_row);
     }
 
-    i32::from(h_row[centroid_len])
+    scratch.simd_rows_i16.clear();
+    scratch.simd_rows_i16.reserve(query_len);
+    for q_idx in 0..query_len {
+        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
+        let col_gap = pssm.col_gap_penalty(q_idx);
+        scratch.simd_rows_i16.push(PrecomputedSimdRowI16::from_row(
+            pssm.row(q_idx),
+            q_bias,
+            i16::from(col_gap.gap_open),
+            i16::from(col_gap.gap_ext),
+        ));
+    }
+    let h_row = &mut scratch.h_row_i16[..padded_stride];
+    let f_row = &mut scratch.f_row_i16[..padded_stride];
+    init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
+    score_uniform_i16_matrix_simd(&scratch.simd_rows_i16[..query_len], centroid, h_row, f_row)
 }
 
 #[inline]

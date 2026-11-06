@@ -1597,10 +1597,12 @@ impl<'a> PinnedIndexView<'a> {
 
     /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
     /// `DeltaRecord { offset, byte_len }`) in $O(1)$ (**at most 15 `u16` additions, `< 4 ns`**)
-    /// when `cluster_id` is already known (`INV-ZERO-REDUNDANT-CLUSTER-LOOKUP`).
+    /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
+    /// `DeltaRecord { offset, byte_len }`) directly in $O(1)$ without binary-searching
+    /// `cluster_id_for_seq` (`INV-ZERO-REDUNDANT-CLUSTER-LOOKUP`, `INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
     #[inline]
     #[must_use]
-    pub fn resolve_cluster_member_with_id(
+    pub fn resolve_cluster_member(
         &self,
         cluster_id: ClusterId,
         cluster_meta: &RawClusterMeta,
@@ -1678,35 +1680,6 @@ impl<'a> PinnedIndexView<'a> {
             expected_next_raw_id: first_seq_id.saturating_add(1),
             running_delta_offset: 0,
         }
-    }
-
-    /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
-    /// `DeltaRecord { offset, byte_len }`).
-    #[inline]
-    #[must_use]
-    pub fn resolve_cluster_member(
-        &self,
-        cluster_meta: &RawClusterMeta,
-        seq_id: SeqId,
-    ) -> Option<(RawSeqEntry, ClusterMemberRole)> {
-        let raw_id = seq_id.get();
-        if !cluster_meta.seq_id_range().contains(&raw_id) {
-            return None;
-        }
-        if raw_id == cluster_meta.first_seq_id || cluster_meta.member_count <= 1 {
-            let seq_len = self.seq_dir.seq_len(seq_id)?;
-            return Some((
-                RawSeqEntry {
-                    seq_len,
-                    local_delta_len: 0,
-                    pct_id_to_centroid: 100,
-                    cov_to_centroid: 100,
-                },
-                ClusterMemberRole::Centroid,
-            ));
-        }
-        let cid = self.cluster_id_for_seq(SeqId::new(cluster_meta.first_seq_id)?)?;
-        self.resolve_cluster_member_with_id(cid, cluster_meta, seq_id)
     }
 
     /// Total number of clusters (`num_multi_clusters` + singletons) in the vault.

@@ -41,6 +41,7 @@ impl AlignedA3mRow {
 /// Borrowed cluster and query alignment context for zero-intermediate-allocation transitive `.a3m` projection.
 #[derive(Copy, Clone, Debug)]
 pub struct TransitiveQueryContext<'a> {
+    pub cluster_id: ClusterId,
     pub meta: &'a RawClusterMeta,
     pub profile: &'a CentroidProfile,
     pub query: &'a [Residue],
@@ -112,7 +113,7 @@ impl<S: VaultStorage> VaultReader<S> {
         let view = self.index_view();
         let cluster_id = view.cluster_id_for_seq(seq_id)?;
         let cluster_meta = view.cluster_meta(cluster_id)?;
-        let (_, role) = view.resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)?;
+        let (_, role) = view.resolve_cluster_member(cluster_id, &cluster_meta, seq_id)?;
         let ClusterMemberRole::DeltaRecord { offset, byte_len } = role else {
             return None;
         };
@@ -134,7 +135,7 @@ impl<S: VaultStorage> VaultReader<S> {
             .cluster_meta(cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterMeta missing"))?;
         let (entry, role) = view
-            .resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)
+            .resolve_cluster_member(cluster_id, &cluster_meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
         let profile = self.unpack_centroid_profile(cluster_id)?;
 
@@ -340,7 +341,7 @@ impl<S: VaultStorage> VaultReader<S> {
             .cluster_id_for_seq_from(seq_id, start_idx)
             .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
         let (entry, role) = view
-            .resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)
+            .resolve_cluster_member(cluster_id, &cluster_meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("Member {} resolution failed", seq_id.get()))?;
         self.decode_resolved_member_with_cluster_cache(
             ResolvedMemberDecodeTarget {
@@ -369,7 +370,7 @@ impl<S: VaultStorage> VaultReader<S> {
     ) -> anyhow::Result<()> {
         let view = self.index_view();
         let (entry, role) = view
-            .resolve_cluster_member(tctx.meta, seq_id)
+            .resolve_cluster_member(tctx.cluster_id, tctx.meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
         let Some(rec) = role.slice_from_block(tctx.block_bytes) else {
             return match cols {
@@ -417,7 +418,7 @@ impl<S: VaultStorage> VaultReader<S> {
     ) -> anyhow::Result<()> {
         let view = self.index_view();
         let (entry, role) = view
-            .resolve_cluster_member(tctx.meta, seq_id)
+            .resolve_cluster_member(tctx.cluster_id, tctx.meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
         out.clear();
         let Some(rec) = role.slice_from_block(tctx.block_bytes) else {

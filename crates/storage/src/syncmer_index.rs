@@ -1383,7 +1383,8 @@ impl SyncmerThreadScratch {
     }
 
     /// Evaluates multi-hit shards (`min_syncmer_hits >= 2`) in a single pass with branchless
-    /// qualification append (`INV-SYNCMER-GEN-SCRATCH-U16-1` & `INV-SYNCMER-BRANCHLESS-QUAL-2`).
+    /// qualification append (`INV-SYNCMER-GEN-SCRATCH-U16-1`, `INV-SYNCMER-BRANCHLESS-QUAL-2`,
+    /// & `INV-WAVE6-SYNCMER-BRANCHLESS-1`).
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
@@ -1392,27 +1393,33 @@ impl SyncmerThreadScratch {
     fn accumulate_multi_hit_runs(&mut self, shard_runs: &[ShardRunSlice<'_>]) {
         let mut valid_runs = 0usize;
         let mut max_len = 0usize;
-        let mut first_run_idx = 0usize;
+        let mut max_run_idx = 0usize;
         let mut second_len = 0usize;
-        let mut last_run_idx = 0usize;
+        let mut second_run_idx = 0usize;
         for (r_idx, run) in shard_runs.iter().enumerate() {
             let len = run.local_ids.len();
             if len > 0 {
                 valid_runs += 1;
                 if len > max_len {
                     second_len = max_len;
-                    last_run_idx = first_run_idx;
+                    second_run_idx = max_run_idx;
                     max_len = len;
-                    first_run_idx = r_idx;
+                    max_run_idx = r_idx;
                 } else if len > second_len {
                     second_len = len;
-                    last_run_idx = r_idx;
+                    second_run_idx = r_idx;
                 }
             }
         }
         if valid_runs < 2 {
             return;
         }
+        // Assign the largest run (`max_len`) to `first_run_idx` (unconditional seed write with zero
+        // reads and zero branches) and the second-largest run to `last_run_idx` (read-only skip when
+        // `diff >= 256`).
+        let first_run_idx = max_run_idx;
+        let last_run_idx = second_run_idx;
+
         let gen_prefix = self.gen_prefix();
         let entries = &mut *self.entries;
         let qualified = &mut *self.qualified;
@@ -1429,21 +1436,27 @@ impl SyncmerThreadScratch {
                 continue;
             }
             let w = run.weight.get();
+            let w32 = u32::from(w);
+            let first_val = StampedSyncmerScore::first_hit(gen_prefix, w);
             for &local_cid in run.local_ids {
                 let idx = usize::from(local_cid);
                 let raw = entries[idx].0;
                 let diff = raw ^ gen_prefix;
-                qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
-                q_len += usize::from(diff < 128);
-                let same_gen_mask = u8::from(diff < 256).wrapping_neg();
-                let base_low = ((raw as u8) | PackedSyncmerScore::MULTI_HIT_MASK) & same_gen_mask;
-                let new_low = base_low.saturating_add(w);
-                entries[idx] = StampedSyncmerScore(gen_prefix | u16::from(new_low));
+                if diff < 256 {
+                    qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
+                    q_len += usize::from(diff < 128);
+                    let base = ((u32::from(raw) & 0x7F) | 0x80) + w32;
+                    let clamp_mask = (base >> 8).wrapping_neg();
+                    let multi_low = ((base | clamp_mask) & 0xFF) as u16;
+                    entries[idx] = StampedSyncmerScore(gen_prefix | multi_low);
+                } else {
+                    entries[idx] = first_val;
+                }
             }
         }
 
         let last_run = &shard_runs[last_run_idx];
-        let last_w = last_run.weight.get();
+        let last_w32 = u32::from(last_run.weight.get());
         for &local_cid in last_run.local_ids {
             let idx = usize::from(local_cid);
             let raw = entries[idx].0;
@@ -1451,9 +1464,10 @@ impl SyncmerThreadScratch {
             if diff < 256 {
                 qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
                 q_len += usize::from(diff < 128);
-                let multi_low =
-                    ((raw as u8) | PackedSyncmerScore::MULTI_HIT_MASK).saturating_add(last_w);
-                entries[idx] = StampedSyncmerScore(gen_prefix | u16::from(multi_low));
+                let base = ((u32::from(raw) & 0x7F) | 0x80) + last_w32;
+                let clamp_mask = (base >> 8).wrapping_neg();
+                let multi_low = ((base | clamp_mask) & 0xFF) as u16;
+                entries[idx] = StampedSyncmerScore(gen_prefix | multi_low);
             }
         }
 
@@ -2858,5 +2872,56 @@ mod tests {
                 assert_eq!(hdr_words, 3);
             }
         }
+    }
+
+    #[test]
+    fn accumulate_multi_hit_runs_branchless_clamping_and_gen_wrap() {
+        let mut scratch = SyncmerThreadScratch::new();
+        let w1 = SyncmerHitWeight(std::num::NonZeroU8::new(1).expect("nz 1"));
+        let w16 = SyncmerHitWeight(std::num::NonZeroU8::new(16).expect("nz 16"));
+        let r0 = [10u16, 20, 30];
+        let r1 = [20u16, 30, 40, 50, 60, 70];
+        let r2 = [30u16, 50];
+        let runs = [
+            ShardRunSlice {
+                local_ids: &r0,
+                weight: w1,
+            },
+            ShardRunSlice {
+                local_ids: &r1,
+                weight: w16,
+            },
+            ShardRunSlice {
+                local_ids: &r2,
+                weight: w16,
+            },
+        ];
+
+        for _ in 0..260 {
+            scratch.advance_generation();
+            scratch.accumulate_multi_hit_runs(&runs);
+            let mut qual = scratch.qualified_slice().to_vec();
+            qual.sort_unstable();
+            assert_eq!(qual, vec![20, 30, 50]);
+            assert_eq!(scratch.score_at(40).ranking_key() & 0x7F, 16);
+            assert!(scratch.score_at(40).is_single_hit());
+            assert_eq!(scratch.score_at(20).ranking_key() & 0x7F, 17);
+            assert!(scratch.score_at(20).meets_min_hits(2));
+            assert_eq!(scratch.score_at(30).ranking_key() & 0x7F, 33);
+            assert!(scratch.score_at(30).meets_min_hits(2));
+            assert_eq!(scratch.score_at(50).ranking_key() & 0x7F, 32);
+            assert!(scratch.score_at(50).meets_min_hits(2));
+        }
+
+        // Verify clamping at 127 across 10 heavy runs.
+        let heavy_ids = [7u16, 9u16];
+        let heavy_runs = [ShardRunSlice {
+            local_ids: &heavy_ids,
+            weight: w16,
+        }; 10];
+        scratch.advance_generation();
+        scratch.accumulate_multi_hit_runs(&heavy_runs);
+        assert_eq!(scratch.score_at(7).ranking_key() & 0x7F, 127);
+        assert!(scratch.score_at(7).meets_min_hits(2));
     }
 }

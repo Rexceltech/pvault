@@ -531,6 +531,7 @@ fn project_candidate_tuple_row<S: VaultStorage>(
 
         let q_res = ctx.chains[chain_idx].residues;
         let tctx = TransitiveQueryContext {
+            cluster_id: cand.cluster_id,
             meta: &meta,
             profile,
             query: q_res,

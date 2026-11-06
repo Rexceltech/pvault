@@ -1042,7 +1042,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
         let batch_results =
             query_syncmer_shortlist_batch(syncmer_view, &specs, view, candidate_seqs);
-        let mut raw_cands: Vec<(u32, u8)> = Vec::with_capacity(32_768);
+        let mut raw_cands: Vec<u64> = Vec::with_capacity(32_768);
         for (opt_cands, weight) in batch_results.into_iter().zip(weights) {
             if let Some(cands) = opt_cands {
                 push_weighted_stage0_candidates(&cands, &mut raw_cands, weight);
@@ -1418,14 +1418,11 @@ fn push_or_merge_pass2_syncmer_spec<'a>(
 }
 
 #[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "c_idx fits in u32 ClusterId"
-)]
-fn push_weighted_stage0_candidates(cands: &[usize], raw_cands: &mut Vec<(u32, u8)>, weight: u8) {
+fn push_weighted_stage0_candidates(cands: &[usize], raw_cands: &mut Vec<u64>, weight: u8) {
     raw_cands.reserve(cands.len());
+    let w64 = u64::from(weight);
     for &c_idx in cands {
-        raw_cands.push((c_idx as u32, weight));
+        raw_cands.push(((c_idx as u64) << 8) | w64);
     }
 }
 
@@ -1536,15 +1533,23 @@ fn build_seed_cohort_buckets_from_csr(
     }
 }
 
-fn coalesce_and_cap_stage0_votes(mut raw_cands: Vec<(u32, u8)>) -> Vec<(u32, u8)> {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "upper bits hold u32 ClusterId and low 8 bits hold u8 weight"
+)]
+fn coalesce_and_cap_stage0_votes(mut raw_cands: Vec<u64>) -> Vec<(u32, u8)> {
     if raw_cands.is_empty() {
         return Vec::new();
     }
-    raw_cands.sort_unstable_by_key(|&(cid, _)| cid);
+    raw_cands.sort_unstable();
     let mut coalesced: Vec<(u32, u8)> =
         Vec::with_capacity(raw_cands.len().min(MAX_PASS2_STAGE1_CANDIDATES));
-    let (mut cur_cid, mut cur_votes) = raw_cands[0];
-    for &(cid, w) in &raw_cands[1..] {
+    let first = raw_cands[0];
+    let mut cur_cid = (first >> 8) as u32;
+    let mut cur_votes = (first & 0xFF) as u8;
+    for &packed in &raw_cands[1..] {
+        let cid = (packed >> 8) as u32;
+        let w = (packed & 0xFF) as u8;
         if cid == cur_cid {
             cur_votes = cur_votes.saturating_add(w);
         } else {
@@ -2012,7 +2017,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
-            let Some((entry, role)) = view.resolve_cluster_member(&meta, seq_id) else {
+            let Some((entry, role)) = view.resolve_cluster_member(cluster_id, &meta, seq_id) else {
                 continue;
             };
             match role {
@@ -2379,7 +2384,15 @@ mod tests {
 
     #[test]
     fn test_coalesce_and_cap_stage0_votes_merges_runs_deterministically() {
-        let raw = vec![(42u32, 1u8), (7, 1), (42, 2), (19, 1), (7, 1), (100, 1)];
+        let pack = |c: u32, w: u8| (u64::from(c) << 8) | u64::from(w);
+        let raw = vec![
+            pack(42, 1),
+            pack(7, 1),
+            pack(42, 2),
+            pack(19, 1),
+            pack(7, 1),
+            pack(100, 1),
+        ];
         let coalesced = coalesce_and_cap_stage0_votes(raw);
         assert_eq!(coalesced, vec![(7, 2), (19, 1), (42, 3), (100, 1)]);
     }

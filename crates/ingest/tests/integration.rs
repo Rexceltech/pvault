@@ -47,7 +47,7 @@ fn decode_cluster_a3m_rows<S: VaultStorage>(
         .map(|m_idx| {
             let seq_id = SeqId::new(first_id + m_idx).unwrap();
             let (entry, role) = view
-                .resolve_cluster_member_with_id(cluster_id, &meta, seq_id)
+                .resolve_cluster_member(cluster_id, &meta, seq_id)
                 .unwrap();
             let Some(rec) = role.slice_from_block(&block_bytes) else {
                 let mut a3m_ascii = Vec::with_capacity(profile.residues.len());

@@ -1144,7 +1144,7 @@ fn decode_lookup_record<S: VaultStorage>(
         .cluster_meta(cluster_id)
         .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
     let (entry, role) = view
-        .resolve_cluster_member(&meta, seq_id)
+        .resolve_cluster_member(cluster_id, &meta, seq_id)
         .ok_or_else(|| anyhow::anyhow!("SeqId {} out of cluster bounds", seq_id.get()))?;
 
     let (profile, block_bytes) = match cluster_cache.entry(cluster_id) {

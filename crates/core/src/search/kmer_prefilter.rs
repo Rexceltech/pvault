@@ -880,22 +880,32 @@ impl QueryKmerScorer {
 /// Maximum number of query/seed scorers fused into a [`MultiQueryKmerScorer`] (`1` query + up to `31` seeds).
 pub const MAX_MULTI_SCORERS: usize = 32;
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_MULTI_SCORERS is 32, which fits in u8"
+)]
+const DUMMY_SCORER_IDX: u8 = MAX_MULTI_SCORERS as u8;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct MultiKmerPosting {
     scorer_idx: u8,
-    pad: u8,
+    has_overflow: u8,
     query_pos: QueryPos,
+}
+
+impl MultiKmerPosting {
+    const EMPTY: Self = Self {
+        scorer_idx: DUMMY_SCORER_IDX,
+        has_overflow: 0,
+        query_pos: QueryPos(0),
+    };
 }
 
 impl Default for MultiKmerPosting {
     #[inline]
     fn default() -> Self {
-        Self {
-            scorer_idx: 0,
-            pad: 0,
-            query_pos: QueryPos(0),
-        }
+        Self::EMPTY
     }
 }
 
@@ -905,17 +915,20 @@ const _: () = assert!(core::mem::size_of::<MultiKmerPosting>() == 4);
 ///
 /// Unpacks each 5-bit packed candidate centroid in a **single pass** (`1x` instead of `17x`),
 /// accumulating per-scorer exact 3-mer hit counts branchlessly in a 16-lane `u16` SIMD register
-/// via `e3_masks_lo` (`64 KiB`) and testing `union_m5_bits` (`4 KiB`) in L1D cache before
-/// consulting the CSR posting list (`m5_head_offsets` + `m5_postings`).
+/// via `e3_masks_lo` (`64 KiB`), gating Murphy-10 5-mer hits through the `4 KiB` L1D-resident
+/// `union_m5_bits` bitset, recording the first posting directly via `first_m5_posting` (`128 KiB`),
+/// and consulting the overflow CSR (`overflow_head_offsets` + `overflow_postings`) only when
+/// `p0.has_overflow != 0` (`< 1.5%` density).
 #[derive(Clone, Debug)]
 pub struct MultiQueryKmerScorer {
     has_short_bypass: bool,
     query_lens: Vec<u16>,
-    union_m5_bits: Box<[u64; Murphy5Mer::BITSET_WORDS]>,
+    union_m5_bits: Box<[u64]>,
+    first_m5_posting: Box<[MultiKmerPosting]>,
     e3_masks_lo: Box<[u16]>,
     e3_masks_hi: Option<Box<[u16]>>,
-    m5_head_offsets: Vec<u32>,
-    m5_postings: Vec<MultiKmerPosting>,
+    overflow_head_offsets: Vec<u32>,
+    overflow_postings: Vec<MultiKmerPosting>,
 }
 
 struct MultiHitAccumulator {
@@ -1033,12 +1046,17 @@ impl MultiQueryKmerScorer {
         }
 
         let query_lens: Vec<u16> = indexed.iter().map(|ix| ix.query_len.get()).collect();
-        let mut union_m5_bits = Box::new([0u64; Murphy5Mer::BITSET_WORDS]);
+        let mut union_m5_bits = vec![0u64; Murphy5Mer::BITSET_WORDS].into_boxed_slice();
+        let mut first_m5_posting =
+            vec![MultiKmerPosting::EMPTY; Murphy5Mer::SPACE].into_boxed_slice();
         let mut e3_masks_lo = vec![0u16; Exact3Mer::SPACE].into_boxed_slice();
         let mut e3_masks_hi =
             (indexed.len() > 16).then(|| vec![0u16; Exact3Mer::SPACE].into_boxed_slice());
 
         for (s_idx, ix) in indexed.iter().enumerate() {
+            for (w_idx, &word) in ix.murphy_5mer_bits.iter().enumerate() {
+                union_m5_bits[w_idx] |= word;
+            }
             if s_idx < 16 {
                 let s_bit = 1u16 << s_idx;
                 for (w_idx, &word) in ix.exact_3mer_bits.iter().enumerate() {
@@ -1070,16 +1088,18 @@ impl MultiQueryKmerScorer {
             }
         }
 
-        let (m5_head_offsets, m5_postings) = Self::build_m5_csr(&indexed, &mut union_m5_bits);
+        let (overflow_head_offsets, overflow_postings) =
+            Self::build_m5_tables(&indexed, &mut first_m5_posting);
 
         Self {
             has_short_bypass,
             query_lens,
             union_m5_bits,
+            first_m5_posting,
             e3_masks_lo,
             e3_masks_hi,
-            m5_head_offsets,
-            m5_postings,
+            overflow_head_offsets,
+            overflow_postings,
         }
     }
 
@@ -1087,17 +1107,16 @@ impl MultiQueryKmerScorer {
         clippy::cast_possible_truncation,
         reason = "s_idx < MAX_MULTI_SCORERS (32) fits in u8, and total postings across <=32 queries of len <=65535 fits in u32"
     )]
-    fn build_m5_csr(
+    fn build_m5_tables(
         indexed: &[&IndexedQueryKmers],
-        union_m5_bits: &mut [u64; Murphy5Mer::BITSET_WORDS],
+        first_m5_posting: &mut [MultiKmerPosting],
     ) -> (Vec<u32>, Vec<MultiKmerPosting>) {
-        let mut m5_head_offsets = vec![0u32; Murphy5Mer::SPACE + 1];
+        let mut bucket_counts = vec![0u32; Murphy5Mer::SPACE];
         for ix in indexed {
             for (w_idx, &word) in ix.murphy_5mer_bits.iter().enumerate() {
                 if word == 0 {
                     continue;
                 }
-                union_m5_bits[w_idx] |= word;
                 let base_kmer = w_idx << 6;
                 let mut rem = word;
                 while rem != 0 {
@@ -1107,19 +1126,24 @@ impl MultiQueryKmerScorer {
                     let start = ix.head_offsets[bucket] as usize;
                     let end =
                         (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
-                    m5_head_offsets[bucket + 1] =
-                        m5_head_offsets[bucket + 1].saturating_add((end - start) as u32);
+                    bucket_counts[bucket] =
+                        bucket_counts[bucket].saturating_add((end - start) as u32);
                 }
             }
         }
 
+        let mut overflow_head_offsets = vec![0u32; Murphy5Mer::SPACE + 1];
         let mut running = 0u32;
-        for slot in &mut m5_head_offsets {
-            running = running.saturating_add(*slot);
-            *slot = running;
+        for (bucket, &count) in bucket_counts.iter().enumerate() {
+            overflow_head_offsets[bucket] = running;
+            if count > 1 {
+                running = running.saturating_add(count - 1);
+            }
         }
+        overflow_head_offsets[Murphy5Mer::SPACE] = running;
 
-        let mut m5_postings = vec![MultiKmerPosting::default(); running as usize];
+        let mut write_cursors = overflow_head_offsets[..Murphy5Mer::SPACE].to_vec();
+        let mut overflow_postings = vec![MultiKmerPosting::EMPTY; running as usize];
         for (s_idx, ix) in indexed.iter().enumerate() {
             let s_u8 = s_idx as u8;
             for (w_idx, &word) in ix.murphy_5mer_bits.iter().enumerate() {
@@ -1135,22 +1159,29 @@ impl MultiQueryKmerScorer {
                     let start = ix.head_offsets[bucket] as usize;
                     let end =
                         (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
-                    let mut dst = m5_head_offsets[bucket] as usize;
+                    let has_overflow = u8::from(bucket_counts[bucket] > 1);
                     for &query_pos in &ix.positions[start..end] {
-                        m5_postings[dst] = MultiKmerPosting {
-                            scorer_idx: s_u8,
-                            pad: 0,
-                            query_pos,
-                        };
-                        dst += 1;
+                        if first_m5_posting[bucket].scorer_idx == DUMMY_SCORER_IDX {
+                            first_m5_posting[bucket] = MultiKmerPosting {
+                                scorer_idx: s_u8,
+                                has_overflow,
+                                query_pos,
+                            };
+                        } else {
+                            let dst = write_cursors[bucket] as usize;
+                            overflow_postings[dst] = MultiKmerPosting {
+                                scorer_idx: s_u8,
+                                has_overflow: 0,
+                                query_pos,
+                            };
+                            write_cursors[bucket] = (dst + 1) as u32;
+                        }
                     }
-                    m5_head_offsets[bucket] = dst as u32;
                 }
             }
         }
-        m5_head_offsets.copy_within(0..Murphy5Mer::SPACE, 1);
-        m5_head_offsets[0] = 0;
-        (m5_head_offsets, m5_postings)
+
+        (overflow_head_offsets, overflow_postings)
     }
 
     /// Evaluates a 5-bit packed centroid slice against all fused scorers in a single unpacking pass,
@@ -1189,14 +1220,7 @@ impl MultiQueryKmerScorer {
                         self.step_residue_primed(block[6], 6, &mut state);
                         self.step_residue_primed(block[7], 7, &mut state);
                     } else {
-                        for (k, res) in block.into_iter().enumerate() {
-                            #[expect(
-                                clippy::cast_possible_truncation,
-                                reason = "block has fixed length 8, so k is in 0..8"
-                            )]
-                            let k_u16 = k as u16;
-                            self.step_residue_primed(res, base + k_u16, &mut state);
-                        }
+                        self.step_block_8_primed(block, base, &mut state);
                     }
                 });
 
@@ -1275,14 +1299,70 @@ impl MultiQueryKmerScorer {
         let (mw, mmask) = m5.word_and_mask();
         if (self.union_m5_bits[mw] & mmask) != 0 {
             let bucket = m5.as_usize();
-            let start = self.m5_head_offsets[bucket] as usize;
-            let end = self.m5_head_offsets[bucket + 1] as usize;
-            for &posting in &self.m5_postings[start..end] {
-                let s = usize::from(posting.scorer_idx);
-                acc.diag_presence_mask |= 1u32 << s;
-                let bin = DiagonalBin::from_positions(c_start, posting.query_pos);
-                acc.diag_hists[s].record_hit(bin);
+            let p0 = self.first_m5_posting[bucket];
+            let s0 = usize::from(p0.scorer_idx);
+            acc.diag_presence_mask |= 1u32 << s0;
+            let bin0 = DiagonalBin::from_positions(c_start, p0.query_pos);
+            acc.diag_hists[s0].record_hit(bin0);
+            if p0.has_overflow != 0 {
+                let start = self.overflow_head_offsets[bucket] as usize;
+                let end = self.overflow_head_offsets[bucket + 1] as usize;
+                for &posting in &self.overflow_postings[start..end] {
+                    let s = usize::from(posting.scorer_idx);
+                    acc.diag_presence_mask |= 1u32 << s;
+                    let bin = DiagonalBin::from_positions(c_start, posting.query_pos);
+                    acc.diag_hists[s].record_hit(bin);
+                }
             }
+        }
+    }
+
+    #[inline]
+    fn step_block_8_primed(
+        &self,
+        block: [Residue; 8],
+        base: u16,
+        state: &mut MultiKmerScanState<'_>,
+    ) {
+        let mut e3_bits = state.e3_bits;
+        let mut m5_bits = state.m5_bits;
+        let mut lo_masks = [0u16; 8];
+        let mut e3_indices = [0usize; 8];
+        for (k, res) in block.into_iter().enumerate() {
+            let code = u16::from(res.as_u8());
+            e3_bits = ((e3_bits << 5) | code) & Exact3Mer::MASK;
+            let idx = e3_bits as usize;
+            e3_indices[k] = idx;
+            lo_masks[k] = self.e3_masks_lo[idx];
+
+            let grp = MurphyGroup::LUT_U16[(code as usize) & 31];
+            m5_bits = ((m5_bits << 3) | grp) & Murphy5Mer::MASK;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "block has fixed length 8, so k is in 0..8"
+            )]
+            let k_u16 = k as u16;
+            self.record_m5_hit(
+                Murphy5Mer(m5_bits),
+                CentroidPos(base + k_u16 - 4),
+                state.acc,
+            );
+        }
+        state.e3_bits = e3_bits;
+        state.m5_bits = m5_bits;
+        state.e3_lo.accumulate_masks_8(lo_masks);
+        if let Some(ref hi_table) = self.e3_masks_hi {
+            let hi_masks = [
+                hi_table[e3_indices[0]],
+                hi_table[e3_indices[1]],
+                hi_table[e3_indices[2]],
+                hi_table[e3_indices[3]],
+                hi_table[e3_indices[4]],
+                hi_table[e3_indices[5]],
+                hi_table[e3_indices[6]],
+                hi_table[e3_indices[7]],
+            ];
+            state.e3_hi.accumulate_masks_8(hi_masks);
         }
     }
 

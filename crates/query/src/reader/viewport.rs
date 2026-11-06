@@ -177,32 +177,28 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
             None => (None, None, None, None, None, Vec::new()),
         };
 
-        if visible_raw_ids.is_empty() {
-            return Ok(ViewportMsaTile {
-                cluster_id: query.cluster_id,
-                total_matched_seqs,
-                rows: query.rows,
-                cols,
-                pinned_query_a3m,
-                pinned_query_aligned_cols,
-                pinned_query_pct_id,
-                pinned_query_cov,
-                pinned_query_span,
-                construct_violations,
-                member_rows: Vec::new(),
-            });
-        }
-
-        let block_bytes = if visible_raw_ids.len() == 1 && visible_raw_ids[0] == meta.first_seq_id {
-            bytes::Bytes::new()
+        let member_rows = if visible_raw_ids.is_empty() {
+            Vec::new()
         } else {
-            let extent = meta
-                .delta_extent()
-                .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-            self.storage().fetch_extent(extent)?
+            let block_bytes =
+                if visible_raw_ids.len() == 1 && visible_raw_ids[0] == meta.first_seq_id {
+                    bytes::Bytes::new()
+                } else {
+                    let extent = meta
+                        .delta_extent()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                    self.storage().fetch_extent(extent)?
+                };
+            decode_viewport_rows(
+                self,
+                query.cluster_id,
+                &meta,
+                &profile,
+                &block_bytes,
+                &visible_raw_ids,
+                cols,
+            )?
         };
-        let member_rows =
-            decode_viewport_rows(self, &meta, &profile, &block_bytes, &visible_raw_ids, cols)?;
 
         Ok(ViewportMsaTile {
             cluster_id: query.cluster_id,
@@ -233,7 +229,7 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
         let profile = self.unpack_centroid_profile(cluster_id)?;
         let c_len = profile.residues.len();
         let (entry, role) = view
-            .resolve_cluster_member(&meta, seq_id)
+            .resolve_cluster_member(cluster_id, &meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("SeqId {} not in cluster", seq_id.get()))?;
 
         match role {
@@ -304,6 +300,7 @@ fn select_viewport_seq_ids(
 
 fn decode_viewport_rows<S: VaultStorage>(
     reader: &VaultReader<S>,
+    cluster_id: ClusterId,
     meta: &RawClusterMeta,
     profile: &CentroidProfile,
     block_bytes: &[u8],
@@ -322,7 +319,7 @@ fn decode_viewport_rows<S: VaultStorage>(
             let seq_id =
                 SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
             let (entry, role) = view
-                .resolve_cluster_member(meta, seq_id)
+                .resolve_cluster_member(cluster_id, meta, seq_id)
                 .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
 
             let mut a3m_slice = Vec::with_capacity(col_slice_range.len() + 8);

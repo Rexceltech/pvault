@@ -1159,6 +1159,7 @@ fn decode_projected_cluster_members<S: VaultStorage>(
         reader.storage().fetch_extent(extent)?
     };
     let tctx = TransitiveQueryContext {
+        cluster_id,
         meta,
         profile: &profile,
         query: dctx.q_res,

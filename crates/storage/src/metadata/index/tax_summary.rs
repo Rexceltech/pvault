@@ -281,6 +281,122 @@ fn flush_tax_rank_run(
     }
 }
 
+struct TaxRunAccumulator<'a> {
+    cur_rank: u32,
+    cur_len: u32,
+    tax_dir_count: usize,
+    counts: &'a mut [u32],
+    touched_ranks: &'a mut Vec<u32>,
+}
+
+impl<'a> TaxRunAccumulator<'a> {
+    #[inline]
+    fn new(counts: &'a mut [u32], touched_ranks: &'a mut Vec<u32>) -> Self {
+        Self {
+            cur_rank: 0,
+            cur_len: 0,
+            tax_dir_count: counts.len(),
+            counts,
+            touched_ranks,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, rank: u32) {
+        if rank == self.cur_rank {
+            self.cur_len = self.cur_len.saturating_add(1);
+        } else {
+            flush_tax_rank_run(
+                self.cur_rank,
+                self.cur_len,
+                self.tax_dir_count,
+                self.counts,
+                self.touched_ranks,
+            );
+            self.cur_rank = rank;
+            self.cur_len = 1;
+        }
+    }
+
+    #[inline]
+    fn push_slice<T: Copy, F: Fn(T) -> u32>(&mut self, slice: &[T], decode: F) {
+        for &item in slice {
+            self.push(decode(item));
+        }
+    }
+
+    #[inline]
+    fn finish(self) {
+        flush_tax_rank_run(
+            self.cur_rank,
+            self.cur_len,
+            self.tax_dir_count,
+            self.counts,
+            self.touched_ranks,
+        );
+    }
+}
+
+fn accumulate_window_slice<T: Copy, F: Fn(T) -> u32>(
+    items: &[T],
+    max_idx: usize,
+    members: &RoaringBitmap,
+    chunk_start_seq: u32,
+    chunk_end_seq: u64,
+    decode: F,
+    mut acc: TaxRunAccumulator<'_>,
+) {
+    let limit_u64 = chunk_end_seq.min(max_idx as u64).min(items.len() as u64);
+    if u64::from(chunk_start_seq) >= limit_u64 {
+        return;
+    }
+    let limit_u32 = u32::try_from(limit_u64).unwrap_or(u32::MAX);
+    let window_span = u64::from(limit_u32.saturating_sub(chunk_start_seq));
+    if window_span >= 4_096 {
+        let window_card = members.range_cardinality(chunk_start_seq..limit_u32);
+        if window_card == 0 {
+            return;
+        }
+        let start_usize = chunk_start_seq as usize;
+        let end_usize = limit_u32 as usize;
+        if window_card == window_span {
+            acc.push_slice(&items[start_usize..end_usize], decode);
+            acc.finish();
+            return;
+        }
+        if window_card > window_span / 2 {
+            let mut excl = RoaringBitmap::new();
+            excl.insert_range(chunk_start_seq..limit_u32);
+            excl -= members;
+            let mut cursor = start_usize;
+            for excl_raw in &excl {
+                let excl_idx = excl_raw as usize;
+                if cursor < excl_idx {
+                    acc.push_slice(&items[cursor..excl_idx], &decode);
+                }
+                cursor = excl_idx + 1;
+            }
+            if cursor < end_usize {
+                acc.push_slice(&items[cursor..end_usize], &decode);
+            }
+            acc.finish();
+            return;
+        }
+    }
+
+    let mut iter = members.iter();
+    if chunk_start_seq > 0 {
+        iter.advance_to(chunk_start_seq);
+    }
+    for seq_raw in iter {
+        if u64::from(seq_raw) >= limit_u64 {
+            break;
+        }
+        acc.push(decode(items[seq_raw as usize]));
+    }
+    acc.finish();
+}
+
 impl MetadataIndex {
     pub(in crate::metadata) fn accumulate_seq_tax_counts_in_window(
         &self,
@@ -290,61 +406,34 @@ impl MetadataIndex {
         counts: &mut [u32],
         touched_ranks: &mut Vec<u32>,
     ) {
-        let tax_dir_count = counts.len();
         if self.data.seq_tax_u16_count > 0 {
             let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone()) else {
                 return;
             };
-            let max_idx = self.data.seq_tax_u16_count;
-            let limit_u64 = chunk_end_seq.min(max_idx as u64);
-            let mut cur_rank = 0u32;
-            let mut cur_len = 0u32;
             let pairs = slice.as_chunks::<2>().0;
-            let mut iter = members.iter();
-            if chunk_start_seq > 0 {
-                iter.advance_to(chunk_start_seq);
-            }
-            for seq_raw in iter {
-                if u64::from(seq_raw) >= limit_u64 {
-                    break;
-                }
-                let rank = u32::from(u16::from_le_bytes(pairs[seq_raw as usize]));
-                if rank == cur_rank {
-                    cur_len = cur_len.saturating_add(1);
-                } else {
-                    flush_tax_rank_run(cur_rank, cur_len, tax_dir_count, counts, touched_ranks);
-                    cur_rank = rank;
-                    cur_len = 1;
-                }
-            }
-            flush_tax_rank_run(cur_rank, cur_len, tax_dir_count, counts, touched_ranks);
+            accumulate_window_slice(
+                pairs,
+                self.data.seq_tax_u16_count,
+                members,
+                chunk_start_seq,
+                chunk_end_seq,
+                |b| u32::from(u16::from_le_bytes(b)),
+                TaxRunAccumulator::new(counts, touched_ranks),
+            );
         } else if self.data.seq_tax_u32_count > 0 {
             let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone()) else {
                 return;
             };
-            let max_idx = self.data.seq_tax_u32_count;
-            let limit_u64 = chunk_end_seq.min(max_idx as u64);
-            let mut cur_rank = 0u32;
-            let mut cur_len = 0u32;
             let quads = slice.as_chunks::<4>().0;
-            let mut iter = members.iter();
-            if chunk_start_seq > 0 {
-                iter.advance_to(chunk_start_seq);
-            }
-            for seq_raw in iter {
-                if u64::from(seq_raw) >= limit_u64 {
-                    break;
-                }
-                let rank = u32::from_le_bytes(quads[seq_raw as usize]);
-                if rank == cur_rank {
-                    cur_len = cur_len.saturating_add(1);
-                } else {
-                    flush_tax_rank_run(cur_rank, cur_len, tax_dir_count, counts, touched_ranks);
-                    cur_rank = rank;
-                    cur_len = 1;
-                }
-            }
-            flush_tax_rank_run(cur_rank, cur_len, tax_dir_count, counts, touched_ranks);
+            accumulate_window_slice(
+                quads,
+                self.data.seq_tax_u32_count,
+                members,
+                chunk_start_seq,
+                chunk_end_seq,
+                u32::from_le_bytes,
+                TaxRunAccumulator::new(counts, touched_ranks),
+            );
         }
     }
 
@@ -1182,5 +1271,57 @@ mod tests {
             12_548_021 < uniref30_threshold,
             "sparse 7,236-container full-vault bitmap (2.65% < 6.25% density) must bypass branch-and-bound"
         );
+    }
+
+    #[test]
+    fn accumulate_window_slice_matches_sparse_across_all_density_regimes() {
+        let items: Vec<[u8; 2]> = (0..128u16)
+            .map(|i| (((i / 5) % 9) + 1).to_le_bytes())
+            .collect();
+        let tax_dir_count = 16usize;
+
+        // Test 0% (empty), 25% (sparse), 85% (dense complement with trailing run), and 100% (full).
+        let bm_empty = RoaringBitmap::new();
+        let mut bm_sparse = RoaringBitmap::new();
+        for s in (10..110u32).step_by(4) {
+            bm_sparse.insert(s);
+        }
+        let mut bm_dense = RoaringBitmap::new();
+        for s in 10..110u32 {
+            if s % 7 != 0 && s < 102 {
+                bm_dense.insert(s);
+            } else if s >= 102 {
+                // Trailing non-excluded run at the end of the window
+                bm_dense.insert(s);
+            }
+        }
+        let mut bm_full = RoaringBitmap::new();
+        bm_full.insert_range(10..110);
+
+        for bm in [&bm_empty, &bm_sparse, &bm_dense, &bm_full] {
+            let mut actual =
+                collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched| {
+                    accumulate_window_slice(
+                        &items,
+                        items.len(),
+                        bm,
+                        10,
+                        110,
+                        |pair| u32::from(u16::from_le_bytes(pair)),
+                        TaxRunAccumulator::new(counts, touched),
+                    );
+                });
+            let mut expected =
+                collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched| {
+                    let mut acc = TaxRunAccumulator::new(counts, touched);
+                    for s in bm.range(10..110) {
+                        acc.push(u32::from(u16::from_le_bytes(items[s as usize])));
+                    }
+                    acc.finish();
+                });
+            actual.sort_unstable_by(|&a, &b| a.cmp_desc_count_then_rank(b));
+            expected.sort_unstable_by(|&a, &b| a.cmp_desc_count_then_rank(b));
+            assert_eq!(actual, expected);
+        }
     }
 }

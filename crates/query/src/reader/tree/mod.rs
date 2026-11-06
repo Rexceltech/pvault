@@ -494,6 +494,7 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
 
         let aligned_matrix = sampling::decode_sampled_centroid_matrix(
             self,
+            query.cluster_id,
             &meta,
             &profile,
             &partition.reps,

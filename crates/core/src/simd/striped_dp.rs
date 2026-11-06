@@ -925,6 +925,834 @@ pub(super) fn step_score_only_row_uniform_i16_wasm_simd128(
     state.step_scalar_tail(c, inner_len, centroid_inner, params);
 }
 
+/// Precomputed 16-byte low/high substitution lookup tables and affine gap penalties for a single
+/// query row in 16-bit `i16` score-only Gotoh dynamic programming (`INV-SIMD-DP-I16`).
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PrecomputedSimdRowI16 {
+    pub lut_lo: [i8; 16],
+    pub lut_hi: [i8; 16],
+    pub gap_open: i16,
+    pub gap_ext: i16,
+}
+
+impl PrecomputedSimdRowI16 {
+    pub const ZERO: Self = Self {
+        lut_lo: [0; 16],
+        lut_hi: [0; 16],
+        gap_open: -11,
+        gap_ext: -1,
+    };
+
+    /// Precomputes biased `lut_lo` (`0..16`) and `lut_hi` (`16..26`) tables plus 16-bit affine
+    /// gap penalties for a single query row (`INV-SIMD-DP-I16`).
+    #[inline]
+    #[must_use]
+    pub const fn from_row(
+        scores_q: &[i8; Residue::COUNT],
+        q_bias: i8,
+        gap_open: i16,
+        gap_ext: i16,
+    ) -> Self {
+        let mut lut_lo = [0i8; 16];
+        let mut lut_hi = [0i8; 16];
+        let mut i = 0usize;
+        while i < 16 {
+            lut_lo[i] = scores_q[i].saturating_add(q_bias);
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < 10 {
+            lut_hi[j] = scores_q[16 + j].saturating_add(q_bias);
+            j += 1;
+        }
+        Self {
+            lut_lo,
+            lut_hi,
+            gap_open,
+            gap_ext,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn sub_score(&self, aa: usize) -> i16 {
+        if aa < 16 {
+            self.lut_lo[aa] as i16
+        } else {
+            self.lut_hi[aa - 16] as i16
+        }
+    }
+}
+
+/// Evaluates the full `rows.len() x centroid.len()` 16-bit `i16` score-only uniform-gap Gotoh
+/// dynamic programming matrix using scalar arithmetic (`INV-SIMD-DP-I16`).
+///
+/// Expects `h_row[0..=centroid.len()]` and `f_row[0..=centroid.len()]` to be initialized for row `0`.
+#[inline]
+pub fn score_uniform_i16_matrix_scalar(
+    rows: &[PrecomputedSimdRowI16],
+    centroid: &[Residue],
+    h_row: &mut [i16],
+    f_row: &mut [i16],
+) -> i32 {
+    const GAP_EXT_I16: i16 = -1;
+    let query_len = rows.len();
+    let centroid_len = centroid.len();
+    if query_len == 0 || centroid_len == 0 {
+        return 0;
+    }
+    let free_query_overhang = query_len > centroid_len;
+    let free_target_overhang = centroid_len > query_len;
+    let (f_open_last, f_ext_last) = if free_query_overhang {
+        (0i16, 0i16)
+    } else {
+        (GAP_EXT_I16, GAP_EXT_I16)
+    };
+    let inner_len = centroid_len - 1;
+
+    for (q_idx, row) in rows.iter().enumerate() {
+        let is_last_q = q_idx + 1 == query_len;
+        let (e_open, e_ext) = if is_last_q {
+            if free_target_overhang {
+                (0i16, 0i16)
+            } else if free_query_overhang {
+                (row.gap_open, row.gap_ext)
+            } else {
+                (GAP_EXT_I16, GAP_EXT_I16)
+            }
+        } else {
+            (row.gap_open, row.gap_ext)
+        };
+
+        let mut prev_h_diag = h_row[0];
+        h_row[0] = if free_query_overhang {
+            0
+        } else {
+            i16::try_from(q_idx + 1)
+                .unwrap_or(i16::MAX)
+                .saturating_mul(GAP_EXT_I16)
+        };
+        f_row[0] = NEG_INF_I16;
+
+        let mut e_val = NEG_INF_I16;
+        let mut h_left = h_row[0];
+
+        for ((&c_res, h_slot), f_slot) in centroid[..inner_len]
+            .iter()
+            .zip(&mut h_row[1..=inner_len])
+            .zip(&mut f_row[1..=inner_len])
+        {
+            let sub_score = row.sub_score(c_res.as_usize());
+            let h_up = *h_slot;
+            let f_curr = select_max_i16(
+                (*f_slot).saturating_add(row.gap_ext),
+                h_up.saturating_add(row.gap_open),
+            );
+            *f_slot = f_curr;
+
+            let e_curr = select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_open));
+            e_val = e_curr;
+
+            let diag = prev_h_diag.saturating_add(sub_score);
+            prev_h_diag = h_up;
+
+            let v_curr = select_max_i16(diag, f_curr);
+            let h_curr = select_max_i16(v_curr, e_curr);
+            *h_slot = h_curr;
+            h_left = h_curr;
+        }
+
+        let sub_score = row.sub_score(centroid[inner_len].as_usize());
+        let h_up = h_row[centroid_len];
+        let f_curr = select_max_i16(
+            f_row[centroid_len].saturating_add(f_ext_last),
+            h_up.saturating_add(f_open_last),
+        );
+        f_row[centroid_len] = f_curr;
+
+        let e_curr = select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_open));
+        let diag = prev_h_diag.saturating_add(sub_score);
+        let v_curr = select_max_i16(diag, f_curr);
+        h_row[centroid_len] = select_max_i16(v_curr, e_curr);
+    }
+
+    i32::from(h_row[centroid_len])
+}
+
+/// Evaluates the full `rows.len() x centroid.len()` 16-bit `i16` score-only uniform-gap Gotoh
+/// dynamic programming matrix using 2-row register-pipelined 16-lane `AVX2`, 8-lane `wasm32 simd128`,
+/// or [`score_uniform_i16_matrix_scalar`] (`INV-SIMD-DP-I16`).
+#[inline]
+pub fn score_uniform_i16_matrix_simd(
+    rows: &[PrecomputedSimdRowI16],
+    centroid: &[Residue],
+    h_row: &mut [i16],
+    f_row: &mut [i16],
+) -> i32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        if !rows.is_empty()
+            && !centroid.is_empty()
+            && centroid.len() <= MAX_I16_SCORE_ONLY_DP_LEN
+            && h_row.len() >= centroid.len() + 17
+            && f_row.len() >= centroid.len() + 17
+        {
+            // SAFETY: `target_feature = "avx2"` is enabled and bounds on `centroid`, `h_row`,
+            // and `f_row` are verified above.
+            return unsafe { score_uniform_i16_matrix_avx2(rows, centroid, h_row, f_row) };
+        }
+        score_uniform_i16_matrix_scalar(rows, centroid, h_row, f_row)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if !rows.is_empty()
+            && !centroid.is_empty()
+            && centroid.len() <= MAX_I16_SCORE_ONLY_DP_LEN
+            && h_row.len() >= centroid.len() + 9
+            && f_row.len() >= centroid.len() + 9
+        {
+            // SAFETY: `target_feature = "simd128"` is enabled and bounds on `centroid`, `h_row`,
+            // and `f_row` are verified above.
+            return unsafe { score_uniform_i16_matrix_wasm_simd128(rows, centroid, h_row, f_row) };
+        }
+        score_uniform_i16_matrix_scalar(rows, centroid, h_row, f_row)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        score_uniform_i16_matrix_scalar(rows, centroid, h_row, f_row)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[derive(Copy, Clone)]
+struct Avx2PreparedRowI16 {
+    lut_lo: core::arch::x86_64::__m128i,
+    lut_hi: core::arch::x86_64::__m128i,
+    v_f_open: core::arch::x86_64::__m256i,
+    v_f_ext: core::arch::x86_64::__m256i,
+    v_e_open: core::arch::x86_64::__m256i,
+    v_e_ext: core::arch::x86_64::__m256i,
+    v_2e_ext: core::arch::x86_64::__m256i,
+    v_4e_ext: core::arch::x86_64::__m256i,
+    v_8e_ext: core::arch::x86_64::__m256i,
+    v_neg_inf: core::arch::x86_64::__m256i,
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+impl Avx2PreparedRowI16 {
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm_loadu_si128 supports arbitrary unaligned byte addresses"
+    )]
+    unsafe fn from_precomputed(row: &PrecomputedSimdRowI16, e_open: i16, e_ext: i16) -> Self {
+        use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm256_set1_epi16};
+        // SAFETY: `row.lut_lo` and `row.lut_hi` are `[i8; 16]` arrays.
+        unsafe {
+            let v_f_open = _mm256_set1_epi16(row.gap_open);
+            let v_f_ext = _mm256_set1_epi16(row.gap_ext);
+            let v_e_open = _mm256_set1_epi16(e_open);
+            let v_e_ext = _mm256_set1_epi16(e_ext);
+            Self {
+                lut_lo: _mm_loadu_si128(row.lut_lo.as_ptr().cast::<__m128i>()),
+                lut_hi: _mm_loadu_si128(row.lut_hi.as_ptr().cast::<__m128i>()),
+                v_f_open,
+                v_f_ext,
+                v_e_open,
+                v_e_ext,
+                v_2e_ext: _mm256_set1_epi16(e_ext.saturating_mul(2)),
+                v_4e_ext: _mm256_set1_epi16(e_ext.saturating_mul(4)),
+                v_8e_ext: _mm256_set1_epi16(e_ext.saturating_mul(8)),
+                v_neg_inf: _mm256_set1_epi16(NEG_INF_I16),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn with_tail_f_mask(
+        self,
+        v_f_open_last: core::arch::x86_64::__m256i,
+        v_f_ext_last: core::arch::x86_64::__m256i,
+        v_last_mask: core::arch::x86_64::__m256i,
+    ) -> Self {
+        use core::arch::x86_64::_mm256_blendv_epi8;
+        Self {
+            v_f_open: _mm256_blendv_epi8(self.v_f_open, v_f_open_last, v_last_mask),
+            v_f_ext: _mm256_blendv_epi8(self.v_f_ext, v_f_ext_last, v_last_mask),
+            ..self
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn eval_block(
+        &self,
+        c_bytes: core::arch::x86_64::__m128i,
+        idx_hi: core::arch::x86_64::__m128i,
+        h_up: core::arch::x86_64::__m256i,
+        f_prev: core::arch::x86_64::__m256i,
+        v_prev_h_up: &mut core::arch::x86_64::__m256i,
+        v_e_prev: &mut core::arch::x86_64::__m256i,
+    ) -> (core::arch::x86_64::__m256i, core::arch::x86_64::__m256i) {
+        use core::arch::x86_64::{
+            _mm_blendv_epi8, _mm_shuffle_epi8, _mm256_adds_epi16, _mm256_alignr_epi8,
+            _mm256_cvtepi8_epi16, _mm256_max_epi16, _mm256_permute2x128_si256,
+        };
+        // SAFETY: `target_feature = "avx2"` is enabled; all operations are register-to-register.
+        unsafe {
+            let h_diag = _mm256_alignr_epi8::<14>(
+                h_up,
+                _mm256_permute2x128_si256::<0x21>(*v_prev_h_up, h_up),
+            );
+            *v_prev_h_up = h_up;
+
+            let lo = _mm_shuffle_epi8(self.lut_lo, c_bytes);
+            let hi = _mm_shuffle_epi8(self.lut_hi, idx_hi);
+            let sub_i8 = _mm_blendv_epi8(hi, lo, idx_hi);
+            let v_sub = _mm256_cvtepi8_epi16(sub_i8);
+
+            let f_curr = _mm256_max_epi16(
+                _mm256_adds_epi16(f_prev, self.v_f_ext),
+                _mm256_adds_epi16(h_up, self.v_f_open),
+            );
+
+            let diag = _mm256_adds_epi16(h_diag, v_sub);
+            let v_curr = _mm256_max_epi16(diag, f_curr);
+            let v_open = _mm256_adds_epi16(v_curr, self.v_e_open);
+            let e_vec = kogge_stone_e_scan_i16_avx2(
+                v_open,
+                *v_e_prev,
+                self.v_e_ext,
+                self.v_2e_ext,
+                self.v_4e_ext,
+                self.v_8e_ext,
+                self.v_neg_inf,
+            );
+
+            let h_curr = _mm256_max_epi16(v_curr, e_vec);
+            *v_e_prev = _mm256_max_epi16(
+                _mm256_adds_epi16(e_vec, self.v_e_ext),
+                _mm256_adds_epi16(h_curr, self.v_e_open),
+            );
+            (f_curr, h_curr)
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+struct Avx2UniformDpCtx<'a> {
+    c_chunks: &'a [(core::arch::x86_64::__m128i, core::arch::x86_64::__m128i)],
+    v_f_open_last: core::arch::x86_64::__m256i,
+    v_f_ext_last: core::arch::x86_64::__m256i,
+    v_last_mask: core::arch::x86_64::__m256i,
+    free_query_overhang: bool,
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+impl Avx2UniformDpCtx<'_> {
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm256_loadu_si256 and _mm256_storeu_si256 support arbitrary unaligned byte addresses"
+    )]
+    unsafe fn step_two_rows(
+        &self,
+        row0: &PrecomputedSimdRowI16,
+        row1: &PrecomputedSimdRowI16,
+        q_idx: usize,
+        h_ptr: *mut i16,
+        f_ptr: *mut i16,
+    ) {
+        use core::arch::x86_64::{
+            __m256i, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_storeu_si256,
+        };
+
+        const GAP_EXT_I16: i16 = -1;
+        let num_blocks = self.c_chunks.len();
+
+        // SAFETY: `h_ptr` and `f_ptr` have `centroid_len + 17` elements (`num_blocks * 16 + 1`).
+        unsafe {
+            let r0 = Avx2PreparedRowI16::from_precomputed(row0, row0.gap_open, row0.gap_ext);
+            let r1 = Avx2PreparedRowI16::from_precomputed(row1, row1.gap_open, row1.gap_ext);
+            let r0_tail =
+                r0.with_tail_f_mask(self.v_f_open_last, self.v_f_ext_last, self.v_last_mask);
+            let r1_tail =
+                r1.with_tail_f_mask(self.v_f_open_last, self.v_f_ext_last, self.v_last_mask);
+            let h0_init = *h_ptr;
+            let (h0_q0, h0_q1) = if self.free_query_overhang {
+                (0i16, 0i16)
+            } else {
+                let q0_1 = i16::try_from(q_idx + 1).unwrap_or(i16::MAX);
+                let q1_1 = i16::try_from(q_idx + 2).unwrap_or(i16::MAX);
+                (
+                    q0_1.saturating_mul(GAP_EXT_I16),
+                    q1_1.saturating_mul(GAP_EXT_I16),
+                )
+            };
+            *h_ptr = h0_q1;
+            *f_ptr = NEG_INF_I16;
+
+            let e_in0 = select_max_i16(
+                NEG_INF_I16.saturating_add(row0.gap_ext),
+                h0_q0.saturating_add(row0.gap_open),
+            );
+            let e_in1 = select_max_i16(
+                NEG_INF_I16.saturating_add(row1.gap_ext),
+                h0_q1.saturating_add(row1.gap_open),
+            );
+            let mut v_prev_h_up0 = _mm256_set1_epi16(h0_init);
+            let mut v_e_prev0 = _mm256_set1_epi16(e_in0);
+            let mut v_prev_h_up1 = _mm256_set1_epi16(h0_q0);
+            let mut v_e_prev1 = _mm256_set1_epi16(e_in1);
+
+            for (b, &(c_bytes, idx_hi)) in self.c_chunks.iter().enumerate().take(num_blocks - 1) {
+                let col_offset = b * 16 + 1;
+                let h_up0 = _mm256_loadu_si256(h_ptr.add(col_offset).cast::<__m256i>());
+                let f_prev0 = _mm256_loadu_si256(f_ptr.add(col_offset).cast::<__m256i>());
+                let (f_curr0, h_curr0) = r0.eval_block(
+                    c_bytes,
+                    idx_hi,
+                    h_up0,
+                    f_prev0,
+                    &mut v_prev_h_up0,
+                    &mut v_e_prev0,
+                );
+                let (f_curr1, h_curr1) = r1.eval_block(
+                    c_bytes,
+                    idx_hi,
+                    h_curr0,
+                    f_curr0,
+                    &mut v_prev_h_up1,
+                    &mut v_e_prev1,
+                );
+                _mm256_storeu_si256(f_ptr.add(col_offset).cast::<__m256i>(), f_curr1);
+                _mm256_storeu_si256(h_ptr.add(col_offset).cast::<__m256i>(), h_curr1);
+            }
+
+            let last_b = num_blocks - 1;
+            let (c_bytes, idx_hi) = self.c_chunks[last_b];
+            let col_offset = last_b * 16 + 1;
+            let h_up0 = _mm256_loadu_si256(h_ptr.add(col_offset).cast::<__m256i>());
+            let f_prev0 = _mm256_loadu_si256(f_ptr.add(col_offset).cast::<__m256i>());
+            let (f_curr0, h_curr0) = r0_tail.eval_block(
+                c_bytes,
+                idx_hi,
+                h_up0,
+                f_prev0,
+                &mut v_prev_h_up0,
+                &mut v_e_prev0,
+            );
+            let (f_curr1, h_curr1) = r1_tail.eval_block(
+                c_bytes,
+                idx_hi,
+                h_curr0,
+                f_curr0,
+                &mut v_prev_h_up1,
+                &mut v_e_prev1,
+            );
+            _mm256_storeu_si256(f_ptr.add(col_offset).cast::<__m256i>(), f_curr1);
+            _mm256_storeu_si256(h_ptr.add(col_offset).cast::<__m256i>(), h_curr1);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm256_loadu_si256 and _mm256_storeu_si256 support arbitrary unaligned byte addresses"
+    )]
+    unsafe fn step_single_row(
+        &self,
+        row: &PrecomputedSimdRowI16,
+        q_idx: usize,
+        e_open: i16,
+        e_ext: i16,
+        h_ptr: *mut i16,
+        f_ptr: *mut i16,
+    ) {
+        use core::arch::x86_64::{
+            __m256i, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_storeu_si256,
+        };
+
+        const GAP_EXT_I16: i16 = -1;
+        let num_blocks = self.c_chunks.len();
+
+        // SAFETY: `h_ptr` and `f_ptr` have `centroid_len + 17` elements (`num_blocks * 16 + 1`).
+        unsafe {
+            let r = Avx2PreparedRowI16::from_precomputed(row, e_open, e_ext);
+            let r_tail =
+                r.with_tail_f_mask(self.v_f_open_last, self.v_f_ext_last, self.v_last_mask);
+            let prev_h_diag = *h_ptr;
+            let h0 = if self.free_query_overhang {
+                0i16
+            } else {
+                i16::try_from(q_idx + 1)
+                    .unwrap_or(i16::MAX)
+                    .saturating_mul(GAP_EXT_I16)
+            };
+            *h_ptr = h0;
+            *f_ptr = NEG_INF_I16;
+
+            let e_in0 =
+                select_max_i16(NEG_INF_I16.saturating_add(e_ext), h0.saturating_add(e_open));
+            let mut v_prev_h_up = _mm256_set1_epi16(prev_h_diag);
+            let mut v_e_prev = _mm256_set1_epi16(e_in0);
+
+            for (b, &(c_bytes, idx_hi)) in self.c_chunks.iter().enumerate().take(num_blocks - 1) {
+                let col_offset = b * 16 + 1;
+                let h_up = _mm256_loadu_si256(h_ptr.add(col_offset).cast::<__m256i>());
+                let f_prev = _mm256_loadu_si256(f_ptr.add(col_offset).cast::<__m256i>());
+                let (f_curr, h_curr) = r.eval_block(
+                    c_bytes,
+                    idx_hi,
+                    h_up,
+                    f_prev,
+                    &mut v_prev_h_up,
+                    &mut v_e_prev,
+                );
+                _mm256_storeu_si256(f_ptr.add(col_offset).cast::<__m256i>(), f_curr);
+                _mm256_storeu_si256(h_ptr.add(col_offset).cast::<__m256i>(), h_curr);
+            }
+
+            let last_b = num_blocks - 1;
+            let (c_bytes, idx_hi) = self.c_chunks[last_b];
+            let col_offset = last_b * 16 + 1;
+            let h_up = _mm256_loadu_si256(h_ptr.add(col_offset).cast::<__m256i>());
+            let f_prev = _mm256_loadu_si256(f_ptr.add(col_offset).cast::<__m256i>());
+            let (f_curr, h_curr) = r_tail.eval_block(
+                c_bytes,
+                idx_hi,
+                h_up,
+                f_prev,
+                &mut v_prev_h_up,
+                &mut v_e_prev,
+            );
+            _mm256_storeu_si256(f_ptr.add(col_offset).cast::<__m256i>(), f_curr);
+            _mm256_storeu_si256(h_ptr.add(col_offset).cast::<__m256i>(), h_curr);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128 supports arbitrary unaligned byte addresses"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "last_lane is masked by & 15 (0..=15) which fits strictly in i16"
+)]
+unsafe fn score_uniform_i16_matrix_avx2(
+    rows: &[PrecomputedSimdRowI16],
+    centroid: &[Residue],
+    h_row: &mut [i16],
+    f_row: &mut [i16],
+) -> i32 {
+    use core::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_set1_epi8, _mm_setzero_si128, _mm_sub_epi8,
+        _mm256_cmpeq_epi16, _mm256_set1_epi16, _mm256_setr_epi16,
+    };
+
+    const GAP_EXT_I16: i16 = -1;
+    const MAX_BLOCKS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
+
+    let query_len = rows.len();
+    let centroid_len = centroid.len();
+    let free_query_overhang = query_len > centroid_len;
+    let free_target_overhang = centroid_len > query_len;
+
+    let num_blocks = centroid_len.div_ceil(16);
+    let full_blocks = centroid_len / 16;
+    let rem = centroid_len & 15;
+    let c_u8 = residue_slice_as_u8(centroid);
+    let c_ptr = c_u8.as_ptr();
+
+    // SAFETY: `centroid_len <= MAX_I16_SCORE_ONLY_DP_LEN` (`1024`), so `num_blocks <= MAX_BLOCKS` (`64`).
+    unsafe {
+        let z128 = _mm_setzero_si128();
+        let v16 = _mm_set1_epi8(16);
+        let mut c_chunks = [(z128, z128); MAX_BLOCKS];
+        for (b, slot) in c_chunks.iter_mut().enumerate().take(full_blocks) {
+            let c_bytes = _mm_loadu_si128(c_ptr.add(b * 16).cast::<__m128i>());
+            *slot = (c_bytes, _mm_sub_epi8(c_bytes, v16));
+        }
+        if rem != 0 {
+            let mut tail_c = [0u8; 16];
+            tail_c[..rem].copy_from_slice(&c_u8[full_blocks * 16..]);
+            let c_bytes = _mm_loadu_si128(tail_c.as_ptr().cast::<__m128i>());
+            c_chunks[full_blocks] = (c_bytes, _mm_sub_epi8(c_bytes, v16));
+        }
+
+        let last_lane = ((centroid_len - 1) & 15) as i16;
+        let v_lanes = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        let v_last_mask = _mm256_cmpeq_epi16(v_lanes, _mm256_set1_epi16(last_lane));
+        let (f_open_last, f_ext_last) = if free_query_overhang {
+            (0i16, 0i16)
+        } else {
+            (GAP_EXT_I16, GAP_EXT_I16)
+        };
+        let ctx = Avx2UniformDpCtx {
+            c_chunks: &c_chunks[..num_blocks],
+            v_f_open_last: _mm256_set1_epi16(f_open_last),
+            v_f_ext_last: _mm256_set1_epi16(f_ext_last),
+            v_last_mask,
+            free_query_overhang,
+        };
+
+        let h_ptr = h_row.as_mut_ptr();
+        let f_ptr = f_row.as_mut_ptr();
+        let interior_len = query_len - 1;
+        let mut q_idx = 0usize;
+
+        while q_idx + 2 <= interior_len {
+            ctx.step_two_rows(&rows[q_idx], &rows[q_idx + 1], q_idx, h_ptr, f_ptr);
+            q_idx += 2;
+        }
+
+        while q_idx < query_len {
+            let row = &rows[q_idx];
+            let is_last_q = q_idx + 1 == query_len;
+            let (e_open, e_ext) = if is_last_q {
+                if free_target_overhang {
+                    (0i16, 0i16)
+                } else if free_query_overhang {
+                    (row.gap_open, row.gap_ext)
+                } else {
+                    (GAP_EXT_I16, GAP_EXT_I16)
+                }
+            } else {
+                (row.gap_open, row.gap_ext)
+            };
+
+            ctx.step_single_row(row, q_idx, e_open, e_ext, h_ptr, f_ptr);
+            q_idx += 1;
+        }
+    }
+
+    i32::from(h_row[centroid_len])
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+struct WasmUniformDpCtx<'a> {
+    c_chunks: &'a [(core::arch::wasm32::v128, core::arch::wasm32::v128)],
+    v_f_open_last: core::arch::wasm32::v128,
+    v_f_ext_last: core::arch::wasm32::v128,
+    v_last_mask: core::arch::wasm32::v128,
+    v_neg_inf: core::arch::wasm32::v128,
+    free_query_overhang: bool,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl WasmUniformDpCtx<'_> {
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "v128_load and v128_store support arbitrary unaligned byte addresses"
+    )]
+    unsafe fn step_row(
+        &self,
+        row: &PrecomputedSimdRowI16,
+        q_idx: usize,
+        e_open: i16,
+        e_ext: i16,
+        h_ptr: *mut i16,
+        f_ptr: *mut i16,
+    ) {
+        use core::arch::wasm32::{
+            i8x16_swizzle, i16x8_add_sat, i16x8_extend_low_i8x16, i16x8_extract_lane, i16x8_max,
+            i16x8_replace_lane, i16x8_shuffle, i16x8_splat, v128, v128_bitselect, v128_load,
+            v128_or, v128_store,
+        };
+
+        const GAP_EXT_I16: i16 = -1;
+        let num_blocks = self.c_chunks.len();
+
+        // SAFETY: `h_ptr` and `f_ptr` have `centroid_len + 17` elements.
+        unsafe {
+            let lut_lo = v128_load(row.lut_lo.as_ptr().cast::<v128>());
+            let lut_hi = v128_load(row.lut_hi.as_ptr().cast::<v128>());
+            let v_f_open = i16x8_splat(row.gap_open);
+            let v_f_ext = i16x8_splat(row.gap_ext);
+            let v_f_open_tail = v128_bitselect(self.v_f_open_last, v_f_open, self.v_last_mask);
+            let v_f_ext_tail = v128_bitselect(self.v_f_ext_last, v_f_ext, self.v_last_mask);
+            let v_e_open = i16x8_splat(e_open);
+            let v_e_ext = i16x8_splat(e_ext);
+            let v_2e_ext = i16x8_splat(e_ext.saturating_mul(2));
+            let v_4e_ext = i16x8_splat(e_ext.saturating_mul(4));
+
+            let mut prev_h_diag = *h_ptr;
+            let h0 = if self.free_query_overhang {
+                0i16
+            } else {
+                i16::try_from(q_idx + 1)
+                    .unwrap_or(i16::MAX)
+                    .saturating_mul(GAP_EXT_I16)
+            };
+            *h_ptr = h0;
+            *f_ptr = NEG_INF_I16;
+
+            let mut e_val = NEG_INF_I16;
+            let mut h_left = h0;
+
+            for (b, &(c_bytes, idx_hi)) in self.c_chunks.iter().enumerate().take(num_blocks) {
+                let col_offset = b * 8;
+                let (cur_f_open, cur_f_ext) = if b + 1 == num_blocks {
+                    (v_f_open_tail, v_f_ext_tail)
+                } else {
+                    (v_f_open, v_f_ext)
+                };
+
+                let next_prev_h_diag = *h_ptr.add(col_offset + 8);
+                let h_diag_raw = v128_load(h_ptr.add(col_offset).cast::<v128>());
+                let h_diag = i16x8_replace_lane::<0>(h_diag_raw, prev_h_diag);
+                let h_up = v128_load(h_ptr.add(col_offset + 1).cast::<v128>());
+                let f_prev = v128_load(f_ptr.add(col_offset + 1).cast::<v128>());
+
+                let sub_i8 = v128_or(
+                    i8x16_swizzle(lut_lo, c_bytes),
+                    i8x16_swizzle(lut_hi, idx_hi),
+                );
+                let v_sub = i16x8_extend_low_i8x16(sub_i8);
+
+                let f_curr = i16x8_max(
+                    i16x8_add_sat(f_prev, cur_f_ext),
+                    i16x8_add_sat(h_up, cur_f_open),
+                );
+                v128_store(f_ptr.add(col_offset + 1).cast::<v128>(), f_curr);
+
+                let diag = i16x8_add_sat(h_diag, v_sub);
+                let v_curr = i16x8_max(diag, f_curr);
+
+                let e_in =
+                    select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_open));
+                let v_open = i16x8_add_sat(v_curr, v_e_open);
+                let a = i16x8_replace_lane::<0>(
+                    i16x8_shuffle::<0, 0, 1, 2, 3, 4, 5, 6>(v_open, v_open),
+                    e_in,
+                );
+                let a_ext = i16x8_add_sat(a, v_e_ext);
+                let t1 = i16x8_shuffle::<0, 8, 9, 10, 11, 12, 13, 14>(self.v_neg_inf, a_ext);
+                let s1 = i16x8_max(a, t1);
+                let s1_ext2 = i16x8_add_sat(s1, v_2e_ext);
+                let t2 = i16x8_shuffle::<0, 1, 8, 9, 10, 11, 12, 13>(self.v_neg_inf, s1_ext2);
+                let s2 = i16x8_max(s1, t2);
+                let s2_ext4 = i16x8_add_sat(s2, v_4e_ext);
+                let t4 = i16x8_shuffle::<0, 1, 2, 3, 8, 9, 10, 11>(self.v_neg_inf, s2_ext4);
+                let e_vec = i16x8_max(s2, t4);
+
+                let h_curr = i16x8_max(v_curr, e_vec);
+                v128_store(h_ptr.add(col_offset + 1).cast::<v128>(), h_curr);
+
+                e_val = i16x8_extract_lane::<7>(e_vec);
+                h_left = i16x8_extract_lane::<7>(h_curr);
+                prev_h_diag = next_prev_h_diag;
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "v128_load64_zero supports arbitrary unaligned byte addresses"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "last_lane is masked by & 7 (0..=7) which fits strictly in i16"
+)]
+unsafe fn score_uniform_i16_matrix_wasm_simd128(
+    rows: &[PrecomputedSimdRowI16],
+    centroid: &[Residue],
+    h_row: &mut [i16],
+    f_row: &mut [i16],
+) -> i32 {
+    use core::arch::wasm32::{
+        i8x16_splat, i8x16_sub, i16x8, i16x8_eq, i16x8_splat, v128_load64_zero,
+    };
+
+    const GAP_EXT_I16: i16 = -1;
+    const MAX_BLOCKS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 8;
+
+    let query_len = rows.len();
+    let centroid_len = centroid.len();
+    let free_query_overhang = query_len > centroid_len;
+    let free_target_overhang = centroid_len > query_len;
+
+    let num_blocks = centroid_len.div_ceil(8);
+    let full_blocks = centroid_len / 8;
+    let rem = centroid_len & 7;
+    let c_u8 = residue_slice_as_u8(centroid);
+    let c_ptr = c_u8.as_ptr();
+
+    // SAFETY: `centroid_len <= MAX_I16_SCORE_ONLY_DP_LEN` (`1024`), so `num_blocks <= MAX_BLOCKS` (`128`).
+    unsafe {
+        let z128 = i16x8_splat(0);
+        let v16 = i8x16_splat(16);
+        let mut c_chunks = [(z128, z128); MAX_BLOCKS];
+        for (b, slot) in c_chunks.iter_mut().enumerate().take(full_blocks) {
+            let c_bytes = v128_load64_zero(c_ptr.add(b * 8).cast::<u64>());
+            *slot = (c_bytes, i8x16_sub(c_bytes, v16));
+        }
+        if rem != 0 {
+            let mut tail_c = [0u8; 8];
+            tail_c[..rem].copy_from_slice(&c_u8[full_blocks * 8..]);
+            let c_bytes = v128_load64_zero(tail_c.as_ptr().cast::<u64>());
+            c_chunks[full_blocks] = (c_bytes, i8x16_sub(c_bytes, v16));
+        }
+
+        let last_lane = ((centroid_len - 1) & 7) as i16;
+        let v_lanes = i16x8(0, 1, 2, 3, 4, 5, 6, 7);
+        let v_last_mask = i16x8_eq(v_lanes, i16x8_splat(last_lane));
+        let (f_open_last, f_ext_last) = if free_query_overhang {
+            (0i16, 0i16)
+        } else {
+            (GAP_EXT_I16, GAP_EXT_I16)
+        };
+        let ctx = WasmUniformDpCtx {
+            c_chunks: &c_chunks[..num_blocks],
+            v_f_open_last: i16x8_splat(f_open_last),
+            v_f_ext_last: i16x8_splat(f_ext_last),
+            v_last_mask,
+            v_neg_inf: i16x8_splat(NEG_INF_I16),
+            free_query_overhang,
+        };
+
+        let h_ptr = h_row.as_mut_ptr();
+        let f_ptr = f_row.as_mut_ptr();
+
+        for (q_idx, row) in rows.iter().enumerate() {
+            let is_last_q = q_idx + 1 == query_len;
+            let (e_open, e_ext) = if is_last_q {
+                if free_target_overhang {
+                    (0i16, 0i16)
+                } else if free_query_overhang {
+                    (row.gap_open, row.gap_ext)
+                } else {
+                    (GAP_EXT_I16, GAP_EXT_I16)
+                }
+            } else {
+                (row.gap_open, row.gap_ext)
+            };
+
+            ctx.step_row(row, q_idx, e_open, e_ext, h_ptr, f_ptr);
+        }
+    }
+
+    i32::from(h_row[centroid_len])
+}
+
 /// Branchless 16-lane `u16` bitmask hit accumulator (`INV-KMER-MULTISCORER-L1-1`).
 ///
 /// Accumulates per-scorer exact 3-mer hit counts across 16 queries simultaneously
@@ -1046,6 +1874,93 @@ impl SimdBitmaskCounter16 {
         }
     }
 
+    /// Branchlessly accumulates 8 16-bit bitmasks in a single unrolled batch, hoisting the
+    /// bit-position constant vector (`1 << 0 .. 1 << 15`) outside the 8-residue block
+    /// (`INV-KMER-MULTISCORER-L1-1`).
+    #[inline]
+    pub(crate) fn accumulate_masks_8(&mut self, masks: [u16; 8]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use core::arch::x86_64::{
+                _mm256_and_si256, _mm256_cmpeq_epi16, _mm256_set1_epi16, _mm256_setr_epi16,
+                _mm256_sub_epi16,
+            };
+            // SAFETY: `target_feature = "avx2"` is enabled on this `x86_64` build; all operations
+            // are pure register-to-register `16 x u16` SIMD arithmetic.
+            unsafe {
+                let bit_masks = _mm256_setr_epi16(
+                    1 << 0,
+                    1 << 1,
+                    1 << 2,
+                    1 << 3,
+                    1 << 4,
+                    1 << 5,
+                    1 << 6,
+                    1 << 7,
+                    1 << 8,
+                    1 << 9,
+                    1 << 10,
+                    1 << 11,
+                    1 << 12,
+                    1 << 13,
+                    1 << 14,
+                    -32768i16,
+                );
+                let mut acc = self.counts;
+                for m in masks {
+                    let v_m = _mm256_set1_epi16(m.cast_signed());
+                    let v_hit = _mm256_cmpeq_epi16(_mm256_and_si256(v_m, bit_masks), bit_masks);
+                    acc = _mm256_sub_epi16(acc, v_hit);
+                }
+                self.counts = acc;
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::{u16x8, u16x8_eq, u16x8_splat, u16x8_sub, v128_and};
+            let mask_lo = u16x8(
+                1 << 0,
+                1 << 1,
+                1 << 2,
+                1 << 3,
+                1 << 4,
+                1 << 5,
+                1 << 6,
+                1 << 7,
+            );
+            let mask_hi = u16x8(
+                1 << 8,
+                1 << 9,
+                1 << 10,
+                1 << 11,
+                1 << 12,
+                1 << 13,
+                1 << 14,
+                1 << 15,
+            );
+            let mut lo = self.lo;
+            let mut hi = self.hi;
+            for m in masks {
+                let v_m = u16x8_splat(m);
+                let hit_lo = u16x8_eq(v128_and(v_m, mask_lo), mask_lo);
+                let hit_hi = u16x8_eq(v128_and(v_m, mask_hi), mask_hi);
+                lo = u16x8_sub(lo, hit_lo);
+                hi = u16x8_sub(hi, hit_hi);
+            }
+            self.lo = lo;
+            self.hi = hi;
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            for m in masks {
+                self.accumulate_mask(m);
+            }
+        }
+    }
+
     /// Writes the 16 accumulated `u16` counts into `out`.
     #[inline]
     #[cfg_attr(
@@ -1083,5 +1998,79 @@ impl SimdBitmaskCounter16 {
         {
             *out = self.counts;
         }
+    }
+}
+
+#[cfg(test)]
+mod wave6_dp_tests {
+    use super::*;
+
+    #[test]
+    fn score_uniform_i16_matrix_simd_matches_scalar_across_lengths_and_overhang_modes() {
+        for centroid_len in [1usize, 7, 15, 16, 17, 31, 32, 33, 64, 95] {
+            let centroid: Vec<Residue> = (0..centroid_len)
+                .map(|i| Residue::ALL[(i * 7 + 3) % 20])
+                .collect();
+            for query_len in [1usize, 2, 3, 8, 15, 16, 17, 29, 64, 100] {
+                let rows: Vec<PrecomputedSimdRowI16> = (0..query_len)
+                    .map(|q| {
+                        let mut scores = [0i8; Residue::COUNT];
+                        for (aa, slot) in scores.iter_mut().enumerate() {
+                            let v = i8::try_from((q * 11 + aa * 5) % 15).unwrap_or(0) - 6;
+                            *slot = v;
+                        }
+                        PrecomputedSimdRowI16::from_row(&scores, 0, -11, -1)
+                    })
+                    .collect();
+
+                let init_rows = |h: &mut Vec<i16>, f: &mut Vec<i16>| {
+                    h.clear();
+                    f.clear();
+                    h.resize(centroid_len + 17, 0);
+                    f.resize(centroid_len + 17, NEG_INF_I16);
+                    if centroid_len <= query_len {
+                        for (col, slot) in h[..=centroid_len].iter_mut().enumerate() {
+                            *slot = -i16::try_from(col).unwrap_or(i16::MAX);
+                        }
+                    }
+                };
+
+                let mut h_scalar = Vec::new();
+                let mut f_scalar = Vec::new();
+                init_rows(&mut h_scalar, &mut f_scalar);
+
+                let mut h_simd = Vec::new();
+                let mut f_simd = Vec::new();
+                init_rows(&mut h_simd, &mut f_simd);
+
+                let expected =
+                    score_uniform_i16_matrix_scalar(&rows, &centroid, &mut h_scalar, &mut f_scalar);
+                let actual =
+                    score_uniform_i16_matrix_simd(&rows, &centroid, &mut h_simd, &mut f_simd);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for centroid_len={centroid_len}, query_len={query_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_bitmask_counter_accumulate_masks_8_matches_individual_accumulations() {
+        let masks: [u16; 8] = [
+            0x0001, 0x8000, 0xFFFF, 0x5555, 0xAAAA, 0x0F0F, 0xF0F0, 0x1234,
+        ];
+        let mut batched = SimdBitmaskCounter16::new();
+        batched.accumulate_masks_8(masks);
+        let mut out_batched = [0u16; 16];
+        batched.store_into(&mut out_batched);
+
+        let mut single = SimdBitmaskCounter16::new();
+        for m in masks {
+            single.accumulate_mask(m);
+        }
+        let mut out_single = [0u16; 16];
+        single.store_into(&mut out_single);
+        assert_eq!(out_batched, out_single);
     }
 }

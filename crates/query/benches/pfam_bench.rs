@@ -279,7 +279,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                     let raw_id = fx.first_seq_id + m_idx;
                     let sid = SeqId::new(raw_id).expect("valid SeqId");
                     let (entry, role) = view
-                        .resolve_cluster_member(&large_meta, sid)
+                        .resolve_cluster_member(fx.cid, &large_meta, sid)
                         .expect("resolve member");
                     a3m_scratch.clear();
                     if let ClusterMemberRole::DeltaRecord { .. } = role {
@@ -326,7 +326,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                         let raw_id = fx.first_seq_id + m_idx;
                         let sid = SeqId::new(raw_id).expect("valid SeqId");
                         let (entry, role) = view
-                            .resolve_cluster_member(&large_meta, sid)
+                            .resolve_cluster_member(fx.cid, &large_meta, sid)
                             .expect("resolve member");
                         a3m_scratch.clear();
                         if let ClusterMemberRole::DeltaRecord { .. } = role {

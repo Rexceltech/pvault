@@ -592,8 +592,7 @@ impl MemberMotifChunkScratch {
                 ctx.terminal_preds,
             ));
         }
-        let Some((entry, role)) =
-            view.resolve_cluster_member_with_id(cluster_id, &cluster_meta, seq_id)
+        let Some((entry, role)) = view.resolve_cluster_member(cluster_id, &cluster_meta, seq_id)
         else {
             return Ok(false);
         };

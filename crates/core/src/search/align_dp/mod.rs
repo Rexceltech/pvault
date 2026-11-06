@@ -10,9 +10,7 @@ pub use seq_dp::*;
 
 use crate::delta::{AlignedCol, extract_delta};
 use crate::simd::{
-    NEG_INF_I16, ScoreOnlySimdRowParams, ScoreOnlySimdRowParamsI16, ScoreOnlySimdRowState,
-    ScoreOnlySimdRowStateI16, select_max_i16, select_max_i32, step_score_only_row_uniform_i16_simd,
-    step_score_only_row_uniform_simd,
+    ScoreOnlySimdRowParams, ScoreOnlySimdRowState, select_max_i32, step_score_only_row_uniform_simd,
 };
 use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta, State3Di};
 use core::fmt::Write as _;
@@ -54,6 +52,7 @@ pub struct AlignerScratch {
     pub(super) f_row: Vec<i32>,
     pub(super) h_row_i16: Vec<i16>,
     pub(super) f_row_i16: Vec<i16>,
+    pub(super) simd_rows_i16: Vec<crate::simd::PrecomputedSimdRowI16>,
     pub(super) trace: Vec<u8>,
     pub(super) comp_bias: Vec<i8>,
     /// Reusable unpacked target residue buffer for zero-allocation Stage-2 candidate evaluation.
@@ -284,6 +283,7 @@ impl AlignerScratch {
             f_row: Vec::new(),
             h_row_i16: Vec::new(),
             f_row_i16: Vec::new(),
+            simd_rows_i16: Vec::new(),
             trace: Vec::new(),
             comp_bias: Vec::new(),
             target_aa: Vec::new(),
@@ -302,6 +302,7 @@ impl AlignerScratch {
             f_row: Vec::with_capacity(stride),
             h_row_i16: Vec::with_capacity(stride),
             f_row_i16: Vec::with_capacity(stride),
+            simd_rows_i16: Vec::with_capacity(max_query_len),
             trace: Vec::with_capacity((max_query_len + 1) * stride),
             comp_bias: Vec::with_capacity(max_query_len),
             target_aa: Vec::with_capacity(max_centroid_len),
@@ -319,6 +320,7 @@ impl AlignerScratch {
         clear_and_trim_vec(&mut self.f_row, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.h_row_i16, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.f_row_i16, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.simd_rows_i16, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.trace, MAX_TLS_TRACE_CAP);
         clear_and_trim_vec(&mut self.comp_bias, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.target_aa, MAX_TLS_ROW_CAP);
@@ -525,89 +527,6 @@ pub(super) fn step_pass1_row_score_only_uniform(
     let diag = simd_state.prev_h_diag + sub_score;
     let v_curr = select_max_i32(diag, f_curr);
     simd_state.h_row[col] = select_max_i32(v_curr, e_curr);
-}
-
-/// Mutable 16-bit score-only row scratch slices and initial upper-left diagonal value for a
-/// Pass-1 16-lane `i16` SIMD score-gated DP sweep (`INV-SIMD-DP-I16`).
-pub(super) struct ScoreOnlyRowStateI16<'a> {
-    pub(super) prev_h_diag: i16,
-    pub(super) h_row: &'a mut [i16],
-    pub(super) f_row: &'a mut [i16],
-}
-
-/// Evaluates a single Pass-1 row of 16-bit `i16` score-only Gotoh DP cells when `entropy_bins`
-/// is `None` and `query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN`, using 16-lane `i16`
-/// `AVX2` or 8-lane `i16` `wasm32 simd128` (`INV-SIMD-DP-I16`).
-#[inline]
-pub(super) fn step_pass1_row_score_only_uniform_i16(
-    centroid: &[Residue],
-    q: TraceRowQuery<'_>,
-    state: ScoreOnlyRowStateI16<'_>,
-) {
-    let centroid_len = centroid.len();
-    let q_gap_open_i16 = i16::try_from(q.q_gap_open).unwrap_or(GAP_OPEN_I16);
-    let q_gap_ext_i16 = i16::try_from(q.q_gap_ext).unwrap_or(GAP_EXTEND_I16);
-    let (e_open, e_ext) = if q.is_last_q {
-        if q.overhang.free_target_overhang() {
-            (0i16, 0i16)
-        } else if q.overhang.free_query_overhang() {
-            (q_gap_open_i16, q_gap_ext_i16)
-        } else {
-            (GAP_EXTEND_I16, GAP_EXTEND_I16)
-        }
-    } else {
-        (q_gap_open_i16, q_gap_ext_i16)
-    };
-
-    let ScoreOnlyRowStateI16 {
-        prev_h_diag,
-        h_row,
-        f_row,
-    } = state;
-    let inner_len = centroid_len.saturating_sub(1);
-    let mut simd_state = ScoreOnlySimdRowStateI16 {
-        prev_h_diag,
-        e_val: NEG_INF_I16,
-        h_left: h_row[0],
-        h_row,
-        f_row,
-    };
-    step_score_only_row_uniform_i16_simd(
-        &centroid[..inner_len],
-        ScoreOnlySimdRowParamsI16 {
-            scores_q: q.scores_q,
-            q_bias: q.q_bias,
-            gap_open: q_gap_open_i16,
-            gap_ext: q_gap_ext_i16,
-            e_open,
-            e_ext,
-            neg_inf: NEG_INF_I16,
-        },
-        &mut simd_state,
-    );
-
-    let col = centroid_len;
-    let c_last_aa = centroid[col - 1].as_usize();
-    let sub_score = i16::from(q.scores_q[c_last_aa]).saturating_add(i16::from(q.q_bias));
-    let h_up = simd_state.h_row[col];
-    let (f_open_last, f_ext_last) = if q.overhang.free_query_overhang() {
-        (0i16, 0i16)
-    } else {
-        (GAP_EXTEND_I16, GAP_EXTEND_I16)
-    };
-    let f_curr = select_max_i16(
-        simd_state.f_row[col].saturating_add(f_ext_last),
-        h_up.saturating_add(f_open_last),
-    );
-    simd_state.f_row[col] = f_curr;
-
-    let e_curr = select_max_i16(
-        simd_state.e_val.saturating_add(e_ext),
-        simd_state.h_left.saturating_add(e_open),
-    );
-    let diag = simd_state.prev_h_diag.saturating_add(sub_score);
-    let v_curr = select_max_i16(diag, f_curr);
-    simd_state.h_row[col] = select_max_i16(v_curr, e_curr);
 }
 
 /// Evaluates a single Pass-1 row of 32-bit `i32` score-only Gotoh DP cells when per-column

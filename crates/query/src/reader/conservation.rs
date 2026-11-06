@@ -431,8 +431,14 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             bucket_counts[b] = bucket_counts[b].saturating_add(1);
         }
 
-        let (match_diff, mut col_counts) =
-            fold_reduce_cluster_column_counts(self, &view, &meta, &profile, &matched_ids)?;
+        let (match_diff, mut col_counts) = fold_reduce_cluster_column_counts(
+            self,
+            &view,
+            cluster_id,
+            &meta,
+            &profile,
+            &matched_ids,
+        )?;
 
         let mut running_matches: i32 = 0;
         let mut columns = Vec::with_capacity(c_len);
@@ -475,6 +481,7 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
 fn fold_reduce_cluster_column_counts<S: VaultStorage>(
     reader: &VaultReader<S>,
     view: &pvault_storage::format::PinnedIndexView<'_>,
+    cluster_id: ClusterId,
     meta: &pvault_core::types::RawClusterMeta,
     profile: &crate::reader::CentroidProfile,
     matched_ids: &[u32],
@@ -498,7 +505,8 @@ fn fold_reduce_cluster_column_counts<S: VaultStorage>(
             || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
             |(mut diff, mut counts), &raw_id| {
                 if let Some(seq_id) = SeqId::new(raw_id)
-                    && let Some((entry, role)) = view.resolve_cluster_member(meta, seq_id)
+                    && let Some((entry, role)) =
+                        view.resolve_cluster_member(cluster_id, meta, seq_id)
                 {
                     match role {
                         ClusterMemberRole::Centroid => {
