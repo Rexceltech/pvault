@@ -39,11 +39,7 @@ fn export_full_cluster_a3m<S: VaultStorage>(
     reader
         .export_cluster_a3m(&MsaExportQuery {
             cluster_id,
-            mode: MsaProjectionMode::CentroidAnchored,
-            filter: ClusterFacetFilter::default(),
-            cols: None,
-            max_rows: None,
-            header_format: MsaHeaderFormat::OrdinalSeqId,
+            ..Default::default()
         })
         .unwrap()
         .into_iter()
@@ -63,10 +59,7 @@ fn export_transitive_cluster_a3m<S: VaultStorage>(
         .export_cluster_a3m(&MsaExportQuery {
             cluster_id,
             mode: MsaProjectionMode::QueryProjected(query),
-            filter: ClusterFacetFilter::default(),
-            cols: None,
-            max_rows: None,
-            header_format: MsaHeaderFormat::OrdinalSeqId,
+            ..Default::default()
         })
         .unwrap()
         .into_iter()
@@ -548,6 +541,7 @@ fn test_lookup_zero_perm_and_filtered_sliced_msa_export() {
         cols: Some(cols),
         max_rows: NonZeroU32::new(4),
         header_format: MsaHeaderFormat::OrdinalSeqId,
+        ..Default::default()
     };
     let exported = reader.export_cluster_a3m(&export_q).unwrap();
     assert_eq!(exported.len(), 4);

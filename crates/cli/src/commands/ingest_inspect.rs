@@ -652,23 +652,15 @@ pub(crate) fn cmd_inspect(
                 if args.epistasis {
                     val["epistasis"] = serde_json::to_value(&hoisted.epistasis_report)?;
                 }
-                if let Some(ref seq_str) = args.construct_seq {
-                    let res: Vec<Residue> =
-                        seq_str.bytes().filter_map(Residue::from_ascii).collect();
-                    let fit = hoisted.evaluate_construct_residues(&res);
-                    val["construct_fitness"] = serde_json::to_value(fit)?;
-                }
-                if args.batch_fasta.is_some() || args.dms_window.is_some() {
-                    attach_cli_batch_and_dms(
-                        &hoisted,
-                        args.construct_seq.as_deref(),
-                        args.batch_fasta.as_deref(),
-                        args.dms_window.as_deref(),
-                        16,
-                        false,
-                        &mut val,
-                    )?;
-                }
+                attach_cli_hoisted_suite(
+                    &hoisted,
+                    args.construct_seq.as_deref(),
+                    args.batch_fasta.as_deref(),
+                    args.dms_window.as_deref(),
+                    16,
+                    false,
+                    &mut val,
+                )?;
             }
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
@@ -697,18 +689,12 @@ pub(crate) fn cmd_evaluate_construct(
     )?;
     val["epistasis"] = serde_json::to_value(&hoisted.epistasis_report)?;
 
-    if let Some(ref seq_str) = args.construct_seq {
-        let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
-        let fit = hoisted.evaluate_construct_residues(&res);
-        val["construct_fitness"] = serde_json::to_value(fit)?;
-    }
-
-    attach_cli_batch_and_dms(
+    attach_cli_hoisted_suite(
         &hoisted,
         args.construct_seq.as_deref(),
         args.batch_fasta.as_deref(),
         args.dms_window.as_deref(),
-        args.top_k,
+        args.top_k.max(1),
         args.output.is_some(),
         &mut val,
     )?;
@@ -725,6 +711,55 @@ pub(crate) fn cmd_evaluate_construct(
         return Ok(());
     }
     print_evaluate_construct_text(args, cid, &val);
+    Ok(())
+}
+
+fn attach_cli_hoisted_suite(
+    hoisted: &pvault_query::reader::HoistedClusterEpistasisTable,
+    construct_seq: Option<&str>,
+    batch_fasta: Option<&std::path::Path>,
+    dms_window: Option<&str>,
+    top_k: usize,
+    full_dms_export: bool,
+    val: &mut serde_json::Value,
+) -> anyhow::Result<()> {
+    use pvault_query::reader::{
+        HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs,
+        parse_dms_window_spec,
+    };
+
+    let base_res: Option<Vec<Residue>> = construct_seq
+        .map(|s| s.bytes().filter_map(Residue::from_ascii).collect())
+        .filter(|v: &Vec<Residue>| !v.is_empty());
+    let batch_seqs = match batch_fasta {
+        Some(fasta_path) => {
+            let raw_fasta = std::fs::read_to_string(fasta_path)?;
+            Some(parse_batch_fasta_constructs(&raw_fasta)?)
+        }
+        None => None,
+    };
+    let dms_span_1idx = match dms_window {
+        Some(win_spec) => Some(parse_dms_window_spec(win_spec)?),
+        None => None,
+    };
+    let dms_top_k = if full_dms_export {
+        usize::from(MAX_DMS_WINDOW_COLS) * 19
+    } else {
+        top_k.max(1)
+    };
+    let suite = hoisted.evaluate_suite(&HoistedConstructSuiteRequest {
+        base_residues: base_res.as_deref(),
+        include_single_fitness: base_res.is_some(),
+        batch_construct_seqs: batch_seqs.as_deref(),
+        dms_span_1idx,
+        dms_top_k,
+    })?;
+    if let (Some(obj), Some(suite_obj)) = (
+        val.as_object_mut(),
+        serde_json::to_value(&suite)?.as_object(),
+    ) {
+        obj.extend(suite_obj.clone());
+    }
     Ok(())
 }
 
@@ -798,43 +833,6 @@ fn print_evaluate_construct_text(
             }
         }
     }
-}
-
-fn attach_cli_batch_and_dms(
-    hoisted: &pvault_query::reader::HoistedClusterEpistasisTable,
-    construct_seq: Option<&str>,
-    batch_fasta: Option<&std::path::Path>,
-    dms_window: Option<&str>,
-    top_k: usize,
-    full_dms_export: bool,
-    val: &mut serde_json::Value,
-) -> anyhow::Result<()> {
-    use pvault_query::reader::{
-        MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
-    };
-
-    if let Some(fasta_path) = batch_fasta {
-        let raw_fasta = std::fs::read_to_string(fasta_path)?;
-        let seqs = parse_batch_fasta_constructs(&raw_fasta)?;
-        let leaderboard = hoisted.evaluate_construct_batch(&seqs)?;
-        val["batch_evaluated_count"] = serde_json::json!(leaderboard.len());
-        val["batch_leaderboard"] = serde_json::to_value(leaderboard)?;
-    }
-    if let Some(win_spec) = dms_window {
-        let [col_start, col_end] = parse_dms_window_spec(win_spec)?;
-        let base_res: Option<Vec<Residue>> = construct_seq
-            .map(|s| s.bytes().filter_map(Residue::from_ascii).collect())
-            .filter(|v: &Vec<Residue>| !v.is_empty());
-        let effective_k = if full_dms_export {
-            usize::from(MAX_DMS_WINDOW_COLS) * 19
-        } else {
-            top_k.max(1)
-        };
-        let dms =
-            hoisted.scan_windowed_dms(base_res.as_deref(), col_start, col_end, effective_k)?;
-        val["dms_window"] = serde_json::to_value(dms)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {

@@ -532,9 +532,7 @@ fn test_federated_homolog_search_similarity_sorting_and_seed_bridging() -> anyho
 fn test_coverage_aware_range_ids_two_pass_and_hhfilter_export_decile_waterfill()
 -> anyhow::Result<()> {
     use crate::colabfold::select_coverage_aware_range_ids;
-    use crate::reader::{
-        MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
-    };
+    use crate::reader::{MsaExportQuery, MsaHeaderFormat, MsaSubsamplingMode, VaultExportExt};
     use std::fmt::Write as _;
 
     // Build a multi-member cluster with 40 members spanning high -> lower identity to centroid
@@ -574,11 +572,9 @@ fn test_coverage_aware_range_ids_two_pass_and_hhfilter_export_decile_waterfill()
     let rows = reader.export_cluster_a3m_subsampled(
         &MsaExportQuery {
             cluster_id: cid,
-            mode: MsaProjectionMode::CentroidAnchored,
-            filter: crate::reader::ClusterFacetFilter::default(),
-            cols: None,
             max_rows: NonZeroU32::new(16),
             header_format: MsaHeaderFormat::Accession,
+            ..Default::default()
         },
         MsaSubsamplingMode::MaxDiversityHhfilter {
             max_seq_identity: Percentage::new(90).unwrap(),

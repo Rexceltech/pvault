@@ -24,9 +24,8 @@ use pvault_query::reader::tree::{
     AsrSubstitutionModel, PhylogeneticTree, TreeBuildQuery, TreeNodeId, TreeNodeKind,
 };
 use pvault_query::reader::{
-    CentroidProfile, CladeConservationProfile, ClusterFacetFilter, MsaExportQuery, MsaHeaderFormat,
-    MsaProjectionMode, VaultConservationExt, VaultEpistasisExt, VaultExportExt, VaultLookupExt,
-    VaultSearchExt, VaultTreeExt,
+    CentroidProfile, CladeConservationProfile, MsaExportQuery, VaultConservationExt,
+    VaultEpistasisExt, VaultExportExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
 };
 use pvault_query::service::MetadataFilterSpec;
 use pvault_storage::backend::VaultStorage;
@@ -479,11 +478,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         let reader = common::uniref30_reader();
         let q = MsaExportQuery {
             cluster_id: sample_clusters().m150,
-            mode: MsaProjectionMode::CentroidAnchored,
-            filter: ClusterFacetFilter::default(),
-            cols: None,
-            max_rows: None,
-            header_format: MsaHeaderFormat::OrdinalSeqId,
+            ..Default::default()
         };
         b.iter(|| {
             let rows = reader
@@ -498,11 +493,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         let reader = common::uniref30_reader();
         let q = MsaExportQuery {
             cluster_id: sample_clusters().m2000,
-            mode: MsaProjectionMode::CentroidAnchored,
-            filter: ClusterFacetFilter::default(),
-            cols: None,
-            max_rows: None,
-            header_format: MsaHeaderFormat::OrdinalSeqId,
+            ..Default::default()
         };
         b.iter(|| {
             let rows = reader
@@ -517,11 +508,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         let reader = common::uniref30_reader();
         let q = MsaExportQuery {
             cluster_id: sample_clusters().m6000,
-            mode: MsaProjectionMode::CentroidAnchored,
-            filter: ClusterFacetFilter::default(),
-            cols: None,
-            max_rows: None,
-            header_format: MsaHeaderFormat::OrdinalSeqId,
+            ..Default::default()
         };
         b.iter(|| {
             let rows = reader

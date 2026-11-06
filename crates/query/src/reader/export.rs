@@ -1,5 +1,7 @@
 //! Filtered, Column-Sliced, and Query-Projected `.a3m` MSA Export (`pvault_query::reader::export`).
 
+use crate::prosite::PrositePattern;
+use crate::reader::lookup::{ColumnConstraint, VaultLookupExt};
 use crate::reader::search::VaultSearchExt;
 use crate::reader::{CentroidProfile, ClusterFacetFilter, TransitiveQueryContext, VaultReader};
 use pvault_codec::delta_codec::{
@@ -29,7 +31,12 @@ pub enum MsaProjectionMode<'a> {
 pub enum MsaHeaderFormat {
     #[default]
     OrdinalSeqId,
+    /// `>seq_{id}/1-{centroid_len}` (used by MCP `pvault_materialize_msa` when `header_format == "seq_id"`).
+    OrdinalSeqIdWithSpan { centroid_len: u16 },
+    /// Full `>{accession} {description}` (used by CLI `pvault msa --headers accession`).
     Accession,
+    /// Token-only `>{accession}` without description whitespace (used by Web REST `/export-a3m`).
+    AccessionOnly,
 }
 
 /// Diversity-maximizing (`hhfilter`) and AF-Cluster sub-clade MSA subsampling modes.
@@ -105,9 +112,26 @@ pub struct MsaExportQuery<'a> {
     pub cluster_id: ClusterId,
     pub mode: MsaProjectionMode<'a>,
     pub filter: ClusterFacetFilter<'a>,
+    pub prosite_pattern: Option<&'a PrositePattern>,
+    pub sdp_constraints: &'a [ColumnConstraint],
     pub cols: Option<ColumnWindow>,
     pub max_rows: Option<NonZeroU32>,
     pub header_format: MsaHeaderFormat,
+}
+
+impl Default for MsaExportQuery<'_> {
+    fn default() -> Self {
+        Self {
+            cluster_id: ClusterId::ZERO,
+            mode: MsaProjectionMode::CentroidAnchored,
+            filter: ClusterFacetFilter::default(),
+            prosite_pattern: None,
+            sdp_constraints: &[],
+            cols: None,
+            max_rows: None,
+            header_format: MsaHeaderFormat::OrdinalSeqId,
+        }
+    }
 }
 
 /// Single exported `.a3m` row produced by [`VaultReader::export_cluster_a3m`].
@@ -264,11 +288,18 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String {
         match header_format {
             MsaHeaderFormat::OrdinalSeqId => format!("seq_{}", seq_id.get()),
+            MsaHeaderFormat::OrdinalSeqIdWithSpan { centroid_len } => {
+                format!("seq_{}/1-{centroid_len}", seq_id.get())
+            }
             MsaHeaderFormat::Accession => match self.metadata().get_header(seq_id) {
                 Ok((acc, desc)) if !desc.is_empty() => format!("{acc} {desc}"),
                 Ok((acc, _)) => acc,
                 Err(_) => format!("seq_{}", seq_id.get()),
             },
+            MsaHeaderFormat::AccessionOnly => self
+                .metadata()
+                .get_accession(seq_id)
+                .unwrap_or_else(|_| format!("seq_{}", seq_id.get())),
         }
     }
 }
@@ -280,7 +311,8 @@ fn select_filtered_member_ids<S: VaultStorage>(
     query: &MsaExportQuery<'_>,
     subsampling: MsaSubsamplingMode,
 ) -> anyhow::Result<Vec<u32>> {
-    let is_unconstrained = query.filter.is_unconstrained();
+    let has_content_filters = query.prosite_pattern.is_some() || !query.sdp_constraints.is_empty();
+    let is_unconstrained = query.filter.is_unconstrained() && !has_content_filters;
 
     let base_cap = query.max_rows.map_or(usize::MAX, |n| n.get() as usize);
     let cap = match subsampling {
@@ -305,7 +337,21 @@ fn select_filtered_member_ids<S: VaultStorage>(
         let count = u32::try_from((meta.member_count as usize).min(cap)).unwrap_or(u32::MAX);
         Ok((meta.first_seq_id..meta.first_seq_id.saturating_add(count)).collect())
     } else {
-        let bm = reader.filter_cluster_members(cluster_id, &query.filter)?;
+        let mut bm = reader.filter_cluster_members(cluster_id, &query.filter)?;
+        if let Some(pat) = query.prosite_pattern {
+            let hits = reader.scan_cluster_members_prosite(cluster_id, pat, Some(&bm))?;
+            let motif_bm =
+                roaring::RoaringBitmap::from_sorted_iter(hits.into_iter().map(|h| h.seq_id.get()))
+                    .unwrap_or_default();
+            bm &= motif_bm;
+        }
+        if !query.sdp_constraints.is_empty() {
+            bm = reader.filter_cluster_by_column_constraints(
+                cluster_id,
+                &bm,
+                query.sdp_constraints,
+            )?;
+        }
         let bm_len = usize::try_from(bm.len()).unwrap_or(usize::MAX);
         if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. }) && bm_len > cap {
             let all_filtered: Vec<u32> = bm.iter().collect();
@@ -586,4 +632,32 @@ fn a3m_match_identity_pct(a: &[u8], b: &[u8]) -> u8 {
     (matches * 100)
         .checked_div(aligned)
         .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100))
+}
+
+/// Serializes exported `.a3m` rows into a contiguous byte buffer with an optional provenance header comment line.
+#[must_use]
+pub fn format_exported_a3m_bytes(
+    rows: &[ExportedA3mRow],
+    provenance_comment: Option<&str>,
+) -> Vec<u8> {
+    let est_row_bytes = rows.first().map_or(160, |r| r.a3m_ascii.len() + 32);
+    let mut out = Vec::with_capacity(
+        rows.len().min(1024).saturating_mul(est_row_bytes)
+            + provenance_comment.map_or(0, str::len)
+            + 64,
+    );
+    if let Some(comment) = provenance_comment {
+        out.extend_from_slice(comment.as_bytes());
+        if !comment.ends_with('\n') {
+            out.push(b'\n');
+        }
+    }
+    for row in rows {
+        out.push(b'>');
+        out.extend_from_slice(row.header.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(&row.a3m_ascii);
+        out.push(b'\n');
+    }
+    out
 }

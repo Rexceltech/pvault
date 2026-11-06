@@ -42,6 +42,8 @@ impl<'de> Deserialize<'de> for SeqId {
 pub struct ClusterId(pub NonMaxU32);
 
 impl ClusterId {
+    pub const ZERO: Self = Self(NonMaxU32::ZERO);
+
     #[inline]
     #[must_use]
     pub const fn new(val: u32) -> Option<Self> {

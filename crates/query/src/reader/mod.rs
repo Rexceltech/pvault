@@ -17,12 +17,13 @@ pub use conservation::{
     VaultConservationExt, WindowedDmsReport,
 };
 pub use epistasis::{
-    HoistedClusterEpistasisTable, MAX_EPISTASIS_SAMPLED_ROWS, SampledRowBitmask, VaultEpistasisExt,
-    parse_batch_fasta_constructs, parse_dms_window_spec, parse_labeled_construct_sequence,
+    HoistedClusterEpistasisTable, HoistedConstructSuiteReport, HoistedConstructSuiteRequest,
+    MAX_EPISTASIS_SAMPLED_ROWS, SampledRowBitmask, VaultEpistasisExt, parse_batch_fasta_constructs,
+    parse_dms_window_spec, parse_labeled_construct_sequence,
 };
 pub use export::{
     ClusterBlockContext, ExportedA3mRow, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,
-    MsaSubsamplingMode, VaultExportExt, subsample_exported_a3m_rows,
+    MsaSubsamplingMode, VaultExportExt, format_exported_a3m_bytes, subsample_exported_a3m_rows,
 };
 pub use lookup::{
     ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,

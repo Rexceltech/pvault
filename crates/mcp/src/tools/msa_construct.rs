@@ -22,7 +22,6 @@ use pvault_query::service::VaultService;
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Instant;
 
@@ -248,18 +247,10 @@ impl<S: VaultStorage> McpServer<S> {
             .ok()
             .and_then(NonZeroU32::new);
         let header_format = match ctx.header_format {
-            McpHeaderFormat::SeqId => MsaHeaderFormat::OrdinalSeqId,
+            McpHeaderFormat::SeqId => MsaHeaderFormat::OrdinalSeqIdWithSpan {
+                centroid_len: meta.centroid_len,
+            },
             McpHeaderFormat::Accession => MsaHeaderFormat::Accession,
-        };
-
-        let sdp_bm: Option<RoaringBitmap> = if ctx.sdp_constraints.is_empty() {
-            None
-        } else {
-            Some(ctx.svc.filter_cluster_by_column_constraints(
-                ClusterSelector::ById(cluster_id),
-                ctx.where_bm,
-                ctx.sdp_constraints,
-            )?)
         };
 
         let export_query = MsaExportQuery {
@@ -275,27 +266,15 @@ impl<S: VaultStorage> McpServer<S> {
                 candidate_seqs: ctx.where_bm,
                 ..Default::default()
             },
+            prosite_pattern: None,
+            sdp_constraints: ctx.sdp_constraints,
             cols,
             max_rows,
             header_format,
         };
 
-        let mut rows = reader.export_cluster_a3m_subsampled(&export_query, ctx.subsampling)?;
-        if let Some(ref bm) = sdp_bm {
-            rows.retain(|r| r.seq_id.is_some_and(|sid| bm.contains(sid.get())));
-        }
-
-        let mut buf = Vec::with_capacity(rows.len() * (usize::from(meta.centroid_len) + 32));
-        for row in &rows {
-            if matches!(header_format, MsaHeaderFormat::OrdinalSeqId)
-                && let Some(seq_id) = row.seq_id
-            {
-                writeln!(buf, ">seq_{}/1-{}", seq_id.get(), meta.centroid_len)?;
-            } else {
-                writeln!(buf, ">{}", row.header)?;
-            }
-            writeln!(buf, "{}", row.as_str())?;
-        }
+        let rows = reader.export_cluster_a3m_subsampled(&export_query, ctx.subsampling)?;
+        let buf = pvault_query::reader::format_exported_a3m_bytes(&rows, None);
 
         let (out_path, download_url) =
             self.write_or_sink_artifact(ctx.params.output_path.as_deref(), buf)?;
@@ -428,11 +407,6 @@ impl<S: VaultStorage> McpServer<S> {
         val: &mut Value,
     ) -> anyhow::Result<()> {
         let top_k = params.top_k.unwrap_or(10).clamp(1, 16);
-        let full_leaderboard = match params.construct_seqs.as_deref() {
-            Some(seqs) if !seqs.is_empty() => Some(hoisted.evaluate_construct_batch(seqs)?),
-            _ => None,
-        };
-
         let base_residues: Option<Vec<Residue>> = params
             .construct_seq
             .as_deref()
@@ -443,26 +417,22 @@ impl<S: VaultStorage> McpServer<S> {
         } else {
             64
         };
-        let full_dms = match params.scan_mutagenesis_span {
-            Some([col_start, col_end]) => Some(hoisted.scan_windowed_dms(
-                base_residues.as_deref(),
-                col_start,
-                col_end,
-                dms_cap,
-            )?),
-            None => None,
-        };
+        let mut suite =
+            hoisted.evaluate_suite(&pvault_query::reader::HoistedConstructSuiteRequest {
+                base_residues: base_residues.as_deref(),
+                include_single_fitness: false,
+                batch_construct_seqs: params.construct_seqs.as_deref(),
+                dms_span_1idx: params.scan_mutagenesis_span,
+                dms_top_k: dms_cap,
+            })?;
 
         if let Some(ref out_path) = params.output_path {
             let mut full_export = val.clone();
-            if let Some(obj) = full_export.as_object_mut() {
-                if let Some(ref lb) = full_leaderboard {
-                    obj.insert("batch_evaluated_count".to_owned(), json!(lb.len()));
-                    obj.insert("batch_leaderboard".to_owned(), json!(lb));
-                }
-                if let Some(ref dms) = full_dms {
-                    obj.insert("dms_window".to_owned(), json!(dms));
-                }
+            if let (Some(obj), Some(suite_obj)) = (
+                full_export.as_object_mut(),
+                serde_json::to_value(&suite)?.as_object(),
+            ) {
+                obj.extend(suite_obj.clone());
             }
             let full_bytes = serde_json::to_vec_pretty(&full_export)?;
             let exported_bytes = full_bytes.len();
@@ -476,16 +446,17 @@ impl<S: VaultStorage> McpServer<S> {
             }
         }
 
-        let inline_lb_cap = if full_dms.is_some() {
+        let inline_lb_cap = if suite.dms_window.is_some() {
             top_k.min(8)
         } else {
             top_k.min(16)
         };
-        let inline_dms_cap = if full_leaderboard.is_some() {
+        let inline_dms_cap = if suite.batch_leaderboard.is_some() {
             top_k.min(6)
         } else {
             top_k.min(10)
         };
+        suite.truncate_inline(inline_lb_cap, inline_dms_cap);
 
         if let Some(obj) = val.as_object_mut() {
             if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
@@ -494,16 +465,8 @@ impl<S: VaultStorage> McpServer<S> {
             if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
                 arr.truncate(6);
             }
-            if let Some(mut lb) = full_leaderboard {
-                let total_evaluated = lb.len();
-                lb.truncate(inline_lb_cap);
-                obj.insert("batch_evaluated_count".to_owned(), json!(total_evaluated));
-                obj.insert("batch_leaderboard".to_owned(), json!(lb));
-            }
-            if let Some(mut dms) = full_dms {
-                dms.top_single_mutants.truncate(inline_dms_cap);
-                dms.top_double_mutants.truncate(inline_dms_cap);
-                obj.insert("dms_window".to_owned(), json!(dms));
+            if let Some(suite_obj) = serde_json::to_value(&suite)?.as_object() {
+                obj.extend(suite_obj.clone());
             }
         }
         Ok(())

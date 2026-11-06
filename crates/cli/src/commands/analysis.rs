@@ -5,9 +5,9 @@ use crate::{AsrArgs, CliLookupFormat, CliOutputFormat, FilterArgs, LookupArgs, M
 use pvault_core::types::{CentroidPos, ColumnWindow, Percentage, PercentageRange, Residue, SeqId};
 use pvault_query::dsl::FilterPageRequest;
 use pvault_query::reader::{
-    AsrSubstitutionModel, ClusterFacetFilter, ClusterSelector, ColumnConstraint, LookupQuery,
-    MsaExportQuery, MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit,
-    TreeNodeId, VaultExportExt,
+    AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, LookupQuery, MsaExportQuery,
+    MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
+    VaultExportExt,
 };
 use pvault_query::service::{
     FederatedDedupMode, MetadataFilterSpec, SequenceLookupRecordDto, VaultGroup,
@@ -414,6 +414,10 @@ pub(crate) fn cmd_msa(
             MsaSubsamplingMode::parse_spec(s, 128)
         })?;
 
+    let sdp_rules = match args.sdp.as_deref() {
+        Some(sdp_spec) => ColumnConstraint::parse_rule_list(sdp_spec)?,
+        None => Vec::new(),
+    };
     let export_query = MsaExportQuery {
         cluster_id,
         mode,
@@ -424,28 +428,20 @@ pub(crate) fn cmd_msa(
             candidate_seqs: candidate_bm.as_ref(),
             ..Default::default()
         },
+        prosite_pattern: None,
+        sdp_constraints: &sdp_rules,
         cols,
         max_rows: args.max_seqs,
         header_format: args.headers.into(),
     };
 
-    let mut rows = reader.export_cluster_a3m_subsampled(&export_query, subsampling)?;
-    if let Some(ref sdp_spec) = args.sdp {
-        let rules = ColumnConstraint::parse_rule_list(sdp_spec)?;
-        let matched = service.filter_cluster_by_column_constraints(
-            ClusterSelector::ById(cluster_id),
-            candidate_bm.as_ref(),
-            &rules,
-        )?;
-        rows.retain(|r| r.seq_id.is_some_and(|sid| matched.contains(sid.get())));
-    }
+    let rows = reader.export_cluster_a3m_subsampled(&export_query, subsampling)?;
 
     let out_file = File::create(&args.output)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
-    for row in &rows {
-        writeln!(writer, ">{}", row.header)?;
-        writeln!(writer, "{}", row.as_str())?;
-    }
+    writer.write_all(&pvault_query::reader::format_exported_a3m_bytes(
+        &rows, None,
+    ))?;
     writer.flush()?;
 
     println!(

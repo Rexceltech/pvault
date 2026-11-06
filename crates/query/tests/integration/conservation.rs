@@ -179,8 +179,7 @@ fn test_storage_discovery_and_epistasis_asr_invariants() {
     use pvault_query::prosite::PrositePattern;
     use pvault_query::reader::{
         AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, MsaExportQuery,
-        MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, MutationalEffectClass,
-        TreeBuildQuery,
+        MsaHeaderFormat, MsaSubsamplingMode, MutationalEffectClass, TreeBuildQuery,
     };
     use std::num::NonZeroU32;
 
@@ -241,11 +240,9 @@ fn test_storage_discovery_and_epistasis_asr_invariants() {
     assert!(prof.neff >= 1.0 && prof.neff <= 5.0);
     let export_q = MsaExportQuery {
         cluster_id: cid0,
-        mode: MsaProjectionMode::CentroidAnchored,
-        filter: ClusterFacetFilter::default(),
-        cols: None,
         max_rows: NonZeroU32::new(3),
         header_format: MsaHeaderFormat::Accession,
+        ..Default::default()
     };
     let hh_rows = reader
         .export_cluster_a3m_subsampled(

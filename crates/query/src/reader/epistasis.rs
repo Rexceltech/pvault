@@ -71,6 +71,44 @@ pub struct HoistedClusterEpistasisTable {
     pub epistasis_report: ColumnEpistasisReport,
 }
 
+/// Unified request parameters for evaluating a single construct, a batch of candidate
+/// constructs, and/or a windowed in-silico DMS scan against a [`HoistedClusterEpistasisTable`].
+#[derive(Clone, Debug, Default)]
+pub struct HoistedConstructSuiteRequest<'a> {
+    pub base_residues: Option<&'a [Residue]>,
+    pub include_single_fitness: bool,
+    pub batch_construct_seqs: Option<&'a [String]>,
+    pub dms_span_1idx: Option<[u16; 2]>,
+    pub dms_top_k: usize,
+}
+
+/// Cohesive evaluation report produced by [`HoistedClusterEpistasisTable::evaluate_suite`].
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HoistedConstructSuiteReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub construct_fitness: Option<ConstructFitnessSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_evaluated_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dms_window: Option<WindowedDmsReport>,
+}
+
+impl HoistedConstructSuiteReport {
+    /// Truncates `batch_leaderboard` (preserving `batch_evaluated_count`) and
+    /// `dms_window` mutant lists to satisfy inline response byte budgets (`INV-5.1`).
+    pub fn truncate_inline(&mut self, max_leaderboard: usize, max_dms_entries: usize) {
+        if let Some(ref mut lb) = self.batch_leaderboard {
+            lb.truncate(max_leaderboard);
+        }
+        if let Some(ref mut dms) = self.dms_window {
+            dms.top_single_mutants.truncate(max_dms_entries);
+            dms.top_double_mutants.truncate(max_dms_entries);
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 struct ProjectedMutatedSite {
     col_idx: usize,
@@ -324,6 +362,41 @@ impl HoistedClusterEpistasisTable {
             locked_columns_hex,
             top_single_mutants: single_mutants,
             top_double_mutants: double_mutants,
+        })
+    }
+
+    /// Evaluates any combination of single-construct fitness, batch construct leaderboard (`1..=128`),
+    /// and windowed in-silico DMS (`W <= 64`) against the hoisted table in a single cohesive pass.
+    pub fn evaluate_suite(
+        &self,
+        req: &HoistedConstructSuiteRequest<'_>,
+    ) -> anyhow::Result<HoistedConstructSuiteReport> {
+        let construct_fitness = match (req.include_single_fitness, req.base_residues) {
+            (true, Some(res)) => Some(self.evaluate_construct_residues(res)),
+            _ => None,
+        };
+        let (batch_evaluated_count, batch_leaderboard) = match req.batch_construct_seqs {
+            Some(seqs) if !seqs.is_empty() => {
+                let lb = self.evaluate_construct_batch(seqs)?;
+                let count = lb.len();
+                (Some(count), Some(lb))
+            }
+            _ => (None, None),
+        };
+        let dms_window = match req.dms_span_1idx {
+            Some([col_start, col_end]) => Some(self.scan_windowed_dms(
+                req.base_residues,
+                col_start,
+                col_end,
+                req.dms_top_k,
+            )?),
+            None => None,
+        };
+        Ok(HoistedConstructSuiteReport {
+            construct_fitness,
+            batch_evaluated_count,
+            batch_leaderboard,
+            dms_window,
         })
     }
 

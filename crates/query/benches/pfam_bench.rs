@@ -26,9 +26,8 @@ use pvault_query::reader::tree::{
     AsrSubstitutionModel, PhylogeneticTree, TreeBuildQuery, TreeNodeId, TreeNodeKind,
 };
 use pvault_query::reader::{
-    CentroidProfile, CladeConservationProfile, ClusterFacetFilter, MsaExportQuery, MsaHeaderFormat,
-    MsaProjectionMode, VaultConservationExt, VaultEpistasisExt, VaultExportExt, VaultLookupExt,
-    VaultSearchExt, VaultTreeExt,
+    CentroidProfile, CladeConservationProfile, MsaExportQuery, VaultConservationExt,
+    VaultEpistasisExt, VaultExportExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
 };
 use pvault_query::service::MetadataFilterSpec;
 use pvault_storage::backend::VaultStorage;
@@ -477,11 +476,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             let seed_reader = common::pfam_seed_reader();
             let q = MsaExportQuery {
                 cluster_id: cid0,
-                mode: MsaProjectionMode::CentroidAnchored,
-                filter: ClusterFacetFilter::default(),
-                cols: None,
-                max_rows: None,
-                header_format: MsaHeaderFormat::OrdinalSeqId,
+                ..Default::default()
             };
             b.iter(|| {
                 let rows = seed_reader
