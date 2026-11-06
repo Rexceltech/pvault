@@ -6,16 +6,16 @@ use super::dto::{
     MAX_CONTACT_PAIRS, ResidueContactQuery,
 };
 use super::p3d_join_cache::P3dJoinEntry;
-use crate::backend::VaultStorage;
-use crate::p3d::{
-    ChainLookupQuery, CrossTableJoinKey, EnsembleResolutionSource, P3dChainSelector,
-    P3dStructuralQueryInput, P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D,
-};
 use crate::reader::conservation::VaultConservationExt;
 use crate::reader::{StructureVaultSearchExt, VaultLookupExt};
 use core::num::{NonZeroU16, NonZeroU32};
 use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
 use pvault_core::types::{DatasetProvenance, MemberPos, P3dChainId, Residue, SeqHash64, SeqId};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{
+    ChainLookupQuery, CrossTableJoinKey, EnsembleResolutionSource, P3dChainSelector,
+    P3dStructuralQueryInput, P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D,
+};
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
@@ -52,7 +52,7 @@ fn has_structure_file_extension(s: &str) -> bool {
 impl<S: VaultStorage> VaultService<S> {
     #[inline]
     fn into_resolved_sequence_ensemble_3d(
-        resolved: crate::p3d::ResolvedP3dChain,
+        resolved: pvault_storage::p3d::ResolvedP3dChain,
     ) -> ResolvedSequenceEnsemble3D {
         ResolvedSequenceEnsemble3D {
             source: EnsembleResolutionSource::LinkedStructureVault {
@@ -141,7 +141,6 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         seq_id: SeqId,
         seq_residues: &[Residue],
-        _hinge_amplitude_rad: f32,
     ) -> anyhow::Result<ResolvedSequenceEnsemble3D> {
         let p3d = self.structure_vault.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -224,11 +223,7 @@ impl<S: VaultStorage> VaultService<S> {
         query: &Geometry3dQuery,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let seq_residues = self.reader.decode_sequence(query.seq_id)?;
-        let resolved_3d = self.resolve_sequence_ensemble_3d(
-            query.seq_id,
-            &seq_residues,
-            query.hinge_amplitude_rad,
-        )?;
+        let resolved_3d = self.resolve_sequence_ensemble_3d(query.seq_id, &seq_residues)?;
         let accession = self
             .reader
             .metadata()
@@ -287,11 +282,7 @@ impl<S: VaultStorage> VaultService<S> {
             .metadata()
             .get_header(seq_id)
             .unwrap_or_else(|_| (format!("seq_{}", seq_id.get()), String::new()));
-        let resolved_3d = self.resolve_sequence_ensemble_3d(
-            seq_id,
-            &seq_residues,
-            super::DEFAULT_HINGE_AMPLITUDE_RAD,
-        )?;
+        let resolved_3d = self.resolve_sequence_ensemble_3d(seq_id, &seq_residues)?;
         let frame = resolved_3d.ensemble.materialize_frame(state_idx)?;
         let prov = if let Some(ref p3d) = self.structure_vault {
             let hdr_prov = p3d.provenance();
@@ -325,14 +316,8 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         accession: &str,
         contact_pairs: Vec<ResidueContactQuery>,
-        hinge_amplitude_rad: f32,
     ) -> anyhow::Result<Geometry3dReportDto> {
-        self.measure_3d_by_accession_with_constellation(
-            accession,
-            contact_pairs,
-            hinge_amplitude_rad,
-            None,
-        )
+        self.measure_3d_by_accession_with_constellation(accession, contact_pairs, None)
     }
 
     /// Evaluates 3D geometry and an optional [`pvault_3d::ConstellationSpec`] by accession or domain slice.
@@ -340,13 +325,12 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         accession: &str,
         contact_pairs: Vec<ResidueContactQuery>,
-        hinge_amplitude_rad: f32,
         constellation: Option<pvault_3d::ConstellationSpec>,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let trimmed = accession.trim();
         // If there is an exact `.pvault` accession match (e.g. `DAG1_HUMAN/493-596`), use `measure_3d_geometry`.
         if let Some(seq_id) = self.reader.metadata().lookup_accession(trimmed) {
-            let mut query = Geometry3dQuery::new(seq_id, contact_pairs, hinge_amplitude_rad);
+            let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
             query.constellation = constellation;
             return self.measure_3d_geometry(&query);
         }
@@ -355,7 +339,6 @@ impl<S: VaultStorage> VaultService<S> {
             && let Ok(report) = p3d.measure_chain_geometry_with_constellation(
                 trimmed,
                 &contact_pairs,
-                hinge_amplitude_rad,
                 constellation.as_ref(),
             )
         {
@@ -366,7 +349,7 @@ impl<S: VaultStorage> VaultService<S> {
             .reader
             .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))?;
         if let Some(first) = recs.first() {
-            let mut query = Geometry3dQuery::new(first.seq_id, contact_pairs, hinge_amplitude_rad);
+            let mut query = Geometry3dQuery::new(first.seq_id, contact_pairs);
             query.constellation = constellation;
             return self.measure_3d_geometry(&query);
         }
@@ -489,11 +472,8 @@ impl<S: VaultStorage> VaultService<S> {
             })
         {
             let residues = self.reader.decode_sequence(seq_id)?;
-            if let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(
-                seq_id,
-                &residues,
-                super::DEFAULT_HINGE_AMPLITUDE_RAD,
-            ) && let Some(states_3di) = resolved_3d.states_3di
+            if let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(seq_id, &residues)
+                && let Some(states_3di) = resolved_3d.states_3di
             {
                 return p3d.search_3di_homologs(
                     P3dStructuralQueryInput::BySequenceAnd3Di {
@@ -730,7 +710,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn eval_constellation_candidate_batch(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         raw_ids: &[u32],
         spec: &pvault_3d::ConstellationSpec,
     ) -> anyhow::Result<Vec<(u32, bool, bool)>> {
@@ -785,7 +765,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn collect_candidate_p3d_entries_for_seq(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         seq_id: SeqId,
         run_entries: &mut Vec<P3dJoinEntry>,
         scratch_res: &mut Vec<Residue>,
@@ -826,7 +806,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn unpack_join_entry_residues(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         seq_id: SeqId,
         entry: P3dJoinEntry,
         span_len: u16,
@@ -853,7 +833,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn seq_matches_constellation_preds(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         seq_id: SeqId,
         preds: &[(&pvault_3d::ConstellationSpec, crate::dsl::PredicatePolarity)],
         run_entries: &mut Vec<P3dJoinEntry>,
@@ -934,7 +914,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn eval_seq_constellation_stages(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         seq_id: SeqId,
         spec: &pvault_3d::ConstellationSpec,
         run_entries: &mut Vec<P3dJoinEntry>,
@@ -985,7 +965,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn materialize_constellation_chain_hit(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         seq_id: SeqId,
         spec: &pvault_3d::ConstellationSpec,
         run_entries: &mut Vec<P3dJoinEntry>,
@@ -1046,7 +1026,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn collect_pvault_matches_for_stem(
         &self,
-        cursor: &mut crate::metadata::SortedStemJoinCursor<'_>,
+        cursor: &mut pvault_storage::metadata::SortedStemJoinCursor<'_>,
         stem: &str,
         span_len: u16,
         chain_id: P3dChainId,
@@ -1068,7 +1048,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn collect_pvault_matches_for_stem_with_target(
         &self,
-        cursor: &mut crate::metadata::SortedStemJoinCursor<'_>,
+        cursor: &mut pvault_storage::metadata::SortedStemJoinCursor<'_>,
         probe_prefix: &str,
         probe: P3dChainJoinProbe<'_>,
         out: &mut Vec<P3dJoinEntry>,
@@ -1292,7 +1272,7 @@ impl<S: VaultStorage> VaultService<S> {
         if order_len == 0
             || (matches!(
                 species_presence,
-                crate::metadata::SpeciesNamespacePresence::Absent
+                pvault_storage::metadata::SpeciesNamespacePresence::Absent
             ) && cfg.chains.len() > 256)
         {
             return;
@@ -1314,7 +1294,7 @@ impl<S: VaultStorage> VaultService<S> {
                         || sec.is_empty()
                         || (matches!(
                             species_presence,
-                            crate::metadata::SpeciesNamespacePresence::Absent
+                            pvault_storage::metadata::SpeciesNamespacePresence::Absent
                         ) && sec.contains('_'))
                     {
                         continue;
@@ -1450,7 +1430,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     pub(super) fn anchor_p3d_join_entries(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         chains: &[pvault_core::types::RawP3dChainEntry],
         matched_pairs: &mut Vec<P3dJoinEntry>,
     ) {
@@ -1478,7 +1458,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         chunk: &[P3dJoinEntry],
         chains: &[pvault_core::types::RawP3dChainEntry],
-        p3d_table: Option<&crate::p3d::P3dPackedResidueTable<'_>>,
+        p3d_table: Option<&pvault_storage::p3d::P3dPackedResidueTable<'_>>,
     ) -> Vec<P3dJoinEntry> {
         let mut out = Vec::with_capacity(chunk.len());
         let mut cluster_cache: Option<(
@@ -1583,11 +1563,11 @@ pub(super) enum UniRefAnchoringPolicy {
 
 #[derive(Copy, Clone)]
 pub(super) struct P3dSortedProbeSweepConfig<'a> {
-    pub(super) p3d_meta: &'a crate::metadata::MetadataIndex,
-    pub(super) pvault_meta: &'a crate::metadata::MetadataIndex,
+    pub(super) p3d_meta: &'a pvault_storage::metadata::MetadataIndex,
+    pub(super) pvault_meta: &'a pvault_storage::metadata::MetadataIndex,
     pub(super) chains: &'a [pvault_core::types::RawP3dChainEntry],
     pub(super) probe_uniref: bool,
-    pub(super) pipe_presence: crate::metadata::UniProtPipePrefixPresence,
+    pub(super) pipe_presence: pvault_storage::metadata::UniProtPipePrefixPresence,
     pub(super) probe_bare_stems: bool,
     pub(super) exclusively_uniref100: bool,
     pub(super) anchoring: UniRefAnchoringPolicy,
@@ -1622,11 +1602,11 @@ struct P3dChainJoinProbe<'a> {
 }
 
 struct PrimaryJoinBucketCursors<'a> {
-    uniref_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
-    sp_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
-    tr_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
-    stem_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
-    sec_cursor: Option<crate::metadata::SortedStemJoinCursor<'a>>,
+    uniref_cursor: Option<pvault_storage::metadata::SortedStemJoinCursor<'a>>,
+    sp_cursor: Option<pvault_storage::metadata::SortedStemJoinCursor<'a>>,
+    tr_cursor: Option<pvault_storage::metadata::SortedStemJoinCursor<'a>>,
+    stem_cursor: Option<pvault_storage::metadata::SortedStemJoinCursor<'a>>,
+    sec_cursor: Option<pvault_storage::metadata::SortedStemJoinCursor<'a>>,
     uniref_probe: String,
     pipe_probe: String,
     anchoring: UniRefAnchoringPolicy,
@@ -1637,20 +1617,20 @@ impl<'a> PrimaryJoinBucketCursors<'a> {
         Self {
             uniref_cursor: cfg
                 .probe_uniref
-                .then(|| crate::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
+                .then(|| pvault_storage::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
             sp_cursor: cfg
                 .pipe_presence
                 .has_sp_pipe
-                .then(|| crate::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
+                .then(|| pvault_storage::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
             tr_cursor: cfg
                 .pipe_presence
                 .has_tr_pipe
-                .then(|| crate::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
+                .then(|| pvault_storage::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
             stem_cursor: cfg
                 .probe_bare_stems
-                .then(|| crate::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
+                .then(|| pvault_storage::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
             sec_cursor: (!cfg.exclusively_uniref100)
-                .then(|| crate::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
+                .then(|| pvault_storage::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
             uniref_probe: String::new(),
             pipe_probe: String::new(),
             anchoring: cfg.anchoring,

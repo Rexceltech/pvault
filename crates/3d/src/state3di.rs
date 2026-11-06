@@ -229,25 +229,6 @@ fn project_descriptor_latent_4d_transposed(
     z
 }
 
-/// Evaluates the 4D latent embedding `z in R^4` of `desc` using `weights`.
-#[inline]
-#[must_use]
-pub fn project_descriptor_latent_4d(
-    desc: &Chiral3DiDescriptor,
-    weights: &VqVaeEncoderWeights,
-) -> [f32; VQVAE_LATENT_DIM] {
-    if std::ptr::eq(weights, &DEFAULT_3DI_VQVAE_WEIGHTS) {
-        project_descriptor_latent_4d_transposed(
-            desc,
-            weights,
-            &DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED,
-        )
-    } else {
-        let trans = AlignedTransposedVqVaeWeights::from_weights(weights);
-        project_descriptor_latent_4d_transposed(desc, weights, &trans)
-    }
-}
-
 #[inline]
 fn encode_descriptor_with_transposed_weights(
     desc: &Chiral3DiDescriptor,

@@ -278,11 +278,6 @@ impl VaultWriter {
     }
 
     #[inline]
-    pub const fn provenance_mut(&mut self) -> &mut Option<DatasetProvenance> {
-        &mut self.provenance
-    }
-
-    #[inline]
     #[must_use]
     pub const fn biological_content_digest(&self) -> Option<BiologicalContentDigest> {
         self.bio_accumulator.finalize()
@@ -501,15 +496,6 @@ impl VaultWriter {
 
         if ready_to_calibrate && ready_to_flush {
             self.flush_pending_clusters()?;
-        }
-        Ok(())
-    }
-
-    /// Appends a pre-built batch of clusters, coalescing them into `self.encode_batch`
-    /// (`64 MiB` / `16,384` clusters / `262,144` sequences) before launching a single Rayon encoding pass.
-    pub fn add_clusters_batch(&mut self, clusters: Vec<IngestCluster>) -> anyhow::Result<()> {
-        for cluster in clusters {
-            self.add_cluster(cluster)?;
         }
         Ok(())
     }

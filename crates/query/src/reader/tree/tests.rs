@@ -1,8 +1,8 @@
 use super::*;
-use crate::backend::LocalMmapStorage;
 use crate::reader::{VaultConservationExt, VaultEpistasisExt, VaultLookupExt};
-use crate::writer::VaultWriter;
 use pvault_core::types::TopologyMode;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
 

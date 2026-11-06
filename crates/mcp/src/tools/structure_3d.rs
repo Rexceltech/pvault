@@ -4,7 +4,7 @@ use crate::McpServer;
 use crate::protocol::{InspectClusterParams, Measure3dGeometryParams};
 use pvault_core::types::MemberPos;
 use pvault_query::reader::{ClusterSelector, TreeBuildQuery, TreeNodeId, VaultTreeExt};
-use pvault_query::service::{DEFAULT_HINGE_AMPLITUDE_RAD, Geometry3dQuery, ResidueContactQuery};
+use pvault_query::service::{Geometry3dQuery, ResidueContactQuery};
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
 
@@ -159,8 +159,7 @@ impl<S: VaultStorage> McpServer<S> {
                     );
                 }
                 let svc = self.service_for_vault(params.vault.as_deref())?;
-                let mut query =
-                    Geometry3dQuery::new(seq_id, contact_pairs, DEFAULT_HINGE_AMPLITUDE_RAD);
+                let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
                 query.constellation = parsed_constellation;
                 let dto = svc.measure_3d_geometry(&query)?;
                 (svc, dto)
@@ -172,7 +171,6 @@ impl<S: VaultStorage> McpServer<S> {
                     match cand_svc.measure_3d_by_accession_with_constellation(
                         acc,
                         contact_pairs.clone(),
-                        DEFAULT_HINGE_AMPLITUDE_RAD,
                         parsed_constellation.clone(),
                     ) {
                         Ok(d) => {

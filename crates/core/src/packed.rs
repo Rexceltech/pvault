@@ -330,19 +330,6 @@ pub fn pack_entropy_2bit(bins: &[EntropyBin]) -> Vec<u8> {
     out
 }
 
-/// Unpacks the 2-bit quantized column `EntropyBin` at `pos` in O(1) time.
-#[inline]
-#[must_use]
-pub fn unpack_entropy_at(packed: &[u8], pos: CentroidPos) -> EntropyBin {
-    let idx = pos.0 as usize;
-    let byte_idx = idx >> 2;
-    if byte_idx >= packed.len() {
-        return EntropyBin::Conserved;
-    }
-    let shift = (idx & 3) * 2;
-    EntropyBin::from_u2((packed[byte_idx] >> shift) & 0x03)
-}
-
 const ENTROPY_2BIT_BYTE_LUT: [[EntropyBin; 4]; 256] = {
     let mut table = [[EntropyBin::Conserved; 4]; 256];
     let mut b = 0usize;

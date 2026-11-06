@@ -1,7 +1,6 @@
 //! Federated Cross-Vault 4-Tier `WHERE` Metadata & Biophysical Filtering
 //! (`pvault_query::service::discovery::federated_filter`).
 
-use crate::backend::VaultStorage;
 use crate::dsl::{
     ClusterCountSource, FilterClusterSortOrder, FilterPageRequest, FilterSortOrder,
     FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
@@ -12,6 +11,7 @@ use crate::service::{
 };
 use bytes::Bytes;
 use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId};
+use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::BTreeMap;
@@ -751,10 +751,10 @@ fn materialize_vault_top_k_clusters_with_count<S: VaultStorage>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::LocalMmapStorage;
     use crate::reader::VaultReader;
-    use crate::writer::VaultWriter;
     use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::VaultWriter;
     use pvault_test_utils::parse_stockholm_stream;
     use std::io::Cursor;
     use std::sync::Arc;

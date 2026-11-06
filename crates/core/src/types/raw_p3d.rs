@@ -95,12 +95,6 @@ impl ResidueSpan {
 
     #[inline]
     #[must_use]
-    pub const fn full_sequence(seq_len: u16) -> Option<Self> {
-        Self::from_raw(0, seq_len)
-    }
-
-    #[inline]
-    #[must_use]
     pub const fn end_exclusive(self) -> u16 {
         self.start.0.saturating_add(self.len.get())
     }
@@ -224,18 +218,11 @@ pub enum P3dSectionKind {
 }
 
 impl P3dSectionKind {
-    /// Legacy section count for 6-section `.p3d` vaults prior to `Syncmer3DiIndex`.
-    pub const LEGACY_COUNT: usize = 6;
+    /// Number of primary section descriptors (`0..=5`) stored in `RawP3dHeader::section_descriptors`
+    /// prior to the trailing `syncmer_3di_descriptor` field.
+    pub const PRIMARY_DESCRIPTOR_COUNT: usize = 6;
     /// Current canonical section count (`7`, including `Syncmer3DiIndex`).
     pub const COUNT: usize = 7;
-    pub const LEGACY_ALL: [Self; 6] = [
-        Self::Header,
-        Self::ChainJoinDir,
-        Self::ConformationDir,
-        Self::State3DiArena,
-        Self::ChainMetadataArena,
-        Self::ConformationArena,
-    ];
     pub const ALL: [Self; 7] = [
         Self::Header,
         Self::ChainJoinDir,
@@ -524,8 +511,9 @@ pub enum Structure3dColumnId {
 }
 
 impl Structure3dColumnId {
-    /// Number of `u8` columns stored in `RawSoaStructure3dHeader::u8_col_offsets` (`0..6`).
-    pub const LEGACY_U8_COUNT: usize = 6;
+    /// Number of base `u8` columns (`0..6`) stored in `RawSoaStructure3dHeader::u8_col_offsets`
+    /// prior to `license_col_offset`.
+    pub const BASE_U8_COL_COUNT: usize = 6;
     /// Total number of `u8` columns including `LicenseKind` (`7`).
     pub const COUNT: usize = 7;
     pub const ALL: [Self; 7] = [
@@ -561,7 +549,7 @@ impl Structure3dColumnId {
 pub struct RawSoaStructure3dHeader {
     pub magic: [u8; 8],
     pub num_chains: u64,
-    pub u8_col_offsets: [u32; Structure3dColumnId::LEGACY_U8_COUNT],
+    pub u8_col_offsets: [u32; Structure3dColumnId::BASE_U8_COL_COUNT],
     pub resolution_offset: u32,
     pub conf_count_offset: u32,
     pub license_col_offset: u32,
@@ -602,7 +590,7 @@ pub const fn expected_legacy_soa_structure3d_byte_len(num_chains: usize) -> usiz
     let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
     let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
     core::mem::size_of::<RawSoaStructure3dHeader>()
-        + (Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes)
+        + (Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes)
         + (2 * u16_col_bytes)
 }
 
@@ -1555,6 +1543,41 @@ impl<'a> SoaStructure3dView<'a> {
         out.into_iter().map(|(_, dto)| dto).collect()
     }
 
+    /// Aggregates per-license chain counts in a single contiguous byte-array pass over
+    /// `Structure3dColumnId::LicenseKind` (or derives them in $O(1)$ across `StructureSource::ALL`
+    /// from [`Self::summarize_sources`] when `has_explicit_license_col` is false).
+    #[must_use]
+    pub fn summarize_licenses(&self) -> Vec<(LicenseKind, u64)> {
+        let mut counts = [0u64; 256];
+        if self.has_explicit_license_col {
+            let lic_col = self.u8_columns[Structure3dColumnId::LicenseKind.as_usize()];
+            let src_col = self.u8_columns[Structure3dColumnId::SourceKind.as_usize()];
+            for (&raw_lic, &raw_src) in lic_col.iter().zip(src_col.iter()) {
+                let effective = if raw_lic != 0 {
+                    raw_lic
+                } else {
+                    StructureSource::from_u8(raw_src)
+                        .unwrap_or(StructureSource::Custom)
+                        .default_license_kind()
+                        .as_u8()
+                };
+                counts[usize::from(effective)] += 1;
+            }
+        } else {
+            for dto in self.summarize_sources() {
+                counts[usize::from(dto.license_kind.as_u8())] += dto.chain_count;
+            }
+        }
+        let mut out = Vec::new();
+        for lic in LicenseKind::ALL {
+            let cnt = counts[usize::from(lic.as_u8())];
+            if cnt > 0 {
+                out.push((lic, cnt));
+            }
+        }
+        out
+    }
+
     /// Returns the raw `LicenseKind` discriminant (`1..=255`) for `chain_idx`, transparently
     /// deriving from `source_kind` on legacy 6-column `.p3d` vaults (`license_col_offset == 0`).
     #[inline]
@@ -1677,18 +1700,6 @@ impl RawConformationEntry {
         ShardId::new(self.frame_shard_id)
     }
 
-    /// Splits a 32-bit conformation extent byte length into `(frame_byte_len_lo, reserved_with_hi16)`
-    ///, preserving the 32-byte `#[repr(C, align(32))]` `Pod` layout while
-    /// supporting giant protein frames (`> 65,535 B`).
-    #[inline]
-    #[must_use]
-    pub const fn encode_frame_byte_len(len: u32) -> (u16, [u8; 8]) {
-        let lo = (len & 0xFFFF) as u16;
-        let hi = (len >> 16) as u16;
-        let hi_bytes = hi.to_le_bytes();
-        (lo, [hi_bytes[0], hi_bytes[1], 0, 0, 0, 0, 0, 0])
-    }
-
     /// Splits a 32-bit conformation extent byte length and per-chain [`LicenseKind`] into
     /// `(frame_byte_len_lo, reserved_with_hi16_and_license)` (`reserved[2] = license.as_u8()`).
     #[inline]
@@ -1792,7 +1803,7 @@ mod tests {
         let col_stride = aligned_p3d_u8_col_byte_len(num_chains);
         let hdr_len = core::mem::size_of::<RawSoaStructure3dHeader>();
         let u16_stride = aligned_p3d_u16_col_byte_len(num_chains);
-        let mut u8_col_offsets = [0u32; Structure3dColumnId::LEGACY_U8_COUNT];
+        let mut u8_col_offsets = [0u32; Structure3dColumnId::BASE_U8_COL_COUNT];
         for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
             *slot = u32::try_from(hdr_len + i * col_stride).expect("fits");
         }
@@ -1826,6 +1837,11 @@ mod tests {
         assert_eq!(
             v_full.cofactors.contact_chain_ids,
             v_fast.cofactors.contact_chain_ids
+        );
+        assert_eq!(
+            v_full.summarize_licenses(),
+            vec![(LicenseKind::Cc0PublicDomain, 4)],
+            "Unannotated license column bytes (0) must fall back to source default (WwPdb -> CC0-1.0)"
         );
     }
 }

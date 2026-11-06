@@ -1,8 +1,6 @@
 //! Federated Cross-Vault Discovery, Motif Scanning, Homology Search & 3Di Search
 //! (`pvault_query::service::discovery::federated`).
 
-use crate::backend::VaultStorage;
-use crate::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use crate::prosite::PrositePattern;
 use crate::reader::{HomologSearchParams, LookupQuery, PrositeScanMode, ProteinDomainArchitecture};
 use crate::service::{
@@ -11,6 +9,8 @@ use crate::service::{
 };
 use pvault_core::search::{HomologSearchPassMode, compute_karlin_altschul_stats};
 use pvault_core::types::{SeqId, TaxId};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -590,7 +590,7 @@ pub fn federated_search_3di_by_query_str<S: VaultStorage, N: AsRef<str> + Sync>(
             .par_iter()
             .map(|svc| {
                 svc.search_3di_homologs(
-                    crate::p3d::P3dStructuralQueryInput::BySequenceAnd3Di {
+                    pvault_storage::p3d::P3dStructuralQueryInput::BySequenceAnd3Di {
                         residues: &inline.residues,
                         states_3di: &inline.states_3di,
                         query_frame: Some(&inline.frame),

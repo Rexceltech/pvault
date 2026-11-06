@@ -1,13 +1,13 @@
 //! Clade Conservation, Effective MSA Depth (`Neff`), & Zero-Shot Epistatic DMS Engine
 //! (`pvault_query::reader::conservation`).
 
-use crate::backend::VaultStorage;
 use crate::reader::VaultReader;
 use pvault_codec::delta_codec::{DeltaDecodeContext, accumulate_record_column_counts_with_lut};
 use pvault_core::blosum::BLOSUM62_BG_PROBS;
 use pvault_core::types::{
     CentroidPos, ClusterId, ClusterMemberRole, IdentityBucket, LogoResidueCount, Residue, SeqId,
 };
+use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -487,7 +487,7 @@ fn fold_reduce_cluster_column_counts<S: VaultStorage>(
     let tables = &view.header().global_rans_cdfs;
     let luts = reader.decode_luts();
 
-    let min_grain = crate::config::PvaultResourceConfig::global()
+    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
         .rayon_grain_for_centroid_len(c_len);
 
@@ -542,9 +542,9 @@ fn fold_reduce_cluster_column_counts<S: VaultStorage>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::LocalMmapStorage;
-    use crate::writer::VaultWriter;
     use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::VaultWriter;
     use pvault_test_utils::parse_stockholm_stream;
     use std::fmt::Write as _;
     use std::io::Cursor;

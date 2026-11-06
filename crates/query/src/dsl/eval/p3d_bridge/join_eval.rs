@@ -6,11 +6,11 @@ use pvault_storage::metadata::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use crate::backend::VaultStorage;
 use crate::dsl::ast::FieldPredicate;
-use crate::p3d::CrossTableJoinKey;
 use crate::reader::CentroidProfile;
 use crate::service::{P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, VaultService};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::CrossTableJoinKey;
 
 use super::bitset::{ChainPassBitset, ColdChainMemo, P3dPredicateSplit};
 use super::{P3dBaseGuarantee, P3dCandidateScope};
@@ -20,7 +20,7 @@ const PARALLEL_JOIN_PROJECTION_MIN_ENTRIES: usize = 65_536;
 impl<S: VaultStorage> VaultService<S> {
     fn eval_fused_p3d_predicates_cached_join(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         join_idx: &crate::service::P3dJoinIndex,
         base: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
@@ -165,7 +165,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn eval_coindexed_p3d_predicates(
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         candidates: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
     ) -> RoaringBitmap {
@@ -196,7 +196,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn eval_small_vault_p3d_fallback(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         cached_p3d: Option<&crate::service::P3dJoinIndex>,
         candidates: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
@@ -386,7 +386,7 @@ fn partition_raw_chunks_by_roaring_container(chunks: &[[u8; 12]]) -> Vec<&[[u8; 
 }
 
 fn project_constrained_with_3d(
-    p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
     soa: &pvault_core::types::SoaStructure3dView<'_>,
     split: &P3dPredicateSplit<'_>,

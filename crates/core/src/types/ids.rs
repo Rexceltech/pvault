@@ -403,10 +403,6 @@ pub enum StructureSource {
     Custom = 254,
 }
 
-#[expect(
-    non_upper_case_globals,
-    reason = "Backward-compatible PascalCase enum variant aliases"
-)]
 impl StructureSource {
     /// All canonical `StructureSource` variants in deterministic order.
     pub const ALL: [Self; 8] = [
@@ -419,13 +415,6 @@ impl StructureSource {
         Self::AlphaFold3,
         Self::Custom,
     ];
-
-    /// Backward-compatible alias for [`Self::WwPdb`].
-    pub const Experimental: Self = Self::WwPdb;
-    /// Backward-compatible alias for [`Self::AfdbSwissProt`].
-    pub const Af3OrBoltz2: Self = Self::AfdbSwissProt;
-    /// Backward-compatible alias for [`Self::AfdbSwissProt`].
-    pub const AlphaFoldDb: Self = Self::AfdbSwissProt;
 
     #[inline]
     #[must_use]
@@ -470,20 +459,6 @@ impl StructureSource {
     #[must_use]
     pub const fn is_experimental(self) -> bool {
         matches!(self, Self::WwPdb | Self::Scope40)
-    }
-
-    /// Returns `true` if the structure is a computational prediction (`Afdb*`, `EsmFold`, `BoltzOpenFold`, `AlphaFold3`).
-    #[inline]
-    #[must_use]
-    pub const fn is_predicted(self) -> bool {
-        matches!(
-            self,
-            Self::AfdbSwissProt
-                | Self::AfdbProteome
-                | Self::EsmFold
-                | Self::BoltzOpenFold
-                | Self::AlphaFold3
-        )
     }
 
     /// Returns `true` if the structure belongs to an `AlphaFold` Protein Structure Database release.

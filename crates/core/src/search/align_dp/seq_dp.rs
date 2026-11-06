@@ -127,31 +127,6 @@ pub fn align_query_to_centroid_with_seq_options(
     (aln.pct_id >= opts.min_pct_id && aln.score >= opts.min_score).then_some(aln)
 }
 
-/// Aligns `query` against the unpacked centroid currently stored in `scratch.target_aa`
-/// without cloning or reallocating `scratch.target_aa`.
-#[must_use]
-pub fn align_query_to_scratch_target_with_options(
-    query: &[Residue],
-    min_pct_id: u8,
-    comp_bias: CompositionBiasMode,
-    scoring_mode: ScoringMode,
-    centroid_entropy_bins: Option<&[EntropyBin]>,
-    scratch: &mut AlignerScratch,
-) -> Option<CentroidAlignment> {
-    align_query_to_scratch_target_with_score_floor(
-        query,
-        SeqAlignmentOptions {
-            min_pct_id,
-            min_score: i32::MIN,
-            comp_bias,
-            scoring_mode,
-            centroid_entropy_bins,
-            precomputed_comp_bias: None,
-        },
-        scratch,
-    )
-}
-
 /// Aligns `query` against `scratch.target_aa` with explicit [`SeqAlignmentOptions`].
 #[must_use]
 pub fn align_query_to_scratch_target_with_score_floor(

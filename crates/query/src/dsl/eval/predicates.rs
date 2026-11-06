@@ -5,12 +5,12 @@ use pvault_core::types::{ClusterId, FamilyId, PfamTier, ProteinExistence, SeqId,
 use pvault_storage::metadata::{FamilyMappingMode, MonotonicRunBitmap, RoaringKeyRange};
 use roaring::{MultiOps, RoaringBitmap};
 
-use crate::backend::VaultStorage;
 use crate::dsl::ast::{
     ArchPattern, ArchTarget, CompOp, DEFAULT_ARCH_MIN_LINKER_GAP, FieldPredicate,
     FusedDescriptionPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
 use crate::service::VaultService;
+use pvault_storage::backend::VaultStorage;
 
 enum CompiledArchTarget {
     Wildcard,

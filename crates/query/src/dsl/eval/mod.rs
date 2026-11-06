@@ -4,8 +4,8 @@
 //! - `INV-TIER-ORDER`: Conjunctions (`AND`) sort and evaluate children in strict ascending cost tier
 //!   (`Tier 0 -> Tier 1 -> Tier 2 -> Tier 3B -> Tier 3A`), short-circuiting immediately when the
 //!   running candidate `RoaringBitmap` becomes empty.
-//! - `INV-BIOPHYS-GUARD`: Tier-3A exact-member evaluation checks `candidate.len() <= MAX_EXACT_BIOPHYSICS_CANDIDATES`
-//!   (`262,144`) before touching `DeltaArena`, and groups candidates by cluster so each cluster's
+//! - `INV-BIOPHYS-GUARD`: Tier-3A exact-member evaluation checks `candidate.len() <= MAX_EXACT_MOTIF_DELTA_CANDIDATES`
+//!   (`2,097,152`) before touching `DeltaArena`, and groups candidates by cluster so each cluster's
 //!   centroid and delta block are read at most once.
 //! - `INV-FILTER-PAGINATION`: Materializes `[offset .. offset + limit)` via `RoaringBitmap::select(rank)`.
 
@@ -25,9 +25,9 @@ use super::ast::{
     FilteredSeqRecordDto, MAX_SORT_WINDOW,
 };
 use super::optimizer::optimize_filter_expr;
-use crate::backend::VaultStorage;
 use crate::reader::CentroidProfile;
 use crate::service::{MetadataFilterReport, MetadataFilterSummaryDto, TaxonCountDto, VaultService};
+use pvault_storage::backend::VaultStorage;
 
 /// Indicates whether [`VaultService::build_filter_report_from_bitmap_with_cluster_count`]
 /// should compute the matched cluster count from `ClusterDir` or reuse a caller-supplied count.
@@ -690,7 +690,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         seq_id: SeqId,
         p3d_bridge: Option<&(
-            crate::p3d::P3dPackedResidueTable<'_>,
+            pvault_storage::p3d::P3dPackedResidueTable<'_>,
             &crate::service::P3dJoinIndex,
         )>,
         is_monotonic: bool,

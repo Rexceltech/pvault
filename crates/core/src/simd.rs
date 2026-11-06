@@ -1474,23 +1474,6 @@ pub fn first_mismatch_offset(a: &[u8], b: &[u8]) -> usize {
     n
 }
 
-/// Returns the index of the first differing `Residue` between `a` and `b` (or `a.len().min(b.len())`
-/// if all residues match).
-#[inline]
-#[must_use]
-pub fn first_residue_mismatch_offset(a: &[Residue], b: &[Residue]) -> usize {
-    // SAFETY: `Residue` is `#[repr(u8)]` (`size_of::<Residue>() == 1`, `align_of::<Residue>() == 1`)
-    // with no uninitialized padding bytes. Reinterpreting `&[Residue]` as `&[u8]` of the exact same
-    // length and lifetime is sound.
-    let (a_bytes, b_bytes) = unsafe {
-        (
-            core::slice::from_raw_parts(a.as_ptr().cast::<u8>(), a.len()),
-            core::slice::from_raw_parts(b.as_ptr().cast::<u8>(), b.len()),
-        )
-    };
-    first_mismatch_offset(a_bytes, b_bytes)
-}
-
 // ============================================================================
 // Cross-ISA Cluster Biophysics Envelope Reduction (`minmax_raw_seq_biophys`)
 // ============================================================================
@@ -1514,28 +1497,6 @@ pub fn minmax_raw_seq_biophys(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawS
 // ============================================================================
 // Phase 2: 32-Wide AVX2 & 8-Wide SWAR Columnar Biophysics Range Kernels (`INV-P2-SOA-SIMD`)
 // ============================================================================
-
-/// Scalar reference implementation evaluating an inclusive unsigned byte interval `[lo, hi]`
-/// across up to 64 contiguous bytes of `col`, returning a `u64` bitmask where bit `k` is `1`
-/// iff `lo <= col[k] <= hi`.
-#[inline]
-#[must_use]
-pub const fn eval_u8_range_mask64_scalar(col: &[u8], lo: u8, hi: u8) -> u64 {
-    if lo > hi {
-        return 0;
-    }
-    let n = if col.len() < 64 { col.len() } else { 64 };
-    let mut mask = 0u64;
-    let mut i = 0usize;
-    while i < n {
-        let b = col[i];
-        if b >= lo && b <= hi {
-            mask |= 1u64 << i;
-        }
-        i += 1;
-    }
-    mask
-}
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
@@ -2674,13 +2635,6 @@ impl SmallClassCodes {
                     | packed_12x_5bit_lane_eq_mask(w60, self.codes[3])
             }
         }
-    }
-
-    /// Checks in parallel across 12 5-bit lanes (`60 bits`) whether any lane matches any code in `self`.
-    #[inline]
-    #[must_use]
-    pub const fn has_lane12_eq(self, w60: u64) -> bool {
-        self.lane12_eq_mask(w60) != 0
     }
 
     /// Computes an exact 8-lane bitmask on a packed 40-bit (`8 x 5-bit` lane) word `w` where bit

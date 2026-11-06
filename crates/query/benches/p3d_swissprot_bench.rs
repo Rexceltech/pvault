@@ -206,7 +206,6 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
                 .measure_chain_geometry_by_selector(
                     black_box(P3dChainSelector::ByChainId(fx.cid)),
                     black_box(&contact_pairs),
-                    0.25,
                 )
                 .expect("measure_chain_geometry_by_selector");
             black_box(rep.pair_distances.len())
@@ -359,9 +358,7 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
                 .filter_map(SeqId::new)
                 .find_map(|sid| {
                     let res = seed_svc.reader().decode_sequence(sid).ok()?;
-                    let _ = seed_svc
-                        .resolve_sequence_ensemble_3d(sid, &res, 0.25)
-                        .ok()?;
+                    let _ = seed_svc.resolve_sequence_ensemble_3d(sid, &res).ok()?;
                     Some((sid, res))
                 })
                 .expect("at least one 3D ensemble sequence in pfam_a");
@@ -370,7 +367,6 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
                     .resolve_sequence_ensemble_3d(
                         black_box(target_seq_id),
                         black_box(&target_residues),
-                        0.25,
                     )
                     .expect("resolve_sequence_ensemble_3d");
                 black_box(resolved.states_3di.as_ref().map_or(0, Vec::len))

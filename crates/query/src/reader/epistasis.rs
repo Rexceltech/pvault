@@ -1,7 +1,6 @@
 //! Zero-Shot Epistatic DMS & APC-Corrected Mutual Information Engine
 //! (`pvault_query::reader::epistasis`).
 
-use crate::backend::VaultStorage;
 use crate::reader::VaultReader;
 use crate::reader::conservation::{
     CladeConservationProfile, ColumnEpistasisCoupling, ColumnEpistasisReport,
@@ -15,6 +14,7 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{CentroidPos, ClusterId, ClusterMemberRole, Residue, SeqId};
+use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 
 /// Maximum number of cluster member rows sampled into a [`HoistedClusterEpistasisTable`] (`RM-43`).
@@ -1912,9 +1912,9 @@ fn select_top_apc_couplings_from_mi_matrix(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::LocalMmapStorage;
-    use crate::writer::VaultWriter;
     use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::VaultWriter;
     use pvault_test_utils::parse_stockholm_stream;
     use std::fmt::Write as _;
     use std::io::Cursor;

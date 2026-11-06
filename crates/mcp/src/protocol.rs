@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0 Envelopes, Niche-Optimized Domain ADTs, and 8-Tool Schema Definitions (`pvault_mcp::protocol`).
 
-use pvault_core::types::{CentroidPos, ColumnWindow, Percentage, Residue};
+use pvault_core::types::{Percentage, Residue};
 use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
 use pvault_query::dsl::{
     FilterBiophysicsMode, FilterDescriptionPolicy, FilterRecordProjection, FilterSortOrder,
@@ -967,32 +967,6 @@ impl MaterializeMsaParams {
                     sdp_constraints,
                 })
             }
-        }
-    }
-
-    /// Resolves `(col_start, col_len)` against `centroid_len`.
-    pub fn resolve_column_window(
-        col_start: Option<u16>,
-        col_len: Option<u16>,
-        centroid_len: u16,
-    ) -> anyhow::Result<Option<ColumnWindow>> {
-        match (col_start, col_len) {
-            (Some(s), Some(l)) => Ok(Some(
-                ColumnWindow::from_raw(CentroidPos(s), l)
-                    .ok_or_else(|| anyhow::anyhow!("col_len must be > 0"))?,
-            )),
-            (Some(s), None) => {
-                let rem = centroid_len.saturating_sub(s);
-                Ok(Some(
-                    ColumnWindow::from_raw(CentroidPos(s), rem)
-                        .ok_or_else(|| anyhow::anyhow!("col_start out of centroid bounds"))?,
-                ))
-            }
-            (None, Some(l)) => Ok(Some(
-                ColumnWindow::from_raw(CentroidPos(0), l)
-                    .ok_or_else(|| anyhow::anyhow!("col_len must be > 0"))?,
-            )),
-            (None, None) => Ok(None),
         }
     }
 }

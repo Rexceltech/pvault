@@ -10,10 +10,10 @@ use pvault_core::types::{ClusterId, Residue, SeqHash64, SeqId};
 use pvault_storage::metadata::MonotonicRunBitmap;
 use roaring::RoaringBitmap;
 
-use crate::backend::VaultStorage;
-use crate::p3d::CrossTableJoinKey;
 use crate::reader::CentroidProfile;
 use crate::service::{ConformationFilter, VaultService};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::CrossTableJoinKey;
 
 /// Pre-condition guarantee on `base` passed to [`P3dCandidateScope::resolve`] (`INV-P3D-KNOWN-ACC-SUBSET-12`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

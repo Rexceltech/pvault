@@ -13,7 +13,6 @@ use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, Thr
 use pvault_ingest::a3m_ingest::IngestFormat;
 use pvault_query::colabfold::ParalogPairingStrategy;
 use pvault_query::reader::{ClusterSelector, MsaHeaderFormat};
-use pvault_query::service::DEFAULT_HINGE_AMPLITUDE_RAD;
 use pvault_storage::config::{CliResourceOverrides, PvaultResourceConfig};
 use pvault_storage::metadata::HeaderPageCodec;
 use pvault_storage::runtime::init_rayon_pool;
@@ -664,9 +663,6 @@ pub(crate) struct Measure3dArgs {
     /// Maximum matched chains to display in batch `--constellation` mode
     #[arg(short, long, default_value_t = 25)]
     pub(crate) limit: usize,
-    /// Hinge perturbation amplitude in radians (`0.0..=1.5`)
-    #[arg(long, default_value_t = DEFAULT_HINGE_AMPLITUDE_RAD)]
-    pub(crate) hinge_rad: f32,
     /// Emit structured JSON output
     #[arg(long)]
     pub(crate) json: bool,

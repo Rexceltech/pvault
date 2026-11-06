@@ -6,17 +6,17 @@ mod filter;
 mod p3d_join;
 
 use super::*;
-use crate::backend::LocalMmapStorage;
-use crate::metadata::FamilyMappingMode;
-use crate::p3d::{CrossTableJoinKey, EnsembleResolutionSource};
 use crate::reader::{ClusterSelector, LookupQuery};
-use crate::writer::VaultWriter;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::types::{
     ClusterId, MemberPos, Percentage, Residue, SectionKind, SeqHash64, TaxId, TopologyMode,
 };
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::metadata::FamilyMappingMode;
+use pvault_storage::p3d::{CrossTableJoinKey, EnsembleResolutionSource};
+use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::f32::consts::PI;
 use std::io::Cursor;
@@ -140,7 +140,7 @@ fn test_vault_service_inspect_overview_filter_and_3d_geometry() -> anyhow::Resul
     assert!(filter_rep.summary.records[0].biophysics.pi > 3.0);
 
     let pairs = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:5,2:12")?;
-    let geo_q = Geometry3dQuery::new(SeqId::new(0).unwrap(), pairs, DEFAULT_HINGE_AMPLITUDE_RAD);
+    let geo_q = Geometry3dQuery::new(SeqId::new(0).unwrap(), pairs);
     assert!(
         service.measure_3d_geometry(&geo_q).is_err(),
         "measure_3d_geometry must fail fast when no .p3d structure vault is attached (INV-AUTHENTIC-3D-ONLY)"
@@ -276,9 +276,11 @@ fn test_identity_cluster_centroid_family_mode_and_pure1d_layout() -> anyhow::Res
     reason = "End-to-end integration test across .pvault + .p3d cross-table join and domain service methods"
 )]
 fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<()> {
-    use crate::p3d::{P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter};
     use core::num::NonZeroU16;
     use pvault_core::types::{ExperimentalResolution, P3dChainId, ResidueSpan, StructureSource};
+    use pvault_storage::p3d::{
+        P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter,
+    };
 
     let sto = "# STOCKHOLM 1.0\n#=GF ID TestJoinFam\n#=GF AC PF00888.1\n#=GS P99901/1-20 DE TaxID=9606 Human rep\n#=GS P99902/1-20 DE TaxID=10090 Mouse member\nP99901/1-20 ACDEFGHIKLMNPQRSTVWY\nP99902/1-20 ACDEFGHIKLMNPQRSTVWF\n//\n";
     let tmp = tempfile::tempdir()?;
@@ -313,14 +315,14 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
         residues: seq0_residues.clone(),
         span,
         resolution: Some(res),
-        source: StructureSource::Experimental,
+        source: StructureSource::WwPdb,
         mean_plddt: 95,
         states_3di,
         state0_frame: ens0.state0.clone(),
         variants: vec![P3dVariantInput {
             delta: ens0.variant_deltas[0].clone(),
             condition_dict_id: 7,
-            source: StructureSource::Experimental,
+            source: StructureSource::WwPdb,
             mean_plddt: 94,
         }],
         bound_cofactors: Vec::new(),
@@ -357,7 +359,7 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     // Verify Pfam domain sub-segment slicing via secondary UniProt entry code (`TEST1_HUMAN/3-14`)
     let domain_slice = &seq0_residues[2..14];
     let domain_resolved = p3d_reader
-        .resolve_and_load_matching_chain(crate::p3d::ChainLookupQuery {
+        .resolve_and_load_matching_chain(pvault_storage::p3d::ChainLookupQuery {
             seq_hash: SeqHash64::compute(domain_slice),
             accession: Some("TEST1_HUMAN/3-14"),
             target_residues: domain_slice,
@@ -368,8 +370,7 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     assert_eq!(domain_resolved.states_3di.len(), domain_slice.len());
 
     let service = VaultService::new(pvault_reader).with_structure_vault(p3d_reader);
-    let resolved_ens =
-        service.resolve_sequence_ensemble_3d(seq0, &seq0_residues, DEFAULT_HINGE_AMPLITUDE_RAD)?;
+    let resolved_ens = service.resolve_sequence_ensemble_3d(seq0, &seq0_residues)?;
     assert_eq!(
         resolved_ens.source,
         EnsembleResolutionSource::LinkedStructureVault { chain_id: cid }
@@ -385,7 +386,7 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
     assert!(filter_with_3d.bitmap.contains(0));
 
     let pairs = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:5,2:12")?;
-    let geo_q = Geometry3dQuery::new(seq0, pairs, DEFAULT_HINGE_AMPLITUDE_RAD);
+    let geo_q = Geometry3dQuery::new(seq0, pairs);
     let geo = service.measure_3d_geometry(&geo_q)?;
     assert_eq!(geo.seq_id, 0);
     let comp = geo.conformation_comparison.unwrap();

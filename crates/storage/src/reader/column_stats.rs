@@ -298,7 +298,7 @@ mod tests {
             tax_id: TaxId::new(9606),
             span,
             resolution: None,
-            source: StructureSource::Af3OrBoltz2,
+            source: StructureSource::AfdbSwissProt,
             mean_plddt: 92,
             residues: centroid,
             states_3di,

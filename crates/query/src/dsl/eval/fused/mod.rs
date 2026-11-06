@@ -7,9 +7,9 @@ mod plan;
 use pvault_core::biophysics::CompiledBiophysPredicate;
 use roaring::RoaringBitmap;
 
-use crate::backend::VaultStorage;
 use crate::dsl::ast::FilterExpr;
 use crate::service::VaultService;
+use pvault_storage::backend::VaultStorage;
 
 use self::motif_eval::{ExactMemberPass3ASpec, ExactMotifScanScope};
 use self::plan::{FusedAndPlan, collect_and_conjuncts};

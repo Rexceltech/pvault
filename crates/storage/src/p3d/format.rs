@@ -137,7 +137,7 @@ pub struct RawP3dHeader {
     pub flags: u64,
     pub num_chains: u64,
     pub num_conformations: u64,
-    pub section_descriptors: [RawSectionDescriptor; P3dSectionKind::LEGACY_COUNT],
+    pub section_descriptors: [RawSectionDescriptor; P3dSectionKind::PRIMARY_DESCRIPTOR_COUNT],
     pub global_rans_cdfs: FrozenStaticCdfTables,
     pub syncmer_3di_descriptor: RawSectionDescriptor,
 }
@@ -1384,19 +1384,19 @@ mod tests {
         let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
         let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
         let base_off = core::mem::size_of::<RawSoaStructure3dHeader>();
-        let mut u8_col_offsets = [0u32; Structure3dColumnId::LEGACY_U8_COUNT];
+        let mut u8_col_offsets = [0u32; Structure3dColumnId::BASE_U8_COL_COUNT];
         for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
             *slot = u32::try_from(base_off + i * u8_col_bytes).expect("fits in u32");
         }
         let resolution_offset =
-            u32::try_from(base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes)
+            u32::try_from(base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes)
                 .expect("fits in u32");
         let conf_count_offset = u32::try_from(
-            base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes + u16_col_bytes,
+            base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + u16_col_bytes,
         )
         .expect("fits in u32");
         let license_col_offset = u32::try_from(
-            base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes + 2 * u16_col_bytes,
+            base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
         )
         .expect("fits in u32");
         let soa_hdr = RawSoaStructure3dHeader {
@@ -1545,7 +1545,8 @@ mod tests {
         let mut sidecar = SidecarHeader {
             sidecar_magic: PV3D_SIDECAR_MAGIC,
             sidecar_kind: SidecarKind::Structure3d.as_u16(),
-            section_count: u16::try_from(P3dSectionKind::LEGACY_COUNT).expect("fits in u16"),
+            section_count: u16::try_from(P3dSectionKind::PRIMARY_DESCRIPTOR_COUNT)
+                .expect("fits in u16"),
             parent_p1d_crc32c: 0,
             parent_dataset_uuid: [0; 16],
             expected_num_seqs: u32::try_from(num_chains).expect("fits in u32"),

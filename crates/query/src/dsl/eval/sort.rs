@@ -32,7 +32,7 @@ use pvault_storage::reader::{
 use roaring::RoaringBitmap;
 
 use super::super::ast::FilterSortOrder;
-use crate::metadata::MetadataIndex;
+use pvault_storage::metadata::MetadataIndex;
 
 /// Bounded top-$K$ pagination window parameters (`k = offset + take_count`).
 #[derive(Copy, Clone, Debug)]

@@ -17,13 +17,11 @@ pub use crate::dsl::{
     ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, DistanceConstraintSpec, EvalCostTier,
     FieldPredicate, FilterClusterSortOrder, FilterExpr, FilterHistogramPolicy, FilterPageRequest,
     FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
-    MAX_EXACT_BIOPHYSICS_CANDIDATES, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES,
-    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
-    MAX_WHERE_LEN, NumericPredicate, PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate,
-    Structure3dMetric,
+    MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_MOTIF_CANDIDATES,
+    MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
+    MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate, PredicatePolarity,
+    ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
 };
-pub use crate::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 pub use crate::reader::PrositeScanMode;
 pub use catalog::{
     ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,
@@ -38,14 +36,14 @@ pub use discovery::{
 };
 pub use dto::{
     ClusterInspectionDto, ConformationComparisonDto, ConformationFilter, ConservedColumnDto,
-    ConstellationBatchReportDto, ConstellationChainHitDto, DEFAULT_HINGE_AMPLITUDE_RAD,
-    FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto, HomologClusterHitDto,
-    HomologSearchDto, HomologSortOrder, InspectSelector, LengthWindow, MAX_CONTACT_PAIRS,
-    Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
-    MotifSpanDto, PrositeSampleHitDto, PrositeSearchDto, ResidueContactMeasurementDto,
-    ResidueContactQuery, SearchResultWithBitmap, SequenceLookupRecordDto, StoredEnsemble3D,
-    TaxonCountDto, VaultOverviewDto, VaultSectionDto,
+    ConstellationBatchReportDto, ConstellationChainHitDto, FederatedDedupMode, Geometry3dQuery,
+    Geometry3dReportDto, HomologClusterHitDto, HomologSearchDto, HomologSortOrder, InspectSelector,
+    LengthWindow, MAX_CONTACT_PAIRS, Measure3dTarget, MetadataFilterReport, MetadataFilterSpec,
+    MetadataFilterSummaryDto, MotifSpanDto, PrositeSampleHitDto, PrositeSearchDto,
+    ResidueContactMeasurementDto, ResidueContactQuery, SearchResultWithBitmap,
+    SequenceLookupRecordDto, StoredEnsemble3D, TaxonCountDto, VaultOverviewDto, VaultSectionDto,
 };
+pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 
 pub use p3d_join_cache::{
     P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dChainToSeqMap, P3dJoinEntries, P3dJoinEntriesView,
@@ -53,11 +51,11 @@ pub use p3d_join_cache::{
     try_save_p3djoin_sidecar,
 };
 
-use crate::backend::VaultStorage;
-use crate::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
 use pvault_core::types::{DatasetProvenance, P3dChainId, PfamTier, SeqId};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use roaring::RoaringBitmap;
 use std::sync::{Arc, OnceLock};
 
@@ -210,14 +208,6 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    /// Restricts all queries on this [`VaultService`] to the sequence IDs in `mask`.
-    #[must_use]
-    pub fn with_universe_mask(mut self, mask: Arc<RoaringBitmap>) -> Self {
-        self.universe_mask = Some(mask);
-        self.p3d_universe_acc_cache = Arc::new(OnceLock::new());
-        self
-    }
-
     /// Restricts all queries on this [`VaultService`] to a specific [`PfamTier`] (`seed`, `rp15`, or `rp35`)
     /// using the companion `.pdom` domain sidecar.
     pub fn with_pfam_tier(mut self, tier: PfamTier) -> anyhow::Result<Self> {
@@ -363,14 +353,14 @@ impl<S: VaultStorage> VaultService<S> {
         let exclusively_uniref100 = pvault_meta.is_exclusively_uniref100();
         let probe_uniref = matches!(
             pvault_meta.uniref100_prefix_presence(),
-            crate::metadata::UniRef100PrefixPresence::Present
+            pvault_storage::metadata::UniRef100PrefixPresence::Present
         );
         let pipe_presence = pvault_meta.uniprot_pipe_prefix_presence();
         let probe_bare_stems = !exclusively_uniref100
             && (!probe_uniref
                 || matches!(
                     pvault_meta.species_namespace_presence(),
-                    crate::metadata::SpeciesNamespacePresence::Present
+                    pvault_storage::metadata::SpeciesNamespacePresence::Present
                 ));
         let anchoring = if probe_uniref
             && !probe_bare_stems

@@ -2,15 +2,14 @@
 //! (`pvault_query::service::overview`).
 
 use super::{
-    ClusterInspectionDto, ConservedColumnDto, DEFAULT_HINGE_AMPLITUDE_RAD, P3dJoinIndex,
-    P3dJoinParentStamp, SMALL_P3D_VAULT_CHAIN_CAP, TaxonCountDto, VaultOverviewDto,
-    VaultSectionDto, VaultService, p3djoin_companion_path, try_load_p3djoin_sidecar,
-    try_save_p3djoin_sidecar,
+    ClusterInspectionDto, ConservedColumnDto, P3dJoinIndex, P3dJoinParentStamp,
+    SMALL_P3D_VAULT_CHAIN_CAP, TaxonCountDto, VaultOverviewDto, VaultSectionDto, VaultService,
+    p3djoin_companion_path, try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
-use crate::backend::VaultStorage;
-use crate::p3d::CrossTableJoinKey;
 use crate::reader::{CladeConservationProfile, ClusterSelector, VaultConservationExt};
 use pvault_core::types::{ClusterId, SectionKind, SeqHash64, SeqId, TaxId};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::CrossTableJoinKey;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
 
@@ -452,9 +451,7 @@ impl<S: VaultStorage> VaultService<S> {
         let Ok(residues) = self.reader.decode_sequence(sid) else {
             return (None, Vec::new(), Vec::new());
         };
-        let Ok(resolved_3d) =
-            self.resolve_sequence_ensemble_3d(sid, &residues, DEFAULT_HINGE_AMPLITUDE_RAD)
-        else {
+        let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(sid, &residues) else {
             return (None, Vec::new(), Vec::new());
         };
         let summary = resolved_3d

@@ -411,26 +411,10 @@ fn build_csr_from_edges(
     (cluster_offsets, member_indices)
 }
 
-/// Parses an unaligned FASTA stream paired with a 2-column `<rep_acc>\t<member_acc>` TSV file
-/// (`mmseqs cluster` / `createtsv` format) using a flat CSR cluster graph (`cluster_reps`,
-/// `cluster_offsets`, `member_indices`) with zero inner `Vec<u32>` or `HashSet<u32>` allocations.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Sequential TSV graph parsing and adaptive byte-budgeted cluster wave emission"
-)]
-pub fn parse_fasta_cluster_tsv<R1: BufRead, R2: BufRead, F>(
-    fasta_reader: R1,
-    mut tsv_reader: R2,
-    mut on_cluster: F,
-) -> anyhow::Result<usize>
-where
-    F: FnMut(IngestCluster) -> anyhow::Result<()>,
-{
-    let corpus = FlatFastaCorpus::from_reader(fasta_reader)?;
-    if corpus.headers.is_empty() {
-        return Ok(0);
-    }
-
+fn read_tsv_cluster_edges<R: BufRead>(
+    corpus: &FlatFastaCorpus,
+    mut tsv_reader: R,
+) -> anyhow::Result<(Vec<u32>, Vec<CsrClusterEdge>)> {
     let mut rep_to_cluster_ord = vec![u32::MAX; corpus.headers.len()];
     let mut cluster_reps: Vec<u32> = Vec::new();
     let mut raw_edges: Vec<CsrClusterEdge> = Vec::new();
@@ -496,8 +480,26 @@ where
         }
     }
 
-    drop(rep_to_cluster_ord);
+    Ok((cluster_reps, raw_edges))
+}
 
+/// Parses an unaligned FASTA stream paired with a 2-column `<rep_acc>\t<member_acc>` TSV file
+/// (`mmseqs cluster` / `createtsv` format) using a flat CSR cluster graph (`cluster_reps`,
+/// `cluster_offsets`, `member_indices`) with zero inner `Vec<u32>` or `HashSet<u32>` allocations.
+pub fn parse_fasta_cluster_tsv<R1: BufRead, R2: BufRead, F>(
+    fasta_reader: R1,
+    tsv_reader: R2,
+    mut on_cluster: F,
+) -> anyhow::Result<usize>
+where
+    F: FnMut(IngestCluster) -> anyhow::Result<()>,
+{
+    let corpus = FlatFastaCorpus::from_reader(fasta_reader)?;
+    if corpus.headers.is_empty() {
+        return Ok(0);
+    }
+
+    let (cluster_reps, raw_edges) = read_tsv_cluster_edges(&corpus, tsv_reader)?;
     let num_clusters = cluster_reps.len();
     let (cluster_offsets, member_indices) = build_csr_from_edges(raw_edges, num_clusters);
 

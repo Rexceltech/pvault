@@ -13,17 +13,17 @@ use pvault_core::types::{
     LogoResidueCount, Percentage, PercentageRange, QueryPos, Residue, RowWindow, SeqId, ShardId,
     TaxId, TopologyMode,
 };
-use pvault_query::backend::{LocalMmapStorage, ObjectStoreCachedStorage, VaultStorage};
-use pvault_query::metadata::{
-    CsrStringSpool, HeaderPageCodec, MetadataIndex, StreamingMetadataBuilder,
-};
 use pvault_query::prosite::PrositePattern;
 use pvault_query::reader::{
     AlignedA3mRow, CladeConservationProfile, ClusterFacetFilter, ClusterSelector, LookupQuery,
     MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, VaultConservationExt, VaultExportExt,
     VaultLookupExt, VaultReader, VaultSearchExt, VaultViewportExt, ViewportQuery,
 };
-use pvault_query::writer::VaultWriter;
+use pvault_storage::backend::{LocalMmapStorage, ObjectStoreCachedStorage, VaultStorage};
+use pvault_storage::metadata::{
+    CsrStringSpool, HeaderPageCodec, MetadataIndex, StreamingMetadataBuilder,
+};
+use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::{generate_stockholm_corpus, parse_stockholm_stream};
 use std::fs;
 use std::io::Cursor;
@@ -592,8 +592,8 @@ fn assert_clade_profile_matches_brute_force(
 fn test_phase2_invariants_singleton_split_soa_5bit_and_prose_desc() {
     use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate};
     use pvault_ingest::a3m_ingest::{IngestFormat, IngestSource, ingest_from_source};
-    use pvault_query::format::PVAULT_MAGIC;
     use pvault_query::service::{FilterExpr, FilterPageRequest, MetadataFilterSpec, VaultService};
+    use pvault_storage::format::PVAULT_MAGIC;
 
     let tmp = tempfile::tempdir().unwrap();
     let a3m_no_desc = tmp.path().join("no_desc.a3m");
@@ -734,7 +734,7 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
     writer.finish(&vault_dir).unwrap();
 
     // Verify companion .pdom sidecar exists alongside the vault
-    let dom_path = pvault_query::format::dom_sidecar_companion_path(&vault_dir);
+    let dom_path = pvault_storage::format::dom_sidecar_companion_path(&vault_dir);
     assert!(dom_path.is_file());
 
     let shared_reader =

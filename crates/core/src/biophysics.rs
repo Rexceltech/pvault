@@ -658,27 +658,6 @@ impl AaComposition {
         self.canonical_len() + u32::from(self.non_canonical)
     }
 
-    /// Evaluates a single [`BiophysicsMetric`] on `self`.
-    #[inline]
-    #[must_use]
-    pub fn evaluate_metric(&self, metric: BiophysicsMetric) -> f32 {
-        match metric {
-            BiophysicsMetric::IsoelectricPoint => self.isoelectric_point(),
-            BiophysicsMetric::NetChargePh74 => self.net_charge_ph74(),
-            BiophysicsMetric::Gravy | BiophysicsMetric::MaxHydropathyWindow19 => self.gravy(),
-            BiophysicsMetric::CysCount => f32::from(self.cys_count()),
-            BiophysicsMetric::CysPct => self.cys_pct(),
-            BiophysicsMetric::AromaticPct => self.aromatic_pct(),
-            BiophysicsMetric::TrpTyrCount => f32::from(self.trp_tyr_count()),
-            BiophysicsMetric::ShannonEntropyBits => self.shannon_entropy_bits(),
-            BiophysicsMetric::MolecularWeightDa => self.molecular_weight_da(),
-            BiophysicsMetric::AliphaticIndex => self.aliphatic_index(),
-            BiophysicsMetric::ProCount => f32::from(self.pro_count()),
-            BiophysicsMetric::Uv280Extinction => self.uv280_extinction(),
-            BiophysicsMetric::FractionChargedResidues => self.fraction_charged_residues(),
-        }
-    }
-
     /// Computes the order-free expected Guruprasad (1990) dipeptide instability index
     /// `(10 / L) * sum_{a, b} (counts[a] * counts[b] / L) * DIWV[a][b]`
     /// when only amino acid composition counts are available (`0.0` when `L < 2`).
@@ -2404,27 +2383,6 @@ impl ClusterBiophysZone {
             mean_res_mass_q,
         )
     }
-
-    /// Returns `true` iff every quantized metric of `(raw, target_len, cys_pct_q)` falls inside
-    /// `self`'s `[min, max]` envelope.
-    #[inline]
-    #[must_use]
-    pub fn contains_member(&self, raw: &RawSeqBiophys, target_len: u16, cys_pct_q: u8) -> bool {
-        let cols = Self::extract_u8_cols(raw, cys_pct_q);
-        let mw_deca = member_mw_deca_da(target_len, self.mean_res_mass_q);
-        if mw_deca < self.min_mw_deca_da || mw_deca > self.max_mw_deca_da {
-            return false;
-        }
-        let mut k = 0usize;
-        while k < BIOPHYS_ZONE_U8_COLUMN_COUNT {
-            let v = cols[k];
-            if v < self.min_cols[k] || v > self.max_cols[k] {
-                return false;
-            }
-            k += 1;
-        }
-        true
-    }
 }
 
 /// Returns a 256-bit mask `[u64; 4]` with bits `lo..=hi` set to `1` (`lo <= hi`).
@@ -3956,29 +3914,6 @@ impl<'a> SoaBiophysView<'a> {
                     ZoneMatch::SomeMayMatch => partial_bits = -1,
                     ZoneMatch::AllMatch => {}
                 }
-            }
-        }
-        if partial_bits < 0 {
-            ZoneMatch::SomeMayMatch
-        } else {
-            ZoneMatch::AllMatch
-        }
-    }
-
-    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s against a [`ClusterBiophysZone`]
-    /// in $O(1)$, short-circuiting on the first [`ZoneMatch::NoneMatch`].
-    #[inline]
-    #[must_use]
-    pub fn evaluate_zone_conjunction(
-        preds: &[CompiledBiophysPredicate],
-        zone: &ClusterBiophysZone,
-    ) -> ZoneMatch {
-        let mut partial_bits = 0i32;
-        for cp in preds {
-            match cp.evaluate_zone(zone) {
-                ZoneMatch::NoneMatch => return ZoneMatch::NoneMatch,
-                ZoneMatch::SomeMayMatch => partial_bits = -1,
-                ZoneMatch::AllMatch => {}
             }
         }
         if partial_bits < 0 {

@@ -14,9 +14,7 @@ pub use federated_filter::{
     federated_materialize_filtered_seq_page,
 };
 
-use crate::backend::VaultStorage;
 use crate::dsl::FilterPageRequest;
-use crate::p3d::{AccessionDomainQuery, CrossTableJoinKey};
 use crate::prosite::PrositePattern;
 use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
@@ -32,12 +30,14 @@ use bytes::Bytes;
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, FamilyId, Percentage, Residue, SeqHash64, SeqId, TaxId,
 };
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{AccessionDomainQuery, CrossTableJoinKey};
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
 
 impl<S: VaultStorage> VaultService<S> {
     pub(super) fn resolve_p3d_lookup_candidates(
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         query: LookupQuery<'_>,
     ) -> (Vec<pvault_core::types::P3dChainId>, NonZeroU32) {
         let mut candidate_chain_ids = Vec::new();
@@ -83,7 +83,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(super) fn load_p3d_chain_lookup_dto(
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         cid: pvault_core::types::P3dChainId,
     ) -> Option<SequenceLookupRecordDto> {
         let resolved = p3d.load_chain(cid).ok()?;
@@ -120,7 +120,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn build_p3d_chain_lookup_dtos(
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         candidate_chain_ids: Vec<pvault_core::types::P3dChainId>,
         limit: usize,
     ) -> Vec<SequenceLookupRecordDto> {

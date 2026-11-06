@@ -435,31 +435,6 @@ impl<S: VaultStorage> VaultReader<S> {
         decode_record_to_sequence_with_lut_into(&ctx, rec, out)?;
         Ok(())
     }
-
-    /// Single-member transitive MSA projection:
-    /// Resolves `seq_id` inside `meta`, streams `Delta(C_k -> S_i)` from `block_bytes` (or reuses
-    /// `q_to_c` when `seq_id` is the centroid), and fuses `Delta(Q -> C_k) o Delta(C_k -> S_i)`
-    /// directly into `.a3m` ASCII bytes in a single pass with zero intermediate `SequenceDelta` allocations.
-    pub fn project_member_to_query_a3m(
-        &self,
-        meta: &RawClusterMeta,
-        seq_id: SeqId,
-        profile: &CentroidProfile,
-        query: &[Residue],
-        q_to_c: &SequenceDelta,
-        block_bytes: &[u8],
-    ) -> anyhow::Result<Vec<u8>> {
-        let tctx = TransitiveQueryContext {
-            meta,
-            profile,
-            query,
-            q_to_c,
-            block_bytes,
-        };
-        let mut out = Vec::with_capacity(query.len() + 16);
-        self.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut out)?;
-        Ok(out)
-    }
 }
 
 fn slice_a3m_window_into(a3m_ascii: &[u8], cols: ColumnWindow, out: &mut Vec<u8>) {

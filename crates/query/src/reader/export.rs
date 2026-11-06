@@ -1,6 +1,5 @@
 //! Filtered, Column-Sliced, and Query-Projected `.a3m` MSA Export (`pvault_query::reader::export`).
 
-use crate::backend::VaultStorage;
 use crate::reader::search::VaultSearchExt;
 use crate::reader::{CentroidProfile, ClusterFacetFilter, TransitiveQueryContext, VaultReader};
 use pvault_codec::delta_codec::{
@@ -11,6 +10,7 @@ use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, ColumnWindow, Percentage, RawClusterMeta, Residue, SeqId,
 };
+use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 
@@ -177,7 +177,7 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
             let k = usize::from(num_subclades.get()).max(1);
             let idx = (usize::from(target_clade_idx)) % k;
             let meta_idx = self.metadata();
-            let mut tax_cache = crate::metadata::SeqTaxRankCache::default();
+            let mut tax_cache = pvault_storage::metadata::SeqTaxRankCache::default();
             let seq_dir = view.seq_dir();
             let mut had_centroid = false;
 
@@ -327,7 +327,7 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
     let view = reader.index_view();
     let tables = &view.header().global_rans_cdfs;
     let luts = reader.decode_luts();
-    let min_grain = crate::config::PvaultResourceConfig::global()
+    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
         .rayon_grain_for_centroid_len(ctx.profile.residues.len());
 
@@ -409,7 +409,7 @@ fn export_query_projected_rows<S: VaultStorage>(
         query_row_ascii = slice_a3m_by_ref_window(&query_row_ascii, win);
     }
 
-    let min_grain = crate::config::PvaultResourceConfig::global()
+    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
         .rayon_grain_for_centroid_len(ctx.profile.residues.len());
     let tctx = TransitiveQueryContext {

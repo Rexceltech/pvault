@@ -59,10 +59,51 @@ fn compile_u16_intervals(
     ivs
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Compiles all 8 hot SoaStructure3dArena column predicates into SIMD range/LUT representations"
-)]
+fn compile_u16_scaled_metric_predicate(
+    np: &NumericPredicate<f32>,
+    min_f32: f32,
+    max_f32: f32,
+    scale: f32,
+    on_range: fn(u16, u16) -> CompiledStructure3dPredicate,
+    on_intervals: fn(Vec<(u16, u16)>) -> CompiledStructure3dPredicate,
+) -> CompiledStructure3dPredicate {
+    if let Some((lo_f, hi_f)) = np.positive_bounds_f32(min_f32, max_f32) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "lo_f * scale and hi_f * scale are clamped to 1..=65535"
+        )]
+        let min_q = ((lo_f * scale).floor() as i32).clamp(1, 65535) as u16;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "lo_f * scale and hi_f * scale are clamped to 1..=65535"
+        )]
+        let max_q = ((hi_f * scale).ceil() as i32).clamp(1, 65535) as u16;
+        let mut lo = min_q;
+        while lo <= max_q && !np.matches_f32(f32::from(lo) / scale) {
+            if lo == u16::MAX {
+                return CompiledStructure3dPredicate::AlwaysFalse;
+            }
+            lo += 1;
+        }
+        if lo > max_q {
+            return CompiledStructure3dPredicate::AlwaysFalse;
+        }
+        let mut hi = max_q;
+        while hi > lo && !np.matches_f32(f32::from(hi) / scale) {
+            hi -= 1;
+        }
+        return on_range(lo, hi);
+    }
+    let ivs = compile_u16_intervals(1, u16::MAX, |q| np.matches_f32(f32::from(q) / scale));
+    match ivs.as_slice() {
+        [] => CompiledStructure3dPredicate::AlwaysFalse,
+        &[(lo, hi)] => on_range(lo, hi),
+        _ => on_intervals(ivs),
+    }
+}
+
 fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredicate {
     match pred {
         FieldPredicate::StructureSource { sources, polarity } => {
@@ -111,87 +152,25 @@ fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredic
                 200,
                 |q| np.matches_f32(f32::from(q) * 0.5),
             ),
-            Structure3dMetric::Resolution => {
-                if let Some((lo_a, hi_a)) = np.positive_bounds_f32(0.01, 655.35) {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "lo_a and hi_a are bounded within [0.01, 655.35]"
-                    )]
-                    let min_q = ((lo_a * 100.0).floor() as i32).clamp(1, 65535) as u16;
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "lo_a and hi_a are bounded within [0.01, 655.35]"
-                    )]
-                    let max_q = ((hi_a * 100.0).ceil() as i32).clamp(1, 65535) as u16;
-                    let mut lo = min_q;
-                    while lo <= max_q && !np.matches_f32(f32::from(lo) / 100.0) {
-                        if lo == u16::MAX {
-                            return CompiledStructure3dPredicate::AlwaysFalse;
-                        }
-                        lo += 1;
-                    }
-                    if lo > max_q {
-                        return CompiledStructure3dPredicate::AlwaysFalse;
-                    }
-                    let mut hi = max_q;
-                    while hi > lo && !np.matches_f32(f32::from(hi) / 100.0) {
-                        hi -= 1;
-                    }
-                    return CompiledStructure3dPredicate::ResolutionRange {
-                        lo_hundredths: lo,
-                        hi_hundredths: hi,
-                    };
-                }
-                let ivs =
-                    compile_u16_intervals(1, u16::MAX, |q| np.matches_f32(f32::from(q) / 100.0));
-                match ivs.as_slice() {
-                    [] => CompiledStructure3dPredicate::AlwaysFalse,
-                    &[(lo, hi)] => CompiledStructure3dPredicate::ResolutionRange {
-                        lo_hundredths: lo,
-                        hi_hundredths: hi,
-                    },
-                    _ => CompiledStructure3dPredicate::ResolutionIntervals(ivs),
-                }
-            }
-            Structure3dMetric::Conformations => {
-                if let Some((lo_c, hi_c)) = np.positive_bounds_f32(1.0, 65535.0) {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "lo_c and hi_c are bounded within [1.0, 65535.0]"
-                    )]
-                    let min_q = (lo_c.floor() as i32).clamp(1, 65535) as u16;
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "lo_c and hi_c are bounded within [1.0, 65535.0]"
-                    )]
-                    let max_q = (hi_c.ceil() as i32).clamp(1, 65535) as u16;
-                    let mut lo = min_q;
-                    while lo <= max_q && !np.matches_f32(f32::from(lo)) {
-                        if lo == u16::MAX {
-                            return CompiledStructure3dPredicate::AlwaysFalse;
-                        }
-                        lo += 1;
-                    }
-                    if lo > max_q {
-                        return CompiledStructure3dPredicate::AlwaysFalse;
-                    }
-                    let mut hi = max_q;
-                    while hi > lo && !np.matches_f32(f32::from(hi)) {
-                        hi -= 1;
-                    }
-                    return CompiledStructure3dPredicate::ConfCountRange { lo, hi };
-                }
-                let ivs = compile_u16_intervals(1, u16::MAX, |q| np.matches_f32(f32::from(q)));
-                match ivs.as_slice() {
-                    [] => CompiledStructure3dPredicate::AlwaysFalse,
-                    &[(lo, hi)] => CompiledStructure3dPredicate::ConfCountRange { lo, hi },
-                    _ => CompiledStructure3dPredicate::ConfCountIntervals(ivs),
-                }
-            }
+            Structure3dMetric::Resolution => compile_u16_scaled_metric_predicate(
+                np,
+                0.01,
+                655.35,
+                100.0,
+                |lo, hi| CompiledStructure3dPredicate::ResolutionRange {
+                    lo_hundredths: lo,
+                    hi_hundredths: hi,
+                },
+                CompiledStructure3dPredicate::ResolutionIntervals,
+            ),
+            Structure3dMetric::Conformations => compile_u16_scaled_metric_predicate(
+                np,
+                1.0,
+                65535.0,
+                1.0,
+                |lo, hi| CompiledStructure3dPredicate::ConfCountRange { lo, hi },
+                CompiledStructure3dPredicate::ConfCountIntervals,
+            ),
             Structure3dMetric::HingeResidues | Structure3dMetric::HingeRmsd => {
                 CompiledStructure3dPredicate::AlwaysFalse
             }
@@ -287,7 +266,7 @@ impl<'a> P3dPredicateSplit<'a> {
     #[inline]
     pub(super) fn matches_hot_and_hinge_short_circuit(
         &self,
-        _p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        _p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
     ) -> bool {
@@ -315,7 +294,7 @@ impl<'a> P3dPredicateSplit<'a> {
     #[inline]
     pub(super) fn matches_cold_only(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
@@ -332,7 +311,7 @@ impl<'a> P3dPredicateSplit<'a> {
     #[inline]
     pub(super) fn matches_single_chain(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
@@ -344,7 +323,7 @@ impl<'a> P3dPredicateSplit<'a> {
     #[inline]
     pub(super) fn matches_single_chain_with_memo(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         cid: P3dChainId,
@@ -369,7 +348,7 @@ impl<'a> P3dPredicateSplit<'a> {
     #[inline]
     pub(super) fn matches_chain_ids<I>(
         &self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         matched_chains: I,
@@ -409,7 +388,7 @@ impl ColdChainMemo {
     #[inline]
     pub(super) fn test_or_eval(
         &mut self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         split: &P3dPredicateSplit<'_>,
@@ -492,7 +471,7 @@ enum CofactorWordMask {
 
 impl ChainPassBitset {
     fn build_cofactor_word_mask(
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         split: &P3dPredicateSplit<'_>,
         num_chains: usize,
         word_len: usize,
@@ -642,7 +621,7 @@ impl ChainPassBitset {
     }
 
     pub(super) fn from_split(
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         split: &P3dPredicateSplit<'_>,
@@ -745,7 +724,7 @@ impl ChainPassBitset {
     #[inline]
     pub(super) fn test(
         &mut self,
-        p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         p3d_view: &P3dPinnedIndexView<'_>,
         soa: &SoaStructure3dView<'_>,
         split: &P3dPredicateSplit<'_>,
@@ -818,7 +797,7 @@ impl ChainPassBitset {
 
 #[inline]
 pub(super) fn matches_p3d_chain_predicate(
-    p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     p3d_view: &P3dPinnedIndexView<'_>,
     soa: &SoaStructure3dView<'_>,
     cid: P3dChainId,
@@ -873,7 +852,7 @@ pub(super) fn matches_p3d_chain_predicate(
 
 #[inline]
 fn matches_p3d_metric(
-    p3d: &crate::p3d::StructureVaultReader<crate::p3d::LocalP3dMmapStorage>,
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     p3d_view: &P3dPinnedIndexView<'_>,
     soa: &SoaStructure3dView<'_>,
     cid: P3dChainId,

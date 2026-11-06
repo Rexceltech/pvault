@@ -17,13 +17,9 @@ pub use pvault_storage::p3d::{
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use std::f32::consts::PI;
 
 /// Hard upper bound on residue contact pairs evaluated per `measure_3d_geometry` call.
 pub const MAX_CONTACT_PAIRS: usize = 64;
-
-/// Default hinge perturbation amplitude in radians (~6 degrees) when synthesizing a 2-state 3D ensemble.
-pub const DEFAULT_HINGE_AMPLITUDE_RAD: f32 = 6.0 * PI / 180.0;
 
 /// Validated inclusive sequence-length window `[min..=max]` (`min.0 <= max.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,24 +303,17 @@ pub enum Measure3dTarget {
 pub struct Geometry3dQuery {
     pub seq_id: SeqId,
     pub contact_pairs: Vec<ResidueContactQuery>,
-    pub hinge_amplitude_rad: f32,
     pub constellation: Option<ConstellationSpec>,
 }
 
 impl Geometry3dQuery {
-    /// Constructs a bounded `Geometry3dQuery`, capping `contact_pairs` at [`MAX_CONTACT_PAIRS`] (`64`)
-    /// and clamping `hinge_amplitude_rad` to `[0.0, 1.5]`.
+    /// Constructs a bounded `Geometry3dQuery`, capping `contact_pairs` at [`MAX_CONTACT_PAIRS`] (`64`).
     #[must_use]
-    pub fn new(
-        seq_id: SeqId,
-        mut contact_pairs: Vec<ResidueContactQuery>,
-        hinge_amplitude_rad: f32,
-    ) -> Self {
+    pub fn new(seq_id: SeqId, mut contact_pairs: Vec<ResidueContactQuery>) -> Self {
         contact_pairs.truncate(MAX_CONTACT_PAIRS);
         Self {
             seq_id,
             contact_pairs,
-            hinge_amplitude_rad: hinge_amplitude_rad.clamp(0.0, 1.5),
             constellation: None,
         }
     }

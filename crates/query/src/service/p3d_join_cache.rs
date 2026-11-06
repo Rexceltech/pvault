@@ -9,11 +9,11 @@
 //! - Persists to `<vault>.p3djoin` via `<vault>.p3djoin.tmp.<pid>.<atomic_nonce>` + atomic `rename`,
 //!   validating parent `.pvault` and `.p3d` header/metadata CRC32C checksums (`INV-P1-SIDECAR-BIND`).
 
-use crate::backend::VaultStorage;
-use crate::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use crate::reader::VaultReader;
 use memmap2::Mmap;
 use pvault_core::types::{P3dChainId, P3dSectionKind, SectionKind, SeqId};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use roaring::RoaringBitmap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -205,19 +205,6 @@ impl P3dJoinEntries {
                 let chunks = mmap[64..end].as_chunks::<12>().0;
                 P3dJoinEntriesView::RawChunks(chunks)
             }
-        }
-    }
-
-    /// Returns the `pvault_seq_id` at `index` in $O(1)$ without materializing the `Mmap` entry array.
-    #[inline]
-    #[must_use]
-    pub fn seq_id_at(&self, index: usize) -> Option<u32> {
-        match self.view() {
-            P3dJoinEntriesView::Decoded(s) => s.get(index).map(|e| e.pvault_seq_id),
-            P3dJoinEntriesView::RawChunks(c) => c
-                .get(index)
-                .copied()
-                .map(P3dJoinEntry::seq_id_from_le_chunk),
         }
     }
 

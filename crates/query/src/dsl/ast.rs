@@ -39,9 +39,6 @@ pub const MAX_EXACT_MOTIF_CANDIDATES: u64 = 67_108_864;
 /// exact-member motif spans that require `.pvpack` delta decompression.
 pub const MAX_EXACT_MOTIF_DELTA_CANDIDATES: u64 = 2_097_152;
 
-/// Backwards-compatible alias for [`MAX_EXACT_MOTIF_DELTA_CANDIDATES`].
-pub const MAX_EXACT_BIOPHYSICS_CANDIDATES: u64 = MAX_EXACT_MOTIF_DELTA_CANDIDATES;
-
 /// Default interactive page size for `filter` queries (`50` records).
 pub const DEFAULT_FILTER_PAGE_LIMIT: u16 = 50;
 
@@ -200,13 +197,6 @@ impl FilterSortOrder {
             Self::MwDesc => "mw_desc",
             Self::A280Desc => "a280_desc",
         }
-    }
-
-    /// Returns `true` if this sort order requires evaluating Pod metadata beyond `RoaringBitmap::select(rank)`.
-    #[inline]
-    #[must_use]
-    pub const fn requires_pod_ranking(self) -> bool {
-        !matches!(self, Self::SeqIdAsc | Self::SeqIdDesc)
     }
 
     /// Returns `true` if this sort order refines quantized Pod keys with exact `f32` biophysical values
@@ -449,33 +439,6 @@ impl<T: Ord + Copy> NumericPredicate<T> {
                 values: values.clone(),
                 polarity: polarity.invert(),
             },
-        }
-    }
-
-    /// Returns inclusive `(min_bound, max_bound)` if this predicate restricts values to a positive interval.
-    #[must_use]
-    pub fn positive_bounds(&self, absolute_min: T, absolute_max: T) -> Option<(T, T)> {
-        match self {
-            Self::Compare { op, val } => match op {
-                CompOp::Eq => Some((*val, *val)),
-                CompOp::Lt | CompOp::Le => Some((absolute_min, *val)),
-                CompOp::Gt | CompOp::Ge => Some((*val, absolute_max)),
-                CompOp::Ne => None,
-            },
-            Self::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Positive,
-            } => Some((*min, *max)),
-            Self::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => {
-                let lo = *values.iter().min()?;
-                let hi = *values.iter().max()?;
-                Some((lo, hi))
-            }
-            _ => None,
         }
     }
 }
@@ -1972,13 +1935,6 @@ impl FilterRecordProjection {
         biophysics: FilterBiophysicsMode::SoaQuantizedFast,
     };
 
-    /// Full exact projection: includes `description` and unconditionally decodes residue sequences
-    /// from `.pvpack` `DeltaArena` / `.p3d` for exact float `BiophysicsSummaryDto`.
-    pub const FULL_EXACT: Self = Self {
-        description: FilterDescriptionPolicy::IncludeDescription,
-        biophysics: FilterBiophysicsMode::ExactResidueDecode,
-    };
-
     /// Fast hot-index-only projection resolving `accession` from Section 4 and `biophysics` from Section 6
     /// `SoaBiophysView` without touching `.pvpack`.
     pub const HOT_INDEX_ONLY: Self = Self {
@@ -2103,22 +2059,6 @@ impl FilterPageRequest {
     #[must_use]
     pub const fn with_projection(mut self, projection: FilterRecordProjection) -> Self {
         self.projection = projection;
-        self
-    }
-
-    /// Overrides the Phase 2 description resolution policy for this page request.
-    #[inline]
-    #[must_use]
-    pub const fn with_description_policy(mut self, description: FilterDescriptionPolicy) -> Self {
-        self.projection.description = description;
-        self
-    }
-
-    /// Overrides the Phase 2 biophysics computation mode for this page request.
-    #[inline]
-    #[must_use]
-    pub const fn with_biophysics_mode(mut self, biophysics: FilterBiophysicsMode) -> Self {
-        self.projection.biophysics = biophysics;
         self
     }
 }

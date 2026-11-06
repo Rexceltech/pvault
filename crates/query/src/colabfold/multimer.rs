@@ -4,7 +4,6 @@ use super::{
     ChainQuery, MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_MSA_ROWS, MAX_COLABFOLD_QUERY_RESIDUES,
     PairedMsaQuery, PairedOrthologRow, ParalogPairingStrategy, SynthesizedPairedMsa,
 };
-use crate::backend::VaultStorage;
 use crate::reader::export::VaultExportExt;
 use crate::reader::search::{HomologSearchParams, VaultSearchExt};
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
@@ -15,6 +14,7 @@ use pvault_core::search::{CompositionBiasMode, ScoringMode, align_query_to_centr
 use pvault_core::types::{
     ClusterId, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
+use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -580,7 +580,7 @@ fn decode_winning_paired_rows<S: VaultStorage>(
         header_format,
     };
 
-    let min_grain = crate::config::PvaultResourceConfig::global()
+    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
         .multimer_decode_min_grain
         .get()

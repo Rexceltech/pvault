@@ -2,13 +2,13 @@ use pvault_core::types::{
     CentroidPos, ClusterId, ColumnWindow, ConstructDefect, QueryPos, Residue, RowWindow,
     TopologyMode,
 };
-use pvault_query::backend::LocalMmapStorage;
 use pvault_query::reader::conservation::ColumnConservationStats;
 use pvault_query::reader::{
     VaultConservationExt, VaultEpistasisExt, VaultExportExt, VaultLookupExt, VaultReader,
     VaultSearchExt, VaultTreeExt, VaultViewportExt, ViewportQuery,
 };
-use pvault_query::writer::VaultWriter;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
 

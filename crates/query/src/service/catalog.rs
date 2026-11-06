@@ -15,13 +15,13 @@ use super::{
     federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
     federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
 };
-use crate::backend::VaultStorage;
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
 use pvault_core::types::{
     MAX_FEDERATED_VAULTS, PfamTier, ProvenancePreset, VaultGroupSpec, VaultGroupTarget,
     VaultIdentifier,
 };
+use pvault_storage::backend::VaultStorage;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -76,7 +76,9 @@ impl<'a> VaultTargetQuery<'a> {
             return Self::CommaSeparated(trimmed);
         }
         if let Some((parent_vault, tier)) =
-            VaultService::<crate::backend::LocalMmapStorage>::parse_pfam_tier_vault_alias(trimmed)
+            VaultService::<pvault_storage::backend::LocalMmapStorage>::parse_pfam_tier_vault_alias(
+                trimmed,
+            )
         {
             return Self::PfamTierAlias {
                 raw_alias: trimmed,

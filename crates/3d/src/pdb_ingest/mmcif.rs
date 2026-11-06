@@ -567,7 +567,7 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
     match key {
         "_entry.id" => val.clone_into(&mut meta.entry_id),
         "_database_2.database_id" if val.eq_ignore_ascii_case("AlphaFoldDB") => {
-            meta.source = Some(StructureSource::Af3OrBoltz2);
+            meta.source = Some(StructureSource::AfdbSwissProt);
         }
         "_entity.pdbx_description" | "_struct.title" if meta.title.is_empty() => {
             val.clone_into(&mut meta.title);

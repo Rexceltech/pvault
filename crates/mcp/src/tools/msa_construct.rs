@@ -525,12 +525,7 @@ impl<S: VaultStorage> McpServer<S> {
             .and_then(|m| pvault_core::types::SeqId::new(m.first_seq_id))
             .and_then(|sid| {
                 let rep_seq = reader.decode_sequence(sid).ok()?;
-                svc.resolve_sequence_ensemble_3d(
-                    sid,
-                    &rep_seq,
-                    pvault_query::service::DEFAULT_HINGE_AMPLITUDE_RAD,
-                )
-                .ok()
+                svc.resolve_sequence_ensemble_3d(sid, &rep_seq).ok()
             })
             .map_or_else(
                 || (Vec::new(), Vec::new()),

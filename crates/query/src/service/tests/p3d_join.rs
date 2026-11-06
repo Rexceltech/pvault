@@ -8,9 +8,9 @@ use super::*;
     reason = "Verifies J2 UniRef100_* monotonic cursor join and J3 cached-join cost model + multi-chain equivalence across >256 .p3d chains"
 )]
 fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Result<()> {
-    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
     use core::num::NonZeroU16;
     use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
     use std::fmt::Write as _;
 
     // Build a Stockholm vault with 300 sequences mixing UniRef100_P* and bare P*_HUMAN entries
@@ -66,9 +66,9 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
             span,
             resolution: ExperimentalResolution::from_hundredths(res_hundredths),
             source: if i % 4 == 0 {
-                StructureSource::Experimental
+                StructureSource::WwPdb
             } else {
-                StructureSource::Af3OrBoltz2
+                StructureSource::AfdbSwissProt
             },
             mean_plddt: if i == 1 {
                 95
@@ -97,7 +97,7 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         residues: seq0_residues,
         span,
         resolution: ExperimentalResolution::from_hundredths(150),
-        source: StructureSource::Experimental,
+        source: StructureSource::WwPdb,
         mean_plddt: 70,
         states_3di,
         state0_frame: ens0.state0,
@@ -302,10 +302,10 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     reason = "Verifies Phase 1 .p3d 5-bit 1D motif fast-path across full-length, Pfam domain-range, and unanchored subfragment members plus .p3djoin sidecar persistence and CRC32C invalidation"
 )]
 fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Result<()> {
-    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
     use crate::service::p3djoin_companion_path;
     use core::num::NonZeroU16;
     use pvault_core::types::{ExperimentalResolution, Residue, ResidueSpan, StructureSource};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
 
     // Build a 1-cluster Stockholm alignment where:
     // - Seq 0 (centroid, consensus medoid at len 24): `UniRef100_P10000` (`ACDEFGHIKLMNPQRSTVWYACDE`)
@@ -360,7 +360,7 @@ fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Resu
                 residues,
                 span,
                 resolution: ExperimentalResolution::from_hundredths(180),
-                source: StructureSource::Af3OrBoltz2,
+                source: StructureSource::AfdbSwissProt,
                 mean_plddt: 92,
                 states_3di,
                 state0_frame: ens.state0,
@@ -503,13 +503,13 @@ fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Resu
     reason = "Verifies Phase 3 Gene/PE/Reviewed indexing, Zipf top-K taxonomy summary, and unified .p3d.p1d + columnar PVAULT32 sidecar invariants"
 )]
 fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::Result<()> {
-    use crate::p3d::{
-        CrossTableJoinKey, P3dChainInput, StructureVaultReader, StructureVaultWriter,
-    };
     use core::num::NonZeroU16;
     use pvault_core::types::{
         ExperimentalResolution, PV3D_SIDECAR_MAGIC, Residue, ResidueSpan, SidecarKind,
         StructureSource,
+    };
+    use pvault_storage::p3d::{
+        CrossTableJoinKey, P3dChainInput, StructureVaultReader, StructureVaultWriter,
     };
 
     // Build a Stockholm alignment with:
@@ -599,7 +599,7 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
         residues: residues.clone(),
         span,
         resolution: ExperimentalResolution::from_hundredths(175),
-        source: StructureSource::Experimental,
+        source: StructureSource::WwPdb,
         mean_plddt: 94,
         states_3di: states_3di.clone(),
         state0_frame: ens.state0.clone(),
@@ -615,7 +615,7 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
         residues,
         span,
         resolution: ExperimentalResolution::from_hundredths(220),
-        source: StructureSource::Af3OrBoltz2,
+        source: StructureSource::AfdbSwissProt,
         mean_plddt: 88,
         states_3di,
         state0_frame: ens.state0,
@@ -625,7 +625,7 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
     })?;
     p3d_writer.finish(&p3d_path)?;
 
-    let companion_p1d_path = crate::format::p3d_p1d_companion_path(&p3d_path);
+    let companion_p1d_path = pvault_storage::format::p3d_p1d_companion_path(&p3d_path);
     assert!(
         companion_p1d_path.exists(),
         "Expected companion .p3d.p1d core to exist"
@@ -672,9 +672,9 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
 
 #[test]
 fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyhow::Result<()> {
-    use crate::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
     use core::num::NonZeroU16;
     use pvault_core::types::{ExperimentalResolution, P3dChainId, ResidueSpan, StructureSource};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
 
     let sto = concat!(
         "# STOCKHOLM 1.0\n",
@@ -714,7 +714,7 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
         residues: seq0_residues.clone(),
         span,
         resolution: None,
-        source: StructureSource::AlphaFoldDb,
+        source: StructureSource::AfdbSwissProt,
         mean_plddt: 91,
         states_3di: extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?),
         state0_frame: ens0.state0,
@@ -730,7 +730,7 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
         residues: seq1_residues.clone(),
         span,
         resolution: ExperimentalResolution::from_hundredths(190),
-        source: StructureSource::Experimental,
+        source: StructureSource::WwPdb,
         mean_plddt: 96,
         states_3di: extract_3di_sequence(&ens1.state0.reconstruct_full(&seq1_residues)?),
         state0_frame: ens1.state0,
@@ -752,8 +752,7 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
     assert!(filter_3d.bitmap.contains(0));
     assert!(filter_3d.bitmap.contains(1));
 
-    let res0 =
-        service.resolve_sequence_ensemble_3d(seq0, &seq0_residues, DEFAULT_HINGE_AMPLITUDE_RAD)?;
+    let res0 = service.resolve_sequence_ensemble_3d(seq0, &seq0_residues)?;
     assert_eq!(
         res0.source,
         EnsembleResolutionSource::LinkedStructureVault {
@@ -773,9 +772,9 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
 
 fn write_rm104_bidirectional_fixture()
 -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
-    use crate::p3d::{P3dChainInput, StructureVaultWriter};
     use core::num::NonZeroU16;
     use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
     use std::fmt::Write as _;
 
     let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID FamSliced\n#=GF AC PF00001.1\n");
@@ -815,7 +814,7 @@ fn write_rm104_bidirectional_fixture()
             residues: full_30_res.clone(),
             span: span30,
             resolution: ExperimentalResolution::from_hundredths(180),
-            source: StructureSource::Experimental,
+            source: StructureSource::WwPdb,
             mean_plddt: 92,
             states_3di: states30_3di.clone(),
             state0_frame: ens30.state0.clone(),
@@ -846,8 +845,8 @@ fn write_rm104_bidirectional_fixture()
 
 #[test]
 fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyhow::Result<()> {
-    use crate::p3d::StructureVaultReader;
     use pvault_core::types::P3dChainId;
+    use pvault_storage::p3d::StructureVaultReader;
 
     let (_tmp, pvault_path, p3d_path) = write_rm104_bidirectional_fixture()?;
 
@@ -919,8 +918,7 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
     assert_eq!(entry10.chain_start_0based, 4);
     assert_eq!(entry10.slice_len, 20);
     let p10_res = pv_reader.decode_sequence(p10_sid)?;
-    let ens10 =
-        service.resolve_sequence_ensemble_3d(p10_sid, &p10_res, DEFAULT_HINGE_AMPLITUDE_RAD)?;
+    let ens10 = service.resolve_sequence_ensemble_3d(p10_sid, &p10_res)?;
     assert_eq!(ens10.full_chain_len, Some(30));
     assert_eq!(ens10.span.unwrap().start, MemberPos(4));
     assert_eq!(ens10.span.unwrap().len.get(), 20);
@@ -933,8 +931,7 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
     assert_eq!(entry_u1.chain_start_0based, 4);
     assert_eq!(entry_u1.slice_len, 20);
     let u1_res = pv_reader.decode_sequence(u1_sid)?;
-    let ens_u1 =
-        service.resolve_sequence_ensemble_3d(u1_sid, &u1_res, DEFAULT_HINGE_AMPLITUDE_RAD)?;
+    let ens_u1 = service.resolve_sequence_ensemble_3d(u1_sid, &u1_res)?;
     assert_eq!(ens_u1.full_chain_len, Some(30));
     assert_eq!(ens_u1.span.unwrap().start, MemberPos(4));
     assert_eq!(ens_u1.span.unwrap().len.get(), 20);
@@ -944,8 +941,8 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
 
 #[test]
 fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> anyhow::Result<()> {
-    use crate::p3d::StructureVaultReader;
     use core::num::NonZeroU32;
+    use pvault_storage::p3d::StructureVaultReader;
 
     let (_tmp, pvault_path, p3d_path) = write_rm104_bidirectional_fixture()?;
     let pv_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
@@ -1005,7 +1002,6 @@ fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> a
     let geo0 = service.measure_3d_geometry(&Geometry3dQuery::new(
         seq0,
         VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:2,2:6")?,
-        DEFAULT_HINGE_AMPLITUDE_RAD,
     ))?;
     let d_cd = geo0.pair_distances[0].cb_cb_angstroms;
     let d_dh = geo0.pair_distances[1].cb_cb_angstroms;

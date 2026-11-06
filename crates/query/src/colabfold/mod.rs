@@ -14,7 +14,6 @@
 
 mod multimer;
 
-use crate::backend::VaultStorage;
 use crate::reader::export::{VaultExportExt, subsample_exported_a3m_rows};
 use crate::reader::search::{HomologSearchParams, SeedCentroidEntry, VaultSearchExt};
 use crate::reader::{
@@ -33,6 +32,7 @@ use pvault_core::search::{
 use pvault_core::types::{
     ClusterId, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
+use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -1438,7 +1438,7 @@ fn decode_projected_cluster_members<S: VaultStorage>(
         block_bytes: &block_bytes,
     };
 
-    let min_grain = crate::config::PvaultResourceConfig::global()
+    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
         .rayon_grain_for_centroid_len(profile.residues.len());
 

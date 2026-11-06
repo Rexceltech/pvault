@@ -170,7 +170,7 @@ impl P3dColumnStatsAccumulator {
 
 struct Soa3dArenaBuilder {
     buf: Vec<u8>,
-    u8_col_offsets: [u32; Structure3dColumnId::LEGACY_U8_COUNT],
+    u8_col_offsets: [u32; Structure3dColumnId::BASE_U8_COL_COUNT],
     resolution_offset: u32,
     conf_count_offset: u32,
     license_col_offset: u32,
@@ -664,17 +664,17 @@ impl StructureVaultWriter {
         let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
         let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
         let base_off = core::mem::size_of::<RawSoaStructure3dHeader>();
-        let mut u8_col_offsets = [0u32; Structure3dColumnId::LEGACY_U8_COUNT];
+        let mut u8_col_offsets = [0u32; Structure3dColumnId::BASE_U8_COL_COUNT];
         for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
             *slot = u32::try_from(base_off + i * u8_col_bytes)?;
         }
         let resolution_offset =
-            u32::try_from(base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes)?;
+            u32::try_from(base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes)?;
         let conf_count_offset = u32::try_from(
-            base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes + u16_col_bytes,
+            base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + u16_col_bytes,
         )?;
         let license_col_offset = u32::try_from(
-            base_off + Structure3dColumnId::LEGACY_U8_COUNT * u8_col_bytes + 2 * u16_col_bytes,
+            base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
         )?;
         let total_soa_len = expected_soa_len + cofactor_sub_arena.map_or(0, <[u8]>::len);
         let mut buf = vec![0u8; total_soa_len];
@@ -983,7 +983,7 @@ impl StructureVaultWriter {
             crc32c: 0,
             offset: 0,
             byte_len: 0,
-        }; P3dSectionKind::LEGACY_COUNT];
+        }; P3dSectionKind::PRIMARY_DESCRIPTOR_COUNT];
         let mut syncmer_3di_descriptor = RawSectionDescriptor {
             shard_id: ShardId::MONOLITHIC.get(),
             pad: 0,
@@ -1223,7 +1223,7 @@ mod tests {
                     tax_id: TaxId::new(9606),
                     span,
                     resolution: None,
-                    source: StructureSource::Af3OrBoltz2,
+                    source: StructureSource::AfdbSwissProt,
                     mean_plddt: 92,
                     residues: residues.clone(),
                     states_3di: states_3di.clone(),

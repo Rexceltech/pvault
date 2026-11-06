@@ -21,9 +21,9 @@ use self::nj_upgma::{
     assemble_neighbor_joining, assemble_two_leaf_tree, assemble_upgma,
     finalize_tree_topology_and_csr,
 };
-use crate::backend::VaultStorage;
 use crate::reader::VaultReader;
 use pvault_core::types::{CentroidPos, ClusterId, MemberPos, Percentage, Residue, SeqId, TaxId};
+use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
@@ -400,14 +400,58 @@ pub trait VaultTreeExt<S: VaultStorage> {
     ) -> anyhow::Result<PhylogeneticTree>;
 }
 
+impl PhylogeneticTree {
+    fn empty(
+        query: &TreeBuildQuery<'_>,
+        total_active_seqs: u32,
+        centroid_len: u16,
+        centroid_residues: Vec<Residue>,
+    ) -> Self {
+        Self {
+            cluster_id: query.cluster_id,
+            algorithm: query.algorithm,
+            metric: query.metric,
+            total_active_seqs,
+            sampled_leaf_count: 0,
+            centroid_len,
+            root: None,
+            nodes: Vec::new(),
+            postorder_leaves: Vec::new(),
+            leaf_member_offsets: vec![0],
+            leaf_member_seq_ids: Vec::new(),
+            newick: String::new(),
+            leaf_projection_slab: Vec::new(),
+            centroid_residues,
+        }
+    }
+}
+
+fn assemble_tree_root(
+    algorithm: TreeAlgorithm,
+    nodes: &mut Vec<TreeNode>,
+    dist_slab: &mut [f32],
+    total_leaves: usize,
+    max_nodes: usize,
+) -> Option<TreeNodeId> {
+    match total_leaves {
+        1 => TreeNodeId::new(0),
+        2 => Some(assemble_two_leaf_tree(nodes, dist_slab, max_nodes)),
+        _ => match algorithm {
+            TreeAlgorithm::NeighborJoining => Some(assemble_neighbor_joining(
+                nodes,
+                dist_slab,
+                total_leaves,
+                max_nodes,
+            )),
+            TreeAlgorithm::Upgma => Some(assemble_upgma(nodes, dist_slab, total_leaves, max_nodes)),
+        },
+    }
+}
+
 impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
     /// Reconstructs a midpoint-balanced, ladderized [`PhylogeneticTree`] (Neighbor-Joining or UPGMA)
     /// directly from `.pvault` Section 3 (`CentroidArena`), Section 4 (`MetadataIndex`), and
     /// Section 5 (`DeltaArena`) in `< 2 ms`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Cohesive phylogenetic pipeline: stratified leaf sampling, aligned delta decoding, Kimura distance slab, NJ/UPGMA assembly, and post-order CSR partitioning"
-    )]
     fn compute_cluster_phylogeny(
         &self,
         query: &TreeBuildQuery<'_>,
@@ -440,22 +484,12 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
         let total_leaves = bio_count + usize::from(pinned_clean.is_some());
 
         if total_leaves == 0 || c_len == 0 {
-            return Ok(PhylogeneticTree {
-                cluster_id: query.cluster_id,
-                algorithm: query.algorithm,
-                metric: query.metric,
+            return Ok(PhylogeneticTree::empty(
+                query,
                 total_active_seqs,
-                sampled_leaf_count: 0,
-                centroid_len: meta.centroid_len,
-                root: None,
-                nodes: Vec::new(),
-                postorder_leaves: Vec::new(),
-                leaf_member_offsets: vec![0],
-                leaf_member_seq_ids: Vec::new(),
-                newick: String::new(),
-                leaf_projection_slab: Vec::new(),
-                centroid_residues: profile.residues,
-            });
+                meta.centroid_len,
+                profile.residues,
+            ));
         }
 
         let aligned_matrix = sampling::decode_sampled_centroid_matrix(
@@ -490,28 +524,14 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
             query.min_col_occupancy,
         );
 
-        let root_id = match total_leaves {
-            1 => TreeNodeId::new(0),
-            2 => Some(assemble_two_leaf_tree(&mut nodes, &dist_slab, max_nodes)),
-            _ => match query.algorithm {
-                TreeAlgorithm::NeighborJoining => Some(assemble_neighbor_joining(
-                    &mut nodes,
-                    &mut dist_slab,
-                    total_leaves,
-                    max_nodes,
-                )),
-                TreeAlgorithm::Upgma => Some(assemble_upgma(
-                    &mut nodes,
-                    &mut dist_slab,
-                    total_leaves,
-                    max_nodes,
-                )),
-            },
-        };
-
-        let Some(root) = root_id else {
-            anyhow::bail!("Failed to resolve root TreeNodeId");
-        };
+        let root = assemble_tree_root(
+            query.algorithm,
+            &mut nodes,
+            &mut dist_slab,
+            total_leaves,
+            max_nodes,
+        )
+        .ok_or_else(|| anyhow::anyhow!("Failed to resolve root TreeNodeId"))?;
 
         let (postorder_leaves, leaf_member_offsets, leaf_member_seq_ids) =
             finalize_tree_topology_and_csr(root, &mut nodes, &partition);

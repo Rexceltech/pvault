@@ -1154,7 +1154,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("Invalid ShardId on State 0 RawConformationEntry"))?;
         let bytes = self.storage.fetch_extent(extent)?;
         let frame = AnchoredTorsionFrame::from_bytes(&bytes)?;
-        let src = state0_conf.source().unwrap_or(StructureSource::Af3OrBoltz2);
+        let src = state0_conf
+            .source()
+            .unwrap_or(StructureSource::AfdbSwissProt);
         Ok((frame, state0_conf.mean_plddt, src))
     }
 }

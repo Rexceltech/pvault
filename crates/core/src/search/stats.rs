@@ -315,8 +315,6 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
     }
 }
 
-pub use compute_local_composition_bias as apply_local_composition_bias;
-
 #[cfg(test)]
 mod tests {
     use super::{

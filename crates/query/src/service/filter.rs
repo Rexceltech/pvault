@@ -4,9 +4,9 @@ use super::{
     FilterClusterSortOrder, FilteredClusterRecordDto, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
     MetadataFilterReport, MetadataFilterSpec, VaultService,
 };
-use crate::backend::VaultStorage;
 use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::{ClusterId, LengthBucket, SeqId};
+use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 
 impl<S: VaultStorage> VaultService<S> {

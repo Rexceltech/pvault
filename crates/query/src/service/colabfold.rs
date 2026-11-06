@@ -1,16 +1,11 @@
 //! `ColabFold` Archive Synthesis (`pvault_query::service::colabfold`).
 
 use super::VaultService;
-use crate::backend::VaultStorage;
 use crate::colabfold::{
     ChainQuery, ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS,
     DEFAULT_MAX_SEQS_PER_CLUSTER, MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery,
     ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle, TarArchiveEntry,
     VaultColabFoldExt, build_colabfold_tar_gz, parse_colabfold_fasta,
-};
-use crate::p3d::{
-    CrossTableJoinKey, LocalP3dMmapStorage, P3dSourceFilter, P3dStructuralQueryInput,
-    P3dStructuralSearchHitDto, StructureVaultReader,
 };
 use crate::reader::export::subsample_exported_a3m_rows;
 use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit, VaultSearchExt};
@@ -24,6 +19,11 @@ use pvault_3d::export::{
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{P3dChainId, Percentage, Residue, SeqHash64, SoaStructure3dView};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{
+    CrossTableJoinKey, LocalP3dMmapStorage, P3dSourceFilter, P3dStructuralQueryInput,
+    P3dStructuralSearchHitDto, StructureVaultReader,
+};
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 
@@ -32,9 +32,6 @@ pub const MAX_COLABFOLD_M8_HITS_PER_CHAIN: u32 = 50;
 
 /// Maximum `<template_id>.cif` 3D coordinate files embedded per query chain (`INV-CF-EXP-TEMPLATES-3`).
 pub const MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN: usize = 4;
-
-/// Maximum 3D structural templates synthesized per query chain (`pdb70.m8` row ceiling).
-pub const MAX_COLABFOLD_TEMPLATES_PER_CHAIN: u32 = MAX_COLABFOLD_M8_HITS_PER_CHAIN;
 
 /// Maximum primary-vault seed centroids handed off per chain to environmental vaults (`INV-CF-ENV-3PASS-SEEDS-2`).
 const MAX_ENV_SEED_CENTROIDS: usize = 64;

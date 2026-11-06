@@ -32,6 +32,16 @@ pub enum LicenseKind {
 const _: () = assert!(core::mem::size_of::<Option<LicenseKind>>() == 1);
 
 impl LicenseKind {
+    /// All canonical [`LicenseKind`] variants in ascending discriminant order.
+    pub const ALL: [Self; 6] = [
+        Self::Cc0PublicDomain,
+        Self::CcBy4Attribution,
+        Self::PermissiveOpenSource,
+        Self::ProprietaryCustomer,
+        Self::CcBySa4ShareAlike,
+        Self::NonCommercialRestricted,
+    ];
+
     #[inline]
     #[must_use]
     pub const fn from_raw(val: u8) -> Option<Self> {
@@ -76,19 +86,6 @@ impl LicenseKind {
             Self::CcBySa4ShareAlike => "https://creativecommons.org/licenses/by-sa/4.0/",
             Self::NonCommercialRestricted => "https://creativecommons.org/licenses/by-nc-sa/4.0/",
         }
-    }
-
-    /// Returns `true` if the license permits commercial use (with or without attribution/share-alike).
-    #[inline]
-    #[must_use]
-    pub const fn is_commercial_compatible(self) -> bool {
-        matches!(
-            self,
-            Self::Cc0PublicDomain
-                | Self::CcBy4Attribution
-                | Self::PermissiveOpenSource
-                | Self::CcBySa4ShareAlike
-        )
     }
 }
 

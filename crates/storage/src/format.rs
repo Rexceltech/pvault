@@ -31,15 +31,6 @@ pub const CACHE_LINE_ALIGN: usize = 64;
 pub const HEADER_PAGE_BYTES: usize = 32 * 1024; // 32 KB Section 0
 pub const ENT_CHECKPOINT_STRIDE: usize = 32;
 
-pub const SECTION_HEADER: usize = SectionKind::Header.as_usize();
-pub const SECTION_CLUSTER_DIR: usize = SectionKind::ClusterDir.as_usize();
-pub const SECTION_SEQ_DIR: usize = SectionKind::SeqDir.as_usize();
-pub const SECTION_CENTROID_ARENA: usize = SectionKind::CentroidArena.as_usize();
-pub const SECTION_METADATA_ARENA: usize = SectionKind::MetadataArena.as_usize();
-pub const SECTION_SYNCMER_INDEX: usize = SectionKind::SyncmerIndex.as_usize();
-pub const SECTION_BIOPHYS_INDEX: usize = SectionKind::BiophysIndex.as_usize();
-pub const SECTION_DELTA_ARENA: usize = SectionKind::DeltaArena.as_usize();
-
 /// Explicit checksum verification policy when opening or validating a `.pvault` pinned index.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IntegrityPolicy {
@@ -658,14 +649,6 @@ impl<'a> DomainSidecarView<'a> {
         FamilyId::new(raw)
     }
 
-    #[inline]
-    #[must_use]
-    pub fn has_tier(&self, seq_id: SeqId, tier: PfamTier) -> bool {
-        self.tier_masks
-            .get(seq_id.get() as usize)
-            .is_some_and(|&m| tier.matches_mask(m))
-    }
-
     /// Deserializes the precomputed `RoaringBitmap` of all `SeqId`s matching `tier` (`INV-P2-PFAM-TIERS`, `INV-METADATA-UNCHECKED-ROARING`, `INV-ROARING-INMEM-NONRUN-1`).
     #[must_use]
     pub fn tier_bitmap(&self, tier: PfamTier) -> roaring::RoaringBitmap {
@@ -790,27 +773,6 @@ fn build_sorted_protein_domain_csr(
         }
     }
     (protein_dom_offsets, protein_dom_seq_ids)
-}
-
-/// Serializes a `.pdom` domain/tier sidecar buffer bound to `parent_header` (`INV-P2-SIDECAR-DOM`, `INV-P2-PFAM-TIERS`, `INV-PDOM-PROTEIN-CSR`).
-#[must_use]
-pub fn build_dom_sidecar_bytes(
-    parent_header: &RawHeader,
-    domain_bounds: &[[u16; 2]],
-    family_ids: &[u32],
-    tier_masks: &[u8],
-) -> Vec<u8> {
-    #[expect(clippy::cast_possible_truncation, reason = "SeqId indices fit in u32")]
-    let num_seqs = tier_masks.len() as u32;
-    let identity_proteins: Vec<u32> = (0..num_seqs).collect();
-    build_dom_sidecar_bytes_with_proteins(
-        parent_header,
-        domain_bounds,
-        family_ids,
-        tier_masks,
-        &identity_proteins,
-        num_seqs,
-    )
 }
 
 /// Serializes a `.pdom` domain/tier sidecar buffer with an explicit `seq_to_protein_id` parent protein mapping (`INV-PDOM-PROTEIN-CSR`, `RM-81`).
@@ -963,12 +925,6 @@ impl<'a> ClusterDirView<'a> {
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.centroid_lens.is_empty()
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn base_cluster_index(self) -> usize {
-        self.base_c
     }
 
     /// Monotonic `C + 1` CSR sequence offset array (`&[]` when `self.is_empty()`).
@@ -1421,22 +1377,6 @@ pub fn gallop_cluster_seq_offset(seq_offsets: &[u32], raw_id: u32) -> usize {
     }
     let hi = step.min(starts.len());
     lo + starts[lo + 1..hi].partition_point(|&first_seq_id| first_seq_id <= raw_id)
-}
-
-/// Exponential galloping search returning the largest index `rel` in `rem` (`rem` non-empty and
-/// `rem[0].first_seq_id <= raw_id`) such that `rem[rel].first_seq_id <= raw_id` (`INV-SORT-CLUSTER-GALLOP-11`).
-#[inline]
-#[must_use]
-pub fn gallop_cluster_index(rem: &[RawClusterMeta], raw_id: u32) -> usize {
-    debug_assert!(!rem.is_empty() && rem[0].first_seq_id <= raw_id);
-    let mut lo = 0usize;
-    let mut step = 1usize;
-    while step < rem.len() && rem[step].first_seq_id <= raw_id {
-        lo = step;
-        step <<= 1;
-    }
-    let hi = step.min(rem.len());
-    lo + rem[lo + 1..hi].partition_point(|c| c.first_seq_id <= raw_id)
 }
 
 /// Relative byte spans inside Section 2 (`SeqDir`) for `madvise` partitioning

@@ -523,8 +523,6 @@ pub fn compute_ca_lddt_normalized(
     finalize_lddt_report(l_ref, &query_to_target, &accumulators)
 }
 
-pub use compute_ca_lddt_normalized as compute_lddt_ca_normalized;
-
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Unit quaternion components are in [-1.0, 1.0] when converted from f64 to f32"
@@ -1050,7 +1048,7 @@ mod tests {
         );
         assert_eq!(tm_local.fold_class, FoldSimilarityClass::RandomTopology);
 
-        let lddt_local = compute_lddt_ca_normalized(
+        let lddt_local = compute_ca_lddt_normalized(
             &query_400,
             &target_400,
             &local_pairs,

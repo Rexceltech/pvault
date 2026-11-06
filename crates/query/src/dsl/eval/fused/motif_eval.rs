@@ -9,7 +9,6 @@ use pvault_storage::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use crate::backend::VaultStorage;
 use crate::dsl::ast::{
     MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, PredicatePolarity,
     TerminalWindowPredicate,
@@ -19,6 +18,7 @@ use crate::reader::{
     VaultSearchExt,
 };
 use crate::service::VaultService;
+use pvault_storage::backend::VaultStorage;
 
 /// Candidate scope invariants propagated into Pass 3A exact-member motif evaluation (`INV-MOTIF-P3D-SUBSET-PROVEN-3`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -674,7 +674,7 @@ impl MemberMotifChunkScratch {
 
 struct RangeAMotifEvalCtx<'a> {
     p3d_bridge: Option<&'a (
-        crate::p3d::P3dPackedResidueTable<'a>,
+        pvault_storage::p3d::P3dPackedResidueTable<'a>,
         &'a crate::service::P3dJoinIndex,
     )>,
     all_in_p3d: bool,

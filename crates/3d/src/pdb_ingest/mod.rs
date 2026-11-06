@@ -186,12 +186,6 @@ impl BackboneAtomSlot {
 
     #[inline]
     #[must_use]
-    pub fn from_atom_name(name: &str) -> Option<Self> {
-        Self::from_atom_name_bytes(name.as_bytes())
-    }
-
-    #[inline]
-    #[must_use]
     pub const fn bit(self) -> u8 {
         1u8 << (self as u8)
     }
@@ -724,9 +718,9 @@ impl ExtractedStructureMeta {
             .or_else(|| file_name_hint.and_then(parse_alphafold_identifier));
 
         let source = self.source.unwrap_or(if af_from_entry.is_some() {
-            StructureSource::Af3OrBoltz2
+            StructureSource::AfdbSwissProt
         } else {
-            StructureSource::Experimental
+            StructureSource::WwPdb
         });
 
         let effective_db_acc = chain_db_accession
@@ -1461,7 +1455,7 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
         assert_eq!(c.secondary_entry_code.as_deref(), Some("CH60_ECOLI"));
         assert_eq!(c.fragment_id, Some(AlphaFoldFragmentId::CANONICAL_F1));
         assert_eq!(c.tax_id.map(TaxId::get), Some(83333));
-        assert_eq!(c.source, StructureSource::Af3OrBoltz2);
+        assert_eq!(c.source, StructureSource::AfdbSwissProt);
         assert_eq!(c.models.len(), 1);
         assert_eq!(
             c.models[0].residues,
@@ -1608,7 +1602,7 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
         assert_eq!(prim_1, "2LZM_A");
         assert_eq!(sec_1.as_deref(), Some("P00720"));
         assert!(frag_1.is_none());
-        assert_eq!(src_1, StructureSource::Experimental);
+        assert_eq!(src_1, StructureSource::WwPdb);
 
         // Single-chain wwPDB entry with non-A chain label (`11SY` chain `H`)
         let meta_11sy = ExtractedStructureMeta {

@@ -391,18 +391,13 @@ pub(crate) fn cmd_measure_3d(
     let report = if let Some(raw_id) = args.seq_id {
         let seq_id = pvault_core::types::SeqId::new(raw_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-        let mut query = Geometry3dQuery::new(seq_id, pairs, args.hinge_rad);
+        let mut query = Geometry3dQuery::new(seq_id, pairs);
         query.constellation = parsed_constellation;
         service.measure_3d_geometry(&query)?
     } else if let Some(ref acc) = args.accession
         && !acc.trim().is_empty()
     {
-        service.measure_3d_by_accession_with_constellation(
-            acc,
-            pairs,
-            args.hinge_rad,
-            parsed_constellation,
-        )?
+        service.measure_3d_by_accession_with_constellation(acc, pairs, parsed_constellation)?
     } else {
         anyhow::bail!("Provide --seq-id, --accession, or --constellation")
     };

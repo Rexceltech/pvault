@@ -8,18 +8,18 @@ use pvault_core::search::{HomologSearchPassMode, SyncmerBucketId, extract_open_s
 use pvault_core::types::{
     Percentage, RawClusterMeta, Residue, SYNCMER_SHARD_CLUSTERS, TopologyMode,
 };
-use pvault_query::backend::{LocalMmapStorage, VaultStorage};
 use pvault_query::colabfold::{
     ChainQuery, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER, DEFAULT_MAX_TOTAL_SEQS,
     MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery, ParalogPairingStrategy,
     TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz,
 };
 use pvault_query::reader::{MsaHeaderFormat, StructureVaultSearchExt, VaultReader, VaultSearchExt};
-use pvault_query::spool::SectionPayload;
-use pvault_query::syncmer_index::{
+use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
+use pvault_storage::spool::SectionPayload;
+use pvault_storage::syncmer_index::{
     SyncmerIndexSink, SyncmerIndexView, query_syncmer_shortlist_with_gate,
 };
-use pvault_query::writer::VaultWriter;
+use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::io::{Cursor, Read};
 use std::num::NonZeroU32;
@@ -454,11 +454,11 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
     use pvault_3d::state3di::extract_3di_sequence;
     use pvault_core::types::{MemberPos, ResidueSpan, StructureSource, TaxId};
     use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
-    use pvault_query::p3d::{
+    use pvault_query::service::VaultService;
+    use pvault_storage::p3d::{
         LocalP3dMmapStorage, P3dChainInput, P3dChainSelector, P3dStructuralQueryInput,
         StructureVaultReader, StructureVaultWriter,
     };
-    use pvault_query::service::VaultService;
     use std::num::{NonZeroU16, NonZeroU32};
     use std::sync::Arc;
 
@@ -513,7 +513,7 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
         residues: seq1.clone(),
         states_3di: s3di1,
         state0_frame: frame1,
-        source: StructureSource::Af3OrBoltz2,
+        source: StructureSource::AfdbSwissProt,
         mean_plddt: 94,
         resolution: None,
         variants: Vec::new(),
@@ -546,7 +546,7 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
         residues: seq2,
         states_3di: s3di2,
         state0_frame: frame2,
-        source: StructureSource::Experimental,
+        source: StructureSource::WwPdb,
         mean_plddt: 88,
         resolution: None,
         variants: Vec::new(),

@@ -1,8 +1,6 @@
 //! Stratified Phylogenetic Leaf Sampling & Centroid-Column Matrix Projection (`pvault_query::reader::tree::sampling`).
 
 use super::{TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind};
-use crate::backend::VaultStorage;
-use crate::metadata::{MetadataIndex, SeqTaxRankCache};
 use crate::reader::{CentroidProfile, VaultReader};
 use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
@@ -12,6 +10,8 @@ use pvault_core::types::{
     CentroidPos, ClusterId, ClusterMemberRole, DeltaOp, IdentityBucket, MemberPos, Percentage,
     RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::metadata::{MetadataIndex, SeqTaxRankCache};
 use roaring::RoaringBitmap;
 
 #[derive(Clone, Copy, Debug)]

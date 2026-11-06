@@ -25,11 +25,8 @@ pvault-mcp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 flate2.workspace = true
-roaring.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tikv-jemallocator.workspace = true
 
 [dev-dependencies]
-pvault-test-utils.workspace = true
 tempfile.workspace = true

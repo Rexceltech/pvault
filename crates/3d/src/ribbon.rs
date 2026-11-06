@@ -632,26 +632,6 @@ fn compute_smooth_peptide_normals(atoms: &[BackboneResidueAtoms]) -> Vec<[f32; 3
     normals
 }
 
-/// Updates `color_rgba` and construct-violation `flags` across an existing `RibbonMesh` in a single
-/// $O(V)$ linear pass without re-running `NeRF` kinematics or Catmull-Rom spline tessellation.
-pub fn recolor_ribbon_mesh_in_place(
-    mesh: &mut RibbonMesh,
-    seq_len: usize,
-    mode: RibbonColorMode,
-    col_stats: Option<&[WireColumnStat]>,
-    violated_cols: &[CentroidPos],
-) {
-    recolor_ribbon_mesh_with_target_in_place(
-        mesh,
-        &[],
-        seq_len,
-        mode,
-        col_stats,
-        violated_cols,
-        None,
-    );
-}
-
 /// Updates `color_rgba` and target-aware `flags` (`VERTEX_FLAG_VIOLATED`, `VERTEX_FLAG_TARGET_GAP`,
 /// `VERTEX_FLAG_TARGET_SUB`) across an existing `RibbonMesh` in a single $O(V)$ linear pass.
 ///

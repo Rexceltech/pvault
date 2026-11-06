@@ -1,6 +1,5 @@
 //! Virtualized 2D MSA Viewport Tiles & Construct Pinning (`pvault_query::reader::viewport`).
 
-use crate::backend::VaultStorage;
 use crate::reader::conservation::MIN_VIOLATION_NON_GAP_COUNT;
 use crate::reader::{CentroidProfile, CladeConservationProfile, VaultReader};
 use core::num::NonZeroU16;
@@ -10,6 +9,7 @@ use pvault_core::types::{
     CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, ConstructDefect, DeltaOp, MemberPos,
     Percentage, QueryPos, RawClusterMeta, Residue, RowWindow, SeqId, SequenceDelta, TaxId,
 };
+use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 

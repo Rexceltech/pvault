@@ -1699,34 +1699,6 @@ impl Query3DiScorer {
         }
     }
 
-    /// Scores an unpacked target `&[State3Di]` slice in `O(L_T)` time with zero heap allocations.
-    #[must_use]
-    pub fn score_3di(&self, target_3di: &[State3Di]) -> PrefilterScore {
-        let Self::Indexed(ix) = self else {
-            return PrefilterScore::default();
-        };
-        let capped_t_len = target_3di.len().min(usize::from(u16::MAX));
-        if capped_t_len < RollingExact3Di3Mer::WINDOW {
-            return PrefilterScore::default();
-        }
-
-        with_tls_prefilter_hit_acc(|acc| {
-            let mut s5_roller = Rolling3Di5Mer::new();
-            let mut e3_roller = RollingExact3Di3Mer::new();
-
-            for (t_idx, &st) in target_3di[..capped_t_len].iter().enumerate() {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "capped_t_len <= usize::from(u16::MAX) guarantees t_idx fits in u16"
-                )]
-                let t_idx_u16 = t_idx as u16;
-                Self::step_state3di(ix, st, t_idx_u16, &mut s5_roller, &mut e3_roller, acc);
-            }
-
-            acc.resolve_score()
-        })
-    }
-
     /// Scores a 5-bit packed `State3Di` slice directly in `O(L_T)` time with **zero heap allocations**.
     #[must_use]
     pub fn score_packed_3di(&self, packed_3di: &[u8], target_len: u16) -> PrefilterScore {
@@ -1748,39 +1720,6 @@ impl Query3DiScorer {
 
             acc.resolve_score()
         })
-    }
-
-    /// Evaluates a 5-bit packed `State3Di` slice against the structural prefilter threshold.
-    #[must_use]
-    pub fn evaluate_packed_3di(
-        &self,
-        packed_3di: &[u8],
-        target_len: u16,
-        min_pct_id_3di: u8,
-    ) -> PrefilterOutcome {
-        if matches!(self, Self::ShortBypass { .. })
-            || self.query_len() <= 6
-            || usize::from(target_len) <= 6
-        {
-            return PrefilterOutcome::ShortSequenceBypass;
-        }
-        let score = self.score_packed_3di(packed_3di, target_len);
-        let shorter = self.query_len().min(usize::from(target_len));
-        let min_diag: u16 = if min_pct_id_3di >= 60 {
-            u16::try_from(((shorter * 10) / 100).clamp(2, 48)).unwrap_or(48)
-        } else if min_pct_id_3di >= 30 {
-            u16::try_from(((shorter * 4) / 100).clamp(1, 24)).unwrap_or(24)
-        } else {
-            1
-        };
-
-        if score.best_diagonal_hits >= min_diag
-            || score.exact_3mer_hits >= min_diag.saturating_add(1)
-        {
-            PrefilterOutcome::Accepted(score)
-        } else {
-            PrefilterOutcome::Rejected(score)
-        }
     }
 
     #[inline]

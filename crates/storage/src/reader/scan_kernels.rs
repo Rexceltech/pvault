@@ -719,20 +719,6 @@ where
 }
 
 impl<S: VaultStorage> VaultReader<S> {
-    /// Filters `base` by a cluster-level predicate `pred(cluster_id, cluster_meta)` in a single
-    /// monotonic pass using `RoaringBitmap::iter().advance_to(...)` and an L1-cache galloping cursor
-    /// (`O(K_active_clusters log(Δc))`).
-    ///
-    /// When `base` spans the full vault universe (`base.len() == num_seqs`), walks `ClusterDir`
-    /// linearly with zero bitmap iteration or binary search, parallelizing across `rayon` shards
-    /// when `clusters.len() >= 4_096`.
-    pub fn filter_by_cluster_predicate<F>(&self, base: &RoaringBitmap, pred: F) -> RoaringBitmap
-    where
-        F: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
-    {
-        self.filter_by_cluster_predicate_opt(Some(base), pred)
-    }
-
     /// Filters an optional candidate bitmap `base` (`None` = full vault universe) by a cluster-level
     /// predicate `pred(cluster_id, cluster_meta)`, coalescing contiguous `[run_start..run_end)`
     /// intervals across adjacent matching clusters (`INV-CLUSTER-RUN-COALESCE`) and merging parallel

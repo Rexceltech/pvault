@@ -3,11 +3,11 @@
 use pvault_core::types::{LengthBucket, SeqLenInterval};
 use roaring::RoaringBitmap;
 
-use crate::backend::VaultStorage;
 use crate::reader::{
     ClusterPass1ScanConfig, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
 };
 use crate::service::{ConformationFilter, VaultService};
+use pvault_storage::backend::VaultStorage;
 
 use super::P3dPassSchedule;
 use super::plan::FusedAndPlan;

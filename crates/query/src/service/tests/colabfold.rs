@@ -105,7 +105,6 @@ fn test_vault_target_query_classification_and_catalog_resolution() -> anyhow::Re
     reason = "End-to-end verification of unified .p3d source/license columns, zero-redecode merge-3d, multi-hit accession ranking, per-chain PDB REMARK 800 provenance, standalone 1D license fallback, and INV-P3D-JOIN-COUPLED"
 )]
 fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Result<()> {
-    use crate::p3d::{ChainLookupQuery, P3dChainInput, StructureVaultReader, StructureVaultWriter};
     use core::num::NonZeroU16;
     use pvault_core::types::{
         DatasetProvenance, ExperimentalResolution, LicenseKind, ProvenancePreset,
@@ -113,6 +112,9 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
         StructureSource,
     };
     use pvault_ingest::p3d_ingest::{P3dIngestOptions, merge_p3d_vaults};
+    use pvault_storage::p3d::{
+        ChainLookupQuery, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
 
     // 1. Verify ProvenancePreset::UniRef30 ColabFold URL & dual citation
     let uniref_prov = DatasetProvenance::from_preset(ProvenancePreset::UniRef30, "2023_02");

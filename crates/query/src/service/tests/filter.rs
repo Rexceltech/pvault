@@ -186,9 +186,11 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     reason = "End-to-end verification of 1D PROSITE motifs, 3Di structural motifs, MW/Aliphatic Index, and multi-state hinge predicates"
 )]
 fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
-    use crate::p3d::{P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter};
     use core::num::NonZeroU16;
     use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use pvault_storage::p3d::{
+        P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter,
+    };
 
     // FamA: A1/A2/A3 have N-x-[ST] glycosylation site ("NQST" -> N-Q-S at pos 12..14) and A3 has C-terminal F.
     // FamB: B1/B2 replace N-Q-S-T with A-Q-R-A (de-glycosylated) and have higher Aliphatic Index (extra A/V/L).
@@ -246,14 +248,14 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
         residues: seq0_res.clone(),
         span: span20,
         resolution: Some(ExperimentalResolution::from_hundredths(180).unwrap()),
-        source: StructureSource::Experimental,
+        source: StructureSource::WwPdb,
         mean_plddt: 92,
         states_3di: states0_3di,
         state0_frame: ens0.state0,
         variants: vec![P3dVariantInput {
             delta: ens0.variant_deltas[0].clone(),
             condition_dict_id: 1,
-            source: StructureSource::Experimental,
+            source: StructureSource::WwPdb,
             mean_plddt: 90,
         }],
         bound_cofactors: vec![pvault_core::types::CofactorCode::from_ascii_trimmed("ZN").unwrap()],
@@ -267,7 +269,7 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
         residues: seq3_res.clone(),
         span: span20,
         resolution: None,
-        source: StructureSource::Af3OrBoltz2,
+        source: StructureSource::AfdbSwissProt,
         mean_plddt: 88,
         states_3di: states3_3di,
         state0_frame: ens3.state0,
@@ -701,7 +703,7 @@ fn test_centroid_subset_cluster_count_fastpath_and_non_run_bitmaps() -> anyhow::
     Ok(())
 }
 
-fn assert_precomputed_biophys_cluster_counts<S: crate::backend::VaultStorage>(
+fn assert_precomputed_biophys_cluster_counts<S: pvault_storage::backend::VaultStorage>(
     service: &VaultService<S>,
     reader: &VaultReader<S>,
 ) -> anyhow::Result<()> {

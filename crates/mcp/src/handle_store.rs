@@ -173,16 +173,6 @@ impl ResultSetStore {
         }
     }
 
-    /// Allocates and stores a bounded `ResultSetEntry`, evicting the oldest handle(s) if either
-    /// `max_handles` or `max_bytes` would be exceeded.
-    pub fn insert_from_sequences<S: VaultStorage>(
-        &mut self,
-        reader: &VaultReader<S>,
-        seq_bitmap: RoaringBitmap,
-    ) -> ResultSetEntry {
-        self.insert_from_sequences_for_vault("default", reader, seq_bitmap)
-    }
-
     /// Allocates and stores a bounded `ResultSetEntry` tagged with its owning `vault_name`.
     pub fn insert_from_sequences_for_vault<S: VaultStorage>(
         &mut self,

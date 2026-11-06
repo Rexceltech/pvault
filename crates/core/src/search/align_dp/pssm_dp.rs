@@ -575,34 +575,6 @@ pub fn align_pssm_to_centroid_with_score_floor(
     (aln.pct_id >= opts.min_pct_id && aln.score >= effective_min_score).then_some(aln)
 }
 
-/// Aligns `query` using `pssm` against the unpacked centroid currently stored in `scratch.target_aa`
-/// without cloning or reallocating `scratch.target_aa`.
-#[must_use]
-pub fn align_pssm_to_scratch_target_with_options(
-    query: &[Residue],
-    pssm: &QueryPssmProfile,
-    min_pct_id: u8,
-    comp_bias: CompositionBiasMode,
-    scoring_mode: ScoringMode,
-    centroid_entropy_bins: Option<&[EntropyBin]>,
-    scratch: &mut AlignerScratch,
-) -> Option<CentroidAlignment> {
-    let min_score = if min_pct_id > 0 { 1 } else { i32::MIN };
-    align_pssm_to_scratch_target_with_score_floor(
-        query,
-        pssm,
-        PssmAlignmentOptions {
-            min_pct_id,
-            comp_bias,
-            scoring_mode,
-            centroid_entropy_bins,
-        },
-        min_score,
-        None,
-        scratch,
-    )
-}
-
 /// Aligns `query` using `pssm` against `scratch.target_aa` with an explicit `min_score` Pass-1 gate
 /// and optional precomputed composition bias (`INV-DP-SCORE-GATE-1`).
 #[must_use]

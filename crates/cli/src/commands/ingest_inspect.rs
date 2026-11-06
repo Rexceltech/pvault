@@ -6,8 +6,8 @@ use crate::{
     Merge3dArgs, Train3diArgs,
 };
 use pvault_core::types::{
-    ClusterId, DatasetProvenance, LicenseKind, P3dSectionKind, Residue, SeqId, StructureSource,
-    StructureSourceSummaryDto, TopologyMode,
+    ClusterId, DatasetProvenance, P3dSectionKind, Residue, SeqId, StructureSourceSummaryDto,
+    TopologyMode,
 };
 use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
 use pvault_ingest::p3d_ingest::{P3dIngestErrorPolicy, P3dIngestOptions, merge_p3d_vaults};
@@ -319,50 +319,17 @@ fn compute_p3d_source_and_license_breakdown(
     serde_json::Map<String, serde_json::Value>,
     serde_json::Map<String, serde_json::Value>,
 ) {
-    let view = p3d.index_view();
-    let mut source_counts = [0_u64; 256];
-    let mut license_counts = [0_u64; 256];
-    let soa = view.soa_3d();
-    let confs = view.confs();
-    for (idx, c) in view.chains().iter().enumerate() {
-        let src = soa
-            .source(idx)
-            .or_else(|| {
-                confs
-                    .get(c.first_conf_id as usize)
-                    .and_then(|cf| StructureSource::from_u8(cf.source_kind))
-            })
-            .unwrap_or(StructureSource::Custom);
-        source_counts[usize::from(src.as_u8())] += 1;
-        let lic = soa
-            .license_kind(idx)
-            .or_else(|| {
-                confs
-                    .get(c.first_conf_id as usize)
-                    .and_then(pvault_core::types::RawConformationEntry::license_kind)
-            })
-            .unwrap_or_else(|| src.default_license_kind());
-        license_counts[usize::from(lic.as_u8())] += 1;
-    }
     let mut sources_json = serde_json::Map::new();
-    for raw in [0_u8, 1, 2, 3, 4, 5, 6, 7, 254] {
-        if let Some(src) = StructureSource::from_u8(raw) {
-            let cnt = source_counts[usize::from(raw)];
-            if cnt > 0 {
-                sources_json.insert(src.as_str().to_owned(), serde_json::Value::from(cnt));
-            }
+    for dto in p3d.source_breakdown() {
+        if dto.chain_count > 0 {
+            sources_json.insert(
+                dto.source_id.clone(),
+                serde_json::Value::from(dto.chain_count),
+            );
         }
     }
     let mut licenses_json = serde_json::Map::new();
-    for lic in [
-        LicenseKind::Cc0PublicDomain,
-        LicenseKind::CcBy4Attribution,
-        LicenseKind::PermissiveOpenSource,
-        LicenseKind::ProprietaryCustomer,
-        LicenseKind::CcBySa4ShareAlike,
-        LicenseKind::NonCommercialRestricted,
-    ] {
-        let cnt = license_counts[usize::from(lic.as_u8())];
+    for (lic, cnt) in p3d.index_view().soa_3d().summarize_licenses() {
         if cnt > 0 {
             licenses_json.insert(
                 lic.default_spdx_id().to_owned(),
@@ -940,6 +907,7 @@ pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pvault_core::types::{LicenseKind, StructureSource};
 
     #[test]
     fn format_p3d_constituent_sources_renders_each_source_provenance_card() {
