@@ -12,13 +12,27 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use pvault_core::search::{CompositionBiasMode, ScoringMode, align_query_to_centroid};
-use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, SeqId, SequenceDelta, TaxId};
+use pvault_core::types::{
+    ClusterId, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
+};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
+/// Maximum number of disjoint operon-proximal paralog tuples extracted per species (`TaxId`).
+const MAX_OPERON_TUPLES_PER_SPECIES: usize = 8;
+
+/// Maximum number of candidate paralog tuples buffered per ambiguous multi-paralog species.
+const MAX_CANDIDATE_TUPLES_PER_SPECIES: usize = 4;
+
+/// Maximum number of conserved anchor columns per chain used for inter-chain PMI scoring.
+const MAX_ANCHOR_COLS_PER_CHAIN: usize = 16;
+
+/// Minimum number of unambiguous/operon seed rows required to activate inter-chain PMI scoring.
+const MIN_PMI_SEED_ROWS: usize = 4;
+
 /// Candidate homolog metadata gathered before rANS decoding during multimer pairing.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct ChainTaxCandidate {
     seq_id: SeqId,
     cluster_id: ClusterId,
@@ -27,11 +41,13 @@ struct ChainTaxCandidate {
 }
 
 /// Flat 1D CSR table mapping sorted `TaxId`s for a single polypeptide chain to contiguous
-/// [`ChainTaxCandidate`] slices (`offsets[i]..offsets[i + 1]`).
+/// [`ChainTaxCandidate`] slices (`offsets[i]..offsets[i + 1]`), alongside Stage-1 `ClusterId -> SequenceDelta`
+/// alignments (`INV-MULTIMER-DELTA-REUSE-4`).
 struct ChainTaxCsr {
     tax_ids: Vec<TaxId>,
     offsets: Vec<u32>,
     candidates: Vec<ChainTaxCandidate>,
+    cluster_deltas: HashMap<ClusterId, SequenceDelta>,
 }
 
 impl ChainTaxCsr {
@@ -39,12 +55,16 @@ impl ChainTaxCsr {
         clippy::cast_possible_truncation,
         reason = "candidate count per chain is bounded by cluster count * cluster size (<= u32::MAX)"
     )]
-    fn from_pairs(mut pairs: Vec<(TaxId, ChainTaxCandidate)>) -> Self {
+    fn from_pairs(
+        mut pairs: Vec<(TaxId, ChainTaxCandidate)>,
+        cluster_deltas: HashMap<ClusterId, SequenceDelta>,
+    ) -> Self {
         if pairs.is_empty() {
             return Self {
                 tax_ids: Vec::new(),
                 offsets: vec![0],
                 candidates: Vec::new(),
+                cluster_deltas,
             };
         }
         pairs.sort_by_key(|&(tid, _)| tid);
@@ -66,6 +86,7 @@ impl ChainTaxCsr {
             tax_ids,
             offsets,
             candidates,
+            cluster_deltas,
         }
     }
 
@@ -140,6 +161,81 @@ impl WinningParalogSet {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct AmbiguousSpeciesMeta {
+    tax_id: TaxId,
+    best_mean_pct_id: u8,
+    species_idx: u32,
+}
+
+/// Flat 1D CSR arena buffering up to [`MAX_CANDIDATE_TUPLES_PER_SPECIES`] candidate tuples per
+/// ambiguous multi-paralog species for Stage-3 inter-chain PMI disambiguation (`INV-MULTIMER-FLAT-CSR-3`).
+struct AmbiguousSpeciesCsr {
+    num_chains: usize,
+    species: Vec<AmbiguousSpeciesMeta>,
+    tuple_offsets: Vec<u32>,
+    tuple_mean_pct_ids: Vec<u8>,
+    candidates_arena: Vec<ChainTaxCandidate>,
+}
+
+impl AmbiguousSpeciesCsr {
+    fn new(num_chains: usize) -> Self {
+        Self {
+            num_chains,
+            species: Vec::new(),
+            tuple_offsets: vec![0],
+            tuple_mean_pct_ids: Vec::new(),
+            candidates_arena: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.species.is_empty()
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "species and candidate tuple counts are bounded by vault TaxIds (<= u32::MAX)"
+    )]
+    fn push_species_tuples(
+        &mut self,
+        tax_id: TaxId,
+        tuples: &[([ChainTaxCandidate; MAX_COLABFOLD_CHAINS], u8)],
+    ) {
+        if tuples.is_empty() {
+            return;
+        }
+        let species_idx = self.species.len() as u32;
+        let best_mean_pct_id = tuples.iter().map(|&(_, pct)| pct).max().unwrap_or(0);
+        self.species.push(AmbiguousSpeciesMeta {
+            tax_id,
+            best_mean_pct_id,
+            species_idx,
+        });
+        for &(ref tup, mean_pct) in tuples {
+            self.tuple_mean_pct_ids.push(mean_pct);
+            self.candidates_arena
+                .extend_from_slice(&tup[..self.num_chains]);
+        }
+        self.tuple_offsets
+            .push(self.tuple_mean_pct_ids.len() as u32);
+    }
+
+    #[inline]
+    fn tuple_range(&self, species_idx: u32) -> core::ops::Range<usize> {
+        let s = self.tuple_offsets[species_idx as usize] as usize;
+        let e = self.tuple_offsets[species_idx as usize + 1] as usize;
+        s..e
+    }
+
+    #[inline]
+    fn tuple_slice(&self, tuple_idx: usize) -> &[ChainTaxCandidate] {
+        let start = tuple_idx * self.num_chains;
+        &self.candidates_arena[start..start + self.num_chains]
+    }
+}
+
 /// Synthesizes a taxonomic/operon-paired multimer alignment (`pair.a3m`) across $M \ge 2$ chains
 /// by intersecting organism `TaxId`s in Section 4 (`MetadataIndex`) and selecting the winning
 /// ortholog tuple per species *before* decoding any Section 5 rANS records.
@@ -174,20 +270,27 @@ pub(super) fn synthesize_paired_msa_impl<S: VaultStorage>(
     // Stage 1: For each chain, gather pre-decode candidates into a flat 1D CSR grouped by TaxId.
     let per_chain_tax_csr = build_per_chain_tax_csrs(reader, &view, meta_index, query);
 
-    // Stage 2: Intersect TaxIds present in all M chains via monotonic CSR cursors and pick the winning paralog tuple per species.
-    let mut winning =
+    // Stage 2: Intersect TaxIds present in all M chains via monotonic CSR cursors and pick winning + ambiguous tuples.
+    let (mut winning, mut ambiguous) =
         intersect_species_paralog_tuples(&per_chain_tax_csr, chains.len(), query.strategy);
 
-    // Sort winning species tuples by descending mean_pct_id, then ascending TaxId for determinism.
+    // Sort winning species tuples by descending mean_pct_id, then ascending TaxId, then tuple_idx for determinism.
     winning.species.sort_unstable_by(|a, b| {
         b.mean_pct_id
             .cmp(&a.mean_pct_id)
             .then_with(|| a.tax_id.cmp(&b.tax_id))
+            .then_with(|| a.tuple_idx.cmp(&b.tuple_idx))
+    });
+    ambiguous.species.sort_unstable_by(|a, b| {
+        b.best_mean_pct_id
+            .cmp(&a.best_mean_pct_id)
+            .then_with(|| a.tax_id.cmp(&b.tax_id))
     });
     let cap = query.max_paired_rows.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
     winning.species.truncate(cap);
+    ambiguous.species.truncate(cap);
 
-    if winning.is_empty() {
+    if winning.is_empty() && ambiguous.is_empty() {
         return Ok(SynthesizedPairedMsa {
             cardinality_header,
             chain_query_rows,
@@ -195,8 +298,16 @@ pub(super) fn synthesize_paired_msa_impl<S: VaultStorage>(
         });
     }
 
-    // Stage 3: Fetch and align only the needed (chain_idx, cluster_id) pairs and decode only the winning SeqIds!
-    let rows = decode_winning_paired_rows(reader, chains, &winning, query.header_format)?;
+    // Stage 3: Fetch and align only the needed (chain_idx, cluster_id) pairs and decode winning + PMI-disambiguated rows!
+    let rows = decode_winning_paired_rows(
+        reader,
+        chains,
+        &per_chain_tax_csr,
+        &winning,
+        &ambiguous,
+        query.header_format,
+        cap,
+    )?;
 
     Ok(SynthesizedPairedMsa {
         cardinality_header,
@@ -228,9 +339,14 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
         );
         hits.truncate(usize::from(query.max_clusters_per_chain.get()));
 
+        let mut cluster_deltas: HashMap<ClusterId, SequenceDelta> =
+            HashMap::with_capacity(hits.len());
         let mut pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
         let mut fallback_pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
         for hit in &hits {
+            cluster_deltas
+                .entry(hit.cluster_id)
+                .or_insert_with(|| hit.query_to_centroid.clone());
             let Some(meta) = view.cluster_meta(hit.cluster_id) else {
                 continue;
             };
@@ -275,7 +391,7 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
         if pairs.len() < 32 && !fallback_pairs.is_empty() {
             pairs.extend(fallback_pairs);
         }
-        per_chain_tax_csr.push(ChainTaxCsr::from_pairs(pairs));
+        per_chain_tax_csr.push(ChainTaxCsr::from_pairs(pairs, cluster_deltas));
     }
     per_chain_tax_csr
 }
@@ -284,10 +400,11 @@ fn intersect_species_paralog_tuples(
     per_chain_tax_csr: &[ChainTaxCsr],
     num_chains: usize,
     strategy: ParalogPairingStrategy,
-) -> WinningParalogSet {
+) -> (WinningParalogSet, AmbiguousSpeciesCsr) {
     let mut winning = WinningParalogSet::new(num_chains);
+    let mut ambiguous = AmbiguousSpeciesCsr::new(num_chains);
     let Some((first_csr, rest_csrs)) = per_chain_tax_csr.split_first() else {
-        return winning;
+        return (winning, ambiguous);
     };
     let mut cursors = [0usize; MAX_COLABFOLD_CHAINS];
     let mut chain_lists: [&[ChainTaxCandidate]; MAX_COLABFOLD_CHAINS] = [&[]; MAX_COLABFOLD_CHAINS];
@@ -307,27 +424,30 @@ fn intersect_species_paralog_tuples(
             continue;
         }
         let active_lists = &chain_lists[..num_chains];
-        append_winning_paralog_tuple(tax_id, active_lists, strategy, &mut winning);
+        append_species_paralog_candidates(
+            tax_id,
+            active_lists,
+            strategy,
+            &mut winning,
+            &mut ambiguous,
+        );
     }
-    winning
+    (winning, ambiguous)
 }
 
-fn decode_winning_paired_rows<S: VaultStorage>(
+type CachedClusterMap = HashMap<(usize, ClusterId), (CentroidProfile, SequenceDelta, Bytes)>;
+
+fn build_paired_cluster_cache<S: VaultStorage>(
     reader: &VaultReader<S>,
     chains: &[ChainQuery<'_>],
+    per_chain_tax_csr: &[ChainTaxCsr],
     winning: &WinningParalogSet,
-    header_format: MsaHeaderFormat,
-) -> anyhow::Result<Vec<PairedOrthologRow>> {
-    type CachedClusterState = (CentroidProfile, SequenceDelta, Bytes);
-    if winning.is_empty() {
-        return Ok(Vec::new());
-    }
+    ambiguous: &AmbiguousSpeciesCsr,
+) -> anyhow::Result<CachedClusterMap> {
     let view = reader.index_view();
-
-    // Stage 3a: Deduplicate unique (chain_idx, ClusterId) keys and build their
-    // (CentroidProfile, SequenceDelta Q_m -> C_k, Bytes block) cache in parallel.
     let mut unique_keys: Vec<(usize, ClusterId)> = Vec::new();
     let mut seen_keys: HashSet<(usize, ClusterId)> = HashSet::new();
+
     for sp in &winning.species {
         let tuple = winning.tuple_slice(sp.tuple_idx);
         for (chain_idx, cand) in tuple.iter().enumerate() {
@@ -337,17 +457,34 @@ fn decode_winning_paired_rows<S: VaultStorage>(
             }
         }
     }
+    for sp in &ambiguous.species {
+        for t_idx in ambiguous.tuple_range(sp.species_idx) {
+            let tuple = ambiguous.tuple_slice(t_idx);
+            for (chain_idx, cand) in tuple.iter().enumerate() {
+                let key = (chain_idx, cand.cluster_id);
+                if seen_keys.insert(key) {
+                    unique_keys.push(key);
+                }
+            }
+        }
+    }
 
     unique_keys.sort_unstable_by_key(|&(chain_idx, cid)| (cid, chain_idx));
 
-    let built_cache_entries: Vec<((usize, ClusterId), CachedClusterState)> = unique_keys
+    let built_cache_entries = unique_keys
         .into_par_iter()
         .map(|(chain_idx, cluster_id)| {
             let meta = view
                 .cluster_meta(cluster_id)
                 .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
             let profile = reader.unpack_centroid_profile(cluster_id)?;
-            let aln = align_query_to_centroid(chains[chain_idx].residues, &profile.residues);
+            let q_to_c = per_chain_tax_csr
+                .get(chain_idx)
+                .and_then(|csr| csr.cluster_deltas.get(&cluster_id).cloned())
+                .unwrap_or_else(|| {
+                    align_query_to_centroid(chains[chain_idx].residues, &profile.residues)
+                        .query_to_centroid
+                });
             let block_bytes = if meta.member_count <= 1 {
                 Bytes::new()
             } else {
@@ -356,73 +493,444 @@ fn decode_winning_paired_rows<S: VaultStorage>(
                     .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
                 reader.storage().fetch_extent(extent)?
             };
-            Ok((
-                (chain_idx, cluster_id),
-                (profile, aln.query_to_centroid, block_bytes),
-            ))
+            Ok(((chain_idx, cluster_id), (profile, q_to_c, block_bytes)))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let cluster_cache: HashMap<(usize, ClusterId), (CentroidProfile, SequenceDelta, Bytes)> =
-        built_cache_entries.into_iter().collect();
+    Ok(built_cache_entries.into_iter().collect())
+}
 
-    // Stage 3b: Project each winning tuple in parallel across Rayon workers while preserving
-    // exact input tuple ordering.
+struct RowProjectionContext<'a, S: VaultStorage> {
+    reader: &'a VaultReader<S>,
+    view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    chains: &'a [ChainQuery<'a>],
+    cluster_cache: &'a CachedClusterMap,
+    header_format: MsaHeaderFormat,
+}
+
+fn project_candidate_tuple_row<S: VaultStorage>(
+    ctx: &RowProjectionContext<'_, S>,
+    tax_id: TaxId,
+    mean_pct_id: u8,
+    tuple: &[ChainTaxCandidate],
+) -> anyhow::Result<PairedOrthologRow> {
+    let mut member_seq_ids = Vec::with_capacity(ctx.chains.len());
+    let mut header_parts = Vec::with_capacity(ctx.chains.len());
+    let total_q_len: usize = ctx.chains.iter().map(|c| c.residues.len()).sum();
+    let mut concat_a3m = Vec::with_capacity(total_q_len + ctx.chains.len() * 8);
+
+    for (chain_idx, cand) in tuple.iter().enumerate() {
+        let meta: RawClusterMeta = ctx
+            .view
+            .cluster_meta(cand.cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cand.cluster_id.get()))?;
+        let (profile, q_to_c, block_bytes) =
+            ctx.cluster_cache
+                .get(&(chain_idx, cand.cluster_id))
+                .ok_or_else(|| anyhow::anyhow!("Missing cached cluster state"))?;
+
+        let q_res = ctx.chains[chain_idx].residues;
+        let tctx = TransitiveQueryContext {
+            meta: &meta,
+            profile,
+            query: q_res,
+            q_to_c,
+            block_bytes,
+        };
+        ctx.reader
+            .project_member_to_query_a3m_into(&tctx, cand.seq_id, None, &mut concat_a3m)?;
+        member_seq_ids.push(cand.seq_id);
+        let part_hdr = ctx
+            .reader
+            .format_member_a3m_header(cand.seq_id, ctx.header_format);
+        let token = part_hdr.split_whitespace().next().unwrap_or(&part_hdr);
+        header_parts.push(token.to_owned());
+    }
+
+    let header = format!("{}\tTaxID={}", header_parts.join("\t"), tax_id.get());
+    Ok(PairedOrthologRow {
+        tax_id,
+        member_seq_ids: member_seq_ids.into_boxed_slice(),
+        mean_pct_id: Percentage::new(mean_pct_id).unwrap_or(Percentage::FULL),
+        header,
+        concatenated_a3m_ascii: concat_a3m,
+    })
+}
+
+fn decode_winning_paired_rows<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    chains: &[ChainQuery<'_>],
+    per_chain_tax_csr: &[ChainTaxCsr],
+    winning: &WinningParalogSet,
+    ambiguous: &AmbiguousSpeciesCsr,
+    header_format: MsaHeaderFormat,
+    cap: usize,
+) -> anyhow::Result<Vec<PairedOrthologRow>> {
+    if winning.is_empty() && ambiguous.is_empty() {
+        return Ok(Vec::new());
+    }
+    let view = reader.index_view();
+    let cluster_cache =
+        build_paired_cluster_cache(reader, chains, per_chain_tax_csr, winning, ambiguous)?;
+    let proj_ctx = RowProjectionContext {
+        reader,
+        view: &view,
+        chains,
+        cluster_cache: &cluster_cache,
+        header_format,
+    };
+
     let min_grain = crate::config::PvaultResourceConfig::global()
         .query
         .multimer_decode_min_grain
         .get()
         .get();
 
-    winning
+    let mut rows: Vec<PairedOrthologRow> = winning
         .species
         .par_iter()
         .with_min_len(min_grain)
         .map(|sp| {
             let tuple = winning.tuple_slice(sp.tuple_idx);
-            let mut member_seq_ids = Vec::with_capacity(chains.len());
-            let mut header_parts = Vec::with_capacity(chains.len());
-            let total_q_len: usize = chains.iter().map(|c| c.residues.len()).sum();
-            let mut concat_a3m = Vec::with_capacity(total_q_len + chains.len() * 8);
-
-            for (chain_idx, cand) in tuple.iter().enumerate() {
-                let meta: RawClusterMeta = view.cluster_meta(cand.cluster_id).ok_or_else(|| {
-                    anyhow::anyhow!("ClusterId {} out of bounds", cand.cluster_id.get())
-                })?;
-                let (profile, q_to_c, block_bytes) = cluster_cache
-                    .get(&(chain_idx, cand.cluster_id))
-                    .ok_or_else(|| anyhow::anyhow!("Missing cached cluster state"))?;
-
-                let q_res = chains[chain_idx].residues;
-                let tctx = TransitiveQueryContext {
-                    meta: &meta,
-                    profile,
-                    query: q_res,
-                    q_to_c,
-                    block_bytes,
-                };
-                reader.project_member_to_query_a3m_into(
-                    &tctx,
-                    cand.seq_id,
-                    None,
-                    &mut concat_a3m,
-                )?;
-                member_seq_ids.push(cand.seq_id);
-                let part_hdr = reader.format_member_a3m_header(cand.seq_id, header_format);
-                let token = part_hdr.split_whitespace().next().unwrap_or(&part_hdr);
-                header_parts.push(token.to_owned());
-            }
-
-            let header = format!("{}\tTaxID={}", header_parts.join("\t"), sp.tax_id.get());
-            Ok(PairedOrthologRow {
-                tax_id: sp.tax_id,
-                member_seq_ids: member_seq_ids.into_boxed_slice(),
-                mean_pct_id: Percentage::new(sp.mean_pct_id).unwrap_or(Percentage::FULL),
-                header,
-                concatenated_a3m_ascii: concat_a3m,
-            })
+            project_candidate_tuple_row(&proj_ctx, sp.tax_id, sp.mean_pct_id, tuple)
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    if !ambiguous.is_empty() {
+        let pmi_model = (rows.len() >= MIN_PMI_SEED_ROWS)
+            .then(|| InterChainPmiModel::from_seed_rows(chains, &rows));
+        let resolved_ambiguous: Vec<PairedOrthologRow> = ambiguous
+            .species
+            .par_iter()
+            .with_min_len(min_grain)
+            .map(|sp| resolve_ambiguous_species_row(&proj_ctx, ambiguous, sp, pmi_model.as_ref()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        rows.extend(resolved_ambiguous);
+        rows.sort_unstable_by(|a, b| {
+            b.mean_pct_id
+                .get()
+                .cmp(&a.mean_pct_id.get())
+                .then_with(|| a.tax_id.cmp(&b.tax_id))
+        });
+        rows.truncate(cap);
+    }
+
+    Ok(rows)
+}
+
+fn resolve_ambiguous_species_row<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    ambiguous: &AmbiguousSpeciesCsr,
+    sp: &AmbiguousSpeciesMeta,
+    pmi_model: Option<&InterChainPmiModel>,
+) -> anyhow::Result<PairedOrthologRow> {
+    let t_range = ambiguous.tuple_range(sp.species_idx);
+    if pmi_model.is_none() || t_range.len() <= 1 {
+        let first_t = t_range.start;
+        let tuple = ambiguous.tuple_slice(first_t);
+        let mean_pct = ambiguous.tuple_mean_pct_ids[first_t];
+        return project_candidate_tuple_row(proj_ctx, sp.tax_id, mean_pct, tuple);
+    }
+
+    let model = pmi_model.unwrap_or_else(|| unreachable!());
+    let total_q_len: usize = proj_ctx.chains.iter().map(|c| c.residues.len()).sum();
+    let mut best_row: Option<(f32, PairedOrthologRow)> = None;
+    let mut ref_cols = Vec::with_capacity(total_q_len);
+
+    for (ord, t_idx) in t_range.enumerate() {
+        let tuple = ambiguous.tuple_slice(t_idx);
+        let mean_pct = ambiguous.tuple_mean_pct_ids[t_idx];
+        let row = project_candidate_tuple_row(proj_ctx, sp.tax_id, mean_pct, tuple)?;
+        extract_reference_column_residues(&row.concatenated_a3m_ascii, total_q_len, &mut ref_cols);
+        let pmi_score = model.score_concatenated_row(&ref_cols);
+        // Combine mean sequence identity with inter-chain co-evolutionary PMI score; small ordinal tie-breaker favors BestIdentity tuple 0.
+        #[expect(clippy::cast_precision_loss, reason = "ord <= 4 fits in f32")]
+        let combined = f32::from(mean_pct) + pmi_score * 8.0 - (ord as f32) * 1e-4;
+        if best_row
+            .as_ref()
+            .is_none_or(|&(best_s, _)| combined > best_s)
+        {
+            best_row = Some((combined, row));
+        }
+    }
+
+    best_row
+        .map(|(_, r)| r)
+        .ok_or_else(|| anyhow::anyhow!("Empty ambiguous candidate tuple range"))
+}
+
+fn extract_reference_column_residues(a3m_ascii: &[u8], total_q_len: usize, out: &mut Vec<u8>) {
+    out.clear();
+    for &b in a3m_ascii {
+        if !b.is_ascii_lowercase() {
+            let up = b.to_ascii_uppercase();
+            let aa = Residue::from_ascii(up).map_or(u8::MAX, Residue::as_u8);
+            let idx = if aa < 20 { aa } else { u8::MAX };
+            out.push(idx);
+            if out.len() == total_q_len {
+                break;
+            }
+        }
+    }
+    while out.len() < total_q_len {
+        out.push(u8::MAX);
+    }
+}
+
+/// Lightweight inter-chain co-evolutionary Pointwise Mutual Information (`PMI` + `APC`) model
+/// trained on unambiguous/operon seed rows across conserved anchor columns (`INV-MULTIMER-FLAT-CSR-3`).
+struct InterChainPmiModel {
+    /// Global column indices (`0..total_q_len`) of selected anchor positions per chain.
+    chain_anchor_cols: Vec<Vec<usize>>,
+    /// Adjacent chain pair `(m, m + 1)` anchor-pair APC-corrected PMI weights and marginal log-odds tables.
+    pair_blocks: Vec<AdjacentChainPmiBlock>,
+}
+
+struct AdjacentChainPmiBlock {
+    cols_left: Vec<usize>,
+    cols_right: Vec<usize>,
+    /// Flat `cols_left.len() * cols_right.len() * 400` log-odds PMI matrix indexed by `((i * n_r + j) * 20 + a) * 20 + b`.
+    pmi_lut: Vec<f32>,
+    /// APC-corrected pair coupling weight `MI_APC(i, j)` per `(i, j)` anchor pair.
+    pair_weights: Vec<f32>,
+}
+
+impl InterChainPmiModel {
+    fn from_seed_rows(chains: &[ChainQuery<'_>], seed_rows: &[PairedOrthologRow]) -> Self {
+        let total_q_len: usize = chains.iter().map(|c| c.residues.len()).sum();
+        let n_rows = seed_rows.len();
+        let mut matrix = Vec::with_capacity(n_rows * total_q_len);
+        let mut row_buf = Vec::with_capacity(total_q_len);
+        for row in seed_rows {
+            extract_reference_column_residues(
+                &row.concatenated_a3m_ascii,
+                total_q_len,
+                &mut row_buf,
+            );
+            matrix.extend_from_slice(&row_buf);
+        }
+
+        let mut chain_anchor_cols = Vec::with_capacity(chains.len());
+        let mut col_offset = 0usize;
+        for chain in chains {
+            let c_len = chain.residues.len();
+            let anchors =
+                select_chain_anchor_columns(&matrix, n_rows, total_q_len, col_offset, c_len);
+            chain_anchor_cols.push(anchors);
+            col_offset += c_len;
+        }
+
+        let mut pair_blocks = Vec::with_capacity(chains.len().saturating_sub(1));
+        for m in 0..chains.len().saturating_sub(1) {
+            pair_blocks.push(Self::build_adjacent_block(
+                &matrix,
+                n_rows,
+                total_q_len,
+                &chain_anchor_cols[m],
+                &chain_anchor_cols[m + 1],
+            ));
+        }
+
+        Self {
+            chain_anchor_cols,
+            pair_blocks,
+        }
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Anchor counts <= 16 and row counts <= 16,384 fit in f32"
+    )]
+    fn build_adjacent_block(
+        matrix: &[u8],
+        n_rows: usize,
+        stride: usize,
+        cols_left: &[usize],
+        cols_right: &[usize],
+    ) -> AdjacentChainPmiBlock {
+        let n_l = cols_left.len();
+        let n_r = cols_right.len();
+        let n_pairs = n_l * n_r;
+        let mut pmi_lut = vec![0.0f32; n_pairs * 400];
+        let mut raw_mi = vec![0.0f32; n_pairs];
+
+        for (i, &col_l) in cols_left.iter().enumerate() {
+            for (j, &col_r) in cols_right.iter().enumerate() {
+                let pair_idx = i * n_r + j;
+                let lut_base = pair_idx * 400;
+                let mut counts_l = [0u16; 20];
+                let mut counts_r = [0u16; 20];
+                let mut joint = [0u16; 400];
+                let mut valid_n = 0u32;
+
+                for r in 0..n_rows {
+                    let row_slice = &matrix[r * stride..(r + 1) * stride];
+                    let a = row_slice[col_l] as usize;
+                    let b = row_slice[col_r] as usize;
+                    if a < 20 && b < 20 {
+                        counts_l[a] = counts_l[a].saturating_add(1);
+                        counts_r[b] = counts_r[b].saturating_add(1);
+                        joint[a * 20 + b] = joint[a * 20 + b].saturating_add(1);
+                        valid_n += 1;
+                    }
+                }
+                if valid_n < 4 {
+                    continue;
+                }
+                let denom = (valid_n as f32) + 4.0;
+                let mut mi_sum = 0.0f32;
+                for a in 0..20 {
+                    let p_a = (f32::from(counts_l[a]) + 0.2) / denom;
+                    for b in 0..20 {
+                        let p_b = (f32::from(counts_r[b]) + 0.2) / denom;
+                        let p_ab = (f32::from(joint[a * 20 + b]) + 0.01) / denom;
+                        let pmi = (p_ab / (p_a * p_b)).log2().clamp(-2.0, 2.0);
+                        pmi_lut[lut_base + a * 20 + b] = pmi;
+                        if joint[a * 20 + b] > 0 {
+                            mi_sum += p_ab * pmi;
+                        }
+                    }
+                }
+                raw_mi[pair_idx] = mi_sum.max(0.0);
+            }
+        }
+
+        // Average Product Correction (Dunn et al., 2008): MI_APC(i, j) = MI(i, j) - (MI(i, .) * MI(., j)) / MI(., .)
+        let mut mean_l = vec![0.0f32; n_l];
+        let mut mean_r = vec![0.0f32; n_r];
+        let mut total_mi = 0.0f32;
+        for i in 0..n_l {
+            for j in 0..n_r {
+                let v = raw_mi[i * n_r + j];
+                mean_l[i] += v;
+                mean_r[j] += v;
+                total_mi += v;
+            }
+        }
+        if n_r > 0 {
+            for v in &mut mean_l {
+                *v /= n_r as f32;
+            }
+        }
+        if n_l > 0 {
+            for v in &mut mean_r {
+                *v /= n_l as f32;
+            }
+        }
+        let global_mean = if n_pairs > 0 {
+            total_mi / (n_pairs as f32)
+        } else {
+            0.0
+        };
+
+        let mut pair_weights = vec![0.0f32; n_pairs];
+        for (i, &ml) in mean_l.iter().enumerate() {
+            for (j, &mr) in mean_r.iter().enumerate() {
+                let idx = i * n_r + j;
+                let apc = if global_mean > 1e-6 {
+                    (ml * mr) / global_mean
+                } else {
+                    0.0
+                };
+                pair_weights[idx] = (raw_mi[idx] - apc).max(0.05);
+            }
+        }
+
+        AdjacentChainPmiBlock {
+            cols_left: cols_left.to_vec(),
+            cols_right: cols_right.to_vec(),
+            pmi_lut,
+            pair_weights,
+        }
+    }
+
+    fn score_concatenated_row(&self, ref_cols: &[u8]) -> f32 {
+        let _ = &self.chain_anchor_cols;
+        let mut total_score = 0.0f32;
+        let mut total_weight = 0.0f32;
+        for block in &self.pair_blocks {
+            let n_r = block.cols_right.len();
+            for (i, &col_l) in block.cols_left.iter().enumerate() {
+                let a = ref_cols.get(col_l).copied().unwrap_or(u8::MAX) as usize;
+                if a >= 20 {
+                    continue;
+                }
+                for (j, &col_r) in block.cols_right.iter().enumerate() {
+                    let b = ref_cols.get(col_r).copied().unwrap_or(u8::MAX) as usize;
+                    if b >= 20 {
+                        continue;
+                    }
+                    let pair_idx = i * n_r + j;
+                    let w = block.pair_weights[pair_idx];
+                    let pmi = block.pmi_lut[pair_idx * 400 + a * 20 + b];
+                    total_score += w * pmi;
+                    total_weight += w;
+                }
+            }
+        }
+        if total_weight > 0.0 {
+            total_score / total_weight
+        } else {
+            0.0
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Row count <= 16,384 fits in f32"
+)]
+fn select_chain_anchor_columns(
+    matrix: &[u8],
+    n_rows: usize,
+    stride: usize,
+    col_offset: usize,
+    chain_len: usize,
+) -> Vec<usize> {
+    if chain_len == 0 || n_rows == 0 {
+        return Vec::new();
+    }
+    let mut scored_cols: Vec<(f32, usize)> = Vec::with_capacity(chain_len);
+    let inv_rows = 1.0 / (n_rows as f32);
+
+    for rel_col in 0..chain_len {
+        let abs_col = col_offset + rel_col;
+        let mut counts = [0u16; 20];
+        let mut non_gap = 0u32;
+        for r in 0..n_rows {
+            let aa = matrix[r * stride + abs_col] as usize;
+            if aa < 20 {
+                counts[aa] = counts[aa].saturating_add(1);
+                non_gap += 1;
+            }
+        }
+        let occ = (non_gap as f32) * inv_rows;
+        if occ < 0.5 {
+            continue;
+        }
+        // Prefer high-occupancy columns with moderate sequence entropy (informative for co-evolution).
+        let mut distinct = 0u32;
+        for &c in &counts {
+            distinct += u32::from(c > 0);
+        }
+        let diversity_bonus = if (2..=12).contains(&distinct) {
+            1.0
+        } else {
+            0.5
+        };
+        scored_cols.push((occ * diversity_bonus, abs_col));
+    }
+
+    scored_cols.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    scored_cols.truncate(MAX_ANCHOR_COLS_PER_CHAIN);
+    let mut cols: Vec<usize> = scored_cols.into_iter().map(|(_, c)| c).collect();
+    cols.sort_unstable();
+    cols
 }
 
 fn build_multimer_cardinality_header(chains: &[ChainQuery<'_>]) -> String {
@@ -461,11 +969,12 @@ fn build_multimer_padded_query_rows(
     rows
 }
 
-fn append_winning_paralog_tuple(
+fn append_species_paralog_candidates(
     tax_id: TaxId,
     chain_lists: &[&[ChainTaxCandidate]],
     strategy: ParalogPairingStrategy,
     winning: &mut WinningParalogSet,
+    ambiguous: &mut AmbiguousSpeciesCsr,
 ) {
     let Some(&first_list) = chain_lists.first() else {
         return;
@@ -477,67 +986,43 @@ fn append_winning_paralog_tuple(
         return;
     }
     let num_chains = chain_lists.len();
-    let mut chosen = [first_seed; MAX_COLABFOLD_CHAINS];
 
-    let selected_sum_pct = match strategy {
-        ParalogPairingStrategy::BestIdentity => {
-            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains])
+    if let ParalogPairingStrategy::OperonProximity { max_rank_delta } = strategy {
+        let extracted = extract_disjoint_operon_tuples(
+            tax_id,
+            chain_lists,
+            max_rank_delta.get(),
+            first_seed,
+            winning,
+        );
+        if extracted > 0 {
+            return;
         }
-        ParalogPairingStrategy::OperonProximity { max_rank_delta } => {
-            select_operon_proximity_paralog_tuple(
-                chain_lists,
-                max_rank_delta.get(),
-                first_seed,
-                &mut chosen[..num_chains],
-            )
-        }
-    };
+        // Fallback when a species has 0 operon-proximal pairs (e.g., eukaryotes).
+    }
 
-    if let Some(sum_pct) = selected_sum_pct {
-        let n_chains = u32::try_from(num_chains).unwrap_or(1).max(1);
-        let mean_pct = u8::try_from(sum_pct / n_chains).unwrap_or(100);
-        winning.push_tuple(tax_id, mean_pct, &chosen[..num_chains]);
+    let cand_tuples = enumerate_candidate_paralog_tuples(chain_lists, first_seed);
+    match cand_tuples.as_slice() {
+        [] => {}
+        [(only_tup, mean_pct)] => {
+            winning.push_tuple(tax_id, *mean_pct, &only_tup[..num_chains]);
+        }
+        many => {
+            ambiguous.push_species_tuples(tax_id, many);
+        }
     }
 }
 
-fn select_best_identity_paralog_tuple(
-    chain_lists: &[&[ChainTaxCandidate]],
-    chosen: &mut [ChainTaxCandidate],
-) -> Option<u32> {
-    let mut sum_pct = 0u32;
-    let mut prev_rank: Option<u32> = None;
-    for (chain_idx, &list) in chain_lists.iter().enumerate() {
-        let best = list
-            .iter()
-            .copied()
-            .filter(|c| {
-                !chosen[..chain_idx]
-                    .iter()
-                    .any(|assigned| assigned.seq_id == c.seq_id)
-            })
-            .max_by(|a, b| {
-                let dist_a = prev_rank.map_or(0, |pr| a.acc_rank.abs_diff(pr));
-                let dist_b = prev_rank.map_or(0, |pr| b.acc_rank.abs_diff(pr));
-                a.pct_id
-                    .cmp(&b.pct_id)
-                    .then_with(|| dist_b.cmp(&dist_a))
-                    .then_with(|| b.seq_id.get().cmp(&a.seq_id.get()))
-            })?;
-        sum_pct += u32::from(best.pct_id);
-        prev_rank = Some(best.acc_rank);
-        chosen[chain_idx] = best;
-    }
-    Some(sum_pct)
-}
-
-fn select_operon_proximity_paralog_tuple(
+fn extract_disjoint_operon_tuples(
+    tax_id: TaxId,
     chain_lists: &[&[ChainTaxCandidate]],
     max_delta: u32,
     first_seed: ChainTaxCandidate,
-    chosen: &mut [ChainTaxCandidate],
-) -> Option<u32> {
+    winning: &mut WinningParalogSet,
+) -> usize {
     let num_chains = chain_lists.len();
-    let mut best_scores: Option<(u64, u32)> = None;
+    let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
+    let mut candidates: Vec<(u64, u32, [ChainTaxCandidate; MAX_COLABFOLD_CHAINS])> = Vec::new();
     let mut current = [first_seed; MAX_COLABFOLD_CHAINS];
 
     for &seed in chain_lists[0] {
@@ -576,21 +1061,178 @@ fn select_operon_proximity_paralog_tuple(
         }
 
         if valid {
-            let should_replace = match best_scores {
-                None => true,
-                Some((best_span, best_sum_pct)) => {
-                    total_rank_span < best_span
-                        || (total_rank_span == best_span && sum_pct > best_sum_pct)
-                }
-            };
-            if should_replace {
-                best_scores = Some((total_rank_span, sum_pct));
-                chosen.copy_from_slice(&current[..num_chains]);
-            }
+            candidates.push((total_rank_span, sum_pct, current));
         }
     }
 
-    best_scores.map(|(_, sum_pct)| sum_pct)
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2[0].seq_id.get().cmp(&b.2[0].seq_id.get()))
+    });
+
+    let mut used_seq_ids: Vec<SeqId> =
+        Vec::with_capacity(MAX_OPERON_TUPLES_PER_SPECIES * num_chains);
+    let mut emitted = 0usize;
+    for (_, sum_pct, tup) in candidates {
+        let active = &tup[..num_chains];
+        if active.iter().any(|c| used_seq_ids.contains(&c.seq_id)) {
+            continue;
+        }
+        used_seq_ids.extend(active.iter().map(|c| c.seq_id));
+        let mean_pct = u8::try_from(sum_pct / n_chains_u32).unwrap_or(100);
+        winning.push_tuple(tax_id, mean_pct, active);
+        emitted += 1;
+        if emitted >= MAX_OPERON_TUPLES_PER_SPECIES {
+            break;
+        }
+    }
+    emitted
+}
+
+fn enumerate_candidate_paralog_tuples(
+    chain_lists: &[&[ChainTaxCandidate]],
+    first_seed: ChainTaxCandidate,
+) -> Vec<([ChainTaxCandidate; MAX_COLABFOLD_CHAINS], u8)> {
+    let num_chains = chain_lists.len();
+    let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
+    let mut out: Vec<([ChainTaxCandidate; MAX_COLABFOLD_CHAINS], u8)> =
+        Vec::with_capacity(MAX_CANDIDATE_TUPLES_PER_SPECIES);
+
+    let mut primary = [first_seed; MAX_COLABFOLD_CHAINS];
+    let Some(primary_sum) =
+        select_best_identity_paralog_tuple(chain_lists, &mut primary[..num_chains])
+    else {
+        return out;
+    };
+    let primary_mean = u8::try_from(primary_sum / n_chains_u32).unwrap_or(100);
+    out.push((primary, primary_mean));
+
+    if chain_lists.iter().all(|l| l.len() <= 1) {
+        return out;
+    }
+
+    // Generate up to MAX_CANDIDATE_TUPLES_PER_SPECIES - 1 alternative paralog combinations by
+    // substituting runner-up paralogs in chains with > 1 candidate.
+    let mut alt_candidates: Vec<(u32, [ChainTaxCandidate; MAX_COLABFOLD_CHAINS])> = Vec::new();
+    for (vary_chain, &list) in chain_lists.iter().enumerate() {
+        if list.len() <= 1 {
+            continue;
+        }
+        let mut sorted_list: Vec<ChainTaxCandidate> = list.to_vec();
+        sorted_list.sort_by(|a, b| {
+            b.pct_id
+                .cmp(&a.pct_id)
+                .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
+        });
+        for &alt_cand in sorted_list.iter().take(MAX_CANDIDATE_TUPLES_PER_SPECIES) {
+            if alt_cand.seq_id == primary[vary_chain].seq_id {
+                continue;
+            }
+            let mut trial = primary;
+            trial[vary_chain] = alt_cand;
+            let active = &trial[..num_chains];
+            let has_dup_seq = (0..num_chains)
+                .any(|i| (i + 1..num_chains).any(|j| active[i].seq_id == active[j].seq_id));
+            if has_dup_seq {
+                continue;
+            }
+            let sum_pct: u32 = active.iter().map(|c| u32::from(c.pct_id)).sum();
+            alt_candidates.push((sum_pct, trial));
+        }
+    }
+
+    alt_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (sum_pct, tup) in alt_candidates {
+        if out.len() >= MAX_CANDIDATE_TUPLES_PER_SPECIES {
+            break;
+        }
+        if out
+            .iter()
+            .any(|(existing, _)| existing[..num_chains] == tup[..num_chains])
+        {
+            continue;
+        }
+        let mean_pct = u8::try_from(sum_pct / n_chains_u32).unwrap_or(100);
+        out.push((tup, mean_pct));
+    }
+
+    out
+}
+
+#[cfg(test)]
+fn append_winning_paralog_tuple(
+    tax_id: TaxId,
+    chain_lists: &[&[ChainTaxCandidate]],
+    strategy: ParalogPairingStrategy,
+    winning: &mut WinningParalogSet,
+) {
+    let Some(&first_list) = chain_lists.first() else {
+        return;
+    };
+    let Some(&first_seed) = first_list.first() else {
+        return;
+    };
+    if chain_lists.iter().any(|l| l.is_empty()) {
+        return;
+    }
+    let num_chains = chain_lists.len();
+    let mut chosen = [first_seed; MAX_COLABFOLD_CHAINS];
+
+    let selected_sum_pct = match strategy {
+        ParalogPairingStrategy::BestIdentity => {
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains])
+        }
+        ParalogPairingStrategy::OperonProximity { max_rank_delta } => {
+            let extracted = extract_disjoint_operon_tuples(
+                tax_id,
+                chain_lists,
+                max_rank_delta.get(),
+                first_seed,
+                winning,
+            );
+            if extracted > 0 {
+                return;
+            }
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains])
+        }
+    };
+
+    if let Some(sum_pct) = selected_sum_pct {
+        let n_chains = u32::try_from(num_chains).unwrap_or(1).max(1);
+        let mean_pct = u8::try_from(sum_pct / n_chains).unwrap_or(100);
+        winning.push_tuple(tax_id, mean_pct, &chosen[..num_chains]);
+    }
+}
+
+fn select_best_identity_paralog_tuple(
+    chain_lists: &[&[ChainTaxCandidate]],
+    chosen: &mut [ChainTaxCandidate],
+) -> Option<u32> {
+    let mut sum_pct = 0u32;
+    let mut prev_rank: Option<u32> = None;
+    for (chain_idx, &list) in chain_lists.iter().enumerate() {
+        let best = list
+            .iter()
+            .copied()
+            .filter(|c| {
+                !chosen[..chain_idx]
+                    .iter()
+                    .any(|assigned| assigned.seq_id == c.seq_id)
+            })
+            .max_by(|a, b| {
+                let dist_a = prev_rank.map_or(0, |pr| a.acc_rank.abs_diff(pr));
+                let dist_b = prev_rank.map_or(0, |pr| b.acc_rank.abs_diff(pr));
+                a.pct_id
+                    .cmp(&b.pct_id)
+                    .then_with(|| dist_b.cmp(&dist_a))
+                    .then_with(|| b.seq_id.get().cmp(&a.seq_id.get()))
+            })?;
+        sum_pct += u32::from(best.pct_id);
+        prev_rank = Some(best.acc_rank);
+        chosen[chain_idx] = best;
+    }
+    Some(sum_pct)
 }
 
 /// Named file entry inside an in-memory `ColabFold` `.tar.gz` result bundle.
@@ -658,9 +1300,11 @@ pub fn build_colabfold_tar_gz(entries: &[TarArchiveEntry<'_>]) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::{
-        ChainTaxCandidate, ParalogPairingStrategy, WinningParalogSet, append_winning_paralog_tuple,
+        AmbiguousSpeciesCsr, ChainQuery, ChainTaxCandidate, InterChainPmiModel, PairedOrthologRow,
+        ParalogPairingStrategy, WinningParalogSet, append_species_paralog_candidates,
+        append_winning_paralog_tuple, extract_reference_column_residues,
     };
-    use pvault_core::types::{ClusterId, SeqId, TaxId};
+    use pvault_core::types::{ClusterId, Percentage, Residue, SeqId, TaxId};
     use std::num::NonZeroU32;
 
     #[test]
@@ -782,5 +1426,141 @@ mod tests {
         assert_eq!(tuple[0].seq_id.get(), 1);
         assert_eq!(tuple[1].seq_id.get(), 3);
         assert_eq!(tuple[2].seq_id.get(), 4);
+    }
+
+    #[test]
+    fn test_multi_tuple_disjoint_operon_extraction_and_eukaryotic_fallback() {
+        let cid = ClusterId::new(0).unwrap();
+        let tid_prok = TaxId::new(562).unwrap();
+        // Two distinct operons in the same bacterium: (100, 101) and (500, 502).
+        let c0 = [
+            ChainTaxCandidate {
+                seq_id: SeqId::new(10).unwrap(),
+                cluster_id: cid,
+                pct_id: 90,
+                acc_rank: 100,
+            },
+            ChainTaxCandidate {
+                seq_id: SeqId::new(20).unwrap(),
+                cluster_id: cid,
+                pct_id: 82,
+                acc_rank: 500,
+            },
+        ];
+        let c1 = [
+            ChainTaxCandidate {
+                seq_id: SeqId::new(11).unwrap(),
+                cluster_id: cid,
+                pct_id: 88,
+                acc_rank: 101,
+            },
+            ChainTaxCandidate {
+                seq_id: SeqId::new(21).unwrap(),
+                cluster_id: cid,
+                pct_id: 80,
+                acc_rank: 502,
+            },
+        ];
+
+        let lists: [&[ChainTaxCandidate]; 2] = [&c0, &c1];
+        let mut winning = WinningParalogSet::new(2);
+        let mut ambiguous = AmbiguousSpeciesCsr::new(2);
+        append_species_paralog_candidates(
+            tid_prok,
+            &lists,
+            ParalogPairingStrategy::OperonProximity {
+                max_rank_delta: NonZeroU32::new(10).unwrap(),
+            },
+            &mut winning,
+            &mut ambiguous,
+        );
+        assert_eq!(winning.species.len(), 2, "Must emit both disjoint operons");
+        assert!(ambiguous.is_empty());
+        assert_eq!(winning.tuple_slice(0)[0].seq_id.get(), 10);
+        assert_eq!(winning.tuple_slice(0)[1].seq_id.get(), 11);
+        assert_eq!(winning.tuple_slice(1)[0].seq_id.get(), 20);
+        assert_eq!(winning.tuple_slice(1)[1].seq_id.get(), 21);
+
+        // Eukaryotic species with 0 pairs within max_rank_delta = 10 falls back rather than being dropped.
+        let tid_euk = TaxId::new(9606).unwrap();
+        let euk_c0 = [ChainTaxCandidate {
+            seq_id: SeqId::new(30).unwrap(),
+            cluster_id: cid,
+            pct_id: 91,
+            acc_rank: 100,
+        }];
+        let euk_c1 = [ChainTaxCandidate {
+            seq_id: SeqId::new(31).unwrap(),
+            cluster_id: cid,
+            pct_id: 89,
+            acc_rank: 9_000,
+        }];
+        let euk_lists: [&[ChainTaxCandidate]; 2] = [&euk_c0, &euk_c1];
+        append_species_paralog_candidates(
+            tid_euk,
+            &euk_lists,
+            ParalogPairingStrategy::OperonProximity {
+                max_rank_delta: NonZeroU32::new(10).unwrap(),
+            },
+            &mut winning,
+            &mut ambiguous,
+        );
+        assert_eq!(
+            winning.species.len(),
+            3,
+            "Eukaryote with 0 operon pairs must fall back to ortholog pairing"
+        );
+    }
+
+    #[test]
+    fn test_inter_chain_pmi_model_favors_coevolving_paralog_pair() {
+        let q_a = [Residue::M, Residue::K, Residue::V, Residue::L];
+        let q_b = [Residue::D, Residue::E, Residue::F, Residue::Y];
+        let chains = [
+            ChainQuery {
+                chain_id: 0,
+                header: "101",
+                residues: &q_a,
+            },
+            ChainQuery {
+                chain_id: 1,
+                header: "102",
+                residues: &q_b,
+            },
+        ];
+
+        // 8 unambiguous seed rows where Chain A col 1 and Chain B col 0 co-evolve strictly as (K, D) or (E, R).
+        let mut seeds = Vec::new();
+        for idx in 0..8u32 {
+            let seq = if idx % 2 == 0 {
+                b"MKVLDEFY".to_vec()
+            } else {
+                b"MEVLRERY".to_vec()
+            };
+            seeds.push(PairedOrthologRow {
+                tax_id: TaxId::new(100 + idx).unwrap(),
+                member_seq_ids: Box::new([
+                    SeqId::new(idx * 2).unwrap(),
+                    SeqId::new(idx * 2 + 1).unwrap(),
+                ]),
+                mean_pct_id: Percentage::new(85).unwrap(),
+                header: format!("s{idx}"),
+                concatenated_a3m_ascii: seq,
+            });
+        }
+
+        let model = InterChainPmiModel::from_seed_rows(&chains, &seeds);
+        let mut cols_matched = Vec::new();
+        let mut cols_mismatched = Vec::new();
+        // Co-evolved pair (E at A[1] paired with R at B[0]) vs anti-correlated pair (E at A[1] paired with D at B[0])
+        extract_reference_column_residues(b"MEVLRERY", 8, &mut cols_matched);
+        extract_reference_column_residues(b"MEVLDEFY", 8, &mut cols_mismatched);
+
+        let score_matched = model.score_concatenated_row(&cols_matched);
+        let score_mismatched = model.score_concatenated_row(&cols_mismatched);
+        assert!(
+            score_matched > score_mismatched,
+            "Co-evolving paralog pair score ({score_matched}) must exceed anti-correlated pair ({score_mismatched})"
+        );
     }
 }

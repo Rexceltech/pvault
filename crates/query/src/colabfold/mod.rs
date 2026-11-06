@@ -24,10 +24,11 @@ use crate::reader::{
 use bytes::Bytes;
 use pvault_core::delta::transcode_to_a3m;
 use pvault_core::search::{
-    CompositionBiasMode, HomologSearchPassMode, PssmAlignmentOptions, QueryPssmProfile,
-    ScoringMode, SeqAlignmentOptions, align_pssm_to_scratch_target_with_score_floor,
-    align_query_to_centroid, align_query_to_centroid_with_seq_options,
-    compute_local_composition_bias, with_tls_aligner_scratch,
+    CompositionBiasMode, HomologSearchPassMode, PssmAlignmentOptions, PssmSeedCentroid,
+    QueryPssmProfile, ScoringMode, SeqAlignmentOptions,
+    align_pssm_to_scratch_target_with_score_floor, align_query_to_centroid,
+    align_query_to_centroid_with_seq_options, compute_local_composition_bias,
+    with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
@@ -654,33 +655,35 @@ fn build_cluster_expansion_pssm<S: VaultStorage>(
     if local_seeds.is_empty() && ext_slice.is_empty() {
         return None;
     }
-    let mut seed_refs: Vec<(&[Residue], &SequenceDelta, u8)> =
+    let mut seed_refs: Vec<PssmSeedCentroid<'_>> =
         Vec::with_capacity(local_seeds.len() + ext_slice.len());
     let mut local_iter = local_seeds.iter();
     let mut ext_iter = ext_slice.iter();
     loop {
         let mut progressed = false;
         if let Some(loc) = local_iter.next() {
-            seed_refs.push((
-                loc.residues.as_slice(),
-                &loc.query_to_centroid,
-                loc.pct_id_aligned,
-            ));
+            seed_refs.push(PssmSeedCentroid {
+                residues: loc.residues.as_slice(),
+                query_to_centroid: &loc.query_to_centroid,
+                pct_id_aligned: loc.pct_id_aligned,
+                member_count: loc.member_count,
+            });
             progressed = true;
         }
         if let Some(ext) = ext_iter.next() {
-            seed_refs.push((
-                ext.residues.as_slice(),
-                &ext.query_to_centroid,
-                ext.pct_id_aligned,
-            ));
+            seed_refs.push(PssmSeedCentroid {
+                residues: ext.residues.as_slice(),
+                query_to_centroid: &ext.query_to_centroid,
+                pct_id_aligned: ext.pct_id_aligned,
+                member_count: ext.member_count,
+            });
             progressed = true;
         }
         if !progressed {
             break;
         }
     }
-    Some(QueryPssmProfile::from_pass1_centroids(q_res, &seed_refs))
+    Some(QueryPssmProfile::from_seed_centroids(q_res, &seed_refs))
 }
 
 struct PreparedClusterCandidate {

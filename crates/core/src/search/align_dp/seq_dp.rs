@@ -1,7 +1,7 @@
 //! 1D BLOSUM62 Sequence-to-Centroid Gotoh Affine-Gap Aligner (`pvault_core::search::align_dp::seq_dp`).
 
 use super::{
-    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_EXTEND_I16, NEG_INF,
+    AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_EXTEND_I16, GAP_OPEN, NEG_INF,
     NEG_INF_PACKED, OverhangMode, Pass1RowQuery, Pass1RowState, ScoreOnlyRowState,
     ScoreOnlyRowStateI16, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery,
     TraceRowState, empty_centroid_alignment, init_pass1_first_row, init_score_only_first_row,
@@ -251,6 +251,8 @@ fn score_pass1_seq_uniform_i16(
             TraceRowQuery {
                 scores_q,
                 q_bias,
+                q_gap_open: GAP_OPEN,
+                q_gap_ext: GAP_EXTEND,
                 is_last_q,
                 overhang,
             },
@@ -307,6 +309,8 @@ fn score_pass1_seq_with_options(
         let row_q = TraceRowQuery {
             scores_q,
             q_bias,
+            q_gap_open: GAP_OPEN,
+            q_gap_ext: GAP_EXTEND,
             is_last_q,
             overhang,
         };
@@ -437,6 +441,8 @@ fn align_with_trace_into_scratch_with_options(
         let row_q = TraceRowQuery {
             scores_q,
             q_bias,
+            q_gap_open: GAP_OPEN,
+            q_gap_ext: GAP_EXTEND,
             is_last_q,
             overhang,
         };

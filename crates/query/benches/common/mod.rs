@@ -447,6 +447,7 @@ pub(crate) fn search_homologs_kmer_prefiltered(
                 centroid_len: meta.centroid_len,
                 member_count: meta.member_count,
                 cigar: String::new(),
+                query_to_centroid: aln.query_to_centroid,
             })
         })
         .flatten()

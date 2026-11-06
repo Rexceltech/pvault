@@ -17,7 +17,11 @@ use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit, VaultSearch
 use crate::reader::{MsaHeaderFormat, MsaSubsamplingMode, StructureVaultSearchExt};
 use bytes::Bytes;
 use core::fmt::Write as _;
-use pvault_3d::export::{MmcifTemplateExportSpec, format_mmcif_template};
+use pvault_3d::export::{
+    MmcifChainSliceSpec, MmcifTemplateExportSpec, format_mmcif_template,
+    format_multichain_mmcif_template,
+};
+use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{P3dChainId, Percentage, Residue, SeqHash64, SoaStructure3dView};
 use std::collections::HashSet;
@@ -451,43 +455,99 @@ impl<S: VaultStorage> VaultService<S> {
         template_mode: ColabFoldTemplateMode,
     ) -> PrimaryChainArtifacts {
         let mut uniref_a3m = Vec::new();
-        let mut pdb70_m8 = Vec::new();
-        let mut template_cifs: Vec<(String, Vec<u8>)> = Vec::new();
-
         if want_unpaired {
-            for (chain, bundle) in parsed_chains.iter().zip(primary_bundles.iter()) {
+            for bundle in primary_bundles {
                 let chain_a3m = bundle.to_a3m_bytes();
                 if !uniref_a3m.is_empty() {
                     uniref_a3m.push(b'\0');
                 }
                 uniref_a3m.extend_from_slice(&chain_a3m);
+            }
+        }
 
-                if template_mode != ColabFoldTemplateMode::Disabled
-                    && !self.append_p3d_templates_for_chain(
-                        &chain.header,
-                        &chain.residues,
-                        Some(bundle),
-                        template_mode,
-                        &mut pdb70_m8,
-                        &mut template_cifs,
-                    )
-                {
+        let (pdb70_m8, template_cifs) = self.synthesize_templates_for_chains(
+            parsed_chains,
+            primary_bundles,
+            want_unpaired,
+            template_mode,
+        );
+        (uniref_a3m, pdb70_m8, template_cifs)
+    }
+
+    fn synthesize_templates_for_chains(
+        &self,
+        parsed_chains: &[ParsedFastaChain],
+        primary_bundles: &[SynthesizedMsaBundle],
+        want_unpaired: bool,
+        template_mode: ColabFoldTemplateMode,
+    ) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+        let mut pdb70_m8 = Vec::new();
+        let mut template_cifs: Vec<(String, Vec<u8>)> = Vec::new();
+        if template_mode == ColabFoldTemplateMode::Disabled {
+            return (pdb70_m8, template_cifs);
+        }
+
+        let Some(ref p3d) = self.structure_vault else {
+            if want_unpaired {
+                for bundle in primary_bundles {
                     pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes());
                 }
             }
-        } else if template_mode != ColabFoldTemplateMode::Disabled {
-            for chain in parsed_chains {
-                let _ = self.append_p3d_templates_for_chain(
-                    &chain.header,
-                    &chain.residues,
-                    None,
-                    template_mode,
-                    &mut pdb70_m8,
-                    &mut template_cifs,
-                );
+            return (pdb70_m8, template_cifs);
+        };
+
+        let mut per_chain_hits: Vec<Vec<P3dStructuralSearchHitDto>> =
+            Vec::with_capacity(parsed_chains.len());
+        for (idx, chain) in parsed_chains.iter().enumerate() {
+            let q_id = chain
+                .header
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("query");
+            let msa_bundle = if want_unpaired {
+                primary_bundles.get(idx)
+            } else {
+                None
+            };
+            per_chain_hits.push(self.resolve_p3d_template_hits(
+                p3d,
+                q_id,
+                &chain.residues,
+                msa_bundle,
+            ));
+        }
+
+        if parsed_chains.len() >= 2 {
+            boost_shared_quaternary_template_hits(&mut per_chain_hits);
+        }
+
+        let mut pending_cif_slices: Vec<PendingMmcifChainSlice> = Vec::new();
+        for (idx, (chain, hits)) in parsed_chains.iter().zip(per_chain_hits.iter()).enumerate() {
+            let q_id = chain
+                .header
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("query");
+            let emitted = Self::emit_p3d_templates_for_chain(
+                p3d,
+                q_id,
+                hits,
+                template_mode,
+                &mut pdb70_m8,
+                &mut pending_cif_slices,
+            );
+            if !emitted
+                && want_unpaired
+                && let Some(bundle) = primary_bundles.get(idx)
+            {
+                pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes());
             }
         }
-        (uniref_a3m, pdb70_m8, template_cifs)
+
+        if template_mode == ColabFoldTemplateMode::M8AndCif && !pending_cif_slices.is_empty() {
+            template_cifs = coalesce_pending_cif_slices(&pending_cif_slices);
+        }
+        (pdb70_m8, template_cifs)
     }
 
     fn synthesize_env_a3m(
@@ -638,32 +698,19 @@ impl<S: VaultStorage> VaultService<S> {
         build_colabfold_tar_gz(&tar_entries)
     }
 
-    /// Resolves top `.p3d` structural templates for a single query chain, appending 13-column `pdb70.m8` rows and optional domain-sliced `<id>.cif`
-    /// coordinate files. Returns `true` if at least 1 `.p3d` template was emitted.
-    fn append_p3d_templates_for_chain(
-        &self,
-        query_header: &str,
-        query_residues: &[Residue],
-        msa_bundle: Option<&SynthesizedMsaBundle>,
+    /// Emits up to `MAX_COLABFOLD_M8_HITS_PER_CHAIN` 13-column `pdb70.m8` rows and up to `MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN`
+    /// domain-sliced `.cif` chain slices for a single query chain (`INV-CF-QUATERNARY-EXP-5`).
+    fn emit_p3d_templates_for_chain(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        hits: &[P3dStructuralSearchHitDto],
         template_mode: ColabFoldTemplateMode,
         pdb70_m8: &mut Vec<u8>,
-        template_cifs: &mut Vec<(String, Vec<u8>)>,
+        pending_cif_slices: &mut Vec<PendingMmcifChainSlice>,
     ) -> bool {
-        if template_mode == ColabFoldTemplateMode::Disabled {
-            return false;
-        }
-        let Some(ref p3d) = self.structure_vault else {
-            return false;
-        };
-        let q_id = query_header
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or("query");
-        let hits = self.resolve_p3d_template_hits(p3d, q_id, query_residues, msa_bundle);
         if hits.is_empty() {
             return false;
         }
-
         let mut m8_text = String::new();
         let mut emitted_any = false;
         let mut emitted_cifs_for_chain = 0usize;
@@ -675,17 +722,17 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 ColabFoldTemplateMode::M8Only
             };
-            let cifs_before = template_cifs.len();
+            let slices_before = pending_cif_slices.len();
             if Self::emit_p3d_template_hit(
                 p3d,
                 q_id,
-                &hit,
+                hit,
                 effective_mode,
                 &mut m8_text,
-                template_cifs,
+                pending_cif_slices,
             ) {
                 emitted_any = true;
-                if template_cifs.len() > cifs_before {
+                if pending_cif_slices.len() > slices_before {
                     emitted_cifs_for_chain += 1;
                 }
             }
@@ -1023,17 +1070,14 @@ impl<S: VaultStorage> VaultService<S> {
         hit: &P3dStructuralSearchHitDto,
         template_mode: ColabFoldTemplateMode,
         m8_text: &mut String,
-        template_cifs: &mut Vec<(String, Vec<u8>)>,
+        pending_cif_slices: &mut Vec<PendingMmcifChainSlice>,
     ) -> bool {
         let Some(cid) = P3dChainId::new(hit.chain_id) else {
             return false;
         };
-        let raw_id_src = if hit.accession.is_empty() {
-            hit.secondary_accession.as_deref().unwrap_or("")
-        } else {
-            hit.accession.as_str()
-        };
-        let template_id = normalize_colabfold_template_id(raw_id_src, hit.chain_id);
+        let raw_id_src = hit_raw_accession_source(hit);
+        let (template_id, pdb_chain_id) =
+            split_colabfold_template_and_chain(raw_id_src, hit.chain_id);
 
         if template_mode == ColabFoldTemplateMode::M8AndCif {
             let Ok((full_frame, mean_plddt, _src)) = p3d.load_state0_frame(cid) else {
@@ -1062,21 +1106,16 @@ impl<S: VaultStorage> VaultService<S> {
                 (full_res, full_frame, 1u16)
             };
 
-            let cif_filename = format!("{template_id}.cif");
-            if !template_cifs.iter().any(|(name, _)| name == &cif_filename)
-                && let Ok(cif_str) = format_mmcif_template(&MmcifTemplateExportSpec {
-                    template_id: &template_id,
-                    chain_id: "A",
-                    accession: &hit.accession,
-                    description: &hit.description,
-                    residues: &sliced_res,
-                    frame: &sliced_frame,
-                    span_start_1based,
-                    mean_plddt,
-                })
-            {
-                template_cifs.push((cif_filename, cif_str.into_bytes()));
-            }
+            pending_cif_slices.push(PendingMmcifChainSlice {
+                template_id: template_id.clone(),
+                pdb_chain_id: pdb_chain_id.clone(),
+                accession: hit.accession.clone(),
+                description: hit.description.clone(),
+                residues: sliced_res,
+                frame: sliced_frame,
+                span_start_1based,
+                mean_plddt,
+            });
         } else if p3d
             .index_view()
             .chains()
@@ -1108,11 +1147,138 @@ impl<S: VaultStorage> VaultService<S> {
 
         let _ = writeln!(
             m8_text,
-            "{q_id}\t{template_id}_A\t{fident:.3}\t{aln_len}\t{mismatches}\t0\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{:.1}\t{cigar_str}",
+            "{q_id}\t{template_id}_{pdb_chain_id}\t{fident:.3}\t{aln_len}\t{mismatches}\t0\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{:.1}\t{cigar_str}",
             hit.e_value, hit.bit_score
         );
         true
     }
+}
+
+struct PendingMmcifChainSlice {
+    template_id: String,
+    pdb_chain_id: String,
+    accession: String,
+    description: String,
+    residues: Vec<Residue>,
+    frame: AnchoredTorsionFrame,
+    span_start_1based: u16,
+    mean_plddt: u8,
+}
+
+fn hit_raw_accession_source(hit: &P3dStructuralSearchHitDto) -> &str {
+    if hit.accession.is_empty() {
+        hit.secondary_accession.as_deref().unwrap_or("")
+    } else {
+        hit.accession.as_str()
+    }
+}
+
+fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32 {
+    let cov_factor = (f32::from(h.cov_query.max(20)) / 100.0).clamp(0.2, 1.0);
+    let plddt_bonus = if h.mean_plddt >= 70 { 1.05 } else { 1.0 };
+    let bit_term = (h.bit_score.max(0.0) / 250.0).min(1.5);
+    (h.tm_score.max(0.05) * 2.0 + bit_term) * cov_factor * plddt_bonus
+}
+
+/// Identifies 4-character experimental PDB stems (`template_id.len() == 4`) that appear across `>= 2` query chains
+/// in a multimer request and boosts their composite ranking score (`1.35x`) so shared quaternary complexes float
+/// to the top of each participating chain's template list (`INV-CF-QUATERNARY-EXP-5`).
+fn boost_shared_quaternary_template_hits(per_chain_hits: &mut [Vec<P3dStructuralSearchHitDto>]) {
+    let mut stem_chain_mask: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
+    for (chain_idx, hits) in per_chain_hits.iter().enumerate() {
+        let bit = 1u64 << (chain_idx.min(63));
+        for hit in hits {
+            let stem = normalize_colabfold_template_id(hit_raw_accession_source(hit), hit.chain_id);
+            if stem.len() == 4 {
+                *stem_chain_mask.entry(stem).or_insert(0) |= bit;
+            }
+        }
+    }
+    let shared_stems: HashSet<String> = stem_chain_mask
+        .into_iter()
+        .filter_map(|(stem, mask)| (mask.count_ones() >= 2).then_some(stem))
+        .collect();
+    if shared_stems.is_empty() {
+        return;
+    }
+
+    for hits in per_chain_hits {
+        hits.sort_by(|a, b| {
+            let stem_a = normalize_colabfold_template_id(hit_raw_accession_source(a), a.chain_id);
+            let stem_b = normalize_colabfold_template_id(hit_raw_accession_source(b), b.chain_id);
+            let mult_a = if shared_stems.contains(&stem_a) {
+                1.35
+            } else {
+                1.0
+            };
+            let mult_b = if shared_stems.contains(&stem_b) {
+                1.35
+            } else {
+                1.0
+            };
+            let sa = template_hit_composite_score(a) * mult_a;
+            let sb = template_hit_composite_score(b) * mult_b;
+            sb.total_cmp(&sa)
+                .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+                .then_with(|| a.chain_id.cmp(&b.chain_id))
+        });
+    }
+}
+
+/// Coalesces domain-sliced `.cif` chain slices sharing a `template_id` across query chains into a single
+/// multi-chain `<template_id>.cif` via [`format_multichain_mmcif_template`] (`INV-CF-QUATERNARY-EXP-5`).
+fn coalesce_pending_cif_slices(slices: &[PendingMmcifChainSlice]) -> Vec<(String, Vec<u8>)> {
+    let mut ordered_template_ids: Vec<&str> = Vec::new();
+    for s in slices {
+        if !ordered_template_ids.contains(&s.template_id.as_str()) {
+            ordered_template_ids.push(s.template_id.as_str());
+        }
+    }
+
+    let mut out = Vec::with_capacity(ordered_template_ids.len());
+    for tid in ordered_template_ids {
+        let mut chain_specs: Vec<MmcifChainSliceSpec<'_>> = Vec::new();
+        let mut first_slice: Option<&PendingMmcifChainSlice> = None;
+        for s in slices.iter().filter(|s| s.template_id == tid) {
+            if chain_specs.iter().any(|c| c.chain_id == s.pdb_chain_id) {
+                continue;
+            }
+            if first_slice.is_none() {
+                first_slice = Some(s);
+            }
+            chain_specs.push(MmcifChainSliceSpec {
+                chain_id: &s.pdb_chain_id,
+                accession: &s.accession,
+                description: &s.description,
+                residues: &s.residues,
+                frame: &s.frame,
+                span_start_1based: s.span_start_1based,
+                mean_plddt: s.mean_plddt,
+            });
+        }
+        let Some(first) = first_slice else {
+            continue;
+        };
+        let cif_res = if chain_specs.len() == 1 {
+            format_mmcif_template(&MmcifTemplateExportSpec {
+                template_id: tid,
+                chain_id: chain_specs[0].chain_id,
+                accession: &first.accession,
+                description: &first.description,
+                residues: chain_specs[0].residues,
+                frame: chain_specs[0].frame,
+                span_start_1based: chain_specs[0].span_start_1based,
+                mean_plddt: chain_specs[0].mean_plddt,
+            })
+        } else {
+            format_multichain_mmcif_template(tid, &chain_specs)
+        };
+        if let Ok(cif_str) = cif_res {
+            out.push((format!("{tid}.cif"), cif_str.into_bytes()));
+        }
+    }
+    out
 }
 
 /// Normalizes a `.p3d` chain accession (e.g. `"1APS_A"`, `"2LZM:A"`, or `"P0A6F5"`) into a lowercase
@@ -1132,6 +1298,37 @@ pub fn normalize_colabfold_template_id(raw_id_src: &str, fallback_chain_id: u32)
     } else {
         template_id
     }
+}
+
+/// Splits a `.p3d` chain accession (e.g. `"1GLA_B"`, `"2LZM:C"`, or `"P0A6F5"`) into its lowercase
+/// `ColabFold` `<template_id>` stem (`"1gla"`, `"2lzm"`, `"p0a6f5"`) and uppercase `<pdb_chain_id>` (`"B"`, `"C"`, `"A"`),
+/// defaulting to `"A"` when no `<pdb>_<chain>` suffix is present (`INV-CF-QUATERNARY-EXP-5`).
+#[must_use]
+pub fn split_colabfold_template_and_chain(
+    raw_id_src: &str,
+    fallback_chain_id: u32,
+) -> (String, String) {
+    let template_id = normalize_colabfold_template_id(raw_id_src, fallback_chain_id);
+    let is_afdb = raw_id_src
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("AF-"));
+    let pdb_chain_id = if !is_afdb && let Some((_, suffix)) = raw_id_src.split_once(['_', ':']) {
+        let cleaned: String = suffix
+            .chars()
+            .take_while(|c| !matches!(c, '_' | ':' | ' ' | '\t' | '|'))
+            .filter(char::is_ascii_alphanumeric)
+            .take(4)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if cleaned.is_empty() {
+            "A".to_owned()
+        } else {
+            cleaned
+        }
+    } else {
+        "A".to_owned()
+    };
+    (template_id, pdb_chain_id)
 }
 
 #[cfg(test)]
@@ -1207,5 +1404,110 @@ mod tests {
         assert_eq!(normalize_colabfold_template_id("2LZM:B", 7), "2lzm");
         assert_eq!(normalize_colabfold_template_id("P0A6F5", 7), "p0a6f5");
         assert_eq!(normalize_colabfold_template_id("___", 42), "p3d42");
+    }
+
+    #[test]
+    fn split_colabfold_template_and_chain_extracts_pdb_chain_suffix() {
+        assert_eq!(
+            split_colabfold_template_and_chain("1GLA_B", 7),
+            ("1gla".to_owned(), "B".to_owned())
+        );
+        assert_eq!(
+            split_colabfold_template_and_chain("2LZM:c", 7),
+            ("2lzm".to_owned(), "C".to_owned())
+        );
+        assert_eq!(
+            split_colabfold_template_and_chain("P0A6F5", 7),
+            ("p0a6f5".to_owned(), "A".to_owned())
+        );
+        assert_eq!(
+            split_colabfold_template_and_chain("AF-P0A6F5-F1", 7),
+            ("afp0a6f5f1".to_owned(), "A".to_owned())
+        );
+    }
+
+    #[test]
+    fn boost_shared_quaternary_template_hits_promotes_shared_pdb_complex() {
+        let make_hit = |chain_id: u32, acc: &str, bit_score: f32| P3dStructuralSearchHitDto {
+            chain_id,
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: String::new(),
+            tax_id: None,
+            span_len: 50,
+            mean_plddt: 90,
+            source: "WwPdb".to_owned(),
+            license: "CC0".to_owned(),
+            alignment_score: 100,
+            bit_score,
+            e_value: 1e-20,
+            pct_id_1d: 80,
+            pct_id_3di: 80,
+            cov_query: 95,
+            cov_target: 95,
+            query_start: 1,
+            query_end: 50,
+            target_start: 1,
+            target_end: 50,
+            cigar: "50M".to_owned(),
+            tm_score: 0.85,
+            superposed_rmsd_angstroms: Some(1.0),
+            lddt: Some(0.9),
+            fold_similarity_class: "SameFold".to_owned(),
+        };
+
+        let mut per_chain = vec![
+            vec![
+                make_hit(1, "9ZZZ_A", 200.0), // monomeric hit with slightly higher raw bit_score
+                make_hit(2, "1GLA_A", 180.0), // shared complex chain A
+            ],
+            vec![
+                make_hit(3, "8YYY_A", 200.0), // monomeric hit with slightly higher raw bit_score
+                make_hit(4, "1GLA_B", 180.0), // shared complex chain B
+            ],
+        ];
+
+        boost_shared_quaternary_template_hits(&mut per_chain);
+        assert_eq!(per_chain[0][0].accession, "1GLA_A");
+        assert_eq!(per_chain[1][0].accession, "1GLA_B");
+    }
+
+    #[test]
+    fn coalesce_pending_cif_slices_merges_distinct_chains_into_single_cif() {
+        let residues = vec![Residue::A; 6];
+        let angles = vec![(-1.0f32, -0.7f32, std::f32::consts::PI); 6];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+        let frame =
+            AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("valid frame");
+
+        let slices = vec![
+            PendingMmcifChainSlice {
+                template_id: "1gla".to_owned(),
+                pdb_chain_id: "A".to_owned(),
+                accession: "1GLA_A".to_owned(),
+                description: "IIA-Glc".to_owned(),
+                residues: residues.clone(),
+                frame: frame.clone(),
+                span_start_1based: 1,
+                mean_plddt: 90,
+            },
+            PendingMmcifChainSlice {
+                template_id: "1gla".to_owned(),
+                pdb_chain_id: "B".to_owned(),
+                accession: "1GLA_B".to_owned(),
+                description: "HPr".to_owned(),
+                residues,
+                frame,
+                span_start_1based: 1,
+                mean_plddt: 88,
+            },
+        ];
+
+        let cifs = coalesce_pending_cif_slices(&slices);
+        assert_eq!(cifs.len(), 1);
+        assert_eq!(cifs[0].0, "1gla.cif");
+        let cif_text = String::from_utf8_lossy(&cifs[0].1);
+        assert!(cif_text.contains(" A 1 1 ? "));
+        assert!(cif_text.contains(" B 2 1 ? "));
     }
 }
