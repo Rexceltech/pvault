@@ -1949,6 +1949,16 @@ fn collect_unique_batch_buckets<'a>(
     (pairs, unique_buckets)
 }
 
+#[derive(Copy, Clone)]
+struct DecodedBucketShardRun<'a> {
+    shard_id: u16,
+    slice: ShardRunSlice<'a>,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "total decoded shard runs across unique batch buckets fits in u32"
+)]
 fn preslice_batch_bucket_runs_by_shard<'a>(
     view: SyncmerIndexView<'a>,
     specs: &[SyncmerBatchQuerySpec<'_>],
@@ -1962,6 +1972,11 @@ fn preslice_batch_bucket_runs_by_shard<'a>(
 
     let num_cells = num_shards * num_queries;
     let mut cell_offsets = vec![0u32; num_cells + 1];
+    let mut bucket_run_offsets: Vec<u32> = Vec::with_capacity(unique_buckets.len() + 1);
+    let mut decoded_runs: Vec<DecodedBucketShardRun<'a>> =
+        Vec::with_capacity(unique_buckets.len().saturating_mul(32));
+    bucket_run_offsets.push(0);
+
     for ub in &unique_buckets {
         let group = &pairs[ub.group_start..ub.group_end];
         let mut pos = 0usize;
@@ -1972,6 +1987,13 @@ fn preslice_batch_bucket_runs_by_shard<'a>(
                 break;
             }
             if shard_id < num_shards {
+                decoded_runs.push(DecodedBucketShardRun {
+                    shard_id: shard_u16,
+                    slice: ShardRunSlice {
+                        local_ids: &ub.words[payload_pos..next_pos],
+                        weight: ub.weight,
+                    },
+                });
                 let row_base = shard_id * num_queries;
                 for &(_, q_u16) in group {
                     cell_offsets[row_base + usize::from(q_u16) + 1] += 1;
@@ -1979,6 +2001,7 @@ fn preslice_batch_bucket_runs_by_shard<'a>(
             }
             pos = next_pos;
         }
+        bucket_run_offsets.push(decoded_runs.len() as u32);
     }
 
     let mut total_runs = 0u32;
@@ -2001,29 +2024,18 @@ fn preslice_batch_bucket_runs_by_shard<'a>(
         };
         total_runs as usize
     ];
-    for ub in &unique_buckets {
+    for (ub_idx, ub) in unique_buckets.iter().enumerate() {
         let group = &pairs[ub.group_start..ub.group_end];
-        let mut pos = 0usize;
-        while let Some((shard_u16, count, payload_pos)) = decode_syncmer_run_header(ub.words, pos) {
-            let shard_id = shard_u16 as usize;
-            let next_pos = payload_pos.saturating_add(count);
-            if next_pos > ub.words.len() {
-                break;
+        let run_start = bucket_run_offsets[ub_idx] as usize;
+        let run_end = bucket_run_offsets[ub_idx + 1] as usize;
+        for decoded in &decoded_runs[run_start..run_end] {
+            let row_base = (decoded.shard_id as usize) * num_queries;
+            for &(_, q_u16) in group {
+                let cell = row_base + usize::from(q_u16);
+                let dst = cell_offsets[cell] as usize;
+                runs[dst] = decoded.slice;
+                cell_offsets[cell] += 1;
             }
-            if shard_id < num_shards {
-                let row_base = shard_id * num_queries;
-                let slice = ShardRunSlice {
-                    local_ids: &ub.words[payload_pos..next_pos],
-                    weight: ub.weight,
-                };
-                for &(_, q_u16) in group {
-                    let cell = row_base + usize::from(q_u16);
-                    let dst = cell_offsets[cell] as usize;
-                    runs[dst] = slice;
-                    cell_offsets[cell] += 1;
-                }
-            }
-            pos = next_pos;
         }
     }
     cell_offsets.copy_within(0..num_cells, 1);

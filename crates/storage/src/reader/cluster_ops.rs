@@ -389,6 +389,88 @@ pub(super) fn chunk_has_candidates(
 /// Advances `*cur_c` to `c + 1` upon match so subsequent unskipped `raw_seq_id`s in the
 /// immediately adjacent cluster `c + 1` resolve on the very first comparison (`O(1)`).
 #[inline]
+fn gallop_cluster_in_seq_offsets(
+    seq_offsets: &[u32],
+    stride_first_seq: &[u32],
+    cur_c: usize,
+    len: usize,
+    raw_seq_id: u32,
+) -> usize {
+    if stride_first_seq.is_empty() {
+        let next_stride_c = ((cur_c / CLUSTER_STRIDE_STEP) + 1) * CLUSTER_STRIDE_STEP;
+        if next_stride_c < len && seq_offsets[next_stride_c] <= raw_seq_id {
+            let stride_len = len.div_ceil(CLUSTER_STRIDE_STEP);
+            let mut s_lo = next_stride_c / CLUSTER_STRIDE_STEP;
+            let mut s_step = 1usize;
+            let mut s_hi = (s_lo + s_step).min(stride_len);
+            while s_hi < stride_len && seq_offsets[s_hi * CLUSTER_STRIDE_STEP] <= raw_seq_id {
+                s_lo = s_hi;
+                s_step <<= 1;
+                s_hi = (s_lo + s_step).min(stride_len);
+            }
+            let mut left = s_lo + 1;
+            let mut right = s_hi;
+            while left < right {
+                let mid = left + (right - left) / 2;
+                if seq_offsets[mid * CLUSTER_STRIDE_STEP] <= raw_seq_id {
+                    left = mid + 1;
+                } else {
+                    right = mid;
+                }
+            }
+            let c_lo = (left - 1) * CLUSTER_STRIDE_STEP;
+            let c_hi = (c_lo + CLUSTER_STRIDE_STEP).min(len);
+            c_lo + seq_offsets[c_lo + 1..c_hi].partition_point(|&first_id| first_id <= raw_seq_id)
+        } else {
+            gallop_within_stride_window(seq_offsets, cur_c, next_stride_c.min(len), raw_seq_id)
+        }
+    } else {
+        let next_stride_idx = (cur_c / CLUSTER_STRIDE_STEP) + 1;
+        if next_stride_idx < stride_first_seq.len()
+            && stride_first_seq[next_stride_idx] <= raw_seq_id
+        {
+            let mut s_lo = next_stride_idx;
+            let mut s_step = 1usize;
+            let mut s_hi = (s_lo + s_step).min(stride_first_seq.len());
+            while s_hi < stride_first_seq.len() && stride_first_seq[s_hi] <= raw_seq_id {
+                s_lo = s_hi;
+                s_step <<= 1;
+                s_hi = (s_lo + s_step).min(stride_first_seq.len());
+            }
+            let s_rel = stride_first_seq[s_lo + 1..s_hi]
+                .partition_point(|&first_id| first_id <= raw_seq_id);
+            let c_lo = (s_lo + s_rel) * CLUSTER_STRIDE_STEP;
+            let c_hi = (c_lo + CLUSTER_STRIDE_STEP).min(len);
+            c_lo + seq_offsets[c_lo + 1..c_hi].partition_point(|&first_id| first_id <= raw_seq_id)
+        } else {
+            gallop_within_stride_window(
+                seq_offsets,
+                cur_c,
+                (next_stride_idx * CLUSTER_STRIDE_STEP).min(len),
+                raw_seq_id,
+            )
+        }
+    }
+}
+
+#[inline]
+fn gallop_within_stride_window(
+    seq_offsets: &[u32],
+    mut lo: usize,
+    bound: usize,
+    raw_seq_id: u32,
+) -> usize {
+    let mut step = 1usize;
+    let mut hi = (lo + step).min(bound);
+    while hi < bound && seq_offsets[hi] <= raw_seq_id {
+        lo = hi;
+        step <<= 1;
+        hi = (lo + step).min(bound);
+    }
+    lo + seq_offsets[lo + 1..hi].partition_point(|&first_id| first_id <= raw_seq_id)
+}
+
+#[inline]
 pub(super) fn advance_cluster_gallop(
     clusters: ClusterDirView<'_>,
     stride_first_seq: &[u32],
@@ -421,53 +503,7 @@ pub(super) fn advance_cluster_gallop(
         return Some((next_c, clusters.hot_meta_at(next_c)));
     }
 
-    let c = if stride_first_seq.is_empty() {
-        let mut lo = *cur_c;
-        let mut step = 1usize;
-        let mut hi = (lo + step).min(len);
-        while hi < len && seq_offsets[hi] <= raw_seq_id {
-            lo = hi;
-            step <<= 1;
-            hi = (lo + step).min(len);
-        }
-        let rel = seq_offsets[lo + 1..hi].partition_point(|&first_id| first_id <= raw_seq_id);
-        lo + rel
-    } else {
-        let next_stride_idx = (*cur_c / CLUSTER_STRIDE_STEP) + 1;
-        if next_stride_idx < stride_first_seq.len()
-            && stride_first_seq[next_stride_idx] <= raw_seq_id
-        {
-            let mut s_lo = next_stride_idx;
-            let mut s_step = 1usize;
-            let mut s_hi = (s_lo + s_step).min(stride_first_seq.len());
-            while s_hi < stride_first_seq.len() && stride_first_seq[s_hi] <= raw_seq_id {
-                s_lo = s_hi;
-                s_step <<= 1;
-                s_hi = (s_lo + s_step).min(stride_first_seq.len());
-            }
-            let s_rel = stride_first_seq[s_lo + 1..s_hi]
-                .partition_point(|&first_id| first_id <= raw_seq_id);
-            let target_stride = s_lo + s_rel;
-            let c_lo = target_stride * CLUSTER_STRIDE_STEP;
-            let c_hi = (c_lo + CLUSTER_STRIDE_STEP).min(len);
-            let rel =
-                seq_offsets[c_lo + 1..c_hi].partition_point(|&first_id| first_id <= raw_seq_id);
-            c_lo + rel
-        } else {
-            let mut lo = *cur_c;
-            let bound = (next_stride_idx * CLUSTER_STRIDE_STEP).min(len);
-            let mut step = 1usize;
-            let mut hi = (lo + step).min(bound);
-            while hi < bound && seq_offsets[hi] <= raw_seq_id {
-                lo = hi;
-                step <<= 1;
-                hi = (lo + step).min(bound);
-            }
-            let rel = seq_offsets[lo + 1..hi].partition_point(|&first_id| first_id <= raw_seq_id);
-            lo + rel
-        }
-    };
-
+    let c = gallop_cluster_in_seq_offsets(seq_offsets, stride_first_seq, *cur_c, len, raw_seq_id);
     if raw_seq_id < seq_offsets[c + 1] {
         *cur_c = c + 1;
         Some((c, clusters.hot_meta_at(c)))

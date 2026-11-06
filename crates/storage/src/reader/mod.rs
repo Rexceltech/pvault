@@ -198,22 +198,16 @@ impl<S: VaultStorage> VaultReader<S> {
 
     /// Returns the 16-cluster stride index for Range A candidate galloping (`INV-ENVDB-SPARSE-CLUSTER-SCAN-3`):
     /// - If already initialized in `OnceLock`, returns the cached slice in $O(1)$.
-    /// - Otherwise, only initializes the stride table when `strategy == RangeAClusterScanStrategy::LinearClusterDir`
-    ///   (dense Range A candidates), returning `&[]` for sparse bitmaps so `advance_cluster_gallop`
-    ///   gallops directly over `clusters` without touching $N_{\text{clusters}} / 16$ cold cache lines.
+    /// - Otherwise, returns `&[]` so `advance_cluster_gallop` gallops directly over the
+    ///   `mmap`'d `clusters.seq_offsets()[s * CLUSTER_STRIDE_STEP]` slice without allocating
+    ///   or scanning $N_{\text{clusters}}$ cold cache lines up-front.
     #[inline]
     pub fn cluster_stride_for_strategy<'a>(
         &'a self,
-        clusters: ClusterDirView<'_>,
-        strategy: RangeAClusterScanStrategy,
+        _clusters: ClusterDirView<'_>,
+        _strategy: RangeAClusterScanStrategy,
     ) -> &'a [u32] {
-        if let Some(cached) = self.cluster_stride_first_seq.get() {
-            return cached;
-        }
-        match strategy {
-            RangeAClusterScanStrategy::LinearClusterDir => self.cluster_stride_first_seq(clusters),
-            RangeAClusterScanStrategy::StrideGallopBitmapRuns => &[],
-        }
+        self.cluster_stride_first_seq.get().map_or(&[], Box::as_ref)
     }
 
     /// Explicitly verifies all section CRC32C checksums across the pinned index and optional `.pdom` sidecar.

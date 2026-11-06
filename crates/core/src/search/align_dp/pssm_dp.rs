@@ -2,15 +2,18 @@
 //! (`pvault_core::search::align_dp::pssm_dp`).
 
 use super::{
-    AlignerScratch, CentroidAlignment, GAP_EXTEND, NEG_INF, OverhangMode, ScoreOnlyRowState,
-    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
-    align_query_to_centroid_with_options, empty_centroid_alignment, init_score_only_first_row,
-    init_trace_first_row, step_pass1_row_score_only_entropy, step_pass1_row_score_only_uniform,
-    step_trace_row_entropy_weighted, step_trace_row_uniform_gaps, traceback_affine_dp,
+    AlignerScratch, CentroidAlignment, GAP_EXTEND, GAP_EXTEND_I16, NEG_INF, OverhangMode,
+    ScoreOnlyRowState, ScoreOnlyRowStateI16, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY,
+    TraceRowQuery, TraceRowState, align_query_to_centroid_with_options, empty_centroid_alignment,
+    init_score_only_first_row, init_score_only_first_row_i16, init_trace_first_row,
+    step_pass1_row_score_only_entropy, step_pass1_row_score_only_uniform,
+    step_pass1_row_score_only_uniform_i16, step_trace_row_entropy_weighted,
+    step_trace_row_uniform_gaps, traceback_affine_dp,
 };
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use crate::delta::{compute_alignment_stats, extract_delta};
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
+use crate::simd::{MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16};
 use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta};
 use std::sync::LazyLock;
 
@@ -345,6 +348,63 @@ pub fn align_pssm_to_scratch_target_with_score_floor(
 }
 
 #[inline]
+fn score_pass1_pssm_uniform_i16(
+    query: &[Residue],
+    pssm: &QueryPssmProfile,
+    centroid: &[Residue],
+    precomputed_comp_bias: Option<&[i8]>,
+    scratch: &mut AlignerScratch,
+) -> i32 {
+    let query_len = query.len();
+    let centroid_len = centroid.len();
+    let stride = centroid_len + 1;
+
+    scratch.h_row_i16.clear();
+    scratch.h_row_i16.resize(stride, NEG_INF_I16);
+    scratch.f_row_i16.clear();
+    scratch.f_row_i16.resize(stride, NEG_INF_I16);
+
+    let h_row = &mut scratch.h_row_i16[..stride];
+    let f_row = &mut scratch.f_row_i16[..stride];
+    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
+    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
+    init_score_only_first_row_i16(h_row, centroid_len, overhang);
+
+    for q_idx in 0..query_len {
+        let is_last_q = q_idx + 1 == query_len;
+        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
+        let scores_q = pssm.row(q_idx);
+        let prev_h_diag = h_row[0];
+
+        h_row[0] = if overhang.free_query_overhang() {
+            0
+        } else {
+            i16::try_from(q_idx + 1)
+                .unwrap_or(i16::MAX)
+                .saturating_mul(GAP_EXTEND_I16)
+        };
+        f_row[0] = NEG_INF_I16;
+
+        step_pass1_row_score_only_uniform_i16(
+            centroid,
+            TraceRowQuery {
+                scores_q,
+                q_bias,
+                is_last_q,
+                overhang,
+            },
+            ScoreOnlyRowStateI16 {
+                prev_h_diag,
+                h_row,
+                f_row,
+            },
+        );
+    }
+
+    i32::from(h_row[centroid_len])
+}
+
+#[inline]
 fn score_pass1_pssm_with_options(
     query: &[Residue],
     pssm: &QueryPssmProfile,
@@ -355,6 +415,9 @@ fn score_pass1_pssm_with_options(
 ) -> i32 {
     let query_len = query.len();
     let centroid_len = centroid.len();
+    if entropy_bins.is_none() && query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN {
+        return score_pass1_pssm_uniform_i16(query, pssm, centroid, precomputed_comp_bias, scratch);
+    }
     let stride = centroid_len + 1;
 
     scratch.h_row.clear();

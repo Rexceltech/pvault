@@ -788,7 +788,8 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         &self,
         hits: &[TransitiveClusterHit],
         frontier_offset: usize,
-    ) -> Vec<SeedCentroidEntry> {
+        seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
+    ) -> (Vec<SeedCentroidEntry>, Vec<usize>) {
         let view = self.reader.index_view();
         let arena = view.centroid_arena();
         let seed_indices = select_frontier_seed_indices(hits.len(), frontier_offset);
@@ -800,7 +801,12 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         with_tls_aligner_scratch(|profile_scratch| {
             let mut local_seeds = Vec::with_capacity(seed_indices.len());
             for idx in seed_indices {
+                let is_frontier = frontier_offset > 0 && idx >= frontier_offset;
                 let hit = &hits[idx];
+                if let Some(cached) = seed_cache.get(&hit.cluster_id) {
+                    local_seeds.push((cached.clone(), is_frontier));
+                    continue;
+                }
                 let Some(meta) = view.cluster_meta(hit.cluster_id) else {
                     continue;
                 };
@@ -827,11 +833,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                     },
                     profile_scratch,
                 ) {
-                    local_seeds.push(SeedCentroidEntry {
+                    let entry = SeedCentroidEntry {
                         residues: centroid_aa,
                         query_to_centroid: aln.query_to_centroid,
                         pct_id_aligned: hit.pct_id_aligned,
-                    });
+                    };
+                    seed_cache.insert(hit.cluster_id, entry.clone());
+                    local_seeds.push((entry, is_frontier));
                 }
             }
             interleave_local_and_external_seeds(
@@ -900,15 +908,29 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         syncmer_view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
         view: &pvault_storage::format::PinnedIndexView<'_>,
         seen_clusters: &RoaringBitmap,
-        seed_centroids: &[SeedCentroidEntry],
-        pssm: &QueryPssmProfile,
+        shortlist_spec: &ProfilePassShortlistSpec<'_>,
     ) -> Vec<(u32, u8)> {
+        let seed_centroids = shortlist_spec.seed_centroids;
+        let pssm = shortlist_spec.pssm;
         let candidate_seqs = self.params.candidate_seqs;
-        let mut query_buckets = Vec::with_capacity(self.query.len());
-        extract_open_syncmers_residues(self.query, &mut query_buckets);
+        let mut query_buckets = Vec::new();
+        if !shortlist_spec.tier.is_pass3_frontier() {
+            query_buckets.reserve(self.query.len());
+            extract_open_syncmers_residues(self.query, &mut query_buckets);
+        }
 
         let csrs = extract_pass2_seed_and_cohort_bucket_csrs(seed_centroids);
-        let syncmer_indices = select_strided_indices(seed_centroids.len(), MAX_PASS2_SYNCMER_SEEDS);
+        let syncmer_indices: Vec<usize> = if shortlist_spec.tier.is_pass3_frontier() {
+            select_strided_indices(
+                shortlist_spec.frontier_seed_positions.len(),
+                MAX_PASS2_SYNCMER_SEEDS / 2,
+            )
+            .into_iter()
+            .map(|r| shortlist_spec.frontier_seed_positions[r])
+            .collect()
+        } else {
+            select_strided_indices(seed_centroids.len(), MAX_PASS2_SYNCMER_SEEDS)
+        };
 
         let mut expanded_buckets = Vec::new();
         expand_pssm_open_syncmers(
@@ -926,85 +948,58 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             1 + syncmer_indices.len() + csrs.num_cohorts + usize::from(csrs.has_family_cohort) + 1;
         let mut specs: Vec<SyncmerBatchQuerySpec<'_>> = Vec::with_capacity(total_specs);
         let mut weights: Vec<u8> = Vec::with_capacity(total_specs);
+        let q_len = self.query.len();
 
-        push_or_merge_pass2_syncmer_spec(
-            &mut specs,
-            &mut weights,
-            SyncmerBatchQuerySpec {
-                buckets: &query_buckets,
-                query_len: self.query.len(),
-                excluded_clusters: Some(seen_clusters),
-                shortlist_gate: SYNCMER_SHORTLIST_GATE,
-            },
-            3,
-        );
-
-        for &idx in &syncmer_indices {
-            let (s, e) = (csrs.seed_offsets[idx], csrs.seed_offsets[idx + 1]);
+        if !query_buckets.is_empty() {
             push_or_merge_pass2_syncmer_spec(
                 &mut specs,
                 &mut weights,
-                SyncmerBatchQuerySpec {
-                    buckets: &csrs.seed_data[s..e],
-                    query_len: seed_centroids[idx].residues.len(),
-                    excluded_clusters: Some(seen_clusters),
-                    shortlist_gate: SYNCMER_SHORTLIST_GATE,
-                },
+                mk_pass2_syncmer_spec(&query_buckets, q_len, seen_clusters),
+                3,
+            );
+        }
+        for &idx in &syncmer_indices {
+            let (s, e) = (csrs.seed_offsets[idx], csrs.seed_offsets[idx + 1]);
+            let s_len = seed_centroids[idx].residues.len();
+            push_or_merge_pass2_syncmer_spec(
+                &mut specs,
+                &mut weights,
+                mk_pass2_syncmer_spec(&csrs.seed_data[s..e], s_len, seen_clusters),
                 2,
             );
         }
-
         for c_idx in 0..csrs.num_cohorts {
             let (s, e) = (csrs.cohort_offsets[c_idx], csrs.cohort_offsets[c_idx + 1]);
             push_or_merge_pass2_syncmer_spec(
                 &mut specs,
                 &mut weights,
-                SyncmerBatchQuerySpec {
-                    buckets: &csrs.cohort_data[s..e],
-                    query_len: self.query.len(),
-                    excluded_clusters: Some(seen_clusters),
-                    shortlist_gate: SYNCMER_SHORTLIST_GATE,
-                },
+                mk_pass2_syncmer_spec(&csrs.cohort_data[s..e], q_len, seen_clusters),
                 1,
             );
         }
-
         if csrs.has_family_cohort {
-            let (s, e) = (
-                csrs.cohort_offsets[csrs.num_cohorts],
-                csrs.cohort_offsets[csrs.num_cohorts + 1],
-            );
+            let s = csrs.cohort_offsets[csrs.num_cohorts];
+            let e = csrs.cohort_offsets[csrs.num_cohorts + 1];
             push_or_merge_pass2_syncmer_spec(
                 &mut specs,
                 &mut weights,
-                SyncmerBatchQuerySpec {
-                    buckets: &csrs.cohort_data[s..e],
-                    query_len: self.query.len(),
-                    excluded_clusters: Some(seen_clusters),
-                    shortlist_gate: SYNCMER_SHORTLIST_GATE,
-                },
+                mk_pass2_syncmer_spec(&csrs.cohort_data[s..e], q_len, seen_clusters),
                 2,
             );
         }
-
         push_or_merge_pass2_syncmer_spec(
             &mut specs,
             &mut weights,
-            SyncmerBatchQuerySpec {
-                buckets: &expanded_buckets,
-                query_len: self.query.len(),
-                excluded_clusters: Some(seen_clusters),
-                shortlist_gate: SYNCMER_SHORTLIST_GATE,
-            },
+            mk_pass2_syncmer_spec(&expanded_buckets, q_len, seen_clusters),
             2,
         );
 
         let batch_results =
             query_syncmer_shortlist_batch(syncmer_view, &specs, view, candidate_seqs);
-        let mut raw_cands: Vec<u32> = Vec::with_capacity(65_536);
+        let mut raw_cands: Vec<(u32, u8)> = Vec::with_capacity(32_768);
         for (opt_cands, weight) in batch_results.into_iter().zip(weights) {
             if let Some(cands) = opt_cands {
-                push_unseen_stage0_candidates(&cands, seen_clusters, &mut raw_cands, weight);
+                push_weighted_stage0_candidates(&cands, &mut raw_cands, weight);
             }
         }
         coalesce_and_cap_stage0_votes(raw_cands)
@@ -1046,15 +1041,15 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     fn build_pass2_shortlist(
         &self,
         seen_clusters: &RoaringBitmap,
-        seed_centroids: &[SeedCentroidEntry],
-        pssm: &QueryPssmProfile,
-        is_sparse: bool,
+        shortlist_spec: &ProfilePassShortlistSpec<'_>,
     ) -> Vec<usize> {
         let view = self.reader.index_view();
         let total_clusters = view.num_clusters();
         let candidate_seqs = self.params.candidate_seqs;
-        let shortlist_cap = if is_sparse {
+        let shortlist_cap = if shortlist_spec.tier.is_sparse() {
             self.shortlist_cap().max(SHORTLIST_CAP_SPARSE_QUERY)
+        } else if shortlist_spec.tier.is_pass3_dense() {
+            (self.shortlist_cap() / 2).max(SHORTLIST_CAP_SINGLE_PASS)
         } else {
             self.shortlist_cap()
         };
@@ -1064,8 +1059,8 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         }
 
         let arena = view.centroid_arena();
-        let multi_scorer = self.build_pass2_multi_kmer_scorer(seed_centroids);
-        let policy = if is_sparse {
+        let multi_scorer = self.build_pass2_multi_kmer_scorer(shortlist_spec.seed_centroids);
+        let policy = if shortlist_spec.tier.is_sparse() {
             TwilightAcceptancePolicy::PssmShortlistFloor
         } else {
             TwilightAcceptancePolicy::StrictKmerPrefilter
@@ -1076,8 +1071,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 syncmer_view,
                 &view,
                 seen_clusters,
-                seed_centroids,
-                pssm,
+                shortlist_spec,
             );
             let merged_sel = cand_votes
                 .into_par_iter()
@@ -1150,9 +1144,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         hits: &mut Vec<TransitiveClusterHit>,
         seen_clusters: &mut RoaringBitmap,
         frontier_offset: usize,
+        seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
     ) -> usize {
-        let is_sparse = is_sparse_hit_set(hits);
-        let seed_centroids = self.collect_pass2_seed_centroids(hits, frontier_offset);
+        let tier = ProfilePassTier::classify(hits, frontier_offset);
+        let (seed_centroids, frontier_seed_positions) =
+            self.collect_pass2_seed_centroids(hits, frontier_offset, seed_cache);
         if seed_centroids.is_empty() {
             return 0;
         }
@@ -1167,8 +1163,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             })
             .collect();
         let pssm = QueryPssmProfile::from_pass1_centroids(self.query, &seed_refs);
-        let pass2_shortlist =
-            self.build_pass2_shortlist(seen_clusters, &seed_centroids, &pssm, is_sparse);
+        let shortlist_spec = ProfilePassShortlistSpec {
+            seed_centroids: &seed_centroids,
+            frontier_seed_positions: &frontier_seed_positions,
+            pssm: &pssm,
+            tier,
+        };
+        let pass2_shortlist = self.build_pass2_shortlist(seen_clusters, &shortlist_spec);
         if pass2_shortlist.is_empty() {
             return 0;
         }
@@ -1177,7 +1178,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         }
 
         let pssm_min_pct_id = self.pass2_min_pct_id();
-        let policy = if is_sparse {
+        let policy = if tier.is_sparse() {
             TwilightAcceptancePolicy::PssmShortlistFloor
         } else {
             TwilightAcceptancePolicy::StrictKmerPrefilter
@@ -1227,6 +1228,60 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ProfilePassTier {
+    Pass2Standard,
+    Pass2Sparse,
+    Pass3FrontierSparse,
+    Pass3FrontierStandard,
+    Pass3FrontierDense,
+}
+
+impl ProfilePassTier {
+    #[inline]
+    fn classify(hits: &[TransitiveClusterHit], frontier_offset: usize) -> Self {
+        let is_sparse = is_sparse_hit_set(hits);
+        if frontier_offset == 0 {
+            if is_sparse {
+                Self::Pass2Sparse
+            } else {
+                Self::Pass2Standard
+            }
+        } else if is_sparse {
+            Self::Pass3FrontierSparse
+        } else if hits.len() >= 128 {
+            Self::Pass3FrontierDense
+        } else {
+            Self::Pass3FrontierStandard
+        }
+    }
+
+    #[inline]
+    const fn is_sparse(self) -> bool {
+        matches!(self, Self::Pass2Sparse | Self::Pass3FrontierSparse)
+    }
+
+    #[inline]
+    const fn is_pass3_frontier(self) -> bool {
+        matches!(
+            self,
+            Self::Pass3FrontierSparse | Self::Pass3FrontierStandard | Self::Pass3FrontierDense
+        )
+    }
+
+    #[inline]
+    const fn is_pass3_dense(self) -> bool {
+        matches!(self, Self::Pass3FrontierDense)
+    }
+}
+
+struct ProfilePassShortlistSpec<'a> {
+    seed_centroids: &'a [SeedCentroidEntry],
+    frontier_seed_positions: &'a [usize],
+    pssm: &'a QueryPssmProfile,
+    tier: ProfilePassTier,
+}
+
 fn select_frontier_seed_indices(hits_len: usize, frontier_offset: usize) -> Vec<usize> {
     if frontier_offset == 0 || frontier_offset >= hits_len {
         return select_strided_indices(
@@ -1250,17 +1305,24 @@ fn select_frontier_seed_indices(hits_len: usize, frontier_offset: usize) -> Vec<
 }
 
 fn interleave_local_and_external_seeds(
-    local_seeds: Vec<SeedCentroidEntry>,
+    local_seeds: Vec<(SeedCentroidEntry, bool)>,
     ext_slice: &[SeedCentroidEntry],
-) -> Vec<SeedCentroidEntry> {
-    let mut seed_centroids = Vec::with_capacity(ext_slice.len() + local_seeds.len());
+) -> (Vec<SeedCentroidEntry>, Vec<usize>) {
+    let mut seed_centroids = Vec::with_capacity(MAX_PASS1_PROFILE_SEEDS);
+    let mut frontier_positions = Vec::new();
     let mut local_iter = local_seeds.into_iter();
     let mut ext_iter = ext_slice.iter();
-    loop {
+    while seed_centroids.len() < MAX_PASS1_PROFILE_SEEDS {
         let mut progressed = false;
-        if let Some(loc) = local_iter.next() {
+        if let Some((loc, is_frontier)) = local_iter.next() {
+            if is_frontier {
+                frontier_positions.push(seed_centroids.len());
+            }
             seed_centroids.push(loc);
             progressed = true;
+            if seed_centroids.len() >= MAX_PASS1_PROFILE_SEEDS {
+                break;
+            }
         }
         if let Some(ext) = ext_iter.next() {
             seed_centroids.push(ext.clone());
@@ -1270,7 +1332,21 @@ fn interleave_local_and_external_seeds(
             break;
         }
     }
-    seed_centroids
+    (seed_centroids, frontier_positions)
+}
+
+#[inline]
+const fn mk_pass2_syncmer_spec<'a>(
+    buckets: &'a [SyncmerBucketId],
+    query_len: usize,
+    excluded_clusters: &'a RoaringBitmap,
+) -> SyncmerBatchQuerySpec<'a> {
+    SyncmerBatchQuerySpec {
+        buckets,
+        query_len,
+        excluded_clusters: Some(excluded_clusters),
+        shortlist_gate: SYNCMER_SHORTLIST_GATE,
+    }
 }
 
 fn push_or_merge_pass2_syncmer_spec<'a>(
@@ -1301,19 +1377,10 @@ fn push_or_merge_pass2_syncmer_spec<'a>(
     clippy::cast_possible_truncation,
     reason = "c_idx fits in u32 ClusterId"
 )]
-fn push_unseen_stage0_candidates(
-    cands: &[usize],
-    seen_clusters: &RoaringBitmap,
-    raw_cands: &mut Vec<u32>,
-    weight: u8,
-) {
+fn push_weighted_stage0_candidates(cands: &[usize], raw_cands: &mut Vec<(u32, u8)>, weight: u8) {
+    raw_cands.reserve(cands.len());
     for &c_idx in cands {
-        let cid_u32 = c_idx as u32;
-        if !seen_clusters.contains(cid_u32) {
-            for _ in 0..weight {
-                raw_cands.push(cid_u32);
-            }
-        }
+        raw_cands.push((c_idx as u32, weight));
     }
 }
 
@@ -1415,22 +1482,21 @@ fn build_seed_cohort_buckets_from_csr(
     }
 }
 
-fn coalesce_and_cap_stage0_votes(mut raw_cands: Vec<u32>) -> Vec<(u32, u8)> {
+fn coalesce_and_cap_stage0_votes(mut raw_cands: Vec<(u32, u8)>) -> Vec<(u32, u8)> {
     if raw_cands.is_empty() {
         return Vec::new();
     }
-    raw_cands.sort_unstable();
+    raw_cands.sort_unstable_by_key(|&(cid, _)| cid);
     let mut coalesced: Vec<(u32, u8)> =
         Vec::with_capacity(raw_cands.len().min(MAX_PASS2_STAGE1_CANDIDATES));
-    let mut cur_cid = raw_cands[0];
-    let mut cur_votes = 1u8;
-    for &cid in &raw_cands[1..] {
+    let (mut cur_cid, mut cur_votes) = raw_cands[0];
+    for &(cid, w) in &raw_cands[1..] {
         if cid == cur_cid {
-            cur_votes = cur_votes.saturating_add(1);
+            cur_votes = cur_votes.saturating_add(w);
         } else {
             coalesced.push((cur_cid, cur_votes));
             cur_cid = cid;
-            cur_votes = 1;
+            cur_votes = w;
         }
     }
     coalesced.push((cur_cid, cur_votes));
@@ -1981,9 +2047,13 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 seen_clusters.insert(hit.cluster_id.get());
             }
             let pass1_len = hits.len();
-            let pass2_added = ctx.run_profile_pass(&mut hits, &mut seen_clusters, 0);
+            let mut seed_cache =
+                std::collections::HashMap::with_capacity(MAX_PASS1_PROFILE_SEEDS * 2);
+            let pass2_added =
+                ctx.run_profile_pass(&mut hits, &mut seen_clusters, 0, &mut seed_cache);
             if ctx.should_run_pass3(&hits, pass2_added) {
-                let _ = ctx.run_profile_pass(&mut hits, &mut seen_clusters, pass1_len);
+                let _ =
+                    ctx.run_profile_pass(&mut hits, &mut seen_clusters, pass1_len, &mut seed_cache);
             }
         }
         hits
@@ -2272,7 +2342,7 @@ mod tests {
 
     #[test]
     fn test_coalesce_and_cap_stage0_votes_merges_runs_deterministically() {
-        let raw = vec![42u32, 7, 42, 19, 7, 42, 100];
+        let raw = vec![(42u32, 1u8), (7, 1), (42, 2), (19, 1), (7, 1), (100, 1)];
         let coalesced = coalesce_and_cap_stage0_votes(raw);
         assert_eq!(coalesced, vec![(7, 2), (19, 1), (42, 3), (100, 1)]);
     }
