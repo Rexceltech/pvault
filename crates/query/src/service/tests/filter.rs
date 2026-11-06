@@ -331,8 +331,8 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     assert!(b_ai.summary.records[0].biophysics.mw_da > 2000.0);
     assert!(b_ai.summary.records[0].biophysics.aliphatic_index >= 80.0);
 
-    // 4. 3Di structural motif (`3di = "C-D-E"` matches chain 1 -> seq 3 by accession)
-    let m3di = service.evaluate_filter_expr(&FilterExpr::parse("3di = 'C-D-E'")?)?;
+    // 4. 3Di structural motif (`motif_3di = "C-D-E"` matches chain 1 -> seq 3 by accession)
+    let m3di = service.evaluate_filter_expr(&FilterExpr::parse("motif_3di = 'C-D-E'")?)?;
     assert_eq!(m3di.iter().collect::<Vec<_>>(), vec![3]);
 
     // 5. Multi-state hinge predicates (`hinge_residues` & `hinge_rmsd`):
@@ -617,14 +617,13 @@ fn test_companion_pvtax_clade_predicates_and_superkingdom_summary() -> anyhow::R
     assert_eq!(tax_prov.preset, ProvenancePreset::NcbiTaxonomy);
     assert_eq!(tax_prov.release_version, "2026_01");
 
-    // `clade = 'Mammalia'` and `clade_id = 40674` match seq 0 (9606) and seq 1 (10090)
+    // `clade = 'Mammalia'` and `clade = 40674` match seq 0 (9606) and seq 1 (10090)
     let mam_by_name = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
         Some("clade = 'Mammalia'"),
     )?)?;
     assert_eq!(mam_by_name.bitmap.iter().collect::<Vec<_>>(), vec![0, 1]);
-    let mam_by_id = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
-        Some("clade_id = 40674"),
-    )?)?;
+    let mam_by_id = service
+        .filter_metadata_with_summary(&MetadataFilterSpec::parse_where(Some("clade = 40674"))?)?;
     assert_eq!(mam_by_id.bitmap, mam_by_name.bitmap);
 
     // `clade = 'Bacteria'` matches seq 2 (83333 E. coli K-12)
@@ -1041,7 +1040,7 @@ fn test_rm81_pdom_protein_csr_and_domain_arch_dsl() -> anyhow::Result<()> {
     for q in [
         "arch = 'PF00017~PF00018~PF00069'",
         "arch = 'SH2~SH3_1~Pkinase'",
-        "domain_arch = 'SH2->SH3_1->Pkinase'",
+        "arch = 'SH2->SH3_1->Pkinase'",
     ] {
         let bm = service.evaluate_filter_expr(&FilterExpr::parse(q)?)?;
         let mut expected = vec![abl_sh2_sid.get(), abl_sh3_sid.get(), abl_pk_sid.get()];

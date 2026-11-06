@@ -302,6 +302,334 @@ pub enum EvalCostTier {
 
 const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
 
+/// Closed 55-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
+/// via niche optimization, `INV-DSL-CANONICAL-FIELDS-1`).
+///
+/// Every filterable field in the `WHERE` Mini-DSL has exactly one canonical `snake_case` identifier
+/// with zero aliases across the Rust parser, TypeScript UI catalog, Python SDK, and documentation.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalFilterField {
+    // Tier 0: Index & Metadata Bitmaps (15 fields)
+    TaxId = 1,
+    Clade = 2,
+    Species = 3,
+    Family = 4,
+    FamilyId = 5,
+    ClusterId = 6,
+    SeqId = 7,
+    Accession = 8,
+    Gene = 9,
+    Description = 10,
+    Pe = 11,
+    Reviewed = 12,
+    Has3d = 13,
+    Tier = 14,
+    Arch = 15,
+    // Tier 1: Cluster Directory (3 fields)
+    ClusterSize = 16,
+    CentroidLen = 17,
+    ConservedPct = 18,
+    // Tier 2: Sequence Directory (4 fields)
+    Len = 19,
+    PctId = 20,
+    Cov = 21,
+    IsCentroid = 22,
+    // Tier 3A: 1D Biophysics & PROSITE Motifs (19 fields)
+    Pi = 23,
+    Charge = 24,
+    Gravy = 25,
+    Cys = 26,
+    CysPct = 27,
+    AromaticPct = 28,
+    TrpTyr = 29,
+    SeqEntropy = 30,
+    Mw = 31,
+    AliphaticIndex = 32,
+    Pro = 33,
+    A280 = 34,
+    Fcr = 35,
+    MaxHydro19 = 36,
+    Motif = 37,
+    NTermGravy = 38,
+    CTermGravy = 39,
+    NTermCharge = 40,
+    CTermCharge = 41,
+    // Tier 3B: .p3d 3D Structure & Kinematics (14 fields)
+    Plddt = 42,
+    MinPlddt = 43,
+    Resolution = 44,
+    Source = 45,
+    License = 46,
+    Cofactor = 47,
+    Conformations = 48,
+    HelixPct = 49,
+    SheetPct = 50,
+    CoilPct = 51,
+    Motif3di = 52,
+    HingeResidues = 53,
+    HingeRmsd = 54,
+    Triad = 55,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
+
+impl CanonicalFilterField {
+    /// Complete ordered list of all 55 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 55] = &[
+        Self::TaxId,
+        Self::Clade,
+        Self::Species,
+        Self::Family,
+        Self::FamilyId,
+        Self::ClusterId,
+        Self::SeqId,
+        Self::Accession,
+        Self::Gene,
+        Self::Description,
+        Self::Pe,
+        Self::Reviewed,
+        Self::Has3d,
+        Self::Tier,
+        Self::Arch,
+        Self::ClusterSize,
+        Self::CentroidLen,
+        Self::ConservedPct,
+        Self::Len,
+        Self::PctId,
+        Self::Cov,
+        Self::IsCentroid,
+        Self::Pi,
+        Self::Charge,
+        Self::Gravy,
+        Self::Cys,
+        Self::CysPct,
+        Self::AromaticPct,
+        Self::TrpTyr,
+        Self::SeqEntropy,
+        Self::Mw,
+        Self::AliphaticIndex,
+        Self::Pro,
+        Self::A280,
+        Self::Fcr,
+        Self::MaxHydro19,
+        Self::Motif,
+        Self::NTermGravy,
+        Self::CTermGravy,
+        Self::NTermCharge,
+        Self::CTermCharge,
+        Self::Plddt,
+        Self::MinPlddt,
+        Self::Resolution,
+        Self::Source,
+        Self::License,
+        Self::Cofactor,
+        Self::Conformations,
+        Self::HelixPct,
+        Self::SheetPct,
+        Self::CoilPct,
+        Self::Motif3di,
+        Self::HingeResidues,
+        Self::HingeRmsd,
+        Self::Triad,
+    ];
+
+    /// Returns the exact canonical `snake_case` field name.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TaxId => "tax_id",
+            Self::Clade => "clade",
+            Self::Species => "species",
+            Self::Family => "family",
+            Self::FamilyId => "family_id",
+            Self::ClusterId => "cluster_id",
+            Self::SeqId => "seq_id",
+            Self::Accession => "accession",
+            Self::Gene => "gene",
+            Self::Description => "description",
+            Self::Pe => "pe",
+            Self::Reviewed => "reviewed",
+            Self::Has3d => "has_3d",
+            Self::Tier => "tier",
+            Self::Arch => "arch",
+            Self::ClusterSize => "cluster_size",
+            Self::CentroidLen => "centroid_len",
+            Self::ConservedPct => "conserved_pct",
+            Self::Len => "len",
+            Self::PctId => "pct_id",
+            Self::Cov => "cov",
+            Self::IsCentroid => "is_centroid",
+            Self::Pi => "pi",
+            Self::Charge => "charge",
+            Self::Gravy => "gravy",
+            Self::Cys => "cys",
+            Self::CysPct => "cys_pct",
+            Self::AromaticPct => "aromatic_pct",
+            Self::TrpTyr => "trp_tyr",
+            Self::SeqEntropy => "seq_entropy",
+            Self::Mw => "mw",
+            Self::AliphaticIndex => "aliphatic_index",
+            Self::Pro => "pro",
+            Self::A280 => "a280",
+            Self::Fcr => "fcr",
+            Self::MaxHydro19 => "max_hydro_19",
+            Self::Motif => "motif",
+            Self::NTermGravy => "n_term_gravy",
+            Self::CTermGravy => "c_term_gravy",
+            Self::NTermCharge => "n_term_charge",
+            Self::CTermCharge => "c_term_charge",
+            Self::Plddt => "plddt",
+            Self::MinPlddt => "min_plddt",
+            Self::Resolution => "resolution",
+            Self::Source => "source",
+            Self::License => "license",
+            Self::Cofactor => "cofactor",
+            Self::Conformations => "conformations",
+            Self::HelixPct => "helix_pct",
+            Self::SheetPct => "sheet_pct",
+            Self::CoilPct => "coil_pct",
+            Self::Motif3di => "motif_3di",
+            Self::HingeResidues => "hinge_residues",
+            Self::HingeRmsd => "hinge_rmsd",
+            Self::Triad => "triad",
+        }
+    }
+
+    /// Returns the execution cost tier for this canonical field.
+    #[inline]
+    #[must_use]
+    pub const fn cost_tier(self) -> EvalCostTier {
+        match self {
+            Self::TaxId
+            | Self::Clade
+            | Self::Species
+            | Self::Family
+            | Self::FamilyId
+            | Self::ClusterId
+            | Self::SeqId
+            | Self::Accession
+            | Self::Gene
+            | Self::Description
+            | Self::Pe
+            | Self::Reviewed
+            | Self::Has3d
+            | Self::Tier
+            | Self::Arch => EvalCostTier::Tier0IndexBitmap,
+            Self::ClusterSize | Self::CentroidLen | Self::ConservedPct => {
+                EvalCostTier::Tier1ClusterDir
+            }
+            Self::Len | Self::PctId | Self::Cov | Self::IsCentroid => EvalCostTier::Tier2SeqDir,
+            Self::Pi
+            | Self::Charge
+            | Self::Gravy
+            | Self::Cys
+            | Self::CysPct
+            | Self::AromaticPct
+            | Self::TrpTyr
+            | Self::SeqEntropy
+            | Self::Mw
+            | Self::AliphaticIndex
+            | Self::Pro
+            | Self::A280
+            | Self::Fcr
+            | Self::MaxHydro19
+            | Self::Motif
+            | Self::NTermGravy
+            | Self::CTermGravy
+            | Self::NTermCharge
+            | Self::CTermCharge => EvalCostTier::Tier3ABiophysics1D,
+            Self::Plddt
+            | Self::MinPlddt
+            | Self::Resolution
+            | Self::Source
+            | Self::License
+            | Self::Cofactor
+            | Self::Conformations
+            | Self::HelixPct
+            | Self::SheetPct
+            | Self::CoilPct
+            | Self::Motif3di
+            | Self::HingeResidues
+            | Self::HingeRmsd
+            | Self::Triad => EvalCostTier::Tier3BStructure3D,
+        }
+    }
+
+    /// Parses a case-insensitive canonical field identifier (`INV-DSL-CANONICAL-FIELDS-1`).
+    ///
+    /// Rejects all legacy aliases (`None`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tax_id" => Some(Self::TaxId),
+            "clade" => Some(Self::Clade),
+            "species" => Some(Self::Species),
+            "family" => Some(Self::Family),
+            "family_id" => Some(Self::FamilyId),
+            "cluster_id" => Some(Self::ClusterId),
+            "seq_id" => Some(Self::SeqId),
+            "accession" => Some(Self::Accession),
+            "gene" => Some(Self::Gene),
+            "description" => Some(Self::Description),
+            "pe" => Some(Self::Pe),
+            "reviewed" => Some(Self::Reviewed),
+            "has_3d" => Some(Self::Has3d),
+            "tier" => Some(Self::Tier),
+            "arch" => Some(Self::Arch),
+            "cluster_size" => Some(Self::ClusterSize),
+            "centroid_len" => Some(Self::CentroidLen),
+            "conserved_pct" => Some(Self::ConservedPct),
+            "len" => Some(Self::Len),
+            "pct_id" => Some(Self::PctId),
+            "cov" => Some(Self::Cov),
+            "is_centroid" => Some(Self::IsCentroid),
+            "pi" => Some(Self::Pi),
+            "charge" => Some(Self::Charge),
+            "gravy" => Some(Self::Gravy),
+            "cys" => Some(Self::Cys),
+            "cys_pct" => Some(Self::CysPct),
+            "aromatic_pct" => Some(Self::AromaticPct),
+            "trp_tyr" => Some(Self::TrpTyr),
+            "seq_entropy" => Some(Self::SeqEntropy),
+            "mw" => Some(Self::Mw),
+            "aliphatic_index" => Some(Self::AliphaticIndex),
+            "pro" => Some(Self::Pro),
+            "a280" => Some(Self::A280),
+            "fcr" => Some(Self::Fcr),
+            "max_hydro_19" => Some(Self::MaxHydro19),
+            "motif" => Some(Self::Motif),
+            "n_term_gravy" => Some(Self::NTermGravy),
+            "c_term_gravy" => Some(Self::CTermGravy),
+            "n_term_charge" => Some(Self::NTermCharge),
+            "c_term_charge" => Some(Self::CTermCharge),
+            "plddt" => Some(Self::Plddt),
+            "min_plddt" => Some(Self::MinPlddt),
+            "resolution" => Some(Self::Resolution),
+            "source" => Some(Self::Source),
+            "license" => Some(Self::License),
+            "cofactor" => Some(Self::Cofactor),
+            "conformations" => Some(Self::Conformations),
+            "helix_pct" => Some(Self::HelixPct),
+            "sheet_pct" => Some(Self::SheetPct),
+            "coil_pct" => Some(Self::CoilPct),
+            "motif_3di" => Some(Self::Motif3di),
+            "hinge_residues" => Some(Self::HingeResidues),
+            "hinge_rmsd" => Some(Self::HingeRmsd),
+            "triad" => Some(Self::Triad),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CanonicalFilterField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Closed 6-variant relational comparison operator (`Option<CompOp>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

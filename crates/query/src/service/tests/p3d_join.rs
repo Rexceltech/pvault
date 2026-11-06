@@ -1023,7 +1023,7 @@ fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> a
     assert!(imp_bm.is_empty());
 
     // Missing residue type ('W' count is 1, require W-W which needs two 'W' residues) should short-circuit in Stage 1
-    let stage1_reject = "seq_id < 10 AND constellation = 'W-W:2.0..10.0'";
+    let stage1_reject = "seq_id < 10 AND triad = 'W-W:2.0..10.0'";
     let s1_bm = service.evaluate_filter_expr(&FilterExpr::parse(stage1_reject)?)?;
     assert!(s1_bm.is_empty());
 

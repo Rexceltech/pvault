@@ -67,7 +67,7 @@ pvault merge-3d \
 
 ## 3. NCBI Taxonomy Sidecar Ingestion (`pvault ingest-taxonomy`)
 
-Build the 64-byte-aligned Euler-tour NCBI taxonomy hierarchy sidecar (`tax.pvtax`, `PVTAX001`) from an NCBI `taxdump` directory (`nodes.dmp` + `names.dmp`) or MMseqs2 `*_taxonomy` dump for $O(1)$ clade subtree interval filtering (`taxon_under(...)`):
+Build the 64-byte-aligned Euler-tour NCBI taxonomy hierarchy sidecar (`tax.pvtax`, `PVTAX001`) from an NCBI `taxdump` directory (`nodes.dmp` + `names.dmp`) or MMseqs2 `*_taxonomy` dump for $O(1)$ clade subtree interval filtering (`clade = 'Mammalia'` or `clade = 40674`):
 
 ```bash
 pvault ingest-taxonomy \

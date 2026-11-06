@@ -800,7 +800,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 common::ensure_rayon_pool();
                 let seed_svc = common::pfam_seed_service_plain();
                 let tier_motif_biophys_spec = MetadataFilterSpec::parse_where(Some(
-                    "len IN 80..350 AND cys = 0 AND gravy < 0.0 AND mw = 10000..40000 AND ai >= 75.0 AND motif != 'N-x-[ST]'",
+                    "len IN 80..350 AND cys = 0 AND gravy < 0.0 AND mw = 10000..40000 AND aliphatic_index >= 75.0 AND motif != 'N-x-[ST]'",
                 ))
                 .expect("parse motif + biophysics where")
                 .with_page(FilterPageRequest::new_interactive(0, Some(50)));
@@ -954,7 +954,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 common::ensure_rayon_pool();
                 let seed_svc = common::pfam_seed_service_with_3d();
                 let motif_3di_hinge_spec = MetadataFilterSpec::parse_where(Some(
-                    "has_3d = true AND plddt >= 85 AND 3di = 'D-P-x(2)-T' AND hinge_residues = 0",
+                    "has_3d = true AND plddt >= 85 AND motif_3di = 'D-P-x(2)-T' AND hinge_residues = 0",
                 ))
                 .expect("motif_3di + hinge spec")
                 .with_page(FilterPageRequest::new_interactive(0, Some(10)));

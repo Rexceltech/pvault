@@ -2033,12 +2033,12 @@ mod tests {
             "motif = '<M-x(10,20)-K>' AND len > 25",
             "motif = '<M-x(10,20)-K>' AND len < 12",
             "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
-            "motif = '[AVIL]-x(2)-[DE]' AND ai = 0",
+            "motif = '[AVIL]-x(2)-[DE]' AND aliphatic_index = 0",
             "motif = '[FWY]-x(2)-C' AND aromatic_pct = 0",
             "motif = 'C-x(2)-C' AND cys_pct = 0",
             "motif = 'C-x(2)-C' AND a280 = 0",
             "motif = 'W-x(2)-A' AND a280 = 0",
-            "motif = '[DE]-x(2)-[RK]' AND entropy = 0",
+            "motif = '[DE]-x(2)-[RK]' AND seq_entropy = 0",
             "motif = '[LIVMF](19)' AND max_hydro_19 <= 0",
             "n_term_gravy > 4.6",
             "c_term_gravy < -4.6",
@@ -2057,16 +2057,17 @@ mod tests {
         }
 
         // Methionine ('M') has zero weight in Ikai (1980) aliphatic index, so '[LIVM]' must not
-        // falsely fold `ai = 0` to Empty (`INV-OPT-SEMANTIC-EQUIVALENCE`).
-        let non_empty_expr = FilterExpr::parse("motif = '[LIVM]-x(2)-[DE]' AND ai = 0")
-            .expect("parse [LIVM] + ai = 0");
+        // falsely fold `aliphatic_index = 0` to Empty (`INV-OPT-SEMANTIC-EQUIVALENCE`).
+        let non_empty_expr =
+            FilterExpr::parse("motif = '[LIVM]-x(2)-[DE]' AND aliphatic_index = 0")
+                .expect("parse [LIVM] + aliphatic_index = 0");
         assert!(!optimize_filter_expr(&non_empty_expr).short_circuited_empty);
     }
 
     #[test]
     fn test_rm100_description_dsl_parsing_and_conjunct_fusion() {
         let e1 = FilterExpr::parse(
-            "description ~= 'tyrosine' AND desc ~= 'kinase' AND header != 'fragment'",
+            "description ~= 'tyrosine' AND description ~= 'kinase' AND description != 'fragment'",
         )
         .expect("parse multi-conjunct description");
         let plan = optimize_filter_expr(&e1);
@@ -2080,8 +2081,8 @@ mod tests {
         assert!(!fused.required_bloom.is_zero());
 
         // Purely negated description conjuncts have a zero positive Bloom mask and must remain unfused
-        let neg_only =
-            FilterExpr::parse("description != 'fragment' AND desc != 'putative'").expect("parse");
+        let neg_only = FilterExpr::parse("description != 'fragment' AND description != 'putative'")
+            .expect("parse");
         let neg_plan = optimize_filter_expr(&neg_only);
         assert!(matches!(neg_plan.expr, FilterExpr::And(_)));
     }
