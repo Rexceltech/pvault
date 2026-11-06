@@ -431,8 +431,67 @@ impl ResolvedP3dChain {
     }
 }
 
+/// Maximum number of linked sibling `.p3d` chains materialized per resolved 3D scene (`INV-P3D-LINKED-CHAINS-BOUNDED`).
+pub const MAX_LINKED_P3D_CHAINS: usize = 32;
+
+/// Closed coverage-tier discriminator ranking candidate `.p3d` chains relative to a target or
+/// reference protein length (`INV-P3D-COVERAGE-TIER-PRIORITY`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChainCoverageTier {
+    /// Covers `>= 80%` of the target/reference sequence length (`span_len * 5 >= ref_len * 4`),
+    /// or no reference length is specified.
+    FullOrNearFull = 0,
+    /// Covers `[33.3%, 80%)` of the target/reference sequence length (`span_len * 3 >= ref_len`)
+    /// and has at least `40` residues when `ref_len >= 80` (representing a folded structural domain).
+    FoldedDomain = 1,
+    /// Short peptide co-crystal or low-coverage fragment (`< 33.3%` or `< 40` residues when `ref_len >= 80`).
+    PeptideFragment = 2,
+}
+
+impl ChainCoverageTier {
+    /// Classifies `span_len` against an optional reference protein/domain length `ref_len`.
+    #[inline]
+    #[must_use]
+    pub const fn from_lengths(span_len: u16, ref_len: Option<u16>) -> Self {
+        match ref_len {
+            Some(tl) if tl > 0 => {
+                let s = span_len as u32;
+                let t = tl as u32;
+                if s * 5 >= t * 4 {
+                    Self::FullOrNearFull
+                } else if s * 3 >= t && (s >= 40 || t < 80) {
+                    Self::FoldedDomain
+                } else {
+                    Self::PeptideFragment
+                }
+            }
+            _ => Self::FullOrNearFull,
+        }
+    }
+}
+
+/// Deterministic, zero-copy lexicographic priority key for `.p3d` candidate ranking (`INV-P3D-COVERAGE-TIER-PRIORITY`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChainPriorityRankKey {
+    /// Coverage tier relative to the target/reference sequence length (`FullOrNearFull < FoldedDomain < PeptideFragment`).
+    pub coverage_tier: ChainCoverageTier,
+    /// Source priority (`WwPdb (0) < Scope40 (1) < AfdbSwissProt (2) < AfdbProteome (3) < ...`).
+    pub source_rank: u8,
+    /// `0` when `span_len == ref_len`, `1` otherwise.
+    pub exact_len_mismatch: u8,
+    /// Primary quality key (`resolution_hundredths` when non-zero or `u16::MAX` for experimental; `100 - mean_plddt` for predicted).
+    pub quality_key: u16,
+    /// Secondary quality tie-breaker (`100 - mean_plddt_q`, ordering unannotated `pdb100` chains by highest confidence/B-factor).
+    pub plddt_penalty: u8,
+    /// Longest span length preferred within the same tier and quality.
+    pub neg_span_len: std::cmp::Reverse<u16>,
+    /// Deterministic 0-based `P3dChainId` tie-breaker.
+    pub chain_id: u32,
+}
+
 /// Serializable search hit returned by [`super::StructureVaultReader::search_chains`].
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct P3dChainSearchHitDto {
     pub chain_id: u32,
     pub accession: String,
@@ -443,6 +502,8 @@ pub struct P3dChainSearchHitDto {
     pub span_len: u16,
     pub conf_count: u16,
     pub mean_plddt: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_angstroms: Option<f32>,
     pub source: String,
     #[serde(default)]
     pub license: String,

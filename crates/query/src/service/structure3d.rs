@@ -1770,4 +1770,132 @@ mod tests {
         let pdb_text = svc.export_sequence_pdb(SeqId::new(0).unwrap(), 0).unwrap();
         assert!(pdb_text.contains("ATOM      1  N   "));
     }
+
+    fn make_synthetic_p3d_chain(
+        acc: &str,
+        sec: &str,
+        seq: &[Residue],
+        src: StructureSource,
+        res_ang: Option<f32>,
+        plddt: u8,
+    ) -> P3dChainInput {
+        use pvault_core::types::ExperimentalResolution;
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); seq.len()];
+        let atoms = synthesize_ideal_backbone(seq, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame = AnchoredTorsionFrame::from_cartesian(seq, &atoms, None).unwrap();
+        P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: Some(sec.to_owned()),
+            description: format!("Chain {acc}"),
+            tax_id: TaxId::new(9606),
+            span: ResidueSpan {
+                start: MemberPos(0),
+                len: NonZeroU16::new(u16::try_from(seq.len()).unwrap()).unwrap(),
+            },
+            resolution: res_ang.and_then(ExperimentalResolution::from_angstroms),
+            source: src,
+            mean_plddt: plddt,
+            residues: seq.to_vec(),
+            states_3di,
+            state0_frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coverage_tier_priority_ranks_full_length_and_folded_domains_ahead_of_high_res_peptide_fragments()
+     {
+        use pvault_storage::p3d::ChainCoverageTier;
+
+        assert_eq!(
+            ChainCoverageTier::from_lengths(393, Some(393)),
+            ChainCoverageTier::FullOrNearFull
+        );
+        assert_eq!(
+            ChainCoverageTier::from_lengths(197, Some(393)),
+            ChainCoverageTier::FoldedDomain
+        );
+        assert_eq!(
+            ChainCoverageTier::from_lengths(14, Some(393)),
+            ChainCoverageTier::PeptideFragment
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let p3d_path = dir.path().join("p53_tier.p3d");
+        let full_residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .cycle()
+            .take(100)
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+
+        let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+        p3d_writer
+            .add_chain(make_synthetic_p3d_chain(
+                "9C5S_A",
+                "P04637",
+                &full_residues[0..14],
+                StructureSource::WwPdb,
+                Some(1.10),
+                85,
+            ))
+            .unwrap();
+        p3d_writer
+            .add_chain(make_synthetic_p3d_chain(
+                "8RBC_A",
+                "P04637",
+                &full_residues[20..70],
+                StructureSource::WwPdb,
+                Some(2.10),
+                80,
+            ))
+            .unwrap();
+        p3d_writer
+            .add_chain(make_synthetic_p3d_chain(
+                "P04637",
+                "P53_HUMAN",
+                &full_residues,
+                StructureSource::AfdbSwissProt,
+                None,
+                75,
+            ))
+            .unwrap();
+        p3d_writer.finish(&p3d_path).unwrap();
+
+        let p3d_reader = Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap());
+        let top_resolved = p3d_reader
+            .resolve_and_load_chain_by_selector("sp|P04637|P53_HUMAN")
+            .unwrap();
+        assert_eq!(top_resolved.accession, "P04637");
+        assert_eq!(top_resolved.residues.len(), 100);
+
+        let linked_from_primary =
+            p3d_reader.resolve_linked_chains(&top_resolved, Some("sp|P04637|P53_HUMAN"));
+        assert_eq!(
+            linked_from_primary
+                .iter()
+                .map(|h| h.accession.as_str())
+                .collect::<Vec<_>>(),
+            vec!["P04637", "8RBC_A", "9C5S_A"]
+        );
+        assert_eq!(linked_from_primary[0].chain_id, top_resolved.chain_id.get());
+
+        let domain_cid_sel = format!("chain_{}", linked_from_primary[1].chain_id);
+        let switched_domain = p3d_reader
+            .resolve_and_load_chain_by_selector(&domain_cid_sel)
+            .unwrap();
+        assert_eq!(switched_domain.accession, "8RBC_A");
+        let linked_from_sibling =
+            p3d_reader.resolve_linked_chains(&switched_domain, Some(&domain_cid_sel));
+        assert_eq!(
+            linked_from_sibling
+                .iter()
+                .map(|h| h.accession.as_str())
+                .collect::<Vec<_>>(),
+            vec!["P04637", "8RBC_A", "9C5S_A"]
+        );
+    }
 }

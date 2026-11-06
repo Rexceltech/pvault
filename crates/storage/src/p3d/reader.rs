@@ -4,8 +4,9 @@ pub use super::geometry::{evaluate_3d_geometry_report, evaluate_3d_geometry_repo
 
 use super::backend::LocalP3dMmapStorage;
 use super::format::{
-    AccessionDomainQuery, ChainLookupQuery, CrossTableJoinKey, P3D_FLAG_HAS_PACKED_RESIDUES,
-    P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
+    AccessionDomainQuery, ChainCoverageTier, ChainLookupQuery, ChainPriorityRankKey,
+    CrossTableJoinKey, MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3dChainSearchHitDto,
+    P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
 };
 use crate::backend::{LocalMmapStorage, VaultStorage};
 use crate::format::{IntegrityPolicy, PinnedIndexView, p3d_p1d_companion_path};
@@ -395,41 +396,49 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .chain_cofactor_contact_positions(chain_id.get() as usize)
     }
 
-    /// Computes the $O(1)$ zero-copy priority sort key for `cid` using Section 1 (`ChainJoinDir`)
-    /// and Section 4 (`SoaStructure3dView`) so experimental chains (`WwPdb` with lowest resolution, then `Scope40`)
-    /// take priority over predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
+    /// Computes the $O(1)$ zero-copy [`ChainPriorityRankKey`] for `cid` using Section 1 (`ChainJoinDir`)
+    /// and Section 4 (`SoaStructure3dView`) (`INV-P3D-COVERAGE-TIER-PRIORITY`).
+    ///
+    /// Partitions candidates by [`ChainCoverageTier`] (`FullOrNearFull >= 80%`, `FoldedDomain 33.3%..80% && >= 40 aa`,
+    /// `PeptideFragment < 33.3% || < 40 aa`) before ordering experimental chains (`WwPdb` with lowest resolution,
+    /// then `Scope40`) ahead of predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
     #[inline]
     #[must_use]
     pub fn chain_priority_key(
         &self,
         cid: P3dChainId,
         target_seq_len: Option<u16>,
-    ) -> (u8, u16, u8, std::cmp::Reverse<u16>, u32) {
+    ) -> ChainPriorityRankKey {
         let view = self.index_view();
         let soa = view.soa_3d();
         let chains = view.chains();
         let c_idx = cid.get() as usize;
         let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
         let span_len = chains.get(c_idx).map_or(0, |e| e.span_len);
-        let exact_len_rank = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
+        let coverage_tier = ChainCoverageTier::from_lengths(span_len, target_seq_len);
+        let exact_len_mismatch = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
+        let mean_plddt = soa.mean_plddt_q(c_idx);
+        let plddt_penalty = 100u8.saturating_sub(mean_plddt);
         let quality_key: u16 = if src.is_experimental() {
             let r = soa.resolution_hundredths_at(c_idx);
             if r == 0 { u16::MAX } else { r }
         } else {
-            u16::from(100u8.saturating_sub(soa.mean_plddt_q(c_idx)))
+            u16::from(plddt_penalty)
         };
-        (
-            src.priority_rank(),
+        ChainPriorityRankKey {
+            coverage_tier,
+            source_rank: src.priority_rank(),
+            exact_len_mismatch,
             quality_key,
-            exact_len_rank,
-            std::cmp::Reverse(span_len),
-            cid.get(),
-        )
+            plddt_penalty,
+            neg_span_len: std::cmp::Reverse(span_len),
+            chain_id: cid.get(),
+        }
     }
 
-    /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using Section 1 (`ChainJoinDir`)
-    /// and Section 4 (`SoaStructure3dView`) so experimental chains (`WwPdb` with lowest resolution, then `Scope40`)
-    /// take priority over predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
+    /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using [`Self::chain_priority_key`]
+    /// (`INV-P3D-COVERAGE-TIER-PRIORITY`). When `target_seq_len` is `None`, derives the reference protein
+    /// length as the maximum `span_len` across `candidates`.
     fn sort_p3d_candidates_by_priority(
         &self,
         candidates: &mut [P3dChainId],
@@ -438,7 +447,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         if candidates.len() <= 1 {
             return;
         }
-        candidates.sort_by_key(|&cid| self.chain_priority_key(cid, target_seq_len));
+        let effective_target_len = target_seq_len.or_else(|| {
+            let chains = self.index_view().chains();
+            candidates
+                .iter()
+                .filter_map(|&cid| chains.get(cid.get() as usize).map(|e| e.span_len))
+                .max()
+        });
+        candidates.sort_by_key(|&cid| self.chain_priority_key(cid, effective_target_len));
     }
 
     /// Resolves a [`ChainLookupQuery`] (`seq_hash`, optional `.pvault` `accession`, and `target_residues`)
@@ -638,6 +654,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .or_else(|| src_enum.map(StructureSource::default_license_kind))
             .map_or("unknown", LicenseKind::default_spdx_id)
             .to_owned();
+        let resolution_angstroms = soa
+            .resolution(c_idx)
+            .map(pvault_core::types::ExperimentalResolution::angstroms);
         Some(P3dChainSearchHitDto {
             chain_id: cid.get(),
             accession,
@@ -647,9 +666,65 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             span_len: entry.span_len,
             conf_count: soa.conf_count(c_idx),
             mean_plddt,
+            resolution_angstroms,
             source,
             license,
         })
+    }
+
+    /// Resolves up to [`MAX_LINKED_P3D_CHAINS`] (`32`) sibling `.p3d` chains sharing biological
+    /// identity with `resolved` (and optional `query_selector`), ranked by [`Self::chain_priority_key`]
+    /// (`INV-P3D-LINKED-CHAINS-BOUNDED`).
+    #[must_use]
+    pub fn resolve_linked_chains(
+        &self,
+        resolved: &ResolvedP3dChain,
+        query_selector: Option<&str>,
+    ) -> Vec<P3dChainSearchHitDto> {
+        let mut candidates = vec![resolved.chain_id];
+        for raw_acc in [
+            Some(resolved.accession.as_str()),
+            resolved.secondary_accession.as_deref(),
+            query_selector,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = raw_acc.trim();
+            if trimmed.is_empty()
+                || trimmed
+                    .strip_prefix("chain_")
+                    .is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit()))
+                || trimmed.bytes().all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            let pa = AccessionDomainQuery::parse(trimmed);
+            for probe in pa.join_probes() {
+                if probe.is_empty() {
+                    continue;
+                }
+                for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                    if !candidates.contains(&cid) {
+                        candidates.push(cid);
+                    }
+                }
+            }
+        }
+        self.sort_p3d_candidates_by_priority(&mut candidates, None);
+        let mut out: Vec<P3dChainSearchHitDto> = candidates
+            .into_iter()
+            .filter_map(|cid| self.build_chain_search_hit(cid, None))
+            .take(MAX_LINKED_P3D_CHAINS)
+            .collect();
+        if out.len() == MAX_LINKED_P3D_CHAINS
+            && !out.iter().any(|h| h.chain_id == resolved.chain_id.get())
+            && let Some(active_hit) = self.build_chain_search_hit(resolved.chain_id, None)
+            && let Some(last_slot) = out.last_mut()
+        {
+            *last_slot = active_hit;
+        }
+        out
     }
 
     /// Searches chains in the `.p3d` vault by primary accession, secondary `UniProt` mnemonic, or description
@@ -672,18 +747,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
         if !q_trim.is_empty() {
             let pa = AccessionDomainQuery::parse(q_trim);
+            let mut join_cids = Vec::new();
             for probe in [q_trim, &q_upper, pa.stem_without_range, pa.bare_accession] {
                 if probe.is_empty() {
                     continue;
                 }
                 for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                    if seen.insert(cid)
-                        && let Some(hit) = self.build_chain_search_hit(cid, min_plddt)
-                    {
-                        out.push(hit);
-                        if out.len() >= cap {
-                            return out;
-                        }
+                    if seen.insert(cid) {
+                        join_cids.push(cid);
+                    }
+                }
+            }
+            self.sort_p3d_candidates_by_priority(&mut join_cids, None);
+            for cid in join_cids {
+                if let Some(hit) = self.build_chain_search_hit(cid, min_plddt) {
+                    out.push(hit);
+                    if out.len() >= cap {
+                        return out;
                     }
                 }
             }
