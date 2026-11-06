@@ -1,17 +1,18 @@
 # CLI Reference & Walkthrough
 
-The `pvault` binary provides 12 subcommands for inspecting, searching, slicing, and analyzing `.pvault` and `.p3d` containers. All read/query subcommands support `--output-format text|json`.
+The `pvault` binary provides **16 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `export-pdb`, `inspect`, `evaluate-construct`, `lookup`, `filter`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, and `train-3di`) for building, inspecting, searching, slicing, and serving `.pvault` and `.p3d` containers.
 
 ---
 
-## 1. Vault Inspection & Epistatic Analysis (`inspect`)
+## 1. Vault Inspection (`inspect`) & Construct Fitness (`evaluate-construct`)
 
 ```bash
 # Vault-wide overview (section sizes, bits/residue, provenance)
-pvault inspect --vault pfam_seed.pvault
+pvault inspect --vault pfam_seed.pvault --json
 
-# Inspect a specific cluster (conservation, Shannon entropy, Neff)
+# Inspect a specific cluster by numeric ID or Pfam family accession
 pvault inspect --vault pfam_seed.pvault --cluster-id 0
+pvault inspect --vault pfam_seed.pvault --family PF00001
 
 # Include top APC-corrected Mutual Information (MI_APC) epistatic couplings
 # and evaluate mutational fitness (Delta E) for a candidate construct
@@ -20,6 +21,16 @@ pvault inspect \
   --cluster-id 0 \
   --epistasis \
   --construct-seq "ACDEFGHIKLMNPQRSTVWY..."
+
+# Dedicated construct evaluation: rank a batch of up to 128 FASTA candidates
+# and scan a 1-indexed saturation mutagenesis window (RM-43)
+pvault evaluate-construct \
+  --vault pfam_seed.pvault \
+  --family PF00001 \
+  --batch-fasta candidates.fasta \
+  --dms-window 1..32 \
+  --top-k 16 \
+  --json
 ```
 
 ---
@@ -27,37 +38,38 @@ pvault inspect \
 ## 2. Sub-Millisecond Accession & Architecture Lookup (`lookup`)
 
 ```bash
-# Exact accession or prefix lookup
+# Exact accession or prefix lookup (--format fasta | json | tsv)
 pvault lookup --vault pfam_seed.pvault --accession "P00533"
-pvault lookup --vault pfam_seed.pvault --prefix "EGFR_" --limit 20
+pvault lookup --vault pfam_seed.pvault --prefix "EGFR_" --limit 20 --format json
 
-# Match all domain slices for a UniProt stem and reconstruct N-to-C domain architecture
-pvault lookup --vault pfam_seed.pvault --stem "P00533" --architecture
+# Match all domain slices for a UniProt stem or reconstruct N-to-C domain architecture
+pvault lookup --vault pfam_seed.pvault --stem "P00533"
+pvault lookup --vault pfam_seed.pvault --domains "P00533" --format json
 
-# Exact ungapped sequence lookup via 64-bit SeqHash64
-pvault lookup --vault pfam_seed.pvault --seq-hash "MKTIIALSYIFCLVFA..."
+# Exact 0-based ordinal SeqId or 64-bit SeqHash64 ungapped sequence lookup
+pvault lookup --vault pfam_seed.pvault --seq-id 42
+pvault lookup --vault pfam_seed.pvault --seq-exact "MKTIIALSYIFCLVFA..."
 ```
 
 ---
 
-## 3. Metadata & Structural Quality Filtering (`filter`)
+## 3. SQL-Style 4-Tier Metadata, Biophysics & 3D Filtering (`filter`)
 
 ```bash
-# Filter by NCBI Taxonomy ID, species mnemonic, length window, and 3D structure quality
+# Filter by NCBI Taxonomy, species mnemonic, domain architecture, length,
+# sequence biophysics (pI, GRAVY, charge), and companion .p3d quality
 pvault filter \
   --vault pfam_seed.pvault \
-  --p3d afdb_swissprot.p3d \
-  --tax-id 9606 \
-  --exclude-tax-id 10090 \
-  --species HUMAN \
-  --min-len 100 \
-  --max-len 500 \
-  --min-plddt 80
+  --p3d structures.p3d \
+  --where "tax_id = 9606 AND species ~= 'HUMAN' AND len IN 100..500 AND gravy < 0.0 AND plddt >= 80" \
+  --offset 0 \
+  --limit 50 \
+  --format json
 ```
 
 ---
 
-## 4. Homology, Motif, & 3D Structural Search (`search`)
+## 4. Homology, PROSITE/ELM Motif & 3Di Structural Search (`search`)
 
 ```bash
 # Two-stage Open Syncmer + SWAR Gotoh affine-gap DP sequence homology search
@@ -66,19 +78,25 @@ pvault search \
   --seq "MKTIIALSYIFCLVFA..." \
   --min-id 35 \
   --min-cov 70 \
-  --max-evalue 1e-5
+  --max-eval 1e-5 \
+  --entropy-weighted \
+  --two-pass \
+  --format m8
 
-# PROSITE regular expression / NFA motif scan (with optional deep member verification)
+# PROSITE or ELM regular expression / NFA motif scan (with optional deep member verification)
 pvault search \
   --vault pfam_seed.pvault \
-  --motif "[LIVM]-x(2)-G-{P}-[ST]" \
-  --deep-motif
+  --pattern "[LIVM]-x(2)-G-{P}-[ST]" \
+  --deep-members \
+  --where "tax_id = 9606" \
+  --json
 
-# Foldseek-style 3Di structural homology search against a .p3d vault
+# Foldseek-style State3Di-v2 structural homology search against a .p3d vault
 pvault search \
-  --vault pfam_seed.pvault \
-  --p3d afdb_swissprot.p3d \
-  --structure-3di "AF-P00533-F1"
+  --vault structures.p3d \
+  --chain-3d "AF-P00533-F1" \
+  --min-id 30 \
+  --json
 ```
 
 ---
@@ -86,53 +104,73 @@ pvault search \
 ## 5. MSA Materialization & Subsampling (`msa`)
 
 ```bash
-# Export an .a3m alignment filtered by taxonomy, column slice, and diversity subsampling
+# Export an .a3m alignment filtered by WHERE clause, column slice, SDP rules, and diversity subsampling
 pvault msa \
   --vault pfam_seed.pvault \
-  --cluster PF00001 \
-  --tax-id 9606 \
-  --col-start 0 \
-  --col-len 120 \
+  --family PF00001 \
+  --where "tax_id = 9606" \
+  --cols 0..120 \
   --subsample "hhfilter:90:128" \
   --sdp "189D, 216G, !226A" \
+  --headers accession \
   --output pf00001_human.a3m
 ```
 
 ---
 
-## 6. Ancestral Sequence Reconstruction (`asr`) & 3D Geometry (`measure-3d`)
+## 6. Ancestral Sequence Reconstruction (`asr`), 3D Geometry (`measure-3d`) & PDB Export (`export-pdb`)
 
 ```bash
 # Compute Neighbor-Joining / UPGMA phylogeny and reconstruct ancestral sequence at node 0
 pvault asr \
   --vault pfam_seed.pvault \
-  --cluster PF00001 \
-  --tree-method nj \
-  --node-id 0
+  --family PF00001 \
+  --algorithm nj \
+  --model blosum62 \
+  --node 0 \
+  --json
 
-# Measure local anchored NeRF Cα/Cβ distances, Kabsch TM-score, and Cα-lDDT
+# Measure local anchored NeRF Cα/Cβ distances, 3Di states, or batch 3D active-site constellations
 pvault measure-3d \
-  --p3d afdb_swissprot.p3d \
-  --chain "AF-P00533-F1" \
-  --pairs "10:45,22:88"
+  --vault structures.p3d \
+  --accession "AF-P00533-F1" \
+  --pairs "10:45,22:88" \
+  --json
 
-# Export reconstructed backbone + Cβ coordinates as a standard PDB file
+pvault measure-3d \
+  --vault structures.p3d \
+  --constellation "S-H:2.5..5.5, H-D:2.5..5.0" \
+  --where "plddt >= 85" \
+  --limit 25 \
+  --json
+
+# Reconstruct and export explicit atomistic backbone + Cβ coordinates as a standard PDB file
 pvault export-pdb \
-  --p3d afdb_swissprot.p3d \
-  --chain "AF-P00533-F1" \
+  --vault structures.p3d \
+  --accession "AF-P00533-F1" \
+  --state 0 \
   --output P00533.pdb
 ```
 
 ---
 
-## 7. ColabFold Monomer & Multimer Synthesis (`colabfold`)
+## 7. ColabFold Monomer & Multimer Synthesis (`colabfold`) & MCP Server (`serve-mcp`)
 
 ```bash
 # Synthesize a ColabFold-compatible .tar.gz bundle (uniref.a3m, pair.a3m, pdb70.m8)
 pvault colabfold \
   --vault uniref30.pvault \
-  --p3d afdb_swissprot.p3d \
+  --env-vault colabfold_envdb.pvault \
+  --p3d structures.p3d \
   --fasta complex_query.fasta \
   --output colabfold_msa.tar.gz \
-  --pair-strategy greedy
+  --pairing operon \
+  --mode all
+
+# Start the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio
+pvault serve-mcp \
+  --vault pfam_seed.pvault \
+  --p3d structures.p3d
 ```
+
+For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, and `train-3di`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

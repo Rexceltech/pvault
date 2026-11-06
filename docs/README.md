@@ -1,20 +1,21 @@
 # `pvault` Documentation
 
-Welcome to the `pvault` user and developer documentation. This directory provides guides, walkthroughs, and reference material for building, ingesting, querying, and serving `.pvault` sequence vaults and `.p3d` 3D structure vaults.
+Welcome to the `pvault` user and developer documentation. This directory provides guides, walkthroughs, and reference material for building, ingesting, querying, and serving `.pvault` (`PVAULT30`) sequence vaults and `.p3d` (v2) 3D structure vaults.
 
 ## Guides & Walkthroughs
 
 1. [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md)
-   - Preparing `.pvault` containers from Stockholm (`.sto`/`.sto.gz`), `.a3m`, `.a3m.tar.gz`, `FASTA + cluster.tsv`, MMseqs2 `.ffdata`/`.ffindex`, and ColabFold 4-file TSV quartets.
-   - Preparing `.p3d` 3D Structure Vaults from PDB, mmCIF/ModelCIF, and AlphaFold `.tar` bundles.
+   - Preparing `.pvault` containers (`pvault ingest`) from Stockholm (`.sto`/`.sto.gz`), `.a3m`, `.a3m.tar.gz`, `FASTA + --clusters-tsv`, MMseqs2 `.ffdata`/`.ffindex`, and ColabFold 4-file TSV quartets.
+   - Preparing `.p3d` 3D Structure Vaults (`pvault ingest-3d`), zero-redecode vault merging (`pvault merge-3d`), taxonomy sidecars (`pvault ingest-taxonomy`), and `State3Di-v2` structural alphabet training (`pvault train-3di`).
    - Embedding dataset provenance and license metadata (`CC0-1.0`, `CC-BY-4.0`, etc.).
 2. [**CLI Reference & Walkthrough (`cli-guide.md`)**](cli-guide.md)
-   - Sub-millisecond sequence and domain-architecture lookups (`lookup`).
-   - Taxonomic, species, length, and 3D quality filtering (`filter`).
-   - Homology, PROSITE motif, and `3Di` structural searches (`search`).
-   - Ancestral Sequence Reconstruction (`asr`), epistatic fitness (`inspect`), 3D geometry (`measure-3d`), and ColabFold MSA synthesis (`colabfold`).
+   - Vault & cluster inspection (`inspect`) and hoisted batch/DMS construct fitness evaluation (`evaluate-construct`).
+   - Sub-millisecond sequence, UniProt stem, `SeqHash64`, and 1D domain-architecture lookups (`lookup`).
+   - SQL-style 4-tier metadata, biophysical, and 3D structural quality filtering (`filter`).
+   - Sequence homology, PROSITE/ELM motif, and `State3Di-v2` 3D structural searches (`search`).
+   - MSA materialization (`msa`), Ancestral Sequence Reconstruction (`asr`), 3D geometry & constellation scanning (`measure-3d`), PDB reconstruction (`export-pdb`), ColabFold multimer synthesis (`colabfold`), and MCP serving (`serve-mcp`).
 3. [**MCP Server & Agent Integration (`mcp-server.md`)**](mcp-server.md)
    - Connecting AI agents (Claude Desktop, Cursor, Gemini CLI, custom MCP clients) to `pvault serve-mcp`.
-   - Multi-vault routing, RoaringBitmap handle chaining, and the `< 4096 B` response guarantee.
+   - Multi-vault routing, `RoaringBitmap` handle chaining, and the `< 4096 B` (`INV-5.1`) response guarantee across all 8 MCP tools.
 4. [**Container Architecture & Binary Formats (`architecture.md`)**](architecture.md)
-   - Overview of the `.pvault` (v6) and `.p3d` (v1) zero-copy `mmap` section layouts and companion cold packs (`.pvpack` / `.p3d.pack`).
+   - Overview of the `.pvault` (`PVAULT30`) and `.p3d` (v2) zero-copy `mmap` section layouts, companion cold packs (`.pvpack` / `.p3d.pack`), and sidecars (`.p3d.p1d`, `dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`).

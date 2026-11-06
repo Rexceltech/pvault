@@ -994,4 +994,27 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_all_cli_subcommands_documented_in_oss_docs() {
+        use clap::CommandFactory;
+        let cli_guide = include_str!("../../../docs/cli-guide.md");
+        let ingestion_guide = include_str!("../../../docs/ingestion.md");
+        let cmd = Cli::command();
+        let mut count = 0usize;
+        for sub in cmd.get_subcommands() {
+            let name = sub.get_name();
+            if name == "help" {
+                continue;
+            }
+            count += 1;
+            let in_cli = cli_guide.contains(name);
+            let in_ingest = ingestion_guide.contains(name);
+            assert!(
+                in_cli || in_ingest,
+                "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
+            );
+        }
+        assert_eq!(count, 16, "Expected 16 canonical pvault CLI subcommands");
+    }
 }

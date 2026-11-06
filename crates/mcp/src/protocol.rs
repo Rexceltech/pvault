@@ -1201,3 +1201,27 @@ pub fn list_tools_payload() -> Value {
         ]
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_all_mcp_tools_documented_in_mcp_server_md() {
+        let mcp_doc = include_str!("../../../docs/mcp-server.md");
+        let payload = list_tools_payload();
+        let tools = payload["tools"]
+            .as_array()
+            .expect("list_tools_payload must contain tools array");
+        assert_eq!(tools.len(), 8);
+        for tool in tools {
+            let name = tool["name"]
+                .as_str()
+                .expect("each MCP tool schema must have a string name");
+            assert!(
+                mcp_doc.contains(name),
+                "MCP tool '{name}' is missing from pvault/docs/mcp-server.md (INV-DOC-SURFACE-SYNC-5)"
+            );
+        }
+    }
+}
