@@ -1596,10 +1596,8 @@ impl<'a> PinnedIndexView<'a> {
     }
 
     /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
-    /// `DeltaRecord { offset, byte_len }`) in $O(1)$ (**at most 15 `u16` additions, `< 4 ns`**)
-    /// Resolves a cluster member's `RawSeqEntry` and its `ClusterMemberRole` (`Centroid` vs
-    /// `DeltaRecord { offset, byte_len }`) directly in $O(1)$ without binary-searching
-    /// `cluster_id_for_seq` (`INV-ZERO-REDUNDANT-CLUSTER-LOOKUP`, `INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
+    /// `DeltaRecord { offset, byte_len }`) directly in $O(1)$ (**at most 15 `u16` additions, `< 4 ns`**)
+    /// without binary-searching `cluster_id_for_seq` (`INV-ZERO-REDUNDANT-CLUSTER-LOOKUP`, `INV-CLUSTER-MEMBER-O1-RESOLVE-11`).
     #[inline]
     #[must_use]
     pub fn resolve_cluster_member(

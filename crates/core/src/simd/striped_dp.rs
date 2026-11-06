@@ -945,6 +945,34 @@ impl PrecomputedSimdRowI16 {
     };
 
     /// Precomputes biased `lut_lo` (`0..16`) and `lut_hi` (`16..26`) tables plus 16-bit affine
+    /// gap penalties for a single query row (`INV-SIMD-DP-I16`), returning `None` if any biased
+    /// entry overflows signed 8-bit `i8` (`[-128, 127]`).
+    #[inline]
+    #[must_use]
+    pub fn try_from_row(
+        scores_q: &[i8; Residue::COUNT],
+        q_bias: i8,
+        gap_open: i16,
+        gap_ext: i16,
+    ) -> Option<Self> {
+        let q_bias_i16 = i16::from(q_bias);
+        let mut lut_lo = [0i8; 16];
+        let mut lut_hi = [0i8; 16];
+        for (slot, &s) in lut_lo.iter_mut().zip(&scores_q[..16]) {
+            *slot = i8::try_from(i16::from(s) + q_bias_i16).ok()?;
+        }
+        for (slot, &s) in lut_hi[..10].iter_mut().zip(&scores_q[16..26]) {
+            *slot = i8::try_from(i16::from(s) + q_bias_i16).ok()?;
+        }
+        Some(Self {
+            lut_lo,
+            lut_hi,
+            gap_open,
+            gap_ext,
+        })
+    }
+
+    /// Precomputes biased `lut_lo` (`0..16`) and `lut_hi` (`16..26`) tables plus 16-bit affine
     /// gap penalties for a single query row (`INV-SIMD-DP-I16`).
     #[inline]
     #[must_use]
@@ -1753,6 +1781,853 @@ unsafe fn score_uniform_i16_matrix_wasm_simd128(
     i32::from(h_row[centroid_len])
 }
 
+/// 32-byte aligned 16-lane `i16` SIMD vector (`1 x __m256i` on `AVX2`, `2 x v128` on `wasm32 simd128`)
+/// used by [`StripedPssmProfileI16`] (`INV-WAVE6-STRIPED-PSSM-DP-3`).
+#[repr(C, align(32))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SimdVecI16(pub [i16; 16]);
+
+impl SimdVecI16 {
+    pub const ZERO: Self = Self([0i16; 16]);
+    pub const NEG_INF: Self = Self([NEG_INF_I16; 16]);
+
+    #[inline]
+    #[must_use]
+    const fn splat(val: i16) -> Self {
+        Self([val; 16])
+    }
+
+    #[inline]
+    #[must_use]
+    fn shift_left_1_lane(self, lane0: i16) -> Self {
+        let mut out = [0i16; 16];
+        out[0] = lane0;
+        let mut k = 1usize;
+        while k < 16 {
+            out[k] = self.0[k - 1];
+            k += 1;
+        }
+        Self(out)
+    }
+
+    #[inline]
+    #[must_use]
+    fn saturating_add(self, rhs: Self) -> Self {
+        let mut out = [0i16; 16];
+        for ((slot, &a), &b) in out.iter_mut().zip(&self.0).zip(&rhs.0) {
+            *slot = a.saturating_add(b);
+        }
+        Self(out)
+    }
+
+    #[inline]
+    #[must_use]
+    fn max(self, rhs: Self) -> Self {
+        let mut out = [0i16; 16];
+        for ((slot, &a), &b) in out.iter_mut().zip(&self.0).zip(&rhs.0) {
+            *slot = select_max_i16(a, b);
+        }
+        Self(out)
+    }
+
+    #[inline]
+    #[must_use]
+    fn blend_valid(self, mask: Self) -> Self {
+        let mut out = [0i16; 16];
+        for ((slot, &v), &m) in out.iter_mut().zip(&self.0).zip(&mask.0) {
+            *slot = if m != 0 { v } else { NEG_INF_I16 };
+        }
+        Self(out)
+    }
+
+    #[inline]
+    #[must_use]
+    fn any_lane_gt(self, rhs: Self) -> bool {
+        let mut k = 0usize;
+        while k < 16 {
+            if self.0[k] > rhs.0[k] {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
+    #[inline]
+    #[must_use]
+    fn horizontal_max(self) -> i16 {
+        let mut m = self.0[0];
+        let mut k = 1usize;
+        while k < 16 {
+            m = select_max_i16(m, self.0[k]);
+            k += 1;
+        }
+        m
+    }
+}
+
+/// Pre-transposed column-outer vertical Farrar striped 16-bit `i16` PSSM profile
+/// (`INV-WAVE6-STRIPED-PSSM-DP-3`).
+///
+/// Packs `query_len` (`<= 1,024`) into `S = query_len.div_ceil(16)` segments of 16 `i16` lanes
+/// where segment `seg in 0..S`, lane `k in 0..16` holds 0-based query position `q = k * S + seg`.
+/// Substitution scores are stored directly as signed 16-bit `i16` values (`scores_q[aa] + q_bias`),
+/// eliminating all `vpshufb` shuffle-LUT instructions, horizontal Kogge-Stone prefix scans, and
+/// 8-bit `i8` bias clamping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StripedPssmProfileI16 {
+    query_len: usize,
+    num_segs: usize,
+    last_q_seg: usize,
+    last_q_lane: usize,
+    first_row_f_open: i16,
+    sub_vecs: Box<[SimdVecI16]>,
+    h_init_penalized: Box<[SimdVecI16]>,
+    h_init_free_query: Box<[SimdVecI16]>,
+    e_open_free_query: Box<[SimdVecI16]>,
+    e_ext_free_query: Box<[SimdVecI16]>,
+    e_open_free_target: Box<[SimdVecI16]>,
+    e_ext_free_target: Box<[SimdVecI16]>,
+    e_open_equal: Box<[SimdVecI16]>,
+    e_ext_equal: Box<[SimdVecI16]>,
+    next_f_open: Box<[SimdVecI16]>,
+    next_f_ext: Box<[SimdVecI16]>,
+    last_col_next_f_open: Box<[SimdVecI16]>,
+    last_col_next_f_ext: Box<[SimdVecI16]>,
+    valid_q_mask: Box<[SimdVecI16]>,
+}
+
+impl StripedPssmProfileI16 {
+    /// Synthesizes a [`StripedPssmProfileI16`] for `rows` (`1 <= rows.len() <= MAX_I16_SCORE_ONLY_DP_LEN`),
+    /// optional per-position `comp_bias`, and per-position `(gap_open, gap_ext)` penalties.
+    #[must_use]
+    pub fn try_new(
+        rows: &[[i8; Residue::COUNT]],
+        comp_bias: &[i8],
+        col_gaps: &[(i16, i16)],
+    ) -> Option<Self> {
+        let query_len = rows.len();
+        if query_len == 0 || query_len > MAX_I16_SCORE_ONLY_DP_LEN || col_gaps.len() < query_len {
+            return None;
+        }
+        let num_segs = query_len.div_ceil(16);
+        let last_q_seg = (query_len - 1) % num_segs;
+        let last_q_lane = (query_len - 1) / num_segs;
+        let first_row_f_open = col_gaps[0].0;
+
+        let mut sub_vecs = vec![SimdVecI16::ZERO; Residue::COUNT * num_segs].into_boxed_slice();
+        let mut h_init_penalized = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let h_init_free_query = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut e_open_free_query = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut e_ext_free_query = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut e_open_free_target = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut e_ext_free_target = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut e_open_equal = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut e_ext_equal = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut next_f_open = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut next_f_ext = vec![SimdVecI16::splat(i16::MIN); num_segs].into_boxed_slice();
+        let mut last_col_next_f_open = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut last_col_next_f_ext =
+            vec![SimdVecI16::splat(i16::MIN); num_segs].into_boxed_slice();
+        let mut valid_q_mask = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+
+        for seg in 0..num_segs {
+            for k in 0..16 {
+                let q = k * num_segs + seg;
+                if q < query_len {
+                    let q_bias = i16::from(comp_bias.get(q).copied().unwrap_or(0));
+                    for aa in 0..Residue::COUNT {
+                        sub_vecs[aa * num_segs + seg].0[k] =
+                            i16::from(rows[q][aa]).saturating_add(q_bias);
+                    }
+                    valid_q_mask[seg].0[k] = -1i16;
+                    h_init_penalized[seg].0[k] = -i16::try_from(q + 1).unwrap_or(i16::MAX);
+                    let (go, ge) = col_gaps[q];
+                    e_open_free_query[seg].0[k] = go;
+                    e_ext_free_query[seg].0[k] = ge;
+                    if q + 1 == query_len {
+                        e_open_free_target[seg].0[k] = 0;
+                        e_ext_free_target[seg].0[k] = 0;
+                        e_open_equal[seg].0[k] = -1;
+                        e_ext_equal[seg].0[k] = -1;
+                    } else {
+                        e_open_free_target[seg].0[k] = go;
+                        e_ext_free_target[seg].0[k] = ge;
+                        e_open_equal[seg].0[k] = go;
+                        e_ext_equal[seg].0[k] = ge;
+                    }
+                }
+                if q + 1 < query_len {
+                    let (next_go, next_ge) = col_gaps[q + 1];
+                    next_f_open[seg].0[k] = next_go;
+                    next_f_ext[seg].0[k] = next_ge;
+                    last_col_next_f_open[seg].0[k] = -1;
+                    last_col_next_f_ext[seg].0[k] = -1;
+                }
+            }
+        }
+
+        Some(Self {
+            query_len,
+            num_segs,
+            last_q_seg,
+            last_q_lane,
+            first_row_f_open,
+            sub_vecs,
+            h_init_penalized,
+            h_init_free_query,
+            e_open_free_query,
+            e_ext_free_query,
+            e_open_free_target,
+            e_ext_free_target,
+            e_open_equal,
+            e_ext_equal,
+            next_f_open,
+            next_f_ext,
+            last_col_next_f_open,
+            last_col_next_f_ext,
+            valid_q_mask,
+        })
+    }
+
+    /// Returns the number of query columns in the striped profile.
+    #[inline]
+    #[must_use]
+    pub const fn query_len(&self) -> usize {
+        self.query_len
+    }
+
+    #[inline]
+    #[must_use]
+    fn select_e_gap_vecs(&self, centroid_len: usize) -> (&[SimdVecI16], &[SimdVecI16]) {
+        match self.query_len.cmp(&centroid_len) {
+            core::cmp::Ordering::Greater => (&self.e_open_free_query, &self.e_ext_free_query),
+            core::cmp::Ordering::Less => (&self.e_open_free_target, &self.e_ext_free_target),
+            core::cmp::Ordering::Equal => (&self.e_open_equal, &self.e_ext_equal),
+        }
+    }
+}
+
+/// Evaluates the column-outer vertical Farrar striped 16-bit `i16` PSSM Gotoh DP recurrence
+/// using scalar arithmetic (`INV-WAVE6-STRIPED-PSSM-DP-3`).
+#[must_use]
+pub fn score_striped_pssm_i16_scalar(profile: &StripedPssmProfileI16, centroid: &[Residue]) -> i32 {
+    const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
+    let query_len = profile.query_len;
+    let centroid_len = centroid.len();
+    if query_len == 0 || centroid_len == 0 {
+        return 0;
+    }
+    let num_segs = profile.num_segs;
+    let free_query_overhang = query_len > centroid_len;
+    let free_target_overhang = centroid_len > query_len;
+    let (e_open, e_ext) = profile.select_e_gap_vecs(centroid_len);
+
+    let mut v_h = [SimdVecI16::ZERO; MAX_SEGS];
+    let mut v_e = [SimdVecI16::NEG_INF; MAX_SEGS];
+    let h_init = if free_query_overhang {
+        &profile.h_init_free_query
+    } else {
+        &profile.h_init_penalized
+    };
+    v_h[..num_segs].copy_from_slice(h_init);
+    let mut h_0_prev = 0i16;
+
+    for (c_idx, &c_res) in centroid.iter().enumerate() {
+        let is_last_col = c_idx + 1 == centroid_len;
+        let h_0_curr = if free_target_overhang {
+            0i16
+        } else {
+            -i16::try_from(c_idx + 1).unwrap_or(i16::MAX)
+        };
+        let aa = c_res.as_usize();
+        let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+
+        if is_last_col && free_query_overhang {
+            let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(h_0_prev);
+            let mut v_max_w = SimdVecI16::NEG_INF;
+            for seg in 0..num_segs {
+                let h_prev = v_h[seg];
+                let e_curr = v_e[seg]
+                    .saturating_add(e_ext[seg])
+                    .max(h_prev.saturating_add(e_open[seg]));
+                let w_curr = v_diag
+                    .saturating_add(sub_row[seg])
+                    .max(e_curr)
+                    .blend_valid(profile.valid_q_mask[seg]);
+                v_max_w = v_max_w.max(w_curr);
+                v_diag = h_prev;
+            }
+            return i32::from(select_max_i16(v_max_w.horizontal_max(), h_0_curr));
+        }
+
+        let (nf_open, nf_ext, col_first_f_open) = if is_last_col {
+            (
+                &profile.last_col_next_f_open[..num_segs],
+                &profile.last_col_next_f_ext[..num_segs],
+                -1i16,
+            )
+        } else {
+            (
+                &profile.next_f_open[..num_segs],
+                &profile.next_f_ext[..num_segs],
+                profile.first_row_f_open,
+            )
+        };
+
+        let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(h_0_prev);
+        let mut v_f =
+            SimdVecI16::NEG_INF.shift_left_1_lane(h_0_curr.saturating_add(col_first_f_open));
+        h_0_prev = h_0_curr;
+
+        for seg in 0..num_segs {
+            let h_prev = v_h[seg];
+            let e_curr = v_e[seg]
+                .saturating_add(e_ext[seg])
+                .max(h_prev.saturating_add(e_open[seg]));
+            v_e[seg] = e_curr;
+            let w_curr = v_diag.saturating_add(sub_row[seg]).max(e_curr);
+            let h_curr = w_curr.max(v_f);
+            v_h[seg] = h_curr;
+            v_f = v_f
+                .saturating_add(nf_ext[seg])
+                .max(h_curr.saturating_add(nf_open[seg]));
+            v_diag = h_prev;
+        }
+
+        v_f = v_f.shift_left_1_lane(NEG_INF_I16);
+        let mut seg = 0usize;
+        loop {
+            let old_h = v_h[seg];
+            let thresh = old_h.saturating_add(nf_open[seg]);
+            v_h[seg] = old_h.max(v_f);
+            v_f = v_f.saturating_add(nf_ext[seg]);
+            if !v_f.any_lane_gt(thresh) {
+                break;
+            }
+            seg += 1;
+            if seg == num_segs {
+                seg = 0;
+                v_f = v_f.shift_left_1_lane(NEG_INF_I16);
+            }
+        }
+    }
+
+    i32::from(v_h[profile.last_q_seg].0[profile.last_q_lane])
+}
+
+/// Evaluates the column-outer vertical Farrar striped 16-bit `i16` PSSM Gotoh DP recurrence
+/// using 16-lane `x86_64` `AVX2`, `2 x 8`-lane `wasm32` `simd128`, or [`score_striped_pssm_i16_scalar`]
+/// (`INV-WAVE6-STRIPED-PSSM-DP-3`).
+#[inline]
+#[must_use]
+pub fn score_striped_pssm_i16_simd(profile: &StripedPssmProfileI16, centroid: &[Residue]) -> i32 {
+    if profile.query_len == 0 || centroid.is_empty() {
+        return 0;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        if centroid.len() <= MAX_I16_SCORE_ONLY_DP_LEN {
+            // SAFETY: `target_feature = "avx2"` is enabled and `profile.num_segs <= 64`.
+            return unsafe { score_striped_pssm_i16_avx2(profile, centroid) };
+        }
+        score_striped_pssm_i16_scalar(profile, centroid)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if centroid.len() <= MAX_I16_SCORE_ONLY_DP_LEN {
+            // SAFETY: `target_feature = "simd128"` is enabled and `profile.num_segs <= 64`.
+            return unsafe { score_striped_pssm_i16_wasm_simd128(profile, centroid) };
+        }
+        score_striped_pssm_i16_scalar(profile, centroid)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        score_striped_pssm_i16_scalar(profile, centroid)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load_avx2_vec(v: &SimdVecI16) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::{__m256i, _mm256_load_si256};
+    // SAFETY: `SimdVecI16` is `#[repr(C, align(32))]` with 32 initialized bytes.
+    unsafe { _mm256_load_si256(core::ptr::from_ref(v).cast::<__m256i>()) }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn shift_left_1_lane_avx2(
+    v: core::arch::x86_64::__m256i,
+    lane0: i16,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::{_mm256_alignr_epi8, _mm256_permute2x128_si256, _mm256_set1_epi16};
+    let v_in = _mm256_set1_epi16(lane0);
+    _mm256_alignr_epi8::<14>(v, _mm256_permute2x128_si256::<0x20>(v_in, v))
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "_mm_extract_epi16 extracts a 16-bit lane zero-extended to i32; casting to i16 recovers the signed i16 lane"
+)]
+unsafe fn horizontal_max_i16_avx2(v: core::arch::x86_64::__m256i) -> i16 {
+    use core::arch::x86_64::{
+        _mm_extract_epi16, _mm_max_epi16, _mm_srli_si128, _mm256_castsi256_si128,
+        _mm256_extracti128_si256,
+    };
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256::<1>(v);
+    let mut m = _mm_max_epi16(lo, hi);
+    m = _mm_max_epi16(m, _mm_srli_si128::<8>(m));
+    m = _mm_max_epi16(m, _mm_srli_si128::<4>(m));
+    m = _mm_max_epi16(m, _mm_srli_si128::<2>(m));
+    _mm_extract_epi16::<0>(m) as i16
+}
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[derive(Copy, Clone)]
+struct StripedColStepParams<'a> {
+    sub_row: &'a [SimdVecI16],
+    e_open: &'a [SimdVecI16],
+    e_ext: &'a [SimdVecI16],
+    nf_open: &'a [SimdVecI16],
+    nf_ext: &'a [SimdVecI16],
+    h_0_prev: i16,
+    f_init_0: i16,
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn eval_striped_col_avx2(
+    num_segs: usize,
+    v_h: &mut [core::arch::x86_64::__m256i],
+    v_e: &mut [core::arch::x86_64::__m256i],
+    p: StripedColStepParams<'_>,
+) {
+    use core::arch::x86_64::{
+        _mm256_adds_epi16, _mm256_cmpgt_epi16, _mm256_max_epi16, _mm256_movemask_epi8,
+        _mm256_set1_epi16,
+    };
+    // SAFETY: Caller guarantees `num_segs <= v_h.len()` and all slices have length `>= num_segs`.
+    unsafe {
+        let v_neg_inf = _mm256_set1_epi16(NEG_INF_I16);
+        let mut v_diag = shift_left_1_lane_avx2(v_h[num_segs - 1], p.h_0_prev);
+        let mut v_f = shift_left_1_lane_avx2(v_neg_inf, p.f_init_0);
+
+        for seg in 0..num_segs {
+            let h_prev = v_h[seg];
+            let e_curr = _mm256_max_epi16(
+                _mm256_adds_epi16(v_e[seg], load_avx2_vec(&p.e_ext[seg])),
+                _mm256_adds_epi16(h_prev, load_avx2_vec(&p.e_open[seg])),
+            );
+            v_e[seg] = e_curr;
+            let w_curr = _mm256_max_epi16(
+                _mm256_adds_epi16(v_diag, load_avx2_vec(&p.sub_row[seg])),
+                e_curr,
+            );
+            let h_curr = _mm256_max_epi16(w_curr, v_f);
+            v_h[seg] = h_curr;
+            v_f = _mm256_max_epi16(
+                _mm256_adds_epi16(v_f, load_avx2_vec(&p.nf_ext[seg])),
+                _mm256_adds_epi16(h_curr, load_avx2_vec(&p.nf_open[seg])),
+            );
+            v_diag = h_prev;
+        }
+
+        v_f = shift_left_1_lane_avx2(v_f, NEG_INF_I16);
+        let mut seg = 0usize;
+        loop {
+            let old_h = v_h[seg];
+            let thresh = _mm256_adds_epi16(old_h, load_avx2_vec(&p.nf_open[seg]));
+            v_h[seg] = _mm256_max_epi16(old_h, v_f);
+            v_f = _mm256_adds_epi16(v_f, load_avx2_vec(&p.nf_ext[seg]));
+            if _mm256_movemask_epi8(_mm256_cmpgt_epi16(v_f, thresh)) == 0 {
+                break;
+            }
+            seg += 1;
+            if seg == num_segs {
+                seg = 0;
+                v_f = shift_left_1_lane_avx2(v_f, NEG_INF_I16);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn score_striped_pssm_i16_avx2(
+    profile: &StripedPssmProfileI16,
+    centroid: &[Residue],
+) -> i32 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_adds_epi16, _mm256_blendv_epi8, _mm256_max_epi16, _mm256_set1_epi16,
+        _mm256_store_si256,
+    };
+
+    const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
+    let query_len = profile.query_len;
+    let centroid_len = centroid.len();
+    let num_segs = profile.num_segs;
+    let free_query_overhang = query_len > centroid_len;
+    let free_target_overhang = centroid_len > query_len;
+    let (e_open, e_ext) = profile.select_e_gap_vecs(centroid_len);
+    let h_init = if free_query_overhang {
+        &profile.h_init_free_query
+    } else {
+        &profile.h_init_penalized
+    };
+
+    // SAFETY: `target_feature = "avx2"` is enabled; `num_segs <= MAX_SEGS` (`64`).
+    unsafe {
+        let v_neg_inf = _mm256_set1_epi16(NEG_INF_I16);
+        let mut v_h = [v_neg_inf; MAX_SEGS];
+        let mut v_e = [v_neg_inf; MAX_SEGS];
+        for seg in 0..num_segs {
+            v_h[seg] = load_avx2_vec(&h_init[seg]);
+        }
+        let mut h_0_prev = 0i16;
+
+        for (c_idx, &c_res) in centroid.iter().enumerate() {
+            let is_last_col = c_idx + 1 == centroid_len;
+            let h_0_curr = if free_target_overhang {
+                0i16
+            } else {
+                -i16::try_from(c_idx + 1).unwrap_or(i16::MAX)
+            };
+            let aa = c_res.as_usize();
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+
+            if is_last_col && free_query_overhang {
+                let mut v_diag = shift_left_1_lane_avx2(v_h[num_segs - 1], h_0_prev);
+                let mut v_max_w = v_neg_inf;
+                for seg in 0..num_segs {
+                    let h_prev = v_h[seg];
+                    let e_curr = _mm256_max_epi16(
+                        _mm256_adds_epi16(v_e[seg], load_avx2_vec(&e_ext[seg])),
+                        _mm256_adds_epi16(h_prev, load_avx2_vec(&e_open[seg])),
+                    );
+                    let w_curr = _mm256_max_epi16(
+                        _mm256_adds_epi16(v_diag, load_avx2_vec(&sub_row[seg])),
+                        e_curr,
+                    );
+                    let w_valid = _mm256_blendv_epi8(
+                        v_neg_inf,
+                        w_curr,
+                        load_avx2_vec(&profile.valid_q_mask[seg]),
+                    );
+                    v_max_w = _mm256_max_epi16(v_max_w, w_valid);
+                    v_diag = h_prev;
+                }
+                return i32::from(select_max_i16(horizontal_max_i16_avx2(v_max_w), h_0_curr));
+            }
+
+            let (nf_open, nf_ext, col_first_f_open) = if is_last_col {
+                (
+                    &profile.last_col_next_f_open[..num_segs],
+                    &profile.last_col_next_f_ext[..num_segs],
+                    -1i16,
+                )
+            } else {
+                (
+                    &profile.next_f_open[..num_segs],
+                    &profile.next_f_ext[..num_segs],
+                    profile.first_row_f_open,
+                )
+            };
+            let f_init_0 = h_0_curr.saturating_add(col_first_f_open);
+            eval_striped_col_avx2(
+                num_segs,
+                &mut v_h[..num_segs],
+                &mut v_e[..num_segs],
+                StripedColStepParams {
+                    sub_row,
+                    e_open,
+                    e_ext,
+                    nf_open,
+                    nf_ext,
+                    h_0_prev,
+                    f_init_0,
+                },
+            );
+            h_0_prev = h_0_curr;
+        }
+
+        let mut last_seg = SimdVecI16::ZERO;
+        _mm256_store_si256(
+            core::ptr::from_mut(&mut last_seg).cast::<__m256i>(),
+            v_h[profile.last_q_seg],
+        );
+        i32::from(last_seg.0[profile.last_q_lane])
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[derive(Copy, Clone)]
+struct WasmVecI16Pair {
+    lo: core::arch::wasm32::v128,
+    hi: core::arch::wasm32::v128,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl WasmVecI16Pair {
+    #[inline]
+    fn splat(val: i16) -> Self {
+        use core::arch::wasm32::i16x8_splat;
+        let v = i16x8_splat(val);
+        Self { lo: v, hi: v }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "v128_load supports arbitrary unaligned byte addresses"
+    )]
+    unsafe fn load(v: &SimdVecI16) -> Self {
+        use core::arch::wasm32::{v128, v128_load};
+        let ptr = v.0.as_ptr();
+        // SAFETY: `v.0` has 16 `i16` elements (`32` bytes).
+        unsafe {
+            Self {
+                lo: v128_load(ptr.cast::<v128>()),
+                hi: v128_load(ptr.add(8).cast::<v128>()),
+            }
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "v128_store supports arbitrary unaligned byte addresses"
+    )]
+    unsafe fn store(self, out: &mut SimdVecI16) {
+        use core::arch::wasm32::{v128, v128_store};
+        let ptr = out.0.as_mut_ptr();
+        // SAFETY: `out.0` has 16 writable `i16` elements (`32` bytes).
+        unsafe {
+            v128_store(ptr.cast::<v128>(), self.lo);
+            v128_store(ptr.add(8).cast::<v128>(), self.hi);
+        }
+    }
+
+    #[inline]
+    fn shift_left_1_lane(self, lane0: i16) -> Self {
+        use core::arch::wasm32::{i16x8_shuffle, i16x8_splat};
+        let v_in = i16x8_splat(lane0);
+        Self {
+            lo: i16x8_shuffle::<0, 8, 9, 10, 11, 12, 13, 14>(v_in, self.lo),
+            hi: i16x8_shuffle::<7, 8, 9, 10, 11, 12, 13, 14>(self.lo, self.hi),
+        }
+    }
+
+    #[inline]
+    fn adds(self, rhs: Self) -> Self {
+        use core::arch::wasm32::i16x8_add_sat;
+        Self {
+            lo: i16x8_add_sat(self.lo, rhs.lo),
+            hi: i16x8_add_sat(self.hi, rhs.hi),
+        }
+    }
+
+    #[inline]
+    fn max(self, rhs: Self) -> Self {
+        use core::arch::wasm32::i16x8_max;
+        Self {
+            lo: i16x8_max(self.lo, rhs.lo),
+            hi: i16x8_max(self.hi, rhs.hi),
+        }
+    }
+
+    #[inline]
+    fn blend_valid(self, mask: Self, neg_inf: Self) -> Self {
+        use core::arch::wasm32::v128_bitselect;
+        Self {
+            lo: v128_bitselect(self.lo, neg_inf.lo, mask.lo),
+            hi: v128_bitselect(self.hi, neg_inf.hi, mask.hi),
+        }
+    }
+
+    #[inline]
+    fn any_lane_gt(self, rhs: Self) -> bool {
+        use core::arch::wasm32::{i16x8_gt, v128_any_true, v128_or};
+        v128_any_true(v128_or(
+            i16x8_gt(self.lo, rhs.lo),
+            i16x8_gt(self.hi, rhs.hi),
+        ))
+    }
+
+    #[inline]
+    fn horizontal_max(self) -> i16 {
+        use core::arch::wasm32::{i16x8_extract_lane, i16x8_max};
+        let m8 = i16x8_max(self.lo, self.hi);
+        let l0 = i16x8_extract_lane::<0>(m8);
+        let l1 = i16x8_extract_lane::<1>(m8);
+        let l2 = i16x8_extract_lane::<2>(m8);
+        let l3 = i16x8_extract_lane::<3>(m8);
+        let l4 = i16x8_extract_lane::<4>(m8);
+        let l5 = i16x8_extract_lane::<5>(m8);
+        let l6 = i16x8_extract_lane::<6>(m8);
+        let l7 = i16x8_extract_lane::<7>(m8);
+        l0.max(l1).max(l2.max(l3)).max(l4.max(l5).max(l6.max(l7)))
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn eval_striped_col_wasm(
+    num_segs: usize,
+    v_h: &mut [WasmVecI16Pair],
+    v_e: &mut [WasmVecI16Pair],
+    p: StripedColStepParams<'_>,
+) {
+    // SAFETY: Caller guarantees all slices have length `>= num_segs`.
+    unsafe {
+        let v_neg_inf = WasmVecI16Pair::splat(NEG_INF_I16);
+        let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(p.h_0_prev);
+        let mut v_f = v_neg_inf.shift_left_1_lane(p.f_init_0);
+
+        for seg in 0..num_segs {
+            let h_prev = v_h[seg];
+            let e_curr = v_e[seg]
+                .adds(WasmVecI16Pair::load(&p.e_ext[seg]))
+                .max(h_prev.adds(WasmVecI16Pair::load(&p.e_open[seg])));
+            v_e[seg] = e_curr;
+            let w_curr = v_diag
+                .adds(WasmVecI16Pair::load(&p.sub_row[seg]))
+                .max(e_curr);
+            let h_curr = w_curr.max(v_f);
+            v_h[seg] = h_curr;
+            v_f = v_f
+                .adds(WasmVecI16Pair::load(&p.nf_ext[seg]))
+                .max(h_curr.adds(WasmVecI16Pair::load(&p.nf_open[seg])));
+            v_diag = h_prev;
+        }
+
+        v_f = v_f.shift_left_1_lane(NEG_INF_I16);
+        let mut seg = 0usize;
+        loop {
+            let old_h = v_h[seg];
+            let thresh = old_h.adds(WasmVecI16Pair::load(&p.nf_open[seg]));
+            v_h[seg] = old_h.max(v_f);
+            v_f = v_f.adds(WasmVecI16Pair::load(&p.nf_ext[seg]));
+            if !v_f.any_lane_gt(thresh) {
+                break;
+            }
+            seg += 1;
+            if seg == num_segs {
+                seg = 0;
+                v_f = v_f.shift_left_1_lane(NEG_INF_I16);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn score_striped_pssm_i16_wasm_simd128(
+    profile: &StripedPssmProfileI16,
+    centroid: &[Residue],
+) -> i32 {
+    const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
+    let query_len = profile.query_len;
+    let centroid_len = centroid.len();
+    let num_segs = profile.num_segs;
+    let free_query_overhang = query_len > centroid_len;
+    let free_target_overhang = centroid_len > query_len;
+    let (e_open, e_ext) = profile.select_e_gap_vecs(centroid_len);
+    let h_init = if free_query_overhang {
+        &profile.h_init_free_query
+    } else {
+        &profile.h_init_penalized
+    };
+
+    // SAFETY: `num_segs <= MAX_SEGS` (`64`).
+    unsafe {
+        let v_neg_inf = WasmVecI16Pair::splat(NEG_INF_I16);
+        let mut v_h = [v_neg_inf; MAX_SEGS];
+        let mut v_e = [v_neg_inf; MAX_SEGS];
+        for seg in 0..num_segs {
+            v_h[seg] = WasmVecI16Pair::load(&h_init[seg]);
+        }
+        let mut h_0_prev = 0i16;
+
+        for (c_idx, &c_res) in centroid.iter().enumerate() {
+            let is_last_col = c_idx + 1 == centroid_len;
+            let h_0_curr = if free_target_overhang {
+                0i16
+            } else {
+                -i16::try_from(c_idx + 1).unwrap_or(i16::MAX)
+            };
+            let aa = c_res.as_usize();
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+
+            if is_last_col && free_query_overhang {
+                let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(h_0_prev);
+                let mut v_max_w = v_neg_inf;
+                for seg in 0..num_segs {
+                    let h_prev = v_h[seg];
+                    let e_curr = v_e[seg]
+                        .adds(WasmVecI16Pair::load(&e_ext[seg]))
+                        .max(h_prev.adds(WasmVecI16Pair::load(&e_open[seg])));
+                    let w_curr = v_diag
+                        .adds(WasmVecI16Pair::load(&sub_row[seg]))
+                        .max(e_curr)
+                        .blend_valid(WasmVecI16Pair::load(&profile.valid_q_mask[seg]), v_neg_inf);
+                    v_max_w = v_max_w.max(w_curr);
+                    v_diag = h_prev;
+                }
+                return i32::from(select_max_i16(v_max_w.horizontal_max(), h_0_curr));
+            }
+
+            let (nf_open, nf_ext, col_first_f_open) = if is_last_col {
+                (
+                    &profile.last_col_next_f_open[..num_segs],
+                    &profile.last_col_next_f_ext[..num_segs],
+                    -1i16,
+                )
+            } else {
+                (
+                    &profile.next_f_open[..num_segs],
+                    &profile.next_f_ext[..num_segs],
+                    profile.first_row_f_open,
+                )
+            };
+            let f_init_0 = h_0_curr.saturating_add(col_first_f_open);
+            eval_striped_col_wasm(
+                num_segs,
+                &mut v_h[..num_segs],
+                &mut v_e[..num_segs],
+                StripedColStepParams {
+                    sub_row,
+                    e_open,
+                    e_ext,
+                    nf_open,
+                    nf_ext,
+                    h_0_prev,
+                    f_init_0,
+                },
+            );
+            h_0_prev = h_0_curr;
+        }
+
+        let mut last_seg = SimdVecI16::ZERO;
+        v_h[profile.last_q_seg].store(&mut last_seg);
+        i32::from(last_seg.0[profile.last_q_lane])
+    }
+}
+
 /// Branchless 16-lane `u16` bitmask hit accumulator (`INV-KMER-MULTISCORER-L1-1`).
 ///
 /// Accumulates per-scorer exact 3-mer hit counts across 16 queries simultaneously
@@ -2072,5 +2947,70 @@ mod wave6_dp_tests {
         let mut out_single = [0u16; 16];
         single.store_into(&mut out_single);
         assert_eq!(out_batched, out_single);
+    }
+
+    #[test]
+    fn score_striped_pssm_i16_simd_matches_scalar_and_row_major_across_overhang_modes() {
+        for centroid_len in [1usize, 7, 15, 16, 17, 31, 32, 33, 64, 95] {
+            let centroid: Vec<Residue> = (0..centroid_len)
+                .map(|i| Residue::ALL[(i * 7 + 3) % 20])
+                .collect();
+            for query_len in [1usize, 2, 3, 8, 15, 16, 17, 29, 32, 33, 64, 100] {
+                let mut raw_rows = Vec::with_capacity(query_len);
+                let mut comp_bias = Vec::with_capacity(query_len);
+                let mut col_gaps = Vec::with_capacity(query_len);
+                let mut row_major_rows = Vec::with_capacity(query_len);
+                for q in 0..query_len {
+                    let mut scores = [0i8; Residue::COUNT];
+                    for (aa, slot) in scores.iter_mut().enumerate() {
+                        *slot = i8::try_from((q * 11 + aa * 5) % 15).unwrap_or(0) - 6;
+                    }
+                    let bias = i8::try_from(q % 5).unwrap_or(0) - 2;
+                    let go = -11i16 - i16::try_from(q % 3).unwrap_or(0);
+                    let ge = if q % 4 == 0 { -2i16 } else { -1i16 };
+                    raw_rows.push(scores);
+                    comp_bias.push(bias);
+                    col_gaps.push((go, ge));
+                    row_major_rows.push(PrecomputedSimdRowI16::from_row(&scores, bias, go, ge));
+                }
+
+                let mut h_row = vec![0i16; centroid_len + 17];
+                let mut f_row = vec![NEG_INF_I16; centroid_len + 17];
+                if centroid_len <= query_len {
+                    for (col, slot) in h_row[..=centroid_len].iter_mut().enumerate() {
+                        *slot = -i16::try_from(col).unwrap_or(i16::MAX);
+                    }
+                }
+                let expected = score_uniform_i16_matrix_scalar(
+                    &row_major_rows,
+                    &centroid,
+                    &mut h_row,
+                    &mut f_row,
+                );
+
+                let profile = StripedPssmProfileI16::try_new(&raw_rows, &comp_bias, &col_gaps)
+                    .expect("query_len <= 1024 must produce StripedPssmProfileI16");
+                let striped_scalar = score_striped_pssm_i16_scalar(&profile, &centroid);
+                let striped_simd = score_striped_pssm_i16_simd(&profile, &centroid);
+                assert_eq!(
+                    striped_scalar, expected,
+                    "striped scalar mismatch for centroid_len={centroid_len}, query_len={query_len}"
+                );
+                assert_eq!(
+                    striped_simd, expected,
+                    "striped simd mismatch for centroid_len={centroid_len}, query_len={query_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn precomputed_simd_row_i16_try_from_row_rejects_i8_overflow() {
+        let mut scores = [0i8; Residue::COUNT];
+        scores[0] = 120;
+        assert!(PrecomputedSimdRowI16::try_from_row(&scores, 5, -11, -1).is_some());
+        assert!(PrecomputedSimdRowI16::try_from_row(&scores, 10, -11, -1).is_none());
+        scores[0] = -120;
+        assert!(PrecomputedSimdRowI16::try_from_row(&scores, -10, -11, -1).is_none());
     }
 }

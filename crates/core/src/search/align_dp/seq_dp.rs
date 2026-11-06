@@ -191,7 +191,7 @@ fn score_pass1_seq_uniform_i16(
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
     scratch: &mut AlignerScratch,
-) -> i32 {
+) -> Option<i32> {
     let query_len = query.len();
     let centroid_len = centroid.len();
     let stride = centroid_len + 1;
@@ -207,12 +207,13 @@ fn score_pass1_seq_uniform_i16(
     scratch.simd_rows_i16.reserve(query_len);
     for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
         let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
-        scratch.simd_rows_i16.push(PrecomputedSimdRowI16::from_row(
+        let row = PrecomputedSimdRowI16::try_from_row(
             &BLOSUM62_SCORES[q_res.as_usize()],
             q_bias,
             GAP_OPEN_I16,
             GAP_EXTEND_I16,
-        ));
+        )?;
+        scratch.simd_rows_i16.push(row);
     }
 
     let h_row = &mut scratch.h_row_i16[..padded_stride];
@@ -220,7 +221,12 @@ fn score_pass1_seq_uniform_i16(
     let overhang = OverhangMode::for_lengths(query_len, centroid_len);
     init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
 
-    score_uniform_i16_matrix_simd(&scratch.simd_rows_i16[..query_len], centroid, h_row, f_row)
+    Some(score_uniform_i16_matrix_simd(
+        &scratch.simd_rows_i16[..query_len],
+        centroid,
+        h_row,
+        f_row,
+    ))
 }
 
 #[inline]
@@ -233,8 +239,12 @@ fn score_pass1_seq_with_options(
 ) -> i32 {
     let query_len = query.len();
     let centroid_len = centroid.len();
-    if entropy_bins.is_none() && query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN {
-        return score_pass1_seq_uniform_i16(query, centroid, precomputed_comp_bias, scratch);
+    if entropy_bins.is_none()
+        && query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
+        && let Some(score) =
+            score_pass1_seq_uniform_i16(query, centroid, precomputed_comp_bias, scratch)
+    {
+        return score;
     }
     let stride = centroid_len + 1;
 

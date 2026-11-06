@@ -1275,28 +1275,31 @@ mod tests {
 
     #[test]
     fn accumulate_window_slice_matches_sparse_across_all_density_regimes() {
-        let items: Vec<[u8; 2]> = (0..128u16)
+        let items: Vec<[u8; 2]> = (0..5_000u16)
             .map(|i| (((i / 5) % 9) + 1).to_le_bytes())
             .collect();
         let tax_dir_count = 16usize;
+        let win_start = 100u32;
+        let win_end = 4_600u32;
 
-        // Test 0% (empty), 25% (sparse), 85% (dense complement with trailing run), and 100% (full).
+        // Test 0% (empty), 25% (sparse), 85% (dense complement with trailing run), and 100% (full)
+        // over a window_span of 4_500 >= 4_096 so all 4 density branches are exercised.
         let bm_empty = RoaringBitmap::new();
         let mut bm_sparse = RoaringBitmap::new();
-        for s in (10..110u32).step_by(4) {
+        for s in (win_start..win_end).step_by(4) {
             bm_sparse.insert(s);
         }
         let mut bm_dense = RoaringBitmap::new();
-        for s in 10..110u32 {
-            if s % 7 != 0 && s < 102 {
+        for s in win_start..win_end {
+            if s % 7 != 0 && s < win_end - 12 {
                 bm_dense.insert(s);
-            } else if s >= 102 {
+            } else if s >= win_end - 12 {
                 // Trailing non-excluded run at the end of the window
                 bm_dense.insert(s);
             }
         }
         let mut bm_full = RoaringBitmap::new();
-        bm_full.insert_range(10..110);
+        bm_full.insert_range(win_start..win_end);
 
         for bm in [&bm_empty, &bm_sparse, &bm_dense, &bm_full] {
             let mut actual =
@@ -1305,8 +1308,8 @@ mod tests {
                         &items,
                         items.len(),
                         bm,
-                        10,
-                        110,
+                        win_start,
+                        u64::from(win_end),
                         |pair| u32::from(u16::from_le_bytes(pair)),
                         TaxRunAccumulator::new(counts, touched),
                     );
@@ -1314,7 +1317,7 @@ mod tests {
             let mut expected =
                 collect_sparse_tax_counts_with_tls(tax_dir_count, |counts, touched| {
                     let mut acc = TaxRunAccumulator::new(counts, touched);
-                    for s in bm.range(10..110) {
+                    for s in bm.range(win_start..win_end) {
                         acc.push(u32::from(u16::from_le_bytes(items[s as usize])));
                     }
                     acc.finish();
