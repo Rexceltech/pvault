@@ -77,6 +77,61 @@ fn extend_residues_ascii_upper_matches_per_residue_push() {
 }
 
 #[test]
+fn extend_residues_ascii_lower_matches_per_residue_push() {
+    let mut out = b"prefix-".to_vec();
+    let residues = Residue::ALL;
+    extend_residues_ascii_lower(&mut out, &residues);
+    let mut expected = b"prefix-".to_vec();
+    for &r in &residues {
+        expected.push(r.to_ascii_lower());
+    }
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn count_shared_non_gap_and_matches_and_a3m_match_identity_pct_match_scalar() {
+    for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 64, 65, 129] {
+        let mut a = Vec::with_capacity(len);
+        let mut b = Vec::with_capacity(len);
+        for i in 0..len {
+            a.push(match i % 5 {
+                0 => b'-',
+                1 => b'A',
+                2 => b'C',
+                3 => b'D',
+                _ => b'W',
+            });
+            b.push(match i % 6 {
+                0 | 4 => b'-',
+                1 => b'A',
+                2 => b'Y',
+                3 => b'D',
+                _ => b'W',
+            });
+        }
+        let mut exp_shared = 0usize;
+        let mut exp_matches = 0usize;
+        for (&ca, &cb) in a.iter().zip(b.iter()) {
+            if ca != b'-' && cb != b'-' {
+                exp_shared += 1;
+                if ca == cb {
+                    exp_matches += 1;
+                }
+            }
+        }
+        assert_eq!(
+            count_shared_non_gap_and_matches(&a, &b),
+            (exp_shared, exp_matches),
+            "mismatch at len={len}"
+        );
+        let exp_pct = (exp_matches * 100)
+            .checked_div(exp_shared)
+            .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100));
+        assert_eq!(a3m_match_identity_pct(&a, &b), exp_pct);
+    }
+}
+
+#[test]
 fn packed_8x_5bit_lane_eq_mask_is_exact_without_cross_lane_borrow() {
     // Test adjacent lane values that would trigger cross-lane borrow in naive subtraction:
     // lane 0 = code, lane 1 = code ^ 1, lane 3 = code, lane 7 = code

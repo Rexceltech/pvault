@@ -15,6 +15,10 @@
 mod multimer;
 
 use crate::reader::export::{VaultExportExt, subsample_exported_a3m_rows};
+pub use crate::reader::export::{
+    compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
+    select_coverage_aware_range_ids, select_strided_range_ids, select_strided_slice_ids,
+};
 use crate::reader::search::{HomologSearchParams, SeedCentroidEntry, VaultSearchExt};
 use crate::reader::{
     ClusterFacetFilter, ExportedA3mRow, MsaHeaderFormat, MsaSubsamplingMode, TransitiveClusterHit,
@@ -592,7 +596,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             query_comp_bias: &query_comp_bias,
             header_format: query.header_format,
         };
-        let (mut member_rows, total_candidate_seqs) = select_and_decode_stratified_members(
+        let (scored_rows, total_candidate_seqs) = select_and_decode_stratified_members(
             self,
             &dctx,
             &matched_clusters,
@@ -600,7 +604,8 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             decode_budget,
             max_per_cluster,
         )?;
-        member_rows = filter_and_stratify_projected_rows(&query_ascii, member_rows, max_total);
+        let mut member_rows =
+            filter_and_stratify_scored_projected_rows(query_ascii.len(), scored_rows, max_total);
         member_rows = subsample_exported_a3m_rows(member_rows, query.subsampling);
 
         Ok(SynthesizedMsaBundle {
@@ -686,21 +691,36 @@ fn build_cluster_expansion_pssm<S: VaultStorage>(
     Some(QueryPssmProfile::from_seed_centroids(q_res, &seed_refs))
 }
 
-struct PreparedClusterCandidate {
+struct PreparedClusterCandidate<'a> {
     cluster_id: ClusterId,
     meta: RawClusterMeta,
     hit_cov_query: u8,
     hit_pct_id: u8,
+    hit_q_to_c: &'a SequenceDelta,
     filtered_bitmap: Option<RoaringBitmap>,
     capacity: usize,
 }
 
-fn prepare_cluster_candidates<S: VaultStorage>(
+struct PreparedClusterPlan<'a> {
+    cluster_id: ClusterId,
+    meta: RawClusterMeta,
+    hit_pct_id: u8,
+    hit_q_to_c: &'a SequenceDelta,
+    selected_raw_ids: Vec<u32>,
+}
+
+struct ScoredProjectedRow {
+    row: ExportedA3mRow,
+    qcov: u8,
+    qid: u8,
+}
+
+fn prepare_cluster_candidates<'a, S: VaultStorage>(
     reader: &VaultReader<S>,
-    matched_clusters: &[TransitiveClusterHit],
+    matched_clusters: &'a [TransitiveClusterHit],
     filter: &ClusterFacetFilter<'_>,
     max_per_cluster: usize,
-) -> anyhow::Result<(Vec<PreparedClusterCandidate>, u32)> {
+) -> anyhow::Result<(Vec<PreparedClusterCandidate<'a>>, u32)> {
     let view = reader.index_view();
     let is_unconstrained = filter.is_unconstrained();
     let mut prepared = Vec::with_capacity(matched_clusters.len());
@@ -723,6 +743,7 @@ fn prepare_cluster_candidates<S: VaultStorage>(
             meta,
             hit_cov_query: hit.cov_query,
             hit_pct_id: hit.pct_id_aligned,
+            hit_q_to_c: &hit.query_to_centroid,
             filtered_bitmap,
             capacity: avail.min(max_per_cluster),
         });
@@ -737,21 +758,21 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
     filter: &ClusterFacetFilter<'_>,
     max_total: usize,
     max_per_cluster: usize,
-) -> anyhow::Result<(Vec<ExportedA3mRow>, u32)> {
+) -> anyhow::Result<(Vec<ScoredProjectedRow>, u32)> {
     let (prepared, total_candidate_seqs) =
         prepare_cluster_candidates(reader, matched_clusters, filter, max_per_cluster)?;
     let capacities: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
     let quotas = compute_stratified_cluster_quotas(&capacities, max_total);
 
     let mut emitted_seq_ids = RoaringBitmap::new();
-    let mut cluster_iters = Vec::with_capacity(prepared.len());
-    let mut total_decoded = 0usize;
+    let mut plans = Vec::with_capacity(prepared.len());
+    let mut total_selected = 0usize;
 
-    for (cand, quota) in prepared.iter().zip(quotas) {
-        if quota == 0 || total_decoded >= max_total {
+    for (cand, quota) in prepared.into_iter().zip(quotas) {
+        if quota == 0 || total_selected >= max_total {
             continue;
         }
-        let effective_quota = quota.min(max_total.saturating_sub(total_decoded));
+        let effective_quota = quota.min(max_total.saturating_sub(total_selected));
         let selected_raw_ids = if let Some(ref bm) = cand.filtered_bitmap {
             let candidates: Vec<u32> = bm
                 .iter()
@@ -774,19 +795,26 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
         for &raw_id in &selected_raw_ids {
             emitted_seq_ids.insert(raw_id);
         }
-        let decoded_cluster_rows = decode_projected_cluster_members(
-            reader,
-            dctx,
-            cand.cluster_id,
-            &cand.meta,
-            cand.hit_pct_id,
-            &selected_raw_ids,
-        )?;
-        total_decoded += decoded_cluster_rows.len();
-        cluster_iters.push(decoded_cluster_rows.into_iter());
+        total_selected += selected_raw_ids.len();
+        plans.push(PreparedClusterPlan {
+            cluster_id: cand.cluster_id,
+            meta: cand.meta,
+            hit_pct_id: cand.hit_pct_id,
+            hit_q_to_c: cand.hit_q_to_c,
+            selected_raw_ids,
+        });
     }
 
-    let mut member_rows = Vec::with_capacity(total_decoded);
+    let decoded_per_cluster: Vec<Vec<ScoredProjectedRow>> = plans
+        .par_iter()
+        .map(|plan| decode_projected_cluster_members(reader, dctx, plan))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut cluster_iters: Vec<_> = decoded_per_cluster
+        .into_iter()
+        .map(IntoIterator::into_iter)
+        .collect();
+    let mut member_rows = Vec::with_capacity(total_selected);
     loop {
         let mut progressed = false;
         for iter in &mut cluster_iters {
@@ -803,325 +831,6 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
     Ok((member_rows, total_candidate_seqs))
 }
 
-/// Allocates a global row budget (`max_total`) across $K$ clusters with upper bounds `capacities[k]`
-/// using pre-decode stratified water-filling (`INV-CF-STRATIFIED-SELECT-2`):
-/// 1. Every non-empty cluster (`capacities[k] >= 1`) receives `1` base row (its centroid) up to `max_total`.
-/// 2. Any remaining budget is water-filled evenly across clusters with spare capacity (`quotas[k] < capacities[k]`),
-///    giving priority to higher-ranked (earlier) clusters on remainder ties.
-#[must_use]
-pub fn compute_stratified_cluster_quotas(capacities: &[usize], max_total: usize) -> Vec<usize> {
-    let mut quotas = vec![0usize; capacities.len()];
-    if max_total == 0 || capacities.is_empty() {
-        return quotas;
-    }
-
-    let mut remaining = max_total;
-    for (q, &cap) in quotas.iter_mut().zip(capacities.iter()) {
-        if remaining == 0 {
-            break;
-        }
-        if cap > 0 {
-            *q = 1;
-            remaining -= 1;
-        }
-    }
-
-    while remaining > 0 {
-        let active_count = quotas
-            .iter()
-            .zip(capacities.iter())
-            .filter(|(q, cap)| **q < **cap)
-            .count();
-        if active_count == 0 {
-            break;
-        }
-        let step = (remaining / active_count).max(1);
-        for (q, &cap) in quotas.iter_mut().zip(capacities.iter()) {
-            if remaining == 0 {
-                break;
-            }
-            if *q < cap {
-                let add = step.min(cap - *q).min(remaining);
-                *q += add;
-                remaining -= add;
-            }
-        }
-    }
-    quotas
-}
-
-/// Selects up to `quota` evenly strided `SeqId`s from a contiguous cluster range
-/// `[first_seq_id .. first_seq_id + member_count)`, always anchoring `idx_0 = first_seq_id` (the centroid)
-/// and spanning the full identity gradient `(i * (m - 1)) / (q - 1)` (`INV-CF-STRATIFIED-SELECT-2`).
-#[must_use]
-pub fn select_strided_range_ids(
-    first_seq_id: u32,
-    member_count: u32,
-    quota: usize,
-    emitted_seq_ids: &RoaringBitmap,
-) -> Vec<u32> {
-    let m = member_count as usize;
-    let q = quota.min(m);
-    if q == 0 {
-        return Vec::new();
-    }
-    let end_seq_id = first_seq_id.saturating_add(member_count);
-    let mut out = Vec::with_capacity(q);
-    if q == 1 {
-        for cand in first_seq_id..end_seq_id {
-            if !emitted_seq_ids.contains(cand) {
-                out.push(cand);
-                break;
-            }
-        }
-        return out;
-    }
-
-    let m_minus_1 = (m - 1) as u64;
-    let q_minus_1 = (q - 1) as u64;
-    for i in 0..q {
-        let rel_offset = ((i as u64) * m_minus_1) / q_minus_1;
-        let rel_u32 = u32::try_from(rel_offset).unwrap_or(member_count.saturating_sub(1));
-        let mut cand = first_seq_id.saturating_add(rel_u32);
-        if let Some(&prev) = out.last()
-            && cand <= prev
-        {
-            cand = prev.saturating_add(1);
-        }
-        while cand < end_seq_id && emitted_seq_ids.contains(cand) {
-            cand = cand.saturating_add(1);
-        }
-        if cand >= end_seq_id {
-            break;
-        }
-        out.push(cand);
-    }
-    out
-}
-
-/// Selects up to `quota` evenly strided `SeqId`s from a pre-filtered sorted slice of candidate IDs.
-#[must_use]
-pub fn select_strided_slice_ids(candidates: &[u32], quota: usize) -> Vec<u32> {
-    let m = candidates.len();
-    let q = quota.min(m);
-    if q == 0 {
-        return Vec::new();
-    }
-    if q == m {
-        return candidates.to_vec();
-    }
-    if q == 1 {
-        return vec![candidates[0]];
-    }
-    let mut out = Vec::with_capacity(q);
-    let m_minus_1 = (m - 1) as u64;
-    let q_minus_1 = (q - 1) as u64;
-    let mut last_idx: Option<usize> = None;
-    for i in 0..q {
-        let raw_idx = usize::try_from(((i as u64) * m_minus_1) / q_minus_1).unwrap_or(m - 1);
-        let idx = last_idx.map_or(raw_idx, |prev| raw_idx.max(prev + 1));
-        if idx >= m {
-            break;
-        }
-        out.push(candidates[idx]);
-        last_idx = Some(idx);
-    }
-    out
-}
-
-const LOW_COV_BUCKET_IDX: usize = 10;
-const NUM_RANGE_BUCKETS: usize = 11;
-
-#[inline]
-fn classify_member_decile_bucket(
-    seq_dir: &pvault_storage::format::SeqDirView<'_>,
-    cluster_id: ClusterId,
-    first_seq_id: u32,
-    raw_id: u32,
-    hit_cov_query: u8,
-) -> usize {
-    let Some(sid) = SeqId::new(raw_id) else {
-        return 9;
-    };
-    let Some((_, pct_id_to_centroid, cov_to_centroid)) =
-        seq_dir.member_delta_attrs(sid, cluster_id, first_seq_id)
-    else {
-        return 9;
-    };
-    let cov_ok = if hit_cov_query >= 70 {
-        ((u16::from(hit_cov_query) * u16::from(cov_to_centroid)) / 100) >= 45
-    } else {
-        cov_to_centroid >= 35
-    };
-    if cov_ok {
-        (usize::from(pct_id_to_centroid) / 10).min(9)
-    } else {
-        LOW_COV_BUCKET_IDX
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "member_count <= u32::MAX so bucket counts and quotas fit in u32"
-)]
-fn compute_coverage_aware_bucket_quotas(
-    counts: &[u32; NUM_RANGE_BUCKETS],
-    rem_quota: usize,
-) -> [u32; NUM_RANGE_BUCKETS] {
-    let high_cov_total: usize = counts[..LOW_COV_BUCKET_IDX]
-        .iter()
-        .map(|&c| c as usize)
-        .sum();
-    let mut bucket_quotas = [0u32; NUM_RANGE_BUCKETS];
-    if high_cov_total >= rem_quota {
-        let decile_caps: [usize; LOW_COV_BUCKET_IDX] = core::array::from_fn(|b| counts[b] as usize);
-        let decile_quotas = compute_stratified_cluster_quotas(&decile_caps, rem_quota);
-        for (b, dq) in decile_quotas.into_iter().enumerate() {
-            bucket_quotas[b] = dq as u32;
-        }
-    } else {
-        bucket_quotas[..LOW_COV_BUCKET_IDX].copy_from_slice(&counts[..LOW_COV_BUCKET_IDX]);
-        let low_rem = rem_quota
-            .saturating_sub(high_cov_total)
-            .min(counts[LOW_COV_BUCKET_IDX] as usize);
-        bucket_quotas[LOW_COV_BUCKET_IDX] = low_rem as u32;
-    }
-    bucket_quotas
-}
-
-/// Zero-intermediate-allocation two-pass coverage-aware 10-decile water-filling member selector
-/// (`INV-COLLAPSE-ALLOC-ZERO-1` & `INV-EXPORT-DECILE-WATERFILL-1`).
-///
-/// Pass 1 tallies per-decile counts (`[u32; 11]`) on the stack by reading `SeqDirView::member_delta`
-/// directly; Pass 2 streams selected `SeqId`s in ascending order into a single pre-sized `Vec<u32>`.
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "strided ordinal index < counts[b] <= u32::MAX fits in u32"
-)]
-pub fn select_coverage_aware_range_ids<S: VaultStorage>(
-    reader: &VaultReader<S>,
-    cluster_id: ClusterId,
-    meta: &RawClusterMeta,
-    hit_cov_query: u8,
-    quota: usize,
-    emitted_seq_ids: &RoaringBitmap,
-) -> Vec<u32> {
-    let m = meta.member_count as usize;
-    let q = quota.min(m);
-    if q == 0 {
-        return Vec::new();
-    }
-    if m <= q {
-        return select_strided_range_ids(meta.first_seq_id, meta.member_count, q, emitted_seq_ids);
-    }
-    let view = reader.index_view();
-    let seq_dir = view.seq_dir();
-    let end_seq_id = meta.first_seq_id.saturating_add(meta.member_count);
-    let mut counts = [0u32; NUM_RANGE_BUCKETS];
-    let mut has_centroid = false;
-
-    for raw_id in meta.first_seq_id..end_seq_id {
-        if emitted_seq_ids.contains(raw_id) {
-            continue;
-        }
-        if raw_id == meta.first_seq_id {
-            has_centroid = true;
-            continue;
-        }
-        let b = classify_member_decile_bucket(
-            &seq_dir,
-            cluster_id,
-            meta.first_seq_id,
-            raw_id,
-            hit_cov_query,
-        );
-        counts[b] = counts[b].saturating_add(1);
-    }
-
-    let mut selected = Vec::with_capacity(q);
-    if has_centroid {
-        selected.push(meta.first_seq_id);
-    }
-    let rem_quota = q.saturating_sub(selected.len());
-    if rem_quota == 0 {
-        return selected;
-    }
-
-    let bucket_quotas = compute_coverage_aware_bucket_quotas(&counts, rem_quota);
-    let mut seen_ord = [0u32; NUM_RANGE_BUCKETS];
-    let mut emitted_in_bucket = [0u32; NUM_RANGE_BUCKETS];
-    let mut next_target_ord: [u32; NUM_RANGE_BUCKETS] =
-        core::array::from_fn(|b| if bucket_quotas[b] > 0 { 0 } else { u32::MAX });
-
-    for raw_id in meta.first_seq_id.saturating_add(1)..end_seq_id {
-        if emitted_seq_ids.contains(raw_id) {
-            continue;
-        }
-        let b = classify_member_decile_bucket(
-            &seq_dir,
-            cluster_id,
-            meta.first_seq_id,
-            raw_id,
-            hit_cov_query,
-        );
-        let ord = seen_ord[b];
-        seen_ord[b] = ord.saturating_add(1);
-        if ord != next_target_ord[b] {
-            continue;
-        }
-        selected.push(raw_id);
-        let k = emitted_in_bucket[b].saturating_add(1);
-        emitted_in_bucket[b] = k;
-        let dq = bucket_quotas[b];
-        let b_len = counts[b];
-        if k >= dq {
-            next_target_ord[b] = u32::MAX;
-        } else if dq >= b_len {
-            next_target_ord[b] = ord.saturating_add(1);
-        } else {
-            let raw_next = ((u64::from(k) * u64::from(b_len - 1)) / u64::from(dq - 1)) as u32;
-            let next_ord = raw_next.max(ord.saturating_add(1));
-            next_target_ord[b] = if next_ord < b_len { next_ord } else { u32::MAX };
-        }
-    }
-
-    selected
-}
-
-/// Evaluates exact `(query_coverage_pct, query_identity_pct)` for a projected `.a3m` row against `query_ascii`.
-#[inline]
-#[must_use]
-pub fn compute_projected_a3m_cov_and_qid(query_ascii: &[u8], a3m_ascii: &[u8]) -> (u8, u8) {
-    let q_len = query_ascii.len();
-    if q_len == 0 {
-        return (0, 0);
-    }
-    let mut q_idx = 0usize;
-    let mut non_gap = 0usize;
-    let mut identical = 0usize;
-    for &b in a3m_ascii {
-        if b.is_ascii_lowercase() {
-            continue;
-        }
-        if q_idx >= q_len {
-            break;
-        }
-        if b != b'-' && b != b'.' && b != b'X' {
-            non_gap += 1;
-            if b.to_ascii_uppercase() == query_ascii[q_idx] {
-                identical += 1;
-            }
-        }
-        q_idx += 1;
-    }
-    let qcov = u8::try_from(((non_gap * 100) / q_len).min(100)).unwrap_or(100);
-    let qid = non_gap.checked_div(1).filter(|&n| n > 0).map_or(0, |n| {
-        u8::try_from(((identical * 100) / n).min(100)).unwrap_or(100)
-    });
-    (qcov, qid)
-}
-
 /// Filters projected `.a3m` rows by member-level query coverage (`>= 50%` with graceful fallback
 /// on fragment-only families) and stratifies them across the 10 sequence-identity buckets
 /// (`[0.0-0.1] .. (0.9-1.0]`, `Mirdita et al. 2022` Methods §2.2.2) (`INV-CF-DIVERSITY-BUCKET-1`).
@@ -1134,16 +843,31 @@ pub fn filter_and_stratify_projected_rows(
     if rows.is_empty() || max_total == 0 || query_ascii.is_empty() {
         return Vec::new();
     }
-    let stats: Vec<(u8, u8)> = rows
-        .iter()
-        .map(|r| compute_projected_a3m_cov_and_qid(query_ascii, &r.a3m_ascii))
+    let scored_rows: Vec<ScoredProjectedRow> = rows
+        .into_iter()
+        .map(|row| {
+            let (qcov, qid) = compute_projected_a3m_cov_and_qid(query_ascii, &row.a3m_ascii);
+            ScoredProjectedRow { row, qcov, qid }
+        })
         .collect();
+    filter_and_stratify_scored_projected_rows(query_ascii.len(), scored_rows, max_total)
+}
 
-    let count_ge_50 = stats.iter().filter(|&&(cov, _)| cov >= 50).count();
-    let count_ge_35 = stats.iter().filter(|&&(cov, _)| cov >= 35).count();
-    let min_cov_floor: u8 = if count_ge_50 >= 64 || count_ge_50 * 2 >= rows.len() {
+#[must_use]
+fn filter_and_stratify_scored_projected_rows(
+    query_len: usize,
+    scored_rows: Vec<ScoredProjectedRow>,
+    max_total: usize,
+) -> Vec<ExportedA3mRow> {
+    if scored_rows.is_empty() || max_total == 0 || query_len == 0 {
+        return Vec::new();
+    }
+    let n_rows = scored_rows.len();
+    let count_ge_50 = scored_rows.iter().filter(|r| r.qcov >= 50).count();
+    let count_ge_35 = scored_rows.iter().filter(|r| r.qcov >= 35).count();
+    let min_cov_floor: u8 = if count_ge_50 >= 64 || count_ge_50 * 2 >= n_rows {
         50
-    } else if count_ge_35 >= 32 || count_ge_35 * 2 >= rows.len() {
+    } else if count_ge_35 >= 32 || count_ge_35 * 2 >= n_rows {
         35
     } else {
         20
@@ -1152,11 +876,11 @@ pub fn filter_and_stratify_projected_rows(
     let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
     let mut fallback_indices: Vec<usize> = Vec::new();
 
-    for (idx, &(cov, qid)) in stats.iter().enumerate() {
-        if cov >= min_cov_floor {
-            let b = (usize::from(qid) / 10).min(9);
+    for (idx, item) in scored_rows.iter().enumerate() {
+        if item.qcov >= min_cov_floor {
+            let b = (usize::from(item.qid) / 10).min(9);
             buckets[b].push(idx);
-        } else if cov >= 20 {
+        } else if item.qcov >= 20 {
             fallback_indices.push(idx);
         }
     }
@@ -1164,7 +888,7 @@ pub fn filter_and_stratify_projected_rows(
     let bucket_caps: [usize; 10] = core::array::from_fn(|b| buckets[b].len());
     let total_passing: usize = bucket_caps.iter().sum();
 
-    let mut selected_indices: Vec<usize> = Vec::with_capacity(max_total.min(rows.len()));
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(max_total.min(n_rows));
     if total_passing <= max_total {
         for bucket in &buckets {
             selected_indices.extend_from_slice(bucket);
@@ -1188,9 +912,9 @@ pub fn filter_and_stratify_projected_rows(
         }
     }
 
+    let rows: Vec<ExportedA3mRow> = scored_rows.into_iter().map(|s| s.row).collect();
     selected_indices.sort_unstable();
-    let ordered_indices =
-        front_load_diverse_projected_indices(query_ascii.len(), &rows, selected_indices);
+    let ordered_indices = front_load_diverse_projected_indices(query_len, &rows, selected_indices);
     let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(ordered_indices.len());
     for idx in ordered_indices {
@@ -1280,7 +1004,8 @@ fn front_load_diverse_projected_indices(
                 continue;
             }
             let rep_cols = &ref_slab[rep_slot * query_len..(rep_slot + 1) * query_len];
-            let (shared_non_gap, matches) = count_shared_non_gap_and_matches(cand_cols, rep_cols);
+            let (shared_non_gap, matches) =
+                pvault_core::simd::count_shared_non_gap_and_matches(cand_cols, rep_cols);
             if shared_non_gap < min_shared_cols {
                 continue;
             }
@@ -1309,18 +1034,6 @@ fn front_load_diverse_projected_indices(
     tier1_indices.extend(tier2_indices);
     tier1_indices.extend(tier3_indices);
     tier1_indices
-}
-
-#[inline]
-fn count_shared_non_gap_and_matches(a: &[u8], b: &[u8]) -> (usize, usize) {
-    let mut shared_non_gap = 0usize;
-    let mut matches = 0usize;
-    for (&ca, &cb) in a.iter().zip(b.iter()) {
-        let both_non_gap = ca != b'-' && cb != b'-';
-        shared_non_gap += usize::from(both_non_gap);
-        matches += usize::from(both_non_gap && ca == cb);
-    }
-    (shared_non_gap, matches)
 }
 
 fn align_centroid_for_projection(
@@ -1372,7 +1085,8 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
     tctx: &TransitiveQueryContext<'_>,
     dctx: &ClusterDecodeContext<'_>,
     seq_id: SeqId,
-    trans_qcov: u8,
+    trans_qcov: &mut u8,
+    trans_qid: &mut u8,
     a3m_ascii: &mut Vec<u8>,
 ) {
     let Some(pssm) = dctx.query_pssm else {
@@ -1384,6 +1098,10 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
             .is_err()
             || scratch.target_aa.is_empty()
         {
+            return;
+        }
+        let max_possible_qcov = (scratch.target_aa.len() * 100) / tctx.query.len().max(1);
+        if max_possible_qcov <= usize::from(*trans_qcov).saturating_add(5) {
             return;
         }
         let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
@@ -1404,8 +1122,11 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
         let Ok(direct_a3m) = transcode_to_a3m(tctx.query, &aln.query_to_centroid) else {
             return;
         };
-        let (direct_qcov, _) = compute_projected_a3m_cov_and_qid(dctx.query_ascii, &direct_a3m);
-        if direct_qcov > trans_qcov {
+        let (direct_qcov, direct_qid) =
+            compute_projected_a3m_cov_and_qid(dctx.query_ascii, &direct_a3m);
+        if direct_qcov > *trans_qcov {
+            *trans_qcov = direct_qcov;
+            *trans_qid = direct_qid;
             *a3m_ascii = direct_a3m;
         }
     });
@@ -1414,13 +1135,20 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
 fn decode_projected_cluster_members<S: VaultStorage>(
     reader: &VaultReader<S>,
     dctx: &ClusterDecodeContext<'_>,
-    cluster_id: ClusterId,
-    meta: &RawClusterMeta,
-    hit_pct_id: u8,
-    selected_raw_ids: &[u32],
-) -> anyhow::Result<Vec<ExportedA3mRow>> {
+    plan: &PreparedClusterPlan<'_>,
+) -> anyhow::Result<Vec<ScoredProjectedRow>> {
+    let cluster_id = plan.cluster_id;
+    let meta = &plan.meta;
+    let hit_pct_id = plan.hit_pct_id;
+    let selected_raw_ids = plan.selected_raw_ids.as_slice();
     let profile = reader.unpack_centroid_profile(cluster_id)?;
-    let q_to_c = align_centroid_for_projection(dctx, &profile);
+    let refined_q_to_c: Option<SequenceDelta> =
+        if hit_pct_id < 50 && meta.member_count > 1 && dctx.query_pssm.is_some() {
+            Some(align_centroid_for_projection(dctx, &profile))
+        } else {
+            None
+        };
+    let q_to_c_ref = refined_q_to_c.as_ref().unwrap_or(plan.hit_q_to_c);
 
     let block_bytes = if selected_raw_ids.len() == 1 && selected_raw_ids[0] == meta.first_seq_id {
         Bytes::new()
@@ -1434,13 +1162,14 @@ fn decode_projected_cluster_members<S: VaultStorage>(
         meta,
         profile: &profile,
         query: dctx.q_res,
-        q_to_c: &q_to_c,
+        q_to_c: q_to_c_ref,
         block_bytes: &block_bytes,
     };
 
     let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
         .rayon_grain_for_centroid_len(profile.residues.len());
+    let seq_dir = reader.index_view().seq_dir();
 
     selected_raw_ids
         .par_iter()
@@ -1450,25 +1179,39 @@ fn decode_projected_cluster_members<S: VaultStorage>(
                 SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
             let mut a3m_ascii = Vec::with_capacity(dctx.q_res.len() + 16);
             reader.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut a3m_ascii)?;
+            let (mut qcov, mut qid) =
+                compute_projected_a3m_cov_and_qid(dctx.query_ascii, &a3m_ascii);
             if raw_id != meta.first_seq_id && dctx.query_pssm.is_some() {
-                let (trans_qcov, _) =
-                    compute_projected_a3m_cov_and_qid(dctx.query_ascii, &a3m_ascii);
-                if trans_qcov < 55 || (hit_pct_id < 35 && trans_qcov < 75) {
+                let needs_rescue = if qcov < 50 {
+                    true
+                } else if hit_pct_id < 35 && qcov < 60 {
+                    seq_dir
+                        .member_delta_attrs(seq_id, cluster_id, meta.first_seq_id)
+                        .is_none_or(|(_, pct_id_to_c, _)| pct_id_to_c < 65)
+                } else {
+                    false
+                };
+                if needs_rescue {
                     rescue_member_with_direct_pssm(
                         reader,
                         &tctx,
                         dctx,
                         seq_id,
-                        trans_qcov,
+                        &mut qcov,
+                        &mut qid,
                         &mut a3m_ascii,
                     );
                 }
             }
             let header = reader.format_member_a3m_header(seq_id, dctx.header_format);
-            Ok(ExportedA3mRow {
-                seq_id: Some(seq_id),
-                header,
-                a3m_ascii,
+            Ok(ScoredProjectedRow {
+                row: ExportedA3mRow {
+                    seq_id: Some(seq_id),
+                    header,
+                    a3m_ascii,
+                },
+                qcov,
+                qid,
             })
         })
         .collect()

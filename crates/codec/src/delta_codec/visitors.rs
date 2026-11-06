@@ -1171,9 +1171,10 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
                 QcRunKind::Insert { rem: qc_rem } => {
                     let s = rem.min(qc_rem);
                     if self.q_pos > self.win_start && self.q_pos <= self.win_end {
-                        for &aa in &centroid[c_pos..c_pos + s] {
-                            self.out.push(aa.to_ascii_lower());
-                        }
+                        pvault_core::simd::extend_residues_ascii_lower(
+                            self.out,
+                            &centroid[c_pos..c_pos + s],
+                        );
                     }
                     s
                 }
@@ -1190,21 +1191,32 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
         self.drain_qc_deletes()?;
         let qc_run = self.peek_qc_centroid_run(col, self.c_len)?;
         match qc_run {
-            QcRunKind::MatchOrSub { .. } => {
+            QcRunKind::MatchOrSub { rem } => {
                 let old_q = self.q_pos;
                 self.advance_query_pos(1)?;
                 if old_q >= self.win_start && old_q < self.win_end {
                     self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
                 }
+                if rem > 1 {
+                    self.qc_sub_idx += 1;
+                } else {
+                    self.qc_op_idx += 1;
+                    self.qc_sub_idx = 0;
+                }
             }
-            QcRunKind::Insert { .. } => {
+            QcRunKind::Insert { rem } => {
                 if self.q_pos > self.win_start && self.q_pos <= self.win_end {
                     self.out
                         .push(decode_sub_rank(ref_aa, rank).to_ascii_lower());
                 }
+                if rem > 1 {
+                    self.qc_sub_idx += 1;
+                } else {
+                    self.qc_op_idx += 1;
+                    self.qc_sub_idx = 0;
+                }
             }
         }
-        self.advance_qc_by(1);
         Ok(())
     }
 

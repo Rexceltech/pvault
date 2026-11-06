@@ -228,6 +228,28 @@ pub(super) fn count_pairwise_mismatches_and_shared_wasm_simd128(
     (mismatches, shared)
 }
 
+/// Counts `(shared_non_gap, matches)` across two `.a3m` reference-column slices (using `b'-'` as gap)
+/// via cross-ISA SIMD [`count_pairwise_mismatches_and_shared`] (`INV-W5-SIMD-A3M-SLAB-1`).
+#[inline]
+#[must_use]
+pub fn count_shared_non_gap_and_matches(a: &[u8], b: &[u8]) -> (usize, usize) {
+    let (mismatches, shared) = count_pairwise_mismatches_and_shared(a, b, b'-');
+    let shared_usize = shared as usize;
+    let matches_usize = shared.saturating_sub(mismatches) as usize;
+    (shared_usize, matches_usize)
+}
+
+/// Computes the rounded-down percentage identity (`0..=100`) across shared non-gap (`!= b'-'`)
+/// columns of two `.a3m` reference-column slices (`INV-W5-SIMD-A3M-SLAB-1`).
+#[inline]
+#[must_use]
+pub fn a3m_match_identity_pct(a: &[u8], b: &[u8]) -> u8 {
+    let (shared, matches) = count_shared_non_gap_and_matches(a, b);
+    (matches * 100)
+        .checked_div(shared)
+        .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100))
+}
+
 // ============================================================================
 // Cross-ISA Fast Match-Run Prefix Length (`first_mismatch_offset`)
 // ============================================================================

@@ -189,11 +189,36 @@ pub(super) const RESIDUE_ASCII_UPPER_LUT: [u8; 32] = {
     lut
 };
 
+pub(super) const RESIDUE_ASCII_LOWER_LUT: [u8; 32] = {
+    let mut lut = [b'x'; 32];
+    let mut i = 0usize;
+    while i < Residue::COUNT {
+        lut[i] = Residue::ALL[i].to_ascii_lower();
+        i += 1;
+    }
+    lut
+};
+
 /// Appends the uppercase ASCII representation (`'A'..='Z'`) of `residues` to `out` in a single
 /// pass without redundant zero-initialization or per-residue `Vec::push` capacity checks.
 ///
 /// Uses 16-byte vector table lookups on `x86_64` `AVX2` (`_mm_shuffle_epi8` + `_mm_blendv_epi8`)
 /// and `aarch64` `NEON` (`vqtbl2q_u8`), with a scalar LUT tail for remaining residues.
+#[inline]
+pub fn extend_residues_ascii_upper(out: &mut Vec<u8>, residues: &[Residue]) {
+    extend_residues_with_lut32(out, residues, &RESIDUE_ASCII_UPPER_LUT);
+}
+
+/// Appends the lowercase ASCII representation (`'a'..='z'`) of `residues` to `out` in a single
+/// pass without redundant zero-initialization or per-residue `Vec::push` capacity checks.
+///
+/// Uses 16-byte vector table lookups on `x86_64` `AVX2` (`_mm_shuffle_epi8` + `_mm_blendv_epi8`)
+/// and `aarch64` `NEON` (`vqtbl2q_u8`), with a scalar LUT tail for remaining residues.
+#[inline]
+pub fn extend_residues_ascii_lower(out: &mut Vec<u8>, residues: &[Residue]) {
+    extend_residues_with_lut32(out, residues, &RESIDUE_ASCII_LOWER_LUT);
+}
+
 #[inline]
 #[cfg_attr(
     all(target_arch = "x86_64", target_feature = "avx2"),
@@ -202,7 +227,7 @@ pub(super) const RESIDUE_ASCII_UPPER_LUT: [u8; 32] = {
         reason = "_mm_loadu_si128 and _mm_storeu_si128 support arbitrary unaligned byte addresses"
     )
 )]
-pub fn extend_residues_ascii_upper(out: &mut Vec<u8>, residues: &[Residue]) {
+fn extend_residues_with_lut32(out: &mut Vec<u8>, residues: &[Residue], lut: &[u8; 32]) {
     let n = residues.len();
     if n == 0 {
         return;
@@ -227,9 +252,8 @@ pub fn extend_residues_ascii_upper(out: &mut Vec<u8>, residues: &[Residue]) {
                 __m128i, _mm_blendv_epi8, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_set1_epi8,
                 _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8,
             };
-            let lut_lo = _mm_loadu_si128(RESIDUE_ASCII_UPPER_LUT.as_ptr().cast::<__m128i>());
-            let lut_hi =
-                _mm_loadu_si128(RESIDUE_ASCII_UPPER_LUT.as_ptr().add(16).cast::<__m128i>());
+            let lut_lo = _mm_loadu_si128(lut.as_ptr().cast::<__m128i>());
+            let lut_hi = _mm_loadu_si128(lut.as_ptr().add(16).cast::<__m128i>());
             let v15 = _mm_set1_epi8(15);
             let v16 = _mm_set1_epi8(16);
             while i + 16 <= n {
@@ -246,10 +270,7 @@ pub fn extend_residues_ascii_upper(out: &mut Vec<u8>, residues: &[Residue]) {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
             use core::arch::aarch64::{uint8x16x2_t, vld1q_u8, vqtbl2q_u8, vst1q_u8};
-            let tbl = uint8x16x2_t(
-                vld1q_u8(RESIDUE_ASCII_UPPER_LUT.as_ptr()),
-                vld1q_u8(RESIDUE_ASCII_UPPER_LUT.as_ptr().add(16)),
-            );
+            let tbl = uint8x16x2_t(vld1q_u8(lut.as_ptr()), vld1q_u8(lut.as_ptr().add(16)));
             while i + 16 <= n {
                 let v = vld1q_u8(sp.add(i));
                 vst1q_u8(dst.add(i), vqtbl2q_u8(tbl, v));
@@ -259,7 +280,7 @@ pub fn extend_residues_ascii_upper(out: &mut Vec<u8>, residues: &[Residue]) {
 
         while i < n {
             let b = *src.get_unchecked(i);
-            *dst.add(i) = RESIDUE_ASCII_UPPER_LUT[usize::from(b & 31)];
+            *dst.add(i) = lut[usize::from(b & 31)];
             i += 1;
         }
         out.set_len(start + n);

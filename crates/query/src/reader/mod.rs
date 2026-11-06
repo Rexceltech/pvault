@@ -23,7 +23,9 @@ pub use epistasis::{
 };
 pub use export::{
     ClusterBlockContext, ExportedA3mRow, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,
-    MsaSubsamplingMode, VaultExportExt, format_exported_a3m_bytes, subsample_exported_a3m_rows,
+    MsaSubsamplingMode, VaultExportExt, compute_projected_a3m_cov_and_qid,
+    compute_stratified_cluster_quotas, format_exported_a3m_bytes, select_coverage_aware_range_ids,
+    select_strided_range_ids, select_strided_slice_ids, subsample_exported_a3m_rows,
 };
 pub use lookup::{
     ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,
