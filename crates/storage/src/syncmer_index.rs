@@ -1429,20 +1429,16 @@ impl SyncmerThreadScratch {
                 continue;
             }
             let w = run.weight.get();
-            let first_val = StampedSyncmerScore::first_hit(gen_prefix, w);
             for &local_cid in run.local_ids {
                 let idx = usize::from(local_cid);
                 let raw = entries[idx].0;
                 let diff = raw ^ gen_prefix;
-                if diff < 256 {
-                    qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
-                    q_len += usize::from(diff < 128);
-                    let multi_low =
-                        ((raw as u8) | PackedSyncmerScore::MULTI_HIT_MASK).saturating_add(w);
-                    entries[idx] = StampedSyncmerScore(gen_prefix | u16::from(multi_low));
-                } else {
-                    entries[idx] = first_val;
-                }
+                qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
+                q_len += usize::from(diff < 128);
+                let same_gen_mask = u8::from(diff < 256).wrapping_neg();
+                let base_low = ((raw as u8) | PackedSyncmerScore::MULTI_HIT_MASK) & same_gen_mask;
+                let new_low = base_low.saturating_add(w);
+                entries[idx] = StampedSyncmerScore(gen_prefix | u16::from(new_low));
             }
         }
 

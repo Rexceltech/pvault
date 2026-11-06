@@ -2366,6 +2366,14 @@ impl MetadataIndex {
         })
     }
 
+    /// Returns the serialized byte length of the `RoaringBitmap` for `bucket` in $O(1)$ time
+    /// without deserializing it (`INV-LENGTH-BUCKET-PARTITION`).
+    #[inline]
+    #[must_use]
+    pub fn length_bitmap_byte_len(&self, bucket: LengthBucket) -> usize {
+        self.data.length_bitmap_spans[bucket.as_usize()].len()
+    }
+
     /// Returns the `RoaringBitmap` for a [`ProteinExistence`] level (`0..=5`, lazily deserialized on first access).
     #[inline]
     #[must_use]

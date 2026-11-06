@@ -750,6 +750,23 @@ impl<S: VaultStorage> VaultService<S> {
             return counts;
         }
         let meta_index = reader.metadata();
+        if bitmap.max().is_none_or(|m| m < meta_index.num_seqs()) {
+            let max_b_idx = (0..LengthBucket::COUNT)
+                .max_by_key(|&b_idx| meta_index.length_bitmap_byte_len(LengthBucket::ALL[b_idx]))
+                .unwrap_or(1);
+            counts
+                .par_iter_mut()
+                .enumerate()
+                .filter(|&(b_idx, _)| b_idx != max_b_idx)
+                .for_each(|(b_idx, slot)| {
+                    let bucket_bm = meta_index.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+                    *slot = u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
+                });
+            let other_sum: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+            counts[max_b_idx] =
+                u32::try_from(bitmap.len().saturating_sub(other_sum)).unwrap_or(u32::MAX);
+            return counts;
+        }
         counts.par_iter_mut().enumerate().for_each(|(b_idx, slot)| {
             let bucket_bm = meta_index.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
             *slot = u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);

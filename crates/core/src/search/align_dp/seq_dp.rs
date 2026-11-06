@@ -218,17 +218,18 @@ fn score_pass1_seq_uniform_i16(
     let query_len = query.len();
     let centroid_len = centroid.len();
     let stride = centroid_len + 1;
+    let padded_stride = stride + 16;
 
     scratch.h_row_i16.clear();
-    scratch.h_row_i16.resize(stride, NEG_INF_I16);
+    scratch.h_row_i16.resize(padded_stride, NEG_INF_I16);
     scratch.f_row_i16.clear();
-    scratch.f_row_i16.resize(stride, NEG_INF_I16);
+    scratch.f_row_i16.resize(padded_stride, NEG_INF_I16);
 
-    let h_row = &mut scratch.h_row_i16[..stride];
-    let f_row = &mut scratch.f_row_i16[..stride];
+    let h_row = &mut scratch.h_row_i16[..padded_stride];
+    let f_row = &mut scratch.f_row_i16[..padded_stride];
     let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
     let overhang = OverhangMode::for_lengths(query_len, centroid_len);
-    init_score_only_first_row_i16(h_row, centroid_len, overhang);
+    init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
 
     for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
         let is_last_q = q_idx + 1 == query_len;

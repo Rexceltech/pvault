@@ -911,7 +911,6 @@ const _: () = assert!(core::mem::size_of::<MultiKmerPosting>() == 4);
 pub struct MultiQueryKmerScorer {
     has_short_bypass: bool,
     query_lens: Vec<u16>,
-    union_e3_bits: Box<[u64; Exact3Mer::BITSET_WORDS]>,
     union_m5_bits: Box<[u64; Murphy5Mer::BITSET_WORDS]>,
     e3_masks_lo: Box<[u16]>,
     e3_masks_hi: Option<Box<[u16]>>,
@@ -1034,7 +1033,6 @@ impl MultiQueryKmerScorer {
         }
 
         let query_lens: Vec<u16> = indexed.iter().map(|ix| ix.query_len.get()).collect();
-        let mut union_e3_bits = Box::new([0u64; Exact3Mer::BITSET_WORDS]);
         let mut union_m5_bits = Box::new([0u64; Murphy5Mer::BITSET_WORDS]);
         let mut e3_masks_lo = vec![0u16; Exact3Mer::SPACE].into_boxed_slice();
         let mut e3_masks_hi =
@@ -1047,7 +1045,6 @@ impl MultiQueryKmerScorer {
                     if word == 0 {
                         continue;
                     }
-                    union_e3_bits[w_idx] |= word;
                     let base_kmer = w_idx << 6;
                     let mut rem = word;
                     while rem != 0 {
@@ -1062,7 +1059,6 @@ impl MultiQueryKmerScorer {
                     if word == 0 {
                         continue;
                     }
-                    union_e3_bits[w_idx] |= word;
                     let base_kmer = w_idx << 6;
                     let mut rem = word;
                     while rem != 0 {
@@ -1079,7 +1075,6 @@ impl MultiQueryKmerScorer {
         Self {
             has_short_bypass,
             query_lens,
-            union_e3_bits,
             union_m5_bits,
             e3_masks_lo,
             e3_masks_hi,
@@ -1268,13 +1263,10 @@ impl MultiQueryKmerScorer {
 
     #[inline]
     fn record_e3_hit(&self, e3: Exact3Mer, state: &mut MultiKmerScanState<'_>) {
-        let (w, mask) = e3.word_and_mask();
-        if (self.union_e3_bits[w] & mask) != 0 {
-            let idx = e3.0 as usize;
-            state.e3_lo.accumulate_mask(self.e3_masks_lo[idx]);
-            if let Some(ref hi_masks) = self.e3_masks_hi {
-                state.e3_hi.accumulate_mask(hi_masks[idx]);
-            }
+        let idx = e3.0 as usize;
+        state.e3_lo.accumulate_mask(self.e3_masks_lo[idx]);
+        if let Some(ref hi_masks) = self.e3_masks_hi {
+            state.e3_hi.accumulate_mask(hi_masks[idx]);
         }
     }
 

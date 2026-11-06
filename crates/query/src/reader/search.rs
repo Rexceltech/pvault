@@ -919,7 +919,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             extract_open_syncmers_residues(self.query, &mut query_buckets);
         }
 
-        let csrs = extract_pass2_seed_and_cohort_bucket_csrs(seed_centroids);
+        let csrs = extract_pass2_seed_and_cohort_bucket_csrs(
+            seed_centroids,
+            shortlist_spec
+                .tier
+                .is_pass3_frontier()
+                .then_some(shortlist_spec.frontier_seed_positions),
+        );
         let syncmer_indices: Vec<usize> = if shortlist_spec.tier.is_pass3_frontier() {
             select_strided_indices(
                 shortlist_spec.frontier_seed_positions.len(),
@@ -960,11 +966,10 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         }
         for &idx in &syncmer_indices {
             let (s, e) = (csrs.seed_offsets[idx], csrs.seed_offsets[idx + 1]);
-            let s_len = seed_centroids[idx].residues.len();
             push_or_merge_pass2_syncmer_spec(
                 &mut specs,
                 &mut weights,
-                mk_pass2_syncmer_spec(&csrs.seed_data[s..e], s_len, seen_clusters),
+                mk_pass2_syncmer_spec(&csrs.seed_data[s..e], q_len, seen_clusters),
                 2,
             );
         }
@@ -1405,22 +1410,31 @@ struct Pass2BucketCsrs {
 
 fn extract_pass2_seed_and_cohort_bucket_csrs(
     seed_centroids: &[SeedCentroidEntry],
+    frontier_indices: Option<&[usize]>,
 ) -> Pass2BucketCsrs {
     let mut seed_offsets: Vec<usize> = Vec::with_capacity(seed_centroids.len() + 1);
     let mut seed_data: Vec<SyncmerBucketId> = Vec::with_capacity(seed_centroids.len() * 64);
     let mut tmp_buckets: Vec<SyncmerBucketId> = Vec::with_capacity(128);
     seed_offsets.push(0);
-    for seed in seed_centroids {
-        extract_open_syncmers_residues(&seed.residues, &mut tmp_buckets);
-        seed_data.extend_from_slice(&tmp_buckets);
+    for (idx, seed) in seed_centroids.iter().enumerate() {
+        if frontier_indices.is_none_or(|f| f.binary_search(&idx).is_ok()) {
+            extract_open_syncmers_residues(&seed.residues, &mut tmp_buckets);
+            seed_data.extend_from_slice(&tmp_buckets);
+        }
         seed_offsets.push(seed_data.len());
     }
 
-    let all_seed_indices: Vec<usize> = (0..seed_centroids.len()).collect();
+    let default_indices: Vec<usize>;
+    let active_indices: &[usize] = if let Some(f) = frontier_indices {
+        f
+    } else {
+        default_indices = (0..seed_centroids.len()).collect();
+        &default_indices
+    };
     let mut cohort_offsets: Vec<usize> = Vec::with_capacity(16);
     let mut cohort_data: Vec<SyncmerBucketId> = Vec::with_capacity(2048);
     cohort_offsets.push(0);
-    for cohort in all_seed_indices.chunks(MAX_PASS2_COHORT_SIZE) {
+    for cohort in active_indices.chunks(MAX_PASS2_COHORT_SIZE) {
         if cohort.len() < 2 {
             continue;
         }
@@ -1435,12 +1449,12 @@ fn extract_pass2_seed_and_cohort_bucket_csrs(
         cohort_offsets.push(cohort_data.len());
     }
     let num_cohorts = cohort_offsets.len() - 1;
-    let has_family_cohort = all_seed_indices.len() > MAX_PASS2_COHORT_SIZE;
+    let has_family_cohort = active_indices.len() > MAX_PASS2_COHORT_SIZE;
     if has_family_cohort {
         build_seed_cohort_buckets_from_csr(
             &seed_offsets,
             &seed_data,
-            &all_seed_indices,
+            active_indices,
             MAX_PASS2_COHORT_BUCKETS * 2,
             &mut tmp_buckets,
         );

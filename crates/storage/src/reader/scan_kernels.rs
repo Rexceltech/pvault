@@ -12,6 +12,7 @@ use crate::metadata::MonotonicRunBitmap;
 use pvault_core::biophysics::{
     CompiledBiophysPredicate, SoaBiophysView, eval_u16_range_mask64, eval_u16_range_mask64_exact,
 };
+use pvault_core::simd::eval_u32_adj_diff_range_mask64;
 use pvault_core::types::{
     ClusterId, RawClusterMeta, RawSeqEntry, SeqId, SeqLenInterval, ZoneMatch,
 };
@@ -2081,6 +2082,58 @@ fn extend_or_flush_cluster_run(
 }
 
 #[inline]
+fn scan_cluster_block_bounds_simd(
+    block: ClusterDirView<'_>,
+    bounds: ClusterMetaBounds,
+    acc: &mut RoaringRunAccumulator,
+    matched_cluster_count: &mut u64,
+) {
+    let seq_offsets = block.seq_offsets();
+    let centroid_lens = block.centroid_lens();
+    let full_len = bounds.min_centroid_len == 0 && bounds.max_centroid_len == u16::MAX;
+    let mut run_start_seq = 0u32;
+    let mut run_end_seq = 0u32;
+    let mut rel_base = 0usize;
+    while rel_base < block.len() {
+        let n = (block.len() - rel_base).min(64);
+        let len_mask = if full_len {
+            if n == 64 { u64::MAX } else { (1u64 << n) - 1 }
+        } else {
+            eval_u16_range_mask64(
+                &centroid_lens[rel_base..rel_base + n],
+                bounds.min_centroid_len,
+                bounds.max_centroid_len,
+            )
+        };
+        let mut mask = eval_u32_adj_diff_range_mask64(
+            &seq_offsets[rel_base..=rel_base + n],
+            bounds.min_members,
+            bounds.max_members,
+            len_mask,
+        );
+        *matched_cluster_count += u64::from(mask.count_ones());
+        while mask != 0 {
+            let bit_start = mask.trailing_zeros() as usize;
+            let run_len = (mask >> bit_start).trailing_ones() as usize;
+            let first_seq_id = seq_offsets[rel_base + bit_start];
+            let end_seq_id = seq_offsets[rel_base + bit_start + run_len];
+            extend_or_flush_cluster_run(
+                &mut run_start_seq,
+                &mut run_end_seq,
+                first_seq_id,
+                end_seq_id,
+                acc,
+            );
+            mask &= mask.wrapping_add(1u64 << bit_start);
+        }
+        rel_base += n;
+    }
+    if run_start_seq < run_end_seq {
+        acc.push_range(run_start_seq, run_end_seq);
+    }
+}
+
+#[inline]
 fn filter_cluster_slice_full<F>(
     cluster_slice: ClusterDirView<'_>,
     superblocks: &[ClusterSuperblockSummary],
@@ -2117,56 +2170,8 @@ where
                     *matched_cluster_count += 1;
                 }
             }
-        } else if bounds.min_centroid_len == 0 && bounds.max_centroid_len == u16::MAX {
-            let seq_offsets = block.seq_offsets();
-            let mut run_start_seq = 0u32;
-            let mut run_end_seq = 0u32;
-            for rel_idx in 0..block.len() {
-                let first_seq_id = seq_offsets[rel_idx];
-                let end_seq_id = seq_offsets[rel_idx + 1];
-                let member_count = end_seq_id - first_seq_id;
-                if member_count >= bounds.min_members && member_count <= bounds.max_members {
-                    extend_or_flush_cluster_run(
-                        &mut run_start_seq,
-                        &mut run_end_seq,
-                        first_seq_id,
-                        end_seq_id,
-                        acc,
-                    );
-                    *matched_cluster_count += 1;
-                }
-            }
-            if run_start_seq < run_end_seq {
-                acc.push_range(run_start_seq, run_end_seq);
-            }
         } else {
-            let seq_offsets = block.seq_offsets();
-            let centroid_lens = block.centroid_lens();
-            let mut run_start_seq = 0u32;
-            let mut run_end_seq = 0u32;
-            for rel_idx in 0..block.len() {
-                let first_seq_id = seq_offsets[rel_idx];
-                let end_seq_id = seq_offsets[rel_idx + 1];
-                let member_count = end_seq_id - first_seq_id;
-                let centroid_len = centroid_lens[rel_idx];
-                if member_count >= bounds.min_members
-                    && member_count <= bounds.max_members
-                    && centroid_len >= bounds.min_centroid_len
-                    && centroid_len <= bounds.max_centroid_len
-                {
-                    extend_or_flush_cluster_run(
-                        &mut run_start_seq,
-                        &mut run_end_seq,
-                        first_seq_id,
-                        end_seq_id,
-                        acc,
-                    );
-                    *matched_cluster_count += 1;
-                }
-            }
-            if run_start_seq < run_end_seq {
-                acc.push_range(run_start_seq, run_end_seq);
-            }
+            scan_cluster_block_bounds_simd(block, bounds, acc, matched_cluster_count);
         }
     };
 
@@ -2383,7 +2388,7 @@ fn scan_centroid_block_no_residual_pred(
                 block_base_c + rel_base,
                 n,
                 active_mask,
-                ctx.active_zone_pred_mask,
+                u64::MAX,
             );
             let mut rem = alive_mask;
             while rem != 0 {
@@ -2717,10 +2722,21 @@ impl<'a> ZoneCoalesceState<'a> {
         let mut span_matched = false;
         if n > 0 {
             let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-            let some_or_len = (self.window_some_mask | self.window_all_len_mask) & valid_mask;
-            let len_mask = if some_or_len != 0
-                && let Some(iv) = cfg.seq_len_bounds
-            {
+            let some_raw_active = self.window_some_mask & valid_mask;
+            let some_raw_matched = if some_raw_active != 0 {
+                soa.evaluate_chunk64_masked_with_clusters(
+                    cfg.compiled_biophys,
+                    seq_lens,
+                    base,
+                    n,
+                    some_raw_active,
+                    self.cluster_seq_offsets,
+                )
+            } else {
+                0
+            };
+            let need_len = (some_raw_matched | (self.window_all_len_mask & valid_mask)) != 0;
+            let len_mask = if need_len && let Some(iv) = cfg.seq_len_bounds {
                 let lo = iv.min();
                 let hi = iv.max();
                 if let Some(chunk) = seq_lens.get(base..).and_then(|s| s.first_chunk::<64>()) {
@@ -2732,20 +2748,7 @@ impl<'a> ZoneCoalesceState<'a> {
                 valid_mask
             };
 
-            let some_active = self.window_some_mask & len_mask;
-            let some_matched = if some_active != 0 {
-                soa.evaluate_chunk64_masked_with_clusters(
-                    cfg.compiled_biophys,
-                    seq_lens,
-                    base,
-                    n,
-                    some_active,
-                    self.cluster_seq_offsets,
-                )
-            } else {
-                0
-            };
-
+            let some_matched = some_raw_matched & len_mask;
             let all_len_matched = self.window_all_len_mask & len_mask;
             let final_mask =
                 some_matched | all_len_matched | (self.window_all_uncond_mask & valid_mask);
@@ -2876,6 +2879,41 @@ impl<'a> ZoneCoalesceState<'a> {
             }
             self.window_base = first_base;
         }
+        if end_seq - start_seq == run_len {
+            let first_end = end_seq.min(first_base + 64);
+            let first_mask = subwindow64_mask(start_seq - first_base, first_end - first_base);
+            self.window_some_mask |= first_mask;
+            self.window_cluster_ends |= first_mask;
+            if first_end < end_seq {
+                let _ = self.flush_all(soa, seq_lens, cfg);
+                self.window_base = first_end;
+                let second_len = end_seq - first_end;
+                let second_mask = if second_len == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << second_len) - 1
+                };
+                self.window_some_mask |= second_mask;
+                self.window_cluster_ends |= second_mask;
+            }
+            return;
+        }
+        if end_seq <= first_base + 64 {
+            let run_mask = subwindow64_mask(start_seq - first_base, end_seq - first_base);
+            let end_bits = if run_len == 1 {
+                1u64 << ((end_seq - 1) & 63)
+            } else {
+                let mut bits = 0u64;
+                for &c_end in &c_block_seq_offsets[rel_start + 1..=rel_start + run_len] {
+                    bits |= 1u64 << ((c_end as usize - 1) & 63);
+                }
+                bits
+            };
+            self.window_some_mask |= run_mask;
+            self.window_cluster_ends |= end_bits;
+            self.window_cluster_interior |= run_mask ^ end_bits;
+            return;
+        }
         for i in 0..run_len {
             let c_start = c_block_seq_offsets[rel_start + i] as usize;
             let c_end = (c_block_seq_offsets[rel_start + i + 1] as usize).min(seq_lens.len());
@@ -2991,21 +3029,12 @@ where
         if len_mask == 0 {
             return 0;
         }
-        let seq_offsets = c_block.seq_offsets();
-        let min_m = bounds.min_members;
-        let max_m = bounds.max_members;
-        let mut rem = len_mask;
-        let mut out = 0u64;
-        while rem != 0 {
-            let bit = rem.trailing_zeros() as usize;
-            rem &= rem - 1;
-            let rel_idx = rel_base + bit;
-            let member_count = seq_offsets[rel_idx + 1] - seq_offsets[rel_idx];
-            if member_count >= min_m && member_count <= max_m {
-                out |= 1u64 << bit;
-            }
-        }
-        return out;
+        return eval_u32_adj_diff_range_mask64(
+            &c_block.seq_offsets()[rel_base..=rel_base + n],
+            bounds.min_members,
+            bounds.max_members,
+            len_mask,
+        );
     }
     let mut m = 0u64;
     for i in 0..n {

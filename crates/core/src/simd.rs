@@ -2222,6 +2222,170 @@ pub fn eval_u16_range_mask64(slice: &[u16], lo: u16, hi: u16) -> u64 {
     mask
 }
 
+/// Scalar reference implementation for [`eval_u32_adj_diff_range_mask64`].
+///
+/// Evaluates `lo <= offsets[i + 1].wrapping_sub(offsets[i]) <= hi` for `i in 0..64` (bounded by
+/// `offsets.len().saturating_sub(1)`) on active bits of `active_mask` (`INV-SIMD-ADJ-DIFF-64`).
+#[inline]
+#[must_use]
+pub const fn eval_u32_adj_diff_range_mask64_scalar(
+    offsets: &[u32],
+    lo: u32,
+    hi: u32,
+    active_mask: u64,
+) -> u64 {
+    if lo > hi || active_mask == 0 || offsets.len() < 2 {
+        return 0;
+    }
+    let avail = offsets.len() - 1;
+    let n = if avail < 64 { avail } else { 64 };
+    let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let mut rem = active_mask & valid_mask;
+    if lo == 0 && hi == u32::MAX {
+        return rem;
+    }
+    let span = hi.wrapping_sub(lo);
+    let mut out = 0u64;
+    while rem != 0 {
+        let i = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let diff = offsets[i + 1].wrapping_sub(offsets[i]);
+        if diff.wrapping_sub(lo) <= span {
+            out |= 1u64 << i;
+        }
+    }
+    out
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 supports arbitrary unaligned byte addresses"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "_mm256_movemask_ps returns an 8-bit mask in 0..=255, which fits losslessly in u8"
+)]
+fn eval_u32_adj_diff_range_mask64_exact_avx2(
+    offsets: &[u32; 65],
+    lo: u32,
+    hi: u32,
+    active_mask: u64,
+) -> u64 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_castsi256_ps, _mm256_cmpgt_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_set1_epi32, _mm256_sub_epi32,
+    };
+
+    const SIGN_BIT: u32 = 0x8000_0000;
+    let ptr = offsets.as_ptr();
+    let span = hi.wrapping_sub(lo);
+    // SAFETY: `avx2` is enabled on this target. `offsets` is `&[u32; 65]`, so for every `k in 0..8`
+    // (`base = k * 8 <= 56`), `ptr.add(base)` and `ptr.add(base + 1)` each address 8 initialized `u32` lanes.
+    unsafe {
+        let v_lo_biased = _mm256_set1_epi32((lo ^ SIGN_BIT).cast_signed());
+        let v_span_biased = _mm256_set1_epi32((span ^ SIGN_BIT).cast_signed());
+        let mut out = 0u64;
+        let mut k = 0usize;
+        while k < 8 {
+            let oct_active = (active_mask >> (k * 8)) as u8;
+            if oct_active != 0 {
+                let base = k * 8;
+                let v_cur = _mm256_loadu_si256(ptr.add(base).cast::<__m256i>());
+                let v_next = _mm256_loadu_si256(ptr.add(base + 1).cast::<__m256i>());
+                let v_diff = _mm256_sub_epi32(v_next, v_cur);
+                let v_u = _mm256_sub_epi32(v_diff, v_lo_biased);
+                let v_out = _mm256_cmpgt_epi32(v_u, v_span_biased);
+                let out_bits = _mm256_movemask_ps(_mm256_castsi256_ps(v_out)).cast_unsigned() as u8;
+                let in_bits = (!out_bits) & oct_active;
+                out |= u64::from(in_bits) << (k * 8);
+            }
+            k += 1;
+        }
+        out
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "v128_load supports arbitrary unaligned byte addresses"
+)]
+fn eval_u32_adj_diff_range_mask64_exact_wasm(
+    offsets: &[u32; 65],
+    lo: u32,
+    hi: u32,
+    active_mask: u64,
+) -> u64 {
+    use core::arch::wasm32::{i32x4_bitmask, i32x4_sub, u32x4_le, u32x4_splat, v128, v128_load};
+
+    let ptr = offsets.as_ptr();
+    let v_lo = u32x4_splat(lo);
+    let v_span = u32x4_splat(hi.wrapping_sub(lo));
+    let mut out = 0u64;
+    let mut q = 0usize;
+    // SAFETY: `offsets` is `&[u32; 65]`, so for every `q in 0..16` (`base = q * 4 <= 60`),
+    // `ptr.add(base)` and `ptr.add(base + 1)` each address 4 initialized `u32` lanes.
+    unsafe {
+        while q < 16 {
+            let nib_active = ((active_mask >> (q * 4)) as u8) & 0x0F;
+            if nib_active != 0 {
+                let base = q * 4;
+                let v_cur = v128_load(ptr.add(base).cast::<v128>());
+                let v_next = v128_load(ptr.add(base + 1).cast::<v128>());
+                let v_diff = i32x4_sub(v_next, v_cur);
+                let v_u = i32x4_sub(v_diff, v_lo);
+                let in_bits = i32x4_bitmask(u32x4_le(v_u, v_span)) & nib_active;
+                out |= u64::from(in_bits) << (q * 4);
+            }
+            q += 1;
+        }
+    }
+    out
+}
+
+/// Evaluates `lo <= offsets[i + 1].wrapping_sub(offsets[i]) <= hi` across up to 64 adjacent `u32`
+/// pairs in `offsets`, gated by `active_mask` (`INV-SIMD-ADJ-DIFF-64`).
+///
+/// - On `x86_64` with `avx2`, evaluates 8 adjacent differences per `__m256i` octet, skipping
+///   inactive octets where `((active_mask >> (k * 8)) as u8) == 0`.
+/// - On `wasm32` with `simd128`, evaluates 4 adjacent differences per `v128` nibble, skipping
+///   inactive nibbles.
+#[inline]
+#[must_use]
+pub fn eval_u32_adj_diff_range_mask64(offsets: &[u32], lo: u32, hi: u32, active_mask: u64) -> u64 {
+    if lo > hi || active_mask == 0 || offsets.len() < 2 {
+        return 0;
+    }
+    if lo == 0 && hi == u32::MAX {
+        let n = (offsets.len() - 1).min(64);
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        return active_mask & valid_mask;
+    }
+    if let Some(chunk65) = offsets.first_chunk::<65>() {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            return eval_u32_adj_diff_range_mask64_exact_avx2(chunk65, lo, hi, active_mask);
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            return eval_u32_adj_diff_range_mask64_exact_wasm(chunk65, lo, hi, active_mask);
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            return eval_u32_adj_diff_range_mask64_scalar(chunk65, lo, hi, active_mask);
+        }
+    }
+    eval_u32_adj_diff_range_mask64_scalar(offsets, lo, hi, active_mask)
+}
+
 /// Scalar reference implementation for [`eval_u8_coupled_lut32_ge_mask64`].
 #[inline]
 #[must_use]
@@ -3589,6 +3753,132 @@ unsafe fn kogge_stone_e_scan_i16_avx2(
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+struct Avx2RowConstsI16 {
+    lut_lo: core::arch::x86_64::__m128i,
+    lut_hi: core::arch::x86_64::__m128i,
+    v16: core::arch::x86_64::__m128i,
+    v_gap_open: core::arch::x86_64::__m256i,
+    v_gap_ext: core::arch::x86_64::__m256i,
+    v_e_open: core::arch::x86_64::__m256i,
+    v_e_ext: core::arch::x86_64::__m256i,
+    v_2e_ext: core::arch::x86_64::__m256i,
+    v_4e_ext: core::arch::x86_64::__m256i,
+    v_8e_ext: core::arch::x86_64::__m256i,
+    v_neg_inf: core::arch::x86_64::__m256i,
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+impl Avx2RowConstsI16 {
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "_mm_loadu_si128 supports arbitrary unaligned byte addresses"
+    )]
+    unsafe fn try_new(params: ScoreOnlySimdRowParamsI16<'_>) -> Option<Self> {
+        use core::arch::x86_64::{
+            __m128i, _mm_add_epi8, _mm_adds_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128,
+            _mm_movemask_epi8, _mm_set1_epi8, _mm_srli_si128, _mm256_set1_epi16,
+        };
+        const _: () = assert!(Residue::COUNT == 26);
+        let scores_ptr = params.scores_q.as_ptr();
+        // SAFETY: `target_feature = "avx2"` is enabled; `scores_q` has 26 bytes so offsets 0 and 10 are in-bounds.
+        unsafe {
+            let lut_lo_raw = _mm_loadu_si128(scores_ptr.cast::<__m128i>());
+            let lut_hi_raw =
+                _mm_srli_si128::<6>(_mm_loadu_si128(scores_ptr.add(10).cast::<__m128i>()));
+            let v_bias8 = _mm_set1_epi8(params.q_bias);
+            let lut_lo = _mm_add_epi8(lut_lo_raw, v_bias8);
+            let lut_hi = _mm_add_epi8(lut_hi_raw, v_bias8);
+            let no_overflow_lo = _mm_cmpeq_epi8(lut_lo, _mm_adds_epi8(lut_lo_raw, v_bias8));
+            let no_overflow_hi = _mm_cmpeq_epi8(lut_hi, _mm_adds_epi8(lut_hi_raw, v_bias8));
+            if _mm_movemask_epi8(_mm_and_si128(no_overflow_lo, no_overflow_hi)) != 0xFFFF {
+                return None;
+            }
+            Some(Self {
+                lut_lo,
+                lut_hi,
+                v16: _mm_set1_epi8(16),
+                v_gap_open: _mm256_set1_epi16(params.gap_open),
+                v_gap_ext: _mm256_set1_epi16(params.gap_ext),
+                v_e_open: _mm256_set1_epi16(params.e_open),
+                v_e_ext: _mm256_set1_epi16(params.e_ext),
+                v_2e_ext: _mm256_set1_epi16(params.e_ext.saturating_mul(2)),
+                v_4e_ext: _mm256_set1_epi16(params.e_ext.saturating_mul(4)),
+                v_8e_ext: _mm256_set1_epi16(params.e_ext.saturating_mul(8)),
+                v_neg_inf: _mm256_set1_epi16(params.neg_inf),
+            })
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 and _mm256_storeu_si256 support arbitrary unaligned byte addresses"
+)]
+unsafe fn step_avx2_i16_block16(
+    c_bytes: core::arch::x86_64::__m128i,
+    h_ptr_col: *mut i16,
+    f_ptr_col: *mut i16,
+    v_prev_h_up: &mut core::arch::x86_64::__m256i,
+    v_e_prev: &mut core::arch::x86_64::__m256i,
+    consts: &Avx2RowConstsI16,
+) -> (core::arch::x86_64::__m256i, core::arch::x86_64::__m256i) {
+    use core::arch::x86_64::{
+        __m256i, _mm_blendv_epi8, _mm_shuffle_epi8, _mm_sub_epi8, _mm256_adds_epi16,
+        _mm256_alignr_epi8, _mm256_cvtepi8_epi16, _mm256_loadu_si256, _mm256_max_epi16,
+        _mm256_permute2x128_si256, _mm256_storeu_si256,
+    };
+
+    // SAFETY: Caller guarantees `target_feature = "avx2"` is enabled and `h_ptr_col` and `f_ptr_col`
+    // each point to at least 16 writable `i16` elements (`32` bytes).
+    unsafe {
+        let h_up = _mm256_loadu_si256(h_ptr_col.cast::<__m256i>());
+        let h_diag =
+            _mm256_alignr_epi8::<14>(h_up, _mm256_permute2x128_si256::<0x21>(*v_prev_h_up, h_up));
+        *v_prev_h_up = h_up;
+
+        let idx_hi = _mm_sub_epi8(c_bytes, consts.v16);
+        let lo = _mm_shuffle_epi8(consts.lut_lo, c_bytes);
+        let hi = _mm_shuffle_epi8(consts.lut_hi, idx_hi);
+        let sub_i8 = _mm_blendv_epi8(hi, lo, idx_hi);
+        let v_sub = _mm256_cvtepi8_epi16(sub_i8);
+
+        let f_prev = _mm256_loadu_si256(f_ptr_col.cast::<__m256i>());
+        let f_curr = _mm256_max_epi16(
+            _mm256_adds_epi16(f_prev, consts.v_gap_ext),
+            _mm256_adds_epi16(h_up, consts.v_gap_open),
+        );
+        _mm256_storeu_si256(f_ptr_col.cast::<__m256i>(), f_curr);
+
+        let diag = _mm256_adds_epi16(h_diag, v_sub);
+        let v_curr = _mm256_max_epi16(diag, f_curr);
+        let v_open = _mm256_adds_epi16(v_curr, consts.v_e_open);
+        let e_vec = kogge_stone_e_scan_i16_avx2(
+            v_open,
+            *v_e_prev,
+            consts.v_e_ext,
+            consts.v_2e_ext,
+            consts.v_4e_ext,
+            consts.v_8e_ext,
+            consts.v_neg_inf,
+        );
+
+        let h_curr = _mm256_max_epi16(v_curr, e_vec);
+        _mm256_storeu_si256(h_ptr_col.cast::<__m256i>(), h_curr);
+
+        *v_e_prev = _mm256_max_epi16(
+            _mm256_adds_epi16(e_vec, consts.v_e_ext),
+            _mm256_adds_epi16(h_curr, consts.v_e_open),
+        );
+        (e_vec, h_curr)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
 #[expect(
     clippy::cast_ptr_alignment,
@@ -3604,19 +3894,12 @@ fn step_score_only_row_uniform_i16_avx2(
     state: &mut ScoreOnlySimdRowStateI16<'_>,
 ) {
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm_add_epi8, _mm_adds_epi8, _mm_and_si128, _mm_blendv_epi8,
-        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, _mm_shuffle_epi8,
-        _mm_srli_si128, _mm_sub_epi8, _mm256_adds_epi16, _mm256_alignr_epi8, _mm256_cvtepi8_epi16,
-        _mm256_extract_epi16, _mm256_loadu_si256, _mm256_max_epi16, _mm256_permute2x128_si256,
-        _mm256_set1_epi16, _mm256_storeu_si256,
+        __m128i, __m256i, _mm_loadu_si128, _mm256_extract_epi16, _mm256_set1_epi16,
+        _mm256_storeu_si256,
     };
 
-    const _: () = assert!(Residue::COUNT == 26);
-
-    let inner_len = centroid_inner
-        .len()
-        .min(state.h_row.len().saturating_sub(1))
-        .min(state.f_row.len().saturating_sub(1));
+    let row_cap = state.h_row.len().min(state.f_row.len());
+    let inner_len = centroid_inner.len().min(row_cap.saturating_sub(1));
     if inner_len == 0 {
         return;
     }
@@ -3626,93 +3909,67 @@ fn step_score_only_row_uniform_i16_avx2(
     let mut h_left = state.h_left;
     let mut c = 0usize;
 
-    if inner_len >= 16 {
+    if inner_len >= 16 || row_cap >= 17 {
         let simd_end = inner_len & !15;
         let c_u8 = residue_slice_as_u8(&centroid_inner[..inner_len]);
         let c_ptr = c_u8.as_ptr();
         let h_ptr = state.h_row.as_mut_ptr();
         let f_ptr = state.f_row.as_mut_ptr();
-        let scores_ptr = params.scores_q.as_ptr();
 
-        // SAFETY: `target_feature = "avx2"` is enabled; `scores_q` has 26 bytes so offsets 0 and 10 are in-bounds.
+        // SAFETY: `target_feature = "avx2"` is enabled; `h_ptr` and `f_ptr` bounds are checked against `row_cap`.
         unsafe {
-            let lut_lo_raw = _mm_loadu_si128(scores_ptr.cast::<__m128i>());
-            let lut_hi_raw =
-                _mm_srli_si128::<6>(_mm_loadu_si128(scores_ptr.add(10).cast::<__m128i>()));
-            let v_bias8 = _mm_set1_epi8(params.q_bias);
-            let lut_lo = _mm_add_epi8(lut_lo_raw, v_bias8);
-            let lut_hi = _mm_add_epi8(lut_hi_raw, v_bias8);
-            let no_overflow_lo = _mm_cmpeq_epi8(lut_lo, _mm_adds_epi8(lut_lo_raw, v_bias8));
-            let no_overflow_hi = _mm_cmpeq_epi8(lut_hi, _mm_adds_epi8(lut_hi_raw, v_bias8));
-            if _mm_movemask_epi8(_mm_and_si128(no_overflow_lo, no_overflow_hi)) == 0xFFFF {
-                let v16 = _mm_set1_epi8(16);
-                let v_gap_open = _mm256_set1_epi16(params.gap_open);
-                let v_gap_ext = _mm256_set1_epi16(params.gap_ext);
-                let v_e_open = _mm256_set1_epi16(params.e_open);
-                let v_e_ext = _mm256_set1_epi16(params.e_ext);
-                let v_2e_ext = _mm256_set1_epi16(params.e_ext.saturating_mul(2));
-                let v_4e_ext = _mm256_set1_epi16(params.e_ext.saturating_mul(4));
-                let v_8e_ext = _mm256_set1_epi16(params.e_ext.saturating_mul(8));
-                let v_neg_inf = _mm256_set1_epi16(params.neg_inf);
-
+            if let Some(consts) = Avx2RowConstsI16::try_new(params) {
                 let e_in0 = select_max_i16(
                     e_val.saturating_add(params.e_ext),
                     h_left.saturating_add(params.e_open),
                 );
                 let mut v_e_prev = _mm256_set1_epi16(e_in0);
                 let mut v_prev_h_up = _mm256_set1_epi16(prev_h_diag);
-                let mut last_e_vec = v_neg_inf;
-                let mut last_h_curr = v_neg_inf;
+                let mut last_e_vec = consts.v_neg_inf;
+                let mut last_h_curr = consts.v_neg_inf;
 
-                // SAFETY: `simd_end = inner_len & !15` and `c < simd_end` with step 16 guarantee `c + 16 <= inner_len`,
-                // and `inner_len <= min(h_row.len() - 1, f_row.len() - 1)` guarantees that `c_ptr.add(c)` has at least
-                // 16 readable bytes (`c..c+16`) and both `h_ptr` and `f_ptr` have at least `c + 17` initialized `i16`
-                // elements (`0..=inner_len`), so unaligned 16-lane loads/stores at `h_ptr.add(c + 1)` and `f_ptr.add(c + 1)`
-                // are strictly in-bounds.
                 while c < simd_end {
-                    let h_up = _mm256_loadu_si256(h_ptr.add(c + 1).cast::<__m256i>());
-                    let h_diag = _mm256_alignr_epi8::<14>(
-                        h_up,
-                        _mm256_permute2x128_si256::<0x21>(v_prev_h_up, h_up),
-                    );
-                    v_prev_h_up = h_up;
-
                     let c_bytes = _mm_loadu_si128(c_ptr.add(c).cast::<__m128i>());
-                    let idx_hi = _mm_sub_epi8(c_bytes, v16);
-                    let lo = _mm_shuffle_epi8(lut_lo, c_bytes);
-                    let hi = _mm_shuffle_epi8(lut_hi, idx_hi);
-                    let sub_i8 = _mm_blendv_epi8(hi, lo, idx_hi);
-                    let v_sub = _mm256_cvtepi8_epi16(sub_i8);
-
-                    let f_prev = _mm256_loadu_si256(f_ptr.add(c + 1).cast::<__m256i>());
-                    let f_curr = _mm256_max_epi16(
-                        _mm256_adds_epi16(f_prev, v_gap_ext),
-                        _mm256_adds_epi16(h_up, v_gap_open),
+                    (last_e_vec, last_h_curr) = step_avx2_i16_block16(
+                        c_bytes,
+                        h_ptr.add(c + 1),
+                        f_ptr.add(c + 1),
+                        &mut v_prev_h_up,
+                        &mut v_e_prev,
+                        &consts,
                     );
-                    _mm256_storeu_si256(f_ptr.add(c + 1).cast::<__m256i>(), f_curr);
-
-                    let diag = _mm256_adds_epi16(h_diag, v_sub);
-                    let v_curr = _mm256_max_epi16(diag, f_curr);
-                    let v_open = _mm256_adds_epi16(v_curr, v_e_open);
-                    let e_vec = kogge_stone_e_scan_i16_avx2(
-                        v_open, v_e_prev, v_e_ext, v_2e_ext, v_4e_ext, v_8e_ext, v_neg_inf,
-                    );
-
-                    let h_curr = _mm256_max_epi16(v_curr, e_vec);
-                    _mm256_storeu_si256(h_ptr.add(c + 1).cast::<__m256i>(), h_curr);
-
-                    v_e_prev = _mm256_max_epi16(
-                        _mm256_adds_epi16(e_vec, v_e_ext),
-                        _mm256_adds_epi16(h_curr, v_e_open),
-                    );
-                    last_e_vec = e_vec;
-                    last_h_curr = h_curr;
                     c += 16;
                 }
 
-                prev_h_diag = _mm256_extract_epi16::<15>(v_prev_h_up) as i16;
-                e_val = _mm256_extract_epi16::<15>(last_e_vec) as i16;
-                h_left = _mm256_extract_epi16::<15>(last_h_curr) as i16;
+                if c < inner_len && row_cap >= c + 17 {
+                    let rem = inner_len - c;
+                    let saved_h_last = *h_ptr.add(inner_len);
+                    let saved_h_end = *h_ptr.add(inner_len + 1);
+                    let saved_f_end = *f_ptr.add(inner_len + 1);
+                    let mut tail_c = [0u8; 16];
+                    core::ptr::copy_nonoverlapping(c_ptr.add(c), tail_c.as_mut_ptr(), rem);
+                    let c_bytes = _mm_loadu_si128(tail_c.as_ptr().cast::<__m128i>());
+                    let (e_vec, _) = step_avx2_i16_block16(
+                        c_bytes,
+                        h_ptr.add(c + 1),
+                        f_ptr.add(c + 1),
+                        &mut v_prev_h_up,
+                        &mut v_e_prev,
+                        &consts,
+                    );
+                    let mut e_lanes = [0i16; 16];
+                    _mm256_storeu_si256(e_lanes.as_mut_ptr().cast::<__m256i>(), e_vec);
+                    *h_ptr.add(inner_len + 1) = saved_h_end;
+                    *f_ptr.add(inner_len + 1) = saved_f_end;
+                    prev_h_diag = saved_h_last;
+                    e_val = e_lanes[rem - 1];
+                    h_left = *h_ptr.add(inner_len);
+                    c = inner_len;
+                } else if c > 0 {
+                    prev_h_diag = _mm256_extract_epi16::<15>(v_prev_h_up) as i16;
+                    e_val = _mm256_extract_epi16::<15>(last_e_vec) as i16;
+                    h_left = _mm256_extract_epi16::<15>(last_h_curr) as i16;
+                }
             }
         }
     }
@@ -4595,15 +4852,87 @@ mod tests {
                 step_score_only_row_uniform_i16_scalar(&centroid, params16, &mut st16_scalar);
                 step_score_only_row_uniform_scalar(&centroid, params32, &mut st32_scalar);
 
-                assert_eq!(st16_simd.prev_h_diag, st16_scalar.prev_h_diag);
-                assert_eq!(st16_simd.e_val, st16_scalar.e_val);
-                assert_eq!(st16_simd.h_left, st16_scalar.h_left);
+                let exp_diag = st16_scalar.prev_h_diag;
+                let exp_e = st16_scalar.e_val;
+                let exp_h_left = st16_scalar.h_left;
+                assert_eq!(st16_simd.prev_h_diag, exp_diag);
+                assert_eq!(st16_simd.e_val, exp_e);
+                assert_eq!(st16_simd.h_left, exp_h_left);
                 assert_eq!(h_i16_simd, h_i16_scalar);
                 assert_eq!(f_i16_simd, f_i16_scalar);
                 for c in 1..=len {
                     assert_eq!(i32::from(h_i16_simd[c]), h_i32_scalar[c]);
                     assert_eq!(i32::from(f_i16_simd[c]), f_i32_scalar[c]);
                 }
+
+                // Also verify the +16 padded AVX2 tail path (INV-DP-AVX2-PADDED-TAIL) preserves
+                // exact state, columns 1..=len, and sentinel column len + 1.
+                let mut h_padded = vec![-123i16; len + 18];
+                let mut f_padded = vec![-456i16; len + 18];
+                h_padded[0] = 0;
+                f_padded[0] = NEG_INF_I16;
+                for c in 1..=len {
+                    h_padded[c] = -11 - i16::try_from(c - 1).unwrap_or(0);
+                    f_padded[c] = NEG_INF_I16;
+                }
+                let mut st16_padded = ScoreOnlySimdRowStateI16 {
+                    prev_h_diag: 0,
+                    e_val: NEG_INF_I16,
+                    h_left: -1,
+                    h_row: &mut h_padded,
+                    f_row: &mut f_padded,
+                };
+                step_score_only_row_uniform_i16_simd(&centroid, params16, &mut st16_padded);
+                assert_eq!(st16_padded.prev_h_diag, exp_diag);
+                assert_eq!(st16_padded.e_val, exp_e);
+                assert_eq!(st16_padded.h_left, exp_h_left);
+                assert_eq!(&h_padded[..=len], &h_i16_scalar[..=len]);
+                assert_eq!(&f_padded[..=len], &f_i16_scalar[..=len]);
+                assert_eq!(h_padded[len + 1], -123i16);
+                assert_eq!(f_padded[len + 1], -456i16);
+            }
+        }
+    }
+
+    #[test]
+    fn eval_u32_adj_diff_range_mask64_matches_scalar_across_bounds_and_active_masks() {
+        let mut offsets = [0u32; 65];
+        let mut acc = 0u32;
+        for (i, slot) in offsets.iter_mut().enumerate() {
+            *slot = acc;
+            let step = u32::try_from((i * 7 + 1) % 23).unwrap_or(1);
+            acc = acc.wrapping_add(step);
+        }
+        let masks = [
+            0u64,
+            u64::MAX,
+            0x5555_5555_5555_5555,
+            0x00FF_0000_FF00_00FF,
+            0x8000_0000_0000_0001,
+        ];
+        let bounds = [
+            (0u32, u32::MAX),
+            (0, 0),
+            (1, 1),
+            (5, 15),
+            (10, 10),
+            (20, u32::MAX),
+            (15, 5),
+        ];
+        for &(lo, hi) in &bounds {
+            for &active in &masks {
+                let got = eval_u32_adj_diff_range_mask64(&offsets, lo, hi, active);
+                let exp = eval_u32_adj_diff_range_mask64_scalar(&offsets, lo, hi, active);
+                assert_eq!(
+                    got, exp,
+                    "mismatch for lo={lo}, hi={hi}, active={active:#x}"
+                );
+
+                // Partial slice (< 65 elements)
+                let got_short = eval_u32_adj_diff_range_mask64(&offsets[..37], lo, hi, active);
+                let exp_short =
+                    eval_u32_adj_diff_range_mask64_scalar(&offsets[..37], lo, hi, active);
+                assert_eq!(got_short, exp_short);
             }
         }
     }
