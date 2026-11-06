@@ -176,6 +176,14 @@ impl SingletonSpool {
     }
 }
 
+pub(super) enum SingletonSyncmerDedup {
+    Disabled,
+    Enabled {
+        prev_packed_aa: Vec<u8>,
+        prev_len: u16,
+    },
+}
+
 pub(super) struct CommitSinkState {
     pub(super) spool_dir: Option<PathBuf>,
     pub(super) cluster_dir_spool_threshold: usize,
@@ -186,6 +194,7 @@ pub(super) struct CommitSinkState {
         HashMap<Box<[u8]>, u32, crate::metadata::accession::SpeciesBuildHasher>,
     pub(super) current_seq_id: u32,
     pub(super) singleton_spool: SingletonSpool,
+    pub(super) singleton_syncmer_dedup: SingletonSyncmerDedup,
 }
 
 impl CommitSinkState {
@@ -289,10 +298,28 @@ impl CommitSinkState {
             spool_dir,
         )?;
 
+        let syncmer_buckets: &[SyncmerBucketId] = match &mut self.singleton_syncmer_dedup {
+            SingletonSyncmerDedup::Disabled => &encoded.syncmer_buckets,
+            SingletonSyncmerDedup::Enabled {
+                prev_packed_aa,
+                prev_len,
+            } => {
+                if *prev_len == centroid_len
+                    && prev_packed_aa.as_slice() == encoded.packed_centroid_aa.as_slice()
+                {
+                    &[]
+                } else {
+                    *prev_len = centroid_len;
+                    prev_packed_aa.clear();
+                    prev_packed_aa.extend_from_slice(&encoded.packed_centroid_aa);
+                    &encoded.syncmer_buckets
+                }
+            }
+        };
         self.assembled.syncmer_index.append_cluster(
             first_seq_id,
             centroid_len,
-            &encoded.syncmer_buckets,
+            syncmer_buckets,
             spool_dir,
         )?;
 

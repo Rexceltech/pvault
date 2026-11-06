@@ -505,6 +505,7 @@ pub struct ResolvedSequenceEnsemble3D {
     pub source: EnsembleResolutionSource,
     pub structure_source: Option<StructureSource>,
     pub license: Option<LicenseKind>,
+    pub chain_residues: Vec<Residue>,
     pub ensemble: StoredEnsemble3D,
     pub states_3di: Option<Vec<State3Di>>,
     pub span: Option<ResidueSpan>,

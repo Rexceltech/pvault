@@ -659,9 +659,39 @@ pub(super) fn parse_u16_fast_bytes(bytes: &[u8]) -> Option<u16> {
     u16::try_from(acc).ok()
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct PerEntityExtractedMeta {
+    pub(super) entity_id: String,
+    pub(super) description: String,
+    pub(super) strand_ids: Vec<String>,
+    pub(super) tax_id: Option<TaxId>,
+    pub(super) organism_scientific: String,
+    pub(super) gene_name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct StructRefExtractedMeta {
+    pub(super) ref_id: String,
+    pub(super) entity_id: String,
+    pub(super) is_uniprot: bool,
+    pub(super) db_accession: String,
+    pub(super) db_code: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PerChainExtractedMeta {
+    pub(super) chain_label: String,
+    pub(super) entity_id: String,
+    pub(super) ref_id: String,
+    pub(super) db_accession: String,
+    pub(super) db_code: String,
+    pub(super) align_begin_1based: Option<u16>,
+}
+
 #[derive(Default)]
 pub(super) struct ExtractedStructureMeta {
     pub(super) entry_id: String,
+    pub(super) db_name: String,
     pub(super) db_accession: String,
     pub(super) db_code: String,
     pub(super) gene_name: String,
@@ -672,6 +702,19 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) resolution: Option<ExperimentalResolution>,
     pub(super) global_plddt: Option<f32>,
     pub(super) align_begin_1based: Option<u16>,
+    pub(super) entities: Vec<PerEntityExtractedMeta>,
+    pub(super) struct_refs: Vec<StructRefExtractedMeta>,
+    pub(super) chains: Vec<PerChainExtractedMeta>,
+}
+
+#[inline]
+#[must_use]
+pub(super) fn is_uniprot_db_name(db_name: &str) -> bool {
+    let trimmed = db_name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("UNP")
+        || trimmed.eq_ignore_ascii_case("UNIPROT")
+        || trimmed.eq_ignore_ascii_case("SWS")
 }
 
 #[inline]
@@ -700,6 +743,224 @@ fn strip_structure_extensions(file_name: &str) -> &str {
 }
 
 impl ExtractedStructureMeta {
+    pub(super) fn upsert_entity_mut(&mut self, entity_id: &str) -> &mut PerEntityExtractedMeta {
+        if let Some(pos) = self.entities.iter().position(|e| e.entity_id == entity_id) {
+            return &mut self.entities[pos];
+        }
+        self.entities.push(PerEntityExtractedMeta {
+            entity_id: entity_id.to_owned(),
+            ..PerEntityExtractedMeta::default()
+        });
+        let last = self.entities.len() - 1;
+        &mut self.entities[last]
+    }
+
+    pub(super) fn upsert_struct_ref_mut(&mut self, ref_id: &str) -> &mut StructRefExtractedMeta {
+        if let Some(pos) = self.struct_refs.iter().position(|r| r.ref_id == ref_id) {
+            return &mut self.struct_refs[pos];
+        }
+        self.struct_refs.push(StructRefExtractedMeta {
+            ref_id: ref_id.to_owned(),
+            is_uniprot: true,
+            ..StructRefExtractedMeta::default()
+        });
+        let last = self.struct_refs.len() - 1;
+        &mut self.struct_refs[last]
+    }
+
+    pub(super) fn upsert_chain_mut(&mut self, chain_label: &str) -> &mut PerChainExtractedMeta {
+        if let Some(pos) = self
+            .chains
+            .iter()
+            .position(|c| c.chain_label.eq_ignore_ascii_case(chain_label))
+        {
+            return &mut self.chains[pos];
+        }
+        self.chains.push(PerChainExtractedMeta {
+            chain_label: chain_label.to_owned(),
+            ..PerChainExtractedMeta::default()
+        });
+        let last = self.chains.len() - 1;
+        &mut self.chains[last]
+    }
+
+    #[must_use]
+    pub(super) fn resolve_chain_align_begin(&self, chain_label: &str) -> Option<u16> {
+        if self.chains.is_empty() {
+            return self.align_begin_1based;
+        }
+        let chain_entry = self
+            .chains
+            .iter()
+            .find(|c| c.chain_label.eq_ignore_ascii_case(chain_label));
+        if let Some(ce) = chain_entry {
+            let ref_valid = ce.ref_id.is_empty()
+                || self
+                    .struct_refs
+                    .iter()
+                    .find(|r| r.ref_id == ce.ref_id)
+                    .is_none_or(|r| r.is_uniprot);
+            if ref_valid && let Some(beg) = ce.align_begin_1based {
+                return Some(beg);
+            }
+        }
+        self.align_begin_1based
+    }
+
+    fn resolve_entity_and_struct_ref<'a>(
+        &'a self,
+        chain_label: &str,
+        chain_entry: Option<&'a PerChainExtractedMeta>,
+    ) -> (
+        bool,
+        Option<&'a PerEntityExtractedMeta>,
+        Option<&'a StructRefExtractedMeta>,
+    ) {
+        let struct_ref_by_ref_id = chain_entry.and_then(|ce| {
+            (!ce.ref_id.is_empty())
+                .then(|| self.struct_refs.iter().find(|r| r.ref_id == ce.ref_id))
+                .flatten()
+        });
+        let chain_ref_is_unp = struct_ref_by_ref_id.is_none_or(|r| r.is_uniprot);
+
+        let entity_id = chain_entry
+            .map(|c| c.entity_id.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                struct_ref_by_ref_id
+                    .map(|r| r.entity_id.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.entities
+                    .iter()
+                    .find(|e| {
+                        e.strand_ids
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(chain_label))
+                    })
+                    .map(|e| e.entity_id.as_str())
+            })
+            .unwrap_or("");
+
+        let entity_entry = if !entity_id.is_empty() {
+            self.entities.iter().find(|e| e.entity_id == entity_id)
+        } else if self.entities.len() == 1 {
+            self.entities.first()
+        } else {
+            None
+        };
+
+        let struct_ref_by_entity = (!entity_id.is_empty())
+            .then(|| {
+                self.struct_refs
+                    .iter()
+                    .find(|r| r.is_uniprot && r.entity_id == entity_id)
+            })
+            .flatten()
+            .or_else(|| {
+                (self.struct_refs.len() == 1)
+                    .then(|| self.struct_refs.first().filter(|r| r.is_uniprot))
+                    .flatten()
+            });
+
+        let valid_unp_struct_ref = struct_ref_by_ref_id
+            .filter(|r| r.is_uniprot)
+            .or(struct_ref_by_entity);
+        (chain_ref_is_unp, entity_entry, valid_unp_struct_ref)
+    }
+
+    #[must_use]
+    pub(super) fn resolve_for_chain(
+        &self,
+        chain_label: &str,
+        builder_sifts_acc: &str,
+    ) -> Option<Self> {
+        let scalar_is_unp = is_uniprot_db_name(&self.db_name);
+        if self.entities.is_empty()
+            && self.struct_refs.is_empty()
+            && self.chains.is_empty()
+            && builder_sifts_acc.is_empty()
+            && scalar_is_unp
+        {
+            return None;
+        }
+        let chain_entry = self
+            .chains
+            .iter()
+            .find(|c| c.chain_label.eq_ignore_ascii_case(chain_label));
+        let (chain_ref_is_unp, entity_entry, valid_unp_struct_ref) =
+            self.resolve_entity_and_struct_ref(chain_label, chain_entry);
+
+        let db_accession = if !builder_sifts_acc.is_empty() {
+            builder_sifts_acc.to_owned()
+        } else if let Some(ce) = chain_entry
+            && chain_ref_is_unp
+            && !ce.db_accession.is_empty()
+        {
+            ce.db_accession.clone()
+        } else if let Some(sr) = valid_unp_struct_ref
+            && !sr.db_accession.is_empty()
+        {
+            sr.db_accession.clone()
+        } else if scalar_is_unp {
+            self.db_accession.clone()
+        } else {
+            String::new()
+        };
+
+        let db_code = if let Some(ce) = chain_entry
+            && chain_ref_is_unp
+            && !ce.db_code.is_empty()
+        {
+            ce.db_code.clone()
+        } else if let Some(sr) = valid_unp_struct_ref
+            && !sr.db_code.is_empty()
+        {
+            sr.db_code.clone()
+        } else if scalar_is_unp {
+            self.db_code.clone()
+        } else {
+            String::new()
+        };
+
+        let gene_name = entity_entry
+            .map(|e| e.gene_name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.gene_name)
+            .to_owned();
+        let organism_scientific = entity_entry
+            .map(|e| e.organism_scientific.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.organism_scientific)
+            .to_owned();
+        let title = entity_entry
+            .map(|e| e.description.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.title)
+            .to_owned();
+        let tax_id = entity_entry.and_then(|e| e.tax_id).or(self.tax_id);
+        let align_begin_1based = self.resolve_chain_align_begin(chain_label);
+
+        Some(Self {
+            entry_id: self.entry_id.clone(),
+            db_name: self.db_name.clone(),
+            db_accession,
+            db_code,
+            gene_name,
+            organism_scientific,
+            title,
+            tax_id,
+            source: self.source,
+            resolution: self.resolution,
+            global_plddt: self.global_plddt,
+            align_begin_1based,
+            entities: Vec::new(),
+            struct_refs: Vec::new(),
+            chains: Vec::new(),
+        })
+    }
+
     pub(super) fn resolve_identifiers(
         &self,
         file_name_hint: Option<&str>,
@@ -1121,8 +1382,8 @@ pub(super) fn group_builders_into_chains(
 
     let mut models_by_chain: Vec<ChainModelsAccum> = Vec::new();
     for builder in builders {
-        let Some(fin) =
-            builder.finalize_model(meta.global_plddt, meta.align_begin_1based, hetatm_atoms)
+        let chain_align_begin = meta.resolve_chain_align_begin(&builder.chain_label);
+        let Some(fin) = builder.finalize_model(meta.global_plddt, chain_align_begin, hetatm_atoms)
         else {
             continue;
         };
@@ -1149,25 +1410,27 @@ pub(super) fn group_builders_into_chains(
     }
 
     let num_chains = models_by_chain.len();
-    let description = meta.format_description();
     let mut out = Vec::with_capacity(num_chains);
     for entry in models_by_chain {
-        let (primary_accession, secondary_entry_code, fragment_id, source) = meta
+        let chain_meta_owned = meta.resolve_for_chain(&entry.chain_label, &entry.sifts_accession);
+        let chain_meta = chain_meta_owned.as_ref().unwrap_or(meta);
+        let description = chain_meta.format_description();
+        let (primary_accession, secondary_entry_code, fragment_id, source) = chain_meta
             .resolve_identifiers(
                 file_name_hint,
                 &entry.chain_label,
                 num_chains,
-                Some(&entry.sifts_accession),
+                Some(&chain_meta.db_accession),
             );
         out.push(ParsedStructureChain {
             primary_accession,
             secondary_entry_code,
             fragment_id,
             chain_label: entry.chain_label,
-            description: description.clone(),
-            tax_id: meta.tax_id,
+            description,
+            tax_id: chain_meta.tax_id,
             source,
-            resolution: meta.resolution,
+            resolution: chain_meta.resolution,
             models: entry.models,
             bound_cofactors: entry.bound_cofactors,
             cofactor_contact_positions: entry.cofactor_contact_positions,
@@ -1715,5 +1978,117 @@ END\n";
         assert_eq!(encoded.residues.len(), 3);
         assert_eq!(encoded.states_3di.len(), 3);
         assert_eq!(encoded.frame.len(), 3);
+    }
+
+    const MULTI_ENTITY_1HHB_MMCIF: &[u8] = br"data_1HHB
+_entry.id 1HHB
+loop_
+_entity.id
+_entity.type
+_entity.pdbx_description
+1 polymer 'HEMOGLOBIN SUBUNIT ALPHA'
+2 polymer 'HEMOGLOBIN SUBUNIT BETA'
+3 non-polymer 'PROTOPORPHYRIN IX CONTAINING FE'
+#
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+_entity_poly.pdbx_seq_one_letter_code
+_entity_poly.pdbx_strand_id
+1 'polypeptide(L)'
+;MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHG
+KKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTP
+;
+A,C
+2 'polypeptide(L)'
+;VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKV
+;
+B,D
+#
+loop_
+_entity_src_nat.entity_id
+_entity_src_nat.pdbx_ncbi_taxonomy_id
+_entity_src_nat.pdbx_organism_scientific
+_entity_src_nat.gene_src_gene
+1 9606 'Homo sapiens' HBA1
+2 9598 'Pan troglodytes' HBB
+#
+loop_
+_struct_ref.id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+_struct_ref.entity_id
+1 UNP HBA_HUMAN P69905 1
+2 UNP HBB_PANTR P68871 2
+3 PDB 1HHB 1HHB 3
+#
+loop_
+_struct_ref_seq.align_id
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_PDB_id_code
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.seq_db_align_begin
+_struct_ref_seq.pdbx_db_accession
+1 1 1HHB A 1 14 P69905
+2 2 1HHB B 1 42 P68871
+3 3 1HHB A 1 999 1HHB
+#
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 ? 10.000 10.000 10.000 20.00 1
+ATOM 2 C CA . MET A 1 ? 11.458 10.000 10.000 20.00 1
+ATOM 3 C C . MET A 1 ? 12.009 11.420 10.000 20.00 1
+ATOM 4 O O . MET A 1 ? 11.251 12.390 10.000 20.00 1
+ATOM 5 N N . VAL A 2 ? 13.330 11.540 10.000 20.00 1
+ATOM 6 C CA . VAL A 2 ? 13.980 12.840 10.000 20.00 1
+ATOM 7 C C . VAL A 2 ? 15.490 12.710 10.000 20.00 1
+ATOM 8 O O . VAL A 2 ? 16.050 11.620 10.000 20.00 1
+ATOM 9 N N . VAL B 1 ? 20.000 10.000 10.000 22.00 1
+ATOM 10 C CA . VAL B 1 ? 21.458 10.000 10.000 22.00 1
+ATOM 11 C C . VAL B 1 ? 22.009 11.420 10.000 22.00 1
+ATOM 12 O O . VAL B 1 ? 21.251 12.390 10.000 22.00 1
+ATOM 13 N N . HIS B 2 ? 23.330 11.540 10.000 22.00 1
+ATOM 14 C CA . HIS B 2 ? 23.980 12.840 10.000 22.00 1
+ATOM 15 C C . HIS B 2 ? 25.490 12.710 10.000 22.00 1
+ATOM 16 O O . HIS B 2 ? 26.050 11.620 10.000 22.00 1
+";
+
+    #[test]
+    fn test_mmcif_multi_entity_loop_metadata_extraction() {
+        let chains = parse_structure_bytes(MULTI_ENTITY_1HHB_MMCIF, Some("1hhb.cif")).unwrap();
+        assert_eq!(chains.len(), 2);
+
+        let chain_a = &chains[0];
+        assert_eq!(chain_a.primary_accession, "1HHB_A");
+        assert_eq!(chain_a.secondary_entry_code.as_deref(), Some("P69905"));
+        assert_eq!(chain_a.tax_id, TaxId::new(9606));
+        assert_eq!(chain_a.models[0].span_start_1based, 14);
+        assert!(chain_a.description.contains("HEMOGLOBIN SUBUNIT ALPHA"));
+        assert!(chain_a.description.contains("GN=HBA1"));
+        assert!(chain_a.description.contains("[OS=Homo sapiens]"));
+
+        let chain_b = &chains[1];
+        assert_eq!(chain_b.primary_accession, "1HHB_B");
+        assert_eq!(chain_b.secondary_entry_code.as_deref(), Some("P68871"));
+        assert_eq!(chain_b.tax_id, TaxId::new(9598));
+        assert_eq!(chain_b.models[0].span_start_1based, 42);
+        assert!(chain_b.description.contains("HEMOGLOBIN SUBUNIT BETA"));
+        assert!(chain_b.description.contains("GN=HBB"));
+        assert!(chain_b.description.contains("[OS=Pan troglodytes]"));
     }
 }

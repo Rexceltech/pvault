@@ -81,13 +81,30 @@ fn apply_pdb_metadata_line(
         }
     } else if line.starts_with("DBREF ") {
         let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
-        // Standard DBREF: DBREF <idCode> <chainID> <seqBegin> <insertBegin> <seqEnd> <insertEnd> <database> <dbAccession> <dbIdCode> ...
+        // Standard DBREF: DBREF <idCode> <chainID> <seqBegin> <insertBegin> <seqEnd> <insertEnd> <database> <dbAccession> <dbIdCode> <dbseqBegin> ...
         if tokens.len() >= 9 && (tokens[6] == "UNP" || tokens[6] == "SWS") {
             if meta.db_accession.is_empty() {
                 tokens[7].clone_into(&mut meta.db_accession);
             }
             if meta.db_code.is_empty() {
                 tokens[8].clone_into(&mut meta.db_code);
+            }
+            let chain_entry = meta.upsert_chain_mut(tokens[2]);
+            if chain_entry.db_accession.is_empty() {
+                tokens[7].clone_into(&mut chain_entry.db_accession);
+            }
+            if chain_entry.db_code.is_empty() {
+                tokens[8].clone_into(&mut chain_entry.db_code);
+            }
+            if let Some(db_beg_raw) = tokens.get(9)
+                && let Ok(db_beg) = db_beg_raw.parse::<u16>()
+                && db_beg > 0
+            {
+                chain_entry.align_begin_1based = Some(
+                    chain_entry
+                        .align_begin_1based
+                        .map_or(db_beg, |prev| prev.min(db_beg)),
+                );
             }
         }
     } else if let Some(rest) = line.strip_prefix("MODEL ")

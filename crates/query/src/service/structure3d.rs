@@ -58,6 +58,7 @@ impl<S: VaultStorage> VaultService<S> {
             source: EnsembleResolutionSource::LinkedStructureVault {
                 chain_id: resolved.chain_id,
             },
+            chain_residues: resolved.residues,
             ensemble: resolved.ensemble,
             states_3di: Some(resolved.states_3di),
             span: Some(resolved.span),
@@ -190,6 +191,9 @@ impl<S: VaultStorage> VaultService<S> {
                         {
                             return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
                         }
+                        if full_len > 0 && full_len < seq_len {
+                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
+                        }
                     }
                 }
             }
@@ -230,12 +234,19 @@ impl<S: VaultStorage> VaultService<S> {
             .get_accession(query.seq_id)
             .unwrap_or_else(|_| format!("seq_{}", query.seq_id.get()));
 
+        let active_residues: &[Residue] =
+            if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
+                &resolved_3d.chain_residues
+            } else {
+                &seq_residues
+            };
+
         let col_entropies: Option<Vec<f32>> = self
             .reader
             .index_view()
             .cluster_id_for_seq(query.seq_id)
             .and_then(|cid| self.reader.compute_filtered_column_profile(cid, None).ok())
-            .filter(|prof| prof.columns.len() == seq_residues.len())
+            .filter(|prof| prof.columns.len() == active_residues.len())
             .map(|prof| {
                 prof.columns
                     .iter()
@@ -246,7 +257,7 @@ impl<S: VaultStorage> VaultService<S> {
         let mut report = evaluate_3d_geometry_report_with_entropy(
             query.seq_id.get(),
             accession,
-            &seq_residues,
+            active_residues,
             &resolved_3d.ensemble,
             resolved_3d.states_3di.as_deref(),
             &query.contact_pairs,
@@ -260,13 +271,13 @@ impl<S: VaultStorage> VaultService<S> {
         report.cofactor_contact_positions = resolved_3d.cofactor_contact_positions;
         if let Some(ref spec) = query.constellation {
             let span_start_0based = resolved_3d.span.map_or(0, |s| s.start.0);
-            if spec.matches_stage1_residues(&seq_residues, span_start_0based) {
+            if spec.matches_stage1_residues(active_residues, span_start_0based) {
                 let atoms = resolved_3d
                     .ensemble
                     .state0
-                    .reconstruct_full(&seq_residues)?;
+                    .reconstruct_full(active_residues)?;
                 report.constellation_matches = spec
-                    .evaluate_stage2_match(&seq_residues, &atoms, span_start_0based)
+                    .evaluate_stage2_match(active_residues, &atoms, span_start_0based)
                     .unwrap_or_default();
             }
         }
@@ -283,6 +294,12 @@ impl<S: VaultStorage> VaultService<S> {
             .get_header(seq_id)
             .unwrap_or_else(|_| (format!("seq_{}", seq_id.get()), String::new()));
         let resolved_3d = self.resolve_sequence_ensemble_3d(seq_id, &seq_residues)?;
+        let active_residues: &[Residue] =
+            if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
+                &resolved_3d.chain_residues
+            } else {
+                &seq_residues
+            };
         let frame = resolved_3d.ensemble.materialize_frame(state_idx)?;
         let prov = if let Some(ref p3d) = self.structure_vault {
             let hdr_prov = p3d.provenance();
@@ -302,7 +319,7 @@ impl<S: VaultStorage> VaultService<S> {
         format_pdb_with_provenance(&PdbExportSpec {
             accession: &accession,
             description: &description,
-            residues: &seq_residues,
+            residues: active_residues,
             frame: &frame,
             span_start_1based,
             mean_plddt,
@@ -475,9 +492,14 @@ impl<S: VaultStorage> VaultService<S> {
             if let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(seq_id, &residues)
                 && let Some(states_3di) = resolved_3d.states_3di
             {
+                let active_residues = if resolved_3d.chain_residues.len() == states_3di.len() {
+                    &resolved_3d.chain_residues
+                } else {
+                    &residues
+                };
                 return p3d.search_3di_homologs(
                     P3dStructuralQueryInput::BySequenceAnd3Di {
-                        residues: &residues,
+                        residues: active_residues,
                         states_3di: &states_3di,
                         query_frame: Some(&resolved_3d.ensemble.state0),
                     },
@@ -1058,7 +1080,7 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(entry) = self.reader.seq_entry(pvault_seq_id) else {
                 return;
             };
-            if entry.seq_len > probe.span_len {
+            if entry.seq_len == 0 || probe.span_len == 0 {
                 return;
             }
             let pa = stem_entry.to_domain_query();
@@ -1067,7 +1089,10 @@ impl<S: VaultStorage> VaultService<S> {
             }
             if let Some((s1, e1)) = pa.domain_range_1based {
                 let dom_len = e1.get().saturating_sub(s1.get()).saturating_add(1);
-                if e1.get() > probe.span_len || dom_len != entry.seq_len {
+                if entry.seq_len > probe.span_len
+                    || e1.get() > probe.span_len
+                    || dom_len != entry.seq_len
+                {
                     return;
                 }
                 let start_0based = s1.get().saturating_sub(1);
@@ -1420,9 +1445,12 @@ impl<S: VaultStorage> VaultService<S> {
         defer_anchoring: bool,
         out: &mut Vec<P3dJoinEntry>,
     ) {
+        if span_len == 0 {
+            return;
+        }
         if defer_anchoring {
             out.push(P3dJoinEntry::unanchored(sid.get(), chain_id));
-        } else if let Some(e) = self.reader.seq_entry(sid).filter(|e| e.seq_len <= span_len) {
+        } else if let Some(e) = self.reader.seq_entry(sid).filter(|e| e.seq_len > 0) {
             let slen = if e.seq_len == span_len { e.seq_len } else { 0 };
             out.push(P3dJoinEntry::anchored(sid.get(), chain_id, 0, slen));
         }
@@ -1485,7 +1513,11 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(pv_entry) = self.reader.seq_entry(seq_id) else {
                 continue;
             };
-            if pv_entry.seq_len == 0 || pv_entry.seq_len > chain.span_len {
+            if pv_entry.seq_len == 0 || chain.span_len == 0 {
+                continue;
+            }
+            if pv_entry.seq_len > chain.span_len {
+                out.push(e);
                 continue;
             }
             if pv_entry.seq_len == chain.span_len {
@@ -1635,5 +1667,107 @@ impl<'a> PrimaryJoinBucketCursors<'a> {
             pipe_probe: String::new(),
             anchoring: cfg.anchoring,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::num::NonZeroU16;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{
+        MemberPos, Residue, ResidueSpan, StructureSource, TaxId, TopologyMode,
+    };
+    use pvault_storage::p3d::format::P3dChainInput;
+    use pvault_storage::p3d::reader::StructureVaultReader;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    #[test]
+    fn partial_length_experimental_pdb_construct_admitted_in_p3djoin_and_evaluated() {
+        let dir = tempfile::tempdir().unwrap();
+        let pvault_path = dir.path().join("uniprot_test.pvault");
+        let p3d_path = dir.path().join("pdb_test.p3d");
+
+        // Full-length 60-aa sequence in .pvault (`sp|P04637|P53_HUMAN`), while the experimental PDB
+        // chain (`1TUP_A`) only covers residues 11..=40 (30 aa, `0 < span_len < seq_len`).
+        let full_seq_bytes = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let full_residues: Vec<Residue> = full_seq_bytes
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let construct_residues = full_residues[10..40].to_vec();
+
+        let mut v_writer = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(dir.path());
+        v_writer
+            .add_cluster(IngestCluster {
+                family_accession: "sp|P04637|P53_HUMAN".to_owned(),
+                family_id_name: String::new(),
+                centroid: full_residues.clone(),
+                col_entropy_bins: Vec::new(),
+                members: vec![IngestMember::centroid(
+                    "sp|P04637|P53_HUMAN".to_owned(),
+                    "Cellular tumor antigen p53 OS=Homo sapiens OX=9606 GN=TP53 PE=1 SV=4"
+                        .to_owned(),
+                    TaxId::new(9606),
+                    u16::try_from(full_residues.len()).unwrap(),
+                )],
+            })
+            .unwrap();
+        v_writer.finish(&pvault_path).unwrap();
+
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); construct_residues.len()];
+        let atoms = synthesize_ideal_backbone(&construct_residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame =
+            AnchoredTorsionFrame::from_cartesian(&construct_residues, &atoms, None).unwrap();
+
+        let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+        p3d_writer
+            .add_chain(P3dChainInput {
+                accession: "1TUP_A".to_owned(),
+                secondary_accession: Some("P04637".to_owned()),
+                description: "TUMOR SUPPRESSOR P53 COMPLEXED WITH DNA".to_owned(),
+                tax_id: TaxId::new(9606),
+                span: ResidueSpan {
+                    start: MemberPos(10),
+                    len: NonZeroU16::new(u16::try_from(construct_residues.len()).unwrap()).unwrap(),
+                },
+                resolution: None,
+                source: StructureSource::WwPdb,
+                mean_plddt: 95,
+                residues: construct_residues.clone(),
+                states_3di,
+                state0_frame,
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })
+            .unwrap();
+        p3d_writer.finish(&p3d_path).unwrap();
+
+        let v_reader = Arc::new(
+            VaultReader::open(
+                pvault_storage::backend::LocalMmapStorage::open(&pvault_path).unwrap(),
+            )
+            .unwrap(),
+        );
+        let p3d_reader = Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap());
+        let svc = VaultService::new(v_reader).with_structure_vault(p3d_reader);
+
+        // 1. `.p3djoin` must admit SeqId(0) -> P3dChainId(0) even though span_len (30) < seq_len (60).
+        let resolved_chain = svc.resolve_p3d_chain_for_seq(SeqId::new(0).unwrap());
+        assert_eq!(resolved_chain.map(|e| e.chain_id), P3dChainId::new(0));
+
+        // 2. `measure_3d_by_accession` must succeed over the 30-aa construct without a 60 vs 30 length error.
+        let geom = svc.measure_3d_by_accession("P04637", Vec::new()).unwrap();
+        assert_eq!(geom.seq_len, 30);
+
+        // 3. `export_sequence_pdb` must succeed and emit ATOM lines for the 30-aa construct.
+        let pdb_text = svc.export_sequence_pdb(SeqId::new(0).unwrap(), 0).unwrap();
+        assert!(pdb_text.contains("ATOM      1  N   "));
     }
 }

@@ -841,7 +841,8 @@ impl StructureVaultWriter {
 
         let mut p1d_writer = VaultWriter::new(TopologyMode::Monolithic)
             .with_header_codec(self.header_codec)
-            .with_per_seq_explicit_family_names(true);
+            .with_per_seq_explicit_family_names(true)
+            .with_dedup_identical_singleton_syncmers(true);
         if let Some(ref dir) = self.spool_dir {
             p1d_writer = p1d_writer.with_spool_dir(dir.clone());
         }
@@ -1318,5 +1319,83 @@ mod tests {
             multi_res.is_err(),
             "Expected direct singleton fast path to reject multi-member cluster"
         );
+    }
+
+    #[test]
+    fn companion_p1d_dedups_consecutive_singleton_syncmers_and_preserves_coaligned_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let p3d_path = dir.path().join("dedup_test.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+
+        let seq_bytes = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let residues: Vec<Residue> = seq_bytes
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
+        let span = ResidueSpan {
+            start: MemberPos(0),
+            len: NonZeroU16::new(u16::try_from(residues.len()).unwrap()).unwrap(),
+        };
+
+        // Add 16 identical chains (e.g. a homo-16-mer biological assembly sharing "P04637").
+        for chain_idx in 0..16u32 {
+            writer
+                .add_chain(P3dChainInput {
+                    accession: format!("1TUP_C{chain_idx:02}"),
+                    secondary_accession: Some("P04637".to_owned()),
+                    description: "Cellular tumor antigen p53".to_owned(),
+                    tax_id: TaxId::new(9606),
+                    span,
+                    resolution: None,
+                    source: StructureSource::WwPdb,
+                    mean_plddt: 95,
+                    residues: residues.clone(),
+                    states_3di: states_3di.clone(),
+                    state0_frame: state0_frame.clone(),
+                    variants: Vec::new(),
+                    bound_cofactors: Vec::new(),
+                    cofactor_contact_positions: Vec::new(),
+                })
+                .unwrap();
+        }
+        writer.finish(&p3d_path).unwrap();
+
+        let reader = StructureVaultReader::open_path(&p3d_path).unwrap();
+        let p1d_reader = reader.companion_p1d();
+        let p1d_view = p1d_reader.index_view();
+
+        // CentroidArena must retain all 16 chains co-aligned 1:1 with .p3d state3di_data.
+        assert_eq!(p1d_view.header().num_seqs, 16);
+        let packed_len_per_chain = (residues.len() * 5).div_ceil(8);
+        assert_eq!(
+            usize::try_from(p1d_view.header().centroid_aa_bytes).unwrap(),
+            16 * packed_len_per_chain
+        );
+
+        // Secondary accession lookup must resolve all 16 chains via DedupCsr32 family_names.
+        let p04637_hits = reader.resolve_join(CrossTableJoinKey::ByAccession("P04637"));
+        assert_eq!(p04637_hits.len(), 16);
+
+        // Section 5 SyncmerIndex postings for any extracted syncmer bucket must contain only
+        // cluster 0 (the first of the 16 identical consecutive singletons: 1 header word + 1 local_id word).
+        let syncmer_view = p1d_view.syncmer_index().expect("SyncmerIndex present");
+        let mut buckets = Vec::new();
+        pvault_core::search::extract_open_syncmers_residues(&residues, &mut buckets);
+        buckets.sort_unstable();
+        buckets.dedup();
+        assert!(!buckets.is_empty());
+        for &b in &buckets {
+            let words = syncmer_view.bucket_words(b);
+            assert_eq!(
+                words.len(),
+                2,
+                "Duplicate consecutive singleton syncmer postings must be elided for bucket {b:?}, got words={words:?}"
+            );
+            assert_eq!(words[1], 0);
+        }
     }
 }

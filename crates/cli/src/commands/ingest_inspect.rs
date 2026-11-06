@@ -183,6 +183,8 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
         source_override: args.source.to_source_override(),
         license_override,
         chain_filter: args.chain,
+        sifts_uniprot_tsv: args.sifts.clone(),
+        sifts_taxonomy_tsv: args.sifts_taxonomy.clone(),
         error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
         ..P3dIngestOptions::default()
     };
@@ -243,6 +245,8 @@ pub(crate) fn cmd_merge_3d(args: &Merge3dArgs, compute_threads: usize) -> anyhow
         exclude_source: args
             .exclude_source
             .and_then(crate::CliStructureSource::to_source_override),
+        sifts_uniprot_tsv: args.sifts.clone(),
+        sifts_taxonomy_tsv: args.sifts_taxonomy.clone(),
         ..P3dIngestOptions::default()
     };
     let stats = merge_p3d_vaults(&args.input, &args.output, &options)?;

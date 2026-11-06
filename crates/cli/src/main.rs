@@ -371,6 +371,12 @@ pub(crate) struct Ingest3dArgs {
     /// Optional single-character chain ID filter (e.g. `A`)
     #[arg(long)]
     pub(crate) chain: Option<char>,
+    /// Optional EBI SIFTS `pdb_chain_uniprot.tsv[.gz]` path to backfill missing per-chain `UniProt` accessions and 1-based domain starts
+    #[arg(long)]
+    pub(crate) sifts: Option<PathBuf>,
+    /// Optional EBI SIFTS `pdb_chain_taxonomy.tsv[.gz]` path to backfill missing per-chain NCBI `TaxId` and scientific names
+    #[arg(long)]
+    pub(crate) sifts_taxonomy: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) provenance: ProvenanceCliOpts,
     /// Emit structured JSON summary
@@ -389,6 +395,12 @@ pub(crate) struct Merge3dArgs {
     /// Optional structure source to exclude from the first input vault during zero-redecode merge (`pdb`, `afdb-swissprot`, `afdb-proteome`, `scope40`, `esmatlas`, `boltz`, `af3`, or `custom`)
     #[arg(long, value_enum)]
     pub(crate) exclude_source: Option<CliStructureSource>,
+    /// Optional EBI SIFTS `pdb_chain_uniprot.tsv[.gz]` path to backfill missing per-chain `UniProt` accessions and 1-based domain starts
+    #[arg(long)]
+    pub(crate) sifts: Option<PathBuf>,
+    /// Optional EBI SIFTS `pdb_chain_taxonomy.tsv[.gz]` path to backfill missing per-chain NCBI `TaxId` and scientific names
+    #[arg(long)]
+    pub(crate) sifts_taxonomy: Option<PathBuf>,
     /// Emit structured JSON summary
     #[arg(long)]
     pub(crate) json: bool,

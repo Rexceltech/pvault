@@ -9,7 +9,7 @@ use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
     DatasetProvenance, LicenseKind, MemberPos, OwnedInputArtifact, OwnedInputLineageTopology,
-    P3dChainId, ProvenancePreset, ResidueSpan, SeqId, StructureSource,
+    P3dChainId, ProvenancePreset, ResidueSpan, SeqId, StructureSource, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::config::PvaultResourceConfig;
@@ -196,6 +196,8 @@ pub struct P3dIngestOptions {
     pub license_override: Option<LicenseKind>,
     pub chain_filter: Option<char>,
     pub exclude_source: Option<StructureSource>,
+    pub sifts_uniprot_tsv: Option<PathBuf>,
+    pub sifts_taxonomy_tsv: Option<PathBuf>,
     pub header_codec: HeaderPageCodec,
     pub error_policy: P3dIngestErrorPolicy,
 }
@@ -210,8 +212,195 @@ impl Default for P3dIngestOptions {
             license_override: None,
             chain_filter: None,
             exclude_source: None,
+            sifts_uniprot_tsv: None,
+            sifts_taxonomy_tsv: None,
             header_codec: HeaderPageCodec::Lz4,
             error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SiftsChainUniprotEntry {
+    uniprot_accession: Box<str>,
+    span_start_1based: Option<NonZeroU16>,
+}
+
+#[derive(Clone, Debug)]
+struct SiftsChainTaxEntry {
+    tax_id: TaxId,
+    scientific_name: Box<str>,
+}
+
+/// Compact EBI SIFTS `(PDB_ID, CHAIN)` cross-reference lookup table (`INV-INGEST-OVER-STARTUP`).
+#[derive(Default)]
+struct SiftsCrossRefTable {
+    uniprot_by_chain: std::collections::HashMap<u64, SiftsChainUniprotEntry>,
+    taxonomy_by_chain: std::collections::HashMap<u64, SiftsChainTaxEntry>,
+}
+
+impl SiftsCrossRefTable {
+    #[inline]
+    fn pack_pdb_chain_key(pdb_id: &str, chain_id: &str) -> Option<u64> {
+        let pdb_bytes = pdb_id.trim().as_bytes();
+        let chain_bytes = chain_id.trim().as_bytes();
+        if pdb_bytes.len() != 4 || chain_bytes.is_empty() || chain_bytes.len() > 4 {
+            return None;
+        }
+        let mut buf = [0u8; 8];
+        for (i, &b) in pdb_bytes.iter().enumerate() {
+            buf[i] = b.to_ascii_uppercase();
+        }
+        for (i, &b) in chain_bytes.iter().enumerate() {
+            buf[4 + i] = b;
+        }
+        Some(u64::from_le_bytes(buf))
+    }
+
+    #[inline]
+    fn pack_accession_key(accession: &str) -> Option<u64> {
+        let (pdb_part, chain_part) = accession.split_once('_')?;
+        Self::pack_pdb_chain_key(pdb_part, chain_part)
+    }
+
+    fn open_tsv_reader(path: &Path) -> anyhow::Result<Box<dyn BufRead>> {
+        let file = fs::File::open(path)
+            .map_err(|e| anyhow::anyhow!("Failed to open SIFTS TSV '{}': {e}", path.display()))?;
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let peek = reader.fill_buf()?;
+        let hint = path.file_name().and_then(|s| s.to_str());
+        if CompressionWrapping::detect(hint, peek) == CompressionWrapping::Gzip {
+            Ok(Box::new(std::io::BufReader::with_capacity(
+                64 * 1024,
+                flate2::bufread::MultiGzDecoder::new(reader),
+            )))
+        } else {
+            Ok(Box::new(reader))
+        }
+    }
+
+    fn load_from_options(options: &P3dIngestOptions) -> anyhow::Result<Self> {
+        let mut table = Self::default();
+        if let Some(ref unp_path) = options.sifts_uniprot_tsv {
+            table.load_uniprot_tsv(unp_path)?;
+        }
+        if let Some(ref tax_path) = options.sifts_taxonomy_tsv {
+            table.load_taxonomy_tsv(tax_path)?;
+        }
+        Ok(table)
+    }
+
+    fn load_uniprot_tsv(&mut self, path: &Path) -> anyhow::Result<()> {
+        let mut reader = Self::open_tsv_reader(path)?;
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 0 {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                let mut cols = trimmed.split('\t');
+                if let (Some(pdb_col), Some(chain_col), Some(sp_col)) =
+                    (cols.next(), cols.next(), cols.next())
+                    && !pdb_col.eq_ignore_ascii_case("PDB")
+                    && let Some(key) = Self::pack_pdb_chain_key(pdb_col, chain_col)
+                {
+                    let sp_trimmed = sp_col.trim();
+                    if !sp_trimmed.is_empty() && sp_trimmed != "?" && sp_trimmed != "." {
+                        // Standard 9-column SIFTS has SP_BEG at col index 7 (4th remaining after col 2);
+                        // 4-column simplified TSV has SP_BEG at col index 3 (1st remaining after col 2).
+                        let c3 = cols.next();
+                        let c7 = cols.nth(3);
+                        let sp_beg_raw = c7.or(c3).unwrap_or("");
+                        let sp_beg = sp_beg_raw
+                            .trim()
+                            .parse::<u16>()
+                            .ok()
+                            .and_then(NonZeroU16::new);
+                        self.uniprot_by_chain
+                            .entry(key)
+                            .and_modify(|existing| {
+                                if existing.uniprot_accession.as_ref() == sp_trimmed
+                                    && let Some(new_beg) = sp_beg
+                                {
+                                    existing.span_start_1based = Some(
+                                        existing
+                                            .span_start_1based
+                                            .map_or(new_beg, |prev| prev.min(new_beg)),
+                                    );
+                                }
+                            })
+                            .or_insert_with(|| SiftsChainUniprotEntry {
+                                uniprot_accession: sp_trimmed.into(),
+                                span_start_1based: sp_beg,
+                            });
+                    }
+                }
+            }
+            line.clear();
+        }
+        Ok(())
+    }
+
+    fn load_taxonomy_tsv(&mut self, path: &Path) -> anyhow::Result<()> {
+        let mut reader = Self::open_tsv_reader(path)?;
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 0 {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                let mut cols = trimmed.split('\t');
+                if let (Some(pdb_col), Some(chain_col), Some(tax_col)) =
+                    (cols.next(), cols.next(), cols.next())
+                    && !pdb_col.eq_ignore_ascii_case("PDB")
+                    && let Some(key) = Self::pack_pdb_chain_key(pdb_col, chain_col)
+                    && let Some(tax_id) = tax_col.trim().parse::<u32>().ok().and_then(TaxId::new)
+                {
+                    let sci_name = cols.next().map_or("", str::trim);
+                    self.taxonomy_by_chain
+                        .entry(key)
+                        .or_insert_with(|| SiftsChainTaxEntry {
+                            tax_id,
+                            scientific_name: sci_name.into(),
+                        });
+                }
+            }
+            line.clear();
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.uniprot_by_chain.is_empty() && self.taxonomy_by_chain.is_empty()
+    }
+
+    #[inline]
+    fn enrich_prepared_chain(&self, chain: &mut PreparedP3dChain) {
+        if self.is_empty() {
+            return;
+        }
+        let Some(key) = Self::pack_accession_key(&chain.accession) else {
+            return;
+        };
+        if let Some(unp) = self.uniprot_by_chain.get(&key) {
+            if chain
+                .secondary_accession
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                chain.secondary_accession = Some(unp.uniprot_accession.to_string());
+            }
+            if chain.span.start.0 == 0
+                && let Some(sp_beg) = unp.span_start_1based
+            {
+                chain.span.start = MemberPos(sp_beg.get().saturating_sub(1));
+            }
+        }
+        if let Some(tax) = self.taxonomy_by_chain.get(&key) {
+            if chain.tax_id.is_none() {
+                chain.tax_id = Some(tax.tax_id);
+            }
+            if !tax.scientific_name.is_empty() && !chain.description.contains("OS=") {
+                use core::fmt::Write as _;
+                let _ = write!(chain.description, " [OS={}]", tax.scientific_name);
+            }
         }
     }
 }
@@ -257,6 +446,7 @@ struct BatchMetricsAccumulator {
     sampled_rmsd_sum: f64,
     sampled_rmsd_max: f32,
     sampled_rmsd_count: u64,
+    sifts: SiftsCrossRefTable,
 }
 
 #[inline]
@@ -517,7 +707,8 @@ fn process_entry_batch(
                     acc.sampled_rmsd_max = item.sampled_rmsd_max;
                 }
                 acc.sampled_rmsd_count += item.sampled_rmsd_count;
-                for chain in item.chains {
+                for mut chain in item.chains {
+                    acc.sifts.enrich_prepared_chain(&mut chain);
                     acc.total_residues += u64::from(chain.span.len.get());
                     acc.num_conformations += chain.num_conformations;
                     writer.add_prepared_chain(chain)?;
@@ -890,6 +1081,49 @@ fn resolve_ingest_provenance(
     prov
 }
 
+fn ingest_single_input_path(
+    input_path: &Path,
+    options: &P3dIngestOptions,
+    writer: &mut StructureVaultWriter,
+    acc: &mut BatchMetricsAccumulator,
+    artifacts: &mut Vec<OwnedInputArtifact>,
+) -> anyhow::Result<u64> {
+    let mut scoped_opts = options.clone();
+    if scoped_opts.source_override.is_none() {
+        scoped_opts.source_override = infer_source_from_path_hint(input_path);
+    }
+    let file_name_str = input_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("structures");
+    let lower_name = file_name_str.to_ascii_lowercase();
+    let ext = input_path.extension().and_then(|s| s.to_str());
+    let is_tar = ext
+        .is_some_and(|e| e.eq_ignore_ascii_case("tar") || e.eq_ignore_ascii_case("tgz"))
+        || lower_name.ends_with(".tar.gz");
+
+    if input_path.is_dir() {
+        ingest_directory_batches(input_path, &scoped_opts, writer, acc)
+    } else if is_tar {
+        let bytes = fs::metadata(input_path).map_or(0, |m| m.len());
+        let mut stream = BufferedFileStream::open(input_path)?;
+        stream_tar_archive(&mut stream, &scoped_opts, writer, acc)?;
+        artifacts.push(lookup_or_hash_input_artifact(input_path));
+        Ok(bytes)
+    } else {
+        let payload = fs::read(input_path)?;
+        let bytes = payload.len() as u64;
+        let artifact = record_in_memory_input_artifact(input_path, &payload);
+        let batch = vec![RawArchiveEntry {
+            name: file_name_str.to_owned(),
+            payload,
+        }];
+        process_entry_batch(&batch, &scoped_opts, writer, acc)?;
+        artifacts.push(artifact);
+        Ok(bytes)
+    }
+}
+
 /// High-throughput parallel 3D structure ingestion from one or more `.cif`/`.pdb`/`.gz` files,
 /// directories of structure files, or `.tar`/`.tar.gz` proteome archives into a single atomic `.p3d`
 /// Orthogonal Structural Vault.
@@ -911,48 +1145,16 @@ pub fn ingest_3d_paths(
     let mut writer = StructureVaultWriter::new()
         .with_header_codec(options.header_codec)
         .with_spool_dir(spool_dir);
-    let mut acc = BatchMetricsAccumulator::default();
+    let mut acc = BatchMetricsAccumulator {
+        sifts: SiftsCrossRefTable::load_from_options(options)?,
+        ..BatchMetricsAccumulator::default()
+    };
     let mut total_input_bytes = 0u64;
     let mut artifacts = Vec::with_capacity(input_paths.len());
 
     for input_path in input_paths {
-        let mut scoped_opts = options.clone();
-        if scoped_opts.source_override.is_none() {
-            scoped_opts.source_override = infer_source_from_path_hint(input_path);
-        }
-        let file_name_str = input_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("structures");
-        let lower_name = file_name_str.to_ascii_lowercase();
-        let ext = input_path.extension().and_then(|s| s.to_str());
-        let is_tar = ext
-            .is_some_and(|e| e.eq_ignore_ascii_case("tar") || e.eq_ignore_ascii_case("tgz"))
-            || lower_name.ends_with(".tar.gz");
-
-        if input_path.is_dir() {
-            let bytes = ingest_directory_batches(input_path, &scoped_opts, &mut writer, &mut acc)?;
-            total_input_bytes += bytes;
-        } else if is_tar {
-            let bytes = fs::metadata(input_path).map_or(0, |m| m.len());
-            {
-                let mut stream = BufferedFileStream::open(input_path)?;
-                stream_tar_archive(&mut stream, &scoped_opts, &mut writer, &mut acc)?;
-            }
-            total_input_bytes += bytes;
-            artifacts.push(lookup_or_hash_input_artifact(input_path));
-        } else {
-            let payload = fs::read(input_path)?;
-            let bytes = payload.len() as u64;
-            let artifact = record_in_memory_input_artifact(input_path, &payload);
-            let batch = vec![RawArchiveEntry {
-                name: file_name_str.to_owned(),
-                payload,
-            }];
-            process_entry_batch(&batch, &scoped_opts, &mut writer, &mut acc)?;
-            total_input_bytes += bytes;
-            artifacts.push(artifact);
-        }
+        total_input_bytes +=
+            ingest_single_input_path(input_path, options, &mut writer, &mut acc, &mut artifacts)?;
     }
 
     if writer.num_chains() == 0 {
@@ -1062,13 +1264,18 @@ fn prepare_multi_conf_merged_chain(
     )
 }
 
+struct MergeVaultChainSink<'a> {
+    writer: &'a mut StructureVaultWriter,
+    sifts: &'a SiftsCrossRefTable,
+    total_residues: &'a mut u64,
+    num_conformations: &'a mut u64,
+}
+
 fn append_vault_chains_to_writer(
     reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     path_source_hint: Option<StructureSource>,
     options: &P3dIngestOptions,
-    writer: &mut StructureVaultWriter,
-    total_residues: &mut u64,
-    num_conformations: &mut u64,
+    sink: &mut MergeVaultChainSink<'_>,
 ) -> anyhow::Result<()> {
     let view = reader.index_view();
     let chains = view.chains();
@@ -1108,7 +1315,7 @@ fn append_vault_chains_to_writer(
         });
 
         let conf_count = soa.conf_count(c_idx);
-        if conf_count == 1 {
+        let mut prepared = if conf_count == 1 {
             let state0_conf = confs
                 .get(entry.first_conf_id as usize)
                 .ok_or_else(|| anyhow::anyhow!("State 0 conformation out of bounds"))?;
@@ -1125,9 +1332,7 @@ fn append_vault_chains_to_writer(
                 .get_header(sid)
                 .unwrap_or_else(|_| (format!("chain_{cid_u32}"), String::new()));
 
-            *total_residues += u64::from(span.len.get());
-            *num_conformations += 1;
-            writer.add_prepared_chain(PreparedP3dChain {
+            PreparedP3dChain {
                 accession,
                 secondary_accession: reader.secondary_accession(cid).map(str::to_owned),
                 description,
@@ -1149,15 +1354,14 @@ fn append_vault_chains_to_writer(
                 num_conformations: 1,
                 bound_cofactors: soa.chain_cofactors(c_idx),
                 cofactor_contact_positions: soa.chain_cofactor_contact_positions(c_idx).to_vec(),
-            })?;
+            }
         } else {
-            let prepared = prepare_multi_conf_merged_chain(
-                reader, cid, entry, conf_count, confs, source, license,
-            )?;
-            *total_residues += u64::from(prepared.span.len.get());
-            *num_conformations += prepared.num_conformations;
-            writer.add_prepared_chain(prepared)?;
-        }
+            prepare_multi_conf_merged_chain(reader, cid, entry, conf_count, confs, source, license)?
+        };
+        sink.sifts.enrich_prepared_chain(&mut prepared);
+        *sink.total_residues += u64::from(prepared.span.len.get());
+        *sink.num_conformations += prepared.num_conformations;
+        sink.writer.add_prepared_chain(prepared)?;
     }
     Ok(())
 }
@@ -1179,6 +1383,7 @@ pub fn merge_p3d_vaults(
     ensure_output_does_not_alias_inputs(input_vaults, output_path)?;
 
     let t0 = Instant::now();
+    let sifts = SiftsCrossRefTable::load_from_options(options)?;
     let spool_dir = output_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -1211,13 +1416,17 @@ pub fn merge_p3d_vaults(
         if vault_idx > 0 && input_vaults.len() > 1 {
             vault_opts.exclude_source = None;
         }
+        let mut sink = MergeVaultChainSink {
+            writer: &mut writer,
+            sifts: &sifts,
+            total_residues: &mut total_residues,
+            num_conformations: &mut num_conformations,
+        };
         append_vault_chains_to_writer(
             &reader,
             infer_source_from_path_hint(vault_path),
             &vault_opts,
-            &mut writer,
-            &mut total_residues,
-            &mut num_conformations,
+            &mut sink,
         )?;
     }
 
@@ -1465,5 +1674,73 @@ ATOM 9 C C . VAL A 3 ? 17.212 8.818 -3.922 20.00 1
         );
         let meta = p1d.metadata();
         assert_ne!(meta.bucket_trigram_bloom(0), u64::MAX);
+    }
+
+    #[test]
+    fn test_sifts_tsv_enrichment_on_merge_3d() {
+        let dir = tempfile::tempdir().unwrap();
+        let cif_path = dir.path().join("1tst.cif");
+        let payload = br"data_1TST
+_entry.id 1TST
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 ? 22.686 15.247 -3.772 20.00 1
+ATOM 2 C CA . MET A 1 ? 21.336 14.934 -4.298 20.00 1
+ATOM 3 C C . MET A 1 ? 20.839 13.681 -3.599 20.00 1
+ATOM 4 N N . ALA A 2 ? 19.671 13.715 -2.955 20.00 1
+ATOM 5 C CA . ALA A 2 ? 19.060 12.506 -2.402 20.00 1
+ATOM 6 C C . ALA A 2 ? 18.405 11.716 -3.546 20.00 1
+ATOM 7 N N . SER A 3 ? 18.923 10.532 -3.860 20.00 1
+ATOM 8 C CA . SER A 3 ? 18.248 9.584 -4.743 20.00 1
+ATOM 9 C C . SER A 3 ? 17.212 8.818 -3.922 20.00 1
+";
+        fs::write(&cif_path, payload).unwrap();
+
+        let base_p3d = dir.path().join("base.p3d");
+        ingest_3d_paths(&[cif_path], &base_p3d, &P3dIngestOptions::default()).unwrap();
+
+        let sifts_unp = dir.path().join("pdb_chain_uniprot.tsv");
+        fs::write(
+            &sifts_unp,
+            "# 2026/01/01\nPDB\tCHAIN\tSP_PRIMARY\tRES_BEG\tRES_END\tPDB_BEG\tPDB_END\tSP_BEG\tSP_END\n1tst\tA\tP69905\t1\t3\t1\t3\t25\t27\n",
+        )
+        .unwrap();
+        let sifts_tax = dir.path().join("pdb_chain_taxonomy.tsv");
+        fs::write(
+            &sifts_tax,
+            "PDB\tCHAIN\tTAX_ID\tSCIENTIFIC_NAME\n1tst\tA\t9606\tHomo sapiens\n",
+        )
+        .unwrap();
+
+        let enriched_p3d = dir.path().join("enriched.p3d");
+        let merge_opts = P3dIngestOptions {
+            sifts_uniprot_tsv: Some(sifts_unp),
+            sifts_taxonomy_tsv: Some(sifts_tax),
+            ..P3dIngestOptions::default()
+        };
+        merge_p3d_vaults(&[base_p3d], &enriched_p3d, &merge_opts).unwrap();
+
+        let reader = StructureVaultReader::open_path(&enriched_p3d).unwrap();
+        let cid = P3dChainId::new(0).unwrap();
+        assert_eq!(reader.secondary_accession(cid), Some("P69905"));
+        let sid = SeqId::new(0).unwrap();
+        assert_eq!(reader.metadata().seq_tax_id(sid), TaxId::new(9606));
+        let (_, desc) = reader.metadata().get_header(sid).unwrap();
+        assert!(desc.contains("[OS=Homo sapiens]"));
+        let entry = &reader.index_view().chains()[0];
+        assert_eq!(entry.span_start, 24);
     }
 }

@@ -4,9 +4,9 @@
 use super::{
     BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, HetatmHeavyAtom,
     ParsedStructureChain, group_builders_into_chains, is_coordinating_sidechain_atom_bytes,
-    is_hydrogen_atom_bytes, is_primary_altloc_bytes, parse_f32_fast_bytes, parse_i32_fast_bytes,
-    parse_three_letter_residue_bytes, parse_u16_fast_bytes, resolve_or_create_builder_idx,
-    trim_ascii_fast,
+    is_hydrogen_atom_bytes, is_primary_altloc_bytes, is_uniprot_db_name, parse_f32_fast_bytes,
+    parse_i32_fast_bytes, parse_three_letter_residue_bytes, parse_u16_fast_bytes,
+    resolve_or_create_builder_idx, trim_ascii_fast,
 };
 use pvault_core::types::{
     CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, Residue, StructureSource,
@@ -572,7 +572,12 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
         "_entity.pdbx_description" | "_struct.title" if meta.title.is_empty() => {
             val.clone_into(&mut meta.title);
         }
-        "_ma_target_ref_db_details.db_accession" | "_struct_ref.pdbx_db_accession"
+        "_struct_ref.db_name" if meta.db_name.is_empty() => {
+            val.clone_into(&mut meta.db_name);
+        }
+        "_ma_target_ref_db_details.db_accession"
+        | "_struct_ref.pdbx_db_accession"
+        | "_struct_ref_seq.pdbx_db_accession"
             if meta.db_accession.is_empty() =>
         {
             val.clone_into(&mut meta.db_accession);
@@ -580,7 +585,12 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
         "_ma_target_ref_db_details.db_code" | "_struct_ref.db_code" if meta.db_code.is_empty() => {
             val.clone_into(&mut meta.db_code);
         }
-        "_ma_target_ref_db_details.gene_name" if meta.gene_name.is_empty() => {
+        "_ma_target_ref_db_details.gene_name"
+        | "_entity_src_nat.gene_src_gene"
+        | "_entity_src_nat.pdbx_gene_src_gene"
+        | "_entity_src_gen.pdbx_gene_src_gene"
+            if meta.gene_name.is_empty() =>
+        {
             val.clone_into(&mut meta.gene_name);
         }
         "_ma_target_ref_db_details.ncbi_taxonomy_id"
@@ -597,7 +607,11 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
         {
             val.clone_into(&mut meta.organism_scientific);
         }
-        "_ma_target_ref_db_details.seq_db_align_begin" if meta.align_begin_1based.is_none() => {
+        "_ma_target_ref_db_details.seq_db_align_begin"
+        | "_struct_ref_seq.seq_db_align_begin"
+        | "_struct_ref_seq.db_align_beg"
+            if meta.align_begin_1based.is_none() =>
+        {
             meta.align_begin_1based = val.parse::<u16>().ok().filter(|&v| v > 0);
         }
         "_ma_qa_metric_global.metric_value" if meta.global_plddt.is_none() => {
@@ -615,13 +629,378 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
     }
 }
 
+/// Closed discriminator for `mmCIF` `loop_` categories (`INV-P3D-MMCIF-LOOP-XREF-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MmcifMetadataTableKind {
+    Entity = 0,
+    EntityPoly = 1,
+    EntitySrcNat = 2,
+    EntitySrcGen = 3,
+    StructRef = 4,
+    StructRefSeq = 5,
+}
+
+impl MmcifMetadataTableKind {
+    #[inline]
+    fn from_first_header(col_tag: &str) -> Option<Self> {
+        if col_tag.starts_with("_entity.") {
+            Some(Self::Entity)
+        } else if col_tag.starts_with("_entity_poly.") {
+            Some(Self::EntityPoly)
+        } else if col_tag.starts_with("_entity_src_nat.") {
+            Some(Self::EntitySrcNat)
+        } else if col_tag.starts_with("_entity_src_gen.") {
+            Some(Self::EntitySrcGen)
+        } else if col_tag.starts_with("_struct_ref.") {
+            Some(Self::StructRef)
+        } else if col_tag.starts_with("_struct_ref_seq.") {
+            Some(Self::StructRefSeq)
+        } else {
+            None
+        }
+    }
+}
+
+/// Column offsets for one of the 6 `mmCIF` metadata `loop_` tables.
+#[derive(Copy, Clone, Debug)]
+struct MmcifMetaLoopTable {
+    kind: MmcifMetadataTableKind,
+    num_cols: u8,
+    col_a: Option<u8>,
+    col_b: Option<u8>,
+    col_c: Option<u8>,
+    col_d: Option<u8>,
+    col_e: Option<u8>,
+}
+
+impl MmcifMetaLoopTable {
+    fn from_headers(kind: MmcifMetadataTableKind, headers: &[&str]) -> Option<Self> {
+        let num_cols = u8::try_from(headers.len()).ok()?;
+        if num_cols == 0 {
+            return None;
+        }
+        let mut table = Self {
+            kind,
+            num_cols,
+            col_a: None,
+            col_b: None,
+            col_c: None,
+            col_d: None,
+            col_e: None,
+        };
+        for (i, &h) in headers.iter().enumerate() {
+            let idx = u8::try_from(i).ok()?;
+            match (kind, h) {
+                (MmcifMetadataTableKind::Entity, "_entity.id")
+                | (MmcifMetadataTableKind::EntityPoly, "_entity_poly.entity_id")
+                | (MmcifMetadataTableKind::EntitySrcNat, "_entity_src_nat.entity_id")
+                | (MmcifMetadataTableKind::EntitySrcGen, "_entity_src_gen.entity_id")
+                | (MmcifMetadataTableKind::StructRef, "_struct_ref.id")
+                | (MmcifMetadataTableKind::StructRefSeq, "_struct_ref_seq.ref_id") => {
+                    table.col_a = Some(idx);
+                }
+                (MmcifMetadataTableKind::Entity, "_entity.pdbx_description")
+                | (MmcifMetadataTableKind::EntityPoly, "_entity_poly.pdbx_strand_id")
+                | (MmcifMetadataTableKind::EntitySrcNat, "_entity_src_nat.pdbx_ncbi_taxonomy_id")
+                | (
+                    MmcifMetadataTableKind::EntitySrcGen,
+                    "_entity_src_gen.pdbx_gene_src_ncbi_taxonomy_id",
+                )
+                | (MmcifMetadataTableKind::StructRef, "_struct_ref.entity_id") => {
+                    table.col_b = Some(idx);
+                }
+                (
+                    MmcifMetadataTableKind::StructRefSeq,
+                    "_struct_ref_seq.pdbx_strand_id" | "_struct_ref_seq.strand_id",
+                ) if table.col_b.is_none() => table.col_b = Some(idx),
+                (
+                    MmcifMetadataTableKind::EntitySrcNat,
+                    "_entity_src_nat.pdbx_organism_scientific",
+                )
+                | (
+                    MmcifMetadataTableKind::EntitySrcGen,
+                    "_entity_src_gen.pdbx_gene_src_scientific_name",
+                )
+                | (MmcifMetadataTableKind::StructRef, "_struct_ref.db_name")
+                | (MmcifMetadataTableKind::StructRefSeq, "_struct_ref_seq.pdbx_db_accession") => {
+                    table.col_c = Some(idx);
+                }
+                (MmcifMetadataTableKind::EntitySrcGen, "_entity_src_gen.pdbx_gene_src_gene")
+                | (MmcifMetadataTableKind::StructRef, "_struct_ref.db_code") => {
+                    table.col_d = Some(idx);
+                }
+                (
+                    MmcifMetadataTableKind::EntitySrcNat,
+                    "_entity_src_nat.gene_src_gene" | "_entity_src_nat.pdbx_gene_src_gene",
+                )
+                | (
+                    MmcifMetadataTableKind::StructRefSeq,
+                    "_struct_ref_seq.seq_db_align_begin" | "_struct_ref_seq.db_align_beg",
+                ) if table.col_d.is_none() => table.col_d = Some(idx),
+                (MmcifMetadataTableKind::StructRef, "_struct_ref.pdbx_db_accession") => {
+                    table.col_e = Some(idx);
+                }
+                _ => {}
+            }
+        }
+        Some(table)
+    }
+
+    #[inline]
+    fn cell(col: Option<u8>, row: &[String]) -> Option<&str> {
+        row.get(usize::from(col?)).and_then(|s| clean_mmcif_val(s))
+    }
+
+    fn apply_row(&self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        match self.kind {
+            MmcifMetadataTableKind::Entity => self.apply_entity_row(row, meta),
+            MmcifMetadataTableKind::EntityPoly => self.apply_entity_poly_row(row, meta),
+            MmcifMetadataTableKind::EntitySrcNat | MmcifMetadataTableKind::EntitySrcGen => {
+                self.apply_entity_src_row(row, meta);
+            }
+            MmcifMetadataTableKind::StructRef => self.apply_struct_ref_row(row, meta),
+            MmcifMetadataTableKind::StructRefSeq => self.apply_struct_ref_seq_row(row, meta),
+        }
+    }
+
+    fn apply_entity_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        if let Some(eid) = Self::cell(self.col_a, row)
+            && let Some(desc) = Self::cell(self.col_b, row)
+        {
+            let ent = meta.upsert_entity_mut(eid);
+            if ent.description.is_empty() {
+                desc.clone_into(&mut ent.description);
+            }
+            if meta.title.is_empty() {
+                desc.clone_into(&mut meta.title);
+            }
+        }
+    }
+
+    fn apply_entity_poly_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        if let Some(eid) = Self::cell(self.col_a, row)
+            && let Some(strands_raw) = Self::cell(self.col_b, row)
+        {
+            let ent = meta.upsert_entity_mut(eid);
+            for strand in strands_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !ent
+                    .strand_ids
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(strand))
+                {
+                    ent.strand_ids.push(strand.to_owned());
+                }
+            }
+        }
+    }
+
+    fn apply_entity_src_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let Some(eid) = Self::cell(self.col_a, row) else {
+            return;
+        };
+        let tax_opt = Self::cell(self.col_b, row)
+            .and_then(|v| v.parse::<u32>().ok())
+            .and_then(TaxId::new);
+        let org_opt = Self::cell(self.col_c, row);
+        let gene_opt = Self::cell(self.col_d, row);
+        let ent = meta.upsert_entity_mut(eid);
+        if ent.tax_id.is_none() {
+            ent.tax_id = tax_opt;
+        }
+        if let Some(org) = org_opt
+            && ent.organism_scientific.is_empty()
+        {
+            org.clone_into(&mut ent.organism_scientific);
+        }
+        if let Some(gene) = gene_opt
+            && ent.gene_name.is_empty()
+        {
+            gene.clone_into(&mut ent.gene_name);
+        }
+        if meta.tax_id.is_none() {
+            meta.tax_id = tax_opt;
+        }
+        if let Some(org) = org_opt
+            && meta.organism_scientific.is_empty()
+        {
+            org.clone_into(&mut meta.organism_scientific);
+        }
+        if let Some(gene) = gene_opt
+            && meta.gene_name.is_empty()
+        {
+            gene.clone_into(&mut meta.gene_name);
+        }
+    }
+
+    fn apply_struct_ref_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let ref_id = Self::cell(self.col_a, row).unwrap_or("1");
+        let eid = Self::cell(self.col_b, row).unwrap_or("");
+        let db_name = Self::cell(self.col_c, row).unwrap_or("");
+        let is_unp = is_uniprot_db_name(db_name);
+        let db_code = Self::cell(self.col_d, row).unwrap_or("");
+        let db_acc = Self::cell(self.col_e, row).unwrap_or("");
+        let sr = meta.upsert_struct_ref_mut(ref_id);
+        sr.is_uniprot = is_unp;
+        if !eid.is_empty() && sr.entity_id.is_empty() {
+            eid.clone_into(&mut sr.entity_id);
+        }
+        if is_unp {
+            if !db_acc.is_empty() && sr.db_accession.is_empty() {
+                db_acc.clone_into(&mut sr.db_accession);
+            }
+            if !db_code.is_empty() && sr.db_code.is_empty() {
+                db_code.clone_into(&mut sr.db_code);
+            }
+            if !db_acc.is_empty() && meta.db_accession.is_empty() {
+                db_acc.clone_into(&mut meta.db_accession);
+            }
+            if !db_code.is_empty() && meta.db_code.is_empty() {
+                db_code.clone_into(&mut meta.db_code);
+            }
+        }
+    }
+
+    fn apply_struct_ref_seq_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let Some(strand) = Self::cell(self.col_b, row) else {
+            return;
+        };
+        let ref_id = Self::cell(self.col_a, row).unwrap_or("");
+        let db_acc = Self::cell(self.col_c, row).unwrap_or("");
+        let align_beg = Self::cell(self.col_d, row)
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&v| v > 0);
+        let ref_is_unp = ref_id.is_empty()
+            || meta
+                .struct_refs
+                .iter()
+                .find(|r| r.ref_id == ref_id)
+                .is_none_or(|r| r.is_uniprot);
+        if !ref_is_unp {
+            return;
+        }
+        let ce = meta.upsert_chain_mut(strand);
+        if ce.ref_id.is_empty() && !ref_id.is_empty() {
+            ref_id.clone_into(&mut ce.ref_id);
+        }
+        if ce.db_accession.is_empty() && !db_acc.is_empty() {
+            db_acc.clone_into(&mut ce.db_accession);
+        }
+        if let Some(beg) = align_beg
+            && (ce.db_accession.is_empty()
+                || db_acc.is_empty()
+                || ce.db_accession.eq_ignore_ascii_case(db_acc))
+        {
+            ce.align_begin_1based = Some(ce.align_begin_1based.map_or(beg, |prev| prev.min(beg)));
+        }
+        if meta.align_begin_1based.is_none() {
+            meta.align_begin_1based = align_beg;
+        }
+    }
+}
+
+/// Accumulates tokens across single-line and `;...;` multi-line text fields inside metadata loops.
+#[derive(Default)]
+struct MmcifMetaRowAccumulator {
+    tokens: Vec<String>,
+    in_semicolon: bool,
+    semicolon_buf: String,
+}
+
+impl MmcifMetaRowAccumulator {
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.in_semicolon = false;
+        self.semicolon_buf.clear();
+    }
+
+    fn flush_complete_rows(
+        &mut self,
+        table: &MmcifMetaLoopTable,
+        meta: &mut ExtractedStructureMeta,
+    ) {
+        let ncols = usize::from(table.num_cols);
+        if ncols == 0 {
+            return;
+        }
+        while self.tokens.len() >= ncols {
+            table.apply_row(&self.tokens[..ncols], meta);
+            self.tokens.drain(..ncols);
+        }
+    }
+
+    fn feed_line<'a>(
+        &mut self,
+        raw_line: &'a [u8],
+        trimmed_bytes: &'a [u8],
+        table: &MmcifMetaLoopTable,
+        kv_tokens: &mut Vec<&'a str>,
+        meta: &mut ExtractedStructureMeta,
+    ) -> anyhow::Result<()> {
+        let starts_at_col0_semicolon = raw_line.first() == Some(&b';');
+        if self.in_semicolon {
+            if starts_at_col0_semicolon {
+                self.in_semicolon = false;
+                let completed = std::mem::take(&mut self.semicolon_buf);
+                self.tokens.push(completed);
+                let after_semi = trim_ascii_fast(&raw_line[1..]);
+                if !after_semi.is_empty() {
+                    let line = std::str::from_utf8(after_semi)
+                        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF loop: {e}"))?;
+                    tokenize_mmcif_line(line, kv_tokens);
+                    for &tok in kv_tokens.iter() {
+                        self.tokens.push(tok.to_owned());
+                    }
+                }
+                self.flush_complete_rows(table, meta);
+            } else if self.semicolon_buf.len() < 256
+                && let Ok(s) = std::str::from_utf8(trimmed_bytes)
+                && !s.is_empty()
+            {
+                if !self.semicolon_buf.is_empty() {
+                    self.semicolon_buf.push(' ');
+                }
+                self.semicolon_buf.push_str(s);
+            }
+            return Ok(());
+        }
+
+        if starts_at_col0_semicolon {
+            self.in_semicolon = true;
+            self.semicolon_buf.clear();
+            let after_semi = trim_ascii_fast(&raw_line[1..]);
+            if let Ok(s) = std::str::from_utf8(after_semi)
+                && !s.is_empty()
+            {
+                self.semicolon_buf.push_str(s);
+            }
+            return Ok(());
+        }
+
+        let line = std::str::from_utf8(trimmed_bytes)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF loop: {e}"))?;
+        tokenize_mmcif_line(line, kv_tokens);
+        for &tok in kv_tokens.iter() {
+            self.tokens.push(tok.to_owned());
+        }
+        self.flush_complete_rows(table, meta);
+        Ok(())
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 enum MmcifLoopState {
     Outside,
     HeaderStart,
     AtomSiteHeaders,
+    MetaHeaders(MmcifMetadataTableKind),
     NonAtomHeaders,
     AtomSiteRows(MmcifAtomSiteColumns),
+    MetaRows(MmcifMetaLoopTable),
     NonAtomRows,
 }
 
@@ -632,6 +1011,7 @@ impl MmcifLoopState {
         bytes: &'a [u8],
         b0: u8,
         current_loop_headers: &mut Vec<&'a str>,
+        meta_accum: &mut MmcifMetaRowAccumulator,
     ) -> anyhow::Result<bool> {
         match *self {
             Self::HeaderStart => {
@@ -642,6 +1022,9 @@ impl MmcifLoopState {
                     if col_tag.starts_with("_atom_site.") {
                         current_loop_headers.push(col_tag);
                         *self = Self::AtomSiteHeaders;
+                    } else if let Some(kind) = MmcifMetadataTableKind::from_first_header(col_tag) {
+                        current_loop_headers.push(col_tag);
+                        *self = Self::MetaHeaders(kind);
                     } else {
                         *self = Self::NonAtomHeaders;
                     }
@@ -660,6 +1043,18 @@ impl MmcifLoopState {
                 *self = MmcifAtomSiteColumns::from_headers(current_loop_headers)
                     .map_or(Self::NonAtomRows, Self::AtomSiteRows);
             }
+            Self::MetaHeaders(kind) => {
+                if b0 == b'_' {
+                    let line = std::str::from_utf8(bytes)
+                        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF header: {e}"))?;
+                    let col_tag = line.split_ascii_whitespace().next().unwrap_or(line);
+                    current_loop_headers.push(col_tag);
+                    return Ok(true);
+                }
+                meta_accum.clear();
+                *self = MmcifMetaLoopTable::from_headers(kind, current_loop_headers)
+                    .map_or(Self::NonAtomRows, Self::MetaRows);
+            }
             Self::NonAtomHeaders => {
                 if b0 == b'_' {
                     let _ = std::str::from_utf8(bytes)
@@ -668,7 +1063,7 @@ impl MmcifLoopState {
                 }
                 *self = Self::NonAtomRows;
             }
-            Self::Outside | Self::AtomSiteRows(_) | Self::NonAtomRows => {}
+            Self::Outside | Self::AtomSiteRows(_) | Self::MetaRows(_) | Self::NonAtomRows => {}
         }
         Ok(false)
     }
@@ -716,6 +1111,30 @@ const fn next_line_swar(bytes: &[u8]) -> (&[u8], &[u8]) {
     (bytes, &[])
 }
 
+#[inline]
+fn apply_outside_loop_line<'a>(
+    bytes: &'a [u8],
+    b0: u8,
+    kv_tokens: &mut Vec<&'a str>,
+    meta: &mut ExtractedStructureMeta,
+) -> anyhow::Result<()> {
+    if b0 == b'_' {
+        let line = std::str::from_utf8(bytes)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
+        tokenize_mmcif_line(line, kv_tokens);
+        if kv_tokens.len() >= 2 {
+            apply_mmcif_metadata_kv(kv_tokens[0], kv_tokens[1], meta);
+        }
+    } else if bytes.starts_with(b"data_") && meta.entry_id.is_empty() {
+        let line = std::str::from_utf8(bytes)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
+        if let Some(data_id) = line.strip_prefix("data_") {
+            data_id.trim_ascii().clone_into(&mut meta.entry_id);
+        }
+    }
+    Ok(())
+}
+
 /// Parses an `mmCIF` / `AlphaFold` `ModelCIF` (`.cif`) byte slice in a single streaming pass.
 pub fn parse_mmcif_bytes(
     raw_bytes: &[u8],
@@ -728,6 +1147,7 @@ pub fn parse_mmcif_bytes(
     let mut row_tokens: [&[u8]; MAX_MMCIF_COLS] = [&[]; MAX_MMCIF_COLS];
     let mut cursor = ActiveMmcifResidueCursor::default();
     let mut current_loop_headers: Vec<&str> = Vec::with_capacity(32);
+    let mut meta_accum = MmcifMetaRowAccumulator::default();
     let mut loop_state = MmcifLoopState::Outside;
 
     let mut rem = raw_bytes;
@@ -738,10 +1158,19 @@ pub fn parse_mmcif_bytes(
         let Some(&b0) = bytes.first() else {
             continue;
         };
+
+        if let MmcifLoopState::MetaRows(ref table) = loop_state
+            && (meta_accum.in_semicolon || b0 == b';')
+        {
+            meta_accum.feed_line(raw_line, bytes, table, &mut kv_tokens, &mut meta)?;
+            continue;
+        }
+
         if b0 == b'#' || b0 == b';' {
             if b0 == b'#' {
                 loop_state = MmcifLoopState::Outside;
                 current_loop_headers.clear();
+                meta_accum.clear();
                 cursor.valid = false;
             }
             continue;
@@ -750,11 +1179,12 @@ pub fn parse_mmcif_bytes(
         if bytes == b"loop_" {
             loop_state = MmcifLoopState::HeaderStart;
             current_loop_headers.clear();
+            meta_accum.clear();
             cursor.valid = false;
             continue;
         }
 
-        if loop_state.advance_headers(bytes, b0, &mut current_loop_headers)? {
+        if loop_state.advance_headers(bytes, b0, &mut current_loop_headers, &mut meta_accum)? {
             continue;
         }
 
@@ -775,6 +1205,14 @@ pub fn parse_mmcif_bytes(
                 loop_state = MmcifLoopState::Outside;
                 cursor.valid = false;
             }
+            MmcifLoopState::MetaRows(ref table) => {
+                if b0 != b'_' && !bytes.starts_with(b"data_") {
+                    meta_accum.feed_line(raw_line, bytes, table, &mut kv_tokens, &mut meta)?;
+                    continue;
+                }
+                meta_accum.clear();
+                loop_state = MmcifLoopState::Outside;
+            }
             MmcifLoopState::NonAtomRows => {
                 if b0 != b'_' && !bytes.starts_with(b"data_") {
                     continue;
@@ -784,23 +1222,11 @@ pub fn parse_mmcif_bytes(
             MmcifLoopState::Outside
             | MmcifLoopState::HeaderStart
             | MmcifLoopState::AtomSiteHeaders
+            | MmcifLoopState::MetaHeaders(_)
             | MmcifLoopState::NonAtomHeaders => {}
         }
 
-        if b0 == b'_' {
-            let line = std::str::from_utf8(bytes)
-                .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
-            tokenize_mmcif_line(line, &mut kv_tokens);
-            if kv_tokens.len() >= 2 {
-                apply_mmcif_metadata_kv(kv_tokens[0], kv_tokens[1], &mut meta);
-            }
-        } else if bytes.starts_with(b"data_") && meta.entry_id.is_empty() {
-            let line = std::str::from_utf8(bytes)
-                .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
-            if let Some(data_id) = line.strip_prefix("data_") {
-                data_id.trim_ascii().clone_into(&mut meta.entry_id);
-            }
-        }
+        apply_outside_loop_line(bytes, b0, &mut kv_tokens, &mut meta)?;
     }
 
     if builders.is_empty() {

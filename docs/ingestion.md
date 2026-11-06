@@ -52,11 +52,13 @@ pvault ingest-3d \
 ```
 
 ### Zero-Redecode Structure Vault Merging (`pvault merge-3d`)
-Combine multiple `.p3d` vaults (for example, experimental `wwPDB` structures and predicted `AFDB` models) into a unified `structures.p3d` + co-indexed `structures.p3d.p1d` sequence companion without re-decoding NeRF geometry:
+Combine multiple `.p3d` vaults (for example, experimental `wwPDB` structures and predicted `AFDB` models) into a unified `structures.p3d` + co-indexed `structures.p3d.p1d` sequence companion without re-decoding NeRF geometry. Pass `--sifts <pdb_chain_uniprot.tsv.gz>` and `--sifts-taxonomy <pdb_chain_taxonomy.tsv.gz>` (supported on both `pvault ingest-3d` and `pvault merge-3d`) to backfill per-chain EBI SIFTS UniProt cross-references, 1-based domain starts, and NCBI `TaxId`s:
 
 ```bash
 pvault merge-3d \
   --input wwpdb.p3d,afdb_swissprot.p3d \
+  --sifts pdb_chain_uniprot.tsv.gz \
+  --sifts-taxonomy pdb_chain_taxonomy.tsv.gz \
   --output structures.p3d \
   --json
 ```

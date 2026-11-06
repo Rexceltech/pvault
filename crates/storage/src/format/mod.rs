@@ -1,6 +1,7 @@
-//! Dual-Mode Binary Layout Specification (`.pvault` v1.1) (`pvault_storage::format`).
+//! Dual-Mode Binary Layout Specification (`.pvault` v3.0 / `PVAULT30`) (`pvault_storage::format`).
 //!
-//! Architecture & Invariants://! - All primary on-disk index tables (`RawHeader`, `RawClusterMeta`, `RawSeqEntry`, `RawConformationEntry`)
+//! Architecture & Invariants:
+//! - All primary on-disk index tables (`RawHeader`, `RawClusterMeta`, `RawSeqEntry`, `RawConformationEntry`)
 //!   are `#[repr(C)]`, safely castable directly from a byte slice via `bytemuck::Pod + bytemuck::Zeroable`,
 //!   and aligned to 64-byte CPU cache lines (with 4096-byte OS page boundaries between major sections).
 //! - Point lookups (`SeqId -> RawSeqEntry`) and cluster membership lookups (`ClusterId -> Range<SeqId>`)

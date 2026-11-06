@@ -508,6 +508,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 {
                     return Ok(Some(resolved));
                 }
+            } else if full_len > 0 && parsed_acc.is_none_or(|pa| pa.domain_range_1based.is_none()) {
+                return Ok(Some(resolved));
             }
         }
         Ok(None)
@@ -869,12 +871,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 let Some(entry) = view.chain_entry(cid) else {
                     continue;
                 };
-                if entry.span_len < seq_len {
+                if entry.span_len == 0 {
                     continue;
                 }
                 if let Some((s1, e1)) = pa.domain_range_1based {
                     let dom_len = e1.get().saturating_sub(s1.get()).saturating_add(1);
-                    if e1.get() > entry.span_len || dom_len != seq_len {
+                    if entry.span_len < seq_len || e1.get() > entry.span_len || dom_len != seq_len {
                         continue;
                     }
                 }

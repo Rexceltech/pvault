@@ -9,7 +9,9 @@ pub use parallel_encode::{
     clamp_str_to_u16_char_boundary, hash_family_accession, partition_work_balanced_stripes,
 };
 
-use self::commit_pipe::{BackgroundCommitPipe, CommitBatchJob, CommitSinkState, SingletonSpool};
+use self::commit_pipe::{
+    BackgroundCommitPipe, CommitBatchJob, CommitSinkState, SingletonSpool, SingletonSyncmerDedup,
+};
 use self::parallel_encode::encode_clusters_parallel;
 use self::sinks::{
     AssembledClusterSections, BiophysIndexSink, CentroidArenaSink, ClusterDirSink, SeqDirSink,
@@ -248,6 +250,7 @@ impl VaultWriter {
                 protein_stem_map: HashMap::default(),
                 current_seq_id: 0,
                 singleton_spool: SingletonSpool::new(),
+                singleton_syncmer_dedup: SingletonSyncmerDedup::Disabled,
             }),
             commit_pipe: None,
             provenance: None,
@@ -401,6 +404,23 @@ impl VaultWriter {
             st.assembled
                 .family_elision
                 .force_per_seq_explicit_family_names = enabled;
+        }
+        self
+    }
+
+    /// Elides duplicate consecutive singleton syncmer postings in Section 5 (`SyncmerIndex`) when
+    /// adjacent sorted `.p3d.p1d` chains share an identical amino acid sequence (`INV-P1D-COALIGNED-DEDUP-3`).
+    #[must_use]
+    pub fn with_dedup_identical_singleton_syncmers(mut self, enabled: bool) -> Self {
+        if let Some(ref mut st) = self.sink_state {
+            st.singleton_syncmer_dedup = if enabled {
+                SingletonSyncmerDedup::Enabled {
+                    prev_packed_aa: Vec::new(),
+                    prev_len: 0,
+                }
+            } else {
+                SingletonSyncmerDedup::Disabled
+            };
         }
         self
     }

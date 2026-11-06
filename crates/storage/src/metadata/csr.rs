@@ -1,17 +1,19 @@
 //! Compressed Sparse Row (`CSR`) String Spool & Zero-Copy View (`pvault_storage::metadata::csr`).
 
 use crate::metadata::io::{
-    read_pod_span, read_span_u64, write_byte_slice_u64_io, write_pod_slice_io, write_u32_io,
-    write_u64_io,
+    read_pod_span, read_span_u64, read_u32, write_byte_slice_u64_io, write_pod_slice_io,
+    write_u32_io, write_u64_io,
 };
 use crate::spool::BufTempFile;
 use core::ops::Range;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 const CSR_STRING_SPOOL_THRESHOLD_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (~1.3M family names)
+const DEDUP_CSR32_TAG_BIT: u32 = 0x8000_0000;
 
 #[inline]
 pub(crate) fn family_stem(s: &str) -> &str {
@@ -272,6 +274,51 @@ impl CsrStringSpool {
                 .then_with(|| a.cmp(&b))
         });
 
+        if self.count > 0
+            && self.count < DEDUP_CSR32_TAG_BIT
+            && u32::try_from(all_bytes.len()).is_ok()
+        {
+            let count_usize = self.count as usize;
+            let mut unique_offsets = Vec::with_capacity(count_usize.min(65_536) + 1);
+            unique_offsets.push(0u32);
+            let mut unique_bytes = Vec::with_capacity(all_bytes.len().min(4 * 1024 * 1024));
+            let mut item_to_unique_id = Vec::with_capacity(count_usize);
+            let mut intern_map: HashMap<
+                &[u8],
+                u32,
+                crate::metadata::accession::SpeciesBuildHasher,
+            > = HashMap::default();
+
+            for idx in 0..self.count {
+                let s_bytes = slice_at(idx).as_bytes();
+                let uid = if let Some(&existing) = intern_map.get(s_bytes) {
+                    existing
+                } else {
+                    let next_uid = u32::try_from(unique_offsets.len() - 1)?;
+                    unique_bytes.extend_from_slice(s_bytes);
+                    unique_offsets.push(u32::try_from(unique_bytes.len())?);
+                    intern_map.insert(s_bytes, next_uid);
+                    next_uid
+                };
+                item_to_unique_id.push(uid);
+            }
+            drop(intern_map);
+
+            let dedup_csr_bytes = 4usize
+                .saturating_add(4 + item_to_unique_id.len() * 4)
+                .saturating_add(4 + unique_offsets.len() * 4)
+                .saturating_add(8 + unique_bytes.len());
+            let flat_csr64_bytes = (4 + all_offsets.len() * 8).saturating_add(8 + all_bytes.len());
+            if dedup_csr_bytes < flat_csr64_bytes {
+                write_u32_io(out, self.count | DEDUP_CSR32_TAG_BIT)?;
+                write_pod_slice_io(out, &item_to_unique_id)?;
+                write_pod_slice_io(out, &unique_offsets)?;
+                write_byte_slice_u64_io(out, &unique_bytes)?;
+                write_pod_slice_io(out, &sorted_order)?;
+                return Ok(());
+            }
+        }
+
         write_pod_slice_io(out, &all_offsets)?;
         write_byte_slice_u64_io(out, &all_bytes)?;
         write_pod_slice_io(out, &sorted_order)?;
@@ -284,6 +331,9 @@ impl CsrStringSpool {
 /// Eliminates all `Vec<String>` heap allocations and eager UTF-8 scans when opening a `.pvault` file:
 /// - `Csr64`: $O(1)$ slice indexing over contiguous `[offsets: [u64]]` + `[bytes: [u8]]` arenas (`V2Csr64`),
 ///   validating UTF-8 lazily per accessed slice.
+/// - `DedupCsr32`: $O(1)$ 2-step dictionary-interned slice indexing over
+///   `[item_to_unique_id: [u32; N]]` + `[unique_offsets: [u32; U + 1]]` + `[unique_bytes: [u8]]`
+///   (`INV-P1D-COALIGNED-DEDUP-3`).
 #[derive(Clone, Debug, Default)]
 pub enum ZeroCopyStringTable {
     #[default]
@@ -293,24 +343,70 @@ pub enum ZeroCopyStringTable {
         offsets_span: Range<usize>,
         bytes_span: Range<usize>,
     },
+    DedupCsr32 {
+        count: usize,
+        unique_count: usize,
+        item_to_unique_span: Range<usize>,
+        unique_offsets_span: Range<usize>,
+        bytes_span: Range<usize>,
+    },
 }
 
 impl ZeroCopyStringTable {
     pub(crate) fn from_v2_csr(bytes: &[u8], cursor: &mut usize) -> anyhow::Result<Self> {
-        let (offsets_span, offsets_count) = read_pod_span::<u64>(bytes, cursor)?;
-        let bytes_span = read_span_u64(bytes, cursor)?;
-        if bytes.get(bytes_span.clone()).is_none() {
-            anyhow::bail!("CSR string byte arena out of bounds");
-        }
-        let count = offsets_count.saturating_sub(1);
-        if count == 0 {
-            Ok(Self::Empty)
+        let header_word = read_u32(bytes, cursor)?;
+        if (header_word & DEDUP_CSR32_TAG_BIT) != 0 {
+            let count = (header_word & !DEDUP_CSR32_TAG_BIT) as usize;
+            let (item_to_unique_span, item_count) = read_pod_span::<u32>(bytes, cursor)?;
+            anyhow::ensure!(
+                item_count == count,
+                "DedupCsr32 item_to_unique count {item_count} != header count {count}"
+            );
+            let (unique_offsets_span, unique_offsets_count) = read_pod_span::<u32>(bytes, cursor)?;
+            let bytes_span = read_span_u64(bytes, cursor)?;
+            if bytes.get(bytes_span.clone()).is_none() {
+                anyhow::bail!("CSR string byte arena out of bounds");
+            }
+            let unique_count = unique_offsets_count.saturating_sub(1);
+            if count == 0 || unique_count == 0 {
+                Ok(Self::Empty)
+            } else {
+                Ok(Self::DedupCsr32 {
+                    count,
+                    unique_count,
+                    item_to_unique_span,
+                    unique_offsets_span,
+                    bytes_span,
+                })
+            }
         } else {
-            Ok(Self::Csr64 {
-                count,
-                offsets_span,
-                bytes_span,
-            })
+            let offsets_count = header_word as usize;
+            let byte_len = offsets_count
+                .checked_mul(core::mem::size_of::<u64>())
+                .ok_or_else(|| anyhow::anyhow!("Pod span byte_len overflow in MetadataIndex"))?;
+            let start = *cursor;
+            let end = start
+                .checked_add(byte_len)
+                .ok_or_else(|| anyhow::anyhow!("Pod span end overflow in MetadataIndex"))?;
+            if end > bytes.len() {
+                anyhow::bail!("Unexpected EOF reading Pod span in MetadataIndex");
+            }
+            *cursor = end;
+            let offsets_span = start..end;
+            let bytes_span = read_span_u64(bytes, cursor)?;
+            if bytes.get(bytes_span.clone()).is_none() {
+                anyhow::bail!("CSR string byte arena out of bounds");
+            }
+            let count = offsets_count.saturating_sub(1);
+            if count == 0 {
+                Ok(Self::Empty)
+            } else {
+                Ok(Self::Csr64 {
+                    count,
+                    offsets_span,
+                    bytes_span,
+                })
+            }
         }
     }
 
@@ -319,7 +415,7 @@ impl ZeroCopyStringTable {
     pub const fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Csr64 { count, .. } => *count,
+            Self::Csr64 { count, .. } | Self::DedupCsr32 { count, .. } => *count,
         }
     }
 
@@ -362,6 +458,36 @@ impl ZeroCopyStringTable {
                 }
                 raw_bytes.get(abs_start..abs_end)
             }
+            Self::DedupCsr32 {
+                count,
+                unique_count,
+                item_to_unique_span,
+                unique_offsets_span,
+                bytes_span,
+            } => {
+                if idx >= *count {
+                    return None;
+                }
+                let uid_pos = item_to_unique_span.start.checked_add(idx.checked_mul(4)?)?;
+                let ub = raw_bytes.get(uid_pos..uid_pos.checked_add(4)?)?;
+                let uid = u32::from_le_bytes([ub[0], ub[1], ub[2], ub[3]]) as usize;
+                if uid >= *unique_count {
+                    return None;
+                }
+                let off_pos = unique_offsets_span.start.checked_add(uid.checked_mul(4)?)?;
+                let b = raw_bytes.get(off_pos..off_pos.checked_add(8)?)?;
+                let rel_start = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+                let rel_end = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+                if rel_end < rel_start {
+                    return None;
+                }
+                let abs_start = bytes_span.start.checked_add(rel_start)?;
+                let abs_end = bytes_span.start.checked_add(rel_end)?;
+                if abs_end > bytes_span.end {
+                    return None;
+                }
+                raw_bytes.get(abs_start..abs_end)
+            }
         }
     }
 
@@ -370,5 +496,53 @@ impl ZeroCopyStringTable {
     pub fn get<'a>(&self, raw_bytes: &'a [u8], idx: usize) -> Option<&'a str> {
         let slice = self.get_bytes(raw_bytes, idx)?;
         std::str::from_utf8(slice).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dedup_csr32_round_trip_and_compression() -> anyhow::Result<()> {
+        let mut spool = CsrStringSpool::new();
+        for i in 0..1_000u32 {
+            let s = match i % 4 {
+                0 => "P04637",
+                1 => "",
+                2 => "P00533",
+                _ => "Q9Y6K9",
+            };
+            spool.push(s, None)?;
+        }
+        let mut buf = Vec::new();
+        spool.write_v2_csr_with_sorted_order_into(&mut buf)?;
+
+        let mut cursor = 0usize;
+        let table = ZeroCopyStringTable::from_v2_csr(&buf, &mut cursor)?;
+        assert!(matches!(
+            table,
+            ZeroCopyStringTable::DedupCsr32 {
+                count: 1_000,
+                unique_count: 4,
+                ..
+            }
+        ));
+        let (order_span, order_count) = read_pod_span::<u32>(&buf, &mut cursor)?;
+        assert_eq!(cursor, buf.len());
+        assert_eq!(order_count, 750); // 250 empty strings excluded from sorted_order
+        assert_eq!(order_span.len(), 750 * 4);
+
+        for i in 0..1_000usize {
+            let expected = match i % 4 {
+                0 => "P04637",
+                1 => "",
+                2 => "P00533",
+                _ => "Q9Y6K9",
+            };
+            assert_eq!(table.get(&buf, i), Some(expected));
+        }
+        assert_eq!(table.get(&buf, 1_000), None);
+        Ok(())
     }
 }
