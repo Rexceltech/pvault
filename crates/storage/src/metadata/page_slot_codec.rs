@@ -175,6 +175,7 @@ struct SinglePassDescTags {
     pe: pvault_core::types::ProteinExistence,
     gn_sym: Option<pvault_core::types::GeneSymbol>,
     rep_gene_sym: Option<pvault_core::types::GeneSymbol>,
+    cluster_lead_gene_sym: Option<pvault_core::types::GeneSymbol>,
     has_sentinel: bool,
 }
 
@@ -189,6 +190,7 @@ impl SinglePassDescTags {
             tags.has_sentinel = true;
             return tags;
         }
+        tags.cluster_lead_gene_sym = GeneSymbol::extract_from_uniref_cluster_desc(description);
         if bytes.len() < 3 {
             return tags;
         }
@@ -275,12 +277,67 @@ impl SinglePassDescTags {
     }
 }
 
-/// Single-pass `=`-anchored parser extracting [`PreDecomposedDescMeta`], [`ProteinExistence`],
-/// and [`GeneSymbol`] simultaneously from `(accession, description, tax_id)`.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "description.len() > u16::MAX falls back before any u16 span offset conversion"
+    reason = "description.len() <= u16::MAX checked by caller before span offset conversion"
 )]
+fn extract_pre_decomposed_tax_span(
+    description: &str,
+    tags: &SinglePassDescTags,
+    tid: TaxId,
+) -> (PreDecomposedTaxSpan, usize) {
+    let bytes = description.as_bytes();
+    let raw_tax = tid.get();
+    if let (Some(tax_pos), Some(org_end)) = (tags.first_tax_pos, tags.first_tax_id_pos) {
+        let org_start = tax_pos + 4;
+        let org_name = &description[org_start..org_end];
+        let id_start = org_end + " TaxID=".len();
+        let id_len = bytes[id_start..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let id_end = id_start + id_len;
+        let id_str = &description[id_start..id_end];
+        if !org_name.is_empty()
+            && !id_str.starts_with('0')
+            && id_str.parse::<u32>().ok() == Some(raw_tax)
+        {
+            let (prefix_end, tax_sentinel) =
+                if tax_pos >= 5 && &bytes[tax_pos - 5..tax_pos] == b" n=1 " {
+                    (tax_pos - 5, TAX_N1_ORGANISM_SENTINEL_BYTE)
+                } else {
+                    (org_start, TAX_ORGANISM_SENTINEL_BYTE)
+                };
+            return (
+                PreDecomposedTaxSpan::TaxIdMatch {
+                    prefix_end: prefix_end as u16,
+                    org_start: org_start as u16,
+                    org_end: org_end as u16,
+                    id_end: id_end as u16,
+                    tax_sentinel,
+                },
+                id_end,
+            );
+        }
+    }
+
+    if let (Some(os_pos), Some(org_end)) = (tags.first_os_pos, tags.first_ox_pos) {
+        let org_start = os_pos + 3;
+        if org_end > org_start {
+            return (
+                PreDecomposedTaxSpan::SwissProtOs {
+                    org_start: org_start as u16,
+                    org_end: org_end as u16,
+                },
+                0,
+            );
+        }
+    }
+    (PreDecomposedTaxSpan::None, 0)
+}
+
+/// Single-pass `=`-anchored parser extracting [`PreDecomposedDescMeta`], [`ProteinExistence`],
+/// [`GeneSymbol`], and `uniref_cluster_reviewed` simultaneously from `(accession, description, tax_id)`.
 pub(super) fn parse_pre_decomposed_all(
     accession: &str,
     description: &str,
@@ -289,6 +346,7 @@ pub(super) fn parse_pre_decomposed_all(
     PreDecomposedDescMeta,
     pvault_core::types::ProteinExistence,
     Option<pvault_core::types::GeneSymbol>,
+    bool,
 ) {
     use pvault_core::types::{GeneSymbol, ProteinExistence};
 
@@ -297,6 +355,7 @@ pub(super) fn parse_pre_decomposed_all(
             PreDecomposedDescMeta::Empty,
             ProteinExistence::Unknown,
             GeneSymbol::extract_from_accession_only(accession),
+            false,
         );
     }
     if description.len() > usize::from(u16::MAX) {
@@ -304,67 +363,21 @@ pub(super) fn parse_pre_decomposed_all(
             PreDecomposedDescMeta::Fallback,
             ProteinExistence::extract_from_description(description),
             GeneSymbol::extract_from_header(accession, description),
+            GeneSymbol::extract_from_uniref_cluster_desc(description).is_some(),
         );
     }
-    let bytes = description.as_bytes();
     let tags = SinglePassDescTags::scan(description, tax_id.is_some());
     if tags.has_sentinel {
         return (
             PreDecomposedDescMeta::Verbatim,
             ProteinExistence::extract_from_description(description),
             GeneSymbol::extract_from_header(accession, description),
+            GeneSymbol::extract_from_uniref_cluster_desc(description).is_some(),
         );
     }
-    let mut tax_span = PreDecomposedTaxSpan::None;
-    let mut tail_start = 0usize;
-
-    if let Some(tid) = tax_id {
-        let raw_tax = tid.get();
-        let mut matched_tax_id = false;
-        if let (Some(tax_pos), Some(org_end)) = (tags.first_tax_pos, tags.first_tax_id_pos) {
-            let org_start = tax_pos + 4;
-            let org_name = &description[org_start..org_end];
-            let id_start = org_end + " TaxID=".len();
-            let id_len = bytes[id_start..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            let id_end = id_start + id_len;
-            let id_str = &description[id_start..id_end];
-            if !org_name.is_empty()
-                && !id_str.starts_with('0')
-                && id_str.parse::<u32>().ok() == Some(raw_tax)
-            {
-                let (prefix_end, tax_sentinel) =
-                    if tax_pos >= 5 && &bytes[tax_pos - 5..tax_pos] == b" n=1 " {
-                        (tax_pos - 5, TAX_N1_ORGANISM_SENTINEL_BYTE)
-                    } else {
-                        (org_start, TAX_ORGANISM_SENTINEL_BYTE)
-                    };
-                tax_span = PreDecomposedTaxSpan::TaxIdMatch {
-                    prefix_end: prefix_end as u16,
-                    org_start: org_start as u16,
-                    org_end: org_end as u16,
-                    id_end: id_end as u16,
-                    tax_sentinel,
-                };
-                tail_start = id_end;
-                matched_tax_id = true;
-            }
-        }
-
-        if !matched_tax_id
-            && let (Some(os_pos), Some(org_end)) = (tags.first_os_pos, tags.first_ox_pos)
-        {
-            let org_start = os_pos + 3;
-            if org_end > org_start {
-                tax_span = PreDecomposedTaxSpan::SwissProtOs {
-                    org_start: org_start as u16,
-                    org_end: org_end as u16,
-                };
-            }
-        }
-    }
+    let (tax_span, tail_start) = tax_id.map_or((PreDecomposedTaxSpan::None, 0), |tid| {
+        extract_pre_decomposed_tax_span(description, &tags, tid)
+    });
 
     let rep_match = match tags.first_rep_pos {
         Some(rep_pos_abs) if rep_pos_abs >= tail_start => {
@@ -374,17 +387,22 @@ pub(super) fn parse_pre_decomposed_all(
         None => None,
     };
 
-    let gene_symbol = tags.gn_sym.or(tags.rep_gene_sym).or_else(|| {
-        let rep_gene_evaluated_at_matched_rep = rep_match.is_some()
-            && tags
-                .rep_gene_sym_pos
-                .is_some_and(|p| p >= tail_start && Some(p) == tags.first_rep_pos);
-        if rep_gene_evaluated_at_matched_rep {
-            None
-        } else {
-            GeneSymbol::extract_from_accession_only(accession)
-        }
-    });
+    let uniref_cluster_reviewed = tags.cluster_lead_gene_sym.is_some();
+    let gene_symbol = tags
+        .gn_sym
+        .or(tags.rep_gene_sym)
+        .or(tags.cluster_lead_gene_sym)
+        .or_else(|| {
+            let rep_gene_evaluated_at_matched_rep = rep_match.is_some()
+                && tags
+                    .rep_gene_sym_pos
+                    .is_some_and(|p| p >= tail_start && Some(p) == tags.first_rep_pos);
+            if rep_gene_evaluated_at_matched_rep {
+                None
+            } else {
+                GeneSymbol::extract_from_accession_only(accession)
+            }
+        });
 
     (
         PreDecomposedDescMeta::Parsed {
@@ -393,6 +411,7 @@ pub(super) fn parse_pre_decomposed_all(
         },
         tags.pe,
         gene_symbol,
+        uniref_cluster_reviewed,
     )
 }
 

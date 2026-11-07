@@ -76,13 +76,24 @@ pub(crate) fn cmd_ingest(
 
 pub(crate) fn cmd_ingest_taxonomy(args: &IngestTaxonomyArgs) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let source = pvault_storage::taxonomy::TaxonomyInputSource::detect(&args.input)?;
-    let stats = pvault_storage::taxonomy::TaxPvtaxBuilder::build_to_file_with_vaults(
-        &source,
-        &args.output,
-        &args.release,
-        &args.vault,
-    )?;
+    let stats = if args.refresh_vaults {
+        pvault_storage::taxonomy::TaxPvtaxBuilder::refresh_vault_superkingdom_tables(
+            &args.output,
+            &args.vault,
+        )?
+    } else {
+        let input = args
+            .input
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--input is required unless --refresh-vaults is set"))?;
+        let source = pvault_storage::taxonomy::TaxonomyInputSource::detect(input)?;
+        pvault_storage::taxonomy::TaxPvtaxBuilder::build_to_file_with_vaults(
+            &source,
+            &args.output,
+            &args.release,
+            &args.vault,
+        )?
+    };
     let elapsed = t0.elapsed();
     let peak_rss = read_proc_status_mib("VmHWM:");
     if args.json {

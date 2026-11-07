@@ -757,15 +757,18 @@ pub(crate) struct Train3diArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct IngestTaxonomyArgs {
-    /// Input NCBI taxdump directory (`nodes.dmp` + `names.dmp` [+ `merged.dmp`]) or `MMseqs2` binary `*_taxonomy` file
-    #[arg(short, long)]
-    pub(crate) input: PathBuf,
+    /// Input NCBI taxdump directory (`nodes.dmp` + `names.dmp` [+ `merged.dmp`]) or `MMseqs2` binary `*_taxonomy` file (optional when `--refresh-vaults` is set)
+    #[arg(short, long, required_unless_present = "refresh_vaults")]
+    pub(crate) input: Option<PathBuf>,
     /// Output `.pvtax` file path (e.g. `data/tax.pvtax`)
     #[arg(short, long)]
     pub(crate) output: PathBuf,
     /// Optional explicit `.pvault` path(s) to pre-index Section 5 superkingdom bitmaps for (defaults to auto-discovering `*.pvault` in `--output` directory)
     #[arg(short, long, value_delimiter = ',')]
     pub(crate) vault: Vec<PathBuf>,
+    /// Refresh only Section 5 (`VaultSuperkingdomBitmaps`) of an existing `.pvtax` file while preserving Sections 1–4 (`DfsRank` tree) byte-for-byte
+    #[arg(long)]
+    pub(crate) refresh_vaults: bool,
     /// Upstream NCBI Taxonomy release version (e.g. `2026_01`)
     #[arg(long, default_value = "2026_01")]
     pub(crate) release: String,

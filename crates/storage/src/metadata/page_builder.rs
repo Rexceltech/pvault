@@ -226,6 +226,7 @@ impl PreDecomposedMemberMeta {
             PreDecomposedDescMeta::Fallback,
             ProteinExistence::Unknown,
             GeneSymbol::extract_from_header(accession, ""),
+            false,
         )
     }
 
@@ -233,8 +234,9 @@ impl PreDecomposedMemberMeta {
     /// `flush_pending_clusters` loop performs zero substring searches or integer parses.
     #[must_use]
     pub fn from_member(accession: &str, description: &str, tax_id: Option<TaxId>) -> Self {
-        let (desc, pe, gene_symbol) = parse_pre_decomposed_all(accession, description, tax_id);
-        Self::from_member_inner(accession, desc, pe, gene_symbol)
+        let (desc, pe, gene_symbol, uniref_cluster_reviewed) =
+            parse_pre_decomposed_all(accession, description, tax_id);
+        Self::from_member_inner(accession, desc, pe, gene_symbol, uniref_cluster_reviewed)
     }
 
     fn from_member_inner(
@@ -242,6 +244,7 @@ impl PreDecomposedMemberMeta {
         desc: PreDecomposedDescMeta,
         pe: ProteinExistence,
         gene_symbol: Option<GeneSymbol>,
+        uniref_cluster_reviewed: bool,
     ) -> Self {
         let (prefix_kind, rest) = PagePrefixKind::split_prefix(accession);
         let reviewed = rest.starts_with("sp|")
@@ -249,7 +252,8 @@ impl PreDecomposedMemberMeta {
                 .as_bytes()
                 .first()
                 .is_some_and(u8::is_ascii_whitespace)
-                && ProteinExistence::is_reviewed_accession(accession));
+                && ProteinExistence::is_reviewed_accession(accession))
+            || (uniref_cluster_reviewed && !matches!(prefix_kind, PagePrefixKind::None));
         let prefix_len = accession.len() - rest.len();
         let dec = decompose_accession(rest);
         let stem_start = u16::try_from(prefix_len).unwrap_or(0);
@@ -1089,5 +1093,46 @@ impl HeaderPageSpooler {
         }
         write_pod_slice_io(out, &self.page_blooms_mem)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pre_decomposed_uniref_cluster_header_gene_and_reviewed() {
+        let curated = PreDecomposedMemberMeta::from_member(
+            "UniRef100_Q9ZV48",
+            "TPS11_ARATH Cluster: Probable alpha,alpha-trehalose-phosphate synthase [UDP-forming] 11",
+            TaxId::new(3702),
+        );
+        assert_eq!(
+            curated.gene_symbol.as_ref().map(GeneSymbol::as_str),
+            Some("TPS11")
+        );
+        assert!(curated.reviewed);
+        let wire = curated.to_wire_bytes();
+        let roundtrip = PreDecomposedMemberMeta::from_wire_bytes("UniRef100_Q9ZV48", &wire);
+        assert_eq!(roundtrip, curated);
+
+        let unreviewed = PreDecomposedMemberMeta::from_member(
+            "UniRef100_Q0WMH3",
+            "Q0WMH3_ARATH Cluster: 60S ribosomal protein L13a (Fragment)",
+            TaxId::new(3702),
+        );
+        assert_eq!(unreviewed.gene_symbol, None);
+        assert!(!unreviewed.reviewed);
+
+        let stockholm_repid = PreDecomposedMemberMeta::from_member(
+            "UniRef100_P24941",
+            "Cluster: Cyclin-dependent kinase 2 n=5 Tax=Homo sapiens TaxID=9606 RepID=CDK2_HUMAN PE=3",
+            TaxId::new(9606),
+        );
+        assert_eq!(
+            stockholm_repid.gene_symbol.as_ref().map(GeneSymbol::as_str),
+            Some("CDK2")
+        );
+        assert!(!stockholm_repid.reviewed);
     }
 }

@@ -569,9 +569,9 @@ pub struct BitmapIndexEntryV2 {
 /// when synthesizing deterministic fallback `TaxId`s.
 pub const SYNTHETIC_MNEMONIC_TAX_ID_BASE: u32 = 100_000_000;
 
-/// Single canonical table of 17 model-organism (`UniProt` mnemonic, NCBI `TaxId`, scientific name)
+/// Single canonical table of 29 reference-organism (`UniProt` mnemonic, NCBI `TaxId`, scientific name)
 /// entries, shared by both Stockholm ingestion and display resolution.
-pub const CANONICAL_UNIPROT_ORGANISMS: [(&str, u32, &str); 17] = [
+pub const CANONICAL_UNIPROT_ORGANISMS: [(&str, u32, &str); 29] = [
     ("HUMAN", 9606, "Homo sapiens"),
     ("MOUSE", 10090, "Mus musculus"),
     ("RAT", 10116, "Rattus norvegicus"),
@@ -589,6 +589,18 @@ pub const CANONICAL_UNIPROT_ORGANISMS: [(&str, u32, &str); 17] = [
     ("CHICK", 9031, "Gallus gallus"),
     ("XENLA", 8355, "Xenopus laevis"),
     ("PIG", 9823, "Sus scrofa"),
+    ("MAIZE", 4577, "Zea mays"),
+    ("RICCO", 3988, "Ricinus communis"),
+    ("DICPU", 5786, "Dictyostelium purpureum"),
+    ("WHEAT", 4565, "Triticum aestivum"),
+    ("ORYSJ", 39947, "Oryza sativa subsp. japonica"),
+    ("SOYBN", 3847, "Glycine max"),
+    ("SOLTU", 4113, "Solanum tuberosum"),
+    ("SOLLC", 4081, "Solanum lycopersicum"),
+    ("CANLF", 9615, "Canis lupus familiaris"),
+    ("MACMU", 9544, "Macaca mulatta"),
+    ("PANTR", 9598, "Pan troglodytes"),
+    ("DICDI", 44689, "Dictyostelium discoideum"),
 ];
 
 /// Resolves a `UniProt` entry name's species mnemonic (`<ACC>_<SPECIES>/<START>-<END>`) into an

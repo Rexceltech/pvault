@@ -639,6 +639,122 @@ impl TaxPvtaxBuilder {
         })
     }
 
+    /// Rebuilds Section 5 (`VaultSuperkingdomBitmaps`) of an existing `PVTAX10` v2 `.pvtax` file
+    /// across `explicit_vaults` (or auto-discovered sibling `*.pvault` files when empty) while
+    /// preserving Section 0 (`RawProvenanceBlock`) and Sections 1–4 (`InternalCladeTable`,
+    /// `TaxNodeTable`, `TaxIdLookupTable`, `ScientificNameCsr`) and `euler_tour_crc32c` byte-for-byte
+    /// (`INV-PVTAX-DFS-IMMUTABLE-REFRESH`).
+    ///
+    /// Writes atomically via a sibling `.tmp_<name>` file and renames onto `pvtax_path`.
+    ///
+    /// # Errors
+    /// Returns an error if `pvtax_path` cannot be opened/validated or if writing the refreshed file fails.
+    pub fn refresh_vault_superkingdom_tables(
+        pvtax_path: &Path,
+        explicit_vaults: &[PathBuf],
+    ) -> Result<TaxPvtaxBuildStats> {
+        let vault_paths = if explicit_vaults.is_empty() {
+            Self::discover_sibling_pvault_paths(pvtax_path)
+        } else {
+            explicit_vaults.to_vec()
+        };
+        let existing_view = TaxPvtaxView::open(pvtax_path, IntegrityPolicy::VerifyAllCrc32c)?;
+        let existing_bytes = existing_view.backing.as_bytes();
+        let mut hdr = existing_view.header;
+        let max_tax_id = existing_view.max_tax_id();
+
+        let lookup: Vec<u32> = existing_view
+            .raw_lookup()
+            .iter()
+            .map(|&v| u32::from_le(v))
+            .collect();
+        let superkingdom_by_node: Vec<u32> = existing_view
+            .raw_nodes()
+            .iter()
+            .map(|n| u32::from_le(n.superkingdom_tax_id_le))
+            .collect();
+
+        let (sec5_bytes, num_vault_sk_tables) = Self::build_sec5_vault_superkingdom_bytes(
+            &vault_paths,
+            &lookup,
+            &superkingdom_by_node,
+            max_tax_id,
+        )?;
+        let sec4_off = usize::try_from(u64::from_le(hdr.sec4_names_offset))
+            .context("sec4_names_offset overflow")?;
+        let sec4_len =
+            usize::try_from(u64::from_le(hdr.sec4_names_len)).context("sec4_names_len overflow")?;
+        let sec5_off = align_up_64(
+            sec4_off
+                .checked_add(sec4_len)
+                .context("sec5_off overflow")?,
+        );
+        ensure!(
+            sec5_off <= existing_bytes.len(),
+            ".pvtax Section 4 end {sec5_off} exceeds file length {}",
+            existing_bytes.len()
+        );
+
+        let sec5_slice = &sec5_bytes[..];
+        let sec5_crc = if sec5_slice.is_empty() {
+            0
+        } else {
+            crc32c(sec5_slice)
+        };
+        let sec5_off_div64 = if sec5_slice.is_empty() {
+            0u32
+        } else {
+            u32::try_from(sec5_off / 64).context("sec5_off_div64 overflow")?
+        };
+        let sec5_len_u32 = u32::try_from(sec5_slice.len()).context("sec5_len overflow")?;
+        let total_len = align_up_64(sec5_off + sec5_slice.len());
+
+        hdr.flags = num_vault_sk_tables.to_le();
+        hdr.sec5_vault_sk_offset_div64 = sec5_off_div64.to_le();
+        hdr.sec5_vault_sk_len = sec5_len_u32.to_le();
+        hdr.sec5_vault_sk_crc32c = sec5_crc.to_le();
+        hdr.header_crc32c = 0;
+        let hdr_bytes_pre = bytemuck::bytes_of(&hdr);
+        hdr.header_crc32c = crc32c(&hdr_bytes_pre[..124]).to_le();
+
+        let mut out = vec![0u8; total_len];
+        out[..sec5_off].copy_from_slice(&existing_bytes[..sec5_off]);
+        out[..128].copy_from_slice(bytemuck::bytes_of(&hdr));
+        if !sec5_slice.is_empty() {
+            out[sec5_off..sec5_off + sec5_slice.len()].copy_from_slice(sec5_slice);
+        }
+        drop(existing_view);
+
+        let parent_dir = pvtax_path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = pvtax_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tax.pvtax");
+        let tmp_path = parent_dir.join(format!(".tmp_{file_name}"));
+        {
+            let file = File::create(&tmp_path)
+                .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
+            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+            writer.write_all(&out)?;
+            writer.flush()?;
+        }
+        std::fs::rename(&tmp_path, pvtax_path).with_context(|| {
+            format!(
+                "Failed to atomically swap {} -> {}",
+                tmp_path.display(),
+                pvtax_path.display()
+            )
+        })?;
+        let refreshed_view = TaxPvtaxView::open(pvtax_path, IntegrityPolicy::VerifyAllCrc32c)?;
+        Ok(TaxPvtaxBuildStats {
+            num_nodes: refreshed_view.num_nodes(),
+            num_internal_clades: refreshed_view.num_internal_clades(),
+            max_tax_id: refreshed_view.max_tax_id(),
+            num_vault_superkingdom_tables: refreshed_view.num_vault_superkingdom_tables(),
+            total_bytes: out.len() as u64,
+        })
+    }
+
     fn discover_sibling_pvault_paths(output_path: &Path) -> Vec<PathBuf> {
         let Some(parent_dir) = output_path.parent() else {
             return Vec::new();
@@ -2538,5 +2654,59 @@ mod tests {
         assert_eq!(euk, vec![0, 2]);
         assert_eq!(bac, vec![1]);
         assert_eq!(vir, vec![3]);
+    }
+
+    #[test]
+    fn test_refresh_vault_superkingdom_tables_preserves_euler_tour() {
+        use crate::writer::{IngestCluster, IngestMember, VaultWriter};
+        use pvault_core::types::{EntropyBin, Residue, TopologyMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let taxdump_dir = tmp.path().join("taxdump");
+        write_synthetic_sk_taxdump(&taxdump_dir);
+        let source = TaxonomyInputSource::detect(&taxdump_dir).unwrap();
+        let pvtax_path = tmp.path().join("tax.pvtax");
+        let base_stats = TaxPvtaxBuilder::build_to_file(&source, &pvtax_path, "2026_02").unwrap();
+        assert_eq!(base_stats.num_vault_superkingdom_tables, 0);
+
+        let before_bytes = std::fs::read(&pvtax_path).unwrap();
+        let before_view =
+            TaxPvtaxView::open(&pvtax_path, IntegrityPolicy::VerifyAllCrc32c).unwrap();
+        let sec4_end = align_up_64(
+            usize::try_from(u64::from_le(before_view.header.sec4_names_offset)).unwrap()
+                + usize::try_from(u64::from_le(before_view.header.sec4_names_len)).unwrap(),
+        );
+
+        let vault_path = tmp.path().join("refresh_sk.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        writer
+            .add_cluster(IngestCluster {
+                family_accession: "PF00001".to_string(),
+                family_id_name: "FamTest".to_string(),
+                centroid: vec![Residue::A; 16],
+                col_entropy_bins: vec![EntropyBin::Conserved; 16],
+                members: vec![IngestMember::centroid(
+                    "S0".to_string(),
+                    "TaxID=9606".to_string(),
+                    TaxId::new(9606),
+                    16,
+                )],
+            })
+            .unwrap();
+        writer.finish(&vault_path).unwrap();
+
+        let refreshed_stats = TaxPvtaxBuilder::refresh_vault_superkingdom_tables(
+            &pvtax_path,
+            std::slice::from_ref(&vault_path),
+        )
+        .unwrap();
+        assert_eq!(refreshed_stats.num_vault_superkingdom_tables, 1);
+        let after_bytes = std::fs::read(&pvtax_path).unwrap();
+        assert_eq!(&before_bytes[128..sec4_end], &after_bytes[128..sec4_end]);
+        let after_view = TaxPvtaxView::open(&pvtax_path, IntegrityPolicy::VerifyAllCrc32c).unwrap();
+        assert_eq!(
+            before_view.header.euler_tour_crc32c,
+            after_view.header.euler_tour_crc32c
+        );
     }
 }

@@ -1141,6 +1141,23 @@ impl GeneSymbol {
         }
 
         Self::extract_from_accession_only(accession)
+            .or_else(|| Self::extract_from_uniref_cluster_desc(description))
+    }
+
+    /// Extracts a curated `<ENTRY>_<SPECIES>` [`GeneSymbol`] from a `ColabFold` / `MMseqs2` `UniRef`
+    /// cluster description whose leading token precedes `" Cluster:"` (e.g.
+    /// `"TPS11_ARATH Cluster: Probable alpha,alpha-trehalose-phosphate synthase [UDP-forming] 11"`),
+    /// rejecting raw 6/10-char `UniProt` accession stems (`"Q0WMH3_ARATH"`, `"A0A9X3EA43_9GAMM"`).
+    #[inline]
+    #[must_use]
+    pub fn extract_from_uniref_cluster_desc(description: &str) -> Option<Self> {
+        let trimmed = description.trim_start();
+        let bytes = trimmed.as_bytes();
+        let first_space = bytes.iter().position(|&b| b == b' ')?;
+        if first_space == 0 || !bytes[first_space..].starts_with(b" Cluster:") {
+            return None;
+        }
+        Self::extract_from_accession_only(&trimmed[..first_space])
     }
 
     /// Extracts a curated `<ENTRY>_<SPECIES>` [`GeneSymbol`] from `accession` alone (`sp|P04637|P53_HUMAN`).
@@ -1174,3 +1191,29 @@ const _: () = assert!(core::mem::size_of::<Option<RamachandranClass>>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<StructureSource>>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<LengthBucket>>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<Percentage>>() == 1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gene_symbol_extract_from_uniref_cluster_desc() {
+        let sym = GeneSymbol::extract_from_header(
+            "UniRef100_Q9ZV48",
+            "TPS11_ARATH Cluster: Probable alpha,alpha-trehalose-phosphate synthase [UDP-forming] 11",
+        );
+        assert_eq!(sym.as_ref().map(GeneSymbol::as_str), Some("TPS11"));
+
+        let unreviewed_6 = GeneSymbol::extract_from_header(
+            "UniRef100_Q0WMH3",
+            "Q0WMH3_ARATH Cluster: 60S ribosomal protein L13a (Fragment)",
+        );
+        assert_eq!(unreviewed_6, None);
+
+        let unreviewed_10 = GeneSymbol::extract_from_header(
+            "UniRef100_A0A9X3EA43",
+            "A0A9X3EA43_9GAMM Cluster: Coenzyme PQQ synthesis protein A",
+        );
+        assert_eq!(unreviewed_10, None);
+    }
+}
