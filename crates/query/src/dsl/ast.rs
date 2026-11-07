@@ -14,7 +14,8 @@ use pvault_core::biophysics::{
     TerminusKind,
 };
 use pvault_core::types::{
-    ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
+    ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource,
+    SubcellularLocation, TaxId,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -302,7 +303,7 @@ pub enum EvalCostTier {
 
 const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
 
-/// Closed 55-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
+/// Closed 57-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
 /// via niche optimization, `INV-DSL-CANONICAL-FIELDS-1`).
 ///
 /// Every filterable field in the `WHERE` Mini-DSL has exactly one canonical `snake_case` identifier
@@ -311,7 +312,7 @@ const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CanonicalFilterField {
-    // Tier 0: Index & Metadata Bitmaps (15 fields)
+    // Tier 0: Index & Metadata Bitmaps (17 fields)
     TaxId = 1,
     Clade = 2,
     Species = 3,
@@ -327,6 +328,8 @@ pub enum CanonicalFilterField {
     Has3d = 13,
     Tier = 14,
     Arch = 15,
+    Ec = 56,
+    Location = 57,
     // Tier 1: Cluster Directory (3 fields)
     ClusterSize = 16,
     CentroidLen = 17,
@@ -376,8 +379,8 @@ pub enum CanonicalFilterField {
 const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
 
 impl CanonicalFilterField {
-    /// Complete ordered list of all 55 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
-    pub const ALL: &'static [Self; 55] = &[
+    /// Complete ordered list of all 57 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 57] = &[
         Self::TaxId,
         Self::Clade,
         Self::Species,
@@ -393,6 +396,8 @@ impl CanonicalFilterField {
         Self::Has3d,
         Self::Tier,
         Self::Arch,
+        Self::Ec,
+        Self::Location,
         Self::ClusterSize,
         Self::CentroidLen,
         Self::ConservedPct,
@@ -455,6 +460,8 @@ impl CanonicalFilterField {
             Self::Has3d => "has_3d",
             Self::Tier => "tier",
             Self::Arch => "arch",
+            Self::Ec => "ec",
+            Self::Location => "location",
             Self::ClusterSize => "cluster_size",
             Self::CentroidLen => "centroid_len",
             Self::ConservedPct => "conserved_pct",
@@ -517,7 +524,9 @@ impl CanonicalFilterField {
             | Self::Reviewed
             | Self::Has3d
             | Self::Tier
-            | Self::Arch => EvalCostTier::Tier0IndexBitmap,
+            | Self::Arch
+            | Self::Ec
+            | Self::Location => EvalCostTier::Tier0IndexBitmap,
             Self::ClusterSize | Self::CentroidLen | Self::ConservedPct => {
                 EvalCostTier::Tier1ClusterDir
             }
@@ -579,6 +588,8 @@ impl CanonicalFilterField {
             "has_3d" => Some(Self::Has3d),
             "tier" => Some(Self::Tier),
             "arch" => Some(Self::Arch),
+            "ec" => Some(Self::Ec),
+            "location" => Some(Self::Location),
             "cluster_size" => Some(Self::ClusterSize),
             "centroid_len" => Some(Self::CentroidLen),
             "conserved_pct" => Some(Self::ConservedPct),
@@ -1865,6 +1876,11 @@ pub enum FieldPredicate {
     Description(StringMatchPredicate),
     DescriptionFused(FusedDescriptionPredicate),
     DomainArch(ArchPattern),
+    Ec(StringMatchPredicate),
+    Location {
+        locations: Vec<SubcellularLocation>,
+        polarity: PredicatePolarity,
+    },
 
     // --- Tier 1: ClusterDir & CentroidEntropyArena ---
     ClusterSize(NumericPredicate<u32>),
@@ -1940,7 +1956,9 @@ impl FieldPredicate {
             | Self::Tier { .. }
             | Self::Description(_)
             | Self::DescriptionFused(_)
-            | Self::DomainArch(_) => EvalCostTier::Tier0IndexBitmap,
+            | Self::DomainArch(_)
+            | Self::Ec(_)
+            | Self::Location { .. } => EvalCostTier::Tier0IndexBitmap,
             Self::ClusterSize(_) | Self::CentroidLen(_) | Self::ConservedPct(_) => {
                 EvalCostTier::Tier1ClusterDir
             }
@@ -2029,6 +2047,14 @@ impl FieldPredicate {
                 polarity: polarity.invert(),
             }),
             Self::DomainArch(pat) => Some(Self::DomainArch(pat.invert())),
+            Self::Ec(sp) => Some(Self::Ec(sp.invert())),
+            Self::Location {
+                locations,
+                polarity,
+            } => Some(Self::Location {
+                locations: locations.clone(),
+                polarity: polarity.invert(),
+            }),
             Self::PrositeMotif {
                 pattern,
                 raw,

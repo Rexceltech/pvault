@@ -13,7 +13,7 @@ use crate::metadata::{
     META_FLAG_TAX_SPECIES_LUT,
 };
 use crate::spool::BufTempFile;
-use pvault_core::types::{FamilyId, GeneSymbol, TaxId};
+use pvault_core::types::{EcNumber, FamilyId, GeneSymbol, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::fs::File;
@@ -237,6 +237,8 @@ pub struct FacetSpooler {
     pub(crate) family_runs: Vec<File>,
     gene_intervals_buf: Vec<GeneSeqInterval>,
     pub(crate) gene_runs: Vec<File>,
+    ec_intervals_buf: Vec<GeneSeqInterval>,
+    pub(crate) ec_runs: Vec<File>,
 }
 
 impl Default for FacetSpooler {
@@ -262,6 +264,8 @@ impl FacetSpooler {
             family_runs: Vec::new(),
             gene_intervals_buf: Vec::new(),
             gene_runs: Vec::new(),
+            ec_intervals_buf: Vec::new(),
+            ec_runs: Vec::new(),
         }
     }
 
@@ -282,6 +286,44 @@ impl FacetSpooler {
             run_budget,
         )?;
         self.push_family_interval(family_id, seq_id_u32, 1, spool_dir, run_budget)
+    }
+
+    #[inline]
+    pub fn push_sequence_ec_facet(
+        &mut self,
+        seq_id_u32: u32,
+        ec: Option<EcNumber>,
+        spool_dir: Option<&Path>,
+        run_budget: ExternalRunBudget,
+    ) -> anyhow::Result<()> {
+        if let Some(ec_num) = ec {
+            let mut ec_bytes = [0u8; 16];
+            let eb = ec_num.as_bytes();
+            ec_bytes[..eb.len()].copy_from_slice(eb);
+            if let Some(last) = self.ec_intervals_buf.last_mut()
+                && last.gene_bytes == ec_bytes
+                && last.end == seq_id_u32
+            {
+                last.end = seq_id_u32 + 1;
+            } else {
+                self.ec_intervals_buf.push(GeneSeqInterval {
+                    gene_bytes: ec_bytes,
+                    start: seq_id_u32,
+                    end: seq_id_u32 + 1,
+                });
+                if spool_dir.is_some()
+                    && self.ec_intervals_buf.len() >= run_budget.tax_run_pairs.get() as usize
+                {
+                    flush_gene_run_buf(
+                        &mut self.ec_intervals_buf,
+                        &mut self.ec_runs,
+                        spool_dir,
+                        run_budget,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -490,6 +532,7 @@ impl FacetSpooler {
         SeqTaxFinalizer<'_>,
         TaxFamilyBitmapFinalizer<'_>,
         GeneIndexFinalizer<'_>,
+        GeneIndexFinalizer<'_>,
     ) {
         let (tax_keys, meta_flags) = self.take_ordered_tax_keys_and_flags();
         let seq_tax = SeqTaxFinalizer {
@@ -509,7 +552,11 @@ impl FacetSpooler {
             gene_intervals_buf: &mut self.gene_intervals_buf,
             gene_runs: &mut self.gene_runs,
         };
-        (tax_keys, meta_flags, seq_tax, tax_fam, gene_idx)
+        let ec_idx = GeneIndexFinalizer {
+            gene_intervals_buf: &mut self.ec_intervals_buf,
+            gene_runs: &mut self.ec_runs,
+        };
+        (tax_keys, meta_flags, seq_tax, tax_fam, gene_idx, ec_idx)
     }
 
     pub fn write_seq_tax_section<W: Write>(

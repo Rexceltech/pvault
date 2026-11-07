@@ -1174,9 +1174,515 @@ impl GeneSymbol {
     }
 }
 
+/// Closed 12-compartment `UniProt` Subcellular Location classification (`INV-P3-EC-LOCATION-INDEX-3`)
+/// for Section 4 (`MetadataArena`) Tier-0 `RoaringBitmap` indexing (`location = 'Cytoplasm'`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubcellularLocation {
+    /// Secreted (`CC -!- SUBCELLULAR LOCATION: Secreted`).
+    Secreted = 0,
+    /// Cell membrane / plasma membrane / inner or outer membrane.
+    CellMembrane = 1,
+    /// Cytoplasm / cytosol.
+    Cytoplasm = 2,
+    /// Nucleus / nucleolus / nucleoplasm / chromosome.
+    Nucleus = 3,
+    /// Mitochondrion / mitochondrial matrix or membrane.
+    Mitochondrion = 4,
+    /// Chloroplast / plastid / thylakoid.
+    Chloroplast = 5,
+    /// Endoplasmic reticulum / sarcoplasmic reticulum / microsome.
+    EndoplasmicReticulum = 6,
+    /// Golgi apparatus / trans-Golgi network.
+    Golgi = 7,
+    /// Periplasm / periplasmic space.
+    Periplasm = 8,
+    /// Vacuole / lysosome / endosome.
+    Vacuole = 9,
+    /// Peroxisome / glyoxysome.
+    Peroxisome = 10,
+    /// Extracellular space / extracellular matrix / cell surface / cell wall.
+    Extracellular = 11,
+}
+
+impl SubcellularLocation {
+    pub const COUNT: usize = 12;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Secreted,
+        Self::CellMembrane,
+        Self::Cytoplasm,
+        Self::Nucleus,
+        Self::Mitochondrion,
+        Self::Chloroplast,
+        Self::EndoplasmicReticulum,
+        Self::Golgi,
+        Self::Periplasm,
+        Self::Vacuole,
+        Self::Peroxisome,
+        Self::Extracellular,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::Secreted),
+            1 => Some(Self::CellMembrane),
+            2 => Some(Self::Cytoplasm),
+            3 => Some(Self::Nucleus),
+            4 => Some(Self::Mitochondrion),
+            5 => Some(Self::Chloroplast),
+            6 => Some(Self::EndoplasmicReticulum),
+            7 => Some(Self::Golgi),
+            8 => Some(Self::Periplasm),
+            9 => Some(Self::Vacuole),
+            10 => Some(Self::Peroxisome),
+            11 => Some(Self::Extracellular),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bit_mask(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    /// Canonical `snake_case` identifier surfaced on CLI, MCP, REST, and Python SDK DTOs.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Secreted => "secreted",
+            Self::CellMembrane => "cell_membrane",
+            Self::Cytoplasm => "cytoplasm",
+            Self::Nucleus => "nucleus",
+            Self::Mitochondrion => "mitochondrion",
+            Self::Chloroplast => "chloroplast",
+            Self::EndoplasmicReticulum => "endoplasmic_reticulum",
+            Self::Golgi => "golgi",
+            Self::Periplasm => "periplasm",
+            Self::Vacuole => "vacuole",
+            Self::Peroxisome => "peroxisome",
+            Self::Extracellular => "extracellular",
+        }
+    }
+
+    /// Parses a user/query location token (case-insensitive, spaces/hyphens/underscores normalized).
+    #[must_use]
+    pub fn from_str_ignore_ascii_case(raw: &str) -> Option<Self> {
+        let mut norm = [0u8; 32];
+        let mut len = 0usize;
+        for b in raw.trim().bytes() {
+            let mapped = if b == b' ' || b == b'-' {
+                b'_'
+            } else {
+                b.to_ascii_lowercase()
+            };
+            if mapped == b'_' && (len == 0 || norm[len - 1] == b'_') {
+                continue;
+            }
+            if len >= norm.len() {
+                return None;
+            }
+            norm[len] = mapped;
+            len += 1;
+        }
+        while len > 0 && norm[len - 1] == b'_' {
+            len -= 1;
+        }
+        match &norm[..len] {
+            b"secreted" => Some(Self::Secreted),
+            b"cell_membrane"
+            | b"plasma_membrane"
+            | b"membrane"
+            | b"cell_inner_membrane"
+            | b"cell_outer_membrane"
+            | b"inner_membrane"
+            | b"outer_membrane" => Some(Self::CellMembrane),
+            b"cytoplasm" | b"cytosol" | b"cytoplasmic" => Some(Self::Cytoplasm),
+            b"nucleus" | b"nuclear" | b"nucleolus" | b"nucleoplasm" | b"chromosome"
+            | b"chromatin" => Some(Self::Nucleus),
+            b"mitochondrion" | b"mitochondria" | b"mitochondrial" => Some(Self::Mitochondrion),
+            b"chloroplast" | b"plastid" | b"thylakoid" => Some(Self::Chloroplast),
+            b"endoplasmic_reticulum" | b"er" | b"sarcoplasmic_reticulum" | b"microsome" => {
+                Some(Self::EndoplasmicReticulum)
+            }
+            b"golgi" | b"golgi_apparatus" | b"golgi_stack" | b"trans_golgi_network" => {
+                Some(Self::Golgi)
+            }
+            b"periplasm" | b"periplasmic_space" | b"periplasmic" => Some(Self::Periplasm),
+            b"vacuole" | b"vacuolar" | b"lysosome" | b"endosome" => Some(Self::Vacuole),
+            b"peroxisome" | b"peroxisomal" | b"glyoxysome" => Some(Self::Peroxisome),
+            b"extracellular"
+            | b"extracellular_space"
+            | b"extracellular_matrix"
+            | b"cell_surface"
+            | b"cell_wall" => Some(Self::Extracellular),
+            _ => None,
+        }
+    }
+}
+
+/// Compact 16-bit bitmask of [`SubcellularLocation`] compartments (`0` = unannotated; bits `0..12`).
+#[repr(transparent)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct SubcellularLocationSet(u16);
+
+impl SubcellularLocationSet {
+    pub const EMPTY: Self = Self(0);
+    const VALID_MASK: u16 = (1u16 << SubcellularLocation::COUNT) - 1;
+
+    #[inline]
+    #[must_use]
+    pub const fn from_raw(bits: u16) -> Self {
+        Self(bits & Self::VALID_MASK)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn insert(&mut self, loc: SubcellularLocation) {
+        self.0 |= loc.bit_mask();
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with(mut self, loc: SubcellularLocation) -> Self {
+        self.insert(loc);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, loc: SubcellularLocation) -> bool {
+        (self.0 & loc.bit_mask()) != 0
+    }
+
+    /// Iterates over all set [`SubcellularLocation`] compartments in canonical discriminant order.
+    #[inline]
+    pub fn iter(self) -> impl Iterator<Item = SubcellularLocation> {
+        let bits = self.0;
+        SubcellularLocation::ALL
+            .into_iter()
+            .filter(move |&loc| (bits & loc.bit_mask()) != 0)
+    }
+
+    /// Scans a `UniProt` `CC -!- SUBCELLULAR LOCATION:` line (stopping before `Note=` if present)
+    /// and sets all matching [`SubcellularLocation`] bits with zero heap allocations.
+    pub fn add_from_uniprot_cc_line(&mut self, cc_line: &str) {
+        let before_note = cc_line.split("Note=").next().unwrap_or(cc_line);
+        for clause in before_note.split(['.', ';', ',', ':']) {
+            let without_ev = clause.split('{').next().unwrap_or(clause).trim();
+            let clean = without_ev
+                .strip_prefix("SUBCELLULAR LOCATION")
+                .unwrap_or(without_ev)
+                .trim_start_matches(['[', ']', ' ', '-']);
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some(loc) = Self::classify_uniprot_location_phrase(clean) {
+                self.insert(loc);
+            }
+        }
+    }
+
+    #[inline]
+    fn classify_uniprot_location_phrase(phrase: &str) -> Option<SubcellularLocation> {
+        if let Some(exact) = SubcellularLocation::from_str_ignore_ascii_case(phrase) {
+            return Some(exact);
+        }
+        let bytes = phrase.as_bytes();
+        if contains_ascii_case_insensitive(bytes, b"secreted") {
+            Some(SubcellularLocation::Secreted)
+        } else if contains_ascii_case_insensitive(bytes, b"periplasm") {
+            Some(SubcellularLocation::Periplasm)
+        } else if contains_ascii_case_insensitive(bytes, b"mitochondri") {
+            Some(SubcellularLocation::Mitochondrion)
+        } else if contains_ascii_case_insensitive(bytes, b"chloroplast")
+            || contains_ascii_case_insensitive(bytes, b"plastid")
+            || contains_ascii_case_insensitive(bytes, b"thylakoid")
+        {
+            Some(SubcellularLocation::Chloroplast)
+        } else if contains_ascii_case_insensitive(bytes, b"endoplasmic reticulum")
+            || contains_ascii_case_insensitive(bytes, b"sarcoplasmic reticulum")
+            || contains_ascii_case_insensitive(bytes, b"microsome")
+        {
+            Some(SubcellularLocation::EndoplasmicReticulum)
+        } else if contains_ascii_case_insensitive(bytes, b"golgi") {
+            Some(SubcellularLocation::Golgi)
+        } else if contains_ascii_case_insensitive(bytes, b"peroxisom")
+            || contains_ascii_case_insensitive(bytes, b"glyoxysom")
+        {
+            Some(SubcellularLocation::Peroxisome)
+        } else if contains_ascii_case_insensitive(bytes, b"vacuol")
+            || contains_ascii_case_insensitive(bytes, b"lysosom")
+            || contains_ascii_case_insensitive(bytes, b"endosom")
+        {
+            Some(SubcellularLocation::Vacuole)
+        } else if contains_ascii_case_insensitive(bytes, b"extracellular")
+            || contains_ascii_case_insensitive(bytes, b"cell wall")
+            || contains_ascii_case_insensitive(bytes, b"cell surface")
+        {
+            Some(SubcellularLocation::Extracellular)
+        } else if contains_ascii_case_insensitive(bytes, b"nucleus")
+            || contains_ascii_case_insensitive(bytes, b"nucleolus")
+            || contains_ascii_case_insensitive(bytes, b"nucleoplasm")
+            || contains_ascii_case_insensitive(bytes, b"chromosom")
+        {
+            Some(SubcellularLocation::Nucleus)
+        } else if contains_ascii_case_insensitive(bytes, b"cytoplasm")
+            || contains_ascii_case_insensitive(bytes, b"cytosol")
+        {
+            Some(SubcellularLocation::Cytoplasm)
+        } else if contains_ascii_case_insensitive(bytes, b"membrane") {
+            Some(SubcellularLocation::CellMembrane)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|win| win.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Stack-allocated ASCII Enzyme Commission (`EC`) number (`1..=16` bytes, e.g. `"2.4.1.15"`,
+/// `"3.4.21.-"`, `"1.14.14.1"`, zero heap allocation) for Section 4 (`MetadataArena`) Tier-0
+/// `EcIndex` (`INV-P3-EC-LOCATION-INDEX-3`).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct EcNumber {
+    bytes: [u8; Self::MAX_LEN],
+    len: core::num::NonZeroU8,
+}
+
+impl core::fmt::Debug for EcNumber {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "EcNumber({:?})", self.as_str())
+    }
+}
+
+impl core::fmt::Display for EcNumber {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl EcNumber {
+    pub const MAX_LEN: usize = 16;
+
+    /// Parses and validates a full 4-level EC number (`"2.4.1.15"`, `"3.4.21.-"`, `"1.14.13.n2"`)
+    /// into a stack-allocated [`EcNumber`].
+    #[inline]
+    #[must_use]
+    pub fn from_ascii_token(raw: &str) -> Option<Self> {
+        let trimmed = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ';' | ',' | '\'' | '"'));
+        let stripped = trimmed
+            .strip_prefix("EC=")
+            .or_else(|| trimmed.strip_prefix("ec="))
+            .or_else(|| trimmed.strip_prefix("EC:"))
+            .or_else(|| trimmed.strip_prefix("ec:"))
+            .or_else(|| trimmed.strip_prefix("EC "))
+            .or_else(|| trimmed.strip_prefix("ec "))
+            .unwrap_or(trimmed)
+            .trim();
+        let token = stripped
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | ',' | '{' | ')' | ']'))
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        if token.len() < 7 || token.len() > Self::MAX_LEN {
+            return None;
+        }
+        let b = token.as_bytes();
+        // Top-level EC class must be 1..=7 followed by '.'
+        if !matches!(b[0], b'1'..=b'7') || b[1] != b'.' {
+            return None;
+        }
+        let mut dot_count = 0u8;
+        let mut seg_len = 0usize;
+        let mut bytes = [0u8; Self::MAX_LEN];
+        for (i, &ch) in b.iter().enumerate() {
+            if ch == b'.' {
+                if seg_len == 0 {
+                    return None;
+                }
+                dot_count += 1;
+                seg_len = 0;
+                bytes[i] = b'.';
+            } else if ch.is_ascii_digit() || ch == b'-' || ch == b'n' || ch == b'N' {
+                seg_len += 1;
+                bytes[i] = ch.to_ascii_lowercase();
+            } else {
+                return None;
+            }
+        }
+        if dot_count != 3 || seg_len == 0 {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "token.len() <= Self::MAX_LEN (16)"
+        )]
+        let len = core::num::NonZeroU8::new(token.len() as u8)?;
+        Some(Self { bytes, len })
+    }
+
+    /// Reconstructs an [`EcNumber`] from raw wire bytes (`len` in `1..=16`).
+    #[inline]
+    #[must_use]
+    pub fn from_wire_bytes(raw: &[u8; Self::MAX_LEN], len: u8) -> Option<Self> {
+        if len == 0 || usize::from(len) > Self::MAX_LEN {
+            return None;
+        }
+        let s = core::str::from_utf8(&raw[..usize::from(len)]).ok()?;
+        Self::from_ascii_token(s)
+    }
+
+    /// Normalizes a query EC prefix or wildcard (`"2.4"`, `"2.4."`, `"2.4.*"`, `"2.4.-"`, `"2.4.1.-"`)
+    /// into a canonical dot-terminated prefix (e.g. `"2.4."`, `"2.4.1."`) for sorted CSR range scans.
+    #[must_use]
+    pub fn normalize_prefix_query(raw: &str) -> Option<String> {
+        let trimmed = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"'));
+        let stripped = trimmed
+            .strip_prefix("EC=")
+            .or_else(|| trimmed.strip_prefix("ec="))
+            .or_else(|| trimmed.strip_prefix("EC "))
+            .or_else(|| trimmed.strip_prefix("ec "))
+            .unwrap_or(trimmed)
+            .trim();
+        let mut core = stripped;
+        while let Some(next) = core
+            .strip_suffix(".*")
+            .or_else(|| core.strip_suffix(".%"))
+            .or_else(|| core.strip_suffix(".-"))
+            .or_else(|| core.strip_suffix('*'))
+            .or_else(|| core.strip_suffix('%'))
+        {
+            core = next;
+        }
+        let core = core.trim_end_matches('.');
+        if core.is_empty() || core.len() > 14 {
+            return None;
+        }
+        let b = core.as_bytes();
+        if !matches!(b[0], b'1'..=b'7') {
+            return None;
+        }
+        for &ch in b {
+            if !(ch.is_ascii_digit() || ch == b'.' || ch == b'n' || ch == b'N') {
+                return None;
+            }
+        }
+        let mut out = core.to_ascii_lowercase();
+        out.push('.');
+        Some(out)
+    }
+
+    /// Extracts `(EC 2.4.1.15)` or `EC=2.4.1.15` from a sequence description line in $O(|D|)$ time
+    /// with zero heap allocations.
+    #[must_use]
+    pub fn extract_from_description(description: &str) -> Option<Self> {
+        let bytes = description.as_bytes();
+        let mut idx = 0usize;
+        while idx + 3 < bytes.len() {
+            if (bytes[idx] == b'E' || bytes[idx] == b'e')
+                && (bytes[idx + 1] == b'C' || bytes[idx + 1] == b'c')
+                && matches!(bytes[idx + 2], b'=' | b' ' | b':')
+                && matches!(bytes[idx + 3], b'1'..=b'7')
+            {
+                let valid_boundary = idx == 0
+                    || bytes[idx - 1].is_ascii_whitespace()
+                    || matches!(bytes[idx - 1], b'(' | b'[' | b';');
+                if valid_boundary && let Some(ec) = Self::from_ascii_token(&description[idx + 3..])
+                {
+                    return Some(ec);
+                }
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len.get() as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn raw_bytes(&self) -> &[u8; Self::MAX_LEN] {
+        &self.bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len.get() as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<Option<ProteinExistence>>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SubcellularLocation>>() == 1);
+const _: () = assert!(core::mem::size_of::<SubcellularLocationSet>() == 2);
 const _: () = assert!(core::mem::size_of::<GeneSymbol>() == 17);
 const _: () = assert!(core::mem::size_of::<Option<GeneSymbol>>() == 17);
+const _: () = assert!(core::mem::size_of::<EcNumber>() == 17);
+const _: () = assert!(core::mem::size_of::<Option<EcNumber>>() == 17);
 
 const _: () = assert!(core::mem::size_of::<Option<SeqId>>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<ClusterId>>() == 4);
@@ -1215,5 +1721,50 @@ mod tests {
             "A0A9X3EA43_9GAMM Cluster: Coenzyme PQQ synthesis protein A",
         );
         assert_eq!(unreviewed_10, None);
+    }
+
+    #[test]
+    fn test_ec_number_parse_and_extract() {
+        let ec = EcNumber::from_ascii_token("EC=2.4.1.15;").expect("valid EC");
+        assert_eq!(ec.as_str(), "2.4.1.15");
+
+        let partial = EcNumber::from_ascii_token("3.4.21.-").expect("valid partial EC");
+        assert_eq!(partial.as_str(), "3.4.21.-");
+
+        let from_desc = EcNumber::extract_from_description(
+            "Probable alpha,alpha-trehalose-phosphate synthase (EC 2.4.1.15) (AtTPS11)",
+        )
+        .expect("extract EC from description");
+        assert_eq!(from_desc.as_str(), "2.4.1.15");
+
+        assert_eq!(
+            EcNumber::normalize_prefix_query("2.4.*").as_deref(),
+            Some("2.4.")
+        );
+        assert_eq!(
+            EcNumber::normalize_prefix_query("2.4.1.-").as_deref(),
+            Some("2.4.1.")
+        );
+    }
+
+    #[test]
+    fn test_subcellular_location_parse_and_cc_line() {
+        assert_eq!(
+            SubcellularLocation::from_str_ignore_ascii_case("Cell membrane"),
+            Some(SubcellularLocation::CellMembrane)
+        );
+        assert_eq!(
+            SubcellularLocation::from_str_ignore_ascii_case("Endoplasmic reticulum"),
+            Some(SubcellularLocation::EndoplasmicReticulum)
+        );
+        let mut set = SubcellularLocationSet::EMPTY;
+        set.add_from_uniprot_cc_line(
+            "SUBCELLULAR LOCATION: Cytoplasm, cytosol {ECO:0000269|PubMed:123}. Nucleus. Cell membrane; Single-pass type I membrane protein. Note=Translocates to mitochondria.",
+        );
+        assert!(set.contains(SubcellularLocation::Cytoplasm));
+        assert!(set.contains(SubcellularLocation::Nucleus));
+        assert!(set.contains(SubcellularLocation::CellMembrane));
+        // Note= section is ignored so incidental mentions don't pollute primary compartments
+        assert!(!set.contains(SubcellularLocation::Mitochondrion));
     }
 }

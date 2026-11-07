@@ -1,0 +1,775 @@
+//! Upstream `UniProt` Reference Tables (`speclist.txt` & `uniprot_sprot.dat.gz`) for Joint Ingestion
+//! (`pvault_storage::metadata::uniprot_ref`, `INV-UNIPROT-JOINT-PROVENANCE-4`).
+//!
+//! Provides a compact, zero-heap-string-per-entry in-memory reference table (`< 55 MiB` for
+//! all `~572,000` reviewed `Swiss-Prot` entries + `~25,000` `speclist.txt` organism codes) that
+//! enriches `.pvault` ingestion across `sprot`, `pfam`, and `uniref30`:
+//! - Maps all `~25,000` 5-letter `UniProt` organism mnemonics (`ARATH`, `HUMAN`, `ECOLI`, ...)
+//!   to exact NCBI `TaxId`s (`0` synthetic `>= 100_000_000` fallback IDs on valid `UniProt` codes).
+//! - Normalizes bare `Swiss-Prot` entry-name headers (`>TPS11_ARATH ...`) in `ColabFold` `sprot`
+//!   quartets into canonical `sp|<PRIMARY_ACC>|<ENTRY_NAME>` (`sp|Q9ZV48|TPS11_ARATH`).
+//! - Enriches `PreDecomposedMemberMeta` with untruncated `GeneSymbol` (`NOTCH1`, `TP53BP1`),
+//!   `ProteinExistence` (`PE 1..5`), `Reviewed` status, `EcNumber` (`DE EC=...`), and
+//!   12-compartment `SubcellularLocationSet` (`CC -!- SUBCELLULAR LOCATION:`).
+//! - Computes streaming FIPS 180-4 SHA-256 digests (`OwnedInputArtifact`) over the reference
+//!   files during loading so Section 0 (`RawProvenanceBlock`) records cryptographic lineage.
+
+use crate::metadata::accession::{
+    SpeciesBuildHasher, SpeciesMnemonic, strip_canonical_accession_range_bytes,
+};
+use flate2::read::MultiGzDecoder;
+use pvault_core::sha256::Sha256Hasher;
+use pvault_core::types::{
+    EcNumber, GeneSymbol, OwnedInputArtifact, ProteinExistence, Sha256Digest,
+    SubcellularLocationSet, TaxId,
+};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Stack-inline 16-byte uppercase ASCII key for `UniProt` accessions (`Q9ZV48`, `A0A024RBG1`)
+/// and entry names (`TPS11_ARATH`, `1433B_HUMAN`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryKey16 {
+    bytes: [u8; 16],
+    len: u8,
+}
+
+impl std::hash::Hash for EntryKey16 {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let w0 = u64::from_ne_bytes([
+            self.bytes[0],
+            self.bytes[1],
+            self.bytes[2],
+            self.bytes[3],
+            self.bytes[4],
+            self.bytes[5],
+            self.bytes[6],
+            self.bytes[7],
+        ]);
+        let w1 = u64::from_ne_bytes([
+            self.bytes[8],
+            self.bytes[9],
+            self.bytes[10],
+            self.bytes[11],
+            self.bytes[12],
+            self.bytes[13],
+            self.bytes[14],
+            self.bytes[15],
+        ]);
+        state.write_u64(w0 ^ w1.rotate_left(31));
+    }
+}
+
+impl EntryKey16 {
+    #[inline]
+    #[must_use]
+    pub fn from_ascii_str(raw: &str) -> Option<Self> {
+        Self::from_ascii_bytes(raw.trim().as_bytes())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_ascii_bytes(raw: &[u8]) -> Option<Self> {
+        let trimmed = raw.trim_ascii();
+        if trimmed.is_empty() || trimmed.len() > 16 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        for (idx, &b) in trimmed.iter().enumerate() {
+            if !b.is_ascii_alphanumeric() && b != b'_' && b != b'-' {
+                return None;
+            }
+            bytes[idx] = b.to_ascii_uppercase();
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "trimmed.len() is explicitly verified to be in 1..=16"
+        )]
+        let len = trimmed.len() as u8;
+        Some(Self { bytes, len })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+/// Compact fixed-size (`76` bytes) curated `Swiss-Prot` reference record.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UniProtRefRecord {
+    pub primary_acc: EntryKey16,
+    pub entry_name: EntryKey16,
+    pub gene_symbol: Option<GeneSymbol>,
+    pub ec: Option<EcNumber>,
+    pub tax_id: Option<TaxId>,
+    pub locations: SubcellularLocationSet,
+    pub pe: ProteinExistence,
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256Hasher,
+}
+
+impl<R: Read> HashingReader<R> {
+    #[inline]
+    const fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256Hasher::new(),
+        }
+    }
+
+    #[inline]
+    fn into_artifact(self, file_name: String) -> OwnedInputArtifact {
+        let byte_len = core::num::NonZeroU64::new(self.hasher.total_bytes())
+            .unwrap_or(core::num::NonZeroU64::MIN);
+        let raw = self.hasher.finalize_raw();
+        OwnedInputArtifact {
+            file_name,
+            byte_len,
+            sha256: Some(Sha256Digest::from_bytes_lossless_non_zero(raw)),
+        }
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// In-memory reference lookup table populated from `speclist.txt` and `uniprot_sprot.dat[.gz]`.
+#[derive(Debug, Default)]
+pub struct UniProtReferenceTable {
+    mnemonic_to_tax: HashMap<SpeciesMnemonic, TaxId, SpeciesBuildHasher>,
+    records: Vec<UniProtRefRecord>,
+    by_acc: HashMap<EntryKey16, u32, SpeciesBuildHasher>,
+    by_entry: HashMap<EntryKey16, u32, SpeciesBuildHasher>,
+    artifacts: Vec<OwnedInputArtifact>,
+}
+
+static GLOBAL_UNIPROT_REF: OnceLock<RwLock<Option<Arc<UniProtReferenceTable>>>> = OnceLock::new();
+
+/// Installs (or clears when `None`) the process-wide [`UniProtReferenceTable`] consulted during
+/// `.pvault` ingestion.
+pub fn set_global_uniprot_reference(table: Option<Arc<UniProtReferenceTable>>) {
+    let lock = GLOBAL_UNIPROT_REF.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = table;
+    }
+}
+
+/// Returns a clone of the active process-wide [`UniProtReferenceTable`], if installed.
+#[inline]
+#[must_use]
+pub fn global_uniprot_reference() -> Option<Arc<UniProtReferenceTable>> {
+    let lock = GLOBAL_UNIPROT_REF.get()?;
+    lock.read().ok().and_then(|g| g.clone())
+}
+
+impl UniProtReferenceTable {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Loads `speclist.txt` and/or `uniprot_sprot.dat[.gz]` from `<dir>/.reference/` (or `<dir>/` directly)
+    /// when present on disk. Returns `Ok(None)` if neither file exists.
+    pub fn auto_discover(output_dir: &Path) -> anyhow::Result<Option<Arc<Self>>> {
+        let ref_dir = output_dir.join(".reference");
+        let speclist_path = [
+            ref_dir.join("speclist.txt"),
+            output_dir.join("speclist.txt"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        let sprot_dat_path = [
+            ref_dir.join("uniprot_sprot.dat.gz"),
+            ref_dir.join("uniprot_sprot.dat"),
+            output_dir.join("uniprot_sprot.dat.gz"),
+            output_dir.join("uniprot_sprot.dat"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+
+        if speclist_path.is_none() && sprot_dat_path.is_none() {
+            return Ok(None);
+        }
+
+        let mut table = Self::new();
+        if let Some(ref sp_path) = speclist_path {
+            table.load_speclist_file(sp_path)?;
+        }
+        if let Some(ref dat_path) = sprot_dat_path {
+            table.load_sprot_dat_file(dat_path)?;
+        }
+        Ok(Some(Arc::new(table)))
+    }
+
+    /// Loads `speclist.txt` and/or `uniprot_sprot.dat[.gz]` from explicit optional paths.
+    pub fn load_from_paths(
+        speclist_path: Option<&Path>,
+        sprot_dat_path: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let mut table = Self::new();
+        if let Some(sp_path) = speclist_path {
+            table.load_speclist_file(sp_path)?;
+        }
+        if let Some(dat_path) = sprot_dat_path {
+            table.load_sprot_dat_file(dat_path)?;
+        }
+        Ok(table)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn mnemonic_count(&self) -> usize {
+        self.mnemonic_to_tax.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn artifacts(&self) -> &[OwnedInputArtifact] {
+        &self.artifacts
+    }
+
+    /// Parses `speclist.txt` from disk, recording its streaming SHA-256 [`OwnedInputArtifact`].
+    pub fn load_speclist_file(&mut self, path: &Path) -> anyhow::Result<()> {
+        let file = File::open(path)?;
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("speclist.txt")
+            .to_string();
+        let mut hashing = HashingReader::new(file);
+        self.parse_speclist_reader(&mut hashing)?;
+        // Drain any trailing unread bytes so the SHA-256 covers the exact file.
+        let _ = std::io::copy(&mut hashing, &mut std::io::sink())?;
+        self.artifacts.push(hashing.into_artifact(filename));
+        Ok(())
+    }
+
+    /// Parses `speclist.txt` lines from any `Read` stream.
+    pub fn parse_speclist_reader<R: Read>(&mut self, reader: R) -> anyhow::Result<()> {
+        let mut buf_reader = BufReader::with_capacity(64 * 1024, reader);
+        let mut line = String::with_capacity(256);
+        while buf_reader.read_line(&mut line)? > 0 {
+            self.parse_speclist_line(&line);
+            line.clear();
+        }
+        Ok(())
+    }
+
+    fn parse_speclist_line(&mut self, line: &str) {
+        let first_byte = line.as_bytes().first().copied().unwrap_or(b' ');
+        if !first_byte.is_ascii_uppercase() && !first_byte.is_ascii_digit() {
+            return;
+        }
+        let mut iter = line.split_ascii_whitespace();
+        let (Some(code_tok), Some(kingdom_tok), Some(tax_tok)) =
+            (iter.next(), iter.next(), iter.next())
+        else {
+            return;
+        };
+        if code_tok.len() > 5
+            || kingdom_tok.len() != 1
+            || !matches!(kingdom_tok.as_bytes()[0], b'A' | b'B' | b'E' | b'V' | b'O')
+        {
+            return;
+        }
+        let Some(tax_str) = tax_tok.strip_suffix(':') else {
+            return;
+        };
+        let Ok(raw_tax) = tax_str.parse::<u32>() else {
+            return;
+        };
+        if let (Some(mnemonic), Some(tid)) = (
+            SpeciesMnemonic::from_ascii_str(code_tok),
+            TaxId::new(raw_tax),
+        ) {
+            self.mnemonic_to_tax.insert(mnemonic, tid);
+        }
+    }
+
+    /// Stream-parses `uniprot_sprot.dat.gz` (or uncompressed `.dat`) from disk, recording its
+    /// streaming SHA-256 [`OwnedInputArtifact`].
+    pub fn load_sprot_dat_file(&mut self, path: &Path) -> anyhow::Result<()> {
+        let file = File::open(path)?;
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("uniprot_sprot.dat.gz")
+            .to_string();
+        let is_gz = Path::new(&filename)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+        let mut hashing = HashingReader::new(file);
+        if is_gz {
+            let gz = MultiGzDecoder::new(&mut hashing);
+            self.parse_sprot_dat_reader(gz)?;
+        } else {
+            self.parse_sprot_dat_reader(&mut hashing)?;
+        }
+        let _ = std::io::copy(&mut hashing, &mut std::io::sink())?;
+        self.artifacts.push(hashing.into_artifact(filename));
+        Ok(())
+    }
+
+    /// Stream-parses `Swiss-Prot` `.dat` entries from an uncompressed `Read` stream.
+    pub fn parse_sprot_dat_reader<R: Read>(&mut self, reader: R) -> anyhow::Result<()> {
+        let mut buf_reader = BufReader::with_capacity(128 * 1024, reader);
+        let mut line = Vec::with_capacity(256);
+        let mut builder = SprotEntryBuilder::default();
+
+        while buf_reader.read_until(b'\n', &mut line)? > 0 {
+            if let Ok(s) = core::str::from_utf8(&line) {
+                let trimmed = s.trim_end_matches(['\r', '\n']);
+                if trimmed == "//" {
+                    builder.finish_into(self);
+                } else {
+                    builder.feed_line(trimmed);
+                }
+            }
+            line.clear();
+        }
+        if builder.has_data() {
+            builder.finish_into(self);
+        }
+        Ok(())
+    }
+
+    /// Resolves a `1..=5` char `UniProt` organism mnemonic (e.g. `"ARATH"`, `"HUMAN"`) to its
+    /// NCBI [`TaxId`].
+    #[inline]
+    #[must_use]
+    pub fn lookup_mnemonic_tax_id(&self, mnemonic: &str) -> Option<TaxId> {
+        let mut upper = [0u8; 8];
+        let bytes = mnemonic.trim().as_bytes();
+        if bytes.is_empty() || bytes.len() > 5 {
+            return None;
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            upper[i] = b.to_ascii_uppercase();
+        }
+        let key = SpeciesMnemonic::from_ascii_bytes(&upper[..bytes.len()])?;
+        self.mnemonic_to_tax.get(&key).copied()
+    }
+
+    /// Looks up a [`UniProtRefRecord`] by exact primary/secondary accession (`"Q9ZV48"`) or
+    /// entry name (`"TPS11_ARATH"`).
+    #[inline]
+    #[must_use]
+    pub fn lookup_by_token(&self, token: &str) -> Option<&UniProtRefRecord> {
+        let key = EntryKey16::from_ascii_str(token)?;
+        let idx = self
+            .by_acc
+            .get(&key)
+            .or_else(|| self.by_entry.get(&key))
+            .copied()?;
+        self.records.get(idx as usize)
+    }
+
+    /// Resolves a sequence's [`UniProtRefRecord`] from its header `accession` (`sp|Q9ZV48|TPS11_ARATH`,
+    /// `UniRef100_Q9ZV48`, `Q9ZV48_ARATH/1-120`, or bare `TPS11_ARATH`) and optional `description`
+    /// (`RepID=TPS11_ARATH`).
+    #[must_use]
+    pub fn lookup_member(&self, accession: &str, description: &str) -> Option<&UniProtRefRecord> {
+        if self.records.is_empty() {
+            return None;
+        }
+        let trimmed = accession.trim();
+        let (base_bytes, _) = strip_canonical_accession_range_bytes(trimmed.as_bytes());
+        let base = &trimmed[..base_bytes.len()];
+        let base_no_ver = base.split('.').next().unwrap_or(base);
+
+        // 1. `sp|<ACC>|<ENTRY>` or `tr|<ACC>|<ENTRY>`
+        if let Some(after_db) = base_no_ver
+            .strip_prefix("sp|")
+            .or_else(|| base_no_ver.strip_prefix("tr|"))
+        {
+            if let Some((acc_part, entry_part)) = after_db.split_once('|') {
+                let acc_clean = acc_part.split('.').next().unwrap_or(acc_part);
+                if let Some(rec) = self.lookup_by_token(acc_clean) {
+                    return Some(rec);
+                }
+                if let Some(rec) = self.lookup_by_token(entry_part) {
+                    return Some(rec);
+                }
+            } else if let Some(rec) = self.lookup_by_token(after_db) {
+                return Some(rec);
+            }
+        }
+
+        // 2. Strip optional `UniRef100_` / `UniRef90_` / `UniRef50_` prefix
+        let uniref_stripped = base_no_ver
+            .strip_prefix("UniRef100_")
+            .or_else(|| base_no_ver.strip_prefix("UniRef90_"))
+            .or_else(|| base_no_ver.strip_prefix("UniRef50_"))
+            .unwrap_or(base_no_ver);
+
+        if let Some(rec) = self.lookup_by_token(uniref_stripped) {
+            return Some(rec);
+        }
+
+        // 3. `<ACC>_<SPECIES>` (e.g. Pfam `Q9ZV48_ARATH` where `<ACC>` is the primary accession)
+        if let Some((stem, _)) = uniref_stripped.rsplit_once('_')
+            && let Some(rec) = self.lookup_by_token(stem)
+        {
+            return Some(rec);
+        }
+
+        // 4. Fallback: `RepID=<ENTRY>` in UniRef description
+        if let Some(rep_pos) = description.find("RepID=") {
+            let after = &description[rep_pos + 6..];
+            let rep_tok = after.split_whitespace().next().unwrap_or(after);
+            if let Some(rec) = self.lookup_by_token(rep_tok) {
+                return Some(rec);
+            }
+        }
+
+        None
+    }
+
+    /// Rewrites a bare `Swiss-Prot` entry name (`"TPS11_ARATH"` or `"1433B_HUMAN"`) into canonical
+    /// `"sp|<PRIMARY_ACC>|<ENTRY_NAME>"` (`"sp|Q9ZV48|TPS11_ARATH"`) when `accession` has no
+    /// `sp|`/`tr|`/`UniRef*` prefix and no `/start-end` domain coordinate suffix.
+    #[must_use]
+    pub fn normalize_sprot_accession<'a>(&self, accession: &'a str) -> Cow<'a, str> {
+        let leading_ws_len = accession.len() - accession.trim_start().len();
+        let trimmed = accession.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("sp|")
+            || trimmed.starts_with("tr|")
+            || trimmed.starts_with("UniRef")
+            || trimmed.contains('/')
+            || trimmed.contains('|')
+        {
+            return Cow::Borrowed(accession);
+        }
+        let Some(key) = EntryKey16::from_ascii_str(trimmed) else {
+            return Cow::Borrowed(accession);
+        };
+        let Some(&idx) = self.by_entry.get(&key) else {
+            return Cow::Borrowed(accession);
+        };
+        let Some(rec) = self.records.get(idx as usize) else {
+            return Cow::Borrowed(accession);
+        };
+        let primary = rec.primary_acc.as_str();
+        let entry = rec.entry_name.as_str();
+        if primary.is_empty() || entry.is_empty() {
+            return Cow::Borrowed(accession);
+        }
+        let prefix_ws = &accession[..leading_ws_len];
+        Cow::Owned(format!("{prefix_ws}sp|{primary}|{entry}"))
+    }
+}
+
+/// Enriches `(accession, tax_id)` in-place using the active global [`UniProtReferenceTable`] when
+/// installed:
+/// 1. Normalizes bare `Swiss-Prot` entry-name accessions (`TPS11_ARATH` -> `sp|Q9ZV48|TPS11_ARATH`).
+/// 2. Upgrades missing (`None`) or synthetic (`>= 100_000_000`) `tax_id`s to the exact curated
+///    NCBI `TaxId` from `uniprot_sprot.dat` or `speclist.txt`.
+#[inline]
+pub fn enrich_member_header_in_place(
+    accession: &mut String,
+    description: &str,
+    tax_id: &mut Option<TaxId>,
+) {
+    let Some(ref_table) = global_uniprot_reference() else {
+        return;
+    };
+    if let Cow::Owned(normalized) = ref_table.normalize_sprot_accession(accession) {
+        *accession = normalized;
+    }
+    let needs_tax =
+        tax_id.is_none_or(|t| t.get() >= crate::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE);
+    if needs_tax {
+        if let Some(rec) = ref_table.lookup_member(accession, description)
+            && rec.tax_id.is_some()
+        {
+            *tax_id = rec.tax_id;
+            return;
+        }
+        if let Some(tid) = crate::metadata::extract_uniprot_mnemonic_tax_id(accession)
+            && tid.get() < crate::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
+        {
+            *tax_id = Some(tid);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SprotEntryBuilder {
+    entry_name: Option<EntryKey16>,
+    primary_acc: Option<EntryKey16>,
+    secondary_accs: Vec<EntryKey16>,
+    gene_symbol: Option<GeneSymbol>,
+    fallback_locus_gene: Option<GeneSymbol>,
+    ec: Option<EcNumber>,
+    tax_id: Option<TaxId>,
+    locations: SubcellularLocationSet,
+    pe: ProteinExistence,
+    in_subcellular_location: bool,
+}
+
+impl SprotEntryBuilder {
+    #[inline]
+    const fn has_data(&self) -> bool {
+        self.entry_name.is_some() || self.primary_acc.is_some()
+    }
+
+    fn reset(&mut self) {
+        self.entry_name = None;
+        self.primary_acc = None;
+        self.secondary_accs.clear();
+        self.gene_symbol = None;
+        self.fallback_locus_gene = None;
+        self.ec = None;
+        self.tax_id = None;
+        self.locations = SubcellularLocationSet::EMPTY;
+        self.pe = ProteinExistence::Unknown;
+        self.in_subcellular_location = false;
+    }
+
+    fn feed_line(&mut self, line: &str) {
+        if line.len() < 5 {
+            return;
+        }
+        let tag = &line.as_bytes()[..5];
+        let body = &line[5..];
+        match tag {
+            b"ID   " => {
+                self.in_subcellular_location = false;
+                if self.entry_name.is_none()
+                    && let Some(first_tok) = body.split_ascii_whitespace().next()
+                {
+                    let clean = first_tok.trim_end_matches(';');
+                    self.entry_name = EntryKey16::from_ascii_str(clean);
+                }
+            }
+            b"AC   " => {
+                self.in_subcellular_location = false;
+                for raw_tok in body.split(';') {
+                    let tok = raw_tok.trim();
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    if let Some(key) = EntryKey16::from_ascii_str(tok) {
+                        if self.primary_acc.is_none() {
+                            self.primary_acc = Some(key);
+                        } else {
+                            self.secondary_accs.push(key);
+                        }
+                    }
+                }
+            }
+            b"DE   " => {
+                self.in_subcellular_location = false;
+                if self.ec.is_none() {
+                    self.ec = EcNumber::extract_from_description(body);
+                }
+            }
+            b"GN   " => {
+                self.in_subcellular_location = false;
+                if self.gene_symbol.is_none()
+                    && let Some(sym) = extract_gn_field_token(body, "Name=")
+                {
+                    self.gene_symbol = Some(sym);
+                }
+                if self.fallback_locus_gene.is_none() {
+                    self.fallback_locus_gene = extract_gn_field_token(body, "OrderedLocusNames=")
+                        .or_else(|| extract_gn_field_token(body, "ORFNames="));
+                }
+            }
+            b"OX   " => {
+                self.in_subcellular_location = false;
+                if self.tax_id.is_none()
+                    && let Some(pos) = body.find("NCBI_TaxID=")
+                {
+                    let after = &body[pos + 11..];
+                    let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
+                    if digits_len > 0
+                        && let Ok(raw_tid) = after[..digits_len].parse::<u32>()
+                    {
+                        self.tax_id = TaxId::new(raw_tid);
+                    }
+                }
+            }
+            b"PE   " => {
+                self.in_subcellular_location = false;
+                if self.pe == ProteinExistence::Unknown
+                    && let Some(&first_b) = body.trim_start().as_bytes().first()
+                    && first_b.is_ascii_digit()
+                    && let Some(pe) = ProteinExistence::from_u8(first_b - b'0')
+                {
+                    self.pe = pe;
+                }
+            }
+            b"CC   " => {
+                let cc_trimmed = body.trim_start();
+                if let Some(topic_rest) = cc_trimmed.strip_prefix("-!- ") {
+                    if let Some(loc_rest) = topic_rest.strip_prefix("SUBCELLULAR LOCATION:") {
+                        self.in_subcellular_location = !loc_rest.contains("Note=");
+                        self.locations.add_from_uniprot_cc_line(loc_rest);
+                    } else {
+                        self.in_subcellular_location = false;
+                    }
+                } else if self.in_subcellular_location {
+                    self.locations.add_from_uniprot_cc_line(cc_trimmed);
+                    if cc_trimmed.contains("Note=") {
+                        self.in_subcellular_location = false;
+                    }
+                }
+            }
+            _ => {
+                self.in_subcellular_location = false;
+            }
+        }
+    }
+
+    fn finish_into(&mut self, table: &mut UniProtReferenceTable) {
+        let primary_acc = self.primary_acc.or(self.entry_name);
+        let entry_name = self.entry_name.or(self.primary_acc);
+        if let (Some(primary_acc), Some(entry_name)) = (primary_acc, entry_name)
+            && let Ok(idx) = u32::try_from(table.records.len())
+        {
+            let tax_id = self.tax_id.or_else(|| {
+                let (_, mnemonic) = entry_name.as_str().rsplit_once('_')?;
+                table.lookup_mnemonic_tax_id(mnemonic)
+            });
+            let rec = UniProtRefRecord {
+                primary_acc,
+                entry_name,
+                gene_symbol: self.gene_symbol.or(self.fallback_locus_gene),
+                ec: self.ec,
+                tax_id,
+                locations: self.locations,
+                pe: self.pe,
+            };
+            table.records.push(rec);
+            table.by_acc.insert(primary_acc, idx);
+            table.by_entry.insert(entry_name, idx);
+            for &sec in &self.secondary_accs {
+                table.by_acc.entry(sec).or_insert(idx);
+            }
+        }
+        self.reset();
+    }
+}
+
+fn extract_gn_field_token(body: &str, key: &str) -> Option<GeneSymbol> {
+    let pos = body.find(key)?;
+    let after = body[pos + key.len()..].trim_start();
+    let end = after
+        .find(|c: char| c == ';' || c == ',' || c == '{' || c.is_ascii_whitespace())
+        .unwrap_or(after.len());
+    GeneSymbol::from_ascii_token(&after[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::types::SubcellularLocation;
+
+    #[test]
+    fn test_speclist_and_sprot_dat_parsing_and_normalization() -> anyhow::Result<()> {
+        let speclist_sample = "\
+Code    Taxon    Official (scientific) name
+_____   _____    __________________________
+ARATH E   3702: N=Arabidopsis thaliana
+                C=Mouse-ear cress
+HUMAN E   9606: N=Homo sapiens
+ECOLI B  83333: N=Escherichia coli (strain K12)
+";
+        let sprot_dat_sample = "\
+ID   TPS11_ARATH             Reviewed;         862 AA.
+AC   Q9ZV48; O80732;
+DE   RecName: Full=Probable alpha,alpha-trehalose-phosphate synthase [UDP-forming] 11;
+DE            EC=2.4.1.15 {ECO:0000250|UniProtKB:Q9SHG0};
+DE            EC=3.1.3.12;
+GN   Name=TPS11 {ECO:0000303}; OrderedLocusNames=At2g18700;
+OX   NCBI_TaxID=3702;
+CC   -!- SUBCELLULAR LOCATION: Cytoplasm, cytosol {ECO:0000250}. Nucleus. Note=Secreted in stress.
+PE   2: Evidence at transcript level;
+//
+ID   NOTC1_HUMAN             Reviewed;        2555 AA.
+AC   P46531;
+DE   RecName: Full=Neurogenic locus notch homolog protein 1;
+GN   Name=NOTCH1; Synonyms=TAN1;
+OX   NCBI_TaxID=9606;
+CC   -!- SUBCELLULAR LOCATION: Cell membrane {ECO:0000269}; Single-pass type I membrane protein.
+CC       Nucleus {ECO:0000269}.
+PE   1: Evidence at protein level;
+//
+";
+
+        let mut table = UniProtReferenceTable::new();
+        table.parse_speclist_reader(speclist_sample.as_bytes())?;
+        table.parse_sprot_dat_reader(sprot_dat_sample.as_bytes())?;
+
+        assert_eq!(table.mnemonic_count(), 3);
+        assert_eq!(table.record_count(), 2);
+        assert_eq!(
+            table.lookup_mnemonic_tax_id("ARATH").map(TaxId::get),
+            Some(3702)
+        );
+
+        // Lookup by bare entry name (`TPS11_ARATH`), primary acc (`Q9ZV48`), or secondary acc (`O80732`)
+        let tps11 = table
+            .lookup_member("TPS11_ARATH", "")
+            .expect("TPS11_ARATH resolved");
+        assert_eq!(tps11.primary_acc.as_str(), "Q9ZV48");
+        assert_eq!(tps11.entry_name.as_str(), "TPS11_ARATH");
+        assert_eq!(
+            tps11.gene_symbol.as_ref().map(GeneSymbol::as_str),
+            Some("TPS11")
+        );
+        assert_eq!(tps11.ec.as_ref().map(EcNumber::as_str), Some("2.4.1.15"));
+        assert_eq!(tps11.tax_id.map(TaxId::get), Some(3702));
+        assert_eq!(tps11.pe, ProteinExistence::TranscriptLevel);
+        assert!(tps11.locations.contains(SubcellularLocation::Cytoplasm));
+        assert!(tps11.locations.contains(SubcellularLocation::Nucleus));
+        assert!(!tps11.locations.contains(SubcellularLocation::Secreted));
+
+        assert_eq!(
+            table.normalize_sprot_accession("TPS11_ARATH").as_ref(),
+            "sp|Q9ZV48|TPS11_ARATH"
+        );
+        assert_eq!(
+            table.normalize_sprot_accession(" TPS11_ARATH").as_ref(),
+            " sp|Q9ZV48|TPS11_ARATH"
+        );
+
+        // Lookup Pfam domain accession (`P46531_HUMAN/19-526` or `NOTC1_HUMAN/19-526`)
+        let notch1 = table
+            .lookup_member("NOTC1_HUMAN/19-526", "")
+            .expect("NOTC1_HUMAN resolved");
+        assert_eq!(
+            notch1.gene_symbol.as_ref().map(GeneSymbol::as_str),
+            Some("NOTCH1")
+        );
+        assert!(notch1.locations.contains(SubcellularLocation::CellMembrane));
+        assert!(notch1.locations.contains(SubcellularLocation::Nucleus));
+        Ok(())
+    }
+}

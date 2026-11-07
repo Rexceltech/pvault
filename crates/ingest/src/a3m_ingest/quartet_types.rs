@@ -1222,9 +1222,11 @@ impl CompactIdIndex {
     }
 }
 
-/// Fixed prefix size (`75 bytes`: `[local_ordinal: u32][orig_mid: u32][tax_id: u32][acc_len: u16][desc_len: u16][seq_len: u16][full_biophys: 12B][pre_meta: 45B]`)
+/// Fixed prefix size (`30 + PreDecomposedMemberMeta::WIRE_BYTES` = `94 bytes`:
+/// `[local_ordinal: u32][orig_mid: u32][tax_id: u32][acc_len: u16][desc_len: u16][seq_len: u16][full_biophys: 12B][pre_meta: 64B]`)
 /// of a self-indexing `UnifiedSpoolRecord` (`INV-INGEST-UNIFIED-SPOOL-META`).
-pub(crate) const UNIFIED_SPOOL_RECORD_PREFIX_BYTES: usize = 75;
+pub(crate) const UNIFIED_SPOOL_RECORD_PREFIX_BYTES: usize =
+    30 + PreDecomposedMemberMeta::WIRE_BYTES;
 
 /// Decoded metadata and optional header view from a `UnifiedSpoolRecord`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1252,18 +1254,51 @@ pub(crate) fn encode_unified_spool_payload(
         return Ok(false);
     }
     let (acc_bytes, desc_bytes, maybe_tax_id) = header.unwrap_or((&[], &[], None));
-    let acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
+    let raw_acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
     let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
 
-    let (tax_id, pre_meta_wire) = if acc_len > 0 {
-        let acc_str = std::str::from_utf8(&acc_bytes[..usize::from(acc_len)]).unwrap_or("");
+    let (norm_acc_cow, tax_id, pre_meta_wire) = if raw_acc_len > 0 {
+        let raw_acc_str = std::str::from_utf8(&acc_bytes[..usize::from(raw_acc_len)]).unwrap_or("");
         let desc_str = std::str::from_utf8(&desc_bytes[..usize::from(desc_len)]).unwrap_or("");
-        let tid = maybe_tax_id.or_else(|| super::resolve_header_tax_id(acc_str, desc_str));
-        let pre = PreDecomposedMemberMeta::from_member(acc_str, desc_str, tid);
-        (tid, pre.to_wire_bytes())
+        let ref_table = pvault_storage::metadata::global_uniprot_reference();
+        let norm_acc = match ref_table.as_deref() {
+            Some(rt) => rt.normalize_sprot_accession(raw_acc_str),
+            None => std::borrow::Cow::Borrowed(raw_acc_str),
+        };
+        let mut tid = maybe_tax_id.or_else(|| super::resolve_header_tax_id(&norm_acc, desc_str));
+        let mut pre = PreDecomposedMemberMeta::from_member(&norm_acc, desc_str, tid);
+        if let Some(rt) = ref_table.as_deref()
+            && let Some(entry) = rt.lookup_member(&norm_acc, desc_str)
+        {
+            pre.reviewed = true;
+            if pre.pe == pvault_core::types::ProteinExistence::Unknown
+                && entry.pe != pvault_core::types::ProteinExistence::Unknown
+            {
+                pre.pe = entry.pe;
+            }
+            if pre.gene_symbol.is_none() {
+                pre.gene_symbol = entry.gene_symbol;
+            }
+            if pre.ec.is_none() {
+                pre.ec = entry.ec;
+            }
+            if pre.locations.is_empty() {
+                pre.locations = entry.locations;
+            }
+            if tid.is_none() {
+                tid = entry.tax_id;
+            }
+        }
+        (norm_acc, tid, pre.to_wire_bytes())
     } else {
-        (maybe_tax_id, [0u8; PreDecomposedMemberMeta::WIRE_BYTES])
+        (
+            std::borrow::Cow::Borrowed(""),
+            maybe_tax_id,
+            [0u8; PreDecomposedMemberMeta::WIRE_BYTES],
+        )
     };
+    let final_acc_bytes = norm_acc_cow.as_bytes();
+    let acc_len = u16::try_from(final_acc_bytes.len()).unwrap_or(u16::MAX);
 
     let full_biophys = RawSeqBiophys::from_residues(residues);
     pack_residues_5bit(residues, packed_seq_scratch);
@@ -1282,7 +1317,7 @@ pub(crate) fn encode_unified_spool_payload(
     record_scratch.extend_from_slice(&seq_len.to_le_bytes());
     record_scratch.extend_from_slice(bytemuck::bytes_of(&full_biophys));
     record_scratch.extend_from_slice(&pre_meta_wire);
-    record_scratch.extend_from_slice(&acc_bytes[..usize::from(acc_len)]);
+    record_scratch.extend_from_slice(&final_acc_bytes[..usize::from(acc_len)]);
     record_scratch.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
     record_scratch.extend_from_slice(packed_seq_scratch);
     Ok(true)
@@ -1365,7 +1400,7 @@ fn parse_unified_spool_record_meta(
         let acc = std::str::from_utf8(&raw[acc_start..desc_start]).unwrap_or("");
         let desc = std::str::from_utf8(&raw[desc_start..seq_start]).unwrap_or("");
         let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
-        pre_wire.copy_from_slice(&raw[30..75]);
+        pre_wire.copy_from_slice(&raw[30..UNIFIED_SPOOL_RECORD_PREFIX_BYTES]);
         let pre_meta = PreDecomposedMemberMeta::from_wire_bytes(acc, &pre_wire);
         Some(BorrowedHeaderView {
             accession: acc,

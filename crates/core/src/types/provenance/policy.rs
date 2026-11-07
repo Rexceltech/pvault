@@ -596,7 +596,9 @@ impl ProvenancePreset {
         match s.trim().to_ascii_lowercase().as_str() {
             "pfam" | "pfam-a" | "pfam_a" => Some(Self::PfamA),
             "uniref30" | "uniref" => Some(Self::UniRef30),
-            "swissprot" | "uniprot-swissprot" | "uniprot" => Some(Self::UniProtSwissProt),
+            "sprot" | "sprot2503" | "swissprot" | "uniprot-swissprot" | "uniprot" => {
+                Some(Self::UniProtSwissProt)
+            }
             "colabfold-envdb" | "colabfold_envdb" | "envdb" | "mgnify" => {
                 Some(Self::ColabFoldEnvDb)
             }
@@ -846,6 +848,9 @@ pub struct DatasetProvenance {
     pub license_policy: OwnedLicensePolicy,
     pub ingested_at_unix_secs: u64,
     pub topology: Option<OwnedInputLineageTopology>,
+    /// Auxiliary reference artifacts joined during ingestion (`uniprot_sprot.dat.gz`, `speclist.txt`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_artifacts: Vec<OwnedInputArtifact>,
     pub merkle_root_sha256: Option<Sha256Digest>,
     pub biological_content_digest: Option<BiologicalContentDigest>,
 }
@@ -869,9 +874,40 @@ impl DatasetProvenance {
             license_policy: preset.default_license_policy(),
             ingested_at_unix_secs: 0,
             topology: None,
+            reference_artifacts: Vec::new(),
             merkle_root_sha256: None,
             biological_content_digest: None,
         }
+    }
+
+    /// Computes the combined SHA-256 Merkle root over `self.topology` and `self.reference_artifacts`.
+    #[must_use]
+    pub fn compute_combined_merkle_root(&self) -> Option<Sha256Digest> {
+        if self.reference_artifacts.is_empty() {
+            return self
+                .topology
+                .as_ref()
+                .and_then(OwnedInputLineageTopology::compute_merkle_root);
+        }
+        let mut all_artifacts = self
+            .topology
+            .as_ref()
+            .map_or_else(Vec::new, OwnedInputLineageTopology::artifacts);
+        all_artifacts.extend(self.reference_artifacts.iter().cloned());
+        if all_artifacts.iter().all(|a| a.sha256.is_none()) {
+            return None;
+        }
+        let mut hasher = Sha256Hasher::new();
+        for art in &all_artifacts {
+            hasher.update(art.file_name.as_bytes());
+            hasher.update(&art.byte_len.get().to_le_bytes());
+            if let Some(d) = art.sha256 {
+                hasher.update(&d.to_bytes());
+            } else {
+                hasher.update(&[0u8; 32]);
+            }
+        }
+        Some(hasher.finalize())
     }
 
     /// Synthesizes a per-chain [`DatasetProvenance`] reflecting a resolved 3D chain's
@@ -926,6 +962,8 @@ impl DatasetProvenance {
             license_policy,
             ingested_at_unix_secs: container_prov.map_or(0, |p| p.ingested_at_unix_secs),
             topology: container_prov.and_then(|p| p.topology.clone()),
+            reference_artifacts: container_prov
+                .map_or_else(Vec::new, |p| p.reference_artifacts.clone()),
             merkle_root_sha256: container_prov.and_then(|p| p.merkle_root_sha256),
             biological_content_digest: container_prov.and_then(|p| p.biological_content_digest),
         }

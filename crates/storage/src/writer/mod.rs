@@ -440,7 +440,16 @@ impl VaultWriter {
 
     /// Appends a cluster to the writer, flushing any full batch in parallel across Rayon worker threads
     /// and propagating I/O or encoding errors immediately.
-    pub fn add_cluster(&mut self, cluster: IngestCluster) -> anyhow::Result<()> {
+    pub fn add_cluster(&mut self, mut cluster: IngestCluster) -> anyhow::Result<()> {
+        if crate::metadata::global_uniprot_reference().is_some() {
+            for m in &mut cluster.members {
+                crate::metadata::enrich_member_header_in_place(
+                    &mut m.accession,
+                    &m.description,
+                    &mut m.tax_id,
+                );
+            }
+        }
         if self.sink_state.as_ref().is_some_and(|st| {
             st.assembled
                 .family_elision
@@ -489,9 +498,18 @@ impl VaultWriter {
     /// so `VaultWriter::finish` emits a companion `.pdom` sidecar (`dom_sidecar_companion_path`).
     pub fn add_cluster_with_tiers(
         &mut self,
-        cluster: IngestCluster,
+        mut cluster: IngestCluster,
         member_tiers: &[u8],
     ) -> anyhow::Result<()> {
+        if crate::metadata::global_uniprot_reference().is_some() {
+            for m in &mut cluster.members {
+                crate::metadata::enrich_member_header_in_place(
+                    &mut m.accession,
+                    &m.description,
+                    &mut m.tax_id,
+                );
+            }
+        }
         if self.pending_tiers.is_empty() && !self.pending_clusters.is_empty() {
             for prev in &self.pending_clusters {
                 self.pending_tiers.push_zero_tiers(prev.members.len());

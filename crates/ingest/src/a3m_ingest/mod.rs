@@ -691,6 +691,12 @@ pub(crate) fn resolve_header_tax_id(accession: &str, description: &str) -> Optio
         .or_else(|| extract_tax_id(accession))
         .or_else(|| extract_repid_mnemonic_tax_id(description))
         .or_else(|| extract_pipe_or_direct_mnemonic_tax_id(accession))
+        .or_else(|| {
+            pvault_storage::metadata::global_uniprot_reference().and_then(|r| {
+                r.lookup_member(accession, description)
+                    .and_then(|e| e.tax_id)
+            })
+        })
 }
 
 /// Parses a FASTA/A3M header line (with or without leading `'>'`) into a zero-allocation [`BorrowedHeaderView`].

@@ -31,7 +31,8 @@ use core::cell::RefCell;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::ops::Range;
 use pvault_core::types::{
-    ByteExtent, FamilyId, GeneSymbol, LengthBucket, ProteinExistence, SeqId, ShardId, TaxId,
+    ByteExtent, EcNumber, FamilyId, GeneSymbol, LengthBucket, ProteinExistence, SeqId, ShardId,
+    SubcellularLocation, TaxId,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -363,6 +364,7 @@ struct AttributeBitmapSpans {
     length: [Range<usize>; LengthBucket::COUNT],
     pe: [Range<usize>; ProteinExistence::COUNT],
     reviewed: Range<usize>,
+    location: [Range<usize>; SubcellularLocation::COUNT],
 }
 
 struct TaxAuxSpans {
@@ -427,10 +429,15 @@ pub(super) struct MetadataIndexData {
     pub(super) length_bitmap_spans: [Range<usize>; LengthBucket::COUNT],
     pub(super) pe_bitmap_spans: [Range<usize>; ProteinExistence::COUNT],
     pub(super) reviewed_bitmap_span: Range<usize>,
+    pub(super) location_bitmap_spans: [Range<usize>; SubcellularLocation::COUNT],
     pub(super) gene_names: ZeroCopyStringTable,
     pub(super) gene_bitmap_offsets_span: Range<usize>,
     pub(super) gene_bitmap_offsets_count: usize,
     pub(super) gene_bitmap_arena_span: Range<usize>,
+    pub(super) ec_names: ZeroCopyStringTable,
+    pub(super) ec_bitmap_offsets_span: Range<usize>,
+    pub(super) ec_bitmap_offsets_count: usize,
+    pub(super) ec_bitmap_arena_span: Range<usize>,
     pub(super) family_names: ZeroCopyStringTable,
     pub(super) family_name_order_span: Range<usize>,
     pub(super) family_name_order_count: usize,
@@ -453,6 +460,7 @@ pub struct MetadataIndex {
     length_bitmaps: [OnceLock<RoaringBitmap>; LengthBucket::COUNT],
     pe_bitmaps: [OnceLock<RoaringBitmap>; ProteinExistence::COUNT],
     reviewed_bitmap: OnceLock<RoaringBitmap>,
+    location_bitmaps: [OnceLock<RoaringBitmap>; SubcellularLocation::COUNT],
     tax_desc_cardinality_order: OnceLock<Arc<[(u32, u32)]>>,
     top_tax_bitmaps: OnceLock<Arc<[OnceLock<RoaringBitmap>]>>,
     pub(super) superkingdom_rank_lut: OnceLock<Arc<SuperkingdomRankLut>>,
@@ -467,6 +475,7 @@ impl Default for MetadataIndex {
             length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
             pe_bitmaps: core::array::from_fn(|_| OnceLock::new()),
             reviewed_bitmap: OnceLock::new(),
+            location_bitmaps: core::array::from_fn(|_| OnceLock::new()),
             tax_desc_cardinality_order: OnceLock::new(),
             top_tax_bitmaps: OnceLock::new(),
             superkingdom_rank_lut: OnceLock::new(),
@@ -515,6 +524,13 @@ impl Clone for MetadataIndex {
                 lock
             }),
             reviewed_bitmap,
+            location_bitmaps: core::array::from_fn(|i| {
+                let lock = OnceLock::new();
+                if let Some(bm) = self.location_bitmaps[i].get() {
+                    let _ = lock.set(bm.clone());
+                }
+                lock
+            }),
             tax_desc_cardinality_order,
             top_tax_bitmaps,
             superkingdom_rank_lut,
@@ -546,6 +562,7 @@ impl MetadataIndex {
             length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
             pe_bitmaps: core::array::from_fn(|_| OnceLock::new()),
             reviewed_bitmap: OnceLock::new(),
+            location_bitmaps: core::array::from_fn(|_| OnceLock::new()),
             tax_desc_cardinality_order: OnceLock::new(),
             top_tax_bitmaps: OnceLock::new(),
             superkingdom_rank_lut: OnceLock::new(),
@@ -666,6 +683,11 @@ impl MetadataIndex {
             read_pod_span::<u64>(bytes, &mut cursor)?;
         let gene_bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
 
+        let ec_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
+        let (ec_bitmap_offsets_span, ec_bitmap_offsets_count) =
+            read_pod_span::<u64>(bytes, &mut cursor)?;
+        let ec_bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
+
         let family_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
         let (family_name_order_span, family_name_order_count) =
             read_pod_span::<u32>(bytes, &mut cursor)?;
@@ -718,10 +740,15 @@ impl MetadataIndex {
             length_bitmap_spans: attr_spans.length,
             pe_bitmap_spans: attr_spans.pe,
             reviewed_bitmap_span: attr_spans.reviewed,
+            location_bitmap_spans: attr_spans.location,
             gene_names,
             gene_bitmap_offsets_span,
             gene_bitmap_offsets_count,
             gene_bitmap_arena_span,
+            ec_names,
+            ec_bitmap_offsets_span,
+            ec_bitmap_offsets_count,
+            ec_bitmap_arena_span,
             family_names,
             family_name_order_span,
             family_name_order_count,
@@ -771,10 +798,16 @@ impl MetadataIndex {
             *slot = read_span(bytes, cursor)?;
         }
         let reviewed = read_span(bytes, cursor)?;
+        let mut location: [Range<usize>; SubcellularLocation::COUNT] =
+            core::array::from_fn(|_| 0..0);
+        for slot in &mut location {
+            *slot = read_span(bytes, cursor)?;
+        }
         Ok(AttributeBitmapSpans {
             length,
             pe,
             reviewed,
+            location,
         })
     }
 
@@ -944,12 +977,12 @@ impl MetadataIndex {
                 0..d.acc_bucket_arena_span.start,
                 d.seq_to_acc_slot_span.end..d.bitmap_arena_span.start,
                 d.bitmap_arena_span.end..d.gene_bitmap_arena_span.start,
-                d.gene_bitmap_arena_span.end..d.page_arena_span.start,
+                d.ec_bitmap_arena_span.end..d.page_arena_span.start,
             ],
             random_spans: [
                 d.acc_bucket_arena_span.start..d.seq_to_acc_slot_span.end,
                 d.bitmap_arena_span.clone(),
-                d.gene_bitmap_arena_span.clone(),
+                d.gene_bitmap_arena_span.start..d.ec_bitmap_arena_span.end,
                 d.page_arena_span.clone(),
             ],
             willneed_dir_spans: [
@@ -957,7 +990,7 @@ impl MetadataIndex {
                 d.seq_to_acc_slot_span.end..d.seq_tax_u16_span.start,
                 d.seq_tax_u32_span.end..d.bitmap_arena_span.start,
                 d.bitmap_arena_span.end..d.gene_bitmap_arena_span.start,
-                d.gene_bitmap_arena_span.end..d.page_arena_span.start,
+                d.ec_bitmap_arena_span.end..d.page_arena_span.start,
             ],
         }
     }
@@ -2401,6 +2434,164 @@ impl MetadataIndex {
                 .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
         })
+    }
+
+    /// Returns the `RoaringBitmap` for a [`SubcellularLocation`] compartment (lazily deserialized on first access).
+    #[inline]
+    #[must_use]
+    pub fn bitmap_for_location(&self, loc: SubcellularLocation) -> &RoaringBitmap {
+        let idx = loc.as_usize();
+        self.location_bitmaps[idx].get_or_init(|| {
+            self.data
+                .raw_bytes
+                .get(self.data.location_bitmap_spans[idx].clone())
+                .filter(|s| !s.is_empty())
+                .and_then(Self::deserialize_non_run_bitmap)
+                .unwrap_or_default()
+        })
+    }
+
+    /// Returns the total number of distinct indexed EC numbers in `ec_names`.
+    #[inline]
+    #[must_use]
+    pub const fn ec_count(&self) -> usize {
+        self.data.ec_names.len()
+    }
+
+    /// Returns the sorted EC number string at `idx` in $O(1)$ zero-copy time.
+    #[inline]
+    #[must_use]
+    pub fn ec_name_at(&self, idx: usize) -> Option<&str> {
+        self.data.ec_names.get(&self.data.raw_bytes[..], idx)
+    }
+
+    #[inline]
+    fn ec_bitmap_slice_at(&self, idx: usize) -> Option<&[u8]> {
+        if idx + 1 >= self.data.ec_bitmap_offsets_count {
+            return None;
+        }
+        let pos = self.data.ec_bitmap_offsets_span.start + idx * 8;
+        let b = self.data.raw_bytes.get(pos..pos + 16)?;
+        let start_u64 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let end_u64 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        if end_u64 <= start_u64 {
+            return None;
+        }
+        let base = self.data.ec_bitmap_arena_span.start;
+        let start = base.checked_add(usize::try_from(start_u64).ok()?)?;
+        let end = base.checked_add(usize::try_from(end_u64).ok()?)?;
+        if end > self.data.ec_bitmap_arena_span.end {
+            return None;
+        }
+        self.data.raw_bytes.get(start..end)
+    }
+
+    /// Decodes the `RoaringBitmap` for the EC number at sorted directory index `idx` in $O(1)$
+    /// lookup time, pre-gating its serialized Roaring header against `key_range` when provided.
+    #[inline]
+    #[must_use]
+    pub fn bitmap_for_ec_index(
+        &self,
+        idx: usize,
+        key_range: Option<RoaringKeyRange>,
+    ) -> Option<RoaringBitmap> {
+        let slice = self.ec_bitmap_slice_at(idx)?;
+        if let Some(kr) = key_range
+            && !roaring_serialized_has_key_in_range(slice, kr)
+        {
+            return Some(RoaringBitmap::new());
+        }
+        Self::deserialize_non_run_bitmap(slice)
+    }
+
+    /// Resolves an exact EC number (e.g. `"2.4.1.15"`) in $O(\log E)$ zero-allocation binary
+    /// search time over `ec_names` and decodes its `RoaringBitmap`.
+    #[must_use]
+    pub fn bitmap_for_ec(
+        &self,
+        ec_str: &str,
+        key_range: Option<RoaringKeyRange>,
+    ) -> Option<RoaringBitmap> {
+        let query = EcNumber::from_ascii_token(ec_str.trim())?;
+        let query_str = query.as_str();
+        let raw_all = &self.data.raw_bytes[..];
+        let count = self.data.ec_names.len();
+        let (mut left, mut right) = (0usize, count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let cand = self.data.ec_names.get(raw_all, mid)?;
+            match cand.as_bytes().cmp(query_str.as_bytes()) {
+                std::cmp::Ordering::Less => left = mid + 1,
+                std::cmp::Ordering::Greater => right = mid,
+                std::cmp::Ordering::Equal => {
+                    return self.bitmap_for_ec_index(mid, key_range);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves an EC number class/subclass prefix (e.g. `"2.4.1."` or `"2.4.*"`) in
+    /// $O(\log E + k)$ time via contiguous range scan over sorted `ec_names`.
+    #[must_use]
+    pub fn bitmap_for_ec_prefix(
+        &self,
+        prefix: &str,
+        key_range: Option<RoaringKeyRange>,
+    ) -> RoaringBitmap {
+        use roaring::MultiOps;
+
+        let trimmed = prefix
+            .trim()
+            .strip_prefix("EC:")
+            .or_else(|| prefix.trim().strip_prefix("ec:"))
+            .or_else(|| prefix.trim().strip_prefix("EC="))
+            .or_else(|| prefix.trim().strip_prefix("ec="))
+            .unwrap_or_else(|| prefix.trim());
+        let clean = trimmed.trim_end_matches('*').trim_end_matches('-');
+        if clean.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let prefix_bytes = clean.as_bytes();
+        let raw_all = &self.data.raw_bytes[..];
+        let count = self.data.ec_names.len();
+        let (mut left, mut right) = (0usize, count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let Some(cand) = self.data.ec_names.get(raw_all, mid) else {
+                break;
+            };
+            if cand.as_bytes() < prefix_bytes {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        let mut bitmaps = Vec::new();
+        for idx in left..count {
+            let Some(cand) = self.data.ec_names.get(raw_all, idx) else {
+                break;
+            };
+            if !cand.as_bytes().starts_with(prefix_bytes) {
+                break;
+            }
+            // If `clean` did not end with `.`, require either exact equality or `.` boundary
+            // so `ec ^= "2.4"` matches `2.4.1.15` and `2.4.-` but not `2.40.1.1`.
+            let rem = &cand.as_bytes()[prefix_bytes.len()..];
+            if !prefix_bytes.ends_with(b".") && !rem.is_empty() && rem[0] != b'.' {
+                continue;
+            }
+            if let Some(bm) = self.bitmap_for_ec_index(idx, key_range)
+                && !bm.is_empty()
+            {
+                bitmaps.push(bm);
+            }
+        }
+        match bitmaps.len() {
+            0 => RoaringBitmap::new(),
+            1 => bitmaps.pop().unwrap_or_default(),
+            _ => bitmaps.symmetric_difference(),
+        }
     }
 
     /// Returns the total number of distinct indexed gene symbols in `gene_names`.

@@ -16,7 +16,7 @@ use crate::metadata::io::{
 };
 use crate::metadata::{HeaderPageCodec, HeaderPageTrigramBloom256, MetadataIndex};
 use crate::spool::{BufTempFile, ColdPackSink};
-use pvault_core::types::{GeneSymbol, ProteinExistence, TaxId};
+use pvault_core::types::{EcNumber, GeneSymbol, ProteinExistence, SubcellularLocationSet, TaxId};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::Write;
@@ -212,17 +212,20 @@ pub struct PreDecomposedMemberMeta {
     pub pe: ProteinExistence,
     pub reviewed: bool,
     pub gene_symbol: Option<GeneSymbol>,
+    pub locations: SubcellularLocationSet,
+    pub ec: Option<EcNumber>,
 }
 
 impl PreDecomposedMemberMeta {
-    /// Fixed binary wire size (`45` bytes) inside a Pass 2 `UnifiedSpoolRecord`.
-    pub const WIRE_BYTES: usize = 45;
+    /// Fixed binary wire size (`64` bytes, 1 cache line) inside a Pass 2 `UnifiedSpoolRecord`.
+    pub const WIRE_BYTES: usize = 64;
 
     /// Pre-parses `accession` (without description context; falls back to on-demand description parsing).
     #[must_use]
     pub fn from_accession(accession: &str) -> Self {
         Self::from_member_inner(
             accession,
+            "",
             PreDecomposedDescMeta::Fallback,
             ProteinExistence::Unknown,
             GeneSymbol::extract_from_header(accession, ""),
@@ -236,24 +239,49 @@ impl PreDecomposedMemberMeta {
     pub fn from_member(accession: &str, description: &str, tax_id: Option<TaxId>) -> Self {
         let (desc, pe, gene_symbol, uniref_cluster_reviewed) =
             parse_pre_decomposed_all(accession, description, tax_id);
-        Self::from_member_inner(accession, desc, pe, gene_symbol, uniref_cluster_reviewed)
+        Self::from_member_inner(
+            accession,
+            description,
+            desc,
+            pe,
+            gene_symbol,
+            uniref_cluster_reviewed,
+        )
     }
 
     fn from_member_inner(
         accession: &str,
+        description: &str,
         desc: PreDecomposedDescMeta,
-        pe: ProteinExistence,
-        gene_symbol: Option<GeneSymbol>,
+        mut pe: ProteinExistence,
+        mut gene_symbol: Option<GeneSymbol>,
         uniref_cluster_reviewed: bool,
     ) -> Self {
         let (prefix_kind, rest) = PagePrefixKind::split_prefix(accession);
-        let reviewed = rest.starts_with("sp|")
+        let mut reviewed = rest.starts_with("sp|")
             || (accession
                 .as_bytes()
                 .first()
                 .is_some_and(u8::is_ascii_whitespace)
                 && ProteinExistence::is_reviewed_accession(accession))
             || (uniref_cluster_reviewed && !matches!(prefix_kind, PagePrefixKind::None));
+        let mut locations = SubcellularLocationSet::EMPTY;
+        let mut ec = EcNumber::extract_from_description(description);
+        if let Some(ref_table) = crate::metadata::uniprot_ref::global_uniprot_reference()
+            && let Some(rec) = ref_table.lookup_member(accession, description)
+        {
+            reviewed = true;
+            if pe == ProteinExistence::Unknown && rec.pe != ProteinExistence::Unknown {
+                pe = rec.pe;
+            }
+            if rec.gene_symbol.is_some() {
+                gene_symbol = rec.gene_symbol;
+            }
+            if ec.is_none() {
+                ec = rec.ec;
+            }
+            locations = rec.locations;
+        }
         let prefix_len = accession.len() - rest.len();
         let dec = decompose_accession(rest);
         let stem_start = u16::try_from(prefix_len).unwrap_or(0);
@@ -280,10 +308,12 @@ impl PreDecomposedMemberMeta {
             pe,
             reviewed,
             gene_symbol,
+            locations,
+            ec,
         }
     }
 
-    /// Serializes `self` into a 45-byte fixed-stride binary wire record.
+    /// Serializes `self` into a 64-byte fixed-stride binary wire record.
     #[inline]
     #[must_use]
     pub fn to_wire_bytes(&self) -> [u8; Self::WIRE_BYTES] {
@@ -348,10 +378,19 @@ impl PreDecomposedMemberMeta {
             }
             out[29..29 + gb.len()].copy_from_slice(gb);
         }
+        out[45..47].copy_from_slice(&self.locations.bits().to_le_bytes());
+        if let Some(ec) = self.ec {
+            let eb = ec.as_bytes();
+            #[expect(clippy::cast_possible_truncation, reason = "eb.len() <= 16")]
+            {
+                out[47] = eb.len() as u8;
+            }
+            out[48..48 + eb.len()].copy_from_slice(eb);
+        }
         out
     }
 
-    /// Reconstructs `Self` from a 45-byte binary wire record and the borrowed `accession` slice
+    /// Reconstructs `Self` from a 64-byte binary wire record and the borrowed `accession` slice
     /// with zero substring scanning.
     #[inline]
     #[must_use]
@@ -372,6 +411,15 @@ impl PreDecomposedMemberMeta {
         } else {
             None
         };
+        let locations = SubcellularLocationSet::from_raw(u16::from_le_bytes([wire[45], wire[46]]));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "EcNumber::MAX_LEN == 16 <= u8::MAX"
+        )]
+        let ec_len = wire[47].min(EcNumber::MAX_LEN as u8);
+        let mut ec_arr = [0u8; EcNumber::MAX_LEN];
+        ec_arr[..ec_len as usize].copy_from_slice(&wire[48..48 + (ec_len as usize)]);
+        let ec = EcNumber::from_wire_bytes(&ec_arr, ec_len);
 
         let stem_start = u16::from_le_bytes([wire[4], wire[5]]);
         let stem_end = u16::from_le_bytes([wire[6], wire[7]]);
@@ -438,6 +486,8 @@ impl PreDecomposedMemberMeta {
             pe,
             reviewed,
             gene_symbol,
+            locations,
+            ec,
         }
     }
 

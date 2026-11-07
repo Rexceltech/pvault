@@ -429,7 +429,7 @@ fn stream_headers_to_channel_with_mode(
             let Ok(hdr_str) = std::str::from_utf8(hdr_bytes) else {
                 continue;
             };
-            let (accession, description, tax_id) = if defer_tax_id {
+            let (accession, description, mut tax_id) = if defer_tax_id {
                 let (acc, desc) = split_fasta_header_tokens(hdr_str);
                 let deferred_tax =
                     if mapped_tax.is_some() && !desc.contains("OX=") && !desc.contains("TaxID=") {
@@ -442,8 +442,21 @@ fn stream_headers_to_channel_with_mode(
                 let view = parse_fasta_header_view(hdr_str);
                 (view.accession, view.description, view.tax_id.or(mapped_tax))
             };
-            let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(accession);
-            let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(description);
+            let mut acc_owned;
+            let desc_ref = description;
+            let acc_ref = if pvault_storage::metadata::global_uniprot_reference().is_some() {
+                acc_owned = accession.to_string();
+                pvault_storage::metadata::enrich_member_header_in_place(
+                    &mut acc_owned,
+                    desc_ref,
+                    &mut tax_id,
+                );
+                acc_owned.as_str()
+            } else {
+                accession
+            };
+            let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(acc_ref);
+            let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(desc_ref);
             let row_bytes = usize::from(acc_len) + usize::from(desc_len);
             if !batch.is_empty()
                 && (batch.should_flush()

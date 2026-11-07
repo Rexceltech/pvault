@@ -284,12 +284,12 @@ pub(crate) struct ProvenanceCliOpts {
 
 #[derive(Args, Debug)]
 pub(crate) struct IngestArgs {
-    /// Input file path(s) (`.sto`/`.seed.gz`, `.a3m`/`.a3m.gz`, `.a3m.tar.gz`/`.tgz`, `.ffdata`/`.ffindex`, `.fasta`/`.fa`, or `*_db.tsv`; comma-separated or repeated for multi-tier Pfam Stockholm)
-    #[arg(short, long, value_delimiter = ',', required = true)]
+    /// Input file path(s) (`.sto`/`.seed.gz`, `.a3m`/`.a3m.gz`, `.a3m.tar.gz`/`.tgz`, `.ffdata`/`.ffindex`, `.fasta`/`.fa`, or `*_db.tsv`; defaults from `--source-preset` when omitted)
+    #[arg(short, long, value_delimiter = ',')]
     pub(crate) input: Vec<PathBuf>,
-    /// Output `.pvault` file path
+    /// Output `.pvault` file path (defaults from `--source-preset` when omitted)
     #[arg(short, long)]
-    pub(crate) output: PathBuf,
+    pub(crate) output: Option<PathBuf>,
     /// Input format (`auto`, `stockholm`, `a3m`, `a3m-tar`, `ffindex`, `fasta-tsv`, or `colabfold-tsv`)
     #[arg(long, value_enum, default_value_t = CliIngestFormat::Auto)]
     pub(crate) format: CliIngestFormat,
@@ -299,6 +299,15 @@ pub(crate) struct IngestArgs {
     /// Optional explicit `.ffindex` path when `--input` is an `MMseqs2` `.ffdata` file
     #[arg(long)]
     pub(crate) ffindex: Option<PathBuf>,
+    /// Optional override path to `UniProt` `speclist.txt` (auto-discovered in `<output_dir>/.reference/speclist.txt` when omitted)
+    #[arg(long)]
+    pub(crate) speclist: Option<PathBuf>,
+    /// Optional override path to `UniProt` `uniprot_sprot.dat[.gz]` (auto-discovered in `<output_dir>/.reference/uniprot_sprot.dat.gz` when omitted)
+    #[arg(long)]
+    pub(crate) uniprot_dat: Option<PathBuf>,
+    /// Disable automatic `UniProt` reference table (`speclist.txt` + `uniprot_sprot.dat.gz`) joint enrichment
+    #[arg(long)]
+    pub(crate) no_reference_join: bool,
     /// Compression codec for Section 4 description pages (`none`, `lz4`, or `zstd`)
     #[arg(long, value_enum, default_value_t = CliHeaderCodec::Lz4)]
     pub(crate) header_codec: CliHeaderCodec,

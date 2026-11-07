@@ -872,6 +872,16 @@ impl AndConjunctionState {
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
+            FieldPredicate::Location {
+                locations,
+                polarity,
+            } => {
+                if locations.is_empty() && *polarity == PredicatePolarity::Positive {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
             FieldPredicate::StructureCofactor {
                 cofactors,
                 wildcard_any,

@@ -2607,7 +2607,7 @@ mod tests {
             uncomp_len: 128,
             comp_len: 100,
             rec_count: 1,
-            meta_len: 75,
+            meta_len: u32::try_from(UNIFIED_SPOOL_RECORD_PREFIX_BYTES).unwrap(),
             ascii_len: 10,
         };
         let mut slab = CompressedBucketSlab {
@@ -2623,7 +2623,7 @@ mod tests {
             uncomp_len: 128,
             comp_len: 4,
             rec_count: 1,
-            meta_len: 75,
+            meta_len: u32::try_from(UNIFIED_SPOOL_RECORD_PREFIX_BYTES).unwrap(),
             ascii_len: 10,
         };
         let mut raw_bytes = Vec::with_capacity(24);

@@ -6,7 +6,8 @@ use pvault_core::biophysics::{
     TerminalMetricKind, TerminusKind,
 };
 use pvault_core::types::{
-    ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource, TaxId,
+    ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource,
+    SubcellularLocation, TaxId,
 };
 
 use super::Parser;
@@ -730,6 +731,76 @@ impl<'a> Parser<'a> {
         })
     }
 
+    pub(super) fn parse_location_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<FieldPredicate> {
+        let mut polarity = PredicatePolarity::Positive;
+        if self.consume_ident_eq("NOT").is_some() {
+            polarity = PredicatePolarity::Negated;
+        }
+
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            let mut locations = Vec::new();
+            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
+                let loc = parse_subcellular_location_str(&raw, item_sp.offset)?;
+                if !locations.contains(&loc) {
+                    locations.push(loc);
+                }
+                Ok(())
+            })?;
+            return Ok(FieldPredicate::Location {
+                locations,
+                polarity,
+            });
+        }
+
+        if matches!(polarity, PredicatePolarity::Negated) {
+            anyhow::bail!("Expected 'IN' after 'NOT' for field '{field_name}'");
+        }
+
+        let op_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!("Expected '=', '!=', '~=', or 'IN' after '{field_name}'")
+        })?;
+        let pol = match op_sp.tok {
+            Token::Op(CompOp::Eq) | Token::TildeEq => PredicatePolarity::Positive,
+            Token::Op(CompOp::Ne) | Token::NotTildeEq => PredicatePolarity::Negated,
+            Token::Ident(kw) if kw.eq_ignore_ascii_case("CONTAINS") => PredicatePolarity::Positive,
+            _ => anyhow::bail!(
+                "Field '{field_name}' only supports '=', '!=', '~=', or 'IN (...)' at byte offset {}",
+                op_sp.offset
+            ),
+        };
+        if self
+            .peek()
+            .is_some_and(|sp| matches!(sp.tok, Token::LParen))
+        {
+            let mut locations = Vec::new();
+            self.parse_comma_separated_in_list(field_name, op_sp.offset, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
+                let loc = parse_subcellular_location_str(&raw, item_sp.offset)?;
+                if !locations.contains(&loc) {
+                    locations.push(loc);
+                }
+                Ok(())
+            })?;
+            return Ok(FieldPredicate::Location {
+                locations,
+                polarity: pol,
+            });
+        }
+        let val_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!("Expected subcellular location value after operator for '{field_name}'")
+        })?;
+        let raw = extract_string_token(field_name, val_sp)?;
+        let loc = parse_subcellular_location_str(&raw, val_sp.offset)?;
+        Ok(FieldPredicate::Location {
+            locations: vec![loc],
+            polarity: pol,
+        })
+    }
+
     pub(super) fn parse_domain_arch_predicate(
         &mut self,
         field_name: &str,
@@ -1220,6 +1291,19 @@ fn parse_pfam_tier_str(raw: &str, offset: usize) -> anyhow::Result<PfamTier> {
     PfamTier::from_str_ignore_ascii_case(raw).ok_or_else(|| {
         anyhow::anyhow!(
             "Unknown Pfam tier '{raw}' at byte offset {offset} (expected 'seed', 'rp15', or 'rp35')"
+        )
+    })
+}
+
+fn parse_subcellular_location_str(raw: &str, offset: usize) -> anyhow::Result<SubcellularLocation> {
+    SubcellularLocation::from_str_ignore_ascii_case(raw).ok_or_else(|| {
+        let valid = SubcellularLocation::ALL
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::anyhow!(
+            "Unknown subcellular location '{raw}' at byte offset {offset} (supported locations: {valid})"
         )
     })
 }

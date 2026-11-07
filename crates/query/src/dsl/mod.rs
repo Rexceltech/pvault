@@ -49,8 +49,8 @@ mod tests {
     }
 
     #[test]
-    fn test_dsl_parser_all_55_canonical_fields() {
-        assert_eq!(CanonicalFilterField::ALL.len(), 55);
+    fn test_dsl_parser_all_57_canonical_fields() {
+        assert_eq!(CanonicalFilterField::ALL.len(), 57);
         for &field in CanonicalFilterField::ALL {
             assert_eq!(CanonicalFilterField::parse_str(field.as_str()), Some(field));
             assert_eq!(
@@ -69,6 +69,12 @@ mod tests {
             "seq_id IN 0..100",
             "accession ^= 'P00533'",
             "gene = 'TPS11'",
+            "ec = '2.4.1.15'",
+            "ec ^= '2.4.'",
+            "ec = 2.4.1.15",
+            "ec = 2.4.*",
+            "location = 'Cytoplasm'",
+            "location IN ('Secreted', 'Cell membrane')",
             "description ~= 'tyrosine kinase'",
             "description ^= 'Epidermal growth'",
             "description IN ('ATP-dependent DNA helicase RecQ')",
@@ -333,5 +339,103 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_joint_uniprot_ingest_ec_location_and_provenance_end_to_end() {
+        use crate::service::VaultService;
+        use pvault_core::types::{
+            DatasetProvenance, EntropyBin, OwnedInputArtifact, ProvenancePreset, Residue,
+            Sha256Digest, TopologyMode,
+        };
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        let speclist = b"ARATH E  3702: N=Arabidopsis thaliana\nHUMAN E  9606: N=Homo sapiens\n";
+        let sprot_dat = b"ID   TPS11_ARATH             Reviewed;         862 AA.\nAC   Q9ZV48; O80732;\nDE            EC=2.4.1.15;\nGN   Name=TPS11;\nOX   NCBI_TaxID=3702;\nCC   -!- SUBCELLULAR LOCATION: Cytoplasm. Nucleus.\nPE   2: Evidence at transcript level;\n//\nID   NOTC1_HUMAN             Reviewed;        2555 AA.\nAC   P46531;\nGN   Name=NOTCH1;\nOX   NCBI_TaxID=9606;\nCC   -!- SUBCELLULAR LOCATION: Cell membrane; Single-pass type I membrane protein.\nCC   -!- SUBCELLULAR LOCATION: [Notch 1 intracellular domain]: Nucleus.\nPE   1: Evidence at protein level;\n//\n";
+        let mut ref_table = UniProtReferenceTable::new();
+        ref_table.parse_speclist_reader(&mut &speclist[..]).unwrap();
+        ref_table
+            .parse_sprot_dat_reader(&mut &sprot_dat[..])
+            .unwrap();
+        set_global_uniprot_reference(Some(Arc::new(ref_table)));
+
+        let mut prov =
+            DatasetProvenance::from_preset(ProvenancePreset::UniProtSwissProt, "2025_03");
+        prov.reference_artifacts.push(OwnedInputArtifact {
+            file_name: "uniprot_sprot.dat.gz".to_owned(),
+            byte_len: NonZeroU64::new(sprot_dat.len() as u64).unwrap(),
+            sha256: Some(Sha256Digest::from_bytes_lossless_non_zero([0x42; 32])),
+        });
+        prov.merkle_root_sha256 = prov.compute_combined_merkle_root();
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic).with_provenance(prov);
+        for (fam_acc, fam_name, mem_acc, ascii) in [
+            ("TPS11_ARATH", "", "TPS11_ARATH", "ACDEFGHIKLMNPQRSTVWY"),
+            (
+                "PF00008",
+                "EGF",
+                "P46531_HUMAN/19-56",
+                "MNPQRSTVWYACDEFGHIKL",
+            ),
+        ] {
+            let seq: Vec<Residue> = ascii.bytes().filter_map(Residue::from_ascii).collect();
+            let slen = u16::try_from(seq.len()).unwrap();
+            let member = IngestMember::centroid(mem_acc.to_owned(), "desc".to_owned(), None, slen);
+            let cluster = IngestCluster {
+                family_accession: fam_acc.to_owned(),
+                family_id_name: fam_name.to_owned(),
+                col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+                centroid: seq,
+                members: vec![member],
+            };
+            writer.add_cluster(cluster).unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_path = tmp.path().join("joint_test.pvault");
+        writer.finish(&vault_path).unwrap();
+        set_global_uniprot_reference(None);
+
+        let reader =
+            Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+        let svc = VaultService::new(Arc::clone(&reader));
+        let meta = reader.metadata();
+        assert_eq!(
+            meta.get_accession(pvault_core::types::SeqId::new(0).unwrap())
+                .unwrap(),
+            "sp|Q9ZV48|TPS11_ARATH"
+        );
+        for probe in ["Q9ZV48", "TPS11_ARATH"] {
+            let hits = meta.lookup_accession_stem(probe, std::num::NonZeroU32::MIN);
+            assert_eq!(hits.first().map(|(s, _)| s.get()), Some(0));
+        }
+        for (q, expected_sids) in [
+            ("ec = '2.4.1.15'", &[0u32][..]),
+            ("ec = 2.4.1.15", &[0]),
+            ("ec ^= '2.4.'", &[0]),
+            ("ec = 2.4.*", &[0]),
+            ("ec = '2.4.1.-'", &[0]),
+            ("location = 'Cytoplasm'", &[0]),
+            ("location = 'Cell membrane'", &[1]),
+            ("location = 'Nucleus'", &[0, 1]),
+            ("location IN ('Cytoplasm', 'Cell membrane')", &[0, 1]),
+            ("gene = 'TPS11'", &[0]),
+            ("gene = 'NOTCH1'", &[1]),
+            ("tax_id = 3702 AND pe = 2 AND reviewed = true", &[0]),
+            ("tax_id = 9606 AND pe = 1 AND reviewed = true", &[1]),
+        ] {
+            let expr = FilterExpr::parse(q).unwrap();
+            let actual: Vec<u32> = svc.evaluate_filter_expr(&expr).unwrap().iter().collect();
+            assert_eq!(actual, expected_sids, "mismatch for query '{q}'");
+        }
+        assert_eq!(
+            reader.provenance().reference_artifacts[0].file_name,
+            "uniprot_sprot.dat.gz"
+        );
+        assert!(reader.provenance().merkle_root_sha256.is_some());
     }
 }

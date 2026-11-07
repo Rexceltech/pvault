@@ -232,20 +232,55 @@ fn append_member_header_and_digest(
     header_arena: &mut String,
     cluster_bio_digest: &mut BiologicalContentAccumulator,
 ) -> anyhow::Result<EncodedMemberMetaRecord> {
+    let ref_table = crate::metadata::global_uniprot_reference();
+    let norm_acc = match ref_table.as_deref() {
+        Some(rt) => rt.normalize_sprot_accession(&member.accession),
+        None => std::borrow::Cow::Borrowed(member.accession.as_str()),
+    };
+    let mut resolved_tax_id = member.tax_id;
     let mut pre = member.pre_meta.unwrap_or_else(|| {
-        PreDecomposedMemberMeta::from_member(&member.accession, &member.description, member.tax_id)
+        PreDecomposedMemberMeta::from_member(&norm_acc, &member.description, resolved_tax_id)
     });
+    if let Some(rt) = ref_table.as_deref() {
+        if let Some(entry) = rt.lookup_member(&norm_acc, &member.description) {
+            pre.reviewed = true;
+            if pre.pe == ProteinExistence::Unknown && entry.pe != ProteinExistence::Unknown {
+                pre.pe = entry.pe;
+            }
+            if pre.gene_symbol.is_none() {
+                pre.gene_symbol = entry.gene_symbol;
+            }
+            if pre.ec.is_none() {
+                pre.ec = entry.ec;
+            }
+            if pre.locations.is_empty() {
+                pre.locations = entry.locations;
+            }
+            if resolved_tax_id.is_none() {
+                resolved_tax_id = entry.tax_id;
+            }
+        }
+        if resolved_tax_id.is_none() {
+            let sp_slice = norm_acc
+                .get(usize::from(pre.species_start)..usize::from(pre.species_end))
+                .unwrap_or("");
+            if !sp_slice.is_empty() {
+                resolved_tax_id = rt.lookup_mnemonic_tax_id(sp_slice);
+            }
+        }
+    }
     if !cluster.family_id_name.is_empty()
         && cluster.family_id_name != cluster.family_accession
-        && (pre.gene_symbol.is_none() || (m_idx == 0 && !member.description.contains("GN=")))
+        && (pre.gene_symbol.is_none()
+            || (m_idx == 0 && !member.description.contains("GN=") && ref_table.is_none()))
         && let Some(short_gene) =
             pvault_core::types::GeneSymbol::from_ascii_token(&cluster.family_id_name)
     {
         pre.gene_symbol = Some(short_gene);
     }
-    let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(&member.accession);
+    let (acc_str, acc_len) = clamp_str_to_u16_char_boundary(&norm_acc);
     let (desc_str, desc_len) = clamp_str_to_u16_char_boundary(&member.description);
-    let acc_offset = if m_idx == 0 && member.accession == cluster.family_accession {
+    let acc_offset = if m_idx == 0 && norm_acc.as_ref() == cluster.family_accession {
         0u32
     } else {
         let off = u32::try_from(header_arena.len())?;
@@ -255,17 +290,12 @@ fn append_member_header_and_digest(
     header_arena.push_str(desc_str);
 
     if m_idx == 0 {
-        cluster_bio_digest.record_sequence(
-            centroid_hash,
-            member.tax_id,
-            &member.accession,
-            member.seq_len,
-        );
+        cluster_bio_digest.record_sequence(centroid_hash, resolved_tax_id, acc_str, member.seq_len);
     } else {
         cluster_bio_digest.record_indexed_entry(
             centroid_hash,
-            member.tax_id,
-            &member.accession,
+            resolved_tax_id,
+            acc_str,
             member.seq_len,
             member.pct_id_to_centroid,
             member.cov_to_centroid,
@@ -276,7 +306,7 @@ fn append_member_header_and_digest(
         acc_offset,
         acc_len,
         desc_len,
-        tax_id: member.tax_id,
+        tax_id: resolved_tax_id,
         seq_len: member.seq_len,
         pre,
     })

@@ -168,6 +168,11 @@ impl<S: VaultStorage> VaultService<S> {
             FieldPredicate::SeqId(np) => Ok(self.eval_seq_id_predicate(np, candidates)),
             FieldPredicate::Accession(sp) => self.eval_accession_predicate(sp, candidates),
             FieldPredicate::Gene(sp) => Ok(self.eval_gene_predicate(sp, candidates)),
+            FieldPredicate::Ec(sp) => Ok(self.eval_ec_predicate(sp, candidates)),
+            FieldPredicate::Location {
+                locations,
+                polarity,
+            } => Ok(self.eval_location_predicate(locations, *polarity, candidates)),
             FieldPredicate::Pe(np) => Ok(self.eval_pe_predicate(np, candidates)),
             FieldPredicate::Reviewed(want) => Ok(self.eval_reviewed_predicate(*want, candidates)),
             FieldPredicate::Has3d(conf_filter) => {
@@ -657,6 +662,123 @@ impl<S: VaultStorage> VaultService<S> {
                             .is_some_and(|gname| pos_sp.matches_str(gname))
                     })
                     .filter_map(|idx| meta.bitmap_for_gene_index(idx, kr))
+                    .filter(|bm| !bm.is_empty())
+                    .symmetric_difference();
+                (u, *polarity)
+            }
+        };
+        self.apply_polarity_bitmap(candidates, pos_bm, polarity)
+    }
+
+    #[inline]
+    fn eval_location_predicate(
+        &self,
+        locations: &[pvault_core::types::SubcellularLocation],
+        polarity: PredicatePolarity,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        let meta = self.reader().metadata();
+        let mut pos_bm = RoaringBitmap::new();
+        for &loc in locations {
+            pos_bm |= meta.bitmap_for_location(loc);
+        }
+        self.apply_polarity_bitmap(candidates, pos_bm, polarity)
+    }
+
+    #[inline]
+    fn eval_ec_predicate(
+        &self,
+        sp: &StringMatchPredicate,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        fn clean_ec_query(raw: &str) -> &str {
+            let s = raw.trim();
+            if s.len() >= 3 && s[..2].eq_ignore_ascii_case("ec") {
+                let rest = s[2..].trim_start();
+                let rest = rest
+                    .strip_prefix(':')
+                    .or_else(|| rest.strip_prefix('='))
+                    .unwrap_or(rest)
+                    .trim_start();
+                if !rest.is_empty() {
+                    return rest;
+                }
+            }
+            s
+        }
+
+        fn wildcard_ec_prefix(clean: &str) -> Option<&str> {
+            let mut cur = clean;
+            let mut stripped = false;
+            while let Some(stem) = cur.strip_suffix(".-").or_else(|| cur.strip_suffix(".*")) {
+                cur = stem;
+                stripped = true;
+            }
+            if stripped && !cur.is_empty() {
+                let end_with_dot = cur.len() + 1;
+                clean.get(..end_with_dot)
+            } else {
+                None
+            }
+        }
+
+        let meta = self.reader().metadata();
+        let key_range = candidates.and_then(RoaringKeyRange::from_bitmap);
+        let (pos_bm, polarity) = match sp {
+            StringMatchPredicate::Exact { pattern, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let clean = clean_ec_query(pattern);
+                let bm = if let Some(pfx) = wildcard_ec_prefix(clean) {
+                    meta.bitmap_for_ec_prefix(pfx, kr)
+                } else {
+                    meta.bitmap_for_ec(clean, kr).unwrap_or_default()
+                };
+                (bm, *polarity)
+            }
+            StringMatchPredicate::Prefix { prefix, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let clean = clean_ec_query(prefix);
+                let pfx = wildcard_ec_prefix(clean).unwrap_or(clean);
+                let bm = meta.bitmap_for_ec_prefix(pfx, kr);
+                (bm, *polarity)
+            }
+            StringMatchPredicate::InSet { values, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let u = values
+                    .iter()
+                    .map(|v| {
+                        let clean = clean_ec_query(v);
+                        if let Some(pfx) = wildcard_ec_prefix(clean) {
+                            meta.bitmap_for_ec_prefix(pfx, kr)
+                        } else {
+                            meta.bitmap_for_ec(clean, kr).unwrap_or_default()
+                        }
+                    })
+                    .filter(|bm| !bm.is_empty())
+                    .union();
+                (u, *polarity)
+            }
+            StringMatchPredicate::Contains { needle, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let clean = clean_ec_query(needle);
+                let pos_sp = StringMatchPredicate::Contains {
+                    needle: clean.to_owned(),
+                    polarity: PredicatePolarity::Positive,
+                };
+                let u = (0..meta.ec_count())
+                    .filter(|&idx| {
+                        meta.ec_name_at(idx)
+                            .is_some_and(|ename| pos_sp.matches_str(ename))
+                    })
+                    .filter_map(|idx| meta.bitmap_for_ec_index(idx, kr))
                     .filter(|bm| !bm.is_empty())
                     .symmetric_difference();
                 (u, *polarity)

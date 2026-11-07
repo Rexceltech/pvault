@@ -1056,6 +1056,34 @@ impl crate::metadata::MetadataIndex {
         } else {
             collect_prefix(bare);
         }
+        if filtered.len() < max_hits && bare.len() >= 3 {
+            let pipe = self.uniprot_pipe_prefix_presence();
+            if pipe.has_sp_pipe || pipe.has_tr_pipe {
+                let needle = format!("|{bare}");
+                let bm = self.scan_accession_contains(&needle);
+                for raw_id in bm {
+                    if let Some(seq_id) = pvault_core::types::SeqId::new(raw_id)
+                        && !filtered.iter().any(|(sid, _)| *sid == seq_id)
+                        && let Ok(acc) = self.get_accession(seq_id)
+                    {
+                        let entry_part = acc
+                            .strip_prefix("sp|")
+                            .or_else(|| acc.strip_prefix("tr|"))
+                            .and_then(|s| s.split_once('|').map(|(_, entry)| entry))
+                            .unwrap_or(acc.as_str());
+                        let entry_stem = extract_uniprot_protein_stem(entry_part);
+                        if entry_stem.eq_ignore_ascii_case(bare)
+                            || has_delimited_prefix(entry_stem, bare)
+                        {
+                            filtered.push((seq_id, acc));
+                            if filtered.len() >= max_hits {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         filtered
     }
 

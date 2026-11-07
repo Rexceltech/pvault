@@ -18,6 +18,7 @@ pub mod io;
 pub mod merge;
 pub mod page_builder;
 pub mod page_slot_codec;
+pub mod uniprot_ref;
 
 pub use crate::spool::CrcFileWriter;
 pub use builder::{
@@ -34,6 +35,10 @@ pub use merge::{
 };
 pub use page_builder::{PreDecomposedHeaderInput, PreDecomposedMemberMeta};
 use pvault_core::types::TaxId;
+pub use uniprot_ref::{
+    UniProtRefRecord, UniProtReferenceTable, enrich_member_header_in_place,
+    global_uniprot_reference, set_global_uniprot_reference,
+};
 
 use std::fs::File;
 
@@ -615,6 +620,11 @@ pub fn extract_uniprot_mnemonic_tax_id(seq_name: &str) -> Option<TaxId> {
         || !mnemonic.bytes().any(|b| b.is_ascii_alphabetic())
     {
         return None;
+    }
+    if let Some(ref_table) = uniprot_ref::global_uniprot_reference()
+        && let Some(tid) = ref_table.lookup_mnemonic_tax_id(mnemonic)
+    {
+        return Some(tid);
     }
     for &(canon_mnemonic, tax_id_raw, _) in &CANONICAL_UNIPROT_ORGANISMS {
         if mnemonic.eq_ignore_ascii_case(canon_mnemonic) {

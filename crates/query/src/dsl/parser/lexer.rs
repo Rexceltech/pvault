@@ -158,27 +158,35 @@ fn lex_number_or_ident<'a>(
         *pos += 1;
     }
     // Check for decimal fraction (not followed by another '.' which is a range `..`)
+    let mut had_dot = false;
     if *pos + 1 < len
         && bytes[*pos] == b'.'
         && bytes[*pos + 1] != b'.'
-        && bytes[*pos + 1].is_ascii_digit()
+        && (bytes[*pos + 1].is_ascii_digit() || matches!(bytes[*pos + 1], b'*' | b'-'))
     {
+        had_dot = true;
         *pos += 1;
         while *pos < len && bytes[*pos].is_ascii_digit() {
             *pos += 1;
         }
     }
     // If immediately followed by alphabetic/underscore (e.g. `9606_HUMAN` or `3di` or `PF00001`),
+    // or a second single '.' / '*' / '-' in an EC number (e.g. `2.4.1.15`, `2.4.1.-`, `2.4.*`),
     // treat as identifier if it didn't start with a sign.
-    if b != b'-'
-        && b != b'+'
-        && *pos < len
-        && (bytes[*pos].is_ascii_alphabetic() || bytes[*pos] == b'_' || bytes[*pos] == b'/')
-    {
+    let is_ec_or_ident_tail = *pos < len
+        && (bytes[*pos].is_ascii_alphabetic()
+            || matches!(bytes[*pos], b'_' | b'/' | b'*')
+            || (had_dot
+                && (bytes[*pos] == b'-'
+                    || (bytes[*pos] == b'.' && (*pos + 1 >= len || bytes[*pos + 1] != b'.')))));
+    if b != b'-' && b != b'+' && is_ec_or_ident_tail {
         while *pos < len
             && (bytes[*pos].is_ascii_alphanumeric()
-                || matches!(bytes[*pos], b'_' | b'-' | b'.' | b'/' | b'%'))
+                || matches!(bytes[*pos], b'_' | b'-' | b'.' | b'/' | b'%' | b'*'))
         {
+            if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
+                break;
+            }
             *pos += 1;
         }
         Ok(Token::Ident(&input[start..*pos]))

@@ -23,7 +23,7 @@ use crate::metadata::{
     SUPERBLOCK_BUCKETS, ascii_upper_trigram_mask_64,
 };
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool};
-use pvault_core::types::{FamilyId, LengthBucket, ProteinExistence, TaxId};
+use pvault_core::types::{FamilyId, LengthBucket, ProteinExistence, SubcellularLocation, TaxId};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
@@ -263,6 +263,7 @@ pub struct StreamingMetadataBuilder {
     pe_bitmaps: [MonotonicRunBitmap; ProteinExistence::COUNT],
     known_pe_count: u64,
     reviewed_bitmap: MonotonicRunBitmap,
+    location_bitmaps: [MonotonicRunBitmap; SubcellularLocation::COUNT],
     pages: HeaderPageSpooler,
 }
 
@@ -297,6 +298,7 @@ impl StreamingMetadataBuilder {
             pe_bitmaps: core::array::from_fn(|_| MonotonicRunBitmap::new()),
             known_pe_count: 0,
             reviewed_bitmap: MonotonicRunBitmap::new(),
+            location_bitmaps: core::array::from_fn(|_| MonotonicRunBitmap::new()),
             pages: HeaderPageSpooler::new(page_codec),
         }
     }
@@ -500,6 +502,8 @@ impl StreamingMetadataBuilder {
             spool_dir,
             self.run_budget,
         )?;
+        self.facets
+            .push_sequence_ec_facet(seq_id_u32, meta.ec, spool_dir, self.run_budget)?;
 
         let len_bucket = LengthBucket::from_len(seq_len);
         self.length_bitmaps[len_bucket.as_usize()].push_monotonic(seq_id_u32);
@@ -511,6 +515,9 @@ impl StreamingMetadataBuilder {
         );
         if meta.reviewed {
             self.reviewed_bitmap.push_monotonic(seq_id_u32);
+        }
+        for loc in meta.locations.iter() {
+            self.location_bitmaps[loc.as_usize()].push_monotonic(seq_id_u32);
         }
 
         self.pages.push_pre_decomposed_header_with_pack(
@@ -587,6 +594,8 @@ impl StreamingMetadataBuilder {
             spool_dir,
             self.run_budget,
         )?;
+        self.facets
+            .push_sequence_ec_facet(seq_id_u32, meta.ec, spool_dir, self.run_budget)?;
 
         let len_bucket = LengthBucket::from_len(seq_len);
         self.length_bitmaps[len_bucket.as_usize()].push_monotonic(seq_id_u32);
@@ -598,6 +607,9 @@ impl StreamingMetadataBuilder {
         );
         if meta.reviewed {
             self.reviewed_bitmap.push_monotonic(seq_id_u32);
+        }
+        for loc in meta.locations.iter() {
+            self.location_bitmaps[loc.as_usize()].push_monotonic(seq_id_u32);
         }
 
         let tax_canonical_match = resolve_tax_canonical_match(
@@ -754,28 +766,31 @@ impl StreamingMetadataBuilder {
         cold_pack: Option<&mut ColdPackSink>,
         out: &mut W,
     ) -> anyhow::Result<()> {
-        let num_seqs = self.num_seqs;
-        if self.known_pe_count == 0 && num_seqs > 0 {
-            self.pe_bitmaps[ProteinExistence::Unknown.as_usize()].push_monotonic_range(0..num_seqs);
+        if self.known_pe_count == 0 && self.num_seqs > 0 {
+            self.pe_bitmaps[ProteinExistence::Unknown.as_usize()]
+                .push_monotonic_range(0..self.num_seqs);
         }
-        let page_codec = self.page_codec;
-        let family_mapping_mode = self.family_mapping_mode;
-        let run_budget = self.run_budget;
         let spool_dir = self.spool_dir.as_deref();
-        let (tax_keys, facet_meta_flags, mut seq_tax_part, mut tax_fam_part, mut gene_idx_part) =
-            self.facets.split_for_parallel_finalize();
+        let (
+            tax_keys,
+            facet_meta_flags,
+            mut seq_tax_part,
+            mut tax_fam_part,
+            mut gene_idx_part,
+            mut ec_idx_part,
+        ) = self.facets.split_for_parallel_finalize();
         write_v2_section_header(
             out,
-            num_seqs,
-            page_codec,
-            family_mapping_mode,
+            self.num_seqs,
+            self.page_codec,
+            self.family_mapping_mode,
             facet_meta_flags | META_FLAG_ACC_TRIGRAM_BLOOM | META_FLAG_PAGE_TRIGRAM_BLOOM,
         )?;
         let mut acc_part = AccessionSectionFinalizer {
-            num_seqs,
-            page_codec,
+            num_seqs: self.num_seqs,
+            page_codec: self.page_codec,
             spool_dir,
-            run_budget,
+            run_budget: self.run_budget,
             acc_run_base_seq_id: &mut self.acc_run_base_seq_id,
             accession_arena: &mut self.accession_arena,
             accession_offsets: &mut self.accession_offsets,
@@ -783,22 +798,30 @@ impl StreamingMetadataBuilder {
             species_vec: &mut self.species_vec,
             species_map: &mut self.species_map,
         };
-        let length_bitmaps = &mut self.length_bitmaps;
-        let pe_bitmaps = &mut self.pe_bitmaps;
-        let reviewed_bitmap = &mut self.reviewed_bitmap;
-
-        // Execute the 4 independent Section 4 sub-sections concurrently across Rayon workers:
-        //   Task A: Front-coded accession bucket directory + arena + species dictionary
-        //   Task B: Dense seq_tax_u16 / seq_tax_u32
-        //   Task C: Tax & Family bitmap directories + bitmap arena + tax_organism_names CSR
-        //   Task D: Length bitmaps + PE bitmaps + reviewed bitmap + GeneIndex
+        let mut task_d = AttributeAndDictFinalizer {
+            spool_dir,
+            run_budget: self.run_budget,
+            length_bitmaps: &mut self.length_bitmaps,
+            pe_bitmaps: &mut self.pe_bitmaps,
+            reviewed_bitmap: &mut self.reviewed_bitmap,
+            location_bitmaps: &mut self.location_bitmaps,
+            gene_idx: &mut gene_idx_part,
+            ec_idx: &mut ec_idx_part,
+        };
         if rayon::current_num_threads() <= 1 {
             acc_part.write_into(out)?;
-            seq_tax_part.write_into(num_seqs, &tax_keys, out)?;
-            tax_fam_part.write_into(&tax_keys, family_mapping_mode, spool_dir, run_budget, out)?;
-            write_attribute_bitmaps_into(length_bitmaps, pe_bitmaps, reviewed_bitmap, out)?;
-            gene_idx_part.write_into(spool_dir, run_budget, out)?;
+            seq_tax_part.write_into(self.num_seqs, &tax_keys, out)?;
+            tax_fam_part.write_into(
+                &tax_keys,
+                self.family_mapping_mode,
+                spool_dir,
+                self.run_budget,
+                out,
+            )?;
+            task_d.write_into(out)?;
         } else {
+            let (num_seqs, family_mapping_mode, run_budget) =
+                (self.num_seqs, self.family_mapping_mode, self.run_budget);
             let ((res_acc, res_seq_tax), (res_tax_fam, res_gene)) = rayon::join(
                 || {
                     rayon::join(
@@ -808,12 +831,8 @@ impl StreamingMetadataBuilder {
                             Ok(sink)
                         },
                         || -> anyhow::Result<SpillByteSink> {
-                            let seq_tax_cap = if tax_keys.is_empty() {
-                                8
-                            } else {
-                                (num_seqs as usize) * 2 + 8
-                            };
-                            let mut sink = SpillByteSink::new(spool_dir, seq_tax_cap);
+                            let mut sink =
+                                SpillByteSink::new(spool_dir, (num_seqs as usize) * 2 + 8);
                             seq_tax_part.write_into(num_seqs, &tax_keys, &mut sink)?;
                             Ok(sink)
                         },
@@ -834,33 +853,18 @@ impl StreamingMetadataBuilder {
                         },
                         || -> anyhow::Result<SpillByteSink> {
                             let mut sink = SpillByteSink::new(spool_dir, 8192);
-                            write_attribute_bitmaps_into(
-                                length_bitmaps,
-                                pe_bitmaps,
-                                reviewed_bitmap,
-                                &mut sink,
-                            )?;
-                            gene_idx_part.write_into(spool_dir, run_budget, &mut sink)?;
+                            task_d.write_into(&mut sink)?;
                             Ok(sink)
                         },
                     )
                 },
             );
-
-            res_acc?.copy_raw_into(out)?;
-            res_seq_tax?.copy_raw_into(out)?;
-            res_tax_fam?.copy_raw_into(out)?;
-            res_gene?.copy_raw_into(out)?;
+            for sink in [res_acc?, res_seq_tax?, res_tax_fam?, res_gene?] {
+                sink.copy_raw_into(out)?;
+            }
         }
-
-        // 5. Family names CSR string table + sorted `family_name_order` (`[u32]`)
-        write_family_names_section_into(family_mapping_mode, family_names, out)?;
-
-        // 6. Co-located header page directory + page arena (or external ColdPackSink)
-        self.pages
-            .finish_into_with_pack(spool_dir, cold_pack, out)?;
-
-        Ok(())
+        write_family_names_section_into(self.family_mapping_mode, family_names, out)?;
+        self.pages.finish_into_with_pack(spool_dir, cold_pack, out)
     }
 
     /// Seals and flushes any remaining partial or queued 128-sequence header pages into `cold_pack`
@@ -933,20 +937,33 @@ fn write_family_names_section_into<W: Write>(
     }
 }
 
-fn write_attribute_bitmaps_into<W: Write>(
-    length_bitmaps: &mut [MonotonicRunBitmap; LengthBucket::COUNT],
-    pe_bitmaps: &mut [MonotonicRunBitmap; ProteinExistence::COUNT],
-    reviewed_bitmap: &mut MonotonicRunBitmap,
-    out: &mut W,
-) -> anyhow::Result<()> {
-    for bm in length_bitmaps.iter_mut() {
-        write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+struct AttributeAndDictFinalizer<'a, 'b> {
+    spool_dir: Option<&'a std::path::Path>,
+    run_budget: ExternalRunBudget,
+    length_bitmaps: &'a mut [MonotonicRunBitmap; LengthBucket::COUNT],
+    pe_bitmaps: &'a mut [MonotonicRunBitmap; ProteinExistence::COUNT],
+    reviewed_bitmap: &'a mut MonotonicRunBitmap,
+    location_bitmaps: &'a mut [MonotonicRunBitmap; SubcellularLocation::COUNT],
+    gene_idx: &'a mut crate::metadata::facet_builder::GeneIndexFinalizer<'b>,
+    ec_idx: &'a mut crate::metadata::facet_builder::GeneIndexFinalizer<'b>,
+}
+
+impl AttributeAndDictFinalizer<'_, '_> {
+    fn write_into<W: Write>(&mut self, out: &mut W) -> anyhow::Result<()> {
+        for bm in self.length_bitmaps.iter_mut() {
+            write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+        }
+        for bm in self.pe_bitmaps.iter_mut() {
+            write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+        }
+        write_bitmap_io(out, self.reviewed_bitmap.flush_and_as_bitmap())?;
+        for bm in self.location_bitmaps.iter_mut() {
+            write_bitmap_io(out, bm.flush_and_as_bitmap())?;
+        }
+        self.gene_idx
+            .write_into(self.spool_dir, self.run_budget, out)?;
+        self.ec_idx.write_into(self.spool_dir, self.run_budget, out)
     }
-    for bm in pe_bitmaps.iter_mut() {
-        write_bitmap_io(out, bm.flush_and_as_bitmap())?;
-    }
-    write_bitmap_io(out, reviewed_bitmap.flush_and_as_bitmap())?;
-    Ok(())
 }
 
 #[inline]

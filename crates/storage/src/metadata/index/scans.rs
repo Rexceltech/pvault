@@ -757,6 +757,12 @@ impl MetadataIndex {
                     &mut ids,
                 );
             }
+            if (pipe.has_sp_pipe || pipe.has_tr_pipe) && upper.len() >= 2 {
+                let needle = format!("|{upper}");
+                for raw_id in self.scan_accession_contains_with_candidates(&needle, candidates) {
+                    ids.push(raw_id);
+                }
+            }
         }
         ids.sort_unstable();
         ids.dedup();

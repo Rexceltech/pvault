@@ -236,16 +236,26 @@ impl RawProvenanceBlock {
             &mut cursor,
         );
 
-        let merkle = prov.merkle_root_sha256.or_else(|| {
-            prov.topology
-                .as_ref()
-                .and_then(OwnedInputLineageTopology::compute_merkle_root)
-        });
+        let merkle = prov
+            .merkle_root_sha256
+            .or_else(|| prov.compute_combined_merkle_root());
         if let Some(m) = merkle {
             block.merkle_root_sha256 = m.to_bytes();
         }
         if let Some(ref topo) = prov.topology {
             block.encode_topology(topo, &mut cursor);
+        }
+        for ref_art in &prov.reference_artifacts {
+            let slot_idx = usize::from(block.artifact_slot_count);
+            if slot_idx >= MAX_PROVENANCE_ARTIFACTS {
+                break;
+            }
+            push_artifact_slot(&mut block, &mut cursor, slot_idx, 6, ref_art);
+            block.artifact_slot_count += 1;
+            block.input_file_count = block.input_file_count.saturating_add(1);
+            block.input_total_bytes = block
+                .input_total_bytes
+                .saturating_add(ref_art.byte_len.get());
         }
         if let Some(bio) = prov.biological_content_digest {
             block.biological_content_digest = bio.to_bytes();
@@ -267,6 +277,7 @@ pub struct ProvenanceView<'a> {
     pub license_policy: LicensePolicy<'a>,
     pub ingested_at_unix_secs: u64,
     pub topology: Option<InputLineageTopology<'a>>,
+    pub reference_artifacts: [Option<InputArtifact<'a>>; 2],
     pub merkle_root_sha256: Option<Sha256Digest>,
     pub biological_content_digest: Option<BiologicalContentDigest>,
 }
@@ -442,6 +453,15 @@ impl<'a> ProvenanceView<'a> {
         let biological_content_digest =
             BiologicalContentDigest::from_raw_bytes(block.biological_content_digest);
         let topology = Self::decode_topology(block, merkle_root_sha256)?;
+        let mut reference_artifacts = [None, None];
+        let mut ref_idx = 0usize;
+        let slot_cnt = usize::from(block.artifact_slot_count).min(MAX_PROVENANCE_ARTIFACTS);
+        for slot in &block.artifacts[..slot_cnt] {
+            if slot.role_tag == 6 && ref_idx < reference_artifacts.len() {
+                reference_artifacts[ref_idx] = Some(Self::decode_artifact(arena, slot)?);
+                ref_idx += 1;
+            }
+        }
 
         Ok(Some(Self {
             origin,
@@ -452,6 +472,7 @@ impl<'a> ProvenanceView<'a> {
             license_policy,
             ingested_at_unix_secs: block.ingested_at_unix_secs,
             topology,
+            reference_artifacts,
             merkle_root_sha256,
             biological_content_digest,
         }))
@@ -501,6 +522,12 @@ impl<'a> ProvenanceView<'a> {
                 merkle_root,
             },
         });
+        let reference_artifacts: Vec<OwnedInputArtifact> = self
+            .reference_artifacts
+            .into_iter()
+            .flatten()
+            .map(to_owned_art)
+            .collect();
 
         DatasetProvenance {
             origin: self.origin,
@@ -511,6 +538,7 @@ impl<'a> ProvenanceView<'a> {
             license_policy: self.license_policy.to_owned_policy(),
             ingested_at_unix_secs: self.ingested_at_unix_secs,
             topology,
+            reference_artifacts,
             merkle_root_sha256: self.merkle_root_sha256,
             biological_content_digest: self.biological_content_digest,
         }

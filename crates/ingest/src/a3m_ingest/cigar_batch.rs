@@ -1438,10 +1438,25 @@ impl StagedClusterMetadata {
         precomputed_biophys: Option<RawSeqBiophys>,
         cap_members: usize,
     ) -> Self {
-        let family_hash = if c_view.accession.is_empty() {
+        let mut c_acc_owned;
+        let mut c_tax = c_view.tax_id;
+        let c_desc_ref = c_view.description;
+        let c_acc_ref = if pvault_storage::metadata::global_uniprot_reference().is_some() {
+            c_acc_owned = c_view.accession.to_string();
+            pvault_storage::metadata::enrich_member_header_in_place(
+                &mut c_acc_owned,
+                c_desc_ref,
+                &mut c_tax,
+            );
+            c_acc_owned.as_str()
+        } else {
+            c_view.accession
+        };
+
+        let family_hash = if c_acc_ref.is_empty() {
             0
         } else {
-            hash_family_accession(c_view.accession)
+            hash_family_accession(c_acc_ref)
         };
         let centroid_hash = SeqHash64::compute(centroid_seq);
         let mut cluster_bio_digest = BiologicalContentAccumulator::new();
@@ -1453,32 +1468,27 @@ impl StagedClusterMetadata {
             precomputed_biophys.unwrap_or_else(|| RawSeqBiophys::from_residues(centroid_seq)),
         );
 
-        let (c_acc_str, family_acc_len) = clamp_str_to_u16_char_boundary(c_view.accession);
-        let (c_desc_str, c_desc_len) = clamp_str_to_u16_char_boundary(c_view.description);
+        let (c_acc_str, family_acc_len) = clamp_str_to_u16_char_boundary(c_acc_ref);
+        let (c_desc_str, c_desc_len) = clamp_str_to_u16_char_boundary(c_desc_ref);
         header_arena.push_str(c_acc_str);
         header_arena.push_str(c_desc_str);
 
-        let centroid_pre = c_view.pre_meta.unwrap_or_else(|| {
-            PreDecomposedMemberMeta::from_member(
-                c_view.accession,
-                c_view.description,
-                c_view.tax_id,
-            )
-        });
+        let centroid_pre = if pvault_storage::metadata::global_uniprot_reference().is_some() {
+            PreDecomposedMemberMeta::from_member(c_acc_ref, c_desc_ref, c_tax)
+        } else {
+            c_view.pre_meta.unwrap_or_else(|| {
+                PreDecomposedMemberMeta::from_member(c_acc_ref, c_desc_ref, c_tax)
+            })
+        };
         member_meta.push(EncodedMemberMetaRecord {
             acc_offset: 0,
             acc_len: family_acc_len,
             desc_len: c_desc_len,
-            tax_id: c_view.tax_id,
+            tax_id: c_tax,
             seq_len: centroid_len,
             pre: centroid_pre,
         });
-        cluster_bio_digest.record_sequence(
-            centroid_hash,
-            c_view.tax_id,
-            c_view.accession,
-            centroid_len,
-        );
+        cluster_bio_digest.record_sequence(centroid_hash, c_tax, c_acc_ref, centroid_len);
 
         Self {
             family_acc_len,
@@ -1504,21 +1514,42 @@ impl StagedClusterMetadata {
             .push(precomputed_biophys.unwrap_or_else(|| RawSeqBiophys::from_residues(mem_slice)));
         self.cluster_residues += u64::from(stats.seq_len);
 
-        let mut m_pre = m_view.pre_meta.unwrap_or_else(|| {
-            PreDecomposedMemberMeta::from_member(
-                m_view.accession,
-                m_view.description,
-                m_view.tax_id,
-            )
-        });
+        let mut m_acc_owned;
+        let mut m_tax = m_view.tax_id;
+        let m_desc_ref = m_view.description;
+        let m_acc_ref = if pvault_storage::metadata::global_uniprot_reference().is_some() {
+            m_acc_owned = m_view.accession.to_string();
+            pvault_storage::metadata::enrich_member_header_in_place(
+                &mut m_acc_owned,
+                m_desc_ref,
+                &mut m_tax,
+            );
+            m_acc_owned.as_str()
+        } else {
+            m_view.accession
+        };
+
+        let mut m_pre = if pvault_storage::metadata::global_uniprot_reference().is_some() {
+            PreDecomposedMemberMeta::from_member(m_acc_ref, m_desc_ref, m_tax)
+        } else {
+            m_view.pre_meta.unwrap_or_else(|| {
+                PreDecomposedMemberMeta::from_member(m_acc_ref, m_desc_ref, m_tax)
+            })
+        };
         if m_pre.gene_symbol.is_none() {
             m_pre.gene_symbol = self.centroid_pre.gene_symbol;
         }
         if m_pre.pe == ProteinExistence::Unknown {
             m_pre.pe = self.centroid_pre.pe;
         }
-        let (m_acc_str, m_acc_len) = clamp_str_to_u16_char_boundary(m_view.accession);
-        let (m_desc_str, m_desc_len) = clamp_str_to_u16_char_boundary(m_view.description);
+        if m_pre.ec.is_none() {
+            m_pre.ec = self.centroid_pre.ec;
+        }
+        if m_pre.locations.is_empty() {
+            m_pre.locations = self.centroid_pre.locations;
+        }
+        let (m_acc_str, m_acc_len) = clamp_str_to_u16_char_boundary(m_acc_ref);
+        let (m_desc_str, m_desc_len) = clamp_str_to_u16_char_boundary(m_desc_ref);
         let acc_offset = u32::try_from(self.header_arena.len())?;
         self.header_arena.push_str(m_acc_str);
         self.header_arena.push_str(m_desc_str);
@@ -1526,14 +1557,14 @@ impl StagedClusterMetadata {
             acc_offset,
             acc_len: m_acc_len,
             desc_len: m_desc_len,
-            tax_id: m_view.tax_id,
+            tax_id: m_tax,
             seq_len: stats.seq_len,
             pre: m_pre,
         });
         self.cluster_bio_digest.record_indexed_entry(
             self.centroid_hash,
-            m_view.tax_id,
-            m_view.accession,
+            m_tax,
+            m_acc_ref,
             stats.seq_len,
             stats.pct_id,
             stats.cov,

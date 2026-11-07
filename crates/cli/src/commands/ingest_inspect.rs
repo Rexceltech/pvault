@@ -6,8 +6,8 @@ use crate::{
     Merge3dArgs, Train3diArgs,
 };
 use pvault_core::types::{
-    ClusterId, DatasetProvenance, P3dSectionKind, Residue, SeqId, StructureSourceSummaryDto,
-    TopologyMode,
+    ClusterId, DatasetProvenance, P3dSectionKind, ProvenancePreset, Residue, SeqId,
+    StructureSourceSummaryDto, TopologyMode,
 };
 use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
 use pvault_ingest::p3d_ingest::{P3dIngestErrorPolicy, P3dIngestOptions, merge_p3d_vaults};
@@ -15,10 +15,172 @@ use pvault_ingest::{Train3diConfig, ingest_3d_paths, run_train_3di_pipeline};
 use pvault_query::reader::ClusterSelector;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
 use pvault_storage::p3d::{P3D_FLAG_HAS_PACKED_RESIDUES, StructureVaultReader};
 use pvault_storage::writer::VaultWriter;
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
+
+fn resolve_ingest_paths(args: &IngestArgs) -> anyhow::Result<(Vec<PathBuf>, PathBuf)> {
+    let preset_opt = args
+        .provenance
+        .source_preset
+        .as_deref()
+        .and_then(ProvenancePreset::parse_cli);
+
+    let output_path = if let Some(ref out) = args.output {
+        out.clone()
+    } else if let Some(preset) = preset_opt {
+        match preset {
+            ProvenancePreset::UniProtSwissProt => PathBuf::from("data/sprot2503.pvault"),
+            ProvenancePreset::PfamA => PathBuf::from("data/pfam_a.pvault"),
+            ProvenancePreset::UniRef30 => PathBuf::from("data/uniref30_2601.pvault"),
+            ProvenancePreset::ColabFoldEnvDb => PathBuf::from("data/colabfold_envdb.pvault"),
+            _ => anyhow::bail!(
+                "--output is required unless --source-preset is sprot, pfam, uniref30, or envdb"
+            ),
+        }
+    } else {
+        anyhow::bail!(
+            "--output is required (or specify --source-preset sprot|pfam|uniref30|envdb)"
+        );
+    };
+
+    let data_dir = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data"));
+
+    let input_paths = if !args.input.is_empty() {
+        args.input.clone()
+    } else if let Some(preset) = preset_opt {
+        match preset {
+            ProvenancePreset::UniProtSwissProt => {
+                let mut found = None;
+                for rel in [
+                    "sprot_staging",
+                    "mini_swissprot2503",
+                    "swissprot/uniprot_sprot.fasta.gz",
+                    "uniprot_sprot.fasta.gz",
+                ] {
+                    let cand = data_dir.join(rel);
+                    if cand.exists() {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+                vec![found.unwrap_or_else(|| data_dir.join("mini_swissprot2503"))]
+            }
+            ProvenancePreset::PfamA => {
+                let mut pfam_files = Vec::new();
+                for name in ["Pfam-A.seed.gz", "Pfam-A.rp15.gz", "Pfam-A.rp35.gz"] {
+                    let p = data_dir.join(name);
+                    if p.exists() {
+                        pfam_files.push(p);
+                    }
+                }
+                let full_p = data_dir.join("Pfam-A.full.gz");
+                if pfam_files.is_empty() && full_p.exists() {
+                    pfam_files.push(full_p);
+                } else if pfam_files.is_empty() {
+                    pfam_files.push(data_dir.join("Pfam-A.seed.gz"));
+                }
+                pfam_files
+            }
+            ProvenancePreset::UniRef30 => {
+                let staging = data_dir.join("uniref30_staging");
+                let canonical = data_dir.join("uniref30");
+                if staging.exists() {
+                    vec![staging]
+                } else {
+                    vec![canonical]
+                }
+            }
+            ProvenancePreset::ColabFoldEnvDb => {
+                let staging = data_dir.join("envdb_staging");
+                let canonical = data_dir.join("colabfold_envdb_2023");
+                if staging.exists() {
+                    vec![staging]
+                } else {
+                    vec![canonical]
+                }
+            }
+            _ => anyhow::bail!(
+                "--input is required unless --source-preset is sprot, pfam, uniref30, or envdb"
+            ),
+        }
+    } else {
+        anyhow::bail!("--input is required (or specify --source-preset sprot|pfam|uniref30|envdb)");
+    };
+
+    Ok((input_paths, output_path))
+}
+
+fn discover_reference_file(
+    explicit: Option<&Path>,
+    output_dir: &Path,
+    candidates: &[&str],
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    for rel in candidates {
+        let p = output_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for rel in candidates {
+        let p = Path::new("data").join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn refresh_sibling_tax_pvtax(output_path: &Path) {
+    let output_dir = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tax_path = if output_dir.join("tax.pvtax").is_file() {
+        output_dir.join("tax.pvtax")
+    } else if Path::new("data/tax.pvtax").is_file() {
+        PathBuf::from("data/tax.pvtax")
+    } else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(output_dir) else {
+        return;
+    };
+    let mut sibling_vaults = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".p3d.p1d") {
+            continue;
+        }
+        if p.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pvault"))
+            && p.is_file()
+        {
+            sibling_vaults.push(p);
+        }
+    }
+    sibling_vaults.sort();
+    if !sibling_vaults.is_empty() {
+        let _ = pvault_storage::taxonomy::TaxPvtaxBuilder::refresh_vault_superkingdom_tables(
+            &tax_path,
+            &sibling_vaults,
+        );
+    }
+}
 
 pub(crate) fn cmd_ingest(
     args: &IngestArgs,
@@ -26,51 +188,85 @@ pub(crate) fn cmd_ingest(
     compute_threads: usize,
 ) -> anyhow::Result<()> {
     pvault_storage::spool::set_evict_consumed_source_files(args.evict_source);
+    let (input_paths, output_path) = resolve_ingest_paths(args)?;
     let source = IngestSource::resolve_multi(
-        &args.input,
+        &input_paths,
         args.format.into(),
         args.clusters_tsv.as_deref(),
         args.ffindex.as_deref(),
     )?;
-    let fallback_name = args
-        .output
+    let fallback_name = output_path
         .file_name()
-        .or_else(|| args.input.first().and_then(|p| p.file_name()))
+        .or_else(|| input_paths.first().and_then(|p| p.file_name()))
         .and_then(|s| s.to_str())
         .unwrap_or("vault.pvault");
     let mut prov = build_provenance_from_cli(&args.provenance, fallback_name)?;
-    let t0 = Instant::now();
-    let spool_dir = args
-        .output
+    let spool_dir = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
+
+    if args.no_reference_join {
+        set_global_uniprot_reference(None);
+    } else {
+        let speclist_path = discover_reference_file(
+            args.speclist.as_deref(),
+            spool_dir,
+            &[".reference/speclist.txt", "speclist.txt"],
+        );
+        let sprot_dat_path = discover_reference_file(
+            args.uniprot_dat.as_deref(),
+            spool_dir,
+            &[
+                ".reference/uniprot_sprot.dat.gz",
+                "uniprot_sprot.dat.gz",
+                ".reference/uniprot_sprot.dat",
+                "uniprot_sprot.dat",
+            ],
+        );
+        if speclist_path.is_some() || sprot_dat_path.is_some() {
+            let ref_table = UniProtReferenceTable::load_from_paths(
+                speclist_path.as_deref(),
+                sprot_dat_path.as_deref(),
+            )?;
+            println!(
+                "Loaded UniProt reference table: {} organism codes, {} Swiss-Prot entries",
+                ref_table.mnemonic_count(),
+                ref_table.record_count()
+            );
+            prov.reference_artifacts = ref_table.artifacts().to_vec();
+            set_global_uniprot_reference(Some(Arc::new(ref_table)));
+        }
+    }
+
+    let t0 = Instant::now();
     let mut writer = VaultWriter::new(TopologyMode::Monolithic)
         .with_header_codec(args.header_codec.into())
         .with_spool_dir(spool_dir);
     let (count, lineage) = ingest_from_source_into_writer_with_lineage(&source, &mut writer)?;
     let total_seqs = writer.total_ingested_seqs();
     let total_residues = writer.total_ingested_residues();
-    prov.merkle_root_sha256 = lineage.compute_merkle_root();
     prov.topology = Some(lineage);
+    prov.merkle_root_sha256 = prov.compute_combined_merkle_root();
     writer = writer.with_provenance(prov);
     let parse_elapsed = t0.elapsed();
     let rss_after_parse = read_proc_status_mib("VmRSS:");
     let t_write = Instant::now();
-    writer.finish(&args.output)?;
+    writer.finish(&output_path)?;
     let write_elapsed = t_write.elapsed();
     let total_elapsed = t0.elapsed();
     let peak_rss = read_proc_status_mib("VmHWM:");
     println!(
         "Ingested {count} clusters ({total_seqs} sequences, {total_residues} residues) into {} [threads={compute_threads}]\n  Parse + Delta Extract: {:.2?} (RSS: {:.1} MiB)\n  rANS + Index Write:    {:.2?} (Peak RSS: {:.1} MiB)\n  Total Time:            {:.2?}",
-        args.output.display(),
+        output_path.display(),
         parse_elapsed,
         rss_after_parse,
         write_elapsed,
         peak_rss,
         total_elapsed
     );
-    prewarm_companion_p3d_join_for_vault(&args.output, explicit_p3d);
+    prewarm_companion_p3d_join_for_vault(&output_path, explicit_p3d);
+    refresh_sibling_tax_pvtax(&output_path);
     Ok(())
 }
 

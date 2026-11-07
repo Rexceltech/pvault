@@ -229,6 +229,8 @@ impl<'a> Parser<'a> {
             F::SeqId => self.parse_num(raw, parse_seq_id, FieldPredicate::SeqId),
             F::Accession => self.parse_str(raw, false, FieldPredicate::Accession),
             F::Gene => self.parse_str(raw, false, FieldPredicate::Gene),
+            F::Ec => self.parse_str(raw, false, FieldPredicate::Ec),
+            F::Location => self.parse_location_predicate(raw),
             F::Description => self.parse_str(raw, false, FieldPredicate::Description),
             F::Pe => self.parse_num(raw, parse_pe_u8, FieldPredicate::Pe),
             F::Reviewed => self.parse_bool(raw, FieldPredicate::Reviewed),
