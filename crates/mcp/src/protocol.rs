@@ -396,7 +396,7 @@ pub struct FilterMetadataParams {
     pub offset: u64,
     #[serde(default)]
     pub limit: Option<u16>,
-    #[serde(default)]
+    #[serde(default, alias = "sort_by")]
     pub sort: Option<String>,
     #[serde(default)]
     pub prosite_scan_mode: Option<McpPrositeScanMode>,
@@ -585,7 +585,11 @@ pub struct SearchHomologsParams {
     pub mode: SearchMode,
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
-    #[serde(default = "default_min_pct_id")]
+    #[serde(
+        default = "default_min_pct_id",
+        alias = "min_identity_pct",
+        alias = "min_id"
+    )]
     pub min_pct_id: u8,
     #[serde(default)]
     pub min_cov: u8,
@@ -599,7 +603,7 @@ pub struct SearchHomologsParams {
     pub two_pass: Option<bool>,
     #[serde(default)]
     pub limit: Option<std::num::NonZeroU32>,
-    #[serde(default)]
+    #[serde(default, alias = "sort_by")]
     pub sort: Option<String>,
     #[serde(default)]
     pub include: Vec<SearchIncludeField>,

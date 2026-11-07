@@ -61,10 +61,10 @@ Point any Streamable HTTP MCP client at `/mcp` (or `/api/v1/mcp`):
 | `pvault_lookup_accession` | Sub-millisecond exact accession (with automatic stem fallback), prefix, UniProt stem, `SeqHash64`, or 1D N-to-C domain architecture lookup; returns full untruncated sequences inline and supports `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
 | `pvault_filter_metadata` | Unified metadata + biophysical + 3D structural quality (`where` DSL) + PROSITE motif (`motif` + `scan_mode`) filter returning a reusable `@h_xxxx` handle, narrow/expanded inline preview rows (`include`), or wide `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
 | `pvault_search_homologs` | Unified 1D sequence homology (`mode: "homolog_align"`, Open Syncmer + SWAR Gotoh) and 3D structural homology (`mode: "structural_3di"`, Foldseek-style `State3Di` + Kabsch TM-score / $C_\alpha$-lDDT) search with `where` scoping and alignment-ranked `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
-| `pvault_inspect_cluster` | Clade conservation profile, Shannon entropy, $N_{\text{eff}}$, top $\text{MI}_{\text{APC}}$ epistatic couplings, and optional phylogenetic subclade slicing + Ancestral Sequence Reconstruction (`node_id`, `algorithm`, `asr_model`, `column_constraints`). |
-| `pvault_measure_3d_geometry` | Local anchored NeRF $C_\alpha / C_\beta$ residue contact distances, `3Di` states, conformational hinge RMSD, spatial entropy pooling, and optional atomistic `.pdb` export (`output_path`). |
-| `pvault_materialize_msa` | Unified `.a3m` monomer MSA export (from a `@h_xxxx` handle, `ClusterId`, or family accession with column slicing, subsampling, and SDP `column_constraints`) and ColabFold multimer `.tar.gz` synthesis (`fasta_query` + `pairing_strategy`). |
-| `pvault_evaluate_construct` | Unified construct sequence audit flagging conserved-column mutations/deletions, epistatic fitness ($\Delta E$), and optional compensatory second-site $\text{MI}_{\text{APC}}$ rescue rankings (`include_epistasis`, `focal_pos`, `mutated_aa`). |
+| `pvault_inspect_cluster` | Clade conservation profile, Shannon entropy, $N_{\text{eff}}$, top $\text{MI}_{\text{APC}}$ epistatic couplings, and optional phylogenetic subclade slicing + Ancestral Sequence Reconstruction (`node_id`, `algorithm`, `asr_model`, `sdp_rules`). |
+| `pvault_measure_3d_geometry` | Local anchored NeRF $C_\alpha / C_\beta$ residue contact distances, `3Di` states, conformational hinge RMSD, spatial entropy pooling, and optional atomistic `.pdb` export (`output_pdb_path`). |
+| `pvault_materialize_msa` | Unified `.a3m` monomer MSA export (from a `@h_xxxx` handle, `ClusterId`, or family accession with column slicing, subsampling, and SDP `sdp_rules`) and ColabFold multimer `.tar.gz` synthesis (`fasta_query` + `pairing_strategy`). |
+| `pvault_evaluate_construct` | Unified construct sequence audit flagging conserved-column mutations/deletions, epistatic fitness ($\Delta E$), batch ranking (`construct_seqs`), windowed DMS (`scan_mutagenesis_span`), and compensatory $\text{MI}_{\text{APC}}$ rescue rankings (`construct_seq`, `include_epistasis`). |
 
 ---
 
@@ -82,7 +82,7 @@ To keep the 8-tool `tools/list` schema compact (`< 8 KiB`), `pvault-mcp` exposes
 | `pvault://catalog/motifs/lookup/walker` | Example keyword/handle search across all 1,396 curated + ExPASy PROSITE motifs. |
 | `pvault://schema/where-dsl` | Complete 39-field SQL-style `WHERE` DSL reference across Tiers 0–3B (canonical field names, operators, and `@h_xxxx` / `@preset:` / `@motif` composition). |
 | `pvault://schema/prosite-and-3di` | Authoritative PROSITE/ELM pattern token syntax (`[ABC]`, `{DEF}`, `x(n,m)`, `<`, `>`) and the 20-state Foldseek `3Di` structural alphabet (`A..=T`) mapped to 3D backbone geometry. |
-| `pvault://schema/sort-and-projections` | Valid `sort_by` enums for sequence/cluster modes, $O(1)$ quantized Section 6 vs `.pvpack` `include` projections, and wide `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
+| `pvault://schema/sort-and-projections` | Valid `sort` enums for `pvault_filter_metadata` and `pvault_search_homologs`, $O(1)$ quantized Section 6 vs `.pvpack` `include` projections, and wide `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
 | `pvault://guides/workflows` | Canonical 3-step multi-tool agent recipes chaining `pvault_search_homologs` $\rightarrow$ `@h_xxxx` $\rightarrow$ `pvault_filter_metadata` $\rightarrow$ `pvault_inspect_cluster` / `pvault_evaluate_construct` / `pvault_materialize_msa`. |
 
 ### Parameterized URI Templates (`resources/templates/list`)
@@ -100,12 +100,12 @@ To keep the 8-tool `tools/list` schema compact (`< 8 KiB`), `pvault-mcp` exposes
 ## 5. Canonical Multi-Tool Agent Playbooks (`pvault://guides/workflows`)
 
 1. **Soluble & Expressible Homolog Replacement**:
-   - Call `pvault_search_homologs(query="<seq>", mode="homolog_align", min_identity_pct=30)` $\rightarrow$ returns session handle `@h_0001`.
-   - Call `pvault_filter_metadata(where="@h_0001 AND @preset:ecoli_soluble_workhorse AND motif != '@n_glycosylation'", sort_by="gravy_asc", include=["biophysics"])` $\rightarrow$ ranks soluble, tag-ready homologs (`@h_0002`).
+   - Call `pvault_search_homologs(query="<seq>", mode="homolog_align", min_pct_id=30)` $\rightarrow$ returns session handle `@h_0001`.
+   - Call `pvault_filter_metadata(where="@h_0001 AND @preset:ecoli_soluble_workhorse AND motif != '@n_glycosylation'", sort="gravy_asc", include=["biophysics"])` $\rightarrow$ ranks soluble, tag-ready homologs (`@h_0002`).
    - Call `pvault_measure_3d_geometry(seq_id=<top_seq_id>)` to verify active-site 3D constellation geometry and pLDDT.
 2. **Zero-Shot Construct Fitness Audit, Epistasis & Windowed DMS**:
    - Call `pvault_lookup_accession(query="<uniprot_id>")` to obtain `cluster_id` and the wild-type sequence.
-   - Call `pvault_inspect_cluster(cluster_id=<cid>, include_epistasis=true)` to inspect conserved columns, Shannon entropy, and top $\text{MI}_{\text{APC}}$ epistatic couplings.
+   - Call `pvault_inspect_cluster(cluster_id=<cid>)` to inspect conserved columns, Shannon entropy, and top $\text{MI}_{\text{APC}}$ epistatic couplings.
    - Call `pvault_evaluate_construct(cluster_id=<cid>, construct_seq="<engineered_seq>", scan_mutagenesis_span=[col_start, col_end], include_epistasis=true)` to audit $\Delta E$ fitness and rank compensatory second-site rescue mutations.
 3. **Filtered Clade `.a3m` & ColabFold Multimer MSA Synthesis**:
    - Narrow a family via `pvault_filter_metadata(where="family = 'PF00069' AND @preset:active_protein_kinases_hrd_dfg")` $\rightarrow$ `@h_0003`.

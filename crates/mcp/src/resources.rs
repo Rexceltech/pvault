@@ -4,21 +4,23 @@
 
 use serde_json::{Value, json};
 
-/// Execution cost tiers of the 39-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`).
+/// Execution cost tiers of the 39-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`, `Option<WhereDslTier>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WhereDslTier {
     /// Tier 0: $O(1)$ inverted `RoaringBitmap` & dictionary indexes (`tax_id`, `clade`, `family`, `has_3d`, `arch`, `ec`, etc.).
-    Tier0 = 0,
+    Tier0 = 1,
     /// Tier 1: $O(1)$ per-cluster header arena scans (`cluster_size`, `centroid_len`, `conserved_pct`).
-    Tier1 = 1,
+    Tier1 = 2,
     /// Tier 2: Per-member alignment & length metadata (`len`, `pct_id`, `cov`, `is_centroid`).
-    Tier2 = 2,
+    Tier2 = 3,
     /// Tier 3A: SIMD biophysical & 1D PROSITE motif evaluation (`pi`, `gravy`, `cys`, `motif`, `n_term_*`, `c_term_*`).
-    Tier3a = 3,
+    Tier3a = 4,
     /// Tier 3B: Companion `.p3d` structure, DSSP, `3Di`, hinge & catalytic triad evaluation (`plddt`, `motif_3di`, `triad`, `hinge_rmsd`).
-    Tier3b = 4,
+    Tier3b = 5,
 }
+
+const _: () = assert!(core::mem::size_of::<Option<WhereDslTier>>() == 1);
 
 impl WhereDslTier {
     /// All 5 canonical `WHERE` DSL execution tiers in ascending evaluation cost order.
@@ -115,9 +117,9 @@ pub fn list_resources_payload() -> Value {
             },
             {
                 "uri": "pvault://schema/sort-and-projections",
-                "name": "Sort Orders, Field Projections (include) & Bulk Exports (output_path)",
+                "name": "Sort Orders (sort), Field Projections (include) & Bulk Exports (output_path)",
                 "mimeType": "application/json",
-                "description": "Valid sort_by enums for sequence/cluster queries, O(1) quantized Section 6 vs .pvpack include projections, and wide .tsv/.jsonl/.fasta output_path exports."
+                "description": "Valid 'sort' values for pvault_filter_metadata and pvault_search_homologs, O(1) quantized Section 6 vs .pvpack 'include' projections, and wide .tsv/.jsonl/.fasta 'output_path' exports."
             },
             {
                 "uri": "pvault://guides/workflows",
@@ -589,25 +591,38 @@ fn read_prosite_and_3di_schema() -> Value {
 
 fn read_sort_and_projections_schema() -> Value {
     json!({
-        "sort_by_values": {
-            "sequence_mode": [
-                "seq_id (fastest O(1) bitmap iteration default)",
-                "length_desc / length_asc",
-                "pct_id_desc (alignment identity to cluster centroid)",
-                "plddt_desc / plddt_asc (.p3d confidence)",
-                "resolution_asc (.p3d experimental resolution)",
-                "gravy_asc / gravy_desc (hydrophilicity / hydropathy)",
-                "pi_asc / pi_desc (isoelectric point)",
-                "charge_asc / charge_desc (net charge at pH 7.4)",
-                "tm_proxy_desc (thermostability / aliphatic proxy)",
-                "shannon_entropy_desc (sequence complexity)",
-                "cys_asc (lowest cysteine count first)"
+        "sort_parameter": "sort",
+        "sort_values": {
+            "pvault_filter_metadata": [
+                "seq_id_asc / seq_id_desc",
+                "len_asc / len_desc",
+                "pct_id_desc / pct_id_asc",
+                "cov_desc",
+                "cluster_size_desc / members_desc / cluster_size_asc / members_asc",
+                "gravy_asc / soluble / gravy_desc / hydrophobic",
+                "pi_asc / pi_desc",
+                "charge_asc / charge_desc",
+                "ai_desc / aliphatic_index_desc / ai_asc",
+                "entropy_desc / seq_entropy_desc / entropy_asc",
+                "cys_asc / cys_desc",
+                "mw_asc / mw_desc",
+                "a280_desc"
             ],
-            "cluster_group_mode": [
-                "cluster_size_desc (largest families first)",
-                "matched_seq_count_desc (most matching members first)",
-                "centroid_len_desc / centroid_len_asc",
-                "conserved_pct_desc"
+            "pvault_search_homologs_1d": [
+                "score_desc",
+                "pct_id_desc",
+                "cov_desc",
+                "members_desc",
+                "len_asc / len_desc"
+            ],
+            "pvault_search_homologs_3di": [
+                "tm_score_desc",
+                "lddt_desc",
+                "bit_score_desc",
+                "evalue_asc",
+                "pct_id_3di_desc",
+                "pct_id_1d_desc",
+                "len_asc / len_desc"
             ]
         },
         "include_projections": {
@@ -638,8 +653,8 @@ fn read_workflows_guide() -> Value {
                 "id": "soluble_homolog_replacement",
                 "title": "1. Soluble & Expressible Homolog Replacement",
                 "steps": [
-                    "Step 1: Call pvault_search_homologs(query='<target_seq>', mode='homolog_align', min_identity_pct=30) -> returns session handle '@h_0001'.",
-                    "Step 2: Call pvault_filter_metadata(where='@h_0001 AND @preset:ecoli_soluble_workhorse AND motif != \\'@n_glycosylation\\'', sort_by='gravy_asc', include=['biophysics']) -> ranks soluble, tag-ready homologs and returns '@h_0002'.",
+                    "Step 1: Call pvault_search_homologs(query='<target_seq>', mode='homolog_align', min_pct_id=30) -> returns session handle '@h_0001'.",
+                    "Step 2: Call pvault_filter_metadata(where='@h_0001 AND @preset:ecoli_soluble_workhorse AND motif != \\'@n_glycosylation\\'', sort='gravy_asc', include=['biophysics']) -> ranks soluble, tag-ready homologs and returns '@h_0002'.",
                     "Step 3: Call pvault_measure_3d_geometry(seq_id=<top_hit_seq_id>) to verify active-site 3D constellation and pLDDT."
                 ]
             },
@@ -648,7 +663,7 @@ fn read_workflows_guide() -> Value {
                 "title": "2. Zero-Shot Construct Fitness Audit, Epistasis & Windowed DMS",
                 "steps": [
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
-                    "Step 2: Call pvault_inspect_cluster(cluster_id=<cid>, include_epistasis=true) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
+                    "Step 2: Call pvault_inspect_cluster(cluster_id=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
                     "Step 3: Call pvault_evaluate_construct(cluster_id=<cid>, construct_seq='<engineered_seq>', scan_mutagenesis_span=[col_start, col_end], include_epistasis=true) -> audit ΔE fitness penalties and rank compensatory rescue mutations."
                 ]
             },
@@ -769,5 +784,50 @@ mod tests {
         assert!(read_resource_payload("pvault://catalog/motifs/prosite/54").is_err());
         assert!(read_resource_payload("pvault://schema/where-dsl/tier99").is_err());
         assert!(read_resource_payload("pvault://guides/unknown").is_err());
+    }
+
+    #[test]
+    fn test_documented_sort_tokens_parse_validly() {
+        use crate::protocol::Structural3DiSortOrder;
+        use pvault_query::dsl::FilterSortOrder;
+        use pvault_query::service::HomologSortOrder;
+
+        let schema = read_sort_and_projections_schema();
+        for entry in schema["sort_values"]["pvault_filter_metadata"]
+            .as_array()
+            .expect("filter sort array")
+        {
+            for token in entry.as_str().expect("str").split('/') {
+                let tok = token.trim();
+                assert!(
+                    FilterSortOrder::parse_str(tok).is_some(),
+                    "Documented pvault_filter_metadata sort token '{tok}' failed FilterSortOrder::parse_str"
+                );
+            }
+        }
+        for entry in schema["sort_values"]["pvault_search_homologs_1d"]
+            .as_array()
+            .expect("homolog 1d sort array")
+        {
+            for token in entry.as_str().expect("str").split('/') {
+                let tok = token.trim();
+                assert!(
+                    HomologSortOrder::parse_str(tok).is_some(),
+                    "Documented pvault_search_homologs_1d sort token '{tok}' failed HomologSortOrder::parse_str"
+                );
+            }
+        }
+        for entry in schema["sort_values"]["pvault_search_homologs_3di"]
+            .as_array()
+            .expect("homolog 3di sort array")
+        {
+            for token in entry.as_str().expect("str").split('/') {
+                let tok = token.trim();
+                assert!(
+                    Structural3DiSortOrder::parse_str(tok).is_some(),
+                    "Documented pvault_search_homologs_3di sort token '{tok}' failed Structural3DiSortOrder::parse_str"
+                );
+            }
+        }
     }
 }
