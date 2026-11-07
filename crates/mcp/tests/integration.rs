@@ -967,3 +967,80 @@ fn verify_wide_file_exports<S: pvault_storage::backend::VaultStorage>(
     );
     Ok(())
 }
+
+#[test]
+fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("res_test.pvault");
+    let sto = build_sample_stockholm();
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let storage = LocalMmapStorage::open(&vault_path)?;
+    let reader = VaultReader::open(storage)?;
+    let mut server = McpServer::new(reader);
+
+    let list_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(101),
+        method: "resources/list".to_string(),
+        params: json!({}),
+    })?;
+    assert!(list_str.len() <= MAX_MCP_RESPONSE_BYTES);
+    let list_json: Value = serde_json::from_str(&list_str)?;
+    assert_eq!(
+        list_json["result"]["resources"].as_array().unwrap().len(),
+        8
+    );
+
+    let tmpl_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(102),
+        method: "resources/templates/list".to_string(),
+        params: json!({}),
+    })?;
+    assert!(tmpl_str.len() <= MAX_MCP_RESPONSE_BYTES);
+    let tmpl_json: Value = serde_json::from_str(&tmpl_str)?;
+    assert_eq!(
+        tmpl_json["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    for uri in [
+        "pvault://schema/where-dsl",
+        "pvault://schema/where-dsl/tier3a",
+        "pvault://schema/prosite-and-3di",
+        "pvault://schema/sort-and-projections",
+        "pvault://guides/workflows",
+    ] {
+        let read_str = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(103),
+            method: "resources/read".to_string(),
+            params: json!({ "uri": uri }),
+        })?;
+        assert!(
+            read_str.len() <= MAX_MCP_RESPONSE_BYTES,
+            "URI {uri} exceeded {MAX_MCP_RESPONSE_BYTES} B"
+        );
+        let read_json: Value = serde_json::from_str(&read_str)?;
+        assert!(read_json["error"].is_null());
+        assert_eq!(
+            read_json["result"]["contents"][0]["uri"].as_str(),
+            Some(uri)
+        );
+    }
+
+    let bad_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(104),
+        method: "resources/read".to_string(),
+        params: json!({ "uri": "pvault://schema/nonexistent" }),
+    })?;
+    let bad_json: Value = serde_json::from_str(&bad_str)?;
+    assert_eq!(bad_json["error"]["code"].as_i64(), Some(-32602));
+    Ok(())
+}

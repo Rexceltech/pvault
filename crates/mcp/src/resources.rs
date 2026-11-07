@@ -1,0 +1,773 @@
+//! `.rodata`-backed MCP Resource Discovery (`resources/list`), Parameterized URI Templates
+//! (`resources/templates/list`), and Bounded Resource Resolution (`resources/read`, `< 4,096 B`,
+//! `INV-5.1` & `INV-MCP-CATALOG-RESOURCES`).
+
+use serde_json::{Value, json};
+
+/// Execution cost tiers of the 39-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum WhereDslTier {
+    /// Tier 0: $O(1)$ inverted `RoaringBitmap` & dictionary indexes (`tax_id`, `clade`, `family`, `has_3d`, `arch`, `ec`, etc.).
+    Tier0 = 0,
+    /// Tier 1: $O(1)$ per-cluster header arena scans (`cluster_size`, `centroid_len`, `conserved_pct`).
+    Tier1 = 1,
+    /// Tier 2: Per-member alignment & length metadata (`len`, `pct_id`, `cov`, `is_centroid`).
+    Tier2 = 2,
+    /// Tier 3A: SIMD biophysical & 1D PROSITE motif evaluation (`pi`, `gravy`, `cys`, `motif`, `n_term_*`, `c_term_*`).
+    Tier3a = 3,
+    /// Tier 3B: Companion `.p3d` structure, DSSP, `3Di`, hinge & catalytic triad evaluation (`plddt`, `motif_3di`, `triad`, `hinge_rmsd`).
+    Tier3b = 4,
+}
+
+impl WhereDslTier {
+    /// All 5 canonical `WHERE` DSL execution tiers in ascending evaluation cost order.
+    pub const ALL: [Self; 5] = [
+        Self::Tier0,
+        Self::Tier1,
+        Self::Tier2,
+        Self::Tier3a,
+        Self::Tier3b,
+    ];
+
+    /// Parses a case-insensitive tier slug (`"tier0"`, `"0"`, `"tier3a"`, `"3a"`, `"tier3b"`, `"3b"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tier0" | "tier_0" | "0" => Some(Self::Tier0),
+            "tier1" | "tier_1" | "1" => Some(Self::Tier1),
+            "tier2" | "tier_2" | "2" => Some(Self::Tier2),
+            "tier3a" | "tier_3a" | "3a" => Some(Self::Tier3a),
+            "tier3b" | "tier_3b" | "3b" => Some(Self::Tier3b),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase identifier for this tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier0 => "tier0",
+            Self::Tier1 => "tier1",
+            Self::Tier2 => "tier2",
+            Self::Tier3a => "tier3a",
+            Self::Tier3b => "tier3b",
+        }
+    }
+
+    /// Returns the human-readable cost and index summary for this tier.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tier0 => "Tier 0 — O(1) RoaringBitmap & CSR Dictionary Indexes",
+            Self::Tier1 => "Tier 1 — O(1) Per-Cluster Header Arena",
+            Self::Tier2 => "Tier 2 — Member Alignment & Length Metadata",
+            Self::Tier3a => {
+                "Tier 3A — SoA Quantized Biophysics, Terminal Windows & 1D PROSITE Motifs"
+            }
+            Self::Tier3b => {
+                "Tier 3B — Companion .p3d 3D Structure, DSSP, 3Di, Hinge & Triad Geometry"
+            }
+        }
+    }
+}
+
+/// Returns the static MCP `resources/list` discovery payload (`< 4,096 B`, `INV-MCP-CATALOG-RESOURCES`).
+#[must_use]
+pub fn list_resources_payload() -> Value {
+    json!({
+        "resources": [
+            {
+                "uri": "pvault://catalog/presets",
+                "name": "Scientific Query Playbook (@preset:<id>)",
+                "mimeType": "application/json",
+                "description": "30 categorized scientific & protein-engineering WHERE presets (@preset:cytosolic_cys_free, @preset:ploop_ntpase_walker_ab, etc.). Read 'pvault://catalog/presets/<category_or_id>' for full WHERE clauses."
+            },
+            {
+                "uri": "pvault://catalog/motifs/curated",
+                "name": "Curated Named Motifs (@<motif>)",
+                "mimeType": "application/json",
+                "description": "92 curated biological, catalytic, cofactor, liability, cleavage, trafficking, SLiM, and 3Di motifs (@walker_a, @n_glycosylation, @zinc_finger_c2h2, @tev_protease). Read 'pvault://catalog/motifs/curated/<category>' for patterns."
+            },
+            {
+                "uri": "pvault://catalog/motifs/prosite/1",
+                "name": "Official ExPASy PROSITE Motifs (Pages 1..=53)",
+                "mimeType": "application/json",
+                "description": "1,304 official ExPASy prosite.dat TYPE=PATTERN motifs (@PS00001..@PS60032 or @<PROSITE_ID>), paginated at 25 entries/page via 'pvault://catalog/motifs/prosite/<page>'."
+            },
+            {
+                "uri": "pvault://catalog/motifs/lookup/walker",
+                "name": "Named Motif & PROSITE Search (pvault://catalog/motifs/lookup/<query>)",
+                "mimeType": "application/json",
+                "description": "Resolve or search any @motif handle, PROSITE accession (@PSxxxxx), or keyword via 'pvault://catalog/motifs/lookup/<query>'."
+            },
+            {
+                "uri": "pvault://schema/where-dsl",
+                "name": "4-Tier WHERE DSL Field, Unit & Operator Reference",
+                "mimeType": "application/json",
+                "description": "Complete 39-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
+            },
+            {
+                "uri": "pvault://schema/prosite-and-3di",
+                "name": "PROSITE Pattern Syntax & Foldseek 3Di Structural Alphabet",
+                "mimeType": "application/json",
+                "description": "Authoritative PROSITE/ELM pattern token syntax ([ABC], {DEF}, x(n,m), <, >) and the 20-state Foldseek 3Di structural alphabet (A..=T) mapped to 3D backbone geometry."
+            },
+            {
+                "uri": "pvault://schema/sort-and-projections",
+                "name": "Sort Orders, Field Projections (include) & Bulk Exports (output_path)",
+                "mimeType": "application/json",
+                "description": "Valid sort_by enums for sequence/cluster queries, O(1) quantized Section 6 vs .pvpack include projections, and wide .tsv/.jsonl/.fasta output_path exports."
+            },
+            {
+                "uri": "pvault://guides/workflows",
+                "name": "Multi-Tool Agent Playbooks & Handle Chaining",
+                "mimeType": "application/json",
+                "description": "Canonical multi-step recipes chaining pvault_search_homologs -> @h_xxxx -> pvault_filter_metadata -> pvault_inspect_cluster / pvault_evaluate_construct / pvault_materialize_msa."
+            }
+        ]
+    })
+}
+
+/// Returns the static MCP `resources/templates/list` RFC 6570 URI template discovery payload (`< 4,096 B`, `INV-MCP-CATALOG-RESOURCES`).
+#[must_use]
+pub fn list_resource_templates_payload() -> Value {
+    json!({
+        "resourceTemplates": [
+            {
+                "uriTemplate": "pvault://catalog/presets/{category_or_id}",
+                "name": "Playbook Presets by Category, Preset ID, or Keyword",
+                "mimeType": "application/json",
+                "description": "Fetch full WHERE expressions for a category (construct_engineering, catalytic_motifs, cofactor_and_metal_3d, structural_hinge_and_3d, domain_architecture, taxonomic_comparative) or single preset ID."
+            },
+            {
+                "uriTemplate": "pvault://catalog/motifs/curated/{category}",
+                "name": "Curated Named Motifs by Category",
+                "mimeType": "application/json",
+                "description": "Fetch curated @<motif> patterns for a category (catalytic, cofactor_metal, construct_liability, protease_cleavage, trafficking, degron_slim, structural_3di)."
+            },
+            {
+                "uriTemplate": "pvault://catalog/motifs/prosite/{page}",
+                "name": "ExPASy PROSITE Motifs Page (1..=53)",
+                "mimeType": "application/json",
+                "description": "Fetch page {page} (1..=53, 25 entries/page) of the 1,304 official ExPASy prosite.dat TYPE=PATTERN catalog."
+            },
+            {
+                "uriTemplate": "pvault://catalog/motifs/lookup/{query}",
+                "name": "Search or Resolve Named Motif / PROSITE Handle",
+                "mimeType": "application/json",
+                "description": "Search all 1,396 curated + ExPASy PROSITE motifs by @handle, PSxxxxx accession, or substring keyword."
+            },
+            {
+                "uriTemplate": "pvault://schema/where-dsl/{tier}",
+                "name": "WHERE DSL Fields & Examples by Execution Tier",
+                "mimeType": "application/json",
+                "description": "Inspect detailed field definitions, numeric units/ranges, and example predicates for a specific tier (tier0, tier1, tier2, tier3a, tier3b)."
+            }
+        ]
+    })
+}
+
+/// Resolves an MCP `resources/read` URI (`pvault://catalog/...`, `pvault://schema/...`, `pvault://guides/...`)
+/// into a bounded (`< 4,096 B`) JSON payload (`INV-MCP-CATALOG-RESOURCES`).
+pub fn read_resource_payload(raw_uri: &str) -> anyhow::Result<Value> {
+    let uri = raw_uri.trim();
+    let payload_json = if let Some(rest) = uri.strip_prefix("pvault://catalog/") {
+        dispatch_catalog_resource(rest)?
+    } else if let Some(rest) = uri.strip_prefix("pvault://schema/") {
+        dispatch_schema_resource(rest)?
+    } else if let Some(rest) = uri.strip_prefix("pvault://guides/") {
+        dispatch_guides_resource(rest)?
+    } else {
+        anyhow::bail!(
+            "Unknown MCP resource URI '{uri}'. Supported prefixes: 'pvault://catalog/presets', 'pvault://catalog/motifs/curated', 'pvault://catalog/motifs/prosite/<page>', 'pvault://catalog/motifs/lookup/<query>', 'pvault://schema/where-dsl', 'pvault://schema/prosite-and-3di', 'pvault://schema/sort-and-projections', 'pvault://guides/workflows'"
+        );
+    };
+
+    let text = serde_json::to_string(&payload_json)?;
+    Ok(json!({
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text
+            }
+        ]
+    }))
+}
+
+fn dispatch_catalog_resource(rest: &str) -> anyhow::Result<Value> {
+    let (path, query_str) = rest.split_once('?').unwrap_or((rest, ""));
+    let query_param = query_str
+        .split('&')
+        .find_map(|kv| {
+            kv.strip_prefix("q=")
+                .or_else(|| kv.strip_prefix("category="))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if path == "presets" || path.starts_with("presets/") {
+        let sub = path
+            .strip_prefix("presets/")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(query_param);
+        Ok(read_presets_resource(sub))
+    } else if path == "motifs/curated" || path.starts_with("motifs/curated/") {
+        let sub = path
+            .strip_prefix("motifs/curated/")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(query_param);
+        read_curated_motifs_resource(sub)
+    } else if let Some(page_str) = path.strip_prefix("motifs/prosite/") {
+        read_prosite_page_resource(page_str)
+    } else if let Some(lookup_q) = path.strip_prefix("motifs/lookup/") {
+        Ok(read_motif_lookup_resource(lookup_q))
+    } else {
+        anyhow::bail!(
+            "Unknown catalog resource path '{path}'. Supported: 'presets', 'motifs/curated', 'motifs/prosite/<page>', 'motifs/lookup/<query>'"
+        )
+    }
+}
+
+fn dispatch_schema_resource(rest: &str) -> anyhow::Result<Value> {
+    let (path, _) = rest.split_once('?').unwrap_or((rest, ""));
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed == "where-dsl" {
+        Ok(read_where_dsl_overview())
+    } else if let Some(tier_str) = trimmed.strip_prefix("where-dsl/") {
+        read_where_dsl_tier(tier_str)
+    } else if trimmed == "prosite-and-3di" {
+        Ok(read_prosite_and_3di_schema())
+    } else if trimmed == "sort-and-projections" {
+        Ok(read_sort_and_projections_schema())
+    } else {
+        anyhow::bail!(
+            "Unknown schema resource path '{trimmed}'. Supported: 'where-dsl', 'where-dsl/<tier0..tier3b>', 'prosite-and-3di', 'sort-and-projections'"
+        )
+    }
+}
+
+fn dispatch_guides_resource(rest: &str) -> anyhow::Result<Value> {
+    let (path, _) = rest.split_once('?').unwrap_or((rest, ""));
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed == "workflows" {
+        Ok(read_workflows_guide())
+    } else {
+        anyhow::bail!("Unknown guides resource path '{trimmed}'. Supported: 'workflows'")
+    }
+}
+
+fn read_presets_resource(selector: Option<&str>) -> Value {
+    use pvault_query::dsl::{
+        QueryPresetCategory, SCIENTIFIC_QUERY_PLAYBOOK, resolve_query_preset, search_query_presets,
+    };
+
+    if let Some(sel) = selector {
+        if let Some(cat) = QueryPresetCategory::parse(sel) {
+            let items: Vec<Value> = search_query_presets(None, Some(cat))
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "handle": p.handle,
+                        "title": p.title,
+                        "where": p.where_expr,
+                        "sort": p.recommended_sort,
+                    })
+                })
+                .collect();
+            json!({
+                "category": cat.as_str(),
+                "label": cat.label(),
+                "presets": items,
+            })
+        } else if let Ok(p) = resolve_query_preset(sel) {
+            json!(p.to_dto())
+        } else {
+            let items: Vec<Value> = search_query_presets(Some(sel), None)
+                .into_iter()
+                .take(10)
+                .map(|p| {
+                    json!({
+                        "handle": p.handle,
+                        "category": p.category.as_str(),
+                        "title": p.title,
+                        "where": p.where_expr,
+                    })
+                })
+                .collect();
+            json!({ "query": sel, "matches": items })
+        }
+    } else {
+        let mut by_cat = serde_json::Map::new();
+        for cat in QueryPresetCategory::ALL {
+            let list: Vec<Value> = SCIENTIFIC_QUERY_PLAYBOOK
+                .iter()
+                .filter(|p| p.category == cat)
+                .map(|p| json!({ "handle": format!("@preset:{}", p.id), "title": p.title }))
+                .collect();
+            by_cat.insert(cat.as_str().to_owned(), Value::Array(list));
+        }
+        json!({
+            "total_presets": SCIENTIFIC_QUERY_PLAYBOOK.len(),
+            "usage": "Use '@preset:<id>' in any WHERE clause (e.g. '@preset:cytosolic_cys_free AND tax_id = 9606') or read 'pvault://catalog/presets/<category_or_id>' for full WHERE expressions.",
+            "categories": by_cat,
+        })
+    }
+}
+
+fn read_curated_motifs_resource(cat_str: Option<&str>) -> anyhow::Result<Value> {
+    use pvault_query::prosite::{CURATED_MOTIFS, MotifCategory};
+
+    if let Some(raw_cat) = cat_str {
+        let Some(cat) = MotifCategory::parse(raw_cat) else {
+            anyhow::bail!(
+                "Unknown motif category '{raw_cat}'. Valid categories: catalytic, cofactor_metal, construct_liability, protease_cleavage, trafficking, degron_slim, structural_3di"
+            );
+        };
+        let items: Vec<Value> = CURATED_MOTIFS
+            .iter()
+            .filter(|m| m.category == cat)
+            .map(|m| {
+                json!({
+                    "handle": format!("@{}", m.id),
+                    "name": m.name,
+                    "pattern": m.pattern,
+                    "prosite": m.prosite_accession,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "category": cat.as_str(),
+            "label": cat.label(),
+            "count": items.len(),
+            "motifs": items,
+        }))
+    } else {
+        let mut by_cat = serde_json::Map::new();
+        for cat in MotifCategory::ALL_CURATED {
+            let handles: Vec<Value> = CURATED_MOTIFS
+                .iter()
+                .filter(|m| m.category == cat)
+                .map(|m| Value::String(format!("@{}", m.id)))
+                .collect();
+            by_cat.insert(cat.as_str().to_owned(), Value::Array(handles));
+        }
+        Ok(json!({
+            "total_curated": CURATED_MOTIFS.len(),
+            "usage": "Use \"motif = '@<id>'\" (or \"motif_3di = '@3di_<id>'\") in WHERE/search, or read 'pvault://catalog/motifs/curated/<category>' for full patterns.",
+            "by_category": by_cat,
+        }))
+    }
+}
+
+fn read_prosite_page_resource(page_str: &str) -> anyhow::Result<Value> {
+    use pvault_query::prosite::PROSITE_MOTIFS;
+
+    let page: usize = page_str.trim().parse::<usize>().map_err(|_| {
+        anyhow::anyhow!("Invalid PROSITE page number '{page_str}' (expected 1..=53)")
+    })?;
+    let page_size = 25usize;
+    let total = PROSITE_MOTIFS.len();
+    let total_pages = total.div_ceil(page_size);
+    if page == 0 || page > total_pages {
+        anyhow::bail!("PROSITE page {page} out of range (valid: 1..={total_pages})");
+    }
+    let start = (page - 1) * page_size;
+    let end = (start + page_size).min(total);
+    let items: Vec<Value> = PROSITE_MOTIFS[start..end]
+        .iter()
+        .map(|e| {
+            json!({
+                "ac": format!("@{}", e.accession),
+                "id": format!("@{}", e.id),
+                "pa": e.pattern,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "page": page,
+        "total_pages": total_pages,
+        "total_prosite_motifs": total,
+        "motifs": items,
+    }))
+}
+
+fn read_motif_lookup_resource(lookup_q: &str) -> Value {
+    use pvault_query::prosite::{resolve_named_motif, search_motif_catalog};
+
+    let q = lookup_q.trim();
+    let exact = resolve_named_motif(q)
+        .ok()
+        .map(pvault_query::prosite::ResolvedNamedMotif::to_dto);
+    let page = search_motif_catalog(Some(q), None, None, 0, 12);
+    let matches: Vec<Value> = page
+        .motifs
+        .into_iter()
+        .map(|m| {
+            json!({
+                "handle": m.handle,
+                "id": m.id,
+                "alt": m.secondary_id,
+                "name": m.name,
+                "pattern": m.pattern,
+                "category": m.category,
+            })
+        })
+        .collect();
+    json!({
+        "query": q,
+        "total_matches": page.total_matches,
+        "exact": exact,
+        "matches": matches,
+    })
+}
+
+fn read_where_dsl_overview() -> Value {
+    json!({
+        "total_fields": 39,
+        "boolean_combinators": ["AND", "OR", "NOT", "!", "( ... )", "clusters_of(<expr>)"],
+        "operators": {
+            "numeric": ["=", "!=", "<", "<=", ">", ">=", "IN a..b", "BETWEEN a AND b"],
+            "string_and_set": ["=", "!=", "~= (contains)", "^= (starts_with)", "STARTS_WITH", "IN ('a', 'b')"]
+        },
+        "handle_and_catalog_composition": {
+            "session_handle": "@h_0001 AND plddt >= 85",
+            "playbook_preset": "@preset:cytosolic_cys_free AND tax_id = 9606",
+            "named_1d_motif": "motif = '@walker_a' AND motif != '@n_glycosylation'",
+            "named_3di_motif": "motif_3di = '@3di_rossmann_bab'"
+        },
+        "tiers": {
+            "tier0": {
+                "uri": "pvault://schema/where-dsl/tier0",
+                "cost": "O(1) RoaringBitmap & CSR indexes",
+                "fields": ["tax_id", "clade", "species", "family", "family_id", "cluster_id", "seq_id", "accession", "gene", "description", "pe", "reviewed", "has_3d", "tier", "arch", "ec", "location"]
+            },
+            "tier1": {
+                "uri": "pvault://schema/where-dsl/tier1",
+                "cost": "O(1) per-cluster metadata arena",
+                "fields": ["cluster_size", "centroid_len", "conserved_pct"]
+            },
+            "tier2": {
+                "uri": "pvault://schema/where-dsl/tier2",
+                "cost": "Per-member alignment & length",
+                "fields": ["len", "pct_id", "cov", "is_centroid"]
+            },
+            "tier3a": {
+                "uri": "pvault://schema/where-dsl/tier3a",
+                "cost": "SIMD SoA biophysics, terminal windows & 1D PROSITE",
+                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280", "fcr", "max_hydro_19", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)"]
+            },
+            "tier3b": {
+                "uri": "pvault://schema/where-dsl/tier3b",
+                "cost": "Companion .p3d structure, DSSP, 3Di, hinge & triad",
+                "fields": ["plddt", "min_plddt", "resolution", "source", "license", "cofactor", "conformations", "helix_pct", "sheet_pct", "coil_pct", "motif_3di", "hinge_residues", "hinge_rmsd", "triad"]
+            }
+        }
+    })
+}
+
+fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
+    let Some(tier) = WhereDslTier::parse(tier_str) else {
+        anyhow::bail!(
+            "Unknown WHERE DSL tier '{tier_str}'. Valid tiers: tier0, tier1, tier2, tier3a, tier3b"
+        );
+    };
+    let payload = match tier {
+        WhereDslTier::Tier0 => json!({
+            "tier": tier.as_str(),
+            "label": tier.label(),
+            "fields": [
+                { "name": "tax_id", "type": "u32", "ops": "=, !=, IN (...)", "example": "tax_id IN (9606, 10090)" },
+                { "name": "clade", "type": "str|u32", "ops": "=, !=", "example": "clade = 'Bacteria' OR clade = 2" },
+                { "name": "species", "type": "str", "ops": "=, !=, ~=, ^=", "example": "species ~= 'Thermus'" },
+                { "name": "family", "type": "str", "ops": "=, !=, ^=, IN (...)", "example": "family = 'PF00069'" },
+                { "name": "family_id", "type": "u32", "ops": "=, !=, IN a..b", "example": "family_id = 0" },
+                { "name": "cluster_id", "type": "u32", "ops": "=, !=, IN a..b, IN (...)", "example": "cluster_id IN 0..50" },
+                { "name": "seq_id", "type": "u32", "ops": "=, !=, IN a..b, IN (...)", "example": "seq_id IN 0..1000" },
+                { "name": "accession", "type": "str", "ops": "=, !=, ^=, ~=, IN (...)", "example": "accession ^= 'P00533'" },
+                { "name": "gene", "type": "str", "ops": "=, !=, ^=, IN (...)", "example": "gene = 'EGFR'" },
+                { "name": "description", "type": "str", "ops": "=, !=, ~=, ^=", "example": "description ~= 'kinase'" },
+                { "name": "pe", "type": "u8 (1..5)", "ops": "=, <=, IN a..b", "example": "pe <= 2 (experimental evidence)" },
+                { "name": "reviewed", "type": "bool", "ops": "=", "example": "reviewed = true (Swiss-Prot)" },
+                { "name": "has_3d", "type": "bool", "ops": "=", "example": "has_3d = true" },
+                { "name": "tier", "type": "enum", "ops": "=", "example": "tier = 'seed' | 'full'" },
+                { "name": "arch", "type": "str", "ops": "=, ~=, ^=", "example": "arch = 'SH2~SH3_1~Pkinase'" },
+                { "name": "ec", "type": "str", "ops": "=, ^=, IN (...)", "example": "ec ^= '2.7.11.'" },
+                { "name": "location", "type": "str", "ops": "=, !=, ~=, IN (...)", "example": "location = 'Cytoplasm'" }
+            ]
+        }),
+        WhereDslTier::Tier1 => json!({
+            "tier": tier.as_str(),
+            "label": tier.label(),
+            "fields": [
+                { "name": "cluster_size", "type": "u32", "unit": "members", "example": "cluster_size >= 100" },
+                { "name": "centroid_len", "type": "u32", "unit": "residues", "example": "centroid_len IN 150..450" },
+                { "name": "conserved_pct", "type": "f32 (0..100)", "unit": "% columns >=70% conserved", "example": "conserved_pct >= 25.0" }
+            ]
+        }),
+        WhereDslTier::Tier2 => json!({
+            "tier": tier.as_str(),
+            "label": tier.label(),
+            "fields": [
+                { "name": "len", "type": "u32", "unit": "ungapped residues", "example": "len IN 100..450" },
+                { "name": "pct_id", "type": "f32 (0..100)", "unit": "% identity to centroid", "example": "pct_id >= 40.0" },
+                { "name": "cov", "type": "f32 (0..100)", "unit": "% centroid coverage", "example": "cov >= 80.0" },
+                { "name": "is_centroid", "type": "bool", "unit": "cluster representative", "example": "is_centroid = true" }
+            ]
+        }),
+        WhereDslTier::Tier3a => json!({
+            "tier": tier.as_str(),
+            "label": tier.label(),
+            "fields": [
+                { "name": "pi", "scale": "0.0..14.0", "desc": "Isoelectric point (avoid 6.5..7.5 for cytosolic solubility)", "example": "pi IN 5.0..6.5" },
+                { "name": "charge", "scale": "f32", "desc": "Net charge at pH 7.4", "example": "charge <= -2.0" },
+                { "name": "gravy", "scale": "-4.5..4.5", "desc": "Kyte-Doolittle hydropathy (< 0 hydrophilic)", "example": "gravy < -0.2" },
+                { "name": "max_hydro_19", "scale": "-4.5..4.5", "desc": "Peak 19-residue sliding window GRAVY (>= 1.6 indicates TM helix)", "example": "max_hydro_19 < 1.2" },
+                { "name": "cys / cys_pct", "scale": "u32 / 0..100", "desc": "Cysteine count or percentage", "example": "cys = 0" },
+                { "name": "trp_tyr / a280", "scale": "u32 / f32", "desc": "Trp+Tyr count and specific UV280 extinction", "example": "trp_tyr >= 2 AND a280 >= 0.8" },
+                { "name": "aromatic_pct / aliphatic_index", "scale": "0..100 / 0..200", "desc": "Aromatic % and Ikai thermostability index", "example": "aliphatic_index >= 85.0" },
+                { "name": "seq_entropy / fcr / pro / mw", "scale": "bits / 0..1 / u32 / Da", "desc": "Shannon complexity (>=3.2 non-LCR), fraction charged, Pro count, Da mass", "example": "seq_entropy >= 3.2 AND fcr <= 0.35" },
+                { "name": "n_term_gravy(W) / c_term_gravy(W) / n_term_charge(W) / c_term_charge(W)", "scale": "W in 8..=64 (default 20)", "desc": "Terminal window GRAVY or charge", "example": "n_term_gravy(20) >= 1.4 AND c_term_gravy(16) < 0.0" },
+                { "name": "motif", "scale": "PROSITE or @<motif>", "desc": "1D sequence pattern or named catalog handle", "example": "motif = '@walker_a' AND motif != '@n_glycosylation'" }
+            ]
+        }),
+        WhereDslTier::Tier3b => json!({
+            "tier": tier.as_str(),
+            "label": tier.label(),
+            "fields": [
+                { "name": "plddt / min_plddt", "scale": "0.0..100.0", "desc": "Mean or minimum residue pLDDT confidence", "example": "plddt >= 85.0 AND min_plddt >= 70.0" },
+                { "name": "resolution", "scale": "Angstroms", "desc": "Experimental crystallographic/cryo-EM resolution", "example": "resolution <= 2.0" },
+                { "name": "source / license", "scale": "enum", "desc": "source = 'pdb'|'afdb', license = 'cc_by'|'pd'", "example": "source = 'pdb'" },
+                { "name": "cofactor", "scale": "PDB het_id", "desc": "Bound ligand/metal code (ZN, MG, MN, FE, SF4, HEM, ATP, NAD, FAD, PLP)", "example": "cofactor = 'ZN'" },
+                { "name": "helix_pct / sheet_pct / coil_pct", "scale": "0.0..100.0", "desc": "DSSP secondary structure percentages", "example": "helix_pct >= 50.0 AND coil_pct <= 25.0" },
+                { "name": "conformations / hinge_residues / hinge_rmsd", "scale": "u32 / u32 / Angstroms", "desc": "Multi-conformer ensemble count and conformational hinge metrics", "example": "conformations >= 2 AND hinge_rmsd >= 1.8" },
+                { "name": "motif_3di", "scale": "3Di pattern or @3di_<id>", "desc": "Foldseek 20-state (A..=T) structural motif", "example": "motif_3di = '@3di_rossmann_bab'" },
+                { "name": "triad", "scale": "3D constellation", "desc": "Pairwise C_beta distance constraints in Angstroms", "example": "triad = 'S-H:2.5..5.5, H-D:2.5..5.0'" }
+            ]
+        }),
+    };
+    Ok(payload)
+}
+
+fn read_prosite_and_3di_schema() -> Value {
+    json!({
+        "prosite_syntax": {
+            "rules": [
+                { "token": "A-C-D or ACD", "meaning": "Exact amino acid or 3Di state sequence (hyphens optional)" },
+                { "token": "x or .", "meaning": "Any single residue / 3Di state" },
+                { "token": "[LIVM]", "meaning": "Any state inside brackets" },
+                { "token": "{P} or [^P]", "meaning": "Any state EXCEPT those inside braces" },
+                { "token": "x(3) or x(2,4)", "meaning": "Exact (3) or bounded range (2..=4) repetition quantifier" },
+                { "token": "< or ^", "meaning": "N-terminal anchor" },
+                { "token": "> or $", "meaning": "C-terminal anchor" }
+            ],
+            "anti_hallucination_note": "Never use PCRE '.*' or '+' quantifiers; use 'x(min,max)' instead. For motif_3di, only letters A..=T (plus wildcard x) are valid."
+        },
+        "foldseek_3di_alphabet_a_to_t": {
+            "valid_letters": "A B C D E F G H I J K L M N O P Q R S T (20 states; U, V, W, Y, Z are INVALID in 3Di)",
+            "geometric_groups": {
+                "alpha_helical_core": ["D (canonical right-handed alpha-helix core)", "L (helical N/C cap & compact helix interaction)", "Q (helical bundle packing)", "R (curved/kinked alpha-helix)"],
+                "beta_strand_sheet": ["C (antiparallel beta-sheet core)", "E (extended parallel/antiparallel beta-strand)", "I (buried hydrophobic beta-strand)", "F (edge beta-strand)", "H (twisted beta-sheet)"],
+                "turns_loops_and_coils": ["P (tight beta-turn / hairpin)", "T (helix-to-strand transition turn)", "G (glycine-rich / flexible loop)", "N (exposed polar loop)", "S (solvent-exposed coil)", "A, B, J, K, M, O (tertiary loop/packing microstates)"]
+            },
+            "curated_3di_handles": [
+                "@3di_alpha_helix_run",
+                "@3di_beta_hairpin",
+                "@3di_helix_turn_helix",
+                "@3di_rossmann_bab",
+                "@3di_tim_barrel_repeat",
+                "@3di_ig_beta_sandwich",
+                "@3di_coiled_coil_heptad",
+                "@3di_beta_propeller_blade"
+            ]
+        }
+    })
+}
+
+fn read_sort_and_projections_schema() -> Value {
+    json!({
+        "sort_by_values": {
+            "sequence_mode": [
+                "seq_id (fastest O(1) bitmap iteration default)",
+                "length_desc / length_asc",
+                "pct_id_desc (alignment identity to cluster centroid)",
+                "plddt_desc / plddt_asc (.p3d confidence)",
+                "resolution_asc (.p3d experimental resolution)",
+                "gravy_asc / gravy_desc (hydrophilicity / hydropathy)",
+                "pi_asc / pi_desc (isoelectric point)",
+                "charge_asc / charge_desc (net charge at pH 7.4)",
+                "tm_proxy_desc (thermostability / aliphatic proxy)",
+                "shannon_entropy_desc (sequence complexity)",
+                "cys_asc (lowest cysteine count first)"
+            ],
+            "cluster_group_mode": [
+                "cluster_size_desc (largest families first)",
+                "matched_seq_count_desc (most matching members first)",
+                "centroid_len_desc / centroid_len_asc",
+                "conserved_pct_desc"
+            ]
+        },
+        "include_projections": {
+            "pvault_filter_metadata": {
+                "default_omitted": "Returns narrow core row (seq_id, accession, cluster_id, length, tax_id) at ~100 B/row with zero .pvpack decompression.",
+                "biophysics": "Reads O(1) quantized Section 6 SoaBiophysView metrics (pi, charge, gravy, cys, max_hydro_19, etc.).",
+                "sequence": "Decodes full amino-acid sequence from rANS .pvpack delta slab.",
+                "description": "Decompresses Zstd HeaderPage description string.",
+                "histograms": "Includes corpus-wide length, pI, GRAVY, and taxonomy facet distributions."
+            },
+            "pvault_lookup_accession": {
+                "default": "Always includes full untruncated sequence inline (with automatic exact -> UniProt stem fallback).",
+                "optional_include": ["biophysics", "cluster_delta"]
+            }
+        },
+        "wide_file_exports": {
+            "parameter": "output_path (*.tsv, *.jsonl, *.fasta)",
+            "supported_tools": ["pvault_lookup_accession", "pvault_filter_metadata", "pvault_search_homologs"],
+            "behavior": "Exports up to 5,000 complete records directly to disk (stdio) or returns a /result/download/{ticket_id} URL (HTTP) without consuming LLM context tokens."
+        }
+    })
+}
+
+fn read_workflows_guide() -> Value {
+    json!({
+        "workflows": [
+            {
+                "id": "soluble_homolog_replacement",
+                "title": "1. Soluble & Expressible Homolog Replacement",
+                "steps": [
+                    "Step 1: Call pvault_search_homologs(query='<target_seq>', mode='homolog_align', min_identity_pct=30) -> returns session handle '@h_0001'.",
+                    "Step 2: Call pvault_filter_metadata(where='@h_0001 AND @preset:ecoli_soluble_workhorse AND motif != \\'@n_glycosylation\\'', sort_by='gravy_asc', include=['biophysics']) -> ranks soluble, tag-ready homologs and returns '@h_0002'.",
+                    "Step 3: Call pvault_measure_3d_geometry(seq_id=<top_hit_seq_id>) to verify active-site 3D constellation and pLDDT."
+                ]
+            },
+            {
+                "id": "zero_shot_construct_audit_and_dms",
+                "title": "2. Zero-Shot Construct Fitness Audit, Epistasis & Windowed DMS",
+                "steps": [
+                    "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
+                    "Step 2: Call pvault_inspect_cluster(cluster_id=<cid>, include_epistasis=true) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
+                    "Step 3: Call pvault_evaluate_construct(cluster_id=<cid>, construct_seq='<engineered_seq>', scan_mutagenesis_span=[col_start, col_end], include_epistasis=true) -> audit ΔE fitness penalties and rank compensatory rescue mutations."
+                ]
+            },
+            {
+                "id": "colabfold_multimer_and_filtered_msa",
+                "title": "3. Filtered Clade A3M & ColabFold Multimer MSA Synthesis",
+                "steps": [
+                    "Step 1: Narrow a family to high-confidence 3D or taxonomic members via pvault_filter_metadata(where='family = \\'PF00069\\' AND @preset:active_protein_kinases_hrd_dfg') -> '@h_0003'.",
+                    "Step 2 (Monomer A3M): Call pvault_materialize_msa(handle_id_or_cluster_id='@h_0003', max_sequences=512, sdp_rules='189=D', output_path='/tmp/kinase_active.a3m').",
+                    "Step 3 (Hetero-Multimer): Call pvault_materialize_msa(fasta_query='>ChainA\\n...\\n>ChainB\\n...', mode='all', pairing_strategy='operon', output_path='/tmp/multimer.tar.gz')."
+                ]
+            }
+        ]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MAX_MCP_RESPONSE_BYTES;
+    use crate::protocol::JsonRpcResponse;
+    use pvault_query::dsl::QueryPresetCategory;
+    use pvault_query::prosite::MotifCategory;
+
+    #[test]
+    fn test_all_mcp_resources_and_templates_documented_in_mcp_server_md() {
+        let mcp_doc = include_str!("../../../docs/mcp-server.md");
+        let resources = list_resources_payload()["resources"]
+            .as_array()
+            .expect("resources array")
+            .clone();
+        assert_eq!(resources.len(), 8);
+        for res in &resources {
+            let uri = res["uri"].as_str().expect("resource uri");
+            assert!(
+                mcp_doc.contains(uri),
+                "MCP resource URI '{uri}' is missing from pvault/docs/mcp-server.md"
+            );
+        }
+
+        let templates = list_resource_templates_payload()["resourceTemplates"]
+            .as_array()
+            .expect("resourceTemplates array")
+            .clone();
+        assert_eq!(templates.len(), 5);
+        for tmpl in &templates {
+            let uri_tmpl = tmpl["uriTemplate"].as_str().expect("uriTemplate");
+            assert!(
+                mcp_doc.contains(uri_tmpl),
+                "MCP resource template '{uri_tmpl}' is missing from pvault/docs/mcp-server.md"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_catalog_and_schema_resources_strictly_under_4096_bytes() {
+        for payload in [list_resources_payload(), list_resource_templates_payload()] {
+            let resp = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: json!(1),
+                result: Some(payload),
+                error: None,
+            };
+            let encoded = serde_json::to_string(&resp).unwrap();
+            assert!(
+                encoded.len() <= MAX_MCP_RESPONSE_BYTES,
+                "Discovery response size {} > {MAX_MCP_RESPONSE_BYTES}",
+                encoded.len()
+            );
+        }
+
+        let mut uris = vec![
+            "pvault://catalog/presets".to_string(),
+            "pvault://catalog/presets/cytosolic_cys_free".to_string(),
+            "pvault://catalog/presets/kinase".to_string(),
+            "pvault://catalog/motifs/curated".to_string(),
+            "pvault://catalog/motifs/lookup/walker".to_string(),
+            "pvault://catalog/motifs/lookup/zinc".to_string(),
+            "pvault://catalog/motifs/lookup/@PS00028".to_string(),
+            "pvault://schema/where-dsl".to_string(),
+            "pvault://schema/prosite-and-3di".to_string(),
+            "pvault://schema/sort-and-projections".to_string(),
+            "pvault://guides/workflows".to_string(),
+        ];
+        for cat in QueryPresetCategory::ALL {
+            uris.push(format!("pvault://catalog/presets/{}", cat.as_str()));
+        }
+        for cat in MotifCategory::ALL_CURATED {
+            uris.push(format!("pvault://catalog/motifs/curated/{}", cat.as_str()));
+        }
+        for tier in WhereDslTier::ALL {
+            uris.push(format!("pvault://schema/where-dsl/{}", tier.as_str()));
+        }
+        for page in 1..=53 {
+            uris.push(format!("pvault://catalog/motifs/prosite/{page}"));
+        }
+
+        for uri in uris {
+            let payload = read_resource_payload(&uri)
+                .unwrap_or_else(|e| panic!("Failed to read resource {uri}: {e}"));
+            let resp = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: json!(1),
+                result: Some(payload),
+                error: None,
+            };
+            let encoded = serde_json::to_string(&resp).unwrap();
+            assert!(
+                encoded.len() <= MAX_MCP_RESPONSE_BYTES,
+                "Resource '{uri}' JSON-RPC frame size {} exceeds {MAX_MCP_RESPONSE_BYTES} B",
+                encoded.len()
+            );
+        }
+
+        // Verify deterministic errors on invalid URIs / parameters
+        assert!(read_resource_payload("pvault://unknown/foo").is_err());
+        assert!(read_resource_payload("pvault://catalog/motifs/prosite/0").is_err());
+        assert!(read_resource_payload("pvault://catalog/motifs/prosite/54").is_err());
+        assert!(read_resource_payload("pvault://schema/where-dsl/tier99").is_err());
+        assert!(read_resource_payload("pvault://guides/unknown").is_err());
+    }
+}

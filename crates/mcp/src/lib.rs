@@ -14,6 +14,7 @@
 pub mod compaction;
 pub mod handle_store;
 pub mod protocol;
+pub mod resources;
 pub mod tools;
 
 pub use compaction::{MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES, ToolEnvelopeMode};
@@ -25,7 +26,10 @@ pub use protocol::{
 };
 pub use pvault_query::service::StoredEnsemble3D;
 
-use crate::protocol::{list_resources_payload, list_tools_payload, read_resource_payload};
+use crate::protocol::{
+    list_resource_templates_payload, list_resources_payload, list_tools_payload,
+    read_resource_payload,
+};
 use pvault_core::types::{ByteBudget, ItemCountCeiling};
 use pvault_query::dsl::{FieldPredicate, FilterExpr};
 use pvault_query::reader::ClusterSelector;
@@ -455,6 +459,15 @@ impl<S: VaultStorage> McpServer<S> {
                     jsonrpc: "2.0".to_string(),
                     id: req.id,
                     result: Some(list_resources_payload()),
+                    error: None,
+                };
+                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
+            }
+            "resources/templates/list" => {
+                let resp = JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: req.id,
+                    result: Some(list_resource_templates_payload()),
                     error: None,
                 };
                 compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)

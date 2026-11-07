@@ -68,13 +68,45 @@ Point any Streamable HTTP MCP client at `/mcp` (or `/api/v1/mcp`):
 
 ---
 
-## 4. Exposed MCP Catalog Resources (`resources/list` & `resources/read`)
+## 4. Exposed MCP Resources (`resources/list`, `resources/templates/list` & `resources/read`)
 
-To keep the 8-tool `tools/list` schema compact (`< 8 KiB`), `pvault-mcp` exposes its embedded **Named Motif Catalog (`@<motif>`)** and **Scientific Query Playbook (`@preset:<id>`)** via standard MCP `resources/list` and `resources/read` calls (each bounded `< 4,096 B`):
+To keep the 8-tool `tools/list` schema compact (`< 8 KiB`), `pvault-mcp` exposes its embedded **Named Motif Catalog (`@<motif>`)**, **Scientific Query Playbook (`@preset:<id>`)**, **4-Tier `WHERE` DSL Schema**, **PROSITE / Foldseek `3Di` Alphabet**, **Sort/Projection Guide**, and **Multi-Tool Agent Playbooks** via standard MCP `resources/list`, `resources/templates/list`, and `resources/read` calls (each strictly bounded `< 4,096 B` under `INV-5.1` & `INV-MCP-CATALOG-RESOURCES`):
+
+### Static Discovery Resources (`resources/list`)
 
 | Resource URI | Content |
 | :--- | :--- |
-| `pvault://catalog/presets` | Lists all 30 `@preset:<id>` Scientific Query Playbook presets grouped by category (`construct_engineering`, `catalytic_motifs`, `cofactor_and_metal_3d`, `structural_hinge_and_3d`, `domain_architecture`, `taxonomic_comparative`). Read `pvault://catalog/presets/<category_or_id>` for full `WHERE` expressions. |
-| `pvault://catalog/motifs/curated` | Lists all 92 curated `@<motif>` short aliases and patterns grouped across 7 biological/engineering categories (`catalytic`, `cofactor_metal`, `construct_liability`, `protease_cleavage`, `trafficking`, `degron_slim`, `structural_3di`). |
-| `pvault://catalog/motifs/prosite/<page>` | Paginated slices (`page = 1..=53`, 25 entries/page) of the 1,304 official ExPASy `prosite.dat` `TYPE=PATTERN` motifs (`@PS00001`..`@PS60032` and `@<PROSITE_ID>`). |
-| `pvault://catalog/motifs/lookup/<query>` | Resolves an exact `@<motif>` / `@PSxxxxx` handle or searches across all 1,396 curated + PROSITE motifs by keyword. |
+| `pvault://catalog/presets` | Lists all 30 `@preset:<id>` Scientific Query Playbook presets grouped across 6 categories (`construct_engineering`, `catalytic_motifs`, `cofactor_and_metal_3d`, `structural_hinge_and_3d`, `domain_architecture`, `taxonomic_comparative`). |
+| `pvault://catalog/motifs/curated` | Lists all 92 curated `@<motif>` short aliases grouped across 7 biological/engineering categories (`catalytic`, `cofactor_metal`, `construct_liability`, `protease_cleavage`, `trafficking`, `degron_slim`, `structural_3di`). |
+| `pvault://catalog/motifs/prosite/1` | Page 1 (`1..=53`, 25 entries/page) of the 1,304 official ExPASy `prosite.dat` `TYPE=PATTERN` motifs (`@PS00001`..`@PS60032` and `@<PROSITE_ID>`). |
+| `pvault://catalog/motifs/lookup/walker` | Example keyword/handle search across all 1,396 curated + ExPASy PROSITE motifs. |
+| `pvault://schema/where-dsl` | Complete 39-field SQL-style `WHERE` DSL reference across Tiers 0–3B (canonical field names, operators, and `@h_xxxx` / `@preset:` / `@motif` composition). |
+| `pvault://schema/prosite-and-3di` | Authoritative PROSITE/ELM pattern token syntax (`[ABC]`, `{DEF}`, `x(n,m)`, `<`, `>`) and the 20-state Foldseek `3Di` structural alphabet (`A..=T`) mapped to 3D backbone geometry. |
+| `pvault://schema/sort-and-projections` | Valid `sort_by` enums for sequence/cluster modes, $O(1)$ quantized Section 6 vs `.pvpack` `include` projections, and wide `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
+| `pvault://guides/workflows` | Canonical 3-step multi-tool agent recipes chaining `pvault_search_homologs` $\rightarrow$ `@h_xxxx` $\rightarrow$ `pvault_filter_metadata` $\rightarrow$ `pvault_inspect_cluster` / `pvault_evaluate_construct` / `pvault_materialize_msa`. |
+
+### Parameterized URI Templates (`resources/templates/list`)
+
+| URI Template | Description |
+| :--- | :--- |
+| `pvault://catalog/presets/{category_or_id}` | Fetch full `WHERE` expressions and recommended sort orders for a category (`construct_engineering`, `catalytic_motifs`, etc.), single preset ID (`cytosolic_cys_free`), or keyword. |
+| `pvault://catalog/motifs/curated/{category}` | Fetch full PROSITE/3Di patterns and names for a curated category (`catalytic`, `cofactor_metal`, `construct_liability`, `protease_cleavage`, `trafficking`, `degron_slim`, `structural_3di`). |
+| `pvault://catalog/motifs/prosite/{page}` | Fetch page `{page}` (`1..=53`, 25 entries/page) of the 1,304 official ExPASy `prosite.dat` `TYPE=PATTERN` catalog. |
+| `pvault://catalog/motifs/lookup/{query}` | Resolve an exact `@<motif>` / `@PSxxxxx` handle or search all 1,396 curated + PROSITE motifs by keyword. |
+| `pvault://schema/where-dsl/{tier}` | Inspect detailed field definitions, numeric units/ranges, and example predicates for a specific execution tier (`tier0`, `tier1`, `tier2`, `tier3a`, `tier3b`). |
+
+---
+
+## 5. Canonical Multi-Tool Agent Playbooks (`pvault://guides/workflows`)
+
+1. **Soluble & Expressible Homolog Replacement**:
+   - Call `pvault_search_homologs(query="<seq>", mode="homolog_align", min_identity_pct=30)` $\rightarrow$ returns session handle `@h_0001`.
+   - Call `pvault_filter_metadata(where="@h_0001 AND @preset:ecoli_soluble_workhorse AND motif != '@n_glycosylation'", sort_by="gravy_asc", include=["biophysics"])` $\rightarrow$ ranks soluble, tag-ready homologs (`@h_0002`).
+   - Call `pvault_measure_3d_geometry(seq_id=<top_seq_id>)` to verify active-site 3D constellation geometry and pLDDT.
+2. **Zero-Shot Construct Fitness Audit, Epistasis & Windowed DMS**:
+   - Call `pvault_lookup_accession(query="<uniprot_id>")` to obtain `cluster_id` and the wild-type sequence.
+   - Call `pvault_inspect_cluster(cluster_id=<cid>, include_epistasis=true)` to inspect conserved columns, Shannon entropy, and top $\text{MI}_{\text{APC}}$ epistatic couplings.
+   - Call `pvault_evaluate_construct(cluster_id=<cid>, construct_seq="<engineered_seq>", scan_mutagenesis_span=[col_start, col_end], include_epistasis=true)` to audit $\Delta E$ fitness and rank compensatory second-site rescue mutations.
+3. **Filtered Clade `.a3m` & ColabFold Multimer MSA Synthesis**:
+   - Narrow a family via `pvault_filter_metadata(where="family = 'PF00069' AND @preset:active_protein_kinases_hrd_dfg")` $\rightarrow$ `@h_0003`.
+   - Materialize a filtered monomer `.a3m` via `pvault_materialize_msa(handle_id_or_cluster_id="@h_0003", max_sequences=512, sdp_rules="189=D", output_path="/tmp/kinase_active.a3m")` or synthesize a paired hetero-multimer `.tar.gz` via `fasta_query` + `pairing_strategy="operon"`.
