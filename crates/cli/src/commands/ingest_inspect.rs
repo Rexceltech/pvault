@@ -141,6 +141,44 @@ fn discover_reference_file(
     None
 }
 
+fn auto_load_reference_table(
+    explicit_speclist: Option<&Path>,
+    explicit_sprot_dat: Option<&Path>,
+    output_dir: &Path,
+) -> anyhow::Result<Vec<pvault_core::types::OwnedInputArtifact>> {
+    let speclist_path = discover_reference_file(
+        explicit_speclist,
+        output_dir,
+        &[".reference/speclist.txt", "speclist.txt"],
+    );
+    let sprot_dat_path = discover_reference_file(
+        explicit_sprot_dat,
+        output_dir,
+        &[
+            ".reference/uniprot_sprot.dat.gz",
+            "uniprot_sprot.dat.gz",
+            ".reference/uniprot_sprot.dat",
+            "uniprot_sprot.dat",
+        ],
+    );
+    if speclist_path.is_some() || sprot_dat_path.is_some() {
+        let ref_table = UniProtReferenceTable::load_from_paths(
+            speclist_path.as_deref(),
+            sprot_dat_path.as_deref(),
+        )?;
+        println!(
+            "Loaded UniProt reference table: {} organism codes, {} Swiss-Prot entries",
+            ref_table.mnemonic_count(),
+            ref_table.record_count()
+        );
+        let arts = ref_table.artifacts().to_vec();
+        set_global_uniprot_reference(Some(Arc::new(ref_table)));
+        Ok(arts)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn refresh_sibling_tax_pvtax(output_path: &Path) {
     let output_dir = output_path
         .parent()
@@ -209,34 +247,11 @@ pub(crate) fn cmd_ingest(
     if args.no_reference_join {
         set_global_uniprot_reference(None);
     } else {
-        let speclist_path = discover_reference_file(
+        prov.reference_artifacts = auto_load_reference_table(
             args.speclist.as_deref(),
-            spool_dir,
-            &[".reference/speclist.txt", "speclist.txt"],
-        );
-        let sprot_dat_path = discover_reference_file(
             args.uniprot_dat.as_deref(),
             spool_dir,
-            &[
-                ".reference/uniprot_sprot.dat.gz",
-                "uniprot_sprot.dat.gz",
-                ".reference/uniprot_sprot.dat",
-                "uniprot_sprot.dat",
-            ],
-        );
-        if speclist_path.is_some() || sprot_dat_path.is_some() {
-            let ref_table = UniProtReferenceTable::load_from_paths(
-                speclist_path.as_deref(),
-                sprot_dat_path.as_deref(),
-            )?;
-            println!(
-                "Loaded UniProt reference table: {} organism codes, {} Swiss-Prot entries",
-                ref_table.mnemonic_count(),
-                ref_table.record_count()
-            );
-            prov.reference_artifacts = ref_table.artifacts().to_vec();
-            set_global_uniprot_reference(Some(Arc::new(ref_table)));
-        }
+        )?;
     }
 
     let t0 = Instant::now();
@@ -395,6 +410,12 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
         error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
         ..P3dIngestOptions::default()
     };
+    let out_dir = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _ = auto_load_reference_table(None, None, out_dir)?;
     let t0 = Instant::now();
     let stats = ingest_3d_paths(&args.input, &args.output, &options)?;
     refresh_sibling_p3d_join_sidecars(&args.output);
@@ -447,6 +468,12 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
 }
 
 pub(crate) fn cmd_merge_3d(args: &Merge3dArgs, compute_threads: usize) -> anyhow::Result<()> {
+    let out_dir = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _ = auto_load_reference_table(None, None, out_dir)?;
     let t0 = Instant::now();
     let options = P3dIngestOptions {
         exclude_source: args

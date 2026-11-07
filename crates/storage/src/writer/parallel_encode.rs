@@ -224,6 +224,30 @@ pub fn partition_work_balanced_stripes(
 }
 
 #[inline]
+fn apply_reference_entry(
+    pre: &mut PreDecomposedMemberMeta,
+    tid: &mut Option<TaxId>,
+    entry: &crate::metadata::UniProtRefRecord,
+) {
+    pre.reviewed = true;
+    if pre.pe == ProteinExistence::Unknown && entry.pe != ProteinExistence::Unknown {
+        pre.pe = entry.pe;
+    }
+    if pre.gene_symbol.is_none() {
+        pre.gene_symbol = entry.gene_symbol;
+    }
+    if pre.ec.is_none() {
+        pre.ec = entry.ec;
+    }
+    if pre.locations.is_empty() {
+        pre.locations = entry.locations;
+    }
+    if tid.is_none() {
+        *tid = entry.tax_id;
+    }
+}
+
+#[inline]
 fn append_member_header_and_digest(
     cluster: &IngestCluster,
     member: &IngestMember,
@@ -237,28 +261,12 @@ fn append_member_header_and_digest(
         Some(rt) => rt.normalize_sprot_accession(&member.accession),
         None => std::borrow::Cow::Borrowed(member.accession.as_str()),
     };
-    let (mut pre, resolved_tax_id) = match member.pre_meta {
+    let (mut pre, mut resolved_tax_id) = match member.pre_meta {
         Some(mut pre) => {
             let mut tid = member.tax_id;
             if let Some(rt) = ref_table.as_deref() {
                 if let Some(entry) = rt.lookup_member(&norm_acc, &member.description) {
-                    pre.reviewed = true;
-                    if pre.pe == ProteinExistence::Unknown && entry.pe != ProteinExistence::Unknown
-                    {
-                        pre.pe = entry.pe;
-                    }
-                    if pre.gene_symbol.is_none() {
-                        pre.gene_symbol = entry.gene_symbol;
-                    }
-                    if pre.ec.is_none() {
-                        pre.ec = entry.ec;
-                    }
-                    if pre.locations.is_empty() {
-                        pre.locations = entry.locations;
-                    }
-                    if tid.is_none() {
-                        tid = entry.tax_id;
-                    }
+                    apply_reference_entry(&mut pre, &mut tid, entry);
                 }
                 if tid.is_none() {
                     let sp_slice = norm_acc
@@ -277,6 +285,14 @@ fn append_member_header_and_digest(
             member.tax_id,
         ),
     };
+    if m_idx == 0
+        && !pre.reviewed
+        && !cluster.family_accession.is_empty()
+        && let Some(rt) = ref_table.as_deref()
+        && let Some(entry) = rt.lookup_by_token(&cluster.family_accession)
+    {
+        apply_reference_entry(&mut pre, &mut resolved_tax_id, entry);
+    }
     if !cluster.family_id_name.is_empty()
         && cluster.family_id_name != cluster.family_accession
         && (pre.gene_symbol.is_none()
