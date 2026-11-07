@@ -2,7 +2,9 @@
 
 use core::num::NonZeroU32;
 use pvault_core::types::{ClusterId, FamilyId, PfamTier, ProteinExistence, SeqId, TaxId};
-use pvault_storage::metadata::{FamilyMappingMode, MonotonicRunBitmap, RoaringKeyRange};
+use pvault_storage::metadata::{
+    DescriptionScanTerm, FamilyMappingMode, MonotonicRunBitmap, RoaringKeyRange,
+};
 use roaring::{MultiOps, RoaringBitmap};
 
 use crate::dsl::ast::{
@@ -1336,12 +1338,13 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
         let meta = self.reader().metadata();
-        let (pos_sp, polarity, is_non_empty_pattern) = match sp {
+        let (pos_sp, pos_term, polarity, is_non_empty_pattern) = match sp {
             StringMatchPredicate::Exact { pattern, polarity } => (
                 StringMatchPredicate::Exact {
                     pattern: pattern.clone(),
                     polarity: PredicatePolarity::Positive,
                 },
+                DescriptionScanTerm::exact(pattern, false),
                 *polarity,
                 !pattern.is_empty(),
             ),
@@ -1350,6 +1353,7 @@ impl<S: VaultStorage> VaultService<S> {
                     prefix: prefix.clone(),
                     polarity: PredicatePolarity::Positive,
                 },
+                DescriptionScanTerm::prefix(prefix, false),
                 *polarity,
                 !prefix.is_empty(),
             ),
@@ -1358,6 +1362,7 @@ impl<S: VaultStorage> VaultService<S> {
                     needle: needle.clone(),
                     polarity: PredicatePolarity::Positive,
                 },
+                DescriptionScanTerm::contains(needle, false),
                 *polarity,
                 !needle.is_empty(),
             ),
@@ -1366,6 +1371,7 @@ impl<S: VaultStorage> VaultService<S> {
                     values: values.clone(),
                     polarity: PredicatePolarity::Positive,
                 },
+                DescriptionScanTerm::in_set(values, false),
                 *polarity,
                 values.iter().any(|v| !v.is_empty()),
             ),
@@ -1382,9 +1388,8 @@ impl<S: VaultStorage> VaultService<S> {
                 );
             }
         }
-        let pos_bm = meta.scan_description_with_candidates(req_bloom, cands_for_scan, |desc| {
-            pos_sp.matches_str(desc)
-        })?;
+        let pos_bm =
+            meta.scan_description_with_candidates(req_bloom, cands_for_scan, &[pos_term])?;
         Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
     }
 
@@ -1406,10 +1411,26 @@ impl<S: VaultStorage> VaultService<S> {
                 );
             }
         }
+        let terms: Vec<DescriptionScanTerm> = fused
+            .preds
+            .iter()
+            .map(|p| match p {
+                StringMatchPredicate::Exact { pattern, polarity } => {
+                    DescriptionScanTerm::exact(pattern, *polarity == PredicatePolarity::Negated)
+                }
+                StringMatchPredicate::Prefix { prefix, polarity } => {
+                    DescriptionScanTerm::prefix(prefix, *polarity == PredicatePolarity::Negated)
+                }
+                StringMatchPredicate::Contains { needle, polarity } => {
+                    DescriptionScanTerm::contains(needle, *polarity == PredicatePolarity::Negated)
+                }
+                StringMatchPredicate::InSet { values, polarity } => {
+                    DescriptionScanTerm::in_set(values, *polarity == PredicatePolarity::Negated)
+                }
+            })
+            .collect();
         let matched =
-            meta.scan_description_with_candidates(fused.required_bloom, cands_for_scan, |desc| {
-                fused.preds.iter().all(|p| p.matches_str(desc))
-            })?;
+            meta.scan_description_with_candidates(fused.required_bloom, cands_for_scan, &terms)?;
         Ok(match candidates {
             Some(c) => c & &matched,
             None => matched,

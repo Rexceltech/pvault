@@ -26,8 +26,8 @@ pub use builder::{
 };
 pub use csr::{CsrStringSpool, ZeroCopyStringTable};
 pub use index::{
-    DecodedAccessionStemEntry, MetadataIndex, MetadataMadviseSpans, RoaringKeyRange,
-    SeqTaxRankCache, SortedStemJoinCursor, SpeciesNamespacePresence, TaxRankCount,
+    DecodedAccessionStemEntry, DescriptionScanTerm, MetadataIndex, MetadataMadviseSpans,
+    RoaringKeyRange, SeqTaxRankCache, SortedStemJoinCursor, SpeciesNamespacePresence, TaxRankCount,
     TaxonSummaryEntry, TaxonomicSummary, UniProtPipePrefixPresence, UniRef100PrefixPresence,
 };
 pub use merge::{

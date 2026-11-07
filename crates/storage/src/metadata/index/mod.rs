@@ -10,6 +10,7 @@ pub use crate::metadata::accession::{
 };
 pub use crate::metadata::csr::ZeroCopyStringTable;
 pub use cursor::SortedStemJoinCursor;
+pub use scans::DescriptionScanTerm;
 pub use tax_summary::{
     SuperkingdomRankLut, SuperkingdomSlot, TaxRankCount, TaxonSummaryEntry, TaxonomicSummary,
 };
@@ -1429,6 +1430,48 @@ impl MetadataIndex {
         Some((bucket_idx, slot_in_bucket))
     }
 
+    #[inline]
+    pub(in crate::metadata) fn resolve_accession_slot_into(
+        &self,
+        bucket_idx: usize,
+        target_slot: usize,
+        out: &mut String,
+    ) -> bool {
+        out.clear();
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |i: usize| self.data.species_dict.get(raw_all, i);
+        let mut resolved = false;
+        self.scan_bucket_raw(bucket_idx, target_slot + 1, |slot, stem_bytes, raw_slot| {
+            if slot == target_slot {
+                crate::metadata::accession::format_decoded_accession_slot(
+                    stem_bytes, raw_slot, sp_lookup, out,
+                );
+                resolved = true;
+                false
+            } else {
+                true
+            }
+        });
+        resolved
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn resolve_accession_into(
+        &self,
+        seq_id: SeqId,
+        out: &mut String,
+    ) -> bool {
+        out.clear();
+        let idx = seq_id.get() as usize;
+        if idx >= self.data.num_seqs as usize {
+            return false;
+        }
+        let Some((bucket_idx, target_slot)) = self.seq_to_acc_slot_entry(idx) else {
+            return false;
+        };
+        self.resolve_accession_slot_into(bucket_idx, target_slot, out)
+    }
+
     /// Reconstructs the exact accession string for `seq_id` in $O(1)$ time (`< 500 ns`) directly
     /// from `seq_to_acc_slot` and `acc_bucket_arena` without touching `HeaderPages` (`INV-P2-PROSE-DESC`).
     pub fn get_accession(&self, seq_id: SeqId) -> anyhow::Result<String> {
@@ -1439,30 +1482,15 @@ impl MetadataIndex {
         let (bucket_idx, target_slot) = self
             .seq_to_acc_slot_entry(idx)
             .ok_or_else(|| anyhow::anyhow!("Missing seq_to_acc_slot for SeqId {}", seq_id.get()))?;
-        let raw_all = &self.data.raw_bytes[..];
-        let sp_lookup = |i: usize| self.data.species_dict.get(raw_all, i);
-        let mut resolved = None;
-        self.scan_bucket_raw(bucket_idx, target_slot + 1, |slot, stem_bytes, raw_slot| {
-            if slot == target_slot {
-                let mut full_str = String::with_capacity(32);
-                crate::metadata::accession::format_decoded_accession_slot(
-                    stem_bytes,
-                    raw_slot,
-                    sp_lookup,
-                    &mut full_str,
-                );
-                resolved = Some(full_str);
-                false
-            } else {
-                true
-            }
-        });
-        resolved.ok_or_else(|| {
-            anyhow::anyhow!(
+        let mut full_str = String::with_capacity(32);
+        if self.resolve_accession_slot_into(bucket_idx, target_slot, &mut full_str) {
+            Ok(full_str)
+        } else {
+            anyhow::bail!(
                 "Failed to decode accession slot {target_slot} in bucket {bucket_idx} for SeqId {}",
                 seq_id.get()
             )
-        })
+        }
     }
 
     /// Decompresses the 128-sequence prose header page for `seq_id` and returns its description string
@@ -1596,6 +1624,16 @@ impl MetadataIndex {
         let rank_idx = self.seq_tax_rank_idx(seq_id.get())?;
         let raw = self.tax_dir_entry(rank_idx)?.key_id;
         Some((TaxId::new(raw)?, Some(rank_idx)))
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn seq_tax_organism_bytes(&self, seq_id: SeqId) -> Option<&[u8]> {
+        let rank_idx = self.seq_tax_rank_idx(seq_id.get())?;
+        let bytes = self
+            .data
+            .tax_organism_names
+            .get_bytes(&self.data.raw_bytes[..], rank_idx)?;
+        (!bytes.is_empty()).then_some(bytes)
     }
 
     /// Returns the `TaxId` for `seq_id` in $O(1)$ time (niche-optimized 4-byte `Option<TaxId>`).
@@ -3157,7 +3195,7 @@ mod tests {
         let unpruned_desc_hits = bench_idx.scan_description_with_candidates(
             HeaderPageTrigramBloom256::ZERO,
             None,
-            |d| d.to_ascii_uppercase().contains("TYROSINE KINASE"),
+            &[DescriptionScanTerm::contains("TYROSINE KINASE", false)],
         )?;
         let unpruned_desc_us = t2.elapsed().as_micros();
 

@@ -7,7 +7,9 @@ use crate::metadata::accession::{
     RawAccessionSlotRef, RawDecodedSlot, accession_stem_with_species_bytes, cmp_short_ascii_slices,
     cmp_stem_and_species_bytes, decode_raw_accession_slot, format_decoded_accession_slot,
 };
-use crate::metadata::page_slot_codec::{REP_ID_EXACT_SENTINEL_BYTE, REP_ID_STRIPPED_SENTINEL_BYTE};
+use crate::metadata::page_slot_codec::{
+    REP_ID_EXACT_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE, TAX_ORGANISM_SENTINEL_BYTE,
+};
 use crate::metadata::{
     ACC_BUCKET_SIZE, HeaderPageTrigramBloom256, SuperblockIdx, SuperblockProbeOutcome,
     ascii_upper_trigram_mask_64, ascii_upper_trigram_mask_256, insert_range_non_run,
@@ -64,8 +66,501 @@ fn contains_with_underscore_at(haystack: &[u8], needle: &[u8], underscore_pos: u
 }
 
 #[inline]
-fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    contains_ascii_case_insensitive_bytes(haystack.as_bytes(), needle.as_bytes())
+fn contains_upper_needle(haystack: &[u8], needle_upper: &[u8]) -> bool {
+    let n = needle_upper.len();
+    if n == 0 {
+        return true;
+    }
+    let Some(max_start) = haystack.len().checked_sub(n) else {
+        return false;
+    };
+    let first_u = needle_upper[0];
+    let first_l = first_u.to_ascii_lowercase();
+    if n == 1 {
+        return haystack.iter().any(|&b| b == first_u || b == first_l);
+    }
+    let last_u = needle_upper[n - 1];
+    let last_l = last_u.to_ascii_lowercase();
+    let mid_needle = &needle_upper[1..n - 1];
+    let mut i = 0usize;
+    while i <= max_start {
+        let b0 = haystack[i];
+        if b0 == first_u || b0 == first_l {
+            let b_last = haystack[i + n - 1];
+            if (b_last == last_u || b_last == last_l)
+                && haystack[i + 1..i + n - 1].eq_ignore_ascii_case(mid_needle)
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ContainsIsolationMode {
+    BoundarySpanning,
+    IsolatedSingleToken,
+    IsolatedMultiToken,
+}
+
+impl ContainsIsolationMode {
+    #[inline]
+    fn classify(needle_upper: &[u8]) -> Self {
+        let (Some(&first), Some(&last)) = (needle_upper.first(), needle_upper.last()) else {
+            return Self::BoundarySpanning;
+        };
+        if first.is_ascii_whitespace() || last.is_ascii_whitespace() || first.is_ascii_digit() {
+            return Self::BoundarySpanning;
+        }
+        if needle_upper
+            .iter()
+            .any(|&b| b == b'=' || (1..=4).contains(&b))
+        {
+            return Self::BoundarySpanning;
+        }
+        let mut has_whitespace = false;
+        for tok in needle_upper.split(u8::is_ascii_whitespace) {
+            if tok.is_empty() {
+                has_whitespace = true;
+                continue;
+            }
+            if tok.len() < needle_upper.len() {
+                has_whitespace = true;
+            }
+            if tok.iter().all(u8::is_ascii_digit)
+                || tok == b"N"
+                || (tok.len() <= b"TAXID".len() && b"TAXID".windows(tok.len()).any(|w| w == tok))
+                || (tok.len() <= b"REPID".len() && b"REPID".windows(tok.len()).any(|w| w == tok))
+            {
+                return Self::BoundarySpanning;
+            }
+        }
+        if has_whitespace {
+            Self::IsolatedMultiToken
+        } else {
+            Self::IsolatedSingleToken
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DescriptionScanKind {
+    Contains {
+        needle_upper: Vec<u8>,
+        acc_bloom64: u64,
+        mode: ContainsIsolationMode,
+    },
+    Prefix {
+        prefix_upper: Vec<u8>,
+    },
+    Exact {
+        pattern_upper: Vec<u8>,
+    },
+    InSet {
+        values_upper: Vec<Vec<u8>>,
+    },
+}
+
+/// Compiled single-term description predicate for zero-allocation `HeaderPage` scanning
+/// (`INV-DESC-COMPONENT-ISOLATED-ZERO-COPY`, `INV-DESC-LAZY-REPID-NO-GATHER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DescriptionScanTerm {
+    kind: DescriptionScanKind,
+    negated: bool,
+}
+
+impl DescriptionScanTerm {
+    /// Constructs a case-insensitive substring (`description ~= needle` / `description !~= needle`) term.
+    #[inline]
+    #[must_use]
+    pub fn contains(needle: &str, negated: bool) -> Self {
+        let needle_upper: Vec<u8> = needle.bytes().map(|b| b.to_ascii_uppercase()).collect();
+        let acc_bloom64 = ascii_upper_trigram_mask_64(&needle_upper);
+        let mode = ContainsIsolationMode::classify(&needle_upper);
+        Self {
+            kind: DescriptionScanKind::Contains {
+                needle_upper,
+                acc_bloom64,
+                mode,
+            },
+            negated,
+        }
+    }
+
+    /// Constructs a case-insensitive prefix (`description ^= prefix` / `description !^= prefix`) term.
+    #[inline]
+    #[must_use]
+    pub fn prefix(prefix: &str, negated: bool) -> Self {
+        let prefix_upper = prefix.bytes().map(|b| b.to_ascii_uppercase()).collect();
+        Self {
+            kind: DescriptionScanKind::Prefix { prefix_upper },
+            negated,
+        }
+    }
+
+    /// Constructs a case-insensitive exact (`description = pattern` / `description != pattern`) term.
+    #[inline]
+    #[must_use]
+    pub fn exact(pattern: &str, negated: bool) -> Self {
+        let pattern_upper = pattern.bytes().map(|b| b.to_ascii_uppercase()).collect();
+        Self {
+            kind: DescriptionScanKind::Exact { pattern_upper },
+            negated,
+        }
+    }
+
+    /// Constructs a case-insensitive discrete set (`description IN (...)` / `description NOT IN (...)`) term.
+    #[inline]
+    #[must_use]
+    pub fn in_set(values: &[String], negated: bool) -> Self {
+        let values_upper = values
+            .iter()
+            .map(|v| v.bytes().map(|b| b.to_ascii_uppercase()).collect())
+            .collect();
+        Self {
+            kind: DescriptionScanKind::InSet { values_upper },
+            negated,
+        }
+    }
+
+    #[inline]
+    fn matches_empty(&self) -> bool {
+        let raw = match &self.kind {
+            DescriptionScanKind::Contains { needle_upper, .. } => needle_upper.is_empty(),
+            DescriptionScanKind::Prefix { prefix_upper } => prefix_upper.is_empty(),
+            DescriptionScanKind::Exact { pattern_upper } => pattern_upper.is_empty(),
+            DescriptionScanKind::InSet { values_upper } => values_upper.iter().any(Vec::is_empty),
+        };
+        if self.negated { !raw } else { raw }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct SlotSentinels(u8);
+
+impl SlotSentinels {
+    const HAS_TAX: u8 = 1 << 0;
+    const REP_EXACT: u8 = 1 << 1;
+    const REP_STRIPPED: u8 = 1 << 2;
+    const NON_TERMINAL_REP: u8 = 1 << 3;
+
+    #[inline]
+    fn scan(desc_slice: &[u8]) -> Self {
+        let mut bits = 0u8;
+        for (idx, &b) in desc_slice.iter().enumerate() {
+            if b.wrapping_sub(1) < 4 {
+                if b == TAX_ORGANISM_SENTINEL_BYTE || b == TAX_N1_ORGANISM_SENTINEL_BYTE {
+                    bits |= Self::HAS_TAX;
+                } else if (bits & (Self::REP_EXACT | Self::REP_STRIPPED)) == 0 {
+                    if b == REP_ID_EXACT_SENTINEL_BYTE {
+                        bits |= Self::REP_EXACT;
+                    } else {
+                        bits |= Self::REP_STRIPPED;
+                    }
+                    if idx + 1 < desc_slice.len() {
+                        bits |= Self::NON_TERMINAL_REP;
+                    }
+                }
+            }
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    const fn has_any(self) -> bool {
+        self.0 != 0
+    }
+
+    #[inline]
+    const fn has_tax(self) -> bool {
+        (self.0 & Self::HAS_TAX) != 0
+    }
+
+    #[inline]
+    const fn has_rep(self) -> bool {
+        (self.0 & (Self::REP_EXACT | Self::REP_STRIPPED)) != 0
+    }
+
+    #[inline]
+    const fn is_rep_stripped(self) -> bool {
+        (self.0 & Self::REP_STRIPPED) != 0
+    }
+
+    #[inline]
+    const fn has_non_terminal_rep(self) -> bool {
+        (self.0 & Self::NON_TERMINAL_REP) != 0
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct SurvivingHeaderPage {
+    page_idx: usize,
+    slot_mask: [u64; 2],
+}
+
+impl SurvivingHeaderPage {
+    #[inline]
+    const fn full_mask_for_len(slot_count: usize) -> [u64; 2] {
+        if slot_count >= 128 {
+            [u64::MAX, u64::MAX]
+        } else if slot_count > 64 {
+            [u64::MAX, (1u64 << (slot_count - 64)) - 1]
+        } else if slot_count == 64 {
+            [u64::MAX, 0]
+        } else if slot_count > 0 {
+            [(1u64 << slot_count) - 1, 0]
+        } else {
+            [0, 0]
+        }
+    }
+
+    #[inline]
+    fn resolved_slot_mask(
+        self,
+        page_range: core::ops::Range<u32>,
+        base_candidates: Option<&RoaringBitmap>,
+    ) -> [u64; 2] {
+        if self.slot_mask != [0, 0] {
+            return self.slot_mask;
+        }
+        let Some(cands) = base_candidates else {
+            return Self::full_mask_for_len((page_range.end - page_range.start) as usize);
+        };
+        let mut mask = [0u64; 2];
+        for (slot, raw_id) in page_range.enumerate() {
+            if cands.contains(raw_id) {
+                mask[slot >> 6] |= 1u64 << (slot & 63);
+            }
+        }
+        mask
+    }
+}
+
+#[inline]
+const fn max_slot_in_mask(slot_mask: [u64; 2]) -> usize {
+    if slot_mask[1] != 0 {
+        127 - (slot_mask[1].leading_zeros() as usize)
+    } else if slot_mask[0] != 0 {
+        63 - (slot_mask[0].leading_zeros() as usize)
+    } else {
+        0
+    }
+}
+
+struct PageScanScratch {
+    acc_buf: String,
+    expanded_desc: String,
+}
+
+impl PageScanScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            acc_buf: String::with_capacity(32),
+            expanded_desc: String::with_capacity(256),
+        }
+    }
+}
+
+struct SlotEvalState<'a> {
+    seq_id: SeqId,
+    raw_desc: &'a str,
+    sentinels: Option<SlotSentinels>,
+    org_resolved: Option<&'a [u8]>,
+    resolved_flags: u8,
+}
+
+impl<'a> SlotEvalState<'a> {
+    const FLAG_ACC_RESOLVED: u8 = 1 << 0;
+    const FLAG_EXPANDED_RESOLVED: u8 = 1 << 1;
+    const FLAG_ORG_RESOLVED: u8 = 1 << 2;
+
+    #[inline]
+    const fn new(seq_id: SeqId, raw_desc: &'a str) -> Self {
+        Self {
+            seq_id,
+            raw_desc,
+            sentinels: None,
+            org_resolved: None,
+            resolved_flags: 0,
+        }
+    }
+
+    #[inline]
+    fn sentinels(&mut self) -> SlotSentinels {
+        *self
+            .sentinels
+            .get_or_insert_with(|| SlotSentinels::scan(self.raw_desc.as_bytes()))
+    }
+
+    #[inline]
+    fn organism_bytes(&mut self, index: &'a MetadataIndex) -> Option<&'a [u8]> {
+        if (self.resolved_flags & Self::FLAG_ORG_RESOLVED) == 0 {
+            self.org_resolved = index.seq_tax_organism_bytes(self.seq_id);
+            self.resolved_flags |= Self::FLAG_ORG_RESOLVED;
+        }
+        self.org_resolved
+    }
+
+    #[inline]
+    fn expanded_description<'b>(
+        &mut self,
+        index: &MetadataIndex,
+        scratch: &'b mut PageScanScratch,
+    ) -> &'b str
+    where
+        'a: 'b,
+    {
+        let sents = self.sentinels();
+        if !sents.has_any() {
+            return self.raw_desc;
+        }
+        if (self.resolved_flags & Self::FLAG_EXPANDED_RESOLVED) == 0 {
+            if sents.has_rep() && (self.resolved_flags & Self::FLAG_ACC_RESOLVED) == 0 {
+                let _ = index.resolve_accession_into(self.seq_id, &mut scratch.acc_buf);
+                self.resolved_flags |= Self::FLAG_ACC_RESOLVED;
+            }
+            let acc_str = if sents.has_rep() {
+                scratch.acc_buf.as_str()
+            } else {
+                ""
+            };
+            let _ = index.expand_seq_description_into(
+                self.seq_id,
+                acc_str,
+                self.raw_desc,
+                &mut scratch.expanded_desc,
+            );
+            self.resolved_flags |= Self::FLAG_EXPANDED_RESOLVED;
+        }
+        scratch.expanded_desc.as_str()
+    }
+
+    #[inline]
+    fn rep_id_contains_needle(
+        &mut self,
+        index: &MetadataIndex,
+        acc_bloom64: u64,
+        needle_upper: &[u8],
+        acc_buf: &mut String,
+    ) -> bool {
+        let sents = self.sentinels();
+        if !sents.has_rep() {
+            return false;
+        }
+        if (self.resolved_flags & Self::FLAG_ACC_RESOLVED) == 0 {
+            let Some((bucket_idx, target_slot)) =
+                index.seq_to_acc_slot_entry(self.seq_id.get() as usize)
+            else {
+                return false;
+            };
+            if (index.bucket_trigram_bloom(bucket_idx) & acc_bloom64) != acc_bloom64 {
+                return false;
+            }
+            let _ = index.resolve_accession_slot_into(bucket_idx, target_slot, acc_buf);
+            self.resolved_flags |= Self::FLAG_ACC_RESOLVED;
+        }
+        let acc_str = acc_buf.as_str();
+        let rep_val = if sents.is_rep_stripped() {
+            acc_str
+                .strip_prefix("UniRef100_")
+                .or_else(|| acc_str.strip_prefix("UniRef90_"))
+                .or_else(|| acc_str.strip_prefix("UniRef50_"))
+                .unwrap_or(acc_str)
+        } else {
+            acc_str
+        };
+        contains_upper_needle(rep_val.as_bytes(), needle_upper)
+    }
+
+    #[inline]
+    fn eval_term(
+        &mut self,
+        index: &'a MetadataIndex,
+        term: &DescriptionScanTerm,
+        scratch: &mut PageScanScratch,
+    ) -> bool {
+        let desc_slice = self.raw_desc.as_bytes();
+        let raw_hit = match &term.kind {
+            DescriptionScanKind::Contains {
+                needle_upper,
+                acc_bloom64,
+                mode,
+            } => {
+                if needle_upper.is_empty() {
+                    true
+                } else if *mode == ContainsIsolationMode::BoundarySpanning {
+                    let exp = self.expanded_description(index, scratch);
+                    contains_upper_needle(exp.as_bytes(), needle_upper)
+                } else if contains_upper_needle(desc_slice, needle_upper) {
+                    true
+                } else {
+                    let sents = self.sentinels();
+                    if !sents.has_any() {
+                        false
+                    } else if *mode == ContainsIsolationMode::IsolatedMultiToken
+                        && sents.has_non_terminal_rep()
+                    {
+                        let exp = self.expanded_description(index, scratch);
+                        contains_upper_needle(exp.as_bytes(), needle_upper)
+                    } else {
+                        let tax_hit = sents.has_tax()
+                            && self
+                                .organism_bytes(index)
+                                .is_some_and(|org| contains_upper_needle(org, needle_upper));
+                        tax_hit
+                            || (*mode == ContainsIsolationMode::IsolatedSingleToken
+                                && sents.has_rep()
+                                && self.rep_id_contains_needle(
+                                    index,
+                                    *acc_bloom64,
+                                    needle_upper,
+                                    &mut scratch.acc_buf,
+                                ))
+                    }
+                }
+            }
+            DescriptionScanKind::Prefix { prefix_upper } => {
+                if prefix_upper.is_empty() {
+                    true
+                } else if desc_slice.len() >= prefix_upper.len()
+                    && !desc_slice[..prefix_upper.len()]
+                        .iter()
+                        .any(|&b| b.wrapping_sub(1) < 4)
+                {
+                    starts_with_ascii_case_insensitive_bytes(desc_slice, prefix_upper)
+                } else if !self.sentinels().has_any() {
+                    false
+                } else {
+                    let exp = self.expanded_description(index, scratch);
+                    starts_with_ascii_case_insensitive_bytes(exp.as_bytes(), prefix_upper)
+                }
+            }
+            DescriptionScanKind::Exact { pattern_upper } => {
+                if self.sentinels().has_any() {
+                    let exp = self.expanded_description(index, scratch);
+                    exp.as_bytes().eq_ignore_ascii_case(pattern_upper)
+                } else {
+                    desc_slice.eq_ignore_ascii_case(pattern_upper)
+                }
+            }
+            DescriptionScanKind::InSet { values_upper } => {
+                if self.sentinels().has_any() {
+                    let exp = self.expanded_description(index, scratch);
+                    values_upper
+                        .iter()
+                        .any(|v| exp.as_bytes().eq_ignore_ascii_case(v))
+                } else {
+                    values_upper
+                        .iter()
+                        .any(|v| desc_slice.eq_ignore_ascii_case(v))
+                }
+            }
+        };
+        if term.negated { !raw_hit } else { raw_hit }
+    }
 }
 
 enum AccessionContainsMatcher<'a> {
@@ -1135,21 +1630,22 @@ impl MetadataIndex {
     /// pruned by the per-page 256-bit dual-hash ASCII trigram Bloom filter (`RM-100`, `INV-HEADER-PAGE-TRIGRAM-BLOOM`).
     pub fn scan_description_contains(&self, needle: &str) -> anyhow::Result<RoaringBitmap> {
         let required_bloom = ascii_upper_trigram_mask_256(needle.as_bytes());
-        self.scan_description_with_candidates(required_bloom, None, |desc| {
-            contains_ascii_case_insensitive(desc, needle)
-        })
+        self.scan_description_with_candidates(
+            required_bloom,
+            None,
+            &[DescriptionScanTerm::contains(needle, false)],
+        )
     }
 
-    /// Two-stage candidate- and Bloom-pruned description scan over 128-sequence `HeaderPage`s (`RM-100`).
-    pub fn scan_description_with_candidates<F>(
+    /// Two-stage candidate- and Bloom-pruned description scan over 128-sequence `HeaderPage`s (`RM-100`,
+    /// `INV-DESC-PAGE-CAND-PRUNE`, `INV-DESC-SLOT-CAND-MASK`, `INV-DESC-COMPONENT-ISOLATED-ZERO-COPY`,
+    /// `INV-DESC-LAZY-REPID-NO-GATHER`).
+    pub fn scan_description_with_candidates(
         &self,
         required_bloom: HeaderPageTrigramBloom256,
         base_candidates: Option<&RoaringBitmap>,
-        match_desc: F,
-    ) -> anyhow::Result<RoaringBitmap>
-    where
-        F: Fn(&str) -> bool + Sync,
-    {
+        terms: &[DescriptionScanTerm],
+    ) -> anyhow::Result<RoaringBitmap> {
         if base_candidates.is_some_and(RoaringBitmap::is_empty) {
             return Ok(RoaringBitmap::new());
         }
@@ -1159,7 +1655,7 @@ impl MetadataIndex {
         }
         let n_pages = self.header_page_count();
         if n_pages == 0 {
-            if required_bloom.is_zero() && match_desc("") {
+            if required_bloom.is_zero() && terms.iter().all(DescriptionScanTerm::matches_empty) {
                 if let Some(c) = base_candidates {
                     return Ok(c.clone());
                 }
@@ -1169,29 +1665,8 @@ impl MetadataIndex {
             }
             return Ok(RoaringBitmap::new());
         }
-        let seqs_per_page_u32 = u32::try_from(Self::SEQS_PER_HEADER_PAGE)?;
-        let mut surviving_pages = Vec::new();
-        for page_idx in 0..n_pages {
-            let Ok(page_start) = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE) else {
-                break;
-            };
-            if page_start >= num_seqs {
-                break;
-            }
-            let page_end = page_start.saturating_add(seqs_per_page_u32).min(num_seqs);
-            if let Some(cands) = base_candidates
-                && cands.range_cardinality(page_start..page_end) == 0
-            {
-                continue;
-            }
-            if !self
-                .page_trigram_bloom(page_idx)
-                .contains_mask(required_bloom)
-            {
-                continue;
-            }
-            surviving_pages.push(page_idx);
-        }
+        let surviving_pages =
+            self.collect_surviving_header_pages(n_pages, required_bloom, base_candidates)?;
         if surviving_pages.is_empty() {
             return Ok(RoaringBitmap::new());
         }
@@ -1200,44 +1675,150 @@ impl MetadataIndex {
                 &surviving_pages,
                 required_bloom,
                 base_candidates,
-                &match_desc,
+                terms,
             )?;
             return Ok(RoaringBitmap::from_sorted_iter(ids).unwrap_or_default());
         }
         let chunk_vecs: Vec<Vec<u32>> = surviving_pages
             .par_chunks(64)
-            .map(|chunk| {
-                self.scan_header_page_slice(chunk, required_bloom, base_candidates, &match_desc)
-            })
+            .map(|chunk| self.scan_header_page_slice(chunk, required_bloom, base_candidates, terms))
             .collect::<anyhow::Result<Vec<Vec<u32>>>>()?;
         Ok(RoaringBitmap::from_sorted_iter(chunk_vecs.into_iter().flatten()).unwrap_or_default())
     }
 
-    fn scan_header_page_slice<F>(
+    fn collect_surviving_header_pages(
         &self,
-        pages: &[usize],
+        n_pages: usize,
         required_bloom: HeaderPageTrigramBloom256,
         base_candidates: Option<&RoaringBitmap>,
-        match_desc: &F,
-    ) -> anyhow::Result<Vec<u32>>
-    where
-        F: Fn(&str) -> bool + Sync,
-    {
+    ) -> anyhow::Result<Vec<SurvivingHeaderPage>> {
+        let num_seqs = self.num_seqs();
+        let seqs_per_page_u32 = u32::try_from(Self::SEQS_PER_HEADER_PAGE)?;
+        let mut surviving_pages = Vec::new();
+        if let Some(cands) = base_candidates {
+            if cands.len() <= (n_pages as u64) / 4 {
+                let mut current_page_idx = usize::MAX;
+                let mut current_passes_bloom = false;
+                for raw_id in cands {
+                    if raw_id >= num_seqs {
+                        break;
+                    }
+                    let page_idx = (raw_id as usize) / Self::SEQS_PER_HEADER_PAGE;
+                    if page_idx >= n_pages {
+                        break;
+                    }
+                    let slot = (raw_id as usize) % Self::SEQS_PER_HEADER_PAGE;
+                    if page_idx != current_page_idx {
+                        current_page_idx = page_idx;
+                        current_passes_bloom = self
+                            .page_trigram_bloom(page_idx)
+                            .contains_mask(required_bloom);
+                        if current_passes_bloom {
+                            let mut slot_mask = [0u64; 2];
+                            slot_mask[slot >> 6] |= 1u64 << (slot & 63);
+                            surviving_pages.push(SurvivingHeaderPage {
+                                page_idx,
+                                slot_mask,
+                            });
+                        }
+                    } else if current_passes_bloom && let Some(last) = surviving_pages.last_mut() {
+                        last.slot_mask[slot >> 6] |= 1u64 << (slot & 63);
+                    }
+                }
+                return Ok(surviving_pages);
+            }
+            let (Some(min_id), Some(max_id)) = (cands.min(), cands.max()) else {
+                return Ok(surviving_pages);
+            };
+            if min_id >= num_seqs {
+                return Ok(surviving_pages);
+            }
+            let first_page = (min_id as usize) / Self::SEQS_PER_HEADER_PAGE;
+            let last_page =
+                ((max_id.min(num_seqs - 1) as usize) / Self::SEQS_PER_HEADER_PAGE).min(n_pages - 1);
+            for page_idx in first_page..=last_page {
+                let Ok(page_start) = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE) else {
+                    break;
+                };
+                if page_start >= num_seqs {
+                    break;
+                }
+                if !self
+                    .page_trigram_bloom(page_idx)
+                    .contains_mask(required_bloom)
+                {
+                    continue;
+                }
+                let page_end = page_start.saturating_add(seqs_per_page_u32).min(num_seqs);
+                let card = cands.range_cardinality(page_start..page_end);
+                if card == 0 {
+                    continue;
+                }
+                let page_len = (page_end - page_start) as usize;
+                let slot_mask = if card == u64::from(page_end - page_start) {
+                    SurvivingHeaderPage::full_mask_for_len(page_len)
+                } else {
+                    [0, 0]
+                };
+                surviving_pages.push(SurvivingHeaderPage {
+                    page_idx,
+                    slot_mask,
+                });
+            }
+            return Ok(surviving_pages);
+        }
+
+        for page_idx in 0..n_pages {
+            let Ok(page_start) = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE) else {
+                break;
+            };
+            if page_start >= num_seqs {
+                break;
+            }
+            if !self
+                .page_trigram_bloom(page_idx)
+                .contains_mask(required_bloom)
+            {
+                continue;
+            }
+            let page_end = page_start.saturating_add(seqs_per_page_u32).min(num_seqs);
+            let slot_mask =
+                SurvivingHeaderPage::full_mask_for_len((page_end - page_start) as usize);
+            surviving_pages.push(SurvivingHeaderPage {
+                page_idx,
+                slot_mask,
+            });
+        }
+        Ok(surviving_pages)
+    }
+
+    fn scan_header_page_slice(
+        &self,
+        pages: &[SurvivingHeaderPage],
+        required_bloom: HeaderPageTrigramBloom256,
+        base_candidates: Option<&RoaringBitmap>,
+        terms: &[DescriptionScanTerm],
+    ) -> anyhow::Result<Vec<u32>> {
         let num_seqs = self.num_seqs();
         let seqs_per_page_u32 = u32::try_from(Self::SEQS_PER_HEADER_PAGE)?;
         let mut matched = Vec::new();
         let mut page_buf = Vec::with_capacity(8192);
-        let mut expanded_desc = String::with_capacity(256);
-        for &page_idx in pages {
-            let page_start = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE)?;
+        let mut scratch = PageScanScratch::new();
+        for &page in pages {
+            let page_start = u32::try_from(page.page_idx * Self::SEQS_PER_HEADER_PAGE)?;
             if page_start >= num_seqs {
                 break;
             }
             let page_end = page_start.saturating_add(seqs_per_page_u32).min(num_seqs);
-            if !self.decompress_header_page_into(page_idx, &mut page_buf)? {
-                if required_bloom.is_zero() && match_desc("") {
-                    for raw_id in page_start..page_end {
-                        if base_candidates.is_none_or(|c| c.contains(raw_id)) {
+            let slot_mask = page.resolved_slot_mask(page_start..page_end, base_candidates);
+            if slot_mask == [0, 0] {
+                continue;
+            }
+            if !self.decompress_header_page_into(page.page_idx, &mut page_buf)? {
+                if required_bloom.is_zero() && terms.iter().all(DescriptionScanTerm::matches_empty)
+                {
+                    for (slot, raw_id) in (page_start..page_end).enumerate() {
+                        if (slot_mask[slot >> 6] & (1u64 << (slot & 63))) != 0 {
                             matched.push(raw_id);
                         }
                     }
@@ -1247,29 +1828,30 @@ impl MetadataIndex {
             self.scan_decompressed_header_page(
                 &page_buf,
                 page_start..page_end,
-                base_candidates,
-                &mut expanded_desc,
-                match_desc,
+                slot_mask,
+                terms,
+                &mut scratch,
                 &mut matched,
             )?;
         }
         Ok(matched)
     }
 
-    fn scan_decompressed_header_page<F>(
+    fn scan_decompressed_header_page(
         &self,
         page_bytes: &[u8],
         page_range: core::ops::Range<u32>,
-        base_candidates: Option<&RoaringBitmap>,
-        expanded_desc: &mut String,
-        match_desc: &F,
+        slot_mask: [u64; 2],
+        terms: &[DescriptionScanTerm],
+        scratch: &mut PageScanScratch,
         matched: &mut Vec<u32>,
-    ) -> anyhow::Result<()>
-    where
-        F: Fn(&str) -> bool,
-    {
+    ) -> anyhow::Result<()> {
+        let max_slot = max_slot_in_mask(slot_mask);
         let mut cur = 0usize;
         for (slot, raw_id) in page_range.enumerate() {
+            if slot > max_slot {
+                break;
+            }
             let Some(&tag) = page_bytes.get(cur) else {
                 anyhow::bail!("Truncated prose header page at slot {slot}");
             };
@@ -1292,30 +1874,24 @@ impl MetadataIndex {
                 .get(cur..end)
                 .ok_or_else(|| anyhow::anyhow!("Truncated prose description at slot {slot}"))?;
             cur = end;
-            if base_candidates.is_some_and(|c| !c.contains(raw_id)) {
+            if (slot_mask[slot >> 6] & (1u64 << (slot & 63))) == 0 {
                 continue;
             }
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
             if desc_slice.is_empty() {
-                if match_desc("") {
+                if terms.iter().all(DescriptionScanTerm::matches_empty) {
                     matched.push(raw_id);
                 }
                 continue;
             }
             let raw_desc_str = std::str::from_utf8(desc_slice)?;
-            let needs_acc = desc_slice
+            let mut slot_state = SlotEvalState::new(seq_id, raw_desc_str);
+            if terms
                 .iter()
-                .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE);
-            let acc_cow = if needs_acc {
-                self.get_accession(seq_id).unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let expanded =
-                self.expand_seq_description_into(seq_id, &acc_cow, raw_desc_str, expanded_desc);
-            if match_desc(expanded) {
+                .all(|term| slot_state.eval_term(self, term, scratch))
+            {
                 matched.push(raw_id);
             }
         }
@@ -1409,6 +1985,165 @@ mod tests {
                 "scan_accession_contains_with_candidates mismatch for needle '{needle}'"
             );
         }
+        Ok(())
+    }
+
+    fn build_description_scan_test_fixture() -> anyhow::Result<(MetadataIndex, Vec<String>)> {
+        use pvault_core::types::TaxId;
+
+        let records = [
+            (
+                "UniRef100_P00533",
+                "Epidermal growth factor receptor kinase n=1 Tax=Homo sapiens TaxID=9606 RepID=P00533",
+                TaxId::new(9606),
+            ),
+            (
+                "A0A012_ECOLI",
+                "Serine/threonine-protein kinase transferase n=1 Tax=Escherichia coli TaxID=562 RepID=A0A012_ECOLI",
+                TaxId::new(562),
+            ),
+            (
+                "UniRef90_Q9Y6K9",
+                "Chaperone protein DnaK Tax=Homo sapiens TaxID=9606 RepID=Q9Y6K9 fragment",
+                TaxId::new(9606),
+            ),
+            (
+                "B2B002_YEAST",
+                "Hypothetical protein uncharacterized n=1 Tax=Saccharomyces cerevisiae TaxID=4932 RepID=B2B002_YEAST",
+                TaxId::new(4932),
+            ),
+            (
+                "RAW_NO_SENTINEL",
+                "Plain description without taxonomy or repid tags",
+                None,
+            ),
+            ("EMPTY_DESC_SEQ", "", TaxId::new(9606)),
+        ];
+
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        let mut expected_descs = Vec::new();
+        for round in 0..50u32 {
+            for (acc, desc, tid) in &records {
+                let unique_acc = if round == 0 {
+                    (*acc).to_string()
+                } else {
+                    format!("{acc}_{round}")
+                };
+                let unique_desc = if round == 0 || desc.is_empty() {
+                    (*desc).to_string()
+                } else {
+                    desc.replace(*acc, &unique_acc)
+                };
+                builder.push_sequence(&unique_acc, &unique_desc, *tid, None, 120)?;
+                expected_descs.push(unique_desc);
+            }
+        }
+        let raw_bytes = Bytes::from(builder.finish(CsrStringSpool::new())?);
+        let idx = MetadataIndex::from_owned_bytes(raw_bytes)?;
+        Ok((idx, expected_descs))
+    }
+
+    #[test]
+    fn test_scan_description_component_isolated_and_boundary_equivalence() -> anyhow::Result<()> {
+        let (idx, expected_descs) = build_description_scan_test_fixture()?;
+
+        for (raw_id, exp_desc) in expected_descs.iter().enumerate() {
+            let sid = SeqId::new(u32::try_from(raw_id)?).expect("valid SeqId");
+            assert_eq!(idx.get_description(sid)?, *exp_desc);
+        }
+
+        let mut sparse_cands = RoaringBitmap::new();
+        for id in [0u32, 1, 2, 3, 4, 5, 129, 130, 260] {
+            sparse_cands.insert(id);
+        }
+        let mut dense_cands = RoaringBitmap::new();
+        for id in 0..u32::try_from(expected_descs.len())? {
+            if id % 2 == 0 {
+                dense_cands.insert(id);
+            }
+        }
+
+        let needles = [
+            "kinase",
+            "transferase",
+            "hypothetical protein",
+            "Homo sapiens",
+            "Escherichia",
+            "P00533",
+            "Q9Y6K9",
+            "A0A012_ECOLI",
+            "Tax=Homo",
+            "TaxID=9606",
+            "9606",
+            "RepID=P00533",
+            "RepID=Q9Y6K9",
+            "Q9Y6K9 fragment",
+            "n=1",
+            "n=1 Tax=Escherichia",
+            "nonexistent_xyz",
+        ];
+
+        for needle in needles {
+            let bloom = ascii_upper_trigram_mask_256(needle.as_bytes());
+            let needle_upper = needle.to_ascii_uppercase();
+            let mut expected_pos = RoaringBitmap::new();
+            let mut expected_neg = RoaringBitmap::new();
+            for (raw_id, d) in expected_descs.iter().enumerate() {
+                let id_u32 = u32::try_from(raw_id)?;
+                if d.to_ascii_uppercase().contains(&needle_upper) {
+                    expected_pos.insert(id_u32);
+                } else {
+                    expected_neg.insert(id_u32);
+                }
+            }
+
+            let pos_terms = [DescriptionScanTerm::contains(needle, false)];
+            let neg_terms = [DescriptionScanTerm::contains(needle, true)];
+
+            assert_eq!(
+                idx.scan_description_with_candidates(bloom, None, &pos_terms)?,
+                expected_pos,
+                "pos mismatch for '{needle}'"
+            );
+            assert_eq!(
+                idx.scan_description_with_candidates(bloom, Some(&sparse_cands), &pos_terms)?,
+                &expected_pos & &sparse_cands,
+                "sparse pos mismatch for '{needle}'"
+            );
+            assert_eq!(
+                idx.scan_description_with_candidates(bloom, Some(&dense_cands), &pos_terms)?,
+                &expected_pos & &dense_cands,
+                "dense pos mismatch for '{needle}'"
+            );
+            assert_eq!(
+                idx.scan_description_with_candidates(
+                    HeaderPageTrigramBloom256::ZERO,
+                    Some(&sparse_cands),
+                    &neg_terms
+                )?,
+                &expected_neg & &sparse_cands,
+                "sparse neg mismatch for '{needle}'"
+            );
+        }
+
+        let fused_terms = [
+            DescriptionScanTerm::contains("kinase", false),
+            DescriptionScanTerm::contains("transferase", false),
+        ];
+        let mut fused_bloom = ascii_upper_trigram_mask_256(b"kinase");
+        fused_bloom.union_with(ascii_upper_trigram_mask_256(b"transferase"));
+        let fused_actual =
+            idx.scan_description_with_candidates(fused_bloom, Some(&dense_cands), &fused_terms)?;
+        let mut fused_expected = RoaringBitmap::new();
+        for (raw_id, d) in expected_descs.iter().enumerate() {
+            let id_u32 = u32::try_from(raw_id)?;
+            let du = d.to_ascii_uppercase();
+            if dense_cands.contains(id_u32) && du.contains("KINASE") && du.contains("TRANSFERASE") {
+                fused_expected.insert(id_u32);
+            }
+        }
+        assert_eq!(fused_actual, fused_expected);
+
         Ok(())
     }
 }
