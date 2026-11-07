@@ -237,38 +237,46 @@ fn append_member_header_and_digest(
         Some(rt) => rt.normalize_sprot_accession(&member.accession),
         None => std::borrow::Cow::Borrowed(member.accession.as_str()),
     };
-    let mut resolved_tax_id = member.tax_id;
-    let mut pre = member.pre_meta.unwrap_or_else(|| {
-        PreDecomposedMemberMeta::from_member(&norm_acc, &member.description, resolved_tax_id)
-    });
-    if let Some(rt) = ref_table.as_deref() {
-        if let Some(entry) = rt.lookup_member(&norm_acc, &member.description) {
-            pre.reviewed = true;
-            if pre.pe == ProteinExistence::Unknown && entry.pe != ProteinExistence::Unknown {
-                pre.pe = entry.pe;
+    let (mut pre, resolved_tax_id) = match member.pre_meta {
+        Some(mut pre) => {
+            let mut tid = member.tax_id;
+            if let Some(rt) = ref_table.as_deref() {
+                if let Some(entry) = rt.lookup_member(&norm_acc, &member.description) {
+                    pre.reviewed = true;
+                    if pre.pe == ProteinExistence::Unknown && entry.pe != ProteinExistence::Unknown
+                    {
+                        pre.pe = entry.pe;
+                    }
+                    if pre.gene_symbol.is_none() {
+                        pre.gene_symbol = entry.gene_symbol;
+                    }
+                    if pre.ec.is_none() {
+                        pre.ec = entry.ec;
+                    }
+                    if pre.locations.is_empty() {
+                        pre.locations = entry.locations;
+                    }
+                    if tid.is_none() {
+                        tid = entry.tax_id;
+                    }
+                }
+                if tid.is_none() {
+                    let sp_slice = norm_acc
+                        .get(usize::from(pre.species_start)..usize::from(pre.species_end))
+                        .unwrap_or("");
+                    if !sp_slice.is_empty() {
+                        tid = rt.lookup_mnemonic_tax_id(sp_slice);
+                    }
+                }
             }
-            if pre.gene_symbol.is_none() {
-                pre.gene_symbol = entry.gene_symbol;
-            }
-            if pre.ec.is_none() {
-                pre.ec = entry.ec;
-            }
-            if pre.locations.is_empty() {
-                pre.locations = entry.locations;
-            }
-            if resolved_tax_id.is_none() {
-                resolved_tax_id = entry.tax_id;
-            }
+            (pre, tid)
         }
-        if resolved_tax_id.is_none() {
-            let sp_slice = norm_acc
-                .get(usize::from(pre.species_start)..usize::from(pre.species_end))
-                .unwrap_or("");
-            if !sp_slice.is_empty() {
-                resolved_tax_id = rt.lookup_mnemonic_tax_id(sp_slice);
-            }
-        }
-    }
+        None => PreDecomposedMemberMeta::from_member_with_resolved_tax(
+            &norm_acc,
+            &member.description,
+            member.tax_id,
+        ),
+    };
     if !cluster.family_id_name.is_empty()
         && cluster.family_id_name != cluster.family_accession
         && (pre.gene_symbol.is_none()

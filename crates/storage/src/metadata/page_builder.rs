@@ -230,13 +230,26 @@ impl PreDecomposedMemberMeta {
             ProteinExistence::Unknown,
             GeneSymbol::extract_from_header(accession, ""),
             false,
+            None,
         )
+        .0
     }
 
     /// Pre-parses both `accession` and `description` on a Rayon worker thread so the main-thread
     /// `flush_pending_clusters` loop performs zero substring searches or integer parses.
     #[must_use]
     pub fn from_member(accession: &str, description: &str, tax_id: Option<TaxId>) -> Self {
+        Self::from_member_with_resolved_tax(accession, description, tax_id).0
+    }
+
+    /// Pre-parses `accession` and `description` and resolves `tax_id` (falling back to the global
+    /// `UniProtReferenceTable` entry or species mnemonic in a single lookup) on a worker thread.
+    #[must_use]
+    pub fn from_member_with_resolved_tax(
+        accession: &str,
+        description: &str,
+        tax_id: Option<TaxId>,
+    ) -> (Self, Option<TaxId>) {
         let (desc, pe, gene_symbol, uniref_cluster_reviewed) =
             parse_pre_decomposed_all(accession, description, tax_id);
         Self::from_member_inner(
@@ -246,6 +259,7 @@ impl PreDecomposedMemberMeta {
             pe,
             gene_symbol,
             uniref_cluster_reviewed,
+            tax_id,
         )
     }
 
@@ -256,7 +270,8 @@ impl PreDecomposedMemberMeta {
         mut pe: ProteinExistence,
         mut gene_symbol: Option<GeneSymbol>,
         uniref_cluster_reviewed: bool,
-    ) -> Self {
+        mut resolved_tax_id: Option<TaxId>,
+    ) -> (Self, Option<TaxId>) {
         let (prefix_kind, rest) = PagePrefixKind::split_prefix(accession);
         let mut reviewed = rest.starts_with("sp|")
             || (accession
@@ -267,8 +282,9 @@ impl PreDecomposedMemberMeta {
             || (uniref_cluster_reviewed && !matches!(prefix_kind, PagePrefixKind::None));
         let mut locations = SubcellularLocationSet::EMPTY;
         let mut ec = EcNumber::extract_from_description(description);
-        if let Some(ref_table) = crate::metadata::uniprot_ref::global_uniprot_reference()
-            && let Some(rec) = ref_table.lookup_member(accession, description)
+        let ref_table = crate::metadata::uniprot_ref::global_uniprot_reference();
+        if let Some(rt) = ref_table.as_deref()
+            && let Some(rec) = rt.lookup_member(accession, description)
         {
             reviewed = true;
             if pe == ProteinExistence::Unknown && rec.pe != ProteinExistence::Unknown {
@@ -281,12 +297,20 @@ impl PreDecomposedMemberMeta {
                 ec = rec.ec;
             }
             locations = rec.locations;
+            if resolved_tax_id.is_none() {
+                resolved_tax_id = rec.tax_id;
+            }
         }
         let prefix_len = accession.len() - rest.len();
         let dec = decompose_accession(rest);
         let stem_start = u16::try_from(prefix_len).unwrap_or(0);
         let stem_end = u16::try_from(prefix_len + dec.stem.len()).unwrap_or(0);
         let (species_start, species_end, species_mnemonic) = if let Some(sp) = dec.species {
+            if resolved_tax_id.is_none()
+                && let Some(rt) = ref_table.as_deref()
+            {
+                resolved_tax_id = rt.lookup_mnemonic_tax_id(sp);
+            }
             let sp_off = prefix_len + dec.stem.len() + 1;
             (
                 u16::try_from(sp_off).unwrap_or(0),
@@ -296,21 +320,24 @@ impl PreDecomposedMemberMeta {
         } else {
             (0, 0, None)
         };
-        Self {
-            prefix_kind,
-            stem_start,
-            stem_end,
-            species_start,
-            species_end,
-            species_mnemonic,
-            range: dec.range,
-            desc,
-            pe,
-            reviewed,
-            gene_symbol,
-            locations,
-            ec,
-        }
+        (
+            Self {
+                prefix_kind,
+                stem_start,
+                stem_end,
+                species_start,
+                species_end,
+                species_mnemonic,
+                range: dec.range,
+                desc,
+                pe,
+                reviewed,
+                gene_symbol,
+                locations,
+                ec,
+            },
+            resolved_tax_id,
+        )
     }
 
     /// Serializes `self` into a 64-byte fixed-stride binary wire record.

@@ -1265,30 +1265,13 @@ pub(crate) fn encode_unified_spool_payload(
             Some(rt) => rt.normalize_sprot_accession(raw_acc_str),
             None => std::borrow::Cow::Borrowed(raw_acc_str),
         };
-        let mut tid = maybe_tax_id.or_else(|| super::resolve_header_tax_id(&norm_acc, desc_str));
-        let mut pre = PreDecomposedMemberMeta::from_member(&norm_acc, desc_str, tid);
-        if let Some(rt) = ref_table.as_deref()
-            && let Some(entry) = rt.lookup_member(&norm_acc, desc_str)
-        {
-            pre.reviewed = true;
-            if pre.pe == pvault_core::types::ProteinExistence::Unknown
-                && entry.pe != pvault_core::types::ProteinExistence::Unknown
-            {
-                pre.pe = entry.pe;
-            }
-            if pre.gene_symbol.is_none() {
-                pre.gene_symbol = entry.gene_symbol;
-            }
-            if pre.ec.is_none() {
-                pre.ec = entry.ec;
-            }
-            if pre.locations.is_empty() {
-                pre.locations = entry.locations;
-            }
-            if tid.is_none() {
-                tid = entry.tax_id;
-            }
-        }
+        let initial_tid =
+            maybe_tax_id.or_else(|| super::resolve_header_tax_id(&norm_acc, desc_str));
+        let (pre, tid) = PreDecomposedMemberMeta::from_member_with_resolved_tax(
+            &norm_acc,
+            desc_str,
+            initial_tid,
+        );
         (norm_acc, tid, pre.to_wire_bytes())
     } else {
         (

@@ -449,29 +449,39 @@ impl UniProtReferenceTable {
         None
     }
 
-    /// Rewrites a bare `Swiss-Prot` entry name (`"TPS11_ARATH"` or `"1433B_HUMAN"`) into canonical
-    /// `"sp|<PRIMARY_ACC>|<ENTRY_NAME>"` (`"sp|Q9ZV48|TPS11_ARATH"`) when `accession` has no
-    /// `sp|`/`tr|`/`UniRef*` prefix and no `/start-end` domain coordinate suffix.
+    /// Rewrites a bare `Swiss-Prot` entry name (`"TPS11_ARATH"`, `"TPS11_ARATH/1-300"`) or Pfam
+    /// `<ACC>_<SPECIES>` header (`"P46531_HUMAN/19-56"`) into canonical
+    /// `"sp|<PRIMARY_ACC>|<ENTRY_NAME>[/<START>-<END>]"` (`INV-SPROT-CANONICAL-PIPE-ACC-2`).
     #[must_use]
     pub fn normalize_sprot_accession<'a>(&self, accession: &'a str) -> Cow<'a, str> {
         let leading_ws_len = accession.len() - accession.trim_start().len();
         let trimmed = accession.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("sp|")
-            || trimmed.starts_with("tr|")
-            || trimmed.starts_with("UniRef")
-            || trimmed.contains('/')
-            || trimmed.contains('|')
+        let (base_bytes, _) = strip_canonical_accession_range_bytes(trimmed.as_bytes());
+        let base = &trimmed[..base_bytes.len()];
+        let range_suffix = &trimmed[base_bytes.len()..];
+        if base.is_empty()
+            || base.starts_with("sp|")
+            || base.starts_with("tr|")
+            || base.starts_with("UniRef")
+            || base.contains('/')
+            || base.contains('|')
         {
             return Cow::Borrowed(accession);
         }
-        let Some(key) = EntryKey16::from_ascii_str(trimmed) else {
-            return Cow::Borrowed(accession);
-        };
-        let Some(&idx) = self.by_entry.get(&key) else {
-            return Cow::Borrowed(accession);
-        };
-        let Some(rec) = self.records.get(idx as usize) else {
+        let base_no_ver = base.split('.').next().unwrap_or(base);
+        let rec_opt = EntryKey16::from_ascii_str(base_no_ver)
+            .and_then(|key| self.by_entry.get(&key).or_else(|| self.by_acc.get(&key)))
+            .and_then(|&idx| self.records.get(idx as usize))
+            .or_else(|| {
+                let (stem, sp) = base_no_ver.rsplit_once('_')?;
+                let rec = self.lookup_by_token(stem)?;
+                rec.entry_name
+                    .as_str()
+                    .rsplit_once('_')
+                    .filter(|(_, entry_sp)| entry_sp.eq_ignore_ascii_case(sp))
+                    .map(|_| rec)
+            });
+        let Some(rec) = rec_opt else {
             return Cow::Borrowed(accession);
         };
         let primary = rec.primary_acc.as_str();
@@ -480,8 +490,40 @@ impl UniProtReferenceTable {
             return Cow::Borrowed(accession);
         }
         let prefix_ws = &accession[..leading_ws_len];
-        Cow::Owned(format!("{prefix_ws}sp|{primary}|{entry}"))
+        Cow::Owned(format!("{prefix_ws}sp|{primary}|{entry}{range_suffix}"))
     }
+}
+
+/// Zero-allocation header enrichment helper that returns `Cow::Borrowed(accession)` in the common
+/// case when `accession` is not rewritten to `sp|<ACC>|<ENTRY>`, while still upgrading missing or
+/// synthetic `tax_id`s from the active [`UniProtReferenceTable`].
+#[inline]
+#[must_use]
+pub fn enrich_borrowed_header<'a>(
+    accession: &'a str,
+    description: &str,
+    tax_id: &mut Option<TaxId>,
+) -> Cow<'a, str> {
+    let Some(ref_table) = global_uniprot_reference() else {
+        return Cow::Borrowed(accession);
+    };
+    let norm = ref_table.normalize_sprot_accession(accession);
+    let needs_tax =
+        tax_id.is_none_or(|t| t.get() >= crate::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE);
+    if needs_tax {
+        if let Some(rec) = ref_table.lookup_member(&norm, description)
+            && rec.tax_id.is_some()
+        {
+            *tax_id = rec.tax_id;
+            return norm;
+        }
+        if let Some(tid) = crate::metadata::extract_uniprot_mnemonic_tax_id(&norm)
+            && tid.get() < crate::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
+        {
+            *tax_id = Some(tid);
+        }
+    }
+    norm
 }
 
 /// Enriches `(accession, tax_id)` in-place using the active global [`UniProtReferenceTable`] when
@@ -495,26 +537,8 @@ pub fn enrich_member_header_in_place(
     description: &str,
     tax_id: &mut Option<TaxId>,
 ) {
-    let Some(ref_table) = global_uniprot_reference() else {
-        return;
-    };
-    if let Cow::Owned(normalized) = ref_table.normalize_sprot_accession(accession) {
+    if let Cow::Owned(normalized) = enrich_borrowed_header(accession, description, tax_id) {
         *accession = normalized;
-    }
-    let needs_tax =
-        tax_id.is_none_or(|t| t.get() >= crate::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE);
-    if needs_tax {
-        if let Some(rec) = ref_table.lookup_member(accession, description)
-            && rec.tax_id.is_some()
-        {
-            *tax_id = rec.tax_id;
-            return;
-        }
-        if let Some(tid) = crate::metadata::extract_uniprot_mnemonic_tax_id(accession)
-            && tid.get() < crate::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
-        {
-            *tax_id = Some(tid);
-        }
     }
 }
 

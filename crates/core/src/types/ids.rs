@@ -1313,7 +1313,7 @@ impl SubcellularLocation {
             | b"cell_outer_membrane"
             | b"inner_membrane"
             | b"outer_membrane" => Some(Self::CellMembrane),
-            b"cytoplasm" | b"cytosol" | b"cytoplasmic" => Some(Self::Cytoplasm),
+            b"cytoplasm" | b"cytosol" | b"cytoplasmic" | b"cytoskeleton" => Some(Self::Cytoplasm),
             b"nucleus" | b"nuclear" | b"nucleolus" | b"nucleoplasm" | b"chromosome"
             | b"chromatin" => Some(Self::Nucleus),
             b"mitochondrion" | b"mitochondria" | b"mitochondrial" => Some(Self::Mitochondrion),
@@ -1325,7 +1325,9 @@ impl SubcellularLocation {
                 Some(Self::Golgi)
             }
             b"periplasm" | b"periplasmic_space" | b"periplasmic" => Some(Self::Periplasm),
-            b"vacuole" | b"vacuolar" | b"lysosome" | b"endosome" => Some(Self::Vacuole),
+            b"vacuole" | b"vacuolar" | b"lysosome" | b"lysosome/vacuole" | b"endosome" => {
+                Some(Self::Vacuole)
+            }
             b"peroxisome" | b"peroxisomal" | b"glyoxysome" => Some(Self::Peroxisome),
             b"extracellular"
             | b"extracellular_space"

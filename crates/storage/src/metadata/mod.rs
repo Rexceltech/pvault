@@ -36,7 +36,7 @@ pub use merge::{
 pub use page_builder::{PreDecomposedHeaderInput, PreDecomposedMemberMeta};
 use pvault_core::types::TaxId;
 pub use uniprot_ref::{
-    UniProtRefRecord, UniProtReferenceTable, enrich_member_header_in_place,
+    UniProtRefRecord, UniProtReferenceTable, enrich_borrowed_header, enrich_member_header_in_place,
     global_uniprot_reference, set_global_uniprot_reference,
 };
 

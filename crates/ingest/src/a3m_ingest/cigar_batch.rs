@@ -1438,20 +1438,22 @@ impl StagedClusterMetadata {
         precomputed_biophys: Option<RawSeqBiophys>,
         cap_members: usize,
     ) -> Self {
-        let mut c_acc_owned;
         let mut c_tax = c_view.tax_id;
         let c_desc_ref = c_view.description;
-        let c_acc_ref = if pvault_storage::metadata::global_uniprot_reference().is_some() {
-            c_acc_owned = c_view.accession.to_string();
-            pvault_storage::metadata::enrich_member_header_in_place(
-                &mut c_acc_owned,
+        let (c_acc_cow, centroid_pre) = if let Some(pre) = c_view.pre_meta {
+            (std::borrow::Cow::Borrowed(c_view.accession), pre)
+        } else {
+            let acc_cow = pvault_storage::metadata::enrich_borrowed_header(
+                c_view.accession,
                 c_desc_ref,
                 &mut c_tax,
             );
-            c_acc_owned.as_str()
-        } else {
-            c_view.accession
+            let (pre, resolved_tax) =
+                PreDecomposedMemberMeta::from_member_with_resolved_tax(&acc_cow, c_desc_ref, c_tax);
+            c_tax = resolved_tax;
+            (acc_cow, pre)
         };
+        let c_acc_ref = c_acc_cow.as_ref();
 
         let family_hash = if c_acc_ref.is_empty() {
             0
@@ -1472,14 +1474,6 @@ impl StagedClusterMetadata {
         let (c_desc_str, c_desc_len) = clamp_str_to_u16_char_boundary(c_desc_ref);
         header_arena.push_str(c_acc_str);
         header_arena.push_str(c_desc_str);
-
-        let centroid_pre = if pvault_storage::metadata::global_uniprot_reference().is_some() {
-            PreDecomposedMemberMeta::from_member(c_acc_ref, c_desc_ref, c_tax)
-        } else {
-            c_view.pre_meta.unwrap_or_else(|| {
-                PreDecomposedMemberMeta::from_member(c_acc_ref, c_desc_ref, c_tax)
-            })
-        };
         member_meta.push(EncodedMemberMetaRecord {
             acc_offset: 0,
             acc_len: family_acc_len,
@@ -1514,28 +1508,22 @@ impl StagedClusterMetadata {
             .push(precomputed_biophys.unwrap_or_else(|| RawSeqBiophys::from_residues(mem_slice)));
         self.cluster_residues += u64::from(stats.seq_len);
 
-        let mut m_acc_owned;
         let mut m_tax = m_view.tax_id;
         let m_desc_ref = m_view.description;
-        let m_acc_ref = if pvault_storage::metadata::global_uniprot_reference().is_some() {
-            m_acc_owned = m_view.accession.to_string();
-            pvault_storage::metadata::enrich_member_header_in_place(
-                &mut m_acc_owned,
+        let (m_acc_cow, mut m_pre) = if let Some(pre) = m_view.pre_meta {
+            (std::borrow::Cow::Borrowed(m_view.accession), pre)
+        } else {
+            let acc_cow = pvault_storage::metadata::enrich_borrowed_header(
+                m_view.accession,
                 m_desc_ref,
                 &mut m_tax,
             );
-            m_acc_owned.as_str()
-        } else {
-            m_view.accession
+            let (pre, resolved_tax) =
+                PreDecomposedMemberMeta::from_member_with_resolved_tax(&acc_cow, m_desc_ref, m_tax);
+            m_tax = resolved_tax;
+            (acc_cow, pre)
         };
-
-        let mut m_pre = if pvault_storage::metadata::global_uniprot_reference().is_some() {
-            PreDecomposedMemberMeta::from_member(m_acc_ref, m_desc_ref, m_tax)
-        } else {
-            m_view.pre_meta.unwrap_or_else(|| {
-                PreDecomposedMemberMeta::from_member(m_acc_ref, m_desc_ref, m_tax)
-            })
-        };
+        let m_acc_ref = m_acc_cow.as_ref();
         if m_pre.gene_symbol.is_none() {
             m_pre.gene_symbol = self.centroid_pre.gene_symbol;
         }

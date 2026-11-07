@@ -404,14 +404,23 @@ mod tests {
             Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
         let svc = VaultService::new(Arc::clone(&reader));
         let meta = reader.metadata();
-        assert_eq!(
-            meta.get_accession(pvault_core::types::SeqId::new(0).unwrap())
-                .unwrap(),
-            "sp|Q9ZV48|TPS11_ARATH"
-        );
-        for probe in ["Q9ZV48", "TPS11_ARATH"] {
-            let hits = meta.lookup_accession_stem(probe, std::num::NonZeroU32::MIN);
-            assert_eq!(hits.first().map(|(s, _)| s.get()), Some(0));
+        for (sid, expected_acc, probes) in [
+            (0u32, "sp|Q9ZV48|TPS11_ARATH", ["Q9ZV48", "TPS11_ARATH"]),
+            (
+                1u32,
+                "sp|P46531|NOTC1_HUMAN/19-56",
+                ["P46531", "NOTC1_HUMAN"],
+            ),
+        ] {
+            assert_eq!(
+                meta.get_accession(pvault_core::types::SeqId::new(sid).unwrap())
+                    .unwrap(),
+                expected_acc
+            );
+            for probe in probes {
+                let hits = meta.lookup_accession_stem(probe, std::num::NonZeroU32::MIN);
+                assert_eq!(hits.first().map(|(s, _)| s.get()), Some(sid));
+            }
         }
         for (q, expected_sids) in [
             ("ec = '2.4.1.15'", &[0u32][..]),
