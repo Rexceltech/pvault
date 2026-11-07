@@ -714,12 +714,29 @@ impl LocalMmapStorage {
             })
             .flatten();
         if let Some(ref meta_spans) = parsed_meta_spans {
-            for hp_span in &meta_spans.hugepage_spans {
+            for hp_span in &meta_spans.hugepage_spans[..3] {
                 MmapSliceOwner::advise_hugepage_span(
                     mmap,
                     meta_off.saturating_add(hp_span.start),
                     hp_span.len(),
                 );
+            }
+            if meta_spans.random_spans[3].is_empty() {
+                let merged_start = meta_spans.hugepage_spans[3].start;
+                let merged_end = meta_spans.hugepage_spans[4].end;
+                MmapSliceOwner::advise_hugepage_span(
+                    mmap,
+                    meta_off.saturating_add(merged_start),
+                    merged_end.saturating_sub(merged_start),
+                );
+            } else {
+                for hp_span in &meta_spans.hugepage_spans[3..] {
+                    MmapSliceOwner::advise_hugepage_span(
+                        mmap,
+                        meta_off.saturating_add(hp_span.start),
+                        hp_span.len(),
+                    );
+                }
             }
             for (i, rnd_span) in meta_spans.random_spans.iter().enumerate() {
                 if i == 1 {
@@ -883,6 +900,17 @@ impl VaultStorage for LocalMmapStorage {
         self.external_page_pack
             .as_ref()
             .map(|m| MmapSliceOwner::slice_bytes(m, 0, m.len()))
+    }
+
+    #[inline]
+    fn cold_payload_source(&self) -> crate::metadata::index::ColdPayloadSource {
+        match &self.external_page_pack {
+            Some(m) => crate::metadata::index::ColdPayloadSource::MappedPvpackMmap {
+                bytes: MmapSliceOwner::slice_bytes(m, 0, m.len()),
+                mmap: Arc::clone(m),
+            },
+            None => crate::metadata::index::ColdPayloadSource::None,
+        }
     }
 
     #[inline]
@@ -1551,13 +1579,15 @@ mod tests {
                 meta_spans.hugepage_spans[i].end,
                 meta_spans.random_spans[i].start
             );
-            if i + 1 < 4 {
-                assert_eq!(
-                    meta_spans.random_spans[i].end,
-                    meta_spans.hugepage_spans[i + 1].start
-                );
-            }
+            assert_eq!(
+                meta_spans.random_spans[i].end,
+                meta_spans.hugepage_spans[i + 1].start
+            );
         }
+        assert_eq!(
+            meta_spans.hugepage_spans[4].end,
+            header.descriptor(SectionKind::MetadataArena).byte_len as usize
+        );
         assert!(meta_spans.willneed_dir_spans[1].end <= meta_spans.willneed_dir_spans[2].start);
 
         let syncmer_view = view

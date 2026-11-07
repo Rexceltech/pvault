@@ -1792,6 +1792,68 @@ impl MetadataIndex {
         Ok(surviving_pages)
     }
 
+    /// Minimum number of strictly consecutive, byte-adjacent `HeaderPage`s required before issuing
+    /// an asynchronous `MADV_WILLNEED` readahead syscall (`INV-DESC-CHUNK-PREFETCH-EXACT`).
+    /// Prevents `mm->mmap_lock` contention across Rayon workers on sparse 1-page (`~1.8 KiB`) hits
+    /// that fit inside a single 4 KiB OS page fault.
+    const MIN_CONSECUTIVE_PREFETCH_PAGES: usize = 4;
+
+    /// Iterates coalesced `.pvpack` byte spans `(start_offset, byte_len)` across `pages`, merging
+    /// surviving pages into one `MADV_WILLNEED` span **if and only if** both:
+    /// 1. `next.page_idx == prev.page_idx + 1` (strictly consecutive `HeaderPage` indices),
+    /// 2. `next_pack_off == prev_pack_end` (strictly byte-adjacent in `.pvpack` with zero interleaved MSA delta bytes), and
+    /// 3. the run contains at least `MIN_CONSECUTIVE_PREFETCH_PAGES` (`4`) consecutive pages
+    ///    (`INV-DESC-CHUNK-PREFETCH-EXACT`).
+    fn for_each_consecutive_pvpack_prefetch_span<F>(&self, pages: &[SurvivingHeaderPage], mut f: F)
+    where
+        F: FnMut(usize, usize),
+    {
+        let mut active_run: Option<(usize, usize, usize, usize)> = None;
+        for &page in pages {
+            let Some((pack_off, comp_len)) = self.page_external_pack_span(page.page_idx) else {
+                continue;
+            };
+            if comp_len == 0 {
+                continue;
+            }
+            let Some(pack_end) = pack_off.checked_add(comp_len) else {
+                continue;
+            };
+            if let Some((last_page_idx, run_start, run_end, run_pages)) = active_run {
+                if page.page_idx == last_page_idx + 1 && pack_off == run_end {
+                    active_run = Some((page.page_idx, run_start, pack_end, run_pages + 1));
+                } else {
+                    if run_pages >= Self::MIN_CONSECUTIVE_PREFETCH_PAGES {
+                        f(run_start, run_end - run_start);
+                    }
+                    active_run = Some((page.page_idx, pack_off, pack_end, 1));
+                }
+            } else {
+                active_run = Some((page.page_idx, pack_off, pack_end, 1));
+            }
+        }
+        if let Some((_, run_start, run_end, run_pages)) = active_run
+            && run_pages >= Self::MIN_CONSECUTIVE_PREFETCH_PAGES
+        {
+            f(run_start, run_end - run_start);
+        }
+    }
+
+    #[inline]
+    fn prefetch_surviving_header_page_chunk(&self, pages: &[SurvivingHeaderPage]) {
+        if pages.len() <= 1
+            || !self.data.page_arena_span.is_empty()
+            || !self.data.cold_payload_source.has_mmap()
+        {
+            return;
+        }
+        self.for_each_consecutive_pvpack_prefetch_span(pages, |off, len| {
+            self.data
+                .cold_payload_source
+                .advise_willneed_range(off, len);
+        });
+    }
+
     fn scan_header_page_slice(
         &self,
         pages: &[SurvivingHeaderPage],
@@ -1799,6 +1861,7 @@ impl MetadataIndex {
         base_candidates: Option<&RoaringBitmap>,
         terms: &[DescriptionScanTerm],
     ) -> anyhow::Result<Vec<u32>> {
+        self.prefetch_surviving_header_page_chunk(pages);
         let num_seqs = self.num_seqs();
         let seqs_per_page_u32 = u32::try_from(Self::SEQS_PER_HEADER_PAGE)?;
         let mut matched = Vec::new();
@@ -2144,6 +2207,57 @@ mod tests {
         }
         assert_eq!(fused_actual, fused_expected);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_consecutive_pvpack_prefetch_spans_coalesce_adjacent_and_split_on_gaps()
+    -> anyhow::Result<()> {
+        use crate::spool::ColdPackSink;
+
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        let mut pack = ColdPackSink::new();
+        for seq_idx in 0..(128 * 11) {
+            let acc = format!("SEQ_{seq_idx:04}");
+            let desc = format!("Protein description {seq_idx}");
+            builder.push_sequence_with_pack(&acc, &desc, None, None, 100, Some(&pack))?;
+        }
+        let mut raw_meta = Vec::new();
+        builder.write_into_with_pack(CsrStringSpool::new(), Some(&mut pack), &mut raw_meta)?;
+        let idx = MetadataIndex::from_owned_bytes(Bytes::from(raw_meta))?;
+        assert_eq!(idx.header_page_count(), 11);
+
+        let full_mask = [u64::MAX; 2];
+        // Pages [0, 1, 2, 3] form a 4-page consecutive run; page 4 is skipped; page 5 is an isolated
+        // 1-page hit (skipped to avoid mmap_lock contention); page 6 is skipped; pages [7, 8, 9, 10] form a second 4-page run.
+        let surviving = [0usize, 1, 2, 3, 5, 7, 8, 9, 10].map(|page_idx| SurvivingHeaderPage {
+            page_idx,
+            slot_mask: full_mask,
+        });
+
+        let mut spans = Vec::new();
+        idx.for_each_consecutive_pvpack_prefetch_span(&surviving, |off, len| {
+            spans.push((off, len));
+        });
+
+        let (off0, len0) = idx.page_external_pack_span(0).expect("page 0");
+        let (_, len1) = idx.page_external_pack_span(1).expect("page 1");
+        let (_, len2) = idx.page_external_pack_span(2).expect("page 2");
+        let (_, len3) = idx.page_external_pack_span(3).expect("page 3");
+        let (off7, len7) = idx.page_external_pack_span(7).expect("page 7");
+        let (_, len8) = idx.page_external_pack_span(8).expect("page 8");
+        let (_, len9) = idx.page_external_pack_span(9).expect("page 9");
+        let (_, len10) = idx.page_external_pack_span(10).expect("page 10");
+
+        // Must emit the two 4-page runs ([0..=3] and [7..=10]), omitting isolated singleton page 5
+        // and never bridging across skipped pages 4 or 6!
+        assert_eq!(
+            spans,
+            vec![
+                (off0, len0 + len1 + len2 + len3),
+                (off7, len7 + len8 + len9 + len10)
+            ]
+        );
         Ok(())
     }
 }

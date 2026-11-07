@@ -19,7 +19,7 @@ use crate::spool::{BufTempFile, ColdPackSink};
 use pvault_core::types::{EcNumber, GeneSymbol, ProteinExistence, SubcellularLocationSet, TaxId};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::Path;
 
@@ -544,8 +544,27 @@ struct RawHeaderPage {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 enum PageArenaDestination {
     #[default]
+    Undecided,
     InlineSection4,
-    ExternalColdPack,
+    ExternalColdPack {
+        flushed_zone_base_offset: Option<u64>,
+    },
+}
+
+#[inline]
+fn rebase_external_page_entry(rel_entry: u64, zone_base: u64) -> anyhow::Result<u64> {
+    if rel_entry == 0 {
+        return Ok(0);
+    }
+    let rel_off = rel_entry & 0x0000_0FFF_FFFF_FFFF;
+    let len_bits = rel_entry & !0x0000_0FFF_FFFF_FFFF;
+    let abs_off = zone_base
+        .checked_add(rel_off)
+        .ok_or_else(|| anyhow::anyhow!("Header page external pack offset overflow"))?;
+    if abs_off >= (1u64 << 44) {
+        anyhow::bail!("Header page external pack bounds overflow (off={abs_off})");
+    }
+    Ok(abs_off | len_bits)
 }
 
 /// Bounded-memory spooler for 128-sequence binary-encoded header pages (`page_offsets` + `page_arena`).
@@ -574,7 +593,7 @@ impl HeaderPageSpooler {
     pub fn new(page_codec: HeaderPageCodec) -> Self {
         Self {
             page_codec,
-            arena_dest: PageArenaDestination::InlineSection4,
+            arena_dest: PageArenaDestination::Undecided,
             page_count: 0,
             leading_empty_page_count: 0,
             page_arena_byte_len: 0,
@@ -590,6 +609,46 @@ impl HeaderPageSpooler {
             has_non_empty_pages: false,
             desc_scratch: Vec::new(),
             queued_pages: Vec::with_capacity(PARALLEL_PAGE_BATCH_LIMIT),
+        }
+    }
+
+    #[inline]
+    fn bind_arena_destination(&mut self, use_external_pack: bool) -> anyhow::Result<()> {
+        match (self.arena_dest, use_external_pack) {
+            (PageArenaDestination::Undecided, true) => {
+                self.arena_dest = PageArenaDestination::ExternalColdPack {
+                    flushed_zone_base_offset: None,
+                };
+                Ok(())
+            }
+            (PageArenaDestination::Undecided, false) => {
+                self.arena_dest = PageArenaDestination::InlineSection4;
+                Ok(())
+            }
+            (
+                PageArenaDestination::ExternalColdPack {
+                    flushed_zone_base_offset: None,
+                },
+                true,
+            )
+            | (PageArenaDestination::InlineSection4, false) => Ok(()),
+            (
+                PageArenaDestination::ExternalColdPack {
+                    flushed_zone_base_offset: Some(_),
+                },
+                true,
+            ) => {
+                anyhow::bail!(
+                    "HeaderPageSpooler invariant violation: external cold pack zone already flushed"
+                )
+            }
+            (PageArenaDestination::InlineSection4, true)
+            | (PageArenaDestination::ExternalColdPack { .. }, false) => {
+                anyhow::bail!(
+                    "HeaderPageSpooler invariant violation (no mixed page sink): mixed non-pack (page_arena_byte_len={}) and cold_pack page flushes",
+                    self.page_arena_byte_len
+                )
+            }
         }
     }
 
@@ -631,18 +690,19 @@ impl HeaderPageSpooler {
     }
 
     /// Appends a pre-decomposed sequence's header into the active 128-sequence binary page buffer,
-    /// flushing full page batches into `cold_pack` when `Some`.
+    /// staging full page batches for `cold_pack` when `Some`.
     pub fn push_pre_decomposed_header_with_pack<S: std::hash::BuildHasher>(
         &mut self,
         input: PreDecomposedHeaderInput<'_>,
         tax_organisms: &mut HashMap<u32, String, S>,
         spool_dir: Option<&Path>,
-        cold_pack: Option<&mut ColdPackSink>,
+        cold_pack: Option<&ColdPackSink>,
     ) -> anyhow::Result<()> {
+        let is_external = cold_pack.is_some();
         if input.description.is_empty() && !self.pending_page_non_empty {
             self.pending_page_count += 1;
             if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
-                self.seal_current_page_with_pack(spool_dir, cold_pack)?;
+                self.seal_current_page_with_pack(spool_dir, is_external)?;
             }
             return Ok(());
         }
@@ -667,7 +727,7 @@ impl HeaderPageSpooler {
         self.pending_page_count += 1;
 
         if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
-            self.seal_current_page_with_pack(spool_dir, cold_pack)?;
+            self.seal_current_page_with_pack(spool_dir, is_external)?;
         }
         Ok(())
     }
@@ -709,14 +769,15 @@ impl HeaderPageSpooler {
         self.push_resolved_batch_with_pack(inputs, spool_dir, None)
     }
 
-    /// Encodes a batch of Phase-A-resolved sequence headers, writing
-    /// compressed 128-sequence header pages directly into `cold_pack` when `Some`.
+    /// Encodes a batch of Phase-A-resolved sequence headers, staging
+    /// compressed 128-sequence header pages for `cold_pack` when `Some`.
     pub fn push_resolved_batch_with_pack(
         &mut self,
         inputs: &[ResolvedPageSlotInput<'_>],
         spool_dir: Option<&Path>,
-        mut cold_pack: Option<&mut ColdPackSink>,
+        cold_pack: Option<&ColdPackSink>,
     ) -> anyhow::Result<()> {
+        let is_external = cold_pack.is_some();
         if inputs.is_empty() {
             return Ok(());
         }
@@ -725,8 +786,8 @@ impl HeaderPageSpooler {
             && self.queued_pages.is_empty()
             && inputs.iter().all(|slot| slot.description.is_empty())
         {
-            if cold_pack.is_some() {
-                self.arena_dest = PageArenaDestination::ExternalColdPack;
+            if is_external {
+                self.bind_arena_destination(true)?;
             }
             let total_slots = self.pending_page_count + inputs.len();
             let full_pages = u32::try_from(total_slots / MetadataIndex::SEQS_PER_HEADER_PAGE)?;
@@ -749,7 +810,7 @@ impl HeaderPageSpooler {
                 self.append_resolved_slot(slot);
             }
             if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
-                self.seal_current_page_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+                self.seal_current_page_with_pack(spool_dir, is_external)?;
             }
             cursor += take;
         }
@@ -759,7 +820,7 @@ impl HeaderPageSpooler {
         let full_seqs_len = full_pages_count * MetadataIndex::SEQS_PER_HEADER_PAGE;
         if full_pages_count > 0 {
             if !self.queued_pages.is_empty() {
-                self.flush_queued_pages_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+                self.flush_queued_pages_with_pack(spool_dir, is_external)?;
             }
             let codec = self.page_codec;
             let wave_limit = crate::config::PvaultResourceConfig::global()
@@ -785,7 +846,7 @@ impl HeaderPageSpooler {
                 self.write_compressed_page_batch_with_pack(
                     compressed_batch,
                     spool_dir,
-                    cold_pack.as_deref_mut(),
+                    is_external,
                 )?;
             }
         }
@@ -793,7 +854,7 @@ impl HeaderPageSpooler {
         for slot in &rem[full_seqs_len..] {
             self.append_resolved_slot(slot);
             if self.pending_page_count == MetadataIndex::SEQS_PER_HEADER_PAGE {
-                self.seal_current_page_with_pack(spool_dir, cold_pack.as_deref_mut())?;
+                self.seal_current_page_with_pack(spool_dir, is_external)?;
             }
         }
         Ok(())
@@ -855,15 +916,15 @@ impl HeaderPageSpooler {
     fn seal_current_page_with_pack(
         &mut self,
         spool_dir: Option<&Path>,
-        cold_pack: Option<&mut ColdPackSink>,
+        is_external: bool,
     ) -> anyhow::Result<()> {
         if self.pending_page_count == 0 {
             return Ok(());
         }
         if !self.pending_page_non_empty && !self.has_non_empty_pages && self.queued_pages.is_empty()
         {
-            if cold_pack.is_some() {
-                self.arena_dest = PageArenaDestination::ExternalColdPack;
+            if is_external {
+                self.bind_arena_destination(true)?;
             }
             self.pending_page_count = 0;
             self.pending_page_bloom = HeaderPageTrigramBloom256::ZERO;
@@ -897,7 +958,7 @@ impl HeaderPageSpooler {
             bloom,
         });
         if self.queued_pages.len() >= PARALLEL_PAGE_BATCH_LIMIT {
-            self.flush_queued_pages_with_pack(spool_dir, cold_pack)?;
+            self.flush_queued_pages_with_pack(spool_dir, is_external)?;
         }
         Ok(())
     }
@@ -905,15 +966,13 @@ impl HeaderPageSpooler {
     /// Compresses all queued 128-sequence pages in parallel across Rayon worker threads
     /// and writes their `u64` `page_offsets` and compressed payloads in order.
     pub fn flush_queued_pages(&mut self, spool_dir: Option<&Path>) -> anyhow::Result<()> {
-        self.flush_queued_pages_with_pack(spool_dir, None)
+        self.flush_queued_pages_with_pack(spool_dir, false)
     }
 
-    /// Compresses all queued 128-sequence pages in parallel across Rayon worker threads,
-    /// writing compressed pages directly to `cold_pack` when `Some`.
-    pub fn flush_queued_pages_with_pack(
+    fn flush_queued_pages_with_pack(
         &mut self,
         spool_dir: Option<&Path>,
-        cold_pack: Option<&mut ColdPackSink>,
+        is_external: bool,
     ) -> anyhow::Result<()> {
         if self.queued_pages.is_empty() {
             return Ok(());
@@ -945,7 +1004,7 @@ impl HeaderPageSpooler {
                 })
                 .collect::<anyhow::Result<Vec<(Option<Vec<u8>>, HeaderPageTrigramBloom256)>>>()?
         };
-        self.write_compressed_page_batch_with_pack(compressed_batch, spool_dir, cold_pack)
+        self.write_compressed_page_batch_with_pack(compressed_batch, spool_dir, is_external)
     }
 
     fn backfill_leading_empty_pages(&mut self) -> anyhow::Result<()> {
@@ -974,16 +1033,37 @@ impl HeaderPageSpooler {
         Ok(())
     }
 
+    fn ensure_spools_initialized(&mut self, spool_dir: Option<&Path>) -> anyhow::Result<()> {
+        if let Some(dir) = spool_dir
+            && self.page_offsets_spool.is_none()
+        {
+            let mut d_spool = BufTempFile::create(dir)?;
+            if !self.page_offsets_mem.is_empty() {
+                d_spool
+                    .writer
+                    .write_all(bytemuck::cast_slice(&self.page_offsets_mem))?;
+                self.page_offsets_mem = Vec::new();
+            }
+            self.page_offsets_spool = Some(d_spool);
+            let mut a_spool = BufTempFile::create(dir)?;
+            if !self.page_arena_mem.is_empty() {
+                a_spool.writer.write_all(&self.page_arena_mem)?;
+                self.page_arena_mem = Vec::new();
+            }
+            self.page_arena_spool = Some(a_spool);
+        }
+        Ok(())
+    }
+
     fn write_compressed_page_batch_with_pack(
         &mut self,
         compressed_batch: Vec<(Option<Vec<u8>>, HeaderPageTrigramBloom256)>,
         spool_dir: Option<&Path>,
-        cold_pack: Option<&mut ColdPackSink>,
+        is_external: bool,
     ) -> anyhow::Result<()> {
+        self.bind_arena_destination(is_external)?;
+
         if !self.has_non_empty_pages && compressed_batch.iter().all(|(c, _)| c.is_none()) {
-            if cold_pack.is_some() {
-                self.arena_dest = PageArenaDestination::ExternalColdPack;
-            }
             let batch_pages = u32::try_from(compressed_batch.len())?;
             self.leading_empty_page_count = self
                 .leading_empty_page_count
@@ -996,75 +1076,43 @@ impl HeaderPageSpooler {
             return Ok(());
         }
 
-        if let Some(dir) = spool_dir
-            && self.page_offsets_spool.is_none()
-        {
-            let mut d_spool = BufTempFile::create(dir)?;
-            if !self.page_offsets_mem.is_empty() {
-                d_spool
-                    .writer
-                    .write_all(bytemuck::cast_slice(&self.page_offsets_mem))?;
-                self.page_offsets_mem = Vec::new();
-            }
-            self.page_offsets_spool = Some(d_spool);
-            if cold_pack.is_none() {
-                let mut a_spool = BufTempFile::create(dir)?;
-                if !self.page_arena_mem.is_empty() {
-                    a_spool.writer.write_all(&self.page_arena_mem)?;
-                    self.page_arena_mem = Vec::new();
-                }
-                self.page_arena_spool = Some(a_spool);
-            }
-        }
-
+        self.ensure_spools_initialized(spool_dir)?;
         self.backfill_leading_empty_pages()?;
-
-        if let Some(pack) = cold_pack {
-            self.arena_dest = PageArenaDestination::ExternalColdPack;
-            for (comp_opt, bloom) in compressed_batch {
-                self.page_blooms_mem.push(bloom);
-                let entry: u64 = if let Some(ref comp) = comp_opt {
-                    self.has_non_empty_pages = true;
-                    let (pack_off, byte_len) = pack.append_aligned(comp, 1, spool_dir)?;
-                    if pack_off >= (1u64 << 44) || byte_len >= (1u32 << 20) {
-                        anyhow::bail!(
-                            "Header page external pack bounds overflow (off={pack_off}, len={byte_len})"
-                        );
-                    }
-                    (pack_off & 0x0000_0FFF_FFFF_FFFF) | (u64::from(byte_len) << 44)
-                } else {
-                    0
-                };
-                self.page_count += 1;
-                if let Some(d_spool) = &mut self.page_offsets_spool {
-                    d_spool.writer.write_all(&entry.to_le_bytes())?;
-                } else {
-                    self.page_offsets_mem.push(entry);
-                }
-            }
-            return Ok(());
-        }
 
         for (comp_opt, bloom) in compressed_batch {
             self.page_blooms_mem.push(bloom);
-            let offset = self.page_arena_byte_len;
-            if let Some(ref comp) = comp_opt {
+            let rel_off = self.page_arena_byte_len;
+            let entry: u64 = if let Some(ref comp) = comp_opt {
                 self.has_non_empty_pages = true;
-                let byte_len = u64::try_from(comp.len())?;
+                let byte_len = u32::try_from(comp.len())?;
+                if is_external && (rel_off >= (1u64 << 44) || byte_len >= (1u32 << 20)) {
+                    anyhow::bail!(
+                        "Header page external pack bounds overflow (off={rel_off}, len={byte_len})"
+                    );
+                }
                 self.page_arena_byte_len = self
                     .page_arena_byte_len
-                    .checked_add(byte_len)
+                    .checked_add(u64::from(byte_len))
                     .ok_or_else(|| anyhow::anyhow!("Header page_arena overflow"))?;
-            }
+                if is_external {
+                    (rel_off & 0x0000_0FFF_FFFF_FFFF) | (u64::from(byte_len) << 44)
+                } else {
+                    rel_off
+                }
+            } else if is_external {
+                0
+            } else {
+                rel_off
+            };
             self.page_count += 1;
 
             if let Some(d_spool) = &mut self.page_offsets_spool {
-                d_spool.writer.write_all(&offset.to_le_bytes())?;
+                d_spool.writer.write_all(&entry.to_le_bytes())?;
                 if let (Some(a_spool), Some(comp)) = (&mut self.page_arena_spool, comp_opt) {
                     a_spool.writer.write_all(&comp)?;
                 }
             } else {
-                self.page_offsets_mem.push(offset);
+                self.page_offsets_mem.push(entry);
                 if let Some(comp) = comp_opt {
                     self.page_arena_mem.extend_from_slice(&comp);
                 }
@@ -1073,16 +1121,84 @@ impl HeaderPageSpooler {
         Ok(())
     }
 
-    /// Seals any partial trailing 128-sequence page and flushes all queued pages into `cold_pack`
-    /// so Section 4 finalization can execute concurrently without holding `&mut ColdPackSink`.
+    fn flush_staged_zone_to_cold_pack(
+        &mut self,
+        spool_dir: Option<&Path>,
+        cold_pack: &mut ColdPackSink,
+    ) -> anyhow::Result<()> {
+        if let PageArenaDestination::ExternalColdPack {
+            flushed_zone_base_offset: Some(_),
+        } = self.arena_dest
+        {
+            return Ok(());
+        }
+        let zone_base = if !self.has_non_empty_pages || self.page_arena_byte_len == 0 {
+            self.page_arena_spool = None;
+            self.page_arena_mem.clear();
+            self.page_arena_byte_len = 0;
+            cold_pack.current_offset()
+        } else if let Some(a_spool) = self.page_arena_spool.take() {
+            let mut reader = a_spool.into_reader()?;
+            let base = cold_pack.append_reader(&mut reader, self.page_arena_byte_len, spool_dir)?;
+            self.page_arena_byte_len = 0;
+            base
+        } else {
+            let mut slice_reader = std::io::Cursor::new(std::mem::take(&mut self.page_arena_mem));
+            let base =
+                cold_pack.append_reader(&mut slice_reader, self.page_arena_byte_len, spool_dir)?;
+            self.page_arena_byte_len = 0;
+            base
+        };
+        self.arena_dest = PageArenaDestination::ExternalColdPack {
+            flushed_zone_base_offset: Some(zone_base),
+        };
+        Ok(())
+    }
+
+    /// Seals any partial trailing 128-sequence page and flushes all staged header pages into Zone 2
+    /// of `cold_pack` (`INV-PVPACK-PLANAR-SOA`) so Section 4 finalization can execute concurrently
+    /// without holding `&mut ColdPackSink`.
     pub fn seal_and_flush_to_cold_pack(
         &mut self,
         spool_dir: Option<&Path>,
         cold_pack: &mut ColdPackSink,
     ) -> anyhow::Result<()> {
-        self.arena_dest = PageArenaDestination::ExternalColdPack;
-        self.seal_current_page_with_pack(spool_dir, Some(cold_pack))?;
-        self.flush_queued_pages_with_pack(spool_dir, Some(cold_pack))
+        self.bind_arena_destination(true)?;
+        self.seal_current_page_with_pack(spool_dir, true)?;
+        self.flush_queued_pages_with_pack(spool_dir, true)?;
+        self.flush_staged_zone_to_cold_pack(spool_dir, cold_pack)
+    }
+
+    fn write_rebased_external_page_dir_into<W: Write>(
+        &mut self,
+        zone_base: u64,
+        out: &mut W,
+    ) -> anyhow::Result<()> {
+        if let Some(d_spool) = self.page_offsets_spool.take() {
+            let mut reader = d_spool.into_reader()?;
+            write_u32_io(out, self.page_count)?;
+            let mut raw_buf = [0u8; 4096];
+            let mut rem_entries = self.page_count as usize;
+            while rem_entries > 0 {
+                let batch_entries = rem_entries.min(raw_buf.len() / 8);
+                let byte_slice = &mut raw_buf[..batch_entries * 8];
+                reader.read_exact(byte_slice)?;
+                for chunk in byte_slice.as_chunks_mut::<8>().0 {
+                    let rel = u64::from_le_bytes(*chunk);
+                    let abs = rebase_external_page_entry(rel, zone_base)?;
+                    *chunk = abs.to_le_bytes();
+                }
+                out.write_all(byte_slice)?;
+                rem_entries -= batch_entries;
+            }
+        } else {
+            for entry in &mut self.page_offsets_mem {
+                *entry = rebase_external_page_entry(*entry, zone_base)?;
+            }
+            write_pod_slice_io(out, &self.page_offsets_mem)?;
+        }
+        write_u64_io(out, 0u64)?;
+        write_pod_slice_io(out, &self.page_blooms_mem)
     }
 
     /// Finalizes any partial trailing page, compresses all remaining queued pages, and writes
@@ -1101,14 +1217,20 @@ impl HeaderPageSpooler {
     pub fn finish_into_with_pack<W: Write>(
         mut self,
         spool_dir: Option<&Path>,
-        mut cold_pack: Option<&mut ColdPackSink>,
+        cold_pack: Option<&mut ColdPackSink>,
         out: &mut W,
     ) -> anyhow::Result<()> {
-        if cold_pack.is_some() {
-            self.arena_dest = PageArenaDestination::ExternalColdPack;
+        let is_external = cold_pack.is_some();
+        if is_external {
+            self.bind_arena_destination(true)?;
         }
-        self.seal_current_page_with_pack(spool_dir, cold_pack.as_deref_mut())?;
-        self.flush_queued_pages_with_pack(spool_dir, cold_pack)?;
+        if self.pending_page_count > 0 || !self.queued_pages.is_empty() {
+            self.seal_current_page_with_pack(spool_dir, is_external)?;
+            self.flush_queued_pages_with_pack(spool_dir, is_external)?;
+        }
+        if let Some(pack) = cold_pack {
+            self.flush_staged_zone_to_cold_pack(spool_dir, pack)?;
+        }
 
         // Phase 2 (`INV-P2-PROSE-DESC`): When zero non-empty prose descriptions exist in the vault
         // (e.g., `pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`, `pfam_a`), elide `page_offsets` entirely (`0` pages, `0 B`)!
@@ -1124,7 +1246,10 @@ impl HeaderPageSpooler {
             return Ok(());
         }
 
-        if self.arena_dest == PageArenaDestination::ExternalColdPack {
+        if let PageArenaDestination::ExternalColdPack {
+            flushed_zone_base_offset,
+        } = self.arena_dest
+        {
             anyhow::ensure!(
                 self.page_arena_byte_len == 0
                     && self.page_arena_mem.is_empty()
@@ -1132,16 +1257,12 @@ impl HeaderPageSpooler {
                 "HeaderPageSpooler invariant violation (no mixed page sink): mixed non-pack (page_arena_byte_len={}) and cold_pack page flushes",
                 self.page_arena_byte_len
             );
-            if let Some(d_spool) = self.page_offsets_spool.take() {
-                let mut reader = d_spool.into_reader()?;
-                write_u32_io(out, self.page_count)?;
-                std::io::copy(&mut reader, out)?;
-            } else {
-                write_pod_slice_io(out, &self.page_offsets_mem)?;
-            }
-            write_u64_io(out, 0u64)?;
-            write_pod_slice_io(out, &self.page_blooms_mem)?;
-            return Ok(());
+            let zone_base = flushed_zone_base_offset.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "HeaderPageSpooler external cold pack zone was not flushed before finish"
+                )
+            })?;
+            return self.write_rebased_external_page_dir_into(zone_base, out);
         }
 
         let offsets_count = self

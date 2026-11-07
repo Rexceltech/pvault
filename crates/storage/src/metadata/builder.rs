@@ -412,8 +412,8 @@ impl StreamingMetadataBuilder {
         self.push_sequence_with_pack(accession, description, tax_id, family_id, seq_len, None)
     }
 
-    /// Appends a single sequence's metadata with $O(1)$ bounded RAM, flushing full header page batches
-    /// directly into `cold_pack` when `Some`.
+    /// Appends a single sequence's metadata with $O(1)$ bounded RAM, staging full header page batches
+    /// for `cold_pack` when `Some`.
     pub fn push_sequence_with_pack(
         &mut self,
         accession: &str,
@@ -421,7 +421,7 @@ impl StreamingMetadataBuilder {
         tax_id: Option<TaxId>,
         family_id: Option<FamilyId>,
         seq_len: u16,
-        cold_pack: Option<&mut ColdPackSink>,
+        cold_pack: Option<&ColdPackSink>,
     ) -> anyhow::Result<()> {
         let meta = PreDecomposedMemberMeta::from_member(accession, description, tax_id);
         self.push_sequence_pre_decomposed_with_pack(
@@ -461,13 +461,13 @@ impl StreamingMetadataBuilder {
     }
 
     /// Appends a pre-decomposed sequence's metadata with $O(1)$ bounded RAM,
-    /// flushing full header page batches directly into `cold_pack` when `Some`.
+    /// staging full header page batches for `cold_pack` when `Some`.
     pub fn push_sequence_pre_decomposed_with_pack(
         &mut self,
         input: PreDecomposedHeaderInput<'_>,
         family_id: Option<FamilyId>,
         seq_len: u16,
-        cold_pack: Option<&mut ColdPackSink>,
+        cold_pack: Option<&ColdPackSink>,
     ) -> anyhow::Result<()> {
         let PreDecomposedHeaderInput {
             accession,
@@ -662,11 +662,11 @@ impl StreamingMetadataBuilder {
     }
 
     /// Phase B of two-phase deterministic `HeaderPageSpooler` encoding,
-    /// streaming compressed pages directly into `cold_pack` when `Some`.
+    /// staging compressed pages for `cold_pack` when `Some`.
     pub fn flush_resolved_page_batch_with_pack(
         &mut self,
         inputs: &[ResolvedPageSlotInput<'_>],
-        cold_pack: Option<&mut ColdPackSink>,
+        cold_pack: Option<&ColdPackSink>,
     ) -> anyhow::Result<()> {
         let spool_dir = self.spool_dir.as_deref();
         self.pages

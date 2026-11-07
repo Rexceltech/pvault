@@ -319,12 +319,12 @@ const _: () = assert!(core::mem::size_of::<SeqTaxRankCache>() == 8);
 /// specific `madvise` hints (`INV-MADVISE-SUBSPAN-LAYOUT-2`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataMadviseSpans {
-    /// 4 contiguous directory and planar spans (`MADV_HUGEPAGE` when `>= 2 MiB`).
-    pub hugepage_spans: [Range<usize>; 4],
+    /// 5 contiguous directory and planar spans (`MADV_HUGEPAGE` when `>= 2 MiB`).
+    pub hugepage_spans: [Range<usize>; 5],
     /// 4 sparse random-access arenas (`MADV_RANDOM` on page-aligned interior).
     pub random_spans: [Range<usize>; 4],
     /// 5 compact directory spans eligible for startup `MADV_WILLNEED` prefetching
-    /// (excludes `seq_tax_u16` and `seq_tax_u32` planar columns).
+    /// (excludes `seq_tax_u16`, `seq_tax_u32`, and `page_trigram_bloom` planar arrays).
     pub willneed_dir_spans: [Range<usize>; 5],
 }
 
@@ -340,17 +340,41 @@ thread_local! {
 pub enum ColdPayloadSource {
     #[default]
     None,
-    /// Zero-copy `mmap`-backed `.pvpack` payload (`LocalMmapStorage`).
+    /// Zero-copy `Bytes`-backed `.pvpack` payload.
     MappedPvpack(Bytes),
+    /// Zero-copy `mmap`-backed `.pvpack` payload (`LocalMmapStorage`) retaining the OS `Mmap`
+    /// handle for safe `MADV_WILLNEED` chunk readahead (`INV-DESC-CHUNK-PREFETCH-EXACT`).
+    MappedPvpackMmap {
+        bytes: Bytes,
+        mmap: Arc<memmap2::Mmap>,
+    },
     /// On-demand range fetcher backed by `ObjectStoreCachedStorage` (or any remote extent provider).
     RemoteExtentFetcher(Arc<dyn Fn(ByteExtent) -> anyhow::Result<Bytes> + Send + Sync>),
+}
+
+impl ColdPayloadSource {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_mmap(&self) -> bool {
+        matches!(self, Self::MappedPvpackMmap { .. })
+    }
+
+    #[inline]
+    pub(crate) fn advise_willneed_range(&self, offset: usize, len: usize) {
+        if let Self::MappedPvpackMmap { mmap, .. } = self
+            && len > 0
+            && offset.saturating_add(len) <= mmap.len()
+        {
+            let _ = mmap.advise_range(memmap2::Advice::WillNeed, offset, len);
+        }
+    }
 }
 
 impl core::fmt::Debug for ColdPayloadSource {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::None => f.write_str("ColdPayloadSource::None"),
-            Self::MappedPvpack(b) => f
+            Self::MappedPvpack(b) | Self::MappedPvpackMmap { bytes: b, .. } => f
                 .debug_tuple("ColdPayloadSource::MappedPvpack")
                 .field(&b.len())
                 .finish(),
@@ -965,20 +989,22 @@ impl MetadataIndex {
 
     /// Returns the Section 4 (`MetadataArena`) sub-span geometry partitioned by access pattern
     /// (`INV-MADVISE-SUBSPAN-LAYOUT-2`):
-    /// - `hugepage_spans`: 4 contiguous directory and planar spans (`MADV_HUGEPAGE` if `>= 2 MiB`).
+    /// - `hugepage_spans`: 5 contiguous directory and planar spans (`MADV_HUGEPAGE` if `>= 2 MiB`).
     /// - `random_spans`: 4 sparse random-access arenas (`MADV_RANDOM`, page-safe interior rounding).
     /// - `willneed_dir_spans`: 5 compact directory spans eligible for startup `MADV_WILLNEED`
-    ///   (excluding the large `seq_tax_u16` and `seq_tax_u32` planar arrays).
+    ///   (excluding the large `seq_tax_u16`, `seq_tax_u32`, and `page_trigram_bloom` planar arrays).
     #[inline]
     #[must_use]
     pub fn madvise_relative_spans(&self) -> MetadataMadviseSpans {
         let d = &self.data;
+        let tail_end = d.page_trigram_bloom_span.end.max(d.page_arena_span.end);
         MetadataMadviseSpans {
             hugepage_spans: [
                 0..d.acc_bucket_arena_span.start,
                 d.seq_to_acc_slot_span.end..d.bitmap_arena_span.start,
                 d.bitmap_arena_span.end..d.gene_bitmap_arena_span.start,
                 d.ec_bitmap_arena_span.end..d.page_arena_span.start,
+                d.page_arena_span.end..tail_end,
             ],
             random_spans: [
                 d.acc_bucket_arena_span.start..d.seq_to_acc_slot_span.end,
@@ -1240,7 +1266,7 @@ impl MetadataIndex {
     }
 
     #[inline]
-    pub(super) fn page_external_pack_span(&self, idx: usize) -> Option<(usize, usize)> {
+    pub(crate) fn page_external_pack_span(&self, idx: usize) -> Option<(usize, usize)> {
         if idx >= self.data.page_dir_count {
             return None;
         }
@@ -1315,7 +1341,8 @@ impl MetadataIndex {
                 return Ok(false);
             }
             match &self.data.cold_payload_source {
-                ColdPayloadSource::MappedPvpack(pack) => {
+                ColdPayloadSource::MappedPvpack(pack)
+                | ColdPayloadSource::MappedPvpackMmap { bytes: pack, .. } => {
                     let end = pack_off
                         .checked_add(comp_len)
                         .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;

@@ -526,7 +526,7 @@ impl CommitSinkState {
                 .meta_builder
                 .flush_resolved_page_batch_with_pack(
                     &resolved_page_inputs,
-                    Some(&mut self.assembled.delta_arena),
+                    Some(&self.assembled.delta_arena),
                 )?;
         }
 
@@ -664,7 +664,7 @@ impl CommitSinkState {
                 .meta_builder
                 .flush_resolved_page_batch_with_pack(
                     &resolved_page_inputs,
-                    Some(&mut self.assembled.delta_arena),
+                    Some(&self.assembled.delta_arena),
                 )?;
             remaining -= chunk_len;
         }

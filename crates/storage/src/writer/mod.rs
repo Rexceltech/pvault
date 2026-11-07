@@ -1093,3 +1093,135 @@ impl SyncmerShardFinalizeJob<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::LocalMmapStorage;
+    use crate::reader::VaultReader;
+    use pvault_core::types::{CentroidPos, EntropyBin, Residue, SeqId, SequenceDelta, TaxId};
+
+    fn build_multi_member_cluster(cluster_idx: usize, members_per_cluster: usize) -> IngestCluster {
+        let centroid: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut members = Vec::with_capacity(members_per_cluster);
+        members.push(IngestMember::centroid(
+            format!("CENT_{cluster_idx:03}_HUMAN/1-20"),
+            format!("Kinase family {cluster_idx} representative Tax=Homo sapiens TaxID=9606"),
+            TaxId::new(9606),
+            20,
+        ));
+        for m in 1..members_per_cluster {
+            members.push(IngestMember::aligned_member(
+                format!("MEM_{cluster_idx:03}_{m:03}_MOUSE/1-20"),
+                format!("Kinase family {cluster_idx} member {m} Tax=Mus musculus TaxID=10090"),
+                TaxId::new(10090),
+                20,
+                95,
+                100,
+                SequenceDelta {
+                    start_pos: CentroidPos(0),
+                    ops: Vec::new(),
+                },
+            ));
+        }
+        IngestCluster {
+            family_accession: format!("PF{cluster_idx:05}"),
+            family_id_name: format!("Fam_{cluster_idx:03}"),
+            col_entropy_bins: vec![EntropyBin::Conserved; centroid.len()],
+            centroid,
+            members,
+        }
+    }
+
+    fn verify_two_zone_planar_pvpack_mode(use_spool: bool) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault_path = dir.path().join(if use_spool {
+            "planar_spooled.pvault"
+        } else {
+            "planar_inmem.pvault"
+        });
+        let mut writer = if use_spool {
+            VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(dir.path())
+        } else {
+            VaultWriter::new(TopologyMode::Monolithic)
+        };
+
+        // Commit 3 separate batches, each containing multi-member clusters (> 128 sequences per batch)
+        // so that both MSA delta blocks and multiple 128-sequence HeaderPages are flushed in each batch.
+        for batch_idx in 0..3usize {
+            for c in 0..4usize {
+                let cluster_idx = batch_idx * 4 + c;
+                writer.add_cluster(build_multi_member_cluster(cluster_idx, 40))?;
+            }
+            writer.flush_pending_now()?;
+        }
+        writer.finish(&vault_path)?;
+
+        let storage = LocalMmapStorage::open(&vault_path)?;
+        let reader = VaultReader::open(storage)?;
+        let index_view = reader.index_view();
+        let clusters = index_view.clusters();
+        assert_eq!(clusters.len(), 12);
+
+        let meta = reader.metadata();
+        let page_count = meta.header_page_count();
+        assert_eq!(page_count, 4); // 12 * 40 = 480 sequences -> ceil(480 / 128) = 4 HeaderPages
+
+        let mut max_delta_end = 64u64;
+        for c_idx in 0..clusters.len() {
+            let c = clusters.get(c_idx).expect("cluster meta");
+            assert!(c.delta_block_len > 0);
+            assert!(c.delta_block_offset >= 64);
+            let delta_end = c.delta_block_offset + u64::from(c.delta_block_len);
+            if delta_end > max_delta_end {
+                max_delta_end = delta_end;
+            }
+        }
+
+        let (first_page_off, first_page_len) =
+            meta.page_external_pack_span(0).expect("page 0 span");
+        assert!(first_page_len > 0);
+        // Zone 1 (`[64 .. max_delta_end)`) must strictly precede Zone 2 (`[first_page_off ..)`).
+        assert!(
+            max_delta_end <= first_page_off as u64,
+            "INV-PVPACK-PLANAR-SOA violated: max_delta_end ({max_delta_end}) > first_page_off ({first_page_off})"
+        );
+
+        // Every HeaderPage in Zone 2 must be strictly contiguous and byte-adjacent (`pack_off(p+1) == pack_off(p) + comp_len(p)`).
+        let mut expected_next_off = first_page_off + first_page_len;
+        for page_idx in 1..page_count {
+            let (off, len) = meta
+                .page_external_pack_span(page_idx)
+                .expect("page span exists");
+            assert!(len > 0);
+            assert_eq!(
+                off,
+                expected_next_off,
+                "HeaderPage {page_idx} is not byte-adjacent to HeaderPage {}",
+                page_idx - 1
+            );
+            expected_next_off = off + len;
+        }
+
+        // Verify full description round-trip and substring scan across the planar Zone 2 pages.
+        let sid0 = SeqId::new(0).expect("sid0");
+        assert_eq!(
+            meta.get_description(sid0)?,
+            "Kinase family 0 representative Tax=Homo sapiens TaxID=9606"
+        );
+        let hits = meta.scan_description_contains("Kinase family 11 member 39")?;
+        assert_eq!(hits.len(), 1);
+        assert!(hits.contains(479));
+        Ok(())
+    }
+
+    #[test]
+    fn test_planar_two_zone_pvpack_deinterleaves_deltas_and_header_pages() -> anyhow::Result<()> {
+        verify_two_zone_planar_pvpack_mode(false)?;
+        verify_two_zone_planar_pvpack_mode(true)?;
+        Ok(())
+    }
+}

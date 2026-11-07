@@ -757,6 +757,31 @@ impl ColdPackSink {
         }
     }
 
+    fn spill_to_spool_if_needed(
+        &mut self,
+        next_end: u64,
+        spool_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        if let ColdPackBackend::InMemory { buf, .. } = &mut self.backend
+            && let Some(dir) = spool_dir
+            && next_end >= COLD_PACK_SPOOL_THRESHOLD_BYTES as u64
+        {
+            let existing = std::mem::take(buf);
+            let mut spool = CrcSpool::create(dir)?;
+            spool.writer_mut().write_all(&existing[..64])?;
+            spool.writer_mut().flush()?;
+            spool.writer_mut().get_mut().crc32c = 0;
+            if existing.len() > 64 {
+                spool.writer_mut().write_all(&existing[64..])?;
+            }
+            self.backend = ColdPackBackend::Spooled {
+                spool,
+                logical_len: existing.len() as u64,
+            };
+        }
+        Ok(())
+    }
+
     /// Appends `bytes` at the next `align`-byte boundary inside the cold pack sink, returning
     /// `(pack_offset, byte_len)`.
     #[expect(
@@ -776,23 +801,7 @@ impl ColdPackSink {
             .checked_add(bytes.len())
             .ok_or_else(|| anyhow::anyhow!("ColdPackSink byte offset overflow"))?;
 
-        if let ColdPackBackend::InMemory { buf, .. } = &mut self.backend
-            && let Some(dir) = spool_dir
-            && next_end >= COLD_PACK_SPOOL_THRESHOLD_BYTES
-        {
-            let existing = std::mem::take(buf);
-            let mut spool = CrcSpool::create(dir)?;
-            spool.writer_mut().write_all(&existing[..64])?;
-            spool.writer_mut().flush()?;
-            spool.writer_mut().get_mut().crc32c = 0;
-            if existing.len() > 64 {
-                spool.writer_mut().write_all(&existing[64..])?;
-            }
-            self.backend = ColdPackBackend::Spooled {
-                spool,
-                logical_len: existing.len() as u64,
-            };
-        }
+        self.spill_to_spool_if_needed(next_end as u64, spool_dir)?;
 
         match &mut self.backend {
             ColdPackBackend::InMemory { buf, crc32c } => {
@@ -811,6 +820,47 @@ impl ColdPackSink {
         }
 
         Ok((aligned as u64, bytes.len() as u32))
+    }
+
+    /// Streams `expected_len` contiguous bytes from `reader` into the cold pack sink (`INV-PVPACK-PLANAR-SOA`),
+    /// returning the starting byte offset `start_offset` of the appended zone.
+    pub fn append_reader<R: Read>(
+        &mut self,
+        reader: &mut R,
+        expected_len: u64,
+        spool_dir: Option<&Path>,
+    ) -> anyhow::Result<u64> {
+        let start_offset = self.current_offset();
+        if expected_len == 0 {
+            return Ok(start_offset);
+        }
+        let next_end = start_offset
+            .checked_add(expected_len)
+            .ok_or_else(|| anyhow::anyhow!("ColdPackSink byte offset overflow"))?;
+        self.spill_to_spool_if_needed(next_end, spool_dir)?;
+
+        match &mut self.backend {
+            ColdPackBackend::InMemory { buf, crc32c } => {
+                let start_idx = buf.len();
+                let add_len = usize::try_from(expected_len)?;
+                buf.reserve(add_len);
+                let copied = std::io::copy(&mut reader.take(expected_len), buf)?;
+                anyhow::ensure!(
+                    copied == expected_len,
+                    "Short ColdPackSink stream append: expected {expected_len} bytes, copied {copied}"
+                );
+                *crc32c = crc32c::crc32c_append(*crc32c, &buf[start_idx..]);
+            }
+            ColdPackBackend::Spooled { spool, logical_len } => {
+                let copied = std::io::copy(&mut reader.take(expected_len), spool.writer_mut())?;
+                anyhow::ensure!(
+                    copied == expected_len,
+                    "Short ColdPackSink stream append: expected {expected_len} bytes, copied {copied}"
+                );
+                *logical_len = next_end;
+            }
+        }
+        Ok(start_offset)
     }
 
     /// Flushes pending writes and returns `(payload_byte_len_excluding_header, payload_crc32c)`.
