@@ -65,3 +65,16 @@ Point any Streamable HTTP MCP client at `/mcp` (or `/api/v1/mcp`):
 | `pvault_measure_3d_geometry` | Local anchored NeRF $C_\alpha / C_\beta$ residue contact distances, `3Di` states, conformational hinge RMSD, spatial entropy pooling, and optional atomistic `.pdb` export (`output_path`). |
 | `pvault_materialize_msa` | Unified `.a3m` monomer MSA export (from a `@h_xxxx` handle, `ClusterId`, or family accession with column slicing, subsampling, and SDP `column_constraints`) and ColabFold multimer `.tar.gz` synthesis (`fasta_query` + `pairing_strategy`). |
 | `pvault_evaluate_construct` | Unified construct sequence audit flagging conserved-column mutations/deletions, epistatic fitness ($\Delta E$), and optional compensatory second-site $\text{MI}_{\text{APC}}$ rescue rankings (`include_epistasis`, `focal_pos`, `mutated_aa`). |
+
+---
+
+## 4. Exposed MCP Catalog Resources (`resources/list` & `resources/read`)
+
+To keep the 8-tool `tools/list` schema compact (`< 8 KiB`), `pvault-mcp` exposes its embedded **Named Motif Catalog (`@<motif>`)** and **Scientific Query Playbook (`@preset:<id>`)** via standard MCP `resources/list` and `resources/read` calls (each bounded `< 4,096 B`):
+
+| Resource URI | Content |
+| :--- | :--- |
+| `pvault://catalog/presets` | Lists all 30 `@preset:<id>` Scientific Query Playbook presets grouped by category (`construct_engineering`, `catalytic_motifs`, `cofactor_and_metal_3d`, `structural_hinge_and_3d`, `domain_architecture`, `taxonomic_comparative`). Read `pvault://catalog/presets/<category_or_id>` for full `WHERE` expressions. |
+| `pvault://catalog/motifs/curated` | Lists all 92 curated `@<motif>` short aliases and patterns grouped across 7 biological/engineering categories (`catalytic`, `cofactor_metal`, `construct_liability`, `protease_cleavage`, `trafficking`, `degron_slim`, `structural_3di`). |
+| `pvault://catalog/motifs/prosite/<page>` | Paginated slices (`page = 1..=53`, 25 entries/page) of the 1,304 official ExPASy `prosite.dat` `TYPE=PATTERN` motifs (`@PS00001`..`@PS60032` and `@<PROSITE_ID>`). |
+| `pvault://catalog/motifs/lookup/<query>` | Resolves an exact `@<motif>` / `@PSxxxxx` handle or searches across all 1,396 curated + PROSITE motifs by keyword. |

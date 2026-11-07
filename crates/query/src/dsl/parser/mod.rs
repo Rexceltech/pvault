@@ -146,6 +146,9 @@ impl<'a> Parser<'a> {
             Token::Handle(h) => {
                 self.next();
                 self.bump_nodes(1, sp.offset)?;
+                if h.len() >= 7 && h[..7].eq_ignore_ascii_case("preset:") {
+                    return self.expand_preset_handle(&h[7..], sp.offset, depth);
+                }
                 Ok(FilterExpr::Handle(h.to_owned()))
             }
             Token::Ident(ident)
@@ -203,6 +206,33 @@ impl<'a> Parser<'a> {
                 sp.offset
             ),
         }
+    }
+
+    fn expand_preset_handle(
+        &mut self,
+        preset_id: &str,
+        offset: usize,
+        depth: usize,
+    ) -> anyhow::Result<FilterExpr> {
+        let preset = super::presets::resolve_query_preset(preset_id)
+            .map_err(|e| anyhow::anyhow!("{e} at byte offset {offset}"))?;
+        let preset_tokens = tokenize(preset.where_expr)?;
+        let mut sub_parser = Parser {
+            tokens: &preset_tokens,
+            idx: 0,
+            node_count: self.node_count,
+        };
+        let expr = sub_parser.parse_expr(depth + 1)?;
+        if let Some(rem) = sub_parser.peek() {
+            anyhow::bail!(
+                "Unexpected trailing token {:?} in preset '@preset:{}' at byte offset {}",
+                rem.tok,
+                preset.id,
+                rem.offset
+            );
+        }
+        self.node_count = sub_parser.node_count;
+        Ok(expr)
     }
 
     fn parse_field_predicate(

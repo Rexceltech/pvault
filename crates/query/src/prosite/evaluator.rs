@@ -1145,12 +1145,25 @@ pub struct PrositePattern {
 }
 
 impl PrositePattern {
-    /// Compiles a PROSITE or ELM (`SLiM`) motif string into a [`PrositePattern`].
+    /// Compiles a PROSITE, ELM (`SLiM`), or `@<named_motif>` string into a [`PrositePattern`].
     pub fn compile(pattern: &str) -> anyhow::Result<Self> {
-        let trimmed = pattern.trim();
-        if trimmed.is_empty() {
+        let raw_trimmed = pattern.trim();
+        if raw_trimmed.is_empty() {
             anyhow::bail!("Empty motif pattern");
         }
+        let trimmed = if raw_trimmed.starts_with('@') {
+            let resolved = super::catalog::resolve_named_motif(raw_trimmed)?;
+            if resolved.category.is_3di() {
+                anyhow::bail!(
+                    "Named motif '@{}' is a 3Di structural motif (use 'motif_3di = \"@{}\"' instead of 'motif')",
+                    resolved.handle_id,
+                    resolved.handle_id
+                );
+            }
+            resolved.pattern
+        } else {
+            raw_trimmed
+        };
         let dialect = detect_motif_dialect(trimmed);
         let branch_strings = expand_motif_alternations(trimmed)?;
         if branch_strings.is_empty() {
@@ -1197,10 +1210,24 @@ impl PrositePattern {
     }
 
     /// Compiles a 3Di structural motif pattern over the 20-state `State3Di` alphabet (`A..=T` plus `x`/`X` wildcard,
-    /// `[...]` inclusion brackets, `{...}` exclusion braces, and `(n)` / `(n,m)` bounded quantifiers)
+    /// `[...]` inclusion brackets, `{...}` exclusion braces, `(n)` / `(n,m)` bounded quantifiers, or `@3di_*` named motif)
     /// into a bit-parallel Shift-Or `PrositePattern`.
     pub fn compile_3di(pattern: &str) -> anyhow::Result<Self> {
-        let trimmed = pattern.trim().trim_matches('-');
+        let raw_trimmed = pattern.trim();
+        let resolved_str = if raw_trimmed.starts_with('@') {
+            let resolved = super::catalog::resolve_named_motif(raw_trimmed)?;
+            if !resolved.category.is_3di() {
+                anyhow::bail!(
+                    "Named motif '@{}' is a 1D amino acid motif (use 'motif = \"@{}\"' instead of 'motif_3di')",
+                    resolved.handle_id,
+                    resolved.handle_id
+                );
+            }
+            resolved.pattern
+        } else {
+            raw_trimmed
+        };
+        let trimmed = resolved_str.trim().trim_matches('-');
         if trimmed.is_empty() {
             anyhow::bail!("Empty 3Di motif pattern");
         }

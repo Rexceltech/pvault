@@ -21,11 +21,19 @@ use pvault_core::simd::{
 use pvault_core::types::{CentroidPos, Residue, State3Di};
 
 pub mod ast;
+pub mod catalog;
+pub mod catalog_data;
 pub mod evaluator;
 pub mod parser;
 pub mod shift_or;
 
 pub use self::ast::*;
+pub use self::catalog::{
+    CuratedMotifEntry, MotifCatalogPageDto, MotifCatalogSource, MotifCategory, NamedMotifDto,
+    PrositeCatalogEntry, ResolvedNamedMotif, resolve_named_motif, search_motif_catalog,
+    suggest_named_motifs,
+};
+pub use self::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
 pub use self::evaluator::*;
 use self::parser::{
     branch_terminal_lower_bounds, compute_branch_composition_bounds, detect_motif_dialect,

@@ -4,6 +4,7 @@ pub mod ast;
 pub mod eval;
 pub mod optimizer;
 pub mod parser;
+pub mod presets;
 
 pub use ast::{
     ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, CompOp,
@@ -20,6 +21,10 @@ pub use ast::{
 };
 pub use eval::ClusterCountSource;
 pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
+pub use presets::{
+    QueryPresetCategory, QueryPresetDto, QueryPresetEntry, SCIENTIFIC_QUERY_PLAYBOOK,
+    resolve_query_preset, search_query_presets, suggest_query_presets,
+};
 
 #[cfg(test)]
 mod tests {
@@ -446,5 +451,40 @@ mod tests {
             "uniprot_sprot.dat.gz"
         );
         assert!(reader.provenance().merkle_root_sha256.is_some());
+    }
+
+    #[test]
+    fn test_scientific_query_playbook_presets_and_named_motifs_in_where() {
+        assert_eq!(SCIENTIFIC_QUERY_PLAYBOOK.len(), 30);
+        for preset in &SCIENTIFIC_QUERY_PLAYBOOK {
+            let standalone = format!("@preset:{}", preset.id);
+            let parsed = FilterExpr::parse(&standalone).unwrap_or_else(|e| {
+                panic!(
+                    "Preset @preset:{} ('{}') failed to parse: {e}",
+                    preset.id, preset.where_expr
+                )
+            });
+            assert_ne!(parsed, FilterExpr::All);
+
+            let composed = format!("@preset:{} AND tax_id = 9606", preset.id);
+            let parsed_comp = FilterExpr::parse(&composed).unwrap_or_else(|e| {
+                panic!("Composed preset @preset:{} failed to parse: {e}", preset.id)
+            });
+            assert!(matches!(parsed_comp, FilterExpr::And(_)));
+        }
+
+        // Quoted and unquoted @motif handles produce identical AST predicates
+        let q1 = FilterExpr::parse("motif = '@walker_a' AND motif != '@n_glycosylation'").unwrap();
+        let q2 = FilterExpr::parse("motif = @walker_a AND motif != @n_glycosylation").unwrap();
+        assert_eq!(q1, q2);
+
+        // Unknown @preset returns helpful suggestion
+        let err = FilterExpr::parse("@preset:cytosolic_cys")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("@preset:cytosolic_cys_free"),
+            "unexpected error: {err}"
+        );
     }
 }

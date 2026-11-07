@@ -960,7 +960,7 @@ impl<'a> Parser<'a> {
                     )
                 })?
             }
-            Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
+            Token::Quoted(_) | Token::Ident(_) | Token::Handle(_) if negated => op_sp,
             _ => anyhow::bail!(
                 "Invalid operator {:?} for motif field '{field_name}' at byte offset {} (expected =, !=, ~=, CONTAINS, or NOT)",
                 op_sp.tok,
@@ -978,23 +978,7 @@ impl<'a> Parser<'a> {
             );
         }
 
-        let raw = match val_sp.tok {
-            Token::Quoted(s) | Token::Ident(s) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    anyhow::bail!(
-                        "Empty motif pattern for field '{field_name}' at byte offset {}",
-                        val_sp.offset
-                    );
-                }
-                trimmed.to_owned()
-            }
-            _ => anyhow::bail!(
-                "Expected string or pattern literal for motif field '{field_name}' at byte offset {}, found {:?}",
-                val_sp.offset,
-                val_sp.tok
-            ),
-        };
+        let raw = Self::extract_motif_pattern_literal(val_sp, field_name)?;
 
         let polarity = if negated {
             PredicatePolarity::Negated
@@ -1026,6 +1010,39 @@ impl<'a> Parser<'a> {
                 raw,
                 polarity,
             })
+        }
+    }
+
+    fn extract_motif_pattern_literal(
+        val_sp: SpannedToken<'_>,
+        field_name: &str,
+    ) -> anyhow::Result<String> {
+        match val_sp.tok {
+            Token::Quoted(s) | Token::Ident(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "Empty motif pattern for field '{field_name}' at byte offset {}",
+                        val_sp.offset
+                    );
+                }
+                Ok(trimmed.to_owned())
+            }
+            Token::Handle(h) => {
+                let trimmed = h.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "Empty motif handle '@' for field '{field_name}' at byte offset {}",
+                        val_sp.offset
+                    );
+                }
+                Ok(format!("@{trimmed}"))
+            }
+            _ => anyhow::bail!(
+                "Expected string or pattern literal for motif field '{field_name}' at byte offset {}, found {:?}",
+                val_sp.offset,
+                val_sp.tok
+            ),
         }
     }
 

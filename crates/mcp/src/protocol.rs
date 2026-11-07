@@ -1202,6 +1202,258 @@ pub fn list_tools_payload() -> Value {
     })
 }
 
+/// Returns the static MCP `resources/list` catalog discovery payload (`< 4,096 B`, `INV-MCP-CATALOG-RESOURCES`).
+#[must_use]
+pub fn list_resources_payload() -> Value {
+    json!({
+        "resources": [
+            {
+                "uri": "pvault://catalog/presets",
+                "name": "Scientific Query Playbook (@preset:<id>)",
+                "mimeType": "application/json",
+                "description": "30 categorized scientific & protein-engineering WHERE presets (@preset:cytosolic_cys_free, @preset:ploop_ntpase_walker_ab, etc.). Read 'pvault://catalog/presets/<category_or_id>' for full WHERE clauses."
+            },
+            {
+                "uri": "pvault://catalog/motifs/curated",
+                "name": "Curated Named Motifs (@<motif>)",
+                "mimeType": "application/json",
+                "description": "92 curated short-alias biological, catalytic, cofactor, liability, cleavage, trafficking, SLiM, and 3Di motifs (@walker_a, @n_glycosylation, @zinc_finger_c2h2, @tev_protease, etc.). Read 'pvault://catalog/motifs/curated/<category>' for detailed descriptions."
+            },
+            {
+                "uri": "pvault://catalog/motifs/prosite/1",
+                "name": "Official ExPASy PROSITE Motifs (Pages 1..=53)",
+                "mimeType": "application/json",
+                "description": "1,304 official ExPASy prosite.dat TYPE=PATTERN motifs (@PS00001..@PS60032 or @<PROSITE_ID>), paginated at 25 entries/page via 'pvault://catalog/motifs/prosite/<page>'."
+            },
+            {
+                "uri": "pvault://catalog/motifs/lookup/walker",
+                "name": "Named Motif & PROSITE Search (pvault://catalog/motifs/lookup/<query>)",
+                "mimeType": "application/json",
+                "description": "Resolve or search any @motif handle, PROSITE accession (@PSxxxxx), or biological keyword via 'pvault://catalog/motifs/lookup/<query>'."
+            }
+        ]
+    })
+}
+
+/// Resolves an MCP `resources/read` URI (`pvault://catalog/...`) into a bounded (`< 4,096 B`) JSON payload (`INV-MCP-CATALOG-RESOURCES`).
+pub fn read_resource_payload(raw_uri: &str) -> anyhow::Result<Value> {
+    let uri = raw_uri.trim();
+    let Some(rest) = uri.strip_prefix("pvault://catalog/") else {
+        anyhow::bail!(
+            "Unknown MCP resource URI '{uri}'. Supported prefixes: 'pvault://catalog/presets', 'pvault://catalog/motifs/curated', 'pvault://catalog/motifs/prosite/<page>', 'pvault://catalog/motifs/lookup/<query>'"
+        );
+    };
+    let (path, query_str) = rest.split_once('?').unwrap_or((rest, ""));
+    let query_param = query_str
+        .split('&')
+        .find_map(|kv| {
+            kv.strip_prefix("q=")
+                .or_else(|| kv.strip_prefix("category="))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let payload_json = if path == "presets" || path.starts_with("presets/") {
+        let sub = path
+            .strip_prefix("presets/")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(query_param);
+        read_presets_resource(sub)
+    } else if path == "motifs/curated" || path.starts_with("motifs/curated/") {
+        let sub = path
+            .strip_prefix("motifs/curated/")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(query_param);
+        read_curated_motifs_resource(sub)?
+    } else if let Some(page_str) = path.strip_prefix("motifs/prosite/") {
+        read_prosite_page_resource(page_str)?
+    } else if let Some(lookup_q) = path.strip_prefix("motifs/lookup/") {
+        read_motif_lookup_resource(lookup_q)
+    } else {
+        anyhow::bail!(
+            "Unknown catalog resource path '{path}'. Supported: 'presets', 'motifs/curated', 'motifs/prosite/<page>', 'motifs/lookup/<query>'"
+        );
+    };
+
+    let text = serde_json::to_string(&payload_json)?;
+    Ok(json!({
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text
+            }
+        ]
+    }))
+}
+
+fn read_presets_resource(selector: Option<&str>) -> Value {
+    use pvault_query::dsl::{
+        QueryPresetCategory, SCIENTIFIC_QUERY_PLAYBOOK, resolve_query_preset, search_query_presets,
+    };
+
+    if let Some(sel) = selector {
+        if let Some(cat) = QueryPresetCategory::parse(sel) {
+            let items: Vec<Value> = search_query_presets(None, Some(cat))
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "handle": p.handle,
+                        "title": p.title,
+                        "where": p.where_expr,
+                        "sort": p.recommended_sort,
+                    })
+                })
+                .collect();
+            json!({
+                "category": cat.as_str(),
+                "label": cat.label(),
+                "presets": items,
+            })
+        } else if let Ok(p) = resolve_query_preset(sel) {
+            json!(p.to_dto())
+        } else {
+            let items: Vec<Value> = search_query_presets(Some(sel), None)
+                .into_iter()
+                .take(10)
+                .map(|p| {
+                    json!({
+                        "handle": p.handle,
+                        "category": p.category.as_str(),
+                        "title": p.title,
+                        "where": p.where_expr,
+                    })
+                })
+                .collect();
+            json!({ "query": sel, "matches": items })
+        }
+    } else {
+        let mut by_cat = serde_json::Map::new();
+        for cat in QueryPresetCategory::ALL {
+            let list: Vec<Value> = SCIENTIFIC_QUERY_PLAYBOOK
+                .iter()
+                .filter(|p| p.category == cat)
+                .map(|p| json!({ "handle": format!("@preset:{}", p.id), "title": p.title }))
+                .collect();
+            by_cat.insert(cat.as_str().to_owned(), Value::Array(list));
+        }
+        json!({
+            "total_presets": SCIENTIFIC_QUERY_PLAYBOOK.len(),
+            "usage": "Use '@preset:<id>' in any WHERE clause (e.g. '@preset:cytosolic_cys_free AND tax_id = 9606') or read 'pvault://catalog/presets/<category_or_id>' for full WHERE expressions.",
+            "categories": by_cat,
+        })
+    }
+}
+
+fn read_curated_motifs_resource(cat_str: Option<&str>) -> anyhow::Result<Value> {
+    use pvault_query::prosite::{CURATED_MOTIFS, MotifCategory};
+
+    if let Some(raw_cat) = cat_str {
+        let Some(cat) = MotifCategory::parse(raw_cat) else {
+            anyhow::bail!(
+                "Unknown motif category '{raw_cat}'. Valid categories: catalytic, cofactor_metal, construct_liability, protease_cleavage, trafficking, degron_slim, structural_3di"
+            );
+        };
+        let items: Vec<Value> = CURATED_MOTIFS
+            .iter()
+            .filter(|m| m.category == cat)
+            .map(|m| {
+                json!({
+                    "handle": format!("@{}", m.id),
+                    "name": m.name,
+                    "pattern": m.pattern,
+                    "prosite": m.prosite_accession,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "category": cat.as_str(),
+            "label": cat.label(),
+            "count": items.len(),
+            "motifs": items,
+        }))
+    } else {
+        let mut by_cat = serde_json::Map::new();
+        for cat in MotifCategory::ALL_CURATED {
+            let handles: Vec<Value> = CURATED_MOTIFS
+                .iter()
+                .filter(|m| m.category == cat)
+                .map(|m| Value::String(format!("@{}", m.id)))
+                .collect();
+            by_cat.insert(cat.as_str().to_owned(), Value::Array(handles));
+        }
+        Ok(json!({
+            "total_curated": CURATED_MOTIFS.len(),
+            "usage": "Use \"motif = '@<id>'\" (or \"motif_3di = '@3di_<id>'\") in WHERE/search, or read 'pvault://catalog/motifs/curated/<category>' for full patterns.",
+            "by_category": by_cat,
+        }))
+    }
+}
+
+fn read_prosite_page_resource(page_str: &str) -> anyhow::Result<Value> {
+    use pvault_query::prosite::PROSITE_MOTIFS;
+
+    let page: usize = page_str.trim().parse::<usize>().map_err(|_| {
+        anyhow::anyhow!("Invalid PROSITE page number '{page_str}' (expected 1..=53)")
+    })?;
+    let page_size = 25usize;
+    let total = PROSITE_MOTIFS.len();
+    let total_pages = total.div_ceil(page_size);
+    if page == 0 || page > total_pages {
+        anyhow::bail!("PROSITE page {page} out of range (valid: 1..={total_pages})");
+    }
+    let start = (page - 1) * page_size;
+    let end = (start + page_size).min(total);
+    let items: Vec<Value> = PROSITE_MOTIFS[start..end]
+        .iter()
+        .map(|e| {
+            json!({
+                "ac": format!("@{}", e.accession),
+                "id": format!("@{}", e.id),
+                "pa": e.pattern,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "page": page,
+        "total_pages": total_pages,
+        "total_prosite_motifs": total,
+        "motifs": items,
+    }))
+}
+
+fn read_motif_lookup_resource(lookup_q: &str) -> Value {
+    use pvault_query::prosite::{resolve_named_motif, search_motif_catalog};
+
+    let q = lookup_q.trim();
+    let exact = resolve_named_motif(q)
+        .ok()
+        .map(pvault_query::prosite::ResolvedNamedMotif::to_dto);
+    let page = search_motif_catalog(Some(q), None, None, 0, 12);
+    let matches: Vec<Value> = page
+        .motifs
+        .into_iter()
+        .map(|m| {
+            json!({
+                "handle": m.handle,
+                "id": m.id,
+                "alt": m.secondary_id,
+                "name": m.name,
+                "pattern": m.pattern,
+                "category": m.category,
+            })
+        })
+        .collect();
+    json!({
+        "query": q,
+        "total_matches": page.total_matches,
+        "exact": exact,
+        "matches": matches,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,6 +1473,59 @@ mod tests {
             assert!(
                 mcp_doc.contains(name),
                 "MCP tool '{name}' is missing from pvault/docs/mcp-server.md (INV-DOC-SURFACE-SYNC-5)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_catalog_resources_strictly_under_4096_bytes() {
+        use crate::MAX_MCP_RESPONSE_BYTES;
+        use pvault_query::dsl::QueryPresetCategory;
+        use pvault_query::prosite::MotifCategory;
+
+        let list_resp = JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: json!(1),
+            result: Some(list_resources_payload()),
+            error: None,
+        };
+        let list_str = serde_json::to_string(&list_resp).unwrap();
+        assert!(
+            list_str.len() <= MAX_MCP_RESPONSE_BYTES,
+            "resources/list response size {} > {MAX_MCP_RESPONSE_BYTES}",
+            list_str.len()
+        );
+
+        let mut uris = vec![
+            "pvault://catalog/presets".to_string(),
+            "pvault://catalog/motifs/curated".to_string(),
+            "pvault://catalog/motifs/lookup/zinc".to_string(),
+            "pvault://catalog/motifs/lookup/@PS00028".to_string(),
+        ];
+        for cat in QueryPresetCategory::ALL {
+            uris.push(format!("pvault://catalog/presets/{}", cat.as_str()));
+        }
+        for cat in MotifCategory::ALL_CURATED {
+            uris.push(format!("pvault://catalog/motifs/curated/{}", cat.as_str()));
+        }
+        for page in 1..=53 {
+            uris.push(format!("pvault://catalog/motifs/prosite/{page}"));
+        }
+
+        for uri in uris {
+            let payload = read_resource_payload(&uri)
+                .unwrap_or_else(|e| panic!("Failed to read resource {uri}: {e}"));
+            let resp = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: json!(1),
+                result: Some(payload),
+                error: None,
+            };
+            let encoded = serde_json::to_string(&resp).unwrap();
+            assert!(
+                encoded.len() <= MAX_MCP_RESPONSE_BYTES,
+                "Resource '{uri}' JSON-RPC frame size {} exceeds {MAX_MCP_RESPONSE_BYTES} B",
+                encoded.len()
             );
         }
     }

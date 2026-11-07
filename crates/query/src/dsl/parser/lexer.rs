@@ -104,13 +104,13 @@ fn lex_handle<'a>(
     *pos += 1;
     let h_start = *pos;
     while *pos < len
-        && (bytes[*pos].is_ascii_alphanumeric() || bytes[*pos] == b'_' || bytes[*pos] == b'-')
+        && (bytes[*pos].is_ascii_alphanumeric() || matches!(bytes[*pos], b'_' | b'-' | b':'))
     {
         *pos += 1;
     }
     if *pos == h_start {
         anyhow::bail!(
-            "Empty handle reference '@' at byte offset {start} (expected e.g. '@h_0001')"
+            "Empty handle reference '@' at byte offset {start} (expected e.g. '@h_0001' or '@preset:cytosolic_cys_free')"
         );
     }
     Ok(Token::Handle(&input[h_start..*pos]))

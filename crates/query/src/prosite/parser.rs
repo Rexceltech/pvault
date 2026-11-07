@@ -30,8 +30,15 @@ pub(super) fn detect_motif_dialect(pattern: &str) -> MotifSyntaxDialect {
 /// Expands top-level and parenthesized `(A|B)` alternations into at most [`MAX_MOTIF_BRANCHES`]
 /// concrete branch strings, collapsing single-residue alternations like `(S|T)` into `[ST]`.
 pub(super) fn expand_motif_alternations(pattern: &str) -> anyhow::Result<Vec<String>> {
-    validate_balanced_delimiters(pattern)?;
-    let mut queue = vec![pattern.trim().to_string()];
+    let trimmed = pattern.trim();
+    let normalized = if trimmed.contains('-') && trimmed.ends_with('.') && !trimmed.ends_with("..")
+    {
+        trimmed[..trimmed.len() - 1].trim_end()
+    } else {
+        trimmed
+    };
+    validate_balanced_delimiters(normalized)?;
+    let mut queue = vec![normalized.to_string()];
     let mut completed = Vec::new();
 
     while let Some(cur) = queue.pop() {
@@ -82,6 +89,14 @@ pub(super) fn expand_motif_alternations(pattern: &str) -> anyhow::Result<Vec<Str
             } else {
                 queue.push(format!("{prefix}{inner}{suffix}"));
             }
+        } else if let Some((b1, b2)) = split_terminal_bracket_anchor(&cur) {
+            queue.push(b2);
+            queue.push(b1);
+            if queue.len() + completed.len() > MAX_MOTIF_BRANCHES {
+                anyhow::bail!(
+                    "Motif pattern exceeds maximum of {MAX_MOTIF_BRANCHES} alternation branches"
+                );
+            }
         } else {
             completed.push(cur);
             if completed.len() > MAX_MOTIF_BRANCHES {
@@ -93,6 +108,37 @@ pub(super) fn expand_motif_alternations(pattern: &str) -> anyhow::Result<Vec<Str
     }
 
     Ok(completed)
+}
+
+/// Expands PROSITE C-terminal bracketed anchors like `F-[IVFY]-G-[LM]-M-[G>]` (`PS00267`) or
+/// N-terminal bracketed anchors like `[<M]-G-...` into two concrete branches (`...-G` and `...>`).
+fn split_terminal_bracket_anchor(s: &str) -> Option<(String, String)> {
+    let trimmed = s.trim();
+    if trimmed.ends_with(']')
+        && let Some(open_idx) = trimmed.rfind('[')
+    {
+        let inner = &trimmed[open_idx + 1..trimmed.len() - 1];
+        if !inner.starts_with('^') && inner.contains('>') {
+            let residues: String = inner.chars().filter(|&c| c != '>').collect();
+            let prefix = trimmed[..open_idx].trim_end_matches('-');
+            if !residues.is_empty() && !prefix.is_empty() {
+                return Some((format!("{prefix}-[{residues}]"), format!("{prefix}>")));
+            }
+        }
+    }
+    if trimmed.starts_with('[')
+        && let Some(close_idx) = trimmed.find(']')
+    {
+        let inner = &trimmed[1..close_idx];
+        if !inner.starts_with('^') && inner.contains('<') {
+            let residues: String = inner.chars().filter(|&c| c != '<').collect();
+            let suffix = trimmed[close_idx + 1..].trim_start_matches('-');
+            if !residues.is_empty() && !suffix.is_empty() {
+                return Some((format!("[{residues}]-{suffix}"), format!("<{suffix}")));
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn validate_balanced_delimiters(pattern: &str) -> anyhow::Result<()> {
@@ -254,6 +300,28 @@ pub(super) fn parse_sequence_branch_tokens(
     Ok((tokens, anchors))
 }
 
+#[inline]
+fn apply_motif_class_byte(mask: &mut [bool; Residue::COUNT], b: u8, allow: bool) -> bool {
+    let Some(r) = Residue::from_ascii(b) else {
+        return false;
+    };
+    mask[r.as_usize()] = allow;
+    match r {
+        // In PROSITE character classes `[...]` / `{...}`, `B` (Asx) matches `D` and `N`,
+        // and `Z` (Glx) matches `E` and `Q`.
+        Residue::B => {
+            mask[Residue::D.as_usize()] = allow;
+            mask[Residue::N.as_usize()] = allow;
+        }
+        Residue::Z => {
+            mask[Residue::E.as_usize()] = allow;
+            mask[Residue::Q.as_usize()] = allow;
+        }
+        _ => {}
+    }
+    true
+}
+
 pub(super) fn parse_next_motif_atom(
     s: &str,
     start: usize,
@@ -275,22 +343,20 @@ pub(super) fn parse_next_motif_atom(
                 }
                 let mut mask = [true; Residue::COUNT];
                 for b in negated.bytes() {
-                    let r = Residue::from_ascii(b).ok_or_else(|| {
-                        anyhow::anyhow!(
+                    if !apply_motif_class_byte(&mut mask, b, false) {
+                        anyhow::bail!(
                             "Invalid residue '{}' in negated bracket '[^...]'",
                             b as char
-                        )
-                    })?;
-                    mask[r.as_usize()] = false;
+                        );
+                    }
                 }
                 Ok((mask, close_idx + 1))
             } else {
                 let mut mask = [false; Residue::COUNT];
                 for b in inner.bytes() {
-                    let r = Residue::from_ascii(b).ok_or_else(|| {
-                        anyhow::anyhow!("Invalid residue '{}' in bracket '[...]'", b as char)
-                    })?;
-                    mask[r.as_usize()] = true;
+                    if !apply_motif_class_byte(&mut mask, b, true) {
+                        anyhow::bail!("Invalid residue '{}' in bracket '[...]'", b as char);
+                    }
                 }
                 Ok((mask, close_idx + 1))
             }
@@ -306,13 +372,12 @@ pub(super) fn parse_next_motif_atom(
             }
             let mut mask = [true; Residue::COUNT];
             for b in inner.bytes() {
-                let r = Residue::from_ascii(b).ok_or_else(|| {
-                    anyhow::anyhow!(
+                if !apply_motif_class_byte(&mut mask, b, false) {
+                    anyhow::bail!(
                         "Invalid residue '{}' in PROSITE negation '{{...}}'",
                         b as char
-                    )
-                })?;
-                mask[r.as_usize()] = false;
+                    );
+                }
             }
             Ok((mask, close_idx + 1))
         }

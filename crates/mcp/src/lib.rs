@@ -25,7 +25,7 @@ pub use protocol::{
 };
 pub use pvault_query::service::StoredEnsemble3D;
 
-use crate::protocol::list_tools_payload;
+use crate::protocol::{list_resources_payload, list_tools_payload, read_resource_payload};
 use pvault_core::types::{ByteBudget, ItemCountCeiling};
 use pvault_query::dsl::{FieldPredicate, FilterExpr};
 use pvault_query::reader::ClusterSelector;
@@ -423,7 +423,8 @@ impl<S: VaultStorage> McpServer<S> {
                             "version": env!("CARGO_PKG_VERSION"),
                         },
                         "capabilities": {
-                            "tools": {}
+                            "tools": {},
+                            "resources": {}
                         }
                     })),
                     error: None,
@@ -449,6 +450,40 @@ impl<S: VaultStorage> McpServer<S> {
                 compaction::enforce_frame_budget(resp, MAX_MCP_TOOLS_LIST_BYTES)
             }
             "tools/call" => self.handle_tools_call(req.id, &req.params),
+            "resources/list" => {
+                let resp = JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: req.id,
+                    result: Some(list_resources_payload()),
+                    error: None,
+                };
+                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
+            }
+            "resources/read" => {
+                let uri = req
+                    .params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let resp = match read_resource_payload(uri) {
+                    Ok(payload) => JsonRpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: req.id,
+                        result: Some(payload),
+                        error: None,
+                    },
+                    Err(e) => JsonRpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: req.id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: e.to_string(),
+                        }),
+                    },
+                };
+                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
+            }
             other => {
                 let resp = JsonRpcResponse {
                     jsonrpc: "2.0".to_string(),

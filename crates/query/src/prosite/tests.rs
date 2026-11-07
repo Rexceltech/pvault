@@ -377,3 +377,76 @@ fn test_shift_or_four_consecutive_optional_tokens() {
     assert!(!pat.is_match(&too_far));
     assert!(!pat.is_match_packed(&packed_far, u16::try_from(too_far.len()).unwrap()));
 }
+
+#[test]
+fn test_named_motif_catalog_totality_and_resolution() {
+    use super::catalog::{
+        MotifCatalogSource, MotifCategory, resolve_named_motif, search_motif_catalog,
+    };
+    use super::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
+
+    assert!(CURATED_MOTIFS.len() >= 90);
+    assert_eq!(PROSITE_MOTIFS.len(), 1304);
+    assert_eq!(PROSITE_BY_ID_INDEX.len(), PROSITE_MOTIFS.len());
+
+    // 1. Every curated motif compiles and resolves via @<id>
+    for entry in &CURATED_MOTIFS {
+        let handle = format!("@{}", entry.id);
+        let resolved = resolve_named_motif(&handle).expect("curated motif must resolve");
+        assert_eq!(resolved.handle_id, entry.id);
+        assert_eq!(resolved.source, MotifCatalogSource::Curated);
+        if entry.category.is_3di() {
+            let compiled = PrositePattern::compile_3di(&handle)
+                .unwrap_or_else(|e| panic!("Curated 3Di motif @{}: {e}", entry.id));
+            assert!(compiled.min_len() >= 1);
+            assert!(PrositePattern::compile(&handle).is_err());
+        } else {
+            let compiled = PrositePattern::compile(&handle)
+                .unwrap_or_else(|e| panic!("Curated 1D motif @{}: {e}", entry.id));
+            assert!(compiled.min_len() >= 1);
+            assert!(PrositePattern::compile_3di(&handle).is_err());
+        }
+    }
+
+    // 2. Every official ExPASy PROSITE motif compiles and resolves by @PSxxxxx and @<ID>
+    for (idx, entry) in PROSITE_MOTIFS.iter().enumerate() {
+        if idx > 0 {
+            assert!(
+                PROSITE_MOTIFS[idx - 1].accession < entry.accession,
+                "PROSITE_MOTIFS must be strictly sorted by accession"
+            );
+        }
+        let by_acc = resolve_named_motif(&format!("@{}", entry.accession))
+            .unwrap_or_else(|e| panic!("Failed to resolve @{}: {e}", entry.accession));
+        assert_eq!(by_acc.pattern, entry.pattern);
+
+        let by_id = resolve_named_motif(&format!("@{}", entry.id))
+            .unwrap_or_else(|e| panic!("Failed to resolve @{}: {e}", entry.id));
+        assert_eq!(by_id.pattern, entry.pattern);
+
+        let compiled =
+            PrositePattern::compile(&format!("@{}", entry.accession)).unwrap_or_else(|e| {
+                panic!(
+                    "PROSITE pattern {} ({}: '{}') failed to compile: {e}",
+                    entry.accession, entry.id, entry.pattern
+                )
+            });
+        assert!(compiled.min_len() >= 1);
+        assert!(compiled.len() <= 64);
+    }
+
+    // 3. Unknown @motif yields helpful fuzzy suggestion
+    let err = PrositePattern::compile("@walker_z")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("@walker_a"), "unexpected error: {err}");
+
+    let page = search_motif_catalog(
+        Some("zinc"),
+        Some(MotifCategory::CofactorMetal),
+        Some(MotifCatalogSource::Curated),
+        0,
+        20,
+    );
+    assert!(page.total_matches >= 3);
+}
