@@ -44,86 +44,77 @@ fn parse_accession_domain_bounds(acc: &str) -> Option<[u16; 2]> {
     Some([start, end])
 }
 
-fn match_protein_arch_recursive(
-    domains: &[ProteinDomainSliceEntry],
-    steps: &[CompiledArchStep],
-    step_idx: usize,
-    dom_idx: usize,
-    prev_end: Option<u16>,
-    matched_mask: &mut [bool],
-) -> bool {
-    if step_idx == steps.len() {
-        return true;
-    }
-    let step = &steps[step_idx];
-    let mut any_matched = false;
+struct ArchAlignmentCtx<'a> {
+    domains: &'a [ProteinDomainSliceEntry],
+    steps: &'a [CompiledArchStep],
+    stride: usize,
+    memo: &'a mut [Option<bool>],
+    matched_mask: &'a mut [bool],
+}
 
-    if step.min_rep == 0
-        && match_protein_arch_recursive(
-            domains,
-            steps,
-            step_idx + 1,
-            dom_idx,
-            prev_end,
-            matched_mask,
-        )
-    {
-        any_matched = true;
-    }
-
-    for r in 1..=step.max_rep {
-        let cur_idx = dom_idx + (r as usize) - 1;
-        let Some(&dom_entry) = domains.get(cur_idx) else {
-            break;
-        };
-        let target_matches = match &step.target {
-            CompiledArchTarget::Wildcard => true,
-            CompiledArchTarget::Families {
-                family_ids,
-                seq_bitmap,
-            } => {
-                (dom_entry.fam_id > 0 && family_ids.contains(&dom_entry.fam_id))
-                    || seq_bitmap.contains(dom_entry.raw_sid)
-            }
-        };
-        if !target_matches {
-            break;
+impl ArchAlignmentCtx<'_> {
+    fn match_from(&mut self, step_idx: usize, dom_idx: usize, has_prev: bool) -> bool {
+        if step_idx == self.steps.len() {
+            return true;
         }
-        if r == 1 {
-            if step_idx > 0
-                && let Some(p_end) = prev_end
-            {
-                let gap = i32::from(dom_entry.env_start) - i32::from(p_end);
-                if gap < step.min_linker_gap || gap > step.max_linker_gap {
+        let memo_idx = step_idx * self.stride + dom_idx * 2 + usize::from(has_prev);
+        if let Some(cached) = self.memo[memo_idx] {
+            return cached;
+        }
+
+        let step = &self.steps[step_idx];
+        let prev_end =
+            (step_idx > 0 && has_prev && dom_idx > 0).then(|| self.domains[dom_idx - 1].env_end);
+        let mut any_matched = false;
+
+        if step.min_rep == 0 && self.match_from(step_idx + 1, dom_idx, has_prev) {
+            any_matched = true;
+        }
+
+        for r in 1..=step.max_rep {
+            let cur_idx = dom_idx + (r as usize) - 1;
+            let Some(&dom_entry) = self.domains.get(cur_idx) else {
+                break;
+            };
+            let target_matches = match &step.target {
+                CompiledArchTarget::Wildcard => true,
+                CompiledArchTarget::Families {
+                    family_ids,
+                    seq_bitmap,
+                } => {
+                    (dom_entry.fam_id > 0 && family_ids.contains(&dom_entry.fam_id))
+                        || seq_bitmap.contains(dom_entry.raw_sid)
+                }
+            };
+            if !target_matches {
+                break;
+            }
+            if r == 1 {
+                if let Some(p_end) = prev_end {
+                    let gap = i32::from(dom_entry.env_start) - i32::from(p_end);
+                    if gap < step.min_linker_gap || gap > step.max_linker_gap {
+                        break;
+                    }
+                }
+            } else {
+                let prev_r_end = self.domains[cur_idx - 1].env_end;
+                let gap = i32::from(dom_entry.env_start) - i32::from(prev_r_end);
+                if gap < DEFAULT_ARCH_MIN_LINKER_GAP {
                     break;
                 }
             }
-        } else {
-            let prev_r_end = domains[cur_idx - 1].env_end;
-            let gap = i32::from(dom_entry.env_start) - i32::from(prev_r_end);
-            if gap < DEFAULT_ARCH_MIN_LINKER_GAP {
-                break;
+
+            if r >= step.min_rep && self.match_from(step_idx + 1, cur_idx + 1, true) {
+                for flag in &mut self.matched_mask[dom_idx..=cur_idx] {
+                    *flag = true;
+                }
+                any_matched = true;
             }
         }
 
-        if r >= step.min_rep
-            && match_protein_arch_recursive(
-                domains,
-                steps,
-                step_idx + 1,
-                cur_idx + 1,
-                Some(dom_entry.env_end),
-                matched_mask,
-            )
-        {
-            for flag in &mut matched_mask[dom_idx..=cur_idx] {
-                *flag = true;
-            }
-            any_matched = true;
-        }
+        self.memo[memo_idx] = Some(any_matched);
+        any_matched
     }
-
-    any_matched
 }
 
 fn collect_matched_protein_domains(
@@ -136,9 +127,18 @@ fn collect_matched_protein_domains(
         return;
     }
     let mut matched_mask = vec![false; domains.len()];
+    let stride = (domains.len() + 1) * 2;
+    let mut memo = vec![None; steps.len() * stride];
     let max_start = domains.len() - min_total_domains;
+    let mut ctx = ArchAlignmentCtx {
+        domains,
+        steps,
+        stride,
+        memo: &mut memo,
+        matched_mask: &mut matched_mask,
+    };
     for start_idx in 0..=max_start {
-        let _ = match_protein_arch_recursive(domains, steps, 0, start_idx, None, &mut matched_mask);
+        let _ = ctx.match_from(0, start_idx, false);
     }
     for (entry, &kept) in domains.iter().zip(&matched_mask) {
         if kept {
@@ -345,7 +345,12 @@ impl<S: VaultStorage> VaultService<S> {
         {
             self.eval_domain_arch_with_csr(dom, &compiled_steps, min_total_domains, pos_cands)
         } else {
-            self.eval_domain_arch_fallback(dom_opt.as_ref(), &compiled_steps, min_total_domains)
+            self.eval_domain_arch_fallback(
+                dom_opt.as_ref(),
+                &compiled_steps,
+                min_total_domains,
+                pos_cands,
+            )
         };
 
         Ok(self.apply_polarity_bitmap(candidates, pos_bm, pat.polarity))
@@ -443,7 +448,10 @@ impl<S: VaultStorage> VaultService<S> {
         dom_opt: Option<&pvault_storage::format::DomainSidecarView<'_>>,
         compiled_steps: &[CompiledArchStep],
         min_total_domains: usize,
+        pos_candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
+        const MAX_ANCHOR_PREFIX_PROBES: usize = 16_384;
+
         let reader = self.reader();
         let meta = reader.metadata();
         let view = reader.index_view();
@@ -451,32 +459,24 @@ impl<S: VaultStorage> VaultService<S> {
             .iter()
             .any(|s| matches!(s.target, CompiledArchTarget::Wildcard));
 
-        let mut union_bm = RoaringBitmap::new();
-        if has_wildcard {
-            union_bm = self.full_universe_bitmap();
-        } else {
-            for s in compiled_steps {
-                if let CompiledArchTarget::Families { seq_bitmap, .. } = &s.target {
-                    union_bm |= seq_bitmap;
-                }
-            }
-        }
+        let anchor_bm = compiled_steps
+            .iter()
+            .filter(|s| s.min_rep >= 1)
+            .filter_map(|s| match &s.target {
+                CompiledArchTarget::Families { seq_bitmap, .. } => Some(seq_bitmap),
+                CompiledArchTarget::Wildcard => None,
+            })
+            .min_by_key(|bm| bm.len());
+        let seed_bm_opt = match (anchor_bm, pos_candidates) {
+            (Some(a), Some(c)) => Some(if c.len() < a.len() { c } else { a }),
+            (Some(a), None) => Some(a),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
 
         let mut by_protein: std::collections::HashMap<String, Vec<ProteinDomainSliceEntry>> =
             std::collections::HashMap::new();
-        let anchor_bm = (!has_wildcard)
-            .then(|| {
-                compiled_steps
-                    .iter()
-                    .filter(|s| s.min_rep >= 1)
-                    .filter_map(|s| match &s.target {
-                        CompiledArchTarget::Families { seq_bitmap, .. } => Some(seq_bitmap),
-                        CompiledArchTarget::Wildcard => None,
-                    })
-                    .min_by_key(|bm| bm.len())
-            })
-            .flatten();
-        if let Some(seed_bm) = anchor_bm {
+        if let Some(seed_bm) = seed_bm_opt {
             for raw_sid in seed_bm {
                 if let Some(sid) = SeqId::new(raw_sid)
                     && let Ok(acc) = meta.get_accession(sid)
@@ -490,6 +490,65 @@ impl<S: VaultStorage> VaultService<S> {
                 return RoaringBitmap::new();
             }
         }
+
+        let mut union_bm = RoaringBitmap::new();
+        if !has_wildcard {
+            for s in compiled_steps {
+                if let CompiledArchTarget::Families { seq_bitmap, .. } = &s.target {
+                    union_bm |= seq_bitmap;
+                }
+            }
+        } else if seed_bm_opt.is_some() && by_protein.len() <= MAX_ANCHOR_PREFIX_PROBES {
+            let umask = self.universe_mask.as_deref();
+            for stem in by_protein.keys() {
+                for (sid, _) in meta.scan_accession_prefix(stem, NonZeroU32::MAX) {
+                    let raw_sid = sid.get();
+                    if umask.is_none_or(|u| u.contains(raw_sid)) {
+                        union_bm.insert(raw_sid);
+                    }
+                }
+            }
+        } else {
+            union_bm = self.full_universe_bitmap();
+        }
+
+        self.populate_fallback_protein_domains(
+            dom_opt,
+            &union_bm,
+            seed_bm_opt.is_some(),
+            &mut by_protein,
+        );
+
+        let mut matched_seq_ids = Vec::new();
+        for mut domains in by_protein.into_values() {
+            if domains.len() < min_total_domains {
+                continue;
+            }
+            domains.sort_unstable_by_key(|d| (d.env_start, d.env_end, d.raw_sid));
+            collect_matched_protein_domains(
+                &domains,
+                compiled_steps,
+                min_total_domains,
+                &mut matched_seq_ids,
+            );
+        }
+
+        matched_seq_ids.sort_unstable();
+        matched_seq_ids.dedup();
+        let _ = view;
+        RoaringBitmap::from_sorted_iter(matched_seq_ids).unwrap_or_default()
+    }
+
+    fn populate_fallback_protein_domains(
+        &self,
+        dom_opt: Option<&pvault_storage::format::DomainSidecarView<'_>>,
+        union_bm: &RoaringBitmap,
+        has_seed_filter: bool,
+        by_protein: &mut std::collections::HashMap<String, Vec<ProteinDomainSliceEntry>>,
+    ) {
+        let reader = self.reader();
+        let meta = reader.metadata();
+        let view = reader.index_view();
         for raw_sid in union_bm {
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
@@ -498,7 +557,7 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
             let stem_ref = pvault_storage::format::extract_uniprot_protein_stem(&acc);
-            if anchor_bm.is_some() && !by_protein.contains_key(stem_ref) {
+            if has_seed_filter && !by_protein.contains_key(stem_ref) {
                 continue;
             }
             let fam_id = dom_opt
@@ -525,24 +584,6 @@ impl<S: VaultStorage> VaultService<S> {
                     env_end,
                 });
         }
-
-        let mut matched_seq_ids = Vec::new();
-        for mut domains in by_protein.into_values() {
-            if domains.len() < min_total_domains {
-                continue;
-            }
-            domains.sort_unstable_by_key(|d| (d.env_start, d.env_end, d.raw_sid));
-            collect_matched_protein_domains(
-                &domains,
-                compiled_steps,
-                min_total_domains,
-                &mut matched_seq_ids,
-            );
-        }
-
-        matched_seq_ids.sort_unstable();
-        matched_seq_ids.dedup();
-        RoaringBitmap::from_sorted_iter(matched_seq_ids).unwrap_or_default()
     }
 
     fn eval_clade_predicate(

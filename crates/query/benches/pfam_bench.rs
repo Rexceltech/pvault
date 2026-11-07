@@ -1163,6 +1163,50 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 black_box(bm.len())
             });
         });
+
+        c.bench_function("pfam_seed_filter_domain_arch_wildcard_anchor", |b| {
+            let seed_svc = common::pfam_seed_service_plain();
+            let expr = FilterExpr::parse("arch = 'PF00017~*'").expect("parse wildcard arch expr");
+            b.iter(|| {
+                let bm = seed_svc
+                    .evaluate_filter_expr(black_box(&expr))
+                    .expect("evaluate wildcard arch expr");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_filter_domain_arch_repeat_dp_csr", |b| {
+            let full_svc = pvault_query::service::VaultService::new(std::sync::Arc::clone(
+                common::pfam_seed_reader(),
+            ));
+            let expr = FilterExpr::parse("arch = 'SH2~*{0,8}~*{0,8}~*{0,8}~Pkinase'")
+                .expect("parse repeat dp arch expr");
+            b.iter(|| {
+                let bm = full_svc
+                    .evaluate_filter_expr(black_box(&expr))
+                    .expect("evaluate repeat dp arch expr");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("pfam_clusters_of_pruned_by_gene", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "gene = 'P53' AND clusters_of(description ~= 'kinase')",
+            ))
+            .expect("parse pruned clusters_of")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm pruned clusters_of");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval pruned clusters_of");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
     }
 }
 

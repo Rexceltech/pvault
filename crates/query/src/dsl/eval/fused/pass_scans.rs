@@ -236,12 +236,14 @@ impl<S: VaultStorage> VaultService<S> {
         if outcome.bitmap.is_empty() {
             return Ok(false);
         }
-        *precomputed_cluster_count =
-            if plan.tier2_other_exprs.is_empty() && deferred_pass0.is_none() {
-                Some(outcome.matched_cluster_count)
-            } else {
-                None
-            };
+        *precomputed_cluster_count = if plan.tier2_other_exprs.is_empty()
+            && plan.deferred_post_1d_exprs.is_empty()
+            && deferred_pass0.is_none()
+        {
+            Some(outcome.matched_cluster_count)
+        } else {
+            None
+        };
         *running = Some(outcome.bitmap);
 
         for expr in &plan.tier2_other_exprs {

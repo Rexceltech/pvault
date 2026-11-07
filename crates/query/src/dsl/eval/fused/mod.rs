@@ -215,6 +215,15 @@ impl<S: VaultStorage> VaultService<S> {
         fuse_exact_biophys: bool,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
+        if !self.eval_expr_list_into_running(
+            &plan.deferred_post_1d_exprs,
+            running,
+            candidates,
+            precomputed_cluster_count,
+        )? {
+            return Ok(false);
+        }
+
         // Pass 3B (Remaining): deferred large-vault `p3d_preds` (after 1D pruning), small vaults <= 256 chains,
         // & `tier3b_other_exprs` (`has_3d = false`, `NOT (<p3d_pred>)`, Tier-3B `OR`s).
         if !matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12) && !plan.p3d_preds.is_empty()
@@ -262,6 +271,23 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         // Pass 3A: Fused Tier-3A ExactMember Biophysics, Terminal Sub-Window & PROSITE Motif Pass
+        self.run_fused_pass3a_exact_and_constellations(
+            plan,
+            running,
+            candidates,
+            fuse_exact_biophys,
+            precomputed_cluster_count,
+        )
+    }
+
+    fn run_fused_pass3a_exact_and_constellations(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        candidates: Option<&RoaringBitmap>,
+        fuse_exact_biophys: bool,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<bool> {
         let rem_compiled_biophys: &[CompiledBiophysPredicate] = if fuse_exact_biophys {
             &[]
         } else {

@@ -272,7 +272,7 @@ impl<S: VaultStorage> VaultService<S> {
                     return Ok(out);
                 }
                 if let FilterExpr::ClustersOf(seed_expr) = inner.as_ref() {
-                    let seed = self.eval_expr_with_candidates(seed_expr, None)?;
+                    let seed = self.eval_clusters_of_seed(seed_expr, candidates)?;
                     let mut out = candidates
                         .cloned()
                         .unwrap_or_else(|| self.full_universe_bitmap());
@@ -299,6 +299,34 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             },
         }
+    }
+
+    /// Evaluates the inner seed expression of `clusters_of(inner)` or `NOT clusters_of(inner)`
+    /// using relational candidate pushdown (`INV-DSL-CLUSTERS-OF-PUSHDOWN`).
+    ///
+    /// Because cluster expansion $E(\cdot)$ is an equivalence-relation closure on sequence IDs,
+    /// $C \cap E(\text{eval}(P, U)) = C \cap E(\text{eval}(P, E(C) \cap U))$ for any outer
+    /// candidate set $C$. When $0 < |C| \le N_{\text{seqs}} / 4$, we expand $C$ to its enclosing
+    /// cluster intervals $E(C) \cap U$ and evaluate $P$ strictly within $E(C) \cap U$.
+    fn eval_clusters_of_seed(
+        &self,
+        inner: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let num_seqs = u64::from(self.reader().metadata().num_seqs());
+        if let Some(c) = candidates
+            && !c.is_empty()
+            && c.len() <= (num_seqs / 4).max(1)
+        {
+            let mut expanded_cands = self.expand_bitmap_to_clusters(c);
+            if let Some(ref umask) = self.universe_mask {
+                expanded_cands &= umask.as_ref();
+            }
+            if expanded_cands.len() < num_seqs {
+                return self.eval_expr_with_candidates(inner, Some(&expanded_cands));
+            }
+        }
+        self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())
     }
 
     fn eval_clusters_of_expr(
@@ -334,7 +362,7 @@ impl<S: VaultStorage> VaultService<S> {
                 None => expanded,
             });
         }
-        let seed = self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())?;
+        let seed = self.eval_clusters_of_seed(inner, candidates)?;
         let mut expanded = self.expand_bitmap_to_clusters(&seed);
         Ok(if let Some(c) = candidates {
             c & &expanded
@@ -408,6 +436,18 @@ impl<S: VaultStorage> VaultService<S> {
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u32>> {
+        self.select_sorted_page_raw_ids_with_expr(bitmap, page, None)
+    }
+
+    /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`,
+    /// tightening 256-bucket biophysical saturation bounds when `filter_expr` is supplied
+    /// (`INV-SORT-DOMAIN-SATURATION`).
+    pub fn select_sorted_page_raw_ids_with_expr(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<u32>> {
         let total = bitmap.len();
         if page.limit == 0 || page.offset >= total {
             return Ok(Vec::new());
@@ -473,6 +513,78 @@ impl<S: VaultStorage> VaultService<S> {
                         meta_idx,
                         stride_first_seq,
                         superblocks,
+                        filter_expr,
+                    },
+                    bitmap,
+                    sort,
+                    sort::SortPageSlice {
+                        k,
+                        offset: offset_usize,
+                        take_count,
+                    },
+                ))
+            }
+        }
+    }
+
+    /// Selects a sorted slice `[offset .. offset + limit)` of `(primary_rank, raw_seq_id)` pairs
+    /// (`RankedSeqId`) from `bitmap` without decompressing `.pvpack` sequence/header records
+    /// (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+    pub fn select_sorted_page_ranked_ids(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        let total = bitmap.len();
+        if page.limit == 0 || page.offset >= total {
+            return Ok(Vec::new());
+        }
+        let available = total.saturating_sub(page.offset);
+        let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);
+        if take_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        match page.sort {
+            FilterSortOrder::SeqIdAsc | FilterSortOrder::SeqIdDesc => {
+                let raw_ids =
+                    self.select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)?;
+                let desc = page.sort == FilterSortOrder::SeqIdDesc;
+                Ok(raw_ids
+                    .into_iter()
+                    .map(|raw_seq_id| pvault_core::sort::RankedSeqId {
+                        primary_rank: if desc { !raw_seq_id } else { raw_seq_id },
+                        raw_seq_id,
+                    })
+                    .collect())
+            }
+            sort => {
+                let window = page.offset.saturating_add(u64::from(page.limit));
+                if window > MAX_SORT_WINDOW {
+                    anyhow::bail!(
+                        "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
+                        page.offset,
+                        page.limit,
+                        window,
+                        MAX_SORT_WINDOW,
+                        sort.as_str()
+                    );
+                }
+                let k = usize::try_from(window.min(total)).unwrap_or(take_count);
+                let offset_usize = usize::try_from(page.offset).unwrap_or(0);
+                let reader = self.reader();
+                let view = reader.index_view();
+                let meta_idx = reader.metadata();
+                let (stride_first_seq, superblocks) =
+                    self.resolve_cluster_sort_aux(&view, bitmap, total, sort);
+                Ok(sort::select_non_ordinal_sorted_ranked_page(
+                    sort::SortIndexCtx {
+                        view: &view,
+                        meta_idx,
+                        stride_first_seq,
+                        superblocks,
+                        filter_expr,
                     },
                     bitmap,
                     sort,
@@ -533,9 +645,33 @@ impl<S: VaultStorage> VaultService<S> {
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-        let selected_raw_ids = self.select_sorted_page_raw_ids(bitmap, page)?;
+        self.materialize_filter_page_with_expr(bitmap, page, None)
+    }
+
+    /// Materializes a slice `[offset .. offset + limit)` of sequence records from `bitmap`
+    /// using `filter_expr` to tighten 256-bucket biophysical sort saturation bounds
+    /// (`INV-SORT-DOMAIN-SATURATION`).
+    pub fn materialize_filter_page_with_expr(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        let selected_raw_ids =
+            self.select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)?;
+        Ok(self.materialize_filter_page_for_raw_ids(&selected_raw_ids, page))
+    }
+
+    /// Materializes sequence records for a pre-selected slice of `selected_raw_ids`,
+    /// refining exact `f32` biophysical sort order when required (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+    #[must_use]
+    pub fn materialize_filter_page_for_raw_ids(
+        &self,
+        selected_raw_ids: &[u32],
+        page: FilterPageRequest,
+    ) -> Vec<FilteredSeqRecordDto> {
         if selected_raw_ids.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let mode = PageMaterializationMode {
             include_description: page.projection.includes_description(),
@@ -544,7 +680,7 @@ impl<S: VaultStorage> VaultService<S> {
                 || self.reader().soa_biophys().is_none(),
         };
         if mode.include_description || mode.need_exact_biophysics {
-            self.prefetch_filter_page_pvpack_extents(&selected_raw_ids, mode);
+            self.prefetch_filter_page_pvpack_extents(selected_raw_ids, mode);
         }
         let mut records = if selected_raw_ids.len() >= 8 {
             let chunk_len = selected_raw_ids
@@ -556,12 +692,12 @@ impl<S: VaultStorage> VaultService<S> {
                 .flat_map_iter(|chunk| self.materialize_filter_page_chunk(chunk, mode))
                 .collect()
         } else {
-            self.materialize_filter_page_chunk(&selected_raw_ids, mode)
+            self.materialize_filter_page_chunk(selected_raw_ids, mode)
         };
         if page.sort.requires_materialized_refinement() && records.len() > 1 {
             records.sort_by(|a, b| page.sort.compare_records(a, b));
         }
-        Ok(records)
+        records
     }
 
     fn prefetch_filter_page_pvpack_extents(&self, raw_ids: &[u32], mode: PageMaterializationMode) {
@@ -796,6 +932,24 @@ impl<S: VaultStorage> VaultService<S> {
         cluster_count_source: ClusterCountSource,
         page: FilterPageRequest,
     ) -> anyhow::Result<MetadataFilterReport> {
+        self.build_filter_report_from_bitmap_with_cluster_count_and_expr(
+            bitmap,
+            cluster_count_source,
+            page,
+            None,
+        )
+    }
+
+    /// Computes a [`MetadataFilterReport`] from a pre-evaluated `RoaringBitmap`, optionally
+    /// reusing a precomputed `matched_cluster_count` and tightening sort domain bounds from
+    /// `filter_expr` (`INV-SORT-DOMAIN-SATURATION`).
+    pub fn build_filter_report_from_bitmap_with_cluster_count_and_expr(
+        &self,
+        bitmap: RoaringBitmap,
+        cluster_count_source: ClusterCountSource,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<MetadataFilterReport> {
         let reader = self.reader();
         let meta_index = reader.metadata();
         let matched_seq_count = bitmap.len();
@@ -812,7 +966,7 @@ impl<S: VaultStorage> VaultService<S> {
                                 }
                                 ClusterCountSource::Precomputed(cnt) => cnt,
                             },
-                            || self.materialize_filter_page(&bitmap, page),
+                            || self.materialize_filter_page_with_expr(&bitmap, page, filter_expr),
                         )
                     },
                     || {
@@ -832,7 +986,7 @@ impl<S: VaultStorage> VaultService<S> {
                             }
                             ClusterCountSource::Precomputed(cnt) => cnt,
                         },
-                        || self.materialize_filter_page(&bitmap, page),
+                        || self.materialize_filter_page_with_expr(&bitmap, page, filter_expr),
                     )
                 } else {
                     let cnt = match cluster_count_source {
@@ -844,7 +998,10 @@ impl<S: VaultStorage> VaultService<S> {
                         }
                         ClusterCountSource::Precomputed(cnt) => cnt,
                     };
-                    (cnt, self.materialize_filter_page(&bitmap, page))
+                    (
+                        cnt,
+                        self.materialize_filter_page_with_expr(&bitmap, page, filter_expr),
+                    )
                 };
                 let (buckets, tax_sum) = if include_histograms {
                     (

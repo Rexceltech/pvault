@@ -19,10 +19,11 @@
 //! - `INV-SORT-CLUSTER-STRIDE-GALLOP-15`: L3-resident 16-cluster stride pre-bounding (`cluster_stride_first_seq`) in `resolve_multi_cluster_from`.
 
 use pvault_core::biophysics::{
-    SoaBiophysView, eval_u8_range_mask16_exact, eval_u8_range_mask64_exact, member_mw_deca_da,
+    CompiledBiophysPredicate, SoaBiophysView, eval_u8_range_mask16_exact,
+    eval_u8_range_mask64_exact, member_mw_deca_da,
 };
 use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact};
-use pvault_core::sort::{TopKHist256, TopKU64Selector};
+use pvault_core::sort::{RankedSeqId, TopKHist256, TopKU64Selector};
 use pvault_core::types::{BiophysicsColumnId, ClusterId, LengthBucket, RawClusterMeta, SeqId};
 use pvault_storage::format::{ClusterDirView, PinnedIndexView, gallop_cluster_seq_offset};
 use pvault_storage::reader::{
@@ -31,7 +32,7 @@ use pvault_storage::reader::{
 };
 use roaring::RoaringBitmap;
 
-use super::super::ast::FilterSortOrder;
+use super::super::ast::{FieldPredicate, FilterExpr, FilterSortOrder};
 use pvault_storage::metadata::MetadataIndex;
 
 /// Bounded top-$K$ pagination window parameters (`k = offset + take_count`).
@@ -40,6 +41,66 @@ pub(super) struct SortPageSlice {
     pub k: usize,
     pub offset: usize,
     pub take_count: usize,
+}
+
+/// Tightest provable raw `u8` domain bounds `[min_raw_u8, max_raw_u8]` for a `1 B/seq`
+/// [`BiophysicsColumnId`] over a filtered candidate bitmap (`INV-SORT-DOMAIN-SATURATION`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct SortDomainBounds {
+    pub(super) min_raw_u8: u8,
+    pub(super) max_raw_u8: u8,
+}
+
+impl SortDomainBounds {
+    /// Returns the physical column domain `[dom_lo, dom_hi]` tightened by any top-level
+    /// conjunctive [`FieldPredicate::Biophysics1d`] predicates on `col_id` in `expr`.
+    #[inline]
+    #[must_use]
+    pub(super) fn for_expr(expr: Option<&FilterExpr>, col_id: BiophysicsColumnId) -> Self {
+        let (dom_lo, dom_hi) = col_id.physical_raw_u8_domain();
+        let mut bounds = Self {
+            min_raw_u8: dom_lo,
+            max_raw_u8: dom_hi,
+        };
+        if let Some(e) = expr {
+            bounds.tighten_from_conjunct(e, col_id);
+        }
+        bounds
+    }
+
+    fn tighten_from_conjunct(&mut self, expr: &FilterExpr, target_col: BiophysicsColumnId) {
+        match expr {
+            FilterExpr::And(children) => {
+                for child in children {
+                    self.tighten_from_conjunct(child, target_col);
+                }
+            }
+            FilterExpr::Pred(FieldPredicate::Biophysics1d { metric, pred }) => {
+                if CompiledBiophysPredicate::u8_column_id(*metric) == target_col
+                    && let Some((_, lo, hi)) = pred
+                        .compile_biophys_predicate(*metric)
+                        .u8_active_bin_bounds()
+                {
+                    self.min_raw_u8 = self.min_raw_u8.max(lo);
+                    self.max_raw_u8 = self.max_raw_u8.min(hi);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn min_possible_bucket(self, desc: bool) -> u8 {
+        if self.min_raw_u8 > self.max_raw_u8 {
+            return 0;
+        }
+        if desc {
+            !self.max_raw_u8
+        } else {
+            self.min_raw_u8
+        }
+    }
 }
 
 #[inline]
@@ -69,9 +130,10 @@ pub(super) struct SortIndexCtx<'a> {
     pub(super) meta_idx: &'a MetadataIndex,
     pub(super) stride_first_seq: &'a [u32],
     pub(super) superblocks: &'a [ClusterSuperblockSummary],
+    pub(super) filter_expr: Option<&'a FilterExpr>,
 }
 
-/// Executes top-$K$ selection for all 22 non-ordinal [`FilterSortOrder`] variants (`INV-SORT-ORDER-1`..`15`).
+/// Executes top-$K$ selection for all 22 non-ordinal [`FilterSortOrder`] variants (`INV-SORT-ORDER-1`..`15`, `INV-SORT-DOMAIN-SATURATION`).
 pub(super) fn select_non_ordinal_sorted_page(
     ctx: SortIndexCtx<'_>,
     bitmap: &RoaringBitmap,
@@ -86,9 +148,11 @@ pub(super) fn select_non_ordinal_sorted_page(
         meta_idx,
         stride_first_seq,
         superblocks,
+        filter_expr,
     } = ctx;
     if let Some((col_id, desc)) = biophys_column_for_sort(sort) {
-        return select_planar_biophys_u8(view, bitmap, col_id, desc, slice);
+        let bounds = SortDomainBounds::for_expr(filter_expr, col_id);
+        return select_planar_biophys_u8(view, bitmap, col_id, desc, bounds, slice);
     }
     match sort {
         FilterSortOrder::SeqLenAsc => select_seq_len_page(view, meta_idx, bitmap, false, slice),
@@ -113,6 +177,69 @@ pub(super) fn select_non_ordinal_sorted_page(
         }
         FilterSortOrder::MwDesc => {
             select_mw_page(view, meta_idx, stride_first_seq, bitmap, true, slice)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Executes top-$K$ ranked selection (`RankedSeqId { primary_rank, raw_seq_id }`) for all 22
+/// non-ordinal [`FilterSortOrder`] variants (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+pub(super) fn select_non_ordinal_sorted_ranked_page(
+    ctx: SortIndexCtx<'_>,
+    bitmap: &RoaringBitmap,
+    sort: FilterSortOrder,
+    slice: SortPageSlice,
+) -> Vec<RankedSeqId> {
+    if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
+        return Vec::new();
+    }
+    let SortIndexCtx {
+        view,
+        meta_idx,
+        stride_first_seq,
+        superblocks,
+        filter_expr,
+    } = ctx;
+    if let Some((col_id, desc)) = biophys_column_for_sort(sort) {
+        let bounds = SortDomainBounds::for_expr(filter_expr, col_id);
+        return select_planar_biophys_u8_ranked(view, bitmap, col_id, desc, bounds, slice);
+    }
+    match sort {
+        FilterSortOrder::SeqLenAsc => {
+            collect_seq_len_selector(view, meta_idx, bitmap, false, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::SeqLenDesc => {
+            collect_seq_len_selector(view, meta_idx, bitmap, true, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::PctIdDesc => {
+            collect_pct_id_or_cov_hist(view, stride_first_seq, bitmap, true, true, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::PctIdAsc => {
+            collect_pct_id_or_cov_hist(view, stride_first_seq, bitmap, true, false, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::CovDesc => {
+            collect_pct_id_or_cov_hist(view, stride_first_seq, bitmap, false, true, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::ClusterSizeDesc => {
+            collect_cluster_size_desc_selector(view, stride_first_seq, superblocks, bitmap, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::ClusterSizeAsc => {
+            collect_cluster_size_asc_selector(view, stride_first_seq, bitmap, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::MwAsc => {
+            collect_mw_selector(view, meta_idx, stride_first_seq, bitmap, false, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::MwDesc => {
+            collect_mw_selector(view, meta_idx, stride_first_seq, bitmap, true, slice.k)
+                .into_ranked_page(slice.offset, slice.take_count)
         }
         _ => Vec::new(),
     }
@@ -362,29 +489,18 @@ fn push_planar_biophys_slice(
 }
 
 /// Planar `1 B/seq` `SoaBiophysView` column scan + 256-bucket L1 histogram ratchet
-/// (`INV-SORT-PLANAR-2`, `INV-SORT-HIST256-3`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-SIMD-CUTOFF-10`, `INV-SORT-U8-SIMD16-TAIL-13`).
-fn select_planar_biophys_u8(
-    view: &PinnedIndexView<'_>,
+/// (`INV-SORT-PLANAR-2`, `INV-SORT-HIST256-3`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-SIMD-CUTOFF-10`, `INV-SORT-U8-SIMD16-TAIL-13`, `INV-SORT-DOMAIN-SATURATION`).
+fn collect_planar_biophys_u8_hist(
+    soa: &SoaBiophysView<'_>,
     bitmap: &RoaringBitmap,
     col_id: BiophysicsColumnId,
     desc: bool,
-    slice: SortPageSlice,
-) -> Vec<u32> {
-    let num_seqs = view.header().num_seqs;
-    let Some(soa) = view.soa_biophys() else {
-        // Fallback when Section 6 is absent: all valid sequences share constant rank `u32::MAX`,
-        // so order reduces to `raw_id ASC` over valid sequences (`raw_id < num_seqs`).
-        return bitmap
-            .iter()
-            .take_while(|&raw_id| u64::from(raw_id) < num_seqs)
-            .skip(slice.offset)
-            .take(slice.take_count)
-            .collect();
-    };
+    bounds: SortDomainBounds,
+    k: usize,
+) -> TopKHist256 {
     let col = soa.column(col_id);
-    let mut hist = TopKHist256::with_capacity(slice.k);
-    let (dom_lo, dom_hi) = col_id.physical_raw_u8_domain();
-    let min_possible_bucket = if desc { !dom_hi } else { dom_lo };
+    let mut hist = TopKHist256::with_capacity(k);
+    let min_possible_bucket = bounds.min_possible_bucket(desc);
 
     match classify_bitmap_scan(bitmap, col.len()) {
         BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
@@ -428,7 +544,55 @@ fn select_planar_biophys_u8(
             }
         }
     }
-    hist.into_page(slice.offset, slice.take_count)
+    hist
+}
+
+fn select_planar_biophys_u8(
+    view: &PinnedIndexView<'_>,
+    bitmap: &RoaringBitmap,
+    col_id: BiophysicsColumnId,
+    desc: bool,
+    bounds: SortDomainBounds,
+    slice: SortPageSlice,
+) -> Vec<u32> {
+    let num_seqs = view.header().num_seqs;
+    let Some(soa) = view.soa_biophys() else {
+        // Fallback when Section 6 is absent: all valid sequences share constant rank `u32::MAX`,
+        // so order reduces to `raw_id ASC` over valid sequences (`raw_id < num_seqs`).
+        return bitmap
+            .iter()
+            .take_while(|&raw_id| u64::from(raw_id) < num_seqs)
+            .skip(slice.offset)
+            .take(slice.take_count)
+            .collect();
+    };
+    collect_planar_biophys_u8_hist(&soa, bitmap, col_id, desc, bounds, slice.k)
+        .into_page(slice.offset, slice.take_count)
+}
+
+fn select_planar_biophys_u8_ranked(
+    view: &PinnedIndexView<'_>,
+    bitmap: &RoaringBitmap,
+    col_id: BiophysicsColumnId,
+    desc: bool,
+    bounds: SortDomainBounds,
+    slice: SortPageSlice,
+) -> Vec<RankedSeqId> {
+    let num_seqs = view.header().num_seqs;
+    let Some(soa) = view.soa_biophys() else {
+        return bitmap
+            .iter()
+            .take_while(|&raw_id| u64::from(raw_id) < num_seqs)
+            .skip(slice.offset)
+            .take(slice.take_count)
+            .map(|raw_seq_id| RankedSeqId {
+                primary_rank: u32::MAX,
+                raw_seq_id,
+            })
+            .collect();
+    };
+    collect_planar_biophys_u8_hist(&soa, bitmap, col_id, desc, bounds, slice.k)
+        .into_ranked_page(slice.offset, slice.take_count)
 }
 
 #[inline]
@@ -580,15 +744,15 @@ fn push_seq_len_bitmap(
 
 /// Section 4 `LengthBucket` stratum narrowing + planar `2 B/seq` `seq_lens` scan
 /// (`INV-SORT-STRATA-4`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-U16-SIMD16-TAIL-14`).
-fn select_seq_len_page(
+fn collect_seq_len_selector(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
     bitmap: &RoaringBitmap,
     desc: bool,
-    slice: SortPageSlice,
-) -> Vec<u32> {
+    k: usize,
+) -> TopKU64Selector {
     let seq_lens = view.seq_lens();
-    let mut sel = TopKU64Selector::with_capacity(slice.k);
+    let mut sel = TopKU64Selector::with_capacity(k);
 
     if should_use_length_strata(bitmap, seq_lens.len(), true) {
         let mut strata: Vec<RoaringBitmap> = Vec::with_capacity(LengthBucket::COUNT);
@@ -609,7 +773,7 @@ fn select_seq_len_page(
                 accumulated = accumulated
                     .saturating_add(usize::try_from(stratum.len()).unwrap_or(usize::MAX));
                 strata.push(stratum);
-                if accumulated >= slice.k {
+                if accumulated >= k {
                     break;
                 }
             }
@@ -620,12 +784,23 @@ fn select_seq_len_page(
             for stratum in &strata {
                 push_seq_len_bitmap(&mut sel, seq_lens, stratum, desc);
             }
-            return sel.into_page(slice.offset, slice.take_count);
+            return sel;
         }
     }
 
     push_seq_len_bitmap(&mut sel, seq_lens, bitmap, desc);
-    sel.into_page(slice.offset, slice.take_count)
+    sel
+}
+
+fn select_seq_len_page(
+    view: &PinnedIndexView<'_>,
+    meta_idx: &MetadataIndex,
+    bitmap: &RoaringBitmap,
+    desc: bool,
+    slice: SortPageSlice,
+) -> Vec<u32> {
+    collect_seq_len_selector(view, meta_idx, bitmap, desc, slice.k)
+        .into_page(slice.offset, slice.take_count)
 }
 
 #[inline]
@@ -716,14 +891,14 @@ fn push_pct_id_or_cov_contiguous_run(
 /// Range A / Range B `PctIdDesc`, `PctIdAsc`, and `CovDesc` with 64-wide planar SIMD over
 /// `member_pct_id` / `member_cov` and 256-bucket L1 histogram early exit
 /// (`INV-SORT-CLUSTER-5`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`, `INV-SEQ-DIR-PLANAR-MEMBERS`).
-fn select_pct_id_or_cov_page(
+fn collect_pct_id_or_cov_hist(
     view: &PinnedIndexView<'_>,
     stride_first_seq: &[u32],
     bitmap: &RoaringBitmap,
     is_pct_id: bool,
     desc: bool,
-    slice: SortPageSlice,
-) -> Vec<u32> {
+    k: usize,
+) -> TopKHist256 {
     let seq_dir = view.seq_dir();
     let seq_lens_len = seq_dir.seq_lens().len();
     let member_col = if is_pct_id {
@@ -732,7 +907,7 @@ fn select_pct_id_or_cov_page(
         seq_dir.member_cov()
     };
     let multi_end = view.header().multi_member_seq_end;
-    let mut hist = TopKHist256::with_capacity(slice.k);
+    let mut hist = TopKHist256::with_capacity(k);
     let mut cluster_cursor = 0usize;
     let min_possible_bucket = if desc { !100u8 } else { 0u8 };
 
@@ -794,7 +969,19 @@ fn select_pct_id_or_cov_page(
             }
         }
     }
-    hist.into_page(slice.offset, slice.take_count)
+    hist
+}
+
+fn select_pct_id_or_cov_page(
+    view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
+    bitmap: &RoaringBitmap,
+    is_pct_id: bool,
+    desc: bool,
+    slice: SortPageSlice,
+) -> Vec<u32> {
+    collect_pct_id_or_cov_hist(view, stride_first_seq, bitmap, is_pct_id, desc, slice.k)
+        .into_page(slice.offset, slice.take_count)
 }
 
 /// Resolves `(ClusterId, RawClusterMeta)` strictly within Range A (`raw_id < multi_member_seq_end`)
@@ -1310,18 +1497,18 @@ fn push_mw_bitmap(
 
 /// `MwAsc` / `MwDesc` using `seq_lens` (`2 B/seq`) + Range A `cluster_mean_res_mass_q` / Range B `singleton_mean_res_mass_col`
 /// (`INV-SORT-PLANAR-2`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-MW-STRATA-8`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-U16-SIMD16-TAIL-14`, `INV-SOA-COL13-SINGLETON`).
-fn select_mw_page(
+fn collect_mw_selector(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
     stride_first_seq: &[u32],
     bitmap: &RoaringBitmap,
     desc: bool,
-    slice: SortPageSlice,
-) -> Vec<u32> {
+    k: usize,
+) -> TopKU64Selector {
     let seq_lens = view.seq_lens();
     let soa: Option<SoaBiophysView<'_>> = view.soa_biophys();
 
-    let mut sel = TopKU64Selector::with_capacity(slice.k);
+    let mut sel = TopKU64Selector::with_capacity(k);
 
     if should_use_length_strata(bitmap, seq_lens.len(), false) {
         let buckets_iter: [LengthBucket; LengthBucket::COUNT] = if desc {
@@ -1359,7 +1546,7 @@ fn select_mw_page(
             }
         }
         if evaluated_strata {
-            return sel.into_page(slice.offset, slice.take_count);
+            return sel;
         }
     }
 
@@ -1372,7 +1559,19 @@ fn select_mw_page(
         bitmap,
         desc,
     );
-    sel.into_page(slice.offset, slice.take_count)
+    sel
+}
+
+fn select_mw_page(
+    view: &PinnedIndexView<'_>,
+    meta_idx: &MetadataIndex,
+    stride_first_seq: &[u32],
+    bitmap: &RoaringBitmap,
+    desc: bool,
+    slice: SortPageSlice,
+) -> Vec<u32> {
+    collect_mw_selector(view, meta_idx, stride_first_seq, bitmap, desc, slice.k)
+        .into_page(slice.offset, slice.take_count)
 }
 
 struct ClusterSizeDescScanState<'a> {
@@ -1432,18 +1631,18 @@ impl ClusterSizeDescScanState<'_> {
 }
 
 /// `ClusterSizeDesc` exploiting Range A (`0..num_multi_clusters`) vs Range B singletons (`INV-SORT-CLUSTER-5`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`, `INV-CLUSTER-SUPERBLOCK-1024`).
-fn select_cluster_size_desc_page(
+fn collect_cluster_size_desc_selector(
     view: &PinnedIndexView<'_>,
     stride_first_seq: &[u32],
     superblocks: &[ClusterSuperblockSummary],
     bitmap: &RoaringBitmap,
-    slice: SortPageSlice,
-) -> Vec<u32> {
+    k: usize,
+) -> TopKU64Selector {
     let clusters = view.clusters();
     let multi_end = view.header().multi_member_seq_end;
     let num_seqs = view.header().num_seqs;
     let seq_lens_len = view.seq_lens().len();
-    let mut sel = TopKU64Selector::with_capacity(slice.k);
+    let mut sel = TopKU64Selector::with_capacity(k);
     let mut range_a_matches = 0usize;
 
     let range_a_len = u32::try_from(multi_end)
@@ -1524,11 +1723,11 @@ fn select_cluster_size_desc_page(
 
     // Only touch Range B singletons (`member_count == 1`) if Range A yielded fewer than `k` matches
     // or if `sel.threshold_primary_u32() >= !1`.
-    if (range_a_matches < slice.k || sel.threshold_primary_u32() >= !1u32)
+    if (range_a_matches < k || sel.threshold_primary_u32() >= !1u32)
         && multi_end < num_seqs
         && let Ok(start_u32) = u32::try_from(multi_end)
     {
-        let needed_singletons = slice.k;
+        let needed_singletons = k;
         let mut s_iter = bitmap.iter();
         s_iter.advance_to(start_u32);
         for raw_id in s_iter.take(needed_singletons) {
@@ -1539,21 +1738,32 @@ fn select_cluster_size_desc_page(
         }
     }
 
-    sel.into_page(slice.offset, slice.take_count)
+    sel
 }
 
-/// `ClusterSizeAsc` exploiting Range B singletons (`member_count == 1`) and Range A skipping (`INV-SORT-CLUSTER-5`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
-fn select_cluster_size_asc_page(
+fn select_cluster_size_desc_page(
     view: &PinnedIndexView<'_>,
     stride_first_seq: &[u32],
+    superblocks: &[ClusterSuperblockSummary],
     bitmap: &RoaringBitmap,
     slice: SortPageSlice,
 ) -> Vec<u32> {
+    collect_cluster_size_desc_selector(view, stride_first_seq, superblocks, bitmap, slice.k)
+        .into_page(slice.offset, slice.take_count)
+}
+
+/// `ClusterSizeAsc` exploiting Range B singletons (`member_count == 1`) and Range A skipping (`INV-SORT-CLUSTER-5`, `INV-SORT-CLUSTER-STRIDE-GALLOP-15`).
+fn collect_cluster_size_asc_selector(
+    view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
+    bitmap: &RoaringBitmap,
+    k: usize,
+) -> TopKU64Selector {
     let clusters = view.clusters();
     let multi_end = view.header().multi_member_seq_end;
     let num_seqs = view.header().num_seqs;
     let seq_lens_len = view.seq_lens().len();
-    let mut sel = TopKU64Selector::with_capacity(slice.k);
+    let mut sel = TopKU64Selector::with_capacity(k);
 
     // 1. Scan Range A multi-member clusters first (skipping any cluster whose `member_count > threshold_primary`).
     let range_a_len = u32::try_from(multi_end)
@@ -1632,7 +1842,7 @@ fn select_cluster_size_asc_page(
     {
         let mut s_iter = bitmap.iter();
         s_iter.advance_to(start_u32);
-        for raw_id in s_iter.take(slice.k) {
+        for raw_id in s_iter.take(k) {
             if u64::from(raw_id) >= num_seqs || (raw_id as usize) >= seq_lens_len {
                 break;
             }
@@ -1640,7 +1850,17 @@ fn select_cluster_size_asc_page(
         }
     }
 
-    sel.into_page(slice.offset, slice.take_count)
+    sel
+}
+
+fn select_cluster_size_asc_page(
+    view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
+    bitmap: &RoaringBitmap,
+    slice: SortPageSlice,
+) -> Vec<u32> {
+    collect_cluster_size_asc_selector(view, stride_first_seq, bitmap, slice.k)
+        .into_page(slice.offset, slice.take_count)
 }
 
 #[cfg(test)]

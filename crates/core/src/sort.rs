@@ -8,6 +8,25 @@
 
 use core::cmp::Ordering;
 
+/// Cohesive 8-byte ranked sequence candidate pairing a vault-independent 32-bit `primary_rank`
+/// (where smaller values sort earlier) with `raw_seq_id` (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RankedSeqId {
+    pub primary_rank: u32,
+    pub raw_seq_id: u32,
+}
+
+impl RankedSeqId {
+    #[inline]
+    #[must_use]
+    pub const fn new(primary_rank: u32, raw_seq_id: u32) -> Self {
+        Self {
+            primary_rank,
+            raw_seq_id,
+        }
+    }
+}
+
 /// Bounded 256-bucket L1 counting ratchet for `u8`-ranked sort keys (`INV-SORT-HIST256-3`).
 ///
 /// Candidates must be fed in strictly ascending `raw_id` order (`bitmap.iter()`).
@@ -144,6 +163,42 @@ impl TopKHist256 {
         let end = offset.saturating_add(take_count).min(sorted_ids.len());
         sorted_ids[offset..end].to_vec()
     }
+
+    /// Materializes the sorted slice `[offset .. offset + take_count)` together with each item's
+    /// normalized `primary_rank` (`0..=255`) for two-phase federated sort merging (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+    #[must_use]
+    pub fn into_ranked_page(self, offset: usize, take_count: usize) -> Vec<RankedSeqId> {
+        if self.total_accepted <= offset || take_count == 0 {
+            return Vec::new();
+        }
+        let cutoff = self.cutoff_bucket as usize;
+        let mut bucket_offsets = [0usize; 256];
+        let mut running = 0usize;
+        for (b, slot) in bucket_offsets.iter_mut().enumerate().take(cutoff + 1) {
+            *slot = running;
+            running += self.counts[b] as usize;
+        }
+        let total = running.min(self.k);
+        let mut sorted = vec![RankedSeqId::new(0, 0); total];
+        let mut rem_in_cutoff = self.counts[cutoff];
+
+        for (b_u8, raw_id) in self.items {
+            let b = b_u8 as usize;
+            if b < cutoff {
+                let pos = bucket_offsets[b];
+                sorted[pos] = RankedSeqId::new(u32::from(b_u8), raw_id);
+                bucket_offsets[b] = pos + 1;
+            } else if b == cutoff && rem_in_cutoff > 0 {
+                rem_in_cutoff -= 1;
+                let pos = bucket_offsets[b];
+                sorted[pos] = RankedSeqId::new(u32::from(b_u8), raw_id);
+                bucket_offsets[b] = pos + 1;
+            }
+        }
+
+        let end = offset.saturating_add(take_count).min(sorted.len());
+        sorted[offset..end].to_vec()
+    }
 }
 
 /// Bounded quickselect buffer for `u64` `(primary_u32 << 32 | raw_id)` sort keys (`INV-SORT-CORE-1`).
@@ -262,6 +317,32 @@ impl TopKU64Selector {
             .iter()
             .take(take_count)
             .map(|&key| (key & 0xFFFF_FFFF) as u32)
+            .collect()
+    }
+
+    /// Materializes the sorted `(primary_rank, raw_seq_id)` entries in `[offset .. offset + take_count)`
+    /// for two-phase federated sort merging (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+    #[must_use]
+    pub fn into_ranked_page(mut self, offset: usize, take_count: usize) -> Vec<RankedSeqId> {
+        if self.k == 0 || take_count == 0 {
+            return Vec::new();
+        }
+        if self.buf.len() > self.k {
+            self.buf.select_nth_unstable(self.k - 1);
+            self.buf.truncate(self.k);
+        }
+        if offset >= self.buf.len() {
+            return Vec::new();
+        }
+        if offset > 0 {
+            self.buf.select_nth_unstable(offset);
+        }
+        let page_slice = &mut self.buf[offset..];
+        page_slice.sort_unstable();
+        page_slice
+            .iter()
+            .take(take_count)
+            .map(|&key| RankedSeqId::new((key >> 32) as u32, (key & 0xFFFF_FFFF) as u32))
             .collect()
     }
 

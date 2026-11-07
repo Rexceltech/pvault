@@ -1130,6 +1130,25 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             });
         });
         u30_desc_bloom_group.finish();
+
+        c.bench_function("uniref30_clusters_of_pruned_by_gene", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "gene = 'DNAK' AND clusters_of(description ~= 'chaperone')",
+            ))
+            .expect("parse u30 pruned clusters_of")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30 pruned clusters_of");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval u30 pruned clusters_of");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
     }
 }
 

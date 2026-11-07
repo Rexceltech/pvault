@@ -487,4 +487,139 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    fn build_worst_case_invariants_test_service(
+        tmp: &tempfile::TempDir,
+    ) -> crate::service::VaultService<pvault_storage::backend::LocalMmapStorage> {
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::fmt::Write as _;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        let mut sto = String::new();
+        for c_idx in 0..8u32 {
+            let _ = writeln!(sto, "# STOCKHOLM 1.0\n#=GF ID Fam{}", c_idx + 1);
+            let _ = writeln!(sto, "#=GF AC PF0000{}.1", c_idx + 1);
+            for m_idx in 0..4u32 {
+                let start = c_idx * 30 + 1;
+                let end = start + 19;
+                let tax_id = if m_idx == 0 { 9606 } else { 562 };
+                let role = if c_idx % 2 == 0 {
+                    "tyrosine kinase catalytic domain"
+                } else {
+                    "regulatory adaptor domain"
+                };
+                let _ = writeln!(
+                    sto,
+                    "#=GS P{m_idx:05}_HUMAN/{start}-{end} DE {role} Tax=Org TaxID={tax_id}"
+                );
+            }
+            for m_idx in 0..4u32 {
+                let start = c_idx * 30 + 1;
+                let end = start + 19;
+                let seq = match (c_idx % 2 == 0, m_idx) {
+                    (true, 0) => "ACDEFGHIKLMNPQRSTVWY",
+                    (true, 1) => "ACDEFGHIKLMNPQRSTVWF",
+                    (true, 2) => "ACDEFGHIKLMNPQRSTVWA",
+                    (true, _) => "ACDEFGHIKLMNPQRSTVWG",
+                    (false, 0) => "LLLLLLLLLLIIIIIIIIII",
+                    (false, 1) => "LLLLLLLLLLIIIIIIIIIV",
+                    (false, 2) => "LLLLLLLLLLIIIIIIIIIA",
+                    (false, _) => "LLLLLLLLLLIIIIIIIIIF",
+                };
+                let _ = writeln!(sto, "P{m_idx:05}_HUMAN/{start}-{end} {seq}");
+            }
+            let _ = writeln!(sto, "//");
+        }
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+        let vault_path = tmp.path().join("worst_case_invariants.pvault");
+        writer.finish(&vault_path).unwrap();
+        let reader =
+            Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+        crate::service::VaultService::new(reader)
+    }
+
+    #[test]
+    fn test_dsl_worst_case_invariants_pushdown_sort_and_arch_dp() {
+        use crate::service::MetadataFilterSpec;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = build_worst_case_invariants_test_service(&tmp);
+
+        // 1. INV-DSL-CLUSTERS-OF-PUSHDOWN & INV-DSL-NOT-CANDIDATE-PUSHDOWN
+        let q_pos = FilterExpr::parse(
+            "tax_id = 9606 AND clusters_of(description ~= 'kinase' AND gravy < 0.5)",
+        )
+        .unwrap();
+        let bm_pos = svc.evaluate_filter_expr(&q_pos).unwrap();
+        let bm_tax = svc
+            .evaluate_filter_expr(&FilterExpr::parse("tax_id = 9606").unwrap())
+            .unwrap();
+        let bm_cl = svc
+            .evaluate_filter_expr(
+                &FilterExpr::parse("clusters_of(description ~= 'kinase' AND gravy < 0.5)").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(bm_pos, &bm_tax & &bm_cl);
+
+        let q_neg = FilterExpr::parse(
+            "tax_id = 9606 AND NOT clusters_of(description ~= 'adaptor' AND len >= 10)",
+        )
+        .unwrap();
+        let bm_neg = svc.evaluate_filter_expr(&q_neg).unwrap();
+        let bm_cl_neg = svc
+            .evaluate_filter_expr(
+                &FilterExpr::parse("NOT clusters_of(description ~= 'adaptor' AND len >= 10)")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(bm_neg, &bm_tax & &bm_cl_neg);
+
+        let q_not_compound =
+            FilterExpr::parse("NOT (description ~= 'adaptor' AND gravy > -5.0) AND tax_id = 9606")
+                .unwrap();
+        let bm_not_compound = svc.evaluate_filter_expr(&q_not_compound).unwrap();
+        let bm_inner = svc
+            .evaluate_filter_expr(
+                &FilterExpr::parse("description ~= 'adaptor' AND gravy > -5.0").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(bm_not_compound, &bm_tax - &bm_inner);
+
+        // 2. INV-SORT-DOMAIN-SATURATION
+        let spec_sort = MetadataFilterSpec::parse_where(Some("gravy > -2.0 AND len >= 10"))
+            .unwrap()
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(10))
+                    .with_sort(FilterSortOrder::GravyAsc),
+            );
+        let rep_sort = svc.filter_metadata_with_summary(&spec_sort).unwrap();
+        let ids_unbounded = svc
+            .select_sorted_page_raw_ids(&rep_sort.bitmap, spec_sort.page)
+            .unwrap();
+        let ids_bounded = svc
+            .select_sorted_page_raw_ids_with_expr(
+                &rep_sort.bitmap,
+                spec_sort.page,
+                Some(&spec_sort.expr),
+            )
+            .unwrap();
+        assert_eq!(ids_bounded, ids_unbounded);
+
+        // 3. INV-ARCH-DP-LINEAR & INV-ARCH-FALLBACK-ANCHOR
+        let q_arch_repeat =
+            FilterExpr::parse("arch = 'PF00001~*{0,8}~*{0,8}~*{0,8}~PF00008'").unwrap();
+        let bm_arch_repeat = svc.evaluate_filter_expr(&q_arch_repeat).unwrap();
+        assert_eq!(bm_arch_repeat.len(), 32);
+
+        let q_arch_wildcard = FilterExpr::parse("arch = 'PF00001~*'").unwrap();
+        let bm_arch_wildcard = svc.evaluate_filter_expr(&q_arch_wildcard).unwrap();
+        assert!(!bm_arch_wildcard.is_empty());
+    }
 }

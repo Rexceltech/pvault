@@ -11,7 +11,7 @@ mod common;
 use common::MeasurementTier;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_core::types::{LengthBucket, TaxId};
-use pvault_query::dsl::{FilterClusterSortOrder, FilterPageRequest, FilterSortOrder};
+use pvault_query::dsl::{FilterClusterSortOrder, FilterExpr, FilterPageRequest, FilterSortOrder};
 use pvault_query::service::{HomologClusterHitDto, HomologSortOrder};
 use roaring::RoaringBitmap;
 use std::hint::black_box;
@@ -225,6 +225,29 @@ fn bench_sort_single_thread(c: &mut Criterion) {
             });
         }
         c_group.finish();
+
+        let mut trunc_group = c.benchmark_group("pfam_seed_truncated_domain_sort_top50");
+        MeasurementTier::Micro.configure_group(&mut trunc_group, None);
+        let gravy_gt_0_expr = FilterExpr::parse("gravy > 0.0").expect("gravy > 0.0");
+        let gravy_gt_0_bm = common::pfam_seed_service_plain()
+            .evaluate_filter_expr(&gravy_gt_0_expr)
+            .expect("eval gravy > 0.0");
+        let gravy_asc_page =
+            FilterPageRequest::new_interactive(0, Some(50)).with_sort(FilterSortOrder::GravyAsc);
+        trunc_group.bench_function("gravy_gt_0_asc", |b| {
+            let svc = common::pfam_seed_service_plain();
+            b.iter(|| {
+                let ids = svc
+                    .select_sorted_page_raw_ids_with_expr(
+                        black_box(&gravy_gt_0_bm),
+                        black_box(gravy_asc_page),
+                        Some(black_box(&gravy_gt_0_expr)),
+                    )
+                    .expect("pfam_seed truncated domain sort");
+                black_box(ids.len())
+            });
+        });
+        trunc_group.finish();
     }
 
     if common::uniref30_vault_path().exists() {
@@ -319,6 +342,29 @@ fn bench_sort_multi_thread(c: &mut Criterion) {
             });
         }
         u30_full_group.finish();
+
+        let mut u30_trunc_group = c.benchmark_group("uniref30_truncated_domain_sort_top50");
+        MeasurementTier::StandardVault.configure_group(&mut u30_trunc_group, None);
+        let u30_gravy_expr = FilterExpr::parse("gravy > 0.0").expect("gravy > 0.0");
+        let u30_gravy_bm = common::uniref30_service_plain()
+            .evaluate_filter_expr(&u30_gravy_expr)
+            .expect("uniref30 eval gravy > 0.0");
+        let gravy_asc_page =
+            FilterPageRequest::new_interactive(0, Some(50)).with_sort(FilterSortOrder::GravyAsc);
+        u30_trunc_group.bench_function("gravy_gt_0_asc", |b| {
+            let svc = common::uniref30_service_plain();
+            b.iter(|| {
+                let ids = svc
+                    .select_sorted_page_raw_ids_with_expr(
+                        black_box(&u30_gravy_bm),
+                        black_box(gravy_asc_page),
+                        Some(black_box(&u30_gravy_expr)),
+                    )
+                    .expect("uniref30 truncated domain sort");
+                black_box(ids.len())
+            });
+        });
+        u30_trunc_group.finish();
     }
 }
 

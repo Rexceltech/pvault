@@ -940,6 +940,30 @@ fn bench_vault_group_rm95_planner(c: &mut Criterion) {
             ("group_u30_envdb", common::u30_envdb_group),
         ],
     );
+
+    let metric_sort_offset_spec = MetadataFilterSpec::parse_where(Some(
+        "is_centroid = true AND len = 100..300 AND gravy > 0.0",
+    ))
+    .expect("metric_sort_offset_spec")
+    .with_page(FilterPageRequest::new(5000, 50, FilterSortOrder::GravyAsc));
+    bench_where_spec_targets(
+        c,
+        "vg_where_metric_sort_gravy_asc_offset5000_page50",
+        &metric_sort_offset_spec,
+        &[("group_u30_envdb", common::u30_envdb_group)],
+    );
+
+    let not_pushdown_spec = MetadataFilterSpec::parse_where(Some(
+        "NOT (gravy < -0.5 AND cys = 0) AND tax_id = 9606 AND len = 100..300",
+    ))
+    .expect("not_pushdown_spec")
+    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+    bench_where_spec_targets(
+        c,
+        "vg_where_not_candidate_pushdown_page50",
+        &not_pushdown_spec,
+        &[("u30_only", common::uniref30_single_group)],
+    );
 }
 
 criterion_group!(

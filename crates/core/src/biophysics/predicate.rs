@@ -293,6 +293,53 @@ impl CompiledBiophysPredicate {
         }
     }
 
+    /// Returns the `(BiophysicsColumnId, min_raw_u8, max_raw_u8)` bounding interval of active
+    /// `u8` bins in `0..=255` for a `1 B/seq` `ByteLut` predicate, or `None` if no bin is active
+    /// or if this predicate is not a `ByteLut` (`INV-SORT-DOMAIN-SATURATION`).
+    #[inline]
+    #[must_use]
+    pub const fn u8_active_bin_bounds(&self) -> Option<(BiophysicsColumnId, u8, u8)> {
+        match &self.repr {
+            CompiledBiophysRepr::ByteLut {
+                single_interval: Some((lo, hi)),
+                col_id,
+                ..
+            } => Some((*col_id, *lo, *hi)),
+            CompiledBiophysRepr::ByteLut { lut, col_id, .. } => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "trailing_zeros and leading_zeros on u64 are in 0..=64, so word offsets stay in 0..=255"
+                )]
+                let (min_u8, max_u8) = {
+                    let lo = if lut[0] != 0 {
+                        lut[0].trailing_zeros() as u8
+                    } else if lut[1] != 0 {
+                        64 + lut[1].trailing_zeros() as u8
+                    } else if lut[2] != 0 {
+                        128 + lut[2].trailing_zeros() as u8
+                    } else if lut[3] != 0 {
+                        192 + lut[3].trailing_zeros() as u8
+                    } else {
+                        return None;
+                    };
+                    let hi = if lut[3] != 0 {
+                        255 - lut[3].leading_zeros() as u8
+                    } else if lut[2] != 0 {
+                        191 - lut[2].leading_zeros() as u8
+                    } else if lut[1] != 0 {
+                        127 - lut[1].leading_zeros() as u8
+                    } else {
+                        63 - lut[0].leading_zeros() as u8
+                    };
+                    (lo, hi)
+                };
+                Some((*col_id, min_u8, max_u8))
+            }
+            CompiledBiophysRepr::MwDecaIntervals(_)
+            | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => None,
+        }
+    }
+
     /// Constructs a `CompiledBiophysPredicate` requiring an unsigned `u8` quantized column bin
     /// `bin >= min_bin` (`min_bin in 0..=max_q`) in $O(1)$ with zero floating-point rounding.
     #[must_use]

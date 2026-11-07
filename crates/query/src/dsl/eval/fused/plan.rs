@@ -47,7 +47,7 @@ impl Tier0SubCost {
             FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
                 Self::PrecomputedBitmapOrId
             }
-            FilterExpr::ClustersOf(_) => Self::BoundedRangeUnion,
+            FilterExpr::ClustersOf(inner) => Self::of_expr(inner).max(Self::BoundedRangeUnion),
             FilterExpr::Not(inner) => Self::of_expr(inner),
             FilterExpr::And(children) | FilterExpr::Or(children) => children
                 .iter()
@@ -185,6 +185,7 @@ pub(super) enum ClusterBoundsStatus {
 /// Partitioned 5-pass execution plan for a flattened `FilterExpr::And` conjunction.
 pub(super) struct FusedAndPlan<'a> {
     pub(super) tier0_exprs: Vec<&'a FilterExpr>,
+    pub(super) deferred_post_1d_exprs: Vec<&'a FilterExpr>,
     pub(super) deferred_cold_desc_exprs: Vec<&'a FilterExpr>,
     pub(super) hoisted_len_bounds: Vec<SeqLenInterval>,
     pub(super) has_3d_with_ensemble: bool,
@@ -215,6 +216,21 @@ pub(super) struct FusedAndPlan<'a> {
     pub(super) tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
 
+fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Pred(FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_)) => {
+            true
+        }
+        FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
+            expr_contains_cold_description(inner)
+        }
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            children.iter().any(expr_contains_cold_description)
+        }
+        _ => false,
+    }
+}
+
 impl<'a> FusedAndPlan<'a> {
     #[cfg(test)]
     pub(super) fn from_flat_conjuncts(flat: Vec<&'a FilterExpr>) -> Self {
@@ -229,6 +245,7 @@ impl<'a> FusedAndPlan<'a> {
     ) -> Self {
         let mut plan = Self {
             tier0_exprs: Vec::new(),
+            deferred_post_1d_exprs: Vec::new(),
             deferred_cold_desc_exprs: Vec::new(),
             hoisted_len_bounds: Vec::new(),
             has_3d_with_ensemble: false,
@@ -258,16 +275,17 @@ impl<'a> FusedAndPlan<'a> {
         for expr in flat {
             match expr {
                 FilterExpr::Pred(p) => plan.push_field_predicate(expr, p),
-                FilterExpr::Not(inner)
-                    if matches!(
-                        inner.as_ref(),
-                        FilterExpr::Pred(
-                            FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_)
-                        )
-                    ) =>
-                {
+                _ if expr_contains_cold_description(expr) => {
                     plan.deferred_cold_desc_exprs.push(expr);
                 }
+                FilterExpr::Not(_) | FilterExpr::ClustersOf(_) => match expr.max_cost_tier() {
+                    EvalCostTier::Tier0IndexBitmap => plan.tier0_exprs.push(expr),
+                    EvalCostTier::Tier1ClusterDir | EvalCostTier::Tier2SeqDir => {
+                        plan.deferred_post_1d_exprs.push(expr);
+                    }
+                    EvalCostTier::Tier3BStructure3D => plan.tier3b_other_exprs.push(expr),
+                    EvalCostTier::Tier3ABiophysics1D => plan.tier3a_other_exprs.push(expr),
+                },
                 _ => match expr.max_cost_tier() {
                     EvalCostTier::Tier0IndexBitmap => plan.tier0_exprs.push(expr),
                     EvalCostTier::Tier1ClusterDir => plan.tier1_other_exprs.push(expr),
@@ -307,6 +325,24 @@ impl<'a> FusedAndPlan<'a> {
             max_len_opt,
             stats,
         );
+        // When `tier0_exprs` contains only `FilterExpr::Not(_)` and the plan has positive
+        // Pass 1 / Pass 2 / `SoaBiophysView` predicates, defer those `Not(_)` expressions
+        // into `deferred_post_1d_exprs` so the positive 1D pass populates `running: Some(cand)`
+        // first (`INV-DSL-NOT-CANDIDATE-PUSHDOWN`).
+        if !plan.tier0_exprs.is_empty()
+            && plan
+                .tier0_exprs
+                .iter()
+                .all(|e| matches!(e, FilterExpr::Not(_)))
+            && !plan.has_3d_with_ensemble
+            && (plan.has_cluster_pass1()
+                || plan.has_seq_dir_pass2()
+                || !plan.compiled_exact_biophys.is_empty())
+        {
+            let mut moved = core::mem::take(&mut plan.tier0_exprs);
+            moved.append(&mut plan.deferred_post_1d_exprs);
+            plan.deferred_post_1d_exprs = moved;
+        }
         plan.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
         plan
     }
@@ -484,6 +520,7 @@ impl<'a> FusedAndPlan<'a> {
     pub(super) const fn is_pure_cluster_pass1(&self) -> bool {
         self.has_cluster_pass1()
             && self.tier0_exprs.is_empty()
+            && self.deferred_post_1d_exprs.is_empty()
             && self.deferred_cold_desc_exprs.is_empty()
             && !self.has_3d_with_ensemble
             && self.tier1_other_exprs.is_empty()
@@ -532,6 +569,7 @@ impl<'a> FusedAndPlan<'a> {
     pub(super) const fn is_pure_centroid_motif_scan(&self) -> bool {
         self.only_centroids()
             && !self.exact_motif_preds.is_empty()
+            && self.deferred_post_1d_exprs.is_empty()
             && self.terminal_biophys_preds.is_empty()
             && self.exact_biophys_preds.is_empty()
             && !self.has_cluster_pass1()

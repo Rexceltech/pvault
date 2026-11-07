@@ -39,10 +39,11 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<MetadataFilterReport> {
         let (bitmap, cluster_count_source) =
             self.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
-        self.build_filter_report_from_bitmap_with_cluster_count(
+        self.build_filter_report_from_bitmap_with_cluster_count_and_expr(
             bitmap,
             cluster_count_source,
             spec.page,
+            Some(&spec.expr),
         )
     }
 
