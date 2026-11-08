@@ -248,9 +248,11 @@ static STATIC_SEQ_LEN_GE_19_BY_K: [NumericPredicate<u16>; 65] = ge19_table![
 
 fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::Pred(FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_)) => {
-            true
-        }
+        FilterExpr::Pred(
+            FieldPredicate::Description(_)
+            | FieldPredicate::DescriptionFused(_)
+            | FieldPredicate::Accession(StringMatchPredicate::Contains { .. }),
+        ) => true,
         FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
             expr_contains_cold_description(inner)
         }
@@ -550,7 +552,9 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => {
                 self.tier3b_other_exprs.push(expr);
             }
-            FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_) => {
+            FieldPredicate::Description(_)
+            | FieldPredicate::DescriptionFused(_)
+            | FieldPredicate::Accession(StringMatchPredicate::Contains { .. }) => {
                 self.deferred_cold_desc_exprs.push(expr);
             }
             _ => self.tier0_exprs.push(expr),
@@ -649,6 +653,7 @@ impl<'a> FusedAndPlan<'a> {
         self.only_centroids()
             && !self.exact_motif_preds.is_empty()
             && self.deferred_post_1d_exprs.is_empty()
+            && self.deferred_cold_desc_exprs.is_empty()
             && self.terminal_biophys_preds.is_empty()
             && self.tm_helices_preds.is_empty()
             && self.exact_biophys_preds.is_empty()

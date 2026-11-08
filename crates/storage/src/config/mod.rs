@@ -307,6 +307,12 @@ pub struct QueryResourceConfig {
     pub query_task_target_residues: SourcedValue<ItemCountCeiling>,
     /// Minimum Rayon grain size for multimer paired row decode (`multimer_decode_min_grain`).
     pub multimer_decode_min_grain: SourcedValue<ItemCountCeiling>,
+    /// Maximum total candidate sequences for interactive Pass 3A exact PROSITE/ELM motif evaluation (`max_exact_motif_candidates`, `PVAULT_MAX_EXACT_MOTIF_CANDIDATES`).
+    pub max_exact_motif_candidates: SourcedValue<ItemCountCeiling>,
+    /// Maximum multi-member delta candidate sequences for interactive Pass 3A exact PROSITE/ELM motif evaluation (`max_exact_motif_delta_candidates`, `PVAULT_MAX_EXACT_MOTIF_DELTA_CANDIDATES`).
+    pub max_exact_motif_delta_candidates: SourcedValue<ItemCountCeiling>,
+    /// Maximum surviving 128-sequence `HeaderPage`s to decompress during interactive description scans (`max_description_scan_pages`, `PVAULT_MAX_DESCRIPTION_SCAN_PAGES`).
+    pub max_description_scan_pages: SourcedValue<ItemCountCeiling>,
 }
 
 impl QueryResourceConfig {
@@ -333,6 +339,19 @@ impl QueryResourceConfig {
         self.multimer_decode_min_grain.value = self.multimer_decode_min_grain.value.clamp_items(
             ItemCountCeiling::new_const(1),
             ItemCountCeiling::new_const(512),
+        );
+        self.max_exact_motif_candidates.value = self.max_exact_motif_candidates.value.clamp_items(
+            ItemCountCeiling::new_const(1_024),
+            ItemCountCeiling::new_const(1_073_741_824),
+        );
+        self.max_exact_motif_delta_candidates.value =
+            self.max_exact_motif_delta_candidates.value.clamp_items(
+                ItemCountCeiling::new_const(256),
+                ItemCountCeiling::new_const(268_435_456),
+            );
+        self.max_description_scan_pages.value = self.max_description_scan_pages.value.clamp_items(
+            ItemCountCeiling::new_const(64),
+            ItemCountCeiling::new_const(67_108_864),
         );
     }
 }
@@ -532,6 +551,15 @@ impl PvaultResourceConfig {
                 ),
                 multimer_decode_min_grain: SourcedValue::hardware_default(
                     ItemCountCeiling::new_const(8),
+                ),
+                max_exact_motif_candidates: SourcedValue::hardware_default(
+                    ItemCountCeiling::new_const(67_108_864),
+                ),
+                max_exact_motif_delta_candidates: SourcedValue::hardware_default(
+                    ItemCountCeiling::new_const(2_097_152),
+                ),
+                max_description_scan_pages: SourcedValue::hardware_default(
+                    ItemCountCeiling::new_const(1_048_576),
                 ),
             },
             server: ServerResourceConfig::from_hardware(topology),

@@ -9,10 +9,7 @@ use pvault_storage::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use crate::dsl::ast::{
-    MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, NumericPredicate,
-    PredicatePolarity, TerminalWindowPredicate,
-};
+use crate::dsl::ast::{NumericPredicate, PredicatePolarity, TerminalWindowPredicate};
 use crate::reader::{
     CentroidProfile, ClusterMetaBounds, MemberSimilarityBounds, SoaBiophysScanConfig, SoaScanFlags,
     VaultSearchExt,
@@ -370,7 +367,8 @@ impl<S: VaultStorage> VaultService<S> {
         if known_p3d_subset && has_packed_p3d {
             return Ok(MotifP3dBridgePolicy::AllCandidatesInP3d);
         }
-        let zero_delta_within_budget = delta_cands == 0 && active_len <= MAX_EXACT_MOTIF_CANDIDATES;
+        let (max_total_cands, _) = active_motif_candidate_budgets();
+        let zero_delta_within_budget = delta_cands == 0 && active_len <= max_total_cands;
         let all_in_p3d = has_packed_p3d
             && if zero_delta_within_budget {
                 self.warm_p3d_join_bitmaps()
@@ -582,16 +580,39 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+#[inline]
+pub(crate) fn active_motif_candidate_budgets() -> (u64, u64) {
+    let q = &pvault_storage::config::PvaultResourceConfig::global().query;
+    (
+        q.max_exact_motif_candidates.get().get() as u64,
+        q.max_exact_motif_delta_candidates.get().get() as u64,
+    )
+}
+
 pub(crate) fn enforce_exact_motif_candidate_budget(
     total_cands: u64,
     delta_cands: u64,
 ) -> anyhow::Result<()> {
-    if delta_cands <= MAX_EXACT_MOTIF_DELTA_CANDIDATES && total_cands <= MAX_EXACT_MOTIF_CANDIDATES
-    {
+    let (max_total_cands, max_delta_cands) = active_motif_candidate_budgets();
+    enforce_exact_motif_candidate_budget_with_limits(
+        total_cands,
+        delta_cands,
+        max_total_cands,
+        max_delta_cands,
+    )
+}
+
+pub(crate) fn enforce_exact_motif_candidate_budget_with_limits(
+    total_cands: u64,
+    delta_cands: u64,
+    max_total_cands: u64,
+    max_delta_cands: u64,
+) -> anyhow::Result<()> {
+    if delta_cands <= max_delta_cands && total_cands <= max_total_cands {
         return Ok(());
     }
     anyhow::bail!(
-        "Exact PROSITE/ELM motif evaluation requires scanning {total_cands} candidate sequences ({delta_cands} multi-member cluster candidates), exceeding the interactive exact-member budget (max {MAX_EXACT_MOTIF_DELTA_CANDIDATES} multi-member delta candidates / {MAX_EXACT_MOTIF_CANDIDATES} total candidates); narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics) or add `is_centroid = true` to restrict to cluster representatives"
+        "Exact PROSITE/ELM motif evaluation requires scanning {total_cands} candidate sequences ({delta_cands} multi-member cluster candidates), exceeding the interactive exact-member budget (max {max_delta_cands} multi-member delta candidates / {max_total_cands} total candidates); narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics) or add `is_centroid = true` to restrict to cluster representatives"
     )
 }
 

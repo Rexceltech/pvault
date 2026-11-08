@@ -83,6 +83,18 @@ const ENV_KEY_MAPPINGS: &[(&str, &str)] = &[
         "query.multimer_decode_min_grain",
     ),
     (
+        "PVAULT_MAX_EXACT_MOTIF_CANDIDATES",
+        "query.max_exact_motif_candidates",
+    ),
+    (
+        "PVAULT_MAX_EXACT_MOTIF_DELTA_CANDIDATES",
+        "query.max_exact_motif_delta_candidates",
+    ),
+    (
+        "PVAULT_MAX_DESCRIPTION_SCAN_PAGES",
+        "query.max_description_scan_pages",
+    ),
+    (
         "PVAULT_COMPUTE_MAX_IN_FLIGHT",
         "server.compute_max_in_flight",
     ),
@@ -256,6 +268,18 @@ impl QueryResourceConfig {
             }
             "multimer_decode_min_grain" | "query.multimer_decode_min_grain" => {
                 self.multimer_decode_min_grain
+                    .apply_override(parse_item_ceiling(key, raw_val, origin)?, source);
+            }
+            "max_exact_motif_candidates" | "query.max_exact_motif_candidates" => {
+                self.max_exact_motif_candidates
+                    .apply_override(parse_item_ceiling(key, raw_val, origin)?, source);
+            }
+            "max_exact_motif_delta_candidates" | "query.max_exact_motif_delta_candidates" => {
+                self.max_exact_motif_delta_candidates
+                    .apply_override(parse_item_ceiling(key, raw_val, origin)?, source);
+            }
+            "max_description_scan_pages" | "query.max_description_scan_pages" => {
+                self.max_description_scan_pages
                     .apply_override(parse_item_ceiling(key, raw_val, origin)?, source);
             }
             _ => return Ok(false),
@@ -634,6 +658,9 @@ mod tests {
 
             [query]
             query_task_target_residues = 32768
+            max_exact_motif_candidates = 16777216
+            max_exact_motif_delta_candidates = 524288
+            max_description_scan_pages = 262144
 
             [server]
             compute_max_in_flight = 10
@@ -656,6 +683,12 @@ mod tests {
             ByteBudget::from_mib(768)
         );
         assert_eq!(cfg.query.query_task_target_residues.get().get(), 32_768);
+        assert_eq!(cfg.query.max_exact_motif_candidates.get().get(), 16_777_216);
+        assert_eq!(
+            cfg.query.max_exact_motif_delta_candidates.get().get(),
+            524_288
+        );
+        assert_eq!(cfg.query.max_description_scan_pages.get().get(), 262_144);
         assert_eq!(cfg.server.compute_max_in_flight.get().get(), 10);
         assert_eq!(cfg.server.compute_max_queued_requests.get().get(), 256);
         assert_eq!(
@@ -668,8 +701,13 @@ mod tests {
             ByteBudget::from_mib(128)
         );
 
-        // Guardrail clamping on out-of-range [server] compute values
+        // Guardrail clamping on out-of-range [query] and [server] compute values
         let clamp_doc = r#"
+            [query]
+            max_exact_motif_candidates = 100
+            max_exact_motif_delta_candidates = 10
+            max_description_scan_pages = 8
+
             [server]
             compute_max_in_flight = 1
             compute_max_queued_requests = 4
@@ -678,6 +716,9 @@ mod tests {
         "#;
         cfg.apply_toml_str(clamp_doc, Path::new("pvault.toml"))
             .unwrap();
+        assert_eq!(cfg.query.max_exact_motif_candidates.get().get(), 1_024);
+        assert_eq!(cfg.query.max_exact_motif_delta_candidates.get().get(), 256);
+        assert_eq!(cfg.query.max_description_scan_pages.get().get(), 64);
         assert_eq!(cfg.server.compute_max_in_flight.get().get(), 2);
         assert_eq!(cfg.server.compute_max_queued_requests.get().get(), 16);
         assert_eq!(

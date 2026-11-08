@@ -1284,5 +1284,23 @@ fn test_lane2e_accession_prefix_deferred_description_and_candidate_arch_seeding(
     assert_eq!(fused_desc_simd.len(), 1);
     assert!(fused_desc_simd.contains(0));
 
+    // 4. Verify `is_centroid = true AND motif = ... AND description ~= ...` evaluates `is_centroid`
+    //    and `accession ~= ...` deferral (`INV-ACC-CONTAINS-CAND-PRUNE` & `INV-MOTIF-BUDGET-CONFIG`).
+    let centroid_motif_desc = desc_service.evaluate_filter_expr(&FilterExpr::parse(
+        "is_centroid = true AND motif = 'C-D-E' AND description ~= 'Cas9' AND accession ~= 'P90001'",
+    )?)?;
+    assert_eq!(centroid_motif_desc.len(), 1);
+    assert!(centroid_motif_desc.contains(0));
+
+    crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget_with_limits(
+        1024, 256, 1024, 256,
+    )?;
+    let custom_err =
+        crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget_with_limits(
+            1025, 256, 1024, 256,
+        )
+        .expect_err("custom total motif candidate ceiling must fail fast");
+    assert!(custom_err.to_string().contains("1024 total candidates"));
+
     Ok(())
 }

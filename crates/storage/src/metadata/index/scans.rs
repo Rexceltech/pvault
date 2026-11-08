@@ -300,6 +300,12 @@ struct SurvivingHeaderPage {
     slot_mask: [u64; 2],
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct SurvivingAccBucket {
+    bucket_idx: usize,
+    slot_mask: [u64; 2],
+}
+
 impl SurvivingHeaderPage {
     #[inline]
     const fn full_mask_for_len(slot_count: usize) -> [u64; 2] {
@@ -1508,7 +1514,31 @@ impl MetadataIndex {
             && needle_bytes
                 .iter()
                 .any(|&b| !b.is_ascii_digit() && b != b'-');
-        let surviving_buckets: Vec<usize> = (0..self.bucket_count())
+        let n_buckets = self.bucket_count();
+        if let Some(cands) = candidates
+            && cands.len() <= (n_buckets as u64) / 4
+            && self.data.seq_to_acc_slot_count >= num_seqs as usize
+            && n_buckets <= (u32::MAX as usize >> 7)
+        {
+            let surviving =
+                self.collect_sparse_surviving_acc_buckets(cands, n_buckets, num_seqs, needle_mask);
+            if surviving.is_empty() {
+                return RoaringBitmap::new();
+            }
+            let matcher = self.build_accession_contains_matcher(needle_bytes, skip_range);
+            let mut all_ids = if surviving.len() < 64 {
+                self.scan_sparse_accession_bucket_slice(&surviving, &matcher)
+            } else {
+                surviving
+                    .par_chunks(128)
+                    .flat_map_iter(|chunk| self.scan_sparse_accession_bucket_slice(chunk, &matcher))
+                    .collect()
+            };
+            all_ids.sort_unstable();
+            all_ids.dedup();
+            return RoaringBitmap::from_sorted_iter(all_ids).unwrap_or_default();
+        }
+        let surviving_buckets: Vec<usize> = (0..n_buckets)
             .filter(|&b| (self.bucket_trigram_bloom(b) & needle_mask) == needle_mask)
             .collect();
         if surviving_buckets.is_empty() {
@@ -1531,6 +1561,85 @@ impl MetadataIndex {
         all_ids.sort_unstable();
         all_ids.dedup();
         RoaringBitmap::from_sorted_iter(all_ids).unwrap_or_default()
+    }
+
+    fn collect_sparse_surviving_acc_buckets(
+        &self,
+        cands: &RoaringBitmap,
+        n_buckets: usize,
+        num_seqs: u32,
+        needle_mask: u64,
+    ) -> Vec<SurvivingAccBucket> {
+        let mut raw_entries = Vec::new();
+        for raw_id in cands {
+            if raw_id >= num_seqs {
+                break;
+            }
+            let Some((bucket_idx, slot)) = self.seq_to_acc_slot_entry(raw_id as usize) else {
+                continue;
+            };
+            if bucket_idx >= n_buckets || slot >= ACC_BUCKET_SIZE {
+                continue;
+            }
+            if (self.bucket_trigram_bloom(bucket_idx) & needle_mask) != needle_mask {
+                continue;
+            }
+            let mut slot_mask = [0u64; 2];
+            slot_mask[slot >> 6] |= 1u64 << (slot & 63);
+            raw_entries.push(SurvivingAccBucket {
+                bucket_idx,
+                slot_mask,
+            });
+        }
+        if raw_entries.len() <= 1 {
+            return raw_entries;
+        }
+        raw_entries.sort_unstable_by_key(|e| e.bucket_idx);
+        let mut merged: Vec<SurvivingAccBucket> = Vec::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            if let Some(last) = merged.last_mut()
+                && last.bucket_idx == entry.bucket_idx
+            {
+                last.slot_mask[0] |= entry.slot_mask[0];
+                last.slot_mask[1] |= entry.slot_mask[1];
+            } else {
+                merged.push(entry);
+            }
+        }
+        merged
+    }
+
+    fn scan_sparse_accession_bucket_slice(
+        &self,
+        buckets: &[SurvivingAccBucket],
+        matcher: &AccessionContainsMatcher<'_>,
+    ) -> Vec<u32> {
+        let num_seqs = self.num_seqs();
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let mut full_str = String::with_capacity(64);
+        let mut out = Vec::new();
+        for &SurvivingAccBucket {
+            bucket_idx,
+            slot_mask,
+        } in buckets
+        {
+            if slot_mask == [0, 0] {
+                continue;
+            }
+            let max_entries = (max_slot_in_mask(slot_mask) + 1).min(ACC_BUCKET_SIZE);
+            self.scan_bucket_raw(bucket_idx, max_entries, |slot_idx, stem_bytes, raw_slot| {
+                if slot_idx < ACC_BUCKET_SIZE
+                    && (slot_mask[slot_idx >> 6] & (1u64 << (slot_idx & 63))) != 0
+                    && raw_slot.seq_id_raw < num_seqs
+                    && matcher.matches_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str)
+                {
+                    out.push(raw_slot.seq_id_raw);
+                }
+                true
+            });
+        }
+        out
     }
 
     fn build_accession_contains_matcher<'a>(
@@ -1639,12 +1748,34 @@ impl MetadataIndex {
 
     /// Two-stage candidate- and Bloom-pruned description scan over 128-sequence `HeaderPage`s (`RM-100`,
     /// `INV-DESC-PAGE-CAND-PRUNE`, `INV-DESC-SLOT-CAND-MASK`, `INV-DESC-COMPONENT-ISOLATED-ZERO-COPY`,
-    /// `INV-DESC-LAZY-REPID-NO-GATHER`).
+    /// `INV-DESC-LAZY-REPID-NO-GATHER`, `INV-DESC-SCAN-PAGE-BUDGET`).
     pub fn scan_description_with_candidates(
         &self,
         required_bloom: HeaderPageTrigramBloom256,
         base_candidates: Option<&RoaringBitmap>,
         terms: &[DescriptionScanTerm],
+    ) -> anyhow::Result<RoaringBitmap> {
+        let max_pages = crate::config::PvaultResourceConfig::global()
+            .query
+            .max_description_scan_pages
+            .get()
+            .get();
+        self.scan_description_with_candidates_and_max_pages(
+            required_bloom,
+            base_candidates,
+            terms,
+            max_pages,
+        )
+    }
+
+    /// Two-stage candidate- and Bloom-pruned description scan with an explicit `max_pages` decompression ceiling
+    /// (`INV-DESC-SCAN-PAGE-BUDGET`).
+    pub fn scan_description_with_candidates_and_max_pages(
+        &self,
+        required_bloom: HeaderPageTrigramBloom256,
+        base_candidates: Option<&RoaringBitmap>,
+        terms: &[DescriptionScanTerm],
+        max_pages: usize,
     ) -> anyhow::Result<RoaringBitmap> {
         if base_candidates.is_some_and(RoaringBitmap::is_empty) {
             return Ok(RoaringBitmap::new());
@@ -1665,8 +1796,12 @@ impl MetadataIndex {
             }
             return Ok(RoaringBitmap::new());
         }
-        let surviving_pages =
-            self.collect_surviving_header_pages(n_pages, required_bloom, base_candidates)?;
+        let surviving_pages = self.collect_surviving_header_pages(
+            n_pages,
+            required_bloom,
+            base_candidates,
+            max_pages,
+        )?;
         if surviving_pages.is_empty() {
             return Ok(RoaringBitmap::new());
         }
@@ -1691,84 +1826,101 @@ impl MetadataIndex {
         n_pages: usize,
         required_bloom: HeaderPageTrigramBloom256,
         base_candidates: Option<&RoaringBitmap>,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<SurvivingHeaderPage>> {
+        if let Some(cands) = base_candidates {
+            if cands.len() <= (n_pages as u64) / 4 {
+                return self.collect_sparse_surviving_header_pages(
+                    cands,
+                    n_pages,
+                    required_bloom,
+                    max_pages,
+                );
+            }
+            return self.collect_dense_surviving_header_pages(
+                Some(cands),
+                n_pages,
+                required_bloom,
+                max_pages,
+            );
+        }
+        self.collect_dense_surviving_header_pages(None, n_pages, required_bloom, max_pages)
+    }
+
+    fn collect_sparse_surviving_header_pages(
+        &self,
+        cands: &RoaringBitmap,
+        n_pages: usize,
+        required_bloom: HeaderPageTrigramBloom256,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<SurvivingHeaderPage>> {
+        let num_seqs = self.num_seqs();
+        let mut surviving_pages = Vec::new();
+        let mut total_surviving_pages = 0usize;
+        let mut current_page_idx = usize::MAX;
+        let mut current_passes_bloom = false;
+        for raw_id in cands {
+            if raw_id >= num_seqs {
+                break;
+            }
+            let page_idx = (raw_id as usize) / Self::SEQS_PER_HEADER_PAGE;
+            if page_idx >= n_pages {
+                break;
+            }
+            let slot = (raw_id as usize) % Self::SEQS_PER_HEADER_PAGE;
+            if page_idx != current_page_idx {
+                current_page_idx = page_idx;
+                current_passes_bloom = self
+                    .page_trigram_bloom(page_idx)
+                    .contains_mask(required_bloom);
+                if current_passes_bloom {
+                    total_surviving_pages += 1;
+                    if surviving_pages.len() < max_pages {
+                        let mut slot_mask = [0u64; 2];
+                        slot_mask[slot >> 6] |= 1u64 << (slot & 63);
+                        surviving_pages.push(SurvivingHeaderPage {
+                            page_idx,
+                            slot_mask,
+                        });
+                    }
+                }
+            } else if current_passes_bloom
+                && total_surviving_pages <= max_pages
+                && let Some(last) = surviving_pages.last_mut()
+            {
+                last.slot_mask[slot >> 6] |= 1u64 << (slot & 63);
+            }
+        }
+        Self::enforce_description_scan_page_budget(total_surviving_pages, max_pages)?;
+        Ok(surviving_pages)
+    }
+
+    fn collect_dense_surviving_header_pages(
+        &self,
+        cands_opt: Option<&RoaringBitmap>,
+        n_pages: usize,
+        required_bloom: HeaderPageTrigramBloom256,
+        max_pages: usize,
     ) -> anyhow::Result<Vec<SurvivingHeaderPage>> {
         let num_seqs = self.num_seqs();
         let seqs_per_page_u32 = u32::try_from(Self::SEQS_PER_HEADER_PAGE)?;
-        let mut surviving_pages = Vec::new();
-        if let Some(cands) = base_candidates {
-            if cands.len() <= (n_pages as u64) / 4 {
-                let mut current_page_idx = usize::MAX;
-                let mut current_passes_bloom = false;
-                for raw_id in cands {
-                    if raw_id >= num_seqs {
-                        break;
-                    }
-                    let page_idx = (raw_id as usize) / Self::SEQS_PER_HEADER_PAGE;
-                    if page_idx >= n_pages {
-                        break;
-                    }
-                    let slot = (raw_id as usize) % Self::SEQS_PER_HEADER_PAGE;
-                    if page_idx != current_page_idx {
-                        current_page_idx = page_idx;
-                        current_passes_bloom = self
-                            .page_trigram_bloom(page_idx)
-                            .contains_mask(required_bloom);
-                        if current_passes_bloom {
-                            let mut slot_mask = [0u64; 2];
-                            slot_mask[slot >> 6] |= 1u64 << (slot & 63);
-                            surviving_pages.push(SurvivingHeaderPage {
-                                page_idx,
-                                slot_mask,
-                            });
-                        }
-                    } else if current_passes_bloom && let Some(last) = surviving_pages.last_mut() {
-                        last.slot_mask[slot >> 6] |= 1u64 << (slot & 63);
-                    }
-                }
-                return Ok(surviving_pages);
-            }
+        let (first_page, last_page) = if let Some(cands) = cands_opt {
             let (Some(min_id), Some(max_id)) = (cands.min(), cands.max()) else {
-                return Ok(surviving_pages);
+                return Ok(Vec::new());
             };
             if min_id >= num_seqs {
-                return Ok(surviving_pages);
+                return Ok(Vec::new());
             }
-            let first_page = (min_id as usize) / Self::SEQS_PER_HEADER_PAGE;
-            let last_page =
+            let first = (min_id as usize) / Self::SEQS_PER_HEADER_PAGE;
+            let last =
                 ((max_id.min(num_seqs - 1) as usize) / Self::SEQS_PER_HEADER_PAGE).min(n_pages - 1);
-            for page_idx in first_page..=last_page {
-                let Ok(page_start) = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE) else {
-                    break;
-                };
-                if page_start >= num_seqs {
-                    break;
-                }
-                if !self
-                    .page_trigram_bloom(page_idx)
-                    .contains_mask(required_bloom)
-                {
-                    continue;
-                }
-                let page_end = page_start.saturating_add(seqs_per_page_u32).min(num_seqs);
-                let card = cands.range_cardinality(page_start..page_end);
-                if card == 0 {
-                    continue;
-                }
-                let page_len = (page_end - page_start) as usize;
-                let slot_mask = if card == u64::from(page_end - page_start) {
-                    SurvivingHeaderPage::full_mask_for_len(page_len)
-                } else {
-                    [0, 0]
-                };
-                surviving_pages.push(SurvivingHeaderPage {
-                    page_idx,
-                    slot_mask,
-                });
-            }
-            return Ok(surviving_pages);
-        }
-
-        for page_idx in 0..n_pages {
+            (first, last)
+        } else {
+            (0, n_pages.saturating_sub(1))
+        };
+        let mut surviving_pages = Vec::new();
+        let mut total_surviving_pages = 0usize;
+        for page_idx in first_page..=last_page {
             let Ok(page_start) = u32::try_from(page_idx * Self::SEQS_PER_HEADER_PAGE) else {
                 break;
             };
@@ -1782,14 +1934,44 @@ impl MetadataIndex {
                 continue;
             }
             let page_end = page_start.saturating_add(seqs_per_page_u32).min(num_seqs);
-            let slot_mask =
-                SurvivingHeaderPage::full_mask_for_len((page_end - page_start) as usize);
-            surviving_pages.push(SurvivingHeaderPage {
-                page_idx,
-                slot_mask,
-            });
+            let page_len = (page_end - page_start) as usize;
+            let slot_mask = if let Some(cands) = cands_opt {
+                let card = cands.range_cardinality(page_start..page_end);
+                if card == 0 {
+                    continue;
+                }
+                if card == u64::from(page_end - page_start) {
+                    SurvivingHeaderPage::full_mask_for_len(page_len)
+                } else {
+                    [0, 0]
+                }
+            } else {
+                SurvivingHeaderPage::full_mask_for_len(page_len)
+            };
+            total_surviving_pages += 1;
+            if surviving_pages.len() < max_pages {
+                surviving_pages.push(SurvivingHeaderPage {
+                    page_idx,
+                    slot_mask,
+                });
+            }
         }
+        Self::enforce_description_scan_page_budget(total_surviving_pages, max_pages)?;
         Ok(surviving_pages)
+    }
+
+    #[inline]
+    fn enforce_description_scan_page_budget(
+        total_surviving_pages: usize,
+        max_pages: usize,
+    ) -> anyhow::Result<()> {
+        if total_surviving_pages <= max_pages {
+            return Ok(());
+        }
+        let approx_seqs = total_surviving_pages.saturating_mul(Self::SEQS_PER_HEADER_PAGE);
+        anyhow::bail!(
+            "Description scan requires decompressing {total_surviving_pages} header pages (up to {approx_seqs} sequences), exceeding the interactive description scan budget (max {max_pages} header pages); narrow the query with selective indexed filters (tax_id, clade, family, gene, reviewed, has_3d, is_centroid, len, or 1D biophysics)"
+        )
     }
 
     /// Minimum number of strictly consecutive, byte-adjacent `HeaderPage`s required before issuing
@@ -2257,6 +2439,75 @@ mod tests {
                 (off0, len0 + len1 + len2 + len3),
                 (off7, len7 + len8 + len9 + len10)
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_multi_bucket_accession_sparse_candidates_and_description_page_budget()
+    -> anyhow::Result<()> {
+        // 1. Build a 600-sequence metadata index spanning 5 128-slot accession buckets (`ACC_BUCKET_SIZE = 128`)
+        //    and 5 128-sequence header pages, exercising both words (`0..63` and `64..127`) of `slot_mask: [u64; 2]`.
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        let mut all_accs = Vec::with_capacity(600);
+        for i in 0..600u32 {
+            let acc = if i % 3 == 0 {
+                format!("UniRef100_P{i:05}_HUMAN")
+            } else if i % 3 == 1 {
+                format!("A0A{i:05}_ECOLI/1-120")
+            } else {
+                format!("Q9Y{i:05}_MOUSE")
+            };
+            let desc = format!("Kinase test protein {i}");
+            builder.push_sequence(&acc, &desc, None, None, 120)?;
+            all_accs.push(acc);
+        }
+        let raw_bytes = Bytes::from(builder.finish(CsrStringSpool::new())?);
+        let idx = MetadataIndex::from_owned_bytes(raw_bytes)?;
+        assert_eq!(idx.bucket_count(), 5);
+        assert_eq!(idx.header_page_count(), 5);
+
+        // Sparse candidate set (`len == 1` <= `5 / 4`, exercising `collect_sparse_surviving_acc_buckets`)
+        // plus a 9-bucket index (`1152` sequences) where `len <= 2` triggers sparse candidate-to-bucket pruning
+        // across slots in both `0..63` and `64..127`.
+        let mut builder9 = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        let mut accs9 = Vec::with_capacity(1152);
+        for i in 0..1152u32 {
+            let acc = format!("ACC_{i:04}_HUMAN");
+            builder9.push_sequence(&acc, "Common kinase description", None, None, 100)?;
+            accs9.push(acc);
+        }
+        let idx9 =
+            MetadataIndex::from_owned_bytes(Bytes::from(builder9.finish(CsrStringSpool::new())?))?;
+        assert_eq!(idx9.bucket_count(), 9);
+        for &(a, b) in &[(5u32, 95u32), (70, 210), (127, 255), (0, 1151)] {
+            let mut sparse2 = RoaringBitmap::new();
+            sparse2.insert(a);
+            sparse2.insert(b);
+            let actual = idx9.scan_accession_contains_with_candidates("HUMAN", Some(&sparse2));
+            assert_eq!(actual, sparse2, "sparse pair ({a}, {b}) must match both");
+            let single_needle = format!("_{b:04}_");
+            let single_hit =
+                idx9.scan_accession_contains_with_candidates(&single_needle, Some(&sparse2));
+            let mut expected_single = RoaringBitmap::new();
+            expected_single.insert(b);
+            assert_eq!(single_hit, expected_single);
+        }
+
+        // 2. Verify `scan_description_with_candidates_and_max_pages` enforces `max_pages` ceiling (`INV-DESC-SCAN-PAGE-BUDGET`).
+        let terms = [DescriptionScanTerm::contains("kinase", false)];
+        let bloom = ascii_upper_trigram_mask_256(b"kinase");
+        let ok_exact =
+            idx.scan_description_with_candidates_and_max_pages(bloom, None, &terms, 5)?;
+        assert_eq!(ok_exact.len(), 600);
+
+        let err_budget = idx
+            .scan_description_with_candidates_and_max_pages(bloom, None, &terms, 4)
+            .expect_err("5 surviving pages must exceed max_pages = 4");
+        let msg = err_budget.to_string();
+        assert!(
+            msg.contains("decompressing 5 header pages") && msg.contains("max 4 header pages"),
+            "unexpected budget error: {msg}"
         );
         Ok(())
     }
