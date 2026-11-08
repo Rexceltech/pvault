@@ -1090,9 +1090,10 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         u30_acc_bloom_group.bench_function("page50_with_summary", |b| {
             common::ensure_rayon_pool();
             let svc = common::uniref30_service_plain();
-            let spec = MetadataFilterSpec::parse_where(Some("accession ~= 'A0A952HFR0'"))
-                .expect("u30_acc_contains_spec")
-                .with_page(FilterPageRequest::new_interactive(0, Some(50)));
+            let spec =
+                MetadataFilterSpec::parse_where(Some("tax_id = 9606 AND accession ~= 'P04637'"))
+                    .expect("u30_acc_contains_spec")
+                    .with_page(FilterPageRequest::new_interactive(0, Some(50)));
             let _ = svc
                 .filter_metadata_with_summary(&spec)
                 .expect("warm u30_acc_contains_spec");
@@ -1115,7 +1116,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             common::ensure_rayon_pool();
             let svc = common::uniref30_service_plain();
             let spec = MetadataFilterSpec::parse_where(Some(
-                "clade = 'Enterobacterales' AND description ~= 'kinase' AND description ~= 'transferase'",
+                "tax_id = 9606 AND description ~= 'kinase' AND description ~= 'transferase'",
             ))
             .expect("u30_desc_contains_spec")
             .with_page(FilterPageRequest::new_interactive(0, Some(50)));
@@ -1146,6 +1147,118 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 let rep = svc
                     .filter_metadata_with_summary(black_box(&spec))
                     .expect("eval u30 pruned clusters_of");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        c.bench_function("uniref30_or_singleton_plus_centroid_motif", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "accession = 'P04637' OR (is_centroid = true AND motif = 'C-x(2)-C-x(12)-H-x(3)-C')",
+            ))
+            .expect("parse u30_or_singleton_plus_centroid_motif")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30_or_singleton_plus_centroid_motif");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval u30_or_singleton_plus_centroid_motif");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        c.bench_function("uniref30_or_singleton_plus_biophys", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "accession = 'P04637' OR (len >= 400 AND cys >= 12)",
+            ))
+            .expect("parse u30_or_singleton_plus_biophys")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30_or_singleton_plus_biophys");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval u30_or_singleton_plus_biophys");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        c.bench_function("uniref30_family_id_in_set", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some("family_id IN (1, 2)"))
+                .expect("parse u30_family_id_in_set")
+                .with_page(FilterPageRequest::summary_only());
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30_family_id_in_set");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval u30_family_id_in_set");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        c.bench_function("uniref30_family_id_range_le5", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some("family_id <= 5"))
+                .expect("parse u30_family_id_range_le5")
+                .with_page(FilterPageRequest::summary_only());
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30_family_id_range_le5");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval u30_family_id_range_le5");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        if common::uniref30_reader().metadata().taxonomy().is_some() {
+            c.bench_function("uniref30_clade_and_clusters_of_selective", |b| {
+                common::ensure_rayon_pool();
+                let svc = common::uniref30_service_plain();
+                let spec = MetadataFilterSpec::parse_where(Some(
+                    "clade = 'Eukaryota' AND clusters_of(accession = 'P04637')",
+                ))
+                .expect("parse u30_clade_and_clusters_of_selective")
+                .with_page(FilterPageRequest::summary_only());
+                let _ = svc
+                    .filter_metadata_with_summary(&spec)
+                    .expect("warm u30_clade_and_clusters_of_selective");
+                b.iter(|| {
+                    let rep = svc
+                        .filter_metadata_with_summary(black_box(&spec))
+                        .expect("eval u30_clade_and_clusters_of_selective");
+                    black_box(rep.summary.matched_seq_count)
+                });
+            });
+        }
+
+        c.bench_function("uniref30_not_reviewed_and_selective_tax_biophys", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "reviewed = false AND tax_id = 9606 AND cys >= 10",
+            ))
+            .expect("parse u30_not_reviewed_and_selective_tax_biophys")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30_not_reviewed_and_selective_tax_biophys");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval u30_not_reviewed_and_selective_tax_biophys");
                 black_box(rep.summary.matched_seq_count)
             });
         });

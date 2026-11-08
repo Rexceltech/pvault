@@ -1207,6 +1207,101 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 black_box(rep.summary.matched_seq_count)
             });
         });
+
+        c.bench_function("pfam_or_singleton_plus_centroid_motif", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "accession = 'P53_HUMAN' OR (is_centroid = true AND motif = 'C-x(2)-C-x(12)-H-x(4)-C')",
+            ))
+            .expect("parse pfam_or_singleton_plus_centroid_motif")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm pfam_or_singleton_plus_centroid_motif");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval pfam_or_singleton_plus_centroid_motif");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        c.bench_function("pfam_or_singleton_plus_biophys", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "accession = 'P53_HUMAN' OR (len >= 400 AND cys >= 12)",
+            ))
+            .expect("parse pfam_or_singleton_plus_biophys")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm pfam_or_singleton_plus_biophys");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval pfam_or_singleton_plus_biophys");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        c.bench_function("pfam_family_id_in_set", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some("family_id IN (1, 2)"))
+                .expect("parse pfam_family_id_in_set")
+                .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm pfam_family_id_in_set");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval pfam_family_id_in_set");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
+
+        if common::pfam_seed_reader().metadata().taxonomy().is_some() {
+            c.bench_function("pfam_clade_and_clusters_of_selective", |b| {
+                common::ensure_rayon_pool();
+                let seed_svc = common::pfam_seed_service_plain();
+                let spec = MetadataFilterSpec::parse_where(Some(
+                    "clade = 'Mammalia' AND clusters_of(gene = 'P53')",
+                ))
+                .expect("parse pfam_clade_and_clusters_of_selective")
+                .with_page(FilterPageRequest::summary_only());
+                let _ = seed_svc
+                    .filter_metadata_with_summary(&spec)
+                    .expect("warm pfam_clade_and_clusters_of_selective");
+                b.iter(|| {
+                    let rep = seed_svc
+                        .filter_metadata_with_summary(black_box(&spec))
+                        .expect("eval pfam_clade_and_clusters_of_selective");
+                    black_box(rep.summary.matched_seq_count)
+                });
+            });
+        }
+
+        c.bench_function("pfam_not_reviewed_and_selective_tax_biophys", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "reviewed = false AND tax_id = 9606 AND cys >= 10",
+            ))
+            .expect("parse pfam_not_reviewed_and_selective_tax_biophys")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm pfam_not_reviewed_and_selective_tax_biophys");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval pfam_not_reviewed_and_selective_tax_biophys");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
     }
 }
 
